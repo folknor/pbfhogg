@@ -189,6 +189,12 @@ fn parallel_writer_thread_inner(
 /// the constructor as its error instead (and is the thread's result too); no
 /// item can have been sent yet, so the born workers just see their queues
 /// close and are joined.
+///
+/// On bygg, scanning for room in peer queues shortened warm Germany daily
+/// apply dispatch by 69 to 121 ms. Summed time inside worker writes grew,
+/// and the warm wall delta changed sign as final flush varied.
+/// Keep round-robin until a workload shows sustained skew that
+/// affects the critical path. See reference/performance/write-pipeline.md.
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 fn run_pool<'w, 'scope, 'env>(
     s: &'w Scope<'w, 'scope, 'env>,

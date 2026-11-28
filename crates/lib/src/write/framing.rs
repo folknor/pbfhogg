@@ -239,6 +239,13 @@ fn split_into_pieces(parts: &[&[u8]], total: usize, piece: usize, out: &mut Vec<
 /// was three allocations and two copies of the body per frame, against one
 /// and one now.
 ///
+/// Uncompressed repack lends the builder's reusable encode buffer. Moving
+/// that allocation to I/O needs replacement builder storage plus space for
+/// the envelope or a sink that accepts separate parts. On bygg, workers
+/// spent 600 ms summed across calls assembling Germany's frames while the
+/// direct writer spent 2.69 s in aligned writes. See
+/// reference/performance/write-pipeline.md.
+///
 /// NOTE: a buffer recycling pool was attempted to eliminate the per-call
 /// allocation via `Arc<Mutex<Vec<Vec<u8>>>>` shared between rayon workers and
 /// the writer thread. Regressed throughput by +12% (Germany, Compression::None)

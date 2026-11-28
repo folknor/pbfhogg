@@ -414,33 +414,35 @@ bounded stream.
 
 Kind: high conviction that the bounds describe the wrong resources.
 
-## PERF-012 - Output frames are flattened and packed by one owner
+## PERF-012 - Segmented frame ownership and aligned destination extents
 
 Reported by: output.
 
-Mechanism: compression writes worker scratch; `frame_blob_into` allocates a
-contiguous frame and copies parts in; `DirectWriter::write` copies into its
-aligned buffer; `UringState::write` copies into registered buffers on one
-thread. The parallel writer dispatches round-robin to private bounded queues
-(`parallel_writer.rs`), so one full queue stalls dispatch while others are idle.
+Uncompressed Germany repack on bygg at `accfa1bb` (`87e29028`) spent
+600 ms across framing workers allocating and filling contiguous frames.
+The direct writer spent 282 ms packing aligned buffers and 2.69 s in
+aligned writes out of 3.376 s wall. The uncompressed input already
+borrows the reusable encoder buffer. Keep local framing and packing
+until an output representation can carry the allocation through I/O.
+[Repack measurements](../reference/performance/write-pipeline.md#uncompressed-repack-assembly-and-packing-bygg-2026-11-29-accfa1bb).
 
-Redesign: compression writes into an allocation whose ownership travels to I/O
-(reserved prefix space, or separate small headers plus payload with vectored
-I/O); `Compression::None` sends the encoder allocation directly; buffered output
-uses positional vectored writes; direct output schedules aligned destination
-extents after offsets are known, each gathering its segments into one aligned
-buffer, boundary fragments owned once, only the tail padded; shared ready work
-of byte-sized extents also splits giant ranges (PERF-003); pool and admission
-belong to the output execution with per-destination ordering. Descriptor budgets
-are not the limit: positional workers share one descriptor.
+Redesign: give compression or encoding an allocation whose ownership
+travels to I/O with reserved prefix space or separately owned headers.
+Schedule aligned destination extents once offsets are known, gathering
+segments and owning each boundary fragment once. Pad only the tail.
+Measure registered-buffer packing and range reads separately for
+io_uring. Shared ready work sized by destination bytes can also split
+giant ranges (PERF-003).
 
-Payoff: removes full-output memory passes and the single-thread packing ceiling.
+The local queue scan trial for indexed Germany daily apply shortened
+handoff by 69 and 121 ms, with warm wall changes of 3.2% faster and
+1.7% slower. Saved as `notes/stashed-perf-012-parallel-writer-queue-scan.patch`.
+Revisit dispatch with sustained skew from large operations.
+[Queue measurements](../reference/performance/write-pipeline.md#private-positional-writer-queues-bygg-2026-11-29-accfa1bb).
 
 Risks: buffer lifetime through async completion, short writes, non-overlapping
 direct extents, never publishing holes; keep an explicit proof every extent
 completed.
-
-Kind: strongest rewrite for low-cost-compression or uncompressed output.
 
 ## PERF-013 - Direct assembly for ordinary elements and partial-node sizing
 

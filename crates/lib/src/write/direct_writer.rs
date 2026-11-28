@@ -73,6 +73,12 @@ impl AlignedBuffer {
     /// Append `data` to the buffer. The caller splits its writes at
     /// [`remaining`](Self::remaining); data past it panics on the slice
     /// bound rather than writing past the allocation.
+    ///
+    /// PBF frame boundaries can fall inside an aligned destination chunk.
+    /// On bygg, uncompressed Germany repack spent 282 ms packing these
+    /// chunks and 2.69 s writing them. Removing the copy here needs a
+    /// representation that places bytes in aligned destination extents.
+    /// See reference/performance/write-pipeline.md.
     fn extend(&mut self, data: &[u8]) {
         let len = self.len;
         self.whole_mut()[len..][..data.len()].copy_from_slice(data);

@@ -1,5 +1,97 @@
 # Write Pipeline
 
+## Uncompressed repack assembly and packing (bygg, 2026-11-29, `accfa1bb`)
+
+```sh
+brokkr bench --iterations 1 --hotpath reencode-pbf --dataset germany --variant indexed --compression none --direct-io yes
+brokkr bench --iterations 1 reencode-pbf --dataset germany --variant indexed --compression none --direct-io yes
+brokkr bench --iterations 1 reencode-pbf --dataset germany --variant indexed --compression none --direct-io no
+```
+
+All cells wrote 11,045,331,943 bytes. The first command ran once clean
+and once with temporary inner timing probes.
+
+| Run | Output | Wall | Writer handoff | Writer input wait | Writer flush |
+|---|---|---:|---:|---:|---:|
+| `fa049088` | direct, hotpath | 3.379 s | 2,980 ms | 368 ms | 29 ms |
+| `6acbccd6` | direct, clean | 3.354 s | 2,970 ms | 369 ms | 24 ms |
+| `1dcfe0e4` | buffered, clean | 3.697 s | 1,608 ms | 1,563 ms | 516 ms |
+| `87e29028` | direct, hotpath with probes | 3.376 s | 2,998 ms | 360 ms | 23 ms |
+
+In `87e29028`, allocating and filling the contiguous frames took
+600 ms of summed call time on the framing workers. The whole framing
+call took 628 ms summed across 62,462 calls. The 28 ms outside the
+concatenation includes protobuf envelope construction and scratch
+bookkeeping. With no compression the payload is borrowed directly
+from the builder's reusable encode buffer. Sending that allocation
+would trade away the reuse and would also need prefix space or a
+writer that can accept separate headers and payloads. The 600 ms
+includes allocating the output frames and is a bound on current worker
+time, with overlap across workers and the writer. The clean direct
+writer was waiting for input for 369 ms in total.
+
+On the direct writer thread, copying into the aligned buffer took
+282 ms (8.4% of wall). The 42,135 aligned writes took 2.69 s inside
+`flush_buf`, including the syscall loop and buffer reset. The padded
+tail and truncation took 0.21 ms. The clean buffered run spent more time
+waiting for frames, finished the data phases about 150 ms sooner, then
+spent roughly half a second in final flush. Publication syncs took
+around 1 ms on either backend. Comparing buffered and direct wall
+would therefore mix packing, the write path and the final drain.
+
+Keep the current local framing and packing. Revisit ownership transfer
+with a segmented output representation, and aligned packing with
+destination extents. The direct alignment stays a property of the
+destination byte stream, where frame boundaries can fall inside an
+aligned write. The direct and buffered repack cells exercise neither
+the positional queue pool nor io_uring.
+
+## Private positional writer queues (bygg, 2026-11-29, `accfa1bb`)
+
+`brokkr bench --iterations 1 --hotpath apply-diff --dataset germany
+--variant indexed --osc 4705` exercised the positional writer with
+16 queues of eight slots. The counter probe in `d67e9fef` observed 583
+full-queue attempts. The following blocking sends took 531 ms total
+and at most 5.33 ms each, out of a 3.042 s wall. Another queue had
+room at every initial sample. Sends with an entirely idle peer at
+the sample point totaled 152 ms. Those samples classify the sends
+by the peer state near the start, with no measurement of how long
+that state lasted. The dispatcher also spent 1.616 s waiting for
+pipeline input and 519 ms in writer flush. The workload submitted
+7,375 copy ranges and wrote 4,816,422,673 bytes.
+
+The trial scanned existing queues in round-robin order before blocking.
+It preserved queue capacities and surfaced disconnected workers as
+failures. `brokkr check` passed with a regression test for full and
+disconnected queues. The Denmark apply verifier passed.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- apply-changes --dataset denmark --variant indexed
+brokkr bench --iterations 1 --commit HEAD apply-diff --dataset germany --variant indexed --osc 4705
+brokkr bench --iterations 1 apply-diff --dataset germany --variant indexed --osc 4705
+```
+
+| Run | Wall | Writer handoff | Writer input wait | Writer flush | Pool writes (summed) |
+|---|---:|---:|---:|---:|---:|
+| A1 `d751e8f3` | 3.303 s | 122 ms | 2,391 ms | 554 ms | 7.23 s |
+| B1 `fd0aebbd` | 3.018 s | 463 ms | 1,791 ms | 540 ms | 8.28 s |
+| A2 `b77e4e18` | 3.061 s | 631 ms | 1,671 ms | 534 ms | 6.13 s |
+| B2 `900b624a` | 2.964 s | 562 ms | 1,701 ms | 475 ms | 8.06 s |
+| A3 `cd15d46d` | 2.939 s | 589 ms | 1,669 ms | 449 ms | 5.49 s |
+| B3 `405821b4` | 2.989 s | 468 ms | 1,787 ms | 510 ms | 8.51 s |
+
+A was HEAD and B was the trial. All six cells wrote the same 4,816,422,673
+bytes. A1 read about 3.2 GB from the device during merge, while B1 and
+the later pairs showed no device reads in those spans. A3/B3 replaced
+the cache-confounded first pair. In the two warm pairs, handoff fell
+by 69 and 121 ms while the sum of time inside pool writes grew by
+1.93 and 3.03 s. The warm wall deltas were 3.2% faster and 1.7% slower,
+with flush moving 59 ms and 61 ms in opposite directions. The median
+gain was 0.8%. Keep round-robin dispatch for this workload. Revisit
+scheduling with a workload that has sustained skew from longer
+operations and room for a gain beyond the final drain variance.
+All temporary probes were removed.
+
 ## Ext4 delayed allocation at writer close (bygg, 2026-11-29, `1c39f5c9`)
 
 The staging file is created empty, and publication retains a descriptor

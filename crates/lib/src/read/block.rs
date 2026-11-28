@@ -720,6 +720,11 @@ impl PrimitiveBlock {
         BlockElementsIter::new(&self.data.wire)
     }
 
+    /// Original protobuf bytes before the appended reader tables.
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.data.bytes[..self.data.wire.proto_len as usize]
+    }
+
     /// Returns an iterator over the elements in this `PrimitiveBlock`,
     /// skipping metadata (version, timestamp, changeset, uid, user) for
     /// dense nodes. Use this for scan-only passes that only need IDs,
@@ -2063,6 +2068,12 @@ impl ValidatedBlock<'_> {
     /// The validated bytes, unchanged since validation.
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.buffer
+    }
+
+    /// Take ownership of the validated payload without appending tables.
+    /// The caller owns the allocation and any subsequent reuse of it.
+    pub(crate) fn into_payload(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buffer)
     }
 
     /// How many entries the accepted block's string table holds.

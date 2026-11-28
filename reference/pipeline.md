@@ -357,6 +357,11 @@ Two-pointer merge-join over two sorted PBFs. Three phases per element type (node
 - `diff` → text or summary output
 - `diff --format osc` (derive-changes) → OSC XML output
 
+For indexed OSC, the comparison and full output cursors share the
+validated new-side block. The reader appends offset tables from the
+existing validation. Each full cursor walks forward from the start of
+its block to restore dense deltas across skipped rows before emission.
+
 ### extract
 
 Geographic extraction with three strategies:

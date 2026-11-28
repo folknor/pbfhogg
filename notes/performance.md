@@ -1037,19 +1037,19 @@ bounded memory would need scratch, which --simplify refuses).
 
 Kind: memory, unmeasured payoff.
 
-## PERF-041 - Changed OSC output revalidates blocks and unindexed comparison is serial
+## PERF-041 - Indexed OSC output replays dense rows across gaps between emissions
 
 Reported by: decode, osc, merge.
 
-The first full-element read for changed indexed OSC output copies and
-revalidates the block payload. Its forward cursor walks the prefix before
-a clipped window to restore dense metadata deltas. Reuse the validated
-bytes for full reads while preserving the dense delta state.
-
-Parallel decode and validation landed for unindexed inputs. The single
-merge still limits the Germany OSC node phase, which averaged about 1.4
-cores. PERF-076 tracks the remaining range comparison work. [Germany
-measurements](../reference/performance/diff.md#parallel-decode-for-unindexed-diff-and-derive-bygg-2026-11-28-against-d5dd14b0).
+The comparison and output readers now share the accepted new-side OSC
+payload. In the Germany indexed probe on bygg at `40b18036`, the full node
+cursor skipped 344 million rows, only 206,000 before window starts.
+Calls with a nonzero skip took 10.29 worker-seconds including their
+returned rows. That is a ceiling on the work available to a faster skip.
+The remaining opportunity is advancing densely encoded coordinates,
+tag runs and metadata across gaps while preserving the accumulators
+and checks that the next emitted row relies on. A window-only seek has
+little leverage here. [Germany measurements](../reference/performance/diff.md#full-element-reads-for-indexed-osc-bygg-2026-11-28-against-40b18036).
 
 ## PERF-042 - Tags-count merges accepted rows through shared shards
 
@@ -1539,8 +1539,7 @@ without a cold phase split showing material cost.
 
 On the production side, both unindexed inputs now decode and validate in
 parallel ahead of the single merge. The Germany OSC node phase remains
-bound by that merge at about 1.4 cores. PERF-041 also tracks indexed
-changed-OSC revalidation. [Germany
+bound by that merge at about 1.4 cores. [Germany
 measurements](../reference/performance/diff.md#parallel-decode-for-unindexed-diff-and-derive-bygg-2026-11-28-against-d5dd14b0).
 
 Redesigns:

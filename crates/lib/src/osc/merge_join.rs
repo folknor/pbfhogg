@@ -14,6 +14,7 @@
 use crate::ElementKind;
 use crate::commands::diff::view::{BlockView, MetadataCursor, Pair, Row, Rows};
 use crate::osm_id::OsmIdKey;
+use crate::read::block::BlockBuffer;
 use crate::read::input::PinnedInput;
 use crate::read::pipeline::pair::{self, OrderedBlocks};
 use crate::{Element, PrimitiveBlock};
@@ -493,6 +494,9 @@ impl<'a> BlockRun<'a> {
 /// no full metadata. When output wants a full element, a separate forward
 /// walk preserves the dense metadata delta state, including the prefix
 /// before a clipped window. Neither walk restarts at a peer block boundary.
+/// In the Germany indexed OSC probe on bygg at `40b18036`, clipped
+/// prefixes accounted for 0.06 % of skipped node rows. Most replay was
+/// across gaps between full requests. See `reference/performance/diff.md`.
 struct ElementCursor<'a> {
     block: &'a BlockState,
     view: BlockView<'a>,
@@ -670,11 +674,10 @@ impl Window {
 /// A decoded block of one side and its window part. The merge reads it
 /// through an [`ElementCursor`] borrowing it.
 struct BlockState {
-    bytes: Vec<u8>,
+    payload: BlockPayload,
     strings: Vec<(u32, u32)>,
     groups: Vec<(u32, u32)>,
     scan: crate::read::block::BlockScan,
-    full: std::cell::OnceCell<PrimitiveBlock>,
     /// Elements before the window part (an earlier unit owns them).
     skip: usize,
     /// Exclusive bound of the window part.
@@ -683,6 +686,14 @@ struct BlockState {
     /// the furthest the block can still offer this unit.
     clip_last: Option<i64>,
     index: crate::blob_meta::BlobIndex,
+}
+
+enum BlockPayload {
+    Comparison {
+        bytes: Vec<u8>,
+        full: std::cell::OnceCell<PrimitiveBlock>,
+    },
+    Shared(PrimitiveBlock),
 }
 
 impl BlockState {
@@ -697,20 +708,28 @@ impl BlockState {
     }
 
     fn view(&self) -> BlockView<'_> {
-        BlockView::new(&self.bytes, &self.groups, &self.strings, self.scan.fields)
+        let bytes = match &self.payload {
+            BlockPayload::Comparison { bytes, .. } => bytes.as_slice(),
+            BlockPayload::Shared(block) => block.payload(),
+        };
+        BlockView::new(bytes, &self.groups, &self.strings, self.scan.fields)
     }
 
-    /// The full reader owns its backing buffer. Build it once, only when
-    /// a writer requests a changed element, while the comparison walk
-    /// continues to borrow the original validated bytes.
+    /// OSC creates and modifies can use the block prepared during decode.
+    /// Verbose text builds its occasional full reader on demand.
     fn full(&self) -> Result<&PrimitiveBlock> {
-        if let Some(block) = self.full.get() {
-            return Ok(block);
+        match &self.payload {
+            BlockPayload::Shared(block) => Ok(block),
+            BlockPayload::Comparison { bytes, full } => {
+                if let Some(block) = full.get() {
+                    return Ok(block);
+                }
+                let block = PrimitiveBlock::from_vec(bytes.clone()).map_err(|err| {
+                    crate::Error::internal_with("diff could not rebuild a validated block", err)
+                })?;
+                Ok(full.get_or_init(|| block))
+            }
         }
-        let block = PrimitiveBlock::from_vec(self.bytes.clone()).map_err(|err| {
-            crate::Error::internal_with("diff could not rebuild a validated block", err)
-        })?;
-        Ok(self.full.get_or_init(|| block))
     }
 }
 
@@ -1021,6 +1040,7 @@ pub(crate) struct BlockPairSide<'a> {
     held: bool,
     path: &'a std::sync::Arc<std::path::Path>,
     window: Window,
+    prepare_full: bool,
     ids: crate::read::project_ids::IdScratch,
 }
 
@@ -1031,6 +1051,7 @@ impl<'a> BlockPairSide<'a> {
         frames: &'a [Frame],
         path: &'a std::sync::Arc<std::path::Path>,
         window: Window,
+        prepare_full: bool,
     ) -> Self {
         Self {
             frames,
@@ -1039,6 +1060,7 @@ impl<'a> BlockPairSide<'a> {
             held: false,
             path,
             window,
+            prepare_full,
             ids: crate::read::project_ids::IdScratch::default(),
         }
     }
@@ -1083,9 +1105,9 @@ impl<'a> BlockPairSide<'a> {
     /// range crosses it. Every [`BlockState`] is built here, so every block
     /// the merge reads, emits or residualises has passed that check.
     ///
-    /// Keep the already-validated payload and its offset tables for the
-    /// comparison cursor. No inline reader tables are needed until a
-    /// writer requests a full element.
+    /// Keep the validated payload and offsets for comparison. When the
+    /// sink needs full elements even for single-sided runs, append the
+    /// reader tables to that payload so both cursors borrow the same bytes.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn decode(&mut self, desc: BlobDesc) -> Result<BlockState> {
         let mut decompressed: Vec<u8> = Vec::new();
@@ -1099,28 +1121,40 @@ impl<'a> BlockPairSide<'a> {
         let (mut strings, mut groups) = (Vec::new(), Vec::new());
         let path = self.path;
         let ids = &mut self.ids;
-        let (_, scan) = crate::read::block::validate_in_place(
-            &decompressed,
+        let buffer = BlockBuffer::new(
+            decompressed,
+            None,
             &mut strings,
             &mut groups,
             Some(desc.index.kind),
-            |_, _| crate::read::project_ids::KindIds::of(desc.index.kind, ids),
-        )
-        .map_err(|e| locate_in(path, &desc, e))?;
-        hold_decoded_claim(&self.ids, &decompressed, &desc).map_err(|e| self.locate(&desc, e))?;
+        );
+        let (_, accepted) = buffer
+            .project(|_, _| crate::read::project_ids::KindIds::of(desc.index.kind, ids))
+            .map_err(|e| locate_in(path, &desc, e))?;
+        hold_decoded_claim(&self.ids, accepted.bytes(), &desc)
+            .map_err(|e| self.locate(&desc, e))?;
+        let scan = *accepted.scan();
         let count = usize::try_from(scan.element_count)
             .map_err(|_| crate::Error::internal("diff block count does not fit in usize"))?;
         let (skip, end, clip_last) = if self.window.crosses(&desc) {
-            clip(&self.ids, &decompressed, self.window, count).map_err(|e| self.locate(&desc, e))?
+            clip(&self.ids, accepted.bytes(), self.window, count)
+                .map_err(|e| self.locate(&desc, e))?
         } else {
             (0, count, None)
         };
+        let payload = if self.prepare_full && skip < end {
+            BlockPayload::Shared(accepted.into_block())
+        } else {
+            BlockPayload::Comparison {
+                bytes: accepted.into_payload(),
+                full: std::cell::OnceCell::new(),
+            }
+        };
         Ok(BlockState {
-            bytes: decompressed,
+            payload,
             strings,
             groups,
             scan,
-            full: std::cell::OnceCell::new(),
             skip,
             end,
             clip_last,
@@ -1697,4 +1731,85 @@ struct MergePairOutcome {
     /// the boundary ID held for the peer's next blob.
     old_has_more: bool,
     new_has_more: bool,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::block_builder::{BlockBuilder, Metadata};
+    use crate::osm_id::osm_id_key;
+    use crate::read::wire_fixtures::field_bytes;
+
+    #[test]
+    fn shared_full_reader_replays_dense_deltas_across_a_clipped_window() {
+        let mut builder = BlockBuilder::new();
+        for id in 1..=6 {
+            builder.add_node(
+                i64::from(id),
+                10 * id,
+                -10 * id,
+                [("name", "bench")],
+                Some(&Metadata {
+                    version: 2,
+                    timestamp: 1_600_000_000 + i64::from(id),
+                    changeset: 100 + i64::from(id),
+                    uid: 10 + id,
+                    user: if id % 2 == 0 { "east" } else { "west" },
+                    visible: true,
+                }),
+            );
+        }
+        let block = builder.take_owned().unwrap().unwrap();
+        let mut body = Vec::new();
+        field_bytes(&mut body, 1, &block.bytes);
+        let mut frames = [Frame {
+            desc: BlobDesc {
+                blob_index: 4,
+                frame_offset: 120,
+                index: block.index,
+                prev_last: None,
+            },
+            body: Arc::new(body),
+        }];
+        let path = Arc::from(Path::new("new.pbf"));
+        let window = Window {
+            start: Some(osm_id_key(3)),
+            end: Some(osm_id_key(6)),
+        };
+        let mut side = BlockPairSide::new(&frames, &path, window, true);
+        let state = side.next_decoded().unwrap().unwrap();
+        assert!(matches!(state.payload, BlockPayload::Shared(_)));
+        assert_eq!(state.full().unwrap().payload(), block.bytes);
+        assert_eq!((state.skip, state.end), (2, 5));
+        let mut cursor = state.cursor();
+        assert_eq!(cursor.peek_id().unwrap(), Some(3));
+        for slot in [2, 4] {
+            let Element::DenseNode(node) = cursor.full_at(slot).unwrap() else {
+                panic!("expected a dense node at slot {slot}");
+            };
+            let id = i32::try_from(slot + 1).unwrap();
+            assert_eq!(node.id(), i64::from(id));
+            assert_eq!(node.decimicro_lat().unwrap(), 10 * id);
+            assert_eq!(node.tags().next(), Some(("name", "bench")));
+            let info = node.info().unwrap();
+            assert_eq!(info.changeset(), 100 + i64::from(id));
+            assert_eq!(info.uid(), 10 + id);
+            assert_eq!(info.user().unwrap(), "west");
+        }
+
+        frames[0].desc.index.count += 1;
+        let mut side = BlockPairSide::new(&frames, &path, window, true);
+        let err = side.next_decoded().map(drop).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            crate::ErrorKind::IndexdataMismatch { .. }
+        ));
+        assert_eq!(err.source_path(), Some(path.as_ref()));
+        assert_eq!(err.blob_index(), Some(4));
+        assert_eq!(err.byte_offset(), Some(crate::ByteOffset(120)));
+    }
 }

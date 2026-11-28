@@ -83,11 +83,11 @@ The rows are in run order.
 | `--format osc` | B, working tree on `b4e65632` | 2m00s | `9d4a0b76` |
 
 On bygg, B cut text wall time by about 15 % and OSC wall time by about
-4 % in its single pair, both versus A at `b4e65632`. The first full-element
-read in each block needed for changed OSC output copies and revalidates the
-payload, then the full-element cursor walks the prefix to restore dense
-metadata deltas. The unindexed `StreamingBlocks` path still decodes and
-merges full elements sequentially.
+4 % in its single pair, both versus A at `b4e65632`. At that revision the
+first full-element read for changed OSC output copied and revalidated the
+payload, then walked the prefix to restore dense metadata deltas. The
+unindexed `StreamingBlocks` path decoded and merged sequentially at the time.
+[Shared full-element reads](#full-element-reads-for-indexed-osc-bygg-2026-11-28-against-40b18036).
 
 On bygg, the working tree on `b4e65632` passed `verify diff` on Denmark
 and on Germany with `--osc-seq 4705`.
@@ -247,6 +247,80 @@ needed. This holds for revisions that carry the partial-index refusal
 (ruled 2026-10-26); an older `--commit` gets the front check only. The cells above predate the probe; their inputs were `pbf.raw` throughout.
 
 ## History
+
+### Full-element reads for indexed OSC (bygg, 2026-11-28, against `40b18036`)
+
+Run `17e01769` at HEAD `40b18036` and diagnostic run `703df00d` on its
+working tree profiled the same indexed Germany pair.
+
+```sh
+brokkr bench --iterations 1 --hotpath diff-pair --dataset germany --from base --to 20260420 --variant indexed --to-variant indexed --format osc
+```
+
+The baseline took 6.211 s. Its scan took 5.636 s and final assembly took
+553 ms. Node and way spans were 3.019 s and 2.799 s respectively and
+overlapped. The largest scan segments used 28.5 to 31.6 cores.
+Across 125,621 initial decodes, inflation took 31.50 summed worker-seconds.
+The profile attributed 10.14 worker-seconds to the 61,894 extra block
+validations called by the full reader. Both runs emitted 7,952,543 changes
+in 1,949,482,408 bytes. The 7,379,824 full reads served creates and modifies.
+
+The probe timed the payload clone, full revalidation and reader table append
+together. It also counted rows skipped by the forward full cursor.
+Its skip timer covers `nth` calls with a nonzero skip, including the single
+row each call returns. Each timer sums elapsed time across workers.
+
+| Kind | Decoded blocks, both sides | Rebuilds | Bytes cloned | Rebuild time | Rows skipped | Clipped prefix rows | Time in `nth` with skips |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Node | 107,831 | 52,980 | 5,782,446,471 | 2.246 s | 344,155,153 | 205,615 | 10.288 s |
+| Way | 17,562 | 8,800 | 4,462,229,964 | 7.870 s | 66,735,224 | 213,346 | 2.254 s |
+| Relation | 228 | 114 | 204,149,595 | 0.171 s | 852,775 | 13,293 | 0.042 s |
+
+Only 0.06 % of the skipped node rows came before a clipped window.
+About 73.7 million node rows preceded the first full request in a block,
+including that clipped prefix. The other 270.4 million were gaps between
+requests. The forward cursor still has to restore coordinates and metadata
+across those rows before serializing a changed node.
+
+Read the profiles with `brokkr results 17e01769` and `brokkr results
+703df00d`. The phase readings are from `brokkr sidecar 17e01769 --human`
+and `brokkr sidecar 17e01769 --durations --human`. For the probe see
+`brokkr sidecar 703df00d --durations --human` and
+`brokkr sidecar 703df00d --counters --grep probe_full`.
+
+Keep the shared new-side payload. The trial appends reader tables from the
+accepted layout when indexed OSC decodes a new-side blob with rows in its
+window. The comparison and full readers borrow that payload. It keeps the
+forward cursor and the writer's checks. A fixture exercises a clipped dense
+window and the source location of a false blob claim. `brokkr check` and
+`brokkr run --with pbfhogg pbfhogg-verify -- diff --dataset denmark --variant
+indexed --format osc` passed. The verifier compares indexed and unindexed
+OSC bytes and checks element-content roundtrips. The fixture checks emitted
+dense metadata values at the cursor.
+
+Two interleaved pairs on the same Germany input used A at `--commit HEAD`
+(`40b18036`) and B on the working tree on `40b18036`.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD diff-pair --dataset germany --from base --to 20260420 --variant indexed --to-variant indexed --format osc
+brokkr bench --iterations 1 diff-pair --dataset germany --from base --to 20260420 --variant indexed --to-variant indexed --format osc
+```
+
+| Arm | Run | Wall | Scan | Node span | Way span | Assembly |
+|---|---|---:|---:|---:|---:|---:|
+| A | `e2d4b9cd` | 6.505 s | 5.915 s | 3.425 s | 2.759 s | 582 ms |
+| B | `457ef7f8` | 6.219 s | 5.624 s | 3.342 s | 2.603 s | 586 ms |
+| A | `db8adf9e` | 6.553 s | 5.954 s | 3.408 s | 2.876 s | 584 ms |
+| B | `10c85c10` | 6.150 s | 5.565 s | 3.300 s | 2.554 s | 578 ms |
+
+Wall fell 4.4 % and 6.2 %. A and B read about 8.2 to 8.3 GiB from disk
+per scan and emitted the same change counts and output byte size. Peak
+anonymous memory fell from about 1.60 to 1.55 GiB. The node and way
+spans overlap. The longest segment after node completion ran at about
+31 cores in all four cells and took 10-12 % less time on B. The timing
+decision uses `brokkr results`, paired spans from `brokkr sidecar
+--durations --human`, and phase comparisons from `brokkr sidecar
+--compare A B --human`.
 
 ### Consumer-scoped validation for indexed diff and derive-changes (bygg, 2026-11-27, against `63e4e397`)
 

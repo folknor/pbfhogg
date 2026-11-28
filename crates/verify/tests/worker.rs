@@ -75,6 +75,8 @@ mod encoding_fixture;
 
 #[path = "diff_fixture.rs"]
 mod diff_fixture;
+#[path = "summary_fixture.rs"]
+mod summary_fixture;
 
 /// How one check run under [`judge`] ended: its status, the comparisons it
 /// recorded as failed (in order, duplicates kept) and the error its closure
@@ -208,10 +210,11 @@ fn main() {
 /// under, for the fixtures keyed by root alone.
 fn rooted_tool(args: &[std::ffi::OsString]) -> Option<fn(&[std::ffi::OsString]) -> i32> {
     type Tool = fn(&[std::ffi::OsString]) -> i32;
-    let tools: [(&str, Tool); 3] = [
+    let tools: [(&str, Tool); 4] = [
         ("getid-fixture", getid_fixture::tool),
         ("getparents-fixture", getparents_fixture::tool),
         ("inspect-tags-fixture", inspect_tags_fixture::tool),
+        ("summary-fixture", summary_fixture::tool),
     ];
     tools.into_iter().find_map(|(root, tool)| {
         args.iter()
@@ -241,6 +244,11 @@ fn driver(role: &str, dir: &Path) {
         return;
     }
     let exe = std::env::current_exe().unwrap();
+    if let Some(check) = role.strip_prefix("summaries=") {
+        summary_fixture::driver(lifecycle, &exe, dir, check);
+        no_children();
+        return;
+    }
     if role == "diff-family" {
         diff_fixture::driver(lifecycle, &exe, dir);
         no_children();

@@ -88,7 +88,7 @@ pub struct Data {
 }
 
 impl Data {
-    /// A raw blob holding the strictly ascending `ids` of `kind` (0 dense
+    /// A raw blob holding the `ids` of `kind` in the given order (0 dense
     /// nodes, 1 ways, 2 relations), each element its ID alone, claimed
     /// truly when `indexed`.
     pub fn of(kind: u8, ids: &[i64], indexed: bool) -> Self {
@@ -118,7 +118,14 @@ impl Data {
         let mut payload = Vec::new();
         field(1, &primitive, &mut payload);
         Self {
-            claim: indexed.then(|| (kind, ids[0], ids[ids.len() - 1], ids.len() as u64)),
+            claim: indexed.then(|| {
+                (
+                    kind,
+                    *ids.iter().min().unwrap(),
+                    *ids.iter().max().unwrap(),
+                    ids.len() as u64,
+                )
+            }),
             payload,
         }
     }

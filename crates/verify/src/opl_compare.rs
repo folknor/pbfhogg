@@ -1410,11 +1410,18 @@ fn sequence_by_summary(
     let staged = PathBuf::from(staged);
     let predicted = match predict(&staged)? {
         Some(p) if p.counts == out.counts && p.digest == out.digest => p,
-        _ => {
+        rejected => {
             match std::fs::remove_file(&staged) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
+            }
+            if rejected.is_some() {
+                harness.msg(&format!(
+                    "  OPL comparison {}: predicted stream differs from the output's stored \
+                     decoding summary, falling back to the decoding",
+                    listing.display()
+                ));
             }
             return Ok(None);
         }
@@ -1479,7 +1486,12 @@ pub(crate) fn compare_sequence_with_opl(
             && let Some(merged) = equal_sequence(want, &summary, listing)?
         {
             publish_summary(harness, b, &summary)?;
-            log_merge(harness, listing, &merged);
+            harness.msg(&format!(
+                "  OPL comparison {}: decided by the fresh decoding summary (xxh3-128 {}), same={}",
+                listing.display(),
+                summary.digest,
+                merged.same
+            ));
             return Ok(merged);
         }
         let (merged, [_, summary]) = harness.timed(MERGE_STEP, || {

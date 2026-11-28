@@ -544,8 +544,9 @@ streams pair every record equal in any order, so the listing is written
 empty. If the stored summary misses or differs for a whole-stream equality
 case, the verifier scans osmium's fresh OPL decoding for its order, counts,
 and XXH3-128. A match against the prepared expected stream gives the same
-empty listing and counts as the merge. A mismatch or scan error goes to
-the original merge for the verdict, diagnostics, and listing. Where the
+empty listing and counts as the merge. Check detail identifies the fresh
+summary decision. A mismatch or scan error goes to the original merge for
+the verdict, diagnostics, and listing. Where the
 output differs from the expected sequence by design, the stored summary is held
 instead to a predicted stream the verifier derives by walking the expected
 file once (whose own bytes are re-digested and held to the file's recorded
@@ -560,9 +561,11 @@ would write for that
 stream (`-` for a removed record; `-a` then `+a` for a swapped `a < q`),
 and its counts. The frame decoder only picks a drop's candidate; the
 verdict is still the equality with osmium's stored summary, so a wrong
-candidate can only fall back to the merge. Cold or changed drop and unsort
-outputs still merge. Both the equality scan and the merge can publish the
-observed output summary under the decoding's sealed key. The case's judge
+candidate can only fall back to the merge. Check detail reports when the
+predicted stream differs from the stored output summary and the verifier
+falls back to decoding. Cold or changed drop and unsort outputs still
+merge. Both the equality scan and the merge can publish the observed
+output summary under the decoding's sealed key. The case's judge
 reads the resulting counts and listing as it would a merge's. Degrade's
 comparison of the two drop seeds is decided from their removal listings
 when both passed their removals: each output is the expected sequence,
@@ -585,9 +588,13 @@ Persistent summaries are neither read nor written under
 whole-stream equality scan still runs on the fresh decoding. The fixture
 tests choose per fixture: those whose fake osmium answers every decode from the operand's bytes
 (apply, change, dedupe, extract, geocode, getid, getparents, inspect-tags, read, refs) run with the cache and
-summaries live, so they reach the summary-decided paths; the encoding
-fixture runs fresh because its fake decodes by file name and a fault side
-file, and the diff fixture because its cached reference runs (derive-changes
+summaries live. The summary fixture uses separate verifier runs with one
+cache and an oracle that reads the operand's bytes. It asserts sort's
+two-hit and one-hit decisions and mismatch fallback, renumber's canonical
+verdict, and the repack and degrade predictions, including the merge and
+failure diagnostic when a stored degrade output has the wrong sequence.
+The separate encoding fixture runs fresh because its fake decodes by file
+name and a fault side file, and the diff fixture because its cached reference runs (derive-changes
 round trip, renumber) would replay one case's output into another. A summary
 hit alone does not skip a merge: a difference still falls through to it.
 Retention keeps the most recently used `SUMMARY_RETAIN`

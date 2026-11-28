@@ -39,7 +39,7 @@ fn verifier_lifecycle() {
     }
 }
 
-fn run_worker(role: &str, dir: &std::path::Path) {
+fn run_worker(role: &str, dir: &std::path::Path) -> std::process::Output {
     let mut cmd = std::process::Command::new(EXE);
     cmd.env_clear()
         .arg("driver")
@@ -47,7 +47,14 @@ fn run_worker(role: &str, dir: &std::path::Path) {
         .arg(dir)
         .current_dir(dir);
     let output = cmd.output().unwrap();
-    assert!(output.status.success(), "{role}: {output:?}");
+    assert!(
+        output.status.success(),
+        "{role}: {}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
 }
 
 #[test]
@@ -147,6 +154,142 @@ fn verifier_encoding_checks() {
     );
     let scratch = pbfhogg_test_scratch::scratch();
     run_worker("encoding", scratch.path());
+}
+
+fn summary_worker(check: &str) -> String {
+    let _bound = pbfhogg_test_scratch::HangBound::arm(
+        tunables::TEST_HANG_BOUND,
+        tunables::TEST_REPORT_GRACE,
+        &format!("{check} verifier summaries"),
+    );
+    let scratch = pbfhogg_test_scratch::scratch();
+    let output = run_worker(&format!("summaries={check}"), scratch.path());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn phase<'a>(detail: &'a str, name: &str) -> &'a str {
+    detail
+        .split_once(&format!("=== summary fixture {name} ===\n"))
+        .unwrap_or_else(|| panic!("missing {name}:\n{detail}"))
+        .1
+        .split("=== summary fixture ")
+        .next()
+        .unwrap()
+}
+
+#[test]
+fn verifier_strict_summary_decisions() {
+    let detail = summary_worker("sort");
+    let cold = phase(&detail, "sort cold");
+    let two = phase(&detail, "sort two hits");
+    let one = phase(&detail, "sort one hit");
+    let mismatch = phase(&detail, "sort mismatch");
+    let equal = ": decided by equal decoding summaries";
+    // Even the first sort has one summary by comparison time: it scans
+    // the input to prove it can use it directly as the reference.
+    assert!(
+        cold.contains("opl order scan") && cold.contains("opl summary scan"),
+        "{cold}"
+    );
+    for pass in [cold, two, one] {
+        assert!(
+            pass.contains(equal) && !pass.contains("OPL merge "),
+            "{pass}"
+        );
+    }
+    assert!(
+        !two.contains("osmium cat") && !two.contains("opl summary scan"),
+        "{two}"
+    );
+    assert!(one.contains("opl summary scan"), "{one}");
+    let cat = one
+        .lines()
+        .find(|line| line.starts_with("sort: PASS ("))
+        .and_then(|result| result.split(", ").find(|step| step.contains("osmium cat")))
+        .unwrap_or_else(|| panic!("the changed output was not decoded:\n{one}"));
+    assert!(!cat.contains("runs)"), "{one}");
+    assert!(
+        mismatch.contains("opl summary scan")
+            && mismatch.contains("OPL merge ")
+            && mismatch.contains("same=3 first-only=0 second-only=0 differs=1")
+            && mismatch.contains("diff: FAIL (differences found)")
+            && !mismatch.contains(equal),
+        "{mismatch}"
+    );
+}
+
+#[test]
+fn verifier_renumber_canonical_summaries() {
+    let detail = summary_worker("renumber");
+    let cold = phase(&detail, "renumber cold");
+    let warm = phase(&detail, "renumber two hits");
+    assert!(
+        cold.contains("PASS (every difference is an orphan name"),
+        "{cold}"
+    );
+    assert!(
+        warm.contains("PASS (decided by canonical readings)")
+            && warm.contains("distinct orphans referenced: nodes 1, ways 0, relations 0")
+            && !warm.contains("osmium cat")
+            && !warm.contains("OPL merge "),
+        "{warm}"
+    );
+}
+
+fn predicted(detail: &str, stem: &str) -> bool {
+    detail.contains(&format!(
+        "/{stem}.diff.opl: decided by the predicted stream's digest"
+    ))
+}
+
+#[test]
+fn verifier_encoding_summary_predictions() {
+    let detail = summary_worker("encoding");
+    let cold = phase(&detail, "repack cold");
+    assert!(
+        cold.contains("/default-cap.diff.opl: decided by the fresh decoding summary")
+            && !cold.contains("OPL merge "),
+        "{cold}"
+    );
+    let repack = phase(&detail, "repack predicted");
+    for stem in ["default-cap", "cap-3000", "cap-64000", "unindexed---force"] {
+        assert!(predicted(repack, stem), "{stem}:\n{repack}");
+    }
+    let degrade = phase(&detail, "degrade predicted");
+    for stem in [
+        "strip-locations",
+        "drop-a",
+        "drop-b",
+        "unsort",
+        "unsort-intra",
+    ] {
+        assert!(predicted(degrade, stem), "{stem}:\n{degrade}");
+    }
+
+    for warm in [repack, degrade] {
+        assert!(
+            !warm.contains("OPL merge ") && !warm.contains("opl merge"),
+            "{warm}"
+        );
+    }
+
+    let mismatch = phase(&detail, "degrade stored mismatch");
+    assert!(
+        predicted(mismatch, "drop-a") && !predicted(mismatch, "unsort-intra"),
+        "{mismatch}"
+    );
+    let (_, fallback) = mismatch
+        .split_once("/unsort-intra.diff.opl: predicted stream differs from the output's stored decoding summary")
+        .unwrap_or_else(|| panic!("missing stored prediction rejection:\n{mismatch}"));
+    assert!(
+        fallback.contains("OPL merge ")
+            && fallback
+                .contains("/unsort-intra.diff.opl: same=4 first-only=0 second-only=0 differs=0")
+            && fallback
+                .contains("degrade --unsort-intra: the comparison finds 0 and 0 out of place")
+            && fallback.contains("degrade: FAIL"),
+        "{fallback}"
+    );
 }
 
 /// One apply fault in both location modes, in a child and a scratch of its

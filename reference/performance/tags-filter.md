@@ -45,6 +45,76 @@ germany passed.
 
 ## History
 
+### Offset tables and stripped dense tags in pass 2 (bygg, 2026-11-28, against `74eafb5a`)
+
+Run `2141c332` at HEAD `74eafb5a` and probe `604d4a0a` on its working
+tree profiled the same indexed Germany input.
+
+```sh
+brokkr bench --iterations 1 --hotpath tag-select --dataset germany --input-kind pbf --input indexed --filter 'w/highway=primary' --remove-tags yes
+```
+
+The baseline took 1.930 s, with 623 ms in pass 1 and 1.285 s in pass 2.
+Pass 2 averaged 31.1 cores and recorded zero disk reads. Across the
+whole command, inflation used 21.62 summed worker-seconds and the
+62,350 pass-2 visits used 20.98. Both runs reported 1,080,188 referenced
+nodes, 240,728 matched ways and zero direct node matches.
+
+The table probe timed only `WireBlock::inline_tables`, including its
+reservation, and classified each pass-2 blob by whether it produced an
+output block. The dense probe counted and timed the initial selection
+lookups after the first `StripTags` in a group with a tag column. The
+later replay of the coordinates, metadata and selected records is outside
+that timer. Each timer sums elapsed time across workers.
+
+| Probe | Count | Appended bytes | Worker time |
+|---|---:|---:|---:|
+| All table appends | 62,350 | 406,090,184 | 49.42 ms |
+| Table appends on zero-output blobs | 3,679 | 11,837,224 | 2.54 ms |
+| Extra dense ID lookups | 302,348,615 | | 1.940 s |
+
+The extra lookups occurred in 49,992 of 53,654 dense groups. Even if
+zero-output appends were serial, removing them could reclaim only 0.13 %
+of command time on this input. A separate no-output route would still
+owe structural validation and kind-claim checking. Keep the existing
+table build. [Earlier append measurements](read-pipeline.md#cost-of-appending-the-offset-tables-to-the-payload-bygg-2026-11-01).
+
+Read the two profiles with `brokkr results`, the paired spans with
+`brokkr sidecar 2141c332 --durations --human` and `brokkr sidecar
+604d4a0a --durations --human`, and the independent counters with
+`brokkr sidecar 604d4a0a --counters --grep probe_`. Core and disk figures
+come from `brokkr sidecar 2141c332 --human`.
+
+The trial used pass 1's direct node count to stop the initial dense ID
+search at the first stripped dependent when no nodes matched directly.
+It kept the packed tag framing check, coordinate and metadata replay,
+and the search for later direct matches on mixed queries. The new
+fixture covered both selection shapes and refused a malformed packed
+tag stream. `brokkr check` and `brokkr run --with pbfhogg pbfhogg-verify
+-- tags-filter --dataset denmark --variant indexed` passed.
+
+Two interleaved pairs used A at `--commit HEAD` (`74eafb5a`) and B on
+the working tree on `74eafb5a`.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD tag-select --dataset germany --input-kind pbf --input indexed --filter 'w/highway=primary' --remove-tags yes
+brokkr bench --iterations 1 tag-select --dataset germany --input-kind pbf --input indexed --filter 'w/highway=primary' --remove-tags yes
+```
+
+| Arm | Run | Wall | Pass 1 | Pass 2 |
+|---|---|---:|---:|---:|
+| A | `2e6b2a5d` | 1.941 s | 625 ms | 1.296 s |
+| B | `aa4ea92d` | 1.877 s | 621 ms | 1.236 s |
+| A | `ccba113d` | 1.933 s | 622 ms | 1.292 s |
+| B | `c4165baa` | 1.920 s | 632 ms | 1.269 s |
+
+The trial saved 60 ms and 23 ms in the pass-2 spans. All four cells
+reported the same output counts and recorded zero disk reads in pass 2.
+The median command wall saving was 2.0 %, with 3.3 % in the first pair
+and 0.7 % in the second, so the change was stashed. Phase timing came
+from `brokkr sidecar --durations --human`, with core and disk readings
+from `brokkr sidecar --human` and `brokkr sidecar --compare A B --human`.
+
 ### Validation in indexed relation dependency scans (bygg, 2026-11-28, against `0ab584e8`)
 
 The Germany indexed route-master workload exercises both reads of relation

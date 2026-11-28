@@ -1335,6 +1335,10 @@ impl<'w> BlockBuffer<'w> {
                 return Err(err);
             }
         };
+        // On indexed Germany tags-filter with --remove-tags, the appends
+        // for blobs with no output took under 3 ms across workers. A separate
+        // route would still need structural and kind-claim validation. See
+        // reference/performance/tags-filter.md.
         let meta = WireBlock::inline_tables(&mut buffer, st, groups, fields);
         let data = BlockData::new(crate::blob::pool_wrap(buffer, pool), &meta);
         let utf8 = validate_stringtable_utf8(
@@ -1975,6 +1979,10 @@ fn visit_selected_dense<'a>(
     use super::elements::WayRefIter;
     use crate::ElementKind::Node;
 
+    // A stripped dependent can precede a direct match that needs tags.
+    // Shortening this search when no nodes match directly saved about 2 %
+    // of command wall in the Germany --remove-tags trial, within noise.
+    // See reference/performance/tags-filter.md.
     let Some(bytes) = group.dense()? else {
         return Ok(false);
     };

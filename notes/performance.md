@@ -244,14 +244,8 @@ To resurface: the code is in
 `commands/diff/mod.rs`, `view.rs` and `DEVIATIONS.md`.
 
 - Getid's scoped relation scan duplicates the shared closure scan driver.
-- The selective writer builds offset tables for decoded blobs with no
-  matches.
 - Explore reusing extract's group framing from classification in the
   write pass.
-- Check whether pass 2 can avoid the extra dense ID probing with
-  `--remove-tags`. In a group with a tag column, the probe can continue
-  past a retained node whose tags will be stripped to look for a direct
-  match that keeps its tags.
 
 Mechanism: `validate_groups` (block.rs) parses every ordinary element and its
 `Info`, checks every packed array and fully decodes dense `keys_vals`, then

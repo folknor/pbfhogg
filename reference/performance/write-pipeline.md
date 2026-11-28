@@ -1,5 +1,70 @@
 # Write Pipeline
 
+## Ext4 delayed allocation at writer close (bygg, 2026-11-29, `1c39f5c9`)
+
+The staging file is created empty, and publication retains a descriptor
+opened before the writer. The ordinary buffered and parallel writers open
+it again with `O_TRUNC`. On bygg's ext4 mount (`delalloc`, `auto_da_alloc`,
+`data=ordered`), truncating to zero sets `EXT4_STATE_DA_ALLOC_CLOSE`.
+Closing the writer's file description triggers extent allocation and starts
+writeback of the dirty data via `ext4_release_file` and `filemap_flush`.
+[Linux ext4 mount options](https://docs.kernel.org/admin-guide/ext4.html),
+[Linux extent allocation and truncate code](https://linux.googlesource.com/linux/kernel/git/torvalds/linux/%2B/aaed66fadba2d2de8fe0daa0aa3eac827d2076b9/fs/ext4/inode.c),
+[Linux file release code](https://github.com/torvalds/linux/blob/master/fs/ext4/file.c).
+
+```sh
+mkdir -p .brokkr/close-probe
+strace -f -qq -tt -T -yy -e trace=openat,close,fsync,fdatasync,sync_file_range,fallocate,ftruncate,truncate,munmap,rename,renameat,renameat2 -o .brokkr/close-probe/apply.trace brokkr bench --iterations 1 apply-diff --dataset germany --variant indexed --osc 4705
+strace -f -qq -tt -T -yy -e trace=openat,close,fsync,fdatasync,sync_file_range,fallocate,ftruncate,truncate,munmap,rename,renameat,renameat2 -o .brokkr/close-probe/cat.trace brokkr bench --iterations 1 copy-pbf --dataset germany --variant indexed
+```
+
+| Trace | Run | Writer descriptor close | Staged file fsync | Parent fsync |
+|---|---|---:|---:|---:|
+| Daily apply, parallel pwrite | `42e7e92b` | 524.1 ms | 6.3 ms | 0.4 ms |
+| Indexed cat, buffered | `eb7ee736` | 641.6 ms | 4.7 ms | 0.4 ms |
+
+The trace put the wait inside `close(2)` before the publication syncs and
+rename. The stage reopen itself took about 10 microseconds. Both backends
+used buffered file descriptors, and there were no staged-file truncation
+or preallocation calls after the open, or explicit writeback calls.
+
+A separate 2.5 GiB file probe on the same mount retained its reservation
+descriptor, wrote the same bytes, closed the writer, synced through the
+reservation descriptor, and published. `EXT4_IOC_GETSTATE` showed the
+allocate-on-close flag set from the truncating reopen to the writer close.
+The flag stayed clear without `O_TRUNC`.
+
+| Writer reopen | Write | Close | File fsync |
+|---|---:|---:|---:|
+| With `O_TRUNC` | 244 ms | 590 ms | 3 ms |
+| Without `O_TRUNC` | 245 ms | <0.1 ms | 504 ms |
+| Without `O_TRUNC` | 252 ms | <0.1 ms | 467 ms |
+| With `O_TRUNC` | 223 ms | 459 ms | 9 ms |
+
+The parallel writer trial reopened its stage without truncation, then
+truncated explicitly only if the file was nonempty. The public durable
+writer still opened its path as before. The trial left publication's
+reserved descriptor, file sync, rename and directory sync in place.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD apply-diff --dataset germany --variant indexed --osc 4705
+brokkr bench --iterations 1 apply-diff --dataset germany --variant indexed --osc 4705
+```
+
+| Run | Wall | Writer flush | Publication syncs |
+|---|---:|---:|---:|
+| A1 `bc59cd75` | 3.012 s | 546 ms | 3.5 ms |
+| B1 `2d9f2628` | 2.994 s | 0.85 ms | 536 ms |
+| A2 `cbcd7dd6` | 3.021 s | 547 ms | 4.4 ms |
+| B2 `825cee0e` | 2.978 s | 0.68 ms | 517 ms |
+
+A is HEAD `1c39f5c9`, B the diagnostic working tree. All four cells
+reported 4,816,422,673 output bytes and two publication sync calls.
+The sampled device writes moved from the tail of the merge to
+`PUBLISH`. End-to-end wall fell 0.6% and 1.4%, within noise. The
+parallel writer trial was removed. Reducing the overall tail would
+require overlapping more of the writes with work earlier in the run.
+
 ### Tag-key set as a bitset (bygg, 2026-11-26, against `c3621ccb`)
 
 `BlockBuilder` tracks the tag keys behind each block's tagdata in a

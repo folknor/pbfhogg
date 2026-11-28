@@ -1389,3 +1389,24 @@ pair measure the saving and the component-length distribution, including how
 often the 8-blob cap sends a kind back to two passes.
 
 Kind: measurement gap; the change is neutral on normal input.
+
+## PERF-088 - Staged buffered output has a writeback tail on ext4
+
+Reported by: the daily apply range timing follow-up.
+
+On bygg at `1c39f5c9`, the staged writer's truncating reopen triggered
+ext4's delayed allocation on close. Germany daily apply and indexed cat
+spent 524 ms and 642 ms respectively inside the writer descriptor close.
+The parallel writer trial opened the empty stage without truncating it.
+It moved about 0.5 s from writer flush to the existing publication sync
+and saved 0.6% and 1.4% wall on daily Germany apply.
+[Syscalls, filesystem probe and matched cells](../reference/performance/write-pipeline.md#ext4-delayed-allocation-at-writer-close-bygg-2026-11-29-1c39f5c9).
+
+The open question is whether bounded writeback during streaming can
+overlap more of that device work with rewrite or frame production without
+increasing submission stalls. Price the writer close and publication
+together, with device writes and dirty-page residency by phase. Keep
+the writer's completion checks, the reservation descriptor's pre-install
+`fsync`, the rename and the changed-directory syncs.
+
+Kind: writeback overlap, with a measured tail on these buffered workloads.

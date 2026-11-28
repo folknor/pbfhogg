@@ -165,9 +165,11 @@ the calling thread into a 256 KiB buffer it owns, and the same sync on
 Command-layer writers are different: they write an `Output`'s staging file
 (`BoundOutput::pbf_writer` on any of the backends above, and multi-extract's
 synchronous per-region writers over their staged files), finish the file at
-`flush()` without syncing it, and leave the `fsync` to the output's
+`flush()` without calling `fsync`, and leave that call to the output's
 publication, which runs after the command's phase markers have ended
-(ADR-0017).
+(ADR-0017). The filesystem can still start writeback at writer close.
+On ext4, reopening the empty stage with `O_TRUNC` can put that work in
+`writer_flush_ns`. [Close and publication measurements](performance/write-pipeline.md#ext4-delayed-allocation-at-writer-close-bygg-2026-11-29-1c39f5c9).
 
 Special: raw passthrough for unmodified blobs via `write_raw()` / `write_raw_chunks()` - zero decompression/recompression, uses `copy_file_range` on Linux.
 

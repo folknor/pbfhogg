@@ -183,7 +183,8 @@ running on the destination worker. Individual sends took at most
 In `042d157d`, all pool workers had joined before the output
 descriptor close took 532 ms of the 533 ms writer flush. The device
 wrote 2.72 GB during the sampled close span. The later publication
-syncs totaled 7 ms.
+syncs totaled 7 ms. The follow-up reproduced this in `close(2)` on
+ext4. [Writer close and publication measurements](write-pipeline.md#ext4-delayed-allocation-at-writer-close-bygg-2026-11-29-1c39f5c9).
 
 The stored daily planet run `f1ad0ca3` on the `a01df138` working tree
 on bygg submitted 5,297 ranges covering 13.10 GB. Writer handoff and

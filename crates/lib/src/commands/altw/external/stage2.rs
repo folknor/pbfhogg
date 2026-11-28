@@ -361,6 +361,11 @@ pub(super) struct SlotBucketManifest {
 /// Parallel stage 2: workers claim id buckets and emit matching coordinates
 /// to shared slot bucket writers. Returns the number of resolved refs
 /// (including coordinates at (0, 0)) and the committed slot manifest.
+///
+/// Keeping node encoding on these capped join workers slowed both default
+/// planet pairs. An independent encoder would need its own admission and
+/// evidence that work on nodes bounds stage 4. See
+/// reference/performance/add-locations-to-ways.md.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage2_node_join(
     scratch: &RunScratch,

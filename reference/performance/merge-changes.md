@@ -110,6 +110,17 @@ from the page cache at the tail, so neither the spill write nor the
 copy-back is on the critical path. Reverted; the reason sits at
 `stream.rs` `Sink`.
 
+### Simplify descriptor footprint (bygg, 2026-11-26, `876d9dd7`)
+
+The planet week `4914..4920` had 26.3 million changes. At 40 bytes per
+rendered record and 24 bytes per sort key, its live descriptors accounted
+for about 1.7 GB. Allocation profile `6325ad69` reported a 7.3 GB RSS
+peak in a 4.0 s run. Compact records and deriving the sort key were
+estimated to save about 1 GB. Reopen when a clean run shows descriptors
+materially contributing to a peak that exceeds a target host's memory.
+The clean plain-output comparison above describes a later implementation
+and reports peak anonymous RSS.
+
 ### Simplify output streamed in order: declined (bygg, 2026-11-26, `5affed23` + change)
 
 The variant planned the chunks of all three action groups in output

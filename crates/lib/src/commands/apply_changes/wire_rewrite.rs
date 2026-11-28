@@ -1,6 +1,10 @@
 //! Speculative wire rewrite of an indexed candidate. The input has passed
 //! the shared structural validator. Until the claim walk and every frame
-//! succeed, the result stays private and the original writer owns refusals.
+//! succeed, the result stays private and the original writer owns refusals
+//! and overflow recovery. Eligible survivors already keep their unchanged
+//! wire spans. Expanding eligibility needs the same framing, enrichment,
+//! size and refusal guarantees. See docs/cli/commands.md and
+//! reference/indexdata-trust.md.
 
 mod dense;
 mod message;

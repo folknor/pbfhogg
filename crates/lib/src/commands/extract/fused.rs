@@ -465,6 +465,8 @@ fn prepare(
             // Under the dense-only shape the scan saw every element, so the
             // tally is the blob's and the claim is checked exactly.
             tally.refuse_inexact(&claim)?;
+            // The whole source frame will be published, so classification
+            // alone cannot vouch for all its retained fields.
             let (st, groups) = &mut local.validate;
             crate::read::block::validate_in_place(&buf, st, groups, None, |_, _| {
                 crate::read::block::NoProjection

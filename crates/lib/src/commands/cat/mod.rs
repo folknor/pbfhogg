@@ -523,6 +523,10 @@ fn write_passthrough(
         // scanned (a serial walk ran at one core). Whichever comes after it
         // - indexed or not - takes the pool, so a partially indexed file is
         // handled either way, with the blobs written in input order.
+        // On plain buffered cat these reads overlap the writer's writes.
+        // Submitting ranges serialized both on the buffered writer, even
+        // with bounded ranges. Revisit on a backend that runs ranges in
+        // parallel. See reference/performance/cat.md.
         let mut first_unindexed = None;
         while let Some(frame) = frames.next_raw()? {
             if !matches!(frame.blob_type, BlobKind::OsmData) {

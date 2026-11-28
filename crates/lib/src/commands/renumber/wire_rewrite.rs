@@ -855,6 +855,9 @@ fn reframe_way(
     }
 
     // Decode old ref deltas, resolve via rank, delta-encode new refs.
+    // Batching lookups was neutral on planet. The lookup-heavy profile
+    // sampled just 18 blobs and could not establish the stage's wall bound.
+    // See reference/performance/renumber.md.
     refs_out.clear();
     let mut orphans: u64 = 0;
     let mut prev_old_ref: i64 = 0;

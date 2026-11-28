@@ -36,6 +36,12 @@
 //! output bytes depend on the worker count (and through `-j 0` on the
 //! host's core count) while the changes and their order do not.
 //!
+//! A packed descriptor was estimated to save about 1 GB on the
+//! instrumented planet week. Revisit when the record and key materially
+//! contribute to a clean-run peak that prevents the workload from fitting
+//! its target host. The instrumented peak predates later tokenizer and
+//! plain-output changes. See reference/performance/merge-changes.md.
+//!
 //! # Considered and declined
 //!
 //! - **Streaming the chunks to the output in order** as they finish (all
@@ -47,7 +53,8 @@
 //!   `reference/performance/merge-changes.md` has the cells, including
 //!   the later plain output change that avoids a second uncompressed copy.
 //! - **Rendering only survivors** from compact parsed records reduced per
-//!   object. On that workload 3.2 percent of elements were superseded and
+//!   object. On that measured gzip workload 3.2 percent of changes were
+//!   superseded and
 //!   rendering overlaps the per-input lexing; dedupe as a whole (key
 //!   build, sort, floor scan) took about 240 ms of 4.4 s. How much render
 //!   work the losers carry, and how much smaller a record holding what is

@@ -1568,6 +1568,10 @@ impl PbfWriter<FileWriter> {
     /// crate opened `O_DIRECT` (pass 2 of `sort` and `cat --dedupe` under
     /// `--direct-io`) is not spliced: every backend reads it in aligned
     /// chunks (`crate::write::copy_range`).
+    /// The buffered sink executes ranges serially on its writer thread.
+    /// The parallel sink can execute independent ranges on separate offset
+    /// workers. Each submitted range is still one job. The io_uring sink
+    /// reads range data on its writer thread before submitting writes.
     /// `offset` and `len` describe the framed blob's position in the input file.
     ///
     /// Callers must not use this when the output writer is O_DIRECT - use

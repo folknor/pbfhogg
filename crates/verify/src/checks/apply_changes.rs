@@ -11,6 +11,7 @@
 //! model also predicts pbfhogg's version-regression refusal, which the check
 //! then holds pbfhogg to. An identity the OSC leaves alone is copied from the
 //! base by both tools, so there osmium's output is the reference.
+//! Each apply mode runs the actual command on its own base and the OSC.
 //!
 //! osmosis is not run, on purpose. It deletes regardless of version, which
 //! once made it the independent witness for deletion, but its output only

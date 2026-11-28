@@ -1231,7 +1231,9 @@ fn emit_stats_counters(stats: &Stats, invocation: &crate::host::Recorder) {
 /// node blobs' claimed highest ID capped by the input's size
 /// ([`ALTW_PASS0_PREALLOC_IDS_PER_BYTE`](crate::tunables::ALTW_PASS0_PREALLOC_IDS_PER_BYTE),
 /// shared by both sets under prepass). Both sets get the same bound, which
-/// is what lets one repeat batch write them.
+/// is what lets one repeat batch write them. For ordinary dense IDs this
+/// reservation removed the serial union from the bulk of pass 0. Spill
+/// remains for IDs outside the bound, including under the split reservation.
 fn reserve_pass0_sets(
     file: &crate::read::input::InputFile,
     claim: i64,

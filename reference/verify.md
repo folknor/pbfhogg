@@ -47,8 +47,10 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
   size, mtime, the same stamp input identity uses) plus its name from the
   first dot, since osmium chooses its reader from the name. Cache-placed
   reference artifacts, hard links of one inode, meet across checks;
-  byte-identical files at distinct inodes do not. A reuse is still an
-  observation: the file is watched, every input revalidated and the
+  byte-identical files at distinct inodes do not. This keeps named
+  encoding fixtures distinct when their osmium responses depend on the
+  filename. A reuse is still an observation: the file is watched, every
+  input revalidated and the
   lifecycle checkpointed. Order and counts are recorded per source once a
   decoding was read whole for its keys (an order scan, a completed strict
   merge, a judged walk's drain), under any policy, since every policy
@@ -426,7 +428,17 @@ checks, and the simple polygon extract in extract and multi-extract's
 sequential baseline. The buffered baselines and the judged direct runs
 use distinct entries. The `--locations-on-ways` apply has distinct argv.
 Check-ids' fixed indexed fixture for `append_empty_claim` is produced
-privately so its mutation touches only that file.
+privately so its mutation touches only that file. Its two unsort
+fixtures use the same source and both request `--force`. One uses the
+explicit block cap and retains indexdata to witness a step down across
+blobs. The other strips indexdata and witnesses a step down within a
+blob. The strip-only prerequisite can still be shared.
+
+Apply without locations, apply with locations, merge and OSC tags-filter
+each run their CLI on the selected change file. Each check observes that
+command's input handling, arguments and resulting output. Producer reuse
+applies when the complete invocation is shared, as it is for the initial
+plain apply.
 
 Repack and degrade also share their input observations at the same resolved
 path and identity: osmium fileinfo, the header, framing, and the verifier's
@@ -513,6 +525,9 @@ planned before its launch and must be observed again, unchanged and without
 a new probe, once its launch group settled; a decoding whose key did not
 hold publishes no summary. Publication revalidates every watched input
 first. A malformed or mismatched summary file is a miss and is removed.
+Field-policies reruns the comparison controls on every invocation to
+observe the current merge reading each claimed field. Reference cache
+hits can supply its expensive slice acquisition artifacts.
 
 A strict comparison (`compare`, `compare_judged`; the harness's element
 equality and judged order walks, diff's comparison and the element-diff
@@ -1263,7 +1278,10 @@ osmium's passes only when that holds and pbfhogg's equals new. The residue
 is reported as consistent with the omission (the snapshots cannot tell an
 omitted delete from an ignored one). Every other difference, the
 same-version content change osmium's derive misses included, still fails.
-New and pbfhogg's roundtrip must be strictly ordered. The unindexed
+The four ordinary PBF pairs can use decoding summaries for strict
+equality. When the osmium roundtrip differs from new and the model retains
+old records, its verifier-written expected OPL is checked by an
+independent merge. New and pbfhogg's roundtrip must be strictly ordered. The unindexed
 pair must produce the indexed OSC's exact decompressed bytes, including
 metadata; gzip framing is excluded. The roundtrips do not establish
 metadata identity or inline coordinates.

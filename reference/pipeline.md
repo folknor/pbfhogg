@@ -607,7 +607,10 @@ is evicted rather than killed, so sending large inputs to external under
 severe memory pressure is not the safe side; sparse's own anon can also
 grow with the referenced-ID set's shape (scattered negative IDs promote
 whole bitmap chunks). Monotonicity needs a footprint model of both
-backends, not a different threshold.
+backends, not a different threshold. The footprint depends on the
+reference distribution and ID set shape as well as the store size.
+See the [Germany all-node comparison](performance/add-locations-to-ways.md#sparse-all-node-store-skips-reference-collection-when-it-fits-bygg)
+for the time and memory trade when the all-node store fits.
 
 The store estimate's header walk refuses a partially indexed input (some
 OsmData blobs indexed, others not) with the missing-indexdata error, so a

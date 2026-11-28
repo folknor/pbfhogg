@@ -903,6 +903,8 @@ fn tags_filter_two_pass(
         let shared_file = walker.input();
         let reservation = way_ref_reservation(&shared_file, node_max)?;
         reserve_way_refs(&mut way_dep_node_ids, reservation);
+        // Workers already insert the common dense-ID range directly in
+        // word batches. The consumer unions just the uncovered refs.
         let reserved = &way_dep_node_ids;
         let mut spill = IdSet::new();
         let mut consumer_busy_ns = 0_u64;

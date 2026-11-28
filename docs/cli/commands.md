@@ -1317,7 +1317,11 @@ arrays, out-of-domain inline values) and validates the
 blobs claiming ways, which the up-front pass did not read. Counts come from
 a scan of the final slot states, never from which worker won a race, and the
 retained details are the smallest by file position or node ID, so neither
-depends on timing or on the number of partitions.
+depends on timing or on the number of partitions. The check streams
+observations without scratch. Each way blob can reference nodes across
+the file, which limits how much whole-blob skipping could save. See the
+[partition measurements](https://github.com/folknor/pbfhogg/blob/main/reference/performance/check.md)
+for the measured mask trial and estimated spill traffic.
 
 **Memory.** The store costs 8 bytes per slot and two bits for the record and
 mismatch flags. Its budget is 60 % of the memory the host reported available
@@ -2346,7 +2350,10 @@ blob's output may grow: a large string shared by many changed elements that
 must be cut apart is written once per block, however many blocks that takes
 (a blob whose output is that large is written twice, the second time
 streamed to the output, so it is never held in memory whole).
-apply-changes has no option that changes the block limit.
+apply-changes has no option that changes the block limit. On eligible
+indexed input the rewrite can preserve unchanged wire fields while
+computing new indexdata. Inputs that fall outside its framing, enrichment
+or size checks go through the element writer and the recovery above.
 
 The output header declares no bbox (the OSC can place a node outside the
 base's). Of the base's replication state it keeps the base URL and drops the

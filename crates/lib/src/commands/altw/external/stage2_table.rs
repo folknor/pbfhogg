@@ -257,6 +257,8 @@ fn get_blob<'a>(job: &Stage2Job<'a, '_>, span: &KeySpan) -> Result<&'a NodeBlobI
 
 /// Populate from the scanner while checking the whole blob in canonical
 /// order, including nodes assigned to a different partition or family.
+/// Keep this a coordinate join. On planet, filtering and re-encoding on
+/// the capped join workers cost more than the later node rereads saved.
 fn scan_nodes(
     job: &Stage2Job<'_, '_>,
     blob: &NodeBlobInfo,

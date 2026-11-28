@@ -1174,6 +1174,11 @@ impl RunCtx<'_> {
 
     /// Every way blob, with the partition's finalized node states.
     ///
+    /// The planet blob-mask trial skipped one decode in 171,301. Keeping
+    /// a mask per blob did little because their references span partitions.
+    /// The check streams the observations without scratch. Bucketed spill
+    /// would write and reread an estimated 200-300 GB on that workload.
+    ///
     /// Way blobs reference nodes across the file. A planet shadow replay
     /// that grouped references by node blob within each way blob still
     /// missed over a million times with a 12 GiB coordinate cache. Those

@@ -1128,6 +1128,9 @@ impl<'a> BlockPairSide<'a> {
             &mut groups,
             Some(desc.index.kind),
         );
+        // Indexed text comparison uses most fields, and full validation
+        // fixes refusals before any row is compared. The scoped trial
+        // moved planet wall time by about 2%, within noise.
         let (_, accepted) = buffer
             .project(|_, _| crate::read::project_ids::KindIds::of(desc.index.kind, ids))
             .map_err(|e| locate_in(path, &desc, e))?;

@@ -888,6 +888,9 @@ impl BlockBuilder {
         self.add_node_columns(id, decimicro_lat, decimicro_lon, tags, meta, columns);
     }
 
+    // Staging packed byte columns here instead moved planet cat --clean
+    // wall by about 3%, within noise. Profile encoding separately from
+    // compression before trying a third layout.
     fn add_node_columns<'t>(
         &mut self,
         id: i64,
@@ -2710,9 +2713,9 @@ impl BlockBuilder {
     /// (host plantasjen, against `9ebcfa97`) the node phase took 5-6 %
     /// longer in both interleaved pairs while peak RSS fell only 25-40 MB.
     /// Computing a width per value costs more than bulk-copying the
-    /// already-encoded bytes. Shapes not tried: accumulating packed lengths
-    /// as values are added, and reserving prefix space then compacting. See
-    /// reference/performance/write-pipeline.md "Dense-node direct encoding, refused".
+    /// already-encoded bytes. The later packed-column trial was within
+    /// noise. Callers using `lend_encoded` already compress directly from
+    /// this buffer. See reference/performance/write-pipeline.md.
     ///
     /// DenseNodes fields:
     ///   id (sint64 packed, field 1), denseinfo (submessage, field 5),

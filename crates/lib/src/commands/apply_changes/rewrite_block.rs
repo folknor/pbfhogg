@@ -336,6 +336,9 @@ pub(super) fn write_op<O: BlockSink + ?Sized>(
 /// frames exceed the retention threshold is written again into a stream
 /// with the same cuts. See `overflow.rs` for recovery and stream admission.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
+// Keep this builder path for inputs the wire rewrite cannot safely emit.
+// It handles nondefault framing and recovers from block-size overflow
+// while preserving the apply and indexdata contracts.
 pub(super) fn rewrite_block_parallel(
     inputs: Inputs<'_>,
     bb: &mut BlockBuilder,

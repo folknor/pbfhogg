@@ -109,38 +109,6 @@ Kernel copy does not guarantee storage avoids the bytes.
 
 Kind: high-conviction rewrite.
 
-Buffered cat range copy was refused after these `copy-pbf --dataset planet`
-cells. B included header skipping and submitted kept frames as ranges.
-
-On bygg, A is HEAD `c0ec89ca` and B is the working tree on `c0ec89ca`
-for the variant under test. Cells are interleaved, each with `--iterations 1`,
-with one fstrim at the head of the planet suite.
-
-| Range submission | Workload | Arm | Wall | Run |
-|---|---|---|---:|---|
-| Unbounded | `--type way` | A | 33.2 s | `8fa9c0f8` |
-| Unbounded | `--type way` | B | 37.2 s | `61b84fcf` |
-| Unbounded | `--type way` | A | 28.6 s | `7c2dc85d` |
-| Unbounded | `--type way` | B | 30.0 s | `c0113a7e` |
-| 16 MiB | `--type way` | B | 29.6 s | `48b40018` |
-| 16 MiB | `--type way` | A | 31.5 s | `873d47a2` |
-| 16 MiB | `--type way` | B | 28.3 s | `8840e914` |
-| 16 MiB | `--type way` | A | 31.5 s | `52983ab5` |
-| 16 MiB | Plain | A | 43.5 s | `118d9659` |
-| 16 MiB | Plain | B | 64 s | `e0cc5b4f` |
-| 16 MiB | Plain | A | 54.1 s | `16d20848` |
-| 16 MiB | Plain | B | 65 s | `de159370` |
-
-Buffered cat range copy was removed. Unbounded ranges lost on filtered
-cat. Submitting at 16 MiB recovered the filtered gain, but plain passthrough
-was substantially slower in both pairs. The likely cause is that the
-buffered backend executes `copy_file_range` serially on its writer thread,
-while buffered frame transfer overlaps producer reads with writer writes.
-Revisit buffered cat range copy only after a named backend change such as
-parallel range execution.
-
-The final header-skip-only results are in the [cat performance record](../reference/performance/cat.md).
-
 ## PERF-004 - Header discovery and payload work are separate walks with a full-file barrier
 
 Reported by: framing, pipeline, indexdata, apply-core, copy, altw-sparse.
@@ -235,15 +203,6 @@ faster build smoke test, this cut planet build wall time by about 16 %
 on bygg against HEAD `63e4e397`. See the
 [geocode measurements](../reference/performance/geocode.md).
 
-The remaining full-validation paths tracked here are diff's indexed text
-path and extract raw passthrough.
-
-To resurface: the code is in
-`notes/stashed-perf-006-diff-scoped-validation.patch` (made against
-`63e4e397` on bygg). It edits `read/block.rs`, `osc/merge_join.rs`,
-`commands/diff/mod.rs`, `view.rs` and `DEVIATIONS.md`.
-
-- Getid's scoped relation scan duplicates the shared closure scan driver.
 - Explore reusing extract's group framing from classification in the
   write pass.
 
@@ -293,19 +252,6 @@ an unused column with full reconstruction.
 Kind: high-conviction architectural rewrite; medium conviction on whole-command
 payoff (indexdata).
 
-Measurement for the ID-only consumer class on bygg, HEAD `5caa1101`
-against the working tree on `5caa1101`: fusing ID judging with block
-validation reduced median wall time on planet `id-order` by about 2 %, within
-noise. The second ID walk did not bound `check --ids` at planet scale.
-Decompression is the likely bottleneck. The prototype did not land.
-For a retry, pick a consumer whose profile shows decode dominating
-decompression. See the [check measurements](../reference/performance/check.md#check---ids-fused-validation-and-id-judging-bygg-baseline-5caa1101).
-
-To resurface: the code is in
-`notes/stashed-perf-006-fused-id-validation.patch` (made against
-`5caa1101` on bygg). It edits `read/block.rs` and
-`commands/check/verify_ids.rs` and needs no tunables.
-
 ## PERF-007 - Transforms decode and rebuild fields they do not change
 
 Reported by: decode, encoding, tags, spatial, copy, merge, sort, apply-core,
@@ -317,9 +263,10 @@ decode ref deltas, materialize a `Vec`, resolve SIDs to strings, hash into a
 new table, delta-encode again, rebuild metadata and nested messages.
 Paths: tags-filter `filter_block_parallel` and `filter_block_pass2`, extract
 `extract_block_pass2` and smart's writer, cat clean `process_block`, repack
-shrink, time-filter, sort sweep `Output::encode`, sparse ALTW filtered node
-output (`process_block`), apply-changes surviving elements. `pre_seed`
-copies and hashes every source string table entry, including unused ones.
+shrink, time-filter, sort sweep `Output::encode` and sparse ALTW filtered
+node output (`process_block`). Apply-changes already preserves wire spans
+for eligible survivors. `pre_seed` copies and hashes every source string
+table entry, including unused ones.
 Sparse selections also flush at every input-block boundary, producing output
 blocks sized by input partition.
 
@@ -357,14 +304,12 @@ multi-source merges flushing per source would create tiny blocks.
 
 Kind: high-conviction architectural rewrite.
 
-## PERF-008 - apply-changes still has rewrite fallbacks and a dense coordinate scan
+## PERF-008 - Size apply output by encoded bytes on packed sources
 
 Reported by apply-core and apply-locations.
 
 String-table compaction and wire rewrites for eligible indexed blobs are
 covered in the [apply-changes performance record](../reference/performance/apply-changes.md#wire-rewrites-of-indexed-blobs-bygg-baseline-a01df138).
-The remaining locations-path cost is now compression-bound: the profile in
-that record attributes about 70% of CPU to default-level zlib compression.
 
 - Size packed-source output by encoded bytes if larger blocks measurably
   reduce codec time or output bytes. Germany at `4da96e8f` on bygg had
@@ -373,12 +318,6 @@ that record attributes about 70% of CPU to default-level zlib compression.
   Changing the [documented element cap](../docs/cli/commands.md#apply-changes)
   requires covering size limits and overflow recovery across wire rewrites,
   builder fallback and creates. See the [encoded-byte cuts record](../reference/performance/apply-changes.md#encoded-byte-cuts-bygg-2026-11-28-4da96e8f).
-- Dense wire rewrites still scan coordinates for range validation and
-  exact bounding boxes.
-- Non-default framing, unindexed input, unsupported wire layouts, and
-  size-sensitive batches still use the existing writer. The coordinate-only
-  refresh path also falls back for blobs above the cap or with stale
-  enrichment.
 
 ## PERF-009 - Encode and compress cross an ordered boundary between them
 
@@ -502,51 +441,18 @@ completed.
 
 Kind: strongest rewrite for low-cost-compression or uncompressed output.
 
-## PERF-013 - Dense node builder stages integer columns before packing
+## PERF-013 - Direct assembly for ordinary elements and partial-node sizing
 
 Reported by: encoding.
 
-Mechanism: `add_node_columns` and `add_dense_metadata` push deltas into integer
-vectors; `encode_dense_nodes_group` walks them into packed scratch, copies into
-enclosing messages, then into the block. A tagless node with full metadata
-holds about 57 bytes of numeric columns before slack. Way and relation encoders
-(`encode.rs`) stage packed fields, copy into the element, then the group, then
-the block. The optional partial-node path builds both a plain shadow and a
-dense candidate and keeps the smaller.
-
-Redesign: compute each delta once, append its varint to a packed byte column,
-track lengths, compute enclosing lengths, assemble directly into the final
-block buffer once; a bulk path from decoded columns (the decoder's
-`DenseNodeColumns` lacks metadata, dictionary IDs and tag spans); assemble way
-and relation spans directly or reserve prefixes and compact once; choose the
-partial-node representation from accumulated sizes without encoding both.
-Encoding should write into the buffer compression reads; `lend_encoded` and
-`FramedBlocks` already provide that, so there is no universal builder to
-compressor copy to remove. Once the representation is packed bytes, a bulk
-varint writer with one capacity reservation (instead of protohoggr's scalar
-pushes) becomes worth trying; not before. Iterator or column inputs for way
-refs and relation members belong here too (OSC-way temporaries in
-`add_osc_way` alone were refused as too rare to show).
-
-Payoff: removes work on every genuinely rebuilt node.
-
-Risks: interleaved column writes may behave worse than separate loops; prefix
-backpatching can cost as much as the copies; size accounting for outliers;
-partial metadata semantics.
-
-Kind: high-conviction encoder rewrite.
-
-Measurement on bygg, HEAD `b25180b3` against the working tree on
-`b25180b3`: planet `copy-pbf --clean yes` was about 3 % faster with packed
-columns, at the noise floor. Re-encoding is likely compression-bound.
-The prototype did not land. The earlier eager width-prepass was also
-refused. A third encoder shape needs a profile showing encode time first.
-See the [encoder measurements](../reference/performance/write-pipeline.md#packed-column-encoder-neutral-bygg-baseline-b25180b3).
-
-To resurface: the code is in
-`notes/stashed-perf-013-packed-column-encoder.patch` (made against
-`b25180b3` on bygg). It edits `write/block_builder.rs` and
-`write/encode.rs` and needs no tunables.
+Way and relation encoders stage packed fields and copy them through the
+element and group buffers. The partial-node path can build a plain shadow
+and a dense candidate before keeping the smaller one. Profile these
+routes separately from compression before trying direct ordinary-element
+assembly or deciding partial-node size without materializing both forms.
+Iterator or column inputs for way refs and relation members also need a
+profile showing material work. Builders using `lend_encoded` already
+expose the encoded buffer directly to compression.
 
 ## PERF-014 - Intra-blob unsort encoding and repack grow string interning
 
@@ -555,7 +461,10 @@ Reported by: copy, decode, encoding.
 `--unsort-intra` sends selected records to a central builder. Its first two
 same-kind ID runs determine the splice, and the remaining input-blob
 boundaries give cuts for worker encoding. Measure intra-blob unsort with
-its own bench selector before pricing that change.
+its own bench selector before pricing that change. The historical
+Germany slowdown and planet run stopped after 12 minutes were for
+cross-blob unsort. The later Germany cross-blob encoder changes have
+their own [measurement record](../reference/performance/repack-degrade.md#cross-blob-unsort-encoder-batches-bygg-2026-11-28-against-c9ff3a2d).
 
 Repack grow profiles on Denmark `1k` at `c9ff3a2d` on bygg isolate material
 destination interning (about 2.1 summed worker-seconds in 7.53 s of slice
@@ -619,8 +528,11 @@ On bygg, the Denmark `unsorted` A/B cells on `5a8af88b` and the patched B cells
 for Denmark `unsorted-intra` and planet `history2` raw with `--force-sort`
 emitted neither range span. No component crossed the threshold. The walls
 and run IDs are in [sort performance](../reference/performance/sort.md#parallel-key-ranges-for-large-sort-overlap-components-stashed).
-The new path was unmeasurable on this host and remains outside the landed
-implementation. The blob-merge redesign remains open.
+None of those workloads exercised the prototype. Before timing a new
+fixture, verify its canonical output independently. The historical planet
+`8k` repack had seven relation-order violations and its current order is
+unverified. See the [command defect ledger](bugs-commands.md#cmd-091---the-planet-8k-snapshot-had-relations-out-of-id-order-after-repack).
+The blob-merge redesign remains open.
 
 To resurface, create a bench input whose disorder forms a large overlap
 component, such as an element-level shuffle across the whole file. No such
@@ -654,7 +566,9 @@ its isolated extent clear of possible completion IDs across all regions.
 The remaining multi-region shapes are polygon plans, plans over 64
 regions, and reusing a destination's frame when another destination still
 requires a decode. Unindexed reuse requires establishing isolation
-against every observed node extent before retaining a frame. [Indexed
+against every observed node extent before retaining a frame. Germany raw
+is registered. The `region-extract` bench still needs a switch to forward
+`--force` for the complete-ways or smart arm. [Indexed
 multi-region measurements](../reference/performance/multi-extract.md#node-frame-reuse-in-five-indexed-bbox-extracts-bygg-2026-11-28-against-a7296cf0).
 
 ## PERF-020 - Polygon extract measurement and coordinate-column classification
@@ -669,9 +583,12 @@ See `reference/performance/extract.md` for the results.
 Measure subdivision on a complex administrative boundary polygon with
 thousands of segments and on a multi-extract workload with many regions.
 
-Polygon classification still uses general element iteration on paths
-where bbox classification can consume coordinate columns. Extend those
-column paths to polygon regions while preserving exact membership.
+Multi-region subdivision already handles polygon membership. Its
+classifier accepts coordinate columns on bbox-only runs. When a polygon
+is present, the current multi-region dispatch still feeds it through
+element iteration. Audit single-region and fallback paths separately.
+Price coordinate decoding and edge tests before extending a column path,
+and preserve exact membership near edges and holes.
 
 ## PERF-021 - Multi-extract writes all destinations from one consumer
 
@@ -737,27 +654,16 @@ invalid-geometry policy.
 
 Kind: architectural direction.
 
-## PERF-025 - Reference membership is inserted by one consumer
+## PERF-025 - Sparse ID insertion outside the bounded reservation
 
 Reported by: indexdata, altw-sparse, tags, check.
 
-Sparse ALTW pass 0 is done: workers insert word-batched and atomically over a
-claim-sized reservation (planet pass 0 36.5 s to 15.3 s,
-`reference/performance/add-locations-to-ways.md`), and tags-filter pass 1
-took the same shape (planet invert-match 4m45s to 3m03s,
-`reference/performance/tags-filter.md`); `check --refs` replays
-word-batched too (planet within 3 %, `reference/performance/check.md`).
-What remains: under `--inject-prepass` the reservation factor is halved
-across the two sets, so a dense extract leaves its top chunks to the
-serial union (Japan spilled 97 M of 323 M refs, 617 ms serial). Raising it
-is a memory envelope decision, not a tuning one.
-
-Chunk-partitioned owners were considered for pass 0 and not built:
-atomic insertion over a bounded reservation removed the serial union with
-no second channel layer; owners stay the answer only if a sparse-ID input
-needs occupancy-driven chunks with parallel insertion.
-
-Kind: high conviction.
+Under `--inject-prepass` the reservation factor is halved across both
+sets, so a dense extract can spill the top chunks to the serial union.
+In the Japan observation 97 M of 323 M refs spilled, with 617 ms in
+serial union. Raising the bound trades memory for time. Partitioned
+owners remain a separate option for sparse-ID inputs where parallel
+insertion needs occupancy-driven chunks.
 
 ## PERF-028 - ALTW routing models only sparse's page-cache store
 
@@ -768,19 +674,15 @@ Germany peak anonymous memory rose from 3.36 GB at HEAD `31d469b5` to
 7.27 GB on the working tree on `31d469b5`, on bygg. See
 [the sparse all-node measurement](../reference/performance/add-locations-to-ways.md#sparse-all-node-store-skips-reference-collection-when-it-fits-bygg).
 
-Mechanism: auto charges only sparse's file-backed store (8N up front, 8U on
-the recheck) against available memory minus a fixed 3 GiB anon allowance.
-Neither backend's input-dependent anon is modelled: external grows with
-reference occurrences per bucket at capped concurrency (peak anon about
-3 GB germany, 6.9 GB europe, 11.6 GB planet, sidecars 975f18d9, 36c31139,
-d9bdc5d7, no host budget), and reference-selected sparse pass 0 grows with the referenced-ID
-set's shape (scattered negative IDs promote 4 MiB bitmap chunks before any
-recheck; below the allowance no recheck is armed). Until both footprints
-are modelled the below-allowance fallback to sparse stays (a monotone rule
-toward external was refused, reasoning at `page_cache_budget_bytes`), and a
-sorted file with many standalone nodes and some ways still routes external
-on 8N far above 8U (a no-way file now stays sparse; up-front pass 0 refused,
-reasoning at `store_estimate_bytes`).
+Auto's initial estimate charges the sparse file-backed store (8 bytes
+per indexed node on files with ways) against available memory less a
+fixed 3 GiB anonymous allowance. At initial routing the budget models
+neither backend's
+input-dependent anonymous memory. External grows with reference
+occurrences per bucket at capped concurrency. Reference-selected sparse
+can grow with the number and shape of occupied ID chunks. The sparse
+recheck charges negative ID sets, and the eager all-node route has a
+different footprint. See the [auto routing contract](../reference/pipeline.md#add-locations-to-ways).
 
 Redesign: account for each regime's anonymous memory in routing, including
 the resident all-node store and the reference-selected sparse path. Near the
@@ -864,7 +766,7 @@ the git stash named "PERF-031 external ALTW payload experiment, inconclusive
 on planet". Its `STAGE3_SLOT_READ_CHUNK_BYTES` is a local const that moves to
 `tunables.rs` if it lands.
 
-## PERF-032 - External ALTW scratch file fleets and shared appenders
+## PERF-032 - External ALTW private extents and stage 2 scratch writeback
 
 Reported by: altw-external, pipeline.
 
@@ -883,7 +785,8 @@ sync-and-evict; cache management follows extent lifetime; intermediate files
 need no durability. Emit fragments from the scanner callback with a blob-local
 slot counter. Redesign (pipeline): a bounded descriptor cache over private
 shard files to decouple CPU concurrency from open files (conditional value on
-descriptor-constrained hosts).
+descriptor-constrained hosts). Keep the stage 1 extents producer-private.
+The stage 2 slot writer and writeback barrier are a separate measurement.
 
 Payoff: removes descriptor-bound utilization, append serialization and a forced
 storage barrier.
@@ -894,37 +797,16 @@ group may depend on nearly every partition.
 
 Kind: high-conviction (altw-external).
 
-## PERF-033 - External ALTW rereads node blobs for output
+## PERF-033 - Independently admitted external ALTW node encoding
 
 Reported by: altw-external.
 
-Mechanism: stage 2 extracts coordinates; stage 4 rereads and decompresses
-selected node blobs, builds blocks, filters and re-encodes; with
-`--keep-untagged-nodes` it rereads all node frames for passthrough.
-
-Redesign: produce retained-node output in the stage 2 node work, reusing
-decompressed bytes; for all-node passthrough an input task hands the original
-frame to output while the payload feeds the scanner; one output owner per source
-blob at partition boundaries; untouched node blobs stay scheduled if they hold
-retained nodes.
-
-Risks: benefit depends on surviving node output; ordered node output must not
-queue unboundedly behind a slow partition.
-
-Kind: structural follow-up, more conditional payoff.
-
-The stage 2 output experiment was refused. On bygg against `5973bfc4`,
-the experimental working tree on `5973bfc4` was slower in both default
-planet pairs, and neutral with `--keep-untagged-nodes`. Filtering and
-re-encoding on stage 2's capped workers cost more than skipping the
-later node reads saved. See the
-[external node output measurements](../reference/performance/add-locations-to-ways.md#external-node-output-from-stage-2-refused-bygg-baseline-5973bfc4).
-
-To resurface, schedule node encoding on workers outside stage 2's cap.
-The code is in `notes/stashed-perf-033-external-altw-stage2-node-output.patch`,
-against `5973bfc4`. It covers `mod.rs`, `stage2.rs`, `stage2_table.rs`,
-`stage4.rs` and the new `node_output.rs` under `altw/external/`, plus its
-tunables.
+Stage 4 rereads retained node blobs for output after stage 2 has joined
+coordinates. Price its node rereads and rebuild work separately from way
+compression. If they bound stage 4, consider an independent encoder with
+its own admission and ordering, fed from leased node work. Keep output
+ownership unambiguous at partition boundaries and bound the work waiting
+behind an early blob. Treat keep-untagged passthrough separately.
 
 ## PERF-034 - apply-changes location mode decodes every node blob and forces a whole-way refresh scan
 
@@ -984,33 +866,9 @@ and, on bygg only, in the git stash named "PERF-034 apply-changes -l
 requested-node join, neutral on planet daily OSC". It carries a fix worth
 keeping in mind for any retry: requests sort zero, then negatives by
 magnitude, then positives, while blob index ranges are numeric, so a naive
-range intersection admits negative requests outside the blob.
-The prototype fixed its own intersection bug caused by sorting requests
-zero first, negatives by magnitude, then positives, while blob ranges use
-numeric order. The ordinal join and whole-way refresh redesign remain open.
+range intersection admits negative requests outside the blob. Preserve
+the signed-range fix in the prototype during any revival.
 See the [apply-changes performance record](../reference/performance/apply-changes.md).
-
-## PERF-037 - merge-changes --simplify holds a 64-byte descriptor per change
-
-Reported by: osc, merge. Narrowed 2026-11-26.
-
-Residue: each change carries a 40-byte `Element` record (`usize` offsets) and,
-during dedupe, a 24-byte sort key: about 1.7 GB at the planet week's 26.3 M
-changes, beside the rendered XML. A packed descriptor (u32 offsets within the
-batch, the key derived instead of copied) would cut resident data with mostly
-unique changes. Measured 2026-11-26 (bygg, `876d9dd7`, `--alloc` cell
-`6325ad69`): planet 4914..4920 simplified peaks at 7.3 GB RSS in 4.0 s, so
-the descriptors are about a quarter of the peak and a packed form would save
-about 1 GB. Memory only, on a command that takes seconds; build it when a
-host's memory makes the 7.3 GB matter.
-
-Declined, with reasons at the `simplify.rs` module doc and the cells in
-reference/performance/merge-changes.md: streaming chunks to the output in
-order (planet .osc.gz neutral), and rendering only survivors from compact
-reduced records (3.2 % of elements superseded on the one measured workload;
-bounded memory would need scratch, which --simplify refuses).
-
-Kind: memory, unmeasured payoff.
 
 ## PERF-041 - Indexed OSC output replays dense rows across gaps between emissions
 
@@ -1051,8 +909,6 @@ See the [check performance record](../reference/performance/check.md).
 
 Every partition still decompresses every way blob and scans every ref.
 Later partitions skip coordinate decoding for ways they do not own.
-Whole-blob skipping and spilling observations to scratch were already
-ruled out in the check performance record.
 
 At the recorded 16.09 GB planet budget, dropping from four partitions to
 three requires about 20.5% fewer encoded bytes. Getting to one needs about
@@ -1066,55 +922,22 @@ and node-backed replay](../reference/performance/check.md#partition-size-and-nod
 
 Kind: scaling payoff (check).
 
-## PERF-050 - Renumber lookups are scalar and touch separate arrays
+## PERF-050 - Renumber rewrite costs and sparse ALTW rank layout
 
 Reported by: sort.
 
 Pass 1 and stage 2d already run at host width with a shared way set.
 See the [host-width measurements](../reference/performance/renumber.md#host-sized-rewrite-stages-planet-baseline-c73f2a73-bygg-2026-11-26).
 
-Mechanism: lookup reads a bitmap, separately allocated prefix arrays and
-popcounts up to seven words (`rank_if_set` already combines membership and
-directory); the way rewriter resolves each ref right after decoding it and
-encodes before the next, a dependent chain.
-
-Redesign: an interleaved `(membership_bits, rank_before_word)` pair per word so
-one cache line and a masked popcount answer; small upper directory; sparse and
-full pages specialized; rewrite in bounded batches (decode old IDs, issue
-independent lookups, compute, delta-encode); optional per-worker line cache.
-Local: flatten wire-patch assembly (dense payloads copied through
-`other_fields`, element, group, block); decode relation member arrays once in
-lockstep; collect relation IDs in parallel with node work instead of a
-sequential R1 tail; sort keys as compact records instead of `Element` views.
-
-Risks: roughly double bitmap storage; cache and TLB footprint; batch scratch;
+Price wire-patch assembly, relation-member lockstep, the sequential
+relation-ID collection tail and compact sort keys separately. Preserve
 orphan detection and per-kind shift and overflow for missing refs.
 
-Second consumer: sparse add-locations-to-ways pass 2 (`SparseArrayIndex::get`,
-`numeric_rank_if_set` per way ref) shares the `RankedIdSet` layout, so judge
-the layout for it too: resident-store CPU (rank sits on the dependency chain
-of every coordinate load while the store is cached, e.g. japan) separately
-from near-residency page traffic (a larger index can evict store pages; past
-residency pass 2 is fault-bound). This consumer was never measured with the
-interleaved layout.
-
-Kind: strong hypothesis.
-
-Measurement on bygg, HEAD `b25180b3` against the working tree on
-`b25180b3`: on planet `id-remap`, batching 32 lookups was neutral and
-enabling the interleaved layout moved wall time by roughly 2-3 %, within
-noise. In `c9509d73`, lookups took 196.6 ms of 397.6 ms sampled rewrite
-time over 18 blobs, with a 23.6 s stage 2d span. Lookup accounts for about
-half of sampled rewrite time, but stage 2d may be bound by work neither
-change touches. The prototype did not land. See the
-[renumber measurements](../reference/performance/renumber.md#batched-lookups-and-interleaved-ranks-neutral-bygg-baseline-b25180b3).
-
-To resurface: the code is in
-`notes/stashed-perf-050-renumber-batched-lookups.patch` (made against
-`b25180b3` on bygg). It edits `renumber/` and `idset.rs`. Restore the
-omitted tunables `RENUMBER_REF_BATCH = 32`,
-`RENUMBER_INTERLEAVED_RANKS = false` (the bool switch), and
-`RENUMBER_LOOKUP_SAMPLE_STRIDE = 1024`.
+Sparse add-locations-to-ways pass 2 (`SparseArrayIndex::get`,
+`numeric_rank_if_set` per way ref) shares the `RankedIdSet` layout.
+Measure rank CPU with a resident coordinate store separately from page
+traffic near the residency boundary. A larger index can evict store
+pages. Renumber's lookup trial did not measure this consumer.
 
 ## PERF-053 - Geocode admin boundary lookup still scans whole rings
 
@@ -1277,16 +1100,9 @@ What remains:
   ruling of the launch-group work: no member output is read before its
   whole group settles).
 - Across runs only summaries are reused, not decodings (PERF-065).
-- One decoding per policy: NO_LOCATIONS and CONTENT are never projected
-  from FULL, since no field-policies control holds such a projection. A
-  file compared under two policies decodes twice. cat --dedupe's input
-  (CONTENT order scan, then the merge policy) stays that way deliberately:
-  the saving is one cold decode, under the noise floor, and a CONTENT scan
-  keeps reporting an order fault before a metadata the OPL writer refuses;
-  the reasoning is at the order gate in checks/cat_dedupe.rs.
-- Byte-identical files at distinct inodes decode apart (the stamp key was
-  chosen over a content digest: the encoding fixture's fake osmium answers
-  by name over byte-identical PBFs, and no fresh output is hashed).
+- One decoding per policy. A file compared under two policies decodes
+  twice. A general projection from FULL to NO_LOCATIONS or CONTENT needs
+  a control that exercises the projected path.
 - The budget bounds retained idle bytes, not scratch headroom for the decode
   in flight or for producers.
 
@@ -1415,12 +1231,15 @@ once the digest moved under the read buffer (per-line hashing cost about
 
 Residue:
 
-- The one-hit path (pbfhogg output bytes changed, reference summary stored)
-  is unmeasured: denmark sort and cat outputs were byte-stable.
-- `compare_with_opl` (the derive-changes expected model) and the derive
-  model always decode and merge. Repack, degrade and renumber decide warm
-  runs from stored readings, but a cold or changed output still decodes
-  and merges both sides.
+- The one-hit path has fixture coverage for a changed pbfhogg output and a
+  stored reference summary. Its real-data cost is unmeasured. Earlier
+  Denmark sort and cat repeats produced byte-stable output.
+- Derive's four ordinary PBF pairs can use equal strict summaries. Cold
+  pairs still walk their decoded OPL. The omission exception runs only
+  when osmium's roundtrip differs from new. If it retains old records,
+  `compare_with_opl` merges the roundtrip with the verifier-written model.
+- Repack, degrade and renumber have warm summary paths. A cold or changed
+  output can still require decoding and merging both sides.
 - Renumber's canonical readings are decided only when both are stored:
   with one output changed, both sides are decoded and walked again,
   though the unchanged side's stored reading could stand in for its
@@ -1455,18 +1274,6 @@ ranking caps scratch during one.
 
 Kind: local, medium.
 
-## PERF-069 - OSC parsing and check-ids unsort runs remain separate
-
-Reported by: orchestration-opus, orchestration-codex, heavy-codex, other-opus,
-other-codex.
-
-Plain apply, apply -l, merge-changes and tags-filter --input-kind osc still
-parse the OSC separately. Check-ids still produces its unsort fixtures in
-separate runs. The cross-blob case uses explicit cap and force arguments,
-and the intra-blob case starts from stripped input and needs distinct
-framing. The shared producer results are recorded in
-[verifier performance](../reference/performance/verifier.md).
-
 ## PERF-070 - degrade and repack still decode and merge on cold runs
 
 Reported by: heavy-opus, heavy-codex, engine-codex. Narrowed 2026-11-22.
@@ -1492,30 +1299,28 @@ Residue:
 
 Reported by: other-codex, other-opus, orchestration-codex, engine-codex.
 
-Narrowed 2026-11-21 on the verifier side. Landed elsewhere since filing:
-the order checks are folded into the first derive pair, each file is
-decoded once per run (the in-run store), warm runs decide all four derive
-pairs from summaries with no decode or merge, and the pbfhogg runs of both
-checks run in launch groups (derive-changes' two derives together; warm
-denmark B A A B 17.5 / 18.3 / 18.3 / 17.3 s in
-reference/performance/verifier.md). Warm, derive-changes' cost is its
-unindexed derive (about 15 s of the 17 s); the indexed one takes a second
-or two.
+On the verifier side, the first derive pair checks order, the in-run
+store reuses decodes while its budget permits, and the four ordinary
+roundtrip pairs can be decided from equal strict summaries. The two
+derives run in a launch group. The recorded warm Denmark wall was
+dominated by the unindexed derive. See
+[verifier performance](../reference/performance/verifier.md#diff---format-osc-both-derives-in-one-launch-group).
 
-Residue, verifier side (cold only, unmeasured): a 4-way walk over `new`
-and the three roundtrips would save three of the four merge read passes,
-and on a host where the store evicts idle decodings under
-`DECODING_BUDGET` (germany scale) also repeat decodes, at the price of
-four live OPL files at once. It must keep each pair's error, judged-order
-and listing behaviour when a cursor steps down. Streaming the text diff's
-old/new merge into the listing judge saves only the write and reread of a
-change-set-sized listing. The omission exception from cursors touches a
-failure path unreachable on the configured datasets. Take none of these
-without a cold phase split showing material cost.
+Cold, a four-way walk of new and the three roundtrips could avoid repeat
+reads, and possibly decodes if the idle store evicts a reused operand.
+It would keep four live OPL files. Preserve each pair's order verdict,
+cursor errors and listing. Measure separately from the omission model,
+which runs only after an osmium roundtrip discrepancy. Streaming the
+text diff listing would save writing and rereading change-set-sized
+output. Measure that listing and its judge separately from the input
+decode and merge.
 
 On the production side, both unindexed inputs now decode and validate in
-parallel ahead of the single merge. The Germany OSC node phase remains
-bound by that merge at about 1.4 cores. [Germany
+parallel ahead of the single merge. The pair workers release oversized
+string-table and group scratch after a block. The shared
+`pipeline_decode_tasks` metric counts dispatched work, so use actual
+decompression observations when comparing reader paths. The Germany OSC
+node phase remains bound by the merge at about 1.4 cores. [Germany
 measurements](../reference/performance/diff.md#parallel-decode-for-unindexed-diff-and-derive-bygg-2026-11-28-against-d5dd14b0).
 
 Redesigns:

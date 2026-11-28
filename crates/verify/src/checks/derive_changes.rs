@@ -307,7 +307,9 @@ pub fn run(
 /// by comparing IDs without kinds, each unchanged; `None` when that model
 /// retains nothing, so the failure stands as found. A pass is reported as a
 /// residue consistent with the omission: the snapshots alone cannot tell an
-/// omitted delete from an ignored one.
+/// omitted delete from an ignored one. This model runs only on a
+/// discrepancy in osmium's roundtrip and is outside normal passing-pair
+/// timing. Keep the independent merge for this fallback proof.
 fn osmium_omission_explains(
     harness: &mut Harness,
     outdir: &Path,

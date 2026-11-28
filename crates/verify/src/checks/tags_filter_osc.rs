@@ -1,5 +1,7 @@
 //! Verify: tags-filter --input-kind osc - pbfhogg's change-file filter
 //! against `osmium tags-filter -R` on osmium's reading of the same file.
+//! The pbfhogg runs read the original OSC so both job modes exercise the
+//! filter's own input handling.
 //!
 //! osmium's tags-filter takes no change file (it writes actions from
 //! versions, and without `-R` follows references), but with `-R` it is a

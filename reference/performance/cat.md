@@ -55,8 +55,9 @@ passed on the final B.
 
 ### Rejected range-copy experiment
 
-Earlier `copy-pbf --dataset planet` cells submitted kept frames as source
-ranges on B:
+On bygg, earlier `copy-pbf --dataset planet` cells compared HEAD
+`c0ec89ca` (A) with the working tree at that revision (B). B skipped
+rejected bodies and submitted kept frames as source ranges.
 
 | Range submission | Workload | Arm | Wall | Run |
 |---|---|---|---:|---|
@@ -78,8 +79,10 @@ cat. Submitting at 16 MiB recovered the filtered gain, but plain passthrough
 was substantially slower in both pairs. The likely cause is that the
 buffered backend executes `copy_file_range` serially on its writer thread,
 while buffered frame transfer overlaps producer reads with writer writes.
-Revisit buffered cat range copy only after a named backend change such as
-parallel range execution.
+Revisit with a backend that executes independent ranges in parallel.
+The existing parallel writer can do that for separate submissions,
+while each submitted range remains a single job. These cells measured
+the serial buffered sink.
 
 ## Cat passthrough (indexdata generation)
 

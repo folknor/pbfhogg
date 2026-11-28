@@ -369,6 +369,8 @@ pub(super) struct PhaseBlobs {
 /// there were and those the pre-allocation does not cover (above it, or
 /// negative), for the serial merge. The last word is published when the
 /// batch drops, before the combined phase checks this blob's ways.
+/// Planet wall was within 3% after word batching. Revisit additional
+/// insertion workers only if replay itself is measured to bound a check.
 pub(super) fn replay_nodes(
     scratch: &IdScratch,
     source: &(impl SpanSource + ?Sized),

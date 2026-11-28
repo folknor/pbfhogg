@@ -619,6 +619,8 @@ fn simple_nodes_two_phase(
                     && matching.len() == scanned
                     && dense_only_payload(buffer.payload())?
                 {
+                    // Raw output publishes the entire source block. Run
+                    // the full raw-copy checks on every field it carries.
                     buffer.validate_passthrough()?;
                     Some(scanned as u64)
                 } else {

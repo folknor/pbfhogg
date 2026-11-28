@@ -995,6 +995,12 @@ closure can refuse malformed fields on records the output would discard.
 The one-pass `--omit-referenced` route and public block construction use full
 validation.
 
+## diff PBF: full validation for decoded indexed text blocks
+
+Indexed text diff fully validates each block it decodes before comparing
+or displaying its rows. This includes structural checks on fields that
+the selected equality or display options may leave unused.
+
 ## extract PBF: validation follows classification and retained output
 
 Single- and multi-region extract use scoped validation with all three
@@ -1020,7 +1026,7 @@ also resolves retained metadata indices and relation member roles. It checks
 dense tag run boundaries in that group to associate tags with the right
 IDs and string indices only for retained nodes. Empty dense groups keep
 the full output checks. Raw passthrough still validates the full payload
-because every field is copied.
+because every field is copied, including on the fused paths.
 
 Extract can therefore accept malformed inner Info or DenseInfo in
 discarded records or whole discarded dense groups, including malformed
@@ -1041,6 +1047,8 @@ enabled, relation member IDs and types. An unsupported member type still
 fails the relation reference check. `getid`'s PBF ID-list read and
 `--add-referenced` discovery use that same scope. The relation discovery
 pass still checks the indexed relation counts and ID ranges it relies on.
+The relation closure used by tags-filter applies full validation to its
+scheduled blobs.
 
 These scans can accept malformed contents of unread Info and DenseInfo
 messages, including malformed packed varints, duplicate packed fields and

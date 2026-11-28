@@ -442,6 +442,7 @@ fn derive_cases(
         cases.push(derived(input, case, false, false)?);
     }
     let counts = input.info.counts;
+    // The cross-blob witness needs the capped reframe and indexdata.
     let unsort = outdir.join("unsort.osm.pbf");
     let captured = harness.pbfhogg_discard(
         PbfArgv::new("degrade")
@@ -456,6 +457,8 @@ fn derive_cases(
     let fires = counts.iter().any(|&n| n > UNSORT_CAP);
     let case = Case::read(harness, outdir, "unsort", (&unsort, Origin::Pbfhogg))?;
     cases.push(derived(input, case, true, fires)?);
+    // The same source produces a separate witness for a step down within
+    // one blob. Strip its indexdata to force the unindexed ID check.
     let intra = outdir.join("unsort-intra.osm.pbf");
     let captured = harness.pbfhogg_discard(
         PbfArgv::new("degrade")

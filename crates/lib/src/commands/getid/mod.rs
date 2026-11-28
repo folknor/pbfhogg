@@ -1333,7 +1333,10 @@ fn getid_with_refs(
 ///
 /// With `claims` (an indexed file, one claim per schedule entry), the first
 /// read holds every relation blob to its exact claim and the second reads
-/// only the blobs whose claimed range holds a reached relation.
+/// only the blobs whose claimed range holds a reached relation. Both reads
+/// use scoped ID/member validation. The shared tags-filter driver uses
+/// full validation, so sharing the driver would be maintenance work and
+/// would still require a distinct validation policy at each call site.
 fn close_relations(
     shared_file: &InputFile,
     schedule: &[ScheduledBlob],

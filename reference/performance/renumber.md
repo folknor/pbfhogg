@@ -64,8 +64,10 @@ rewrite time. Batching was neutral and the interleaved layout's roughly
 2-3 % difference was within noise. Stage 2d may be bound by work these
 lookup changes do not touch.
 
-The prototype did not land. The sparse add-locations-to-ways consumer of
-the interleaved layout was never measured. Germany `renumber` verification
+The prototype did not land. The interleaved layout would roughly double
+bitmap storage. The sparse add-locations-to-ways consumer of that layout
+was never measured and its index competes with the coordinate store for
+resident memory. Germany `renumber` verification
 passed on bygg with all three trial changes in the working tree on `b25180b3`.
 
 ### Renumber

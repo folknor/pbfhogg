@@ -3,6 +3,9 @@
 //! Keep packed bytes as proofs of equality only. Byte inequality falls
 //! through to the same content tokens used by digest, since distinct
 //! encodings and distinct string IDs can represent the same content.
+//! Indexed text diff keeps the full block-validation boundary even when
+//! its equality or display options omit a field. The scoped trial had
+//! little timing headroom for changing the resulting refusals.
 
 use std::cell::OnceCell;
 

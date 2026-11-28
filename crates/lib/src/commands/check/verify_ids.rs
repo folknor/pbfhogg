@@ -733,7 +733,10 @@ fn push_bounded(ids: &mut Vec<i64>, id: i64, limit: Option<usize>) {
 
 /// Check a blob's structure and kind claim through [`KindIds`], then judge
 /// its IDs of `kind` ([`KindJudge`]). The projection picks the IDs by each
-/// element's kind.
+/// element's kind. Fusing the judging into validation saved about 2% on
+/// planet, within noise. Decompression is a likely bound. Revisit for a
+/// consumer with a profile showing material replay cost. See
+/// reference/performance/check.md.
 fn verify_blob(
     buffer: BlockBuffer<'_>,
     kind: ElementKind,

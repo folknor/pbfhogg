@@ -31,7 +31,9 @@
 //! - **Streaming.** A way's references and coordinates are decoded in
 //!   lockstep and handed out one at a time, so a worker's memory does not grow
 //!   with the length of a way, and a coordinate is only scaled when the
-//!   caller asks for it.
+//!   caller asks for it. This gives later partitions a per-way fast path.
+//!   Whole-blob masks rarely skip a decode, while spilling observations
+//!   would give this scratch-free check a disk-space requirement.
 //! - **Kinds.** The node scanner reports which element kinds the blob holds
 //!   (the crate's `ElementKindSet` rule: a dense message counts only with an ID), so
 //!   the check routes blobs on what it decoded rather than on indexdata. The

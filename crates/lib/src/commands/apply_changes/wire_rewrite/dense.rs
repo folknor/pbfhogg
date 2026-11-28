@@ -389,6 +389,9 @@ impl<'a> Dense<'a> {
     }
 }
 
+// Interior wire deltas are copied, but their values still have to be read
+// for checked e7 coordinates and the exact output indexdata bbox. Default
+// zlib outweighed this scan in the planet locations profile.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn copy_coords(
     column: &mut Column<'_>,

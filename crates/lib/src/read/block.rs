@@ -1272,6 +1272,8 @@ impl<'w> BlockBuffer<'w> {
 
     /// Project IDs and reference arrays with the structural checks of the
     /// tag projection. No consumer of this projection reads tags or Info.
+    /// ID consumers replay spans after acceptance. This avoids publishing
+    /// provisional IDs and keeps the validator independent of judging.
     pub(crate) fn project_ids_and_refs<P: GroupProjection>(
         self,
         make: impl FnOnce(&super::wire::BlockFields, &[(u32, u32)]) -> P,

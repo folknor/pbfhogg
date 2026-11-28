@@ -329,7 +329,9 @@ file's `HeaderBlock` unchanged (its frame is written afresh), and refuses a
 block no single index describes. A rebuilt index can carry one too: `renumber`
 rewrites every node blob but takes the new index's bbox from the input's
 claim, so a false bbox survives into a fully renumbered output and a later
-`extract` can skip nodes on it.
+`extract` can skip nodes on it. Apply-changes recomputes the node bbox on
+rewritten frames, including when it preserves packed coordinate deltas.
+The scan checks the decoded coordinates and derives the exact new extent.
 
 A false `Sort.Type_then_ID` claim is carried the same way. A command whose
 output header takes `Order::AsInput` (`OutputFacts::carry`: sparse

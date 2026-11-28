@@ -1012,6 +1012,9 @@ pub fn run(harness: &mut Harness, pbf: &Path, _direct_io: bool) -> Result<Option
     }
 }
 
+// Rerun the negative controls to observe the current comparator reading
+// each claimed field. The reference cache can supply the costly slice
+// artifacts while the comparisons still run on every invocation.
 fn controls(harness: &mut Harness, pbf: &Path) -> Result<Option<String>, Error> {
     let outdir = harness.subdir("field-policies")?;
     harness.msg("--- field-policies: a real slice of the input ---");

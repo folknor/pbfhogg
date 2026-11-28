@@ -858,8 +858,9 @@ Planet `embed-locations --index-type external`, after one fstrim on bygg:
 Default mode was slower in both pairs. Moving node filtering and
 re-encoding onto stage 2's capped six workers increased its span by
 more than streaming saved. Keeping untagged nodes was neutral.
-This design was refused. A retry needs workers outside stage 2's cap
-to encode node output.
+This design was refused. A retry needs independent encoder admission
+outside stage 2's cap and evidence that stage 4 node work contributes
+materially to the wall time.
 
 ### External packed per-way payloads, inconclusive (bygg, baseline `d64b3548`)
 

@@ -2,6 +2,8 @@
 //! `--simplify`, against osmium's reading of its inputs and a model of the
 //! documented merge, with `osmium merge-changes -s` as a cross-check of the
 //! model.
+//! The merge invocations read their original OSC operands so each mode
+//! exercises its own command input handling.
 //!
 //! Every change file, input or output, is read as a change listing
 //! ([`crate::verify_change_listing`]): osmium's OPL of each change joined by

@@ -106,6 +106,9 @@ pub(crate) fn run(
     counts.add(h.run_check("repack", |h| checks::repack::run(h, pbf, direct_io))?);
     counts.add(h.run_check("degrade", |h| checks::degrade::run(h, pbf, direct_io))?);
     // Text diff can build a missing strip alongside its indexed diffs.
+    // Each OSC command reads the file through its own public invocation.
+    // Reuse the completed plain apply where arguments agree. Apply -l,
+    // merge and tags-filter establish distinct input and output semantics.
     if let Some(osc) = osc {
         counts.add(h.run_check("apply-changes", |h| {
             checks::apply_changes::run(h, pbf, osc, direct_io, false)

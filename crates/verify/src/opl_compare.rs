@@ -32,6 +32,8 @@ use crate::harness::Harness;
 use crate::pbf_frames::Origin;
 use crate::reference::ToolRun;
 use crate::reference_cache::{Key, Summary};
+// Decoding identity includes the input stamp and reader suffix. A digest
+// alone could coalesce distinct artifacts in name-sensitive fixtures.
 use crate::run::Source;
 
 /// A file osmium decodes and who wrote it, which decides how a failed
@@ -1224,7 +1226,9 @@ pub(crate) fn observe_scan(
 /// cannot move the cursor for an old-only identity, since every new identity
 /// below it is consumed first and every one above sorts after it whatever
 /// its version. Returns how many records were retained; the decodings come
-/// from the run's store and are kept there on failure.
+/// from the run's store and are kept there on failure. This cursor is
+/// used only after the osmium roundtrip differs from new, so sharing it
+/// with the ordinary pair walks would add machinery to the passing path.
 pub(crate) fn osmium_derive_roundtrip(
     harness: &mut Harness,
     old: Operand<'_>,

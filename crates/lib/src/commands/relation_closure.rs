@@ -1,5 +1,6 @@
-//! The two reads a relation-membership closure is built from, shared by
-//! `getid --add-referenced` and default (reference-including) `tags-filter`.
+//! The two-read relation-membership closure for default (reference-including)
+//! `tags-filter`. Getid uses the same closure algorithm with a separate
+//! scoped ID/member scan. The scan here keeps the full validation contract.
 //!
 //! A closure over relations in relations takes at most two reads of the
 //! relation blobs, whatever the nesting depth, as osmium's

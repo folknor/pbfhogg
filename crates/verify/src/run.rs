@@ -55,6 +55,10 @@ impl Stamp {
 
 /// Run-local file identity together with the name text that selects a
 /// reader. Hard links can share it without rereading the file to hash it.
+/// A content-only replacement can alias different named artifacts. The
+/// encoding fixtures deliberately supply different osmium observations
+/// for byte-identical files. A persistent summary has its own explicit
+/// binding, including tool identity, policy and filename suffix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Source {
     stamp: Stamp,

@@ -244,6 +244,8 @@ fn place(group: &mut Group, (side, object): (u8, Object)) -> bool {
 }
 
 /// One OPL object line (no prefix, no newline).
+/// This reader sees only the merge listing. Parsing its tags, refs and
+/// members took a few milliseconds in the Denmark daily verifier.
 pub(super) fn parse_object(line: &[u8]) -> Result<Object, String> {
     let line = std::str::from_utf8(line).map_err(|e| format!("not UTF-8: {e}"))?;
     let mut fields = line.split(' ');

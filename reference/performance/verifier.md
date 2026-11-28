@@ -1,5 +1,38 @@
 # pbfhogg-verify
 
+## Verbose text listing judge (bygg, 2026-11-28, `4d840380`)
+
+Indexed Denmark and its daily OSC 4705, with scoped timing added to the
+verifier for this run.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- diff --dataset denmark --variant indexed --format text --fresh-reference --verbose
+```
+
+Run `1795903006-132-e9f278c860932c99` passed in 17.9 s. The verifier judged
+10,321 changes in 13.62 ms, including the timing probes. The whole-input
+OPL decodes took 5.1 s and the merge 3.3 s. The four pbfhogg diff
+invocations took 9.1 s of launch-group wall.
+
+| Work within the listing judge | Calls | Input units | Time |
+|---|---:|---:|---:|
+| Way ref spelling and script check | 1,146 | 34,510 refs | 2.29 ms |
+| Relation member spelling and script check | 28 | 12,186 members | 1.03 ms |
+| Tag detail, including unique-key checks | 3,489 | 14,411 tags | 1.20 ms |
+| Keyed tag lines, included in tag detail | 3,489 | 14,411 tags | 0.60 ms |
+| OPL ref parsing | 2,959 | 482,908 bytes | 0.85 ms |
+| OPL member parsing | 71 | 172,345 bytes | 0.34 ms |
+| OPL tag parsing | 13,838 | 299,955 bytes | 1.27 ms |
+
+The detail timers include formatting and script validation. Input units
+sum the old and new lists for detail, and count field bytes for parsing.
+The three detail spans and three parse spans total 6.97 ms. Even removing
+the entire instrumented judge would recover under 0.08% of check wall.
+Close the typed-sequence and tag-key indexing proposals for this workload.
+The run exercised ref and member scripts and ordinary tag changes. It
+did not exercise tag reorder, duplicate-key scripts or replacement
+detail. The timing probes were removed.
+
 ## One-hit summaries and cold diff comparisons (bygg, 2026-11-28, against `6ad04cc0`)
 
 All cells used indexed Denmark. The reference cache was warm for sort

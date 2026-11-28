@@ -187,6 +187,10 @@ fn modified_headers(old: &Object, new: &Object, coverage: &mut Coverage) -> Vec<
     headers
 }
 
+// Explicit ref/member spellings and keyed tag lines keep the text contract
+// visible here. Their work took only milliseconds in the Denmark daily
+// verifier. Revisit a faster representation when a larger change set
+// shows material detail cost. See reference/performance/verifier.md.
 fn judge_detail(
     old: &Object,
     new: &Object,

@@ -1288,8 +1288,6 @@ Redesigns:
   key ranges. Compare byte-identical ranges once validated and counted,
   and merge divergent ranges by key. Preserve duplicate clusters at range
   boundaries and keep each serializer's comparison independent.
-- engine-codex, local: judge verbose diff refs and members as typed sequences,
-  format only the checked items, and index unique tag keys once.
 
 Risks: buffering large divergent ranges; duplicates at range boundaries.
 

@@ -383,6 +383,7 @@ pub(crate) fn merge_to<'a>(
     drop(front);
     let header_read_ms = header_start.elapsed_ms();
 
+    host.invocation.marker("APPLY_OSC_INGEST_START");
     let osc_start = crate::counters::Stopwatch::start();
     crate::host::diag!(
         host.diagnostics,
@@ -428,6 +429,7 @@ pub(crate) fn merge_to<'a>(
     let diffranges_start = crate::counters::Stopwatch::start();
     let diff = Arc::new(overlay.into_sorted());
     let diffranges_ms = diffranges_start.elapsed_ms();
+    host.invocation.marker("APPLY_OSC_INGEST_END");
     let diff_heap_bytes = diff.heap_bytes() as u64;
     {
         use crate::ElementKind::{Node, Relation, Way};

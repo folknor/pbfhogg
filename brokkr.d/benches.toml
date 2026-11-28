@@ -103,6 +103,25 @@ params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print t
 params.locations-on-ways = { choices = ["yes", "no"], default = "no", help = "yes: maintain inline way coordinates; select a suitable base explicitly with variant" }
 params.jobs = { integer = "u64", help = "unsigned 64-bit worker count; 0 is auto, omitted keeps the binary's default" }
 
+[bench.apply-backlog]
+script_file = "../benches/apply-changes/apply-backlog.lua"
+description = "Merge consecutive OSCs without simplification and apply the merged OSC once"
+version = 1
+date = 2026-11-28
+changelog = [
+  { version = 1, date = 2026-11-28, note = "Measure an unsimplified catch-up chain, with optional base preparation as a separate child and markers around apply OSC ingest" },
+]
+profile = "release"
+features = ["linux-direct-io", "linux-io-uring"]
+hotpath_features = ["hotpath"]
+alloc_features = ["hotpath-alloc"]
+params.dataset = { from = "datasets", default = "denmark", help = "the dataset" }
+params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot's own OSC table" }
+params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the indexed base PBF variant, with a configured replication sequence" }
+params.prepare-osc = { from = "datasets.{dataset}.snapshot.{snapshot}.osc", help = "optionally apply the next OSC first to prepare the base; this child is included in the iteration wall" }
+params.osc = { from = "datasets.{dataset}.snapshot.{snapshot}.osc", many = true, required = true, help = "two or more consecutive OSC sequences in order after the base or prepare-osc; accepts lists and inclusive LO..HI ranges" }
+params.stop = { validated = true, help = "stop the final apply at FOO_END, FOO, -FOO, -FOO_END or =MARKER; also works with profiling" }
+
 # -- build-geocode-index
 
 [bench.geocode-build]

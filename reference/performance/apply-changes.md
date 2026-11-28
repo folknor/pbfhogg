@@ -70,6 +70,31 @@ validation and the remaining decode each take only a few percent of wall
 time. Further editor work has little left to take. The default codec and
 level are a fixed decision, not a tuning knob, so the residue stands.
 
+## Weekly OSC catch-up (bygg, `ebffbee6-dirty`)
+
+Planet run `f0c463f3` was one cell on the indexed primary snapshot:
+
+```sh
+brokkr bench --iterations 1 apply-backlog --dataset planet --snapshot base \
+  --variant indexed --prepare-osc 4913 --osc 4914..4920
+```
+
+| Child | Wall | Work |
+|---|---:|---|
+| Prepare base | 111.1 s | Apply OSC 4913 to advance the base |
+| Merge OSCs | 2.7 s | Write unsimplified gzip with 26,261,540 changes |
+| Apply merged OSC | 153.4 s | 24.7 s in `APPLY_OSC_INGEST`, 128.7 s in `MERGE_LOOP` |
+
+Peak anonymous memory was 2.95 GB during ingest and 3.56 GB across the
+final apply. The OSC diff heap was 2.69 GB for 19.6 M nodes, 3.93 M ways
+and 74 k relations. Rewritten or newly created data accounted for 60.5 %
+of output bytes.
+
+The merge and final apply took about 156 s combined, excluding base
+preparation. Parallel ingest could bring catch-up to about 135 s if it
+cuts ingest to a few seconds and the merge loop holds steady. This is
+an estimate from the measured split.
+
 ## History
 
 ### String-table compaction (bygg, baseline `5caa1101`)

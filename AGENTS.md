@@ -83,6 +83,10 @@ printing with a high minimum count, matching the former typed workload.
 version while re-encoding, `--type way|relation` filters, and `--dedupe yes`
 merges the input with itself. Dedupe conflicts with cleaning and type filtering;
 io_uring requires dedupe. `merge-diffs --osc` accepts sequences, lists and ranges.
+`apply-backlog --osc` requires at least two consecutive sequences in order
+after the selected base's replication sequence. Optional `--prepare-osc`
+advances the base first and counts as a separate child in the iteration
+wall. Read the merge and final apply child walls for catch-up time.
 `perturb-pbf` requires at least one of `--strip-indexdata yes`,
 `--strip-locations yes` or `--unsort yes`. Snapshot promotion is not supported
 by these scripts; see the snapshot model below.

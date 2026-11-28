@@ -57,8 +57,9 @@ impl DeriveChangesStats {
 /// Generate an OSC diff from two sorted PBF snapshots.
 ///
 /// Performs a merge-join by (type, id), over streaming work units for
-/// indexed inputs (`parallelism` sets the worker count; the answer is the
-/// same at any count). Changes are written as OsmChange XML in unit order
+/// indexed inputs or with ordered decode read-ahead for unindexed inputs.
+/// `parallelism` bounds the workers in either case. Changes are written as
+/// OsmChange XML in order
 /// (indexed inputs write creates straight into the output and hold modifies
 /// and deletes in scratch until the creates are done; unindexed inputs
 /// hold every action in scratch), gzipped when
@@ -214,7 +215,7 @@ pub(crate) fn derive_changes_to(
     } else {
         let mut sink = ChangeSink::new(scratch, increment_version, timestamp)?;
         let result = (|| -> Result<DeriveChangesStats> {
-            derive_changes_element_stream(&old, &new, direct_io, &mut sink, host)?;
+            derive_changes_element_stream(&old, &new, direct_io, jobs, &mut sink, host)?;
             sink.flush()?;
 
             host.invocation.marker("DERIVECHANGES_SCAN_END");
@@ -1198,14 +1199,10 @@ fn derive_changes_element_stream(
     old: &PinnedInput,
     new: &PinnedInput,
     direct_io: bool,
+    jobs: usize,
     sink: &mut ChangeSink,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
-    let pool = crate::osc::merge_join::merge_buffers(&host.invocation);
-    let mut old_src =
-        StreamingBlocks::new_sequential(old, direct_io, std::sync::Arc::clone(&pool), host)?;
-    let mut new_src = StreamingBlocks::new_sequential(new, direct_io, pool, host)?;
-
     let phases = [
         (
             ElementKind::Node,
@@ -1223,14 +1220,15 @@ fn derive_changes_element_stream(
             "DERIVECHANGES_PHASE_REL_END",
         ),
     ];
-    for (kind, start, end) in phases {
-        host.invocation.marker(start);
-        stream_merge_phase(&mut old_src, &mut new_src, kind, &mut sink.w)?;
-        sink.w.repeats.finish()?;
-        host.invocation.marker(end);
-    }
-
-    Ok(())
+    StreamingBlocks::with_pair(old, new, direct_io, jobs, host, |old_src, new_src| {
+        for (kind, start, end) in phases {
+            host.invocation.marker(start);
+            stream_merge_phase(old_src, new_src, kind, &mut sink.w)?;
+            sink.w.repeats.finish()?;
+            host.invocation.marker(end);
+        }
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------

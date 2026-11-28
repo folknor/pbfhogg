@@ -24,8 +24,8 @@ shape depends on the inputs: two PBFs with byte-level blob overlap
 byte-equal fast-path that skips decode for unchanged blobs; two
 independent snapshots (e.g. Geofabrik planets weeks apart) have no
 byte-level overlap and require reading and validating both payload streams. Indexed
-inputs run the streaming work-unit engine; inputs without indexdata take
-the sequential element stream.
+inputs run the streaming work-unit engine; inputs without indexdata use a single element merge with ordered decode
+read-ahead.
 
 The script benches split the two input shapes: `diff-pair` feeds two
 independent PBFs, `diff-applied` applies an OSC to the base first so the
@@ -33,6 +33,34 @@ fast-path engages. Cells recorded before the script benches name the
 former typed commands, `brokkr diff-snapshots` and `brokkr diff`.
 
 ## Current baselines
+
+### Parallel decode for unindexed diff and derive (bygg, 2026-11-28, against `d5dd14b0`)
+
+Both inputs decode and validate ahead of the single element merge. The
+paired reader uses a shared worker pool, a byte budget per input and
+ordered delivery to each cursor.
+
+Germany, independent raw snapshots (`base` and `20260420`), interleaved
+`--iterations 1`. A is HEAD `d5dd14b0`. B is the working tree on that
+commit.
+
+| Bench and arguments | A | B |
+|---|---|---|
+| `diff-unindexed --old base --old_variant raw --new 20260420 --new_variant raw` | 1m43s `0fa67537`, 1m43s `fcedee80` | 1m07s `366eb608`, 1m07s `ba5201a2` |
+| `diff-pair --from base --to 20260420 --variant raw --to-variant raw --format osc` | 1m52s `e864d5e3` | 1m15s `eda83101` |
+
+The text runs alternated A/B/A/B and the OSC runs A/B. Keep: text and
+OSC took about 35 % less wall time. In the OSC run, peak anonymous memory
+was about 71 MB on B. The node phase now hits the serial merge limit.
+
+| OSC phase | A | B |
+|---|---:|---:|
+| Node | 66.0 s at 1.0 cores | 50.6 s at 1.4 cores |
+| Way | 44.3 s | 23.0 s |
+| Relation | 1.8 s | 1.0 s |
+
+`brokkr check` passed. The Denmark verifier's `diff` check passed
+with both `--format text` and `--format osc`.
 
 ### Borrowed comparison views for indexed diff and derive (bygg, `b4e65632`)
 

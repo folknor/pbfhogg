@@ -309,13 +309,14 @@ the workers at any `-j`. "Automatically" is each command's own sizing (a reserve
 its scanner, drain or writer threads, a minimum, a fallback when the host
 cannot say how many cores it has); `-j 0` and an omitted `-j` are the same.
 An explicit `-j` (any value, `0` included) is refused where it can have no
-effect: `tags-filter -R`, `inspect` outside `--nodes`. One exception to the
-rule:
+effect: `tags-filter -R`, `inspect` outside `--nodes`. Diff uses the worker
+budget according to the inputs it finds.
 
 - **diff** (text and `--format osc`): with both inputs indexed, `N` workers
   merge the work units both inputs are streamed into, at any `N`. When the
   initial probe finds an unindexed input, diff uses the sequential element
-  stream. It prints `Note: Using sequential comparison: missing indexdata`
+  merge with a shared decode pool of up to eight workers, capped at `N`.
+  It prints `Note: Using sequential comparison: missing indexdata`
   only if the resolved worker count exceeds one. Automatic sizing uses the
   host's reported parallelism, or one worker if the host reports none.
   Resolving `-j 0` to one worker is silent, and `-j 1` also produces no

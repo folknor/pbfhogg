@@ -1047,22 +1047,19 @@ bounded memory would need scratch, which --simplify refuses).
 
 Kind: memory, unmeasured payoff.
 
-## PERF-041 - Changed OSC output revalidates blocks and unindexed diff still decodes serially
+## PERF-041 - Changed OSC output revalidates blocks and unindexed comparison is serial
 
 Reported by: decode, osc, merge.
 
-Indexed diff and derive now compare borrowed views and keep one cursor per
-side across block pairs. See the [indexed comparison measurements](../reference/performance/diff.md#borrowed-comparison-views-for-indexed-diff-and-derive-bygg-b4e65632).
+The first full-element read for changed indexed OSC output copies and
+revalidates the block payload. Its forward cursor walks the prefix before
+a clipped window to restore dense metadata deltas. Reuse the validated
+bytes for full reads while preserving the dense delta state.
 
-The first full-element read for changed OSC output copies and revalidates
-the block payload. Its forward cursor walks the prefix before a clipped
-window to restore dense metadata deltas. Reuse the validated bytes for
-full reads while preserving the dense delta state.
-
-Unindexed `StreamingBlocks` still decompresses, compares full elements and
-emits on one thread. The diff changes adapt its sink actions and leave that
-execution model in place. Parallel decode and comparison planning over
-actual ranges remain open. The production side overlaps PERF-076.
+Parallel decode and validation landed for unindexed inputs. The single
+merge still limits the Germany OSC node phase, which averaged about 1.4
+cores. PERF-076 tracks the remaining range comparison work. [Germany
+measurements](../reference/performance/diff.md#parallel-decode-for-unindexed-diff-and-derive-bygg-2026-11-28-against-d5dd14b0).
 
 ## PERF-042 - Tags-count merges accepted rows through shared shards
 
@@ -1579,19 +1576,18 @@ change-set-sized listing. The omission exception from cursors touches a
 failure path unreachable on the configured datasets. Take none of these
 without a cold phase split showing material cost.
 
-On the production side, each stripped diff arm goes through
-`StreamingBlocks::new_sequential`, where the merge itself drives both
-decoders.
+On the production side, both unindexed inputs now decode and validate in
+parallel ahead of the single merge. The Germany OSC node phase remains
+bound by that merge at about 1.4 cores. PERF-041 also tracks indexed
+changed-OSC revalidation. [Germany
+measurements](../reference/performance/diff.md#parallel-decode-for-unindexed-diff-and-derive-bygg-2026-11-28-against-d5dd14b0).
 
 Redesigns:
 
-- Production side (other-codex): a bounded parallel reader deriving kind,
-  count, order and key ranges from the actual payloads (`BlockBuffer::project`,
-  `KindIds`, the ordered project workers). Compare byte-identical ranges once
-  they are validated and counted, and merge divergent ranges by key. Each
-  serializer runs from the prepared comparison. Do not trust indexed counts
-  for a stripped blob, and do not derive plain from verbose, which would make
-  the projection check tautological.
+- Production side (other-codex): plan comparison work from actual payload
+  key ranges. Compare byte-identical ranges once validated and counted,
+  and merge divergent ranges by key. Preserve duplicate clusters at range
+  boundaries and keep each serializer's comparison independent.
 - engine-codex, local: judge verbose diff refs and members as typed sequences,
   format only the checked items, and index unique tag keys once.
 

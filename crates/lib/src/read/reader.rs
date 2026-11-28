@@ -823,7 +823,7 @@ enum TryAcquire<'b> {
 /// batch), moved into a [`Batch`] and never copied, so the budget's `used`
 /// is exactly the bytes its live charges hold and a release can never take
 /// back more than was admitted.
-struct Charge<'b> {
+pub(super) struct Charge<'b> {
     budget: &'b ByteBudget,
     bytes: u64,
 }
@@ -1116,7 +1116,7 @@ impl<'b> BatchQueue<'b> {
 ///
 /// Admitted bytes leave as a [`Charge`] and come back only when it drops, so
 /// `used` is the bytes live charges hold and `release` cannot underflow.
-struct ByteBudget {
+pub(super) struct ByteBudget {
     state: Mutex<ByteBudgetState>,
     cond: Condvar,
     cap: u64,
@@ -1132,7 +1132,7 @@ struct ByteBudgetState {
 }
 
 impl ByteBudget {
-    fn new(cap: u64) -> Self {
+    pub(super) fn new(cap: u64) -> Self {
         Self {
             state: Mutex::new(ByteBudgetState {
                 used: 0,
@@ -1183,7 +1183,7 @@ impl ByteBudget {
     /// capacity are both rechecked under the lock on every wake, so a release
     /// between a failed [`try_acquire`](Self::try_acquire) and this call is
     /// never missed.
-    fn acquire(&self, n: u64) -> Option<Charge<'_>> {
+    pub(super) fn acquire(&self, n: u64) -> Option<Charge<'_>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if state.shutdown {
@@ -1216,18 +1216,23 @@ impl ByteBudget {
         self.cond.notify_one();
     }
 
-    fn shutdown(&self) {
+    pub(super) fn shutdown(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.shutdown = true;
         drop(state);
         self.cond.notify_all();
     }
 
-    fn is_shutdown(&self) -> bool {
+    pub(super) fn is_shutdown(&self) -> bool {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .shutdown
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes_while_parked(&self, waiters: usize) -> u64 {
+        crate::test_support::wait_parked(&self.state, &self.observer, |s| &s.parked, waiters).used
     }
 }
 
@@ -1700,12 +1705,7 @@ mod tests {
 
     /// Waits until `n` acquirers are parked in `budget`'s wait.
     fn budget_parked(budget: &ByteBudget, n: usize) {
-        drop(crate::test_support::wait_parked(
-            &budget.state,
-            &budget.observer,
-            |s| &s.parked,
-            n,
-        ));
+        budget.bytes_while_parked(n);
     }
 
     #[test]

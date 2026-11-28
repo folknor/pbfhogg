@@ -50,10 +50,9 @@ pub struct DiffOptions {
     pub verbose: bool,
     /// Restrict the comparison to these element types. `None` = all.
     pub type_filter: Option<TypeFilter>,
-    /// Worker threads for the block-pair merge of indexed inputs, which
-    /// merge the work units both inputs are streamed into. `Fixed(n)` uses
-    /// `n`; `Auto` uses one per core the host reports (one when it reports
-    /// none). The answer is the same at any count.
+    /// Worker budget for the indexed merge or unindexed decode. `Fixed(n)`
+    /// sets the budget to `n`; `Auto` uses one per core the host reports
+    /// (one when it reports none). The answer is the same at any count.
     pub parallelism: crate::host::Parallelism,
     /// Compare inline `LocationsOnWays` way coordinates too (`--locations`):
     /// a way whose tags and refs match but whose location list differs at
@@ -191,8 +190,8 @@ pub fn diff<'a, 'b>(
 /// The comparison is the one [`diff`] runs with `suppress_common` on,
 /// `verbose` off and the same `type_filter`, `parallelism` and `locations`
 /// (see [`DiffOptions::locations`]): the same
-/// paths (parallel work units for indexed inputs, the sequential fallback
-/// otherwise) and the same input checks. Like `diff -c`, it skips a fresh
+/// paths (parallel work units for indexed inputs, a single merge with
+/// decode read-ahead otherwise) and the same input checks. Like `diff -c`, it skips a fresh
 /// pair of byte-equal blobs without decoding it, so `common` counts such a
 /// pair by the blobs' claimed `index.count` and a corrupt blob that is
 /// byte-identical on both sides is not noticed. Every blob it decodes has its
@@ -312,7 +311,7 @@ fn compare<W: Write>(
     let stats = if both_indexed {
         diff_block_pair(old, new, output, options, &filter, jobs, direct_io, host)?
     } else {
-        diff_element_stream(old, new, output, options, direct_io, &filter, host)?
+        diff_element_stream(old, new, output, options, direct_io, &filter, jobs, host)?
     };
     Ok(finish_scan(stats, &host.invocation))
 }
@@ -882,6 +881,7 @@ fn emit_merge_stats_counters(
 /// path. `output` is `None` for a count-only run, which merges exactly the
 /// same elements.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
+#[allow(clippy::too_many_arguments)]
 fn diff_element_stream<W: Write>(
     old: &PinnedInput,
     new: &PinnedInput,
@@ -889,13 +889,9 @@ fn diff_element_stream<W: Write>(
     options: &DiffOptions,
     direct_io: bool,
     filter: &TypeFilter,
+    jobs: usize,
     host: &crate::host::Entered<'_>,
 ) -> Result<DiffStats> {
-    let pool = crate::osc::merge_join::merge_buffers(&host.invocation);
-    let mut old_src =
-        StreamingBlocks::new_sequential(old, direct_io, std::sync::Arc::clone(&pool), host)?;
-    let mut new_src = StreamingBlocks::new_sequential(new, direct_io, pool, host)?;
-
     let mut sink = DiffSink {
         output,
         state: DiffState::new(options),
@@ -921,17 +917,18 @@ fn diff_element_stream<W: Write>(
             "DIFF_PHASE_REL_END",
         ),
     ];
-    for (kind, enabled, start, end) in phases {
-        if enabled {
-            host.invocation.marker(start);
-            stream_merge_phase(&mut old_src, &mut new_src, kind, &mut sink)?;
-            host.invocation.marker(end);
-        } else {
-            skip_kind(&mut old_src, &mut new_src, kind)?;
+    StreamingBlocks::with_pair(old, new, direct_io, jobs, host, |old_src, new_src| {
+        for (kind, enabled, start, end) in phases {
+            if enabled {
+                host.invocation.marker(start);
+                stream_merge_phase(old_src, new_src, kind, &mut sink)?;
+                host.invocation.marker(end);
+            } else {
+                skip_kind(old_src, new_src, kind)?;
+            }
         }
-    }
-
-    Ok(sink.state.stats)
+        Ok(sink.state.stats)
+    })
 }
 
 /// Advance both cursors past a kind the type filter excludes, wherever it
@@ -941,8 +938,8 @@ fn diff_element_stream<W: Write>(
 /// classified and dropped without converting their elements; see
 /// [`StreamingBlocks::skip_kind`] for what that does and does not check.
 fn skip_kind(
-    old_src: &mut StreamingBlocks,
-    new_src: &mut StreamingBlocks,
+    old_src: &mut StreamingBlocks<'_>,
+    new_src: &mut StreamingBlocks<'_>,
     kind: ElementKind,
 ) -> Result<()> {
     old_src.skip_kind(kind)?;

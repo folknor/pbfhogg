@@ -663,6 +663,10 @@
 
 ### Changed
 
+- **Unindexed diff and derive take about 35 % less time on Germany PBFs.**
+  Both inputs now decode and validate in parallel ahead of the merge.
+  [Germany measurements on bygg against `d5dd14b0`](reference/performance/diff.md#parallel-decode-for-unindexed-diff-and-derive-bygg-2026-11-28-against-d5dd14b0).
+
 - **Default `tags-filter` is about 20 % faster on planet PBFs.** Filtering
   for `w/highway=primary` on bygg took about 34 s, down from 42 s on a
   warm cache at `67510574`.

@@ -996,6 +996,113 @@ fn diff_type_filter_skip_still_refuses_an_earlier_kind_out_of_order() {
     }
 }
 
+/// A later refusal belongs to its own side and frame. Diff must still
+/// deliver the earlier lines, and derive must leave its output unpublished.
+#[test]
+fn unindexed_diff_and_derive_report_later_faults_at_the_cursor() {
+    use crate::common::adversarial::{locate_blobs, mutate_blob_payload};
+    use crate::common::groups::{Field, block};
+    use crate::common::{FixtureFraming, frame_fixture_blocks};
+
+    let dir = crate::common::test_scratch();
+    let good = dir.path().join("good.osm.pbf");
+    let bad = dir.path().join("bad.osm.pbf");
+    let indexed = dir.path().join("indexed.osm.pbf");
+    let out = dir.path().join("delta.osc");
+    let blocks = [
+        block(&[&[Field::Nodes(&[-9, -10])]]),
+        block(&[&[Field::Dense(&[-10, 1])]]),
+        block(&[&[Field::Ways(&[1])]]),
+        block(&[&[Field::Relations(&[1])]]),
+    ];
+    frame_fixture_blocks(&good, &blocks, FixtureFraming::NON_INDEXED);
+    frame_fixture_blocks(&indexed, &blocks, FixtureFraming::INDEXED);
+    let clean = std::fs::read(&good).expect("read unindexed fixture");
+    let indexed = std::fs::read(&indexed).expect("read indexed fixture");
+    let frames = locate_blobs(&clean);
+    let tail = frames[4].frame_start;
+    let indexed_tail = locate_blobs(&indexed)[4].frame_start;
+    let misplaced = &clean[frames[1].frame_start..frames[1].blob_end];
+    let fixtures = [
+        (mutate_blob_payload(&clean, 4, |p| *p = vec![0]), "wire", 4),
+        // The indexed tail reveals the mixture at blob 4. The frame reader
+        // locates the refusal at the first blob without indexdata.
+        (
+            [&clean[..tail], &indexed[indexed_tail..]].concat(),
+            "partial",
+            1,
+        ),
+        ([&clean[..tail], misplaced].concat(), "kind", 4),
+    ];
+    let host = crate::common::test_host();
+    let direct_mode = cfg!(all(target_os = "linux", feature = "linux-direct-io"));
+    for direct in std::iter::once(false).chain(direct_mode.then_some(true)) {
+        for (bytes, fault, reported_blob) in &fixtures {
+            std::fs::write(&bad, bytes).expect("write fault fixture");
+            let expected_site = (
+                Some(bad.as_path()),
+                Some(u64::try_from(*reported_blob).expect("fixture ordinal fits u64")),
+                Some(pbfhogg::blob::ByteOffset(
+                    u64::try_from(frames[*reported_blob].frame_start)
+                        .expect("fixture offset fits u64"),
+                )),
+            );
+            for (old, new) in [(&bad, &good), (&good, &bad)] {
+                let options = pbfhogg::diff::DiffOptions {
+                    type_filter: Some(pbfhogg::TypeFilter {
+                        nodes: true,
+                        ways: false,
+                        relations: false,
+                    }),
+                    parallelism: pbfhogg::Parallelism::from_jobs(3),
+                    suppress_common: false,
+                    verbose: false,
+                    locations: false,
+                };
+                let mut text = Vec::new();
+                let refusal = pbfhogg::diff::diff(old, new, &mut text, &options, direct, &host)
+                    .expect_err("the late blob must be refused");
+                #[cfg(feature = "linux-direct-io")]
+                if direct && crate::common::direct_io_unavailable(&refusal) {
+                    crate::common::skip(&refusal);
+                    return;
+                }
+                assert_eq!(text, b" n-9\n n-10\n n-10\n n1\n", "{refusal}");
+                let derived = pbfhogg::diff::derive::derive_changes(
+                    old,
+                    new,
+                    crate::common::out(&out),
+                    direct,
+                    false,
+                    None,
+                    options.parallelism,
+                    &host,
+                    crate::common::scratch_in(dir.path()),
+                )
+                .expect_err("derive must refuse the late blob");
+                assert!(!out.exists());
+                for (command, error) in [("diff", refusal), ("derive", derived)] {
+                    use pbfhogg::ErrorKind;
+                    assert!(
+                        matches!(
+                            (*fault, error.kind()),
+                            ("wire", ErrorKind::WireFormat { .. })
+                                | ("partial", ErrorKind::MissingIndexdata { partial: true, .. })
+                                | ("kind", ErrorKind::Unsorted { .. })
+                        ),
+                        "{command} {fault}, direct={direct}: {error}"
+                    );
+                    assert_eq!(
+                        (error.source_path(), error.blob_index(), error.byte_offset()),
+                        expected_site,
+                        "{command} {fault}, direct={direct}: {error}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Compression-level parity (Batch E)
 // ---------------------------------------------------------------------------

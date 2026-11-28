@@ -176,6 +176,13 @@ pub(crate) struct FrameId {
     pub(crate) ordinal: Option<u64>,
 }
 
+/// An indexdata diagnostic whose delivery is deferred to a read-ahead cursor.
+#[derive(Clone, Debug)]
+pub(super) struct IndexWarning {
+    pub(super) len: usize,
+    pub(super) offset: Option<u64>,
+}
+
 /// A frame's header, parsed. The payload has not been touched.
 pub(crate) struct FrameHeader {
     pub(crate) id: FrameId,
@@ -289,6 +296,8 @@ pub(crate) struct Frames<S> {
     next_ordinal: Option<u64>,
     path: Option<Arc<Path>>,
     diagnostics: crate::host::Diagnostics,
+    defer_index_warnings: bool,
+    index_warning: Option<IndexWarning>,
     cancel: crate::host::Invocation,
     /// The current frame's `BlobHeader` bytes, reused across frames.
     header_buf: Vec<u8>,
@@ -322,6 +331,8 @@ impl<S: FrameSource> Frames<S> {
             next_ordinal: matches!(start, None | Some(0)).then_some(0),
             path: None,
             diagnostics: crate::host::Diagnostics::discard(),
+            defer_index_warnings: false,
+            index_warning: None,
             cancel: crate::host::Invocation::new(),
             header_buf: Vec::new(),
             fields,
@@ -411,6 +422,32 @@ impl<S> Frames<S> {
 
     pub(crate) fn set_diagnostics(&mut self, diagnostics: crate::host::Diagnostics) {
         self.diagnostics = diagnostics;
+    }
+
+    pub(super) fn defer_index_warnings(&mut self) {
+        self.defer_index_warnings = true;
+    }
+
+    pub(super) fn take_index_warning(&mut self) -> Option<IndexWarning> {
+        self.index_warning.take()
+    }
+
+    #[cold]
+    fn report_index_warning(&mut self, len: usize, offset: Option<u64>) {
+        if self.defer_index_warnings {
+            self.index_warning
+                .get_or_insert(IndexWarning { len, offset });
+        } else {
+            warn_unrecognised_indexdata(
+                &self.diagnostics,
+                &self.cancel,
+                len,
+                BlobSite {
+                    source: self.path.as_deref(),
+                    offset,
+                },
+            );
+        }
     }
 
     pub(crate) fn set_cancel(&mut self, cancel: crate::host::Invocation) {
@@ -614,15 +651,7 @@ impl<S: FrameSource> Frames<S> {
             header.unrecognised_indexdata_len = None;
         }
         if let Some(len) = header.unrecognised_indexdata_len {
-            warn_unrecognised_indexdata(
-                &self.diagnostics,
-                &self.cancel,
-                len,
-                BlobSite {
-                    source: self.path.as_deref(),
-                    offset: id.start,
-                },
-            );
+            self.report_index_warning(len, id.start);
         }
         // A positioned walk knows its stream start; one without a position
         // knows only whether this is the first frame it counted.

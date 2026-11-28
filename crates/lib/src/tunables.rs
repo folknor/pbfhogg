@@ -1006,6 +1006,16 @@ pub(crate) const DIFF_UNIT_QUEUE_DEPTH: usize = 4;
 /// consumer drains the head. Not measured.
 pub(crate) const DIFF_UNIT_WINDOW_SLACK: usize = 2;
 
+/// Read-ahead storage per input of an unindexed diff or derive. Each input
+/// has separate credits so a backlog on one side cannot hold up the other's
+/// head. A larger single blob can occupy the lane by itself.
+pub(crate) const DIFF_STREAM_DECODE_BYTES: u64 = 64 << 20;
+
+/// Bound the shared unindexed decode pool's worker-local inflate and
+/// validation scratch even on hosts with many cores. The caller's jobs
+/// limit can lower the worker count further.
+pub(crate) const DIFF_STREAM_DECODE_WORKERS: usize = 8;
+
 /// Frames issued beyond one per worker by `read::frame_pool` (`check
 /// --index`, `cat --reindex`): the walk runs at most `workers +
 /// FRAME_POOL_WINDOW_SLACK` raw frames ahead of the in-order fold, which

@@ -14,6 +14,8 @@
 use crate::ElementKind;
 use crate::commands::diff::view::{BlockView, MetadataCursor, Pair, Row, Rows};
 use crate::osm_id::OsmIdKey;
+use crate::read::input::PinnedInput;
+use crate::read::pipeline::pair::{self, OrderedBlocks};
 use crate::{Element, PrimitiveBlock};
 
 use crate::error::Result;
@@ -32,16 +34,11 @@ use crate::error::Result;
 /// dropped without converting its elements ([`StreamingBlocks::skip_kind`]).
 /// A block of a later kind than the running phase is stashed for the phase
 /// or skip that takes it next, which classifies it again.
-pub(crate) struct StreamingBlocks {
-    reader: crate::blob::BlobReader<crate::file_reader::FileReader>,
+pub(crate) struct StreamingBlocks<'a> {
+    reader: OrderedBlocks<'a>,
     /// Captured once; failures are located with the blob's true index and
     /// offset in this input.
     source: Option<std::sync::Arc<std::path::Path>>,
-    /// Decompression buffers, shared with the other side of the merge; see
-    /// [`MergeBuffers`].
-    pool: MergeBuffers,
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
     stashed: Option<PrimitiveBlock>,
     /// `(blob index, offset)` of the block read last. The stash, when there
     /// is one, is that block, and so is any block being classified or
@@ -52,29 +49,33 @@ pub(crate) struct StreamingBlocks {
     last_element: Option<(u8, crate::osm_id::OsmIdKey)>,
 }
 
-impl StreamingBlocks {
-    /// Create from a sequential BlobReader. Avoids PrimitiveBlock cross-thread
-    /// alloc/free retention from the pipelined reader. Both sides of one
-    /// merge take clones of the same `pool`.
-    pub(crate) fn new_sequential<'a>(
-        source: impl Into<crate::read::input::InputSource<'a>>,
+impl StreamingBlocks<'_> {
+    /// Open and check both headers in cursor order before the readers start.
+    pub(crate) fn with_pair<T>(
+        old: &PinnedInput,
+        new: &PinnedInput,
         direct_io: bool,
-        pool: MergeBuffers,
+        jobs: usize,
         host: &crate::host::Entered<'_>,
-    ) -> crate::error::Result<Self> {
-        let mut reader = crate::blob::BlobReader::open_in(source, direct_io, host)?;
-        reader.set_parse_indexdata(true);
-        reader.leading_header()?;
-        let source = reader.source().cloned();
-        Ok(Self {
-            reader,
-            source,
-            pool,
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
-            stashed: None,
-            last_blob: (None, None),
-            last_element: None,
+        consume: impl FnOnce(&mut StreamingBlocks<'_>, &mut StreamingBlocks<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let open = |source: &PinnedInput| {
+            let mut reader = crate::blob::BlobReader::open_in(source, direct_io, host)?;
+            reader.set_parse_indexdata(true);
+            reader.leading_header()?;
+            Ok::<_, crate::Error>(reader)
+        };
+        let readers = [open(old)?, open(new)?];
+        let [old_source, new_source] = readers.each_ref().map(|reader| reader.source().cloned());
+        pair::run(readers, jobs, host, |[old, new]| {
+            let make = |reader, source| StreamingBlocks {
+                reader,
+                source,
+                stashed: None,
+                last_blob: (None, None),
+                last_element: None,
+            };
+            consume(&mut make(old, old_source), &mut make(new, new_source))
         })
     }
 
@@ -82,24 +83,11 @@ impl StreamingBlocks {
         if let Some(b) = self.stashed.take() {
             return Ok(Some(b));
         }
-        loop {
-            let blob = match self.reader.next() {
-                Some(r) => r?,
-                None => return Ok(None),
-            };
-            if !matches!(blob.get_type(), crate::blob::BlobType::OsmData) {
-                continue;
-            }
-            self.last_blob = (blob.blob_index(), blob.offset());
-            return decode_blob(
-                &blob,
-                &self.pool,
-                &mut self.st_scratch,
-                &mut self.gr_scratch,
-            )
-            .map(Some)
-            .map_err(|e| blob.locate_error(self.source.as_ref(), e));
-        }
+        let Some(decoded) = self.reader.next_block()? else {
+            return Ok(None);
+        };
+        self.last_blob = (decoded.index, decoded.offset);
+        Ok(Some(decoded.block))
     }
 
     /// Locate an error at the block read last.
@@ -270,7 +258,7 @@ fn unsorted_block(found: ElementKind, phase: ElementKind) -> crate::Error {
 /// written before they are read again once `$block` is reassigned, which is
 /// what lets the borrow checker see that no borrow of the old block
 /// survives its replacement. The exhausted block is dropped before the next
-/// one is decoded, so a side never holds two decoded blocks.
+/// one is pulled, so a cursor holds only one block outside read-ahead.
 macro_rules! pull_head {
     ($src:expr, $block:ident, $iter:ident, $ended:ident, $kind:expr) => {
         loop {
@@ -305,15 +293,15 @@ macro_rules! pull_head {
 /// this phase, so the stashed block is not reclassified per remaining
 /// element of the other side.
 ///
-/// Only the current block of each side is held; elements are compared and
-/// printed straight from it, never converted to owned values. A failure
+/// Outside read-ahead, only the current block of each side is held. The
+/// merge compares and prints borrowed elements straight from it. A failure
 /// found mid-block (a wrong-kind element, a backwards id) surfaces after
 /// the earlier elements of that block were handed to `on_action`; the run
 /// still fails.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn stream_merge_phase(
-    old_src: &mut StreamingBlocks,
-    new_src: &mut StreamingBlocks,
+    old_src: &mut StreamingBlocks<'_>,
+    new_src: &mut StreamingBlocks<'_>,
     kind: ElementKind,
     sink: &mut impl MergeSink,
 ) -> Result<()> {
@@ -724,45 +712,6 @@ impl BlockState {
         })?;
         Ok(self.full.get_or_init(|| block))
     }
-}
-
-/// The decompression buffers one unindexed streaming merge recycles, shared
-/// by both of its sides and every phase.
-///
-/// Each decoded block holds its buffer and hands it back here when it drops
-/// ([`PrimitiveBlock::from_vec_pooled_with_scratch`]), so the next decode on
-/// either side reuses it instead of allocating a fresh, often megabyte-sized
-/// one per block. One pool rather than one per side, so a buffer freed on
-/// one side or in one phase serves the other. The idle buffers it retains
-/// never outnumber the decoded blocks the merge has held at once (a current
-/// block per side and a stashed one), within the pool's own count and
-/// per-buffer capacity limits. A buffer whose decompression fails, or whose
-/// parse fails before the block wraps it, is freed rather than returned; one
-/// that fails validation after wrapping returns as usual. Everything runs on
-/// the merge's one thread, so the pool's lock is never contended.
-///
-/// The indexed block-pair merge does not pool: its shard sides decompress
-/// into a fresh buffer per block, as the parallel shard workers always did
-/// (see [`BlockPairSide::decode`]).
-pub(crate) type MergeBuffers = std::sync::Arc<crate::blob::DecompressPool>;
-
-/// A fresh, empty [`MergeBuffers`] for one merge of `invocation`.
-pub(crate) fn merge_buffers(invocation: &crate::host::Recorder) -> MergeBuffers {
-    crate::blob::DecompressPool::new(invocation)
-}
-
-/// Decompress and parse a blob's block into a buffer from `pool`, which the
-/// block returns there when it drops. Unlocated; the caller locates.
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-fn decode_blob(
-    blob: &crate::blob::Blob,
-    pool: &MergeBuffers,
-    st_scratch: &mut Vec<(u32, u32)>,
-    gr_scratch: &mut Vec<(u32, u32)>,
-) -> crate::error::Result<PrimitiveBlock> {
-    let mut buf = pool.get();
-    blob.decompress_into(&mut buf)?;
-    PrimitiveBlock::from_vec_pooled_with_scratch(buf, pool, st_scratch, gr_scratch)
 }
 
 /// Running canonical-order check over one file's blob sequence, in FILE

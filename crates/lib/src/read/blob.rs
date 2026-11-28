@@ -304,6 +304,24 @@ impl Blob {
         u64::from(self.header.datasize.get())
     }
 
+    /// Upper bound on the payload length of a successful decode. An absent
+    /// raw_size is legal on compressed blobs. A lying raw_size cannot put a
+    /// larger block in the read-ahead queue: the codec checks it before the
+    /// block is built. Inflation itself always obeys the PBF size limit.
+    pub(super) fn decoded_len_bound(&self) -> u64 {
+        use super::blob_wire::BlobData;
+
+        match &self.blob.data {
+            Some(BlobData::Raw(bytes)) => bytes.len() as u64,
+            Some(BlobData::Zlib(_) | BlobData::Zstd(_)) => {
+                self.blob.raw_size.map_or(MAX_BLOB_MESSAGE_SIZE, |len| {
+                    u64::from(len.max(0).cast_unsigned()).min(MAX_BLOB_MESSAGE_SIZE)
+                })
+            }
+            None => 0,
+        }
+    }
+
     /// Decompress and construct PrimitiveBlock with inline string table entries,
     /// reusing caller-provided scratch buffers
     /// for the block's string table and group ranges. Used with thread-local scratch
@@ -1020,6 +1038,15 @@ impl<R: Read + Send> Iterator for BlobReader<R> {
 }
 
 impl<R: Read + Send> BlobReader<R> {
+    /// Read ahead without publishing a header warning for an unconsumed frame.
+    pub(super) fn next_blob_deferred_warning(
+        &mut self,
+    ) -> (Option<Result<Blob>>, Option<super::frame::IndexWarning>) {
+        self.frames.defer_index_warnings();
+        let blob = self.next_blob();
+        (blob, self.frames.take_index_warning())
+    }
+
     /// [`Iterator::next`] without an admission of its own, for the library's
     /// walks that already run under one (a command's call, a pipeline
     /// thread's permit). A background walk must not hold a call across a

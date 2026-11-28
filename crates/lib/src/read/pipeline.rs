@@ -3,6 +3,8 @@
 //! Overlaps sequential I/O with parallel decompression and protobuf parsing,
 //! delivering decoded `PrimitiveBlock`s to a caller-supplied closure in file order.
 
+pub(crate) mod pair;
+
 use super::blob::{BlobReader, BlobType, DecompressPool, WireBlobHeader};
 use super::block::PrimitiveBlock;
 use super::pipeline_metrics::PipelineMetrics;
@@ -372,7 +374,7 @@ thread_local! {
 /// refusal, whichever form the transform asks for.
 pub(crate) struct Decoder<'a> {
     blob: &'a crate::blob::Blob,
-    pool: &'a Arc<DecompressPool>,
+    pool: Option<&'a Arc<DecompressPool>>,
     /// Refuse a decoded block that contradicts its blob's kind claim.
     refuse_kinds: bool,
     metrics: &'a PipelineMetrics,
@@ -459,7 +461,13 @@ impl Decoder<'_> {
         self,
         f: impl FnOnce(super::block::BlockBuffer<'_>) -> Result<R>,
     ) -> Result<R> {
-        let buf = self.blob.decompress_pooled(self.pool)?;
+        let buf = if let Some(pool) = self.pool {
+            self.blob.decompress_pooled(pool)?
+        } else {
+            let mut buf = Vec::new();
+            self.blob.decompress_into(&mut buf)?;
+            buf
+        };
         let claim = if self.refuse_kinds {
             self.blob.index().map(|index| index.kind)
         } else {
@@ -467,11 +475,7 @@ impl Decoder<'_> {
         };
         self.with_scratch(|st, gr| {
             f(super::block::BlockBuffer::new(
-                buf,
-                Some(self.pool),
-                st,
-                gr,
-                claim,
+                buf, self.pool, st, gr, claim,
             ))
         })
     }
@@ -589,7 +593,7 @@ fn spawn_decode_task<'scope, X: DecodeTransform>(
             faults.maybe_block_decode(seq);
             let decode = Decoder {
                 blob: &blob,
-                pool: &buffer_pool,
+                pool: Some(&buffer_pool),
                 refuse_kinds,
                 metrics,
                 scratch_pool,

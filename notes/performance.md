@@ -643,16 +643,19 @@ that the retained records and framing match the sweep's output. Indexdata
 alone cannot prove uniqueness. See the
 [self-dedupe measurements](../reference/performance/cat.md).
 
-## PERF-019 - Multi-region and unindexed extract still decode selected node blobs twice
+## PERF-019 - Node-frame reuse beyond indexed bbox plans
 
 Reported by: spatial, framing.
 
-The retained-node-frame path covers indexed single-region smart and
-complete-ways extract. Multi-region and unindexed input remain open. For
-multi-region, work and byte admission would have to account for frames
-retained for multiple destinations. For unindexed input, establish isolation
-against every node extent before reusing a frame. Reuse in either case also
-requires ruling out completion IDs for the destination.
+Retained frames cover indexed single-region smart and complete-ways and
+multi-region plans of up to 64 bounding boxes. Multi-region reuse admits
+the blob's whole output under shared work and byte budgets and requires
+its isolated extent clear of possible completion IDs across all regions.
+The remaining multi-region shapes are polygon plans, plans over 64
+regions, and reusing a destination's frame when another destination still
+requires a decode. Unindexed reuse requires establishing isolation
+against every observed node extent before retaining a frame. [Indexed
+multi-region measurements](../reference/performance/multi-extract.md#node-frame-reuse-in-five-indexed-bbox-extracts-bygg-2026-11-28-against-a7296cf0).
 
 ## PERF-020 - Polygon extract measurement and coordinate-column classification
 

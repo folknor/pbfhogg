@@ -33,8 +33,9 @@
 //!    nonzero `extra_way` mask into `relation_nodes` with that mask.
 //! 6. One write pass over the blobs whose span may hold an element some
 //!    region needs (`common::WriteSpan`: observed extents for way and
-//!    relation blobs and classified node blobs, the claimed ID range for a
-//!    node blob classify skipped, every unindexed blob). A node goes to
+//!    relation blobs, claimed node ranges, every unindexed blob). Bounded
+//!    bbox plans can use frames encoded in classification for isolated
+//!    node blobs whose extents cannot hold completion IDs. A node goes to
 //!    `spatial | way_nodes | relation_nodes`, a way to
 //!    `matched_way | extra_way`, a relation to its closed mask. Each mask
 //!    holds only what an earlier one does not (the single-region sets are
@@ -74,6 +75,7 @@ use super::membership::{
 use super::multi::{
     RegionFraming, node_blob_regions, open_region_writers, probe_sorted_header, union_bbox,
 };
+use super::node_frames::{self, RegionNodeFrame};
 use super::polygon::RegionClassifier;
 use super::smart::{CompletionMember, completion_members, push_parent_edges};
 use super::{ExtractStats, ExtractStrategy, Region};
@@ -108,6 +110,13 @@ fn empty_stats(strategy: &'static str) -> ExtractStats {
         strategy,
     }
 }
+
+struct RetainedNodeFrames {
+    extent: (i64, i64),
+    frames: Vec<RegionNodeFrame>,
+}
+
+type RetainedNodes = rustc_hash::FxHashMap<u64, RetainedNodeFrames>;
 
 /// Run complete-ways or smart for every region in one run over a sorted
 /// input. Returns `None`, before any output is written, when the input does
@@ -182,6 +191,8 @@ pub(super) fn try_extract_multi_dependent(
     // (`multi::node_blob_regions`), pushed beside it: the classify pool
     // takes a bare schedule and hands back the position.
     let mut node_admit: Vec<Option<Box<[u64]>>> = Vec::new();
+    // Indexed classify positions map to output slots for extent admission.
+    let mut node_positions = Vec::new();
     // Way blobs are never skipped by the spatial filter, so this one
     // schedule serves the way classify and smart's extra-way sweep.
     let mut way_schedule: Vec<ScheduledBlob> = Vec::new();
@@ -228,6 +239,7 @@ pub(super) fn try_extract_multi_dependent(
                         {
                             node_schedule.push(entry);
                             node_admit.push(admit);
+                            node_positions.push(write_schedule.len() - 1);
                         }
                     }
                     ElementKind::Way => way_schedule.push(entry),
@@ -266,6 +278,29 @@ pub(super) fn try_extract_multi_dependent(
     let all_bbox = regions
         .iter()
         .all(|region| matches!(region, Region::Bbox(_)));
+    let frame_options =
+        (all_bbox && n <= u64::BITS as usize && write_schedule.iter().all(|d| d.index.is_some()))
+            .then_some(node_frames::Options {
+                limits: node_frames::Limits::DEFAULT,
+                clean,
+                compression,
+            });
+    let frame_budget = frame_options
+        .as_ref()
+        .map(|options| std::sync::Mutex::new(node_frames::Budget::new(options.limits)));
+    let mut retained = RetainedNodes::default();
+    let mut node_extents: Vec<Extent> = if frame_options.is_some() {
+        write_schedule
+            .iter()
+            .map(|d| {
+                d.index
+                    .filter(|i| i.kind == ElementKind::Node)
+                    .map(|i| (i.min_id, i.max_id))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if all_bbox {
         let bboxes: Vec<_> = inside_bbox_ints
             .iter()
@@ -281,18 +316,27 @@ pub(super) fn try_extract_multi_dependent(
                     crate::read::columnar::DenseNodeColumns::new(),
                     vec![Vec::<i64>::new(); n],
                     BatchBuilder::new(n),
+                    frame_options
+                        .as_ref()
+                        .map(|_| node_frames::MultiFrameLocal::new(n)),
                 )
             },
-            |position, buffer, (columns, scratch, builder)| {
+            |position, buffer, (columns, scratch, builder, frames)| {
                 let buffer = buffer.for_selection()?;
                 let block = buffer.classify()?;
                 block.decode_dense_columns(columns)?;
+                let mut extent = frames
+                    .as_ref()
+                    .and_then(|_| node_frames::dense_extent(columns));
                 for v in scratch.iter_mut() {
                     v.clear();
                 }
                 classifier.collect_bbox_columns(columns, &bboxes, scratch);
                 // Dense columns deliberately exclude plain Node messages.
                 for node in block.plain_nodes() {
+                    if frames.is_some() {
+                        widen(&mut extent, node.id());
+                    }
                     let (lat, lon) = super::common::plain_coords(&node)?;
                     classifier.visit(lat, lon, None, |region| scratch[region].push(node.id()));
                 }
@@ -305,9 +349,37 @@ pub(super) fn try_extract_multi_dependent(
                         builder.push(id, region);
                     }
                 }
-                Ok(builder.finish())
+                let retained = extent.and_then(|(lo, hi)| {
+                    let claim = write_schedule[node_positions[position]].index?;
+                    if lo < claim.min_id || hi > claim.max_id {
+                        return None;
+                    }
+                    node_frames::speculate_multi(
+                        &buffer,
+                        scratch,
+                        admit,
+                        frame_options.as_ref()?,
+                        frame_budget.as_ref()?,
+                        frames.as_mut()?,
+                        &host.invocation.metrics().writer,
+                    )
+                    .map(|frames| RetainedNodeFrames {
+                        extent: (lo, hi),
+                        frames,
+                    })
+                });
+                Ok((builder.finish(), extent, retained))
             },
-            |_seq, batch: PageBatch| spatial.install(batch),
+            |seq, (batch, extent, frames)| {
+                spatial.install(batch);
+                if frame_options.is_some() {
+                    let pos = node_positions[seq];
+                    node_extents[pos] = extent;
+                    if let Some(frames) = frames {
+                        retained.insert(write_schedule[pos].frame_offset, frames);
+                    }
+                }
+            },
             host,
         )?;
     } else {
@@ -569,6 +641,19 @@ pub(super) fn try_extract_multi_dependent(
     relation_nodes.freeze();
     drop(shared_file);
 
+    if frame_options.is_some() {
+        host.invocation
+            .counter("multi_extract_node_frames_encoded_blobs", retained.len());
+        node_frames::retain_isolated(&node_extents, &write_schedule, &mut retained);
+        // The page-occupancy test is a superset across every destination.
+        // A single possible completion keeps the whole blob on the write pass.
+        retained.retain(|_, f| {
+            let (lo, hi) = f.extent;
+            !way_nodes.may_hold(lo, hi) && !relation_nodes.may_hold(lo, hi)
+        });
+    }
+    drop(node_extents);
+
     // --- Write pass ---
     host.invocation.marker("MULTI_DEP_WRITE_START");
     let coords = crate::owned::WayCoords::of_input(&header);
@@ -615,6 +700,7 @@ pub(super) fn try_extract_multi_dependent(
         &framing,
         &mut writers,
         &mut stats,
+        retained,
         host,
     )?;
     for (writer, output) in writers.iter_mut().zip(outputs.iter()) {
@@ -814,11 +900,61 @@ struct WriteLocal {
 /// One write task's output: each region's framed blobs and its stats.
 type RegionWrite = (Vec<Vec<Vec<u8>>>, Vec<ExtractStats>);
 
-/// The write pass: every OsmData blob in file order, decoded once by the
-/// pool workers, each element written to every region of its kind's mask
-/// union, the per-region blocks framed on the workers and copied to the N
-/// writers in schedule order. The shape of `common::pread_execute`, the
-/// single-region engines' write pass, fanned out to N regions.
+struct WriteConsumer<'a> {
+    interleaved: crate::ordered_pool::Interleaved<'a>,
+    schedule: &'a [BlobDesc],
+    retained: RetainedNodes,
+    cancel: &'a crate::host::Recorder,
+    writers: &'a mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
+    stats: &'a mut [ExtractStats],
+}
+
+impl WriteConsumer<'_> {
+    fn emit_retained(&mut self, positions: std::ops::Range<usize>) -> Result<()> {
+        for position in positions {
+            self.cancel.check()?;
+            let retained = self
+                .retained
+                .remove(&self.schedule[position].frame_offset)
+                .ok_or_else(|| {
+                    crate::Error::internal(
+                        "multi-extract: missing retained node frames for a write position",
+                    )
+                })?;
+            for RegionNodeFrame {
+                region,
+                nodes,
+                bytes,
+            } in retained.frames
+            {
+                self.writers[region].write_raw_owned(bytes)?;
+                self.stats[region].nodes_in_bbox += nodes;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl crate::ordered_pool::OrderedConsumer<RegionWrite> for WriteConsumer<'_> {
+    fn before_item(&mut self, task: usize) -> Result<()> {
+        let positions = self.interleaved.before(task);
+        self.emit_retained(positions)
+    }
+
+    fn consume(&mut self, _: usize, (frames, counts): RegionWrite) -> Result<()> {
+        for (i, (frames, count)) in frames.into_iter().zip(&counts).enumerate() {
+            super::common::merge_extract_stats(&mut self.stats[i], count);
+            for frame in frames {
+                self.writers[i].write_raw_owned(frame)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// In schedule order, interleave retained node frames with the decoded
+/// blobs. Each decoded element is written to every region in its final
+/// selection mask. Pool workers frame the rebuilt blocks.
 #[allow(clippy::too_many_arguments)]
 fn write_pass(
     input: &PinnedInput,
@@ -827,9 +963,10 @@ fn write_pass(
     framing: &RegionFraming<'_>,
     writers: &mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
     stats: &mut [ExtractStats],
+    retained: RetainedNodes,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
-    if schedule.is_empty() {
+    if schedule.is_empty() && retained.is_empty() {
         return host.invocation.check();
     }
     let n = writers.len();
@@ -843,19 +980,20 @@ fn write_pass(
         crate::tunables::DECODE_WORKERS_MIN,
         crate::tunables::DECODE_WORKERS_FALLBACK,
     );
+    let decode_at = crate::ordered_pool::DecodeSchedule::from_items(schedule, |d| {
+        !retained.contains_key(&d.frame_offset)
+    });
+    let mut consumer = WriteConsumer {
+        interleaved: crate::ordered_pool::Interleaved::new(&decode_at),
+        schedule,
+        retained,
+        cancel: &host.invocation,
+        writers,
+        stats,
+    };
     let mut workers = vec![(); decode_threads];
-    let mut consumer =
-        crate::ordered_pool::ConsumeFn(|_task, (frames, counts): RegionWrite| -> Result<()> {
-            for (i, (frames, count)) in frames.into_iter().zip(&counts).enumerate() {
-                super::common::merge_extract_stats(&mut stats[i], count);
-                for frame in frames {
-                    writers[i].write_raw_owned(frame)?;
-                }
-            }
-            Ok(())
-        });
     crate::ordered_pool::run_ordered(
-        schedule.len(),
+        decode_at.decode_count(),
         &mut workers,
         crate::ordered_pool::PoolConfig {
             window: crate::ordered_pool::default_window(decode_threads),
@@ -877,7 +1015,7 @@ fn write_pass(
             ],
         },
         |(), local: &mut WriteLocal, task| {
-            let d = &schedule[task];
+            let d = &schedule[decode_at.position(task)];
             let result = (|| -> Result<RegionWrite> {
                 let raw = local.read_buf.read_exact_at(file, d.offset, d.size)?;
                 let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
@@ -914,7 +1052,19 @@ fn write_pass(
             result
         },
         &mut consumer,
-    )
+    )?;
+    let positions = consumer.interleaved.rest();
+    consumer.emit_retained(positions)?;
+    if !consumer.retained.is_empty() {
+        return Err(crate::Error::internal(
+            "multi-extract: retained node frames were absent from the write schedule",
+        ));
+    }
+    host.invocation.counter(
+        "multi_extract_node_frames_reused_blobs",
+        decode_at.passthrough_count(),
+    );
+    Ok(())
 }
 
 /// Write one decoded block's selected elements to each region's builder,

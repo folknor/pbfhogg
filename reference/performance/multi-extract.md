@@ -16,6 +16,112 @@ the 256 KiB per-output buffer, the shared region membership (they used one
 `IdSet` per region and kind) and the fused pass. 5 disjoint longitude strips
 per configured bench.
 
+### Node frame reuse in five indexed bbox extracts (bygg, 2026-11-28, against `a7296cf0`)
+
+Run `3459d47f` at HEAD `a7296cf0` and shadow run `4eebe4b4` on its working
+tree executed the five longitude strips of the Germany dataset bbox.
+
+```sh
+brokkr bench --iterations 1 --hotpath region-extract --dataset germany --variant indexed --mode multi --regions 5 --strategy complete
+```
+
+The baseline was 4.495 s. Its header schedule took 1.266 s and read
+2.23 million KiB from disk. Node classify was 481 ms, way classify 761 ms,
+and the 1.885 s write pass ran at 30 cores with zero disk reads. The
+shadow instrument's 3.304 s wall reflects a warm 36 ms header walk. Its
+write pass took 1.924 s at 29.9 cores. Both runs produced the same
+per-region counts and output byte sizes.
+
+The shadow recorded actual node extents in classification and used
+claims for skipped blobs, following the single-region isolation sweep.
+At each second-pass inflate it timed decompression and measured every
+destination's framed bytes. A destination qualified if the blob had
+local spatial hits under the single-region hit cap, an isolated extent,
+no completion ID for that region in the extent, and a single frame within
+the reservation and framing limits. It collected exact completion IDs
+from the frozen masks for this check. A whole-blob candidate also needed
+every output destination to qualify and its extent clear of completion
+IDs for every region. The shadow changed neither admission nor output.
+
+| Measure | Shadow result |
+|---|---:|
+| Node blobs inflated at write, all classified earlier | 48,691 |
+| Node blob bodies read a second time | 2,432,265,166 B |
+| Inflated node payloads | 5,708,980,822 B |
+| Second inflation time, summed across workers | 6.711 s |
+| Node blob/destination pairs with output | 119,457 |
+| Reusable blob/destination pairs | 103,087 |
+| Framed node bytes, all destinations | 115,772,384 B |
+| Reusable framed bytes, summed across destinations | 85,193,518 B |
+| Whole-blob candidates with exact completion proof | 37,216 |
+| Whole-blob candidates with the existing completion-page proof | 36,939 |
+| Whole-blob candidates with one destination | 10,560 |
+| Inflation time within exact whole-blob candidates | 5.060 worker-s |
+| Total write-task time within exact whole-blob candidates | 27.583 worker-s |
+
+| Reusable destinations per node blob | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---:|---:|---:|---:|---:|---:|
+| Blobs | 1,732 | 14,054 | 16,136 | 11,206 | 4,672 | 891 |
+
+At baseline write concurrency, whole-blob reuse could remove about
+170 ms of inflation on the warm workload before paying for speculative
+framing, discarded candidates or publication. About 72 % of wholly
+reusable blobs have multiple destinations, so the trial frames all of a
+blob's spatial output in one walk. The existing completion-page proof
+already covers over 99 % of exact whole-blob candidates. The shadow
+nominated 115,785 destinations before completion and frame-size checks,
+charging 7.64 million work units under the single-region accounting
+rule. The earlier classifying walk can share its scan charge across a
+blob's destinations. Framing and writing are still required for those
+destinations, so the whole write-task time is only a ceiling.
+
+The hotpath reports come from `brokkr results 3459d47f` and `brokkr
+results 4eebe4b4`. The phase readings use `brokkr sidecar --human` and
+`brokkr sidecar --durations --human` on both. See `brokkr sidecar
+4eebe4b4 --counters --grep probe_node` for the node measurements.
+
+The trial speculates for fully indexed complete-ways and smart plans with
+at most 64 bbox destinations. It charges a shared work budget for one
+walk and all region hits, and reserves bytes for every destination frame.
+An intersecting extent, a possible completion in any region, or a frame
+that exceeds its cap sends the whole blob through the ordinary write
+pass. The writer emits retained frames in schedule order.
+
+A is `--commit HEAD` (`a7296cf0`) and B is the working tree on that
+revision. The first pair had a cold header walk on A (1.148 s and
+2.17 million KiB from disk) and a warm walk on B (33 ms). It is recorded
+below and excluded from the wall verdict. Two interleaved warm pairs
+then used the same cached builds and input.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD region-extract --dataset germany --variant indexed --mode multi --regions 5 --strategy complete
+brokkr bench --iterations 1 region-extract --dataset germany --variant indexed --mode multi --regions 5 --strategy complete
+```
+
+| Arm | Run | Wall | Header walk | Node classify | Write | Peak anon |
+|---|---|---:|---:|---:|---:|---:|
+| A, cold | `39412427` | 4.408 s | 1.148 s | 485 ms | 1.896 s | 457 MiB |
+| B, warm | `a36013ea` | 2.852 s | 33 ms | 942 ms | 1.022 s | 590 MiB |
+| A, warm | `d1407a6f` | 3.243 s | 33 ms | 479 ms | 1.894 s | 409 MiB |
+| B, warm | `d5a83ff8` | 2.831 s | 34 ms | 943 ms | 1.005 s | 583 MiB |
+| A, warm | `a282341c` | 3.309 s | 34 ms | 479 ms | 1.959 s | 439 MiB |
+| B, warm | `fa3db55a` | 2.843 s | 34 ms | 948 ms | 1.003 s | 576 MiB |
+
+Keep whole-blob reuse. Wall fell 12.7 % and 14.1 % in the warm pairs.
+Node classification took 464 to 469 ms longer. Write time fell 889 to
+956 ms. Peak anonymous memory rose by 137 to 173 MiB. Every B cell framed
+47,131 source blobs and reused 36,939, avoiding about 76 % of the node
+rereads. Per-region counts and output sizes matched in all cells. Use
+`brokkr results`, `brokkr sidecar --durations --human`, and `brokkr
+sidecar --compare A B --human` for the cells. The reuse counters are in
+`brokkr sidecar --counters --grep multi_extract_node_frames_` on B.
+
+`brokkr check` passed. A fixture checks byte parity against single
+extracts and proves that a possible completion for one destination
+disqualifies the entire blob. `brokkr run --with pbfhogg pbfhogg-verify
+-- multi-extract --dataset denmark --variant indexed --regions 5` passed
+for all three strategies, with both strip-only and mixed polygon plans.
+
 ### Dependency engine reads only blobs that may hold a needed ID (bygg, 2026-11-26, variant uncommitted against `4edb8193`)
 
 The smart extra-way sweep and the write pass cut by blob span as the

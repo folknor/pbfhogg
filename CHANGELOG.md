@@ -663,6 +663,13 @@
 
 ### Changed
 
+- **Indexed complete-ways and smart multi-extracts reuse node frames for
+  bounding box plans of up to 64 regions.** The five-region Germany
+  complete-ways workload took about 13 % less time. An isolated node
+  blob can skip its second decode when all destination frames fit the
+  retention budget and its extent cannot hold a completion ID.
+  [Germany measurements on bygg against `a7296cf0`](reference/performance/multi-extract.md#node-frame-reuse-in-five-indexed-bbox-extracts-bygg-2026-11-28-against-a7296cf0).
+
 - **Reverse geocode queries take about 26 % less time.** Admin boundary
   containment reads polygon rings straight from the mapped index instead
   of rebuilding them per query. On a Germany index, queries went from

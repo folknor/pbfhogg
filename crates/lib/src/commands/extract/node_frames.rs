@@ -1,4 +1,4 @@
-//! Speculative node frames for single-region dependency extracts.
+//! Speculative node frames for dependency extracts.
 
 use std::sync::Mutex;
 
@@ -22,6 +22,7 @@ use super::Region;
 use super::common::{
     BboxInt, BlobDesc, Extent, add_dense_node, add_plain_node, plain_coords, widen,
 };
+use super::membership::{admits, regions_of};
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
@@ -52,26 +53,183 @@ pub(super) struct NodeFrame {
 
 pub(super) type RetainedFrames = FxHashMap<u64, NodeFrame>;
 
-struct Budget {
+pub(super) struct RegionNodeFrame {
+    pub(super) region: usize,
+    pub(super) nodes: u64,
+    pub(super) bytes: Vec<u8>,
+}
+
+pub(super) struct MultiFrameLocal {
+    masks: FxHashMap<i64, u64>,
+    builders: Vec<BlockBuilder>,
+    counts: Vec<usize>,
+}
+
+impl MultiFrameLocal {
+    pub(super) fn new(regions: usize) -> Self {
+        Self {
+            masks: FxHashMap::default(),
+            builders: (0..regions).map(|_| BlockBuilder::new()).collect(),
+            counts: vec![0; regions],
+        }
+    }
+}
+
+pub(super) struct Budget {
     work: usize,
     bytes: usize,
 }
 
 impl Budget {
-    fn reserve(&mut self, work: usize) -> bool {
-        if self.work < work || self.bytes < EXTRACT_NODE_FRAME_RESERVATION {
+    pub(super) fn new(limits: Limits) -> Self {
+        Self {
+            work: limits.work,
+            bytes: limits.bytes,
+        }
+    }
+
+    pub(super) fn reserve(&mut self, work: usize, bytes: usize) -> bool {
+        if self.work < work || self.bytes < bytes {
             return false;
         }
         self.work -= work;
-        self.bytes -= EXTRACT_NODE_FRAME_RESERVATION;
+        self.bytes -= bytes;
         true
     }
 
-    fn finish(&mut self, frame: Option<&NodeFrame>) {
+    pub(super) fn finish(&mut self, reserved: usize, retained: usize) {
         // A frame stays charged while the worker sends it, while it is
         // queued, and after the consumer receives it. Work is cumulative.
-        self.bytes += EXTRACT_NODE_FRAME_RESERVATION - frame.map_or(0, |f| f.bytes.capacity());
+        self.bytes += reserved - retained;
     }
+}
+
+/// Prepare the entire blob's spatial output with one selective walk. The
+/// caller admits at most 64 regions and later checks isolation and completion.
+pub(super) fn speculate_multi(
+    block: &SelectionBlock,
+    hits: &[Vec<i64>],
+    admit: Option<&[u64]>,
+    options: &Options<'_>,
+    budget: &Mutex<Budget>,
+    local: &mut MultiFrameLocal,
+    metrics: &WriterMetrics,
+) -> Option<Vec<RegionNodeFrame>> {
+    let hit_limit = options.limits.hits.min(DEFAULT_ELEMENT_CAP.get());
+    let mut active = 0u64;
+    let mut work = block
+        .payload()
+        .len()
+        .div_ceil(EXTRACT_NODE_FRAME_SCAN_QUANTUM);
+    for (region, ids) in hits.iter().enumerate() {
+        if !ids.is_empty() && admits(admit, region) {
+            if ids.len() > hit_limit {
+                return None;
+            }
+            active |= 1u64 << region;
+            work += ids.len();
+        }
+    }
+    if active == 0 {
+        return None;
+    }
+    let reserved = active.count_ones() as usize * EXTRACT_NODE_FRAME_RESERVATION;
+    let lock = || {
+        budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if !lock().reserve(work, reserved) {
+        return None;
+    }
+
+    let active = std::slice::from_ref(&active);
+    let frames = frame_multi_nodes(block, hits, active, options, local, metrics);
+    // Like the single-region attempt, an error belongs to the ordinary
+    // write pass. A failed builder must not poison the next attempt.
+    for i in regions_of(active) {
+        let builder = &mut local.builders[i];
+        if frames.is_err() {
+            *builder = BlockBuilder::new();
+        } else if !builder.is_empty() {
+            builder.abandon_block();
+        }
+    }
+    let frames = frames.ok().flatten();
+    let retained = frames.iter().flatten().map(|f| f.bytes.capacity()).sum();
+    lock().finish(reserved, retained);
+    frames
+}
+
+fn frame_multi_nodes(
+    block: &SelectionBlock,
+    hits: &[Vec<i64>],
+    active: &[u64],
+    options: &Options<'_>,
+    local: &mut MultiFrameLocal,
+    metrics: &WriterMetrics,
+) -> Result<Option<Vec<RegionNodeFrame>>> {
+    let MultiFrameLocal {
+        masks,
+        builders,
+        counts,
+    } = local;
+    masks.clear();
+    counts.fill(0);
+    for i in regions_of(active) {
+        for &id in &hits[i] {
+            *masks.entry(id).or_default() |= 1u64 << i;
+        }
+    }
+    let mut fits = true;
+    block.visit_retained(
+        |kind, id| kind == ElementKind::Node && masks.contains_key(&id),
+        |element| {
+            if !fits {
+                return Ok(());
+            }
+            let id = match &element {
+                Element::DenseNode(node) => node.id(),
+                Element::Node(node) => node.id(),
+                _ => return Err(crate::Error::internal("extract: expected a selected node")),
+            };
+            for i in regions_of(&[masks[&id]]) {
+                let builder = &mut builders[i];
+                // A selected ID can have another version outside this region.
+                // Leave those extra occurrences to the ordinary write pass.
+                if counts[i] == hits[i].len() || !builder.can_add_node() {
+                    fits = false;
+                    break;
+                }
+                match &element {
+                    Element::DenseNode(node) => add_dense_node(builder, node, options.clean)?,
+                    Element::Node(node) => add_plain_node(builder, node, options.clean)?,
+                    _ => return Err(crate::Error::internal("extract: expected a selected node")),
+                }
+                counts[i] += 1;
+                if builder.content_len() > EXTRACT_NODE_FRAME_RESERVATION {
+                    fits = false;
+                    break;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if !fits {
+        return Ok(None);
+    }
+    let mut framed = Vec::new();
+    for i in regions_of(active) {
+        let Some(bytes) = frame_builder(&mut builders[i], &options.compression, metrics)? else {
+            return Ok(None);
+        };
+        framed.push(RegionNodeFrame {
+            region: i,
+            nodes: counts[i] as u64,
+            bytes,
+        });
+    }
+    Ok(Some(framed))
 }
 
 /// Collect the region's IDs and, on the indexed single-region route, retain
@@ -105,12 +263,7 @@ pub(super) fn classify_nodes(
             })
             .collect();
     }
-    let budget = options.as_ref().map(|o| {
-        Mutex::new(Budget {
-            work: o.limits.work,
-            bytes: o.limits.bytes,
-        })
-    });
+    let budget = options.as_ref().map(|o| Mutex::new(Budget::new(o.limits)));
     let mut frames = RetainedFrames::default();
     let metrics = &host.invocation.metrics().writer;
     parallel_project_phase(
@@ -162,6 +315,13 @@ pub(super) fn classify_nodes(
     }))
 }
 
+pub(super) fn dense_extent(columns: &DenseNodeColumns) -> Extent {
+    columns.ids.split_first().map(|(&first, rest)| {
+        rest.iter()
+            .fold((first, first), |(lo, hi), &id| (lo.min(id), hi.max(id)))
+    })
+}
+
 fn node_hits<const OBSERVE: bool>(
     block: &ClassificationBlock<'_>,
     columns: &mut DenseNodeColumns,
@@ -197,10 +357,7 @@ fn node_hits<const OBSERVE: bool>(
     );
     if OBSERVE {
         // Reduce the decoded ID column with no element or metadata walk.
-        extent = columns.ids.split_first().map(|(&first, rest)| {
-            rest.iter()
-                .fold((first, first), |(lo, hi), &id| (lo.min(id), hi.max(id)))
-        });
+        extent = dense_extent(columns);
     }
     // The columns exclude plain Node messages.
     for node in block.plain_nodes() {
@@ -239,7 +396,7 @@ fn speculate(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    if !lock().reserve(work) {
+    if !lock().reserve(work, EXTRACT_NODE_FRAME_RESERVATION) {
         return None;
     }
 
@@ -259,7 +416,10 @@ fn speculate(
         nodes,
         bytes,
     });
-    lock().finish(frame.as_ref());
+    lock().finish(
+        EXTRACT_NODE_FRAME_RESERVATION,
+        frame.as_ref().map_or(0, |f| f.bytes.capacity()),
+    );
     frame
 }
 
@@ -306,6 +466,14 @@ fn frame_nodes(
     if !fits {
         return Ok(None);
     }
+    Ok(frame_builder(bb, &options.compression, metrics)?.map(|bytes| (bytes, nodes as u64)))
+}
+
+fn frame_builder(
+    bb: &mut BlockBuilder,
+    compression: &Compression,
+    metrics: &WriterMetrics,
+) -> Result<Option<Vec<u8>>> {
     let framed = bb.lend_encoded(|block| {
         use crate::read::blob_wire::{MAX_BLOB_HEADER_SIZE, MAX_BLOB_MESSAGE_SIZE};
         // Type, indexdata, datasize and tagdata have one-byte tags and at
@@ -321,7 +489,7 @@ fn frame_nodes(
         // never needs the ordinary writer's cuts.
         if block.bytes.len() as u64 > MAX_BLOB_MESSAGE_SIZE
             || header as u64 >= MAX_BLOB_HEADER_SIZE
-            || crate::write::worst_case_body_len(block.bytes.len(), &options.compression)
+            || crate::write::worst_case_body_len(block.bytes.len(), compression)
                 .saturating_add(header)
                 .saturating_add(size_of::<u32>())
                 > EXTRACT_NODE_FRAME_RESERVATION
@@ -330,7 +498,7 @@ fn frame_nodes(
         }
         let bytes = crate::writer::frame_blob_pipelined(
             block.bytes,
-            &options.compression,
+            compression,
             Some(indexdata.as_slice()),
             block.tagdata,
             None,
@@ -341,7 +509,7 @@ fn frame_nodes(
                 "extract: node frame exceeded its reservation",
             ));
         }
-        Ok(Some((bytes, nodes as u64)))
+        Ok(Some(bytes))
     })?;
     Ok(framed.flatten())
 }
@@ -349,7 +517,11 @@ fn frame_nodes(
 /// A sorted sweep detects intersection with any earlier range via the
 /// running maximum end, and with any later range via the next start. The
 /// input includes claimed ranges for node blobs skipped on spatial bounds.
-fn retain_isolated(extents: &[Extent], schedule: &[BlobDesc], frames: &mut RetainedFrames) {
+pub(super) fn retain_isolated<T>(
+    extents: &[Extent],
+    schedule: &[BlobDesc],
+    frames: &mut FxHashMap<u64, T>,
+) {
     if frames.is_empty() {
         return;
     }
@@ -383,13 +555,13 @@ mod tests {
     use crate::block_builder::{MemberData, Metadata, PartialMetadata};
     use crate::commands::HeaderOverrides;
     use crate::host::{Host, Invocation};
-    use crate::output::{Output, Overwrite};
+    use crate::output::{Output, OutputSet, Overwrite};
     use crate::read::input::PinnedInput;
     use crate::write::WriteOptions;
     use crate::write::header_builder::HeaderBuilder;
     use crate::writer::PbfWriter;
 
-    use super::super::{ExtractStrategy, extract, extract_admitted, parse_bbox};
+    use super::super::{ExtractStrategy, extract, extract_admitted, extract_multi, parse_bbox};
     use super::*;
 
     const OUTSIDE: i32 = 20_000_000;
@@ -397,7 +569,7 @@ mod tests {
     const LARGE: &str = "-5,-5,5,5";
 
     #[derive(Default)]
-    struct Counters(Mutex<[i64; 3]>);
+    struct Counters(Mutex<[i64; 5]>);
 
     impl crate::debug::InstrumentSink for Counters {
         fn marker(&self, _: &str) {}
@@ -407,6 +579,8 @@ mod tests {
                 "extract_node_frames_encoded" => 0,
                 "extract_node_frames_admitted" => 1,
                 "extract_node_frames_reused" => 2,
+                "multi_extract_node_frames_encoded_blobs" => 3,
+                "multi_extract_node_frames_reused_blobs" => 4,
                 _ => return,
             };
             self.0.lock().expect("counter lock")[slot] = value;
@@ -551,8 +725,12 @@ mod tests {
             stats.ways_from_relations,
             stats.relations_written,
         ];
-        let frames = *counters.0.lock().expect("counter lock");
-        (std::fs::read(output).expect("output bytes"), counts, frames)
+        let [encoded, admitted, reused, ..] = *counters.0.lock().expect("counter lock");
+        (
+            std::fs::read(output).expect("output bytes"),
+            counts,
+            [encoded, admitted, reused],
+        )
     }
 
     fn parity(input: &Path, bbox: &str, route: Route, expected: [[i64; 3]; 2]) {
@@ -702,5 +880,65 @@ mod tests {
         let input = dir.path().join("input.pbf");
         fixture(&input, &[&[(1, 0)], &[(2, 0)]], &[], &[], false);
         parity(&input, SMALL, Route::Public, [[0, 0, 0]; 2]);
+    }
+
+    #[test]
+    fn multi_extract_reuses_all_destinations_only_without_completion() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        fixture(
+            &input,
+            &[
+                &[(1, 0), (2, OUTSIDE)],
+                &[(20_000, OUTSIDE)],
+                &[(30_000, 0)],
+            ],
+            &[&[1, 20_000]],
+            &[],
+            true,
+        );
+        let bboxes = [SMALL, LARGE];
+        let regions = bboxes.map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
+        let clean = CleanAttrs {
+            uid: true,
+            user: true,
+            ..CleanAttrs::default()
+        };
+        for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
+            let counters = Arc::new(Counters::default());
+            let owner = Host {
+                invocation: Invocation::with_sink(Arc::clone(&counters) as _),
+                ..Host::for_tests()
+            };
+            let paths = [0, 1].map(|i| dir.path().join(format!("multi-{strategy:?}-{i}.pbf")));
+            let outputs = OutputSet::files(&paths, Overwrite::Refuse, &owner.diagnostics)
+                .expect("stage outputs");
+            let stats = extract_multi(
+                input.as_path(),
+                &regions,
+                outputs,
+                strategy,
+                true,
+                &clean,
+                &WriteOptions::default(),
+                &HeaderOverrides::default(),
+                &owner,
+            )
+            .expect("multi-extract");
+            let [.., encoded, reused] = *counters.0.lock().expect("counter lock");
+            assert_eq!((encoded, reused), (3, 2));
+            assert_eq!(stats[0].nodes_from_ways, 1);
+            assert_eq!(stats[1].nodes_from_ways, 0);
+            for (i, (path, bbox)) in paths.iter().zip(bboxes).enumerate() {
+                let (baseline, _, _) = run(
+                    &input,
+                    &dir.path().join(format!("single-{strategy:?}-{i}.pbf")),
+                    bbox,
+                    strategy,
+                    Route::NoFrames,
+                );
+                assert!(std::fs::read(path).expect("multi output") == baseline);
+            }
+        }
     }
 }

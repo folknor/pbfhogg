@@ -404,6 +404,12 @@ budget; below either threshold it falls back to the linear per-region scan.
 Output is identical either way - the grid only narrows which regions get
 tested per node.
 
+Fully indexed complete-ways and smart plans with up to 64 bounding boxes
+can retain a node blob's spatial output frames during classification.
+All destinations share one work and frame-byte budget. The writer reuses
+the frames in blob order when the observed ID extent is isolated and
+completion membership cannot contain an ID in that extent for any region.
+
 ### tags-filter
 
 Tag expression matching with dependency expansion. The default route

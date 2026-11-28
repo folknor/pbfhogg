@@ -148,6 +148,10 @@ fn create_batch_blocks(invocation: &crate::host::Invocation) -> NonZeroUsize {
 /// encoded on the calling thread into `bb`. `invocation` is checked before
 /// each batch or block.
 ///
+/// Daily Germany and planet applies with locations emitted zero gap
+/// creates and spent under 0.4% of wall in transition and trailing
+/// creates combined. The executor already handles the long batches.
+///
 /// The first failure in block order, an encoding's or a write's, is
 /// returned after every block before it has been written; nothing after it
 /// is written. Inside a parallel batch that holds whatever order the blocks

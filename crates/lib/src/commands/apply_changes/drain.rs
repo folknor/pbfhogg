@@ -537,6 +537,10 @@ impl<'a> DrainState<'a> {
 /// Pending worker-framed output. A frame larger than the byte cap is
 /// submitted alone. Neither cap needs to include the reorder window,
 /// which tracks items still waiting for dispatch.
+///
+/// Workers already compress these frames. On daily Germany and planet
+/// applies with locations, the writer's send and credit waits together
+/// took under 0.7% of wall, leaving little to recover at this handoff.
 #[derive(Default)]
 struct RewriteGroup {
     chunks: Vec<Vec<u8>>,

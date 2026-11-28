@@ -366,9 +366,13 @@ covered in the [apply-changes performance record](../reference/performance/apply
 The remaining locations-path cost is now compression-bound: the profile in
 that record attributes about 70% of CPU to default-level zlib compression.
 
-- Size output blocks by encoded bytes within PBF limits. This requires
-  revisiting the [documented element cap](../docs/cli/commands.md#apply-changes),
-  which was 8000 on HEAD `a01df138` and its working tree measured on bygg.
+- Size packed-source output by encoded bytes if larger blocks measurably
+  reduce codec time or output bytes. Germany at `4da96e8f` on bygg had
+  almost one framing call per rewritten source blob, versus roughly 33 on
+  the planet run. Non-compression framing was 0.22% of codec time on both.
+  Changing the [documented element cap](../docs/cli/commands.md#apply-changes)
+  requires covering size limits and overflow recovery across wire rewrites,
+  builder fallback and creates. See the [encoded-byte cuts record](../reference/performance/apply-changes.md#encoded-byte-cuts-bygg-2026-11-28-4da96e8f).
 - Dense wire rewrites still scan coordinates for range validation and
   exact bounding boxes.
 - Non-default framing, unindexed input, unsupported wire layouts, and
@@ -387,7 +391,7 @@ reorders again. Examples: single-pass tags-filter (decode + filter + encode ->
 ordered consumer -> writer dispatch -> compress + frame -> ordered writer),
 tags-filter pass 2, ALTW decode-all and both scheduled ALTW output consumers,
 sparse ALTW `passthrough.rs` worker output, renumber's rewrite stage
-(`pool.rs`), apply-changes drain submitting each frame to `PbfWriter`.
+(`pool.rs`).
 `take_owned` gives the builder allocation away (`lend_encoded` is the
 alternative). The stronger kernel already exists in `FramedBlocks`
 (repack worker output, apply-changes worker framing, extract, cat clean)
@@ -398,10 +402,7 @@ returns finished segments or ranges with statistics; multi-blob tasks stream
 pieces keyed by `(input task, piece ordinal)` with an end marker so zero-output
 and one-to-many transforms work; one coordinator advances the frontier and
 assigns offsets; ordering is restored once, when committing bytes. Keep
-asynchronous compression behind genuinely serial encoders. In apply-changes the
-core plans ordered work units, including gap and trailing creates, before
-encoding; workers publish frames under those identities to one coordinator that
-combines ordering, copy-range coalescing and offset assignment.
+asynchronous compression behind genuinely serial encoders.
 
 Payoff: fewer ownership transfers, less queued uncompressed data, no barrier
 before compression, builder buffers stay with workers. Compression is already
@@ -411,8 +412,7 @@ where ordered consumers mediate much encoded output.
 Risks: load imbalance at expensive levels; large expansions; deadlock if
 workers block holding resources others need; admission must bound bytes;
 moving blocking writer calls inside each encode closure is an incomplete
-rewrite; apply-changes window solves real shutdown and progress problems that
-the replacement must keep.
+rewrite.
 
 Kind: high-conviction (pipeline, output); medium-value (altw-sparse, sort).
 
@@ -991,32 +991,6 @@ The prototype fixed its own intersection bug caused by sorting requests
 zero first, negatives by magnitude, then positives, while blob ranges use
 numeric order. The ordinal join and whole-way refresh redesign remain open.
 See the [apply-changes performance record](../reference/performance/apply-changes.md).
-
-## PERF-035 - apply-changes way work waits for node output to drain
-
-Reported by: apply-locations, apply-core.
-
-Mechanism: the scanner stops at the first non-node descriptor until the drain
-has processed every earlier node item and merged coordinate maps; workers
-publish coordinates before sending node output, so output backpressure delays
-way decompression and refresh discovery. Output then passes workers retaining a
-source blob's frames, drain reordering and gap creates, per-frame `PbfWriter`
-submission, the writer's sequencing, and the backend's offsets. Creates are
-synchronous batches inside the drain's type-transition logic
-(`stream_output.rs`).
-
-Redesign: replace the global node-to-way barrier with task dependencies -
-created and modified ways wait for their coordinate slots, surviving-way refresh
-needs only the OSC probe, relations need no coordinates; coordinate publication
-follows extraction, not output submission; create encoding becomes scheduled
-work; one output coordinator (PERF-009).
-
-Payoff: better overlap, smaller completion units, less retained output.
-
-Risks: deadlock-free admission, cancellation, failure propagation, exact create
-placement.
-
-Kind: coherent topology rewrite.
 
 ## PERF-037 - merge-changes --simplify holds a 64-byte descriptor per change
 

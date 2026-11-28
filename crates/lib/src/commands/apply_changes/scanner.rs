@@ -520,6 +520,10 @@ fn poll_barrier(
 /// drain has returned an error (the missing-node refusal at the barrier, a
 /// producer failure, a cancellation), so the walk stops with an error of
 /// its own, which `merge` ranks below the drain's.
+///
+/// Daily Germany and planet applies with locations spent under 0.13% of
+/// wall here, including coordinate publication. Earlier refresh-only
+/// dispatch has little wait to recover at this boundary.
 fn wait_for_barrier(
     rx: &mpsc::Receiver<()>,
     #[cfg_attr(not(pbfhogg_test_hooks), allow(unused_variables))] at_eof: bool,

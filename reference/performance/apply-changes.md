@@ -50,7 +50,7 @@ apply-changes wire-rewrite sub-steps and the block validator.
 
 | Function or work | Core-seconds | Detail |
 |---|---:|---|
-| `frame_blob_into` | 3,256 | zlib output compression at the default level; 1,444,501 frames |
+| `frame_blob_into` | 3,256 | zlib output compression at the default level across 1,444,501 calls |
 | `decompress_blob_raw` | 452 | |
 | `Dense::write_run` | 362 | Dense run copy |
 | `validate_block` | 195 | Includes `validate_groups` (182) and `validate_stringtable_utf8` (12) |
@@ -60,15 +60,97 @@ apply-changes wire-rewrite sub-steps and the block validator.
 | Payload assembly | 14 | |
 | String slot table and tagdata | <30 | Combined |
 
-The rewritten output was 138.8 GB across 1,444,501 frames from 43,834
-rewritten source blobs. With the documented 8,000-element cap, a source
-blob of about 230,000 elements becomes about 30 output frames.
+The rewritten output was 138.8 GB from 43,834 source blobs. With the
+documented 8,000-element cap, a source blob of about 230,000 elements
+becomes about 30 output frames.
 
 After PERF-008 steps 1 and 2, apply-changes with locations is
 compression-bound: default-level zlib accounts for about 70% of CPU, while
 validation and the remaining decode each take only a few percent of wall
 time. Further editor work has little left to take. The default codec and
 level are a fixed decision, not a tuning knob, so the residue stands.
+
+### Encoded-byte cuts (bygg, 2026-11-28, `4da96e8f`)
+
+```sh
+brokkr sidecar d7552e29 --counters --grep writer
+brokkr bench --iterations 1 --hotpath apply-diff --dataset germany --variant altw-keep-untagged --osc 4705 --locations-on-ways yes
+brokkr results 3bb1ff92
+brokkr sidecar 3bb1ff92 --human
+brokkr sidecar 3bb1ff92 --counters --grep writer
+brokkr sidecar 3bb1ff92 --counters --grep frame
+brokkr sidecar 3bb1ff92 --counters --grep merge_streaming
+brokkr sidecar 3bb1ff92 --counters --grep merge_drain
+brokkr results d7552e29
+```
+
+| Run | Wall | Rewritten source blobs | Framing calls | Output frame size p50 / p95 / p99 (bytes) | Compression / framing (worker-s) |
+|---|---:|---:|---:|---:|---:|
+| Germany `3bb1ff92`, `4da96e8f` | 6.849 s | 11,936 | 11,961 | 48,242 / 541,711 / 752,227 | 73.15 / 0.163 |
+| Planet `d7552e29`, working tree on `8d1019fe` | 183.589 s | 43,834 | 1,444,501 | 46,453 / 582,236 / 1,037,531 | 3,248.58 / 6.992 |
+
+Framing calls are from `frame_blob_into` and include standalone creates
+and the header. Size percentiles cover all emitted data frames, including
+passthrough. The Germany drain counted 11,948 rewritten frames, a net
+excess of 12 over the number of source rewrites. The other 13 calls framed
+12 standalone creates and the header. Planet makes roughly 33 calls per
+rewritten source blob. Germany spent 5.93 s across the two longest
+streaming segments at about 27 average cores, with another 0.55 s in
+writer finalization. Zlib took 73.15 of 73.32 worker-s in
+`frame_blob_into`. All non-compression framing was 0.22% of compression
+time on both datasets.
+
+Defer encoded-byte sizing for packed source blobs. Removing framing work
+has little payoff. The Germany run has almost no net frame multiplication
+to use as a proxy for the planet workload. Any larger-block arm needs a
+measured reduction in codec time or output bytes on packed sources, a
+decision on the documented 8,000-element cut, and size-limit and overflow
+recovery coverage across wire rewrites, builder fallback and creates.
+
+### Node boundary, creates and frame handoff (bygg, 2026-11-28)
+
+```sh
+brokkr sidecar 665b630c --durations --human
+brokkr sidecar 665b630c --stalls
+brokkr sidecar 665b630c --counters --grep merge_drain
+brokkr sidecar 665b630c --human
+brokkr sidecar 3bb1ff92 --durations --human
+brokkr sidecar 3bb1ff92 --stalls
+brokkr sidecar 3bb1ff92 --counters --grep merge_drain
+```
+
+Both runs are indexed `altw-keep-untagged` with `--locations-on-ways`.
+The Germany cell is the hotpath run from the encoded-byte probe above.
+Both sidecars already have the boundary, create and writer-credit data.
+
+| Measure | Planet `665b630c`, working tree on `a01df138`, OSC 4913 | Germany `3bb1ff92`, `4da96e8f`, OSC 4705 |
+|---|---:|---:|
+| Child wall | 185.539 s | 6.848 s |
+| `MERGE_SCANNER_BARRIER_WAIT` | 226 ms | about 5 ms |
+| `MERGE_DRAIN_BARRIER` (inside scanner wait) | 52 ms | about 2 ms |
+| Gap / transition / trailing creates (IDs) | 0 / 2,457,092 / 3,287 | 0 / 78,210 / 64 |
+| Transition + trailing create spans | about 151 ms | about 24 ms |
+| Writer permit + window + pipeline send waits | 767 ms | 45.8 ms |
+| Writer receive wait | 179.54 s | 5.99 s |
+| Scanner sequence-window wait | 0 | 0 |
+
+The full scanner wait is under 0.13% of wall and already includes the
+required coordinate merge, missing-node check and publication. At most
+174 ms on planet and about 3 ms on Germany preceded the drain barrier.
+The 25.4 average cores in that planet segment show continuing node work.
+That interval is an upper bound on output-induced delay before
+publication, since it also includes remaining producer work.
+
+Close earlier refresh-only dispatch at this boundary, standalone create
+scheduling and collapsing the apply frame handoff. Transition and
+trailing creates combined were below 0.4% of wall. Multi-block create
+runs already encode and frame on the executor. Rewrites already reach
+the drain compressed and go to the writer as raw frames or grouped
+chunks. Send and credit waits were below 0.7% of wall on both cells.
+The writer receive counter spent 97% of planet and 88% of Germany wall
+waiting for input. The planet drain's 55.16 s reorder-gap wait likewise
+measures receives with no later work buffered. Its scanner's sequence
+window never stalled.
 
 ## Weekly OSC catch-up (bygg, `ebffbee6-dirty`)
 

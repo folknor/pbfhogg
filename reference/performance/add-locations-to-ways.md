@@ -1,5 +1,51 @@
 # Add Locations To Ways
 
+### Ordered passthrough with untagged nodes kept (bygg, 2026-11-29, `e08d4f00`)
+
+```sh
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type external --keep-untagged-nodes yes
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type sparse --keep-untagged-nodes yes
+```
+
+| Run | Wall | Stage 2 or sparse node pass | External streaming or sparse way pass |
+|---|---:|---:|---:|
+| `7f3dddba`, external clean | 13.858 s | 7.681 s | 5.187 s |
+| `b7353670`, external probe | 13.244 s | 7.060 s | 5.120 s |
+| `c3e7b787`, sparse with inactive external probes | 6.784 s | 0.937 s | 5.672 s |
+
+All three retained 53,654 node frames and 111 relation frames totaling
+2,759,220,406 bytes. They decoded 8,696 way blobs and reported
+7,507,933,640 output bytes. Most of the wall difference between the
+external cells came from stage 2.
+
+The external probe summed durations at nanosecond resolution, separating
+consumer allocation and pread from writer submission. Allocation and
+pread took 307 ms across all unchanged frames, including 65 ms of
+requests for zeroed buffers. The existing
+`s4_passthrough_pread_ms` sums per-frame whole milliseconds. It reported
+0 and 1 ms on these two cells.
+
+The external node prefix took 418 ms including 292 ms for read
+and allocation and 119 ms for submission. The first way worker finished
+its result 22 ms into the prefix. Stage 3 continued producing until 4.39 s
+into the 5.12 s streaming span. The relation suffix took 15 ms and the
+final writer flush took 494 ms. Way output compression took 134
+summed worker-seconds and writer permit waits totaled 4.11 s across
+the output pass.
+
+The sparse node workers already pass their original node frame to the
+writer after validating its decoded coordinates for the store. The
+ordered consumer separately read only the 111 relation frames, about
+93 MB in 17 ms. The passthrough byte and blob counters include the
+node frames handed over by the workers.
+
+Verdict: close local removal of ordered passthrough reads on this
+workload. Even eliminating the external allocation and read time would
+recover at most 2.3% of command wall directly. The corresponding
+sparse time was 0.25%. A separate range-backed design would need an
+input where the unchanged-frame transport materially bounds the wall.
+The diagnostic probes were removed.
+
 ### External stage 2 coordinate table (bygg, baseline `b25180b3`)
 
 The external join lands a coordinate table populated by the node callback.

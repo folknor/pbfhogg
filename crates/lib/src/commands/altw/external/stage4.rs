@@ -207,6 +207,11 @@ struct S4Consumer<'a> {
 impl S4Consumer<'_> {
     /// pread the passthrough frame at schedule position `position` and write
     /// it verbatim.
+    ///
+    /// In the indexed Germany keep-untagged run, allocation and these reads
+    /// took 307 ms, about 2.3% of wall. The legacy millisecond counter
+    /// truncates each frame's time before adding it. See
+    /// reference/performance/add-locations-to-ways.md.
     fn passthrough(&mut self, position: usize) -> Result<()> {
         use std::os::unix::fs::FileExt as _;
         #[cfg(pbfhogg_test_hooks)]

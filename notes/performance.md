@@ -73,12 +73,14 @@ Mechanism: range copy exists (`PbfWriter::write_raw_copy`, blob merge
 complete frames and hands buffers to the writer; type-filtered cat skips
 rejected bodies and buffers kept frames; header-only degrade still reads
 every payload, including for seekable sources; explicit `cat --reindex` uses
-`reframe_with` to copy the unchanged body under the edited header; both ALTW
-output routes (`Pass2Consumer::passthrough`, stage 4) read unchanged frames
-synchronously on the ordered consumer thread; blob-merge `write_frame` builds
-an owned reframed buffer then submits via `write_raw(&reframed)`, which copies
-it. A coalesced range is one operation on a parallel-writer worker. For
-apply-changes, splitting remains open for sparse updates that leave a long
+`reframe_with` to copy the unchanged body under the edited header.
+External ALTW reads unchanged frames on the ordered consumer. Sparse ALTW
+can read interleaved kept node frames again on unsorted input. On sorted
+input the node pass forwards the original frame from the coordinate scan. Blob merge's
+`write_frame` builds an owned reframed buffer and submits via
+`write_raw(&reframed)`, which copies it. A coalesced range is one operation
+on a parallel-writer worker. For apply-changes, splitting remains open for
+sparse updates that leave a long
 untouched run and have a measured copy skew on the critical path. The io_uring
 `CopyRange` (`UringSink::copy_range`) reads into userspace on its single
 writer thread although `supports_copy_range()` includes io_uring.
@@ -99,8 +101,9 @@ sequential body read. The local trial that filled the final frame directly is
 saved in `stashed-perf-003-degrade-read-into-frame.patch`.
 
 Payoff: removes frame allocation, userspace payload reads, synchronous reads on
-ordered consumers and transport of unchanged bytes through result queues; ALTW
-already knows unchanged frame offsets.
+ordered consumers and transport of unchanged bytes through result queues. An
+ALTW range-backed design needs a workload where unchanged-frame transport is
+material to wall.
 
 Risks: preserving framing and truncation checks; source lifetime until
 completion; backends without kernel copy; preserving which frames and header

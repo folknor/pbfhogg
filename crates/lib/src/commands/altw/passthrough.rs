@@ -929,6 +929,11 @@ struct Pass2Consumer<'a> {
 impl Pass2Consumer<'_> {
     /// pread the passthrough frame at schedule position `position` and write
     /// it verbatim.
+    ///
+    /// The sorted keep-untagged node prefix is forwarded by `node_task` from
+    /// its coordinate scan. In indexed Germany, this ordered reader only
+    /// read the 111 relation frames, taking 17 ms. See
+    /// reference/performance/add-locations-to-ways.md.
     fn passthrough(&mut self, position: usize) -> Result<()> {
         self.cancel.check()?;
         let desc = &self.schedule[position];

@@ -31,15 +31,16 @@ apply-locations, merge (merge-changes, blob merge and diff), sort (sort and
 renumber), copy (copy-shaped commands and ID lookups), tags (tag selection),
 spatial (extract and export), geocode.
 
-## PERF-001 - Per-frame blob allocation and single outstanding read
+## PERF-001 - Single outstanding direct read and owned input extents
 
 Reported by: framing.
 
-Mechanism: `BlobReader::next_frame` allocates a fresh `Vec` per body;
-`Frames::next_raw` allocates a full frame and copies prefix and header in;
-buffered input copies into those allocations; `DirectReader::fill_with` issues
-one synchronous 256 KiB read and `append_with` copies it out before the next
-read, so O_DIRECT has one outstanding request regardless of decode workers.
+Measured on bygg at `884f0680`, Germany direct index integrity spent
+1.28 s in synchronous 256 KiB reads and 291 ms copying from aligned scratch
+out of 1.667 s wall (`1ddbb6ee`). The clean run averaged 12.6 busy cores
+and result wait was 4.9 ms. The remaining case is a reader with several
+aligned extents in flight that can lend payload bytes to decode.
+[Read measurements](../reference/performance/read-pipeline.md#direct-frame-allocation-and-header-copy-bygg-2026-11-29-884f0680).
 
 Redesign: read contiguous extents into a bounded pool of aligned owned buffers
 with several in flight independently of decode; walk frame boundaries over

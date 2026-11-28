@@ -1,5 +1,52 @@
 # Read Pipeline
 
+## Direct frame allocation and header copy (bygg, 2026-11-29, `884f0680`)
+
+```sh
+brokkr bench --iterations 1 --alloc index-integrity --dataset germany --variant indexed --direct-io yes
+brokkr bench --iterations 1 index-integrity --dataset germany --variant indexed --direct-io yes
+brokkr bench --iterations 1 --hotpath index-integrity --dataset germany --variant indexed --direct-io yes
+brokkr bench --iterations 1 --hotpath file-info --dataset germany --variant indexed --mode extended --direct-io yes
+```
+
+The indexed file is 4,748,739,680 bytes and has 62,461 data frames.
+The allocation profile (`cdb90d6a`, 1.662 s) attributed about 4.4 GiB
+to `Frames::next_raw`, 2.3 GiB to index and tag scanning, and 162.3 MiB
+to decompression. These are cumulative bytes allocated. The clean cell
+(`1b78ec05`, 1.661 s) peaked at 39.4 MiB anonymous memory during the
+check. It averaged 12.6 busy cores (12.4 user and 0.2 kernel) and peaked
+at 32 threads. Ordered result wait was 4.9 ms. The job receive and job
+lock waits totaled 29.2 thread-seconds, corresponding to about 17.6
+threads waiting for issued work on average.
+
+The hotpath cells used temporary probes for each allocation, copy and
+read. The release probe is specific to the index workers.
+
+| Measured operation | Index integrity `1ddbb6ee` | Extended inspect `1b8e575f` |
+|---|---:|---:|
+| Wall | 1.667 s | 1.759 s |
+| Synchronous direct reads (18,116 calls) | 1.28 s | 1.37 s |
+| Copies out of aligned scratch | 291 ms | 296 ms |
+| Compressed frame allocations (62,462 calls) | 14.8 ms | 16.9 ms |
+| Prefix and header copies into final raw frame | 2.2 ms | |
+| Frame buffer releases (summed across index workers) | 19.6 ms | |
+
+Index integrity reads whole raw frames and inflates into worker-local
+scratch. Its compressed-buffer allocations and final header copies
+together cost about 1% of wall on the reader. Adding the parallel frees
+gives 2.2% of wall even if the frees get counted in full. Extended
+inspect exercises `BlobReader::read_frame`, which allocates just the
+body, with a similar allocation cost. The aligned-scratch copies include
+touching the destination pages. The clean index cell counted 65,818
+minor faults across the process, so it gives no separate estimate of
+first-touch savings from keeping those pages resident.
+
+Keep the local frame buffers. The direct reader's synchronous I/O
+occupied about 77% of wall and the scratch copies another 17%. Those
+costs motivate leased, concurrently read extents on the regular-file
+route. A local free list would still copy the payload. All temporary
+probes were removed.
+
 ### Read-side copies, zero fills and fast-path clocks removed (bygg, 2026-11-26, uncommitted against `908626e7`)
 
 Four CPU-only changes measured together: slice-framed decodes (check

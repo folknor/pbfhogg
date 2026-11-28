@@ -702,6 +702,10 @@ impl<S: FrameSource> Frames<S> {
             return Ok(None);
         };
         let blob_offset = header.payload_offset();
+        // In Germany direct index integrity on bygg, this allocation and
+        // the prefix/header copies took about 17 ms out of 1.67 s.
+        // The direct reads and copies out of aligned scratch dominate the
+        // walk. See reference/performance/read-pipeline.md.
         let mut frame_bytes = Vec::with_capacity(blob_offset + header.data_size);
         frame_bytes.extend_from_slice(&(header.header_len as u32).to_be_bytes());
         frame_bytes.extend_from_slice(&self.header_buf);

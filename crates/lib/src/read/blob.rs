@@ -885,6 +885,9 @@ impl<R: Read + Send> BlobReader<R> {
         // (reference/performance/memory.md, "glibc's sliding mmap threshold across
         // commands"). Recycling frames would have to follow the frame's last
         // `Bytes` slice, which a raw payload carries past decompression.
+        // Extended inspect with direct I/O on Germany (bygg) spent 17 ms
+        // making these allocations and 1.37 s in synchronous reads.
+        // See reference/performance/read-pipeline.md.
         let frame_len = header.payload_offset() + header.data_size;
         let mut blob_data = Vec::with_capacity(header.data_size);
         self.frames.read_payload(&mut blob_data)?;

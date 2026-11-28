@@ -241,6 +241,11 @@ impl DirectReader {
     /// [`read_aligned`] does. A transfer that adds nothing past `file_pos` is
     /// the end of the file (a file that shrank after open reads as one that
     /// ends there).
+    ///
+    /// In Germany direct index integrity on bygg, these synchronous reads
+    /// occupied 1.28 s of a 1.67 s run. Keeping more than one read in flight
+    /// would need independently owned buffers for the extents that supply
+    /// the frames. See reference/performance/read-pipeline.md.
     fn fill_with<P>(&mut self, pread: &mut P) -> io::Result<usize>
     where
         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,

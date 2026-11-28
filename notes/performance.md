@@ -1148,17 +1148,20 @@ omitted tunables `RENUMBER_REF_BATCH = 32`,
 `RENUMBER_INTERLEAVED_RANKS = false` (the bool switch), and
 `RENUMBER_LOOKUP_SAMPLE_STRIDE = 1024`.
 
-## PERF-053 - Geocode admin lookup reconstructs polygons per query
+## PERF-053 - Geocode admin boundary lookup still scans whole rings
 
 Reported by: geocode.
 
-A containment test on a boundary (unflagged) entry still allocates and
-rebuilds all of the polygon's rings from mmap coordinates (plus an unwrapped
-copy at the antimeridian) and scans every vertex. A prepared per-cell edge
-index would use the existing crossing expression on the edges of each polygon
-that cross the cell. The query's ray also crosses edges outside the cell, so
-each cell entry would carry a base parity per ring and per longitude retry.
-This would change the index format.
+The borrowed ring traversal on `7f1c5c59` and its working tree on bygg cut
+Germany indexed query latency by about 26%. Ordinary rings are tested
+straight from the mapped coordinates. Unflagged entries still walk whole
+rings, and antimeridian rings use the existing unwrap and retry path.
+[Germany measurements](../reference/performance/geocode.md#admin-containment-reads-stored-rings-directly-bygg-2026-11-28-against-7f1c5c59).
+
+Defer the prepared per-cell edge format until a boundary-heavy workload
+prices the remaining scan. An entry would use the crossing expression on
+edges that cross the cell and carry base parity for the crossings outside
+it, per ring and longitude retry. This changes the index format.
 
 Risks: holes, even-odd self-intersections, implicit closing edges, antimeridian
 retries, simplification, stored f32 area, polygon-index ties, and the cover

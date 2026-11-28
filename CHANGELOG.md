@@ -663,6 +663,11 @@
 
 ### Changed
 
+- **Reverse geocode queries take about 26 % less time.** Admin boundary
+  containment reads polygon rings straight from the mapped index instead
+  of rebuilding them per query. On a Germany index, queries went from
+  about 18.5 to 13.7 microseconds. Answers are unchanged.
+
 - **`degrade --unsort` takes about 59 % less time on Germany PBFs.** After
   the adjacent swap is settled, output blocks are encoded in parallel
   instead of by one central builder. Output is unchanged.

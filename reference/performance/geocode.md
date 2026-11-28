@@ -801,6 +801,61 @@ chased; that is no evidence the old sink let work be eliminated, only that
 it is no longer possible. The variant's first timed round ran slower in
 both pairs and the bases' did not; the best round is the figure compared.
 
+### Admin containment reads stored rings directly (bygg, 2026-11-28, against `7f1c5c59`)
+
+Germany indexed, bbox `5.9,47.3,15.0,55.0`, 100,000 points, three timed
+rounds after one warm-up round:
+
+```sh
+brokkr bench --iterations 1 --hotpath geocode-query --dataset germany --variant indexed --bbox 5.9,47.3,15.0,55.0 --queries 100000 --rounds 3
+brokkr bench --iterations 1 --alloc geocode-query --dataset germany --variant indexed --bbox 5.9,47.3,15.0,55.0 --queries 100000 --rounds 3
+```
+
+Hotpath `09ad910d` averaged 18.52 us inside `Reader::query`, with 10.71 us
+in ranked admin lookup (58%). Its measured child took 8.382 s, including
+1.853 s of warm-up and 5.560 s for the timed rounds. The best round was
+18.43 us/query. The timed rounds used one core and had no device reads.
+
+Allocation run `f8fc5b04` added temporary scopes to the unflagged
+containment test and ring parsing. Across 400,000 queries it made
+5,734,096 containment tests (14.3 per query). Containment took 5.08 s
+of 8.59 s in `Reader::query`. Ring parsing accounted for 2.79 s inside
+containment and 105.5 GB of cumulative allocation traffic across the run.
+The allocation instrumentation also timed individual ring calls, so the
+keep decision uses uninstrumented timing. The temporary scopes were removed.
+
+The reader now converts and tests ordinary rings directly from the mapped
+coordinate records, with the same crossing calculation, closing edge and
+hole checks. A ring crossing the antimeridian uses the existing unwrap
+and retry predicate. Both ranked and raw candidate lookup use this path.
+
+Two interleaved clean pairs, A at `7f1c5c59` and B the working tree on it:
+
+```sh
+brokkr bench --iterations 1 --commit HEAD geocode-query --dataset germany --variant indexed --bbox 5.9,47.3,15.0,55.0 --queries 100000 --rounds 3
+brokkr bench --iterations 1 geocode-query --dataset germany --variant indexed --bbox 5.9,47.3,15.0,55.0 --queries 100000 --rounds 3
+```
+
+| Run | Best us/query | Timed rounds | Warm-up | Index open | Measured child |
+|---|---:|---:|---:|---:|---:|
+| A1 `341b6837` | 18.39 | 5.533 s | 1.843 s | 925 ms | 8.310 s |
+| B1 `64cd6aa9` | 13.66 | 4.142 s | 1.390 s | 938 ms | 6.480 s |
+| A2 `dfd8cc46` | 18.70 | 5.625 s | 1.891 s | 941 ms | 8.468 s |
+| B2 `5154422e` | 13.74 | 4.123 s | 1.382 s | 950 ms | 6.464 s |
+
+Verdict: keep. Best timed latency fell by 25.7% and 26.5%. Warm-up and the
+timed rounds account for the measured-child wall reduction. The second
+pair's timed rounds ran on one core with no device reads, with sampled
+anonymous peaks of 2,200 and 1,840 KiB. The allocation profile measures
+cumulative traffic across all queries.
+
+`brokkr check` passed with new parity tests for holes, short rings, even-odd
+self-intersections, implicit closing edges and antimeridian retries.
+`brokkr run --with pbfhogg pbfhogg-verify -- geocode --dataset denmark
+--variant indexed` passed, with 1,727 oracle queries. A prepared per-cell
+edge format needs its own boundary-heavy workload to price the remaining
+whole-ring scans.
+
 ### Segment projection framed by the integer longitude delta (bygg, 2026-11-24, variant uncommitted against `7f2024af`)
 
 The reader frames each street and interpolation segment from the integer

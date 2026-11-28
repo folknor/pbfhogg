@@ -19,6 +19,7 @@ use super::format::{
     HEADER_SIZE, Header, InterpPrefix, InterpWay, InterpolationType, NodeCoord, ParentKind, Record,
     Records, RunError, SegmentRef, StreetWay, Table,
 };
+use crate::coord_fmt::e7_to_deg;
 use crate::geo;
 use crate::tunables::{
     GEOCODE_CELL_BOUND_SLACK_RAD, GEOCODE_PRESENCE_CELL_RADII, GEOCODE_WALK_INLINE_CELLS,
@@ -2317,15 +2318,7 @@ impl Reader {
             return false;
         };
 
-        // Parse vertices into rings separated by sentinel
-        let rings = format::parse_rings(vertices.iter());
-        if rings.is_empty() {
-            return false;
-        }
-
-        let exterior = &rings[0];
-        let holes: Vec<&[(f64, f64)]> = rings[1..].iter().map(Vec::as_slice).collect();
-        geo::point_in_polygon(ctx.lon, ctx.lat, exterior, &holes)
+        admin_rings_contain(ctx.lon, ctx.lat, vertices)
     }
 
     // -- Entry dereference ---------------------------------------------------
@@ -2731,6 +2724,64 @@ fn nonzero_string(reader: &Reader, offset: u32) -> Option<&str> {
     }
 }
 
+/// Test the stored rings directly. The first ring with at least three
+/// vertices is the exterior, as in `parse_rings`. Each later ring is a hole.
+fn admin_rings_contain(lon: f64, lat: f64, vertices: Table<'_, NodeCoord>) -> bool {
+    let degrees = |v: NodeCoord| {
+        (
+            e7_to_deg(f64::from(v.lon_e7)),
+            e7_to_deg(f64::from(v.lat_e7)),
+        )
+    };
+    let mut coords = vertices.iter();
+    let mut has_exterior = false;
+    while let Some(first) = coords.find(|v| *v != format::RING_SENTINEL) {
+        let first = degrees(first);
+        let mut previous = first;
+        let mut inside = false;
+        let mut count = 1;
+        for v in coords.by_ref().take_while(|v| *v != format::RING_SENTINEL) {
+            let current = degrees(v);
+            if (current.0 - previous.0).abs() > 180.0 {
+                return admin_rings_contain_across_antimeridian(lon, lat, vertices);
+            }
+            inside ^= geo::ray_crosses_ring_edge(lon, lat, current, previous);
+            previous = current;
+            count += 1;
+        }
+        if count < 3 {
+            continue;
+        }
+        // Use the same implicit closing edge as the owned ring predicate.
+        if (first.0 - previous.0).abs() > 180.0 {
+            return admin_rings_contain_across_antimeridian(lon, lat, vertices);
+        }
+        inside ^= geo::ray_crosses_ring_edge(lon, lat, first, previous);
+        if !has_exterior {
+            if !inside {
+                return false;
+            }
+            has_exterior = true;
+        } else if inside {
+            return false;
+        }
+    }
+    has_exterior
+}
+
+fn admin_rings_contain_across_antimeridian(
+    lon: f64,
+    lat: f64,
+    vertices: Table<'_, NodeCoord>,
+) -> bool {
+    // Keep the format's existing float unwrapping and query retries,
+    // including when the crossing is on the implicit closing edge.
+    let rings = format::parse_rings(vertices.iter());
+    rings.split_first().is_some_and(|(exterior, holes)| {
+        geo::point_in_polygon_rings(lon, lat, exterior, holes.iter().map(Vec::as_slice))
+    })
+}
+
 /// Whether a candidate ranks ahead of the level's current best: smaller
 /// stored area, and on an equal area the lower polygon index. A total order,
 /// so the winner among containing polygons does not depend on the order the
@@ -2754,6 +2805,81 @@ fn admin_ranks_before(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_stored_admin_ring_parity(
+        rings: &[&[(i32, i32)]],
+        longitudes: &[f64],
+        latitudes: &[f64],
+    ) {
+        let mut coords = Vec::new();
+        for (index, ring) in rings.iter().enumerate() {
+            if index != 0 {
+                coords.push(format::RING_SENTINEL);
+            }
+            coords.extend(ring.iter().map(|&(lon, lat)| NodeCoord {
+                lat_e7: lat * 10_000_000,
+                lon_e7: lon * 10_000_000,
+            }));
+        }
+        let bytes: Vec<_> = coords.iter().flat_map(|coord| coord.to_bytes()).collect();
+        let vertices = Table::new(&bytes);
+        let rings = format::parse_rings(coords.into_iter());
+        for &lon in longitudes {
+            for &lat in latitudes {
+                let expected = rings.split_first().is_some_and(|(exterior, holes)| {
+                    let holes: Vec<_> = holes.iter().map(Vec::as_slice).collect();
+                    geo::point_in_polygon(lon, lat, exterior, &holes)
+                });
+                assert_eq!(
+                    admin_rings_contain(lon, lat, vertices),
+                    expected,
+                    "{lon}, {lat}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stored_admin_rings_keep_holes_and_implicit_closure() {
+        let longitudes = [-1.0, 0.0, 0.5, 1.0, 1.5, 4.0, 5.0, 6.0, 7.0];
+        let latitudes = [-1.0, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        assert_stored_admin_ring_parity(
+            &[
+                &[],
+                &[(0, 0), (6, 0)],
+                &[(0, 0), (6, 0), (6, 6), (0, 6)],
+                &[],
+                &[(1, 1), (2, 1), (2, 2), (1, 2)],
+                &[(4, 1), (5, 1), (5, 2), (4, 2)],
+            ],
+            &longitudes,
+            &latitudes,
+        );
+        assert_stored_admin_ring_parity(
+            &[&[(0, 0), (6, 6), (0, 6), (6, 0)]],
+            &longitudes,
+            &latitudes,
+        );
+        assert_stored_admin_ring_parity(&[&[], &[(0, 0), (6, 0)]], &longitudes, &latitudes);
+    }
+
+    #[test]
+    fn stored_admin_rings_keep_antimeridian_retries() {
+        let longitudes = [
+            -180.0, -179.0, -178.0, -176.0, 0.0, 176.0, 178.0, 179.0, 180.0,
+        ];
+        let latitudes = [0.0, 0.5, 1.0, 2.0, 3.0, 3.5, 4.0];
+        assert_stored_admin_ring_parity(
+            &[
+                &[(178, 0), (-178, 0), (-178, 4), (178, 4)],
+                &[(179, 1), (-179, 1), (-179, 3), (179, 3)],
+            ],
+            &longitudes,
+            &latitudes,
+        );
+        // Here the closing edge alone spans more than 180 degrees.
+        assert_stored_admin_ring_parity(&[&[(179, 0), (0, 0), (-179, 4)]], &longitudes, &latitudes);
+    }
 
     /// A segment spanning exactly half a turn is both half-world paths. A
     /// query on either path's midpoint is at distance zero with its snap on

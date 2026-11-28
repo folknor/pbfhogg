@@ -360,14 +360,22 @@ pub fn point_in_ring(px: f64, py: f64, ring: &[(f64, f64)]) -> bool {
     let mut inside = false;
     let mut j = n - 1;
     for i in 0..n {
-        let (xi, yi) = ring[i];
-        let (xj, yj) = ring[j];
-        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
-            inside = !inside;
-        }
+        inside ^= ray_crosses_ring_edge(px, py, ring[i], ring[j]);
         j = i;
     }
     inside
+}
+
+/// One crossing of the ray cast by [`point_in_ring`]. The edge ends at
+/// `current`, which anchors the interpolation in the crossing expression.
+#[inline]
+pub(crate) fn ray_crosses_ring_edge(
+    px: f64,
+    py: f64,
+    (xi, yi): (f64, f64),
+    (xj, yj): (f64, f64),
+) -> bool {
+    ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi)
 }
 
 /// Point-in-ring that handles rings crossing the antimeridian (±180° longitude).

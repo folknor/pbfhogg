@@ -556,23 +556,21 @@ To resurface: the code is in
 `b25180b3` on bygg). It edits `write/block_builder.rs` and
 `write/encode.rs` and needs no tunables.
 
-## PERF-014 - Degrade unsort still funnels elements through one central encoder
+## PERF-014 - Intra-blob unsort encoding and repack grow string interning
 
 Reported by: copy, decode, encoding.
 
-`worker_decode_kind` sends selected elements as owned records to the central
-builder for the adjacent swap in each kind. Settle the swap and its boundary
-records in a small coordinator and encode the resulting partitions on workers.
-`--unsort-intra` can keep input boundaries away from the splice. `--unsort`
-needs a prefix-count plan for continuous packing to the cap.
+`--unsort-intra` sends selected records to a central builder. Its first two
+same-kind ID runs determine the splice, and the remaining input-blob
+boundaries give cuts for worker encoding. Measure intra-blob unsort with
+its own bench selector before pricing that change.
 
-Per-source string ID (SID) caching also remains open in repack grow. Cache
-translations from each source string table within the output partition's
-dictionary so repeated source IDs can reuse their translations.
-
-2026-11-21 verifier hunt (heavy-codex, other-codex): `verify degrade` and
-`verify check-ids` still pay for the unsort funnel when building
-dataset-sized fixtures for a local swap.
+Repack grow profiles on Denmark `1k` at `c9ff3a2d` on bygg isolate material
+destination interning (about 2.1 summed worker-seconds in 7.53 s of slice
+encoding). Source string lookup is near the timer floor. Defer a SID-based
+translation until tags, metadata users and relation roles can carry source
+SIDs to the builder. Scope each translation to the source dictionary and
+current output dictionary. [Repack grow string costs](../reference/performance/repack-degrade.md#repack-grow-string-costs-bygg-2026-11-28-c9ff3a2d).
 
 ## PERF-015 - Sort and blob merge serialize each overlap component on one worker
 

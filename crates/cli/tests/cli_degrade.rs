@@ -2408,6 +2408,18 @@ fn degrade_unsort_moves_a_whole_id_run_across_the_boundary() {
     assert_eq!(blobs, vec![vec![1, 2, 4], vec![3, 3, 5]]);
 }
 
+/// An ID run straddles source blobs at the swap, then exact output caps
+/// survive multiple worker batches and the final partial block.
+#[test]
+fn degrade_unsort_keeps_cross_blob_caps_across_encoder_batches() {
+    let mut ids = vec![1, 2, 3, 3, 3, 4];
+    ids.extend(5..=920);
+    let blobs = unsort_history_node_blobs(&ids, 5, "--unsort", 3);
+    ids[2..6].rotate_right(1);
+    let expected: Vec<_> = ids.chunks(3).map(<[i64]>::to_vec).collect();
+    assert_eq!(blobs, expected);
+}
+
 /// `--unsort-intra` on a history input swaps the first two IDs with all
 /// their versions inside one blob; when the two runs do not fit one block
 /// the kind is left in input order.

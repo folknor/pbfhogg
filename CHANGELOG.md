@@ -663,6 +663,10 @@
 
 ### Changed
 
+- **`degrade --unsort` takes about 59 % less time on Germany PBFs.** After
+  the adjacent swap is settled, output blocks are encoded in parallel
+  instead of by one central builder. Output is unchanged.
+
 - **Plain `merge-changes --simplify` uses less memory.** It writes the
   surviving XML through a fixed-size buffer after validation, eliminating
   a second full copy of the output. The bytes match at the same worker

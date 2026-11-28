@@ -40,9 +40,9 @@
 //!   as their own block, so output blobs follow input blob boundaries
 //!   (sort preserved) and the merge thread only writes frames. Under
 //!   either unsort mode, workers ship every element as `Owned*` so the
-//!   merge thread can apply the cap-1 swap per kind in a serial state
-//!   machine, in a central `BlockBuilder` whose blocks the pipelined
-//!   writer frames.
+//!   merge thread can apply the swap per kind. Once the cross-blob swap
+//!   settles, workers encode batches of complete output blocks. The
+//!   pipelined writer frames the blocks in output order.
 //!
 //! Both unsort modes clear `Sort.Type_then_ID` and swap one adjacent
 //! same-kind element pair per kind. On input repeating an ID (a history
@@ -56,8 +56,8 @@
 //!
 //! - `--unsort` (cross-blob overlap): swaps the pair straddling the
 //!   `block_cap` boundary (elements #block_cap and #block_cap+1). The
-//!   per-input-blob boundary flush is suppressed, so the central
-//!   `BlockBuilder` packs continuously to `block_cap`: the newer element
+//!   per-input-blob boundary flush is suppressed, so output packs
+//!   continuously to `block_cap`: the newer element
 //!   fills and flushes the current output block, and the held
 //!   smaller-id element opens the next one. For every kind with more
 //!   surviving elements than `block_cap`, the result is exactly one
@@ -116,6 +116,8 @@ use crate::writer::{Compression, PbfWriter, strip_blob_header_fields};
 use crate::{Element, ElementReader};
 
 use crate::tunables::CORRUPT_INDEXDATA_INFLATION;
+
+mod cross_blob;
 
 /// Reproducibility contract: map an `ElementKind` to the byte that feeds
 /// `--drop-ids` selection. The exact values (Node=0, Way=1, Relation=2)
@@ -898,6 +900,14 @@ enum KindPayload {
 }
 
 impl KindPayload {
+    fn with_capacity(kind: ElementKind, capacity: usize) -> Self {
+        match kind {
+            ElementKind::Node => Self::Nodes(Vec::with_capacity(capacity)),
+            ElementKind::Way => Self::Ways(Vec::with_capacity(capacity)),
+            ElementKind::Relation => Self::Relations(Vec::with_capacity(capacity)),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Nodes(v) => v.len(),
@@ -914,8 +924,9 @@ enum WorkerOutput {
     /// own block, which is the block the merge thread's boundary flush made
     /// of it when it re-encoded remainders itself.
     Framed { frames: Vec<Vec<u8>>, elements: u64 },
-    /// Under either unsort mode: every matching element, owned.
-    Owned(KindPayload),
+    /// Under either unsort mode: every matching element, owned. Cross-blob
+    /// unsort charges the allocation to its encoder batch.
+    Owned { records: KindPayload, bytes: usize },
 }
 
 /// Per-kind unsort state held on the merge thread. It moves records by ID
@@ -1391,7 +1402,9 @@ struct PhaseStats {
 /// `Owned*` so the merge thread can run the adjacent-pair swap in its
 /// central `BlockBuilder`. `--unsort` additionally suppresses the boundary
 /// flush so the central builder packs to cap and the swap straddles a real
-/// output-blob boundary (cross-blob overlap); `--unsort-intra` keeps the
+/// output-blob boundary (cross-blob overlap). Once the swap settles, the
+/// consumer dispatches complete cap-sized blocks to the executor and
+/// keeps only the boundary block in the builder. `--unsort-intra` keeps the
 /// flush and swaps the first two same-kind elements, so the inversion
 /// stays inside the first output block (intra-blob inversion).
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1427,6 +1440,9 @@ fn run_kind_phase(
     let mut unsort = reencode
         .unsort
         .map(|mode| UnsortKindState::new(mode, cap.get()));
+    let mut cross_blob = reencode
+        .suppress_boundary_flush()
+        .then(|| cross_blob::Batch::new(kind, cap, prealloc_bound, flags, host));
 
     let mut blobs: u64 = 0;
     let mut elements: u64 = 0;
@@ -1484,7 +1500,22 @@ fn run_kind_phase(
                     }
                     elements += n;
                 }
-                WorkerOutput::Owned(tail) => {
+                WorkerOutput::Owned { records, bytes } => {
+                    let tail_n = records.len() as u64;
+                    // The worker and this state both follow
+                    // `reencode.unsort`, so owned elements come only with it.
+                    let Some(state) = unsort.as_mut() else {
+                        return Err(crate::error::Error::internal(
+                            "a degrade worker shipped owned elements without an unsort mode",
+                        ));
+                    };
+                    if state.done
+                        && let Some(batch) = &mut cross_blob
+                    {
+                        blobs += batch.push(records, bytes, &mut bb, writer)?;
+                        elements += tail_n;
+                        return Ok(());
+                    }
                     // `--unsort-intra` flushes the central builder at every
                     // input-blob boundary, so output blobs mirror input
                     // blobs (the swap of the first two same-kind elements
@@ -1496,15 +1527,7 @@ fn run_kind_phase(
                     if !reencode.suppress_boundary_flush() && !bb.is_empty() {
                         flush_local(&mut bb, &mut output)?;
                     }
-                    let tail_n = tail.len() as u64;
-                    // The worker and this state both follow
-                    // `reencode.unsort`, so owned elements come only with it.
-                    let Some(state) = unsort.as_mut() else {
-                        return Err(crate::error::Error::internal(
-                            "a degrade worker shipped owned elements without an unsort mode",
-                        ));
-                    };
-                    feed_tail_unsort(tail, tail_ordinal, state, &mut bb, &mut output)?;
+                    feed_tail_unsort(records, tail_ordinal, state, &mut bb, &mut output)?;
                     tail_ordinal += 1;
                     blobs += write_central(&mut output, writer, flags)?;
                     elements += tail_n;
@@ -1520,6 +1543,9 @@ fn run_kind_phase(
     // one last time.
     if let Some(state) = unsort.as_mut() {
         state.finish(&mut bb, &mut output)?;
+    }
+    if let Some(batch) = &mut cross_blob {
+        blobs += batch.flush(&mut bb, writer)?;
     }
 
     flush_local(&mut bb, &mut output)?;
@@ -1567,11 +1593,7 @@ fn worker_decode_kind(
             .elements()
             .filter(|e| element_matches_kind(e, kind, drop))
             .count();
-        let mut tail: KindPayload = match kind {
-            ElementKind::Node => KindPayload::Nodes(Vec::with_capacity(total)),
-            ElementKind::Way => KindPayload::Ways(Vec::with_capacity(total)),
-            ElementKind::Relation => KindPayload::Relations(Vec::with_capacity(total)),
-        };
+        let mut tail = KindPayload::with_capacity(kind, total);
         for element in block.elements() {
             if !element_matches_kind(&element, kind, drop) {
                 continue;
@@ -1584,7 +1606,15 @@ fn worker_decode_kind(
                 _ => {}
             }
         }
-        return Ok(WorkerOutput::Owned(tail));
+        let bytes = if reencode.suppress_boundary_flush() {
+            cross_blob::record_bytes(&tail)
+        } else {
+            0
+        };
+        return Ok(WorkerOutput::Owned {
+            records: tail,
+            bytes,
+        });
     }
 
     let bb = worker.task()?;

@@ -29,6 +29,86 @@ Verdict: kept. Denmark grow was 5.4x as fast. Germany forced repack cut
 wall time by about 32 % and peak RSS fell from 514 MB (A) to 426 MB (B).
 Denmark `verify repack` and `verify degrade` passed on B.
 
+## Cross-blob unsort encoder batches (bygg, 2026-11-28, against `c9ff3a2d`)
+
+`brokkr bench --iterations 1 --hotpath perturb-pbf --dataset germany
+--variant indexed --unsort yes` took 68.70 s (`5f6d2ce4`). The node
+phase took 40.13 s at 3.7 cores, ways 25.31 s at 4.5 cores, and relations
+1.64 s at 5.8 cores. Worker decode and ownership conversion accounted
+for 91.99 summed seconds, decompression 20.20 s, and framing 86.46 s.
+Taking the encoded blocks on the consumer accounted for 5.55 s and
+excludes the consumer's preceding per-element builder work.
+
+The single ordered consumer waited 0.134 s for decoded results.
+Decode workers accumulated 1,858 thread-seconds blocked on result
+sends, averaging 27 parked threads over the run. The writer receiver
+waited 66.29 s for work, while producer waits for writer credits and
+sends totaled under 0.08 s. The central builder and its owned-record
+handoff bound the stream even with parallel decode and compression.
+
+Once the existing adjacent-ID splice is settled, the consumer groups
+full cap-sized blocks for worker encoding. It carries an unfinished block
+in its builder across batches. Batch admission uses 64 output blocks or
+128 MiB of charged owned records, with a single oversized decoder result
+admitted on its own. The writer frames the encoded blocks in order.
+
+Germany indexed `--unsort yes`, two interleaved pairs. A is `--commit
+HEAD` at `c9ff3a2d`. B is the working tree on that commit.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD perturb-pbf --dataset germany --variant indexed --unsort yes
+brokkr bench --iterations 1 perturb-pbf --dataset germany --variant indexed --unsort yes
+```
+
+| Run | Wall | Nodes | Ways | Relations | Peak anon |
+|---|---:|---:|---:|---:|---:|
+| A1 `ea4bc73f` | 67.351 s | 39.20 s | 25.15 s | 1.67 s | 2.11 GiB |
+| B1 `e5ede397` | 27.643 s | 12.73 s | 13.69 s | 0.85 s | 2.35 GiB |
+| A2 `e20db025` | 67.322 s | 39.69 s | 25.54 s | 1.64 s | 2.09 GiB |
+| B2 `04800d60` | 27.853 s | 12.69 s | 13.75 s | 0.83 s | 2.34 GiB |
+
+Verdict: keep. Wall fell about 59% in both pairs. The first baseline
+spent 1.26 s in the schedule scan, while the other runs spent 32-36 ms.
+The second pair had no sampled device reads during the main phases.
+Node utilization rose from 3.8 to 14.4 cores and way utilization from
+4.4-4.6 to 11.7-11.8 cores. Peak anon rose by about 0.25 GiB. B still
+averaged about 23 ordered decode workers parked on result sends, and its
+writer waited for work for 95-96% of wall. All four runs reported
+499,677,776 elements, 62,461 blobs and 4,932,225,117 output bytes.
+
+The tier1 `brokkr check` passed, including the new CLI test for a repeated
+ID run crossing an input boundary, exact cuts across multiple worker
+batches and a final partial block. `brokkr run --with pbfhogg pbfhogg-verify
+-- degrade --dataset denmark --variant indexed` passed, including the
+unsort swaps, layout and record sequence against osmium.
+
+## Repack grow string costs (bygg, 2026-11-28, `c9ff3a2d`)
+
+`brokkr bench --iterations 1 --hotpath reencode-pbf --dataset denmark
+--snapshot 1k --variant indexed` took 1.504 s (`c8f65d6a`). The node and
+way phases occupied 864 ms and 319 ms, at 17.4 and 22.9 average cores.
+Framing accounted for 11.1 summed worker-seconds. Decompression and block
+projection accounted for 1.69 s and 0.90 s, respectively.
+
+The same command on a diagnostic working tree (`5dfeb69b`, 1.421 s)
+timed `add_slices` and sampled every 127th source lookup and output
+intern call per thread. The node and way phases were 903 ms and 315 ms.
+The faster overall wall came from the schedule scan, 27 ms versus 151 ms.
+Each string probe timed 1,032,114 calls. The no-op timer floor totaled
+9.69 ms, source lookup 10.23 ms, and destination interning 25.98 ms.
+Subtracting the floor and scaling by 127 puts interning at about 2.1 summed
+worker-seconds out of 7.53 s for `add_slices`. Source lookup is close to
+the measurement floor. Compression remained at 11.1 summed seconds.
+
+Verdict: defer SID translation. Repeated destination interning is material
+within slice encoding. A SID cache has to cover metadata users as well as
+tags and roles, and its own lookup still costs time. The existing repack
+path passes resolved strings through dense and plain encoding APIs. A
+source-keyed translation shared by those routes needs changes to how the
+reader and builder hand off tags, users and relation roles, with a reset
+when either source or output dictionary changes. The diagnostic probes
+were removed.
+
 ## Tagless dense groups omit keys_vals (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Denmark `reencode-pbf`, `--iterations 1` interleaved: default `1361533e`

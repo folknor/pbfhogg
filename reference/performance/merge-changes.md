@@ -8,6 +8,39 @@ output. Two production code paths on the same per-input readers:
 (`--simplify`, collects every change as rendered XML, dedupes by a
 parallel sort and splices the survivors' bytes).
 
+### Plain simplify writes through a bounded buffer (bygg, 2026-11-28, against `fe9a7199`)
+
+After input validation and version-floor reduction, plain `--simplify`
+writes the surviving batch slices through the staged writer's 256 KiB
+buffer. Each worker-sized chunk still gets its own XML action section.
+Gzip still compresses chunks in parallel and drains the resulting members.
+
+Planet 7-OSC `4914..4920`, 32 workers, `merge-diffs --simplify yes
+--output-name merged.osc`, one iteration per cell in A B A B order. A
+used `--commit HEAD` at `fe9a7199701e6bca654543d7f103663484b3c9ec`.
+B used the uncommitted tree at the same base (`fe9a7199-dirty` in brokkr).
+
+| Cell | Run ID | Wall (ms) | Peak anon (KiB) | Emit (ms) | Drain (ms) |
+|---|---|---:|---:|---:|---:|
+| A1 | `cc50e7e04f5842fbaf447206bd18e9e7` | 4632.773 | 14815900 | 414 | 1581 |
+| B1 | `1ffe059bf2d74ccbbce2499803266ac7` | 4038.446 | 8989620 | 980 | 518 |
+| A2 | `8af481860f724e3385bae820934527e5` | 4876.317 | 14585780 | 383 | 1912 |
+| B2 | `ac092c39f0c148319d8d66a0ca57b946` | 3948.409 | 9139056 | 940 | 540 |
+
+Kept. Median peak anonymous RSS fell from 14.02 to 8.64 GiB (-38 %),
+with the peak moving from emit to dedupe. Median wall fell from 4755 to
+3993 ms (-16 %), with the same sign in both pairs. Most plain writes move
+into emit, so compare emit and drain together. Their combined spans went
+from 1995 to 1498 ms in pair 1 and from 2295 to 1480 ms in pair 2.
+Parse was within 1 % in both pairs. The variant flushes while copying
+the slices, overlapping device writeback with emit. All four cells wrote
+6,364,768,447 bytes and retained 25,417,990 of 26,261,540 changes.
+
+The plain differential test matched the owned writer at 1, 3 and 8
+workers, including an element larger than the buffer. `brokkr check`
+passed (tier1), as did `pbfhogg-verify merge-changes` on Denmark indexed,
+OSC sequence 4705.
+
 ### Readers frame spans, workers tokenize (bygg, 2026-11-26, `a1d7434a` + change)
 
 Each reader of a regular file now only frames its document into spans of

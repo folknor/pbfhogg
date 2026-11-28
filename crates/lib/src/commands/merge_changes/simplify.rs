@@ -22,9 +22,11 @@
 //!    the negative IDs by magnitude, the positives), split into
 //!    create, modify and delete groups. Each group is cut into chunks of
 //!    `len.div_ceil(workers)` survivors (so at most one per worker); a chunk
-//!    is one `<action>` section and, under gzip, one member. The surviving elements' rendered bytes are
-//!    spliced into the section, so the output is byte for byte what writing
-//!    owned elements produced (a differential test holds it to that).
+//!    is one `<action>` section and, under gzip, one member. Plain output
+//!    writes the surviving elements' rendered bytes through the staged
+//!    writer's fixed-size buffer. Gzip compresses each chunk on a worker
+//!    and drains the members in order. Differential tests hold both paths
+//!    to the bytes produced by writing owned elements.
 //!
 //! # Memory
 //!
@@ -42,9 +44,8 @@
 //!   planet, a week of dailies, `.osc.gz`, 32 workers (2026-11-26, host
 //!   bygg, against 5affed23): 4393 and 4498 ms baseline, 4403 and 4422 ms
 //!   streamed, no lower peak, because the rendered batches dominate it;
-//!   `reference/performance/merge-changes.md` has the cells. Plain `.osc`
-//!   output, where the collected chunks are a second uncompressed copy,
-//!   was not measured.
+//!   `reference/performance/merge-changes.md` has the cells, including
+//!   the later plain output change that avoids a second uncompressed copy.
 //! - **Rendering only survivors** from compact parsed records reduced per
 //!   object. On that workload 3.2 percent of elements were superseded and
 //!   rendering overlaps the per-input lexing; dedupe as a whole (key
@@ -55,6 +56,9 @@
 //!   open memory lever is the per-change record and key, about 1.7 GB at
 //!   26 M changes.
 
+use std::io::Write;
+
+use quick_xml::Writer;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use rayon::prelude::*;
 
@@ -134,10 +138,71 @@ pub(super) fn run(
 
     let changes_out = groups.iter().map(Vec::len).sum::<usize>();
     cancel.marker("MERGECHANGES_PARALLEL_EMIT_START");
+    if plan.is_gz {
+        write_gzip(plan, output, worker_count, batches, &groups)?;
+    } else {
+        write_plain(plan, output, worker_count, batches, &groups)?;
+    }
+    cancel.marker("MERGECHANGES_DRAIN_END");
+    cancel.marker("MERGECHANGES_WRITE_FINISH_START");
+    cancel.marker("MERGECHANGES_WRITE_FINISH_END");
+
+    Ok((changes_in as u64, changes_out as u64))
+}
+
+fn write_plain(
+    plan: &stream::Plan<'_>,
+    output: &crate::output::BoundOutput,
+    worker_count: usize,
+    batches: Vec<Rendered>,
+    groups: &[Vec<(u32, u32)>; 3],
+) -> crate::Result<()> {
+    let cancel = plan.cancel;
+    let mut out = output.writer()?;
+    out.write_all(&build_prelude_bytes(false)?)?;
+    for (action, group) in [Action::Create, Action::Modify, Action::Delete]
+        .into_iter()
+        .zip(groups)
+    {
+        if group.is_empty() {
+            continue;
+        }
+        let chunk_len = group.len().div_ceil(worker_count).max(1);
+        let tag = action_tag(action);
+        for chunk in group.chunks(chunk_len) {
+            // Reset the XML writer at each action boundary, as for a gzip
+            // member. The staged writer buffers the borrowed element bytes.
+            let mut writer = Writer::new_with_indent(&mut out, b' ', 2);
+            writer.write_event(Event::Start(BytesStart::new(tag)))?;
+            let sink = writer.get_mut();
+            for &(batch, element) in chunk {
+                let rendered = &batches[batch as usize];
+                sink.write_all(rendered.bytes(&rendered.elements[element as usize]))?;
+            }
+            writer.write_event(Event::End(BytesEnd::new(tag)))?;
+        }
+        cancel.check()?;
+    }
+    drop(batches);
+    cancel.marker("MERGECHANGES_PARALLEL_EMIT_END");
+
+    cancel.marker("MERGECHANGES_DRAIN_START");
+    out.write_all(&build_postlude_bytes(false)?)?;
+    out.finish()
+}
+
+fn write_gzip(
+    plan: &stream::Plan<'_>,
+    output: &crate::output::BoundOutput,
+    worker_count: usize,
+    batches: Vec<Rendered>,
+    groups: &[Vec<(u32, u32)>; 3],
+) -> crate::Result<()> {
+    let cancel = plan.cancel;
     let mut all_chunks: Vec<Vec<u8>> = Vec::new();
     for (action, group) in [Action::Create, Action::Modify, Action::Delete]
         .into_iter()
-        .zip(&groups)
+        .zip(groups)
     {
         if group.is_empty() {
             continue;
@@ -146,7 +211,7 @@ pub(super) fn run(
         let chunks: crate::Result<Vec<Vec<u8>>> = group
             .par_chunks(chunk_len)
             .map(|chunk| -> crate::Result<Vec<u8>> {
-                let mut writer = OscWriter::new_buf(plan.is_gz);
+                let mut writer = OscWriter::new_buf(true);
                 writer.write_event(Event::Start(BytesStart::new(action_tag(action))))?;
                 // Raw bytes, not events: an element leaves the writer's indent
                 // state as it found it, so the closing tag below indents as it
@@ -168,17 +233,12 @@ pub(super) fn run(
 
     cancel.marker("MERGECHANGES_DRAIN_START");
     let mut out = output.writer()?;
-    std::io::Write::write_all(&mut out, &build_prelude_bytes(plan.is_gz)?)?;
+    out.write_all(&build_prelude_bytes(true)?)?;
     for bytes in &all_chunks {
-        std::io::Write::write_all(&mut out, bytes)?;
+        out.write_all(bytes)?;
     }
-    std::io::Write::write_all(&mut out, &build_postlude_bytes(plan.is_gz)?)?;
-    out.finish()?;
-    cancel.marker("MERGECHANGES_DRAIN_END");
-    cancel.marker("MERGECHANGES_WRITE_FINISH_START");
-    cancel.marker("MERGECHANGES_WRITE_FINISH_END");
-
-    Ok((changes_in as u64, changes_out as u64))
+    out.write_all(&build_postlude_bytes(true)?)?;
+    out.finish()
 }
 
 /// Each object's surviving change as `(batch, element)`, in canonical OSM

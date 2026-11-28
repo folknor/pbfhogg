@@ -1272,15 +1272,8 @@ Further narrowed 2026-11-26: forced `degrade --drop-ids` selects in one
 repack-degrade.md), the OSC writers and the text diff sink no longer
 allocate or copy per value or piece (planet diff neutral,
 reference/performance/diff.md), and dedupe winners stream relation members
-(denmark neutral). What remains is unmeasured.
+(denmark neutral).
 
-- Simplified OSC (`merge_changes/simplify.rs`) collects every chunk in
-  `all_chunks` before the drain; for plain `.osc` that is a second XML copy of
-  every survivor. An ordered windowed drain was measured on `.osc.gz` and is
-  wall- and peak-neutral there (reference/performance/merge-changes.md,
-  2026-11-26), so only the plain `.osc` case remains: a memory win there,
-  now measurable with `merge-diffs --output-name merged.osc`, is the sole
-  reason left to carry it.
 - The serial diff planner reads both payload streams on one thread; the
   denmark common-output record already shows planner and head delays, with no
   evidence it limits planet today.
@@ -1674,28 +1667,6 @@ reference cases. A shared scan would need to preserve each expression's
 membership, dependency closure and pruning.
 
 Kind: medium.
-
-## PERF-082 - field-policies decodes the same small base many times
-
-Reported by: heavy-opus, heavy-codex, orchestration-opus.
-
-Mechanism: `judge_policies` decodes the base under FULL, NO_LOCATIONS and
-CONTENT inside every control: 52 decodes plus about 100 other osmium launches,
-about 150 processes in all. `between` often resolves to a policy just tested on
-the same pair. The data-scale cost is acquiring the slice (two cached `osmium
-getid` runs over the whole input).
-
-Redesigns:
-
-- Memoize the base's decodings, saving about 40 launches.
-- Evaluate each distinct policy once while still calling `Policy::between` in
-  both directions.
-- Target the sampled IDs through verified frame ranges (heavy-codex).
-- orchestration-opus: the verdict depends on no pbfhogg (verifier executable,
-  osmium identity and input digest), so it could be cached under that key.
-  field-policies need not gate later work, only later verdicts.
-
-Kind: low value.
 
 ## PERF-086 - Extract on an indexed history file has no bench input
 

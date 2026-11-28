@@ -763,6 +763,8 @@ fn isolate(
 /// The base against the altered copy under every policy: the identity
 /// `(kind, id)`, spelled `token`, alone differing where the policy reads
 /// `class`, the files identical where it does not.
+/// Keep the comparisons separate: reusing repeated merge results made no
+/// measurable difference to the warm check.
 fn judge_policies(
     harness: &mut Harness,
     outdir: &Path,

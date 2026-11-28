@@ -663,6 +663,11 @@
 
 ### Changed
 
+- **Plain `merge-changes --simplify` uses less memory.** It writes the
+  surviving XML through a fixed-size buffer after validation, eliminating
+  a second full copy of the output. The bytes match at the same worker
+  count.
+
 - **Unindexed diff and derive take about 35 % less time on Germany PBFs.**
   Both inputs now decode and validate in parallel ahead of the merge.
   [Germany measurements on bygg against `d5dd14b0`](reference/performance/diff.md#parallel-decode-for-unindexed-diff-and-derive-bygg-2026-11-28-against-d5dd14b0).

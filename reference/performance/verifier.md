@@ -1,5 +1,31 @@
 # pbfhogg-verify
 
+## Field-policies comparison reuse (bygg, 2026-11-28, against `fe9a7199`)
+
+**Declined.** Warm wall time stayed within noise, so the code is shelved in
+`stashed-perf-082-field-policies-reuse.patch`.
+
+Two `field-policies --dataset denmark --variant indexed` runs on HEAD
+`fe9a7199`, followed by two on the working tree with scoped base decode
+retention and one merge per ordered pair and policy. Both getid derivations,
+sort and add-locations-to-ways were reference-cache hits in every run.
+
+| Tree | Run ID | PASS wall | `osmium cat` | `opl merge` | Cached `osmium getid` |
+|---|---|---:|---:|---:|---:|
+| HEAD | `1795883564-90-a58d954999d2162e` | 248 ms | 174 ms (77) | 12 ms (60) | 29 ms (2) |
+| HEAD | `1795883570-90-4d9b68aded543270` | 245 ms | 175 ms (77) | 13 ms (60) | 25 ms (2) |
+| Working tree | `1795883684-129-d0734416103ab4a6` | 241 ms | 175 ms (77) | 11 ms (45) | 24 ms (2) |
+| Working tree | `1795883686-90-3b2405cce9aa389b` | 240 ms | 175 ms (77) | 11 ms (45) | 24 ms (2) |
+
+The 15 saved merges are one repeated FULL walk for each of the 13
+one-field edits and one repeated NO_LOCATIONS walk in each declaration
+direction. The existing idle store already held the slice's decodings on
+this workload, so explicit retention saved zero launches. The 77 launches
+include the fixture writes and independent literal decodes. The warm wall
+difference was about 2.4 %. The warm check takes about 0.25 s. On a cold
+reference cache, slice acquisition requires two whole-input `osmium getid`
+runs whose results are cached across invocations.
+
 ## Ordered sort, shared cat views and selection checks (bygg, working tree on `5973bfc4`)
 
 - Sort uses the verifier's decoding of the input as the expected sequence

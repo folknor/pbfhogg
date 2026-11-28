@@ -1469,21 +1469,45 @@ mod tests {
             .collect()
     }
 
-    /// The rendered path writes exactly the owned path's bytes, gzip
-    /// members included, at every worker count and with the gate off.
+    /// The rendered path writes exactly the owned path's gzip members.
     #[test]
     fn rendered_simplify_writes_the_owned_bytes() -> crate::Result<()> {
         let scratch = crate::path_guard::tests::scratch();
         let paths = simplify_inputs(scratch.path(), false);
         let inputs: Vec<&Path> = paths.iter().map(std::path::PathBuf::as_path).collect();
-        for name in ["out.osc", "out.osc.gz"] {
-            let output = scratch.path().join(name);
-            for jobs in [1, 3, 8] {
-                for allow in [false, true] {
-                    let owned = owned_simplify(&inputs, &output, jobs, allow)?;
-                    let rendered = rendered_simplify(&inputs, &output, jobs, allow)?;
-                    assert!(owned == rendered, "{name}, jobs={jobs}, allow={allow}");
-                }
+        let output = scratch.path().join("out.osc.gz");
+        for jobs in [1, 3, 8] {
+            for allow in [false, true] {
+                let owned = owned_simplify(&inputs, &output, jobs, allow)?;
+                let rendered = rendered_simplify(&inputs, &output, jobs, allow)?;
+                assert!(owned == rendered, "gzip, jobs={jobs}, allow={allow}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Plain output matches the owned bytes even when one element is
+    /// larger than the output writer's buffer.
+    #[test]
+    fn plain_simplify_writes_the_owned_bytes() -> crate::Result<()> {
+        let scratch = crate::path_guard::tests::scratch();
+        let mut paths = simplify_inputs(scratch.path(), false);
+        let large = scratch.path().join("large.osc");
+        let value = "x".repeat(crate::write::IO_BUF_BYTES);
+        std::fs::write(
+            &large,
+            format!(
+                r#"<osmChange version="0.6"><modify><way id="150"><tag k="large" v="{value}"/></way></modify></osmChange>"#
+            ),
+        )?;
+        paths.push(large);
+        let inputs: Vec<&Path> = paths.iter().map(std::path::PathBuf::as_path).collect();
+        let output = scratch.path().join("out.osc");
+        for jobs in [1, 3, 8] {
+            for allow in [false, true] {
+                let owned = owned_simplify(&inputs, &output, jobs, allow)?;
+                let rendered = rendered_simplify(&inputs, &output, jobs, allow)?;
+                assert!(owned == rendered, "plain, jobs={jobs}, allow={allow}");
             }
         }
         Ok(())

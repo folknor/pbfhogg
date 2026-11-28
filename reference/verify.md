@@ -606,7 +606,8 @@ tests choose per fixture: those whose fake osmium answers every decode from the 
 summaries live. The summary fixture uses separate verifier runs with one
 cache and an oracle that reads the operand's bytes. It asserts sort's
 two-hit and one-hit decisions and mismatch fallback, renumber's canonical
-verdict, and the repack and degrade predictions, including the merge and
+decisions from one or two hits and its mismatch fallback, and the repack
+and degrade predictions, including the merge and
 failure diagnostic when a stored degrade output has the wrong sequence.
 The separate encoding fixture runs fresh because its fake decodes by file
 name and a fault side file, and the diff fixture because its cached reference runs (derive-changes
@@ -1309,14 +1310,16 @@ orphans per referenced kind, and the XXH3-128 of the stream with every
 list reference rewritten as its live ID or, outside the kind's own
 consecutive range, the orphan's first-occurrence ordinal in that kind
 (relation members naming relations replayed in a counted trailer once the
-relation range is final). A later run whose two outputs decode under the
-same keys passes from two equal readings whose first and last IDs are the
-renumbered start and end of each nonempty kind, without decoding or merging: the
-equality is the walk's predicate, under the same fingerprint assumption
-as any summary. Such a pass reports no raw difference count and no
-`--verbose` preview. Anything else, a missing reading, an ID not in
-canonical decimal, an unknown list item or a kind that is not
-consecutive, walks.
+relation range is final). Equal readings under one tool binding pass when
+their first and last IDs are the renumbered start and end of each
+nonempty kind. With both readings stored, neither output needs a decode.
+With one stored, the verifier decodes only the missing output and scans
+its OPL in strict order. The decode must seal under the planned key. On
+a match it publishes the fresh reading. Both decisions use the same
+fingerprint assumption as any summary and skip the merge, so they report
+neither raw difference counts nor a `--verbose` preview. Two misses, an
+ineligible or unreadable fresh reading, or a mismatch leave the result
+and diagnostic listing to the paired walk.
 
 Starts at the ends of the ID range are no osmium oracle (osmium refuses
 `i64::MIN` and `i64::MAX` as IDs and overflows near them); pbfhogg's own

@@ -364,6 +364,9 @@ fn against_osmium(
     listing: &Path,
 ) -> Result<Judgement, Error> {
     harness.msg("--- osmium OPL decodings, merged ---");
+    // The listing scales with the change set. It was under 2 MB on the
+    // measured Denmark daily change and the judge took milliseconds.
+    // The full-input decode and merge account for the material cost.
     let osmium_listing = outdir.join("osmium-diff.opl");
     // Metadata is read: a listed pair of equal content is `equal_listed` and
     // headers carry versions. Whether inline way coordinates are read does

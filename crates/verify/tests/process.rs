@@ -223,16 +223,40 @@ fn verifier_renumber_canonical_summaries() {
     let detail = summary_worker("renumber");
     let cold = phase(&detail, "renumber cold");
     let warm = phase(&detail, "renumber two hits");
+    let one = phase(&detail, "renumber one hit");
+    let seeded = phase(&detail, "renumber seeded hit");
+    let mismatch = phase(&detail, "renumber mismatch");
     assert!(
         cold.contains("PASS (every difference is an orphan name"),
         "{cold}"
     );
+    for pass in [warm, seeded] {
+        assert!(
+            pass.contains("PASS (decided by canonical readings)")
+                && pass.contains("distinct orphans referenced: nodes 1, ways 0, relations 0")
+                && !pass.contains("osmium cat")
+                && !pass.contains("OPL merge "),
+            "{pass}"
+        );
+    }
+    let cat = one
+        .lines()
+        .find(|line| line.starts_with("renumber: PASS ("))
+        .and_then(|result| result.split(", ").find(|step| step.contains("osmium cat")))
+        .unwrap_or_else(|| panic!("the changed output was not decoded:\n{one}"));
     assert!(
-        warm.contains("PASS (decided by canonical readings)")
-            && warm.contains("distinct orphans referenced: nodes 1, ways 0, relations 0")
-            && !warm.contains("osmium cat")
-            && !warm.contains("OPL merge "),
-        "{warm}"
+        !cat.contains("runs)")
+            && one.contains("matched a fresh reading to a stored reading")
+            && one.contains("opl canonical scan")
+            && !one.contains("OPL merge "),
+        "{one}"
+    );
+    assert!(
+        mismatch.contains("opl canonical scan")
+            && mismatch.contains("OPL merge ")
+            && mismatch.contains("renumber: node 1 differs")
+            && !mismatch.contains("PASS (decided by canonical readings)"),
+        "{mismatch}"
     );
 }
 

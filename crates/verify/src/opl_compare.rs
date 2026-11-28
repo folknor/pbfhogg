@@ -462,9 +462,10 @@ fn scanned(
 /// their decodings' stored summaries, without a merge: both summaries under
 /// one tool binding, both strictly ordered, with equal counts and equal
 /// whole-stream digests. With one summary stored, the other side alone is
-/// decoded and scanned. Any other outcome is `None` and the caller merges as
-/// before, so a difference, a disorder or a decoding error is always the
-/// merge's to report. A pass writes an empty `listing`.
+/// decoded and scanned. In the Denmark one-hit trial the saved decode
+/// and paired read outweighed the fresh scan. Any other outcome is `None`
+/// and the merge reports differences, disorder or decoding errors.
+/// A pass writes an empty `listing`.
 fn by_summaries(
     harness: &mut Harness,
     first_side: Operand<'_>,

@@ -80,29 +80,54 @@ fn sort(h: &mut harness::Harness, exe: &Path, dir: &Path, input: &Path) {
 }
 
 fn renumber(h: &mut harness::Harness, exe: &Path, dir: &Path, input: &Path) {
-    let mut previous = None;
-    for phase in ["renumber cold", "renumber two hits"] {
+    let mut previous: Option<[Vec<u8>; 2]> = None;
+    for (phase, variant) in [
+        ("renumber cold", "renumber-original"),
+        ("renumber two hits", "renumber-original"),
+        ("renumber one hit", "renumber-reencoded"),
+        ("renumber seeded hit", "renumber-reencoded"),
+        ("renumber mismatch", "renumber-mismatch"),
+    ] {
+        fs::write(dir.join("variant"), variant).unwrap();
         start(h, exe, dir, input, phase);
         let judged = super::judge(h, "renumber", |h| {
             checks::renumber::run(h, input, "fixture", None, true, false)
         });
-        assert_eq!(judged.status, harness::CheckStatus::Passed, "{judged:?}");
+        let mismatch = variant == "renumber-mismatch";
+        assert_eq!(
+            judged.status == harness::CheckStatus::Passed,
+            !mismatch,
+            "{judged:?}"
+        );
 
         let out = h.run.dir.join("checks/renumber");
         let bytes = ["osmium", "pbfhogg"]
             .map(|tool| fs::read(out.join(format!("{tool}-renumber-fixture.osm.pbf"))).unwrap());
         assert_ne!(bytes[0], bytes[1]);
-        let listing = out.join("verify-renumber-fixture-diff.txt");
-        if let Some(previous) = previous {
-            assert_eq!(bytes, previous);
-            assert!(!listing.exists(), "canonical verdict writes no listing");
-        } else {
+        if let Some([reference, ours]) = previous.as_ref() {
+            assert_eq!(&bytes[0], reference);
             assert_eq!(
-                fs::read(listing).unwrap(),
-                b"-w1 v1 Nn1,n5\n+w1 v1 Nn1,n99\n"
+                &bytes[1] == ours,
+                matches!(phase, "renumber two hits" | "renumber seeded hit")
             );
         }
         previous = Some(bytes);
+
+        let listing = out.join("verify-renumber-fixture-diff.txt");
+        match phase {
+            "renumber cold" => assert_eq!(
+                fs::read(listing).unwrap(),
+                b"-w1 v1 Nn1,n5\n+w1 v1 Nn1,n99\n"
+            ),
+            "renumber mismatch" => {
+                assert!(judged.error.as_deref().unwrap().contains("node 1 differs"));
+                assert_eq!(
+                    fs::read(listing).unwrap(),
+                    b"-n1 v1 dV\n+n1 v2 dV\n-w1 v1 Nn1,n5\n+w1 v1 Nn1,n99\n"
+                );
+            }
+            _ => assert!(!listing.exists(), "canonical verdict writes no listing"),
+        }
     }
 }
 
@@ -200,7 +225,7 @@ fn write_pbf(
 ) {
     let mut marker = format!("{label}\n");
     for id in ids {
-        let version = if label == "sort-mismatch" && *id == 1 {
+        let version = if matches!(label, "sort-mismatch" | "renumber-mismatch") && *id == 1 {
             2
         } else {
             1
@@ -234,8 +259,18 @@ pub fn tool(args: &[OsString]) -> i32 {
         }
         "sort" => write_pbf(output(), &variant(), NODES, true, true, None),
         "renumber" => {
-            let (path, orphan) = arg("-o").map_or_else(|| (output(), 99), |p| (Path::new(p), 5));
-            write_pbf(path, "renumber", NODES, true, true, Some(orphan));
+            let (path, label, orphan) = if let Some(path) = arg("-o") {
+                (Path::new(path), "renumber-reference".to_owned(), 5)
+            } else {
+                let label = variant();
+                let orphan = if label == "renumber-reencoded" {
+                    100
+                } else {
+                    99
+                };
+                (output(), label, orphan)
+            };
+            write_pbf(path, &label, NODES, true, true, Some(orphan));
         }
         "fileinfo" => println!("{}", fake_pbf::fileinfo(4, 0, 0)),
         "check" => println!(

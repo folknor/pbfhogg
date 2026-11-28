@@ -47,6 +47,7 @@ use crate::error::Error;
 use crate::harness::Harness;
 use crate::opl_compare::{self, Class, Merged, Policy};
 use crate::reference::{Origin, ToolRun};
+use crate::reference_cache::Key;
 
 /// Differing identities per kind (node, way, relation) and class.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -627,10 +628,46 @@ const CLAIM: &str = "every object at its renumbered ID and identical as osmium d
                      sides and correspond one to one; pbfhogg's orphan mapping is not checked \
                      against the input";
 
-/// The comparison decided from both outputs' stored canonical readings
-/// ([`CanonicalSummary`]), without decoding or merging: both looked up under
-/// one tool binding, and [`canonical_pass`]. Anything else is a walk, so
-/// every failure and every diagnostic is the walk's.
+/// Read one strictly ordered OPL stream using the same canonical encoding
+/// the paired walk records.
+fn read_canonical(path: &Path) -> Result<Option<CanonicalSummary>, Error> {
+    let mut stream = opl_compare::Stream::open(path)?;
+    let mut reading = Canonical::new();
+    while let Some((kind, id)) = stream.next()? {
+        reading.record(kind, id, stream.line());
+    }
+    Ok(reading.finish())
+}
+
+/// Decode the missing side and hold its reading to the cached side. A
+/// rejected reading leaves the paired walk to decide and report the result.
+fn matches_fresh_reading(
+    harness: &mut Harness,
+    operand: (&Path, Origin),
+    policy: Policy,
+    key: &Key,
+    stored: &CanonicalSummary,
+    start: [i128; 3],
+) -> Result<bool, Error> {
+    opl_compare::decoded(harness, operand, policy, |harness, path| {
+        if opl_compare::decoding_key(harness, path).as_ref() != Some(key) {
+            return Ok(false);
+        }
+        let Ok(Some(fresh)) = harness.timed("opl canonical scan", || read_canonical(path)) else {
+            return Ok(false);
+        };
+        if !canonical_pass(stored, &fresh, start) {
+            return Ok(false);
+        }
+        harness.checkpoint()?;
+        harness.publish_summary_of(&key.derived(CANONICAL_KIND), &fresh)?;
+        Ok(true)
+    })
+}
+
+/// Two equal stored readings decide without a decode. With one hit,
+/// compare it against a fresh reading under the same tool binding. A miss
+/// on both sides or a rejected proof needs the paired walk.
 fn by_canonical(
     harness: &mut Harness,
     osmium_out: &Path,
@@ -641,27 +678,28 @@ fn by_canonical(
     let Some(keys) = opl_compare::planned_keys(harness, &[osmium_out, pbfhogg_out], policy)? else {
         return Ok(Decision::Walk { publish: false });
     };
-    let read = |h: &Harness, key: &crate::reference_cache::Key| {
-        h.summary_of::<CanonicalSummary>(&key.derived(CANONICAL_KIND))
+    let read = |key: &Key| harness.summary_of::<CanonicalSummary>(&key.derived(CANONICAL_KIND));
+    let readings = (read(&keys[0]), read(&keys[1]));
+    let (summary, missing) = match readings {
+        (Some(a), Some(b)) if canonical_pass(&a, &b, start) => (a, None),
+        (Some(a), None) => (a, Some(((pbfhogg_out, Origin::Pbfhogg), &keys[1]))),
+        (None, Some(b)) => (b, Some(((osmium_out, Origin::Other), &keys[0]))),
+        _ => return Ok(Decision::Walk { publish: true }),
     };
-    let (Some(a), Some(b)) = (read(harness, &keys[0]), read(harness, &keys[1])) else {
-        return Ok(Decision::Walk { publish: true });
-    };
-    if !canonical_pass(&a, &b, start) {
-        return Ok(Decision::Walk { publish: true });
+    if let Some((operand, key)) = missing {
+        if !matches_fresh_reading(harness, operand, policy, key, &summary, start)? {
+            return Ok(Decision::Walk { publish: true });
+        }
+        harness.msg("  canonical comparison: matched a fresh reading to a stored reading");
     }
     harness.run.revalidate()?;
     harness.checkpoint()?;
+    let total = fmt_num(summary.counts.iter().sum());
     harness.msg(&format!(
-        "  element counts: osmium={} pbfhogg={}; decided by equal canonical readings \
+        "  element counts: osmium={total} pbfhogg={total}; decided by equal canonical readings \
          (xxh3-128 {}), raw differences not counted; distinct orphans referenced: nodes {}, \
          ways {}, relations {}",
-        fmt_num(a.counts.iter().sum()),
-        fmt_num(b.counts.iter().sum()),
-        a.digest,
-        a.orphans[0],
-        a.orphans[1],
-        a.orphans[2],
+        summary.digest, summary.orphans[0], summary.orphans[1], summary.orphans[2],
     ));
     harness.msg("  result: PASS (decided by canonical readings)");
     Ok(Decision::Decided)

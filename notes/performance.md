@@ -1099,7 +1099,8 @@ What remains:
   while the group runs, which barrier settlement forbids (a settled
   ruling of the launch-group work: no member output is read before its
   whole group settles).
-- Across runs only summaries are reused, not decodings (PERF-065).
+- Across runs, the cache retains decoding summaries. Reusing record bytes
+  across invocations would require a separate storage policy.
 - One decoding per policy. A file compared under two policies decodes
   twice. A general projection from FULL to NO_LOCATIONS or CONTENT needs
   a control that exercises the projected path.
@@ -1215,42 +1216,6 @@ Risks:
 
 Kind: high-conviction rewrite (all eight).
 
-## PERF-065 - Decoding summaries leave some comparisons merging every run
-
-Reported by: orchestration-opus, engine-opus, heavy-opus, other-opus,
-orchestration-codex.
-
-Landed: cross-run decoding summaries (ordered, counts, XXH3-128 of the OPL
-stream) in the reference cache, keyed by the decode's reference key; strict
-comparisons and order scans decide from them (reference/verify.md "Decoding
-summaries"). Denmark `sort` on plantasjen, A = 16e70d27, B = the change
-uncommitted, PASS-line check wall: A 18.4 / 18.8 / 18.5 s; B warm 0.73 /
-0.72 / 0.71 s; B cold (summaries removed) 18.9 / 18.7 s, within noise of A
-once the digest moved under the read buffer (per-line hashing cost about
-1.6 s). `cat` 22.7 s cold to 0.69 s warm.
-
-Residue:
-
-- The one-hit path has fixture coverage for a changed pbfhogg output and a
-  stored reference summary. Its real-data cost is unmeasured. Earlier
-  Denmark sort and cat repeats produced byte-stable output.
-- Derive's four ordinary PBF pairs can use equal strict summaries. Cold
-  pairs still walk their decoded OPL. The omission exception runs only
-  when osmium's roundtrip differs from new. If it retains old records,
-  `compare_with_opl` merges the roundtrip with the verifier-written model.
-- Repack, degrade and renumber have warm summary paths. A cold or changed
-  output can still require decoding and merging both sides.
-- Renumber's canonical readings are decided only when both are stored:
-  with one output changed, both sides are decoded and walked again,
-  though the unchanged side's stored reading could stand in for its
-  decode (the changed side would still need a full reading). Building
-  both readings during a cold walk costs about 4.8 s on denmark
-  (reference/performance/verifier.md).
-- A fresh decode of a missing side is still a full file-backed decode; the
-  shortcut saves the other side and the merge only.
-
-Kind: orchestration-owned machinery.
-
 ## PERF-067 - Cost-aware retention across verifier datasets
 
 Reported by: orchestration-opus, other-opus.
@@ -1301,14 +1266,13 @@ derives run in a launch group. The recorded warm Denmark wall was
 dominated by the unindexed derive. See
 [verifier performance](../reference/performance/verifier.md#diff---format-osc-both-derives-in-one-launch-group).
 
-Cold, a four-way walk of new and the three roundtrips could avoid repeat
-reads, and possibly decodes if the idle store evicts a reused operand.
-It would keep four live OPL files. Preserve each pair's order verdict,
-cursor errors and listing. Measure separately from the omission model,
-which runs only after an osmium roundtrip discrepancy. Streaming the
-text diff listing would save writing and rereading change-set-sized
-output. Measure that listing and its judge separately from the input
-decode and merge.
+The cold Denmark run on bygg at `6ad04cc0` spent 11.8 s in four
+roundtrip merges, reading 28.83 GB across 14.42 GB of unique OPL.
+Warm summaries settled all four pairs. Defer the four-way walk until it
+can admit all live files and preserve each pair's order verdict, cursor
+errors and listing. At larger scale, price whether idle eviction
+requires another decode before choosing that admission shape.
+[Cold and warm measurements](../reference/performance/verifier.md#cold-derive-and-text-comparison).
 
 On the production side, both unindexed inputs now decode and validate in
 parallel ahead of the single merge. The pair workers release oversized

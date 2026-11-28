@@ -1,5 +1,86 @@
 # pbfhogg-verify
 
+## One-hit summaries and cold diff comparisons (bygg, 2026-11-28, against `6ad04cc0`)
+
+All cells used indexed Denmark. The reference cache was warm for sort
+and renumber. Two repeat invocations of each established the two-hit
+baseline. The one-hit probe changed only the pbfhogg output's generator
+to a fresh label on every cell. It asserted that only the unchanged
+reference reading hit, then measured the paired and single-side paths.
+The OsmHeader fields other than the writing program matched across each
+command's one-hit cells, and the OSMData suffixes were byte-identical.
+The verifier used the same tool binding and reference in each pair.
+All cells passed.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- sort --dataset denmark --variant indexed --verbose
+brokkr run --with pbfhogg pbfhogg-verify -- renumber --dataset denmark --variant indexed --verbose
+```
+
+The one-hit cells also used `--keep` to inspect the generated outputs.
+Times are the verifier's PASS line, and decode time is launch-group
+wall rather than summed child times.
+
+| Command and path | Run ID | Wall | OPL decode | OPL comparison |
+|---|---|---:|---:|---:|
+| Sort, two hits | `1795902175-131-f9a6320869ec9901` | 264 ms | 0 | 0 |
+| Sort, two hits | `1795902176-275-7ebfd4209724b3cd` | 249 ms | 0 | 0 |
+| Sort, forced pair | `1795902312-132-2d087345061f5a17` | 8.7 s | 5.1 s (2) | 3.2 s merge |
+| Sort, one hit | `1795902322-344-eef25e39774738df` | 6.2 s | 4.5 s (1) | 1.4 s scan |
+| Sort, forced pair | `1795902328-522-050c82b6be0a0a49` | 8.5 s | 5.0 s (2) | 3.2 s merge |
+| Sort, one hit | `1795902338-734-f2b58e0909cf23c5` | 6.2 s | 4.5 s (1) | 1.4 s scan |
+| Renumber, two hits | `1795902176-419-bc10deec2a6b71dc` | 672 ms | 0 | 0 |
+| Renumber, two hits | `1795902177-631-5c094b3ba90d2589` | 593 ms | 0 | 0 |
+| Renumber, baseline one hit | `1795902344-912-013e76a506f5bb6b` | 14.0 s | 5.0 s (2) | 8.3 s merge |
+| Renumber, baseline one hit | `1795902359-1192-45c94d932345e5e5` | 14.1 s | 5.0 s (2) | 8.4 s merge |
+| Renumber, paired A1 | `1795902474-131-c75313ae8b261790` | 14.3 s | 5.0 s (2) | 8.4 s merge |
+| Renumber, scan B1 | `1795902489-411-fcefd630c48f80fd` | 8.3 s | 4.4 s (1) | 3.2 s scan |
+| Renumber, paired A2 | `1795902498-657-49abcdc7a034e3a3` | 14.2 s | 5.0 s (2) | 8.5 s merge |
+| Renumber, scan B2 | `1795902513-937-8f65d8f3945e65a0` | 8.6 s | 4.7 s (1) | 3.2 s scan |
+
+Sort's existing shortcut saved 27-29% wall. It decoded and read
+5,733,827,928 OPL bytes against 11,467,655,856 on the paired path.
+Renumber's kept path saved 39-42%. It decoded and read 5,456,473,190
+bytes against 10,912,826,150 on the paired path. One canonical reading
+came from a strict scan of the changed output, under the same sealed
+key as its planned decode. Its match skips the paired walk and publishes
+the new reading. The fixture tests the one-hit decision, reuse of the
+new reading, and the paired diagnostic and listing when a node's version
+differs. The two one-hit implementations still decode the changed output
+to a complete file.
+
+### Cold derive and text comparison
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- diff --dataset denmark --variant indexed --format osc --fresh-reference --verbose --keep
+brokkr run --with pbfhogg pbfhogg-verify -- diff --dataset denmark --variant indexed --format osc --verbose --keep
+brokkr run --with pbfhogg pbfhogg-verify -- diff --dataset denmark --variant indexed --format text --fresh-reference --verbose --keep
+```
+
+| Path | Run ID | PASS wall | OPL decode wall | OPL merge wall | Listing judge |
+|---|---|---:|---:|---:|---:|
+| OSC cold | `1795902374-1472-54808e6fcf163fbd` | 35.1 s | 4.5 s (4) | 11.8 s (4) | - |
+| OSC warm | `1795902409-1951-651a98dc8ea5f991` | 9.1 s | 0 | 0 | - |
+| Text cold | `1795902419-2186-7dfc82d26e51220e` | 17.9 s | 5.2 s (2) | 3.3 s | 12 ms |
+
+The four cold roundtrip pairs read 28.83 GB of OPL in the merge.
+Each of the four distinct 3.60 GB decodings was made once, for 14.42 GB
+total. A single read per file would halve the merge bytes. The 11.8 s
+includes pair judgement as well as reads, so it is a ceiling on any
+merge-only saving. Warm, each ordinary pair passed from summaries.
+The expected-OPL omission model never ran in either OSC cell. Cold
+reference apply took 8.9 s and pbfhogg's derives took 7.8 s across their
+launch group. Defer a cold multi-way walk until its admission of four
+live OPLs and independent pair diagnostics are designed. Any larger
+case first needs its input-specific scratch impact accounted for.
+
+The two cold text inputs generated 11.47 GB of OPL. The merge listing
+was 1,919,157 bytes and the pbfhogg verbose listing was 506,244 bytes.
+The judge checked 10,321 records in 12 ms. Listing and summary parity
+took under 1 ms, and pbfhogg's four producer runs took 9.1 s. Close the
+streaming-listing proposal for the measured daily change. A different
+change-set size would need to show material listing cost.
+
 ## Cross-dataset reference cache retention (bygg, 2026-11-28, `2c5dfc74`)
 
 Ran these commands sequentially against the existing cache at the default
@@ -318,9 +399,8 @@ uncommitted:
   loop over two OPL decodings of about 59 million records each.
 - Cold readings (removed before each B cell), order B, A, A, B: check
   wall 27.0 / 22.0 / 22.4 / 27.0 s; `opl merge` 18.5 / 13.6 / 13.8 /
-  18.4 s. Building both readings costs about 4.8 s, paid whenever a
-  reading is missing: an output's bytes changed, or the reading was
-  never stored or was evicted.
+  18.4 s. On that implementation building both readings costs about 4.8 s
+  whenever a reading is missing, including after an output's bytes change.
 - Warm readings: B 1.5 / 1.7 s, against A's 22.0-22.4 s: no decode, no
   merge; `pbfhogg renumber` (1.2-1.3 s) is the check. pbfhogg's denmark
   output is byte-stable across runs, so its keys repeat.

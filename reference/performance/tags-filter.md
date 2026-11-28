@@ -27,9 +27,9 @@ Both passes check framing, packed-array consistency where countable,
 string-table UTF-8 and enforced kind claims. Pass 1 validates tags for
 kinds with predicates and skips metadata. Pass 2 validates retained
 fields before re-encoding, checking each shared dense column as a group
-when any retained node needs it. Relation closure, member-way dependency
-scans, public `PrimitiveBlock` construction and existing projection
-callers retain full validation.
+when any retained node needs it. Member-way dependency scans now use the
+scoped ID and reference validator described below. Relation closure and
+public `PrimitiveBlock` construction use full validation.
 
 The two passes can now accept malformed inner framing in unread metadata,
 including malformed DenseInfo varints and duplicate or length-mismatched
@@ -44,6 +44,80 @@ on denmark passed 25 of 25 checks, and `pbfhogg-verify tags-filter` on
 germany passed.
 
 ## History
+
+### Validation in indexed relation dependency scans (bygg, 2026-11-28, against `0ab584e8`)
+
+The Germany indexed route-master workload exercises both reads of relation
+closure and scans the way blobs for the referenced ways. Run `18f20ea6` at
+HEAD `0ab584e8` and diagnostic run `445e74eb` on its working tree used the same
+command.
+
+```sh
+brokkr bench --iterations 1 --hotpath tag-select --dataset germany --input-kind pbf --input indexed --filter 'r/type=route_master'
+```
+
+In `18f20ea6`, the child took 2.573 s. The matched spans were 56 ms for
+pass 1, 152 ms for relation closure, 704 ms for member-way dependencies,
+and 1.619 s for pass 2. The member-way scan averaged 26.8 cores and
+recorded zero disk reads. The write pass visited 62,461 blobs and the
+command emitted 9,546,662 elements, including 1,348,102 member ways and
+8,126,609 nodes reached through relations and their ways.
+
+The probe ran full and scoped validation on each of the same decompressed
+blocks, alternating which check went first by schedule position. Both
+timings include framing, packed-array checks and string-table UTF-8. They
+exclude inflation, projection and traversal, and the original validation
+still ran before collecting anything. Values are summed worker elapsed
+time. The diagnostic wall includes the two extra checks per block.
+
+| Scan | Blobs | Full | Scoped | Difference |
+|---|---:|---:|---:|---:|
+| Seed relation members and edges | 111 | 166 ms | 139 ms | 27 ms |
+| Reached relation members | 111 | 144 ms | 124 ms | 20 ms |
+| Member-way dependencies | 8,696 | 7.474 s | 5.537 s | 1.937 s |
+
+Read `brokkr results 18f20ea6`, `brokkr sidecar 18f20ea6 --human` and
+`brokkr sidecar 18f20ea6 --durations --human`. The probe totals are in
+`brokkr sidecar 445e74eb --counters --grep probe_`, and `brokkr results
+445e74eb` confirms both runs reported the same output counts.
+
+The relation reads saved only 47 ms summed across workers. That is too
+little wall-time headroom to change which blocks closure refuses. The
+member-way trial uses the scoped ID and ref validator. Its projection
+records selected ref spans during validation, eliminating the later way
+message parse. An earlier full-validation projection alone was within
+noise on a planet workload. [Earlier projection measurements](inspect.md#inspect---nodes-reads-through-a-projection-bygg-2026-11-02-against-5ec5eefc).
+
+Two interleaved pairs on the same Germany input used `--commit HEAD`
+(`0ab584e8`) for A and the working tree on `0ab584e8` for B.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD tag-select --dataset germany --input-kind pbf --input indexed --filter 'r/type=route_master'
+brokkr bench --iterations 1 tag-select --dataset germany --input-kind pbf --input indexed --filter 'r/type=route_master'
+```
+
+| Arm | Run | Wall | Closure | Member ways | Pass 2 |
+|---|---|---:|---:|---:|---:|
+| A | `1099f02e` | 2.545 s | 149 ms | 701 ms | 1.604 s |
+| B | `e920fdc0` | 2.437 s | 151 ms | 557 ms | 1.635 s |
+| A | `af19e779` | 2.525 s | 152 ms | 697 ms | 1.585 s |
+| B | `9a24e10c` | 2.419 s | 154 ms | 558 ms | 1.606 s |
+
+Keep the member-way projection. Wall fell 4.2 % in both pairs and the
+member-way span fell 20-21 %. That span recorded no disk reads and its
+peak anonymous memory fell from about 2.41 to 2.23 GiB. Peak anonymous
+memory across the command was about 2.51 GiB in every cell. Pass 2 still
+accounted for most of the wall, and all four cells gave the same element
+counts. Checked each with `brokkr results`, `brokkr sidecar --human`
+and `brokkr sidecar --durations --human`, then compared each pair with
+`brokkr sidecar --compare A B --human`.
+
+The projection keeps structural checks and enforced kind claims. The
+write pass validates metadata and tag values on the records that need
+them. An indexed fixture exercises a member-way scan that encounters
+malformed Info on an unselected way. `brokkr check` and `brokkr run --with
+pbfhogg pbfhogg-verify -- tags-filter --dataset denmark --variant indexed`
+passed. [Validation contract](../../DEVIATIONS.md#tags-filter-pbf-validation-follows-the-fields-used-by-each-pass).
 
 ### Single-pass filtering skips rejected payloads on the reader (bygg, baseline `d64b3548`)
 

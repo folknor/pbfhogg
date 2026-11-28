@@ -980,14 +980,18 @@ whole column is checked, since metadata uses deltas and tags share a run
 stream. The output pass also validates tag runs and metadata in empty
 dense groups.
 
-The two scans may accept bad inner framing in unread Info or DenseInfo,
+The scoped scans may accept bad inner framing in unread Info or DenseInfo,
 including bad packed varints, duplicate packed fields or column length
 mismatches inside unread DenseInfo. They may also accept oversized or
 out-of-table indices in unread tag arrays and missing key/value pairs or
 incorrect run counts in unread dense tags. These fields provide neither
 selection values nor output values. The command re-encodes retained fields
-after validating them and does no payload passthrough. Relation closure and
-member-way dependency scans can still refuse a block through full validation.
+after validating them and does no payload passthrough. The member-way
+dependency scan applies the structural checks above and collects way IDs
+and refs. It leaves Info contents and tag values unread.
+Relation closure fully validates its scheduled blobs. On unindexed input
+or with `--distrust-metadata`, that schedule includes every data blob, so
+closure can refuse malformed fields on records the output would discard.
 The one-pass `--omit-referenced` route and public block construction use full
 validation.
 

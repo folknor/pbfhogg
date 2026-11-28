@@ -81,6 +81,9 @@ pub(crate) fn relation_phase(
         threads,
         Vec::new,
         |position, buffer, relations| -> Result<RelationRefs> {
+            // Scoped tag and Info checks offered too little wall-time headroom
+            // in the indexed Germany route-master profile to change which
+            // blocks closure refuses. See reference/performance/tags-filter.md.
             let (RelationSpans { .. }, accepted) =
                 buffer.project(|_, _| RelationSpans::new(&mut *relations))?;
             if let Some(claim) = claims.and_then(|c| c.get(position)) {

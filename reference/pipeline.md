@@ -408,14 +408,15 @@ Tag expression matching with dependency expansion. The default route
    tagdata) and records a catalog of every OsmData blob, from which every
    later schedule is cut in memory.
 2. Pass 1 classifies the scheduled blobs on pread workers
-   (`parallel_classify_phase`), collecting direct node, way and relation
+   (`parallel_project_phase`), collecting direct node, way and relation
    matches and the node refs of matched ways.
 3. When a relation matched, the relation closure
-   (`commands/relation_closure.rs`, shared with getid): at most two reads
+   (`commands/relation_closure.rs`): at most two fully validated reads
    of the relation blobs plus an in-memory worklist, whatever the nesting
    depth.
 4. Only when the closure added member ways, a way-dependency walk over the
-   way blobs collects those ways' node refs.
+   way blobs collects those ways' node refs. The scoped validator records
+   the selected ways' ref spans while it checks block structure.
 5. Pass 2 decodes the needed blobs on pread workers and writes the
    included elements. Its schedule filters by kind only (an element can be
    included without the matching tag key), and node blobs are read only

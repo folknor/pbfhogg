@@ -1499,30 +1499,25 @@ fn collect_way_node_dependencies(
     jobs: Option<usize>,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
+    use crate::read::project_ids::WaySpans;
+
     let mut reserved = IdSet::new();
     reserve_way_refs(&mut reserved, reservation);
     // A shared bitmap keeps memory independent of the worker count. The
     // existing relation-node set also serves as the consumer's spill set.
-    // Deliberately a block walk, not a projection. Reading each blob
-    // through `read::project_ids::WaySpans` (with `only` the included set)
-    // was built and measured at planet `w/highway=primary`: the walk after
-    // its schedule loop went from 10.3 s to 8.7 s, but the command only
-    // from 75.7 s to 74.0 s (2.3 %, both pairs), under the noise floor this
-    // project does not chase (reference/performance/inspect.md, "inspect --nodes
-    // reads through a projection").
-    crate::scan::classify::parallel_classify_phase(
+    // Record only the selected ways' ref spans during validation. The write
+    // pass checks metadata and tag values when it needs them for output.
+    crate::scan::classify::parallel_project_phase(
         shared_file,
         schedule,
         jobs,
-        Vec::<i64>::new,
-        |block, node_ids| {
+        || (Vec::new(), Vec::new()),
+        |_, buffer, (ways, node_ids)| {
             node_ids.clear();
-            for element in block.elements_skip_metadata() {
-                if let Element::Way(w) = &element
-                    && member_way_ids.get(w.id())
-                {
-                    node_ids.extend(w.refs());
-                }
+            let (WaySpans { .. }, accepted) =
+                buffer.project_ids_and_refs(|_, _| WaySpans::new(Some(member_way_ids), ways))?;
+            for way in ways.iter() {
+                node_ids.extend(way.refs(&accepted)?);
             }
             Ok(publish_way_refs(&reserved, reservation, node_ids))
         },
@@ -2051,6 +2046,54 @@ mod tests {
                 run_filter(&unindexed, expression, "two-pass", true).unwrap(),
             );
         }
+    }
+
+    #[test]
+    fn member_way_scan_skips_info_on_unselected_ways() {
+        use crate::read::wire_fixtures::{Group, block, field_bytes, way};
+
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("member-way.pbf");
+        let mut writer = PbfWriter::new(std::fs::File::create(&input).unwrap(), Compression::None);
+        writer
+            .write_header(&crate::block_builder::HeaderBuilder::new().build().unwrap())
+            .unwrap();
+        let mut builder = BlockBuilder::new();
+        builder.add_node(1, 0, 0, [], None);
+        writer
+            .write_primitive_block(builder.take().unwrap().unwrap())
+            .unwrap();
+        let mut broken = way(11, &[1], (1, 2));
+        field_bytes(&mut broken, 4, &[0x08]);
+        let ways = block(
+            &["", "highway", "primary"],
+            &[Group {
+                ways: vec![way(10, &[1], (1, 2)), broken],
+                ..Group::default()
+            }],
+        );
+        writer.write_primitive_block(&ways).unwrap();
+        let err = PrimitiveBlock::from_vec(ways).unwrap_err();
+        assert!(
+            matches!(err.kind(), crate::error::ErrorKind::WireFormat { .. }),
+            "{err}"
+        );
+        builder.add_relation(
+            20,
+            [("type", "route")],
+            &[MemberData {
+                id: MemberId::Way(10),
+                role: "",
+            }],
+            None,
+        );
+        writer
+            .write_primitive_block(builder.take().unwrap().unwrap())
+            .unwrap();
+        writer.flush().unwrap();
+
+        let (_, elements, _) = run_filter(&input, "r/type=route", "two-pass", false).unwrap();
+        assert_eq!(elements, [('n', 1), ('w', 10), ('r', 20)]);
     }
 
     type Tags<'a> = &'a [(&'a str, &'a str)];

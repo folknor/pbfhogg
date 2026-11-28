@@ -7,7 +7,7 @@
 //!
 //! Four modes:
 //!
-//! - [`parallel_classify_phase`]: per-blob result `R` is sent to the
+//! - [`parallel_classify_phase_abortable`]: per-blob result `R` is sent to the
 //!   consumer for each blob (worker holds only persistent scratch state
 //!   `S`). Use for dense paths where per-worker accumulation would be
 //!   unbounded at planet scale.
@@ -25,7 +25,7 @@
 //! and [`parallel_project_phase_ordered`]). Like the accumulator, they
 //! hand the caller a decompressed `BlockBuffer` to validate for its pass.
 //!
-//! - [`parallel_scan_blobs_raw`]: same shape as `parallel_classify_phase`
+//! - [`parallel_scan_blobs_raw`]: same unordered shape
 //!   but the worker hands the caller `&[u8]` of decompressed blob bytes,
 //!   skipping `PrimitiveBlock` construction. Use when the caller only
 //!   needs a small wire-format subset (a couple of fields per element)
@@ -459,7 +459,7 @@ pub(crate) fn blob_filter_check(
 
 /// Build a classification schedule from a header-only scan, optionally
 /// filtering by element type. Returns `(schedule, shared_file)` ready for
-/// [`parallel_classify_phase`].
+/// [`parallel_project_phase`].
 ///
 /// Only OsmData blobs are included. When `kind_filter` is `Some`, only blobs
 /// whose indexdata matches the given element type (plus blobs without
@@ -861,7 +861,7 @@ fn split_walk<'a>(
 ///
 /// For sparse paths that want per-worker accumulation, use
 /// [`parallel_project_accumulate`].
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
+#[cfg(test)]
 pub(crate) fn parallel_classify_phase<S: Send, R: Send>(
     input: &InputFile,
     schedule: &[ScheduledBlob],
@@ -885,14 +885,13 @@ pub(crate) fn parallel_classify_phase<S: Send, R: Send>(
     )
 }
 
-/// [`parallel_classify_phase`] for a caller that reads each blob through a
-/// projection rather than a block: `project` receives the blob's
-/// decompressed [`BlockBuffer`](crate::read::block::BlockBuffer) and
-/// chooses the validation its projection needs. It may build a block
+/// Unordered per-blob classification through a projection. `project`
+/// receives the decompressed [`BlockBuffer`](crate::read::block::BlockBuffer)
+/// and chooses the validation its projection needs. It may build a block
 /// from fully validated bytes where it needs one.
 /// `project` also gets the blob's schedule position, for a caller that
 /// treats some blobs differently (multi-extract's passthrough candidates).
-/// Errors are located at the blob as in `parallel_classify_phase`.
+/// Errors are located at the blob as in [`parallel_classify_phase_abortable`].
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn parallel_project_phase<S: Send, R: Send>(
     input: &InputFile,
@@ -919,7 +918,7 @@ pub(crate) fn parallel_project_phase<S: Send, R: Send>(
 
 crate::counters::counter_set! {
     /// Blocking time in this module's two unordered pools,
-    /// [`run_unordered_per_blob`] (behind [`parallel_classify_phase`],
+    /// [`run_unordered_per_blob`] (behind [`parallel_project_phase`],
     /// [`parallel_classify_phase_abortable`] and [`parallel_scan_blobs_raw`])
     /// and [`parallel_project_accumulate`], for `brokkr sidecar --stalls`.
     /// The ordered phase runs on `crate::ordered_pool`, which records into
@@ -1045,7 +1044,7 @@ fn recv_checked_recording_wait<T>(
     Ok(received.ok())
 }
 
-/// [`parallel_classify_phase`] whose merge closure can stop the scan.
+/// Unordered per-blob classification through a fully validated block.
 ///
 /// The merge runs on the calling thread and cannot return a `Result`, so
 /// callers that write output from it capture the first write error in a local
@@ -1397,7 +1396,7 @@ impl<R, M: FnMut(usize, R) -> Result<()>> crate::ordered_pool::OrderedConsumer<R
     }
 }
 
-/// [`parallel_classify_phase`] whose `merge` runs in schedule order, with
+/// Per-blob classification whose `merge` runs in schedule order, with
 /// memory bounded by `window`, on the crate's ordered pool
 /// (`crate::ordered_pool`).
 ///
@@ -1421,9 +1420,8 @@ impl<R, M: FnMut(usize, R) -> Result<()>> crate::ordered_pool::OrderedConsumer<R
 /// `merge` receives each entry's position in `schedule`, in order, and may
 /// fail: its error ends the run at once. Failures surface in schedule order
 /// (the lowest failing position's classify error, or the merge's own at its
-/// position). A classify error is located as in [`parallel_classify_phase`];
-/// the merge's error is returned as the callback made it, never located by
-/// the library. The sliding
+/// position). A classify error is located at the input blob. The merge's
+/// error is returned as the callback made it. The sliding
 /// `WILLNEED` advice tracks the window's edge on a thread of its own (see
 /// [`ClassifyConsumer`]): the first window before any worker starts, every
 /// later edge asynchronously, normally well ahead of the claims it covers
@@ -1453,9 +1451,8 @@ pub(crate) fn parallel_classify_phase_ordered<S, R: Send>(
 }
 
 /// [`parallel_classify_phase_ordered`] for a caller that reads each blob
-/// through a projection, as [`parallel_project_phase`] is to
-/// [`parallel_classify_phase`]: `project` receives the blob's decompressed
-/// [`BlockBuffer`](crate::read::block::BlockBuffer). The projection
+/// through a projection. As in [`parallel_project_phase`], `project` receives
+/// the decompressed [`BlockBuffer`](crate::read::block::BlockBuffer). The projection
 /// chooses full validation or a selective read and builds a
 /// `PrimitiveBlock` only where it needs one.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -1597,9 +1594,8 @@ fn run_project_ordered<S, R: Send, M: FnMut(usize, R) -> Result<()>>(
 /// Per-blob streaming scan over decompressed blob bytes (no `PrimitiveBlock`
 /// construction).
 ///
-/// Same shape as [`parallel_classify_phase`] but the worker hands the
-/// caller `&[u8]` of decompressed blob bytes instead of a parsed
-/// `PrimitiveBlock`. Callers are expected to walk the wire format
+/// The worker hands the unordered scan's callback a slice of decompressed
+/// blob bytes. Callers walk the wire format
 /// themselves via the helpers in `crate::scan::way`, `crate::scan::node`,
 /// `crate::scan::relation`, etc.
 ///
@@ -1762,7 +1758,7 @@ pub(crate) fn parallel_classify_accumulate<S: Send>(
 /// not recorded. If you add another caller like this, measure first.
 ///
 /// **A previous caller in this category was migrated to
-/// [`parallel_classify_phase`] on 2026-04-28** (commit `17b116c`,
+/// `parallel_classify_phase` on 2026-04-28** (commit `17b116c`,
 /// `tags_filter::collect_way_node_dependencies`). Per-worker IdSet was the
 /// 24 GB anon RSS peak at planet `--invert-match w/highway=primary`
 /// (UUID `9044c456`); after the migration to per-blob `Vec<i64>` of node
@@ -1775,12 +1771,12 @@ pub(crate) fn parallel_classify_accumulate<S: Send>(
 ///
 /// Unsafe: per-worker `Vec<i64>` accumulation of node IDs during dense
 /// node classify (would be O(billions of i64) per worker). Use
-/// [`parallel_classify_phase`] instead - its per-blob merge is bounded
+/// [`parallel_project_phase`] for a per-blob merge bounded
 /// by the contents of one input blob.
 ///
-/// # When you can't migrate to `parallel_classify_phase`
+/// # When you can't migrate to per-blob merging
 ///
-/// `parallel_classify_phase`'s `classify` closure is `Fn + Sync`
+/// `parallel_project_phase`'s `project` closure is `Fn + Sync`
 /// (immutable borrow of captures) and the `merge` closure is `FnMut`
 /// (mutable borrow). They run concurrently - classify on workers,
 /// merge on the consumer thread. If your classify needs `&X` while

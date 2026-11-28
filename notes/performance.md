@@ -204,8 +204,7 @@ Kind: high-conviction (part of PERF-004 architecture).
 
 Default two-pass PBF `tags-filter` now uses consumer-scoped validation.
 Pass 1 checks tags for kinds with predicates and skips metadata. Pass 2
-checks retained fields before re-encoding. Relation closure and member-way
-dependency scans still use full validation. The planet workload was about
+checks retained fields before re-encoding. The planet workload was about
 19 % faster in the warm pair on bygg, comparing HEAD `67510574` with its
 working tree. See [tags-filter measurements](../reference/performance/tags-filter.md).
 
@@ -237,8 +236,7 @@ on bygg against HEAD `63e4e397`. See the
 [geocode measurements](../reference/performance/geocode.md).
 
 The remaining full-validation paths tracked here are diff's indexed text
-path, PBF `tags-filter` relation closure and member-way dependency scans,
-and extract raw passthrough.
+path and extract raw passthrough.
 
 To resurface: the code is in
 `notes/stashed-perf-006-diff-scoped-validation.patch` (made against

@@ -966,10 +966,12 @@ which explains osmium simple's omission. Shared element content must agree.
 Once the simple node and way sets agree, one ordered walk compares
 pbfhogg simple with osmium complete_ways and collects the node and way IDs
 from osmium simple. It reads each complete_ways relation's members during
-that walk and judges them against those IDs. The present-member listing
-contains the deletion lines for requested node and way members present in
-osmium simple, rendered without inline way coordinates as in the former
-removeid comparison. The verifier writes it directly from the OPL records.
+that walk and judges them against those IDs. The count of relation records
+must agree with the earlier complete_ways OPL comparison. The present-member
+listing contains the deletion lines for requested node and way members
+present in osmium simple, rendered without inline way coordinates as in
+the former removeid comparison. The verifier writes it directly from the
+osmium simple decoding under the no-locations policy.
 A polygon with multiple features, an open ring or an edge spanning more
 than 180 degrees is refused before launching either tool, since their
 interpretations differ. osmium extract matches IDs, way refs and members
@@ -998,8 +1000,11 @@ smart the config route is the shared dependency engine and the sequential
 reference is the single-region ID-set engine. Its sequential extracts run
 buffered; `--direct-io` reaches config runs only. With polygons it also
 runs a mixed strip/polygon config per strategy. The run retains sequential
-decodings needed across the order scan or the two config comparisons until
-the strategy ends, even if their size exceeds the idle decoding budget.
+decodings needed across the order scan or the two config comparisons.
+A successful final comparison removes a retained sequential decoding
+after all registered aliases have had their last use, subject to pins
+and failure evidence. The strategy releases any remaining registrations
+when it ends. Retained decodings can exceed the idle decoding budget.
 Adjacent strips share an inclusive edge, so a node on
 it belongs to both. This does not establish osmium membership. Fallback
 outputs equal the sequential reference by construction, so each config

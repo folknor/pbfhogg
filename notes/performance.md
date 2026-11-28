@@ -1103,9 +1103,17 @@ What remains:
   across invocations would require a separate storage policy.
 - One decoding per policy. A file compared under two policies decodes
   twice. A general projection from FULL to NO_LOCATIONS or CONTENT needs
-  a control that exercises the projected path.
+  a control that exercises the projected path and a consumer with duplicate
+  decodes on its critical path. The located extract listing trial on bygg
+  against `b866c948` removed two decodes with wall within noise.
+  [Located extract measurements](../reference/performance/verifier.md#located-present-members).
 - The budget bounds retained idle bytes, not scratch headroom for the decode
-  in flight or for producers.
+  in flight or for producers. On indexed Germany, multi-extract now removes
+  completed sequential decodings at last use. On bygg against `b866c948`
+  that reduced peak OPL storage from 16.22 GB to 13.59 GB on the cold
+  five-strip and polygon workload. The normal cache hit all 33 comparison
+  pairs and needed no OPL scratch. Broader admission needs a workload with
+  material headroom pressure after that change. [Measurements](../reference/performance/verifier.md#extract-decoding-lifetimes-and-policies-bygg-2026-11-28-against-b866c948).
 
 Redesigns (as filed, for the residue):
 
@@ -1351,18 +1359,6 @@ Risks: occurrence order, delete bodies, absent versus empty attributes, the
 mixed-timestamp condition, exact decompressed parity in default mode.
 
 Kind: rewrite and bounded orchestration for large OSC inputs.
-
-## PERF-080 - Extract decoding reuse still has policy and retention costs
-
-Reported by: other-opus, other-codex, engine-opus, orchestration-codex.
-
-On LocationsOnWays inputs the present-member listing uses a separate decode
-under the no-locations policy. Multi-extract retains sequential decodings
-until each strategy ends, which can exceed the idle decoding budget. The
-simple relation-count diagnostic still names osmium fileinfo even though
-the count comes from the OPL comparison. The ordered comparison and
-sequential reuse measurements are recorded in
-[verifier performance](../reference/performance/verifier.md).
 
 ## PERF-081 - Getparents and tags-filter run separate selections
 

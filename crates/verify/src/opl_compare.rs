@@ -235,6 +235,20 @@ impl Decodings {
         Ok(())
     }
 
+    fn retire_sequential(&mut self, source: &Source) -> Result<(), Error> {
+        if let Some(index) = self.retained.iter().rposition(|s| s == source) {
+            self.retained.remove(index);
+            while let Some(index) = self
+                .entries
+                .iter()
+                .position(|e| &e.source == source && self.idle(e))
+            {
+                self.evict(index)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Unpin `paths`, marking them kept when `keep`. An entry larger than
     /// the budget goes as soon as it is idle, before the least recently used
     /// trim, so it never flushes smaller entries only to be evicted itself.
@@ -302,14 +316,22 @@ impl Decodings {
 /// Retain a sequential operand that multi-extract will read more than once.
 /// Registration does not decode anything, so each pass keeps its tool and
 /// verdict order, including the summary shortcuts.
-pub(super) fn retain_sequential(harness: &mut Harness, pbf: &Path) -> Result<(), Error> {
+pub(super) fn retain_sequential(harness: &mut Harness, pbf: &Path) -> Result<Source, Error> {
     harness.run.watch(pbf)?;
     let source = Source::of(pbf)?;
-    harness.run.decodings.retained.push(source);
-    Ok(())
+    harness.run.decodings.retained.push(source.clone());
+    Ok(source)
 }
 
-/// Release the strategy's operands on success, error or interruption.
+/// Retire an operand after its final comparison. Other registered aliases
+/// can still read its decodings, and pins and failure evidence survive.
+/// Dropping the protection alone brought Germany's cold peak from 16.22 GB
+/// to 15.91 GB. Removing the completed decodings brought it to 13.59 GB.
+pub(super) fn retire_sequential(harness: &mut Harness, source: &Source) -> Result<(), Error> {
+    harness.run.decodings.retire_sequential(source)
+}
+
+/// Unregister the strategy's remaining operands on success, error or interruption.
 pub(super) fn with_sequential_decodings<T>(
     harness: &mut Harness,
     work: impl FnOnce(&mut Harness) -> Result<T, Error>,
@@ -2010,6 +2032,45 @@ mod tests {
         std::fs::write(&pa, a).unwrap();
         std::fs::write(&pb, b).unwrap();
         merge(&pa, &pb, &pl, strict, |_| {}, |_| {}).unwrap().1
+    }
+
+    #[test]
+    fn sequential_retirement_preserves_aliases_pins_and_evidence() {
+        let scratch = pbfhogg_test_scratch::scratch();
+        let input = scratch.path().join("sequential.osm.pbf");
+        File::create(&input).unwrap();
+        let source = Source::of(&input).unwrap();
+        let mut decodings = Decodings {
+            retained: vec![source.clone(), source.clone()],
+            ..Decodings::default()
+        };
+        let [idle, pinned, kept] = ["idle", "pinned", "kept"].map(|name| scratch.path().join(name));
+        for (path, policy, pins, is_kept) in [
+            (&idle, Policy::FULL, 0, false),
+            (&pinned, Policy::NO_LOCATIONS, 1, false),
+            (&kept, Policy::CONTENT, 0, true),
+        ] {
+            std::fs::write(path, b"n1 T x0 y0\n").unwrap();
+            decodings.entries.push(Entry {
+                source: source.clone(),
+                policy,
+                path: path.clone(),
+                bytes: std::fs::metadata(path).unwrap().len(),
+                pins,
+                used: 0,
+                kept: is_kept,
+                key: None,
+            });
+        }
+
+        decodings.retire_sequential(&source).unwrap();
+        assert_eq!(decodings.entries.len(), 3);
+        assert!(idle.exists());
+        decodings.retire_sequential(&source).unwrap();
+        assert_eq!(decodings.entries.len(), 2);
+        assert!(!idle.exists());
+        assert!(pinned.exists());
+        assert!(kept.exists());
     }
 
     #[test]

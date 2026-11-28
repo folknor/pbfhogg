@@ -1,5 +1,85 @@
 # pbfhogg-verify
 
+## Extract decoding lifetimes and policies (bygg, 2026-11-28, against `b866c948`)
+
+Germany multi-extract used indexed input, five Berlin strips and the
+configured concave polygon. The cold cells bypassed the verifier's
+reference cache. The normal-cache cell found all 33 comparison pairs in
+the existing summary store.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- multi-extract --dataset germany --variant indexed --regions 5 --fresh-reference --verbose
+brokkr run --with pbfhogg pbfhogg-verify -- multi-extract --dataset germany --variant indexed --regions 5 --verbose
+```
+
+| Policy | Run ID | PASS wall | Osmium cat | OPL merge | Peak OPL bytes |
+|---|---|---:|---:|---:|---:|
+| Strategy retention, cold | `1795904264-132-2fa5b701d7f8bc39` | 1m16s | 11.2 s (51) | 6.7 s (33) | 16,221,766,973 |
+| Strategy retention, normal cache | `1795904359-93-e6361013aaab7ef7` | 59.1 s | 0 | 0 | 0 |
+| Return completed operands to idle LRU, cold | `1795904520-132-06da9ac8f91b7a09` | 1m16s | 11.1 s (51) | 6.4 s (33) | 15,911,496,916 |
+| Remove completed sequential decodings, cold | `1795904726-132-020c8b20ea5ccf14` | 1m16s | 11.0 s (51) | 6.4 s (33) | 13,588,157,074 |
+| Kept code, cold, no probes | `1795905164-132-af593db238f791a3` | 1m16s | 11.1 s (51) | 6.5 s (33) | - |
+
+In each strategy the five sequential strip decodings were built in the
+strips-only comparison and last read in their corresponding mixed
+comparison. The sequential polygon was read once, in the mixed config.
+The three strategies protected 1.35, 1.36 and 1.40 GB respectively, with
+15 reuse hits overall. The original store peaked in the final smart
+polygon comparison with 1.40 GB of protected strips, 1.80 GB of pinned
+polygon operands and 13.02 GB of idle decodings. These three values are
+disjoint at that peak. The pre-decode estimate caused six older files to
+be evicted before the pair was launched.
+
+Returning each completed strip to the idle LRU lowers the peak by only
+0.31 GB. Removing its successful, unpinned decodings immediately
+saves 2.63 GB at peak (16%). The same 51 decodes and 15 hits served the
+same 33 comparisons, with the same rounded wall time. A replay of the
+acquire, last-use and eviction order reproduced all three cold peaks.
+Keep the last-use removal and retain aliases that still have a reader,
+pins and failure evidence. The retirement test and all seven sweeps of
+`brokkr check` passed. The separate in-flight scratch headroom issue
+still needs a workload for which the idle LRU leaves a material peak.
+
+### Located present members
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- extract --dataset denmark --variant altw-keep-untagged --fresh-reference --verbose
+brokkr run --with pbfhogg pbfhogg-verify -- extract --dataset denmark --variant altw-keep-untagged --verbose --keep
+```
+
+The cold run `1795904445-93-f1c2e1e10fea964b` passed in 21.0 s (osmium
+extract 10.3 s, pbfhogg extract 3.4 s, osmium cat 3.1 s, merge 1.6 s).
+The two dedicated no-locations cats wrote 325,816,734 and 233,666,645
+bytes in 241 ms and 177 ms for the bbox and concave polygon respectively.
+Each ran alone in its launch group after the located comparisons. The
+present-member listings held 20,468 and 15,633 deletions.
+The normal-cache run `1795904618-93-838a2bf553ac0dda` passed in 7.4 s
+with six cached osmium extracts, three one-hit scans and 13 osmium cats.
+
+The matched warm cells used six cached osmium extracts and four two-hit
+comparisons each. The candidate reused the located simple decoding and
+removed inline coordinates from the selected way lines when writing the
+present-member listing, using the cat view's existing OPL projection.
+
+| Path | Run ID | PASS wall | Osmium cat | OPL merge |
+|---|---|---:|---:|---:|
+| Explicit no-locations A1 | `1795904846-132-d79de8f4e4d49b3e` | 4.5 s | 1.0 s (8) | 929 ms (4) |
+| Projected B1 | `1795904873-93-0477d086dada142e` | 4.4 s | 958 ms (6) | 938 ms (4) |
+| Explicit no-locations A2 | `1795904905-93-4a90acc8464633a5` | 4.5 s | 1.0 s (8) | 926 ms (4) |
+| Projected B2 | `1795904929-93-a533b721d0b07eef` | 4.5 s | 982 ms (6) | 941 ms (4) |
+| Kept code, normal cache, no probes | `1795905246-93-4f6c6ef3a2c8e85f` | 4.6 s | 1.0 s (8) | 950 ms (4) |
+
+All ten diff listings matched byte for byte in each pair. The two extra
+no-locations decodes wrote 559 MB per run. On the warm path they run in
+parallel with the required complete_ways decodes, so their cold solo
+walls are larger than the warm saving. Wall was within noise, and peak
+OPL fell from 2.58 GB to 2.02 GB. Retention on this path was already well
+below the idle budget. Keep the independent decode; the projection trial
+was shelved, not landed.
+The relation-count diagnostic names the complete_ways OPL comparison,
+which supplies the count used to check the generated relation listing.
+The final run omitted `--keep`.
+
 ## Merge-changes XML scans and parity (bygg, 2026-11-28, against `337f2de9`)
 
 Eight Germany OSCs, sequences 4705 through 4712, checked once, twice

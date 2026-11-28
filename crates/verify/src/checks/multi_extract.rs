@@ -62,6 +62,7 @@ use crate::extract_config::{ExtractStrategy, NamedRegion, PbfhoggCommand};
 use crate::harness::{Harness, Role, Verdict};
 use crate::opl_compare::{self, Policy};
 use crate::pbf_frames::{Origin, SORT_TYPE_THEN_ID};
+use crate::run::Source;
 use pbfhogg_devkit::Bbox;
 
 /// The claim a passing multi-extract check's summary line carries.
@@ -101,6 +102,7 @@ fn claim(input_sorted: bool, polygons: &[PolygonInput]) -> String {
 /// input, its osmium-sorted copy otherwise.
 struct Sequential {
     compared: PathBuf,
+    retained: Option<Source>,
 }
 
 /// Cross-validate single-pass multi-extract against sequential extracts.
@@ -213,9 +215,11 @@ impl StrategyRun<'_> {
                 record_no_sort_claim(harness, &label, &seq_out)?;
                 sorted_copy(harness, &seq_out)?
             };
-            if !input_sorted || (self.polygons && index < self.strips) {
-                opl_compare::retain_sequential(harness, &compared)?;
-            }
+            let retained = if !input_sorted || (self.polygons && index < self.strips) {
+                Some(opl_compare::retain_sequential(harness, &compared)?)
+            } else {
+                None
+            };
             if !input_sorted {
                 // Record this verdict before either config runs. Read under
                 // the copy's comparison policy so its later merges can reuse
@@ -232,7 +236,7 @@ impl StrategyRun<'_> {
                 let unique = harness.check_sorted_as(&label, seq_side, policy)?;
                 harness.record(&format!("{label} output repeats an ID"), unique);
             }
-            sequential.insert(named.stem.clone(), Sequential { compared });
+            sequential.insert(named.stem.clone(), Sequential { compared, retained });
         }
 
         // --- Each config: single pass, then every region against its sequential ---
@@ -298,6 +302,7 @@ impl StrategyRun<'_> {
             // strict order, so the multi output's order, a verdict of its own,
             // is judged from the diff's own decoding.
             harness.msg(&format!("  comparing {label_prefix} regions..."));
+            let last_pass = pass == "mixed" || !self.polygons;
             for named in pass_regions {
                 let multi_pbf = multi_dir.join(named.output_name());
                 let label = format!("{label_prefix} {}", named.stem);
@@ -352,6 +357,12 @@ impl StrategyRun<'_> {
                      relations)",
                     counts.nodes, counts.ways, counts.relations
                 ));
+                if last_pass
+                    && same.is_pass()
+                    && let Some(source) = &seq.retained
+                {
+                    opl_compare::retire_sequential(harness, source)?;
+                }
             }
         }
         Ok(())

@@ -45,6 +45,9 @@ pub(super) fn adjudicate(harness: &mut Harness, input: &SimpleRelations<'_>) -> 
         (complete, policy),
         // The old removeid PBF writer dropped the locations declaration.
         // Its comparison therefore printed deletions without way locations.
+        // Reusing the located decoding and projecting the listing saved two
+        // cats on Denmark, with warm check wall within noise. The remaining
+        // complete_ways decodes run in those same launch groups.
         ((input.osmium_simple, Origin::Other), Policy::NO_LOCATIONS),
     ];
     let listings = Listings::new(input.outdir);
@@ -55,7 +58,7 @@ pub(super) fn adjudicate(harness: &mut Harness, input: &SimpleRelations<'_>) -> 
         })?;
         if compared.records != input.complete_relations {
             return Err(Error::Failed(format!(
-                "{} holds {} relation records, but osmium fileinfo counted {} relations in {}",
+                "{} holds {} relation records, but the complete_ways OPL comparison counted {} in {}",
                 listings.relations.display(),
                 compared.records,
                 input.complete_relations,

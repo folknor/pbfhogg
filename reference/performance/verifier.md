@@ -1,5 +1,73 @@
 # pbfhogg-verify
 
+## Merge-changes XML scans and parity (bygg, 2026-11-28, against `337f2de9`)
+
+Eight Germany OSCs, sequences 4705 through 4712, checked once, twice
+over, and alongside the four fixed fixtures. All cells passed. The
+reference cache was bypassed for every run. After a breakdown with the
+original scanner, the two scanners ran alternately from the same
+instrumented build with a warm input page cache.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- merge-changes --dataset germany --osc-range 4705..4712 --fresh-reference --verbose --keep
+```
+
+| Scanner | Run ID | PASS wall | Listing build | XML scan excluding visitor | Osmium cat | pbfhogg merge |
+|---|---|---:|---:|---:|---:|---:|
+| Original breakdown | `1795903279-132-69cd3491f36cb86a` | 58.8 s | 16.1 s | 12.33 s | 16.0 s | 12.8 s |
+| Original A1 | `1795903458-136-91c40f3b33627d3b` | 59.3 s | 16.7 s | 13.02 s | 16.0 s | 13.0 s |
+| Bulk spans B1 | `1795903521-91-af12b844c670d6d8` | 54.2 s | 11.3 s | 7.56 s | 16.2 s | 13.0 s |
+| Original A2 | `1795903585-91-ecc58034907f57b0` | 59.6 s | 16.8 s | 13.08 s | 16.1 s | 12.9 s |
+| Bulk spans B2 | `1795903649-91-d956bd15d193a507` | 54.0 s | 11.3 s | 7.57 s | 15.9 s | 12.9 s |
+| Kept code, no probes | `1795903989-132-dae263ea08e5c36a` | 53.6 s | - | - | 16.1 s | 12.8 s |
+
+Keep the bulk text and ordinary tag spans. End-to-end wall fell by
+8.6% and 9.4%. All 49 retained `.changes` listings in A2 and B2 matched
+byte for byte. The regression test covers both quote styles, a raw `>`
+inside quotes, a multibyte UTF-8 value, and refusal of raw `<` inside
+either quote at every read split. The breakdown scanned 2,912,252,514
+decompressed XML bytes over 29 listing builds. Reading and inflating
+took 2.23 s, UTF-8 validation including the chunk copy took 82 ms, and
+the listing visitor took 1.52 s within the scanner. In-place UTF-8
+validation has too little wall to recover. The model took 2.8 s over
+six cases, listing comparisons took 1.6 s, and exact default jobs=1
+parity took 1.2 s. The final run omitted `--keep`. The split-boundary
+test and `brokkr check` passed with the kept scanner.
+
+| Producer and judge | Inputs once | Inputs twice |
+|---|---:|---:|
+| Input-model changes | 1,248,179 | 2,496,358 |
+| Concatenated listing bytes | 241,187,179 | 482,374,358 |
+| Model | 1.279 s | 1.602 s |
+| Default auto / jobs=1 | 0.205 / 1.819 s | 0.357 / 3.610 s |
+| Decompressed default parity | 0.420 s | 0.839 s |
+| Strict simplify auto / jobs=1 | 0.314 / 2.212 s | 0.286 / 3.553 s |
+
+The original breakdown measured 78 us for all four fixture witness
+models and 58 us for the copies built by the normal judge. Each set
+visits 22 records in 1,966 listing bytes. Keep the property gate ahead
+of its production verdict and close model reuse for these fixtures.
+
+Both successful simplify outputs on the inputs passed the independent
+model and differed in decompressed bytes. The precedence fixture also
+differed. Production simplify chooses its section boundaries with the
+worker count, so close the direct byte comparison proposal. The serial
+simplify output on the inputs took 2.07 s in osmium cat and 2.15 s in
+listing construction on the original scanner. Defer any normalized
+parity shortcut until it can prove the existing listing equality for
+each accepted output. The replay refused in both strict arms with exit
+2, no publication, and the same first regression, node 18305474 at
+version 3 below 4. Permissive replay still matched the positional model.
+
+Overlapping only auto and jobs=1 within each mode has an ideal ceiling
+of 1.16 s across the two real cases, about 2% of the original wall.
+Close that local grouping proposal. Across-mode overlap would have an
+ideal ceiling of about 7 s of pbfhogg child wall across those cases.
+Defer it pending bounded scratch and producer admission with the same
+verdict order. The measured split also gives a bound for a larger
+design to share XML inflation and occurrence storage with the
+independent osmium decode and replay model.
+
 ## Verbose text listing judge (bygg, 2026-11-28, `4d840380`)
 
 Indexed Denmark and its daily OSC 4705, with scoped timing added to the

@@ -482,6 +482,10 @@ fn judge(
         model.divergent
     ));
 
+    // Overlapping only the auto and jobs=1 producers within each mode could save
+    // about 2% of the Germany eight-diff check at most. The serial run
+    // dominates each pair. See reference/performance/verifier.md.
+
     // Default mode: the inputs concatenated.
     let default_out = dir.join("default.osc.gz");
     let captured = harness.pbfhogg_discard(argv(inputs, &default_out, dir, false, false, None)?)?;
@@ -511,7 +515,9 @@ fn judge(
         }
     }
 
-    // --simplify, at the automatic and a single worker.
+    // Simplify section boundaries can differ with worker count, including on
+    // the Germany eight-diff input. Judge each accepted stream against the
+    // model and require each refusal to identify the first regression.
     for jobs in [None, Some(1)] {
         let name = match jobs {
             None => "simplify".to_owned(),
@@ -783,7 +789,9 @@ fn judge_fixture(harness: &mut Harness, outdir: &Path, fixture: &Fixture) -> Res
     let dir_case = dir.join("case");
     std::fs::create_dir(&dir_case)?;
     // The model alone first, so a fixture that lost its property is an
-    // error before any pbfhogg verdict rests on it.
+    // error before any pbfhogg verdict rests on it. The probe and the normal
+    // judge's models together took under 0.14 ms for the four fixtures in
+    // the Germany breakdown. See reference/performance/verifier.md.
     let concatenated = dir_case.join("probe.changes");
     listing::concatenate(&fixture_paths, &concatenated)?;
     let probe_dir = dir.join("probe");

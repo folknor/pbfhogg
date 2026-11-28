@@ -1201,12 +1201,15 @@ bodies and an unlocated deleted node remains unlocated. Section boundaries
 are not compared. Automatic `.osc.gz` output must have the same decompressed
 content as `--jobs 1` plain `.osc` output.
 
-Merge-changes default output equals its concatenated inputs. Simplify keeps
+Merge-changes default output equals its concatenated inputs, with exact
+decompressed parity between automatic and `--jobs 1` output. Simplify keeps
 the last change per object by input position, grouped create, modify, delete,
 then kind and the ID in canonical order (`0`, the negative IDs by magnitude,
 the positives). An external sort models histories with bounded
-memory. A lower claimed version than an earlier version is a regression;
-unversioned changes neither raise nor reset that floor. Both simplify runs
+memory. Automatic and `--jobs 1` simplify output can use different section
+boundaries. Each accepted output is compared to the model. A lower claimed
+version than an earlier version is a regression. Unversioned changes
+neither raise nor reset that floor. Both simplify runs
 must refuse the first regression by position with exit 2, the object and
 both versions in stderr, and no publication. Allow-version-regression must
 instead match positional survivors. The model separately predicts osmium's

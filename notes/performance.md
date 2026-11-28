@@ -1325,9 +1325,10 @@ Mechanism: the OSC path reads each file twice, joins the XML metadata scan to
 osmium's OPL by position, and writes an escaped listing. merge-changes then
 concatenates the listings (again for replay), externally sorts occurrence
 descriptors, seeks back into the text one survivor at a time, sorts the
-survivors again by action, and builds each fixture's model twice. The
-`OscParser::feed` state machine does a `mem::take` per byte and allocates a
-`Vec` per tag, and `Utf8Validator::push` copies every 16 KiB chunk.
+survivors again by action. Germany's eight-diff runs on bygg against
+`337f2de9` measured about 16 s in osmium cat, 11.3 s in listing construction
+with bulk spans, and 2.9 s in the models. See the
+[verifier performance record](../reference/performance/verifier.md#merge-changes-xml-scans-and-parity-bygg-2026-11-28-against-337f2de9).
 
 Redesigns:
 
@@ -1336,16 +1337,20 @@ Redesigns:
   signed identity, keeping the first claim, high water mark, first regression
   and winner. Emit the survivors as three already-ordered action streams with
   no second sort. Replay reuses the occurrence storage.
-- heavy-opus: hold `simplify-j1` to `simplify` with `listing::same_content`
-  before its own model comparison. Launch groups let the per-case runs
-  overlap.
-- engine-opus: `memchr` in text state and in-place UTF-8 validation.
+- A normalized serial simplify comparison would need to prove the same
+  listing equality as the existing independent judge, including metadata
+  and delete bodies. The Germany inputs produce different XML section
+  boundaries under auto and jobs=1. Both workers must name the first
+  regression on refusal.
+- Group across modes with bounded producer and scratch admission and hold
+  the current verdict order. Ignoring contention, overlapping all pbfhogg
+  producers in each real case could save about 7 s total on the measured
+  workload on bygg against `337f2de9`.
 
 Risks: occurrence order, delete bodies, absent versus empty attributes, the
-mixed-timestamp condition, byte parity for jobs.
+mixed-timestamp condition, exact decompressed parity in default mode.
 
-Kind: rewrite (codex, ranked below PBF); local (opus). Matters only for large
-OSC inputs.
+Kind: rewrite and bounded orchestration for large OSC inputs.
 
 ## PERF-080 - Extract decoding reuse still has policy and retention costs
 

@@ -409,6 +409,8 @@ enum OscReadError {
 /// Validate UTF-8 in bounded chunks. The trailing bytes of a partial code
 /// point are carried into the next chunk; the OSC scanner itself only retains
 /// the current tag (or a small comment marker), never the element bodies.
+/// On the Germany eight-diff merge check, validation including the chunk copy
+/// took about 82 ms across 2.91 GB of XML. See reference/performance/verifier.md.
 #[derive(Default)]
 struct Utf8Validator {
     trailing: Vec<u8>,
@@ -589,12 +591,20 @@ impl<F: FnMut(OscAction, OscKind, i64, &str) -> Result<(), String>> OscParser<F>
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) -> Result<(), String> {
-        for &byte in bytes {
+    fn feed(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+        while let Some((&byte, rest)) = bytes.split_first() {
+            bytes = rest;
             let state = std::mem::take(&mut self.scan);
             self.scan = match state {
                 ScanState::Text if byte == b'<' => ScanState::Probe(Vec::new()),
-                ScanState::Text => ScanState::Text,
+                ScanState::Text => {
+                    let Some(next_tag) = memchr::memchr(b'<', bytes) else {
+                        // Taking the state above already left it at Text.
+                        return Ok(());
+                    };
+                    bytes = &bytes[next_tag + 1..];
+                    ScanState::Probe(Vec::new())
+                }
                 ScanState::Probe(mut prefix) => {
                     prefix.push(byte);
                     self.probe(prefix)?
@@ -609,7 +619,19 @@ impl<F: FnMut(OscAction, OscKind, i64, &str) -> Result<(), String>> OscParser<F>
                 ScanState::Tag(..) if byte == b'<' => return Err("a raw < inside a tag".into()),
                 ScanState::Tag(mut tag, quote) => {
                     tag.push(byte);
-                    ScanState::Tag(tag, next_quote(quote, byte))
+                    let quote = next_quote(quote, byte);
+                    // Bulk-copy bytes with no effect on the current state.
+                    // A raw '<' is still an error inside either quote.
+                    let end = match quote {
+                        Some(quote) => memchr::memchr2(b'<', quote, bytes),
+                        None => bytes
+                            .iter()
+                            .position(|&b| matches!(b, b'<' | b'>' | b'\'' | b'"')),
+                    }
+                    .unwrap_or(bytes.len());
+                    tag.extend_from_slice(&bytes[..end]);
+                    bytes = &bytes[end..];
+                    ScanState::Tag(tag, quote)
                 }
                 ScanState::Comment(2) if byte == b'>' => ScanState::Text,
                 ScanState::Comment(2) => return Err("-- inside an XML comment".into()),
@@ -1119,6 +1141,41 @@ mod tests {
         assert!(diff.created_nodes.contains(&100));
         assert!(diff.modified_nodes.contains(&300));
         assert!(diff.deleted_relations.contains(&600));
+    }
+
+    #[test]
+    fn xml_span_scan_preserves_delimiters_at_each_split() {
+        let xml = "<osmChange>\n  <create>\n  \
+                   <node id=\"1\" user='a\">\u{00e5}'/>\n  \
+                   <node id='2' user=\"b'>c\"/>\n  \
+                   </create>\n</osmChange>\n";
+        let expected = [
+            (1, Some("a\">\u{00e5}".to_owned())),
+            (2, Some("b'>c".to_owned())),
+        ];
+        for split in 0..=xml.len() {
+            let (head, tail) = xml.as_bytes().split_at(split);
+            let mut entries = Vec::new();
+            scan_osc_reader(head.chain(tail), Ids::Strict, |_, _, id, attrs| {
+                entries.push((id, parse_meta(attrs)?.user));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(entries, expected, "split at byte {split}");
+        }
+
+        for value in ["'a<b'", "\"a<b\""] {
+            let xml =
+                format!("<osmChange><create><node id='1' user={value}/></create></osmChange>");
+            for split in 0..=xml.len() {
+                let (head, tail) = xml.as_bytes().split_at(split);
+                let result = scan_osc_reader(head.chain(tail), Ids::Strict, |_, _, _, _| Ok(()));
+                assert!(
+                    matches!(result, Err(OscReadError::Parse(why)) if why == "a raw < inside a tag"),
+                    "split at byte {split}: {value}"
+                );
+            }
+        }
     }
 
     #[test]

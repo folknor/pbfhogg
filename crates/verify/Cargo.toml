@@ -24,6 +24,7 @@ flate2 = "1"
 pbfhogg-devkit = { path = "../devkit" }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+memchr = "2.8.3"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

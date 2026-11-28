@@ -122,6 +122,32 @@ for the changes in input refusals.
 Verification passed on B on bygg. This included tier 1,
 `pbfhogg-verify geocode` on Denmark and Germany, and `geocode-seam`.
 
+## Pass 2b string pool clone (bygg, 2026-11-28, `c504a940`)
+
+```sh
+brokkr bench --iterations 1 --alloc geocode-build --dataset germany --variant indexed --stop GEOCODE_PASS2B
+brokkr bench --iterations 1 geocode-build --dataset germany --variant indexed --stop GEOCODE_PASS2B
+```
+
+| Cell | Run | Stopped wall | `GEOCODE_PASS2A` | `GEOCODE_PASS2B` |
+|---|---|---:|---:|---:|
+| Allocation profile | `34559d75` | 2.102 s | 769 ms | 354 ms |
+| Clean timing | `e86895a2` | 2.102 s | 762 ms | 359 ms |
+| Allocation profile with temporary clone probe | `16f7c8cd` | 2.202 s | 762 ms | 322 ms |
+
+The clean Pass 2b averaged 18.3 cores and peaked at 2.70 GiB of sampled
+anonymous memory. The base held 234,840 distinct strings in 3,311,703
+bytes of encoded data. The isolated clone allocated 11.7 MB for that data,
+the hash index and collisions, and took 0.704 ms. That is about 0.2% of
+the clean Pass 2b span and under 0.5% of the sampled anonymous peak. The
+diagnostic run reached 138 ms of admin assembly after the stop marker,
+so compare the Pass 2b spans for attribution.
+
+Verdict: close the clone optimization on the measured workload. The
+clone is freed at the end of Pass 2b. Its time and memory put a low
+ceiling on the benefit of splitting the pool into a node base and a way
+overlay. The probes were removed.
+
 ## History
 
 ### Pass 2 consumer record batches (bygg, 2026-11-28, working tree on `ebffbee6`)

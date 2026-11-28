@@ -238,6 +238,44 @@ The figures above are a bare run counting every key=value pair, which is
 what a bare `inspect tags` did until the change below; that workload is now
 `inspect tags '*=*'`.
 
+## Shard contention in inspect tags pair counting (bygg, 2026-11-28, `c504a940`)
+
+```sh
+brokkr bench --iterations 1 --hotpath file-info --dataset germany --variant indexed --mode tags --expr '*=*'
+brokkr bench --iterations 1 file-info --dataset germany --variant indexed --mode tags --expr '*=*'
+```
+
+| Cell | Run | Wall | Scan | Drain | Scan average cores | Peak anon |
+|---|---|---:|---:|---:|---:|---:|
+| Hotpath | `ab54cb2f` | 1.459 s | 1.371 s | 38 ms | 27.9 | 836 MiB |
+| Clean | `edad8709` | 1.481 s | 1.395 s | 40 ms | 27.5 | 762 MiB |
+| Hotpath with temporary probes | `eae86b35` | 1.474 s | 1.386 s | 38 ms | 27.6 | 808 MiB |
+
+All three counted 9,702,798 pairs and retained zero rows under the bench's
+count threshold. The clean count table reported 256 MiB of string arena
+capacity and 413 MiB for tables and slot vectors. Decompression and block
+projection took 14.1 and 9.75 summed worker-seconds, respectively, in the
+diagnostic. Blob-local counting took 6.05 s and row preparation 1.76 s.
+
+The diagnostic also measured 6.00 s of actual thread CPU in the shard
+merge, including table updates and lock operations, and 9.09 s of summed
+elapsed merge time. Timing the blocking path after a failed `try_lock`
+found 430,211 contended acquisitions out of 12,729,054 (3.4%), with 3.25
+thread-seconds of wait. That is about 2.2 workers parked over the run.
+The most affected worker accumulated 116 ms of wait (about 8% of the
+scan), and the shard with the highest total accounted for 29 ms of wait.
+Among the 256 shards, the min/median/max output pair counts were
+37,397/37,900/38,511. The corresponding incoming update counts were
+126,134/188,156/318,073 out of 49.0 million updates: update skew is larger
+than final table skew.
+
+Verdict: defer partition owners. Lock wait is a measurable cost. The
+direct merge borrows strings from the validated block. An owner stage
+would need to buffer copied strings or lease their source bytes.
+The measured wait is the budget before that handoff and queue costs, and
+owner threads would still perform the table updates. The probe left the
+wall within 1% of the original profile and was removed.
+
 ## inspect tags counts keys as osmium does (bygg, 2026-11-03, against `719ccf92`)
 
 A bare `inspect tags` and an expression without `=` now count keys, one row

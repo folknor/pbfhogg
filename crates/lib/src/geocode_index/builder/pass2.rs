@@ -872,6 +872,8 @@ pub(super) fn run_pass2(
         // clone, taken after Phase 2a's workers have joined; the merge
         // interns only the rest, in its usual order, so every offset is the
         // one serial interning assigns. Freed when the phase ends.
+        // On indexed Germany this copy took under 1 ms and allocated
+        // about 12 MB, under 0.5% of the sampled Pass 2b anonymous peak.
         let base = strings.clone();
         let base_ref = &base;
         let referenced_ref = &referenced_nodes;

@@ -1063,9 +1063,14 @@ measurements](../reference/performance/diff.md#parallel-decode-for-unindexed-dif
 
 Reported by: tags, decode.
 
-After block-local selection and tallying, workers still merge accepted
-rows into shared mutex-protected shards. Partition-owner counting remains
-an unmeasured option.
+The Germany indexed `*=*` scan at `c504a940` on bygg averaged 27.5 cores in
+the clean cell. A diagnostic measured 6.00 CPU-seconds in shard merging
+and 3.25 summed thread-seconds of shard lock wait, up to 116 ms for one
+worker. The busiest shard received 1.69 times the median updates while
+final distinct pairs were evenly spread. A partition-owner rewrite needs
+a bounded handoff for rows currently borrowed from source blocks. Price
+that handoff and continued merge work against the measured lock wait.
+[Shard measurements](../reference/performance/inspect.md#shard-contention-in-inspect-tags-pair-counting-bygg-2026-11-28-c504a940).
 
 ## PERF-046 - Location checking still rereads ways across coordinate partitions
 
@@ -1160,25 +1165,6 @@ retries, simplification, stored f32 area, polygon-index ties, and the cover
 rules at `AdminEntry`.
 
 Kind: highest-conviction query rewrite.
-
-## PERF-054 - Geocode build: serial Pass 2 consumer
-
-Reported by: geocode, pipeline.
-
-Pass 3 stage A streets now covers and partitions ways in parallel, with a
-serial byte-equality oracle and about 5% lower planet build wall time.
-
-The Pass 2 prototype deduplicated address and street strings within each
-blob and encoded remapped records in parallel. It was neutral on planet.
-Pass 2a already used about 29 cores and was bounded by node processing.
-Pass 2b still clones the node string pool for worker lookups. See the
-[planet measurements](../reference/performance/geocode.md#pass-2-consumer-record-batches-bygg-2026-11-28-working-tree-on-ebffbee6).
-
-To resurface: apply [stashed-perf-054-geocode-pass2-consumer.patch](stashed-perf-054-geocode-pass2-consumer.patch)
-over `ebffbee6` plus the Pass 3 stage A streets change. A retry needs a
-profile showing that the ordered consumer limits Pass 2 and identifying
-where its time goes. The patch includes the serial byte-equality oracle
-for repeated strings, coincident records and duplicate admin ways.
 
 ## PERF-055 - Geocode street lookup chases references across source-ordered files
 

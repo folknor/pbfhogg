@@ -91,9 +91,38 @@ and 74 k relations. Rewritten or newly created data accounted for 60.5 %
 of output bytes.
 
 The merge and final apply took about 156 s combined, excluding base
-preparation. Parallel ingest could bring catch-up to about 135 s if it
-cuts ingest to a few seconds and the merge loop holds steady. This is
-an estimate from the measured split.
+preparation.
+
+## Parallel ingest for large OSCs (bygg, 2026-11-28, `37b8a8d1`)
+
+The same planet catch-up command above ran in interleaved A/B/A/B order.
+A was HEAD `37b8a8d1`. B was the working tree on `37b8a8d1`. The last
+three columns are from child 2, the final apply.
+
+| Pair | Arm | Run | Full iteration | Apply child | `APPLY_OSC_INGEST` | `MERGE_LOOP` |
+|---|---|---|---:|---:|---:|---:|
+| 1 | A | `0d181e22` | 4m28s | 154.1 s | 24.660 s | 129.420 s |
+| 1 | B | `60318432` | 4m13s | 140.3 s | 9.761 s | 130.501 s |
+| 2 | A | `9f4493bf` | 4m30s | 154.1 s | 25.047 s | 129.020 s |
+| 2 | B | `ddd99164` | 4m17s | 140.8 s | 9.795 s | 130.958 s |
+
+Ingest was about 2.5x as fast and the final apply took about 9 % less
+wall time. The merge loop held at about 130 s. Peak anonymous memory
+was 3.6 GB in both arms. Output statistics matched, including
+`output_bytes` (98887020398).
+
+Apply inflates gzip once and uses the merge-changes framer to cut batches
+at whole-object boundaries. The host executor parses the batches and
+apply reduces them into the overlay in source order. Regular files below
+256 MiB gzip or 1 GiB plain XML use the serial parser, as do streams
+and runs limited to one worker.
+
+Gzip inflate and ordered reduction are still serial. Native apply of an
+ordered OSC list could save at most the 2.7 s standalone merge measured
+above plus the roughly 9.8 s of remaining ingest. That ceiling assumes
+all ingest work disappears. A native path still has to decode, validate
+and reduce changes in source order while preserving version floors.
+The measured split closes the current performance finding.
 
 ## History
 

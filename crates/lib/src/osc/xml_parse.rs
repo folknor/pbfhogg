@@ -800,15 +800,15 @@ type Sniffed = io::Chain<io::Take<io::Cursor<[u8; 3]>>, std::fs::File>;
 /// How an opened OSC input is read.
 enum OscInput {
     /// Plain XML, or gzip from a stream: read on the tokenizer's thread.
-    /// `regular` is true for plain XML in a regular file, which a framing
+    /// `bytes` is set for plain XML in a regular file, which a framing
     /// reader may read ahead of the parse (no read of it can block on a
     /// writer).
     Inline {
         read: Box<dyn io::Read>,
-        regular: bool,
+        bytes: Option<u64>,
     },
     /// Gzip from a regular file: inflated ahead on a thread of its own.
-    InflateAhead(Sniffed),
+    InflateAhead { file: Sniffed, bytes: u64 },
 }
 
 /// Open an OSC file and sniff whether it is gzip-compressed or plain XML.
@@ -850,11 +850,12 @@ fn open_osc_input(
         }
     }
     let gzip = got >= 2 && prefix[..2] == [0x1f, 0x8b];
-    let regular = file.metadata().map_err(read_error)?.is_file();
+    let metadata = file.metadata().map_err(read_error)?;
+    let bytes = metadata.is_file().then_some(metadata.len());
     let file = io::Cursor::new(prefix).take(got as u64).chain(file);
 
-    if gzip && regular {
-        return Ok(OscInput::InflateAhead(file));
+    if gzip && let Some(bytes) = bytes {
+        return Ok(OscInput::InflateAhead { file, bytes });
     }
     let inner: Box<dyn io::Read> = if gzip {
         Box::new(TimedRead {
@@ -869,10 +870,7 @@ fn open_osc_input(
             cancel: cancel.handle().clone(),
         })
     };
-    Ok(OscInput::Inline {
-        read: inner,
-        regular: regular && !gzip,
-    })
+    Ok(OscInput::Inline { read: inner, bytes })
 }
 
 /// The XML reader every OSC parse drives, over either input form.
@@ -1902,14 +1900,34 @@ pub(crate) fn parse_osc_path<S: OscSink>(
     sink: &mut S,
     cancel: &crate::host::Recorder,
 ) -> ParseResult<()> {
-    let total = Rc::new(Cell::new(0_u64));
-    let (result, decompress_total) = match open_osc_input(path, &total, cancel)? {
-        OscInput::Inline { read: inner, .. } => {
-            let mut reader = xml_reader(BufReader::new(inner));
+    read_osc_path(path, cancel, |input, total| {
+        drive_opened(input, sink, path, cancel, total)
+    })
+}
+
+fn drive_opened<S: OscSink>(
+    input: OscInput,
+    sink: &mut S,
+    path: &Path,
+    cancel: &crate::host::Recorder,
+    total: &Cell<u64>,
+) -> (ParseResult<()>, u64) {
+    match input {
+        OscInput::Inline { read, .. } => {
+            let mut reader = xml_reader(BufReader::new(read));
             (drive_osc(&mut reader, sink, path), total.get())
         }
-        OscInput::InflateAhead(file) => drive_inflated(file, sink, path, cancel),
-    };
+        OscInput::InflateAhead { file, .. } => drive_inflated(file, sink, path, cancel),
+    }
+}
+
+fn read_osc_path(
+    path: &Path,
+    cancel: &crate::host::Recorder,
+    read: impl FnOnce(OscInput, &Cell<u64>) -> (ParseResult<()>, u64),
+) -> ParseResult<()> {
+    let total = Rc::new(Cell::new(0_u64));
+    let (result, decompress_total) = read(open_osc_input(path, &total, cancel)?, &total);
     // Deliberately emit this historical name once per file, without accumulation,
     // from every sink. Changing attribution or totals breaks brokkr run comparisons.
     // Inflated ahead, it times the inflate thread's decoder reads, the same
@@ -1935,6 +1953,8 @@ pub(crate) fn parse_osc_path<S: OscSink>(
 
 mod framer;
 pub(crate) use framer::{Framing, frame_osc_path};
+mod apply;
+pub(crate) use apply::parse_apply_osc_path;
 
 #[derive(Clone, Copy)]
 enum LexOp {
@@ -2444,7 +2464,7 @@ pub(crate) fn scan_owned_metadata_into(
 // would make `visible="&#102;alse"` visible here and hidden once re-emitted.
 fn arena_meta(
     e: &quick_xml::events::BytesStart<'_>,
-    overlay: &mut CompactDiffOverlay,
+    target: &mut impl CompactTarget,
 ) -> ParseResult<ArenaMeta> {
     let mut meta = ArenaMeta::default();
     let mut user: Option<String> = None;
@@ -2499,7 +2519,7 @@ fn arena_meta(
         meta.flags |= META_FLAG_PRESENT;
     }
     if let Some(name) = user {
-        meta.user_id = overlay.intern(&name)?;
+        meta.user_id = target.intern(&name)?;
         meta.flags |= META_FLAG_HAS_USER;
     }
     Ok(meta)
@@ -2523,18 +2543,12 @@ pub(crate) enum HiddenUpserts {
     AsDelete,
 }
 
-/// Sink that appends into a [`CompactDiffOverlay`].
-///
-/// Its per-element staging vectors, owned tag strings, fresh role strings
-/// through `parse_member` and separate start-tag attribute walks are kept on
-/// purpose: reusing staging and fusing the walks was proposed and declined
-/// (2026-11-26). The whole ingest, this sink included, measured 4.8 s of a
-/// 203.7 s planet daily apply on bygg (cell e765fb59, commit 67bcd55c), so
-/// even a free ingest is about 2.4 % of wall, and these allocations are a
-/// fraction of it. Reuse would also have to keep parsing and validating the
-/// children of hidden upserts recorded as deletes.
-pub(crate) struct CompactSink<'a> {
-    overlay: &'a mut CompactDiffOverlay,
+/// Decode and stage each object with the compact overlay's rules. Small
+/// inputs write straight into the overlay. On large applies, workers use
+/// the same staging and record updates for replay into one ordered overlay.
+/// Both validate the children of hidden upserts recorded as deletes.
+pub(super) struct CompactSink<'a, T> {
+    target: &'a mut T,
     hidden: HiddenUpserts,
     /// `None` while no create/modify element is being staged - which is
     /// also the state during a `<delete>` element, whose children the
@@ -2546,7 +2560,7 @@ pub(crate) struct CompactSink<'a> {
     dropping: bool,
 }
 
-struct Staging {
+pub(super) struct Staging {
     kind: ElementKind,
     id: i64,
     lat: i32,
@@ -2558,22 +2572,49 @@ struct Staging {
     members: Vec<(i64, u8, u32)>,
 }
 
-impl<'a> CompactSink<'a> {
-    pub(crate) fn new(overlay: &'a mut CompactDiffOverlay, hidden: HiddenUpserts) -> Self {
-        Self {
-            overlay,
-            hidden,
-            staging: None,
-            dropping: false,
+/// The operations that must be applied in document order. Deletions occur
+/// at the opening tag, and upserts only after the driver finishes the object.
+pub(super) trait CompactTarget {
+    fn intern(&mut self, s: &str) -> ParseResult<u32>;
+    fn delete(&mut self, kind: ElementKind, id: i64, meta: &ArenaMeta) -> ParseResult<()>;
+    fn push(&mut self, st: Staging) -> ParseResult<()>;
+}
+
+impl CompactTarget for CompactDiffOverlay {
+    fn intern(&mut self, s: &str) -> ParseResult<u32> {
+        CompactDiffOverlay::intern(self, s)
+    }
+
+    fn delete(&mut self, kind: ElementKind, id: i64, meta: &ArenaMeta) -> ParseResult<()> {
+        match kind {
+            ElementKind::Node => self.delete_node(id, meta),
+            ElementKind::Way => self.delete_way(id, meta),
+            ElementKind::Relation => self.delete_relation(id, meta),
         }
     }
 
-    /// Record a versioned delete of `kind` `id` with `meta`'s claim.
-    fn delete(&mut self, kind: ElementKind, id: i64, meta: &ArenaMeta) -> ParseResult<()> {
-        match kind {
-            ElementKind::Node => self.overlay.delete_node(id, meta),
-            ElementKind::Way => self.overlay.delete_way(id, meta),
-            ElementKind::Relation => self.overlay.delete_relation(id, meta),
+    fn push(&mut self, st: Staging) -> ParseResult<()> {
+        let tags: Vec<(u32, &str)> = st
+            .tag_keys
+            .iter()
+            .zip(st.tag_values.iter())
+            .map(|(&k, v)| (k, v.as_str()))
+            .collect();
+        match st.kind {
+            ElementKind::Node => self.push_node(st.id, st.lat, st.lon, &tags, &st.meta),
+            ElementKind::Way => self.push_way(st.id, &st.refs, &tags, &st.meta),
+            ElementKind::Relation => self.push_relation(st.id, &st.members, &tags, &st.meta),
+        }
+    }
+}
+
+impl<'a, T: CompactTarget> CompactSink<'a, T> {
+    pub(super) fn new(target: &'a mut T, hidden: HiddenUpserts) -> Self {
+        Self {
+            target,
+            hidden,
+            staging: None,
+            dropping: false,
         }
     }
 
@@ -2586,7 +2627,7 @@ impl<'a> CompactSink<'a> {
     }
 }
 
-impl OscSink for CompactSink<'_> {
+impl<T: CompactTarget> OscSink for CompactSink<'_, T> {
     /// A delete becomes a versioned tombstone; its body cannot change that.
     const DELETE_CHILDREN: DeleteChildren = DeleteChildren::CheckAndDrop;
 
@@ -2611,8 +2652,8 @@ impl OscSink for CompactSink<'_> {
             // action. It costs nothing measurable - at planet (daily diff
             // seq 4913, bygg) the strings only deletes interned were 48 of
             // 13,692, 537 bytes.
-            let meta = arena_meta(e, self.overlay)?;
-            self.delete(kind, id, &meta)?;
+            let meta = arena_meta(e, self.target)?;
+            self.target.delete(kind, id, &meta)?;
             self.staging = None;
             self.dropping = false;
             return Ok(());
@@ -2620,9 +2661,9 @@ impl OscSink for CompactSink<'_> {
 
         // Deliberately leave the delete pending until insertion succeeds. Clearing it
         // here would let a rejected stale re-create erase the accepted deletion.
-        let meta = arena_meta(e, self.overlay)?;
+        let meta = arena_meta(e, self.target)?;
         if self.hidden == HiddenUpserts::AsDelete && meta.flags & META_FLAG_HIDDEN != 0 {
-            self.delete(kind, id, &meta)?;
+            self.target.delete(kind, id, &meta)?;
             self.staging = None;
             self.dropping = true;
             return Ok(());
@@ -2656,7 +2697,7 @@ impl OscSink for CompactSink<'_> {
         if self.dropping {
             return Ok(());
         }
-        let key_id = self.overlay.intern(&k)?;
+        let key_id = self.target.intern(&k)?;
         let st = self.staged()?;
         st.tag_keys.push(key_id);
         st.tag_values.push(v);
@@ -2678,7 +2719,7 @@ impl OscSink for CompactSink<'_> {
         if self.dropping {
             return Ok(());
         }
-        let role_id = self.overlay.intern(&member.role)?;
+        let role_id = self.target.intern(&member.role)?;
         self.staged()?
             .members
             .push((member.ref_id, type_byte, role_id));
@@ -2690,22 +2731,7 @@ impl OscSink for CompactSink<'_> {
         let Some(st) = self.staging.take() else {
             return Ok(());
         };
-        let tags: Vec<(u32, &str)> = st
-            .tag_keys
-            .iter()
-            .zip(st.tag_values.iter())
-            .map(|(&k, v)| (k, v.as_str()))
-            .collect();
-        match st.kind {
-            ElementKind::Node => self
-                .overlay
-                .push_node(st.id, st.lat, st.lon, &tags, &st.meta),
-            ElementKind::Way => self.overlay.push_way(st.id, &st.refs, &tags, &st.meta),
-            ElementKind::Relation => {
-                self.overlay
-                    .push_relation(st.id, &st.members, &tags, &st.meta)
-            }
-        }
+        self.target.push(st)
     }
 }
 

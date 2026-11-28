@@ -1751,6 +1751,17 @@ impl ExecutorRef<'_> {
             Self::Pool(pool) => pool.scope(op),
         }
     }
+    /// Run a producer on the calling thread while its scoped jobs run on
+    /// this executor. Jobs spawned by that producer are prioritized FIFO.
+    pub(crate) fn in_place_scope_fifo<'scope, R>(
+        self,
+        op: impl FnOnce(&rayon::ScopeFifo<'scope>) -> R,
+    ) -> R {
+        match self {
+            Self::Ambient => rayon::in_place_scope_fifo(op),
+            Self::Pool(pool) => pool.in_place_scope_fifo(op),
+        }
+    }
     /// Run one pending job of the calling worker's pool, if any. `None` off
     /// the pool.
     pub(crate) fn yield_now(self) -> Option<rayon::Yield> {

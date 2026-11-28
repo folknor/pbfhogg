@@ -59,6 +59,7 @@ pub struct MergeOptions {
     /// the workers and the drain are separate threads, and nothing in the
     /// node-to-way barrier or its failure shutdown depends on a second
     /// worker (the barrier fault tests run at one worker too).
+    /// Large OSC ingest also observes this cap on the host executor.
     pub parallelism: crate::host::Parallelism,
     /// Accept a change whose `version` is lower than the version already
     /// held for that object, earlier in the changes or in the base. Off by
@@ -402,21 +403,11 @@ pub(crate) fn merge_to<'a>(
         // The output is a snapshot, so a `visible="false"` create or modify
         // is the object's deleted state: it is recorded as a versioned delete
         // (`HiddenUpserts::AsDelete` says why).
-        // The parse is serial on this thread, ahead of every pipeline
-        // thread. Parallelizing it (merge-changes' lexical batch readers, or
-        // workers building a sorted change set directly) was proposed and
-        // declined for one daily OSC (2026-11-26): parse plus `into_sorted`
-        // ended at 4.8 s of a 203.7 s planet apply on bygg (cell e765fb59,
-        // commit 67bcd55c, zlib output), so removing it entirely saves about
-        // 2.4 % of wall, and the hash overlay's conversion is 105 ms of that.
-        // Where it may pay is applying a multi-day backlog in one run, which
-        // today goes through a merged OSC reparsed here by one tokenizer.
-        crate::osc::parse::parse_osc_file_into_until(
-            osc_file,
-            &mut overlay,
-            crate::osc::parse::HiddenUpserts::AsDelete,
-            &host.invocation,
-        )?;
+        // Daily-sized OSCs use the serial parser. A large regular file,
+        // such as a merged backlog, is framed for the host's executor and
+        // replayed into the same overlay in source order. Ingest completes
+        // before the PBF rewrite pipeline starts.
+        crate::osc::xml_parse::parse_apply_osc_path(osc_file, &mut overlay, host, parallelism)?;
         overlay
     };
     let osc_parse_ms = osc_start.elapsed_ms();

@@ -1025,49 +1025,6 @@ placement.
 
 Kind: coherent topology rewrite.
 
-## PERF-036 - apply-changes cannot apply a backlog of OSCs natively
-
-Reported by: osc, apply-core.
-
-Mechanism: apply-changes takes one OSC and parses it serially on the calling
-thread (one tokenizer, its inflate overlapped on one helper thread) before
-any pipeline thread starts. For a
-single daily planet OSC that does not pay: ingest ended at 4.8 s of 203.7 s
-on bygg (e765fb59, 67bcd55c, zlib output) and 5.3 of 97.9 s on a zstd:1 cell
-(3608960f). Parallel ingest and `CompactSink` staging reuse were declined on
-those numbers, with comments at `merge_to` and `CompactSink`. The residue is
-catch-up: a merged multi-day OSC keeps every change (26.26 M for planet
-4914..4920 unsimplified), and apply reparses all of it through one tokenizer
-after merge-changes rendered and compressed it.
-
-Redesign: apply-changes takes an ordered list of OSCs, reads them with
-merge-changes' concurrent per-input readers and lexical batches, replays the
-batches with apply semantics into position-keyed records, and sorts and
-reduces them straight into `SortedDiff`.
-
-The first measurement is complete. On bygg (`ebffbee6-dirty`, run
-`f0c463f3`), applying the unsimplified merge of planet OSCs 4914..4920
-to the base prepared at 4913 took 153.4 s, including 24.7 s of serial
-ingest. The separate merge took only 2.7 s. A native backlog apply is
-mostly an ingest-parallelism question. The measured split puts the
-potential wall-time reduction at roughly 21 s, from about 156 s to about
-135 s, if parallel ingest takes a few seconds and the merge loop holds
-steady. Both figures exclude base preparation.
-See the [apply-changes performance record](../reference/performance/apply-changes.md#weekly-osc-catch-up-bygg-ebffbee6-dirty).
-
-Constraints: reduce by kind and ID in source order (input ordinal, position),
-carrying the version floor as well as the winner - modify v9 then a claimless
-delete must still refuse against base v10, which merge --simplify then apply
-loses; batch-local winners must not hide a cross-batch regression (v8, then
-v7 and v9 in the next batch). Validate before reducing, hidden upserts as
-deletes with their children checked, since a superseded malformed change still
-refuses; decide which of competing errors is reported. Match ordered merge
-followed by one apply, not successive applies (v8 then v11 passes against base
-v10 combined, v8 alone refuses), and document that. Count retained payloads,
-sort descriptors, scratch and the frozen set at their overlap for peak memory.
-
-Kind: capability with measured catch-up costs.
-
 ## PERF-037 - merge-changes --simplify holds a 64-byte descriptor per change
 
 Reported by: osc, merge. Narrowed 2026-11-26.
@@ -1311,8 +1268,8 @@ measurement covers; both unmeasured.
 
 Reported by: copy, osc, merge. Narrowed 2026-11-26: plain cat's unindexed
 scan now runs on the frame pool, the dedupe sweep's loser validation stages
-no members, the interner and tags-count kind-filter proposals were declined
-at their code sites, and the `CompactSink` staging item joined PERF-036.
+no members, and the interner and tags-count kind-filter proposals were declined
+at their code sites.
 Further narrowed 2026-11-26: forced `degrade --drop-ids` selects in one
 `KindIds` pass (denmark forced -20 %, reference/performance/
 repack-degrade.md), the OSC writers and the text diff sink no longer

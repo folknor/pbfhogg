@@ -40,6 +40,7 @@ use super::interner::StringTable;
 /// order with each one's record offset, and the final deletes in ID order.
 /// An ID is in at most one of the two lists: the overlay's push and delete
 /// paths keep the live index and the deleted set disjoint.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct KindTable {
     arena: Vec<u8>,
     /// Upserted (created or modified) IDs, sorted by `osm_id_cmp`.
@@ -163,6 +164,7 @@ impl KindTable {
 }
 
 /// The OSC diff in ID order; see the module doc.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct SortedDiff {
     nodes: KindTable,
     ways: KindTable,

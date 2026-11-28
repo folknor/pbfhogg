@@ -45,13 +45,12 @@
 use std::cell::Cell;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
-use std::rc::Rc;
 
 use quick_xml::parser::{ElementParser, Parser as _, PiParser};
 
 use super::{
     Continuation, LexBatch, LexSink, OscAction, OscInput, ParseResult, Part, continue_at,
-    drive_osc, drive_osc_from, is_xml_space, open_osc_input, with_inflated, xml_reader,
+    drive_osc, drive_osc_from, is_xml_space, read_osc_path, with_inflated, xml_reader,
 };
 use crate::error::Error;
 use crate::tunables::OSC_FRAME_FEED_BYTES as FEED;
@@ -82,14 +81,28 @@ where
     F: FnMut(LexBatch) -> ParseResult<()>,
     H: Fn() -> bool,
 {
-    let total = Rc::new(Cell::new(0_u64));
-    let (result, decompress_total) = match open_osc_input(path, &total, cancel)? {
+    read_osc_path(path, cancel, |input, total| {
+        frame_opened(input, path, framing, seal, halted, cancel, total)
+    })
+}
+
+pub(super) fn frame_opened<F, H>(
+    input: OscInput,
+    path: &Path,
+    framing: Framing,
+    seal: F,
+    halted: H,
+    cancel: &crate::host::Recorder,
+    total: &Cell<u64>,
+) -> (ParseResult<()>, u64)
+where
+    F: FnMut(LexBatch) -> ParseResult<()>,
+    H: Fn() -> bool,
+{
+    match input {
         // A stream is tokenized on this thread: a read ahead of the parse
         // can block on its writer after the parse has found an error.
-        OscInput::Inline {
-            read,
-            regular: false,
-        } => {
+        OscInput::Inline { read, bytes: None } => {
             let mut sink = LexSink::new(framing.target, seal, halted);
             let mut reader = xml_reader(BufReader::new(read));
             let result = drive_osc(&mut reader, &mut sink, path);
@@ -98,20 +111,16 @@ where
         }
         OscInput::Inline {
             read,
-            regular: true,
+            bytes: Some(_),
         } => {
             let mut source = BufReader::with_capacity(FEED, read);
             let result = Framer::new(framing, seal, halted).run(&mut source, path);
             (result, total.get())
         }
-        OscInput::InflateAhead(file) => with_inflated(file, path, cancel, move |source| {
+        OscInput::InflateAhead { file, .. } => with_inflated(file, path, cancel, move |source| {
             Framer::new(framing, seal, halted).run(source, path)
         }),
-    };
-    // The historical per-file counter, once per file, as every OSC read
-    // emits it; see `parse_osc_path`.
-    cancel.counter("merge_changes_decompress_ns", decompress_total);
-    result
+    }
 }
 
 #[cold]

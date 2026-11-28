@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap;
 /// with interning keeps only this (`StringInterner::into_strings`).
 ///
 /// Intern ID 0 is the empty string.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct StringTable {
     /// Flat buffer holding all interned strings, concatenated. A `String`
     /// rather than bytes: every `(offset, len)` in `table` spans one whole
@@ -131,6 +132,16 @@ impl StringInterner {
 }
 
 impl StringTable {
+    /// Number of IDs handed out, including the reserved empty string.
+    pub(super) fn len(&self) -> usize {
+        self.table.len()
+    }
+
+    /// Strings in the order in which they received their IDs.
+    pub(super) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.table.iter().map(|&(offset, len)| self.at(offset, len))
+    }
+
     /// Resolve an intern ID back to the original string.
     ///
     /// Panics on an id this interner never handed out, or a table entry
@@ -147,6 +158,11 @@ impl StringTable {
         let Some(&(offset, len)) = self.table.get(id as usize) else {
             arena_invariant_broken("intern id was never handed out by this interner")
         };
+        self.at(offset, len)
+    }
+
+    #[inline]
+    fn at(&self, offset: u32, len: u32) -> &str {
         let start = offset as usize;
         match self.data.get(start..start + len as usize) {
             Some(s) => s,

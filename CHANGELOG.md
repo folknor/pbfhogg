@@ -684,6 +684,11 @@
   [DEVIATIONS.md](DEVIATIONS.md#id-and-reference-commands-validation-follows-the-fields-used)
   and the [geocode input validation rules](DEVIATIONS.md#input-validation-during-geocode-index-builds).
 
+- **`apply-changes` ingests large OSC files about 2.5x as fast.** The
+  final apply in a week of planet catch-up took about 9 % less wall time
+  on bygg with the working tree on `37b8a8d1` compared with HEAD
+  `37b8a8d1`. See the [apply-changes performance record](reference/performance/apply-changes.md#parallel-ingest-for-large-oscs-bygg-2026-11-28-37b8a8d1).
+
 - **`apply-changes` writes smaller files and finishes faster.** Rewritten
   blocks no longer repeat the source string table across every output
   block, and eligible indexed blobs reuse wire data for unchanged elements.

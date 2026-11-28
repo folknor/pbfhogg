@@ -91,6 +91,24 @@ pub(crate) const APPLY_CHANGES_WORKERS_MIN: usize = 2;
 /// Apply-changes worker count when the host reports no parallelism.
 pub(crate) const APPLY_CHANGES_WORKERS_FALLBACK: usize = 4;
 
+/// Apply's parallel OSC ingest starts above daily planet diff sizes. Use
+/// on-disk sizes so opening a small file need not read ahead to pick a path.
+pub(crate) const APPLY_OSC_PARALLEL_GZIP_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const APPLY_OSC_PARALLEL_XML_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Target decompressed bytes per apply span. The framer waits for the next
+/// whole-object boundary before sealing it.
+pub(crate) const APPLY_OSC_BATCH_BYTES: usize = 512 * 1024;
+
+/// Bound the number of OSC batches waiting for ordered overlay updates,
+/// independent of executor width.
+pub(crate) const APPLY_OSC_INFLIGHT_BATCHES: usize = 16;
+
+/// Bound the total raw bytes of apply's admitted spans as well as their
+/// count, since a large object can overshoot the normal batch target. An
+/// individual span larger than this budget is replayed serially.
+pub(crate) const APPLY_OSC_INFLIGHT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Cores left out of the default merge-changes worker count.
 pub(crate) const MERGE_CHANGES_WORKERS_RESERVED: usize = 0;
 

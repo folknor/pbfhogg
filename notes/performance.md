@@ -76,11 +76,9 @@ every payload, including for seekable sources; explicit `cat --reindex` uses
 `reframe_with` to copy the unchanged body under the edited header.
 External ALTW reads unchanged frames on the ordered consumer. Sparse ALTW
 can read interleaved kept node frames again on unsorted input. On sorted
-input the node pass forwards the original frame from the coordinate scan. Blob merge's
-`write_frame` builds an owned reframed buffer and submits via
-`write_raw(&reframed)`, which copies it. A coalesced range is one operation
-on a parallel-writer worker. For apply-changes, splitting remains open for
-sparse updates that leave a long
+input the node pass forwards the original frame from the coordinate scan.
+A coalesced range is one operation on a parallel-writer worker. For
+apply-changes, splitting remains open for sparse updates that leave a long
 untouched run and have a measured copy skew on the critical path. The io_uring
 `CopyRange` (`UringSink::copy_range`) reads into userspace on its single
 writer thread although `supports_copy_range()` includes io_uring.

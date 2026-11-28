@@ -1,5 +1,35 @@
 # Sort
 
+## Reframed passthrough handoff (bygg, 2026-11-29, `8c5100a1`)
+
+`brokkr bench --iterations 1 --hotpath sort-pbf --dataset germany
+--variant raw --force-sort yes` ran twice with temporary timers at
+the ordered merge writer, the reframe and the borrowed-payload copy.
+This workload reframed all 62,461 passthrough frames and rewrote zero.
+The borrowed handoff copied 4,878,750,399 bytes per run.
+
+| Run | Wall | Index build | Write loop | Header and frame construction | Extra handoff copy | Writer input wait | Writer flush |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `84fae05a`, cold input | 3.160 s | 1.863 s | 530 ms | 85.18 ms | 77.22 ms | 9.69 ms | 754 ms |
+| `9231b983`, warm input | 2.273 s | 1.002 s | 527 ms | 84.73 ms | 76.25 ms | 10.67 ms | 731 ms |
+
+The cold index build read 4.34 GB from the device. The warm run served
+the input from cache. Both write loops reported zero sampled device
+reads. The timed handoff copy includes allocating the writer's buffer.
+It accounted for 2.4% of cold wall and 3.4% of warm wall, during which
+the buffered writer was already taking frames. The writer spent
+514-518 ms in backend handoff and at most 11 ms waiting for input
+over either write loop. In the warm run the producer spent 188 ms
+in channel submission including the 76 ms copy. Holding writer
+service time fixed, earlier delivery can recover at most the observed
+input wait, under 0.5% of wall.
+
+Verdict: close the standalone ownership change. The extra copy is
+measurable on the producer, and the writer stays fed on this workload.
+Indexed self-dedupe exercises the separate overlap sweep and reached
+zero reframed passthroughs. The diagnostic timers were removed.
+[Self-dedupe measurements](cat.md#indexed-self-dedupe-reframe-coverage-bygg-2026-11-29-8c5100a1).
+
 ## Sort across the blob-merge engine move on unsorted Denmark (bygg, 2026-11-08)
 
 `brokkr sort --dataset denmark --snapshot KEY --bench 1 --commit REF`,

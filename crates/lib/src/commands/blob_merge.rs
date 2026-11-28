@@ -1854,6 +1854,10 @@ fn write_frame(
                     .map(|(bytes, _)| bytes)
                 })
                 .map_err(|e| source.locate_at(frame.file_offset, e))?;
+            // Indexed Germany self-dedupe had no reframed passthroughs.
+            // On warm forced raw sort this handoff copied 4.88 GB in
+            // 76 ms while the writer waited just 11 ms for more input.
+            // See reference/performance/sort.md.
             writer.write_raw(&reframed)?;
         }
     }

@@ -20,6 +20,17 @@ on bygg. A is HEAD `d64b3548` and B is the working tree on `d64b3548`.
 
 Wall time fell 18 % in both pairs. Denmark `verify cat-dedupe` passed on B.
 
+### Indexed self-dedupe reframe coverage (bygg, 2026-11-29, `8c5100a1`)
+
+`brokkr bench --iterations 1 --hotpath copy-pbf --dataset germany --variant
+indexed --dedupe yes` took 8.157 s (`fdc0f836`). The planner sent all
+124,922 logical frame entries to 62,461 overlap runs and counted zero
+passthrough frames. Aliases saved 62,461 decodes. The writer received
+62,463 sweep chunks and zero single raw frames or copy ranges. The
+reframed passthrough handoff handled zero frames and zero bytes.
+Forced raw sort exercises that branch.
+[Shared reframe handoff measurements](sort.md#reframed-passthrough-handoff-bygg-2026-11-29-8c5100a1).
+
 ## Dedupe winner relations without a member vector (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Denmark `copy-pbf --dedupe yes`, `--iterations 1` interleaved: `1361533e`

@@ -1,5 +1,114 @@
 # pbfhogg-verify
 
+## Cross-dataset reference cache retention (bygg, 2026-11-28, `2c5dfc74`)
+
+Ran these commands sequentially against the existing cache at the default
+20 GiB budget. The order was Denmark seed, Denmark warm, Germany, and
+two Denmark returns. Germany has multiple OSCs, so its command names the
+successor to the indexed base.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- all --dataset denmark --variant indexed
+brokkr run --with pbfhogg pbfhogg-verify -- all --dataset germany --variant indexed --osc-seq 4705
+```
+
+All five runs passed all 25 checks. Wall is the verifier's suite time.
+Hits and misses count cached artifact placements and publications, not
+uncached OPL decodes or decoding summary lookups. Each suite touched
+110 distinct artifact keys.
+
+| Run | Run ID | Wall | Hits / misses | Logical GB touched | Logical GB retained |
+|---|---|---:|---:|---:|---:|
+| Denmark seed | `1795896987-217-228249769d4171e2` | 3m57s | 112 / 5 | 6.74 | 21.13 |
+| Denmark warm | `1795897231-94-5f2e8fcd5088fa99` | 3m30s | 117 / 0 | 6.74 | 21.13 |
+| Germany | `1795897446-92-0d879d8cf0eedd7a` | 66m20s | 67 / 50 | 68.30 | 21.47 |
+| Denmark return 1 | `1795901435-93-183dc78dc493b9c0` | 4m29s | 100 / 17 | 6.74 | 21.11 |
+| Denmark return 2 | `1795901712-94-56b0d37ab0f059c6` | 3m25s | 117 / 0 | 6.74 | 21.11 |
+
+The observer read the manifests and watched cache staging, publication,
+`used` writes and eviction with inotify. The per-key intervals below run
+from staging creation through publication on a miss and through staging
+removal on a hit. They include identity and publication/placement work,
+and agree with the verifier's rounded per-tool step totals. Artifact
+sizes are the summed manifest sizes.
+
+Germany evicted 26 keys and 53.57 GB in total, including 17 keys and 6.61 GB
+from the warm Denmark suite. The first return published exactly those 17
+keys again in 65.18 s, versus 54 ms for their corresponding warm hits and
+59 s of extra suite wall. All were hits on the second return. Two Germany
+artifacts totaling 6.98 GB were evicted when the first return finished.
+
+| Evicted Denmark artifact | Key prefix | Logical bytes | Warm hit (ms) | Recompute (s) |
+|---|---|---:|---:|---:|
+| renumber | `565738fa4a` | 461802860 | 0.37 | 7.62 |
+| add-locations-to-ways | `42995af5d0` | 504419643 | 0.13 | 7.57 |
+| apply-changes -l | `8af239d54e` | 760410518 | 0.55 | 5.73 |
+| tags-filter | `07692e4799` | 483040756 | 0.15 | 5.68 |
+| cat-dedupe complement | `b6ec6ca434` | 476087854 | 0.08 | 4.60 |
+| derive osmium roundtrip | `bc3ddcef62` | 483176812 | 1.08 | 4.58 |
+| apply-changes | `6f356d68e0` | 483176812 | 0.54 | 4.49 |
+| derive cross-roundtrip | `f4db0f8e28` | 483176773 | 0.52 | 4.47 |
+| removeid | `75479ab417` | 483129902 | 0.32 | 4.43 |
+| removeid | `e4a4ef577e` | 483129066 | 0.32 | 4.36 |
+| geocode tags-filter | `d2e3530462` | 139578193 | 0.29 | 3.01 |
+| extract | `ab6bfdf1bb` | 30354550 | 0.18 | 2.05 |
+| extract | `b7ecf2ff36` | 29489833 | 0.26 | 1.73 |
+| extract | `96da8f6be3` | 21703599 | 0.17 | 1.70 |
+| geocode add-locations-to-ways | `21eaa743f1` | 1236560848 | 48.62 | 1.26 |
+| extract | `6038767110` | 29268977 | 0.34 | 0.99 |
+| extract | `68d6050a19` | 21396922 | 0.24 | 0.92 |
+
+Geocode went from 5.8 s to 9.9 s and back to 5.8 s. Two of its four
+references missed, costing 4.27 s. The crossover does not explain the
+historical multi-minute spread. Germany's sort and cat spent 2m32s
+decoding OPL, and its repack and degrade also spent minutes decoding or
+walking OPL. Artifact retention affects none of those reads. The 20 GiB
+budget is applied after the references are used, so changing the ranking
+would not address Germany's in-run peak.
+
+### Policy replay
+
+Replayed the observed accesses and logical sizes from the initial
+manifests. The recency replay reproduced all five measured retention sets.
+Counterfactuals used the same requests and end-of-suite budget. They
+ranked by duration per byte, learning the duration when a miss with an
+observed price occurred. Entries with unknown costs received zero cost
+credit and recency broke ties. Unpriced misses are shown separately.
+Reported costs are the sum of priced miss durations less observed hit
+durations, not measured suite walls.
+
+| Replay policy | Germany additional misses vs recency | Denmark return 1 priced cost | Denmark return 1 unpriced misses | Denmark return 2 misses |
+|---|---:|---:|---:|---:|
+| Recency | 0 | 65.18 s | 0 | 0 |
+| GreedyDual-Size, evict lowest credit to fit | 23 unpriced | 52.96 s | 92 | 93 |
+| Cost density with access decay, half-life 128 accesses | 0 | 33.77 s | 0 | 0 |
+| Cost density with wall decay, half-life 5 min | 0 | 54.62 s | 1 | 0 |
+| Cost density with wall decay, half-life 15 min | 0 | 54.62 s | 1 | 1 |
+| Cost density with wall decay, half-life 30 min | 0 | 49.95 s | 2 | 1 |
+| Cost density with wall decay, half-life 60 min | 0 | 33.77 s | 0 | 0 |
+
+Access decay kept the current newest-first fill rule with score replacing
+recency as the primary order. Half-lives of 64, 128 and 256 accesses gave
+the same first-return estimate. Giving GreedyDual-Size the later Denmark
+miss prices in advance saved 35.9 s of known first-return cost, but still
+lost Germany hits when bootstrapping from the existing cache. Changing the
+fallback price changed which warm Denmark hits it lost.
+
+A synthetic next Germany and Denmark cycle reused the recorded requests.
+The 128-access policy had 365.6 s and 26.4 s of priced misses versus
+425.2 s and 65.2 s for LRU. It also had one unpriced miss on each run.
+The 60 min wall-clock policy agreed on Germany's priced cost, but the
+next Denmark replay had 11 unpriced misses. The synthetic repeats reuse
+the original run's request times and omit costs for keys never rebuilt
+in the measurement. They do not establish a repeatable wall-time gain.
+
+**Deferred.** The crossover demonstrates an expensive eviction and the
+access-aged replay supplies a candidate. The verifier currently persists
+mtime, with neither recompute cost nor an access sequence. Choose a
+migration and price the displaced warm keys on repeated cross-dataset
+traces before replacing recency. Wall-clock decay alone was sensitive to
+the half-life and to the duration of checks unrelated to retention.
+
 ## Field-policies comparison reuse (bygg, 2026-11-28, against `fe9a7199`)
 
 **Declined.** Warm wall time stayed within noise, so the code is shelved in

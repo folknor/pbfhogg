@@ -1251,28 +1251,23 @@ Residue:
 
 Kind: orchestration-owned machinery.
 
-## PERF-067 - Reference cache retention is by recency, not recompute cost
+## PERF-067 - Cost-aware retention across verifier datasets
 
 Reported by: orchestration-opus, other-opus.
 
-Residue after the per-run digest memo, once-per-run tool probes,
-stamp-trusted lookups and real hit timing landed (the publication fsync
-stays, with its reason at the code site).
+On bygg at `2c5dfc74`, Denmark touched 6.74 GB of reference artifacts and
+Germany touched 68.30 GB. The 20 GiB policy displaced 17 Denmark keys
+totaling 6.61 GB. The first Denmark return spent 65.18 s rebuilding them
+and the next was warm. Geocode accounted for 4.27 s of this cost.
 
-`retain` keeps the most recently used entries that fit the byte budget
-(default 20 GiB). Denmark's working set (about 4-5 GB) fits; germany's (about
-40-45 GB) never does, and a germany run pushes older denmark entries out. A
-cost-only order pins stale entries forever; GreedyDual-Size (priority = an
-aging floor plus recompute wall per byte, wall recorded in the manifest) is
-the candidate shape. other-opus attributes geocode's 2.5-4.4 minute denmark
-spread to LRU loss of its four osmium artifacts; nothing recorded supports
-or refutes that.
-
-Blocked on measurement: deciding needs a germany run and a repeated denmark
-`verify all` with the per-step hit times now printed. Note that `retain` caps bytes only after a run; no
-ranking caps scratch during one.
-
-Kind: local, medium.
+Deferred pending a cost-complete replay of repeated switches. A score
+aged by access count saved 31.4 s of known first-return cost in replay.
+It needs persisted cost and access age, and the repeat replay still has
+unpriced misses. GreedyDual-Size with zero prior cost lost warm hits.
+Wall-clock decay was sensitive to the half-life and would age entries
+during checks that do no cacheable work. Resolve how older manifests
+are priced and compare both datasets' misses before changing LRU. The
+policy addresses post-run retention. [Measurements and replay](../reference/performance/verifier.md#cross-dataset-reference-cache-retention-bygg-2026-11-28-2c5dfc74).
 
 ## PERF-070 - degrade and repack still decode and merge on cold runs
 

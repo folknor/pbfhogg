@@ -161,11 +161,10 @@ impl ReferenceCache {
     /// be read is invalid, which lookup would remove, and goes. Each eviction
     /// renames the entry to its trash name first, so one cut short is swept
     /// with the other leftovers by the next verify; a failure is a warning,
-    /// never the verify's result. The order is recency alone, not recompute
-    /// cost per byte: a cost-only order would pin entries of a stale input
-    /// for good, and a cost-aware order with aging (GreedyDual-Size) changes
-    /// only which misses recur when a dataset's working set exceeds the
-    /// budget, a payoff no recorded run has measured yet.
+    /// never the verify's result. The order is recency. Cross-dataset
+    /// eviction caused expensive misses in the Denmark/Germany trace.
+    /// Cost-aware replays depended on access aging and how entries with
+    /// unknown costs were ranked. See reference/performance/verifier.md.
     pub(crate) fn retain(&self, budget: Option<u64>) {
         let Some(budget) = budget else {
             return;

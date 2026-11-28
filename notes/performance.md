@@ -1056,14 +1056,15 @@ Later partitions skip coordinate decoding for ways they do not own.
 Whole-blob skipping and spilling observations to scratch were already
 ruled out in the check performance record.
 
-A single partition on this host needs denser exact storage within the
-same budget. A node-side lookup could instead read the way blobs once,
-using node blobs as backing storage, a bounded cache of decoded coordinate
-projections and a rank-indexed mismatch bitset across batches. Measure
-node read amplification for that design. Preserve duplicate precedence,
-exact first-coordinate or disagreement state for absent IDs under
-`--agreement`, violation order and the reported partition and blob-decode
-counts.
+At the recorded 16.09 GB planet budget, dropping from four partitions to
+three requires about 20.5% fewer encoded bytes. Getting to one needs about
+73.5% fewer, or 12.32 bits per key. Block descriptors and mismatch bits
+together account for about 10.8% of storage, so a candidate must shrink
+the coordinate payload. Germany at `2b52b8dd` on bygg already fits in
+one partition. Preserve duplicate precedence, exact first-coordinate or
+disagreement state for absent IDs under `--agreement`, violation order
+and accurate partition and blob-decode counts. See the [partition size
+and node-backed replay](../reference/performance/check.md#partition-size-and-node-backed-replay-bygg-2026-11-28-2b52b8dd).
 
 Kind: scaling payoff (check).
 

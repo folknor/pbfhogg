@@ -49,6 +49,73 @@ Each partition still decompresses every way blob. A single partition on
 this host needs denser exact storage within the same budget or a lookup
 design that reads the way blobs once.
 
+### Partition size and node-backed replay (bygg, 2026-11-28, `2b52b8dd`)
+
+```sh
+brokkr sidecar bd1dae0c --human
+brokkr sidecar bd1dae0c --counters --grep checkloc
+brokkr sidecar bd1dae0c --durations --human
+brokkr bench --iterations 1 --hotpath location-integrity --dataset germany --variant altw-keep-untagged --agreement yes
+brokkr results 0487cc07
+brokkr sidecar 0487cc07 --human
+brokkr sidecar 0487cc07 --counters --grep checkloc
+brokkr bench --iterations 1 location-integrity --dataset planet --variant altw-keep-untagged --agreement yes
+brokkr sidecar c1ca609f --counters --grep checkloc
+brokkr sidecar c1ca609f --durations --human
+brokkr results c1ca609f
+brokkr sidecar c1ca609f --human
+```
+
+Germany `0487cc07` at `2b52b8dd` took 7.761 s. It used one 2.358 GB
+partition for 429.2 million keys. The node prepass took 0.876 s, the
+agreement reference scan 1.431 s, node replay 3.079 s, chunk encoding
+0.115 s and the way comparison 2.034 s. The profile summed 40.20
+worker-s in 124,817 inflates and 11.58 worker-s validating blocks.
+
+Planet `bd1dae0c`, from the working tree on `c0ec89ca` with agreement
+off, took 134.384 s. Four way passes took 80.258 s. Node replay and
+chunk encoding took 28.435 s and 3.169 s. The store took 60.703 GB
+across the four partitions, or 46.48 bits per key. At that run's roughly
+16.09 GB partition budget, dropping to three needs about 20.5% fewer
+store bytes. Getting to one needs about 73.5% fewer, or 12.32 bits per
+key. The 16-byte headers per 32 slots and the mismatch bitmap account
+for about 10.8% together. A layout change limited to those fields cannot
+remove a partition, even if it could make both fields free.
+
+The planet diagnostic `c1ca609f` used the working tree on `2b52b8dd`
+with temporary shadow counters and agreement on. It still had four
+partitions and the same total store bytes. Its 16.31 GB partition budget
+would need about 19.4% fewer bytes to fit three. The normal way passes
+took 84.464 s at about 29 to 30 cores, the agreement reference scan
+24.932 s and the shadow trace and simulation 0.635 s. Child wall was
+167.833 s.
+
+The trace used eight evenly spaced windows of 16 consecutive way blobs.
+Decoded node ID ranges were ordered and disjoint, and the full agreement
+check found zero missing node references. That established one owner per
+reference. The model grouped each way blob's references by owning node
+blob in first-touch order and replayed an LRU sized at 16 bytes per
+projected row for the ID and two coordinates. The first four way blobs
+warmed each independent window. The 96 measured way blobs held 68.33 M
+refs and 478.61 MB of compressed bodies. Grouping left 1,052,307
+lookups across 32,738 distinct node blobs. A repeat miss is a miss on a
+node blob previously loaded in the same window, including its warmup.
+
+| Projection budget | Misses | Repeat misses | Compressed node bodies | Rows on misses (billions) |
+|---|---:|---:|---:|---:|
+| 256 MiB | 1,052,251 | 976,990 | 2,003.02 GB | 333.21 |
+| 1 GiB | 1,052,023 | 976,762 | 2,002.58 GB | 333.14 |
+| 4 GiB | 1,049,820 | 974,559 | 1,998.37 GB | 332.45 |
+| 12 GiB | 1,037,237 | 961,976 | 1,974.05 GB | 328.49 |
+
+The simulated bytes are the original compressed blob-body sizes summed
+over misses. Even at 12 GiB, the 96-blob sample would require as many
+compressed bytes as 23 full way-body passes of 84.71 GB each. The model
+does not include projection work or measure physical device reads.
+Close node-backed lookup batched within each way blob. Defer denser exact
+storage until a payload format can save enough bytes to drop a partition
+and keep random slot lookup and agreement semantics.
+
 ## check --refs inserts word-batched (bygg, 2026-11-26, `876d9dd7` against `6808a7c1`)
 
 Node, way and relation ID replay inserts through `AtomicWordBatch`, one

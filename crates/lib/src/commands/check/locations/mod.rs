@@ -1173,6 +1173,13 @@ impl RunCtx<'_> {
     }
 
     /// Every way blob, with the partition's finalized node states.
+    ///
+    /// Way blobs reference nodes across the file. A planet shadow replay
+    /// that grouped references by node blob within each way blob still
+    /// missed over a million times with a 12 GiB coordinate cache. Those
+    /// misses represented 1.97 TB of compressed node bodies for 96 way
+    /// blobs. Replaying the ways against resident partitions bounds that
+    /// traffic. See the location replay in reference/performance/check.md.
     fn way_phase(
         &self,
         range: (i64, Option<i64>),

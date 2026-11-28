@@ -846,6 +846,10 @@ pub(super) fn run_pass2(
 
     // ---------------- Phase 2b: parallel way resolve ----------------
     //
+    // Keep both ordered consumers serial. Blob-local string deduplication
+    // and parallel record encoding did not speed up Pass 2 on planet.
+    // Pass 2a already used about 29 cores in the measured build.
+    //
     // One ordered task per scheduled way blob, empty ones included: a
     // worker decodes that blob's way-store segment, resolves coords via
     // the store populated by Phase 2a (only loaded from by this point;

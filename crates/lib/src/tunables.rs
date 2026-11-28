@@ -1450,6 +1450,10 @@ const _: () = assert!(
 /// Pass 3 stage A chunk size, in street ways.
 pub(crate) const GEOCODE_STREET_CHUNK: u32 = 100_000;
 
+/// Street ways per parallel cover and bucket-partition job. Each job keeps
+/// its variable-length cover local and pays for one pair of bucket histograms.
+pub(crate) const GEOCODE_STREET_RUN_WAYS: u32 = 4_096;
+
 /// Pass 3 stage A chunk size, in address points.
 pub(crate) const GEOCODE_ADDR_CHUNK: usize = 500_000;
 

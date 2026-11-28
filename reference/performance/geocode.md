@@ -1,5 +1,25 @@
 # Geocode
 
+## Planet build after parallel Pass 3 stage A streets (bygg, HEAD `ebffbee6`)
+
+Workers cover and partition contiguous runs of ways on the build executor.
+The serial-oracle test checks that the parallel path produces byte-identical
+output.
+
+Planet `geocode-build` on bygg, interleaved `--iterations 1` cells after one
+`fstrim`, in run order:
+
+| Arm | Wall | Run | `GEOCODE_PASS3_STAGEA_STREETS` |
+|---|---:|---|---:|
+| A, HEAD `ebffbee6` | 1m23s | `f8636bad` | 10.42 s |
+| B, working tree on `ebffbee6` | 1m18s | `3efaa757` | 6.76 s |
+| A, HEAD `ebffbee6` | 1m21s | `27cc02ce` | 10.10 s |
+| B, working tree on `ebffbee6` | 1m17s | `b37fcdad` | 6.75 s |
+
+Wall time fell by about 5% and improved in both pairs. The streets span
+accounted for 3.4 to 3.7 s of the wall-time reduction. Pass 2 took 26.8 to
+26.9 s in the working-tree runs.
+
 ## Planet build after parallel Pass 3 stage B reads and first partition (bygg, HEAD `f1426852`)
 
 Stage B now reads and decodes large buckets in parallel on the build host's
@@ -103,6 +123,23 @@ Verification passed on B on bygg. This included tier 1,
 `pbfhogg-verify geocode` on Denmark and Germany, and `geocode-seam`.
 
 ## History
+
+### Pass 2 consumer record batches (bygg, 2026-11-28, working tree on `ebffbee6`)
+
+Planet `geocode-build --iterations 1`, from the same suite after one
+`fstrim`. The prototype deduplicated strings within each blob and encoded
+remapped records in parallel. Both arms included parallel stage A streets.
+
+| Arm | Wall | Run |
+|---|---:|---|
+| Streets only | 1m18s | `3efaa757` |
+| Streets only | 1m17s | `b37fcdad` |
+| Streets plus Pass 2 prototype | 1m20s | `338c6733` |
+
+Sidecar comparison of `b37fcdad` and `338c6733`: Pass 2a moved from
+17.5 s to 18.0 s and Pass 2b from 5.5 s to 5.2 s. Verdict: neutral for
+Pass 2. Pass 2a already used about 29 cores and was bounded by node
+processing. The ordered consumer stays serial.
 
 ### Format 10: persisted interpolation prefixes (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 

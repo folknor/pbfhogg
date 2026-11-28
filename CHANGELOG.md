@@ -741,6 +741,10 @@
   for reverse-geocode queries and scopes input validation to the fields
   used by its scans.
 
+- **`build-geocode-index` cuts planet build time by a further 5 %.**
+  Pass 3 covers and partitions streets in parallel, with byte-identical
+  index output.
+
 - **Geocode lookups are faster.** Format 10's stored interpolation
   prefixes cut a germany query batch by about 12 %.
 

@@ -1,0 +1,1197 @@
+Base: ebffbee6 plus the Pass 3 stage A streets change.
+
+diff --git a/crates/lib/src/geocode_index/builder/mod.rs b/crates/lib/src/geocode_index/builder/mod.rs
+index 14a6054..a3f4673 100644
+--- a/crates/lib/src/geocode_index/builder/mod.rs
++++ b/crates/lib/src/geocode_index/builder/mod.rs
+@@ -261,7 +261,7 @@ fn build_geocode_index_to(
+         writer.path(),
+         host,
+         &scratch,
+-        pass3::CellAssignment::Parallel,
++        BuildStages::PARALLEL,
+         InputValidation::Scoped,
+     )
+     .map_err(building)?;
+@@ -476,6 +476,20 @@ enum InputValidation {
+     Full,
+ }
+ 
++/// Tests can substitute a serial oracle for one stage of the full build.
++#[derive(Clone, Copy)]
++struct BuildStages {
++    pass2: pass2::Pass2Merge,
++    cell_assignment: pass3::CellAssignment,
++}
++
++impl BuildStages {
++    const PARALLEL: Self = Self {
++        pass2: pass2::Pass2Merge::Parallel,
++        cell_assignment: pass3::CellAssignment::Parallel,
++    };
++}
++
+ #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+ fn build_generation(
+     input: &crate::read::input::PinnedInput,
+@@ -483,7 +497,7 @@ fn build_generation(
+     output_dir: &std::path::Path,
+     host: &crate::host::Entered<'_>,
+     scratch: &crate::scratch::RunScratch,
+-    cell_assignment: pass3::CellAssignment,
++    stages: BuildStages,
+     validation: InputValidation,
+ ) -> Result<BuildStats> {
+     let start_time = std::time::Instant::now();
+@@ -582,7 +596,7 @@ fn build_generation(
+             output_dir,
+             scratch,
+             host,
+-            cell_assignment,
++            stages,
+             validation,
+         )
+     })
+@@ -605,7 +619,7 @@ fn build_from_schedules(
+     output_dir: &std::path::Path,
+     scratch: &crate::scratch::RunScratch,
+     host: &crate::host::Entered<'_>,
+-    cell_assignment: pass3::CellAssignment,
++    stages: BuildStages,
+     validation: InputValidation,
+ ) -> Result<BuildStats> {
+     let pass1_5::Schedules {
+@@ -730,6 +744,7 @@ fn build_from_schedules(
+         &mut strings,
+         host,
+         validation,
++        stages.pass2,
+     )?;
+     way_store.remove(scratch);
+     drop(node_schedule);
+@@ -976,7 +991,7 @@ fn build_from_schedules(
+             coarse_addr_entries_file: FILE_COARSE_ADDR_ENTRIES,
+             coarse_interp_entries_file: FILE_COARSE_INTERP_ENTRIES,
+             executor: &host.executor,
+-            assignment: cell_assignment,
++            assignment: stages.cell_assignment,
+             cancel: &host.invocation,
+         })?;
+     host.invocation.marker("GEOCODE_PASS3_CELLS_END");
+@@ -1226,6 +1241,7 @@ mod build_tests {
+         path: &Path,
+         sites: i32,
+         extra_addresses: impl IntoIterator<Item = (i32, i32)>,
++        pass2_fixture: bool,
+     ) {
+         // Several S2 faces, with coincident streets, addresses and
+         // interpolation segments at each repeated site.
+@@ -1279,30 +1295,7 @@ mod build_tests {
+         }
+         write_block(&mut writer, &mut block);
+ 
+-        block.add_way(1, [], &[1, 2, 3, 4, 1], None);
+-        for site in 0..sites {
+-            if site % 256 == 0 {
+-                write_block(&mut writer, &mut block);
+-            }
+-            let first = i64::from(site) * 4 + 1;
+-            let way = i64::from(site) * 2 + 2;
+-            block.add_way(
+-                way,
+-                [("highway", "residential"), ("name", "Main Street")],
+-                &[first, first + 1],
+-                None,
+-            );
+-            block.add_way(
+-                way + 1,
+-                [
+-                    ("addr:interpolation", "even"),
+-                    ("addr:street", "Main Street"),
+-                ],
+-                &[first, first + 1],
+-                None,
+-            );
+-        }
+-        write_block(&mut writer, &mut block);
++        write_fixture_ways(&mut writer, &mut block, sites, pass2_fixture);
+         block.add_relation(
+             1,
+             [
+@@ -1321,6 +1314,60 @@ mod build_tests {
+         writer.flush().expect("flush input");
+     }
+ 
++    fn write_fixture_ways(
++        writer: &mut PbfWriter<std::fs::File>,
++        block: &mut BlockBuilder,
++        sites: i32,
++        pass2_fixture: bool,
++    ) {
++        if pass2_fixture {
++            // The later occurrence in the next blob must win for the
++            // relation to have a fully located outer ring.
++            block.add_way(1, [], &[1, 2, 3, 1_000_000_000, 1], None);
++            write_block(writer, block);
++        }
++        block.add_way(1, [], &[1, 2, 3, 4, 1], None);
++        for site in 0..sites {
++            if site % 256 == 0 {
++                write_block(writer, block);
++            }
++            let first = i64::from(site) * 4 + 1;
++            let way = i64::from(site) * 2 + 2;
++            let name = if site % 2 == 0 {
++                "Main Street"
++            } else {
++                "Side Street"
++            };
++            let refs = [first, first + 1, first + 2];
++            let node_count = if site % 2 == 0 { 2 } else { 3 };
++            let street_tags = [("highway", "residential"), ("name", name)];
++            let building_tags = [
++                ("building", "yes"),
++                (
++                    "addr:housenumber",
++                    if site % 2 == 0 { "10" } else { "10\0a" },
++                ),
++                ("addr:street", name),
++                ("addr:place", "Central"),
++                ("addr:postcode", "2100"),
++            ];
++            let tags = street_tags
++                .into_iter()
++                .chain(building_tags.into_iter().filter(|_| pass2_fixture));
++            block.add_way(way, tags, &refs[..node_count], None);
++            block.add_way(
++                way + 1,
++                [
++                    ("addr:interpolation", "even"),
++                    ("addr:street", "Main Street"),
++                ],
++                &[first, first + 1],
++                None,
++            );
++        }
++        write_block(writer, block);
++    }
++
+     fn file_names(path: &Path) -> Vec<std::ffi::OsString> {
+         let mut names: Vec<_> = std::fs::read_dir(path)
+             .expect("read index directory")
+@@ -1349,7 +1396,7 @@ mod build_tests {
+             output,
+             &host.entered(),
+             &scratch,
+-            pass3::CellAssignment::Parallel,
++            BuildStages::PARALLEL,
+             validation,
+         )
+     }
+@@ -1372,7 +1419,7 @@ mod build_tests {
+         let dir = crate::path_guard::tests::scratch();
+         let indexed = dir.path().join("indexed.pbf");
+         let unindexed = dir.path().join("unindexed.pbf");
+-        write_fixture(&indexed, 17, []);
++        write_fixture(&indexed, 17, [], false);
+         // A mixed group exercises unindexed schedule discovery and the dense
+         // before plain node ordering. Each has a duplicated address key.
+         let keys = [
+@@ -1436,7 +1483,7 @@ mod build_tests {
+         let dir = crate::path_guard::tests::scratch();
+         let input = dir.path().join("indexed.pbf");
+         let index = dir.path().join("index");
+-        write_fixture(&input, 17, []);
++        write_fixture(&input, 17, [], false);
+         let config = BuildConfig::default();
+         generation(&input, &index, &config, InputValidation::Scoped).expect("build index");
+ 
+@@ -1479,7 +1526,7 @@ mod build_tests {
+         let dir = crate::path_guard::tests::scratch();
+         let input = dir.path().join("indexed.pbf");
+         let index = dir.path().join("index");
+-        write_fixture(&input, 1, []);
++        write_fixture(&input, 1, [], false);
+         let config = BuildConfig::default();
+         generation(&input, &index, &config, InputValidation::Scoped).expect("build index");
+         let bytes = std::fs::read(index.join(FILE_ADDR_POINTS)).expect("address points");
+@@ -1594,13 +1641,14 @@ mod build_tests {
+         case: &str,
+         sites: i32,
+         extra_addresses: Vec<(i32, i32)>,
+-        oracle: pass3::CellAssignment,
++        oracle: BuildStages,
+     ) -> Result<()> {
+         let dir = crate::path_guard::tests::scratch();
+         let input = dir.path().join("source.osm.pbf");
+         let parallel = dir.path().join("parallel");
+         let serial = dir.path().join("serial");
+-        write_fixture(&input, sites, extra_addresses);
++        let pass2_fixture = matches!(oracle.pass2, pass2::Pass2Merge::Serial);
++        write_fixture(&input, sites, extra_addresses, pass2_fixture);
+ 
+         let config = BuildConfig::default();
+         let host = Host::for_tests();
+@@ -1614,6 +1662,11 @@ mod build_tests {
+         )?;
+         assert_eq!(i32::try_from(stats.street_ways).ok(), Some(sites));
+         assert!(stats.addr_points > 0 && stats.interp_ways > 0 && stats.admin_polygons > 0);
++        if pass2_fixture {
++            assert_eq!(i32::try_from(stats.addr_points).ok(), Some(3 * sites));
++            assert_eq!(i32::try_from(stats.interp_ways).ok(), Some(sites));
++            assert_eq!(stats.admin_polygons, 1);
++        }
+ 
+         std::fs::create_dir(&serial)?;
+         let pinned = PinnedInput::pin(&input, &host)?;
+@@ -1637,6 +1690,24 @@ mod build_tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn parallel_pass2_matches_serial_for_every_index_file() -> Result<()> {
++        // The fixture emits one node and one populated way blob per 256
++        // sites. Cover two full executor batches and a tail in each phase,
++        // with repeated strings, coincident records, and duplicate admin ways.
++        let sites = i32::try_from(2 * crate::tunables::GEOCODE_PASS2_RECORD_BATCH_BLOBS * 256 + 17)
++            .map_err(|_| Error::internal("Pass 2 fixture site count exceeds i32"))?;
++        assert_parallel_index_matches(
++            "Pass 2 record fragments",
++            sites,
++            Vec::new(),
++            BuildStages {
++                pass2: pass2::Pass2Merge::Serial,
++                ..BuildStages::PARALLEL
++            },
++        )
++    }
++
+     #[test]
+     fn parallel_stage_a_streets_match_serial_for_every_index_file() -> Result<()> {
+         // Two full runs and a tail. Named ways with coincident segments put
+@@ -1647,7 +1718,10 @@ mod build_tests {
+             "street covers across runs",
+             sites,
+             Vec::new(),
+-            pass3::CellAssignment::SerialStreets,
++            BuildStages {
++                cell_assignment: pass3::CellAssignment::SerialStreets,
++                ..BuildStages::PARALLEL
++            },
+         )
+     }
+ 
+@@ -1670,7 +1744,10 @@ mod build_tests {
+                 case,
+                 sites,
+                 extra_addresses,
+-                pass3::CellAssignment::SerialStageB,
++                BuildStages {
++                    cell_assignment: pass3::CellAssignment::SerialStageB,
++                    ..BuildStages::PARALLEL
++                },
+             )?;
+         }
+         Ok(())
+diff --git a/crates/lib/src/geocode_index/builder/pass2/records.rs b/crates/lib/src/geocode_index/builder/pass2/records.rs
+new file mode 100644
+index 0000000..9aa2dcf
+--- /dev/null
++++ b/crates/lib/src/geocode_index/builder/pass2/records.rs
+@@ -0,0 +1,306 @@
++//! Blob-local strings and ordered output of address and street records.
++
++use std::fs::File;
++use std::io::{BufWriter, Write};
++
++use hashbrown::HashTable;
++use rayon::prelude::*;
++
++use super::super::strings::{StringPool, hash_str};
++use super::{AddrPoint, Pass2Merge, StreetWay};
++use crate::error::{Error, Result};
++use crate::host::Executor;
++use crate::tunables::GEOCODE_PASS2_RECORD_BATCH_BLOBS;
++
++#[derive(Clone, Copy)]
++pub(super) struct StringBase<'a> {
++    pub(super) pool: Option<&'a StringPool>,
++    pub(super) merge: Pass2Merge,
++}
++
++struct StringEntry {
++    start: usize,
++    end: usize,
++    hash: u64,
++    resolved: Option<u32>,
++}
++
++#[derive(Default)]
++pub(super) struct FragmentStrings {
++    text: String,
++    entries: Vec<StringEntry>,
++}
++
++impl FragmentStrings {
++    fn remap(self, pool: &mut StringPool) -> Vec<u32> {
++        let mut offsets = Vec::with_capacity(self.entries.len() + 1);
++        offsets.push(0);
++        for entry in self.entries {
++            offsets.push(entry.resolved.unwrap_or_else(|| {
++                pool.intern_hashed(&self.text[entry.start..entry.end], entry.hash)
++            }));
++        }
++        offsets
++    }
++
++    #[cfg(test)]
++    fn intern_use(&self, string_slot: u32, pool: &mut StringPool) -> u32 {
++        if string_slot == 0 {
++            return 0;
++        }
++        let entry = &self.entries[string_slot as usize - 1];
++        pool.intern(&self.text[entry.start..entry.end])
++    }
++}
++
++/// Workers keep the lookup across blobs and hand off just the packed strings
++/// in first-use order. String slot zero is the empty or absent string.
++#[derive(Default)]
++pub(super) struct LocalStrings {
++    fragment: FragmentStrings,
++    lookup: HashTable<usize>,
++}
++
++impl LocalStrings {
++    pub(super) fn insert(&mut self, value: &str, base: StringBase<'_>) -> u32 {
++        if value.is_empty() {
++            return 0;
++        }
++        let hash = hash_str(value);
++        let FragmentStrings { text, entries } = &mut self.fragment;
++        if let Some(&index) = self.lookup.find(hash, |&index| {
++            let entry = &entries[index];
++            &text[entry.start..entry.end] == value
++        }) {
++            return slot_for_entry(index);
++        }
++        let index = entries.len();
++        let start = text.len();
++        text.push_str(value);
++        entries.push(StringEntry {
++            start,
++            end: text.len(),
++            hash,
++            resolved: base.pool.and_then(|pool| pool.find_hashed(value, hash)),
++        });
++        if !base.merge.is_serial() {
++            self.lookup.insert_unique(hash, index, |&i| entries[i].hash);
++        }
++        slot_for_entry(index)
++    }
++
++    pub(super) fn address(
++        &mut self,
++        (lat_e7, lon_e7): (i32, i32),
++        values: [Option<&str>; 4],
++        base: StringBase<'_>,
++    ) -> AddrPoint {
++        // First use in the published pool is in this field order, regardless
++        // of the source tag order. The string fields hold blob-local slots
++        // until encoding.
++        let [
++            housenumber_offset,
++            street_offset,
++            postcode_offset,
++            place_offset,
++        ] = values.map(|value| self.insert(value.unwrap_or(""), base));
++        AddrPoint {
++            lat_e7,
++            lon_e7,
++            housenumber_offset,
++            street_offset,
++            postcode_offset,
++            place_offset,
++        }
++    }
++
++    pub(super) fn finish(&mut self) -> FragmentStrings {
++        self.lookup.clear();
++        std::mem::take(&mut self.fragment)
++    }
++}
++
++#[expect(
++    clippy::expect_used,
++    reason = "a PBF blob's bounded decoded bytes limit the number of address fields and street runs far below u32::MAX"
++)]
++fn slot_for_entry(index: usize) -> u32 {
++    u32::try_from(index + 1).expect("Pass 2 blob-local string slot fits u32")
++}
++
++pub(super) struct RecordFragment<T> {
++    pub(super) strings: FragmentStrings,
++    pub(super) records: Vec<T>,
++}
++
++impl<T> Default for RecordFragment<T> {
++    fn default() -> Self {
++        Self {
++            strings: FragmentStrings::default(),
++            records: Vec::new(),
++        }
++    }
++}
++
++/// Independently encodable after the consumer has assigned string offsets
++/// and the byte base of this blob's street geometry.
++struct RecordJob {
++    addresses: Vec<AddrPoint>,
++    addr_offsets: Vec<u32>,
++    streets: Vec<StreetWay>,
++    street_offsets: Vec<u32>,
++    street_node_base: u64,
++}
++
++impl RecordJob {
++    fn encode(self) -> (Vec<u8>, Vec<u8>) {
++        let mut addresses = Vec::with_capacity(self.addresses.len() * AddrPoint::SIZE);
++        let mut streets = Vec::with_capacity(self.streets.len() * StreetWay::SIZE);
++        for point in self.addresses {
++            let point = remap_address(point, |string_slot| self.addr_offsets[string_slot as usize]);
++            addresses.extend_from_slice(&point.to_bytes());
++        }
++        for mut street in self.streets {
++            street.name_offset = self.street_offsets[street.name_offset as usize];
++            street.node_offset += self.street_node_base;
++            streets.extend_from_slice(&street.to_bytes());
++        }
++        (addresses, streets)
++    }
++}
++
++fn remap_address(mut point: AddrPoint, mut offset: impl FnMut(u32) -> u32) -> AddrPoint {
++    point.housenumber_offset = offset(point.housenumber_offset);
++    point.street_offset = offset(point.street_offset);
++    point.postcode_offset = offset(point.postcode_offset);
++    point.place_offset = offset(point.place_offset);
++    point
++}
++
++pub(super) struct RecordFiles {
++    addresses: BufWriter<File>,
++    streets: BufWriter<File>,
++    addr_count: u32,
++    street_count: u32,
++    batch: Vec<RecordJob>,
++    #[cfg(test)]
++    merge: Pass2Merge,
++}
++
++impl RecordFiles {
++    pub(super) fn new(
++        addresses: BufWriter<File>,
++        streets: BufWriter<File>,
++        merge: Pass2Merge,
++    ) -> Self {
++        #[cfg(not(test))]
++        let _ = merge;
++        Self {
++            addresses,
++            streets,
++            addr_count: 0,
++            street_count: 0,
++            batch: Vec::new(),
++            #[cfg(test)]
++            merge,
++        }
++    }
++
++    pub(super) fn append(
++        &mut self,
++        addresses: RecordFragment<AddrPoint>,
++        streets: RecordFragment<StreetWay>,
++        street_node_base: u64,
++        strings: &mut StringPool,
++        executor: &Executor,
++    ) -> Result<()> {
++        if addresses.records.is_empty() && streets.records.is_empty() {
++            return Ok(());
++        }
++        self.addr_count = add_count(self.addr_count, addresses.records.len(), "address point")?;
++        self.street_count = add_count(self.street_count, streets.records.len(), "street way")?;
++
++        #[cfg(test)]
++        if self.merge.is_serial() {
++            return self.append_serial(addresses, streets, street_node_base, strings);
++        }
++
++        self.batch.push(RecordJob {
++            // The caller has already interned this blob's interpolation
++            // parents. Building addresses come before street names.
++            addr_offsets: addresses.strings.remap(strings),
++            street_offsets: streets.strings.remap(strings),
++            addresses: addresses.records,
++            streets: streets.records,
++            street_node_base,
++        });
++        if self.batch.len() == GEOCODE_PASS2_RECORD_BATCH_BLOBS {
++            self.finish_batch(executor)?;
++        }
++        Ok(())
++    }
++
++    pub(super) fn finish_batch(&mut self, executor: &Executor) -> Result<()> {
++        if self.batch.len() <= 1 {
++            if let Some(job) = self.batch.pop() {
++                let (addresses, streets) = job.encode();
++                self.addresses.write_all(&addresses)?;
++                self.streets.write_all(&streets)?;
++            }
++            return Ok(());
++        }
++        let batch = &mut self.batch;
++        // Indexed collection keeps the append order even when jobs finish
++        // out of order. Record IDs are their positions in the two files.
++        let encoded: Vec<_> =
++            executor.install(|| batch.par_drain(..).map(RecordJob::encode).collect());
++        for (addresses, streets) in encoded {
++            self.addresses.write_all(&addresses)?;
++            self.streets.write_all(&streets)?;
++        }
++        Ok(())
++    }
++
++    pub(super) fn finish(mut self, executor: &Executor) -> Result<(u32, u32)> {
++        self.finish_batch(executor)?;
++        self.addresses.flush()?;
++        self.streets.flush()?;
++        Ok((self.addr_count, self.street_count))
++    }
++
++    #[cfg(test)]
++    fn append_serial(
++        &mut self,
++        addresses: RecordFragment<AddrPoint>,
++        streets: RecordFragment<StreetWay>,
++        mut street_node_offset: u64,
++        strings: &mut StringPool,
++    ) -> Result<()> {
++        // The former consumer's per-record interning and writes, independent
++        // of the dictionary order and the workers' local geometry offsets.
++        for point in addresses.records {
++            let point = remap_address(point, |string_slot| {
++                addresses.strings.intern_use(string_slot, strings)
++            });
++            self.addresses.write_all(&point.to_bytes())?;
++        }
++        for mut street in streets.records {
++            street.node_offset = street_node_offset;
++            street_node_offset += u64::from(street.node_count) * super::NodeCoord::SIZE as u64;
++            street.name_offset = streets.strings.intern_use(street.name_offset, strings);
++            self.streets.write_all(&street.to_bytes())?;
++        }
++        Ok(())
++    }
++}
++
++fn add_count(count: u32, records: usize, kind: &str) -> Result<u32> {
++    u32::try_from(records)
++        .ok()
++        .and_then(|records| count.checked_add(records))
++        .ok_or_else(|| {
++            Error::invalid_data(format!(
++                "{kind} count exceeds u32::MAX; bump FORMAT_VERSION"
++            ))
++        })
++}
+diff --git a/crates/lib/src/geocode_index/builder/pass2.rs b/crates/lib/src/geocode_index/builder/pass2.rs
+index 2ce9074..0138ba6 100644
+--- a/crates/lib/src/geocode_index/builder/pass2.rs
++++ b/crates/lib/src/geocode_index/builder/pass2.rs
+@@ -5,28 +5,28 @@
+ //! a way phase (Phase 2b). Both are parallel.
+ //!
+ //! - **Phase 2a** (parallel nodes). Workers decode node blobs via
+-//!   `parallel_classify_phase_ordered`. Coord writes go directly into the
++//!   `parallel_project_phase_ordered`. Coord writes go directly into the
+ //!   coordinate store from the worker as relaxed compare-exchange installs
+ //!   (see [`coord_slots`] and `install_coord`). Every decoded node is checked against the node-ID
+-//!   bound Pass 1.5 trusted. Pending `AddrPoint`s flow to the main
+-//!   thread via the merge channel; the main thread interns strings
+-//!   into the shared `StringPool` and streams to `addr_points.bin`.
++//!   bound Pass 1.5 trusted. Workers emit address records with blob-local string IDs.
+ //!
+ //! - **Phase 2b** (parallel ways). The way blobs are not read again:
+ //!   workers decode each blob's segment of the way store Pass 1.5 wrote
+ //!   (`super::way_store`), already classified, resolve coords from the
+ //!   store populated by Phase 2a, and emit a per-blob `WayBlobOut` -
+ //!   streets (their `NodeCoord` records already encoded), building-centroid
+-//!   address points, `PendingInterp`s and admin way geometry, with the
+-//!   blob's strings in one buffer and their pool hashes precomputed, and
+-//!   each string the pool already held after Phase 2a resolved to its
+-//!   offset against a read-only clone of the pool. The
+-//!   main-thread merge interns the remaining strings, writes records to `street_ways.bin` / `street_nodes.bin`
+-//!   / `addr_points.bin` / `interp_nodes.bin`, pushes `SlimInterpWay`
+-//!   entries, and inserts into the `way_geom` map.
++//!   address points, `PendingInterp`s and admin way geometry. Workers
++//!   deduplicate building and street strings and resolve ones already known
++//!   after Phase 2a against a read-only copy of the pool.
++//!
++//! The ordered consumer assigns global string offsets once per distinct
++//! local string and sets each blob's street geometry base. The build
++//! executor remaps and encodes batches of those record fragments, which
++//! are appended in blob order. The consumer still stages interpolation
++//! and inserts admin geometry in order.
+ //!
+ //! Both merges run in blob (file) order, Phase 2a through
+-//! `parallel_classify_phase_ordered` and Phase 2b through
++//! `parallel_project_phase_ordered` and Phase 2b through
+ //! `ordered_pool::run_ordered`; each holds dispatch at most
+ //! `GEOCODE_MERGE_WINDOW_BLOBS` ahead of the earliest unmerged blob, so a slow head
+ //! cannot grow the reorder buffer across the whole input, while merge still
+@@ -44,6 +44,26 @@ use crate::error::Error;
+ 
+ use super::super::format::*;
+ 
++mod records;
++use records::{LocalStrings, RecordFiles, RecordFragment, StringBase};
++
++#[derive(Clone, Copy)]
++pub(super) enum Pass2Merge {
++    Parallel,
++    #[cfg(test)]
++    Serial,
++}
++
++impl Pass2Merge {
++    fn is_serial(self) -> bool {
++        match self {
++            Self::Parallel => false,
++            #[cfg(test)]
++            Self::Serial => true,
++        }
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Intermediate data
+ // ---------------------------------------------------------------------------
+@@ -81,24 +101,6 @@ pub(super) struct SlimInterpWay {
+ // Phase 2a: parallel node scan
+ // ---------------------------------------------------------------------------
+ 
+-/// Per-blob output from Phase 2a workers: pending address points only -
+-/// coord writes go straight to the coordinate store from the worker (see
+-/// `coord_slots` below), avoiding the 1.86 GB-on-Germany channel
+-/// traffic that the earlier "coord writes in NodeBlobOut" shape carried.
+-///
+-/// Phase 2a's merge is its bottleneck on planet (the consumer waits on
+-/// results under 4 % of the phase), so the output is packed as Phase 2b's
+-/// is: the blob's strings back to back in `text` with their pool hashes
+-/// computed here, rather than three or four `Box<str>` per point allocated
+-/// on a worker and freed on the merge thread. The merge interns them into
+-/// the shared `StringPool`, which workers cannot touch without serialising
+-/// on a mutex.
+-#[derive(Default)]
+-struct NodeBlobOut {
+-    text: String,
+-    addr_points: Vec<FlatAddrPoint>,
+-}
+-
+ #[derive(Clone, Copy)]
+ enum AddressKey {
+     HouseNumber,
+@@ -163,52 +165,6 @@ fn interpolation_parent<'t>(
+     }
+ }
+ 
+-/// Intern and append a blob's address points, in order, each point's
+-/// strings in the order housenumber, street, postcode, place (the pool's
+-/// offsets follow first-occurrence order, so this order is part of the
+-/// index bytes; the order the strings sit in `text` is not). Both Pass 2
+-/// merges run this serially for every address, so it is one out-of-line
+-/// loop rather than two inlined copies in the merge closures: inlined, the
+-/// Pass 2a merge became the planet bottleneck (Pass 2a 21 s to 30 s on
+-/// bygg; `reference/performance/geocode.md`, build-geocode-index).
+-#[inline(never)]
+-fn write_addr_points(
+-    points: &[FlatAddrPoint],
+-    text: &str,
+-    strings: &mut StringPool,
+-    out: &mut impl Write,
+-    count: &mut u32,
+-) -> Result<()> {
+-    for point in points {
+-        let housenumber_offset = point.hn.intern(text, strings)?;
+-        let street_offset = match point.st {
+-            Some(s) => s.intern(text, strings)?,
+-            None => 0,
+-        };
+-        let postcode_offset = match point.pc {
+-            Some(s) => s.intern(text, strings)?,
+-            None => 0,
+-        };
+-        let place_offset = match point.place {
+-            Some(s) => s.intern(text, strings)?,
+-            None => 0,
+-        };
+-        let record = AddrPoint {
+-            lat_e7: point.lat_e7,
+-            lon_e7: point.lon_e7,
+-            housenumber_offset,
+-            street_offset,
+-            postcode_offset,
+-            place_offset,
+-        };
+-        out.write_all(&record.to_bytes())?;
+-        *count = count.checked_add(1).ok_or_else(|| {
+-            Error::invalid_data("address point count exceeds u32::MAX; bump FORMAT_VERSION")
+-        })?;
+-    }
+-    Ok(())
+-}
+-
+ /// View the anonymous coordinate mmap as `slot_count` atomic slots, one per
+ /// referenced-node rank.
+ ///
+@@ -295,24 +251,13 @@ use crate::tunables::GEOCODE_MERGE_WINDOW_BLOBS;
+ 
+ /// Per-blob output from Phase 2b workers.
+ ///
+-/// Phase 2b is bound by its serial merge, not by its workers (they park on
+-/// the full result channel for most of the phase), so this is shaped to
+-/// leave the merge as little as possible: the strings of streets and
+-/// building addresses sit back to back in `text` with their pool hashes
+-/// computed here, and the street ways' `NodeCoord` records are encoded here
+-/// into `street_nodes`, which the merge writes with one call. A blob's
+-/// output is a handful of allocations, not several per way, so neither the
+-/// workers nor the merge (which frees them) spend the phase in the
+-/// allocator. Admin geometries are keyed by way ID for insertion into the
+-/// `way_geom` FxHashMap. The optional `error` field carries u16-overflow
+-/// diagnostics from `u16::try_from` (see `StreetWay::node_count` /
+-/// `InterpWay::node_count` invariants).
++/// Street `NodeCoord` records are already encoded for one write per blob.
++/// Admin geometries are keyed by way ID for insertion into `way_geom`.
+ #[derive(Default)]
+ struct WayBlobOut {
+-    text: String,
+-    streets: Vec<FlatStreet>,
++    streets: RecordFragment<StreetWay>,
+     street_nodes: Vec<u8>,
+-    building_addrs: Vec<FlatAddrPoint>,
++    building_addrs: RecordFragment<AddrPoint>,
+     interps: Vec<PendingInterp>,
+     /// Admin way occurrences in file order: the way ID and, for a fully
+     /// located way, the ends of its packed refs in `admin_refs` and of its
+@@ -326,68 +271,13 @@ struct WayBlobOut {
+     error: Option<Error>,
+ }
+ 
+-/// A string of a blob's packed `text` and its `StringPool` hash, or the
+-/// offset a worker already found for it.
+-#[derive(Clone, Copy)]
+-struct Text {
+-    start: usize,
+-    end: usize,
+-    hash: u64,
+-    /// The string's offset, found by the worker in a read-only clone of the
+-    /// pool taken before the phase (`StringPool::find_hashed`): final, since
+-    /// every entry of the clone is already in the live pool and keeps its
+-    /// offset. `None` leaves it to the merge, which interns it in order.
+-    resolved: Option<u32>,
+-}
+-
+-impl Text {
+-    /// Append `s` to `text`, resolving it against `base` when given.
+-    fn push(text: &mut String, s: &str, base: Option<&StringPool>) -> Self {
+-        let start = text.len();
+-        text.push_str(s);
+-        let hash = super::strings::hash_str(s);
+-        Self {
+-            start,
+-            end: text.len(),
+-            hash,
+-            resolved: base.and_then(|pool| pool.find_hashed(s, hash)),
+-        }
+-    }
+-
+-    fn intern(self, text: &str, strings: &mut StringPool) -> Result<u32> {
+-        if let Some(offset) = self.resolved {
+-            return Ok(offset);
+-        }
+-        let s = text
+-            .get(self.start..self.end)
+-            .ok_or_else(|| Error::internal("pass 2 text span lies outside its blob's text"))?;
+-        Ok(strings.intern_hashed(s, self.hash))
+-    }
+-}
+-
+-/// A street way whose `node_count` coordinates are the next ones in
+-/// `WayBlobOut::street_nodes`.
+-struct FlatStreet {
+-    name: Text,
+-    node_count: u16,
+-}
+-
+-/// An address point (an addressed node in Phase 2a, a building centroid in
+-/// Phase 2b), strings in its blob's packed `text`.
+-struct FlatAddrPoint {
+-    lat_e7: i32,
+-    lon_e7: i32,
+-    hn: Text,
+-    st: Option<Text>,
+-    place: Option<Text>,
+-    pc: Option<Text>,
+-}
+-
+ /// One Phase 2b worker's state: the output under construction and the
+ /// coordinate buffer each way resolves into.
+ #[derive(Default)]
+ struct WayWorker {
+     out: WayBlobOut,
++    addr_strings: LocalStrings,
++    street_strings: LocalStrings,
+     coords: Vec<(i32, i32)>,
+     /// Indices into `coords` where a run of consecutively resolved refs
+     /// ends because the next ref was unresolved. Empty for a complete way.
+@@ -405,9 +295,8 @@ struct PendingInterp {
+     coords: Vec<(i32, i32)>,
+ }
+ 
+-/// Resolve one way-store record into `state`. Pure in effect (worker-local
+-/// state accumulation, no shared writes, no intern calls). Main thread
+-/// handles file I/O and string interning at merge time.
++/// Resolve one way-store record into the worker's local state. Global
++/// string offsets and file positions are assigned in blob order later.
+ ///
+ /// The record carries the classification Pass 1.5 made from the way's tags
+ /// (`pass1_5::extract_blob_ways`) and the tag values its roles read.
+@@ -439,9 +328,8 @@ fn resolve_way_into(
+     worker: &mut WayWorker,
+     referenced_nodes: &crate::idset::RankedIdSet,
+     coord_slots: &[AtomicU64],
+-    base: &StringPool,
++    base: StringBase<'_>,
+ ) {
+-    let base = Some(base);
+     use super::way_store::{
+         ROLE_ADMIN, ROLE_BUILDING_ADDR, ROLE_INTERP, ROLE_STREET, VALUE_HOUSENUMBER,
+         VALUE_INTERPOLATION, VALUE_NAME, VALUE_PLACE, VALUE_POSTCODE, VALUE_STREET,
+@@ -449,6 +337,8 @@ fn resolve_way_into(
+ 
+     let WayWorker {
+         out: state,
++        addr_strings,
++        street_strings,
+         coords,
+         run_breaks,
+     } = worker;
+@@ -569,8 +459,7 @@ fn resolve_way_into(
+         }
+     }
+ 
+-    // Building addresses (placed by `building_point`) - main thread interns
+-    // + streams.
++    // Building addresses (placed by `building_point`).
+     // The classifier saw presence; an address whose names are all empty is
+     // no address point.
+     // An incomplete footprint has no "mean of its nodes": the mean of the
+@@ -582,17 +471,12 @@ fn resolve_way_into(
+         None
+     };
+     let building_point = building_names.and_then(|names| Some((names, building_point(coords)?)));
+-    if let Some(((street, place), (clat, clon))) = building_point {
+-        let text = &mut state.text;
+-        let point = FlatAddrPoint {
+-            lat_e7: clat,
+-            lon_e7: clon,
+-            hn: Text::push(text, hn.unwrap_or(""), base),
+-            st: street.map(|s| Text::push(text, s, base)),
+-            place: place.map(|s| Text::push(text, s, base)),
+-            pc: pc.map(|s| Text::push(text, s, base)),
+-        };
+-        state.building_addrs.push(point);
++    if let Some(((street, place), coords)) = building_point {
++        state.building_addrs.records.push(addr_strings.address(
++            coords,
++            [hn, street, pc, place],
++            base,
++        ));
+     }
+ 
+     // Streets - defer file writes to merge. Same u16 invariant as interp.
+@@ -619,14 +503,19 @@ fn resolve_way_into(
+                 )));
+                 return;
+             };
+-            let name = Text::push(&mut state.text, name.unwrap_or(""), base);
++            let name_offset = street_strings.insert(name.unwrap_or(""), base);
++            let node_offset = state.street_nodes.len() as u64;
+             state.street_nodes.reserve(run.len() * NodeCoord::SIZE);
+             for &(lat_e7, lon_e7) in run {
+                 state
+                     .street_nodes
+                     .extend_from_slice(&NodeCoord { lat_e7, lon_e7 }.to_bytes());
+             }
+-            state.streets.push(FlatStreet { name, node_count });
++            state.streets.records.push(StreetWay {
++                node_offset,
++                name_offset,
++                node_count,
++            });
+         }
+     }
+ }
+@@ -666,6 +555,7 @@ pub(super) fn run_pass2(
+     strings: &mut StringPool,
+     host: &crate::host::Entered<'_>,
+     validation: super::InputValidation,
++    merge: Pass2Merge,
+ ) -> Result<Pass2Output> {
+     let mut interp_ways: Vec<SlimInterpWay> = Vec::new();
+     // Compact rank-indexed coord array. Instead of a 128 GB sparse DenseMmapIndex
+@@ -705,31 +595,27 @@ pub(super) fn run_pass2(
+     let mut way_geom =
+         super::admin::WayGeometryMap::with_capacity(admin_totals.ref_bytes, admin_totals.refs)?;
+ 
+-    // Streaming output: write data files directly during the merge instead
+-    // of accumulating Vecs. Running counters track offsets and record counts.
+-    let mut street_ways_out = super::create_data_file(&output_dir.join(FILE_STREET_WAYS))?;
++    let mut record_files = RecordFiles::new(
++        super::create_data_file(&output_dir.join(FILE_ADDR_POINTS))?,
++        super::create_data_file(&output_dir.join(FILE_STREET_WAYS))?,
++        merge,
++    );
+     let mut street_nodes_out = super::create_data_file(&output_dir.join(FILE_STREET_NODES))?;
+-    let mut addr_points_out = super::create_data_file(&output_dir.join(FILE_ADDR_POINTS))?;
+     let mut interp_nodes_out = super::create_data_file(&output_dir.join(FILE_INTERP_NODES))?;
+ 
+-    // State that Phase 2a populates and Phase 2b carries forward.
+-    let mut addr_point_count: u32 = 0;
+-
+     // ---------------- Phase 2a: parallel node scan ----------------
+-    //
+-    // See module docs. Coord writes land in `coord_slots` directly from
+-    // workers; pending addr points flow to main-thread merge for string
+-    // interning + `addr_points.bin` write.
+     host.invocation.marker("GEOCODE_PASS2A_START");
+     {
+         let referenced_ref = &referenced_nodes;
++        let base = StringBase { pool: None, merge };
+         crate::scan::classify::parallel_project_phase_ordered(
+             shared_file,
+             node_schedule,
+             None,
+             std::num::NonZeroUsize::new(GEOCODE_MERGE_WINDOW_BLOBS),
+-            || (Vec::new(), NodeBlobOut::default()),
+-            |buffer, (matches, state)| -> Result<NodeBlobOut> {
++            || (Vec::new(), LocalStrings::default()),
++            |buffer, (matches, local_strings)| -> Result<RecordFragment<AddrPoint>> {
++                let mut records = Vec::new();
+                 let mut visit = |node_id: i64,
+                                  (lat_nano, lon_nano): (i128, i128),
+                                  [hn, st, place, pc]: [Option<&str>; 4]|
+@@ -785,16 +671,11 @@ pub(super) fn run_pass2(
+                     }
+                     let names = hn.and_then(|h| Some((h, address_names(st, place)?)));
+                     if let Some((h, (st, place))) = names {
+-                        let text = &mut state.text;
+-                        let point = FlatAddrPoint {
+-                            lat_e7,
+-                            lon_e7,
+-                            hn: Text::push(text, h, None),
+-                            st: st.map(|s| Text::push(text, s, None)),
+-                            place: place.map(|s| Text::push(text, s, None)),
+-                            pc: pc.map(|s| Text::push(text, s, None)),
+-                        };
+-                        state.addr_points.push(point);
++                        records.push(local_strings.address(
++                            (lat_e7, lon_e7),
++                            [Some(h), st, pc, place],
++                            base,
++                        ));
+                     }
+                     Ok(())
+                 };
+@@ -827,20 +708,17 @@ pub(super) fn run_pass2(
+                         }
+                     }
+                 }
+-                Ok(std::mem::take(state))
++                Ok(RecordFragment {
++                    strings: local_strings.finish(),
++                    records,
++                })
+             },
+             |_seq, out| {
+-                write_addr_points(
+-                    &out.addr_points,
+-                    &out.text,
+-                    strings,
+-                    &mut addr_points_out,
+-                    &mut addr_point_count,
+-                )?;
+-                Ok(())
++                record_files.append(out, RecordFragment::default(), 0, strings, &host.executor)
+             },
+             host,
+         )?;
++        record_files.finish_batch(&host.executor)?;
+     }
+     host.invocation.marker("GEOCODE_PASS2A_END");
+ 
+@@ -850,26 +728,23 @@ pub(super) fn run_pass2(
+     // worker decodes that blob's way-store segment, resolves coords via
+     // the store populated by Phase 2a (only loaded from by this point;
+     // Phase 2a's workers have joined), and emits a `WayBlobOut`. The
+-    // main-thread merge interns strings, writes records to the four output
+-    // files, pushes `SlimInterpWay` entries, and inserts into the `way_geom`
+-    // map. Merge order is way-schedule (file) order, through a bounded
+-    // window; see the module docs.
++    // main-thread merge assigns offsets, stages interpolation and admin
++    // geometry, and appends output in way-schedule (file) order.
+     let mut street_node_offset: u64 = 0;
+     let mut interp_node_offset: u64 = 0;
+-    let mut street_way_count: u32 = 0;
+     let mut missing_node_ref_count = 0_u64;
+     let mut missing_ref_way_ids = Vec::new();
+ 
+     host.invocation.marker("GEOCODE_PASS2B_START");
+     {
+-        // Phase 2b is bound by its serial merge, most of which was interning
+-        // strings the pool already held from Phase 2a (house numbers,
+-        // streets, postcodes). Workers resolve those against this read-only
+-        // clone, taken after Phase 2a's workers have joined; the merge
+-        // interns only the rest, in its usual order, so every offset is the
+-        // one serial interning assigns. Freed when the phase ends.
+-        let base = strings.clone();
+-        let base_ref = &base;
++        // Most building address strings are already in the node pool.
++        // Workers resolve those against this read-only copy; the ordered
++        // merge only interns the remaining distinct strings per fragment.
++        let base_pool = (!merge.is_serial()).then(|| strings.clone());
++        let base = StringBase {
++            pool: base_pool.as_ref(),
++            merge,
++        };
+         let referenced_ref = &referenced_nodes;
+         let workers = crate::host::sized_workers(
+             &*host.resources,
+@@ -883,12 +758,16 @@ pub(super) fn run_pass2(
+         let resolve_blob = |worker: &mut WayWorker, position: usize| -> Result<WayBlobOut> {
+             let mut records = super::way_store::SegmentRecords::new(way_store.segment(position)?);
+             while let Some(way) = records.next_way()? {
+-                resolve_way_into(&way, worker, referenced_ref, coord_store, base_ref);
++                resolve_way_into(&way, worker, referenced_ref, coord_store, base);
+             }
+             let mut out = std::mem::take(&mut worker.out);
+             match out.error.take() {
+                 Some(error) => Err(error),
+-                None => Ok(out),
++                None => {
++                    out.building_addrs.strings = worker.addr_strings.finish();
++                    out.streets.strings = worker.street_strings.finish();
++                    Ok(out)
++                }
+             }
+         };
+ 
+@@ -972,47 +851,21 @@ pub(super) fn run_pass2(
+                     interp_node_offset += (pi.coords.len() * NodeCoord::SIZE) as u64;
+                 }
+ 
+-                // Building-centroid addresses, after the interpolation
+-                // parents and before the street names.
+-                let text = out.text.as_str();
+-                write_addr_points(
+-                    &out.building_addrs,
+-                    text,
++                // Prefix sum in blob order. The worker recorded each street
++                // start while appending its coordinates to street_nodes.
++                record_files.append(
++                    out.building_addrs,
++                    out.streets,
++                    street_node_offset,
+                     strings,
+-                    &mut addr_points_out,
+-                    &mut addr_point_count,
++                    &host.executor,
+                 )?;
+-
+-                // Streets: one record each, then the blob's coordinates in
+-                // one write, already encoded in way order.
+-                let mut blob_street_nodes = 0_u64;
+-                for street in &out.streets {
+-                    let name_offset = street.name.intern(text, strings)?;
+-                    let sw = StreetWay {
+-                        node_offset: street_node_offset,
+-                        name_offset,
+-                        node_count: street.node_count,
+-                    };
+-                    street_ways_out.write_all(&sw.to_bytes())?;
+-                    let bytes = u64::from(street.node_count) * NodeCoord::SIZE as u64;
+-                    street_node_offset += bytes;
+-                    blob_street_nodes += bytes;
+-                    street_way_count = street_way_count.checked_add(1).ok_or_else(|| {
+-                        Error::invalid_data(
+-                            "street way count exceeds u32::MAX; bump FORMAT_VERSION",
+-                        )
+-                    })?;
+-                }
+-                if blob_street_nodes != out.street_nodes.len() as u64 {
+-                    return Err(Error::internal(format!(
+-                        "phase 2b blob holds {} street node bytes for streets counting {blob_street_nodes}",
+-                        out.street_nodes.len()
+-                    )));
+-                }
+                 street_nodes_out.write_all(&out.street_nodes)?;
++                street_node_offset += out.street_nodes.len() as u64;
+                 Ok(())
+             }),
+         )?;
++        record_files.finish_batch(&host.executor)?;
+     }
+     host.invocation.marker("GEOCODE_PASS2B_END");
+ 
+@@ -1032,13 +885,10 @@ pub(super) fn run_pass2(
+ 
+     host.invocation.marker("GEOCODE_PASS2_FLUSH_MMAP_START");
+     // Flush and drop writers before mmap
+-    street_ways_out.flush()?;
++    let (addr_point_count, street_way_count) = record_files.finish(&host.executor)?;
+     street_nodes_out.flush()?;
+-    addr_points_out.flush()?;
+     interp_nodes_out.flush()?;
+-    drop(street_ways_out);
+     drop(street_nodes_out);
+-    drop(addr_points_out);
+     drop(interp_nodes_out);
+ 
+     crate::host::diag!(
+diff --git a/crates/lib/src/tunables.rs b/crates/lib/src/tunables.rs
+index 913bf0d..b24106b 100644
+--- a/crates/lib/src/tunables.rs
++++ b/crates/lib/src/tunables.rs
+@@ -1344,12 +1344,16 @@ pub(crate) const PIPE_BUF: usize = 512;
+ /// parks the workers.
+ pub(crate) const GEOCODE_MERGE_WINDOW_BLOBS: usize = 256;
+ 
++/// Nonempty Pass 2 record fragments submitted together to the build executor.
++/// This bounds the additional queued records and amortizes one executor entry
++/// over multiple blobs without widening the decode reorder window.
++pub(crate) const GEOCODE_PASS2_RECORD_BATCH_BLOBS: usize = 16;
++
+ /// Write buffer of each index data file the builder streams record by
+-/// record. The Pass 2 merges are serial and write one small record per
+-/// address, street or node. With std's 8 KiB default, growing `AddrPoint`
+-/// from 20 to 24 bytes made the node merge the bottleneck of Pass 2a on
+-/// Germany (0.95 s to 1.44 s on bygg); a 1 MiB buffer took it back to
+-/// 0.95 s. See `reference/performance/geocode.md`, build-geocode-index.
++/// record or fragment. When Pass 2 wrote addresses individually with std's
++/// 8 KiB buffer, growing `AddrPoint` from 20 to 24 bytes made the node merge
++/// the bottleneck of Pass 2a on Germany (0.95 s to 1.44 s on bygg). A 1 MiB
++/// buffer took it back to 0.95 s. See `reference/performance/geocode.md`.
+ pub(crate) const GEOCODE_DATA_FILE_BUFFER_BYTES: usize = 1 << 20;
+ 
+ /// Read size of the builder's background whole-file input hash, which runs

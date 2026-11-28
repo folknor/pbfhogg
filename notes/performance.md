@@ -1045,9 +1045,15 @@ merge-changes' concurrent per-input readers and lexical batches, replays the
 batches with apply semantics into position-keyed records, and sorts and
 reduces them straight into `SortedDiff`.
 
-First step: measure a valid chain (base at 4913, OSCs 4914..4920, default
-unsimplified merge then one apply): merge-plus-apply wall, apply ingest wall,
-peak anon during ingest and across the run. No measurement exists yet.
+The first measurement is complete. On bygg (`ebffbee6-dirty`, run
+`f0c463f3`), applying the unsimplified merge of planet OSCs 4914..4920
+to the base prepared at 4913 took 153.4 s, including 24.7 s of serial
+ingest. The separate merge took only 2.7 s. A native backlog apply is
+mostly an ingest-parallelism question. The measured split puts the
+potential wall-time reduction at roughly 21 s, from about 156 s to about
+135 s, if parallel ingest takes a few seconds and the merge loop holds
+steady. Both figures exclude base preparation.
+See the [apply-changes performance record](../reference/performance/apply-changes.md#weekly-osc-catch-up-bygg-ebffbee6-dirty).
 
 Constraints: reduce by kind and ID in source order (input ordinal, position),
 carrying the version floor as well as the winner - modify v9 then a claimless
@@ -1060,7 +1066,7 @@ followed by one apply, not successive applies (v8 then v11 passes against base
 v10 combined, v8 alone refuses), and document that. Count retained payloads,
 sort descriptors, scratch and the frozen set at their overlap for peak memory.
 
-Kind: capability with an unmeasured payoff (catch-up).
+Kind: capability with measured catch-up costs.
 
 ## PERF-037 - merge-changes --simplify holds a 64-byte descriptor per change
 
@@ -1203,27 +1209,24 @@ rules at `AdminEntry`.
 
 Kind: highest-conviction query rewrite.
 
-## PERF-054 - Geocode build: serial Pass 2 consumer and Pass 3 stage A streets
+## PERF-054 - Geocode build: serial Pass 2 consumer
 
 Reported by: geocode, pipeline.
 
-Stage B large-bucket reads and decoding, their first partition, and fine and
-coarse bucket sorts now run in parallel on the build executor. The first
-partition keeps the previous tie order, and serial byte-equality oracle tests
-pass. On bygg, interleaved planet `geocode-build` cells on HEAD `f1426852`
-and its working tree measured about 7% lower wall time for the working tree.
-Pass 2 took 26.7 s and Pass 3 stage A streets took 11.4 s in the latest B
-run. See the
-[current planet measurements](../reference/performance/geocode.md#planet-build-after-parallel-pass-3-stage-b-reads-and-first-partition-bygg-head-f1426852).
+Pass 3 stage A streets now covers and partitions ways in parallel, with a
+serial byte-equality oracle and about 5% lower planet build wall time.
 
-The remaining Pass 3 target is stage A streets. Pass 2 parallelizes node
-processing and way resolution, but one consumer still interns strings, encodes
-records, assigns offsets, writes geometry, collects interpolation metadata
-and inserts admin geometry. Workers could emit fragments keyed by source
-position, remap local string offsets and assign contiguous IDs and offsets
-with prefix sums. A retry needs to preserve equal-distance tie order,
-duplicate admin-way replacement and interpolation identities and string
-equality.
+The Pass 2 prototype deduplicated address and street strings within each
+blob and encoded remapped records in parallel. It was neutral on planet.
+Pass 2a already used about 29 cores and was bounded by node processing.
+Pass 2b still clones the node string pool for worker lookups. See the
+[planet measurements](../reference/performance/geocode.md#pass-2-consumer-record-batches-bygg-2026-11-28-working-tree-on-ebffbee6).
+
+To resurface: apply [stashed-perf-054-geocode-pass2-consumer.patch](stashed-perf-054-geocode-pass2-consumer.patch)
+over `ebffbee6` plus the Pass 3 stage A streets change. A retry needs a
+profile showing that the ordered consumer limits Pass 2 and identifying
+where its time goes. The patch includes the serial byte-equality oracle
+for repeated strings, coincident records and duplicate admin ways.
 
 ## PERF-055 - Geocode street lookup chases references across source-ordered files
 

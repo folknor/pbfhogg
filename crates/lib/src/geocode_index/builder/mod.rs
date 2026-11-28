@@ -261,7 +261,7 @@ fn build_geocode_index_to(
         writer.path(),
         host,
         &scratch,
-        pass3::StageB::Parallel,
+        pass3::CellAssignment::Parallel,
         InputValidation::Scoped,
     )
     .map_err(building)?;
@@ -483,7 +483,7 @@ fn build_generation(
     output_dir: &std::path::Path,
     host: &crate::host::Entered<'_>,
     scratch: &crate::scratch::RunScratch,
-    stage_b: pass3::StageB,
+    cell_assignment: pass3::CellAssignment,
     validation: InputValidation,
 ) -> Result<BuildStats> {
     let start_time = std::time::Instant::now();
@@ -582,7 +582,7 @@ fn build_generation(
             output_dir,
             scratch,
             host,
-            stage_b,
+            cell_assignment,
             validation,
         )
     })
@@ -605,7 +605,7 @@ fn build_from_schedules(
     output_dir: &std::path::Path,
     scratch: &crate::scratch::RunScratch,
     host: &crate::host::Entered<'_>,
-    stage_b: pass3::StageB,
+    cell_assignment: pass3::CellAssignment,
     validation: InputValidation,
 ) -> Result<BuildStats> {
     let pass1_5::Schedules {
@@ -976,7 +976,7 @@ fn build_from_schedules(
             coarse_addr_entries_file: FILE_COARSE_ADDR_ENTRIES,
             coarse_interp_entries_file: FILE_COARSE_INTERP_ENTRIES,
             executor: &host.executor,
-            stage_b,
+            assignment: cell_assignment,
             cancel: &host.invocation,
         })?;
     host.invocation.marker("GEOCODE_PASS3_CELLS_END");
@@ -1202,7 +1202,7 @@ fn check_written_index(
 }
 
 #[cfg(test)]
-mod stage_b_tests {
+mod build_tests {
     use std::path::Path;
 
     use crate::MemberId;
@@ -1349,7 +1349,7 @@ mod stage_b_tests {
             output,
             &host.entered(),
             &scratch,
-            pass3::StageB::Parallel,
+            pass3::CellAssignment::Parallel,
             validation,
         )
     }
@@ -1590,8 +1590,69 @@ mod stage_b_tests {
         }
     }
 
+    fn assert_parallel_index_matches(
+        case: &str,
+        sites: i32,
+        extra_addresses: Vec<(i32, i32)>,
+        oracle: pass3::CellAssignment,
+    ) -> Result<()> {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("source.osm.pbf");
+        let parallel = dir.path().join("parallel");
+        let serial = dir.path().join("serial");
+        write_fixture(&input, sites, extra_addresses);
+
+        let config = BuildConfig::default();
+        let host = Host::for_tests();
+        let output = index_output(&parallel, crate::Overwrite::Refuse, &host.diagnostics)?;
+        let stats = build_geocode_index(
+            &input,
+            &config,
+            output,
+            &host,
+            RunScratch::create(dir.path(), &host)?,
+        )?;
+        assert_eq!(i32::try_from(stats.street_ways).ok(), Some(sites));
+        assert!(stats.addr_points > 0 && stats.interp_ways > 0 && stats.admin_polygons > 0);
+
+        std::fs::create_dir(&serial)?;
+        let pinned = PinnedInput::pin(&input, &host)?;
+        build_generation(
+            &pinned,
+            &config,
+            &serial,
+            &host.entered(),
+            &RunScratch::create(dir.path(), &host)?,
+            oracle,
+            InputValidation::Scoped,
+        )?;
+
+        let names = file_names(&serial);
+        assert_eq!(file_names(&parallel), names);
+        for name in names {
+            let actual = std::fs::read(parallel.join(&name))?;
+            let expected = std::fs::read(serial.join(&name))?;
+            assert!(actual == expected, "{name:?} differs for {case}");
+        }
+        Ok(())
+    }
+
     #[test]
-    fn parallel_stage_b_matches_serial_for_every_index_file() {
+    fn parallel_stage_a_streets_match_serial_for_every_index_file() -> Result<()> {
+        // Two full runs and a tail. Named ways with coincident segments put
+        // distinct street and segment records at the same keys across runs.
+        let sites = i32::try_from(2 * crate::tunables::GEOCODE_STREET_RUN_WAYS + 17)
+            .map_err(|_| Error::internal("street fixture site count exceeds i32"))?;
+        assert_parallel_index_matches(
+            "street covers across runs",
+            sites,
+            Vec::new(),
+            pass3::CellAssignment::SerialStreets,
+        )
+    }
+
+    #[test]
+    fn parallel_stage_b_matches_serial_for_every_index_file() -> Result<()> {
         // The grid varies cell keys inside one top-byte bucket at both
         // levels. The worldwide grid puts a few records in each of many
         // buckets. Repeated sites put distinct payloads at the same key.
@@ -1605,48 +1666,14 @@ mod stage_b_tests {
             ("many small buckets", 1, scattered.collect()),
         ];
         for (case, sites, extra_addresses) in cases {
-            let dir = crate::path_guard::tests::scratch();
-            let input = dir.path().join("source.osm.pbf");
-            let parallel = dir.path().join("parallel");
-            let serial = dir.path().join("serial");
-            write_fixture(&input, sites, extra_addresses);
-
-            let config = BuildConfig::default();
-            let host = Host::for_tests();
-            let output = index_output(&parallel, crate::Overwrite::Refuse, &host.diagnostics)
-                .expect("stage output");
-            let stats = build_geocode_index(
-                &input,
-                &config,
-                output,
-                &host,
-                RunScratch::create(dir.path(), &host).expect("parallel scratch"),
-            )
-            .expect("build parallel index");
-            assert!(stats.addr_points > 0 && stats.street_ways > 0);
-            assert!(stats.interp_ways > 0 && stats.admin_polygons > 0);
-
-            std::fs::create_dir(&serial).expect("create oracle directory");
-            let pinned = PinnedInput::pin(&input, &host).expect("pin oracle input");
-            build_generation(
-                &pinned,
-                &config,
-                &serial,
-                &host.entered(),
-                &RunScratch::create(dir.path(), &host).expect("serial scratch"),
-                pass3::StageB::Serial,
-                InputValidation::Scoped,
-            )
-            .expect("build serial index");
-
-            let names = file_names(&serial);
-            assert_eq!(file_names(&parallel), names);
-            for name in names {
-                let actual = std::fs::read(parallel.join(&name)).expect("parallel file");
-                let expected = std::fs::read(serial.join(&name)).expect("serial file");
-                assert!(actual == expected, "{name:?} differs for {case}");
-            }
+            assert_parallel_index_matches(
+                case,
+                sites,
+                extra_addresses,
+                pass3::CellAssignment::SerialStageB,
+            )?;
         }
+        Ok(())
     }
 }
 

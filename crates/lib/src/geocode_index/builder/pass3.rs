@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +22,7 @@ use crate::tunables::{
     ADMIN_CELL_COUNT_BUDGET, GEOCODE_ADDR_CHUNK, GEOCODE_INTERP_CHUNK, GEOCODE_NUM_BUCKETS,
     GEOCODE_STAGE_B_BATCH_BYTES, GEOCODE_STAGE_B_CHUNK_RECORDS,
     GEOCODE_STAGE_B_PARTITION_CHUNK_RECORDS, GEOCODE_STAGE_B_READ_CHUNK_RECORDS,
-    GEOCODE_STREET_CHUNK,
+    GEOCODE_STREET_CHUNK, GEOCODE_STREET_RUN_WAYS,
 };
 
 use super::Result;
@@ -290,22 +291,54 @@ impl BucketSlices {
     }
 }
 
+type BucketWriters<'a> = [(&'a mut [Option<BufWriter<ScratchFile>>], &'a ScratchSubdir); 2];
+
+fn write_bucket_bytes(
+    slot: &mut Option<BufWriter<ScratchFile>>,
+    bucket_dir: &ScratchSubdir,
+    bucket: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    let writer = match slot {
+        Some(writer) => writer,
+        None => slot.insert(BufWriter::new(crate::scratch::create_file(&bucket_path(
+            bucket_dir, bucket,
+        )?)?)),
+    };
+    writer
+        .write_all(bytes)
+        .map_err(|e| bucket_write_error(e, bucket_dir, bucket))
+}
+
+/// Byte identity rests on the order inside every bucket: Stage B's unstable
+/// sort decides the order of equal-cell entries from it. Each run is stably
+/// partitioned and each bucket receives its slices in run order. Distinct
+/// buckets are distinct files, so their writes can proceed independently.
+fn append_bucket_runs(runs: &[[BucketSlices; 2]], trees: BucketWriters<'_>) -> Result<()> {
+    for (tree, (writers, bucket_dir)) in trees.into_iter().enumerate() {
+        writers
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(bucket, slot)| -> Result<()> {
+                for run in runs {
+                    let bytes = run[tree].bucket(bucket);
+                    if !bytes.is_empty() {
+                        write_bucket_bytes(slot, bucket_dir, bucket, bytes)?;
+                    }
+                }
+                Ok(())
+            })?;
+    }
+    Ok(())
+}
+
 /// Append one chunk's records to both bucket trees: each entry gives one fine
 /// record and at most one coarse record.
-///
-/// Byte identity of the index rests on the record order inside every bucket
-/// file: Stage B's `sort_unstable_by_key` decides the order of a cell's list
-/// entries from it. That order is the serial one, chunk by chunk, entry by
-/// entry, fine and coarse kept apart: the entries are cut into contiguous
-/// runs in order, each run is partitioned stably, and bucket `b` receives
-/// run 0's records for `b`, then run 1's, and so on. Distinct buckets are
-/// distinct files, so they are written in parallel. A bucket file is created
-/// only when a record selects it, as with one record at a time.
 fn append_chunk<E: Sync>(
     entries: &[E],
     fine: impl Fn(&E) -> BucketRecord + Sync,
     coarse: impl Fn(&E) -> Option<BucketRecord> + Sync,
-    trees: [(&mut [Option<BufWriter<ScratchFile>>], &ScratchSubdir); 2],
+    trees: BucketWriters<'_>,
     executor: &crate::host::Executor,
 ) -> Result<()> {
     executor.install(|| {
@@ -324,31 +357,146 @@ fn append_chunk<E: Sync>(
                 ]
             })
             .collect();
-        for (tree, (writers, bucket_dir)) in trees.into_iter().enumerate() {
-            writers
-                .par_iter_mut()
-                .enumerate()
-                .try_for_each(|(bucket, slot)| -> Result<()> {
-                    for run in &runs {
-                        let bytes = run[tree].bucket(bucket);
-                        if bytes.is_empty() {
-                            continue;
-                        }
-                        let writer = match slot.take() {
-                            Some(writer) => slot.insert(writer),
-                            None => slot.insert(BufWriter::new(crate::scratch::create_file(
-                                &bucket_path(bucket_dir, bucket)?,
-                            )?)),
-                        };
-                        writer
-                            .write_all(bytes)
-                            .map_err(|e| bucket_write_error(e, bucket_dir, bucket))?;
-                    }
-                    Ok(())
-                })?;
+        append_bucket_runs(&runs, trees)
+    })
+}
+
+struct StreetCell {
+    fine: BucketRecord,
+    coarse_cell: Option<u64>,
+}
+
+impl StreetCell {
+    fn coarse(&self) -> Option<BucketRecord> {
+        self.coarse_cell.map(|cell_id| BucketRecord {
+            cell_id,
+            ..self.fine
+        })
+    }
+}
+
+struct StreetCover<'a> {
+    ways: Table<'a, StreetWay>,
+    nodes: Table<'a, NodeCoord>,
+    fine_level: u8,
+    coarse_level: u8,
+    #[cfg(pbfhogg_test_hooks)]
+    cancel: &'a crate::host::Recorder,
+}
+
+impl StreetCover<'_> {
+    fn cover(&self, way_idx: u32, out: &mut Vec<StreetCell>) -> Result<()> {
+        // The parallel path runs this hook on the executor. A worker panic
+        // propagates through install and unwinds the run's scratch guards.
+        #[cfg(pbfhogg_test_hooks)]
+        if self
+            .cancel
+            .faults()
+            .geocode_streets_panic_at_way
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == way_idx
+        {
+            panic!("test-hooks: geocode pass3 stage A streets way {way_idx} panicking");
+        }
+
+        // Pass 2 wrote these files. A missing record or node span is a
+        // builder bug and publishing without the street would hide it.
+        let missing = || {
+            Error::internal(format!(
+                "geocode Stage A: street way {way_idx} has a record or node outside the files Pass 2 wrote"
+            ))
+        };
+        let way = self.ways.get(way_idx as usize).ok_or_else(missing)?;
+        if way.node_count >= 2 {
+            let nodes = self
+                .nodes
+                .span_at(way.node_offset, u64::from(way.node_count))
+                .map_err(|_| missing())?;
+            cover_way_segments(
+                nodes,
+                self.fine_level,
+                self.coarse_level,
+                |cell_id, coarse_cell, segment| {
+                    out.push(StreetCell {
+                        fine: BucketRecord {
+                            cell_id,
+                            entry_type: BUCKET_ENTRY_STREET,
+                            index: way_idx,
+                            segment,
+                        },
+                        coarse_cell,
+                    });
+                },
+            );
         }
         Ok(())
-    })
+    }
+
+    fn partition_run(&self, ways: Range<u32>) -> Result<[BucketSlices; 2]> {
+        let mut entries = Vec::new();
+        for way_idx in ways {
+            self.cover(way_idx, &mut entries)?;
+        }
+        Ok([
+            BucketSlices::partition(entries.iter().map(|entry| entry.fine)),
+            BucketSlices::partition(entries.iter().filter_map(StreetCell::coarse)),
+        ])
+    }
+
+    fn append_parallel(
+        &self,
+        ways: &Range<u32>,
+        trees: BucketWriters<'_>,
+        executor: &crate::host::Executor,
+    ) -> Result<()> {
+        executor.install(|| {
+            // Collect one result per indexed run in source order. Each job
+            // covers and partitions its own ways, avoiding the serial flatten
+            // of a chunk-wide variable-length cover and a Vec per way.
+            let run_count = (ways.end - ways.start).div_ceil(GEOCODE_STREET_RUN_WAYS);
+            let runs: Vec<_> = (0..run_count)
+                .into_par_iter()
+                .map(|run| {
+                    // Each run starts before ways.end, so the sum fits u32.
+                    let start = ways.start + run * GEOCODE_STREET_RUN_WAYS;
+                    let end = start.saturating_add(GEOCODE_STREET_RUN_WAYS).min(ways.end);
+                    self.partition_run(start..end)
+                })
+                .collect();
+            // Report the first missing way in source order, before appending
+            // any records from a failed chunk.
+            let runs = runs.into_iter().collect::<Result<Vec<_>>>()?;
+            append_bucket_runs(&runs, trees)
+        })
+    }
+
+    #[cfg(test)]
+    fn append_serial(&self, ways: Range<u32>, trees: BucketWriters<'_>) -> Result<()> {
+        let [(fine_writers, fine_dir), (coarse_writers, coarse_dir)] = trees;
+        let mut entries = Vec::new();
+        for way_idx in ways {
+            self.cover(way_idx, &mut entries)?;
+            for entry in entries.drain(..) {
+                let bucket = bucket_for_cell(entry.fine.cell_id);
+                write_bucket_bytes(
+                    &mut fine_writers[bucket],
+                    fine_dir,
+                    bucket,
+                    &entry.fine.to_bytes(),
+                )?;
+                if let Some(coarse) = entry.coarse() {
+                    let bucket = bucket_for_cell(coarse.cell_id);
+                    write_bucket_bytes(
+                        &mut coarse_writers[bucket],
+                        coarse_dir,
+                        bucket,
+                        &coarse.to_bytes(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn parse_bucket_file(data: &[u8]) -> Result<Vec<BucketRecord>> {
@@ -397,7 +545,7 @@ pub(super) struct FusedCellAssignmentParams<'a> {
     pub(super) coarse_addr_entries_file: &'a str,
     pub(super) coarse_interp_entries_file: &'a str,
     pub(super) executor: &'a crate::host::Executor,
-    pub(super) stage_b: StageB,
+    pub(super) assignment: CellAssignment,
     /// Checked at Stage A chunk boundaries and between Stage B windows.
     pub(super) cancel: &'a crate::host::Recorder,
 }
@@ -420,7 +568,7 @@ pub(super) struct FusedCellAssignmentParams<'a> {
 pub(super) fn bucketed_cell_assignment_fused(
     p: &FusedCellAssignmentParams<'_>,
 ) -> Result<(u32, u32)> {
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     let FusedCellAssignmentParams {
         output_dir,
@@ -443,7 +591,7 @@ pub(super) fn bucketed_cell_assignment_fused(
         coarse_addr_entries_file,
         coarse_interp_entries_file,
         executor,
-        stage_b,
+        assignment,
         cancel,
     } = p;
     let invocation: &crate::host::Recorder = cancel;
@@ -489,94 +637,38 @@ pub(super) fn bucketed_cell_assignment_fused(
     // Lowest index of a way or point whose producer-written data is missing;
     // MAX means none. Only the failure path touches these, so the parallel
     // cover pays nothing for them on a well-formed build.
-    let first_missing_street = AtomicU32::new(u32::MAX);
     let first_missing_addr = AtomicUsize::new(usize::MAX);
     let first_missing_interp = AtomicUsize::new(usize::MAX);
 
     // Streets (fused fine + coarse)
     invocation.marker("GEOCODE_PASS3_STAGEA_STREETS_START");
+    let cover = StreetCover {
+        ways: street_ways,
+        nodes: street_nodes,
+        fine_level,
+        coarse_level,
+        #[cfg(pbfhogg_test_hooks)]
+        cancel,
+    };
     let mut chunk_start = 0u32;
-    // loop-ends: one chunk per pass up to the count; the loads read results
+    // loop-ends: advance one chunk per pass up to the number of street ways
     while chunk_start < street_way_count {
         cancel.check()?;
         let chunk_end = chunk_start
             .saturating_add(GEOCODE_STREET_CHUNK)
             .min(street_way_count);
-        #[allow(clippy::type_complexity)]
-        let entries: Vec<(u64, Option<u64>, u32, u16)> = executor.install(|| {
-            (chunk_start..chunk_end)
-                .into_par_iter()
-                .flat_map_iter(|way_idx| {
-                    // Test-only: the fault plan's
-                    // `geocode_streets_panic_at_way`. Simulates a
-                    // mid-Stage-A crash inside a rayon worker. Rayon
-                    // propagates the panic to the `.collect()` call site
-                    // on the main thread; the run scratch directory
-                    // holding `fine_bucket_dir` / `coarse_bucket_dir`
-                    // (ADR-0018) is removed on the unwind.
-                    // Release builds compile this out entirely.
-                    #[cfg(pbfhogg_test_hooks)]
-                    if cancel
-                        .faults()
-                        .geocode_streets_panic_at_way
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        == way_idx
-                    {
-                        panic!("test-hooks: geocode pass3 stage A streets way {way_idx} panicking");
-                    }
-                    let rec = street_ways.get(way_idx as usize);
-                    let mut out = Vec::new();
-                    // Pass 2 wrote these files moments ago, so a record or node
-                    // out of bounds is a builder bug, not bad input: skipping it
-                    // would publish an index that silently lacks the street.
-                    // The failure is recorded here and raised after the chunk's
-                    // collect, so the success path stays a plain parallel cover
-                    // with no extra validation walk.
-                    let Some(rec) = rec else {
-                        first_missing_street.fetch_min(way_idx, AtomicOrdering::Relaxed);
-                        return out.into_iter();
-                    };
-                    // A way under two nodes has no segment and is never read.
-                    if rec.node_count >= 2 {
-                        let Ok(nodes) =
-                            street_nodes.span_at(rec.node_offset, u64::from(rec.node_count))
-                        else {
-                            first_missing_street.fetch_min(way_idx, AtomicOrdering::Relaxed);
-                            return out.into_iter();
-                        };
-                        out.reserve(nodes.len() * 2);
-                        cover_way_segments(nodes, fine_level, coarse_level, |fine, coarse, seg| {
-                            out.push((fine, coarse, way_idx, seg));
-                        });
-                    }
-                    out.into_iter()
-                })
-                .collect()
-        });
-        let missing = first_missing_street.load(AtomicOrdering::Relaxed);
-        if missing != u32::MAX {
-            return Err(Error::internal(format!(
-                "geocode Stage A: street way {missing} has a record or node outside the files Pass 2 wrote"
-            )));
-        }
-
-        let record = |cell_id, wi, si| BucketRecord {
-            cell_id,
-            entry_type: BUCKET_ENTRY_STREET,
-            index: wi,
-            segment: si,
-        };
-        append_chunk(
-            &entries,
-            |&(fine_cid, _, wi, si)| record(fine_cid, wi, si),
-            |&(_, coarse_opt, wi, si)| coarse_opt.map(|c| record(c, wi, si)),
-            [
-                (&mut fine_writers, &fine_bucket_dir),
-                (&mut coarse_writers, &coarse_bucket_dir),
-            ],
-            executor,
-        )?;
+        let trees: BucketWriters<'_> = [
+            (&mut fine_writers, &fine_bucket_dir),
+            (&mut coarse_writers, &coarse_bucket_dir),
+        ];
+        let ways = chunk_start..chunk_end;
         chunk_start = chunk_end;
+        #[cfg(test)]
+        if matches!(assignment, CellAssignment::SerialStreets) {
+            cover.append_serial(ways, trees)?;
+            continue;
+        }
+        cover.append_parallel(&ways, trees, executor)?;
     }
     invocation.marker("GEOCODE_PASS3_STAGEA_STREETS_END");
 
@@ -655,6 +747,7 @@ pub(super) fn bucketed_cell_assignment_fused(
     while interp_chunk_start < interp_ways.len() {
         cancel.check()?;
         let interp_chunk_end = (interp_chunk_start + GEOCODE_INTERP_CHUNK).min(interp_ways.len());
+        // Keep the serial flattening: this whole stage is under 1% of a planet build.
         #[allow(clippy::type_complexity)]
         let interp_entries: Vec<(u64, Option<u64>, u32, u16)> = executor.install(|| {
             (interp_chunk_start..interp_chunk_end)
@@ -734,7 +827,7 @@ pub(super) fn bucketed_cell_assignment_fused(
     // before the second tree's Stage B runs (disk pressure at planet
     // scale).
     invocation.marker("GEOCODE_PASS3_STAGEB_FINE_START");
-    let fine_count = stage_b.run(
+    let fine_count = assignment.run_stage_b(
         output_dir,
         scratch,
         &fine_bucket_dir,
@@ -751,7 +844,7 @@ pub(super) fn bucketed_cell_assignment_fused(
     invocation.marker("GEOCODE_PASS3_STAGEB_FINE_END");
 
     invocation.marker("GEOCODE_PASS3_STAGEB_COARSE_START");
-    let coarse_count = stage_b.run(
+    let coarse_count = assignment.run_stage_b(
         output_dir,
         scratch,
         &coarse_bucket_dir,
@@ -993,16 +1086,19 @@ fn rebase_cells(cells: &mut [u8], bases: [u64; 3]) {
     }
 }
 
-/// The serial writer is kept as a test oracle for the whole index build.
+/// Run each stage in parallel in production. Tests can substitute one serial
+/// stage at a time and compare the files from the whole index build.
 #[derive(Clone, Copy)]
-pub(super) enum StageB {
+pub(super) enum CellAssignment {
     Parallel,
     #[cfg(test)]
-    Serial,
+    SerialStreets,
+    #[cfg(test)]
+    SerialStageB,
 }
 
-impl StageB {
-    fn run(
+impl CellAssignment {
+    fn run_stage_b(
         self,
         output_dir: &Path,
         scratch: &crate::scratch::RunScratch,
@@ -1012,11 +1108,11 @@ impl StageB {
         cancel: &crate::host::Recorder,
     ) -> Result<u32> {
         let paths = file_names.map(|name| output_dir.join(name));
-        match self {
-            Self::Parallel => run_stage_b(scratch, bucket_dir, &paths, executor, cancel),
-            #[cfg(test)]
-            Self::Serial => run_stage_b_serial(scratch, bucket_dir, &paths, cancel),
+        #[cfg(test)]
+        if matches!(self, Self::SerialStageB) {
+            return run_stage_b_serial(scratch, bucket_dir, &paths, cancel);
         }
+        run_stage_b(scratch, bucket_dir, &paths, executor, cancel)
     }
 }
 

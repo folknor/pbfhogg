@@ -804,17 +804,15 @@ external `embed-locations` improved about 5-8 % wall and 13 % in stage 2,
 comparing HEAD `b25180b3` with the working tree on `b25180b3`. See the
 [external stage 2 measurements](../reference/performance/add-locations-to-ways.md#external-stage-2-coordinate-table-bygg-baseline-b25180b3).
 
-Remaining: dedupe requests by node ID and output group with per-group
-coordinate dictionaries. Explore fragment formats with blob identity and
-count once per fragment, a local node ID column, delta- or run-encoded
-destinations, and separate closure flags. Reply order within a fragment
-could make per-coordinate slot fields redundant and allow framed delta
-or bit-packed coordinates.
-
-A split bucket rereads its request shards for each lookup partition.
-`s2_request_scans` counts those scans, including the initial scan for
-each bucket. Check it against the bucket count when evaluating whether
-rescans matter for a workload.
+Remaining: frame requests with one blob identity and count per fragment,
+then use destination deltas in requests and replies. Germany at
+`678c53a7` on bygg modeled 29.2% fewer bytes across both streams.
+Coordinate dictionaries and implicit reply slots modeled 5.6% fewer
+bytes beyond that, with another rank map and about 20 ns per occurrence
+in the in-memory replay. Price that incremental cost against the simpler
+frames before adopting dictionaries. A new scratch format needs bounded
+framing, a route for straddling blobs, and coverage for wide keys, missing
+locations and closure flags. See the [request traffic record](../reference/performance/add-locations-to-ways.md#external-request-scans-and-fragment-traffic-bygg-2026-11-28-678c53a7).
 
 ## PERF-031 - External ALTW materializes a third scratch stream between stage 3 and 4
 

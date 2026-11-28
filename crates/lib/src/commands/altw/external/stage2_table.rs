@@ -475,6 +475,10 @@ pub(super) fn join_bucket<C: ShardCodec>(
     if spans.is_empty() {
         requests.visit(codec, &mut w.loader.data_buf, true, |_| Ok(()))?;
     }
+    // Default-budget runs on Europe and planet both scanned the 256
+    // populated buckets exactly once each. Splitting request shards by
+    // table partition has zero reread bytes to save there. See the
+    // request-scan measurements in reference/performance/add-locations-to-ways.md.
     let mut next = lo;
     while let Some(first) = spans.first() {
         let start = next.max(first.lo);

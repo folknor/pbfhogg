@@ -28,6 +28,84 @@ On bygg with all three trial changes in the working tree on `b25180b3`,
 Denmark `verify all` passed 25 of 25 checks. Germany verification passed
 `add-locations-to-ways --mode external` and `renumber`.
 
+### External request scans and fragment traffic (bygg, 2026-11-28, `678c53a7`)
+
+```sh
+brokkr sidecar a23591d0 --counters --grep s2_request_scans
+brokkr bench --iterations 1 embed-locations --dataset europe --variant indexed --index-type external --stop EXTJOIN_STAGE2
+brokkr sidecar 447d6525 --counters
+brokkr sidecar 447d6525 --durations --human
+brokkr sidecar 447d6525 --human
+brokkr sidecar a23591d0 --counters
+brokkr bench --iterations 1 --hotpath embed-locations --dataset germany --variant indexed --index-type external
+brokkr sidecar 2466ee76 --counters
+brokkr sidecar 2466ee76 --durations --human
+brokkr results 2466ee76
+brokkr sidecar 2466ee76 --human
+```
+
+| Run | Initialized / nonempty ID buckets | Request scans | Request shards | Resolved slot records | Stage 2 wall |
+|---|---:|---:|---:|---:|---:|
+| Europe `447d6525`, `678c53a7` | 256 / 256 | 256 | 37.52 GB | 56.28 GB | 74.62 s |
+| Planet `a23591d0`, working tree on `b25180b3` | 256 / 256 | 256 | 99.48 GB | 149.23 GB | 134.4 s |
+
+Both runs scanned each populated bucket once, so extra scans cost zero
+shard bytes. Europe stopped at the stage 2 end marker, with 95.90 s child
+wall. It used 3 dense and 253 ranked table partitions. Pass A took 9.60 s
+for 4.690 billion occurrences with zero packed-record escapes. Stage 2
+averaged 5.2 cores across six workers. Its 314.81 summed worker-s in scans
+include reading and decoding the shards, table lookup and reply emission.
+Node reads, decompression and extraction took 23.27, 46.32 and 49.80
+worker-s respectively. Close rescan optimization for the measured workloads.
+
+Germany `2466ee76` used the working tree on `678c53a7` with a temporary
+shadow encoder. Child wall was 15.92 s, including 1.05 s in pass A,
+7.28 s in stage 2 and 6.17 s in stages 3 and 4 together. Production wrote
+4.67 GB of request shards and 7.01 GB of slot records, with 256 request
+scans and no escaped or unresolved records. Stage 2 averaged 5.2 cores
+and showed about 12 MB of physical process reads in this warm cell.
+It spent 25.74 worker-s on request scans, including reply emission.
+The profile measured 145.62 worker-s in output compression and framing
+and the stage 3 counters recorded 1.54 worker-s scattering slot records.
+
+The shadow encoder sampled 128 of 8,696 way blobs at fixed intervals.
+Each fragment grouped one way blob's requests to one ID bucket, in
+ascending destination order. Its 32,097 fragments held 8,517,136
+occurrences and 7,013,722 distinct keys counted per fragment, so 17.7%
+of requests could use a previous coordinate reply. Unsigned varints
+for destination gaps averaged 1.05 bytes per occurrence.
+
+| Sample layout (MB written before reading back) | Requests | Membership map | Replies | Total |
+|---|---:|---:|---:|---:|
+| Current 8-byte requests and 12-byte replies | 68.14 | 0 | 102.21 | 170.34 |
+| Framed requests and delta-coded replies | 43.24 | 0 | 77.44 | 120.69 |
+| Dictionaries and implicit reply slots | 28.31 | 28.20 | 57.39 | 113.89 |
+
+The plain frame model charges an 8-byte request header and 12-byte reply
+header per fragment, a `u32` local key per request, the destination gap in
+both directions, and eight coordinate bytes per reply. The dictionary
+model writes local keys once, emits a separate map of destination gaps and
+dictionary ranks for stage 3, and charges eight coordinate bytes plus a
+presence bit per reply rank. These estimates include the respective
+headers. They exclude extra split-fragment headers at slot boundaries
+and model the ordinary positive-key workload without pin counting.
+
+The framed pair reduces modeled scratch bytes by 29.2%, with requests
+alone down 36.5%. Dictionaries save a further 5.6% over framed pairs.
+In the in-memory sample the plain encoder and decoder took 32.5 and
+14.0 worker-ms. Building ranks and writing the map took 192.0 worker-ms,
+and decoding gaps and ranks to scatter stand-in coordinates took 26.8
+worker-ms. The difference is about 20 ns per occurrence. This prices the
+dictionary and scatter work while leaving actual table lookup savings,
+scratch I/O, and stage scheduling to an end-to-end trial.
+
+Defer the scratch-format rewrite. Request framing needs compatible
+emission and decoding in stages 1 and 2. Reply framing also needs stage 3
+scatter changes and a bounded mapping to the existing slot buckets.
+Dictionaries add a membership stream and a rank lookup for every
+destination. Simple framing accounts for most of the modeled byte
+savings. Its wall time would establish the baseline for a dictionary arm.
+
 ### Sparse all-node store skips reference collection when it fits (bygg)
 
 Germany `embed-locations --index-type sparse` on bygg, interleaved

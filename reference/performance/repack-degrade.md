@@ -1,5 +1,53 @@
 # Repack Degrade
 
+## Header-only degrade frame assembly (bygg, 2026-11-28, against `e3646ded`)
+
+`brokkr bench --iterations 1 --hotpath perturb-pbf --dataset germany
+--variant indexed --strip-indexdata yes` took 1.404 s at `e3646ded`
+(`fc3cfdaa`). Passthrough occupied 650 ms and the final writer flush
+744 ms. The same command with temporary timers (`cfab7515`, 1.412 s)
+recorded 335 ms in serial body reads and 292 ms in reframing. The reframe
+holds the new allocations, header edits and second copy of each body.
+The diagnostic run reported no sampled device reads. Its 674 ms final
+flush included about 3.32 GB of device writes. Both profiles produced
+62,461 data blobs and 4,746,990,772 output bytes.
+
+The local trial edited the wire header before reading its body and filled
+the final frame directly. It still read the body through the framing
+walk, which checks its length and decides the partial-index verdict
+before a header rewrite error can be reported. The diagnostic timers
+were removed for both arms.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD perturb-pbf --dataset germany --variant indexed --strip-indexdata yes
+brokkr bench --iterations 1 perturb-pbf --dataset germany --variant indexed --strip-indexdata yes
+```
+
+A is HEAD `e3646ded`. B is the working tree at that revision.
+
+| Run | Wall | Passthrough | Writer flush | Writer send wait |
+|---|---:|---:|---:|---:|
+| A1 `1f7b78e9` | 1.285 s | 536 ms | 737 ms | 126 ms |
+| B1 `ca95de88` | 1.278 s | 533 ms | 739 ms | 181 ms |
+| A2 `f0197e6e` | 1.426 s | 766 ms | 652 ms | 32 ms |
+| B2 `80cf1078` | 1.273 s | 521 ms | 747 ms | 177 ms |
+
+All four runs reported 4,746,990,772 output bytes and no sampled input
+device reads. A2's passthrough took 230 ms longer than A1's, and its
+writer spent 136 ms waiting for input versus 11 ms in A1. B spent at
+least 55 ms more blocked on writer submission in each pair. The final
+flush in both B cells spent about 0.74 s draining the writer, with
+3.32-3.33 GB in sampled device writes over that span.
+
+`brokkr check` passed with 18,212 tests, including a CLI regression for
+a truncated data body whose header also lacks indexdata to corrupt.
+`brokkr run --with pbfhogg pbfhogg-verify -- degrade --dataset denmark
+--variant indexed` passed on B, run `1795906033-175-d8470c5a61ea9028`.
+
+Verdict: close the local direct-fill change and restore the original
+path. Wall gains of 0.5% and 10.8% did not clear the 3% threshold in
+both pairs. The writer absorbed part of the reduction in producer work.
+
 ## Parallel grow partitions and single-decode forced repack (bygg)
 
 Grow uses actual element counts to plan ordered partitions of retained

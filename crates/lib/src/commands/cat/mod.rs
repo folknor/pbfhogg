@@ -651,6 +651,10 @@ fn reindex_frame(
     let tagdata_bytes = tagdata
         .as_ref()
         .and_then(crate::blob_meta::TagIndex::serialize);
+    // The body is needed for inflation. On Germany raw, building the new
+    // frame, including the extra body copy, was about 1.2% of the time spent
+    // inflating, scanning and reframing on the frame pool.
+    // See reference/performance/cat.md.
     let reframed = reframe_raw_with_index(
         blob_bytes,
         &index.serialize(),

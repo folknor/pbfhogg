@@ -706,6 +706,11 @@ fn degrade_passthrough(
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<DegradeStats> {
+    // Reading into the rewritten frame saved 0.5% and 10.8% wall on two
+    // buffered Germany strip-indexdata pairs. Writer submission blocked
+    // longer on both trials, and final flush still took about 0.74 s.
+    // See reference/performance/repack-degrade.md.
+
     // One open, one sequential traversal: the header frame and then every
     // data frame come from this reader, so the run reads exactly one file
     // whatever happens to the path after the open. That is why this route

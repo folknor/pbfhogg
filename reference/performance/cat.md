@@ -96,6 +96,28 @@ except a block no single index describes, which is re-encoded.
 | Europe | 32.4 GB | 112s | commit `69a127f`, `--direct-io`, `--type node,way,relation` (filtered path, +3.8% size) |
 | Planet | 87 GB | **86.5s** | commit `aee7727`, buffered, UUID `5d90623f`, `--bench 1` |
 
+### Raw cat reframe cost (bygg, 2026-11-28, `e3646ded`)
+
+`brokkr bench --iterations 1 --hotpath copy-pbf --dataset germany --variant
+raw` ran twice with temporary timers around the frame body read, index
+scan and reframe. Both runs opened and reframed all 62,461 data blobs.
+
+| Run | Wall | Body reads | Inflate | ID and tag scan | Reframe | Writer flush |
+|---|---:|---:|---:|---:|---:|---:|
+| `64ff4ba2`, cold input | 2.262 s | 1.53 s | 14.00 s | 10.22 s | 0.284 s | 0.516 s |
+| `d0fa6af7`, warm input | 1.687 s | 0.493 s | 14.62 s | 11.21 s | 0.306 s | 0.592 s |
+
+Body reads are serialized. The inflate, scan and reframe columns are
+summed across calls, with the work after the first frame on the frame
+pool. Reframe includes header construction, allocation and the extra body
+copy. It accounts for about 1.2% of the measured inflate, scan and reframe
+time in each cell. The cold cell issued 4.42 GB of sampled input reads
+and the warm cell issued none. Both output files were 4,878,750,591 bytes.
+
+Verdict: close the cat-only reframe copy. Its worker cost is small, and
+the input body is still needed for inflation before the new index can be
+written. The diagnostic timers were removed.
+
 ### Unindexed blobs on the frame pool (bygg, 2026-11-26, against `131e68ea`)
 
 Plain cat now copies an input's indexed prefix on the walk, processes the

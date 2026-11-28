@@ -71,11 +71,10 @@ merge, sort.
 Mechanism: range copy exists (`PbfWriter::write_raw_copy`, blob merge
 `CopyRun`), but many paths do not reach it: indexed `cat_passthrough` reads
 complete frames and hands buffers to the writer; type-filtered cat skips
-rejected bodies and buffers kept frames; header-only degrade reads every
-payload and `reframe_raw` copies it again; cat reindex `reframe_with` and
-`framing.rs` header-only reframing
-build a new contiguous buffer copying the unchanged body; both ALTW output
-routes (`Pass2Consumer::passthrough`, stage 4) read unchanged frames
+rejected bodies and buffers kept frames; header-only degrade still reads
+every payload, including for seekable sources; explicit `cat --reindex` uses
+`reframe_with` to copy the unchanged body under the edited header; both ALTW
+output routes (`Pass2Consumer::passthrough`, stage 4) read unchanged frames
 synchronously on the ordered consumer thread; blob-merge `write_frame` builds
 an owned reframed buffer then submits via `write_raw(&reframed)`, which copies
 it. Where ranges are used, a coalesced run is one indivisible operation: in
@@ -94,9 +93,11 @@ write for direct). Commands hand ranges and replacement segments instead of
 reading a frame to call `write_raw_owned`. Target userspace traffic for indexed cat,
 type-filtered cat and header-only degrade is roughly 0 % of payload; for
 apply-changes, header and probe bytes plus compressed candidate payload bytes
-(copy gives a per-command budget table in its report). For degrade, alternating
-small headers and payload copies must be composed efficiently by the sink or
-the benefit is lost.
+(copy gives a per-command budget table in its report). For seekable degrade,
+the remaining design needs a sink that can compose short headers with source
+ranges cheaply while still diagnosing truncation. Streams require the
+sequential body read. The local trial that filled the final frame directly is
+saved in `stashed-perf-003-degrade-read-into-frame.patch`.
 
 Payoff: removes frame allocation, userspace payload reads, synchronous reads on
 ordered consumers and transport of unchanged bytes through result queues; ALTW

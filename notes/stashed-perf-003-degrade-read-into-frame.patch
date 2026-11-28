@@ -1,0 +1,251 @@
+diff --git a/crates/cli/tests/cli_degrade.rs b/crates/cli/tests/cli_degrade.rs
+index 3c067214..2b04f6c4 100644
+--- a/crates/cli/tests/cli_degrade.rs
++++ b/crates/cli/tests/cli_degrade.rs
+@@ -2845,3 +2845,34 @@ fn degrade_corrupt_indexdata_refuses_a_blob_with_no_indexdata() {
+             .assert_refused("rewrite a readable indexdata, and this blob has none");
+     }
+ }
++
++#[test]
++fn degrade_reports_truncated_payload_before_missing_index_to_corrupt() {
++    let invocation_scratch = pbfhogg_test_scratch::scratch();
++    let dir = crate::common::test_scratch();
++    let indexed = dir.child("indexed.osm.pbf");
++    let unindexed = dir.child("unindexed.osm.pbf");
++    let output = dir.child("out.osm.pbf");
++    write_degrade_fixture(&indexed);
++    CliInvoker::new(&invocation_scratch)
++        .arg("degrade")
++        .arg(&indexed)
++        .arg("-o")
++        .arg(&unindexed)
++        .arg("--strip-indexdata")
++        .assert_success();
++
++    let bytes = std::fs::read(&unindexed).unwrap();
++    let first_data = crate::common::adversarial::locate_blobs(&bytes)[1];
++    std::fs::write(&unindexed, &bytes[..first_data.blob_end - 1]).unwrap();
++
++    CliInvoker::new(&invocation_scratch)
++        .arg("degrade")
++        .arg(&unindexed)
++        .arg("-o")
++        .arg(&output)
++        .arg("--corrupt-indexdata")
++        .assert_failed()
++        .assert_stderr_contains("frame truncated: its BlobHeader declares");
++    assert!(!output.exists());
++}
+diff --git a/crates/lib/src/commands/degrade/mod.rs b/crates/lib/src/commands/degrade/mod.rs
+index 05093995..c1470e07 100644
+--- a/crates/lib/src/commands/degrade/mod.rs
++++ b/crates/lib/src/commands/degrade/mod.rs
+@@ -728,48 +728,36 @@ fn degrade_passthrough(
+     )?;
+ 
+     let mut blobs_written: u64 = 0;
++    let mut header_buf = Vec::new();
+ 
+     host.invocation.marker("DEGRADE_PASSTHROUGH_START");
+-    while let Some(frame) = frames.next_raw()? {
+-        match &frame.blob_type {
+-            BlobKind::OsmHeader => {}
+-            BlobKind::OsmData => {
+-                // Preserve every original BlobHeader field verbatim and clear
+-                // only the field(s) the active strip flags target. Working
+-                // from the original header bytes (not parsed values) keeps the
+-                // untouched indexdata byte-identical - a v1 index stays v1 -
+-                // and carries WayMembers-v1 and any unknown header fields
+-                // through unchanged.
+-                let corrupt_index = corrupted_index(frame.index, flags);
+-                // A blob with no readable indexdata (absent, or bytes the
+-                // reader treats as absent) has nothing to corrupt: refuse
+-                // rather than write it back honest while the flag reads as
+-                // applied.
+-                if corrupt_index.is_none()
+-                    && (flags.corrupt_indexdata || flags.corrupt_indexdata_kind)
+-                {
+-                    return Err(frames.locate(
+-                        frame.id,
+-                        Error::invalid_data(
+-                            "corrupt_indexdata and corrupt_indexdata_kind rewrite a \
+-                             readable indexdata, and this blob has none",
+-                        ),
+-                    ));
+-                }
+-                let reframed = reframe_raw(
+-                    frame.header_bytes(),
+-                    frame.blob_bytes(),
+-                    flags.strip_indexdata || corrupt_index.is_some(),
+-                    flags.strip_tagdata || flags.corrupt_tagdata,
+-                    flags.corrupt_tagdata,
+-                    corrupt_index,
+-                )
+-                .map_err(|e| frames.locate(frame.id, e))?;
+-                writer.write_raw_owned(reframed)?;
+-                blobs_written += 1;
+-            }
+-            _ => {}
++    while let Some(frame) = frames.next_header()? {
++        if !matches!(frame.header.blob_type, BlobKind::OsmData) {
++            frames.read_payload(&mut Vec::new())?;
++            continue;
+         }
++        let index = frame
++            .header
++            .indexdata
++            .and_then(|data| crate::blob_meta::BlobIndex::deserialize(&data));
++        let prefix = match rewrite_data_header(frames.header_bytes(), index, flags, &mut header_buf)
++        {
++            Ok(prefix) => prefix,
++            Err(error) => {
++                // As on the raw-frame walk, finish reading the input frame so
++                // truncation and partial indexdata take precedence.
++                frames.read_payload(&mut Vec::new())?;
++                return Err(frames.locate(frame.id, error));
++            }
++        };
++        let mut reframed = Vec::with_capacity(prefix.len() + header_buf.len() + frame.data_size);
++        reframed.extend_from_slice(&prefix);
++        reframed.extend_from_slice(&header_buf);
++        // Fill the final frame directly. The same frame walk still checks the
++        // declared body length and commits the input's partial-index verdict.
++        frames.read_payload(&mut reframed)?;
++        writer.write_raw_owned(reframed)?;
++        blobs_written += 1;
+     }
+     host.invocation.marker("DEGRADE_PASSTHROUGH_END");
+ 
+@@ -823,45 +811,49 @@ fn corrupted_index(
+     Some(index)
+ }
+ 
+-/// Reframe a raw OSMData blob, re-emitting its original `BlobHeader` with only
++/// Re-emit a raw OSMData blob's original `BlobHeader` with only
+ /// the flagged hint fields removed - `indexdata` (field 2) under
+ /// `strip_indexdata`, `tagdata` (field 4) under `strip_tagdata`. Every other
+ /// header field is copied through byte-for-byte via `strip_blob_header_fields`,
+ /// so the preserved `indexdata` keeps its exact on-wire form (a 26-byte v1
+ /// index is never upgraded to the 42-byte v2 layout), and `WayMembers-v1`
+ /// (field 5) plus any unknown/extension fields survive untouched. The blob
+-/// payload bytes - and therefore the preserved `datasize` (field 3) - are
+-/// copied verbatim. A header the corruption re-emits push to the reader's
++/// payload and its declared `datasize` (field 3) stay the same. A header
++/// that the corruption pushes to the reader's
+ /// `MAX_BLOB_HEADER_SIZE` or beyond is refused
+ /// ([`OversizePart::RewrittenHeader`](crate::OversizePart::RewrittenHeader)).
+-fn reframe_raw(
++fn rewrite_data_header(
+     header_bytes: &[u8],
+-    blob_bytes: &[u8],
+-    strip_indexdata: bool,
+-    strip_tagdata: bool,
+-    corrupt_tagdata: bool,
+-    corrupt_index: Option<crate::blob_meta::BlobIndex>,
+-) -> Result<Vec<u8>> {
++    index: Option<crate::blob_meta::BlobIndex>,
++    flags: DegradeFlags,
++    header_buf: &mut Vec<u8>,
++) -> Result<[u8; 4]> {
++    let corrupt_index = corrupted_index(index, flags);
++    if corrupt_index.is_none() && (flags.corrupt_indexdata || flags.corrupt_indexdata_kind) {
++        return Err(Error::invalid_data(
++            "corrupt_indexdata and corrupt_indexdata_kind rewrite a \
++             readable indexdata, and this blob has none",
++        ));
++    }
+     let mut strip_fields: Vec<BlobHeaderField> = Vec::with_capacity(2);
+-    if strip_indexdata {
++    if flags.strip_indexdata || corrupt_index.is_some() {
+         strip_fields.push(BlobHeaderField::Indexdata);
+     }
+-    if strip_tagdata {
++    if flags.strip_tagdata || flags.corrupt_tagdata {
+         strip_fields.push(BlobHeaderField::Tagdata);
+     }
+-    let mut header_buf = Vec::new();
+-    strip_blob_header_fields(header_bytes, &strip_fields, &mut header_buf)?;
++    strip_blob_header_fields(header_bytes, &strip_fields, header_buf)?;
+     if let Some(index) = corrupt_index {
+         // Field 2 was just removed above; re-emit the lying index built by
+         // `corrupted_index`.
+-        protohoggr::encode_bytes_field(&mut header_buf, 2, &index.serialize());
++        protohoggr::encode_bytes_field(header_buf, 2, &index.serialize());
+     }
+-    if corrupt_tagdata {
++    if flags.corrupt_tagdata {
+         // Field 4 was just removed above; re-emit it carrying an index that
+         // parses cleanly and describes a blob other than this one.
+         let bogus = crate::blob_meta::encode_tag_index(std::iter::once(CORRUPT_TAGDATA_KEY))
+             .ok_or_else(|| Error::internal("could not encode the corrupt tag index"))?;
+-        protohoggr::encode_bytes_field(&mut header_buf, 4, &bogus);
++        protohoggr::encode_bytes_field(header_buf, 4, &bogus);
+     }
+     // The frame goes to `write_raw_owned`, which trusts its framing, so the
+     // reader's header bound is enforced here. Stripping only shrinks the
+@@ -879,12 +871,7 @@ fn reframe_raw(
+     }
+     let header_len = u32::try_from(header_buf.len())
+         .map_err(|_| Error::internal("a BlobHeader under the size limit fits u32"))?;
+-    let total_len = 4 + header_buf.len() + blob_bytes.len();
+-    let mut out = Vec::with_capacity(total_len);
+-    out.extend_from_slice(&header_len.to_be_bytes());
+-    out.extend_from_slice(&header_buf);
+-    out.extend_from_slice(blob_bytes);
+-    Ok(out)
++    Ok(header_len.to_be_bytes())
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -1801,20 +1788,21 @@ mod tests {
+     /// `(corrupt_tagdata, corrupt_index)` reframe of `header(pad, v1_index)`.
+     fn reframe(pad: usize, v1_index: bool, corrupt_tagdata: bool) -> crate::Result<Vec<u8>> {
+         let h = header(pad, v1_index);
+-        let corrupt_index = v1_index.then(|| {
+-            let mut index =
+-                crate::blob_meta::BlobIndex::deserialize(&h[13..39]).expect("v1 index parses");
+-            index.kind = ElementKind::Way;
+-            index
++        let index = v1_index.then(|| {
++            crate::blob_meta::BlobIndex::deserialize(&h[13..39]).expect("v1 index parses")
+         });
+-        super::reframe_raw(
++        let mut out = Vec::new();
++        let prefix = super::rewrite_data_header(
+             &h,
+-            BODY,
+-            corrupt_index.is_some(),
+-            corrupt_tagdata,
+-            corrupt_tagdata,
+-            corrupt_index,
+-        )
++            index,
++            super::DegradeFlags {
++                corrupt_indexdata_kind: v1_index,
++                corrupt_tagdata,
++                ..Default::default()
++            },
++            &mut out,
++        )?;
++        Ok([prefix.as_slice(), &out, BODY].concat())
+     }
+ 
+     /// Both corruption re-emits grow the header; the largest header the
+diff --git a/crates/lib/src/read/frame.rs b/crates/lib/src/read/frame.rs
+index fd01208b..6ef42a3a 100644
+--- a/crates/lib/src/read/frame.rs
++++ b/crates/lib/src/read/frame.rs
+@@ -677,6 +677,12 @@ impl<S: FrameSource> Frames<S> {
+         }))
+     }
+ 
++    /// The exact wire header returned by the most recent `next_header`.
++    /// A caller rewriting that frame reads these bytes before its payload.
++    pub(crate) fn header_bytes(&self) -> &[u8] {
++        &self.header_buf
++    }
++
+     /// Append the pending payload to `out`.
+     pub(crate) fn read_payload(&mut self, out: &mut Vec<u8>) -> Result<()> {
+         let pending = self.take_pending()?;

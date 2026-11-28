@@ -117,11 +117,35 @@ About -6.5 %, sign-consistent. The phase split (`brokkr sidecar --compare
 `DERIVECHANGES_WRITE_START`, 15.5 s to 6.4 s, which now copies only the
 deferred modify and delete sections; the scan is unchanged (node 78.3 s
 against 79.4 s) though it now also writes the creates. Device writes for
-the run fell from 79.3 GB to 59.9 GB. The `.osc.gz` route (worker-deflated
-members) takes the same path but has no script-bench cell; its fragments
-were already compressed, so its share is smaller. `DERIVECHANGES_WRITE`
-spans before this entry include writing the creates and are not
-comparable with later ones.
+the run fell from 79.3 GB to 59.9 GB. Before the change,
+`DERIVECHANGES_WRITE` included writing the creates.
+
+### Indexed gzip assembly (bygg, 2026-11-28, `1b3dfe61` against `eecbc773`)
+
+Germany indexed `base` against indexed `20260420`, one cell per revision:
+
+```sh
+brokkr bench --iterations 1 --commit '1b3dfe61^' diff-pair --dataset germany --from base --to 20260420 --variant indexed --to-variant indexed --format osc --output-name diff.osc.gz
+brokkr bench --iterations 1 --commit 1b3dfe61 diff-pair --dataset germany --from base --to 20260420 --variant indexed --to-variant indexed --format osc --output-name diff.osc.gz
+```
+
+| Revision | Run | Wall | `DERIVECHANGES_SCAN` | `DERIVECHANGES_WRITE` | Device writes during iteration |
+|---|---|---:|---:|---:|---:|
+| `eecbc773` | `23627597` | 6.401 s | 6.224 s | 157 ms | 356.3 MB |
+| `1b3dfe61` | `f6f7a73f` | 6.428 s | 6.293 s | 128 ms | 269.7 MB |
+
+`brokkr sidecar --durations` measures the old three-section assembly and the
+new deferred modify/delete assembly, which also closes the create section.
+Creates reach the output during the new scan. The node span alone took
+3.83 to 3.86 s. The two longest scan segments used 27 to 31 cores in both
+runs. Workers deflate members during the scan. The old assembly alone
+accounted for 2.5% of total wall, and the new one for 2.0%. The change was
+wall-neutral on Germany, with both cells reporting 7,952,543 changes and
+371,009,566 output bytes. `brokkr results` reports 86.6 MB fewer device
+writes within the iteration and peak host Dirty falling from 709.0 to
+490.4 MB. The device count covers the sampled iteration, with buffered
+writeback able to continue after it. Germany resolved the assembly span
+and its small share of wall, so the measurement gap is closed there.
 
 ### Persistent merge cursors (bygg, 2026-11-25, against `31c482e2`)
 

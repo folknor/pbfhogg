@@ -202,6 +202,9 @@ pub(crate) fn derive_changes_to(
         // units deliver them. An error or panic from here on drops the
         // writer unfinished, so nothing is published.
         if gzip {
+            // Workers already deflate the members. On the indexed Germany
+            // snapshot pair, assembly used under 3% of wall time even before
+            // creates moved into the scan.
             units.derive(
                 GlueMembers {
                     out: output.writer()?,

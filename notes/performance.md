@@ -1672,15 +1672,3 @@ pair measure the saving and the component-length distribution, including how
 often the 8-blob cap sends a kind back to two passes.
 
 Kind: measurement gap; the change is neutral on normal input.
-
-## PERF-087 - Indexed `.osc.gz` derive has no bench cell
-
-Reported by: the change writing indexed OSC creates straight into the output.
-
-`diff-pair --format osc --output-name diff.osc.gz` selects the gzip
-route, where unit workers deflate members and framing is glued between them.
-That route was last measured by the retired typed `diff-snapshots` cells.
-The change that writes creates into the output before the scan ends still
-needs an indexed gzip cell.
-
-Kind: measurement gap.

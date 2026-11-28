@@ -152,6 +152,51 @@ waiting for input. The planet drain's 55.16 s reorder-gap wait likewise
 measures receives with no later work buffered. Its scanner's sequence
 window never stalled.
 
+### Unchanged range dispatch (bygg, 2026-11-29, `3c2b3ce7`)
+
+`brokkr bench --iterations 1 apply-diff --dataset germany --variant indexed
+--osc 4705` ran once clean and twice with timing probes. All three runs
+coalesced 50,974 unchanged frames into 7,375 range jobs covering
+3,162,581,368 bytes. Every copy used the kernel path. Total output was
+4,816,422,673 bytes.
+
+| Run | Wall | Writer handoff | Writer flush |
+|---|---:|---:|---:|
+| `9858b956`, clean | 3.009 s | 549 ms | 535 ms |
+| `58360618`, range timing | 3.088 s | 631 ms | 539 ms |
+| `042d157d`, range and close timing | 3.044 s | 612 ms | 533 ms |
+
+The probes recorded dispatch and execution on the writer pool's 16
+workers. The largest range was 5,081,438 bytes, took 11.58 and 10.79 ms
+on one worker, and overlapped work on all 15 peers in both runs. Its
+submission took under 2 microseconds and it started within 1 ms of
+submission. The final range was 700,064 bytes and took 11.33 and
+12.91 ms. It completed 17.40 and 16.35 ms before dispatch ended.
+The final operation to complete was an owned write within 0.58 ms
+of dispatch ending in both runs.
+
+The dispatcher spent 629 and 610 ms sending into worker queues.
+Of that time, 550 and 547 ms respectively overlapped a range already
+running on the destination worker. Individual sends took at most
+4.6 and 5.8 ms. The longest copy of any size took 12.91 ms.
+
+In `042d157d`, all pool workers had joined before the output
+descriptor close took 532 ms of the 533 ms writer flush. The device
+wrote 2.72 GB during the sampled close span. The later publication
+syncs totaled 7 ms.
+
+The stored daily planet run `f1ad0ca3` on the `a01df138` working tree
+on bygg submitted 5,297 ranges covering 13.10 GB. Writer handoff and
+flush totaled 681 ms in 111.739 s. That trace has aggregate timings
+only. It also bounds the visible dispatch and finalization budget
+for that workload to about 0.61% of wall.
+
+Verdict: keep the coalescer for daily apply. The measured Germany
+range jobs gave the pool work throughout the longest copy and left
+no copy on the finalization path. Sparse updates that leave a much
+longer range remain a separate workload for extent balancing. All
+temporary probes were removed.
+
 ## Weekly OSC catch-up (bygg, `ebffbee6-dirty`)
 
 Planet run `f0c463f3` was one cell on the indexed primary snapshot:

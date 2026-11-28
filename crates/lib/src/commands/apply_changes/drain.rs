@@ -1075,6 +1075,11 @@ fn dispatch_variant(
 /// `write_raw_copy(&input_file, start, len)` call. A run only exists on the
 /// `Route::Splice` route, which `merge()` selects when the output backend can
 /// splice.
+///
+/// On the indexed Germany daily apply, the largest range was 5.08 MB
+/// and ran for under 12 ms while all 15 peer writers handled work. The
+/// final copy finished before dispatch ended. See
+/// reference/performance/apply-changes.md for the range and flush timings.
 fn flush_copy_range(
     state: &mut DrainState<'_>,
     cfg: &DrainConfig<'_>,

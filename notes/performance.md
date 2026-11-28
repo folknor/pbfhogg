@@ -77,10 +77,9 @@ every payload, including for seekable sources; explicit `cat --reindex` uses
 output routes (`Pass2Consumer::passthrough`, stage 4) read unchanged frames
 synchronously on the ordered consumer thread; blob-merge `write_frame` builds
 an owned reframed buffer then submits via `write_raw(&reframed)`, which copies
-it. Where ranges are used, a coalesced run is one indivisible operation: in
-apply-changes, coalescing has no byte bound, so a long untouched run waits
-until a rewrite, create, type change or EOF flushes it and then becomes one
-`CopyRange` executed serially by one parallel-writer worker. The io_uring
+it. A coalesced range is one operation on a parallel-writer worker. For
+apply-changes, splitting remains open for sparse updates that leave a long
+untouched run and have a measured copy skew on the critical path. The io_uring
 `CopyRange` (`UringSink::copy_range`) reads into userspace on its single
 writer thread although `supports_copy_range()` includes io_uring.
 

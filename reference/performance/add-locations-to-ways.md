@@ -446,6 +446,47 @@ Linux discard the pages before stage 3. The larger producer-private
 extent design remains open for descriptor-constrained hosts and lower
 buffer or scratch use. The temporary timers were removed.
 
+### External scratch topology at HEAD (bygg, 2026-11-29, `7476cd59`)
+
+```sh
+brokkr bench --iterations 1 --hotpath embed-locations --dataset germany --variant indexed --index-type external
+brokkr results 862f694c
+brokkr sidecar 862f694c --durations --human
+brokkr sidecar 862f694c --counters --human
+brokkr sidecar 862f694c --stalls --human
+```
+
+Run `862f694c` took 15.762 s on indexed Germany. The initial metadata
+walk took 1.235 s, Pass A 1.045 s, stage 2 7.183 s and streaming 6.134 s.
+Germany has enough way blobs and slot buckets to measure both scratch
+costs without a planet run.
+
+Of 8,696 way blobs, 8,441 fit wholly inside a slot bucket. Stage 3
+wrote 2,551,935,368 bytes of coordinate payload for those blobs and
+stage 4 read the same bytes back. The 255 straddlers supplied the
+remaining 78,124,044 bytes in memory. Payload reads and writes cost
+about 1.10 summed worker-seconds. Stage 3's four workers emitted their
+final counters 4.034 s into streaming, and stage 4 recorded zero parked
+readiness time. The profile recorded 8.53 worker-seconds encoding
+coordinate payloads and 145.68 framing final blobs. A first whole-blob
+slice has a concrete scratch target of up to 2.55 GB and needs a matched
+run to establish any wall benefit. With the existing chunked reader,
+the largest combined input and scatter buffer capacity was 37.54 MB per
+worker on this input. Defer replacing the handoff until the group lifetime,
+ordered admission and oversized-blob fallback can be tested together.
+
+Stage 1 remained CPU-capped at 30 workers. Its 256 buffers of 256 KiB
+per worker give 1,920 MiB of configured shard-buffer capacity. Stage 2
+opened and statted 7,680 files. Pass A wrote 4,671,285,008 shard bytes in
+21,419 calls with 2.034 summed worker-seconds in the write calls. The
+Pass A sidecar segment peaked at 2,880,268 KiB of sampled anonymous RSS
+in this hotpath run. The stage 1 timed-open counter covers descriptor
+cache opens only and was zero on this host. The eager opens are
+corroborated by the stage 2 file count. Producer-private
+extents are still a file and memory opportunity. Defer the format
+change because a useful first version needs bounded buffers and both
+stage 2 readers, including extent-specific eviction and error handling.
+
 ### External stage 1 private descriptor cache (bygg, 2026-11-29, against `9d24d963`)
 
 Indexed Denmark under an inherited hard `RLIMIT_NOFILE` of 1,024.

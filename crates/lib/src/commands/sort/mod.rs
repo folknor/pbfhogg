@@ -146,13 +146,14 @@ pub(crate) fn sort_to<'a>(
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<SortStats> {
-    let ranges = blob_merge::SortRanges {
+    let ranges = blob_merge::RangeConfig {
         parent: output
             .path()
             .parent()
             .unwrap_or_else(|| std::path::Path::new(".")),
         min_records: crate::tunables::SORT_RANGE_MIN_RECORDS,
         target_records: crate::tunables::SORT_RANGE_TARGET_RECORDS,
+        mode: blob_merge::RangeMode::Sort,
     };
     sort_to_with_ranges(input, output, opts, overrides, Some(ranges), host)
 }
@@ -163,7 +164,7 @@ fn sort_to_with_ranges<'a>(
     output: &crate::output::BoundOutput,
     opts: &SortOptions,
     overrides: &HeaderOverrides,
-    ranges: Option<blob_merge::SortRanges<'_>>,
+    ranges: Option<blob_merge::RangeConfig<'_>>,
     host: &crate::host::Entered<'_>,
 ) -> Result<SortStats> {
     let SortOptions {
@@ -436,10 +437,11 @@ mod range_tests {
             },
             distrust_metadata: false,
         };
-        let ranges = target.map(|target_records| blob_merge::SortRanges {
+        let ranges = target.map(|target_records| blob_merge::RangeConfig {
             parent: input.parent().expect("fixture directory"),
             min_records: 1,
             target_records,
+            mode: blob_merge::RangeMode::Sort,
         });
         let stats = sort_to_with_ranges(
             input,

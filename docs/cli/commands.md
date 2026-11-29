@@ -737,10 +737,11 @@ no writable location and refuses `--tmp-dir`. For a `merge-changes` of several i
 `--simplify`, `-j 0` is not such a guarantee even where it resolves to one worker: that is the
 host's choice, so it keeps the directory and the flag.
 
-`sort` creates scratch only after it plans a qualifying large overlap
-component. It puts one temporary directory at a time beside the staging
-file, including under `--staging-dir` when supplied, and removes it after
-that component. See [sort](#sort) for how to budget the spill.
+`sort` and `cat --dedupe` can create scratch after planning a qualifying
+large overlap component. They put one temporary directory at a time
+beside the staging file, including under `--staging-dir` when supplied,
+and remove it after that component. See [sort](#sort) and [cat](#cat)
+for the spill budgets.
 
 - `--tmp-dir <DIR>` chooses the directory the run directory is made in. It must exist and be
   writable, and it is checked before any input is opened, so a bad value fails at once. Without
@@ -1391,6 +1392,14 @@ blob header, below); a run's blobs are merged, deduplicated and re-encoded
 in its place. Exceptions: a blob holding no element is omitted, and an
 unindexed blob that is internally out of order or that no single index
 describes is rewritten even where it overlaps nothing.
+
+With two distinct indexed inputs, a node overlap run of at least one
+million input records can merge independent ID ranges in parallel.
+The node IDs must be positive and each input's blob ranges in the run
+must be disjoint within that input. The path can spill up to 4 GiB to
+[scratch](#scratch-files). If the spill exceeds that budget or runs out
+of writable space, the streaming sweep handles the run. Ranges cut
+between IDs, so every version and copy of an ID is judged together.
 
 A blob that already carries indexdata is passed through with it, unchecked,
 so plain `cat` cannot repair false indexdata; `--reindex` (below) does.

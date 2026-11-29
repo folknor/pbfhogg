@@ -945,6 +945,10 @@ pub(crate) const SORT_RANGE_TARGET_RECORDS: u64 = 256_000;
 /// record count alone a poor estimate of encode and compression time.
 pub(crate) const SORT_RANGE_TARGET_BYTES: usize = 64 << 20;
 
+/// Cap the optional spill for one cat dedupe node component. A two-source
+/// Denmark pair with staggered boundaries uses just under 4 GiB.
+pub(crate) const DEDUPE_RANGE_MAX_SPILL_BYTES: u64 = 4 << 30;
+
 // ---------------------------------------------------------------------------
 // Diff
 // ---------------------------------------------------------------------------

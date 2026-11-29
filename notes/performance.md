@@ -262,6 +262,17 @@ components together. The local ref and member copy question is settled
 on the measured workloads.
 [Ordinary-field measurements](../reference/performance/write-pipeline.md#packed-refs-and-member-columns-in-ordinary-rewrites-bygg-2026-11-29-d877f634).
 
+For cat dedupe, the Denmark connected-overlap run `1304aa6c` at `7476cd59`
+on bygg was serial for 19.277 s. With node range merge, `f7f9fb3a` and
+`49df7808` spent about 6.7 s after that range merge, including the way and
+relation sweeps and scratch teardown. This still leaves an ordinary-element
+opportunity. The total cannot isolate SID translation, wire-field copying
+or reconstruction. Defer the rewrite. First profile the way sweep on this
+pair and separate the cost of building output dictionaries from refs and
+metadata reconstruction and compression. Try one source-keyed lazy SID
+map per output block only if that split clears the wall gate. Preserve
+loser validation, inline locations and output SID order. [Dedupe record](../reference/performance/cat.md#bounded-node-range-dedupe-same-host-and-baseline).
+
 Precedents already in the tree: raw accessors on ways and relations
 (`elements.rs`), apply-changes raw surviving-base writers, ALTW `reframe.rs`,
 renumber `wire_rewrite.rs`, `pre_seed_string_table` and raw-way/raw-relation
@@ -490,20 +501,24 @@ current output dictionary. [Repack grow string costs](../reference/performance/r
 Reported by: sort, merge, encoding, copy.
 
 Mechanism: the planner groups intersecting blob ranges into connected
-components and dedupe gives each to one `Sweep::run`, which reads,
-decompresses, keeps the cursor heap, resolves duplicates, encodes and
-compresses on its worker. Parallelism is only between components. Scrambled
-input or two files with different blob boundaries chain into one component
-covering a whole kind. There is no external spill: cursor demotion only turns
-mostly consumed cursors into owned tails, the same-ID group is accumulated
-whole, so dense live overlap is unbounded. Unindexed or untrusted input is
+components. The serial sweep reads, decompresses, keeps the cursor heap,
+resolves duplicates, encodes and compresses one component on its worker.
+Scrambled input or two files with different blob boundaries chain into
+one component covering a whole kind. Outside the range paths, cursor
+demotion turns mostly consumed cursors into owned tails and one ID's
+group is accumulated whole, so dense live overlap can be unbounded.
+Unindexed or untrusted input is
 decompressed in pass 1 to establish ranges and order, discarded, then reread;
 mixed-kind frames can be decoded per kind. A single internally ordered blob
 with two far apart IDs connects a long section and forces all of it through
 decode and re-encode.
 
 Sort now prepares and spills large rewrite components, then merges their
-disjoint key ranges in parallel. Pass 1 still scans and discards the payload
+disjoint key ranges in parallel. Cat dedupe also uses this for a bounded
+positive-node slice on two distinct indexed inputs. The Denmark pair at
+`7476cd59` on bygg fell 57.6% and 57.8% in matched pairs, using 4.18 GB of
+scratch and peaking at 157-163 MiB anonymous RSS. [Dedupe record](../reference/performance/cat.md#bounded-node-range-dedupe-same-host-and-baseline).
+Pass 1 still scans and discards the payload
 decode when it has to establish order. The remaining sort work is to produce
 the run representation during that scan. The merge frontier should support
 whole-blob transfer when a blob's full range
@@ -537,6 +552,29 @@ an independent canonical oracle. Use it for further sort work. The
 historical planet `8k` repack order remains unverified. [Denmark sort
 measurements](../reference/performance/sort.md#wide-node-overlap-on-denmark-bygg-2026-11-29-against-5a554654),
 [command defect ledger](bugs-commands.md#cmd-091---the-planet-8k-snapshot-had-relations-out-of-id-order-after-repack).
+
+Pass 1 reuse remains open for sort. On bygg at `7476cd59`, the indexed
+Denmark `chained` run `a10663f4` inflated each of its 12,487 frames twice.
+Pass 1 took 392 ms of 3.106 s. The same two files as separate indexed cat
+operands (`1304aa6c`) took 7 ms for the header and plan walk and inflated
+each contributor only during the sweep. [Sort profile](../reference/performance/sort.md#pass-1-decode-on-chained-denmark-bygg-2026-11-29-7476cd59),
+[cat baseline](../reference/performance/cat.md#connected-overlap-between-two-indexed-inputs-bygg-2026-11-29-7476cd59).
+
+Defer pass 1 reuse. First try provisional reuse for indexed sort input
+whose headers lack the sorted claim. Track overlap candidates by their
+carried ranges, retain their validated decoded bodies within a fixed byte
+budget, then bind each retained frame to the final plan in the same pinned
+invocation. Frames displaced from the budget and ranges invalidated by
+the pass-1 scan use the existing range prepare path. Price the overlap
+fixture and a mostly passthrough control because speculative retention
+starts before the final plan is known. A useful slice needs both the
+selection and bounded-body lifetime, plus tests for false index claims,
+restructured blocks and validation order. Use the `sort-pbf` command in
+the profile record without `--hotpath` for the interleaved pairs and run
+`brokkr check` and the Denmark sort verifier. The spilled bytes and
+inflate count matter alongside wall. See the
+[technical implementation specification](../reference/technical-implementation-spec.md)
+for the full plan contract.
 
 ## PERF-019 - Node-frame reuse for remaining extract plans
 
@@ -712,6 +750,35 @@ assembly and way alignment.
 
 Kind: high-conviction architectural change.
 
+First-slice status: bounded chunked scatter landed in `499b7f53`. Indexed
+Germany hotpath run `862f694c` at `7476cd59` on bygg confirmed the remaining
+scratch lane. The 8,441 wholly contained blobs wrote and reread 2.55 GB,
+with zero stage 4 readiness stalls in 6.134 s of streaming. Final blob
+framing took 145.68 worker-seconds. The mixed wall budget and scratch
+volume support a scratch-saving slice. The packed per-way scratch trial
+is already closed. [HEAD measurement](../reference/performance/add-locations-to-ways.md#external-scratch-topology-at-head-bygg-2026-11-29-7476cd59).
+
+Defer the first whole-blob assembly path. After verifying the entire slot
+bucket against its manifest, let stage 3 publish whole-blob slices of its
+scatter allocation to the ordered stage 4 workers. Charge the backing
+allocation against a separate byte budget until the last consumer releases
+it. Use nonblocking admission and the current encoded file path when
+admission fails. Keep the existing path for straddlers and oversized
+allocations. In stage 4, build the latitude, longitude and pin fields from
+the admitted coordinates and reuse the existing wire reframe, fit and write
+steps. This is beyond a day because it changes the lifetime and error
+handling of both stages and needs parity for both coordinate sources.
+Test mixed routes, zero refs, missing locations, stale fields, injected pin
+bits and cancellation with the byte budget full. Run `brokkr check`,
+`brokkr run --with pbfhogg pbfhogg-verify -- add-locations-to-ways --mode external --dataset denmark --variant indexed`,
+then two interleaved A/B pairs with `brokkr bench --iterations 1
+embed-locations --dataset germany --variant indexed --index-type external`
+and `--commit HEAD` before the bench name for A. Count actual bytes
+written and read, peak charged bytes and admission fallback. Keep the
+slice only for a material scratch cut at comparable wall or a wall gain
+beyond 3%. See the [technical implementation specification](../reference/technical-implementation-spec.md)
+for the full plan contract.
+
 ## PERF-032 - External ALTW producer-private scratch extents
 
 Reported by: altw-external, pipeline.
@@ -736,6 +803,31 @@ cancellation, errors; a single shared arena reintroduces contention; an output
 group may depend on nearly every partition.
 
 Kind: high-conviction (altw-external).
+
+First-slice status: Germany hotpath run `862f694c` on bygg at `7476cd59`
+confirmed the full 30-worker shape. Stage 2 opened and statted 7,680 files.
+Stage 1 configured 1,920 MiB of shard buffers and wrote 4.67 GB over 21,419
+calls. Pass A took 1.045 s and the stage 2 join took 7.183 s. The live
+opportunity is fewer files and smaller buffers with the same concurrency.
+[HEAD measurement](../reference/performance/add-locations-to-ways.md#external-scratch-topology-at-head-bygg-2026-11-29-7476cd59).
+
+Defer the private extent slice. Give each producer one append-only file
+and a smaller byte budget across its bucket buffers. Append only complete
+records. Record offset and length after each successful drain, and publish
+the per-bucket lists after the existing checked finish. Have both stage 2
+paths read those ranges in producer and drain order, validate the logical
+counts, and evict ranges after their final consumer. Preserve the descriptor
+grant boundary and delete the files after stage 2. Bound the extent
+directory from the drain size. This is beyond a day because the new format
+needs both the default table reader and the sorted injected reader, plus
+short-transfer, cancellation, descriptor grant and scratch eviction tests.
+Run `brokkr check` and the indexed Denmark external verifier command in
+the preceding entry. Use two interleaved A/B pairs on indexed Germany to
+measure files, buffer capacity, peak anonymous RSS, reads, writes and
+stage 2 fragmentation. Confirm a material memory cut at comparable wall
+or a wall gain beyond 3% before changing the stage barrier. See the
+[technical implementation specification](../reference/technical-implementation-spec.md)
+for the full plan contract.
 
 ## PERF-033 - Independently admitted external ALTW node encoding
 

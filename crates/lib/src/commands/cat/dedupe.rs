@@ -275,6 +275,28 @@ fn write_merge(
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<MergePbfStats> {
+    let ranges = blob_merge::RangeConfig {
+        parent: output
+            .path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(".")),
+        min_records: crate::tunables::SORT_RANGE_MIN_RECORDS,
+        target_records: crate::tunables::SORT_RANGE_TARGET_RECORDS,
+        mode: blob_merge::RangeMode::DedupeNodes {
+            max_spill_bytes: crate::tunables::DEDUPE_RANGE_MAX_SPILL_BYTES,
+        },
+    };
+    write_merge_with_ranges(merge, output, opts, overrides, ranges, host)
+}
+
+fn write_merge_with_ranges(
+    merge: MergePlan,
+    output: &crate::output::BoundOutput,
+    opts: &WriteOptions,
+    overrides: &HeaderOverrides,
+    ranges: blob_merge::RangeConfig<'_>,
+    host: &crate::host::Entered<'_>,
+) -> Result<MergePbfStats> {
     let MergePlan {
         inputs,
         headers,
@@ -307,8 +329,14 @@ fn write_merge(
         &host.invocation,
     )?;
     host.invocation.marker("MERGEPBF_WRITE_LOOP_START");
-    let counts =
-        blob_merge::write_plan(&plan, &sources, &mut writer, true, opts.compression, host)?;
+    let counts = blob_merge::write_dedupe_plan(
+        &plan,
+        &sources,
+        &mut writer,
+        opts.compression,
+        ranges,
+        host,
+    )?;
     host.invocation.marker("MERGEPBF_WRITE_LOOP_END");
     // Input blobs, not output blocks: a rewritten blob is counted once
     // however many runs its kinds joined, and a run emits its own blocks.
@@ -682,6 +710,8 @@ mod tests {
         struct Counters {
             saved: AtomicI64,
             copied: AtomicI64,
+            ranges: AtomicI64,
+            range_fallbacks: AtomicI64,
         }
 
         impl crate::debug::InstrumentSink for Counters {
@@ -694,6 +724,10 @@ mod tests {
                     }
                     "overlap_run_frames_copied" => {
                         self.copied.store(value, Ordering::Relaxed);
+                    }
+                    "dedupe_ranges" => self.ranges.store(value, Ordering::Relaxed),
+                    "dedupe_range_legacy_fallback" => {
+                        self.range_fallbacks.store(value, Ordering::Relaxed);
                     }
                     _ => {}
                 }
@@ -773,6 +807,124 @@ mod tests {
                 counters.saved.load(Ordering::Relaxed),
                 counters.copied.load(Ordering::Relaxed),
             )
+        }
+
+        fn canonical_nodes(path: &Path) -> Vec<u8> {
+            let mut records = Vec::new();
+            let file = std::fs::File::open(path).expect("open output");
+            crate::ElementReader::for_tests(std::io::BufReader::new(file))
+                .expect("read header")
+                .for_each(|element| {
+                    let id = match &element {
+                        crate::Element::Node(node) => node.id(),
+                        crate::Element::DenseNode(node) => node.id(),
+                        _ => panic!("non-node in output"),
+                    };
+                    crate::content::write_full_record(
+                        &element,
+                        id,
+                        crate::content::Prepass::default(),
+                        None,
+                        &mut records,
+                    )
+                    .expect("canonical record");
+                })
+                .expect("read output nodes");
+            records
+        }
+
+        #[test]
+        fn node_ranges_keep_versions_and_input_precedence_with_a_bounded_spill() {
+            let dir = crate::path_guard::tests::scratch();
+            let path = |name| dir.path().join(name);
+            let a = path("a.osm.pbf");
+            let b = path("b.osm.pbf");
+            let compression = Compression::None;
+            write_nodes(
+                &a,
+                &[
+                    (
+                        &[(1, Some(2)), (1, Some(1)), (1, Some(1)), (3, Some(1))],
+                        true,
+                    ),
+                    (&[(4, Some(1)), (6, Some(3))], true),
+                ],
+                compression,
+            );
+            write_nodes(
+                &b,
+                &[
+                    (&[(2, Some(1)), (4, Some(1)), (4, Some(2))], true),
+                    (&[(5, Some(1)), (6, Some(3))], true),
+                ],
+                compression,
+            );
+
+            let merge = |name, min_records, max_spill_bytes| {
+                let counters = Arc::new(Counters::default());
+                let mut owner = crate::host::Host::for_tests();
+                owner.invocation = crate::host::Invocation::with_sink(
+                    Arc::clone(&counters) as Arc<dyn crate::debug::InstrumentSink>
+                );
+                let host = owner.entered();
+                let destination = path(name);
+                let output = crate::output::Output::new(
+                    &destination,
+                    crate::output::Overwrite::Refuse,
+                    &owner.diagnostics,
+                )
+                .expect("output")
+                .bind(&owner.invocation)
+                .expect("bind output");
+                let opts = WriteOptions {
+                    compression,
+                    ..WriteOptions::default()
+                };
+                let ranges = blob_merge::RangeConfig {
+                    parent: dir.path(),
+                    min_records,
+                    target_records: 2,
+                    mode: blob_merge::RangeMode::DedupeNodes { max_spill_bytes },
+                };
+                let stats = write_merge_with_ranges(
+                    plan(&a, &b),
+                    &output,
+                    &opts,
+                    &HeaderOverrides::default(),
+                    ranges,
+                    &host,
+                )
+                .expect("merge");
+                output.publish().expect("publish");
+                assert_eq!((stats.nodes, stats.duplicates_removed), (8, 3));
+                assert_eq!((stats.blobs_rewritten, stats.blobs_passthrough), (4, 0));
+                assert!(
+                    !std::fs::read_dir(dir.path())
+                        .expect("list scratch")
+                        .any(|entry| {
+                            entry
+                                .expect("directory entry")
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".pbfhogg-run-")
+                        })
+                );
+                (
+                    canonical_nodes(&destination),
+                    counters.ranges.load(Ordering::Relaxed),
+                    counters.range_fallbacks.load(Ordering::Relaxed),
+                )
+            };
+            let (serial, _, _) = merge("serial.pbf", u64::MAX, u64::MAX);
+            let (parallel, ranges, fallbacks) = merge("parallel.pbf", 1, u64::MAX);
+            assert!(ranges > 1, "expected multiple ranges");
+            assert_eq!(fallbacks, 0);
+            assert_eq!(parallel, serial);
+            // This fits the key index for 11 inputs, so the preparation
+            // starts, but runs out of budget once it adds the bodies.
+            let (limited, ranges, fallbacks) = merge("limited.pbf", 1, 176);
+            assert_eq!((ranges, fallbacks), (0, 1));
+            assert_eq!(limited, serial);
         }
 
         #[test]

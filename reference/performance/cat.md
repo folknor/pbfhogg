@@ -1,5 +1,103 @@
 # Cat
 
+## Connected overlap between two indexed inputs (bygg, 2026-11-29, `7476cd59`)
+
+```sh
+brokkr bench --iterations 1 dedupe-pair --dataset denmark --base grow-9001 \
+  --base_variant indexed --with grow-10007 --with_variant indexed --cache warm
+brokkr results 1304aa6c
+brokkr sidecar 1304aa6c --durations --human
+brokkr sidecar 1304aa6c --human
+brokkr sidecar 1304aa6c --counters --human
+```
+
+The two repacks use different blob boundaries. A header census found
+strictly disjoint ranges within each source and one connected component
+per kind across the two sources.
+
+| Kind | Input frames | Claimed input records |
+|---|---:|---:|
+| Node | 11,078 | 104,979,306 |
+| Way | 1,398 | 13,233,052 |
+| Relation | 11 | 92,206 |
+
+The warm run `1304aa6c` took 19.429 s. The header-only index and plan
+took 7 ms, the write loop 19.277 s at 1.0 busy core, and the final flush
+140 ms. The sweep rebuilt all 12,487 frames with zero passthrough,
+removed 59,152,282 duplicates, and wrote 495,850,755 bytes. Compression
+alone took 7.807 worker-seconds. There were no cursor demotions, the
+largest pinned-data charge was 2,905,858 bytes, and sampled anonymous
+RSS peaked at 43,896 KiB during the write loop.
+
+The overlap is a CPU scheduling bound on these inputs. The sweep reads
+each contributing frame once after the header walk. The small pinned
+charge makes a direct port of sort's full-component spill a substantial
+scratch trade for this shape. A bounded first slice can target the node
+component, which accounts for 88.7% of input records, and needs to price
+the spill against the measured memory and time. The bench has no hotpath
+build configured, so this run gives a wall and compression split without
+per-function attribution of ordinary-way or relation reconstruction.
+
+### Bounded node range dedupe (same host and baseline)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD dedupe-pair --dataset denmark --base grow-9001 \
+  --base_variant indexed --with grow-10007 --with_variant indexed --cache warm
+brokkr bench --iterations 1 dedupe-pair --dataset denmark --base grow-9001 \
+  --base_variant indexed --with grow-10007 --with_variant indexed --cache warm
+```
+
+Both commands ran twice in A/B order. A used `7476cd59` and B used
+the uncommitted range change on that revision. Both inputs were fully
+resident at launch in all four cells.
+
+| Order | Arm | Run | Child wall | Write loop | Peak anon |
+|---|---|---|---:|---:|---:|
+| 1 | A | `73e87054` | 19.365 s | 19.214 s | 42.9 MiB |
+| 2 | B | `f7f9fb3a` | 8.215 s | 8.112 s | 156.7 MiB |
+| 3 | A | `79fdba60` | 19.350 s | 19.199 s | 42.9 MiB |
+| 4 | B | `49df7808` | 8.165 s | 8.095 s | 162.6 MiB |
+
+Keep the bounded node slice. Wall fell 57.6% and 57.8%. In each B cell
+the node component spilled 4,181,726,588 bytes and merged 656 ranges.
+Preparation took 845-853 ms, and the parallel merge took 538-543 ms.
+Sampled total RSS peaked near 3.18 GiB, including mapped spill pages.
+After the node ranges completed, the remaining way and relation work
+and spill teardown occupied 6.69-6.71 s at about one busy core.
+This gives a bound on that remaining phase without pricing dictionary
+translation or ordinary-element wire retention on its own.
+
+Every cell emitted 59,152,282 records and removed 59,152,282 duplicates.
+B wrote 496,150,723 bytes against A's 495,850,755 bytes. The extra block
+cuts added about 0.06% to the output. The fast path is limited to two
+distinct indexed inputs with strictly separated positive node ranges
+within each source. It falls back to the sweep before emitting a range
+when the spill exceeds its 4 GiB budget. The unit test checks this
+fallback and compares the range output with the serial sweep for repeated
+versions and conflicting copies.
+
+`brokkr check` passed all seven sweeps. The indexed Denmark cat-dedupe
+verifier (`1795942986-78-cb19768f95a73607`) and indexed Denmark `unsorted`
+sort verifier (`1795943024-78-35d34da1152ba385`) passed. Both used
+`brokkr run pbfhogg-verify -- --pbfhogg PATH` with the snapshot from
+`brokkr build --features linux-direct-io,linux-io-uring pbfhogg`.
+The standard `--with` invocation handed the verifier a launcher whose
+companion plan did not survive the verifier's executable copy.
+
+An independent merge of the exact timed inputs also matched all decoded
+records. The actual and oracle OPL streams both had SHA-256
+`0b3fa0c60fbdd4d3ef014d04c8e77576336bb38e8cefa526663cb86d7038b9ae`.
+
+```sh
+work=$(mktemp -d data/bench-tmp/dedupe-ranges.XXXXXX)
+a=data/denmark-grow-9001-with-indexdata.osm.pbf
+b=data/denmark-grow-10007-with-indexdata.osm.pbf
+brokkr run --features linux-direct-io,linux-io-uring pbfhogg -- cat "$a" "$b" --dedupe -o "$work/actual.osm.pbf"
+osmium merge "$a" "$b" -o "$work/oracle.osm.pbf"
+osmium cat "$work/actual.osm.pbf" -f opl | sha256sum
+osmium cat "$work/oracle.osm.pbf" -f opl | sha256sum
+```
+
 ## Whole-frame reuse across separate dedupe inputs (bygg, 2026-11-29, `c2ad5979`)
 
 ```sh

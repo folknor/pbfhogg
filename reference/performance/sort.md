@@ -276,6 +276,32 @@ bygg. The change was not landed.
 The later Denmark wide-overlap fixture below crosses the range threshold.
 The earlier cells only describe workloads that stayed on the serial sweep.
 
+### Pass 1 decode on chained Denmark (bygg, 2026-11-29, `7476cd59`)
+
+```sh
+brokkr bench --iterations 1 --hotpath sort-pbf --dataset denmark --snapshot chained --variant indexed
+brokkr results a10663f4
+brokkr sidecar a10663f4 --durations --human
+brokkr sidecar a10663f4 --counters --human
+```
+
+Run `a10663f4` took 3.106 s. This file concatenates the two indexed
+grow repacks from the [dedupe pair](cat.md#connected-overlap-between-two-indexed-inputs-bygg-2026-11-29-7476cd59).
+The concatenation has no sorted claim, so pass 1 inflated and scanned
+all 12,487 frames in 392 ms. The profile saw 24,974 inflates across both
+passes, confirming a second inflate per frame. Pass 2 took 2.701 s. Its
+two range preparation spans took 1.086 s combined and its two range
+merge spans took 1.204 s combined. The node component alone spilled
+4,181,726,588 bytes, the way component another 769,840,416 bytes, and
+the smaller relation component used the serial sweep.
+
+The 392 ms pass-1 wall is the upper bound on eliminating that entire
+phase while leaving pass 2 alone. Reuse also changes pass 2, because
+range preparation can accept already decoded data. It must decide which
+decoded bodies to retain before the plan identifies the overlap
+components, however. Price the staging and fast-path cost before
+making every pass-1 decode produce a spill.
+
 ### Wide node overlap on Denmark (bygg, 2026-11-29, against `5a554654`)
 
 The fixture adds 11,623 traffic-signal node occurrences to the indexed

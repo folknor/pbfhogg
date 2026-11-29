@@ -663,6 +663,11 @@
 
 ### Changed
 
+- **`cat --dedupe` parallelizes large node overlap runs for two indexed inputs.**
+  Two Denmark repacks with staggered blob boundaries took about 8.2 s
+  instead of 19.4 s, using 4.18 GB of scratch. The temporary spill is capped
+  at 4 GiB. [Denmark measurements on bygg against `7476cd59`](reference/performance/cat.md#bounded-node-range-dedupe-same-host-and-baseline).
+
 - **Daily `apply-changes` overlaps output writeback with rewriting.**
   The staged parallel writer starts completed output ranges on a
   separate thread on 64-bit Linux. Indexed Germany daily apply took

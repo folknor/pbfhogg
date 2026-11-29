@@ -10,7 +10,7 @@
 //! overlap a same-kind neighbour plus those that must be rewritten whatever
 //! their range (internally out of order, or a block no single index
 //! describes), and groups the flagged ones into kind-bounded overlap runs.
-//! Pass 2 ([`write_plan`]) writes the entries in order: a frame outside every
+//! Pass 2 ([`write_sort_plan`] or [`write_dedupe_plan`]) writes the entries in order: a frame outside every
 //! run is copied through (coalesced into one `copy_file_range` per contiguous
 //! stretch of one input where the output can splice, or reframed with a
 //! scanned index where its own is missing or false), and each overlap run is
@@ -19,7 +19,7 @@
 //!
 //! Overlap runs are swept on worker threads, which frame their own blocks
 //! and stream them to the write loop in run order, through a bounded channel
-//! per run and an admission window over the runs (see [`write_plan`] for the
+//! per run and an admission window over the runs (see [`write_dedupe_plan`] for the
 //! memory bound and the shutdown protocol). Large sort components first
 //! spill decoded records into indexed runs, then merge their ID ranges on
 //! independent workers. The output uses the same ordered drain.
@@ -1573,7 +1573,8 @@ impl RunResources {
 /// it (see [`open_sources`]).
 ///
 /// With no overlap runs (an already-sorted input: production `sort`) this is
-/// one serial loop and no thread starts. Otherwise each run is one task of a
+/// one serial loop and no thread starts. Eligible large node components can
+/// spill into parallel ID ranges. Each remaining run is one task of a
 /// streamed ordered pool ([`crate::ordered_pool::run_ordered_streams`]):
 /// runs are swept on worker threads (sized as the decode pools are), each
 /// framing its own blocks and sending them, packed into chunks of at most
@@ -1601,18 +1602,19 @@ impl RunResources {
 /// [`OVERLAP_RUN_WINDOW_PER_WORKER`]: crate::tunables::OVERLAP_RUN_WINDOW_PER_WORKER
 /// [`SWEEP_PINNED_BYTES`]: crate::tunables::SWEEP_PINNED_BYTES
 #[hotpath::measure]
-pub(crate) fn write_plan(
+pub(in crate::commands) fn write_dedupe_plan(
     plan: &Plan,
     sources: &Sources,
     writer: &mut PbfWriter<FileWriter>,
-    dedupe: bool,
     compression: crate::writer::Compression,
+    ranges: RangeConfig<'_>,
     host: &crate::host::Entered<'_>,
 ) -> Result<WriteCounts> {
-    write_plan_inner(plan, sources, writer, dedupe, compression, None, host)
+    let ranges = (sources.files.len() == 2).then_some(ranges);
+    write_plan_inner(plan, sources, writer, true, compression, ranges, host)
 }
 
-pub(super) use sweep::ranges::Config as SortRanges;
+pub(super) use sweep::ranges::{Config as RangeConfig, Mode as RangeMode};
 
 #[hotpath::measure]
 pub(super) fn write_sort_plan(
@@ -1620,7 +1622,7 @@ pub(super) fn write_sort_plan(
     sources: &Sources,
     writer: &mut PbfWriter<FileWriter>,
     compression: crate::writer::Compression,
-    ranges: Option<SortRanges<'_>>,
+    ranges: Option<RangeConfig<'_>>,
     host: &crate::host::Entered<'_>,
 ) -> Result<WriteCounts> {
     write_plan_inner(plan, sources, writer, false, compression, ranges, host)
@@ -1632,7 +1634,7 @@ fn write_plan_inner(
     writer: &mut PbfWriter<FileWriter>,
     dedupe: bool,
     compression: crate::writer::Compression,
-    ranges: Option<SortRanges<'_>>,
+    ranges: Option<RangeConfig<'_>>,
     host: &crate::host::Entered<'_>,
 ) -> Result<WriteCounts> {
     // The writer's invocation, whose framing counters the sweeps record into
@@ -1669,7 +1671,9 @@ fn write_plan_inner(
                 let count = plan.entries[run.start..run.end]
                     .iter()
                     .fold(0u64, |sum, entry| sum.saturating_add(entry.index.count));
-                if count < config.min_records {
+                if !config.admits_count(count)
+                    || (dedupe && !dedupe_node_ranges_eligible(plan, run))
+                {
                     continue;
                 }
                 out.sweep_runs(
@@ -1723,6 +1727,29 @@ fn write_plan_inner(
     } = out;
     copy.flush(writer, sources, &mut counts)?;
     Ok(counts)
+}
+
+/// The first dedupe range path covers two distinct indexed sources whose
+/// positive node ranges are strictly separated within each input. Keep the
+/// sweep for alias handling, reordered frames and wider overlap fan-in.
+fn dedupe_node_ranges_eligible(plan: &Plan, run: &Run) -> bool {
+    if run.kind != ElementKind::Node || run.end - run.start < 2 {
+        return false;
+    }
+    let mut high = [0; 2];
+    for entry in &plan.entries[run.start..run.end] {
+        let frame = &plan.frames[entry.frame];
+        if frame.alias.is_some()
+            || entry.index_scanned
+            || entry.intra_unsorted
+            || entry.restructured
+            || entry.index.min_id <= high[frame.source]
+        {
+            return false;
+        }
+        high[frame.source] = entry.index.max_id;
+    }
+    high[0] > 0 && high[1] > 0
 }
 
 /// The ordered write loop: passthrough entries written (or coalesced into a

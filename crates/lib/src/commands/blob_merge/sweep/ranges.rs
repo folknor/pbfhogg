@@ -1,4 +1,4 @@
-//! Large sort components are decoded into runs of packed records, one per
+//! Large overlap components are decoded into runs of packed records, one per
 //! input frame. Each run has a fixed-width index sorted by (ID, version,
 //! occurrence) and a separate arena for the bodies and frame dictionary.
 //! The ranges share those runs by slicing the index at ID boundaries.
@@ -35,6 +35,42 @@ pub(in crate::commands) struct Config<'a> {
     pub(in crate::commands) parent: &'a Path,
     pub(in crate::commands) min_records: u64,
     pub(in crate::commands) target_records: u64,
+    pub(in crate::commands) mode: Mode,
+}
+
+impl Config<'_> {
+    pub(in crate::commands::blob_merge) fn admits_count(self, count: u64) -> bool {
+        count >= self.min_records
+            && match self.mode {
+                Mode::Sort => true,
+                Mode::DedupeNodes { max_spill_bytes } => {
+                    count <= max_spill_bytes / INDEX_BYTES as u64
+                }
+            }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::commands) enum Mode {
+    Sort,
+    DedupeNodes { max_spill_bytes: u64 },
+}
+
+impl Mode {
+    fn accepts_scratch_error(self, error: &Error) -> bool {
+        matches!(self, Self::DedupeNodes { .. })
+            && matches!(error.kind(), crate::ErrorKind::Io(e) if matches!(
+                e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::PermissionDenied
+            ))
+    }
+
+    fn scratch_result<T>(self, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if self.accepts_scratch_error(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 const INDEX_BYTES: usize = 16;
@@ -196,14 +232,41 @@ struct Spill {
     runs: Vec<FrameRun>,
     size: usize,
     needs_legacy: bool,
+    mode: Mode,
 }
 
 impl Spill {
+    fn create(
+        config: Config<'_>,
+        host: &Entered<'_>,
+    ) -> Result<(RunScratch, crate::scratch::ScratchPath, Self)> {
+        let scratch = RunScratch::create(config.parent, host)?;
+        let path = scratch.file("overlap-ranges")?;
+        let file = crate::scratch::create_read_write(&path, true)
+            .map_err(|e| Error::from(e).context(format!("create {}", path.display())))?;
+        let spill = Self {
+            file: BufWriter::with_capacity(crate::write::IO_BUF_BYTES, file),
+            runs: Vec::new(),
+            size: 0,
+            needs_legacy: false,
+            mode: config.mode,
+        };
+        Ok((scratch, path, spill))
+    }
+
     fn append(&mut self, bytes: &[u8]) -> Result<Range<usize>> {
         let start = self.size;
         self.size = start
             .checked_add(bytes.len())
             .ok_or_else(|| Error::internal("sort run spill exceeds address space"))?;
+        if let Mode::DedupeNodes { max_spill_bytes } = self.mode
+            && self.size as u64 > max_spill_bytes
+        {
+            return Err(Error::io_kind(
+                std::io::ErrorKind::StorageFull,
+                "node dedupe spill exceeded its scratch budget",
+            ));
+        }
         self.file.write_all(bytes)?;
         Ok(start..self.size)
     }
@@ -342,6 +405,7 @@ struct MergeRanges<'a> {
     compression: &'a Compression,
     metrics: &'a WriterMetrics,
     cancel: &'a Recorder,
+    dedupe: bool,
 }
 
 impl MergeRanges<'_> {
@@ -358,14 +422,29 @@ impl MergeRanges<'_> {
         let mut output = Output::new(self.keep_locations, self.compression, self.metrics);
         let mut scratch = record::EncodeScratch::default();
         let mut elements = 0u64;
+        let mut visited = 0u64;
+        let mut last = None;
         let cap = DEFAULT_ELEMENT_CAP.get() as u64;
         // Rejoin the original count boundaries after the block cut in two by
         // a range boundary. Ranges starting on a boundary need no adjustment.
-        let first_flush = cap - start % cap;
-        while let Some(Reverse((ordinal, _, _, _, slot))) = heap.pop() {
+        let first_flush = if self.dedupe { cap } else { cap - start % cap };
+        while let Some(Reverse((ordinal, version, _, _, slot))) = heap.pop() {
             let slice = &mut slices[slot];
             let key = Key::decode(&slice.keys[0]);
             slice.keys = &slice.keys[1..];
+            visited += 1;
+            if visited.is_multiple_of(SWEEP_CHECKPOINT_REMOVALS as u64) {
+                self.cancel.check()?;
+                if emitter.abandoned() {
+                    return Err(Error::internal("overlap range abandoned"));
+                }
+            }
+            self.offer(&mut heap, slot, slice);
+            if self.dedupe && last.replace((ordinal, version)) == Some((ordinal, version)) {
+                // The heap puts the earliest input, frame and occurrence first.
+                // Preparation checked every body, including the losing copies.
+                continue;
+            }
             let end = slice
                 .keys
                 .first()
@@ -391,23 +470,17 @@ impl MergeRanges<'_> {
             if elements == first_flush {
                 self.flush(&mut output, emitter)?;
             }
-            if elements.is_multiple_of(SWEEP_CHECKPOINT_REMOVALS as u64) {
-                self.cancel.check()?;
-                if emitter.abandoned() {
-                    return Err(Error::internal("sort range abandoned"));
-                }
-            }
-            self.offer(&mut heap, slot, slice);
         }
-        if elements != work.count {
+        if visited != work.count {
             return Err(Error::internal(
-                "sort range emitted an inexact record count",
+                "overlap range visited an inexact record count",
             ));
         }
         self.flush(&mut output, emitter)?;
         output.send(emitter)?;
         Ok(RunCounts {
             elements,
+            duplicates: visited - elements,
             chunks: output.chunks,
             chunk_high_water: output.chunk_high_water,
             staged_high_water: output.staged_high_water,
@@ -465,6 +538,7 @@ impl StreamConsumer<Chunk, RunCounts> for RangeOutput<'_, '_> {
 
     fn finish_task(&mut self, _task: usize, counts: RunCounts) -> Result<()> {
         self.counts.elements += counts.elements;
+        self.counts.duplicates += counts.duplicates;
         self.counts.chunks += counts.chunks;
         self.counts.chunk_high_water = self.counts.chunk_high_water.max(counts.chunk_high_water);
         self.counts.staged_high_water = self.counts.staged_high_water.max(counts.staged_high_water);
@@ -482,17 +556,18 @@ pub(in crate::commands::blob_merge) fn write(
     workers: usize,
     host: &Entered<'_>,
 ) -> Result<Option<RunCounts>> {
-    let scratch = RunScratch::create(config.parent, host)?;
-    let path = scratch.file("sort-ranges")?;
-    let file = crate::scratch::create_read_write(&path, true)
-        .map_err(|e| Error::from(e).context(format!("create {}", path.display())))?;
-    let mut spill = Spill {
-        file: BufWriter::with_capacity(crate::write::IO_BUF_BYTES, file),
-        runs: Vec::new(),
-        size: 0,
-        needs_legacy: false,
+    let (marker, counter, dedupe) = match config.mode {
+        Mode::Sort => ("SORT_RANGE", "sort", false),
+        Mode::DedupeNodes { .. } => ("DEDUPE_RANGE", "dedupe", true),
     };
-    host.invocation.marker("SORT_RANGE_PREPARE_START");
+    let Some((_scratch, path, mut spill)) =
+        config.mode.scratch_result(Spill::create(config, host))?
+    else {
+        host.invocation
+            .counter(&format!("{counter}_range_legacy_fallback"), 1);
+        return Ok(None);
+    };
+    host.invocation.marker(&format!("{marker}_PREPARE_START"));
     prepare_runs(
         out.plan,
         out.sources,
@@ -501,22 +576,29 @@ pub(in crate::commands::blob_merge) fn write(
         &host.invocation,
         &mut spill,
     )
-    .map_err(|e| e.context(format!("prepare sort ranges in {}", path.display())))?;
-    host.invocation.marker("SORT_RANGE_PREPARE_END");
+    .map_err(|e| e.context(format!("prepare overlap ranges in {}", path.display())))?;
+    host.invocation.marker(&format!("{marker}_PREPARE_END"));
     if spill.needs_legacy || spill.runs.is_empty() {
-        host.invocation.counter("sort_range_legacy_fallback", 1);
+        drop(spill.file.into_parts());
+        host.invocation
+            .counter(&format!("{counter}_range_legacy_fallback"), 1);
         return Ok(None);
     }
-    let file = spill
+    let drained = spill
         .file
         .into_inner()
-        .map_err(std::io::IntoInnerError::into_error)?;
+        .map_err(|e| Error::from(e.into_error()));
+    let Some(file) = config.mode.scratch_result(drained)? else {
+        host.invocation
+            .counter(&format!("{counter}_range_legacy_fallback"), 1);
+        return Ok(None);
+    };
     // SAFETY: the spill is in this invocation's private scratch directory.
     // Its writer is flushed above and nothing modifies it after this point.
     let mapped = unsafe { memmap2::Mmap::map(file.as_file()) }
         .map_err(|e| Error::from(e).context(format!("map {}", path.display())))?;
     host.invocation
-        .counter("sort_range_spill_bytes", spill.size);
+        .counter(&format!("{counter}_range_spill_bytes"), spill.size);
     let first = Work::new(
         spill
             .runs
@@ -543,13 +625,14 @@ pub(in crate::commands::blob_merge) fn write(
         compression,
         metrics,
         cancel: &host.invocation,
+        dedupe,
     };
     let mut drain = RangeOutput {
         out,
         counts: RunCounts::default(),
         ranges: 0,
     };
-    host.invocation.marker("SORT_RANGE_MERGE_START");
+    host.invocation.marker(&format!("{marker}_MERGE_START"));
     ordered_pool::run_ordered_streams_from(
         &mut || schedule.next(&host.invocation),
         workers,
@@ -563,8 +646,9 @@ pub(in crate::commands::blob_merge) fn write(
         |&mut (), _, work, emitter| merge.merge(work, emitter),
         &mut drain,
     )?;
-    host.invocation.marker("SORT_RANGE_MERGE_END");
-    host.invocation.counter("sort_ranges", drain.ranges);
+    host.invocation.marker(&format!("{marker}_MERGE_END"));
+    host.invocation
+        .counter(&format!("{counter}_ranges"), drain.ranges);
     Ok(Some(drain.counts))
 }
 
@@ -577,7 +661,7 @@ fn prepare_runs(
     spill: &mut Spill,
 ) -> Result<()> {
     let mut shards = vec![(); workers.min(run.end - run.start)];
-    let mut validation_failed = false;
+    let mut use_legacy = false;
     let result = ordered_pool::run_ordered(
         run.end - run.start,
         &mut shards,
@@ -589,9 +673,11 @@ fn prepare_runs(
         |_| FrameBuf::default(),
         |&mut (), buf, k| Ok(prepare(plan, sources, run, run.start + k, buf, cancel)),
         &mut ConsumeFn(|_, prepared: Result<Prepared>| match prepared {
-            Ok(prepared) => spill.push(&prepared),
+            Ok(prepared) => spill.push(&prepared).inspect_err(|error| {
+                use_legacy = spill.mode.accepts_scratch_error(error);
+            }),
             Err(error) => {
-                validation_failed = !matches!(
+                use_legacy = !matches!(
                     error.kind(),
                     crate::ErrorKind::Io(_)
                         | crate::ErrorKind::InputReplaced
@@ -604,8 +690,9 @@ fn prepare_runs(
     );
     // Preparation visits frames and fields in a different order from the
     // sweep. When input validation fails, the sweep decides which failure
-    // to return in its original order. Scratch write failures stay here.
-    if validation_failed {
+    // to return in its original order. A dedupe spill that runs out of
+    // room also gives the scratch-free sweep a chance to finish.
+    if use_legacy {
         spill.needs_legacy = true;
         cancel.check()
     } else {

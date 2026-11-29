@@ -1266,22 +1266,6 @@ delete bodies. The Denmark PBF subset trial is saved in
 
 Kind: medium.
 
-## PERF-086 - Extract on an indexed history file has no bench input
-
-Reported by: the overlap-component change to sorted simple extract.
-
-Sorted simple extract and multi-extract now read overlapping-range blobs (a
-history file's versions straddling a blob cut) as one component task, so an
-indexed history input decodes each blob once instead of classifying and
-writing per kind. No host registers an indexed history input: bygg's
-`planet` snapshot `history2` has `pbf.raw` only, and `region-extract`
-defaults to `--variant indexed`. Registering one (a `cat` of history2, then
-`pbfhogg-datasets promote --producer cat --as-snapshot`) would let a matched
-pair measure the saving and the component-length distribution, including how
-often the 8-blob cap sends a kind back to two passes.
-
-Kind: measurement gap; the change is neutral on normal input.
-
 ## PERF-088 - Staged buffered output has a writeback tail on ext4
 
 Reported by: the daily apply range timing follow-up.

@@ -217,6 +217,16 @@ download_date = "2026-11-29"
 file = "denmark-sort-wide-overlap-indexed-8ccf067e2f586bf001ce5711072a7725.osm.pbf"
 xxhash = "8ccf067e2f586bf001ce5711072a7725"
 
+# Two consecutive Denmark states with real version pairs. The 997-record
+# repack splits node and way versions. Eight selected relation cuts make a
+# nine-blob component. See reference/performance/extract.md.
+[bygg.datasets.denmark.snapshot.history-cuts]
+download_date = "2026-11-29"
+
+[bygg.datasets.denmark.snapshot.history-cuts.pbf.indexed]
+file = "denmark-history-cuts-indexed-79306e7a554bb269f1489b72c4e1d11c.osm.pbf"
+xxhash = "79306e7a554bb269f1489b72c4e1d11c"
+
 [bygg.datasets.denmark.expect.diff-snapshots]
 "41e60ca3c5fdcf3593f9e86bfbefd755+55760485369644887ae34df411b8034e" = "same"
 "55760485369644887ae34df411b8034e+821b40d87bd637a45c07fde6b42f6f27" = "same"

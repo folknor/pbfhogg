@@ -150,8 +150,44 @@ pairs, all in the node phase (`MULTI_NODE_FUSED` 28.9 s against 30.1 s,
 27.4 cores both), which points at the per-occurrence region call. The
 landed form keeps that call as it was and is neutral on Europe, node phase
 36.31 s against 36.16 s. It was not rerun on planet: the item had used its
-planet cell budget. No indexed history input is registered, so the
-history-side saving is unmeasured.
+planet cell budget. These cells cover normal input.
+
+### Denmark history version cuts (bygg, 2026-11-29, `8623a96d`)
+
+The indexed Denmark `history-cuts` snapshot exercises two two-blob
+components each in nodes and ways, plus one nine-blob component in
+relations. The five strips' union admits 46,137 node blobs, including
+both pairs. The eight-blob cap fuses the node and way kinds and refuses
+the relation kind. Lowering the cap to one sends all three kinds to
+classify and write.
+[Fixture and single-region timings](extract.md#denmark-history-version-cuts-bygg-2026-11-29-8623a96d).
+
+```sh
+brokkr bench --dry-run region-extract --dataset denmark --snapshot history-cuts \
+  --variant indexed --mode multi --regions 5 --strategy simple --bbox=10,54.9,12.8,56.9
+brokkr bench --iterations 1 --commit HEAD region-extract --dataset denmark \
+  --snapshot history-cuts --variant indexed --mode multi --regions 5 \
+  --strategy simple --bbox=10,54.9,12.8,56.9
+```
+
+The dry run passed. The interleaved cap-1 control used the working tree
+without `--commit HEAD`. Child times in run order follow, with classify
+and write spans summed for kinds that used both passes.
+
+| Cap | Wall (ms) | Nodes (ms) | Ways (ms) | Relations (ms) | Run |
+|---|---:|---:|---:|---:|---|
+| 8 | 964.0 | 560 | 218 | 33 | `ebf1ed29523b4891af8d45f0735e5c08` |
+| 1 | 1010.4 | 615 | 235 | 20 | `e6c057aaf44e4440a3df364cfb502ad9` |
+| 8 | 965.5 | 565 | 217 | 19 | `e5e59025c2894663aafa2c4ff8e3beee` |
+| 1 | 1049.8 | 629 | 234 | 20 | `b5625f388b834b34a24647a8b8578787` |
+
+The existing cap saved 4.6% and 8.0% wall. The node span accounted for
+55-64 ms and the way span for 17 ms. The relation classify/write markers
+appeared in all four runs. Peak sampled anonymous RSS was 297-298 MiB
+at cap 8 and 277-279 MiB at cap 1. Running the same five-strip config
+through `brokkr run pbfhogg -- extract --simple --config` on both builds
+produced five byte-identical PBF pairs. Restored the eight-blob cap
+after measurement.
 
 ### Per-region raw copy of node blobs (bygg, 2026-11-25, against `5e1e8843`)
 

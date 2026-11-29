@@ -1149,6 +1149,10 @@ pub(crate) const EXTRACT_SIMPLE_BATCH_SIZE: usize = 64;
 /// blob cut; their length is geometric in the straddle rate, so 8 is rarely
 /// reached, and the pool window is divided by the kind's largest component
 /// so the blobs admitted at once never exceed the plain window.
+///
+/// The indexed Denmark history benchmark has two split version pairs each
+/// in nodes and ways. Its deliberately chained nine-blob relation component
+/// sends the relation kind to two passes in both single and multi extract.
 pub(crate) const EXTRACT_FUSED_COMPONENT_MAX: usize = 8;
 
 /// Maximum local region hits in a node blob considered for speculative

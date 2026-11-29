@@ -386,9 +386,101 @@ fstrim at the head of the suite. Single region,
 `region-extract --dataset planet --strategy simple --bbox=-25,34,45,72`:
 baseline 96.17 s (`a31fe38f`) and 93.94 s (`e66d16e6`), variant 94.72 s
 (`9212ef9d`) and 94.05 s (`5c533917`). Verdict: neutral on normal input.
-Multi-extract cells are in multi-extract.md. No indexed history input is
-registered on any host, so the history-side saving (one decode per blob
-instead of a classify and a write pass per kind) is unmeasured.
+Multi-extract cells are in multi-extract.md. These cells cover normal input.
+See [Denmark history version cuts](#denmark-history-version-cuts-bygg-2026-11-29-8623a96d)
+for indexed history.
+
+### Denmark history version cuts (bygg, 2026-11-29, `8623a96d`)
+
+Apply the Denmark daily OSC 4705, then merge the two states by type, ID
+and version. The merge keeps unchanged versions once. This fixture
+represents the objects present in either state, including version gaps.
+
+```sh
+work=data/bench-tmp/history-cuts
+base=data/denmark-20260220-seq4704-with-indexdata.osm.pbf
+osc=data/denmark-20260221-seq4705.osc.gz
+mkdir -p "$work"
+brokkr run pbfhogg -- apply-changes "$base" "$osc" -o "$work/next.osm.pbf"
+osmium merge -f pbf,history --output-header=sorting=Type_then_ID \
+  "$base" "$work/next.osm.pbf" -o "$work/denmark-two.osh.pbf"
+brokkr run pbfhogg -- cat "$work/denmark-two.osh.pbf" -o "$work/denmark-two-indexed.osm.pbf"
+brokkr run pbfhogg -- repack "$work/denmark-two-indexed.osm.pbf" \
+  --elements-per-blob 997 -o "$work/denmark-two-cut997.osm.pbf"
+osmium cat -t relation -f opl "$work/denmark-two.osh.pbf" -o "$work/relations.opl"
+```
+
+The original 8,000-record packing split no version pairs. The 997-record
+repack split two node and two way pairs. For an over-cap control within
+the same file, split `relations.opl` before the second occurrence of
+each of IDs 26863, 108676, 108689, 108691, 148152, 309907, 394576 and
+721738, in that order. Encode each of the nine pieces with
+`osmium cat -F opl -f pbf,history`. Replace the repack's relation frames
+with those pieces' `OSMData` frames in order, keeping the repack's header,
+node frames and way frames. Copy complete PBF frames using the four-byte
+big-endian header length and the `BlobHeader` payload size. The repack's
+first relation frame is the first frame with kind 2 in indexdata. This
+makes `denmark-history-cuts.osh.pbf`. Reindex the assembled file and
+register it under Denmark.
+
+```sh
+brokkr run pbfhogg -- cat --reindex "$work/denmark-history-cuts.osh.pbf" \
+  -o "$work/denmark-history-cuts-indexed.osm.pbf"
+brokkr run pbfhogg -- check --index "$work/denmark-history-cuts-indexed.osm.pbf"
+brokkr run --with pbfhogg pbfhogg-datasets -- promote denmark \
+  "$work/denmark-history-cuts-indexed.osm.pbf" --producer cat --as-snapshot history-cuts
+```
+
+The 535,266,118-byte file declares `HistoricalInformation` and
+`Sort.Type_then_ID`. All 66,520 index and tag claims passed `check --index`.
+`osmium fileinfo -e` confirmed ordered objects and repeated IDs. The
+complete `osmium cat -f opl` stream matched the original two-state file
+by SHA-256 (`969dbb923ae548b898ccfe32b83b17a7059fb5ea2cc4f16619378b4b49a90712`).
+
+Counting closed-range components from the checked index claims gives
+the following distribution. The node filter for box `10,54.9,12.8,56.9`
+keeps 46,137 of the 59,060 node blobs, including both overlapping pairs.
+The five-strip multi case covers the same box.
+
+| Kind | Full-file components, length:count | Scheduled components, length:count | Eight-blob cap |
+|---|---|---|---|
+| Nodes | 1:59056, 2:2 | 1:46133, 2:2 | fused |
+| Ways | 1:7442, 2:2 | 1:7442, 2:2 | fused |
+| Relations | 1:5, 9:1 | 1:5, 9:1 | classify and write |
+
+The existing bench passed both binding dry runs. For single-region timing,
+run one iteration per cell, interleaving the current cap with a temporary
+one-blob cap on the same revision. The latter sends every kind with an
+overlap back to the former classify/write schedule.
+
+```sh
+brokkr bench --dry-run region-extract --dataset denmark --snapshot history-cuts \
+  --variant indexed --strategy simple --bbox=10,54.9,12.8,56.9
+brokkr bench --iterations 1 --commit HEAD region-extract --dataset denmark \
+  --snapshot history-cuts --variant indexed --strategy simple --bbox=10,54.9,12.8,56.9
+```
+
+Omit `--commit HEAD` for the cap-1 working-tree control. The table lists
+child times, in run order, with classify and write spans summed for kinds
+that used both passes.
+
+| Cap | Wall (ms) | Nodes (ms) | Ways (ms) | Relations (ms) | Run |
+|---|---:|---:|---:|---:|---|
+| 8 | 642.6 | 342 | 168 | 33 | `2adb89b3811a41da97c1e931c65edf11` |
+| 1 | 723.6 | 375 | 187 | 16 | `ddf3badc9f744dffb629e1b03644a1f1` |
+| 8 | 583.5 | 300 | 167 | 15 | `81c7fda751bc4a579f973446eba1e37a` |
+| 1 | 714.8 | 361 | 187 | 14 | `196dd65008fa44a5ad591ed992ad1d4e` |
+
+The existing cap saved 11.2% and 18.4% wall. Both node and way spans
+were faster in both pairs. Single-region writer completion after the
+relation phase also varied (47-57 ms at cap 8 and 101-105 ms at cap 1)
+and contributes to the wall difference. Peak sampled anonymous RSS
+was about 1.3 GiB in both arms. The index audit and phase markers agree
+on the node and way fusion and the relation fallback. Re-running the
+same `extract --simple --bbox=10,54.9,12.8,56.9` with `brokkr run` on
+both builds produced byte-identical 271,066,556-byte files. The fixture
+closes the measurement gap and leaves the production cap at eight.
+[Five-strip timings](multi-extract.md#denmark-history-version-cuts-bygg-2026-11-29-8623a96d).
 
 ### Fused kind passes for sorted simple extract (bygg, 2026-11-24, variant uncommitted against `ac9b331b`)
 

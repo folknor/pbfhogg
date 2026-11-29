@@ -1,5 +1,161 @@
 # Write Pipeline
 
+## Packed dense columns re-judgment (bygg, 2026-11-29, against `254a57ae`)
+
+A is HEAD `254a57ae`. B ports the dense-node portion of the earlier
+[packed-column prototype](#packed-column-encoder-neutral-bygg-baseline-b25180b3).
+It appends varints as nodes arrive and emits the packed columns at flush.
+The trial keeps the current way and relation builders and the snapshot
+path that supplies an already packed dense body. An optional dense run
+can compute its exact wrapped length from the column lengths before
+choosing between its dense form and the plain shadow.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD copy-pbf --dataset germany --variant indexed --clean yes
+brokkr bench --iterations 1 copy-pbf --dataset germany --variant indexed --clean yes
+brokkr bench --iterations 1 --commit HEAD reencode-pbf --dataset germany --variant indexed --elements-per-blob 4000
+brokkr bench --iterations 1 reencode-pbf --dataset germany --variant indexed --elements-per-blob 4000
+```
+
+The Germany pairs ran A then B with a sequential read of the indexed
+input before each cell. From B1 onward, `fincore` confirmed full residency
+before launch. Cat reported at most 116 KiB of sampled process disk reads
+and zero new major faults. Every cat cell wrote 6,839,413,587 bytes.
+
+Times are in ms. Wall is the child time. Nodes and ways use the matching
+START and END markers. Flush is the `writer_flush_ns` counter.
+
+| Cat pair | A run | B run | Wall A / B | Nodes A / B | Ways A / B | Flush A / B |
+|---|---|---|---:|---:|---:|---:|
+| 1 | `a25c1e8b` | `e6050f14` | 10577.787 / 10533.527 | 6788 / 6793 | 3154 / 3113 | 531 / 521 |
+| 2 | `5b330d05` | `5db907e4` | 10538.630 / 10562.062 | 6794 / 6813 | 3151 / 3120 | 492 / 522 |
+| 3 | `fc7d3942` | `b433dd86` | 10759.540 / 10496.366 | 6807 / 6782 | 3150 / 3120 | 690 / 491 |
+| 4 | `c5b4502f` | `bcfcae00` | 10531.726 / 10520.352 | 6783 / 6806 | 3148 / 3119 | 492 / 489 |
+
+The median paired wall saving was 0.26%. The node phase rose 0.18%
+at the paired median and was longer in three pairs, with about 30 user
+cores in both arms. The largest wall saving was 263 ms, including 198 ms
+from the final writer flush. The way phase was 29 to 41 ms shorter in B
+in all four pairs. In pair 3, sampled device write wait during the flush
+averaged 8.24 ms per request in A and 5.34 ms in B.
+
+| Repack pair | A run | B run | Wall A / B | Nodes A / B | Ways A / B | Flush A / B |
+|---|---|---|---:|---:|---:|---:|
+| 1 | `3bb36a2e` | `8a4bd4ce` | 7264.944 / 7322.686 | 3447 / 3321 | 3094 / 3095 | 529 / 713 |
+| 2, cold B | `5887a57d` | `a16fda84` | 7313.777 / 8189.514 | 3434 / 3434 | 3096 / 3139 | 589 / 202 |
+| 3 | `ac917b2e` | `7533f3aa` | 7278.925 / 7176.105 | 3438 / 3321 | 3098 / 3097 | 543 / 570 |
+
+All repack cells wrote 5,119,431,693 bytes. B2 waited for the brokkr lock
+after its residency check and recorded 4,244,276 KiB of process disk
+reads. The other five cells recorded zero. The two warm pairs saved
+117 to 126 ms in the node span (3.4 to 3.7%) with about 29.8 user cores
+in both arms. The final flush took 184 ms longer in B1 and 26 ms longer
+in B3. Wall was 0.8% longer and 1.4% shorter, respectively.
+
+### Cold-cache planet cat
+
+```sh
+brokkr bench --iterations 1 --commit HEAD copy-pbf --dataset planet --variant indexed --clean yes
+brokkr bench --iterations 1 copy-pbf --dataset planet --variant indexed --clean yes
+```
+
+Germany cat's node span was flat, so the original planet workload was
+checked at the same baseline. The order was A1, B1, B2, A2. Before each cell,
+`dd iflag=nocache count=0` evicted only the indexed planet input and
+`fincore` found zero resident pages. All four cells reported zero
+writeback at preparation, read 85.43 to 85.75 GiB from disk in the sidecar
+samples and wrote 97,412,460,881 bytes. Times are in seconds.
+
+| Pair | A run | B run | Wall A / B | Nodes A / B | Ways A / B | Flush A / B | Peak RSS A / B (MiB) |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | `aac65b34` | `ce0b1a09` | 147.272 / 143.566 | 86.665 / 84.721 | 51.101 / 50.518 | 0.997 / 0.408 | 840 / 776 |
+| 2 | `1f8c8ec9` | `b9a43ce8` | 147.288 / 146.205 | 87.651 / 85.634 | 50.915 / 51.126 | 0.764 / 1.350 | 814 / 786 |
+
+Wall fell 2.52% and 0.74%. The node span saved 1.943 s and 2.017 s
+(2.24% and 2.30%) at a similar core rate, with under 0.1% difference in
+paired node-phase disk reads. Ways and flush moved in opposite directions
+in the two pairs. Together they added 1.17 s to the first pair's apparent
+saving and took away 0.80 s in the reverse pair.
+
+### Dense encoding profile
+
+The Germany clean-cat hotpath run `3e7e7627` (10.651 s) captured no dense
+probe rows. A second run, `5b8834c0` (10.536 s), used counters and
+confirmed zero calls to the sampled mandatory dense add and flush
+paths. The sampled Germany input blobs have explicit zero changesets
+and UIDs. Cleaning version requires plain nodes to preserve those
+claims. The sampled planet blobs have positive values in those columns,
+and the planet run exercised the dense path.
+
+```sh
+brokkr bench --iterations 1 --hotpath copy-pbf --dataset planet --variant indexed --clean yes --stop CAT_NODES
+brokkr bench --iterations 1 --hotpath reencode-pbf --dataset germany --variant indexed --elements-per-blob 4000
+```
+
+Both source versions carried the same temporary timing probes. The
+add probe sampled one call per 127 node slots, subtracted the empty
+timer measurement and scaled the sum by 127. The flush probe timed
+every final mandatory dense group. Totals sum elapsed time across
+workers and exclude compression. The planet profiles stopped at
+`CAT_NODES_END`.
+
+| Profile | Arm | Run | Child wall (s) | Estimated adds (worker-s) | Flush (worker-s) | Sum (worker-s) |
+|---|---|---|---:|---:|---:|---:|
+| Planet nodes | A | `c96e78e4` | 93.902 | 337.669 | 169.605 | 507.274 |
+| Planet nodes | B | `210755ec` | 92.702 | 525.743 | 2.466 | 528.209 |
+| Germany shrink repack | A | `a4090923` | 8.584 | 14.522 | 6.828 | 21.350 |
+| Germany shrink repack, retry | A | `8d245826` | 8.134 | 15.286 | 6.883 | 22.169 |
+| Germany shrink repack | B | `9213e287` | 8.264 | 24.314 | 0.107 | 24.420 |
+
+The planet arms each sampled 82,275,612 adds and timed 1,305,963
+flushes. Repack sampled 3,326,528 adds and timed 107,308 flushes in
+each cell. The repack profile baselines lost residency in the queue,
+and the B input was prepared cold. Sidecar disk reads were 3.70, 5.93
+and 5.58 GiB, respectively, so the repack profile walls are excluded
+from the warm throughput comparison.
+
+The flush cost fell by roughly 98% on both workloads. The separate
+per-node samples estimated higher combined work, even though the
+profiled planet node span fell from 86.009 to 85.123 s. A follow-up
+planet pair used `CLOCK_THREAD_CPUTIME_ID` around
+`BlockBuilder::encode_block` for each node block lent to compression.
+That span includes string-table and tagdata encoding and excludes
+compression and node adds. The walk probe selected input blobs that
+produced a single output frame and captured zero calls. Planet's large
+input blobs produce multiple output frames.
+
+| Whole block serialization profile | A run | B run | Child wall A / B (s) | Node span A / B (s) | Serialization A / B (CPU-s) |
+|---|---|---|---:|---:|---:|
+| Planet nodes, B then A, stopped at `CAT_NODES_END` | `8f85b8d2` | `97432a47` | 94.702 / 91.902 | 86.385 / 83.782 | 180.425 / 13.460 |
+
+Both arms serialized 1,305,968 node blocks. Serialization CPU fell
+92.5%. Sidecar disk reads were within 0.08 GiB and the node phase used
+about 30 cores in both arms. Near-exit process CPU fell from 2,610.9 s
+to 2,531.4 s. The per-node add samples and exact block serialization
+span cover different parts of the work. The profiles establish the
+serialization saving, and the full paired runs establish the net
+planet throughput gain.
+
+### Correctness
+
+`brokkr check` passed on the port with 18,393 tests and 16 ignored.
+The indexed Denmark cat and repack verifiers passed in
+`1795968245-211-c2891b7027a7d953` and
+`1795968245-456-56cf197ebdfb0f5c`. Both used `--pbfhogg` with the
+brokkr-built trial executable after the default cat launcher lost its
+launch plan in `1795968237-296-aa985f23c579b867`.
+
+### Verdict
+
+Keep the dense-only port. The node gain repeated with the planet pair
+order reversed and similar disk reads, and the exact serialization CPU
+profile locates work removed from the encoder. The two warm repack pairs
+saved node time with split wall results. Germany clean cat exercised
+the plain route for the sampled metadata and showed a flat node span.
+The packed run owns its byte buffers and delta state, and optional runs
+can compare their wrapped lengths without staging a dense candidate.
+All profiling probes were removed.
+
 ## Packed refs and member columns in ordinary rewrites (bygg, 2026-11-29, `d877f634`)
 
 ```sh
@@ -737,6 +893,8 @@ two encoder shapes at planet scale without a repeatable wall gain. The
 [width-prepass trial](#dense-node-direct-encoding-refused-plantasjen-2026-11-05-against-9ebcfa97)
 ran on plantasjen against `9ebcfa97` and slowed the node phase. A third
 shape needs a profile showing encode time first.
+The later [dense-only port](#packed-dense-columns-re-judgment-bygg-2026-11-29-against-254a57ae)
+was kept after matched planet runs and a serialization CPU profile.
 
 #### Write throughput (commit `d387301`)
 

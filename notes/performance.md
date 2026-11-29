@@ -560,26 +560,22 @@ Risks: buffer lifetime through async completion, short writes, non-overlapping
 direct extents, never publishing holes; keep an explicit proof every extent
 completed.
 
-## PERF-013 - Direct assembly for ordinary elements and partial-node sizing
+## PERF-013 - Direct assembly for ordinary elements and the partial-node shadow
 
 Reported by: encoding.
 
 Way and relation encoders stage packed fields and copy them through the
-element and group buffers. The partial-node path can build a plain shadow
-and a dense candidate before keeping the smaller one. Profile these
-routes separately from compression before trying direct ordinary-element
-assembly or deciding partial-node size without materializing both forms.
-Iterator or column inputs for way refs and relation members also need a
-profile showing material work. Builders using `lend_encoded` already
-expose the encoded buffer directly to compression.
+element and group buffers. Profile that assembly separately from
+compression, ref coding and member coding before changing it. Iterator or
+column inputs for way refs and relation members also need a profile showing
+material work. Builders using `lend_encoded` expose the encoded buffer
+directly to compression.
 
-Indexed Germany shrink repack at `29ff24a1` on bygg (`5bc1a883`) called
-neither optional-node encoder or resolver across 499.7 million elements.
-Keep the existing size choice pending a workload with materially more
-partial metadata. For direct ordinary assembly, first separate wrapper
-assembly and buffer copies from actual ref and member coding. The prior
-ordinary ref budget was below 3% in parallel repack, and the serial
-Denmark trial also stayed below 1% of wall.
+Optional node runs derive the wrapped dense size from their packed
+columns and still serialize a plain shadow. Indexed Germany shrink
+repack at `29ff24a1` on bygg (`5bc1a883`) took the optional path zero times
+across 499.7 million elements. Revisit the plain shadow when a workload
+takes that path often enough to profile it.
 [Encoder measurements](../reference/performance/write-pipeline.md#partial-node-sizing-in-shrink-repack-bygg-2026-11-29-29ff24a1).
 
 ## PERF-014 - Repack grow string interning

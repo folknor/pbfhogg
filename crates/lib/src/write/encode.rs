@@ -94,6 +94,18 @@ pub(super) fn len_field_size(body_len: usize) -> Option<usize> {
     (1 + varint_len(body_len as u64)).checked_add(body_len)
 }
 
+pub(super) fn write_len_prefix(buf: &mut Vec<u8>, field: u32, len: usize) {
+    protohoggr::encode_tag(buf, field, protohoggr::WIRE_LEN);
+    encode_varint(buf, len as u64);
+}
+
+#[inline]
+pub(super) fn push_delta(buf: &mut Vec<u8>, value: i64, last: &mut i64) {
+    // PBF signed deltas are modular, including at the signed boundaries.
+    encode_varint(buf, zigzag_encode_64(value.wrapping_sub(*last)));
+    *last = value;
+}
+
 /// The one-byte varint-field tag of field `FIELD`. A field number outside
 /// `1..=15` (zero is not a protobuf field; above 15 the tag takes two bytes)
 /// fails to compile.

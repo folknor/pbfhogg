@@ -45,15 +45,13 @@ pub(crate) struct EncodedBlock<'a> {
 }
 
 use crate::tunables::MAX_RETAINED_SCRATCH_CAPACITY;
-use protohoggr::{
-    encode_bytes_field, encode_packed_bool, encode_packed_int32, encode_packed_sint32,
-    encode_packed_sint64,
-};
+use protohoggr::{encode_bytes_field, encode_varint, zigzag_encode_32};
 
 use super::encode::{
     KeySet, WayRefs, collect_checked_keys, encode_relation, encode_relation_prefix,
     encode_relation_raw_bytes, encode_way, encode_way_raw_bytes,
-    encode_way_raw_bytes_with_locations, encode_way_with_locations,
+    encode_way_raw_bytes_with_locations, encode_way_with_locations, len_field_size, push_delta,
+    write_len_prefix,
 };
 use super::string_table::StringTable;
 
@@ -166,7 +164,7 @@ enum NodeRoute<M> {
     /// it always was.
     Complete(M),
     /// Dense with exactly these columns is claim-equivalent to the plain
-    /// node, so the run may go either way (`resolve_optional_run`).
+    /// node, so the run may go either way (`dense_run_is_smaller`).
     Partial(DenseColumns),
     /// Only a plain `Node` keeps what the node claims.
     Plain,
@@ -389,6 +387,229 @@ pub(super) fn member_type_value(mt: MemberType) -> i32 {
     }
 }
 
+/// The packed bodies of a single dense run, with deltas accumulated as
+/// nodes are added. `count` is independent of the byte lengths and lets the
+/// first tagged node pad the omitted tag column for earlier tagless nodes.
+#[derive(Clone)]
+struct PackedDenseNodes {
+    ids: Vec<u8>,
+    lats: Vec<u8>,
+    lons: Vec<u8>,
+    keys_vals: Vec<u8>,
+    versions: Vec<u8>,
+    timestamps: Vec<u8>,
+    changesets: Vec<u8>,
+    uids: Vec<u8>,
+    user_sids: Vec<u8>,
+    visibles: Vec<u8>,
+    count: usize,
+    last_id: i64,
+    last_lat: i64,
+    last_lon: i64,
+    last_timestamp: i64,
+    last_changeset: i64,
+    last_uid: i32,
+    last_user_sid: i32,
+}
+
+struct DenseGroupLengths {
+    info: usize,
+    dense: usize,
+    group: usize,
+    total: usize,
+}
+
+impl PackedDenseNodes {
+    fn with_capacity(prealloc: usize) -> Self {
+        Self {
+            ids: Vec::with_capacity(prealloc),
+            lats: Vec::with_capacity(prealloc),
+            lons: Vec::with_capacity(prealloc),
+            // Preserve the historical reservation for mixed tag runs.
+            keys_vals: Vec::with_capacity(prealloc.saturating_mul(2)),
+            versions: Vec::with_capacity(prealloc),
+            timestamps: Vec::with_capacity(prealloc),
+            changesets: Vec::with_capacity(prealloc),
+            uids: Vec::with_capacity(prealloc),
+            user_sids: Vec::with_capacity(prealloc),
+            visibles: Vec::with_capacity(prealloc),
+            count: 0,
+            last_id: 0,
+            last_lat: 0,
+            last_lon: 0,
+            last_timestamp: 0,
+            last_changeset: 0,
+            last_uid: 0,
+            last_user_sid: 0,
+        }
+    }
+
+    #[inline]
+    fn push_position(&mut self, id: i64, lat: i32, lon: i32) {
+        push_delta(&mut self.ids, id, &mut self.last_id);
+        push_delta(&mut self.lats, i64::from(lat), &mut self.last_lat);
+        push_delta(&mut self.lons, i64::from(lon), &mut self.last_lon);
+        self.count += 1;
+    }
+
+    #[inline]
+    fn push_tag(&mut self, preceding: usize, key: u32, value: u32) {
+        if self.keys_vals.is_empty() {
+            self.keys_vals.resize(preceding, 0);
+        }
+        encode_varint(
+            &mut self.keys_vals,
+            i64::from(key.cast_signed()).cast_unsigned(),
+        );
+        encode_varint(
+            &mut self.keys_vals,
+            i64::from(value.cast_signed()).cast_unsigned(),
+        );
+    }
+
+    #[inline]
+    fn finish_tags(&mut self) {
+        if !self.keys_vals.is_empty() {
+            self.keys_vals.push(0);
+        }
+    }
+
+    fn push_metadata(&mut self, meta: &RawMetadata) {
+        // Keep the full-metadata add path branch-free. The run's column
+        // set controls which packed columns are used when it is sealed.
+        encode_varint(&mut self.versions, i64::from(meta.version).cast_unsigned());
+        push_delta(
+            &mut self.timestamps,
+            meta.timestamp,
+            &mut self.last_timestamp,
+        );
+        push_delta(
+            &mut self.changesets,
+            meta.changeset,
+            &mut self.last_changeset,
+        );
+        encode_varint(
+            &mut self.uids,
+            u64::from(zigzag_encode_32(meta.uid.wrapping_sub(self.last_uid))),
+        );
+        self.last_uid = meta.uid;
+        encode_varint(
+            &mut self.user_sids,
+            u64::from(zigzag_encode_32(
+                meta.user_sid.wrapping_sub(self.last_user_sid),
+            )),
+        );
+        self.last_user_sid = meta.user_sid;
+        self.visibles.push(u8::from(meta.visible));
+    }
+
+    fn info_fields(&self, columns: DenseColumns) -> impl Iterator<Item = (u32, &[u8])> {
+        [
+            (columns.version(), 1, self.versions.as_slice()),
+            (columns.timestamp(), 2, self.timestamps.as_slice()),
+            (columns.changeset(), 3, self.changesets.as_slice()),
+            (columns.uid(), 4, self.uids.as_slice()),
+            (columns.user(), 5, self.user_sids.as_slice()),
+            (columns.visible(), 6, self.visibles.as_slice()),
+        ]
+        .into_iter()
+        .filter_map(|(present, field, bytes)| present.then_some((field, bytes)))
+    }
+
+    fn tail_fields(&self) -> [(u32, &[u8]); 3] {
+        [(8, &self.lats), (9, &self.lons), (10, &self.keys_vals)]
+    }
+
+    fn lengths(&self, columns: DenseColumns) -> Result<DenseGroupLengths> {
+        let overflow = || crate::error::Error::internal("dense node group length overflows usize");
+        let info = nonempty_fields_len(self.info_fields(columns).map(|(_, bytes)| bytes.len()))
+            .ok_or_else(overflow)?;
+        let dense = nonempty_fields_len(
+            [self.ids.len(), info]
+                .into_iter()
+                .chain(self.tail_fields().map(|(_, bytes)| bytes.len())),
+        )
+        .ok_or_else(overflow)?;
+        let group = len_field_size(dense).ok_or_else(overflow)?;
+        let total = len_field_size(group).ok_or_else(overflow)?;
+        Ok(DenseGroupLengths {
+            info,
+            dense,
+            group,
+            total,
+        })
+    }
+
+    /// Emit each packed column behind its known length. The same lengths
+    /// let an optional run compare its two forms before writing the group.
+    /// A width prepass over typed columns slowed the planet cat node phase
+    /// by 5-6% on plantasjen at `9ebcfa97`. Here sizing only visits the
+    /// packed fields. See reference/performance/write-pipeline.md.
+    fn encode_to(
+        &self,
+        buf: &mut Vec<u8>,
+        columns: DenseColumns,
+        lengths: &DenseGroupLengths,
+    ) -> Result<()> {
+        buf.reserve(lengths.total);
+        let start = buf.len();
+        write_len_prefix(buf, 2, lengths.group);
+        write_len_prefix(buf, 2, lengths.dense);
+        encode_bytes_field(buf, 1, &self.ids);
+        if lengths.info != 0 {
+            write_len_prefix(buf, 5, lengths.info);
+            for (field, bytes) in self.info_fields(columns) {
+                encode_bytes_field(buf, field, bytes);
+            }
+        }
+        for (field, bytes) in self.tail_fields() {
+            encode_bytes_field(buf, field, bytes);
+        }
+        if buf.len() - start != lengths.total {
+            return Err(crate::error::Error::internal(
+                "dense node group lengths do not match packed columns",
+            ));
+        }
+        Ok(())
+    }
+
+    fn buffers(&mut self) -> [&mut Vec<u8>; 10] {
+        [
+            &mut self.ids,
+            &mut self.lats,
+            &mut self.lons,
+            &mut self.keys_vals,
+            &mut self.versions,
+            &mut self.timestamps,
+            &mut self.changesets,
+            &mut self.uids,
+            &mut self.user_sids,
+            &mut self.visibles,
+        ]
+    }
+
+    fn clear(&mut self) {
+        for buf in self.buffers() {
+            buf.clear();
+        }
+        self.count = 0;
+        self.last_id = 0;
+        self.last_lat = 0;
+        self.last_lon = 0;
+        self.last_timestamp = 0;
+        self.last_changeset = 0;
+        self.last_uid = 0;
+        self.last_user_sid = 0;
+    }
+}
+
+fn nonempty_fields_len(lengths: impl IntoIterator<Item = usize>) -> Option<usize> {
+    lengths
+        .into_iter()
+        .filter(|&len| len != 0)
+        .try_fold(0usize, |sum, len| sum.checked_add(len_field_size(len)?))
+}
+
 // ---------------------------------------------------------------------------
 // BlockBuilder
 // ---------------------------------------------------------------------------
@@ -439,49 +660,21 @@ pub struct BlockBuilder {
     // Pre-serialized tagdata from the last encode_block() call.
     last_tagdata: Option<Vec<u8>>,
 
-    // Dense node accumulators
-    dense_ids: Vec<i64>,
-    dense_lats: Vec<i64>,
-    dense_lons: Vec<i64>,
-    dense_keys_vals: Vec<i32>,
-
-    // Dense node metadata accumulators
-    dense_versions: Vec<i32>,
-    dense_timestamps: Vec<i64>,
-    dense_changesets: Vec<i64>,
-    dense_uids: Vec<i32>,
-    dense_user_sids: Vec<i32>,
-    dense_visibles: Vec<bool>,
+    dense: PackedDenseNodes,
     /// The pending dense run's `DenseInfo` columns; empty when its nodes
     /// carry no metadata.
     dense_columns: DenseColumns,
     /// The pending dense run holds partial-metadata nodes that could equally
     /// be written plain (`NodeRoute::Partial`): `shadow_plain` holds their
     /// plain `Node` messages, and sealing the run keeps the smaller form
-    /// (`resolve_optional_run`). Such a run never shares a group with
+    /// (`dense_run_is_smaller`). Such a run never shares a group with
     /// nodes that must be dense, even with the same columns.
     dense_optional: bool,
     shadow_plain: Vec<u8>,
-    // The dense candidate of an optional run, encoded to be measured.
-    dense_candidate: Vec<u8>,
     // A raw plain-source node's checked tags, staged so its route can be
     // chosen after every index is checked.
     raw_tags_scratch: Vec<(u32, u32)>,
 
-    // Dense node delta state
-    last_dense_id: i64,
-    last_dense_lat: i64,
-    last_dense_lon: i64,
-    last_dense_timestamp: i64,
-    last_dense_changeset: i64,
-    last_dense_uid: i32,
-    last_dense_user_sid: i32,
-
-    // Wire-format accumulators. Ways and relations: `group_buf` holds the
-    // block's serialized messages, `elem_scratch` one element's body. Dense
-    // nodes: `group_buf` stages the DenseNodes body, `elem_scratch` one
-    // packed field or the DenseInfo body, `packed_scratch` one DenseInfo
-    // packed field (see `encode_dense_nodes_group` for why they stay).
     // Node groups already closed, in insertion order (dense runs sealed by a
     // metadata-presence change or a plain node, and plain groups), and the
     // body of the pending plain node group. At most one of `plain_group` and
@@ -490,9 +683,10 @@ pub struct BlockBuilder {
     // join when it resolves plain.
     node_groups: Vec<u8>,
     plain_group: Vec<u8>,
+    // Serialized way or relation messages and scratch for one element.
     group_buf: Vec<u8>,
     elem_scratch: Vec<u8>,
-    packed_scratch: Vec<u8>, // per-field packed content (refs in location path, DenseInfo)
+    packed_scratch: Vec<u8>, // per-field packed content (refs in location path)
     packed_vals_scratch: Vec<u8>, // tag values packed encoding (dual-buffer single-pass)
     packed_lat_scratch: Vec<u8>, // way latitudes or streamed relation member IDs
     packed_lon_scratch: Vec<u8>, // way longitudes or streamed relation member types
@@ -554,7 +748,7 @@ impl BlockBuilder {
     /// Create a new, empty block builder with the default element cap.
     ///
     /// Equivalent to `BlockBuilder::with_element_cap_prealloc(
-    /// DEFAULT_ELEMENT_CAP, DEFAULT_ELEMENT_CAP)`.
+    /// DEFAULT_ELEMENT_CAP, DEFAULT_ELEMENT_CAP.get())`.
     pub fn new() -> Self {
         Self::with_element_cap_prealloc(DEFAULT_ELEMENT_CAP, DEFAULT_ELEMENT_CAP.get())
     }
@@ -571,7 +765,7 @@ impl BlockBuilder {
     /// unbounded allocations requested by a single integer, before a byte of
     /// input had been read.
     ///
-    /// `prealloc_bound` limits the initial capacity of each element vector.
+    /// `prealloc_bound` limits the initial reservation for packed node columns.
     /// `repack` derives this budget from the input file size, so a tiny input
     /// with a huge requested cap cannot demand unbounded initial allocations.
     /// Compressed input may contain more elements than bytes; the vectors can
@@ -583,9 +777,6 @@ impl BlockBuilder {
     pub fn with_element_cap_prealloc(cap: std::num::NonZeroUsize, prealloc_bound: usize) -> Self {
         let cap = cap.get();
         let prealloc = cap.min(prealloc_bound.max(1));
-        // Preserve the historical reservation for mixed tag runs.
-        // saturating_mul guards against pathological caps near usize::MAX.
-        let kv_cap = prealloc.saturating_mul(2);
         BlockBuilder {
             string_table: StringTable::new(),
             block_type: None,
@@ -602,30 +793,11 @@ impl BlockBuilder {
             tag_key_scratch: Vec::new(),
             last_tagdata: None,
 
-            dense_ids: Vec::with_capacity(prealloc),
-            dense_lats: Vec::with_capacity(prealloc),
-            dense_lons: Vec::with_capacity(prealloc),
-            dense_keys_vals: Vec::with_capacity(kv_cap),
-
-            dense_versions: Vec::with_capacity(prealloc),
-            dense_timestamps: Vec::with_capacity(prealloc),
-            dense_changesets: Vec::with_capacity(prealloc),
-            dense_uids: Vec::with_capacity(prealloc),
-            dense_user_sids: Vec::with_capacity(prealloc),
-            dense_visibles: Vec::with_capacity(prealloc),
+            dense: PackedDenseNodes::with_capacity(prealloc),
             dense_columns: DenseColumns::default(),
             dense_optional: false,
             shadow_plain: Vec::new(),
-            dense_candidate: Vec::new(),
             raw_tags_scratch: Vec::new(),
-
-            last_dense_id: 0,
-            last_dense_lat: 0,
-            last_dense_lon: 0,
-            last_dense_timestamp: 0,
-            last_dense_changeset: 0,
-            last_dense_uid: 0,
-            last_dense_user_sid: 0,
 
             node_groups: Vec::new(),
             plain_group: Vec::new(),
@@ -975,9 +1147,10 @@ impl BlockBuilder {
         self.add_node_columns(id, decimicro_lat, decimicro_lon, tags, meta, columns);
     }
 
-    // Staging packed byte columns here instead moved planet cat --clean
-    // wall by about 3%, within noise. Profile encoding separately from
-    // compression before trying a third layout.
+    // Pack varints as nodes arrive so sealing can copy whole columns. On
+    // bygg at 254a57ae this saved 2.2-2.3% of the planet cat --clean node
+    // phase in cold-cache pairs, with much less CPU time in serialization.
+    // See reference/performance/write-pipeline.md.
     fn add_node_columns<'t>(
         &mut self,
         id: i64,
@@ -998,19 +1171,8 @@ impl BlockBuilder {
             DenseColumns::default()
         });
 
-        let preceding = self.dense_ids.len();
-        let lat = i64::from(decimicro_lat);
-        let lon = i64::from(decimicro_lon);
-
-        // Dense fields store signed deltas. Preserve their two's-complement
-        // wire values explicitly so debug and release builds encode alike.
-        self.dense_ids.push(id.wrapping_sub(self.last_dense_id));
-        self.dense_lats.push(lat.wrapping_sub(self.last_dense_lat));
-        self.dense_lons.push(lon.wrapping_sub(self.last_dense_lon));
-
-        self.last_dense_id = id;
-        self.last_dense_lat = lat;
-        self.last_dense_lon = lon;
+        let preceding = self.dense.count;
+        self.dense.push_position(id, decimicro_lat, decimicro_lon);
         self.track_coords(decimicro_lat, decimicro_lon);
 
         // Tags: interleaved [key_sid, val_sid, ...] terminated by 0
@@ -1018,9 +1180,9 @@ impl BlockBuilder {
             let key_idx = self.string_table.add(key);
             self.tag_key_indices.insert(key_idx);
             let val_idx = self.string_table.add(val);
-            self.push_dense_tag(preceding, key_idx, val_idx);
+            self.dense.push_tag(preceding, key_idx, val_idx);
         }
-        self.finish_dense_tags();
+        self.dense.finish_tags();
 
         // Metadata: `begin_dense_node` keeps every dense run homogeneous in
         // metadata presence, so a node without metadata never needs
@@ -1116,11 +1278,11 @@ impl BlockBuilder {
             let key_idx = self.string_table.add(key);
             let val_idx = self.string_table.add(val);
             self.tag_key_indices.insert(key_idx);
-            self.push_dense_tag(self.dense_ids.len(), key_idx, val_idx);
+            self.dense.push_tag(self.dense.count, key_idx, val_idx);
             protohoggr::encode_varint(&mut self.packed_scratch, u64::from(key_idx));
             protohoggr::encode_varint(&mut self.packed_vals_scratch, u64::from(val_idx));
         }
-        self.finish_dense_tags();
+        self.dense.finish_tags();
         let raw = RawPartialMetadata {
             version: meta.version,
             timestamp: meta.timestamp,
@@ -1133,30 +1295,12 @@ impl BlockBuilder {
         self.push_optional_node(id, decimicro_lat, decimicro_lon, &raw);
     }
 
-    /// A dense group can omit its tag column until its first tag. At that
-    /// point the earlier tagless slots need one delimiter each.
-    #[inline]
-    fn push_dense_tag(&mut self, preceding: usize, key: u32, value: u32) {
-        if self.dense_keys_vals.is_empty() {
-            self.dense_keys_vals.resize(preceding, 0);
-        }
-        self.dense_keys_vals.push(key.cast_signed());
-        self.dense_keys_vals.push(value.cast_signed());
-    }
-
-    #[inline]
-    fn finish_dense_tags(&mut self) {
-        if !self.dense_keys_vals.is_empty() {
-            self.dense_keys_vals.push(0);
-        }
-    }
-
     /// Start or continue an optional run with `columns`. A mandatory run, or
     /// an optional one with other columns, is sealed first; a pending plain
     /// group is left open.
     #[inline]
     fn begin_optional_node(&mut self, columns: DenseColumns) {
-        if !self.dense_ids.is_empty() && (!self.dense_optional || columns != self.dense_columns) {
+        if self.dense.count != 0 && (!self.dense_optional || columns != self.dense_columns) {
             self.seal_dense_run();
         }
         self.dense_columns = columns;
@@ -1164,7 +1308,7 @@ impl BlockBuilder {
     }
 
     /// The common tail of an optional node, whose tags are already in
-    /// `dense_keys_vals` and, packed for a plain `Node`, in `packed_scratch`
+    /// `dense.keys_vals` and, packed for a plain `Node`, in `packed_scratch`
     /// and `packed_vals_scratch`: its dense slot (absent fields as
     /// placeholders the run's columns leave unwritten) and its plain `Node`
     /// in `shadow_plain`, byte for byte what `add_plain_node` writes.
@@ -1175,15 +1319,8 @@ impl BlockBuilder {
         decimicro_lon: i32,
         meta: &RawPartialMetadata,
     ) {
-        let lat = i64::from(decimicro_lat);
-        let lon = i64::from(decimicro_lon);
-        self.dense_ids.push(id.wrapping_sub(self.last_dense_id));
-        self.dense_lats.push(lat.wrapping_sub(self.last_dense_lat));
-        self.dense_lons.push(lon.wrapping_sub(self.last_dense_lon));
-        self.last_dense_id = id;
-        self.last_dense_lat = lat;
-        self.last_dense_lon = lon;
-        self.add_dense_metadata_raw(&RawMetadata {
+        self.dense.push_position(id, decimicro_lat, decimicro_lon);
+        self.dense.push_metadata(&RawMetadata {
             version: meta.version.unwrap_or(0),
             timestamp: meta.timestamp.unwrap_or(0),
             changeset: meta.changeset.unwrap_or(0),
@@ -1263,36 +1400,17 @@ impl BlockBuilder {
         self.count += 1;
     }
 
-    #[allow(clippy::cast_possible_wrap)]
     fn add_dense_metadata(&mut self, meta: &Metadata<'_>) {
-        // Every column is accumulated whatever the run's column set (no
-        // per-node branch); `encode_dense_nodes_group` writes only the set.
-        // Version is NOT delta-encoded
-        self.dense_versions.push(meta.version);
-
-        // Timestamp - delta-encoded
-        self.dense_timestamps
-            .push(meta.timestamp.wrapping_sub(self.last_dense_timestamp));
-        self.last_dense_timestamp = meta.timestamp;
-
-        // Changeset - delta-encoded
-        self.dense_changesets
-            .push(meta.changeset.wrapping_sub(self.last_dense_changeset));
-        self.last_dense_changeset = meta.changeset;
-
-        // UID - delta-encoded
-        self.dense_uids
-            .push(meta.uid.wrapping_sub(self.last_dense_uid));
-        self.last_dense_uid = meta.uid;
-
-        // User SID - delta-encoded
-        let user_sid = self.string_table.add(meta.user) as i32;
-        self.dense_user_sids
-            .push(user_sid.wrapping_sub(self.last_dense_user_sid));
-        self.last_dense_user_sid = user_sid;
-
-        // Visible (only meaningful for history files, but we preserve it)
-        self.dense_visibles.push(meta.visible);
+        self.dense.push_metadata(&RawMetadata {
+            version: meta.version,
+            timestamp: meta.timestamp,
+            changeset: meta.changeset,
+            uid: meta.uid,
+            user_sid: self.string_table.add(meta.user).cast_signed(),
+            visible: meta.visible,
+            columns: self.dense_columns,
+            zero_timestamp_claim: false,
+        });
     }
 
     /// Prepare for one more dense node whose metadata carries `columns`
@@ -1313,7 +1431,7 @@ impl BlockBuilder {
         if !self.plain_group.is_empty() {
             self.flush_plain_group();
         }
-        if columns != self.dense_columns && !self.dense_ids.is_empty() {
+        if columns != self.dense_columns && self.dense.count != 0 {
             self.seal_dense_run();
         }
         // Set after the seal, which clears the run's state.
@@ -2034,15 +2152,8 @@ impl BlockBuilder {
         self.block_type = Some(BlockType::DenseNodes);
         self.begin_dense_node(metadata.map_or_else(DenseColumns::default, |m| m.columns));
 
-        let preceding = self.dense_ids.len();
-        let lat = i64::from(decimicro_lat);
-        let lon = i64::from(decimicro_lon);
-        self.dense_ids.push(id.wrapping_sub(self.last_dense_id));
-        self.dense_lats.push(lat.wrapping_sub(self.last_dense_lat));
-        self.dense_lons.push(lon.wrapping_sub(self.last_dense_lon));
-        self.last_dense_id = id;
-        self.last_dense_lat = lat;
-        self.last_dense_lon = lon;
+        let preceding = self.dense.count;
+        self.dense.push_position(id, decimicro_lat, decimicro_lon);
         self.track_coords(decimicro_lat, decimicro_lon);
 
         for (key_sid, val_sid) in raw_tags {
@@ -2062,12 +2173,12 @@ impl BlockBuilder {
             self.tag_key_indices.insert(key_sid);
             // Both are below a table length, which a block's byte limit
             // keeps far below `i32::MAX`.
-            self.push_dense_tag(preceding, key_sid, val_sid);
+            self.dense.push_tag(preceding, key_sid, val_sid);
         }
-        self.finish_dense_tags();
+        self.dense.finish_tags();
 
         if let Some(meta) = metadata {
-            self.add_dense_metadata_raw(meta);
+            self.dense.push_metadata(meta);
         }
 
         self.track_id(id);
@@ -2317,11 +2428,11 @@ impl BlockBuilder {
             self.tag_key_indices.insert(key_sid);
             // Below a table length, which a block's byte limit keeps far
             // below `i32::MAX`.
-            self.push_dense_tag(self.dense_ids.len(), key_sid, val_sid);
+            self.dense.push_tag(self.dense.count, key_sid, val_sid);
             protohoggr::encode_varint(&mut self.packed_scratch, u64::from(key_sid));
             protohoggr::encode_varint(&mut self.packed_vals_scratch, u64::from(val_sid));
         }
-        self.finish_dense_tags();
+        self.dense.finish_tags();
         self.push_optional_node(id, decimicro_lat, decimicro_lon, meta);
     }
 
@@ -2549,26 +2660,6 @@ impl BlockBuilder {
         Ok(())
     }
 
-    #[allow(clippy::cast_possible_wrap)]
-    fn add_dense_metadata_raw(&mut self, meta: &RawMetadata) {
-        self.dense_versions.push(meta.version);
-        // Raw signed metadata uses the same wrapping wire-delta convention as
-        // values decoded and re-encoded through `add_dense_metadata`.
-        self.dense_timestamps
-            .push(meta.timestamp.wrapping_sub(self.last_dense_timestamp));
-        self.last_dense_timestamp = meta.timestamp;
-        self.dense_changesets
-            .push(meta.changeset.wrapping_sub(self.last_dense_changeset));
-        self.last_dense_changeset = meta.changeset;
-        self.dense_uids
-            .push(meta.uid.wrapping_sub(self.last_dense_uid));
-        self.last_dense_uid = meta.uid;
-        self.dense_user_sids
-            .push(meta.user_sid.wrapping_sub(self.last_dense_user_sid));
-        self.last_dense_user_sid = meta.user_sid;
-        self.dense_visibles.push(meta.visible);
-    }
-
     /// Encode the current block into `encode_buf` and reset block state.
     ///
     /// Returns `None` if the block is empty (nothing to encode).
@@ -2654,8 +2745,10 @@ impl BlockBuilder {
                 if !self.plain_group.is_empty() {
                     encode_bytes_field(&mut self.encode_buf, 2, &self.plain_group);
                 }
-                if !self.dense_ids.is_empty() {
-                    self.encode_dense_nodes_group()?;
+                if self.dense.count != 0 {
+                    let lengths = self.dense.lengths(self.dense_columns)?;
+                    self.dense
+                        .encode_to(&mut self.encode_buf, self.dense_columns, &lengths)?;
                 }
             }
             BlockType::Ways | BlockType::Relations => {
@@ -2785,142 +2878,6 @@ impl BlockBuilder {
         Ok(Some(used))
     }
 
-    /// Encode DenseNodes to wire format and append it to `encode_buf`.
-    ///
-    /// Encodes PrimitiveGroup (field 2 of PrimitiveBlock) containing
-    /// DenseNodes (field 2 of PrimitiveGroup) with all packed fields. Each
-    /// packed field is staged in a scratch buffer to learn its length, the
-    /// DenseInfo submessage in `elem_scratch`, and the DenseNodes body in
-    /// `group_buf`, which is copied once into `encode_buf` behind both
-    /// prefixes.
-    ///
-    /// The staging is deliberate. Writing everything straight into
-    /// `encode_buf` behind lengths measured first (a varint-width pass over
-    /// every dense vector, then one direct write) was built on 2026-11-05,
-    /// verified byte-identical, and measured slower: on planet `cat --clean`
-    /// (host plantasjen, against `9ebcfa97`) the node phase took 5-6 %
-    /// longer in both interleaved pairs while peak RSS fell only 25-40 MB.
-    /// Computing a width per value costs more than bulk-copying the
-    /// already-encoded bytes. The later packed-column trial was within
-    /// noise. Callers using `lend_encoded` already compress directly from
-    /// this buffer. See reference/performance/write-pipeline.md.
-    ///
-    /// DenseNodes fields:
-    ///   id (sint64 packed, field 1), denseinfo (submessage, field 5),
-    ///   lat (sint64 packed, field 8), lon (sint64 packed, field 9),
-    ///   keys_vals (int32 packed, field 10).
-    ///
-    /// DenseInfo fields:
-    ///   version (int32 packed, field 1), timestamp (sint64 packed, field 2),
-    ///   changeset (sint64 packed, field 3), uid (sint32 packed, field 4),
-    ///   user_sid (sint32 packed, field 5), visible (bool packed, field 6).
-    fn encode_dense_nodes_group(&mut self) -> Result<()> {
-        // Build the DenseNodes body into group_buf (reused scratch)
-        self.group_buf.clear();
-
-        // DenseNodes field 1: id (packed sint64)
-        encode_packed_sint64(
-            &mut self.group_buf,
-            &mut self.elem_scratch,
-            1,
-            &self.dense_ids,
-        );
-
-        // DenseNodes field 5: denseinfo (submessage)
-        let columns = self.dense_columns;
-        if !columns.is_empty() {
-            // Build DenseInfo into elem_scratch, the run's columns only.
-            self.elem_scratch.clear();
-            self.packed_scratch.clear();
-
-            // DenseInfo field 1: version (packed int32)
-            if columns.version() {
-                encode_packed_int32(
-                    &mut self.elem_scratch,
-                    &mut self.packed_scratch,
-                    1,
-                    &self.dense_versions,
-                );
-            }
-            // DenseInfo field 2: timestamp (packed sint64)
-            if columns.timestamp() {
-                encode_packed_sint64(
-                    &mut self.elem_scratch,
-                    &mut self.packed_scratch,
-                    2,
-                    &self.dense_timestamps,
-                );
-            }
-            // DenseInfo field 3: changeset (packed sint64)
-            if columns.changeset() {
-                encode_packed_sint64(
-                    &mut self.elem_scratch,
-                    &mut self.packed_scratch,
-                    3,
-                    &self.dense_changesets,
-                );
-            }
-            // DenseInfo field 4: uid (packed sint32)
-            if columns.uid() {
-                encode_packed_sint32(
-                    &mut self.elem_scratch,
-                    &mut self.packed_scratch,
-                    4,
-                    &self.dense_uids,
-                );
-            }
-            // DenseInfo field 5: user_sid (packed sint32)
-            if columns.user() {
-                encode_packed_sint32(
-                    &mut self.elem_scratch,
-                    &mut self.packed_scratch,
-                    5,
-                    &self.dense_user_sids,
-                );
-            }
-            // DenseInfo field 6: visible (packed bool)
-            if columns.visible() {
-                encode_packed_bool(&mut self.elem_scratch, 6, &self.dense_visibles);
-            }
-
-            encode_bytes_field(&mut self.group_buf, 5, &self.elem_scratch);
-        }
-
-        // DenseNodes field 8: lat (packed sint64)
-        encode_packed_sint64(
-            &mut self.group_buf,
-            &mut self.elem_scratch,
-            8,
-            &self.dense_lats,
-        );
-        // DenseNodes field 9: lon (packed sint64)
-        encode_packed_sint64(
-            &mut self.group_buf,
-            &mut self.elem_scratch,
-            9,
-            &self.dense_lons,
-        );
-        // DenseNodes field 10: keys_vals (packed int32). The same encoding
-        // supplies the optional run's size comparison, including wrappers.
-        if !self.dense_keys_vals.is_empty() {
-            encode_packed_int32(
-                &mut self.group_buf,
-                &mut self.elem_scratch,
-                10,
-                &self.dense_keys_vals,
-            );
-        }
-
-        // Write PrimitiveBlock field 2 (PrimitiveGroup) holding PrimitiveGroup
-        // field 2 (DenseNodes, the body in group_buf). Both lengths follow
-        // from the body's, so the body is copied once, straight behind the
-        // two prefixes, instead of being wrapped in a scratch buffer first.
-        // Both fields are written whatever the body's length; a dense block
-        // holds at least one node, so the body is never empty and the output
-        // is what the skip-if-empty wrapper this replaced wrote too.
-        append_dense_group(&mut self.encode_buf, &self.group_buf)
-    }
-
     fn reset(&mut self) {
         self.block_type = None;
         self.count = 0;
@@ -2931,16 +2888,7 @@ impl BlockBuilder {
         self.min_lon = i32::MAX;
         self.max_lon = i32::MIN;
         self.tag_key_indices.clear();
-        self.dense_columns = DenseColumns::default();
         self.seeded = None;
-
-        self.last_dense_id = 0;
-        self.last_dense_lat = 0;
-        self.last_dense_lon = 0;
-        self.last_dense_timestamp = 0;
-        self.last_dense_changeset = 0;
-        self.last_dense_uid = 0;
-        self.last_dense_user_sid = 0;
 
         // Clear wire-format accumulators for ways/relations.
         self.group_buf.clear();
@@ -2958,24 +2906,7 @@ impl BlockBuilder {
         self.dense_columns = DenseColumns::default();
         self.dense_optional = false;
         self.shadow_plain.clear();
-        self.last_dense_id = 0;
-        self.last_dense_lat = 0;
-        self.last_dense_lon = 0;
-        self.last_dense_timestamp = 0;
-        self.last_dense_changeset = 0;
-        self.last_dense_uid = 0;
-        self.last_dense_user_sid = 0;
-        // Clear dense Vecs (encode_dense_nodes_group reads without consuming).
-        self.dense_ids.clear();
-        self.dense_lats.clear();
-        self.dense_lons.clear();
-        self.dense_keys_vals.clear();
-        self.dense_versions.clear();
-        self.dense_timestamps.clear();
-        self.dense_changesets.clear();
-        self.dense_uids.clear();
-        self.dense_user_sids.clear();
-        self.dense_visibles.clear();
+        self.dense.clear();
     }
 
     // Close the pending dense run into `node_groups` and reset its delta
@@ -2983,20 +2914,26 @@ impl BlockBuilder {
     // node and on a metadata-presence change (`begin_dense_node`).
     #[cold]
     fn seal_dense_run(&mut self) {
-        if self.dense_ids.is_empty() {
+        if self.dense.count == 0 {
             return;
         }
-        if self.dense_optional {
-            self.resolve_optional_run();
-        } else {
-            std::mem::swap(&mut self.encode_buf, &mut self.node_groups);
-            let result = self.encode_dense_nodes_group();
-            std::mem::swap(&mut self.encode_buf, &mut self.node_groups);
-            if let Err(err) = result {
-                self.poison(err.to_string());
-            }
+        if let Err(err) = self.write_sealed_dense_run() {
+            self.poison(err.to_string());
         }
         self.clear_dense_run();
+    }
+
+    fn write_sealed_dense_run(&mut self) -> Result<()> {
+        let lengths = self.dense.lengths(self.dense_columns)?;
+        if self.dense_optional {
+            if !self.dense_run_is_smaller(lengths.total)? {
+                self.plain_group.extend_from_slice(&self.shadow_plain);
+                return Ok(());
+            }
+            self.flush_plain_group();
+        }
+        self.dense
+            .encode_to(&mut self.node_groups, self.dense_columns, &lengths)
     }
 
     /// Close an optional run in the smaller of its two forms: the dense
@@ -3007,41 +2944,22 @@ impl BlockBuilder {
     /// included; a tie goes plain. The choice is local: a later plain node
     /// that would have joined the plain form opens a new group after a
     /// dense one, which this does not foresee.
-    #[cold]
-    fn resolve_optional_run(&mut self) {
-        let mut candidate = std::mem::take(&mut self.dense_candidate);
-        candidate.clear();
-        std::mem::swap(&mut self.encode_buf, &mut candidate);
-        let result = self.encode_dense_nodes_group();
-        std::mem::swap(&mut self.encode_buf, &mut candidate);
-        if let Err(err) = result {
-            self.poison(err.to_string());
-            self.dense_candidate = candidate;
-            return;
-        }
-        let len = super::encode::len_field_size;
+    fn dense_run_is_smaller(&self, dense_len: usize) -> Result<bool> {
         let pending = if self.plain_group.is_empty() {
             Some(0)
         } else {
-            len(self.plain_group.len())
+            len_field_size(self.plain_group.len())
         };
-        let dense = pending.and_then(|p| p.checked_add(candidate.len()));
+        let dense = pending.and_then(|p| p.checked_add(dense_len));
         let plain = self
             .plain_group
             .len()
             .checked_add(self.shadow_plain.len())
-            .and_then(len);
-        match (dense, plain) {
-            (Some(dense), Some(plain)) if dense < plain => {
-                if !self.plain_group.is_empty() {
-                    self.flush_plain_group();
-                }
-                self.node_groups.extend_from_slice(&candidate);
-            }
-            (_, Some(_)) => self.plain_group.extend_from_slice(&self.shadow_plain),
-            (_, None) => self.poison("plain node group length overflows usize".to_owned()),
-        }
-        self.dense_candidate = candidate;
+            .and_then(len_field_size)
+            .ok_or_else(|| {
+                crate::error::Error::internal("plain node group length overflows usize")
+            })?;
+        Ok(dense.is_some_and(|dense| dense < plain))
     }
 
     /// Drop every retained buffer that one block grew past the retention
@@ -3050,7 +2968,7 @@ impl BlockBuilder {
     /// for a whole run - holds a fixed bound per buffer rather than the
     /// union of every outlier it ever met. A released buffer regrows only if
     /// a later block needs it. Normal blocks never trip it: at the default
-    /// cap the dense vectors are 8 to 64 KB each.
+    /// cap the packed dense columns are typically much smaller than the limit.
     ///
     /// Runs inside [`reset`](Self::reset), so it excludes the two buffers
     /// that still hold the block just encoded: `encode_buf` (released at the
@@ -3062,20 +2980,12 @@ impl BlockBuilder {
                 drop(std::mem::take(v));
             }
         }
-        release(&mut self.dense_ids);
-        release(&mut self.dense_lats);
-        release(&mut self.dense_lons);
-        release(&mut self.dense_keys_vals);
-        release(&mut self.dense_versions);
-        release(&mut self.dense_timestamps);
-        release(&mut self.dense_changesets);
-        release(&mut self.dense_uids);
-        release(&mut self.dense_user_sids);
-        release(&mut self.dense_visibles);
+        for buf in self.dense.buffers() {
+            release(buf);
+        }
         release(&mut self.node_groups);
         release(&mut self.plain_group);
         release(&mut self.shadow_plain);
-        release(&mut self.dense_candidate);
         release(&mut self.raw_tags_scratch);
         release(&mut self.group_buf);
         release(&mut self.elem_scratch);
@@ -3125,8 +3035,7 @@ fn append_dense_group(output: &mut Vec<u8>, dense: &[u8]) -> Result<()> {
     let group_len = super::encode::len_field_size(dense.len()).ok_or_else(overflow)?;
     output.reserve(super::encode::len_field_size(group_len).ok_or_else(overflow)?);
     for len in [group_len, dense.len()] {
-        protohoggr::encode_tag(output, 2, protohoggr::WIRE_LEN);
-        protohoggr::encode_varint(output, len as u64);
+        write_len_prefix(output, 2, len);
     }
     output.extend_from_slice(dense);
     Ok(())
@@ -4970,13 +4879,21 @@ mod tests {
         );
     }
 
+    fn packed_sint64(bytes: &[u8]) -> Vec<i64> {
+        crate::read::wire::PackedSint64Iter::new(bytes).collect()
+    }
+
+    fn packed_sint32(bytes: &[u8]) -> Vec<i32> {
+        crate::read::wire::PackedSint32Iter::new(bytes).collect()
+    }
+
     #[test]
     fn dense_node_id_deltas_wrap_at_signed_boundaries() {
         let mut bb = BlockBuilder::new();
         bb.add_node(-1, 0, 0, [], None);
         bb.add_node(i64::MAX, 0, 0, [], None);
 
-        assert_eq!(bb.dense_ids, [-1, i64::MIN]);
+        assert_eq!(packed_sint64(&bb.dense.ids), [-1, i64::MIN]);
         assert!(bb.take().unwrap().is_some());
     }
 
@@ -5002,9 +4919,9 @@ mod tests {
         bb.add_node(1, 0, 0, [], Some(&first));
         bb.add_node(2, 0, 0, [], Some(&next));
 
-        assert_eq!(bb.dense_timestamps, [i64::MAX, i64::MIN]);
-        assert_eq!(bb.dense_changesets, [i64::MAX, i64::MIN]);
-        assert_eq!(bb.dense_uids, [i32::MAX, i32::MIN]);
+        assert_eq!(packed_sint64(&bb.dense.timestamps), [i64::MAX, i64::MIN]);
+        assert_eq!(packed_sint64(&bb.dense.changesets), [i64::MAX, i64::MIN]);
+        assert_eq!(packed_sint32(&bb.dense.uids), [i32::MAX, i32::MIN]);
         assert!(bb.take().unwrap().is_some());
     }
 
@@ -5031,13 +4948,13 @@ mod tests {
             columns: crate::DenseColumns::ALL,
             zero_timestamp_claim: false,
         };
-        bb.add_dense_metadata_raw(&first);
-        bb.add_dense_metadata_raw(&next);
+        bb.dense.push_metadata(&first);
+        bb.dense.push_metadata(&next);
 
-        assert_eq!(bb.dense_timestamps, [i64::MAX, i64::MIN]);
-        assert_eq!(bb.dense_changesets, [i64::MAX, i64::MIN]);
-        assert_eq!(bb.dense_uids, [i32::MAX, i32::MIN]);
-        assert_eq!(bb.dense_user_sids, [i32::MAX, i32::MIN]);
+        assert_eq!(packed_sint64(&bb.dense.timestamps), [i64::MAX, i64::MIN]);
+        assert_eq!(packed_sint64(&bb.dense.changesets), [i64::MAX, i64::MIN]);
+        assert_eq!(packed_sint32(&bb.dense.uids), [i32::MAX, i32::MIN]);
+        assert_eq!(packed_sint32(&bb.dense.user_sids), [i32::MAX, i32::MIN]);
     }
 
     /// A metadata-less node after signed-minimum metadata seals the run, so
@@ -5057,7 +4974,7 @@ mod tests {
         bb.add_node(2, 0, 0, [], None);
 
         assert!(
-            bb.dense_timestamps.is_empty(),
+            bb.dense.timestamps.is_empty(),
             "the second run has no DenseInfo"
         );
         let block = PrimitiveBlock::from_vec(bb.take().unwrap().unwrap().to_vec()).unwrap();

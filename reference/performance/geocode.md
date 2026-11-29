@@ -1,45 +1,56 @@
 # Geocode
 
-## Cell ID prefix directory trial (bygg, 2026-11-29, against `386431a6`)
+## Cell ID prefix directory (bygg, 2026-11-29, against `9550e5f1`)
 
-Indexed Germany, bbox `5.9,47.3,15.0,55.0`, 100,000 points, seed 1, and
-three timed rounds after one warm-up. A is HEAD. B adds a reader-only
-directory over the validated fine and coarse cell IDs. Each exact lookup
-searches the contiguous range with the same ID prefix, up to 19 high bits.
-The query visits the same cells and reads the same records in the same
-order, including repeated raw candidates and dangling entries.
+`geocode-query` on indexed Germany (`a5499f39`), bbox
+`5.9,47.3,15.0,55.0`, 100,000 points, seed 1, and three timed rounds
+after one warm-up. A uses `--commit HEAD`.
+B applies the reader-only prefix directory to the same commit. The cells
+ran in A1, B1, A2, B2, A3, B3, A4, B4 order, each with `--iterations 1`.
+The index was rebuilt before each measured child.
 
-| Arm and run | Best us/query | Timed rounds | Open | Measured child |
+| Arm and run | Rounds (us/query) | Best (us/query) | Timed rounds | Open | Measured child |
+|---|---:|---:|---:|---:|---:|
+| A1 `028e6f6a` | 13.52, 13.44, 13.48 | 13.44 | 4.044 s | 917 ms | 6.325 s |
+| B1 `4ef3aef0` | 13.14, 13.33, 13.18 | 13.14 | 3.964 s | 948 ms | 6.251 s |
+| A2 `89895070` | 13.51, 13.48, 13.49 | 13.48 | 4.048 s | 929 ms | 6.346 s |
+| B2 `8f148c30` | 13.11, 13.11, 13.26 | 13.11 | 3.947 s | 959 ms | 6.243 s |
+| A3 `011a7815` | 13.79, 13.85, 13.77 | 13.77 | 4.140 s | 935 ms | 6.475 s |
+| B3 `0aec94fd` | 13.53, 13.59, 13.37 | 13.37 | 4.048 s | 976 ms | 6.393 s |
+| A4 `73b7c1ae` | 13.54, 13.49, 13.38 | 13.38 | 4.040 s | 921 ms | 6.342 s |
+| B4 `424b6def` | 13.24, 13.27, 13.23 | 13.23 | 3.973 s | 958 ms | 6.274 s |
+
+Median best-round latency fell from 13.46 to 13.19 us/query (2.0%).
+The patch won all 12 corresponding rounds. The three-round totals fell
+by 67 to 101 ms per pair. Index open took 30 to 41 ms longer and the
+measured child still saved 68 to 103 ms per pair. Sampled peak anonymous
+memory during the timed rounds rose by 16 to 20 KiB.
+
+| Hotpath arm and run | `Reader::query` | `search_level` | `search_admin_ranked` | Best (us/query) |
 |---|---:|---:|---:|---:|
-| A1 `ae4f8705` | 13.42 | 4.030 s | 946 ms | 6.367 s |
-| B1 `50aaed83` | 13.21 | 4.037 s | 937 ms | 6.328 s |
-| A2 `92a81162` | 13.49 | 4.067 s | 924 ms | 6.346 s |
-| B2 `87cf9baf` | 13.21 | 3.972 s | 945 ms | 6.257 s |
+| A `329046e6` | 5.47 s | 2.94 s | 2.37 s | 13.61 |
+| B `1be444b5` | 5.38 s | 2.84 s | 2.38 s | 13.42 |
 
-The initial B1 attempt (`f36fae61`) stopped at Brokkr's cargo launch
-probe before measurement. The retry completed. Best latency fell by
-1.6% and 2.1%, below the 3% keep threshold. The first pair's total
-timed rounds were flat and the second pair's fell by 2.3%.
-The second pair's timed rounds used one core, with zero sampled device
-reads and anonymous peaks of 1,844 KiB and 1,864 KiB.
+Both profiles cover 400,000 queries and 779,308 level searches. The
+level search saved about 100 ms (3.4%, or 0.25 us/query) with essentially
+flat admin time. The sidecars show about one user core, zero query-process
+disk reads and writes, and zero major faults in every timed cell. Host
+background writes were lower in B for the unprofiled pairs and higher
+in B for the profiled pair, where the speedup persisted. The host,
+kernel and performance governor matched across the cells.
 
-| Hotpath arm and run | `Reader::query` | `search_level` | `search_admin_ranked` | Best us/query |
-|---|---:|---:|---:|---:|
-| A `74de58d3` | 5.50 s | 2.96 s | 2.38 s | 13.62 |
-| B `77b19f1e` | 5.47 s | 2.87 s | 2.42 s | 13.70 |
+Verdict: keep. The directory is built over the validated fine and coarse
+cell tables at open and reuses binary search on a bounded record range.
+The cell visit order, candidate handling and index format are preserved.
+The focused lookup parity test covers empty and singleton tables, populated
+prefixes and gaps. The cold-query and page-local candidate layout work
+remains open.
 
-The profiles cover 400,000 queries and 779,308 level searches in each arm.
-The level search saved about 0.23 us per query. The profile measures the
-whole level search, which also pays for cell geometry and candidate
-evaluation. Close the prefix directory trial and retain the full-table
-lookup. This workload prices warm queries. Cold locality and page-local
-candidate layout remain open.
-
-The trial passed Tier 1 and the indexed Denmark geocode verifier's 1,727
-oracle queries. The verifier copied its executable into the run directory,
-so the default Brokkr peer launcher lost access to its adjacent plan.
-A retry through Brokkr passed with `--pbfhogg` pointing to the CLI artifact
-captured by the original run.
+`brokkr check` passed (18,369 tests). The indexed Denmark geocode verifier
+passed all 1,727 oracle queries (run `1795957241-210-f06dee511fc0ef51`)
+with `--pbfhogg` set to the Brokkr-built CLI artifact. The default launcher
+failed before measurement because the verifier's copy lost its adjacent
+launch plan.
 
 ## Query walks and the way store (bygg, 2026-11-29, `29ff24a1`)
 
@@ -285,6 +296,46 @@ ceiling on the benefit of splitting the pool into a node base and a way
 overlay. The probes were removed.
 
 ## History
+
+### Cell ID prefix directory trial (bygg, 2026-11-29, against `386431a6`)
+
+Indexed Germany, bbox `5.9,47.3,15.0,55.0`, 100,000 points, seed 1, and
+three timed rounds after one warm-up. A is HEAD. B adds a reader-only
+directory over the validated fine and coarse cell IDs. Each exact lookup
+searches the contiguous range with the same ID prefix, up to 19 high bits.
+The query visits the same cells and reads the same records in the same
+order, including repeated raw candidates and dangling entries.
+
+| Arm and run | Best us/query | Timed rounds | Open | Measured child |
+|---|---:|---:|---:|---:|
+| A1 `ae4f8705` | 13.42 | 4.030 s | 946 ms | 6.367 s |
+| B1 `50aaed83` | 13.21 | 4.037 s | 937 ms | 6.328 s |
+| A2 `92a81162` | 13.49 | 4.067 s | 924 ms | 6.346 s |
+| B2 `87cf9baf` | 13.21 | 3.972 s | 945 ms | 6.257 s |
+
+The initial B1 attempt (`f36fae61`) stopped at Brokkr's cargo launch
+probe before measurement. The retry completed. Best latency fell by
+1.6% and 2.1%, below the 3% keep threshold. The first pair's total
+timed rounds were flat and the second pair's fell by 2.3%.
+The second pair's timed rounds used one core, with zero sampled device
+reads and anonymous peaks of 1,844 KiB and 1,864 KiB.
+
+| Hotpath arm and run | `Reader::query` | `search_level` | `search_admin_ranked` | Best us/query |
+|---|---:|---:|---:|---:|
+| A `74de58d3` | 5.50 s | 2.96 s | 2.38 s | 13.62 |
+| B `77b19f1e` | 5.47 s | 2.87 s | 2.42 s | 13.70 |
+
+The profiles cover 400,000 queries and 779,308 level searches in each arm.
+The level search saved about 0.23 us per query. The profile measures the
+whole level search, which also pays for cell geometry and candidate
+evaluation. The trial was shelved under the old 3% threshold. The later
+retest above supersedes that verdict.
+
+The trial passed Tier 1 and the indexed Denmark geocode verifier's 1,727
+oracle queries. The verifier copied its executable into the run directory,
+so the default Brokkr peer launcher lost access to its adjacent plan.
+A retry through Brokkr passed with `--pbfhogg` pointing to the CLI artifact
+captured by the original run.
 
 ### Pass 2 consumer record batches (bygg, 2026-11-28, working tree on `ebffbee6`)
 

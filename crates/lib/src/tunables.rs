@@ -1633,6 +1633,11 @@ pub(crate) const GEOCODE_MAX_RADIUS_CELL_WIDTHS: f64 = 32.0;
 /// emptiness more sharply but cover the radius less often.
 pub(crate) const GEOCODE_PRESENCE_CELL_RADII: f64 = 2.0;
 
+/// Maximum high bits of a cell ID used to narrow the reader's binary search.
+/// Nineteen bits cover the face and eight S2 levels. Small tables use fewer
+/// bits so the number of prefix slots stays proportional to the record count.
+pub(crate) const GEOCODE_CELL_PREFIX_BITS: u32 = 19;
+
 /// Cells a geocode query's search of one level keeps inline before its walk
 /// spills to the heap. A default radius reaches a few dozen cells at most,
 /// rejected border cells included, so the ordinary query allocates nothing.

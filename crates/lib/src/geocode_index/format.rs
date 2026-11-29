@@ -972,6 +972,14 @@ impl<'a, T: Record> Table<'a, T> {
         self.len() == 0
     }
 
+    /// A range of whole records within this table.
+    #[inline]
+    pub(crate) fn subtable(&self, range: std::ops::Range<usize>) -> Option<Self> {
+        let start = range.start.checked_mul(T::SIZE)?;
+        let end = range.end.checked_mul(T::SIZE)?;
+        self.bytes.get(start..end).map(Self::new)
+    }
+
     /// Record `index`, or `None` past the end.
     #[inline]
     pub fn get(&self, index: usize) -> Option<T> {

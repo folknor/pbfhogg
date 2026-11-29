@@ -22,7 +22,8 @@ use super::format::{
 use crate::coord_fmt::e7_to_deg;
 use crate::geo;
 use crate::tunables::{
-    GEOCODE_CELL_BOUND_SLACK_RAD, GEOCODE_PRESENCE_CELL_RADII, GEOCODE_WALK_INLINE_CELLS,
+    GEOCODE_CELL_BOUND_SLACK_RAD, GEOCODE_CELL_PREFIX_BITS, GEOCODE_PRESENCE_CELL_RADII,
+    GEOCODE_WALK_INLINE_CELLS,
 };
 
 // ---------------------------------------------------------------------------
@@ -410,8 +411,7 @@ impl<'a> Candidates<'a> {
 
 /// A memory-mapped reverse geocoding index reader.
 ///
-/// `Send + Sync` - all fields are `Mmap` (which is `Send + Sync`), typed
-/// wrappers of one, plain values, or (under `test-hooks`) an atomic counter.
+/// `Send + Sync` - the mappings and lookup tables are immutable after open.
 pub struct Reader {
     /// Admin point-in-polygon tests run by this reader since it was opened
     /// or last reset. Per reader, so a test observes only its own queries.
@@ -430,11 +430,11 @@ pub struct Reader {
     /// from any skip the coarse search for them.
     coarse_interp_cells: Vec<u64>,
 
-    geo_cells: Records<GeoCell>,
+    geo_cells: GeoCells,
     street_entries: Lists<SegmentRef>,
     addr_entries: Lists<AddrEntry>,
     interp_entries: Lists<SegmentRef>,
-    coarse_geo_cells: Records<GeoCell>,
+    coarse_geo_cells: GeoCells,
     coarse_street_entries: Lists<SegmentRef>,
     coarse_addr_entries: Lists<AddrEntry>,
     coarse_interp_entries: Lists<SegmentRef>,
@@ -449,6 +449,62 @@ pub struct Reader {
     admin_polygons: Records<AdminPolygon>,
     admin_vertices: Records<NodeCoord>,
     strings: Mmap,
+}
+
+struct GeoCells {
+    records: Records<GeoCell>,
+    prefix_shift: u32,
+    first_prefix: usize,
+    /// The first record at or after each prefix, plus a terminal offset.
+    prefix_starts: Vec<usize>,
+}
+
+impl GeoCells {
+    fn new(records: Records<GeoCell>) -> Self {
+        Self {
+            records,
+            prefix_shift: 0,
+            first_prefix: 0,
+            prefix_starts: Vec::new(),
+        }
+    }
+
+    /// Called after validation has established strictly increasing cell IDs.
+    /// Every prefix is one contiguous range in that order. Skipped prefixes
+    /// share the next populated prefix's start and give an empty range.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the shifted prefix uses at most GEOCODE_CELL_PREFIX_BITS (19) bits"
+    )]
+    fn index_prefixes(&mut self) {
+        let cells = self.records.table();
+        let bits = cells.len().max(2).ilog2().min(GEOCODE_CELL_PREFIX_BITS);
+        self.prefix_shift = u64::BITS - bits;
+        self.first_prefix = cells
+            .get(0)
+            .map_or(0, |cell| (cell.cell_id >> self.prefix_shift) as usize);
+        for (index, cell) in cells.iter().enumerate() {
+            let prefix = (cell.cell_id >> self.prefix_shift) as usize - self.first_prefix;
+            if prefix >= self.prefix_starts.len() {
+                self.prefix_starts.resize(prefix + 1, index);
+            }
+        }
+        self.prefix_starts.push(cells.len());
+    }
+
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the shifted prefix uses at most GEOCODE_CELL_PREFIX_BITS (19) bits after open"
+    )]
+    fn find(&self, id: u64) -> Option<GeoCell> {
+        let prefix = ((id >> self.prefix_shift) as usize).checked_sub(self.first_prefix)?;
+        let &[start, end] = self.prefix_starts.get(prefix..)?.first_chunk()?;
+        self.records
+            .table()
+            .subtable(start..end)?
+            .find_by_key(id, |cell| cell.cell_id)
+    }
 }
 
 /// A mapped file of length-prefixed lists of `T`, one per cell. (Files that
@@ -572,9 +628,10 @@ impl Reader {
     /// so this validation is also part of build time. There is no unvalidated open: a caller that
     /// reopens an index it has just built or checksummed pays this pass again
     /// (a content checksum would not avoid it, since verifying one reads every
-    /// byte). Open also keeps in memory the IDs of the coarse cells that list
-    /// interpolation segments, eight bytes each, so a query can tell where
-    /// there are none near it.
+    /// byte). Open builds in-memory prefix directories over the fine and
+    /// coarse cell IDs to narrow exact cell lookups. It also keeps the IDs of
+    /// the coarse cells that list interpolation segments, eight bytes each,
+    /// so a query can tell where there are none near it.
     ///
     /// # One build per open
     ///
@@ -684,11 +741,11 @@ impl Reader {
             presence_level,
             coarse_interp_cells: Vec::new(),
             header,
-            geo_cells: dir.records(format::FILE_GEO_CELLS)?,
+            geo_cells: GeoCells::new(dir.records(format::FILE_GEO_CELLS)?),
             street_entries: dir.lists(format::FILE_STREET_ENTRIES)?,
             addr_entries: dir.lists(format::FILE_ADDR_ENTRIES)?,
             interp_entries: dir.lists(format::FILE_INTERP_ENTRIES)?,
-            coarse_geo_cells: dir.records(format::FILE_COARSE_GEO_CELLS)?,
+            coarse_geo_cells: GeoCells::new(dir.records(format::FILE_COARSE_GEO_CELLS)?),
             coarse_street_entries: dir.lists(format::FILE_COARSE_STREET_ENTRIES)?,
             coarse_addr_entries: dir.lists(format::FILE_COARSE_ADDR_ENTRIES)?,
             coarse_interp_entries: dir.lists(format::FILE_COARSE_INTERP_ENTRIES)?,
@@ -708,8 +765,11 @@ impl Reader {
 
     fn finish_open(mut self) -> Result<Self> {
         self.validate_structure(false)?;
+        self.geo_cells.index_prefixes();
+        self.coarse_geo_cells.index_prefixes();
         self.coarse_interp_cells = self
             .coarse_geo_cells
+            .records
             .table()
             .iter()
             .filter(|cell| cell.interp_offset != format::NO_DATA_U64)
@@ -754,13 +814,13 @@ impl Reader {
         }
         exact(
             format::FILE_GEO_CELLS,
-            self.geo_cells.byte_len(),
+            self.geo_cells.records.byte_len(),
             self.header.geo_cell_count,
             GeoCell::SIZE,
         )?;
         exact(
             format::FILE_COARSE_GEO_CELLS,
-            self.coarse_geo_cells.byte_len(),
+            self.coarse_geo_cells.records.byte_len(),
             self.header.coarse_cell_count,
             GeoCell::SIZE,
         )?;
@@ -799,7 +859,7 @@ impl Reader {
         // record file's table holds exactly its header count of records.
         Self::validate_geo_tree(
             format::FILE_GEO_CELLS,
-            &self.geo_cells,
+            &self.geo_cells.records,
             &self.street_entries,
             &self.addr_entries,
             &self.interp_entries,
@@ -808,7 +868,7 @@ impl Reader {
         )?;
         Self::validate_geo_tree(
             format::FILE_COARSE_GEO_CELLS,
-            &self.coarse_geo_cells,
+            &self.coarse_geo_cells.records,
             &self.coarse_street_entries,
             &self.coarse_addr_entries,
             &self.coarse_interp_entries,
@@ -1899,9 +1959,9 @@ impl Reader {
                 })
         };
         (
-            listed(&self.geo_cells, &self.addr_entries, fine_cell),
+            listed(&self.geo_cells.records, &self.addr_entries, fine_cell),
             listed(
-                &self.coarse_geo_cells,
+                &self.coarse_geo_cells.records,
                 &self.coarse_addr_entries,
                 coarse_cell,
             ),
@@ -1970,7 +2030,7 @@ impl Reader {
             })
         };
         let any_present = || {
-            let cells = self.coarse_geo_cells.table();
+            let cells = self.coarse_geo_cells.records.table();
             ranges().any(|(lo, hi)| cells.any_key_between(lo, hi, |cell| cell.cell_id))
         };
         // Absence from the block proves a class empty only when every hit
@@ -2038,7 +2098,7 @@ impl Reader {
     fn search_level<'a, S: SearchSink<'a>>(
         &'a self,
         ctx: &QueryContext,
-        geo_cells: &Records<GeoCell>,
+        geo_cells: &GeoCells,
         street_entries: &Lists<SegmentRef>,
         addr_entries: &Lists<AddrEntry>,
         interp_entries: &Lists<SegmentRef>,
@@ -2049,7 +2109,6 @@ impl Reader {
         presence: bool,
         sink: &mut S,
     ) -> std::result::Result<(), QueryError> {
-        let geo_cells = geo_cells.table();
         let start = ctx.cell(level);
         let (block, block_len) = cell_neighborhood(start, level);
 
@@ -2058,7 +2117,7 @@ impl Reader {
         // contents (see validate_structure for why), so only a lookup can
         // meet one, and skipping it would answer as if the rest were whole.
         for &id in &block[..block_len] {
-            if let Some(gc) = geo_cells.find_by_key(id, |cell| cell.cell_id) {
+            if let Some(gc) = geo_cells.find(id) {
                 self.search_cell(
                     ctx,
                     &gc,
@@ -2119,7 +2178,7 @@ impl Reader {
                 continue;
             }
             if !cell.searched
-                && let Some(gc) = geo_cells.find_by_key(cell.id, |cell| cell.cell_id)
+                && let Some(gc) = geo_cells.find(cell.id)
             {
                 self.search_cell(
                     ctx,
@@ -3241,6 +3300,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prefix_lookup_matches_full_cell_table() {
+        let scratch = pbfhogg_test_scratch::scratch();
+        let ids = [
+            1 << 61,
+            (1 << 61) + 3,
+            (1 << 61) + 9,
+            3 << 61,
+            (3 << 61) + 1,
+            6 << 61,
+            (6 << 61) + 1,
+            (6 << 61) + 7,
+        ];
+        let queries = ids.into_iter().flat_map(|id| [id - 1, id, id + 1]).chain([
+            0,
+            2 << 61,
+            4 << 61,
+            u64::MAX,
+        ]);
+        for len in [0, 1, ids.len()] {
+            let path = scratch.child(format!("cells-{len}"));
+            let bytes: Vec<_> = ids[..len]
+                .iter()
+                .enumerate()
+                .flat_map(|(index, &cell_id)| {
+                    GeoCell {
+                        cell_id,
+                        street_offset: index as u64,
+                        addr_offset: index as u64 * 2,
+                        interp_offset: index as u64 * 3,
+                    }
+                    .to_bytes()
+                })
+                .collect();
+            std::fs::write(&path, bytes).expect("write cell table");
+            let mut cells = GeoCells::new(Records::map(&path).expect("map cell table"));
+            cells.index_prefixes();
+            for id in queries.clone() {
+                let expected = cells.records.table().find_by_key(id, |cell| cell.cell_id);
+                assert_eq!(
+                    cells.find(id).map(GeoCell::to_bytes),
+                    expected.map(GeoCell::to_bytes),
+                    "len {len}, key {id:#x}"
+                );
+            }
+        }
+    }
+
     /// Only the four fixed-record methods use this fixture. Map the unrelated
     /// tables from one empty file; no builder or geometry validation is needed.
     fn fixed_record_reader(scratch: &pbfhogg_test_scratch::TestScratch) -> Reader {
@@ -3272,11 +3379,11 @@ mod tests {
             coarse_max_dist_sq: 0.0,
             presence_level: 0,
             coarse_interp_cells: Vec::new(),
-            geo_cells: Records::map(&empty).expect("empty geo_cells"),
+            geo_cells: GeoCells::new(Records::map(&empty).expect("empty geo_cells")),
             street_entries: Lists::map(&empty).expect("empty street_entries"),
             addr_entries: Lists::map(&empty).expect("empty addr_entries"),
             interp_entries: Lists::map(&empty).expect("empty interp_entries"),
-            coarse_geo_cells: Records::map(&empty).expect("empty coarse_geo_cells"),
+            coarse_geo_cells: GeoCells::new(Records::map(&empty).expect("empty coarse_geo_cells")),
             coarse_street_entries: Lists::map(&empty).expect("empty coarse_street_entries"),
             coarse_addr_entries: Lists::map(&empty).expect("empty coarse_addr_entries"),
             coarse_interp_entries: Lists::map(&empty).expect("empty coarse_interp_entries"),

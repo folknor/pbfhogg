@@ -1,0 +1,285 @@
+diff --git a/crates/lib/src/commands/renumber/mod.rs b/crates/lib/src/commands/renumber/mod.rs
+index 875c0383..7d71e9c0 100644
+--- a/crates/lib/src/commands/renumber/mod.rs
++++ b/crates/lib/src/commands/renumber/mod.rs
+@@ -15,13 +15,14 @@
+ //!   refs inline through the node set's rank during the splice - no
+ //!   intermediate files. Old way IDs go into one shared, pre-allocated
+ //!   `way_id_set`, as pass 1 does for nodes.
+-//! - **R1**: sequential relation scan to collect all relation IDs into
+-//!   a third `IdSet` + rank index.
++//! - **R1**: parallel relation reads and decompression, with the ordered
++//!   consumer collecting IDs into a third `IdSet` + rank index.
+ //! - **R2d**: parallel wire-format splice rewriter for relations.
+ //!   Resolves node/way/relation member refs inline.
+ //!
+-//! The three parallel stages run on one ordered pool (`pool.rs`), which ends
+-//! the run promptly on any error and bounds the results in flight.
++//! The stages use the shared ordered pool to bound results in flight and
++//! end promptly on any error. The rewrite stages share the writer consumer
++//! in `pool.rs`.
+ //!
+ //! ## Position and rank must agree
+ //!
+@@ -643,7 +644,7 @@ pub(crate) fn renumber_external_to<'a>(
+         &source,
+         &relation_schedule,
+         &mut relation_id_set,
+-        &host.invocation,
++        host,
+     )?;
+     let t_rel_rank = Stopwatch::start();
+     let relation_id_set = relation_id_set.into_ranked();
+diff --git a/crates/lib/src/commands/renumber/relations.rs b/crates/lib/src/commands/renumber/relations.rs
+index 9b4c5d12..3f31f64e 100644
+--- a/crates/lib/src/commands/renumber/relations.rs
++++ b/crates/lib/src/commands/renumber/relations.rs
+@@ -1,11 +1,13 @@
+ //! Relation rewrite pipeline.
+ //!
+-//! - **R1**: sequential relation scan to collect all relation IDs into
+-//!   an `IdSet` + rank index, refusing any relation ID that does not come
+-//!   canonically after the one before it in file order.
++//! - **R1**: parallel reads and decompression, then collect relation IDs in
++//!   file order into an `IdSet` + rank index. The collector checks strict
++//!   canonical order across the whole relation section.
+ //! - **R2d**: parallel wire-format splice rewriter for relations on the
+ //!   shared ordered pool. Resolves node/way/relation member refs inline.
+ 
++use std::num::NonZeroUsize;
++
+ use protohoggr::{Cursor, WIRE_LEN};
+ 
+ use super::super::Result;
+@@ -16,6 +18,7 @@ use super::wire_rewrite::{
+ };
+ use super::{BlobBuffers, Phase, StageCounters};
+ use crate::idset::IdSet;
++use crate::ordered_pool::{ConsumeFn, PoolConfig, Waits, run_ordered};
+ 
+ // ---------------------------------------------------------------------------
+ // R1: collect relation IDs
+@@ -34,72 +37,105 @@ pub(super) fn relation_r1_collect_ids(
+     source: &std::sync::Arc<std::path::Path>,
+     relation_schedule: &[BlobTask],
+     relation_id_set: &mut IdSet,
+-    cancel: &crate::host::Recorder,
++    host: &crate::host::Entered<'_>,
+ ) -> Result<()> {
++    let cancel = &host.invocation;
+     let counters = StageCounters::new();
+-    let mut buffers = BlobBuffers::default();
+-    // Strict increase over the whole relation section, in file order.
+-    let mut prev: Option<i64> = None;
+-
+-    for task in relation_schedule {
+-        // Once per relation blob, before it is read.
+-        cancel.check()?;
+-        let blob = (|| -> Result<()> {
+-            buffers
++    let width = relation_decode_width(host).min(relation_schedule.len());
++    let mut workers: Vec<_> = (0..width).map(|_| BlobBuffers::default()).collect();
++    let pool = crate::blob::DecompressPool::new(cancel);
++    let mut prev = None;
++
++    // Decompression dominated the serial tail. Keep the ID walk in the
++    // ordered consumer so a later decode error cannot outrank an earlier
++    // wire or order error. One window of decoded blobs covers the workers.
++    run_ordered(
++        relation_schedule.len(),
++        &mut workers,
++        PoolConfig {
++            window: NonZeroUsize::new(width).unwrap_or(NonZeroUsize::MIN),
++            cancel,
++            waits: Waits::default(),
++        },
++        |_| (),
++        |buffers, (), index| {
++            let task = &relation_schedule[index];
++            buffers.decompressed = pool.get();
++            let result = buffers
+                 .load(shared_file, task, &counters)
+-                .map_err(|e| e.context("R1"))?;
+-
+-            let t = crate::counters::Stopwatch::start();
+-            let mut cursor = Cursor::new(&buffers.decompressed);
+-            while let Some((field, wire_type)) = cursor
+-                .read_tag()
+-                .map_err(|e| crate::Error::from(e).context("R1 block"))?
+-            {
+-                if field != 2 || wire_type != WIRE_LEN {
+-                    cursor
+-                        .skip_field(wire_type)
+-                        .map_err(|e| crate::Error::from(e).context("R1 skip"))?;
+-                    continue;
+-                }
+-                let group = cursor
+-                    .read_len_delimited()
+-                    .map_err(|e| crate::Error::from(e).context("R1 group"))?;
+-                let mut gcursor = Cursor::new(group);
+-                while let Some((gfield, gwire)) = gcursor
+-                    .read_tag()
+-                    .map_err(|e| crate::Error::from(e).context("R1 gfield"))?
+-                {
+-                    if gfield != 4 || gwire != WIRE_LEN {
+-                        gcursor
+-                            .skip_field(gwire)
+-                            .map_err(|e| crate::Error::from(e).context("R1 gskip"))?;
+-                        continue;
+-                    }
+-                    let rel_bytes = gcursor
+-                        .read_len_delimited()
+-                        .map_err(|e| crate::Error::from(e).context("R1 rel"))?;
+-                    let rel_id = relation_id(rel_bytes)?;
+-                    if let Some(p) = prev
+-                        && crate::osm_id::osm_id_le(rel_id, p)
+-                    {
+-                        return Err(order_error("relation", p, rel_id));
+-                    }
+-                    prev = Some(rel_id);
+-                    relation_id_set.insert(rel_id);
+-                }
+-            }
+-            t.record_ns(&counters.reframe_ns);
++                .map(|()| {
++                    crate::blob::pool_wrap(std::mem::take(&mut buffers.decompressed), Some(&pool))
++                })
++                .map_err(|error| task.locate(source, error.context("R1")));
++            buffers.release_outliers(cancel);
++            result
++        },
++        &mut ConsumeFn(|index: usize, decoded: bytes::Bytes| {
++            let timer = crate::counters::Stopwatch::start();
++            collect_ids(&decoded, relation_id_set, &mut prev)
++                .map_err(|error| relation_schedule[index].locate(source, error))?;
++            timer.record_ns(&counters.reframe_ns);
+             counters.bump_blobs();
+             Ok(())
+-        })();
+-        buffers.release_outliers(cancel);
+-        blob.map_err(|e| task.locate(source, e))?;
+-    }
++        }),
++    )?;
+ 
+     counters.emit(Phase::R1, cancel);
+     Ok(())
+ }
+ 
++fn collect_ids(decoded: &[u8], ids: &mut IdSet, prev: &mut Option<i64>) -> Result<()> {
++    let mut cursor = Cursor::new(decoded);
++    while let Some((field, wire_type)) = cursor
++        .read_tag()
++        .map_err(|e| crate::Error::from(e).context("R1 block"))?
++    {
++        if field != 2 || wire_type != WIRE_LEN {
++            cursor
++                .skip_field(wire_type)
++                .map_err(|e| crate::Error::from(e).context("R1 skip"))?;
++            continue;
++        }
++        let group = cursor
++            .read_len_delimited()
++            .map_err(|e| crate::Error::from(e).context("R1 group"))?;
++        let mut gcursor = Cursor::new(group);
++        while let Some((gfield, gwire)) = gcursor
++            .read_tag()
++            .map_err(|e| crate::Error::from(e).context("R1 gfield"))?
++        {
++            if gfield != 4 || gwire != WIRE_LEN {
++                gcursor
++                    .skip_field(gwire)
++                    .map_err(|e| crate::Error::from(e).context("R1 gskip"))?;
++                continue;
++            }
++            let rel_bytes = gcursor
++                .read_len_delimited()
++                .map_err(|e| crate::Error::from(e).context("R1 rel"))?;
++            let rel_id = relation_id(rel_bytes)?;
++            if let Some(p) = *prev
++                && crate::osm_id::osm_id_le(rel_id, p)
++            {
++                return Err(order_error("relation", p, rel_id));
++            }
++            *prev = Some(rel_id);
++            ids.insert(rel_id);
++        }
++    }
++    Ok(())
++}
++
++fn relation_decode_width(host: &crate::host::Entered<'_>) -> usize {
++    crate::host::sized_workers(
++        &*host.resources,
++        crate::tunables::DECODE_WORKERS_RESERVED,
++        crate::tunables::DECODE_WORKERS_MIN,
++        crate::tunables::DECODE_WORKERS_FALLBACK,
++    )
++    .min(crate::tunables::RENUMBER_RELATIONS_WORKERS_CAP)
++}
++
+ // ---------------------------------------------------------------------------
+ // Relation pass R2d: parallel wire-format rewrite + write output
+ // ---------------------------------------------------------------------------
+@@ -132,13 +168,7 @@ pub(super) fn relation_r2d_assembly(
+     ids: &RelationIdSpaces<'_>,
+     host: &crate::host::Entered<'_>,
+ ) -> Result<R2dResult> {
+-    let decode_threads = crate::host::sized_workers(
+-        &*host.resources,
+-        crate::tunables::DECODE_WORKERS_RESERVED,
+-        crate::tunables::DECODE_WORKERS_MIN,
+-        crate::tunables::DECODE_WORKERS_FALLBACK,
+-    )
+-    .min(crate::tunables::RENUMBER_RELATIONS_WORKERS_CAP);
++    let decode_threads = relation_decode_width(host);
+     let counters = StageCounters::new();
+     let mut workers: Vec<R2dWorker> = (0..decode_threads.max(1))
+         .map(|_| R2dWorker {
+diff --git a/crates/lib/tests/renumber_external.rs b/crates/lib/tests/renumber_external.rs
+index 12e82b9a..d421bc2f 100644
+--- a/crates/lib/tests/renumber_external.rs
++++ b/crates/lib/tests/renumber_external.rs
+@@ -3,7 +3,8 @@
+ use std::path::Path;
+ 
+ use crate::common::adversarial::{
+-    mutate_blob_header_indexdata, mutate_blob_payload, set_relation_memids_terminator_continuation,
++    locate_blobs, mutate_blob_header_indexdata, mutate_blob_payload,
++    set_relation_memids_terminator_continuation,
+ };
+ use crate::common::{
+     TestMember, TestNode, TestRelation, TestWay, assert_sorted_file, generate_nodes,
+@@ -1389,6 +1390,32 @@ fn a_duplicate_relation_is_refused() {
+     );
+ }
+ 
++#[test]
++fn relation_order_error_precedes_a_later_blob_decode_error() {
++    let dir = crate::common::test_scratch();
++    let input = dir.path().join("input.osm.pbf");
++    let output = dir.path().join("output.osm.pbf");
++    write_multi_block_test_pbf(
++        &input,
++        &[plain_node(1)],
++        &[plain_way(10, vec![1])],
++        &[
++            plain_relation(100, 10),
++            plain_relation(100, 10),
++            plain_relation(200, 10),
++        ],
++        1,
++    );
++    let mut pbf = std::fs::read(&input).expect("read fixture");
++    let last = locate_blobs(&pbf).last().copied().expect("last relation blob");
++    pbf[last.blob_start..last.blob_end].fill(0xff);
++    std::fs::write(&input, pbf).expect("corrupt the last relation blob");
++
++    let error = run_renumber(&input, &output, &default_opts()).expect_err("two bad blobs");
++    assert!(error.contains("relation 100 appears twice"), "{error}");
++    assert!(!output.exists());
++}
++
+ /// Passing counterpart: many small blobs with strictly increasing, gapped
+ /// ids renumber with every reference landing on the right element.
+ #[test]

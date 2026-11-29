@@ -1059,6 +1059,10 @@ impl Cursor {
         let block = block.into();
         let mut pinned = block.decompressed_size();
         let (feed, total) = if sorted_views {
+            // Collecting and sorting these views cost 1.26 worker-ms across
+            // three disordered cursors on the intra-blob Denmark fixture.
+            // Compact keys would still need to restore dense column state
+            // and preserve ties. See reference/performance/sort.md.
             // Sized up front from the block's own count (every kind, so a
             // restructured block over-reserves by its other kinds), so the
             // vector is allocated once and its capacity is what it holds.

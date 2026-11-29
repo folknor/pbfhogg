@@ -628,6 +628,10 @@ pub(crate) fn renumber_external_to<'a>(
     host.invocation.marker("RENUMBER_EXT_STAGE2D_END");
 
     // ---- R1: collect relation IDs into IdSet ----
+    // Parallel reads and inflation cut this span by about 200 ms on
+    // Germany. The warm pair ended within 1% of the serial run once the
+    // writer flushed. See the local rewrite budget in
+    // reference/performance/renumber.md.
     host.invocation.marker("RENUMBER_EXT_R1_START");
     let t_way_rank = Stopwatch::start();
     let way_id_set = way_id_set.into_ranked();

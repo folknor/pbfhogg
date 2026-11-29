@@ -693,6 +693,9 @@ pub(super) fn reframe_dense_with_new_ids(
             .checked_add(group_count)
             .ok_or_else(|| Error::invalid_data("renumber: node count overflow"))?;
 
+        // On Germany the nested assembly costs about 61 ms at pass 1's
+        // observed core rate, including the required final block copy.
+        // See the local rewrite budget in reference/performance/renumber.md.
         s.element.clear();
         // Always written, even empty: a DenseNodes with no `id` field is
         // refused on input ("no packed ID field"), so an empty group that
@@ -927,6 +930,9 @@ fn zero_refs_range(
 /// Emit `bytes` into `out` with the two non-overlapping ranges `a` and `b`
 /// replaced by what `emit_a` / `emit_b` write, in whichever order the ranges
 /// occur.
+/// The Germany estimate for way splicing and both enclosing copies is
+/// 54 ms at stage 2d's observed core rate. See the local rewrite budget in
+/// reference/performance/renumber.md.
 fn splice_two(
     bytes: &[u8],
     a: (usize, usize),
@@ -1127,8 +1133,9 @@ fn reframe_relation(
     memids_out.clear();
     let mut orphans: u64 = 0;
     if !old_memids_data.is_empty() || !types_data.is_empty() {
-        // Both must hold the same number of varints. A full walk rather than
-        // a terminator-byte count, which silently miscounts truncated input.
+        // A full walk rejects truncated varints and mismatched lengths before
+        // any member lookup can fail. At R2d's observed concurrency it costs
+        // about 27 ms on Germany. See reference/performance/renumber.md.
         let memids_count = count_varints_strict(old_memids_data)
             .map_err(|e| e.context(format!("reframe_relations: relation {old_rel_id} memids")))?;
         let types_count = count_varints_strict(types_data)

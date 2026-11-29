@@ -1,5 +1,95 @@
 # Renumber
 
+## Local rewrite and relation tail budget (bygg, 2026-11-29, `d1ea5de8`)
+
+```sh
+brokkr bench --iterations 1 --hotpath id-remap --dataset germany --variant indexed
+brokkr results 382318a6 --top 18
+brokkr sidecar 382318a6 --durations --human
+brokkr sidecar 382318a6 --human
+brokkr sidecar 382318a6 --counters --human
+brokkr sidecar 26bfcf75 --durations --human
+```
+
+Indexed Germany `382318a6` ran with temporary attribution counters on
+`d1ea5de8` and took 3.418 s. The header schedule held 62,461 descriptors,
+each 72 bytes, with 5.91 MB of allocated vector capacity. It used
+positional scheduling and ranked sets throughout. Compact sorted element
+records concern the sort sweep's internally disordered input branch.
+[Denmark sorted-view budget](sort.md#sort-view-collection-on-intra-blob-disorder-bygg-2026-11-29-d1ea5de8).
+
+| Work | Measured budget |
+|---|---:|
+| Dense-node scan and copy into `other_fields` | 0.133 worker-s |
+| Dense-node assembly through element, group and final block | 1.726 worker-s across 53,654 blobs |
+| Way splice and append through group and final block | about 1.69 worker-s |
+| Relation splice and append through group and final block | about 27 worker-ms |
+| Strict preliminary relation `memids` and `types` count | about 116 worker-ms |
+
+The dense scan staged 5.42 GB of unaffected fields, or 21.69 GB across
+the four copies including the final output. The three assembly steps
+alone cost 61 ms at the observed 28.3-core rate. The scan includes
+required framing checks. Estimated way assembly is about 54 ms at
+31.1 cores. The probe timed 135,868 of 69,566,449 ways and 27,560 of
+881,918 relations, varying the sample offset by blob. It subtracted
+the empty timer and capped the short splice samples at 1 microsecond.
+Relation member counting costs about 19 ms at the six-worker cap, or
+27 ms at the observed reframe concurrency. The entire R2d span was
+175 ms including decompression, lookups, splicing and handoff.
+
+Close locally flattening the wire copies and replacing the strict
+member pre-walk with lockstep decoding. The potential saving is a
+fraction of the measured assembly and pre-walk, since the final block
+write, strict varint checks, typed lookups and member output still run.
+Keeping the preliminary check also reports malformed or mismatched
+arrays before member mapping errors inside the same relation.
+
+R1 took 258 ms at 1.1 busy cores, with no sampled reads from disk.
+Way rank took 8 ms. Collecting relations took 250 ms, including 233 ms
+inflating 111 blobs, 5 ms reading and 12 ms parsing and inserting IDs.
+The older planet cell `26bfcf75` on the working tree at `e8fd4597`
+spent 2.492 s in R1 in a 58.84 s build. The Germany split isolates
+decompression as the candidate for parallel work inside R1. The temporary
+attribution counters were removed.
+
+### Bounded parallel R1 decode trial
+
+```sh
+brokkr test relation_order_error_precedes_a_later_blob_decode_error --sweep all
+brokkr check
+brokkr run --with pbfhogg pbfhogg-verify -- renumber --dataset denmark
+brokkr bench --iterations 1 --commit HEAD id-remap --dataset germany --variant indexed
+brokkr bench --iterations 1 id-remap --dataset germany --variant indexed
+```
+
+The last two commands ran in A/B/A/B order on bygg, with A at `d1ea5de8`
+and B on its working tree. B used up to six positional read and decode
+workers with a six-blob window and pooled decoded buffers. The consumer
+kept the existing strict wire and ID checks in file order. The regression
+test passed, including refusal of an earlier duplicate relation ID with a
+later corrupt blob and no output publication. `brokkr check` passed with
+18,232 test executions. Denmark renumber passed its osmium comparison in
+verify run `1795922691-175-b07aad278fc9619a`. All four Germany cells
+reported 499,677,776 output elements and 1,268,068 orphan references.
+
+| Cell | Run | Child wall | R1 | Flush after R2d | Peak sampled anon |
+|---|---|---:|---:|---:|---:|
+| A1 | `516b2040` | 4.896 s | 271 ms | 559 ms | 2,597,456 kB |
+| B1 | `cdffa70f` | 3.236 s | 62 ms | 505 ms | 2,631,344 kB |
+| A2 | `0f186f00` | 3.430 s | 257 ms | 478 ms | 2,642,724 kB |
+| B2 | `85c1a26e` | 3.453 s | 64 ms | 689 ms | 2,625,780 kB |
+
+R1 is from `brokkr sidecar RUN --durations --human`. Flush is the segment
+after `RENUMBER_EXT_R2D_END`, which encloses `writer.flush()`. Disk reads
+and peak anonymous memory are from `brokkr sidecar RUN --human`. A1 read
+3.91 GiB from the device in the reported phases, and the other three
+cells had zero sampled device reads. A1 took 1.275 s before pass 1 versus
+32-33 ms in the warm cells. R1 saved 193 ms in the warm pair. The flush
+that followed R2d took 211 ms longer in B2 and the whole run was 0.7%
+slower. The two pairs did not establish a repeatable wall gain beyond 3%,
+so the serial scan was restored. The local decode saving is established.
+A whole-command comparison needs matched warm inputs and writer state.
+
 ## Ordered rewrite and writer admission (bygg, 2026-11-29, `d9961909`)
 
 ```sh

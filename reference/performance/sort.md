@@ -1,5 +1,26 @@
 # Sort
 
+## Sort view collection on intra-blob disorder (bygg, 2026-11-29, `d1ea5de8`)
+
+```sh
+brokkr bench --iterations 1 --hotpath sort-pbf --dataset denmark --snapshot unsorted-intra --variant indexed
+brokkr sidecar 747670df --counters --human
+brokkr sidecar 747670df --durations --human
+```
+
+Denmark `747670df` ran with temporary timers on `d1ea5de8` and took
+413 ms. Three internally disordered cursors each retained 8,000 views
+of 160 bytes, or 1.28 MB of view capacity per cursor. Collection took
+1.186 summed worker-ms and sorting 0.070 worker-ms. The largest charge
+for a sweep was 2.55 MB including the decoded payload.
+
+Close switching to compact keys for this local fixture. Even if all
+collection and sorting time were removable and serial, it would account
+for 0.3% of wall. A compact representation still needs to reconstruct
+views with the same dense column state and source occurrence ties. More
+widely disordered inputs are covered by the large-component proposal.
+The temporary timers were removed.
+
 ## Reframed passthrough handoff (bygg, 2026-11-29, `8c5100a1`)
 
 `brokkr bench --iterations 1 --hotpath sort-pbf --dataset germany

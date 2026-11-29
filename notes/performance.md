@@ -907,16 +907,21 @@ and node-backed replay](../reference/performance/check.md#partition-size-and-nod
 
 Kind: scaling payoff (check).
 
-## PERF-050 - Renumber rewrite costs
+## PERF-050 - Renumber relation-ID decode tail
 
 Reported by: sort.
 
-Pass 1 and stage 2d already run at host width with a shared way set.
-See the [host-width measurements](../reference/performance/renumber.md#host-sized-rewrite-stages-planet-baseline-c73f2a73-bygg-2026-11-26).
+On bygg at `d1ea5de8`, a six-worker ordered read and decode trial cut
+Germany's R1 from 257-271 ms to 62-64 ms. A cold baseline skewed the first
+pair. The warm pair took 3.430 s serial and 3.453 s parallel, with 211 ms
+more writer flush in the latter. The patch was shelved as
+`stashed-perf-050-renumber-r1-parallel-decode.patch`.
+[Measurements and verdict](../reference/performance/renumber.md#bounded-parallel-r1-decode-trial).
 
-Price wire-patch assembly, relation-member lockstep, the sequential
-relation-ID collection tail and compact sort keys separately. Preserve
-orphan detection and per-kind shift and overflow for missing refs.
+Keep the serial scan until a whole-command comparison controls input
+cache and writer state on both arms. The trial retains ordered wire and
+ID checks. The remaining question is whether delivering R2d about 200 ms
+earlier improves end-to-end wall after the writer drains.
 
 ## PERF-053 - Geocode admin boundary lookup still scans whole rings
 

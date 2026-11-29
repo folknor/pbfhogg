@@ -190,11 +190,6 @@ justify relaxing refusals; it did not land. Before shelving, it passed tier 1,
 `pbfhogg-verify all` on Denmark (25 of 25), and diff on Germany. See the
 [diff measurements](../reference/performance/diff.md).
 
-Geocode now scopes validation in passes 1, 1.5 and 2. Together with the
-faster build smoke test, this cut planet build wall time by about 16 %
-on bygg against HEAD `63e4e397`. See the
-[geocode measurements](../reference/performance/geocode.md).
-
 - Explore reusing extract's group framing from classification in the
   write pass.
 
@@ -210,9 +205,8 @@ re-decode spans. Raw scanners avoid this but materialize: node scans build all
 `(id, lat, lon)` tuples, way scans always build a full reference `Vec`, and
 callbacks cannot return errors. `blob_meta` `Walk::run` does nearly the same
 work for ID-only and tag-only requests. Examples of the second walk include
-ID checks, reference checks, inspect tagged-node
-count, extended inspect metadata, location checking's separate raw scanners,
-geocode pass 2 dense address extraction, diff element
+ID checks, reference checks, inspect tagged-node count, extended inspect
+metadata, location checking's separate raw scanners, and diff element
 iteration that decodes dense metadata content equality ignores. Single-pass
 `tags-filter` dense output still advances coordinates and metadata before
 selection, including for rejected nodes.
@@ -224,8 +218,8 @@ batches (prefix sums, coordinate conversion, classify, reuse), with fallible
 sinks, reference folds without a mandatory `Vec`, summaries accumulated in the
 same decode, and results kept provisional until the block passes. Per-consumer
 projection table in the decode report (IDs; IDs and coordinates; way refs;
-typed members; numeric tag pairs; timestamp and visibility; selected address
-keys; selection plus retained wire fields). Separate required validation from
+typed members; numeric tag pairs; timestamp and visibility; selection plus
+retained wire fields). Separate required validation from
 requested summaries (`packed_varint_count` can check cardinality without
 reconstructing values). Batch cumulative decoding in `protohoggr` is unused; a
 strict batch decoder that validates, counts and prefix-sums together is the
@@ -996,19 +990,6 @@ tracks interpolation completeness (zero substitution changes results); external
 requires sorted indexed input.
 
 Kind: reuse join algorithms; generalize later.
-
-## PERF-057 - Geocode local changes
-
-Reported by: geocode. Narrowed 2026-11-26: format 10 persists the
-interpolation prefixes (germany query -12 %), pass 2 classifies address
-keys once per string entry, and the CLI answers in ordered parallel
-batches (germany CLI call 3.9 s to 1.1 s; reference/performance/
-geocode.md).
-
-Residue: fusing dense validation with decode and address extraction is not
-done. It needs a validator projection in `read/`, and the build wall did
-not move with the per-entry classification alone (germany 6.2 s both
-arms), so the payoff is unlikely to be large.
 
 ## PERF-059 - Read-side local changes
 

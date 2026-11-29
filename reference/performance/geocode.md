@@ -1,5 +1,51 @@
 # Geocode
 
+## Dense validation in Pass 2a (bygg, 2026-11-29, `bd508d77`)
+
+```sh
+brokkr bench --iterations 1 --hotpath geocode-build --dataset germany --variant indexed --stop GEOCODE_PASS2A
+brokkr results 3cd35a25 --top 25
+brokkr sidecar 3cd35a25 --durations --human
+brokkr sidecar 3cd35a25 --human
+brokkr sidecar 3cd35a25 --counters --human
+brokkr sidecar e86895a2 --durations --human
+brokkr results be3ce6c5
+```
+
+Indexed Germany probe `3cd35a25` stopped after Pass 2a at 1.80 s wall,
+with no index published. Pass 2a itself took 853 ms at 29.3 sampled
+busy cores, with zero sampled device reads. The node scan read
+429,229,409 dense nodes and built a coordinate store for 117,292,492
+referenced IDs. The stored clean Pass 2a at `c504a940` (`e86895a2`)
+took 762 ms. The probe was for attribution.
+
+| Pass 2a worker work | Summed time |
+|---|---:|
+| Frame block, inline tables and check string-table UTF-8 | 0.66 s |
+| Build key mask and run scoped group validation and kind check | 1.59 s |
+| Dense ID/latitude/longitude framing and lengths, included in validation | 0.27 s |
+| Dense tag run and selected value validation, included in validation | 1.11 s |
+| Visit accepted nodes, including the work broken out below | 15.43 s |
+| Replay dense tag runs and resolve selected values, sampled | about 1.42 s |
+| Check ID/domain, look up rank and install coordinates, sampled | about 6.27 s |
+| Fold address keys and construct address records, sampled | about 0.60 s |
+
+The replay samples timed 838,418 of 429,229,409 nodes with the offset
+varied by blob. Estimates subtract the empty timer sample and scale by
+the observed sampling fraction. Short address operations are close to
+the timer cost, so treat their estimates as approximate. The aggregate
+hotpath `validate_groups` row covers earlier passes too, with 7.69
+worker-seconds through the stop. The Pass 2a counters isolate 1.59 s of
+that work, including the key mask and kind check.
+
+Eliminating the entire validation and tag replay would buy about 103 ms
+at 29.3 cores, around 1.7% against the recorded 6.18 s full Germany build
+(`be3ce6c5` at `da1f1a55`). A fused path still has to check framing,
+tag runs and indices, and resolve the selected values. Close the local
+fusion. The accepted block precedes any coordinate installs. The visit
+checks every node's exact nanodegree domain and refuses conflicting
+coordinates for referenced IDs. The temporary probes were removed.
+
 ## Planet build after parallel Pass 3 stage A streets (bygg, HEAD `ebffbee6`)
 
 Workers cover and partition contiguous runs of ways on the build executor.

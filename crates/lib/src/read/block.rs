@@ -1607,6 +1607,10 @@ impl<'a> SelectedTagBlock<'a> {
 
     /// Emit dense then plain nodes in each group, as the element walk does.
     /// Use the same exact scaling and modular deltas as the regular reader.
+    /// The selected-tag replay took about 48 ms at Germany's observed
+    /// worker rate. Replay keeps the visitor behind structural, string and
+    /// kind-claim checks for the whole blob. See
+    /// reference/performance/geocode.md, "Dense validation in Pass 2a".
     pub(crate) fn visit_nodes(
         &self,
         mut visit: impl FnMut(i64, (i128, i128), &[(&'a str, &'a str)]) -> Result<()>,

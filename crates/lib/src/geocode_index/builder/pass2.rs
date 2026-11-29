@@ -800,6 +800,10 @@ pub(super) fn run_pass2(
                 };
                 match validation {
                     super::InputValidation::Scoped => {
+                        // Accept the scoped block before the visitor can
+                        // install coordinates or report a node error.
+                        // Indexed Germany put all of this validation and
+                        // the tag replay at about 0.10 s of a 6.2 s build.
                         buffer
                             .for_selection()?
                             .select_tag_values(ElementKind::Node, uses_tag, matches)?

@@ -117,13 +117,19 @@ the same `ordered_pool_*_wait_ns` counters, and its workers' wait for a job
 to `ordered_pool_job_lock_wait_ns` and `ordered_pool_job_recv_wait_ns`. The
 read pipeline above keeps its own permit gate.
 
-Snapshot `time-filter` and all-kind `cat --clean` use
+Snapshot `time-filter`, all-kind `cat --clean` and forced raw `repack` use
 `stream_project_phase_ordered` and the ordered pool's
 `run_ordered_streams_from` entry point. After the leading header
 check, a scoped `HeaderWalker` publishes batches of 256 descriptors. Two
 batches fit in the queue. The pool issues individual blob jobs within its
 result window, using the walker's file description for positional reads.
 The initial precondition reader uses its own description of the same pin.
+
+Forced raw `repack` feeds its existing planner with a 64-blob result
+window and the same retained-source budget. It writes nodes to staged
+output and spools ways and relations for replay in kind order. The replay
+starts after discovery and the ordered pass succeed. Indexed repack keeps
+the completed per-kind schedules.
 
 The producer returns its framing outcome separately. On a consumer error,
 dropping the descriptor receiver releases the producer from queue waits so
@@ -146,13 +152,11 @@ Skips entire blobs before decompression using metadata embedded in `BlobHeader`:
 **Every filter here believes the claim it filters on**; what a false one
 costs per command is in [indexdata-trust.md](indexdata-trust.md). One
 mechanism detail belongs here: `repack` and `degrade` schedule an indexed
-blob into the one per-kind phase its indexdata names, and that phase
-re-encodes only elements of its kind. Checking the kind per blob is not
-possible in the worker, because the pool's classify closure receives only the
-decoded block and cannot tell an indexed blob from an unindexed one that
-these two place in all three kinds' phases (`KindSchedules::into_replicated`,
-a legitimate no-match);
-checking it per element is a cost on a measured path. `cat --clean` has no
+blob into the per-kind phase its indexdata names. Repack refuses a false
+kind claim and routes unindexed blobs by their decoded kinds in one pass.
+Degrade's classify closure receives only the decoded block and re-encodes
+elements of the current kind. Unindexed blobs are candidates for all three
+phases (`KindSchedules::into_replicated`). `cat --clean` has no
 per-kind phases: it skips a blob whose indexdata names an unselected kind and
 keeps every decoded element of a selected kind, whatever its blob claims.
 

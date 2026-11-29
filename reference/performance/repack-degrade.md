@@ -9,6 +9,48 @@ evicted with file-scoped `POSIX_FADV_DONTNEED` and the run stopped at
 and feeds an ordered planner with a retained-source budget and a spool
 for later kinds. [Dense consumer comparison](read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
 
+## Streaming forced raw repack (bygg, 2026-11-29, against `e241a1dd`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD reencode-pbf --dataset germany --variant raw --force-repack yes
+brokkr bench --iterations 1 reencode-pbf --dataset germany --variant raw --force-repack yes
+```
+
+A is local HEAD at `e241a1dd`. B feeds the ordered repack planner from
+the streaming header walk. The cells ran A/B/A/B cold, followed by A/B
+warm. Before each cold cell the raw input received file-scoped
+`POSIX_FADV_DONTNEED`. All four cold cells recorded 304 header cache
+misses and 76 prefetch episodes. A sequential read and `fincore` confirmed
+full input residency before each warm cell, and both walks recorded zero
+misses. Every cell wrote 499,677,776 elements in 62,461 blobs and
+4,932,225,365 output bytes.
+
+| Cache | Arm | Child wall | `SCHEDULE_SCAN_LOOP` | Time to spool replay | `REPACK_FLUSH` | Run |
+|---|---|---:|---:|---:|---:|---|
+| Cold 1 | A | 8.703 s | 1.250 s | 7.885 s | 533 ms | `17403977` |
+| Cold 1 | B | 7.759 s | 6.473 s | 6.919 s | 555 ms | `d7842446` |
+| Cold 2 | A | 8.661 s | 1.225 s | 7.854 s | 527 ms | `ba045e5f` |
+| Cold 2 | B | 7.770 s | 6.499 s | 6.947 s | 533 ms | `c70dc69c` |
+| Warm | A | 7.799 s | 30 ms | 6.670 s | 595 ms | `a78a0dd8` |
+| Warm | B | 7.587 s | 6.289 s | 6.742 s | 543 ms | `e0069f59` |
+
+Keep streaming. Cold wall fell 10.8% and 10.3%, with 966 ms and 907 ms
+already saved by `REPACK_WAYS_START`. The first cold scan span averaged
+0.2 busy cores in A and 29.1 in B. B's span includes time feeding the
+decode pool and waiting for queue space as the planner writes nodes and
+spools later kinds. The warm pair was within 3% wall.
+
+Forced raw repack keeps its 64-blob decode window, retained-source budget,
+and type-ordered spool replay. The regression covers a late partial index
+taking precedence over an early payload refusal after workers have started,
+with the output left unpublished.
+
+Raw Denmark output was byte-identical to A (495,850,755 bytes). The
+Denmark `repack` verifier passed the indexed cap cases and the forced
+case with indexdata stripped in `1795991857-209-8d969607944fb741`.
+`brokkr check` passed with 18,453 tests.
+[Pipeline contract](../pipeline.md#ordered-pread-pool).
+
 ## Header-only degrade direct fill (bygg, 2026-11-29, against `e7499cb7`)
 
 The shelved trial applied cleanly to current HEAD. It writes the edited

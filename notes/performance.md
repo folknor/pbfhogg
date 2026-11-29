@@ -156,8 +156,8 @@ payload again into another buffer. The materialized `schedule_walk` finishes
 the whole walk and collects a `Vec<ScheduledBlob>` before workers start, and
 `WillneedPrefetch` walks that vector again; workers then issue one positional
 read per entry and block on it inside `run_unordered_per_blob`.
-Coalescing prefetch advice leaves separate payload reads. The remaining
-dense opportunity is the cold first walk: indexed Germany time-snapshot
+Coalescing prefetch advice leaves separate payload reads. The cold first
+walk showed the dense opportunity: indexed Germany time-snapshot
 on bygg at `655663ea` spent 1.257 s of 7.237 s on discovery when cold,
 and 26 ms when warm. Geocode already derives all kind schedules from
 one header walk. The all-node sparse ALTW path keeps repeated warm walks
@@ -231,10 +231,11 @@ wall. Kind and tag blob filters keep their completed schedule and skip
 diagnostics.
 [Matched cells](../reference/performance/inspect.md#streaming-unfiltered-tag-counts-bygg-2026-11-29-against-60b8230c).
 
-Forced raw repack remains a dense candidate. Its Germany walk took
-1.244 s, and the unindexed arm already feeds an ordered pool that can
-keep its result window and per-kind spool.
-[Cold walk measurements](../reference/performance/read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
+Forced raw repack streams into the ordered planner, keeping its result
+window and per-kind spool. On bygg against `e241a1dd`, raw Germany saved
+10.8% and 10.3% cold wall. The completed per-kind schedules still serve
+indexed input.
+[Matched cells](../reference/performance/repack-degrade.md#streaming-forced-raw-repack-bygg-2026-11-29-against-e241a1dd).
 
 Repeated payload reads remain open. Retain completed walks where global
 sizing needs them. Earlier cross-phase schedule reuse is closed. A

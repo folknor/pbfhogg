@@ -45,6 +45,93 @@ fn write_one_block_pbf() -> Vec<u8> {
     buf
 }
 
+#[cfg(feature = "commands")]
+#[test]
+fn forced_repack_refuses_a_late_partial_index_after_workers_start() {
+    use pbfhogg::ByteOffset;
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct PoolRan(AtomicBool);
+    impl pbfhogg::debug::InstrumentSink for PoolRan {
+        fn marker(&self, _: &str) {}
+
+        fn counter(&self, name: &str, _: i64) {
+            if name == "ordered_pool_result_recv_wait_ns" {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("late-index.osm.pbf");
+    let output = dir.path().join("repacked.osm.pbf");
+    let mut builder = BlockBuilder::new();
+    builder.add_node(1, 0, 0, [], None);
+    let block = builder.take().unwrap().unwrap();
+    let mut writer = PbfWriter::new(Vec::new(), Compression::None);
+    writer.write_primitive_block_no_indexdata(block).unwrap();
+    let raw = writer.into_inner().unwrap();
+    let mut bytes = write_header_only_pbf();
+    let first = bytes.len() as u64;
+    let second = first + raw.len() as u64;
+    // The indexed tail lies beyond the scanner queue and the reorder window.
+    for _ in 0..2_048 {
+        bytes.extend_from_slice(&raw);
+    }
+    let run = |bytes: &[u8]| {
+        std::fs::write(&input, bytes).unwrap();
+        let ran = Arc::new(PoolRan::default());
+        let host = pbfhogg::host::Host {
+            invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
+            ..crate::common::test_host()
+        };
+        let result = pbfhogg::repack::repack(
+            &input,
+            crate::common::out(&output),
+            NonZeroUsize::MIN,
+            &pbfhogg::write::WriteOptions {
+                force: true,
+                ..Default::default()
+            },
+            &pbfhogg::HeaderOverrides::default(),
+            &host,
+        );
+        assert!(ran.0.load(Ordering::Relaxed), "the ordered pool ran");
+        result
+    };
+    assert_eq!(run(&bytes).unwrap().elements_written, 2_048);
+    std::fs::remove_file(&output).unwrap();
+
+    let broken = crate::common::adversarial::mutate_blob_payload(&bytes, 2, |payload| {
+        *payload = vec![0xff];
+    });
+    let refuse = |bytes: &[u8]| {
+        let Err(error) = run(bytes) else {
+            panic!("repacked a malformed fixture");
+        };
+        assert!(
+            !output.exists(),
+            "a refusal must leave the output unpublished"
+        );
+        error
+    };
+    assert_eq!(refuse(&broken).byte_offset(), Some(ByteOffset(second)));
+
+    let mut writer = PbfWriter::new(broken, Compression::None);
+    writer.write_primitive_block(block).unwrap();
+    let error = refuse(&writer.into_inner().unwrap());
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::MissingIndexdata { partial: true, .. }
+    ));
+    assert_eq!(error.source_path(), Some(input.as_path()));
+    assert_eq!(error.blob_index(), Some(1));
+    assert_eq!(error.byte_offset(), Some(ByteOffset(first)));
+}
+
 // ---------------------------------------------------------------------------
 // BlobReader error tests
 // ---------------------------------------------------------------------------

@@ -116,7 +116,7 @@ pub(crate) fn repack_to(
     let pin = input.pin(host)?;
     let input = &pin;
 
-    require_indexdata(
+    let indexed = require_indexdata(
         input,
         direct_io,
         force,
@@ -149,19 +149,35 @@ pub(crate) fn repack_to(
         host,
     )?;
 
-    let (schedules, file, _) =
-        crate::scan::classify::build_classify_schedules_split(input, KindClaims::Refuse, host)?;
+    // The first-blob hint selects the raw path. The full walk still checks
+    // index coverage and framing. If the early size lookup fails, take
+    // the full-walk path so a framing refusal still has priority.
+    let (scheduled, input_size) = if let Some(meta) =
+        (!indexed).then(|| input.metadata().ok()).flatten()
+    {
+        (None, meta.len())
+    } else {
+        let scheduled =
+            crate::scan::classify::build_classify_schedules_split(input, KindClaims::Refuse, host)?;
+        (Some(scheduled), input.metadata()?.len())
+    };
     // Bound every worker's initial allocation by the input's size. A
     // caller-supplied cap still controls packing and may be much larger.
     let config = encode::Config {
         cap,
-        prealloc_bound: usize::try_from(input.metadata()?.len()).unwrap_or(usize::MAX),
+        prealloc_bound: usize::try_from(input_size).unwrap_or(usize::MAX),
         compression,
         preserve_locations,
         host,
-        input_path: file.path(),
+        input_path: &std::sync::Arc::from(input.path()),
     };
-    let phases = run_schedules(schedules, &file, &config, &mut writer, output.path())?;
+    let phases = if let Some((schedules, file, _)) = scheduled {
+        run_schedules(schedules, &file, &config, &mut writer, output.path())?
+    } else {
+        run_unindexed(&config, &mut writer, output.path(), |plan| {
+            plan.scan_streamed(input.into())
+        })?
+    };
 
     host.invocation.marker("REPACK_FLUSH_START");
     writer.flush()?;
@@ -201,28 +217,42 @@ fn run_schedules(
             }
         }
         KindSchedules::Unindexed(schedule) => {
-            emit_input_counters([schedule.len(); 3], invocation);
-            let parent = staging_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let mut output = spool::FrameOutput::new(writer, Some(parent), config.host);
-            invocation.marker("REPACK_UNINDEXED_START");
-            invocation.marker(PHASE_MARKERS[0].0);
-            let mut plan = partition::Planner::new(config, &mut output);
-            plan.scan(file, &schedule)?;
-            phases = plan.finish()?;
-            invocation.marker(PHASE_MARKERS[0].1);
-            invocation.marker("REPACK_UNINDEXED_END");
-            emit_phase_counters(ElementKind::Node, &phases[0], invocation);
-            for kind in [ElementKind::Way, ElementKind::Relation] {
-                let index = usize::from(kind.ordinal());
-                let (start, end) = PHASE_MARKERS[index];
-                invocation.marker(start);
-                output.replay(kind)?;
-                invocation.marker(end);
-                emit_phase_counters(kind, &phases[index], invocation);
-            }
+            return run_unindexed(config, writer, staging_path, |plan| {
+                plan.scan(file, &schedule)?;
+                Ok(schedule.len())
+            });
         }
+    }
+    Ok(phases)
+}
+
+fn run_unindexed(
+    config: &encode::Config<'_, '_>,
+    writer: &mut crate::writer::PbfWriter<crate::file_writer::FileWriter>,
+    staging_path: &std::path::Path,
+    scan: impl FnOnce(&mut partition::Planner<'_, '_, '_, '_>) -> Result<usize>,
+) -> Result<[PhaseStats; 3]> {
+    let invocation = &config.host.invocation;
+    let parent = staging_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut output = spool::FrameOutput::new(writer, Some(parent), config.host);
+    invocation.marker("REPACK_UNINDEXED_START");
+    invocation.marker(PHASE_MARKERS[0].0);
+    let mut plan = partition::Planner::new(config, &mut output);
+    let input_blobs = scan(&mut plan)?;
+    emit_input_counters([input_blobs; 3], invocation);
+    let phases = plan.finish()?;
+    invocation.marker(PHASE_MARKERS[0].1);
+    invocation.marker("REPACK_UNINDEXED_END");
+    emit_phase_counters(ElementKind::Node, &phases[0], invocation);
+    for kind in [ElementKind::Way, ElementKind::Relation] {
+        let index = usize::from(kind.ordinal());
+        let (start, end) = PHASE_MARKERS[index];
+        invocation.marker(start);
+        output.replay(kind)?;
+        invocation.marker(end);
+        emit_phase_counters(kind, &phases[index], invocation);
     }
     Ok(phases)
 }

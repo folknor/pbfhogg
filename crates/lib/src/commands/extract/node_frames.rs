@@ -330,31 +330,22 @@ fn node_hits<const OBSERVE: bool>(
 ) -> Result<(Vec<i64>, Extent)> {
     let mut hits = Vec::new();
     let mut extent = None;
-    if !matches!(region, Region::Bbox(_)) {
-        for element in block.nodes() {
-            let (id, lat, lon) = match &element {
-                Element::DenseNode(n) => (n.id(), n.decimicro_lat().ok(), n.decimicro_lon().ok()),
-                Element::Node(n) => (n.id(), n.decimicro_lat().ok(), n.decimicro_lon().ok()),
-                _ => continue,
-            };
-            if OBSERVE {
-                widen(&mut extent, id);
-            }
-            if region.contains_node(bbox, lat, lon)? {
-                hits.push(id);
+    block.decode_dense_columns(columns)?;
+    if matches!(region, Region::Bbox(_)) {
+        columns.collect_matching_ids_bbox(
+            bbox.min_lat,
+            bbox.max_lat,
+            bbox.min_lon,
+            bbox.max_lon,
+            &mut hits,
+        );
+    } else {
+        for i in 0..columns.len() {
+            if region.contains_decimicro(bbox, columns.lats[i], columns.lons[i]) {
+                hits.push(columns.ids[i]);
             }
         }
-        return Ok((hits, extent));
     }
-
-    block.decode_dense_columns(columns)?;
-    columns.collect_matching_ids_bbox(
-        bbox.min_lat,
-        bbox.max_lat,
-        bbox.min_lon,
-        bbox.max_lon,
-        &mut hits,
-    );
     if OBSERVE {
         // Reduce the decoded ID column with no element or metadata walk.
         extent = dense_extent(columns);
@@ -365,7 +356,7 @@ fn node_hits<const OBSERVE: bool>(
         if OBSERVE {
             widen(&mut extent, node.id());
         }
-        if bbox.contains(lat, lon) {
+        if region.contains_decimicro(bbox, lat, lon) {
             hits.push(node.id());
         }
     }

@@ -2632,6 +2632,38 @@ fn complete_and_smart_classify_plain_nodes_on_sorted_input() {
 }
 
 #[test]
+fn complete_and_smart_classify_plain_nodes_in_polygon() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("plain.osm.pbf");
+    let polygon = dir.path().join("polygon.geojson");
+    let config = dir.path().join("config.json");
+    write_plain_node_pbf(&input);
+    write_geojson(
+        &polygon,
+        r#"{"type":"Polygon","coordinates":[[[0,0],[0.0000025,0],[0.0000025,0.0000025],[0,0.0000025],[0,0]]]}"#,
+    );
+    std::fs::write(
+        &config,
+        r#"{"extracts":[{"output":"polygon.osm.pbf","polygon_file":"polygon.geojson"},{"output":"bbox.osm.pbf","bbox":[-1,-1,1,1]}]}"#,
+    )
+    .expect("config");
+
+    let single = dir.path().join("single.osm.pbf");
+    let multi_polygon = dir.path().join("polygon.osm.pbf");
+    let multi_bbox = dir.path().join("bbox.osm.pbf");
+    for strategy in [Strategy::CompleteWays, Strategy::Smart] {
+        run_extract(&input, &single, &RegionArg::Polygon(&polygon), strategy);
+        run_extract_multi(&input, &config, strategy);
+        assert_eq!(node_ids(&read_all_elements(&single)), vec![1]);
+        assert_eq!(node_ids(&read_all_elements(&multi_polygon)), vec![1]);
+        assert_eq!(node_ids(&read_all_elements(&multi_bbox)), vec![1, 2]);
+        for output in [&single, &multi_polygon, &multi_bbox] {
+            std::fs::remove_file(output).expect("remove previous output");
+        }
+    }
+}
+
+#[test]
 fn multi_bbox_classifies_plain_nodes_with_and_without_passthrough_candidates() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     let dir = crate::common::test_scratch();

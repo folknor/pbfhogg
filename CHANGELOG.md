@@ -663,6 +663,12 @@
 
 ### Changed
 
+- **Polygon extracts with dependency completion classify dense nodes in
+  columns.** On sorted indexed Denmark, complete-ways took 12-15% less wall
+  time for the Copenhagen municipal boundary. The shared multi-extract
+  classifier also uses columns for mixed bbox and polygon regions.
+  [Denmark measurements on bygg against `f4deca0e`](reference/performance/extract.md#municipal-boundary-subdivision-and-coordinate-projection-bygg-2026-11-29-against-f4deca0e).
+
 - **`time-filter` takes about 16 % less time on a Germany snapshot.** Dense
   survivor runs copy packed columns and repair their deltas at gaps.
   Output dictionaries stay compact and the measured compressed size

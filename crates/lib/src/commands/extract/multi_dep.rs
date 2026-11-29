@@ -55,6 +55,7 @@
 
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::read::block::{BlockBuffer, SelectionBlock};
+use crate::read::columnar::DenseNodeColumns;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind};
 
@@ -313,7 +314,7 @@ pub(super) fn try_extract_multi_dependent(
             None,
             || {
                 (
-                    crate::read::columnar::DenseNodeColumns::new(),
+                    DenseNodeColumns::new(),
                     vec![Vec::<i64>::new(); n],
                     BatchBuilder::new(n),
                     frame_options
@@ -388,27 +389,20 @@ pub(super) fn try_extract_multi_dependent(
             &shared_file,
             &node_schedule,
             None,
-            || BatchBuilder::new(n),
-            |position, buffer, builder: &mut BatchBuilder| {
+            || (DenseNodeColumns::new(), BatchBuilder::new(n)),
+            |position, buffer, (columns, builder)| {
                 let buffer = buffer.for_selection()?;
                 let block = buffer.classify()?;
                 let admit = node_admit[position].as_deref();
-                for element in block.nodes() {
-                    let (id, lat, lon) = match &element {
-                        Element::DenseNode(node) => (
-                            node.id(),
-                            node.decimicro_lat().ok(),
-                            node.decimicro_lon().ok(),
-                        ),
-                        Element::Node(node) => (
-                            node.id(),
-                            node.decimicro_lat().ok(),
-                            node.decimicro_lon().ok(),
-                        ),
-                        _ => continue,
-                    };
-                    let (lat, lon) = super::common::checked_coords(lat, lon)?;
-                    classifier.visit(lat, lon, admit, |region| builder.push(id, region));
+                block.decode_dense_columns(columns)?;
+                for i in 0..columns.len() {
+                    classifier.visit(columns.lats[i], columns.lons[i], admit, |region| {
+                        builder.push(columns.ids[i], region);
+                    });
+                }
+                for node in block.plain_nodes() {
+                    let (lat, lon) = super::common::plain_coords(&node)?;
+                    classifier.visit(lat, lon, admit, |region| builder.push(node.id(), region));
                 }
                 Ok(builder.finish())
             },

@@ -171,8 +171,128 @@ ran on bygg with `--iterations 1`, interleaving the subdivision commit
 
 Wall time was neutral on bygg between `8fa7af9e` and `d64b3548`, as
 expected for a 9-vertex ring whose per-point segment walk was already
-cheap. The expected payoff is on complex administrative boundaries with
-thousands of segments. No such polygon is registered on bygg.
+cheap. The complex-boundary measurements below use actual municipal rings.
+
+### Municipal boundary subdivision and coordinate projection (bygg, 2026-11-29, against `f4deca0e`)
+
+The indexed Denmark base supplies both the extracted data and the municipal
+rings. The registered `copenhagen-admin`, `aarhus-admin`, and `aalborg-admin`
+GeoJSON files under `data/polygons/` are individual administrative Features
+from `osmium export --geometry-types polygon --add-unique-id type_id` on a PBF
+containing relations 4384727, 3569327, and 4198389 with their references.
+To recreate the files, select the three administrative Features by ID
+(`a4384727`, `a3569327`, `a4198389`) and save one per file with the
+original geometry and ring closures.
+
+```bash
+brokkr run pbfhogg -- tags-filter data/denmark-20260220-seq4704-with-indexdata.osm.pbf \
+  $'r/name=K\u00f8benhavns Kommune,Aarhus Kommune,Aalborg Kommune' \
+  --overwrite -o data/bench-tmp/denmark-admin-boundaries.osm.pbf
+osmium export --geometry-types polygon --add-unique-id type_id -f geojson -O \
+  -o data/bench-tmp/denmark-admin-boundaries.geojson \
+  data/bench-tmp/denmark-admin-boundaries.osm.pbf
+```
+
+| Polygon | OSM relation | Outer rings | Holes | Segments |
+|---|---:|---:|---:|---:|
+| Copenhagen | 4384727 | 43 | 1 | 7,660 |
+| Aarhus | 3569327 | 11 | 0 | 9,683 |
+| Aalborg | 4198389 | 27 | 0 | 18,574 |
+
+Every distinct ring vertex matched an actual source node at decimicrodegree
+resolution, including 813 vertices on the Copenhagen hole.
+
+Both commands bind the same indexed Denmark base and use complete-ways.
+The multi case uses the configured Copenhagen bbox as one strip and appends
+the three polygons in the listed order. Both shapes passed the bench dry
+run. Run the prepared baseline with `--commit HEAD` before the bench name.
+
+```sh
+brokkr bench --iterations 1 region-extract --dataset denmark --variant indexed \
+  --mode single --strategy complete --polygon copenhagen-admin
+brokkr bench --iterations 1 region-extract --dataset denmark --variant indexed \
+  --mode multi --strategy complete --regions 1 --polygon copenhagen-admin \
+  --polygon aarhus-admin --polygon aalborg-admin
+```
+
+The diagnostic arm skipped subdivision construction once for the single
+polygon and once for the multi-region classifier. It kept the same
+integer envelope and banded-exact tests. Times are child wall and the
+node-classification span, rounded to milliseconds.
+
+| Workload | Arm | Wall (ms) | Node classify (ms) | Run |
+|---|---|---:|---:|---|
+| Multi | Prepared | 585 | 156 | `1f4c4edc` |
+| Single | Prepared | 324 | 139 | `72b6832c` |
+| Multi | Banded exact | 574 | 122 | `b76e3fd6` |
+| Single | Banded exact | 338 | 151 | `83497015` |
+| Multi | Prepared | 553 | 135 | `b2e2c532` |
+| Single | Prepared | 327 | 141 | `5a0bdb6a` |
+| Multi | Banded exact | 549 | 133 | `e36d7240` |
+| Single | Banded exact | 336 | 148 | `d9cbbb3f` |
+
+The banded-exact arm's multi-region wall savings were 1.9% and 0.7%.
+The prepared single-region arm saved 4.2% and 2.4% against banded exact.
+Keep subdivision. The multi-region wall difference was below the decision
+threshold, while subdivision shortened the single-region classify span.
+
+The coordinate trial kept subdivision and changed only the sorted dependency
+classifiers: decode dense columns per blob, apply the same spatial predicate,
+then handle plain nodes separately. The ID membership structures merge both
+streams and the ordered writer still emits source occurrences. The two
+interleaved pairs for each case used the commands above, with `--commit HEAD`
+on the element-iterator arm.
+
+| Workload | Arm | Wall (ms) | Node classify (ms) | Write (ms) | Run |
+|---|---|---:|---:|---:|---|
+| Multi | Element iterator | 556 | 136 | 298 | `17af4392` |
+| Single | Element iterator | 345 | 143 | 75 | `8cbbbe54` |
+| Multi | Columns | 513 | 95 | 297 | `9b8b77b8` |
+| Single | Columns | 292 | 101 | 88 | `0c987f94` |
+| Multi | Element iterator | 556 | 135 | 299 | `f3231a0e` |
+| Single | Element iterator | 331 | 143 | 76 | `4f877e60` |
+| Multi | Columns | 513 | 95 | 296 | `2dbf3f7d` |
+| Single | Columns | 290 | 104 | 76 | `36cb940a` |
+
+Keep the columns for sorted complete-ways and smart. The multi wall fell
+7.7% in both pairs and the single wall fell 15.4% and 12.4%. The classify
+spans fell by about 40 ms. Multi sampled peak anonymous RSS was 348 MiB
+before and 345-347 MiB after. Single sampled peaks were 674-677 MiB
+before and 618-621 MiB after, with only three to four samples per child.
+
+An instrumented columns run of the multi command (`e27708a3`, 514 ms
+child wall, 97 ms node classify) priced validation and membership inside
+that phase. Building the shared subdivision took 11.6 ms wall. Across
+52,489,653 scheduled node occurrences, workers spent 0.131 s in selection
+validation, 0.614 s decoding dense ID and coordinate columns, and 0.679 s
+in spatial tests and membership pushes. These are sums of elapsed worker
+intervals. Inflation, batch finalization, merging and the 297 ms write
+phase are outside the three intervals. The timers were removed after the
+probe.
+
+The output sizes and observed counts matched across the trials. The
+single case matched the Copenhagen row of the multi case.
+
+| Region | Spatial nodes | Way-completion nodes | Output bytes |
+|---|---:|---:|---:|
+| Bbox | 2,692,065 | 14,517 | 35,088,606 |
+| Copenhagen | 947,874 | 11,075 | 15,739,623 |
+| Aarhus | 1,686,040 | 13,958 | 19,565,197 |
+| Aalborg | 1,544,968 | 16,521 | 16,831,967 |
+
+`brokkr check` passed, including plain-node selection in single and mixed
+polygon dependency extracts. Both Denmark indexed verifiers passed on the
+bbox and registered polygons.
+
+| Command | Verification run |
+|---|---|
+| `brokkr run --with pbfhogg pbfhogg-verify -- extract --dataset denmark --variant indexed` | `1795929096-214-d87af6538fa2a0ab` |
+| `brokkr run --with pbfhogg pbfhogg-verify -- multi-extract --dataset denmark --variant indexed` | `1795929126-90-0af2e27529b2b5da` |
+
+Simple's fused paths perform selection and frame output together. Its
+two-pass variants and the unsorted routes use other node schedules. Those
+paths need their own measurements with the same rings and the relevant
+route activated.
 
 ### Complete-ways and smart read only blobs that may hold a needed ID (bygg, 2026-11-26, variant uncommitted against `4edb8193`)
 

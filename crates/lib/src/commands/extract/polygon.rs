@@ -362,6 +362,9 @@ impl Polygon {
     /// the WGS84 domain is outside. That also bounds the probes of a
     /// periodic geometry, which add a turn to the longitude.
     fn contains_fix(&self, x: i64, y: i64) -> bool {
+        // Keep the prepared lookup over the banded-exact fallback. On the
+        // Copenhagen municipal boundary it shortened node classification,
+        // with identical membership (reference/performance/extract.md).
         let subdivision = self
             .subdivision
             .get_or_init(|| Subdivision::for_polygon(self));

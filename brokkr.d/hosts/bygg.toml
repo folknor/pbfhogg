@@ -49,6 +49,16 @@ xxhash = "ecbe8d21120d127e41ae6b1374d8cf34"
 [bygg.datasets.denmark.polygon.copenhagen-concave]
 file = "polygons/copenhagen-concave.geojson"
 
+# Unsimplified municipal boundaries exported from the indexed base.
+[bygg.datasets.denmark.polygon.aalborg-admin]
+file = "polygons/aalborg-admin.geojson"
+
+[bygg.datasets.denmark.polygon.aarhus-admin]
+file = "polygons/aarhus-admin.geojson"
+
+[bygg.datasets.denmark.polygon.copenhagen-admin]
+file = "polygons/copenhagen-admin.geojson"
+
 [bygg.datasets.denmark.snapshot.test-unsorted]
 download_date = "2026-04-28"
 

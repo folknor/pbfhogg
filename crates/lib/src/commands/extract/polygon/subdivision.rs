@@ -617,6 +617,9 @@ impl<'a> RegionClassifier<'a> {
                 grid: None,
             };
         }
+        // The three Denmark municipal boundaries plus a bbox gave under 2%
+        // wall savings from dropping the shared subdivision. Keep the shared
+        // index and its exact fallback (reference/performance/extract.md).
         let subdivision = Subdivision::for_regions(regions, exact);
         let grid = if subdivision.is_none() && regions.len() >= GRID_REGION_THRESHOLD {
             let boxes: Vec<_> = exact

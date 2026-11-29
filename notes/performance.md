@@ -577,24 +577,25 @@ is registered. The `region-extract` bench still needs a switch to forward
 `--force` for the complete-ways or smart arm. [Indexed
 multi-region measurements](../reference/performance/multi-extract.md#node-frame-reuse-in-five-indexed-bbox-extracts-bygg-2026-11-28-against-a7296cf0).
 
-## PERF-020 - Polygon extract measurement and coordinate-column classification
+## PERF-020 - Polygon coordinate projection in simple and unsorted extract
 
 Reported by: spatial.
 
-Real-data polygon verification passed for extract and multi-extract on
-Denmark and Germany at `d5074628` on bygg. The Planet comparison on bygg
-between `8fa7af9e` and `d64b3548` was neutral for `berlin-concave`.
-See `reference/performance/extract.md` for the results.
+The sorted complete-ways and smart node classifiers now decode dense
+columns for polygons. Their measured win and the closed subdivision
+question are in [the municipal boundary record](../reference/performance/extract.md#municipal-boundary-subdivision-and-coordinate-projection-bygg-2026-11-29-against-f4deca0e).
 
-Measure subdivision on a complex administrative boundary polygon with
-thousands of segments and on a multi-extract workload with many regions.
+The sorted simple fused paths still use element iteration for polygon
+selection in `fused.rs` and `multi_fused.rs`. Start with the registered
+municipal polygons and `region-extract --strategy simple`, reading the node
+fused span separately from later kinds. Fused selection shares phase time
+with output and must keep occurrence order within each dense or plain stream
+and preserve the overlap and passthrough checks.
 
-Multi-region subdivision already handles polygon membership. Its
-classifier accepts coordinate columns on bbox-only runs. When a polygon
-is present, the current multi-region dispatch still feeds it through
-element iteration. Audit single-region and fallback paths separately.
-Price coordinate decoding and edge tests before extending a column path,
-and preserve exact membership near edges and holes.
+The sorted simple two-pass fallbacks in `simple.rs` and `multi.rs` and
+the unsorted passes in `simple.rs` and `smart.rs` need separate activation
+and phase measurements before a change. Preserve exact membership near
+edges and holes, checked coordinates, and plain nodes on every trial.
 
 ## PERF-021 - Multi-extract writes all destinations from one consumer
 

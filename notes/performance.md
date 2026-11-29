@@ -907,7 +907,7 @@ and node-backed replay](../reference/performance/check.md#partition-size-and-nod
 
 Kind: scaling payoff (check).
 
-## PERF-050 - Renumber rewrite costs and sparse ALTW rank layout
+## PERF-050 - Renumber rewrite costs
 
 Reported by: sort.
 
@@ -917,12 +917,6 @@ See the [host-width measurements](../reference/performance/renumber.md#host-size
 Price wire-patch assembly, relation-member lockstep, the sequential
 relation-ID collection tail and compact sort keys separately. Preserve
 orphan detection and per-kind shift and overflow for missing refs.
-
-Sparse add-locations-to-ways pass 2 (`SparseArrayIndex::get`,
-`numeric_rank_if_set` per way ref) shares the `RankedIdSet` layout.
-Measure rank CPU with a resident coordinate store separately from page
-traffic near the residency boundary. A larger index can evict store
-pages. Renumber's lookup trial did not measure this consumer.
 
 ## PERF-053 - Geocode admin boundary lookup still scans whole rings
 

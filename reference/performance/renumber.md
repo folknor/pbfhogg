@@ -84,9 +84,10 @@ rewrite time. Batching was neutral and the interleaved layout's roughly
 lookup changes do not touch.
 
 The prototype did not land. The interleaved layout would roughly double
-bitmap storage. The sparse add-locations-to-ways consumer of that layout
-was never measured and its index competes with the coordinate store for
-resident memory. Germany `renumber` verification
+bitmap storage. This trial covered renumber. Separate attribution on
+sparse add-locations-to-ways priced the resident rank work, whose index
+competes with the mapped coordinate store. [Sparse lookup measurements](add-locations-to-ways.md#sparse-pass-2-rank-and-coordinate-loads-bygg-2026-11-29-a441cd21).
+Germany `renumber` verification
 passed on bygg with all three trial changes in the working tree on `b25180b3`.
 
 ### Renumber

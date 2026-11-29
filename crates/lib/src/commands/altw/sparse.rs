@@ -153,6 +153,10 @@ pub(super) struct SparseArrayIndex {
 impl SparseArrayIndex {
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn get(&self, node_id: i64) -> Option<(i32, i32)> {
+        // Japan's ranked way pass often looked up adjacent refs in the
+        // same 512-key block. All of those rank calls accounted for about
+        // 88 ms at the measured core rate in a 5.66 s run, before the cost
+        // of keeping a per-worker cache.
         let rank = self.referenced.numeric_rank_if_set(node_id)?;
         let byte_offset = (rank * 8) as usize;
         // Not a "node absent" case: `rank_if_set` just said the id is in the

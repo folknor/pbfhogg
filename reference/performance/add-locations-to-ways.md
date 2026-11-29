@@ -1,5 +1,63 @@
 # Add Locations To Ways
 
+### Sparse pass 2 rank and coordinate loads (bygg, 2026-11-29, `a441cd21`)
+
+```sh
+brokkr bench --iterations 1 embed-locations --dataset japan --variant indexed --index-type sparse --inject-prepass yes
+brokkr bench --iterations 1 --hotpath embed-locations --dataset japan --variant indexed --index-type sparse --inject-prepass yes
+```
+
+| Run | Wall | Pass 0 | Relation scan | Pass 2 |
+|---|---:|---:|---:|---:|
+| `0c718e76`, clean | 5.657 s | 1.300 s | 49 ms | 2.894 s |
+| `ca0bf1ee`, temporary timing probe | 5.147 s | 0.750 s | 46 ms | 2.943 s |
+| `28f34029`, split by locality with capped timer samples | 5.207 s | 0.787 s | 45 ms | 2.963 s |
+
+The hotpath command ran once for each probe. `brokkr results` and
+`brokkr sidecar` counters, paired durations, markers and samples supply
+the totals and phase cuts. All three cells reported
+`altw_sparse_all_nodes=0`, used a 2,393,252,176-byte mapped coordinate
+store and wrote 2,650,286,154 output bytes. Pass 0 in the clean cell
+read 2.38 GB from disk during the sampled interval. Both later cells
+had zero sampled Pass 0 reads and gained their wall time there.
+
+In the clean Pass 2, anonymous RSS peaked at 4,137,872 KiB (3.95 GiB),
+and file RSS at 2,346,136 KiB (2.24 GiB) including the mapped store.
+Major faults stayed at 14,735 across the samples. Physical process
+reads rose by 52 KiB, with `MADV_RANDOM` applied. The resident way pass
+averaged 27.7 busy cores. The union of its blocked result-send spans
+covered 2.39 s, and the writer did 84.65 worker-seconds of compression
+across both output passes. Rank work and the writer overlap.
+
+The probes sampled 691,183 of 353,908,450 refs and 83,792 of 42,903,021
+ways, varying the offset by blob. An empty timer was sampled alongside
+each cohort. The uncapped run extrapolated 8.94 worker-seconds of rank
+work. Its empty clocks averaged 37 ns per ref sample and 69 ns per way
+sample, and timing outliers obscured the shorter intervals. The second
+probe capped each sample at 1 microsecond for the resident cost estimate.
+Its empty clocks both averaged about 21 ns. The table subtracts the
+corresponding clock cost before scaling.
+
+| Work in the way rewrite | Estimated worker-seconds | Equivalent at 27.7 cores |
+|---|---:|---:|
+| Rank and membership | 4.43 | 160 ms |
+| Load and unpack coordinate slot | 2.76 | 100 ms |
+| Shared-node membership and pin bit update | 3.38 | 122 ms |
+| Pin bitmap setup, tally and field emission | 0.75 | 27 ms |
+| Relation member-way lookup and flag push | 0.15 | 5 ms |
+
+Of the sampled adjacent refs, 77.6% shared a 512-key rank block and
+69.1% shared a 64-bit word. The rank terms for those hits were 2.43 and
+2.15 worker-seconds respectively, or 88 and 78 ms at the clean core
+rate. Those figures assume eliminating the hit work in full. A cache
+still needs a lookup and fill path, and even the entire rank budget is
+only 2.8% of clean command wall. Close both the local rank-cache and
+larger interleaved-prefix proposals for this resident workload. The
+earlier Europe fault measurements show how sensitive a nonresident
+store is to page traffic. [Europe page-fault record](#sparse-madv_random-on-the-coord-store-europe-plantasjen-2026-07-16-commit-25cb0df).
+
+The temporary probes were removed.
+
 ### Memory terms before ALTW routing (bygg, 2026-11-29, `fec02d8c`)
 
 ```sh

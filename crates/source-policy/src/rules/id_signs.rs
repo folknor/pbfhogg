@@ -419,27 +419,6 @@ pub const INVENTORY: &[Entry] = &[
         EXT_FAMILY,
     ),
     e(
-        "crates/lib/src/commands/altw/external/coord_payloads.rs",
-        "ConcurrentBlobLocationRouter::pread_blob_payload",
-        "worker_id as usize",
-        1,
-        NOT_AN_ID,
-    ),
-    e(
-        "crates/lib/src/commands/altw/external/stage3.rs",
-        "stage3_slot_reorder",
-        "worker_id as u32",
-        2,
-        NOT_AN_ID,
-    ),
-    e(
-        "crates/lib/src/commands/altw/external/stage3.rs",
-        "emit_integrated_intersections",
-        "worker_id as usize",
-        1,
-        NOT_AN_ID,
-    ),
-    e(
         "crates/lib/src/osc/interner.rs",
         "StringTable::resolve",
         "id as usize",

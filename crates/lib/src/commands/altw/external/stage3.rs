@@ -1,5 +1,5 @@
-//! Stage 3: Slot reorder - emit per-blob coord_payloads via the integrated
-//! pipeline (the flat coord_slots intermediate was retired 2026-04).
+//! Stage 3: Reorder and validate slot buckets, then publish whole-blob
+//! coordinate slices or encoded fallback payloads.
 
 use super::super::Result;
 use crate::error::Error;
@@ -7,7 +7,7 @@ use crate::error::Error;
 use super::blob_bucket_index::{BlobBucketIntersection, classify_blobs_in_bucket};
 use super::coord_payloads::{
     AbortOnDrop, ConcurrentBlobLocationRouter, PerWayRcs, StraddlerSide,
-    encode_blob_payload_from_record,
+    encode_blob_payload_from_record, validate_blob_slots,
 };
 use super::{COORD_SLOT_SIZE, RE_OFF_LAT, RE_OFF_LOCAL_SLOT_POS, RE_OFF_LON, RESOLVED_ENTRY_SIZE};
 
@@ -42,6 +42,10 @@ crate::counters::counter_set! {
         /// Bytes of those buckets; zero off Linux.
         fadvise_bytes => "s3_fadvise_bytes",
         encode_ns => "s3_encode_ns",
+        whole_blob_buckets => "s3_whole_blob_buckets",
+        whole_blobs => "s3_whole_blobs",
+        whole_blob_slot_bytes => "s3_whole_blob_slot_bytes",
+        whole_blob_fallback_buckets => "s3_whole_blob_fallback_buckets",
         straddler_copy_ns => "s3_straddler_copy_ns",
         worker_tmp_bytes => "s3_worker_tmp_bytes",
         tmp_pwrite_ns => "s3_tmp_pwrite_ms" / 1_000_000,
@@ -259,10 +263,12 @@ pub(super) fn stage3_slot_reorder(
 
                 let mut read_buf: Vec<u8> = Vec::new();
                 let mut scatter_buf: Vec<u8> = Vec::new();
-                let mut encode_scratch: Vec<u8> = Vec::new();
-                let mut tmp_byte_pos: u64 = 0;
-
-                let tmp_file = router.worker_file(worker_id);
+                let mut payloads = PayloadWriter {
+                    worker_id,
+                    file: router.worker_file(worker_id),
+                    byte_pos: 0,
+                    encode_scratch: Vec::new(),
+                };
 
                 // loop-ends: claims one bucket per pass by fetch_add; ends when
                 // the buckets run out, on abort or on a peer's error; the only
@@ -336,106 +342,74 @@ pub(super) fn stage3_slot_reorder(
                     let bucket_slots = bucket_end - bucket_start;
 
                     let (bucket_path, bucket_entries) = &buckets[bucket_idx];
-                    if *bucket_entries == 0 {
-                        // No resolved entries landed in this bucket, but blobs
-                        // can still overlap its slot range (all-zero coords).
-                        // Classify intersections and emit matching zero-coord
-                        // bytes so the FullyContained and straddler paths stay
-                        // consistent with what the per-blob coord slice looked
-                        // like under the pre-integration coord_slots reader.
-                        let result: crate::Result<()> = (|| {
-                            let intersections = classify_blobs_in_bucket(
-                                bucket_start, bucket_end,
-                                ctx.way_slot_starts, total_slots,
-                            ).map_err(|e| e.context(format!("classify bucket {bucket_idx}")))?;
-                            let bucket_bytes = bucket_slots as usize * COORD_SLOT_SIZE;
-                            scatter_buf.clear();
-                            scatter_buf.resize(bucket_bytes, 0);
-                            emit_integrated_intersections(
-                                &intersections, &scatter_buf, bucket_start,
-                                total_slots, ctx, &mut encode_scratch,
-                                #[allow(clippy::cast_possible_truncation)]
-                                { worker_id as u32 },
-                                &mut tmp_byte_pos, tmp_file, c,
-                            )?;
-                            Ok(())
-                        })();
-                        if let Err(e) = result {
-                            err_ref
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .get_or_insert_with(|| e.clone());
-                            router.abort(e.clone().context(format!("stage 3 worker {worker_id} error")));
-                            abort_guard.disarm();
-                            return Err(e);
-                        }
-                        continue;
-                    }
-
                     let result: crate::Result<()> = (|| {
                         let bucket_bytes = bucket_slots as usize * COORD_SLOT_SIZE;
-                        scatter_buf.clear();
-                        scatter_buf.resize(bucket_bytes, 0);
+                        if *bucket_entries != 0 {
+                            scatter_buf.clear();
+                            scatter_buf.resize(bucket_bytes, 0);
+                            // At most one entry per slot, so a count above the
+                            // span is a stage 2 bug; within it, the byte length
+                            // is representable (`validate_slot_layout`).
+                            let expected_len = (*bucket_entries <= bucket_slots)
+                                .then(|| bucket_entries.checked_mul(RESOLVED_ENTRY_SIZE as u64))
+                                .flatten()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or_else(|| Error::internal(format!(
+                                    "slot bucket {bucket_idx} manifest count {bucket_entries} \
+                                     exceeds its {bucket_slots} slots"
+                                )))?;
+                            let t_open = crate::counters::Stopwatch::start();
+                            let bucket_file =
+                                crate::scratch::open(bucket_path).map_err(|e| {
+                                    Error::from(e).context(format!(
+                                        "failed to open slot bucket {}",
+                                        bucket_path.display()
+                                    ))
+                                })?;
+                            t_open.record_ns(&c.open_ns);
+                            // Test-only: the stage 3 and 4 peak rendezvous,
+                            // held with this bucket's file open.
+                            #[cfg(pbfhogg_test_hooks)]
+                            cancel.faults().on_altw_stage34_peak(
+                                crate::test_hooks::FleetParty::Stage3Worker(worker_id),
+                                || cancel.is_cancelled() || router.is_aborted(),
+                            );
 
-                        // At most one entry per slot, so a count above the
-                        // span is a stage 2 bug; within it, the byte length
-                        // is representable (`validate_slot_layout`).
-                        let expected_len = (*bucket_entries <= bucket_slots)
-                            .then(|| bucket_entries.checked_mul(RESOLVED_ENTRY_SIZE as u64))
-                            .flatten()
-                            .and_then(|n| usize::try_from(n).ok())
-                            .ok_or_else(|| Error::internal(format!(
-                                "slot bucket {bucket_idx} manifest count {bucket_entries} \
-                                 exceeds its {bucket_slots} slots"
-                            )))?;
-                        let t_open = crate::counters::Stopwatch::start();
-                        let bucket_file =
-                            crate::scratch::open(bucket_path).map_err(|e| {
-                                Error::from(e).context(format!(
-                                    "failed to open slot bucket {}",
-                                    bucket_path.display()
-                                ))
-                            })?;
-                        t_open.record_ns(&c.open_ns);
-                        // Test-only: the stage 3 and 4 peak rendezvous,
-                        // held with this bucket's file open.
-                        #[cfg(pbfhogg_test_hooks)]
-                        cancel.faults().on_altw_stage34_peak(
-                            crate::test_hooks::FleetParty::Stage3Worker(worker_id),
-                            || cancel.is_cancelled() || router.is_aborted(),
-                        );
+                            let t_read = crate::counters::Stopwatch::start();
+                            let scatter = read_and_scatter_slot_bucket(
+                                &bucket_file, bucket_path, bucket_idx, expected_len,
+                                &mut read_buf, &mut scatter_buf,
+                            )?;
+                            if crate::fadvise::evict_scratch(&bucket_file, cancel) {
+                                c.fadvise_calls.fetch_add(1, Relaxed);
+                                c.fadvise_bytes.fetch_add(expected_len as u64, Relaxed);
+                            }
+                            let read_ns = t_read.elapsed_ns().saturating_sub(scatter.scatter_ns);
+                            c.read_ns.fetch_add(read_ns, Relaxed);
+                            c.scatter_ns.fetch_add(scatter.scatter_ns, Relaxed);
+                            c.bytes_read.fetch_add(expected_len as u64, Relaxed);
+                            c.scatter_stores.fetch_add(scatter.stores, Relaxed);
+                            let worker_bytes = (read_buf.capacity() + scatter_buf.capacity()) as u64;
+                            crate::counters::record_max(&c.max_worker_buf_bytes, worker_bytes);
 
-                        let t_read = crate::counters::Stopwatch::start();
-                        let scatter = read_and_scatter_slot_bucket(
-                            &bucket_file, bucket_path, bucket_idx, expected_len,
-                            &mut read_buf, &mut scatter_buf,
-                        )?;
-                        if crate::fadvise::evict_scratch(&bucket_file, cancel) {
-                            c.fadvise_calls.fetch_add(1, Relaxed);
-                            c.fadvise_bytes.fetch_add(expected_len as u64, Relaxed);
+                            c.buckets_loaded.fetch_add(1, Relaxed);
                         }
-                        let read_ns = t_read.elapsed_ns().saturating_sub(scatter.scatter_ns);
-                        c.read_ns.fetch_add(read_ns, Relaxed);
-                        c.scatter_ns.fetch_add(scatter.scatter_ns, Relaxed);
-                        c.bytes_read.fetch_add(expected_len as u64, Relaxed);
-                        c.scatter_stores.fetch_add(scatter.stores, Relaxed);
-                        let worker_bytes = (read_buf.capacity() + scatter_buf.capacity()) as u64;
-                        crate::counters::record_max(&c.max_worker_buf_bytes, worker_bytes);
 
-                        c.buckets_loaded.fetch_add(1, Relaxed);
-
-                        // Classify blobs in this bucket and encode/stage them
-                        // into worker temp files + straddler staging.
+                        // No coordinates become visible before the manifest
+                        // and local slot positions have both been checked.
                         let intersections = classify_blobs_in_bucket(
                             bucket_start, bucket_end,
                             ctx.way_slot_starts, total_slots,
                         ).map_err(|e| e.context(format!("classify bucket {bucket_idx}")))?;
+                        if *bucket_entries == 0 {
+                            // An empty bucket has unwritten (zero) slots and
+                            // no file to open, but may still contain way blobs.
+                            scatter_buf.clear();
+                            scatter_buf.resize(bucket_bytes, 0);
+                        }
                         emit_integrated_intersections(
-                            &intersections, &scatter_buf, bucket_start,
-                            total_slots, ctx, &mut encode_scratch,
-                            #[allow(clippy::cast_possible_truncation)]
-                            { worker_id as u32 },
-                            &mut tmp_byte_pos, tmp_file, c,
+                            &intersections, &mut scatter_buf, bucket_start,
+                            total_slots, ctx, &mut payloads, c,
                         )?;
 
                         Ok(())
@@ -511,30 +485,93 @@ pub(super) fn stage3_slot_reorder(
     Ok(())
 }
 
-/// Emit integrated intersections for one bucket. Fully-contained blobs
-/// are encoded, pwritten to this worker's tmp file, and published to the
-/// router as `BlobLocation::Worker`. Straddler halves are published via
-/// `router.publish_straddler_half`; the worker that lands the second
-/// half also encodes and transitions the slot to `Straddler`.
+struct PayloadWriter<'a> {
+    worker_id: usize,
+    file: &'a crate::scratch::ScratchFile,
+    byte_pos: u64,
+    encode_scratch: Vec<u8>,
+}
+
+impl PayloadWriter<'_> {
+    fn write_blob(
+        &mut self,
+        blob_idx: usize,
+        slots: &[u8],
+        record: &[u8],
+        ctx: &IntegratedInputs<'_>,
+        counters: &Stage3Counters,
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let t_enc = crate::counters::Stopwatch::start();
+        self.encode_scratch.clear();
+        encode_blob_payload_from_record(
+            slots,
+            record,
+            blob_idx,
+            ctx.inject_prepass,
+            &mut self.encode_scratch,
+        )
+        .map_err(|e| e.context(format!("encode blob {blob_idx}")))?;
+        t_enc.record_ns(&counters.encode_ns);
+
+        let byte_offset = self.byte_pos;
+        let byte_length = self.encode_scratch.len() as u64;
+        let t_pw = crate::counters::Stopwatch::start();
+        self.file
+            .write_all_at(&self.encode_scratch, byte_offset)
+            .map_err(|e| {
+                Error::from(e).context(format!(
+                    "failed to write way blob {blob_idx}'s payload to {}",
+                    ctx.router.worker_path(self.worker_id).display()
+                ))
+            })?;
+        t_pw.record_ns(&counters.tmp_pwrite_ns);
+        counters.tmp_pwrite_calls.fetch_add(1, Relaxed);
+        self.byte_pos += byte_length;
+        counters.worker_tmp_bytes.fetch_add(byte_length, Relaxed);
+        // The reader uses the same file after the successful positional write.
+        ctx.router
+            .publish_worker(blob_idx, self.worker_id, byte_offset, byte_length)
+            .map_err(|e| e.context(format!("publish blob {blob_idx}")))
+    }
+}
+
+/// Transfer the validated scatter allocation when the whole-blob budget
+/// has room. Each wholly contained blob gets a slice of it. When admission
+/// fails, encode those blobs into the worker file; straddlers always use
+/// the existing two-half handoff.
 #[hotpath::measure]
-#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 fn emit_integrated_intersections(
     intersections: &[BlobBucketIntersection],
-    scatter_buf: &[u8],
+    scatter: &mut Vec<u8>,
     bucket_start: u64,
     total_slots: u64,
     ctx: &IntegratedInputs<'_>,
-    encode_scratch: &mut Vec<u8>,
-    worker_id: u32,
-    tmp_byte_pos: &mut u64,
-    tmp_file: &crate::scratch::ScratchFile,
+    payloads: &mut PayloadWriter<'_>,
     counters: &Stage3Counters,
-) -> crate::Result<()> {
-    use std::os::unix::fs::FileExt as _;
+) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
 
-    let bucket_bytes = scatter_buf.len();
     let router = ctx.router;
+    let bucket = if intersections
+        .iter()
+        .any(|i| matches!(i, BlobBucketIntersection::FullyContained { .. }))
+    {
+        let bucket = router.try_retain_bucket(scatter);
+        if bucket.is_some() {
+            counters.whole_blob_buckets.fetch_add(1, Relaxed);
+        } else {
+            counters.whole_blob_fallback_buckets.fetch_add(1, Relaxed);
+        }
+        bucket
+    } else {
+        None
+    };
+    let scatter_buf = bucket.as_ref().map_or(scatter.as_slice(), |b| b.bytes());
+    let bucket_bytes = scatter_buf.len();
 
     for intersection in intersections {
         match intersection {
@@ -546,51 +583,33 @@ fn emit_integrated_intersections(
                     .get(blob_idx + 1)
                     .copied()
                     .unwrap_or(total_slots);
-                #[allow(clippy::cast_possible_truncation)]
                 let local_start = ((blob_start - bucket_start) as usize) * COORD_SLOT_SIZE;
-                #[allow(clippy::cast_possible_truncation)]
                 let local_end = ((blob_end - bucket_start) as usize) * COORD_SLOT_SIZE;
-                let slice = &scatter_buf[local_start..local_end];
-
-                let t_enc = crate::counters::Stopwatch::start();
-                encode_scratch.clear();
-                encode_blob_payload_from_record(
-                    slice,
-                    ctx.per_way_rcs.blob_record(blob_idx),
+                let record = ctx.per_way_rcs.blob_record(blob_idx);
+                if let Some(bucket) = &bucket {
+                    let len = local_end - local_start;
+                    validate_blob_slots(len, record, blob_idx)
+                        .map_err(|e| e.context(format!("encode blob {blob_idx}")))?;
+                    router
+                        .publish_slots(blob_idx, bucket, local_start..local_end)
+                        .map_err(|e| e.context(format!("publish blob {blob_idx}")))?;
+                    counters.whole_blobs.fetch_add(1, Relaxed);
+                    counters
+                        .whole_blob_slot_bytes
+                        .fetch_add(len as u64, Relaxed);
+                    continue;
+                }
+                payloads.write_blob(
                     blob_idx,
-                    ctx.inject_prepass,
-                    encode_scratch,
-                )
-                .map_err(|e| e.context(format!("encode blob {blob_idx}")))?;
-                t_enc.record_ns(&counters.encode_ns);
-
-                let byte_offset = *tmp_byte_pos;
-                let byte_length = encode_scratch.len() as u64;
-                let t_pw = crate::counters::Stopwatch::start();
-                tmp_file
-                    .write_all_at(encode_scratch, byte_offset)
-                    .map_err(|e| {
-                        Error::from(e).context(format!(
-                            "failed to write way blob {blob_idx}'s payload to {}",
-                            router.worker_path(worker_id as usize).display()
-                        ))
-                    })?;
-                t_pw.record_ns(&counters.tmp_pwrite_ns);
-                counters.tmp_pwrite_calls.fetch_add(1, Relaxed);
-                *tmp_byte_pos += byte_length;
-                counters.worker_tmp_bytes.fetch_add(byte_length, Relaxed);
-                // Publish immediately: the pwrite has durably landed the
-                // bytes in the kernel page cache at [byte_offset, +byte_length),
-                // so stage 4's pread via the router's worker_files[worker_id]
-                // will see them.
-                router
-                    .publish_worker(blob_idx, worker_id, byte_offset, byte_length)
-                    .map_err(|e| e.context(format!("publish blob {blob_idx}")))?;
+                    &scatter_buf[local_start..local_end],
+                    record,
+                    ctx,
+                    counters,
+                )?;
             }
             BlobBucketIntersection::LeftHalf { blob_idx } => {
                 let blob_idx = *blob_idx;
                 let blob_start = ctx.way_slot_starts[blob_idx];
-                #[allow(clippy::cast_possible_truncation)]
                 let local_start = ((blob_start - bucket_start) as usize) * COORD_SLOT_SIZE;
                 let slice = &scatter_buf[local_start..bucket_bytes];
 
@@ -604,7 +623,7 @@ fn emit_integrated_intersections(
                         bytes,
                         ctx.per_way_rcs,
                         ctx.inject_prepass,
-                        encode_scratch,
+                        &mut payloads.encode_scratch,
                     )
                     .map_err(|e| e.context(format!("straddler left blob {blob_idx}")))?;
             }
@@ -615,7 +634,6 @@ fn emit_integrated_intersections(
                     .get(blob_idx + 1)
                     .copied()
                     .unwrap_or(total_slots);
-                #[allow(clippy::cast_possible_truncation)]
                 let local_end = ((blob_end - bucket_start) as usize) * COORD_SLOT_SIZE;
                 let slice = &scatter_buf[..local_end];
 
@@ -629,7 +647,7 @@ fn emit_integrated_intersections(
                         bytes,
                         ctx.per_way_rcs,
                         ctx.inject_prepass,
-                        encode_scratch,
+                        &mut payloads.encode_scratch,
                     )
                     .map_err(|e| e.context(format!("straddler right blob {blob_idx}")))?;
             }
@@ -642,10 +660,79 @@ fn emit_integrated_intersections(
 mod tests {
     use super::{IntegratedInputs, stage3_slot_reorder};
     use crate::commands::altw::external::coord_payloads::{
-        ConcurrentBlobLocationRouter, PayloadFile, parse_per_way_refcount_sidecar_bytes,
+        ConcurrentBlobLocationRouter, LoadedCoords, PayloadFile,
+        parse_per_way_refcount_sidecar_bytes,
     };
     use crate::commands::altw::external::stage2::SlotBucketManifest;
     use std::sync::Arc;
+
+    #[test]
+    fn whole_blobs_share_one_bucket_charge_and_fall_back_when_full() {
+        let temp = crate::path_guard::tests::scratch();
+        let scratch = crate::scratch::RunScratch::create(
+            temp.path(),
+            &crate::host::Host::for_tests().entered(),
+        )
+        .expect("run scratch");
+        let worker_path = scratch.file("payloads-W0").expect("name");
+        let worker_file =
+            Arc::new(crate::scratch::create_read_write(&worker_path, false).expect("worker file"));
+        let worker = PayloadFile {
+            file: Arc::clone(&worker_file),
+            path: worker_path,
+        };
+        let call = crate::host::Call::detached();
+        let per_way_rcs =
+            parse_per_way_refcount_sidecar_bytes(&[1, 2, 1, 0, 1, 2, 1, 4, 1, 2, 1, 2], 6)
+                .expect("sidecar");
+        let router = ConcurrentBlobLocationRouter::new(&per_way_rcs, vec![worker], 48, &call)
+            .expect("router");
+        let integrated = IntegratedInputs {
+            way_slot_starts: &[0, 2, 2, 4, 8, 10],
+            per_way_rcs: &per_way_rcs,
+            router: &router,
+            inject_prepass: false,
+        };
+        let slot_buckets = SlotBucketManifest {
+            buckets: vec![
+                (scratch.file("slots-0").expect("name"), 0),
+                (scratch.file("slots-1").expect("name"), 0),
+            ],
+        };
+        stage3_slot_reorder(&slot_buckets, 12, &integrated, 1, &call).expect("produce");
+        router.mark_producer_done();
+        assert_eq!(router.peak_slot_bytes(), 48);
+        assert_eq!(worker_file.metadata().expect("payload file").len(), 8);
+
+        let mut payload = Vec::new();
+        let whole = |idx, buf: &mut Vec<u8>| {
+            let LoadedCoords::Slots(slots) = router.load_blob_coords(idx, buf).expect("whole")
+            else {
+                panic!("blob {idx} should have retained slots");
+            };
+            assert_eq!(slots.bytes(), &[0; 16]);
+            slots
+        };
+        let mut reserve = vec![0; 8];
+        let first = whole(0, &mut payload);
+        drop(first);
+        assert!(router.try_retain_bucket(&mut reserve).is_none());
+
+        for (idx, file_bytes, payload_len) in [(1, 0, 0), (3, 0, 8), (4, 4, 4), (5, 4, 4)] {
+            let LoadedCoords::Encoded { file_bytes: actual } =
+                router.load_blob_coords(idx, &mut payload).expect("encoded")
+            else {
+                panic!("blob {idx} should use the encoded route");
+            };
+            assert_eq!(actual, file_bytes);
+            assert_eq!(payload, vec![0; payload_len]);
+        }
+        let last = whole(2, &mut payload);
+        assert!(router.try_retain_bucket(&mut reserve).is_none());
+        drop(last);
+        assert!(router.try_retain_bucket(&mut reserve).is_some());
+        assert!(router.try_retain_bucket(&mut vec![0; 49]).is_none());
+    }
 
     #[test]
     fn empty_bucket_error_aborts_router_with_the_actual_error() {
@@ -666,6 +753,7 @@ mod tests {
         let router = ConcurrentBlobLocationRouter::new(
             &per_way_rcs,
             vec![worker],
+            0,
             &crate::host::Call::detached(),
         )
         .expect("router");

@@ -838,58 +838,35 @@ locations and closure flags. See the [request traffic record](../reference/perfo
 
 Reported by: altw-external, encoding.
 
-Mechanism: stage 3 reads a slot bucket, scatters into an 8-byte-per-slot
-array, encodes per-blob payloads, `pwrite`s them, publishes locations through a
-router, and stage 4 `pread`s them back; concurrency does not remove the
-storage. Stage 3 emits interleaved latitude and longitude varints
-(`coord_payloads.rs`); stage 4 walks every reference to find varint boundaries
-and copies into separate buffers, then into way, group and block.
+First slice kept. After stage 3 verifies a complete slot bucket, it can
+publish whole-way-blob slices of its scatter allocation. Stage 4 builds the
+packed coordinates and pins directly and uses the ordered writer. Admission
+is nonblocking and charges the allocation's capacity to a 512 MiB limit
+until the final slice drops. Straddlers and buckets that exceed the available
+allowance use the encoded handoff.
 
-Redesign (altw-external): a bounded group of whole way blobs, sized by
-reference count with boundaries between blobs, is the assembly unit; one worker
-reconstructs its coordinates, reads the way blobs, splices and compresses; no
-straddler halves or readiness router; an oversized group has an explicit
-bounded path; removes the 2P round trip and stops page cache acting as an
-implicit queue.
+Indexed Germany on bygg, against `cb7bf17f`, eliminated about 576 MB of
+coordinate scratch in each direction (22.6%) in both pairs. Streaming wall
+was comparable. Overall wall varied with the cold metadata scan and stage 2.
+The peak charge was 529,168,800 bytes and streaming anonymous RSS rose by
+562 and 608 MiB. See the [matched cells and verification](../reference/performance/add-locations-to-ways.md#whole-blob-assembly-in-memory).
+The packed per-way scratch format remains closed.
 
-Payoff: removes a materialization, billions of varint checks and several copies;
-highest-conviction change in the external scope.
+Remaining mechanism: when stage 3 gets ahead of the ordered way workers,
+the encoded scratch absorbs the excess. Germany admitted 58 of 256
+buckets in each trial and still wrote about 1.98 GB of coordinate files.
+Straddlers still use two halves and zero-ref blobs remain ready immediately.
+The free-space refusal still prices the full encoded fallback.
 
-Risks: byte-bounded admission across coordinates, decompressed input,
-assembled blocks and compression queues; ordering behind a slow early group;
-stale-location stripping, pin semantics, framing checks, publication; straddler
-assembly and way alignment.
-
-Kind: high-conviction architectural change.
-
-First-slice status: bounded chunked scatter landed in `499b7f53`. Indexed
-Germany hotpath run `862f694c` at `7476cd59` on bygg confirmed the remaining
-scratch lane. The 8,441 wholly contained blobs wrote and reread 2.55 GB,
-with zero stage 4 readiness stalls in 6.134 s of streaming. Final blob
-framing took 145.68 worker-seconds. The mixed wall budget and scratch
-volume support a scratch-saving slice. The packed per-way scratch trial
-is already closed. [HEAD measurement](../reference/performance/add-locations-to-ways.md#external-scratch-topology-at-head-bygg-2026-11-29-7476cd59).
-
-Defer the first whole-blob assembly path. After verifying the entire slot
-bucket against its manifest, let stage 3 publish whole-blob slices of its
-scatter allocation to the ordered stage 4 workers. Charge the backing
-allocation against a separate byte budget until the last consumer releases
-it. Use nonblocking admission and the current encoded file path when
-admission fails. Keep the existing path for straddlers and oversized
-allocations. In stage 4, build the latitude, longitude and pin fields from
-the admitted coordinates and reuse the existing wire reframe, fit and write
-steps. This is beyond a day because it changes the lifetime and error
-handling of both stages and needs parity for both coordinate sources.
-Test mixed routes, zero refs, missing locations, stale fields, injected pin
-bits and cancellation with the byte budget full. Run `brokkr check`,
-`brokkr run --with pbfhogg pbfhogg-verify -- add-locations-to-ways --mode external --dataset denmark --variant indexed`,
-then two interleaved A/B pairs with `brokkr bench --iterations 1
-embed-locations --dataset germany --variant indexed --index-type external`
-and `--commit HEAD` before the bench name for A. Count actual bytes
-written and read, peak charged bytes and admission fallback. Keep the
-slice only for a material scratch cut at comparable wall or a wall gain
-beyond 3%. See the [technical implementation specification](../reference/technical-implementation-spec.md)
-for the full plan contract.
+The larger design would make bounded groups of whole way blobs the
+assembly and compression work unit and release verified slot data in
+output order. It still needs a bounded straddler route and an explicit
+oversized-group path. Before a follow-up, price the remaining traffic
+against its actual overlap with node output and the writer on a workload
+where retained buckets exhaust the allowance. Preserve slot-manifest
+precedence, pinned input, stale-location stripping, pin bits, byte-bounded
+admission and the writer's ordered framing refusals. The first slice's mixed
+route and full-budget abort tests are part of that gate.
 
 ## PERF-032 - External ALTW producer-private scratch extents
 

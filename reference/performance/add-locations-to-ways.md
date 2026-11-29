@@ -510,8 +510,9 @@ coordinate payloads and 145.68 framing final blobs. A first whole-blob
 slice has a concrete scratch target of up to 2.55 GB and needs a matched
 run to establish any wall benefit. With the existing chunked reader,
 the largest combined input and scatter buffer capacity was 37.54 MB per
-worker on this input. Defer replacing the handoff until the group lifetime,
-ordered admission and oversized-blob fallback can be tested together.
+worker on this input. The [whole-blob assembly trial](#whole-blob-assembly-in-memory)
+measured the replacement handoff with a bounded allocation lifetime and
+the encoded fallback.
 
 Stage 1 remained CPU-capped at 30 workers. Its 256 buffers of 256 KiB
 per worker give 1,920 MiB of configured shard-buffer capacity. Stage 2
@@ -524,6 +525,66 @@ corroborated by the stage 2 file count. Producer-private
 extents are still a file and memory opportunity. Defer the format
 change because a useful first version needs bounded buffers and both
 stage 2 readers, including extent-specific eviction and error handling.
+
+### Whole-blob assembly in memory
+
+Measured on bygg on 2026-11-29. A is `cb7bf17f`, and B is the working
+tree on that commit. Both used the same indexed Germany input.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset germany --variant indexed --index-type external
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type external
+```
+
+| Arm | Run | Child wall | Metadata | Stage 2 | Streaming | Peak anon, overall | Peak anon, streaming | Coordinate file bytes, each direction |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| A1 | `f7624363` | 15.875 s | 1.276 s | 7.214 s | 6.186 s | 2,939,844 KiB | 2,192,520 KiB | 2,551,935,368 |
+| B1 | `ed9d86be` | 14.872 s | 0.033 s | 7.694 s | 6.107 s | 2,791,320 KiB | 2,767,688 KiB | 1,975,188,519 |
+| A2 | `b8344a80` | 14.964 s | 0.033 s | 7.466 s | 6.379 s | 2,840,812 KiB | 2,186,952 KiB | 2,551,935,368 |
+| B2 | `86a6e7e0` | 15.537 s | 0.032 s | 8.238 s | 6.183 s | 2,902,292 KiB | 2,809,408 KiB | 1,975,817,373 |
+
+Wall is the command child time. Streaming uses the START/END span and
+anonymous RSS is sampled. For A, the read count is its encoded payload
+count less 78,124,044 bytes of in-memory straddler payloads. B reports
+scratch preads directly, and reads matched writes in all four cells.
+The slot stream was 7,006,927,512 bytes, giving 9,558,862,880 streaming
+scratch bytes in A and 8,982,116,031 and 8,982,744,885 in B. The larger
+on-disk overlap is at the end of stage 2, with 11,678,212,520 bytes of ID
+shards and slot records plus sidecars in all four cells. The precheck
+was 13,446,983,758 bytes for every cell.
+
+Keep for scratch savings at comparable streaming wall. Both B cells
+skipped about 576 MB of writes and 576 MB of reads (22.6% of the
+coordinate file traffic, 6.0% of the streaming scratch footprint).
+Stage 3 admitted 58 of 256 buckets in each B cell, serving 1,766 and
+1,765 of the 8,441 wholly contained blobs from memory. Peak charged
+scatter capacity was 529,168,800 bytes (505 MiB) against a 512 MiB cap.
+The 198 remaining buckets in each run used the encoded fallback. All
+four cells recorded zero parked router readiness time and wrote
+5,485,790,670 output bytes. Streaming anon rose by 562 and 608 MiB.
+
+Germany's first baseline read about 2.32 GB from disk in the metadata
+walk. The other three metadata walks were warm. The warm B cell was
+573 ms slower end to end, with 772 ms more in stage 2 and 196 ms less
+in streaming. Stage 2 runs before the new admission path, did the same
+logical scratch work and sampled 5.0 cores versus 5.2 in warm A. The two
+pairs establish the scratch reduction, with no consistent command-wall
+gain. Germany was sufficient for the decision.
+
+Stage 3 validates the complete slot manifest before publishing and
+checks each whole blob's sidecar record against its slot range. Stage 4
+uses the same pinned input, refcount boundaries, delta and pin codec,
+stale-field stripping, output size checks and writer for both sources.
+Admission never blocks. The in-memory charge ends when the last slice
+drops, including on abort.
+
+`brokkr check` passed, including mixed routing, byte equality between
+coordinate sources and abort with the budget full. Indexed Denmark
+`pbfhogg-verify add-locations-to-ways --mode all` passed both osmium
+comparisons and sparse/external full-record parity
+(`1795956067-209-8ffff16d0fee7fba`). The passing invocation supplied the
+brokkr-built executable with `--pbfhogg` after the default launcher peer
+lost its plan.
 
 ### External stage 1 private descriptor cache (bygg, 2026-11-29, against `9d24d963`)
 

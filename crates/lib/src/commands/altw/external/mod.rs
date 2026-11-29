@@ -10,11 +10,11 @@
 //! 2. **Node join**: build a bounded coordinate table per node-key
 //!    partition, stream matching requests and emit `(slot_pos, lat, lon)`
 //!    into 256 slot buckets partitioned by high bits of slot_pos.
-//! 3. **Slot reorder**: per bucket, sort by slot_pos, emit final blob-ordered
-//!    delta-varint `coord_payloads` (see `coord_payloads.rs`). The flat
-//!    `coord_slots` array is a historical intermediate, retired in 2026-04.
-//! 4. **Assembly**: stream original PBF + per-blob coord_payloads preads,
-//!    emit enriched ways.
+//! 3. **Slot reorder**: validate each slot bucket and scatter by slot_pos.
+//!    Publish whole-blob slices within a byte budget, with delta-varint
+//!    payloads for the remaining blobs (see `coord_payloads.rs`).
+//! 4. **Assembly**: stream the original PBF, splice either coordinate
+//!    source into each way blob and hand it to the ordered writer.
 //!
 //! Temporary-disk demand and peak memory depend on the input. The node
 //! table covers one partition at a time. See
@@ -1435,6 +1435,7 @@ pub(crate) fn external_join_in(
     let router = coord_payloads::ConcurrentBlobLocationRouter::new(
         &per_way_rcs,
         worker_files,
+        crate::tunables::ALTW_WHOLE_BLOB_BYTES,
         &host.invocation,
     )?;
 
@@ -1444,7 +1445,7 @@ pub(crate) fn external_join_in(
 
     // Streaming stage 3 + stage 4: run concurrently via a single
     // `thread::scope`. Stage 3 publishes per-blob entries to the router
-    // as it encodes them; stage 4 workers block on `router.wait_ready`
+    // as it validates or encodes them; stage 4 workers wait for publication
     // ahead of any input pread so they never hold decompressed state
     // while waiting.
     host.invocation.check()?;
@@ -1595,6 +1596,8 @@ pub(crate) fn external_join_in(
     host.invocation.marker("EXTJOIN_STREAMING_END");
 
     // Emit router statistics for the streaming stage 3 path.
+    host.invocation
+        .counter("s3_whole_blob_peak_bytes", router.peak_slot_bytes());
     {
         let s = router
             .stats
@@ -1615,10 +1618,11 @@ pub(crate) fn external_join_in(
             host.diagnostics,
             Developer,
             "altw.external.coord_payloads",
-            "[coord_payloads] streaming router {} way blobs ({} worker / {} straddler / {} empty), \
+            "[coord_payloads] streaming router {} way blobs ({} scratch / {} slots / {} straddler / {} empty), \
              {} MB in worker tmps + {} KB straddler bytes in RAM",
             router.num_blobs(),
             s.num_worker,
+            router.num_blobs() as u64 - s.num_worker - s.num_straddlers - s.num_empty,
             s.num_straddlers,
             s.num_empty,
             s.worker_bytes / 1_000_000,

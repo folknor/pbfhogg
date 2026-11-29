@@ -1,7 +1,7 @@
 //! Stage 4: Assembly - emit enriched PBF.
 //!
-//! Re-reads the PBF, attaches coordinates from per-blob coord_payloads preads
-//! to ways.
+//! Re-reads the PBF and attaches coordinates from scattered slots or encoded
+//! fallback payloads.
 //! P2c: pread-from-workers with pre-scan schedule for parallel decompress + assembly.
 //! Way blobs use wire-format reframe (no full decode); non-way blobs use BlockBuilder.
 
@@ -22,8 +22,9 @@ use crate::error::Error;
 use crate::idset::IdSet;
 use crate::owned::{dense_node_metadata, element_metadata};
 
+use super::COORD_SLOT_SIZE;
 use super::blob_meta::BlobMeta;
-use super::coord_payloads::AbortOnDrop;
+use super::coord_payloads::{AbortOnDrop, LoadedCoords, encode_slot_deltas};
 
 /// Blob descriptor for the stage 4 pre-scan schedule.
 ///
@@ -78,6 +79,7 @@ crate::counters::counter_set! {
         max_worker_buf_bytes => "s4_max_worker_buf_bytes",
         coord_payload_pread_ns => "s4_coord_payload_pread_ns",
         coord_payload_bytes => "s4_coord_payload_bytes",
+        coord_payload_file_bytes => "s4_coord_payload_file_bytes",
         /// Streaming-router readiness wait. `wait_ready` is called at the
         /// top of the way-blob branch, ahead of the input pread, so a decode
         /// worker never holds a decompressed block + StringTable resident
@@ -342,8 +344,7 @@ pub(super) fn stage4_assembly(
     keep_untagged_nodes: bool,
     relation_member_node_ids: Option<&IdSet>,
     member_way_ids: Option<&IdSet>,
-    // Selects payload pin-bitmap framing, not the scratch latitude encoding:
-    // coord_payloads already decoded ResolvedEntry before publishing bytes.
+    // Selects the pin encoding for both published coordinate sources.
     inject_prepass: bool,
     inject_metrics: &InjectMetrics,
     write: &WriteOptions,
@@ -679,20 +680,26 @@ pub(super) fn stage4_assembly(
                     output_blocks.clear();
 
                     if desc.is_way_blob {
-                        // Read this blob's coord_payloads payload into a
-                        // worker-local buffer before reframe.
                         let t_cpread = crate::counters::Stopwatch::start();
-                        coord_payloads_reader
-                            .pread_blob_payload(desc.way_blob_idx, coord_payload_buf)?;
-                        t_cpread.record_ns(&c.coord_payload_pread_ns);
-                        c.coord_payload_bytes
-                            .fetch_add(coord_payload_buf.len() as u64, Relaxed);
+                        let loaded = coord_payloads_reader
+                            .load_blob_coords(desc.way_blob_idx, coord_payload_buf)?;
+                        let coords = match &loaded {
+                            LoadedCoords::Slots(slots) => WayCoordinates::Slots(slots.bytes()),
+                            LoadedCoords::Encoded { file_bytes } => {
+                                t_cpread.record_ns(&c.coord_payload_pread_ns);
+                                c.coord_payload_bytes
+                                    .fetch_add(coord_payload_buf.len() as u64, Relaxed);
+                                c.coord_payload_file_bytes
+                                    .fetch_add(*file_bytes as u64, Relaxed);
+                                WayCoordinates::payload(coord_payload_buf)
+                            }
+                        };
 
                         // Wire-format reframe: splice locations without
                         // full PrimitiveBlock decode or BlockBuilder.
                         let (way_count, min_id, max_id) = reframe_way_blob_with_locations(
                             decompress_buf,
-                            coord_payload_buf,
+                            coords,
                             per_way_rcs.blob_record(desc.way_blob_idx),
                             desc.way_blob_idx,
                             reframe_output,
@@ -702,6 +709,8 @@ pub(super) fn stage4_assembly(
                             inject_prepass,
                         )
                         .map_err(at_frame)?;
+                        // Fitting and writing need only the assembled block.
+                        drop(loaded);
                         // The output index below is the reframe's count
                         // and range: a claim it does not match exactly (a
                         // blob claiming ways that holds none above all) is
@@ -1060,6 +1069,91 @@ impl WayReframeScratch {
     }
 }
 
+enum WayCoordinates<'a> {
+    Slots(&'a [u8]),
+    Encoded { bytes: &'a [u8], pos: usize },
+}
+
+impl<'a> WayCoordinates<'a> {
+    fn payload(bytes: &'a [u8]) -> Self {
+        Self::Encoded { bytes, pos: 0 }
+    }
+
+    fn read_way(
+        &mut self,
+        ref_count: u64,
+        inject_prepass: bool,
+        packed_lats: &mut Vec<u8>,
+        packed_lons: &mut Vec<u8>,
+        pins: &mut Vec<u8>,
+    ) -> Result<()> {
+        packed_lats.clear();
+        packed_lons.clear();
+        match self {
+            Self::Slots(remaining) => {
+                let bytes = usize::try_from(ref_count)
+                    .ok()
+                    .and_then(|count| count.checked_mul(COORD_SLOT_SIZE))
+                    .and_then(|len| remaining.split_at_checked(len))
+                    .ok_or_else(|| Error::internal("coord_slots: truncated way slots"))?;
+                *remaining = bytes.1;
+                encode_slot_deltas(bytes.0, inject_prepass, pins, |lat, lon| {
+                    protohoggr::encode_varint(packed_lats, lat);
+                    protohoggr::encode_varint(packed_lons, lon);
+                });
+            }
+            Self::Encoded { bytes, pos } => {
+                pins.clear();
+                for _ in 0..ref_count {
+                    let lat_start = *pos;
+                    while *pos < bytes.len() && (bytes[*pos] & 0x80) != 0 {
+                        *pos += 1;
+                    }
+                    if *pos >= bytes.len() {
+                        return Err(Error::internal("coord_payload: truncated lat varint"));
+                    }
+                    *pos += 1;
+                    packed_lats.extend_from_slice(&bytes[lat_start..*pos]);
+                    let lon_start = *pos;
+                    while *pos < bytes.len() && (bytes[*pos] & 0x80) != 0 {
+                        *pos += 1;
+                    }
+                    if *pos >= bytes.len() {
+                        return Err(Error::internal("coord_payload: truncated lon varint"));
+                    }
+                    *pos += 1;
+                    packed_lons.extend_from_slice(&bytes[lon_start..*pos]);
+                }
+                if inject_prepass {
+                    let pin_ref_count = usize::try_from(ref_count)
+                        .map_err(|_| Error::internal("coord_payload: ref count exceeds usize"))?;
+                    let pin_bytes = pin_ref_count.div_ceil(8);
+                    if pin_bytes > bytes.len() - *pos {
+                        return Err(Error::internal("coord_payload: truncated pin bitmap"));
+                    }
+                    pins.extend_from_slice(&bytes[*pos..*pos + pin_bytes]);
+                    *pos += pin_bytes;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            Self::Slots(remaining) if !remaining.is_empty() => Err(Error::internal(format!(
+                "coord_slots: {} trailing bytes",
+                remaining.len()
+            ))),
+            Self::Encoded { bytes, pos } if pos != bytes.len() => Err(Error::internal(format!(
+                "coord_payload: consumed {pos} of {} bytes (trailing bytes indicate stage 3 over-production or version skew)",
+                bytes.len()
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Wire-format reframe: splice LocationsOnWays fields (9, 10) into way
 /// messages without full PrimitiveBlock decode. Copies string table, node
 /// groups, relation groups, and all way fields verbatim. Per-way refcounts
@@ -1069,20 +1163,11 @@ impl WayReframeScratch {
 ///
 /// Returns `(way_count, min_way_id, max_way_id)`.
 ///
-/// `coord_payload` is the per-blob delta-varint payload produced by stage 3.
-/// Each way consumes `2*ref_count` varints, interleaved (lat, lon, lat,
-/// lon, ...) with deltas reset per way. Because the raw varint encoding
-/// matches PBF's packed field 9/10 byte-for-byte, we de-interleave by
-/// copying raw varint bytes into `packed_lats` and `packed_lons` without
-/// zigzag-decoding or re-encoding.
+/// For admitted whole blobs, build the packed latitude and longitude
+/// fields directly from the resolved slots. The encoded fallback uses
+/// interleaved varints which can be copied without decoding them.
 ///
-/// All de-interleaving and way rebuilding in Germany accounted for
-/// about 3% of wall at the observed core rate. Writing
-/// appendable fields into scratch would add 279 MB of field headers.
-/// The planet format trial had mixed streaming times and a higher scratch
-/// floor. See reference/performance/add-locations-to-ways.md.
-///
-/// The whole-pipeline missing-location count is computed once in
+////// The whole-pipeline missing-location count is computed once in
 /// `external_join_in`, after stage 2, from the total and resolved slot
 /// counts, and a strict run is refused there before this stage starts. Stage 3 has
 /// already replaced absent slots with zero coordinates in this payload;
@@ -1092,7 +1177,7 @@ impl WayReframeScratch {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn reframe_way_blob_with_locations(
     decompressed: &[u8],
-    coord_payload: &[u8],
+    mut coords: WayCoordinates<'_>,
     per_way_refcount_record: &[u8],
     way_blob_idx: usize,
     output: &mut Vec<u8>,
@@ -1149,10 +1234,6 @@ fn reframe_way_blob_with_locations(
     let mut blob_max_refs_per_way: u64 = 0;
     let mut blob_lat_bytes: u64 = 0;
     let mut blob_lon_bytes: u64 = 0;
-
-    // Payload cursor: position in `coord_payload` for the current way.
-    // Advances as we consume varints across ways within this blob.
-    let mut payload_pos: usize = 0;
 
     // Level 2: process each PrimitiveGroup.
     for &(gr_offset, gr_len) in &scratch.group_ranges {
@@ -1224,52 +1305,14 @@ fn reframe_way_blob_with_locations(
                     .member_ways
                     .push(inject_prepass && member_way_ids.is_some_and(|ids| ids.get(way_id)));
 
-                // De-interleave pre-encoded varints from coord_payload into
-                // PBF packed fields 9/10. The raw varint bytes match PBF's
-                // packed sint32 wire format 1:1, so we copy bytes without
-                // zigzag decode + re-encode.
-                scratch.packed_lats.clear();
-                scratch.packed_lons.clear();
-                scratch.pins.clear();
-                for _ in 0..ref_count {
-                    let lat_start = payload_pos;
-                    while payload_pos < coord_payload.len()
-                        && (coord_payload[payload_pos] & 0x80) != 0
-                    {
-                        payload_pos += 1;
-                    }
-                    if payload_pos >= coord_payload.len() {
-                        return Err(Error::internal("coord_payload: truncated lat varint"));
-                    }
-                    payload_pos += 1;
-                    scratch
-                        .packed_lats
-                        .extend_from_slice(&coord_payload[lat_start..payload_pos]);
-                    let lon_start = payload_pos;
-                    while payload_pos < coord_payload.len()
-                        && (coord_payload[payload_pos] & 0x80) != 0
-                    {
-                        payload_pos += 1;
-                    }
-                    if payload_pos >= coord_payload.len() {
-                        return Err(Error::internal("coord_payload: truncated lon varint"));
-                    }
-                    payload_pos += 1;
-                    scratch
-                        .packed_lons
-                        .extend_from_slice(&coord_payload[lon_start..payload_pos]);
-                }
+                coords.read_way(
+                    ref_count,
+                    inject_prepass,
+                    &mut scratch.packed_lats,
+                    &mut scratch.packed_lons,
+                    &mut scratch.pins,
+                )?;
                 if inject_prepass {
-                    let pin_ref_count = usize::try_from(ref_count)
-                        .map_err(|_| Error::internal("coord_payload: ref count exceeds usize"))?;
-                    let pin_bytes = pin_ref_count.div_ceil(8);
-                    if payload_pos + pin_bytes > coord_payload.len() {
-                        return Err(Error::internal("coord_payload: truncated pin bitmap"));
-                    }
-                    scratch
-                        .pins
-                        .extend_from_slice(&coord_payload[payload_pos..payload_pos + pin_bytes]);
-                    payload_pos += pin_bytes;
                     scratch.pin_tally.record_way(&scratch.pins);
                 }
                 blob_refs_present += ref_count;
@@ -1373,12 +1416,7 @@ fn reframe_way_blob_with_locations(
         record_max(&counters.max_refs_per_way, blob_max_refs_per_way);
     }
 
-    if payload_pos != coord_payload.len() {
-        return Err(Error::internal(format!(
-            "coord_payload: consumed {payload_pos} of {} bytes (trailing bytes indicate stage 3 over-production or version skew)",
-            coord_payload.len()
-        )));
-    }
+    coords.finish()?;
 
     Ok((total_ways, min_way_id, max_way_id))
 }
@@ -1386,7 +1424,9 @@ fn reframe_way_blob_with_locations(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod reframe_tests {
-    use super::{WayReframeCounters, WayReframeScratch, reframe_way_blob_with_locations};
+    use super::{
+        WayCoordinates, WayReframeCounters, WayReframeScratch, reframe_way_blob_with_locations,
+    };
 
     fn varint(mut v: u64, out: &mut Vec<u8>) {
         loop {
@@ -1432,7 +1472,7 @@ mod reframe_tests {
         let counters = WayReframeCounters::new();
         reframe_way_blob_with_locations(
             block,
-            &payload,
+            WayCoordinates::payload(&payload),
             &refcounts,
             0,
             &mut out,
@@ -1470,6 +1510,65 @@ mod reframe_tests {
         len_delimited(9, &[0x7E], &mut packed);
         len_delimited(10, &[0x7C], &mut packed);
         assert_eq!(reframe(&way_block(&packed)), clean, "packed stale fields");
+    }
+
+    #[test]
+    fn whole_blob_and_encoded_coordinates_reframe_to_identical_bytes() {
+        use super::super::coord_payloads::encode_blob_payload_from_record;
+
+        let mut group = Vec::new();
+        // First way has only stale location fields, and no refs.
+        len_delimited(3, &[0x08, 41, 0x48, 5, 0xA0, 0x01, 1], &mut group);
+        let mut way = vec![0x08, 42, 0x50, 7];
+        len_delimited(8, &[18, 2, 2, 2, 2, 2, 2, 2, 2], &mut way);
+        len_delimited(9, &[5], &mut way);
+        len_delimited(20, &[0xFF, 1], &mut way);
+        len_delimited(3, &way, &mut group);
+        let mut block = Vec::new();
+        len_delimited(1, &[], &mut block);
+        len_delimited(2, &group, &mut block);
+
+        for inject in [false, true] {
+            let mut coord_slots = Vec::new();
+            for i in 0_i32..9 {
+                // Include a zero slot, signed coordinates, and pin the last
+                // reference to exercise the second byte of the bitmap.
+                let lat = -1_234_567 * i;
+                let lon = 7_654_321 * i;
+                let packed_lat = if inject {
+                    (lat << 1) | i32::from(i == 8)
+                } else {
+                    lat
+                };
+                coord_slots.extend_from_slice(&packed_lat.to_le_bytes());
+                coord_slots.extend_from_slice(&lon.to_le_bytes());
+            }
+            let refcounts = [2, 0, 9];
+            let mut payload = Vec::new();
+            encode_blob_payload_from_record(&coord_slots, &refcounts, 0, inject, &mut payload)
+                .unwrap();
+            let assemble = |coords| {
+                let mut out = Vec::new();
+                let mut scratch = WayReframeScratch::new();
+                let summary = reframe_way_blob_with_locations(
+                    &block,
+                    coords,
+                    &refcounts,
+                    0,
+                    &mut out,
+                    &mut scratch,
+                    &WayReframeCounters::new(),
+                    None,
+                    inject,
+                )
+                .unwrap();
+                (out, summary, scratch.pin_tally, scratch.pins)
+            };
+            let whole = assemble(WayCoordinates::Slots(&coord_slots));
+            assert_eq!(whole, assemble(WayCoordinates::payload(&payload)));
+            assert_eq!(whole.1, (2, 41, 42));
+            assert_eq!(whole.3, if inject { vec![0, 1] } else { vec![] });
+        }
     }
 }
 

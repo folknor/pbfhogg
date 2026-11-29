@@ -535,9 +535,17 @@ sorted + indexed input):
    bucket manifest, and their sum must equal the resolved count
 3. Slot reorder → per bucket, read exactly the manifest's entries (a file
    shorter or longer is refused; a zero-count bucket is not opened),
-   scatter them by bucket-local slot, emit blob-ordered delta-varint
-   `coord_payloads`
-4. Assembly → pread workers reframe way blobs, splicing coord payloads
+   and scatter them by bucket-local slot. For wholly contained way blobs,
+   stage 3 can hand off slices of the scatter allocation. The allowance
+   is 512 MiB across retained allocations, charged at capacity until the
+   last slice is released. When the allocation exceeds the available
+   allowance, the worker writes the interleaved delta-varint payloads to
+   its scratch file. Straddlers join their halves into an encoded payload
+   in memory. Zero-ref blobs are ready at router construction.
+4. Assembly → pread workers reframe way blobs. For retained slices they
+   build the packed coordinates and pin bits directly. For encoded
+   payloads they de-interleave the varints. Both routes use the same way
+   reframe, block fitting and ordered writer, including compression.
 
 Stage 2 flushes each slot bucket before handing off its manifest. On Linux
 it checks writeback for I/O errors and then advises away the clean scratch
@@ -585,6 +593,11 @@ elements, not refs, so no earlier figure is exact without an extra
 decode of every way blob; a full scratch filesystem during the way pass
 itself still fails as an ordinary write error within that pass. The
 final output's space is not included.
+
+The precheck budgets for the full encoded fallback because admission is
+decided while the stages run. A producer can fall back immediately when
+later buckets hold the allowance, so a slow early bucket can still publish
+to the ordered consumer.
 
 **Auto** (the default, CLI and library): sparse is selected unless the
 input is sorted and indexed, the page-cache budget is known, and the

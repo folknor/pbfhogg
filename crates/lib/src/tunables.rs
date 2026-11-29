@@ -822,6 +822,10 @@ pub(crate) const ALTW_STAGE3_WORKERS_CAP: usize = 4;
 /// down to whole resolved-slot records and reuses it across buckets.
 pub(crate) const ALTW_STAGE3_SLOT_READ_BYTES: usize = 1024 * 1024;
 
+/// Total capacity of stage 3 scatter allocations retained for whole-blob
+/// assembly. A bucket that would exceed this budget uses the scratch path.
+pub(crate) const ALTW_WHOLE_BLOB_BYTES: usize = 512 * 1024 * 1024;
+
 /// Node IDs per input byte that the plain sparse pass 0 reference set may
 /// cover with atomic insertion, up to the node blobs' claimed maximum.
 /// Each touched chunk costs 4 MiB even if a serial array chunk could hold

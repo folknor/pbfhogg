@@ -1,59 +1,33 @@
-//! Blob-ordered delta-varint coord payload format.
+//! Stage 3 to stage 4 coordinate handoff.
 //!
-//! Stage 3 produces `coord_payloads` inline (integrated path, the default).
-//! Each way blob's coordinates are delta-varint encoded and stored contiguously;
-//! stage 4 preads one payload per way blob instead of mmapping the flat
-//! coord_slots array. Measured compression is ~1.81× vs coord_slots (37.5 GB
-//! Europe → 20.8 GB; 99 GB planet projects to ~55 GB). The original 3-4×
-//! estimate did not account for OSM's moderate varint widths after delta
-//! encoding.
-//! The integration is pursued primarily for its non-wall benefits
-//! (scratch footprint, page faults, memory pressure), not raw compression.
-//!
-//! # File format
-//!
-//! ```text
-//! u64            num_way_blobs         (LE)
-//! u64            total_payload_bytes   (LE)
-//! u64 * (N+1)    blob_offsets[0..=N]   (LE, byte offsets into payload
-//!                                       section; blob i's payload spans
-//!                                       offsets[i]..offsets[i+1];
-//!                                       offsets[N] == total_payload_bytes)
-//! bytes          payload section (concatenated per-blob delta-varint streams)
-//! ```
-//!
-//! # Per-blob payload
-//!
-//! Walk the blob's ways in PBF order (order recorded in the per-way refcount
-//! sidecar). For each way with N refs, read N coord slots sequentially from
-//! the bucket's dense scatter buffer in stage 3. Emit `2*N` zigzag-varints:
-//! (lat_delta_0, lon_delta_0, ..., lat_delta_N-1, lon_delta_N-1) where
-//! delta_0 is the absolute value (delta from 0) and deltas reset per way.
-//!
-//! # Decoder contract (stage 4)
-//!
-//! Stage 4 knows ref_count per way from the per-way refcount sidecar.
-//! For each way, consume `2*ref_count` varints, unzigzag, accumulate running
-//! lat/lon. No per-way framing bytes.
+//! A wholly contained way blob can take a byte range in its validated
+//! scatter allocation. The fallback payload is one contiguous sequence per
+//! blob, in a worker scratch file or in memory for a straddler. Each way
+//! contributes interleaved zigzag latitude and longitude deltas, reset to
+//! zero at the start of the way. In prepass mode a way's deltas are followed
+//! by a bitmap with one pin bit per ref. The per-way refcount sidecar gives
+//! both routes their way boundaries.
 
 use super::super::Result;
 use super::COORD_SLOT_SIZE;
 use crate::error::Error;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 // ---------------------------------------------------------------------------
 // Integrated path types
 // ---------------------------------------------------------------------------
 
-/// Location of one way blob's encoded coord payload. Written by stage 3
-/// into a `ConcurrentBlobLocationRouter` slot; read by stage 4 via
-/// `pread_blob_payload`. `Worker` variants point at a pwrite-durable
-/// offset in the per-worker tmp file; `Straddler` variants hold the
-/// fully-encoded bytes in RAM (only ~hundreds at planet scale);
+/// Coordinates of one way blob published by stage 3. `Slots` borrows a
+/// range in a validated scatter allocation; `Worker` points into a
+/// worker file and `Straddler` holds encoded bytes in RAM.
 /// `Empty` is pre-populated at router construction for zero-ref blobs
 /// so stage 4 never waits on a slot that will never be published.
-pub(super) enum BlobLocation {
+enum BlobLocation {
+    Slots(BlobSlots),
     Worker {
-        worker_id: u32,
+        worker_id: usize,
         byte_offset: u64,
         byte_length: u64,
     },
@@ -61,6 +35,50 @@ pub(super) enum BlobLocation {
         bytes: Vec<u8>,
     },
     Empty,
+    Consumed,
+}
+
+pub(super) struct BlobSlots {
+    bucket: Arc<ScatteredBucket>,
+    range: Range<usize>,
+}
+
+impl BlobSlots {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bucket.bytes[self.range.clone()]
+    }
+}
+
+pub(super) enum LoadedCoords {
+    Slots(BlobSlots),
+    Encoded { file_bytes: usize },
+}
+
+struct SlotBudget {
+    limit: usize,
+    live: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+/// Published blobs share this allocation and its charge. It can outlive
+/// the stage 3 worker and stays charged until the last slice is dropped.
+pub(super) struct ScatteredBucket {
+    bytes: Vec<u8>,
+    budget: Arc<SlotBudget>,
+}
+
+impl ScatteredBucket {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for ScatteredBucket {
+    fn drop(&mut self) {
+        let capacity = self.bytes.capacity();
+        drop(std::mem::take(&mut self.bytes));
+        self.budget.live.fetch_sub(capacity, Relaxed);
+    }
 }
 
 // ====================================================================
@@ -105,6 +123,7 @@ pub(super) struct ConcurrentBlobLocationRouter {
     /// Each stage-3 worker's payload file.
     worker_files: Vec<PayloadFile>,
     slots: Vec<std::sync::Mutex<Option<BlobLocation>>>,
+    slot_budget: Arc<SlotBudget>,
     // Partial-straddler staging. Only way-blob indices that actually
     // straddle a slot-bucket boundary appear in this map (a few hundred
     // at planet scale). A single global Mutex is fine: publish count is
@@ -176,6 +195,7 @@ impl ConcurrentBlobLocationRouter {
     pub(super) fn new(
         per_way_rcs: &PerWayRcs,
         worker_files: Vec<PayloadFile>,
+        slot_budget_bytes: usize,
         invocation: &crate::host::Recorder,
     ) -> Result<Self> {
         let num_way_blobs = per_way_rcs.num_blobs();
@@ -199,6 +219,11 @@ impl ConcurrentBlobLocationRouter {
         Ok(Self {
             worker_files,
             slots,
+            slot_budget: Arc::new(SlotBudget {
+                limit: slot_budget_bytes,
+                live: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            }),
             straddler_partials,
             notify: std::sync::Condvar::new(),
             notify_mu: std::sync::Mutex::new(()),
@@ -230,7 +255,7 @@ impl ConcurrentBlobLocationRouter {
 
     /// Shared write/read handle for a stage-3 worker's tmp file. Stage 3
     /// workers call `write_all_at` on this; stage 4 workers' preads
-    /// come through `pread_blob_payload` on the same `&File`.
+    /// come through `load_blob_coords` on the same `&File`.
     pub(super) fn worker_file(&self, worker_id: usize) -> &crate::scratch::ScratchFile {
         &self.worker_files[worker_id].file
     }
@@ -241,12 +266,59 @@ impl ConcurrentBlobLocationRouter {
         &self.worker_files[worker_id].path
     }
 
+    /// A producer never waits for space. In particular, a later bucket may
+    /// hold the budget while the ordered consumer is waiting for this one.
+    pub(super) fn try_retain_bucket(&self, scatter: &mut Vec<u8>) -> Option<Arc<ScatteredBucket>> {
+        let capacity = scatter.capacity();
+        let budget = &self.slot_budget;
+        let previous = budget
+            .live
+            .try_update(Relaxed, Relaxed, |live| {
+                live.checked_add(capacity)
+                    .filter(|&total| total <= budget.limit)
+            })
+            .ok()?;
+        budget.peak.fetch_max(previous + capacity, Relaxed);
+        Some(Arc::new(ScatteredBucket {
+            bytes: std::mem::take(scatter),
+            budget: Arc::clone(budget),
+        }))
+    }
+
+    pub(super) fn peak_slot_bytes(&self) -> usize {
+        self.slot_budget.peak.load(Relaxed)
+    }
+
+    pub(super) fn publish_slots(
+        &self,
+        blob_idx: usize,
+        bucket: &Arc<ScatteredBucket>,
+        range: Range<usize>,
+    ) -> Result<()> {
+        let mut guard = self.slots[blob_idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() {
+            return Err(Error::internal(format!(
+                "router publish_slots: blob {blob_idx} already has a location \
+                 (likely duplicate emission across workers)"
+            )));
+        }
+        *guard = Some(BlobLocation::Slots(BlobSlots {
+            bucket: Arc::clone(bucket),
+            range,
+        }));
+        drop(guard);
+        self.notify_waiters();
+        Ok(())
+    }
+
     /// Publish a fully-contained blob's payload location. Called by
     /// stage 3 workers right after the payload bytes have been `pwrite`d.
     pub(super) fn publish_worker(
         &self,
         blob_idx: usize,
-        worker_id: u32,
+        worker_id: usize,
         byte_offset: u64,
         byte_length: u64,
     ) -> Result<()> {
@@ -507,40 +579,32 @@ impl ConcurrentBlobLocationRouter {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Read blob `blob_idx`'s encoded payload. Callers that have already
-    /// awaited via `wait_ready` take the fast path; callers that come in
-    /// cold also work (fast-path hits if the slot is ready, else blocks
-    /// via `wait_ready`).
-    pub(super) fn pread_blob_payload(&self, blob_idx: usize, buf: &mut Vec<u8>) -> Result<()> {
+    /// Claim a ready blob after the input read and decompression. Recheck
+    /// readiness here so an abort during that work has the same precedence
+    /// as it does for a scratch pread.
+    pub(super) fn load_blob_coords(
+        &self,
+        blob_idx: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<LoadedCoords> {
         self.wait_ready(blob_idx)?;
         use std::os::unix::fs::FileExt as _;
-        let loc = {
-            let guard = self.slots[blob_idx]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Cloning here avoids holding the slot lock while we pread;
-            // the clone is cheap for Worker (pod) and moderate for
-            // Straddler (one Vec<u8> clone of the encoded bytes).
-            match &*guard {
-                Some(loc) => loc.clone(),
-                None => {
-                    return Err(Error::internal(format!(
-                        "router pread_blob_payload: slot {blob_idx} empty after wait_ready"
-                    )));
-                }
-            }
-        };
+        let loc = self.slots[blob_idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(BlobLocation::Consumed);
         match loc {
-            BlobLocation::Worker {
+            Some(BlobLocation::Slots(slots)) => Ok(LoadedCoords::Slots(slots)),
+            Some(BlobLocation::Worker {
                 worker_id,
                 byte_offset,
                 byte_length,
-            } => {
+            }) => {
                 #[allow(clippy::cast_possible_truncation)]
                 let len = byte_length as usize;
                 buf.resize(len, 0);
                 if len > 0 {
-                    let worker = &self.worker_files[worker_id as usize];
+                    let worker = &self.worker_files[worker_id];
                     worker.file.read_exact_at(buf, byte_offset).map_err(|e| {
                         Error::from(e).context(format!(
                             "failed to read way blob {blob_idx}'s payload at byte offset \
@@ -549,35 +613,20 @@ impl ConcurrentBlobLocationRouter {
                         ))
                     })?;
                 }
+                Ok(LoadedCoords::Encoded { file_bytes: len })
             }
-            BlobLocation::Straddler { bytes } => {
+            Some(BlobLocation::Straddler { bytes }) => {
                 buf.clear();
                 buf.extend_from_slice(&bytes);
+                Ok(LoadedCoords::Encoded { file_bytes: 0 })
             }
-            BlobLocation::Empty => {
+            Some(BlobLocation::Empty) => {
                 buf.clear();
+                Ok(LoadedCoords::Encoded { file_bytes: 0 })
             }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for BlobLocation {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Worker {
-                worker_id,
-                byte_offset,
-                byte_length,
-            } => Self::Worker {
-                worker_id: *worker_id,
-                byte_offset: *byte_offset,
-                byte_length: *byte_length,
-            },
-            Self::Straddler { bytes } => Self::Straddler {
-                bytes: bytes.clone(),
-            },
-            Self::Empty => Self::Empty,
+            None | Some(BlobLocation::Consumed) => Err(Error::internal(format!(
+                "router: no unconsumed coordinates for blob {blob_idx} after wait_ready"
+            ))),
         }
     }
 }
@@ -863,8 +912,15 @@ pub(super) fn encode_blob_payload(
     Ok(())
 }
 
-/// Delta-encode one blob's coord slice using the raw sidecar record for that
-/// blob instead of a pre-decoded `&[u32]`.
+/// Check the entire sidecar record against the blob's slot range in stage
+/// 3, before the blob becomes ready for input reads in stage 4.
+pub(super) fn validate_blob_slots(byte_len: usize, record: &[u8], blob_idx: usize) -> Result<()> {
+    walk_blob_slot_ways(byte_len, record, blob_idx, |_| {})
+}
+
+/// Delta-encode a blob for the scratch and straddler routes. Whole blobs
+/// admitted in memory use the same slot codec to build the output fields
+/// directly in stage 4.
 #[hotpath::measure]
 pub(super) fn encode_blob_payload_from_record(
     coord_bytes: &[u8],
@@ -872,86 +928,58 @@ pub(super) fn encode_blob_payload_from_record(
     blob_idx: usize,
     inject_prepass: bool,
     output: &mut Vec<u8>,
-) -> crate::Result<()> {
+) -> Result<()> {
+    let mut pins = Vec::new();
+    walk_blob_slot_ways(coord_bytes.len(), record, blob_idx, |range| {
+        encode_slot_deltas(
+            &coord_bytes[range],
+            inject_prepass,
+            &mut pins,
+            |lat, lon| {
+                protohoggr::encode_varint(output, lat);
+                protohoggr::encode_varint(output, lon);
+            },
+        );
+        output.extend_from_slice(&pins);
+    })
+}
+
+fn walk_blob_slot_ways(
+    byte_len: usize,
+    record: &[u8],
+    blob_idx: usize,
+    mut visit: impl FnMut(Range<usize>),
+) -> Result<()> {
     let mut cursor = protohoggr::Cursor::new(record);
     let num_ways = cursor
         .read_varint()
         .map_err(|e| Error::from(e).context(format!("per-way sidecar blob {blob_idx} num_ways")))?;
     #[allow(clippy::cast_possible_truncation)]
-    let num_ways_usize = num_ways as usize;
+    let num_ways = num_ways as usize;
 
-    let mut coord_cursor: usize = 0;
-    for way_idx in 0..num_ways_usize {
+    let mut coord_cursor = 0_usize;
+    for way_idx in 0..num_ways {
         let rc = cursor.read_varint().map_err(|e| {
             Error::from(e).context(format!("per-way sidecar blob {blob_idx} way {way_idx}"))
         })?;
         #[allow(clippy::cast_possible_truncation)]
-        let rc_usize = rc as usize;
-        let way_bytes = rc_usize.checked_mul(COORD_SLOT_SIZE).ok_or_else(|| {
-            Error::internal(format!(
-                "blob {blob_idx} way {way_idx}: refcount byte size overflow"
-            ))
-        })?;
-        if coord_cursor + way_bytes > coord_bytes.len() {
+        let rc = rc as usize;
+        let end = rc
+            .checked_mul(COORD_SLOT_SIZE)
+            .and_then(|bytes| coord_cursor.checked_add(bytes))
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "blob {blob_idx} way {way_idx}: refcount byte size overflow"
+                ))
+            })?;
+        if end > byte_len {
             return Err(Error::internal(format!(
-                "coord_bytes length mismatch for blob {blob_idx}: got {} bytes, \
-                 need at least {} bytes by way {way_idx}",
-                coord_bytes.len(),
-                coord_cursor + way_bytes,
+                "coord_bytes length mismatch for blob {blob_idx}: got {byte_len} bytes, \
+                 need at least {end} bytes by way {way_idx}"
             )));
         }
-
-        let mut last_lat: i32 = 0;
-        let mut last_lon: i32 = 0;
-        // This is the inverse of stage 2's private ResolvedEntry codec,
-        // selected by the same invocation-wide flag. Keep the decode here:
-        // stage 3 scatters opaque 8-byte slots, while stage 4 receives plain
-        // delta-coordinate varints plus a distinct pin bitmap.
-        // The slot bytes have no presence bit: unwritten orphans intentionally
-        // become unpinned (0, 0) placeholders. Stage 2 counts absence from
-        // node matches, so a resolved Null Island stays resolved; the command
-        // rejects missing locations unless `--ignore-missing-nodes` is set.
-        // When injecting, lat carries the pin bit in position 0; unpack it and
-        // accumulate the per-way pin bitmap emitted after the coordinate
-        // varints (v2 framing: 2*N varints then ceil(N/8) bitmap bytes).
-        let mut pins = if inject_prepass {
-            vec![0_u8; rc_usize.div_ceil(8)]
-        } else {
-            Vec::new()
-        };
-        for i in 0..rc_usize {
-            let off = coord_cursor;
-            coord_cursor += COORD_SLOT_SIZE;
-            let packed_lat = i32::from_le_bytes([
-                coord_bytes[off],
-                coord_bytes[off + 1],
-                coord_bytes[off + 2],
-                coord_bytes[off + 3],
-            ]);
-            let lon = i32::from_le_bytes([
-                coord_bytes[off + 4],
-                coord_bytes[off + 5],
-                coord_bytes[off + 6],
-                coord_bytes[off + 7],
-            ]);
-            let lat = if inject_prepass {
-                if packed_lat & 1 != 0 {
-                    pins[i / 8] |= 1 << (i % 8);
-                }
-                packed_lat >> 1
-            } else {
-                packed_lat
-            };
-            let dlat = i64::from(lat) - i64::from(last_lat);
-            let dlon = i64::from(lon) - i64::from(last_lon);
-            protohoggr::encode_varint(output, protohoggr::zigzag_encode_64(dlat));
-            protohoggr::encode_varint(output, protohoggr::zigzag_encode_64(dlon));
-            last_lat = lat;
-            last_lon = lon;
-        }
-        if inject_prepass {
-            output.extend_from_slice(&pins);
-        }
+        visit(coord_cursor..end);
+        coord_cursor = end;
     }
     if cursor.remaining() != 0 {
         return Err(Error::internal(format!(
@@ -959,20 +987,86 @@ pub(super) fn encode_blob_payload_from_record(
             cursor.remaining()
         )));
     }
-    if coord_cursor != coord_bytes.len() {
+    if coord_cursor != byte_len {
         return Err(Error::internal(format!(
-            "coord_bytes length mismatch for blob {blob_idx}: got {} bytes, expected {}",
-            coord_bytes.len(),
-            coord_cursor,
+            "coord_bytes length mismatch for blob {blob_idx}: got {byte_len} bytes, expected {coord_cursor}"
         )));
     }
     Ok(())
+}
+
+/// Inverse of the private ResolvedEntry codec. An unwritten slot is an
+/// unpinned (0, 0), indistinguishable here from a match at Null Island.
+/// Stage 2 already made the presence decision from the node matches.
+pub(super) fn encode_slot_deltas(
+    coord_bytes: &[u8],
+    inject_prepass: bool,
+    pins: &mut Vec<u8>,
+    mut emit: impl FnMut(u64, u64),
+) {
+    let (slots, trailing) = coord_bytes.as_chunks::<COORD_SLOT_SIZE>();
+    assert!(trailing.is_empty(), "way slot range is not slot-aligned");
+    pins.clear();
+    if inject_prepass {
+        pins.resize(slots.len().div_ceil(8), 0);
+    }
+    let mut last_lat = 0;
+    let mut last_lon = 0;
+    for (i, &[a, b, c, d, e, f, g, h]) in slots.iter().enumerate() {
+        let mut lat = i32::from_le_bytes([a, b, c, d]);
+        let lon = i32::from_le_bytes([e, f, g, h]);
+        if inject_prepass {
+            if lat & 1 != 0 {
+                pins[i / 8] |= 1 << (i % 8);
+            }
+            lat >>= 1;
+        }
+        emit(
+            protohoggr::zigzag_encode_64(i64::from(lat) - i64::from(last_lat)),
+            protohoggr::zigzag_encode_64(i64::from(lon) - i64::from(last_lon)),
+        );
+        last_lat = lat;
+        last_lon = lon;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::assert_err_kind;
+
+    #[test]
+    fn full_slot_budget_does_not_block_abort_or_keep_dropped_publications() {
+        let per_way_rcs = make_per_way_rcs(&[&[1], &[1]]);
+        let router = ConcurrentBlobLocationRouter::new(
+            &per_way_rcs,
+            vec![],
+            16,
+            &crate::host::Call::detached(),
+        )
+        .expect("router");
+        let batch = router.try_retain_bucket(&mut vec![0; 16]).expect("admit");
+        router.publish_slots(0, &batch, 0..8).expect("publish");
+        router.publish_slots(1, &batch, 8..16).expect("publish");
+        drop(batch);
+        let LoadedCoords::Slots(in_flight) = router
+            .load_blob_coords(0, &mut Vec::new())
+            .expect("take first blob")
+        else {
+            panic!("expected a slot lease");
+        };
+        let budget = Arc::clone(&router.slot_budget);
+        assert!(router.try_retain_bucket(&mut vec![0; 8]).is_none());
+        router.abort(Error::internal("cancelled while full"));
+        assert!(matches!(
+            router.load_blob_coords(1, &mut Vec::new()),
+            Err(e) if e.to_string().contains("cancelled while full")
+        ));
+        drop(router);
+        assert_eq!(budget.live.load(Relaxed), 16);
+        drop(in_flight);
+        assert_eq!(budget.live.load(Relaxed), 0);
+    }
 
     // In tests we use .expect() liberally; clippy::unwrap_used covers .unwrap()
     // but .expect() is always fine.
@@ -1183,7 +1277,7 @@ mod tests {
     fn an_abort_wins_over_a_published_slot() {
         let pwr = make_per_way_rcs(&[&[1]]);
         let router =
-            ConcurrentBlobLocationRouter::new(&pwr, vec![], &crate::host::Call::detached())
+            ConcurrentBlobLocationRouter::new(&pwr, vec![], 0, &crate::host::Call::detached())
                 .expect("router");
         router.publish_worker(0, 0, 0, 1).expect("worker");
         router.wait_ready(0).expect("a published slot is ready");
@@ -1207,7 +1301,7 @@ mod tests {
         for event in 0..4 {
             let pwr = make_per_way_rcs(&[&[1]]);
             let router =
-                ConcurrentBlobLocationRouter::new(&pwr, vec![], &crate::host::Call::detached())
+                ConcurrentBlobLocationRouter::new(&pwr, vec![], 0, &crate::host::Call::detached())
                     .expect("router");
             let gate = router.notify_mu.lock().expect("gate");
             std::thread::scope(|scope| {

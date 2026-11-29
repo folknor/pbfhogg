@@ -1497,9 +1497,8 @@ On bygg at `1462b002`, Germany daily OSC 4705 spent 18 to 20 ms
 per expected replay in a 1.9 s check. Revisit shared replay only on a
 change listing where repeated scanning and parsing alone are material.
 Each expression still needs its own match decisions, input order and
-delete bodies. The Denmark PBF subset trial is saved in
-`stashed-perf-081-tags-filter-reference-subsets.patch`.
-[Verifier measurements](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
+delete bodies.
+[OSC replay measurements](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
 
 Kind: medium.
 

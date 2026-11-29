@@ -892,12 +892,17 @@ error (the fold only adds records, and every fold leaves one of these in
 what osmium wrote). The `-R` arms run first and on any input. A
 `HistoricalInformation` header is refused before the first default arm,
 and a pbfhogg refusal of repeated IDs whose records disagree is a verifier
-error when osmium fileinfo finds an ID repeated in the input osmium read,
+error when osmium fileinfo finds an ID repeated in the full reference input,
 a FAIL otherwise. On unindexed input the arms pbfhogg would refuse get
 `--force`; `--invert-match` and the `-R` arms naming every element type
 never read indexdata and take no `--force`.
-Each expression runs its own literal osmium command on the full reference
-input, with a separate output comparison for closure and tag pruning.
+Each expression runs its own literal osmium command and gets a separate
+output comparison. The way-only `-R` case reads the earlier untyped `-R`
+output, which contains every matching way. The way-only `-t` case reads the
+earlier untyped default output, which contains every matching way and its
+node dependencies with their tags intact. Osmium computes the way closure
+and prunes dependency tags in the `-t` case. Every pbfhogg run reads the
+original input.
 
 Check-refs reads pbfhogg's original input and osmium's sorted copy when
 needed. Both pbfhogg reports are judged against osmium's `-r` report. The

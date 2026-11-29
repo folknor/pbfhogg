@@ -34,6 +34,8 @@ struct Case {
     osmium_flag: Option<&'static str>,
     expr: &'static str,
     label: &'static str,
+    /// Label of an earlier osmium output that contains this oracle's inputs.
+    reference_from: Option<&'static str>,
     /// Whether the run selects by ID (no `-R`): the sign and repeat domain
     /// applies.
     by_id: bool,
@@ -43,12 +45,16 @@ struct Case {
     force_unindexed: bool,
 }
 
+const HIGHWAY_MATCHES: &str = "highway-R";
+const HIGHWAY_CLOSURE: &str = "highway";
+
 const CASES: &[Case] = &[
     Case {
         pbfhogg_flag: Some("--omit-referenced"),
         osmium_flag: Some("-R"),
         expr: "highway=primary",
-        label: "highway-R",
+        label: HIGHWAY_MATCHES,
+        reference_from: None,
         by_id: false,
         force_unindexed: false,
     },
@@ -57,6 +63,7 @@ const CASES: &[Case] = &[
         osmium_flag: Some("-R"),
         expr: "amenity=restaurant",
         label: "amenity-R",
+        reference_from: None,
         by_id: false,
         force_unindexed: false,
     },
@@ -65,6 +72,9 @@ const CASES: &[Case] = &[
         osmium_flag: Some("-R"),
         expr: "w/highway=primary",
         label: "w-highway-R",
+        // Both -R predicates read only each record's own tags. The untyped
+        // filter keeps every way the typed filter can match.
+        reference_from: Some(HIGHWAY_MATCHES),
         by_id: false,
         force_unindexed: true,
     },
@@ -74,7 +84,8 @@ const CASES: &[Case] = &[
         pbfhogg_flag: None,
         osmium_flag: None,
         expr: "highway=primary",
-        label: "highway",
+        label: HIGHWAY_CLOSURE,
+        reference_from: None,
         by_id: true,
         force_unindexed: true,
     },
@@ -84,6 +95,7 @@ const CASES: &[Case] = &[
         osmium_flag: None,
         expr: "r/type=route_master",
         label: "r-route-master",
+        reference_from: None,
         by_id: true,
         force_unindexed: true,
     },
@@ -92,6 +104,10 @@ const CASES: &[Case] = &[
         osmium_flag: Some("-t"),
         expr: "w/highway=primary",
         label: "w-highway-t",
+        // The untyped closure keeps every matching way and its nodes with
+        // tags intact. Osmium still selects the way closure and strips the
+        // dependency tags itself, using those original tags and references.
+        reference_from: Some(HIGHWAY_CLOSURE),
         by_id: true,
         force_unindexed: true,
     },
@@ -103,6 +119,7 @@ const CASES: &[Case] = &[
         osmium_flag: Some("-i"),
         expr: "highway=primary",
         label: "highway-i",
+        reference_from: None,
         by_id: true,
         force_unindexed: false,
     },
@@ -123,9 +140,8 @@ pub fn run(harness: &mut Harness, pbf: &Path, direct_io: bool) -> Result<Option<
     let order = InputOrder::of(harness, pbf, &outdir)?;
     let unindexed = pbf_frames::framing(pbf, Origin::Other)? == Framing::Unindexed;
 
-    // Run each literal oracle on the full reference input. Using the
-    // untyped highway matches and closure as inputs to the way-only
-    // filters saved two scans, with a median Denmark wall gain within noise.
+    // Run the untyped highway oracles before the way-only cases that reuse
+    // their outputs. Pbfhogg reads the original input in every case.
     let mut history_read = false;
     for case in CASES {
         if case.by_id && !history_read {
@@ -177,10 +193,15 @@ fn run_case(
 
     // osmium first on a default arm: a fold witness in its output refuses
     // the comparison before a pbfhogg verdict could be recorded.
-    let osmium_out = outdir.join(format!("osmium-{}.osm.pbf", case.label));
+    let reference_output = |label| outdir.join(format!("osmium-{label}.osm.pbf"));
+    let osmium_out = reference_output(case.label);
+    let subset = case.reference_from.map(reference_output);
     let mut osmium = ToolRun::osmium("tags-filter.1")
         .arg("tags-filter")
-        .input(&order.reference_input, Origin::Other)
+        .input(
+            subset.as_deref().unwrap_or(&order.reference_input),
+            Origin::Other,
+        )
         .arg(case.expr);
     if let Some(flag) = case.osmium_flag {
         osmium = osmium.arg(flag);

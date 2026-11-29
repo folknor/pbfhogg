@@ -1,5 +1,55 @@
 # pbfhogg-verify
 
+## Tags-filter reference subsets re-judgment (bygg, 2026-11-29, against `ef8a0794`)
+
+A is HEAD `ef8a0794`. B is the same revision with the two way-only
+osmium filters reading earlier oracle outputs. Both arms used the same
+CLI artifact built from HEAD with `linux-direct-io,linux-io-uring`.
+Passing it explicitly gives the verifier an executable it can snapshot.
+
+```sh
+cli="$PWD/.brokkr/artifacts/4404ef524d337a79840224488949644d/pbfhogg"
+brokkr run --commit HEAD pbfhogg-verify -- tags-filter --dataset denmark --variant indexed --fresh-reference --keep --pbfhogg "$cli"
+brokkr run pbfhogg-verify -- tags-filter --dataset denmark --variant indexed --fresh-reference --keep --pbfhogg "$cli"
+```
+
+The commands alternated A/B. The 486,842,708-byte input was read
+sequentially before each command, and `fincore` confirmed full residency.
+Pairs 5 and 6 also had full residency at the verifier's run directory
+banner. All accepted cells had zero sampled writeback and at most 22 MiB
+of dirty memory at the recorded start checks. `--fresh-reference` forced
+all seven osmium filters in each cell. `--keep` retained their outputs.
+
+| Pair | A run | B run | Check wall A / B (s) | Osmium filter A / B (s) | Osmium cat A / B (s) | OPL merge A / B (s) | Process wall A / B (s) |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | `1795975530-116-40ceda3152118056` | `1795975578-81-8aab2a26021fb016` | 34.2 / 33.0 | 12.3 / 10.8 | 9.3 / 9.3 | 3.3 / 3.4 | 34.8 / 33.5 |
+| 2 | `1795975626-120-e0b3d55d6c169913` | `1795975677-81-ed6d683872defe52` | 34.2 / 33.2 | 12.2 / 10.9 | 9.2 / 9.3 | 3.3 / 3.4 | 34.7 / 33.7 |
+| 3 (excluded) | `1795975722-116-475e5a3cc3e4180d` | `1795975770-81-b0f4eb65478e6428` | 34.4 / 33.2 | 12.4 / 11.1 | 9.2 / 9.4 | 3.3 / 3.4 | 34.9 / 33.7 |
+| 4 (excluded) | `1795975824-116-f480ca0ca7436da8` | `1795975894-82-98922b9794b3d1d5` | 34.2 / 32.8 | 12.3 / 10.9 | 9.2 / 9.2 | 3.3 / 3.4 | 34.7 / 33.3 |
+| 5 | `1795975935-119-f008bac65870ae18` | `1795975988-84-d772569f89dc2c9b` | 34.6 / 32.9 | 12.4 / 11.0 | 9.3 / 9.1 | 3.4 / 3.4 | 35.1 / 33.4 |
+| 6 | `1795976032-119-a6431be018cde2a9` | `1795976071-84-7d1b735049b79d91` | 34.2 / 33.0 | 12.4 / 11.0 | 9.0 / 9.1 | 3.3 / 3.4 | 34.7 / 33.5 |
+
+All cells passed. B3 waited for the brokkr lock, and an early sample
+after launch found only 569,344 resident bytes of the input. Pair 4 had
+1,532,984 KiB of dirty memory before A and 272 KiB before B. The timing
+estimate uses pairs 1, 2, 5 and 6. Median check wall fell from 34.20 to
+33.00 s (3.5%), with a win of 1.0 to 1.7 s in every accepted pair. Osmium
+filtering saved 1.3 to 1.5 s per pair while osmium cat varied by at most
+0.2 s. The phase change agrees with the earlier trial on the same host.
+
+In B, the way-only `-R` and `-t` filters read 447,730 and 910,355 bytes,
+respectively. `cmp` confirmed all seven oracle PBFs were byte-identical
+within each of the six pairs, including the two changed outputs at
+447,730 and 886,845 bytes. Both way-only cases still run their own osmium
+expression and flag and compare a separate output against pbfhogg's
+selection from the original input.
+
+Kept the patch. The two dependencies are explicit in the case table and
+share the existing run loop. The read fixture checks the chosen input,
+expression and flag for both derived oracles. `brokkr check` passed all
+seven tier1 sweeps with 18,393 tests. Denmark `altw-keep-untagged` with
+`--fresh-reference` passed in 36.7 s (`1795976123-121-da965a77f0d2463e`).
+
 ## Tags-filter reference subsets (bygg, 2026-11-29, `1462b002`)
 
 ```sh

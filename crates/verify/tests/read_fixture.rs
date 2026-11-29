@@ -425,6 +425,23 @@ fn write_located(fault: &str, input: &Path, output: &Path, engine: Option<&str>)
     fake_pbf::write(output, &[SORTED, LOW], marker);
 }
 
+/// These two osmium runs take the earlier oracle's PBF and must still
+/// run their own expression and flag. Pbfhogg reads the fixture itself.
+fn tags_filter_input(args: &[&str], output: &Path) {
+    let input = Path::new(args[1]).file_name().unwrap().to_str().unwrap();
+    match output.file_name().unwrap().to_str().unwrap() {
+        "osmium-w-highway-R.osm.pbf" => {
+            assert_eq!(input, "osmium-highway-R.osm.pbf");
+            assert_eq!(&args[2..4], ["w/highway=primary", "-R"]);
+        }
+        "osmium-w-highway-t.osm.pbf" => {
+            assert_eq!(input, "osmium-highway.osm.pbf");
+            assert_eq!(&args[2..4], ["w/highway=primary", "-t"]);
+        }
+        _ => assert!(!input.starts_with("osmium-"), "{args:?}"),
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
@@ -465,6 +482,9 @@ pub fn tool(args: &[OsString]) -> i32 {
     }
     match args[0] {
         "cat" | "tags-filter" => {
+            if args[0] == "tags-filter" {
+                tags_filter_input(&args, output());
+            }
             if args.contains(&"--output") {
                 assert!(args.contains(&"--direct-io"));
                 assert!(args.contains(&"--staging-dir"));

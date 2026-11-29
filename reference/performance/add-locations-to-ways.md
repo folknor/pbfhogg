@@ -1,5 +1,84 @@
 # Add Locations To Ways
 
+### Sparse injected pass 0 reservation (bygg, 2026-11-29, `63e614d9`)
+
+```sh
+brokkr bench --iterations 1 embed-locations --dataset japan --variant indexed --index-type sparse --inject-prepass yes
+brokkr sidecar 6e29eb8e --counters --grep altw_pass0 --human
+brokkr sidecar 8f493a7f --counters --grep altw_pass0 --human
+```
+
+Japan's indexed input was 2,389,279,789 bytes. At four IDs per input byte
+per set, the two atomic reservations stopped at ID 9,557,119,156 before
+chunk rounding. Both overflowed into serial sets. Six IDs per byte per
+set is the smallest integer rate covering the node blobs' claimed maximum
+of 13,599,471,502. It leaves the plain sparse rate at eight IDs per byte
+for its single set.
+
+| Run | Child wall | Pass 0 | Serial union | Spilled refs | Pass 0 peak anon | Run peak anon |
+|---|---:|---:|---:|---:|---:|---:|
+| `2211385f`, clean baseline with cold input | 5.671 s | 1,291 ms | 609 ms | 97,352,338 | 3,101,112 KiB | 4,180,612 KiB |
+| `6e29eb8e`, baseline with footprint probes | 5.204 s | 746 ms | 592 ms | 97,352,338 | 3,085,796 KiB | 4,113,512 KiB |
+| `8f493a7f`, wider reservation with footprint probes | 4.820 s | 440 ms | <1 ms | 0 | 3,005,400 KiB | 4,193,856 KiB |
+
+Pass 0 wall is from `brokkr sidecar RUN --durations --human`.
+Pass 0 anonymous peaks are from the sampled segments inside that span
+in `brokkr sidecar RUN --human`. The first cell read about 1.52 GB from
+disk during Pass 0. The two probe cells had zero sampled device reads in
+that phase. All three walked 322,807,555 refs and found 19,408,570 shared
+node IDs. Worker insertion rose from 3.95 to 5.23 worker-seconds between
+the warm probes as workers inserted the refs that used to spill.
+
+| Bitmap capacity after pass 0 | Four IDs/byte per set | Six IDs/byte per set |
+|---|---:|---:|
+| Referenced nodes | 1,698,715,920 B | 1,698,709,360 B |
+| Shared nodes | 1,673,554,704 B | 1,698,709,360 B |
+| Combined | 3,372,270,624 B | 3,397,418,720 B |
+
+The baseline separately built 508 MB of referenced and 482 MB of shared
+storage in the serial spill sets, and moved their chunks into the final
+sets. The wider reservation grew combined bitmap capacity by 25.15 MB,
+almost all in the shared set. It materializes 4 MiB chunks on first write,
+while the serial sets can keep sparsely populated chunks as arrays. The
+bitmap-byte ceiling of the untrusted claim's two reserved ranges rises from
+the input size to 1.5 times that size, plus chunk rounding. Negative refs
+and refs beyond the reserved chunks still use the serial path. The probes
+were temporary.
+
+#### Matched whole-command comparison
+
+```sh
+brokkr test pass0_prepass_reserves_both_sets_and_spills_outside_the_cap --sweep all
+brokkr test -p pbfhogg-cli backend_parity_inject_prepass --sweep all
+brokkr check
+brokkr run --with pbfhogg pbfhogg-verify -- add-locations-to-ways --dataset denmark --mode sparse
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset japan --variant indexed --index-type sparse --inject-prepass yes
+brokkr bench --iterations 1 embed-locations --dataset japan --variant indexed --index-type sparse --inject-prepass yes
+```
+
+The bench commands ran in A/B/A/B order, with A at `63e614d9` and B on
+the working tree without the probes. Each cell was preceded by reading
+the full indexed Japan input into cache. Sidecar Pass 0 reads were at most
+128 KiB in A1 and zero in the other cells.
+
+| Cell | Run | Child wall | Pass 0 | Serial union | Pass 0 peak anon | Run peak anon |
+|---|---|---:|---:|---:|---:|---:|
+| A1 | `a1ec7b49` | 5.146 s | 793 ms | 632 ms | 3,093,904 KiB | 4,199,976 KiB |
+| B1 | `474b19cd` | 4.833 s | 439 ms | <1 ms | 3,012,848 KiB | 4,206,672 KiB |
+| A2 | `e679ff2b` | 5.149 s | 752 ms | 602 ms | 3,090,220 KiB | 4,178,944 KiB |
+| B2 | `610b47f9` | 4.779 s | 438 ms | <1 ms | 3,011,348 KiB | 4,164,136 KiB |
+
+Kept. The pairs improved wall by 6.1% and 7.2%, with the median down 6.6%.
+The 314-354 ms Pass 0 reduction explains most of the wall gain. Both B
+cells eliminated the 97,352,338 spills and peak anonymous memory across
+the full command stayed near 4.0 GiB. All four runs produced
+2,650,286,154 output bytes and identical element and missing-location
+counts. The boundary and injected-extension parity tests passed. `brokkr
+check` passed all sweeps (`1795923875419-2`). Denmark sparse ALTW with
+injection off passed osmium and location agreement in verify run
+`1795924039-175-9b7ce22dba605d64`. The injected extensions are covered
+by the sparse/external parity test.
+
 ### Sparse pass 2 rank and coordinate loads (bygg, 2026-11-29, `a441cd21`)
 
 ```sh

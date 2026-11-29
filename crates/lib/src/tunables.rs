@@ -818,18 +818,20 @@ pub(crate) const ALTW_STAGE3_WORKERS_CAP: usize = 4;
 /// down to whole resolved-slot records and reuses it across buckets.
 pub(crate) const ALTW_STAGE3_SLOT_READ_BYTES: usize = 1024 * 1024;
 
-/// Node IDs sparse pass 0's shared way-reference bitmaps may cover per input
-/// byte, all its sets together, passed to `IdSet::file_bounded_max_id`
-/// against the node blobs' claimed `max_id`. Workers insert covered refs
-/// atomically; refs above the bound (and negative ones) fall back to the
-/// serial union. Every chunk a covered ref touches becomes a 4 MiB bit
-/// array even where today's array chunk would hold it (at most 1024
-/// members), so the factor is what bounds that growth: 8 IDs per byte is
-/// one bit per ID, at most the input's own size in bitmap bytes. Under
-/// `--inject-prepass` the two sets share it (4 each). Planet and
-/// country-sized extracts are covered whole; a thin extract covers its low
-/// chunks and unions the rest serially.
+/// Node IDs per input byte that the plain sparse pass 0 reference set may
+/// cover with atomic insertion, up to the node blobs' claimed maximum.
+/// Each touched chunk costs 4 MiB even if a serial array chunk could hold
+/// its members. Eight IDs per byte caps the atomic bitmap at the input's
+/// size plus chunk rounding. Uncovered refs still take the serial union.
 pub(crate) const ALTW_PASS0_PREALLOC_IDS_PER_BYTE: u64 = 8;
+
+/// IDs per input byte for each of the two sparse sets with injected prepass.
+/// Their atomic bitmaps together can reach 1.5 times the input size plus
+/// chunk rounding. At four each, Japan spent about 0.6 s in the serial
+/// union. Six covers its claim and added only 25.15 MB across both sets.
+/// See the pass 0 reservation measurement in
+/// `reference/performance/add-locations-to-ways.md`.
+pub(crate) const ALTW_PASS0_PREPASS_IDS_PER_BYTE: u64 = 6;
 
 // ---------------------------------------------------------------------------
 // Renumber

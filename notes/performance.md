@@ -671,16 +671,15 @@ invalid-geometry policy.
 
 Kind: architectural direction.
 
-## PERF-025 - Sparse ID insertion outside the bounded reservation
+## PERF-025 - Sparse-ID insertion owners
 
 Reported by: indexdata, altw-sparse, tags, check.
 
-Under `--inject-prepass` the reservation factor is halved across both
-sets, so a dense extract can spill the top chunks to the serial union.
-In the Japan observation 97 M of 323 M refs spilled, with 617 ms in
-serial union. Raising the bound trades memory for time. Partitioned
-owners remain a separate option for sparse-ID inputs where parallel
-insertion needs occupancy-driven chunks.
+Price partitioned insertion owners on a bounded fixture with scattered
+signed IDs that still spills substantial reference volume. Compare chunk
+promotion, the footprint of both sets with injected prepass, and serial
+union time before adding owner channels. Sparse-ID inputs need an
+occupancy-driven bound on materialized chunks.
 
 ## PERF-028 - Compare ALTW memory charges near the route boundary
 

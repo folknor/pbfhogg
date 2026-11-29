@@ -1229,9 +1229,8 @@ fn emit_stats_counters(stats: &Stats, invocation: &crate::host::Recorder) {
 // ---------------------------------------------------------------------------
 
 /// Reserve pass 0's sets for the worker-side atomic insertion, from the
-/// node blobs' claimed highest ID capped by the input's size
-/// ([`ALTW_PASS0_PREALLOC_IDS_PER_BYTE`](crate::tunables::ALTW_PASS0_PREALLOC_IDS_PER_BYTE),
-/// shared by both sets under prepass). Both sets get the same bound, which
+/// node blobs' claimed highest ID capped by the input size and the
+/// plain or injected-prepass IDs-per-byte limit. Both sets get the same bound, which
 /// is what lets one repeat batch write them. For ordinary dense IDs this
 /// reservation removed the serial union from the bulk of pass 0. Spill
 /// remains for IDs outside the bound, including under the split reservation.
@@ -1248,8 +1247,11 @@ fn reserve_pass0_sets(
             crate::Error::from(e).context(format!("failed to stat {}", file.path().display()))
         })?
         .len();
-    let per_byte =
-        crate::tunables::ALTW_PASS0_PREALLOC_IDS_PER_BYTE / if shared.is_some() { 2 } else { 1 };
+    let per_byte = if shared.is_some() {
+        crate::tunables::ALTW_PASS0_PREPASS_IDS_PER_BYTE
+    } else {
+        crate::tunables::ALTW_PASS0_PREALLOC_IDS_PER_BYTE
+    };
     // Below 2^43 a reservation is lazy (chunks materialise on first write);
     // above it `pre_allocate` would allocate eagerly. This caps the atomic
     // directory's ID range. The observed refs decide how many bit arrays
@@ -1876,6 +1878,32 @@ mod tests {
         });
         host.invocation = Invocation::with_sink(Arc::clone(&mode) as _);
         (host, mode)
+    }
+
+    #[test]
+    fn pass0_prepass_reserves_both_sets_and_spills_outside_the_cap() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = dir.path().join("reservation-size");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(6 << 20)
+            .unwrap();
+        let file = crate::read::input::InputFile::open(path.as_path()).unwrap();
+        let mut referenced = crate::idset::IdSet::new();
+        let mut shared = crate::idset::IdSet::new();
+        super::reserve_pass0_sets(&file, i64::MAX, &mut referenced, Some(&mut shared)).unwrap();
+
+        // Six IDs per byte covers the second chunk. Four only covered
+        // the first. An exaggerated claim still cannot reserve the third.
+        let covered = 1 << 25;
+        let outside = 1 << 26;
+        let mut refs = vec![covered, outside, -7, covered];
+        let spill = super::insert_admitted_refs(&mut refs, true, &referenced, Some(&shared));
+        assert_eq!(spill, [outside, -7]);
+        assert!(referenced.get(covered));
+        assert!(shared.get(covered));
+        assert!(!referenced.get(outside));
+        assert!(!shared.get(outside));
     }
 
     fn write_eager_fixture(path: &Path, refs: &[i64]) {

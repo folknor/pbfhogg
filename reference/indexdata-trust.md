@@ -376,9 +376,12 @@ unbounded allocation, and an ID beyond the allocation is still tracked
 correctly; a wrong claim can change the run's memory and time, not its
 answer.
 Sparse `add-locations-to-ways` pass 0 reserves its way-reference sets the
-same way, from the node blobs' claimed `max_id` bounded at
-`ALTW_PASS0_PREALLOC_IDS_PER_BYTE` per input byte, and unions the refs the
-reservation does not cover serially; an unindexed input reserves nothing.
+same way, from the node blobs' claimed `max_id` bounded by the input size.
+The plain path covers eight IDs per input byte in one set.
+`--inject-prepass` covers six per input byte in each of its two sets,
+for a combined atomic bitmap cap of 1.5 times the input size plus chunk
+rounding. Refs outside the reservation are unioned serially. An unindexed
+input reserves nothing. [Reservation measurements](performance/add-locations-to-ways.md#sparse-injected-pass-0-reservation-bygg-2026-11-29-63e614d9).
 `repack` bounds its `BlockBuilder` pre-allocation the same way. `renumber`
 pre-allocates its node set to the smaller of the claimed `max_id` and a
 file-size bound and inserts any ID above it afterwards, so an overstated or

@@ -724,6 +724,44 @@ fn compare(
     Ok(Compared { merged, groups })
 }
 
+/// Merge results for a single ordered pair of fixture files.
+struct PolicyComparisons<'a> {
+    operands: (&'a Path, &'a Path),
+    results: Vec<(Policy, PathBuf, Compared)>,
+}
+
+impl<'a> PolicyComparisons<'a> {
+    fn new(first: &'a Path, second: &'a Path) -> Self {
+        Self {
+            operands: (first, second),
+            results: Vec::new(),
+        }
+    }
+
+    fn compare(
+        &mut self,
+        harness: &mut Harness,
+        listing: &Path,
+        policy: Policy,
+    ) -> Result<&Compared, Error> {
+        let index = if let Some(index) = self.results.iter().position(|(p, ..)| *p == policy) {
+            harness.run.revalidate()?;
+            harness.checkpoint()?;
+            let (_, previous_listing, compared) = &self.results[index];
+            std::fs::copy(previous_listing, listing)?;
+            opl_compare::log_merge(harness, listing, &compared.merged);
+            index
+        } else {
+            let (first, second) = self.operands;
+            let compared = compare(harness, first, second, listing, policy)?;
+            let index = self.results.len();
+            self.results.push((policy, listing.to_path_buf(), compared));
+            index
+        };
+        Ok(&self.results[index].2)
+    }
+}
+
 /// Whether a comparison reported exactly `(kind, id)` as differing and
 /// nothing else.
 fn sees_only(compared: &Compared, kind: usize, id: i64) -> bool {
@@ -845,8 +883,8 @@ fn isolate(
 /// The base against the altered copy under every policy: the identity
 /// `(kind, id)`, spelled `token`, alone differing where the policy reads
 /// `class`, the files identical where it does not.
-/// Keep the comparisons separate: reusing repeated merge results made no
-/// measurable difference to the warm check.
+/// The header-selected policy can repeat an explicit policy. Reuse its
+/// merge result while giving each label its own listing and verdict.
 fn judge_policies(
     harness: &mut Harness,
     outdir: &Path,
@@ -856,6 +894,7 @@ fn judge_policies(
     (token, kind, id): (&str, usize, i64),
     between: Policy,
 ) -> Result<bool, Error> {
+    let mut comparisons = PolicyComparisons::new(base, altered);
     for (label, policy) in [
         ("full", Policy::FULL),
         ("no-locations", Policy::NO_LOCATIONS),
@@ -863,10 +902,10 @@ fn judge_policies(
         ("between", between),
     ] {
         let listing = outdir.join(format!("{name}-{label}.txt"));
-        let compared = compare(harness, base, altered, &listing, policy)?;
+        let compared = comparisons.compare(harness, &listing, policy)?;
         let reads = class.read_by(policy);
         let ok = if reads {
-            sees_only(&compared, kind, id)
+            sees_only(compared, kind, id)
         } else {
             compared.merged.identical() && compared.groups.is_empty()
         };
@@ -1019,13 +1058,8 @@ fn run_between(
         harness.msg("  between: no way has a located node on this input");
         return Ok(false);
     }
-    let full = compare(
-        harness,
-        declared,
-        undeclared,
-        &outdir.join("between-full.txt"),
-        Policy::FULL,
-    )?;
+    let mut forward = PolicyComparisons::new(declared, undeclared);
+    let full = forward.compare(harness, &outdir.join("between-full.txt"), Policy::FULL)?;
     let reported: BTreeSet<(usize, i64)> = full
         .groups
         .iter()
@@ -1048,10 +1082,14 @@ fn run_between(
              ways classified as differing in inline coordinates",
         );
     }
-    for (label, a, b) in [
-        ("between", declared, undeclared),
-        ("between-reversed", undeclared, declared),
+    for (label, mut comparisons) in [
+        ("between", forward),
+        (
+            "between-reversed",
+            PolicyComparisons::new(undeclared, declared),
+        ),
     ] {
+        let (a, b) = comparisons.operands;
         let policy = Policy::between((a, Origin::Other), (b, Origin::Other))?;
         for (name, policy) in [
             (label, policy),
@@ -1059,7 +1097,7 @@ fn run_between(
             ("content", Policy::CONTENT),
         ] {
             let listing = outdir.join(format!("{label}-{name}.txt"));
-            let compared = compare(harness, a, b, &listing, policy)?;
+            let compared = comparisons.compare(harness, &listing, policy)?;
             let ok = compared.merged.identical() && compared.groups.is_empty();
             harness.msg(&format!(
                 "  {label} under {name}: identical {}",

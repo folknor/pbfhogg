@@ -716,8 +716,8 @@ absolute pbfhogg artifact explicitly.
 
 ## Field-policies comparison reuse (bygg, 2026-11-28, against `fe9a7199`)
 
-**Declined.** Warm wall time stayed within noise, so the code is shelved in
-`stashed-perf-082-field-policies-reuse.patch`.
+**Shelved under the old rule.** The grouped warm measurements fell below
+its threshold.
 
 Two `field-policies --dataset denmark --variant indexed` runs on HEAD
 `fe9a7199`, followed by two on the working tree with scoped base decode
@@ -736,9 +736,72 @@ one-field edits and one repeated NO_LOCATIONS walk in each declaration
 direction. The existing idle store already held the slice's decodings on
 this workload, so explicit retention saved zero launches. The 77 launches
 include the fixture writes and independent literal decodes. The warm wall
-difference was about 2.4 %. The warm check takes about 0.25 s. On a cold
+difference was about 2.4 %. The warm check took about 0.25 s. On a cold
 reference cache, slice acquisition requires two whole-input `osmium getid`
 runs whose results are cached across invocations.
+
+## Field-policies merge reuse after projection (bygg, 2026-11-29, against `a069e494`)
+
+Commit `1129fda0` replaced reduced-policy decodes with projections from
+retained FULL decodings. The duplicate merge walks remained. This port
+reuses completed comparisons within each ordered fixture pair and uses
+the current decoding store.
+
+```sh
+verifier_head=$(brokkr build --commit HEAD pbfhogg-verify)
+verifier_trial=$(brokkr build pbfhogg-verify)
+policy_pbf=$(brokkr build pbfhogg)
+brokkr bench --iterations 1 --commit HEAD field-policies --dataset denmark --variant indexed --verifier "$verifier_head" --pbfhogg "$policy_pbf"
+brokkr bench --iterations 1 field-policies --dataset denmark --variant indexed --verifier "$verifier_trial" --pbfhogg "$policy_pbf"
+```
+
+A is HEAD and B is the working tree. The last two commands alternated
+for twelve pairs. All cells used the same indexed Denmark input and
+pbfhogg artifact `aeb7afef01e13b8d51f95257ce83000b`. All 118,859 input
+pages were resident before each cell, and the two getid calls, sort and
+add-locations-to-ways all hit the reference cache. A1 and B1 built the
+bench target before timing. Child walls come from `brokkr results`.
+PASS walls and phase times come from the verifier's millisecond report.
+
+| Pair | Brokkr runs A / B | Verifier runs A / B | Child wall (ms) | PASS wall (ms) | Osmium cat (ms) | Cached getid (ms) | OPL merge (ms) |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | `99dfa309` / `1412c5c1` | `1795961995-1691-196552dadfcab318` / `1795962114-228-c71ab05f0a1b367f` | 201.259 / 203.964 | 191 / 194 | 128 / 134 | 27 / 25 | 7 / 6 |
+| 2 | `a955ba24` / `e89920cf` | `1795962119-166-41576589383e9cb6` / `1795962123-143-6571199559d914fe` | 202.404 / 201.055 | 193 / 191 | 129 / 129 | 27 / 27 | 8 / 6 |
+| 3 | `4bcfb2ba` / `5346115f` | `1795962127-166-acdb48984d8d4c74` / `1795962132-143-1492e507a33c7059` | 200.190 / 203.119 | 190 / 193 | 127 / 129 | 26 / 28 | 8 / 7 |
+| 4 | `a171d059` / `16cd4db4` | `1795962136-166-44ddeeee48bd4d7f` / `1795962140-143-fc15169f24ef8d70` | 204.956 / 203.797 | 195 / 194 | 130 / 131 | 27 / 28 | 8 / 7 |
+| 5 | `d7469999` / `8bee8296` | `1795962147-166-6d43d4b82c15d16d` / `1795962151-143-d6ee0cf2a6c900d3` | 202.426 / 196.148 | 193 / 186 | 129 / 124 | 27 / 27 | 8 / 6 |
+| 6 | `605fafd7` / `6bb9b886` | `1795962154-166-2abc85d7cf1effb2` / `1795962158-143-37d3c35e380c43ee` | 201.409 / 197.168 | 192 / 187 | 126 / 126 | 27 / 27 | 8 / 6 |
+| 7 | `aa7ac281` / `eeb54499` | `1795962162-166-5af6d2d403949ba7` / `1795962165-143-b5e7d9b3eac60157` | 203.901 / 199.084 | 194 / 190 | 130 / 128 | 27 / 27 | 8 / 6 |
+| 8 | `51760b32` / `186dcfe1` | `1795962169-166-3164bd4a29254af6` / `1795962173-143-6139294517dbac0d` | 204.106 / 200.897 | 194 / 191 | 129 / 128 | 28 / 27 | 8 / 6 |
+| 9 | `fdf3ceab` / `e20c1c24` | `1795962184-166-f1c1bd0ced953f15` / `1795962188-143-7436174ee47297e7` | 201.089 / 200.763 | 191 / 191 | 126 / 129 | 28 / 28 | 8 / 6 |
+| 10 | `4b36648f` / `7424f031` | `1795962192-166-971c0456034eb0cd` / `1795962196-143-a46236bbb26016c2` | 201.794 / 197.916 | 192 / 188 | 129 / 127 | 27 / 27 | 8 / 6 |
+| 11 | `d3cc97dc` / `6219314a` | `1795962200-166-b288ab6a9145d7b0` / `1795962204-143-5be9de30b4e0b287` | 197.177 / 196.299 | 188 / 187 | 127 / 128 | 26 / 26 | 7 / 6 |
+| 12 | `babc7729` / `10ee2500` | `1795962208-166-4608d13c866d6623` / `1795962211-143-61b0bb5ca2b7a425` | 195.964 / 199.795 | 187 / 190 | 125 / 129 | 25 / 27 | 8 / 6 |
+
+All cells passed. Every A cell ran 60 merges and every B cell ran 45.
+Both arms ran 55 osmium cat launches and 30 policy projections per cell.
+B won nine pairs, with a median paired child-wall saving of 1.254 ms
+(0.6%). The per-arm medians were 201.602 ms for A and 200.279 ms for B.
+Merge time fell in every pair by 1 to 2 ms at the verifier's reporting
+precision. The check time after subtracting the reported cat and cached
+getid times also fell in every pair, by a median of 2 ms.
+
+Osmium cat was 6 ms slower in B1 and 5 ms faster in B5, which accounts
+for much of those wall swings. Its median paired time was 0.5 ms higher
+in B. Whole-child sidecars sampled 188 to 212 KiB of process disk reads
+per cell except for B2 at 376 KiB. All sampled host writeback was zero.
+The fixed reduction in merge walks and the repeatable savings in their
+phase support a small gain on the matched warm workload.
+
+**Kept.** The reuse is scoped to one ordered pair, and every distinct
+policy still goes through the strict merge. Each reused result gets a
+listing and a verdict for its label. Reuse revalidates watched inputs
+and checks for interruption.
+
+`brokkr check` passed the tier1 profile (18,375 tests, seven sweeps,
+Brokkr history row `85567`). Indexed Denmark `field-policies` verification
+passed with the default companion launcher in
+`1795961824-296-773b39a8cf72f088`.
 
 ## Ordered sort, shared cat views and selection checks (bygg, working tree on `5973bfc4`)
 

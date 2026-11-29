@@ -3,15 +3,15 @@
 //! Keep packed bytes as proofs of equality only. Byte inequality falls
 //! through to the same content tokens used by digest, since distinct
 //! encodings and distinct string IDs can represent the same content.
-//! Indexed text diff keeps the full block-validation boundary even when
-//! its equality or display options omit a field. The scoped trial had
-//! little timing headroom for changing the resulting refusals.
+//! Indexed text validates content before comparison and reads metadata
+//! only for printed versions. OSC borrows from fully validated blocks.
 
 use std::cell::OnceCell;
 
 use crate::ElementKind;
 use crate::content::{Content, Equality, Relation, Token, content_equal};
 use crate::error::{Result, new_stringtable_index_out_of_bounds, new_wire_error};
+use crate::read::block::{diff_dense_info, diff_info_version};
 use crate::read::elements::{MemberIdIter, WayRefIter};
 use crate::read::wire::{
     BlockFields, Cursor, PackedBoolIter, PackedInt32Iter, PackedUint32Iter, WireDenseInfo,
@@ -204,7 +204,7 @@ enum Meta<'a> {
     Dense {
         group: usize,
         slot: usize,
-        info: Option<&'a [u8]>,
+        data: &'a [u8],
     },
 }
 
@@ -267,18 +267,21 @@ impl<'a> Row<'a> {
         }
     }
 
-    pub(crate) fn version(&self, dense: &mut MetadataCursor<'a>) -> Option<i32> {
+    pub(crate) fn version(&self, dense: &mut MetadataCursor<'a>) -> Result<Option<i32>> {
         let version = match self.meta {
+            Meta::Plain(Some(info)) if dense.scoped => diff_info_version(info)?,
             Meta::Plain(info) => info.and_then(|data| accepted(WireInfo::parse(data)).version),
-            Meta::Dense { group, slot, info } => dense.group(group, info).versions.at(slot),
+            Meta::Dense { group, slot, data } => dense.group(group, data)?.versions.at(slot),
         };
-        version.filter(|&v| v >= 1)
+        Ok(version.filter(|&v| v >= 1))
     }
 
     fn hidden(&self, dense: &mut MetadataCursor<'a>) -> bool {
         let visible = match self.meta {
             Meta::Plain(info) => info.and_then(|data| accepted(WireInfo::parse(data)).visible),
-            Meta::Dense { group, slot, info } => dense.group(group, info).visible.at(slot),
+            Meta::Dense { group, slot, data } => {
+                accepted(dense.group(group, data)).visible.at(slot)
+            }
         };
         visible == Some(false)
     }
@@ -290,7 +293,7 @@ struct DenseRows<'a> {
     lons: WayRefIter<'a>,
     keys_vals: &'a [u8],
     tags: Cursor<'a>,
-    info: Option<&'a [u8]>,
+    data: &'a [u8],
     group: usize,
     slot: usize,
 }
@@ -304,7 +307,7 @@ impl<'a> DenseRows<'a> {
             lons: WayRefIter::delta_decoded(dense.lon_data),
             keys_vals: dense.keys_vals_data,
             tags: Cursor::new(dense.keys_vals_data),
-            info: dense.info_data,
+            data,
             group,
             slot: 0,
         }
@@ -324,7 +327,7 @@ impl<'a> DenseRows<'a> {
             meta: Meta::Dense {
                 group: self.group,
                 slot,
-                info: self.info,
+                data: self.data,
             },
         })
     }
@@ -347,6 +350,7 @@ fn dense_tags<'a>(data: &'a [u8], cursor: &mut Cursor<'a>) -> &'a [u8] {
 #[derive(Default)]
 pub(crate) struct MetadataCursor<'a> {
     dense: Option<DenseMetadata<'a>>,
+    scoped: bool,
 }
 
 struct DenseMetadata<'a> {
@@ -356,22 +360,34 @@ struct DenseMetadata<'a> {
 }
 
 impl<'a> MetadataCursor<'a> {
-    fn group(&mut self, group: usize, info: Option<&'a [u8]>) -> &mut DenseMetadata<'a> {
-        if self
-            .dense
-            .as_ref()
-            .is_some_and(|prior| prior.group != group)
-        {
-            self.dense = None;
+    pub(crate) fn new(scoped: bool) -> Self {
+        Self {
+            dense: None,
+            scoped,
         }
-        self.dense.get_or_insert_with(|| {
-            let info = info.map(|data| accepted(WireDenseInfo::parse(data)));
-            DenseMetadata {
-                group,
-                versions: Column::new(PackedInt32Iter::new(info.map_or(&[], |i| i.version_data))),
-                visible: Column::new(PackedBoolIter::new(info.map_or(&[], |i| i.visible_data))),
+    }
+
+    fn group(&mut self, group: usize, data: &'a [u8]) -> Result<&mut DenseMetadata<'a>> {
+        match &mut self.dense {
+            Some(prior) if prior.group == group => Ok(prior),
+            dense => {
+                let info = if self.scoped {
+                    diff_dense_info(data)?
+                } else {
+                    let nodes = accepted(WireDenseNodes::parse(data));
+                    nodes
+                        .info_data
+                        .map(|data| accepted(WireDenseInfo::parse(data)))
+                };
+                Ok(dense.insert(DenseMetadata {
+                    group,
+                    versions: Column::new(PackedInt32Iter::new(
+                        info.map_or(&[], |i| i.version_data),
+                    )),
+                    visible: Column::new(PackedBoolIter::new(info.map_or(&[], |i| i.visible_data))),
+                }))
             }
-        })
+        }
     }
 }
 
@@ -688,6 +704,10 @@ mod tests {
     }
 
     fn block(strings: &[&str], groups: &[Vec<u8>], framing: (i32, i64, i64)) -> Fixture {
+        Fixture::new(block_bytes(strings, groups, framing))
+    }
+
+    fn block_bytes(strings: &[&str], groups: &[Vec<u8>], framing: (i32, i64, i64)) -> Vec<u8> {
         let mut table = Vec::new();
         for s in strings {
             message(&mut table, 1, s.as_bytes());
@@ -700,7 +720,7 @@ mod tests {
         field(&mut bytes, 17, i64::from(framing.0).cast_unsigned());
         field(&mut bytes, 19, framing.1.cast_unsigned());
         field(&mut bytes, 20, framing.2.cast_unsigned());
-        Fixture::new(bytes)
+        bytes
     }
 
     fn plain_node(
@@ -814,8 +834,14 @@ mod tests {
                 }
                 if equality == TEXT {
                     // Common text without -c must print the old version.
-                    assert_eq!(old_row.version(&mut old_meta), element_version(old_element));
-                    assert_eq!(new_row.version(&mut new_meta), element_version(new_element));
+                    assert_eq!(
+                        old_row.version(&mut old_meta).unwrap(),
+                        element_version(old_element)
+                    );
+                    assert_eq!(
+                        new_row.version(&mut new_meta).unwrap(),
+                        element_version(new_element)
+                    );
                 }
             }
         }
@@ -900,10 +926,10 @@ mod tests {
         let rows: Vec<_> = view.rows().collect();
         let mut cursor = MetadataCursor::default();
         assert!(rows[2].hidden(&mut cursor));
-        assert_eq!(rows[1].version(&mut cursor), Some(4));
-        assert_eq!(rows[2].version(&mut cursor), Some(5));
+        assert_eq!(rows[1].version(&mut cursor).unwrap(), Some(4));
+        assert_eq!(rows[2].version(&mut cursor).unwrap(), Some(5));
         assert!(!rows[3].hidden(&mut cursor));
-        assert_eq!(rows[3].version(&mut cursor), None);
+        assert_eq!(rows[3].version(&mut cursor).unwrap(), None);
     }
 
     #[test]
@@ -1090,6 +1116,98 @@ mod tests {
             .diff_unit_target_bytes
             .store(1, std::sync::atomic::Ordering::Relaxed);
         host
+    }
+
+    /// Frame a payload with its own claim so the reader, rather than the
+    /// writer's validator, decides what to do with malformed metadata.
+    fn write_claimed_node(path: &std::path::Path, group: Vec<u8>) {
+        use crate::block_builder::HeaderBuilder;
+        use crate::writer::{Compression, PbfWriter};
+
+        let payload = block_bytes(&[""], &[group], (100, 0, 0));
+        let index = crate::blob_meta::BlobIndex {
+            kind: ElementKind::Node,
+            min_id: 1,
+            max_id: 1,
+            count: 1,
+            bbox: None,
+        };
+        let mut body = Vec::new();
+        message(&mut body, 1, &payload);
+        let mut header = Vec::new();
+        crate::write::encode_blob_header_into(
+            "OSMData",
+            i32::try_from(body.len()).unwrap(),
+            Some(&index.serialize()),
+            None,
+            None,
+            &mut header,
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut writer = PbfWriter::new(&mut bytes, Compression::None);
+            writer
+                .write_header(&HeaderBuilder::new().sorted().build().unwrap())
+                .unwrap();
+            writer.flush().unwrap();
+        }
+        bytes.extend(u32::try_from(header.len()).unwrap().to_be_bytes());
+        bytes.extend(header);
+        bytes.extend(body);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn indexed_text_checks_metadata_at_printed_versions() {
+        let dir = crate::path_guard::tests::scratch();
+        let old = dir.path().join("old.pbf");
+        let new = dir.path().join("new.pbf");
+        let run = |suppress_common| {
+            let options = super::super::DiffOptions {
+                suppress_common,
+                verbose: true,
+                type_filter: None,
+                parallelism: crate::host::Parallelism::from_jobs(2),
+                locations: false,
+            };
+            let mut bytes = Vec::new();
+            super::super::diff(
+                old.as_path(),
+                new.as_path(),
+                &mut bytes,
+                &options,
+                false,
+                &entrypoint_host(),
+            )?;
+            Ok::<_, crate::Error>(String::from_utf8(bytes).unwrap())
+        };
+
+        let mut bad_version = Vec::new();
+        message(&mut bad_version, 1, &[0x80]);
+        write_claimed_node(&old, dense_nodes(&[1], &[0], &[0], &[], &bad_version));
+        let mut plain = Vec::new();
+        plain_node(&mut plain, 1, (0, 0), (&[], &[]), &[8, 7]);
+        write_claimed_node(&new, plain);
+        assert!(run(true).unwrap().is_empty());
+        let err = run(false).unwrap_err();
+        assert!(matches!(err.kind(), crate::ErrorKind::WireFormat { .. }));
+        assert_eq!(err.source_path(), Some(old.as_path()));
+        assert_eq!(err.blob_index(), Some(1));
+        assert!(err.byte_offset().is_some());
+
+        let mut plain = Vec::new();
+        plain_node(&mut plain, 1, (0, 0), (&[], &[]), &[8, 6]);
+        write_claimed_node(&old, plain);
+        let mut overwide_timestamp = vec![8, 7, 16];
+        overwide_timestamp.extend([0x80; 10]);
+        overwide_timestamp.push(0);
+        let mut plain = Vec::new();
+        plain_node(&mut plain, 1, (1, 0), (&[], &[]), &overwide_timestamp);
+        write_claimed_node(&new, plain);
+        let text = run(true).unwrap();
+        assert!(text.starts_with("*n1 v6 -> v7\n"), "{text}");
+        assert!(text.contains("coordinates:"), "{text}");
     }
 
     #[test]

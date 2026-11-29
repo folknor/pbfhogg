@@ -15,14 +15,14 @@ use crate::ElementKind;
 use crate::commands::diff::view::{BlockView, MetadataCursor, Pair, Row, Rows};
 use crate::osm_id::OsmIdKey;
 use crate::owned::TypeFilter;
-use crate::read::block::BlockBuffer;
+use crate::read::block::{BlockBuffer, DiffContentBlock, validate_diff_content};
 use crate::read::input::PinnedInput;
 use crate::read::pipeline::pair::{self, LocatedBlock, OrderedBlocks, RangeRead};
 use crate::{Element, PrimitiveBlock};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{Location, Result};
 
 // ---------------------------------------------------------------------------
 // StreamingBlocks - block-level cursor with stashing
@@ -506,6 +506,7 @@ pub(crate) enum BlockMergeAction<'a> {
 pub(crate) enum ElementDetail {
     Id,
     Version,
+    Content,
     Full,
 }
 
@@ -518,7 +519,14 @@ pub(crate) struct MergeDetails {
 }
 
 pub(crate) enum ChangeElement<'a> {
-    Compact { id: i64, version: Option<i32> },
+    Compact {
+        id: i64,
+        version: Option<i32>,
+    },
+    Content {
+        element: Element<'a>,
+        version: Option<i32>,
+    },
     Full(Element<'a>),
 }
 
@@ -526,13 +534,13 @@ impl<'a> ChangeElement<'a> {
     pub(crate) fn id(&self) -> i64 {
         match self {
             Self::Compact { id, .. } => *id,
-            Self::Full(element) => element_id(element),
+            Self::Content { element, .. } | Self::Full(element) => element_id(element),
         }
     }
 
     pub(crate) fn version(&self) -> Option<i32> {
         match self {
-            Self::Compact { version, .. } => *version,
+            Self::Compact { version, .. } | Self::Content { version, .. } => *version,
             Self::Full(element) => element_version(element),
         }
     }
@@ -540,7 +548,14 @@ impl<'a> ChangeElement<'a> {
     pub(crate) fn full(&self) -> Result<&Element<'a>> {
         match self {
             Self::Full(element) => Ok(element),
-            Self::Compact { .. } => Err(crate::Error::internal("diff sink needs a full element")),
+            _ => Err(crate::Error::internal("diff sink needs a full element")),
+        }
+    }
+
+    pub(crate) fn content(&self) -> Result<&Element<'a>> {
+        match self {
+            Self::Content { element, .. } | Self::Full(element) => Ok(element),
+            _ => Err(crate::Error::internal("diff sink needs element content")),
         }
     }
 }
@@ -565,7 +580,7 @@ impl<'a> BlockRun<'a> {
         let mut cursor = self.cursor;
         if matches!(detail, ElementDetail::Full) {
             for slot in cursor.next..cursor.end {
-                record(ChangeElement::Full(cursor.full_at(slot)?))?;
+                record(ChangeElement::Full(cursor.output_at(slot, detail)?))?;
             }
             return Ok(());
         }
@@ -580,9 +595,10 @@ impl<'a> BlockRun<'a> {
 ///
 /// The merge keeps one per side across its rounds, so a block that outlives
 /// several of the peer's blocks is walked once. The comparison walk has
-/// no full metadata. When output wants a full element, a separate forward
-/// walk preserves the dense metadata delta state, including the prefix
-/// before a clipped window. Neither walk restarts at a peer block boundary.
+/// no full metadata. A separate forward walk supplies verbose content or
+/// full OSC elements. It preserves the dense deltas those outputs need,
+/// including the prefix before a clipped window. Neither walk restarts
+/// at a peer block boundary.
 /// In the Germany indexed OSC probe on bygg at `40b18036`, clipped
 /// prefixes accounted for 0.06 % of skipped node rows. Most replay was
 /// across gaps between full requests. See `reference/performance/diff.md`.
@@ -607,7 +623,7 @@ impl<'a> ElementCursor<'a> {
             rows: view.rows(),
             block,
             view,
-            metadata: MetadataCursor::default(),
+            metadata: MetadataCursor::new(block.scoped.is_some()),
             full: None,
             full_next: 0,
             skip: block.skip,
@@ -644,32 +660,51 @@ impl<'a> ElementCursor<'a> {
         Ok(row)
     }
 
-    fn full_at(&mut self, slot: usize) -> Result<Element<'a>> {
+    fn output_at(&mut self, slot: usize, detail: ElementDetail) -> Result<Element<'a>> {
         let skip = slot
             .checked_sub(self.full_next)
             .ok_or_else(|| crate::Error::internal("diff full-element cursor moved backwards"))?;
         let block = self.block;
         let iter = match self.full {
             Some(ref mut iter) => iter,
-            None => self.full.insert(Box::new(block.full()?.elements())),
+            None => {
+                let elements = if matches!(detail, ElementDetail::Content) {
+                    block.content()?.elements()
+                } else {
+                    block.full()?.elements()
+                };
+                self.full.insert(Box::new(elements))
+            }
         };
         let element = iter.nth(skip).ok_or_else(short_comparison_block)?;
         self.full_next = slot + 1;
         Ok(element)
     }
 
+    fn version(&mut self, row: &Row<'a>) -> Result<Option<i32>> {
+        row.version(&mut self.metadata)
+            .map_err(|err| err.locate(self.block.scoped.clone().unwrap_or_default()))
+    }
+
     fn change(&mut self, row: &Row<'a>, detail: ElementDetail) -> Result<ChangeElement<'a>> {
         let version = match detail {
             ElementDetail::Id => None,
-            ElementDetail::Version => row.version(&mut self.metadata),
-            ElementDetail::Full => {
-                let element = self.full_at(self.next - 1)?;
+            ElementDetail::Version => self.version(row)?,
+            ElementDetail::Content | ElementDetail::Full => {
+                let element = self.output_at(self.next - 1, detail)?;
                 if element_id(&element) != row.id {
                     return Err(crate::Error::internal(
                         "diff cursor element ID disagrees with its row",
                     ));
                 }
-                return Ok(ChangeElement::Full(element));
+                return if matches!(detail, ElementDetail::Content) {
+                    Ok(ChangeElement::Content {
+                        element,
+                        version: self.version(row)?,
+                    })
+                } else {
+                    Ok(ChangeElement::Full(element))
+                };
             }
         };
         Ok(ChangeElement::Compact {
@@ -764,6 +799,7 @@ impl Window {
 /// through an [`ElementCursor`] borrowing it.
 struct BlockState {
     payload: BlockPayload,
+    scoped: Option<Location>,
     strings: Vec<(u32, u32)>,
     groups: Vec<(u32, u32)>,
     scan: crate::read::block::BlockScan,
@@ -780,7 +816,7 @@ struct BlockState {
 enum BlockPayload {
     Comparison {
         bytes: Vec<u8>,
-        full: std::cell::OnceCell<PrimitiveBlock>,
+        content: std::cell::OnceCell<DiffContentBlock>,
     },
     Shared(PrimitiveBlock),
 }
@@ -804,20 +840,20 @@ impl BlockState {
         BlockView::new(bytes, &self.groups, &self.strings, self.scan.fields)
     }
 
-    /// OSC creates and modifies can use the block prepared during decode.
-    /// Verbose text builds its occasional full reader on demand.
     fn full(&self) -> Result<&PrimitiveBlock> {
         match &self.payload {
             BlockPayload::Shared(block) => Ok(block),
-            BlockPayload::Comparison { bytes, full } => {
-                if let Some(block) = full.get() {
-                    return Ok(block);
-                }
-                let block = PrimitiveBlock::from_vec(bytes.clone()).map_err(|err| {
-                    crate::Error::internal_with("diff could not rebuild a validated block", err)
-                })?;
-                Ok(full.get_or_init(|| block))
-            }
+            _ => Err(crate::Error::internal("diff block has no full reader")),
+        }
+    }
+
+    /// Verbose text builds a content reader only on the first detail row.
+    fn content(&self) -> Result<&DiffContentBlock> {
+        match &self.payload {
+            BlockPayload::Comparison { bytes, content } => Ok(content.get_or_init(|| {
+                DiffContentBlock::new(bytes, &self.strings, &self.groups, self.scan.fields)
+            })),
+            _ => Err(crate::Error::internal("diff block has no content reader")),
         }
     }
 }
@@ -1133,8 +1169,15 @@ pub(crate) struct BlockPairSide<'a> {
     held: bool,
     path: &'a std::sync::Arc<std::path::Path>,
     window: Window,
-    prepare_full: bool,
+    decode: BlockDecode,
     ids: crate::read::project_ids::IdScratch,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BlockDecode {
+    Text,
+    Osc,
+    OscShared,
 }
 
 impl<'a> BlockPairSide<'a> {
@@ -1144,7 +1187,7 @@ impl<'a> BlockPairSide<'a> {
         frames: &'a [Frame],
         path: &'a std::sync::Arc<std::path::Path>,
         window: Window,
-        prepare_full: bool,
+        decode: BlockDecode,
     ) -> Self {
         Self {
             frames,
@@ -1153,7 +1196,7 @@ impl<'a> BlockPairSide<'a> {
             held: false,
             path,
             window,
-            prepare_full,
+            decode,
             ids: crate::read::project_ids::IdScratch::default(),
         }
     }
@@ -1214,40 +1257,52 @@ impl<'a> BlockPairSide<'a> {
         let (mut strings, mut groups) = (Vec::new(), Vec::new());
         let path = self.path;
         let ids = &mut self.ids;
-        let buffer = BlockBuffer::new(
-            decompressed,
-            None,
-            &mut strings,
-            &mut groups,
-            Some(desc.index.kind),
-        );
-        // Indexed text comparison uses most fields, and full validation
-        // fixes refusals before any row is compared. The scoped trial
-        // moved planet wall time by about 2%, within noise.
-        let (_, accepted) = buffer
-            .project(|_, _| crate::read::project_ids::KindIds::of(desc.index.kind, ids))
-            .map_err(|e| locate_in(path, &desc, e))?;
-        hold_decoded_claim(&self.ids, accepted.bytes(), &desc)
-            .map_err(|e| self.locate(&desc, e))?;
-        let scan = *accepted.scan();
-        let count = usize::try_from(scan.element_count)
-            .map_err(|_| crate::Error::internal("diff block count does not fit in usize"))?;
-        let (skip, end, clip_last) = if self.window.crosses(&desc) {
-            clip(&self.ids, accepted.bytes(), self.window, count)
-                .map_err(|e| self.locate(&desc, e))?
-        } else {
-            (0, count, None)
+        let kind = desc.index.kind;
+        let comparison = |bytes| BlockPayload::Comparison {
+            bytes,
+            content: std::cell::OnceCell::new(),
         };
-        let payload = if self.prepare_full && skip < end {
-            BlockPayload::Shared(accepted.into_block())
-        } else {
-            BlockPayload::Comparison {
-                bytes: accepted.into_payload(),
-                full: std::cell::OnceCell::new(),
+        // Both formats validate content and exact claims before clipping.
+        // Text defers metadata to the printed version. OSC uses full
+        // validation for visibility comparisons and full new-side output.
+        let (payload, scan, (skip, end, clip_last), scoped) = match self.decode {
+            BlockDecode::Text => {
+                let scan = validate_diff_content(
+                    &decompressed,
+                    &mut strings,
+                    &mut groups,
+                    kind,
+                    |_, _| crate::read::project_ids::KindIds::of(kind, ids),
+                )
+                .map_err(|e| locate_in(path, &desc, e))?;
+                let window = self.checked_window(&desc, &decompressed, scan.element_count)?;
+                (
+                    comparison(decompressed),
+                    scan,
+                    window,
+                    Some(blob_location(path, &desc)),
+                )
+            }
+            BlockDecode::Osc | BlockDecode::OscShared => {
+                let buffer =
+                    BlockBuffer::new(decompressed, None, &mut strings, &mut groups, Some(kind));
+                let (_, accepted) = buffer
+                    .project(|_, _| crate::read::project_ids::KindIds::of(kind, ids))
+                    .map_err(|e| locate_in(path, &desc, e))?;
+                let scan = *accepted.scan();
+                let window @ (skip, end, _) =
+                    self.checked_window(&desc, accepted.bytes(), scan.element_count)?;
+                let payload = if matches!(self.decode, BlockDecode::OscShared) && skip < end {
+                    BlockPayload::Shared(accepted.into_block())
+                } else {
+                    comparison(accepted.into_payload())
+                };
+                (payload, scan, window, None)
             }
         };
         Ok(BlockState {
             payload,
+            scoped,
             strings,
             groups,
             scan,
@@ -1256,6 +1311,22 @@ impl<'a> BlockPairSide<'a> {
             clip_last,
             index: desc.index,
         })
+    }
+
+    fn checked_window(
+        &self,
+        desc: &BlobDesc,
+        bytes: &[u8],
+        count: u64,
+    ) -> Result<(usize, usize, Option<i64>)> {
+        hold_decoded_claim(&self.ids, bytes, desc).map_err(|e| self.locate(desc, e))?;
+        let count = usize::try_from(count)
+            .map_err(|_| crate::Error::internal("diff block count does not fit in usize"))?;
+        if self.window.crosses(desc) {
+            clip(&self.ids, bytes, self.window, count).map_err(|e| self.locate(desc, e))
+        } else {
+            Ok((0, count, None))
+        }
     }
 
     /// The next blob of the unit, decoded, passing over any that holds
@@ -1311,11 +1382,15 @@ fn locate_in(
     desc: &BlobDesc,
     err: crate::Error,
 ) -> crate::Error {
-    err.locate(crate::error::Location::new(
+    err.locate(blob_location(path, desc))
+}
+
+fn blob_location(path: &Arc<std::path::Path>, desc: &BlobDesc) -> Location {
+    Location::new(
         Some(path),
         Some(desc.blob_index),
         Some(crate::ByteOffset(desc.frame_offset)),
-    ))
+    )
 }
 
 /// The order a decoded block must hold, named in its refusal.
@@ -1798,7 +1873,8 @@ fn element_merge_pair<S: MergeSink>(
                         id: old.id,
                         version: details
                             .common_version
-                            .then(|| old.version(&mut old_iter.metadata))
+                            .then(|| old_iter.version(&old))
+                            .transpose()?
                             .flatten(),
                     }
                 } else {
@@ -1876,7 +1952,7 @@ mod tests {
             start: Some(osm_id_key(3)),
             end: Some(osm_id_key(6)),
         };
-        let mut side = BlockPairSide::new(&frames, &path, window, true);
+        let mut side = BlockPairSide::new(&frames, &path, window, BlockDecode::OscShared);
         let state = side.next_decoded().unwrap().unwrap();
         assert!(matches!(state.payload, BlockPayload::Shared(_)));
         assert_eq!(state.full().unwrap().payload(), block.bytes);
@@ -1884,7 +1960,8 @@ mod tests {
         let mut cursor = state.cursor();
         assert_eq!(cursor.peek_id().unwrap(), Some(3));
         for slot in [2, 4] {
-            let Element::DenseNode(node) = cursor.full_at(slot).unwrap() else {
+            let Element::DenseNode(node) = cursor.output_at(slot, ElementDetail::Full).unwrap()
+            else {
                 panic!("expected a dense node at slot {slot}");
             };
             let id = i32::try_from(slot + 1).unwrap();
@@ -1898,7 +1975,7 @@ mod tests {
         }
 
         frames[0].desc.index.count += 1;
-        let mut side = BlockPairSide::new(&frames, &path, window, true);
+        let mut side = BlockPairSide::new(&frames, &path, window, BlockDecode::OscShared);
         let err = side.next_decoded().map(drop).unwrap_err();
         assert!(matches!(
             err.kind(),

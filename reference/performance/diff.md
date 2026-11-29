@@ -129,6 +129,65 @@ former typed commands, `brokkr diff-snapshots` and `brokkr diff`.
 
 ## Current baselines
 
+### Consumer-scoped validation for indexed text
+
+Measured on bygg on 2026-11-29 against `bc183a76`. A used `--commit HEAD`;
+B used the port on the working tree. Germany is an independent indexed
+snapshot pair large enough to reproduce the validation effect, so the
+re-judgement used it in place of the earlier planet pair.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD diff-pair --dataset germany --from base --to 20260420
+brokkr bench --iterations 1 diff-pair --dataset germany --from base --to 20260420
+```
+
+The measured `binary_with` call temporarily requested page-cache preparation
+for both bound inputs. Brokkr checked their residency before launching the
+child. The warm pilot was A `608d6464` (4.261 s), B `e2b67e50` (4.073 s),
+then A `7d8dd8fb` (4.385 s). B attempts `24497bd9` and `3a744837` failed
+residency checks before starting a child. The main series then ran both
+arms with zero resident input bytes at launch. The benchmark edits were
+temporary.
+
+| Pair | A run | A wall | B run | B wall | Wall saved | `DIFF_SCAN` saved |
+|---|---|---:|---|---:|---:|---:|
+| 1 | `ed59dfe4` | 4.542 s | `9b4615a5` | 4.336 s | 206 ms | 209 ms |
+| 2 | `618038e2` | 4.545 s | `265d5da9` | 4.392 s | 153 ms | 138 ms |
+| 3 | `bc6f2ec8` | 4.568 s | `a8475653` | 4.388 s | 180 ms | 168 ms |
+| 4 | `29dbcf96` | 4.496 s | `9f1e25b5` | 4.358 s | 138 ms | 157 ms |
+
+The candidate won all four cold pairs. Median paired wall savings were
+167 ms (3.7%). The scan shortened by 138 to 209 ms and sampled process
+CPU fell by 5.90 to 7.42 CPU-seconds. Sampled device reads rose by 0.5% to
+1.5%. Both warm pilot arms had zero sampled device reads, with a 188 ms
+wall gain. All timed cells reported
+7,952,543 differences and wrote 150,641,304 bytes, with identical summary
+counts.
+
+The same cold commands with `--hotpath` measured A `4ccb3fa8` (4.505 s)
+and B `e5201c8a` (4.375 s). Both made 125,621 decode and validation calls.
+Summed `validate_block` time fell from 20.03 to 16.01 worker-seconds, with
+decompression essentially flat at 30.31 to 30.17 worker-seconds. Total
+decode fell from 51.52 to 47.26 worker-seconds. The paired merge, which
+includes deferred version reads, also fell from 64.42 to 60.08
+worker-seconds.
+
+Kept for indexed text and count-only diff. The port uses the existing
+group projection and keeps kind, count, range
+and order checks ahead of clipping. The metadata cursor checks the version
+at its output use, and verbose text reuses the block element iterator with
+metadata stripped. The shared new-side OSC block and unindexed ranges
+keep their full validation boundary. The changed text refusal behavior is
+documented in [DEVIATIONS.md](../../DEVIATIONS.md#diff-text-indexed-metadata-is-checked-when-a-version-is-printed).
+
+`brokkr check` passed all seven sweeps (18,387 tests, history `85637`).
+The indexed Denmark text (`1795965328-294-aa06ceba7bb4ff20`) and OSC
+(`1795965357-209-6daedbd57f76bfa1`) verifiers passed with the non-profiled
+candidate artifact `61e5df34652cb3dc9df6029c6d25c2e8` supplied via
+`--pbfhogg`. A fixture also exercises a skipped malformed DenseInfo
+message, the source location on a refused printed version, and verbose
+text with an over-wide unused Info scalar.
+
 ### Validated way and relation ranges for unindexed diff and derive (bygg, 2026-11-29, against `9c85d526`)
 
 The HEAD text sidecar (`ceab6848`, child 2) puts 20.385 s of its
@@ -576,8 +635,11 @@ output. A hotpath profile on the baseline (`09571d96`, planet text diff from
 `element_merge_pair` and 968 core-s to `BlockPairSide::decode`, including
 590 core-s in `decompress_blob_raw` and 352 core-s in `validate_block`.
 
-Planet text `diff-pair --from base --to 20260411`, `--iterations 1`, with
-interleaved cells:
+Planet text, with interleaved cells (`--commit HEAD` on A):
+
+```sh
+brokkr bench --iterations 1 diff-pair --dataset planet --from base --to 20260411
+```
 
 | Pair | Arm | Build | Wall | Run |
 |---|---|---|---:|---|
@@ -586,10 +648,10 @@ interleaved cells:
 | 2 | A | HEAD `63e4e397` | 1m32s | `4bd4c6e4` |
 | 2 | B | working tree on `63e4e397` | 1m30s | `b6b2f3c8` |
 
-The roughly 2 % difference is noise. Diff's element comparison reads most
-fields, so the validation it can skip is small and does not justify relaxing
-refusals. Before shelving, the prototype passed tier 1, `pbfhogg-verify all`
-on Denmark (25 of 25), and diff on Germany.
+The prototype was shelved under the earlier wall-time threshold. Before
+shelving, it passed tier 1, `pbfhogg-verify all` on Denmark (25 of 25), and
+diff on Germany. The [re-judgement on the current merge](#consumer-scoped-validation-for-indexed-text)
+tested the indexed text path with matched cache state and a fresh profile.
 
 ### Planet, shard-based block-pair merge (2026-04, retired engine)
 

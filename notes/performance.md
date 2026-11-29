@@ -239,14 +239,6 @@ scan uses. Writers check retained fields before re-encoding. See the
 [getid](../reference/performance/getid.md) and
 [getparents](../reference/performance/getparents.md) measurements.
 
-Diff's indexed text path was measured on planet, comparing HEAD `63e4e397`
-with the working tree on that commit: A 1m32s, B 1m30s, A 1m32s, B 1m30s.
-The measured result is neutral; the roughly 2 % difference is noise. Element
-comparison reads most fields, so the prototype's validation savings did not
-justify relaxing refusals; it did not land. Before shelving, it passed tier 1,
-`pbfhogg-verify all` on Denmark (25 of 25), and diff on Germany. See the
-[diff measurements](../reference/performance/diff.md).
-
 - Explore reusing extract's group framing from classification in the
   write pass.
 

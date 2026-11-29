@@ -1189,6 +1189,21 @@ pub(crate) fn validate_in_place<P: GroupProjection>(
     Ok((projection, scan))
 }
 
+/// Keep all comparison content and its structural checks. Text diff
+/// checks the metadata it reads when it prints a version.
+pub(crate) fn validate_diff_content<P: GroupProjection>(
+    buffer: &[u8],
+    st: &mut Vec<(u32, u32)>,
+    groups: &mut Vec<(u32, u32)>,
+    claim: crate::ElementKind,
+    make: impl FnOnce(&super::wire::BlockFields, &[(u32, u32)]) -> P,
+) -> Result<BlockScan> {
+    let (_, scan) =
+        validate_block::<false, _>(buffer, st, groups, |_| [TagScope::Check(None); 3], make)?;
+    scan.kinds.refuse_under(Some(claim))?;
+    Ok(scan)
+}
+
 #[cfg(feature = "commands")]
 pub(crate) type TagValueSelection<'a> = (crate::ElementKind, fn(&[u8]) -> bool, &'a mut Vec<bool>);
 
@@ -2172,6 +2187,56 @@ impl ValidatedBlock<'_, false> {
     }
 }
 
+/// Backing for verbose text details over a payload accepted by
+/// `validate_diff_content`. Its iterator never exposes unchecked Info.
+pub(crate) struct DiffContentBlock(BlockData);
+
+impl DiffContentBlock {
+    pub(crate) fn new(
+        payload: &[u8],
+        strings: &[(u32, u32)],
+        groups: &[(u32, u32)],
+        fields: super::wire::BlockFields,
+    ) -> Self {
+        let mut bytes = payload.to_vec();
+        let meta = WireBlock::inline_tables(&mut bytes, strings, groups, fields);
+        Self(BlockData::new(Bytes::from(bytes), &meta))
+    }
+
+    pub(crate) fn elements(&self) -> BlockElementsIter<'_> {
+        BlockElementsIter::with_metadata(&self.0.wire, IterMetadata::None)
+    }
+}
+
+/// Check DenseInfo before reading a version, including column lengths
+/// against the IDs so a short column cannot look like an absent version.
+pub(crate) fn diff_dense_info(data: &[u8]) -> Result<Option<WireDenseInfo<'_>>> {
+    let dense = WireDenseNodes::parse(data)?;
+    match dense.info_data {
+        Some(info) => validate_dense_info_arrays(info, packed_varint_count(dense.id_data)?),
+        None => Ok(None),
+    }
+}
+
+/// Find the last version field as `WireInfo` does, decoding only versions
+/// and checking field framing throughout the message.
+pub(crate) fn diff_info_version(info: &[u8]) -> Result<Option<i32>> {
+    use super::wire::{Cursor, WIRE_VARINT};
+
+    let mut cursor = Cursor::new(info);
+    let mut version = None;
+    while let Some((field, wire_type)) = cursor.read_tag()? {
+        if (field, wire_type) == (1, WIRE_VARINT) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let value = cursor.read_varint()? as i32;
+            version = Some(value);
+        } else {
+            cursor.skip_field(wire_type)?;
+        }
+    }
+    Ok(version)
+}
+
 impl<const FULL: bool> ValidatedBlock<'_, FULL> {
     /// String table entry `index` of the accepted block, exactly what
     /// [`str_from_stringtable`] gives for it in the built block (the entry
@@ -3116,7 +3181,14 @@ pub struct BlockElementsIter<'a> {
     nodes: WireMessageIter<'a>,
     ways: WireMessageIter<'a>,
     relations: WireMessageIter<'a>,
-    skip_metadata: bool,
+    metadata: IterMetadata,
+}
+
+#[derive(Clone, Copy)]
+enum IterMetadata {
+    Full,
+    PlainOnly,
+    None,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -3130,20 +3202,14 @@ enum ElementsIterState {
 
 impl<'a> BlockElementsIter<'a> {
     fn new(block: &'a WireBlock<'static>) -> BlockElementsIter<'a> {
-        BlockElementsIter {
-            block,
-            state: ElementsIterState::Group,
-            group_index: 0,
-            group_count: block.group_count(),
-            dense_nodes: DenseNodeIter::empty(block),
-            nodes: WireMessageIter::empty(),
-            ways: WireMessageIter::empty(),
-            relations: WireMessageIter::empty(),
-            skip_metadata: false,
-        }
+        Self::with_metadata(block, IterMetadata::Full)
     }
 
     fn new_skip_metadata(block: &'a WireBlock<'static>) -> BlockElementsIter<'a> {
+        Self::with_metadata(block, IterMetadata::PlainOnly)
+    }
+
+    fn with_metadata(block: &'a WireBlock<'static>, metadata: IterMetadata) -> Self {
         BlockElementsIter {
             block,
             state: ElementsIterState::Group,
@@ -3153,7 +3219,14 @@ impl<'a> BlockElementsIter<'a> {
             nodes: WireMessageIter::empty(),
             ways: WireMessageIter::empty(),
             relations: WireMessageIter::empty(),
-            skip_metadata: true,
+            metadata,
+        }
+    }
+
+    fn plain_info(&self, info: Option<&'a [u8]>) -> Option<&'a [u8]> {
+        match self.metadata {
+            IterMetadata::Full | IterMetadata::PlainOnly => info,
+            IterMetadata::None => None,
         }
     }
 
@@ -3172,10 +3245,10 @@ impl<'a> BlockElementsIter<'a> {
                 self.state = ElementsIterState::DenseNode;
                 let group = WireGroup::new(group_data);
                 self.dense_nodes = match validated_dense(&group) {
-                    Some(dense) if self.skip_metadata => {
-                        DenseNodeIter::new_skip_metadata(self.block, dense)
+                    Some(dense) if matches!(self.metadata, IterMetadata::Full) => {
+                        DenseNodeIter::new(self.block, dense)
                     }
-                    Some(dense) => DenseNodeIter::new(self.block, dense),
+                    Some(dense) => DenseNodeIter::new_skip_metadata(self.block, dense),
                     None => DenseNodeIter::empty(self.block),
                 };
                 self.nodes = group.nodes();
@@ -3192,7 +3265,8 @@ impl<'a> BlockElementsIter<'a> {
             },
             ElementsIterState::Node => match self.nodes.next() {
                 Some(data) => {
-                    let wire_node = validated(WireNode::parse(data), "Node");
+                    let mut wire_node = validated(WireNode::parse(data), "Node");
+                    wire_node.info_data = self.plain_info(wire_node.info_data);
                     Some(Some(Element::Node(Node::new(self.block, wire_node))))
                 }
                 None => {
@@ -3202,7 +3276,8 @@ impl<'a> BlockElementsIter<'a> {
             },
             ElementsIterState::Way => match self.ways.next() {
                 Some(data) => {
-                    let wire_way = validated(WireWay::parse(data), "Way");
+                    let mut wire_way = validated(WireWay::parse(data), "Way");
+                    wire_way.info_data = self.plain_info(wire_way.info_data);
                     Some(Some(Element::Way(Way::new(self.block, wire_way))))
                 }
                 None => {
@@ -3212,7 +3287,8 @@ impl<'a> BlockElementsIter<'a> {
             },
             ElementsIterState::Relation => match self.relations.next() {
                 Some(data) => {
-                    let wire_rel = validated(WireRelation::parse(data), "Relation");
+                    let mut wire_rel = validated(WireRelation::parse(data), "Relation");
+                    wire_rel.info_data = self.plain_info(wire_rel.info_data);
                     Some(Some(Element::Relation(Relation::new(self.block, wire_rel))))
                 }
                 None => {

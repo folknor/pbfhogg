@@ -443,6 +443,28 @@ than the five predefined entities, in attributes and text alike, whether or
 not a DOCTYPE names an external identifier. A value with a silently dropped
 part is a wrong answer; OSC writers never produce such references.
 
+## diff text: indexed metadata is checked when a version is printed
+
+Indexed text diff checks block, group and element framing, string-table
+UTF-8, tags, geometry and member arrays before comparison. It checks decoded
+blobs' kind, count, ID range and order claims before clipping. The existing
+compressed-byte equality shortcut can bypass decoding.
+
+Text reads metadata when it prints a version. A common line uses the old
+version, and `-c` suppresses that read. Verbose details use content, with
+the same version checks as compact text. The count-only library API reads
+no metadata on this path. When a dense group's version is requested, the
+reader checks its DenseInfo framing and packed column lengths against the
+ID count. For plain Info it checks field framing and the version varint.
+
+An unused metadata message can carry malformed inner framing or invalid
+packed columns. A plain Info scalar other than version can carry a
+terminated varint too wide for its decoder. Its enclosing message must
+still be framed correctly. Content and claim errors can take precedence
+over a metadata defect in the same blob. A version error can surface after
+earlier lines have reached a text stream. OSC, unindexed diff and public
+block construction retain full validation of decoded blocks.
+
 ## derive-changes: changes are decided by content, not version
 
 **osmium behavior:** `osmium derive-changes` walks both inputs in

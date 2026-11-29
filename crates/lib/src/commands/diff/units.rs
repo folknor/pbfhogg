@@ -63,8 +63,8 @@ use crate::ElementKind;
 use crate::error::{Error, Result};
 use crate::ordered_pool::{Emitter, StreamConfig, StreamConsumer, run_ordered_streams_from};
 use crate::osc::merge_join::{
-    BlobCursor, BlockPairMergeStats, BlockPairSide, ElementDetail, Frame, MergeDetails, MergeSink,
-    Window, block_pair_merge_phase,
+    BlobCursor, BlockDecode, BlockPairMergeStats, BlockPairSide, ElementDetail, Frame,
+    MergeDetails, MergeSink, Window, block_pair_merge_phase,
 };
 use crate::osm_id::OsmIdKey;
 use crate::read::input::PinnedInput;
@@ -350,12 +350,17 @@ fn merge_unit<S: UnitSink>(
     emitter: &Emitter<'_, S::Item, UnitEnd<S::Stats>>,
     cancel: &crate::host::Recorder,
 ) -> Result<UnitEnd<S::Stats>> {
-    let [prepare_old, prepare_new] = sink
-        .details()
-        .only
-        .map(|detail| matches!(detail, ElementDetail::Full));
-    let mut old_side = BlockPairSide::new(&unit.old, old_path, unit.window, prepare_old);
-    let mut new_side = BlockPairSide::new(&unit.new, new_path, unit.window, prepare_new);
+    let [old_decode, new_decode] = if sink.equality() == crate::content::Equality::ContentVisibility
+    {
+        sink.details().only.map(|detail| match detail {
+            ElementDetail::Full => BlockDecode::OscShared,
+            _ => BlockDecode::Osc,
+        })
+    } else {
+        [BlockDecode::Text; 2]
+    };
+    let mut old_side = BlockPairSide::new(&unit.old, old_path, unit.window, old_decode);
+    let mut new_side = BlockPairSide::new(&unit.new, new_path, unit.window, new_decode);
     let mut chunking = Chunking {
         sink,
         out: EmitterOut(emitter),

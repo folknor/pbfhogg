@@ -193,16 +193,15 @@ pub fn diff<'a, 'b>(
 /// The comparison is the one [`diff`] runs with `suppress_common` on,
 /// `verbose` off and the same `type_filter`, `parallelism` and `locations`
 /// (see [`DiffOptions::locations`]): the same
-/// paths and input checks as the text command. Like `diff -c`, it skips a fresh
+/// paths and comparison checks as the text command. Like `diff -c`, it skips a fresh
 /// pair of byte-equal blobs without decoding it, so `common` counts such a
 /// pair by the blobs' claimed `index.count` and a corrupt blob that is
 /// byte-identical on both sides is not noticed. Every blob it decodes has its
 /// claim checked exact, but a false range on a skipped pair is believed and
 /// can also change how its neighbours pair, so `created`, `modified` and
-/// `deleted` are exact when the skipped pairs' claims are. Only the
-/// formatting is skipped, so no output I/O happens at all.
-///
-/// The inputs are pinned as in [`diff`], with the same refusals.
+/// `deleted` are exact when the skipped pairs' claims are. It does no output
+/// I/O and omits the indexed metadata checks that supply printed versions.
+/// The inputs are pinned as in [`diff`].
 #[hotpath::measure]
 pub fn diff_stats<'a, 'b>(
     old: impl Into<InputSource<'a>>,
@@ -457,7 +456,7 @@ impl<'a> DiffState<'a> {
             ElementDetail::Id
         };
         let modified = if text && self.options.verbose {
-            ElementDetail::Full
+            ElementDetail::Content
         } else {
             compact
         };
@@ -510,7 +509,7 @@ impl<'a> DiffState<'a> {
                 if let Some(out) = output {
                     write_modified_line(out, type_char, old.id(), old.version(), new.version())?;
                     if self.options.verbose {
-                        let (old, new) = (old.full()?, new.full()?);
+                        let (old, new) = (old.content()?, new.content()?);
                         write_modified_details_borrowed(out, old, new)?;
                         if self.options.locations
                             && let (Element::Way(ow), Element::Way(nw)) = (old, new)

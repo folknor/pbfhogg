@@ -164,6 +164,75 @@ scheduling with a workload that has sustained skew from longer
 operations and room for a gain beyond the final drain variance.
 All temporary probes were removed.
 
+## Private positional writer queue scan with staged writeback (bygg, 2026-11-29, against `6df179e2`)
+
+The queue scan was remeasured with staged writeback from `7476cd59`.
+The trial tries each private queue once in round-robin order. If all
+are full, it blocks on the starting queue. It advances from the queue
+that accepted the operation and surfaces a disconnect immediately.
+The bounded scan uses the existing channels and preserves increasing
+offsets within each worker's queue, which the writeback helper uses
+to bound the completed prefix.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD apply-diff --dataset germany --variant indexed --osc 4705
+brokkr bench --iterations 1 apply-diff --dataset germany --variant indexed --osc 4705
+```
+
+A is HEAD `6df179e2`. B is the adapted trial. Cells alternated A and B
+on the same ext4 NVMe mount. Before each cell both inputs were read
+sequentially to `/dev/null`, and `fincore` confirmed full residency.
+Host writeback was zero at every cell start. The sidecar recorded 16 KiB
+of process disk reads in A1, 156 KiB in B1 and zero sampled reads in the
+other cells. All cells submitted 7,375 copy ranges and wrote
+4,816,422,673 bytes.
+
+A1 and B1 built their binaries before timing. Read-only A1 sidecar and
+results lookups overlapped the B1 build and finished before B1's timed
+child started.
+
+Wall is the child time. Streaming uses the `MERGE_STREAMING` marker
+pair. Handoff, input wait and flush are the `writer_handoff_ns`,
+`writer_recv_wait_ns` and `writer_flush_ns` counters. Pool writes sum
+elapsed time across workers. Writeback counts successful submissions
+of 128 MiB ranges.
+
+| Pair | A run | B run | Wall A / B (ms) | Streaming A / B (ms) | Handoff A / B (ms) | Input wait A / B (ms) | Pool writes A / B (s) | Flush A / B (ms) | Writeback ranges A / B |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `17a8db9c` | `e811279a` | 2569.911 / 2625.392 | 2258 / 2302 | 561 / 518 | 1696 / 1783 | 5.66 / 9.20 | 89 / 105 | 33 / 32 |
+| 2 | `d03fe6e6` | `b5741da3` | 2564.957 / 2634.537 | 2262 / 2293 | 559 / 547 | 1702 / 1744 | 5.59 / 8.92 | 80 / 118 | 33 / 31 |
+| 3 | `4a75cce9` | `6f6447e6` | 2572.193 / 2594.402 | 2298 / 2292 | 614 / 549 | 1682 / 1741 | 6.28 / 9.01 | 55 / 79 | 34 / 33 |
+| 4 | `65f0d814` | `0622d44b` | 2667.410 / 2557.950 | 2303 / 2253 | 602 / 501 | 1699 / 1750 | 6.13 / 7.87 | 142 / 80 | 31 / 33 |
+| 5 | `b1f68b4e` | `673b3ddd` | 2569.322 / 2545.396 | 2295 / 2254 | 613 / 510 | 1680 / 1742 | 6.23 / 7.97 | 52 / 72 | 34 / 33 |
+| 6 | `d40ff1d7` | `e376a8c6` | 2566.135 / 2732.034 | 2302 / 2295 | 574 / 526 | 1725 / 1767 | 6.06 / 9.00 | 48 / 220 | 34 / 28 |
+| 7 | `c4f21b6a` | `2e3d4428` | 2831.734 / 2693.099 | 2275 / 2235 | 579 / 513 | 1694 / 1720 | 6.02 / 7.98 | 339 / 239 | 23 / 27 |
+| 8 | `8a71ec99` | `df267ccc` | 2730.987 / 2594.884 | 2285 / 2288 | 567 / 548 | 1716 / 1738 | 5.99 / 9.20 | 227 / 81 | 27 / 33 |
+
+The handoff savings repeated in all eight pairs, from 12 to 103 ms
+with a paired median of 57 ms. Pipeline send wait fell in seven pairs
+with a paired median saving of 53 ms. Input wait rose by 22 to 87 ms
+and summed time in pool writes rose by 1.74 to 3.54 worker-seconds in
+every pair. Streaming had a median paired saving of 6.5 ms.
+
+The patch won four pairs. The median paired wall saving was 0.9 ms,
+and the per-arm medians were 2.571 s for A and 2.610 s for B. The three
+largest wins saved 63 to 146 ms in flush. B8 streamed 3 ms slower and
+flushed 146 ms faster, with six more ranges submitted during the run.
+B6 lost 166 ms on wall with a 171 ms longer flush and six fewer ranges
+submitted. Its peak host dirty memory was 1,115 MiB against 253 MiB in
+A6. The phase split ties the largest wall swings to the output drain
+despite matched input residency.
+
+`brokkr check` passed with 18,381 tests, including the full-queue and
+disconnect regression. Indexed Denmark `apply-changes` verification
+passed in `1795961083-209-31110015936f7bc5` using `--pbfhogg` with
+Brokkr's release artifact after the copied launcher lost its plan.
+
+Keep round-robin dispatch. The scan is small and preserves queue
+capacity, failure handling and the writeback invariant. It saves
+measurable time at handoff, with end-to-end results within the
+variation of the output drain.
+
 ## Ext4 delayed allocation at writer close (bygg, 2026-11-29, `1c39f5c9`)
 
 The staging file is created empty, and publication retains a descriptor

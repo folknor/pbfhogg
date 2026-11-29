@@ -339,6 +339,12 @@ fn run_pool<'w, 'scope, 'env>(
 /// io_uring's registered-buffer copy, neither of which is on disk yet either;
 /// see `writer_bytes_written`.
 ///
+/// Keep round-robin dispatch. On indexed Germany daily apply with staged
+/// writeback, scanning for a worker with room shortened handoff across
+/// eight warm pairs. Pool write time and writer input wait grew in every
+/// pair, and the output drain swung wall time in both directions.
+/// See `reference/performance/write-pipeline.md` for the measurements.
+///
 /// Any error the loop returns is recorded by the caller; when it is a
 /// consequence of a pool failure (a closed worker channel, a stop) the cause
 /// is already recorded and outranks it.

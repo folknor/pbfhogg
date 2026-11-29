@@ -550,11 +550,13 @@ arm before adding a shared recipe type. For io_uring, separately time
 source-range reads and registered-buffer packing on a range-heavy input
 before scheduling either away from the writer.
 
-The local queue scan trial for indexed Germany daily apply shortened
-handoff by 69 and 121 ms, with warm wall changes of 3.2% faster and
-1.7% slower. Saved as `notes/stashed-perf-012-parallel-writer-queue-scan.patch`.
-Revisit dispatch with sustained skew from large operations.
-[Queue measurements](../reference/performance/write-pipeline.md#private-positional-writer-queues-bygg-2026-11-29-accfa1bb).
+The queue scan remains shelved after remeasurement with staged writeback.
+On bygg at `6df179e2`, handoff fell in all eight warm Germany daily apply
+pairs and summed pool write time rose in all eight. Wall split four wins
+and four losses, with a median paired saving of 0.9 ms. Keep round-robin
+dispatch. The [saved trial](stashed-perf-012-parallel-writer-queue-scan.patch)
+is based on the writer before staged writeback.
+[Queue measurements](../reference/performance/write-pipeline.md#private-positional-writer-queue-scan-with-staged-writeback-bygg-2026-11-29-against-6df179e2).
 
 Risks: buffer lifetime through async completion, short writes, non-overlapping
 direct extents, never publishing holes; keep an explicit proof every extent

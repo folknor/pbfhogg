@@ -1133,14 +1133,25 @@ geometry classes. Price removed bytes before adopting new classes. Keep
 exact coordinate conflicts, missing-node refusal or omission as appropriate
 and interpolation completeness. [Measured stop](../reference/performance/geocode.md#query-walks-and-the-way-store-bygg-2026-11-29-29ff24a1).
 
+The [shared sparse table and resident street trial](stashed-perf-056-geocode-location-join.patch)
+on bygg at `d7f0f6e2` stays shelved. Indexed Germany kept byte-identical
+indexes and cut way-store scratch by 17.8%, but the warm pair was 6.4%
+slower. Pass 2a took about 300 ms more in both B cells, with the same
+sampled core use and no device I/O in the warm pair. Way staging and
+resolution together were flat in that pair. Sparse ALTW already checked
+conflicting duplicates on this baseline. Revisit this shape only with a
+node-pass change that addresses the measured cost or a workload where
+bounded staging demonstrably removes wall time.
+[Matched cells and verdict](../reference/performance/geocode.md#shared-sparse-coordinates-and-resident-street-staging-bygg-2026-11-29-against-d7f0f6e2).
+
 Redesign: consume resolved way batches and produce spatial fragments
 immediately; for bounded memory adapt the external ID-bucket join and slot
 reordering, stopping before PBF encoding. Do not materialize an ALTW PBF.
 
 Risks: geocode needs addresses from every node blob; straddling blobs must not
-duplicate address extraction; geocode rejects conflicting duplicate
-coordinates (sparse does not compare); geocode drops missing coordinates and
-tracks interpolation completeness (zero substitution changes results); external
+duplicate address extraction; geocode and sparse must refuse conflicting
+duplicate coordinates; geocode drops missing coordinates and tracks
+interpolation completeness (zero substitution changes results); external
 requires sorted indexed input.
 
 Kind: reuse join algorithms; generalize later.

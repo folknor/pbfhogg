@@ -297,6 +297,56 @@ overlay. The probes were removed.
 
 ## History
 
+### Shared sparse coordinates and resident street staging (bygg, 2026-11-29, against `d7f0f6e2`)
+
+An earlier planet sidecar (`c1c4bfc1`, dirty `f1426852` on bygg) put the
+way scan and compact-store write at 11.79 s, the staged way resolution at
+5.34 s, and the whole node-and-way Pass 2 at 26.70 s of an 82.91 s child.
+Pass 2a alone took 17.57 s. The trial targeted staging and lookup while
+keeping geocode's node validation and ordered output consumer.
+
+B shared ALTW's rank-indexed coordinate table with geocode, using an
+anonymous mapping for geocode and ALTW's existing scratch mapping for
+ALTW. Sparse ALTW already refused conflicting duplicates at `d7f0f6e2`.
+The common table retained that check and returned absence separately from
+the coordinate `(0, 0)`. Geocode kept its one visit per scheduled node blob,
+its exact nanodegree checks, its street gaps, and its interpolation
+completeness checks. The export handoff is downstream of the PBF way
+splice, so the trial shared the lookup below that seam. Packed street-only
+records used up to 1/32 of available memory, capped at 512 MiB. Excess and
+other geometry used the way store. Run lengths restored way order within
+each blob before the existing ordered merge. No intermediate PBF was
+written.
+
+Indexed Germany on bygg, in run order with `--iterations 1`. Walls are for
+the geocode-build child. A used `--commit HEAD` at `d7f0f6e2` and B used
+the working tree on that commit.
+
+| Arm | Run | Wall | Schedules | Pass 1.5 | Pass 2a | Pass 2b |
+|---|---|---:|---:|---:|---:|---:|
+| A1 | `b445fc059f594d40a9a810845da64618` | 5.226 s | 1256 ms | 815 ms | 765 ms | 351 ms |
+| B1 | `9e5e7cbd99d94ca2910e2fcb319c272b` | 4.177 s | 32 ms | 707 ms | 1064 ms | 352 ms |
+| A2 | `28450366544c4a6387da5e956fd8b985` | 3.907 s | 33 ms | 715 ms | 766 ms | 336 ms |
+| B2 | `661a4d9efc714a478dd8f0cbe85c51a1` | 4.158 s | 32 ms | 707 ms | 1068 ms | 346 ms |
+
+The cold A1 schedule accounts for the apparent B1 wall win. The warm pair
+slowed by 6.4%. Pass 2a took about 300 ms more in both B cells. The warm
+sidecar shows about 30 busy cores and zero sampled device I/O during
+Pass 2a in both arms. The trial did not isolate which node-worker change
+caused the extra CPU time. In the warm pair, staging and way lookup
+together took 1.05 s in both arms. B held 165,716,627 street bytes in
+memory and reduced way-store scratch from 923,226,260 to 758,823,115 bytes
+(17.8%). Sampled anonymous memory in Pass 2b went from 2,826,896 to
+2,991,112 KiB.
+
+Tier 1 passed, and the Denmark indexed geocode verifier passed 1,727
+queries. The verifier needed the raw Brokkr peer artifact because its
+private executable copy omits the peer launcher's adjacent plan. All four
+Germany builds matched by name and SHA-256 across all 20 index files.
+The patch was shelved. Germany resolved the wall cost, and the 512 MiB cap
+limits the scratch savings against the larger planet store. Planet evidence
+came from the existing sidecar.
+
 ### Cell ID prefix directory trial (bygg, 2026-11-29, against `386431a6`)
 
 Indexed Germany, bbox `5.9,47.3,15.0,55.0`, 100,000 points, seed 1, and

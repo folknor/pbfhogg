@@ -688,10 +688,12 @@
   about 13% less time on bygg against `0111fd6f`.
   [Measurements](reference/performance/write-pipeline.md#staged-parallel-writeback-during-streaming-bygg-2026-11-29-against-0111fd6f).
 
-- **External `add-locations-to-ways` keeps more workers under low file
-  descriptor limits.** Workers reuse a bounded set of open shard
-  descriptors. On bygg, indexed Denmark took about 12% less time with a
-  hard limit of 1,024 descriptors. [Denmark measurements against `9d24d963`](reference/performance/add-locations-to-ways.md#external-stage-1-private-descriptor-cache-bygg-2026-11-29-against-9d24d963).
+- **External `add-locations-to-ways` uses one request file per worker.**
+  On indexed Germany, 30 workers wrote 30 request files instead of 7,680,
+  with half the configured request buffer capacity. The same worker count
+  ran under a 1,024-descriptor hard limit. Indexed Denmark output matched
+  byte for byte in both external modes.
+  [Germany measurements on bygg against `96932b56`](reference/performance/add-locations-to-ways.md#external-request-extent-memory-and-writeback-follow-up-bygg-2026-11-29-against-96932b56).
 
 - **Sort parallelizes large overlap components.** A connected component
   of at least one million records can spill to scratch and merge disjoint

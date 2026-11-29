@@ -32,6 +32,7 @@ mod coord_payloads;
 mod keys;
 mod radix;
 mod relation_scan;
+mod requests;
 mod space;
 mod stage1;
 mod stage2;
@@ -344,22 +345,20 @@ pub(super) trait ShardCodec: Copy + Send + Sync + 'static {
         slot: u32,
         out: &mut [u8; 2 * ID_WORD_SIZE],
     ) -> Result<usize>;
-    /// Visit complete records in order and return the consumed byte count.
-    /// A non-final batch can end with the first word of a two-word record.
+    /// Visit the complete records in one extent, in their written order.
     fn visit_records(
         self,
         bytes: &[u8],
-        final_batch: bool,
         visit: impl FnMut(Self::Record) -> Result<()>,
-    ) -> Result<usize>;
+    ) -> Result<()>;
 
-    /// Decode one complete shard, appending its records to `out`.
+    #[cfg(test)]
+    /// Decode one complete extent, appending its records to `out`.
     fn decode_into(self, bytes: &[u8], out: &mut Vec<Self::Record>) -> Result<()> {
-        self.visit_records(bytes, true, |record| {
+        self.visit_records(bytes, |record| {
             out.push(record);
             Ok(())
-        })?;
-        Ok(())
+        })
     }
 }
 
@@ -499,17 +498,16 @@ impl ShardCodec for IdCodec {
         }
     }
 
-    /// Each file is checked on its own, so a truncated tail in one shard
-    /// cannot borrow the next shard's first word: the length must be whole
+    /// Each extent is checked on its own, so a truncated tail cannot borrow
+    /// the next extent's first word: the length must be whole
     /// words and the last record must not be a dangling escape. An
     /// extension word wider than `u32` is refused, never truncated.
     #[inline]
     fn visit_records(
         self,
         bytes: &[u8],
-        final_batch: bool,
         mut visit: impl FnMut(IdRecord) -> Result<()>,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let (words, rem) = bytes.as_chunks::<ID_WORD_SIZE>();
         if !rem.is_empty() {
             return Err(crate::Error::internal(format!(
@@ -526,9 +524,6 @@ impl ShardCodec for IdCodec {
             let slot_field = (word >> 1) & escape;
             let slot = if slot_field == escape {
                 let Some(ext) = words.next() else {
-                    if !final_batch {
-                        return Ok(bytes.len() - ID_WORD_SIZE);
-                    }
                     return Err(crate::Error::internal(
                         "id shard ends inside an escaped record",
                     ));
@@ -554,7 +549,7 @@ impl ShardCodec for IdCodec {
                 blob_local_slot: slot,
             })?;
         }
-        Ok(bytes.len())
+        Ok(())
     }
 }
 
@@ -595,11 +590,10 @@ impl ShardCodec for WideCodec {
     fn visit_records(
         self,
         bytes: &[u8],
-        final_batch: bool,
         mut visit: impl FnMut(WideIdRecord) -> Result<()>,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let (records, rem) = bytes.as_chunks::<{ 2 * ID_WORD_SIZE }>();
-        if final_batch && !rem.is_empty() {
+        if !rem.is_empty() {
             return Err(crate::Error::internal(format!(
                 "wide id shard length {} is not a multiple of {}",
                 bytes.len(),
@@ -619,7 +613,7 @@ impl ShardCodec for WideCodec {
                 slot: tail as u32,
             })?;
         }
-        Ok(bytes.len() - rem.len())
+        Ok(())
     }
 }
 
@@ -1131,7 +1125,7 @@ pub(crate) fn external_join_in(
     host.invocation
         .counter("extjoin_id_shard_wide", bucket_layout.wide());
 
-    // Stage 1: produces total_slots, id_bucket_counts, num_shard_workers
+    // Stage 1: produces total_slots, id_bucket_counts, producer directories
     // and the per-node-blob mapping (see `Stage1Output`).
     //
     // #9 layer 2: relation member-id scan runs concurrently with stage 1.
@@ -1263,7 +1257,7 @@ pub(crate) fn external_join_in(
 
     let total_slots = stage1_out.total_slots;
     let id_bucket_counts = stage1_out.id_bucket_counts;
-    let num_shard_workers = stage1_out.num_shard_workers;
+    let requests = stage1_out.requests;
     let stage1_out_format = stage1_out.format;
     let node_blob_mapping = stage1_out.node_blob_mapping;
 
@@ -1314,7 +1308,6 @@ pub(crate) fn external_join_in(
         num_workers,
         &host.invocation,
     )?;
-    let total_id_shard_files = num_shard_workers * NUM_BUCKETS;
     host.invocation
         .counter("extjoin_id_bucket_count", NUM_BUCKETS);
     host.invocation
@@ -1322,13 +1315,12 @@ pub(crate) fn external_join_in(
     host.invocation
         .counter("extjoin_max_blob_slots", max_blob_slots);
     host.invocation
-        .counter("extjoin_num_shard_workers", num_shard_workers);
-    host.invocation
-        .counter("extjoin_total_id_shard_files", total_id_shard_files);
+        .counter("extjoin_total_id_shard_files", requests.len());
 
     // Stage boundary: the sidecar loads and the scratch precheck above have
     // no checkpoint of their own.
     host.invocation.check()?;
+    crate::debug::emit_mallinfo2(&host.invocation, "s2_start_mallinfo");
     host.invocation.marker("EXTJOIN_STAGE2_START");
     let s2_faults_before = crate::debug::read_page_faults(&host.invocation);
     let slot_buckets = SlotBuckets::create(scratch, slot_bucket_count)?;
@@ -1339,8 +1331,8 @@ pub(crate) fn external_join_in(
     let input_pbf = crate::read::input::InputFile::open(input)?;
     let (resolved_count, slot_bucket_manifest) = stage2_node_join(
         scratch,
+        requests,
         &id_bucket_counts,
-        num_shard_workers,
         stage1_out_format,
         bucket_layout_ref,
         &way_slot_starts,
@@ -1354,13 +1346,6 @@ pub(crate) fn external_join_in(
         host,
     )?;
     let s2_faults_after = crate::debug::read_page_faults(&host.invocation);
-    // Reclaim id-shard scratch before the heavier stage 3/4 streaming
-    // handoff allocates its own temporary space.
-    for worker_id in 0..num_shard_workers {
-        for bucket_idx in 0..NUM_BUCKETS {
-            scratch.remove(&radix::id_shard_path(scratch, worker_id, bucket_idx)?);
-        }
-    }
     host.invocation
         .counter("extjoin_resolved_count", resolved_count);
     crate::debug::emit_page_fault_deltas(
@@ -1449,6 +1434,7 @@ pub(crate) fn external_join_in(
     // ahead of any input pread so they never hold decompressed state
     // while waiting.
     host.invocation.check()?;
+    crate::debug::emit_mallinfo2(&host.invocation, "s34_start_mallinfo");
     host.invocation.marker("EXTJOIN_STREAMING_START");
     host.invocation.marker("EXTJOIN_STAGE3_START");
     host.invocation.marker("EXTJOIN_STAGE4_START");

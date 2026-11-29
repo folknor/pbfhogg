@@ -1,27 +1,21 @@
-//! The stage 2 lookup join. Stage 1's shard layout stays fixed. A worker
+//! The stage 2 lookup join. Stage 1's request layout stays fixed. A worker
 //! subdivides its bucket only if neither table form fits the byte budget.
 
 use std::fs::File;
-use std::io::Read;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::super::{ID_WORD_SIZE, keys::KeySpan};
+use super::super::keys::KeySpan;
 use super::{
-    Error, Family, NodeBlobInfo, NodeTuple, Result, ShardCodec, ShardRecord, Stage2Counters,
-    Stage2Job, WalkOut, WorkerBufs, check_duplicate, emit_resolved, flush_bucket, read_node_blob,
-    record_max,
+    Error, Family, NodeBlobInfo, NodeTuple, Requests, Result, ShardCodec, ShardRecord,
+    Stage2Counters, Stage2Job, WalkOut, WorkerBufs, check_duplicate, emit_resolved, flush_bucket,
+    read_node_blob, record_max,
 };
 use crate::blob_meta::ClaimWalk;
 use crate::coord_pack::PRESENT;
 use crate::counters::Stopwatch;
-use crate::tunables::ALTW_STAGE2_SHARD_READ_BYTES;
 
 const SLOT_BYTES: usize = size_of::<u64>();
 const RANK_BYTES: usize = SLOT_BYTES + size_of::<u64>();
-const _: () = assert!(
-    ALTW_STAGE2_SHARD_READ_BYTES != 0
-        && ALTW_STAGE2_SHARD_READ_BYTES.is_multiple_of(2 * ID_WORD_SIZE)
-);
 /// A node whose first out-of-domain or conflicting coordinate must be
 /// replayed if a way references it. Reserving one flag avoids allocating
 /// error storage proportional to the number of malformed nodes.
@@ -353,92 +347,6 @@ impl NodeReads {
     }
 }
 
-struct Requests<'a, 'j, 'h> {
-    job: &'a Stage2Job<'j, 'h>,
-    counters: &'a Stage2Counters,
-    bucket: usize,
-}
-
-impl Requests<'_, '_, '_> {
-    fn visit<C: ShardCodec>(
-        &self,
-        codec: C,
-        data: &mut Vec<u8>,
-        final_partition: bool,
-        mut visit: impl FnMut(C::Record) -> Result<()>,
-    ) -> Result<()> {
-        let mut seen = 0u64;
-        let c = self.counters;
-        let t_load = Stopwatch::start();
-        // Each shard is visited in the same order stage 1 wrote it.
-        for worker in 0..self.job.num_shard_workers {
-            let path = super::super::radix::id_shard_path(self.job.scratch, worker, self.bucket)?;
-            let named = |what: &str, e: std::io::Error| {
-                Error::from(e).context(format!("failed to {what} id shard {}", path.display()))
-            };
-            let mut file = match crate::scratch::open(&path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(named("open", e)),
-            };
-            c.open_calls.fetch_add(1, Relaxed);
-            c.stat_calls.fetch_add(1, Relaxed);
-            let len = file.metadata().map_err(|e| named("stat", e))?.len();
-            if len == 0 {
-                continue;
-            }
-            self.read_shard(codec, &mut file, len, data, |record| {
-                seen += 1;
-                visit(record)
-            })
-            .map_err(|e| e.context(format!("id shard {}", path.display())))?;
-            if final_partition && crate::fadvise::evict_scratch(&file, &self.job.host.invocation) {
-                c.fadvise_calls.fetch_add(1, Relaxed);
-                c.fadvise_bytes.fetch_add(len, Relaxed);
-            }
-        }
-        let expected = self.job.id_bucket_counts[self.bucket];
-        if seen != expected {
-            return Err(Error::internal(format!(
-                "stage2 bucket {}: id shards hold {seen} records, pass A wrote {expected}",
-                self.bucket,
-            )));
-        }
-        t_load.record_ns(&c.request_scan_ns);
-        c.request_scans.fetch_add(1, Relaxed);
-        Ok(())
-    }
-
-    fn read_shard<C: ShardCodec>(
-        &self,
-        codec: C,
-        mut reader: impl Read,
-        mut remaining: u64,
-        data: &mut Vec<u8>,
-        mut visit: impl FnMut(C::Record) -> Result<()>,
-    ) -> Result<()> {
-        // Copy at most one pending word to the front between reads. Never
-        // let a dangling escape borrow a word from the next shard.
-        data.clear();
-        let max_batch = ALTW_STAGE2_SHARD_READ_BYTES + ID_WORD_SIZE;
-        #[allow(clippy::cast_possible_truncation)]
-        data.reserve_exact(remaining.min(max_batch as u64) as usize);
-        let mut carry = 0;
-        while remaining != 0 {
-            self.job.host.invocation.check()?;
-            #[allow(clippy::cast_possible_truncation)]
-            let count = remaining.min(ALTW_STAGE2_SHARD_READ_BYTES as u64) as usize;
-            remaining -= count as u64;
-            data.resize(carry + count, 0);
-            reader.read_exact(&mut data[carry..])?;
-            let used = codec.visit_records(data, remaining == 0, &mut visit)?;
-            data.copy_within(used.., 0);
-            carry = data.len() - used;
-        }
-        Ok(())
-    }
-}
-
 pub(super) fn join_bucket<C: ShardCodec>(
     codec: C,
     job: &Stage2Job<'_, '_>,
@@ -471,13 +379,13 @@ pub(super) fn join_bucket<C: ShardCodec>(
     let resolved_before = w.local_resolved;
     let mut reads = NodeReads::default();
 
-    // Even a bucket with no overlapping node blobs must verify the shard
-    // files and their record count. Its requests are all orphans.
+    // Even a bucket with no overlapping node blobs must verify the request
+    // extents and their record count. Its requests are all orphans.
     if spans.is_empty() {
         requests.visit(codec, &mut w.loader.data_buf, true, |_| Ok(()))?;
     }
     // Default-budget runs on Europe and planet both scanned the 256
-    // populated buckets exactly once each. Splitting request shards by
+    // populated buckets exactly once each. Splitting requests by
     // table partition has zero reread bytes to save there. See the
     // request-scan measurements in reference/performance/add-locations-to-ways.md.
     let mut next = lo;
@@ -508,7 +416,7 @@ pub(super) fn join_bucket<C: ShardCodec>(
             // The failed scan may already have populated part of its
             // blob. Replay the valid prefix so an earlier referenced
             // coordinate error still takes precedence, as in the sort
-            // path. The request scan also checks the shard files before
+            // path. The request scan also checks the request extents before
             // returning a node failure.
             reads.fill(job, c, pbf_file, w, validated, family, partition)?;
         }
@@ -576,17 +484,19 @@ fn resolve_partition<C: ShardCodec>(
 mod tests {
     use super::*;
     use crate::commands::altw::external::{
-        IdCodec, ShardFormat, WideCodec,
+        ID_WORD_SIZE, ShardFormat,
         keys::{FamilyPlan, KeyPlan, NodeKeyLayout, NodeSpans},
-        radix::{id_shard_path, slot_bucket_path},
+        radix::slot_bucket_path,
+        requests::{RequestFile, RequestWriter},
+        stage1::PassACounters,
         stage2::{SharedSlotBuckets, join_bucket_sorted},
     };
     use crate::host::Host;
     use crate::read::input::InputFile;
     use crate::read::wire_fixtures::{dense, field_bytes};
     use crate::scratch::RunScratch;
-    use crate::test_support::assert_err_kind;
-    use std::io::Write as _;
+    use crate::tunables::ALTW_REQUEST_EXTENT_BYTES;
+    use std::io::Read as _;
     use std::path::Path;
 
     type Node = (i64, i64, i64);
@@ -692,9 +602,8 @@ mod tests {
         let scratch = RunScratch::create(temp.path(), &host)?;
         let writers = SharedSlotBuckets::create(&scratch, 2)?;
         let job = Stage2Job {
-            scratch: &scratch,
+            requests: &[],
             id_bucket_counts: &[refs.len() as u64],
-            num_shard_workers: 2,
             layout: &layout,
             way_slot_starts: &[0],
             slot_buckets: &writers,
@@ -708,8 +617,12 @@ mod tests {
         };
         let counters = Stage2Counters::new();
         match ShardFormat::for_layout(&layout, 1)? {
-            ShardFormat::Packed(codec) => test_join(codec, &job, &counters, family, refs, budget)?,
-            ShardFormat::Wide(codec) => test_join(codec, &job, &counters, family, refs, budget)?,
+            ShardFormat::Packed(codec) => {
+                test_join(codec, &job, &scratch, &counters, family, refs, budget)?;
+            }
+            ShardFormat::Wide(codec) => {
+                test_join(codec, &job, &scratch, &counters, family, refs, budget)?;
+            }
         }
         writers.finish(&counters, &host.invocation)?;
         let mut out = Vec::new();
@@ -720,7 +633,7 @@ mod tests {
             let (records, rem) = bytes.as_chunks::<{ size_of::<SlotRecord>() }>();
             assert!(rem.is_empty());
             // Restore absolute positions so one record list covers both slot buckets.
-            let (base, _) = super::super::slot_bucket_bounds(job.total_slots, 2, bucket);
+            let (base, _) = super::super::slot_bucket_bounds(refs.len() as u64, 2, bucket);
             for record in records {
                 let mut record = *record;
                 let local = u32::from_le_bytes(record[..4].try_into().unwrap());
@@ -735,17 +648,18 @@ mod tests {
     fn test_join<C: ShardCodec>(
         codec: C,
         job: &Stage2Job<'_, '_>,
+        scratch: &RunScratch,
         c: &Stage2Counters,
         family: Family,
         refs: &[i64],
         budget: Option<usize>,
     ) -> Result<()> {
         let (_, bucket_lo, _) = job.layout.bucket(0).unwrap();
+        let counters = PassACounters::new();
+        let mut files = Vec::new();
         let mut slot = 0;
         for (worker, refs) in refs.chunks(refs.len().div_ceil(2)).enumerate() {
-            let path = id_shard_path(job.scratch, worker, 0)?;
-            let file = crate::scratch::create(&path)?;
-            let mut file = std::io::BufWriter::new(file);
+            let mut writer = RequestWriter::new(scratch, worker)?;
             for &id in refs {
                 let mut record = [0; 2 * ID_WORD_SIZE];
                 let len = codec.encode(
@@ -755,22 +669,27 @@ mod tests {
                     slot,
                     &mut record,
                 )?;
-                file.write_all(&record[..len])?;
+                writer.push(0, &record[..len], &counters)?;
                 slot += 1;
             }
-            file.flush()?;
+            files.push(writer.finish(&counters, &job.host.invocation)?);
         }
+        let readers: Vec<_> = files.iter().map(RequestFile::open).collect::<Result<_>>()?;
+        let job = Stage2Job {
+            requests: &readers,
+            ..*job
+        };
 
         let file = job.input_pbf.file();
         let mut w = WorkerBufs::new(job.slot_bucket_count);
         if let Some(budget) = budget {
-            join_bucket(codec, job, c, file, 0, &mut w, budget)?;
+            join_bucket(codec, &job, c, file, 0, &mut w, budget)?;
             assert!(w.table.bytes() <= budget);
             assert_eq!(w.loader.records.capacity(), 0);
             assert_eq!(w.node_tuples.capacity(), 0);
-            assert!(w.loader.data_buf.capacity() <= ALTW_STAGE2_SHARD_READ_BYTES + ID_WORD_SIZE);
+            assert!(w.loader.data_buf.capacity() <= ALTW_REQUEST_EXTENT_BYTES);
         } else {
-            join_bucket_sorted(codec, job, c, file, 0, &mut w)?;
+            join_bucket_sorted(codec, &job, c, file, 0, &mut w)?;
         }
         assert_eq!(
             job.id_bucket_counts[0] - w.local_resolved,
@@ -865,40 +784,5 @@ mod tests {
         let sorted = run_fixture(Family::Pos, &blobs, &[1], None).unwrap_err();
         let streamed = run_fixture(Family::Pos, &blobs, &[1], Some(128)).unwrap_err();
         assert_eq!(streamed.to_string(), sorted.to_string());
-    }
-
-    #[test]
-    fn shard_visitors_preserve_order_across_partial_records() {
-        let packed = IdCodec::new((1 << 31) - 1, 1 << 31).unwrap();
-        assert_eq!(packed.slot_bits(), 1);
-        assert_split_record(packed, "inside an escaped record");
-        assert_split_record(WideCodec, "is not a multiple of");
-    }
-
-    fn assert_split_record<C: ShardCodec>(codec: C, expected_message: &str) {
-        let mut first = [0u8; 2 * ID_WORD_SIZE];
-        let mut second = [0u8; 2 * ID_WORD_SIZE];
-        let first_len = codec.encode(23, false, 0, 7, &mut first).unwrap();
-        let second_len = codec.encode(11, true, 1, 15, &mut second).unwrap();
-        assert_eq!(second_len, 2 * ID_WORD_SIZE);
-        let bytes = [&first[..first_len], &second[..second_len]].concat();
-        let cut = first_len + ID_WORD_SIZE;
-        let mut out = Vec::new();
-        let used = codec
-            .visit_records(&bytes[..cut], false, |record| {
-                out.push(record);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(used, first_len);
-        assert_err_kind!(
-            codec.decode_into(&bytes[..cut], &mut Vec::new()),
-            crate::ErrorKind::Internal { msg, .. } if msg.contains(expected_message),
-        );
-        codec.decode_into(&bytes[used..], &mut out).unwrap();
-        assert_eq!(
-            out.iter().map(ShardRecord::local).collect::<Vec<_>>(),
-            [23, 11]
-        );
     }
 }

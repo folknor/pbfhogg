@@ -239,18 +239,32 @@ pub(crate) fn evict_input(
 /// issued, before the syscall and whatever it returns, like an input
 /// eviction; a failure also counts into its `fadvise_failures`. Returns
 /// whether the advice was given (`false` off Linux, where nothing counts).
-#[cfg(target_os = "linux")]
 pub(crate) fn evict_scratch(
     file: &crate::scratch::ScratchFile,
     recorder: &crate::host::Recorder,
 ) -> bool {
+    evict_scratch_range(file, 0, 0, recorder)
+}
+
+/// As [`evict_scratch`], limited to the given byte range. Linux discards
+/// only whole pages within a bounded range, so neighboring extents can
+/// still be read. A zero length advises through end of file.
+#[cfg(target_os = "linux")]
+pub(crate) fn evict_scratch_range(
+    file: &crate::scratch::ScratchFile,
+    offset: u64,
+    len: u64,
+    recorder: &crate::host::Recorder,
+) -> bool {
+    let Some(range) = off_t_range(offset, len) else {
+        return false;
+    };
     recorder
         .metrics()
         .fadvise
         .scratch_evictions
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // The whole file: offset 0, length 0, always expressible.
-    if issue(file.as_file(), (0, 0), Advice::EvictScratch) != 0 {
+    if issue(file.as_file(), range, Advice::EvictScratch) != 0 {
         recorder.metrics().fadvise.record_failure(recorder);
     }
     true
@@ -341,8 +355,10 @@ pub(crate) fn evict_input(
 
 /// Off Linux there is no advice to give.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn evict_scratch(
+pub(crate) fn evict_scratch_range(
     _file: &crate::scratch::ScratchFile,
+    _offset: u64,
+    _len: u64,
     _recorder: &crate::host::Recorder,
 ) -> bool {
     false

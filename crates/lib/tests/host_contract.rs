@@ -221,7 +221,7 @@ fn input_evictions_follow_the_page_cache_policy() {
 /// Scratch eviction is library scratch management (ADR-0016), so it runs
 /// whatever the page-cache policy and never counts as an input eviction.
 /// Under `Keep`, an external join drops every scratch byte it reads back:
-/// each id shard after stage 2 loads it, each slot bucket once stage 2 has
+/// each ID extent after its last stage 2 read, each slot bucket once stage 2 has
 /// written it back and again after stage 3 loads it. Every advice the
 /// invocation counts in `fadvise_scratch_evictions` is one of those three
 /// stage counters' (a completed run; a failed stage emits no stage counters
@@ -262,16 +262,22 @@ fn external_join_evicts_its_scratch_and_no_input() {
                 assert_eq!(values.len(), 1, "{name} emitted {values:?}");
                 u64::try_from(values[0]).expect("non-negative")
             };
-            let id_shards = emitted("s2_fadvise_calls");
+            let request_files = emitted("extjoin_total_id_shard_files");
+            let request_extents = emitted("s2_fadvise_calls");
+            assert!(request_files > 0);
+            assert!(request_files <= emitted("extjoin_num_shard_workers"));
+            assert_eq!(emitted("s2_open_calls"), request_files);
+            assert_eq!(emitted("s2_stat_calls"), 0);
+            assert_eq!(emitted("s2_request_preads"), request_extents);
             let slot_written = emitted("s2_slot_fadvise_calls");
             let slot_read = emitted("s3_fadvise_calls");
             let slot_bytes = emitted("s2_slot_bytes_written");
 
-            assert!(id_shards > 0, "no id shard evicted");
+            assert!(request_extents > 0, "no ID extent advised away");
             assert_eq!(
                 emitted("s2_fadvise_bytes"),
                 emitted("s1a_id_shard_bytes_written"),
-                "every id-shard byte written is evicted after it is read back"
+                "every request byte written is advised away after readback"
             );
             assert!(emitted("s2_fadvise_bytes") > 0);
             assert_eq!(slot_written, emitted("extjoin_slot_bucket_count"));
@@ -282,7 +288,7 @@ fn external_join_evicts_its_scratch_and_no_input() {
             assert_eq!(emitted("s3_fadvise_bytes"), slot_bytes);
             assert_eq!(
                 counter(&host.invocation, "fadvise_scratch_evictions"),
-                id_shards + slot_written + slot_read,
+                request_extents + slot_written + slot_read,
                 "an eviction no stage counter accounts for"
             );
             assert_eq!(counter(&host.invocation, "fadvise_input_evictions"), 0);

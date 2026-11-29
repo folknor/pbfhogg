@@ -536,11 +536,14 @@ builds no negative rank index.
 
 **External** (`altw/external/`, 4-stage bounded-memory join; requires
 sorted + indexed input):
-1. Way pass → emit `(node key, slot_pos)` records into 256 node-key buckets
-2. Node join → per bucket, sort by node key, merge-join against the node
-   stream (pread workers), emit resolved coords into slot buckets; the
-   per-bucket entry counts stage 2 committed are handed to stage 3 as the
-   bucket manifest, and their sum must equal the resolved count
+1. Way pass groups `(node key, slot_pos)` records into 256 node-key buckets
+   in producer-private request files.
+2. Node join builds a bounded coordinate table for each node-key partition
+   and streams its requests. With `--inject-prepass`, it sorts requests by
+   node key for the pin-counting merge walk. Both paths emit resolved
+   coordinates into slot buckets. The manifest handed to stage 3 holds the
+   committed count per slot bucket, and their sum must equal the resolved
+   count.
 3. Slot reorder → per bucket, read exactly the manifest's entries (a file
    shorter or longer is refused; a zero-count bucket is not opened),
    and scatter them by bucket-local slot. For wholly contained way blobs,
@@ -554,6 +557,24 @@ sorted + indexed input):
    build the packed coordinates and pin bits directly. For encoded
    payloads they de-interleave the varints. Both routes use the same way
    reframe, block fitting and ordered writer, including compression.
+
+Each active way-pass producer appends to its own file, with a 128 KiB
+buffer per node-key bucket. The buffers share one producer-owned
+anonymous mapping that is released at the handoff. Drains stop at
+record boundaries and record their offset and length in an in-memory
+directory after a successful write. The directory is handed off after
+the final drains and refcount sidecars finish. These request files have
+no durability requirement.
+Stage 2 opens each file once and preads extents in producer and drain
+order for each bucket. It checks the logical record count and advises
+away each range after its final read. It removes the request files
+after the join workers exit, ahead of checked slot-bucket writeback.
+
+The caller's explicit descriptor grant still sizes stage 1 using 256
+descriptors per worker plus 64 for headroom. The reservation ends after
+the producer descriptors close. With a process-probed allowance, worker
+sizing leaves room to reopen the producer files alongside the slot
+writers in stage 2.
 
 Stage 2 flushes each slot bucket before handing off its manifest. On Linux
 it checks writeback for I/O errors and then advises away the clean scratch
@@ -596,7 +617,7 @@ Free space is checked once, between the way pass and the node join, on
 Linux: the way pass yields the exact ref count, and the join then refuses
 unless the scratch filesystem holds 23 bytes per ref (12-byte resolved
 records plus at most 11 payload bytes per ref) plus per-file slack, on
-top of the way pass's own ID shards already on disk. Indexdata counts
+top of the way pass's own request files already on disk. Indexdata counts
 elements, not refs, so no earlier figure is exact without an extra
 decode of every way blob; a full scratch filesystem during the way pass
 itself still fails as an ordinary write error within that pass. The
@@ -646,7 +667,7 @@ little less. A monotone rule needs both backends' input-dependent anonymous
 footprints. The all-node sparse path charges coordinates, a bound on keys,
 and metadata against the budget. The reference-selected path maps its
 coordinate store from a file and allocates bitmaps as refs touch chunks.
-External can price its shard writer capacity and default coordinate table
+External can price its request buffer capacity and default coordinate table
 cap before scanning ways. The sorted prepass join's request buckets and
 stage 3's scatter storage depend on the actual way refs. [Germany memory
 breakdown](performance/add-locations-to-ways.md#memory-terms-before-altw-routing-bygg-2026-11-29-fec02d8c).

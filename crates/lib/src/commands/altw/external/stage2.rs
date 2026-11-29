@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use super::super::Result;
 use super::keys::{Family, NodeKeyLayout, NodeSpans};
+use super::requests::{ReadStats, RequestFile, RequestReader};
 use super::{
     NodeBlobInfo, RESOLVED_ENTRY_SIZE, ResolvedEntry, ShardCodec, ShardFormat, ShardRecord,
     slot_bucket_bounds,
@@ -72,7 +73,7 @@ crate::counters::counter_set! {
         /// Includes decoding, lookup and emitting the resolved records.
         request_scan_ns => "s2_request_scan_ns",
         table_join_ns => "s2_table_join_ns",
-        prepare_parse_ns => "s2_prepare_parse_ns",
+        prepare_load_ns => "s2_prepare_load_ns",
         prepare_sort_ns => "s2_prepare_sort_ns",
         orphan_records => "s2_orphan_records",
         /// Total acquisition time across all appends, including fast paths.
@@ -91,12 +92,17 @@ crate::counters::counter_set! {
         max_slot_buffer_bytes => "s2_max_slot_buffer_bytes",
         max_worker_buf_bytes => "s2_max_worker_buf_bytes",
         pread_calls => "s2_pread_calls",
-        open_calls => "s2_open_calls",
-        stat_calls => "s2_stat_calls",
-        /// Id shards advised out of the page cache once read back; zero off
+        request_pread_ns => "s2_request_pread_ns",
+        request_evict_ns => "s2_request_evict_ns",
+        slot_finish_flush_ns => "s2_slot_finish_flush_ns",
+        slot_finish_sync_ns => "s2_slot_finish_sync_ns",
+        slot_finish_evict_ns => "s2_slot_finish_evict_ns",
+        request_preads => "s2_request_preads",
+        request_bytes => "s2_request_bytes_read",
+        /// ID request extents advised out of the page cache once read back; zero off
         /// Linux.
         fadvise_calls => "s2_fadvise_calls",
-        /// Bytes of those shards; zero off Linux.
+        /// Bytes of those extents; zero off Linux.
         fadvise_bytes => "s2_fadvise_bytes",
         /// Slot buckets advised out of the page cache once written back
         /// ([`SharedSlotBuckets::finish`]), empty ones included; zero off
@@ -110,90 +116,87 @@ crate::counters::counter_set! {
 struct PreparedBucket<R> {
     /// Records for this bucket, sorted by local key.
     records: Vec<R>,
-    /// I/O accounting from shard loading.
-    open_calls: u64,
-    stat_calls: u64,
-    fadvise_calls: u64,
-    fadvise_bytes: u64,
     /// Sub-phase timings in nanoseconds.
-    parse_ns: u64,
+    load_ns: u64,
     sort_ns: u64,
 }
 
+struct Requests<'a, 'j, 'h> {
+    job: &'a Stage2Job<'j, 'h>,
+    counters: &'a Stage2Counters,
+    bucket: usize,
+}
+
+impl Requests<'_, '_, '_> {
+    fn visit<C: ShardCodec>(
+        &self,
+        codec: C,
+        data: &mut Vec<u8>,
+        final_partition: bool,
+        mut visit: impl FnMut(C::Record) -> Result<()>,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut seen = 0u64;
+        let mut stats = ReadStats::default();
+        let c = self.counters;
+        let t_load = crate::counters::Stopwatch::start();
+        // Sorting the injected join starts from the same record order as
+        // the streaming join: producer order, then that bucket's drains.
+        for reader in self.job.requests {
+            reader.visit(
+                self.bucket,
+                data,
+                codec,
+                final_partition,
+                &self.job.host.invocation,
+                &mut stats,
+                |record| {
+                    seen += 1;
+                    visit(record)
+                },
+            )?;
+        }
+        let expected = self.job.id_bucket_counts[self.bucket];
+        if seen != expected {
+            return Err(Error::internal(format!(
+                "stage2 bucket {}: ID extents hold {seen} records, pass A wrote {expected}",
+                self.bucket,
+            )));
+        }
+        t_load.record_ns(&c.request_scan_ns);
+        c.request_scans.fetch_add(1, Relaxed);
+        c.request_pread_ns.fetch_add(stats.pread_ns, Relaxed);
+        c.request_evict_ns.fetch_add(stats.evict_ns, Relaxed);
+        c.request_preads.fetch_add(stats.reads, Relaxed);
+        c.request_bytes.fetch_add(stats.bytes, Relaxed);
+        c.fadvise_calls.fetch_add(stats.evictions, Relaxed);
+        c.fadvise_bytes.fetch_add(stats.evicted_bytes, Relaxed);
+        Ok(())
+    }
+}
+
 #[hotpath::measure]
-#[allow(clippy::cast_possible_truncation)]
 fn prepare_bucket<C: ShardCodec>(
-    bucket_idx: usize,
-    scratch: &RunScratch,
-    num_shard_workers: usize,
     codec: C,
-    expected_records: u64,
+    requests: &Requests<'_, '_, '_>,
     loader: &mut LoaderScratch<C::Record>,
-    invocation: &crate::host::Recorder,
-) -> crate::Result<PreparedBucket<C::Record>> {
-    loader.data_buf.clear();
+) -> Result<PreparedBucket<C::Record>> {
     loader.records.clear();
-    // The bucket's exact logical record count, from pass A: wire bytes are
-    // not a record count once escaped records take two words.
-    let expected = usize::try_from(expected_records).map_err(|_| {
+    let bucket = requests.bucket;
+    let count = requests.job.id_bucket_counts[bucket];
+    let expected = usize::try_from(count).map_err(|_| {
         Error::internal(format!(
-            "stage2 bucket {bucket_idx}: {expected_records} records do not fit in memory"
+            "stage2 bucket {bucket}: {count} records do not fit in memory"
         ))
     })?;
-    // `s2_prepare_parse_ns` covers the reserve and the decode.
-    let t_reserve = crate::counters::Stopwatch::start();
+    let t_load = crate::counters::Stopwatch::start();
     loader.records.reserve(expected);
-    let mut parse_ns: u64 = t_reserve.elapsed_ns();
-    let mut open_calls: u64 = 0;
-    let mut stat_calls: u64 = 0;
-    // Zero off Linux, where there is no advice to give.
-    let mut fadvise_calls: u64 = 0;
-    let mut fadvise_bytes: u64 = 0;
-
-    for worker_id in 0..num_shard_workers {
-        let path = super::radix::id_shard_path(scratch, worker_id, bucket_idx)?;
-        let named = |what: &str, e: std::io::Error| {
-            Error::from(e).context(format!("failed to {what} id shard {}", path.display()))
-        };
-        let file = match crate::scratch::open(&path) {
-            Ok(f) => {
-                open_calls += 1;
-                f
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(named("open", e)),
-        };
-        stat_calls += 1;
-        let len = file.metadata().map_err(|e| named("stat", e))?.len() as usize;
-        if len == 0 {
-            continue;
-        }
-        // One shard at a time: each file is decoded and checked on its own
-        // (whole words, no dangling escape), so a truncated tail in one
-        // shard cannot borrow the next shard's first word.
-        loader.data_buf.clear();
-        loader.data_buf.resize(len, 0);
-        std::io::Read::read_exact(&mut &file, &mut loader.data_buf)
-            .map_err(|e| named("read", e))?;
-        if crate::fadvise::evict_scratch(&file, invocation) {
-            fadvise_calls += 1;
-            fadvise_bytes += len as u64;
-        }
-        let t_parse = crate::counters::Stopwatch::start();
-        codec
-            .decode_into(&loader.data_buf, &mut loader.records)
-            .map_err(|e| e.context(format!("id shard {}", path.display())))?;
-        parse_ns += t_parse.elapsed_ns();
-    }
-
-    // A partial worker write that did not flush, or a lost file, leaves
-    // whole words; only the count pass A recorded catches it.
-    if loader.records.len() != expected {
-        return Err(Error::internal(format!(
-            "stage2 bucket {bucket_idx}: id shards hold {} records, pass A wrote {expected}",
-            loader.records.len(),
-        )));
-    }
+    requests.visit(codec, &mut loader.data_buf, true, |record| {
+        loader.records.push(record);
+        Ok(())
+    })?;
+    let load_ns = t_load.elapsed_ns();
 
     // Sort by local key so the merge walk against key-sorted node
     // tuples advances both pointers monotonically.
@@ -203,11 +206,7 @@ fn prepare_bucket<C: ShardCodec>(
 
     Ok(PreparedBucket {
         records: std::mem::take(&mut loader.records),
-        open_calls,
-        stat_calls,
-        fadvise_calls,
-        fadvise_bytes,
-        parse_ns,
+        load_ns,
         sort_ns,
     })
 }
@@ -297,7 +296,9 @@ impl SharedSlotBuckets {
             let mut w = writer_mutex
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let t_flush = crate::counters::Stopwatch::start();
             w.flush().map_err(|e| self.write_error(bucket, e))?;
+            t_flush.record_ns(&counters.slot_finish_flush_ns);
             // Stage 3 reads each bucket back once, so its pages are dropped
             // now rather than left to crowd out the stage-3 working set.
             // DONTNEED leaves dirty pages alone, so the bucket is written back
@@ -311,6 +312,7 @@ impl SharedSlotBuckets {
                 // below or by ordinary reclaim) stage 3 would read that back.
                 // The run fails here instead. This covers the slot buckets
                 // only; it is not a scratch-wide integrity check.
+                let t_sync = crate::counters::Stopwatch::start();
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "scratch pages are written back so the fadvise below can drop them; \
@@ -319,6 +321,8 @@ impl SharedSlotBuckets {
                 w.get_ref()
                     .sync_data()
                     .map_err(|e| self.sync_error(bucket, e))?;
+                t_sync.record_ns(&counters.slot_finish_sync_ns);
+                let t_evict = crate::counters::Stopwatch::start();
                 if crate::fadvise::evict_scratch(w.get_ref(), invocation) {
                     use std::sync::atomic::Ordering::Relaxed;
                     counters.slot_fadvise_calls.fetch_add(1, Relaxed);
@@ -327,6 +331,7 @@ impl SharedSlotBuckets {
                         .slot_fadvise_bytes
                         .fetch_add(entries * RESOLVED_ENTRY_SIZE as u64, Relaxed);
                 }
+                t_evict.record_ns(&counters.slot_finish_evict_ns);
             }
         }
         Ok(())
@@ -362,8 +367,8 @@ pub(super) struct SlotBucketManifest {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage2_node_join(
     scratch: &RunScratch,
+    requests: Vec<RequestFile>,
     id_bucket_counts: &[u64],
-    num_shard_workers: usize,
     format: ShardFormat,
     layout: &NodeKeyLayout,
     way_slot_starts: &[u64],
@@ -376,10 +381,15 @@ pub(super) fn stage2_node_join(
     inject_prepass: bool,
     host: &crate::host::Entered<'_>,
 ) -> Result<(u64, SlotBucketManifest)> {
+    let readers: Vec<_> = requests
+        .iter()
+        .map(RequestFile::open)
+        .collect::<Result<_>>()?;
+    host.invocation.counter("s2_open_calls", readers.len());
+    host.invocation.counter("s2_stat_calls", 0);
     let job = Stage2Job {
-        scratch,
+        requests: &readers,
         id_bucket_counts,
-        num_shard_workers,
         layout,
         way_slot_starts,
         slot_buckets: &slot_buckets,
@@ -392,10 +402,24 @@ pub(super) fn stage2_node_join(
         host,
     };
     // One dispatch per stage: each record form gets its own join.
+    let counters = Stage2Counters::new();
     let resolved_count = match format {
-        ShardFormat::Packed(codec) => node_join(codec, &job),
-        ShardFormat::Wide(codec) => node_join(codec, &job),
+        ShardFormat::Packed(codec) => node_join(codec, &job, &counters),
+        ShardFormat::Wide(codec) => node_join(codec, &job, &counters),
     }?;
+
+    // All request reads have finished. Release these files before forcing
+    // writeback of the live slot buckets.
+    host.invocation.marker("EXTJOIN_S2_REQUEST_RELEASE_START");
+    drop(readers);
+    for file in requests {
+        file.remove(scratch);
+    }
+    host.invocation.marker("EXTJOIN_S2_REQUEST_RELEASE_END");
+    host.invocation.marker("EXTJOIN_S2_SLOT_FINISH_START");
+    slot_buckets.finish(&counters, &host.invocation)?;
+    host.invocation.marker("EXTJOIN_S2_SLOT_FINISH_END");
+    counters.emit_all(&host.invocation);
     let manifest = slot_buckets.into_manifest();
     // Every resolved record appends exactly one entry, and a successful join
     // drained every worker buffer, so the two tallies agree. A disagreement
@@ -415,9 +439,8 @@ pub(super) fn stage2_node_join(
 
 /// Everything stage 2 reads, shared by every worker.
 struct Stage2Job<'j, 'h> {
-    scratch: &'j RunScratch,
+    requests: &'j [RequestReader<'j>],
     id_bucket_counts: &'j [u64],
-    num_shard_workers: usize,
     layout: &'j NodeKeyLayout,
     way_slot_starts: &'j [u64],
     slot_buckets: &'j SharedSlotBuckets,
@@ -464,7 +487,11 @@ impl<R> WorkerBufs<R> {
 }
 
 #[hotpath::measure]
-fn node_join<C: ShardCodec>(codec: C, job: &Stage2Job<'_, '_>) -> Result<u64> {
+fn node_join<C: ShardCodec>(
+    codec: C,
+    job: &Stage2Job<'_, '_>,
+    counters: &Stage2Counters,
+) -> Result<u64> {
     let host = job.host;
     let num_workers = crate::host::sized_workers(
         &*host.resources,
@@ -486,14 +513,14 @@ fn node_join<C: ShardCodec>(codec: C, job: &Stage2Job<'_, '_>) -> Result<u64> {
     // first-error slot is locked once per bucket, held for a load.
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let resolved_total = std::sync::atomic::AtomicU64::new(0);
-    let counters = Stage2Counters::new();
     let s2_error: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
 
     let next_ref = &next_idx;
     let resolved_ref = &resolved_total;
-    let c = &counters;
+    let c = counters;
     let err_ref = &s2_error;
 
+    host.invocation.marker("EXTJOIN_S2_WORKERS_START");
     crate::threads::scope(&host.invocation, |scope| {
         for worker in 0..num_workers {
             let pbf_file = Arc::clone(job.input_pbf.file());
@@ -547,16 +574,12 @@ fn node_join<C: ShardCodec>(codec: C, job: &Stage2Job<'_, '_>) -> Result<u64> {
         }
     });
 
+    host.invocation.marker("EXTJOIN_S2_WORKERS_END");
+    crate::debug::emit_mallinfo2(&host.invocation, "s2_after_workers_mallinfo");
     if let Some(e) = s2_error.into_inner().unwrap_or(None) {
         return Err(e);
     }
 
-    // Stage 2's tail: every worker has joined, so the slot buckets are
-    // complete and are written back and evicted here, counted with the rest
-    // of the stage.
-    job.slot_buckets.finish(&counters, &host.invocation)?;
-
-    counters.emit_all(&host.invocation);
     host.invocation.counter("s2_num_workers", num_workers);
 
     let resolved_count = resolved_total.load(std::sync::atomic::Ordering::Relaxed);
@@ -603,23 +626,16 @@ fn join_bucket_sorted<C: ShardCodec>(
     host.invocation.check()?;
     // Load + sort id-bucket records.
     let t_load = crate::counters::Stopwatch::start();
-    let bkt = prepare_bucket(
-        bucket_idx,
-        job.scratch,
-        job.num_shard_workers,
-        codec,
-        job.id_bucket_counts[bucket_idx],
-        &mut w.loader,
-        &host.invocation,
-    )?;
+    let requests = Requests {
+        job,
+        counters: c,
+        bucket: bucket_idx,
+    };
+    let bkt = prepare_bucket(codec, &requests, &mut w.loader)?;
     t_load.record_ns(&c.bucket_load_ns);
     c.bucket_loads.fetch_add(1, Relaxed);
-    c.prepare_parse_ns.fetch_add(bkt.parse_ns, Relaxed);
+    c.prepare_load_ns.fetch_add(bkt.load_ns, Relaxed);
     c.prepare_sort_ns.fetch_add(bkt.sort_ns, Relaxed);
-    c.open_calls.fetch_add(bkt.open_calls, Relaxed);
-    c.stat_calls.fetch_add(bkt.stat_calls, Relaxed);
-    c.fadvise_calls.fetch_add(bkt.fadvise_calls, Relaxed);
-    c.fadvise_bytes.fetch_add(bkt.fadvise_bytes, Relaxed);
 
     if bkt.records.is_empty() {
         w.loader.records = bkt.records;

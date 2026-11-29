@@ -526,6 +526,180 @@ extents are still a file and memory opportunity. Defer the format
 change because a useful first version needs bounded buffers and both
 stage 2 readers, including extent-specific eviction and error handling.
 
+### Producer-private external request extents (bygg, 2026-11-29, against `96932b56`)
+
+A is `96932b56`, B is the working tree on that commit. The four pairs
+ran in A/B order on the same indexed Germany input. Each command in a
+pair ran once, and the capped pairs followed the default-limit pairs.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset germany --variant indexed --index-type external
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type external
+prlimit --nofile=1024:1024 -- brokkr bench --iterations 1 --commit HEAD embed-locations --dataset germany --variant indexed --index-type external --nofile 1024
+prlimit --nofile=1024:1024 -- brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type external --nofile 1024
+```
+
+| Cap | Arm | Run | Child wall | Pass A | Stage 2 | Streaming | Pass A peak anon (KiB) | Overall peak anon (KiB) | Request files |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Default | A1 | `8666a5d6` | 16.057 s | 1.064 s | 7.479 s | 6.109 s | 2,943,068 | 2,943,068 | 7,680 |
+| Default | B1 | `28e2eeef` | 14.447 s | 0.654 s | 7.350 s | 6.034 s | 1,568,212 | 3,039,772 | 30 |
+| Default | A2 | `d1e8e287` | 14.317 s | 0.923 s | 7.126 s | 6.087 s | 2,900,268 | 2,900,268 | 7,680 |
+| Default | B2 | `a2486472` | 14.112 s | 0.654 s | 7.024 s | 6.036 s | 1,578,536 | 3,015,196 | 30 |
+| 1,024 | A1 | `6ba844f3` | 14.618 s | 0.777 s | 7.271 s | 6.283 s | 2,632,468 | 2,770,660 | 7,680 |
+| 1,024 | B1 | `4b806886` | 15.371 s | 0.652 s | 8.092 s | 6.223 s | 1,559,244 | 3,080,340 | 30 |
+| 1,024 | A2 | `30ab0451` | 14.617 s | 0.795 s | 7.442 s | 6.109 s | 2,655,304 | 2,688,928 | 7,680 |
+| 1,024 | B2 | `24efc0f8` | 15.013 s | 0.651 s | 7.756 s | 6.209 s | 1,570,092 | 3,010,984 | 30 |
+
+Wall is the command child time. Phase walls use sidecar START/END
+pairs, and anonymous RSS is sampled. All eight cells used 30 producers.
+A configured 1,920 MiB of request buffers. B configured 960 MiB of
+request buffers plus the extent directories. Each producer can have at
+most one short tail extent per bucket, and every other extent is within
+one maximum-size record of 128 KiB. At the default limit, up to 7,680
+write descriptors became 30. Under the hard limit of 1,024, the
+per-worker cache of 31 descriptors became one descriptor, for a total
+bound of 930 becoming 30. A recorded 7,645 and 7,668 cache reopens in
+the capped runs. Stage 2 opens and stats fell from 7,680 each to 30
+opens and zero stats. The six bucket workers share the 30 read
+descriptors for stage 2.
+
+Every cell wrote and read 4,671,285,008 logical request bytes and wrote
+7,006,927,512 slot bytes. The two refcount sidecars added 69,779,208
+bytes. Peak logical scratch was 11,747,991,728 bytes at the end of stage
+2, excluding the final output and filesystem metadata. The precheck
+required 13,446,983,758 additional bytes after Pass A. The whole-blob
+handoff admitted 58 slot buckets per cell and wrote 1.9747 to 1.9758 GB
+of coordinate scratch after the request files were removed. All eight
+cells produced 5,485,790,670 bytes of output. A drained the request
+buffers 21,413 to 21,443 times. B drained 39,139 to 39,154 times and
+read one extent per drain. Summed request write time fell from 1.850 to
+2.084 worker-seconds in A to 1.454 to 1.465 in B.
+
+The initial trial reduced descriptors and Pass A memory. Pass A peak
+anonymous RSS fell by 1,048 to 1,343 MiB. Its warm wall improved 16% to 29%.
+Stage 2 and streaming peaks rose. Whole-run peak anonymous RSS
+increased 3% to 12% in the four pairs. The first default-limit
+baseline's metadata scan took 1.256 s with about 2.24 GB of physical
+reads, versus 30 to 32 ms in the other cells. The warm default-limit
+pair was 1.4% faster end to end. Capped wall rose 5.2% and 2.7%. In
+those two pairs stage 2 added 0.821 s and 0.314 s, with 4.55 and 4.77
+average cores in B versus 5.37 and 5.30 in A. Both arms performed 256
+request scans per cell. Summed request-scan time in capped B was
+27.59 and 24.88 worker-seconds, versus 27.90 and 27.13 in A, and
+stage 2 physical reads were under 1 MiB in all four capped cells.
+The measured capped wall cost is concentrated in stage 2. The
+physical I/O counts leave the cause of that wall delta unresolved.
+Germany established the file-count and Pass A gains.
+
+Each producer appends complete records and commits the corresponding
+offset and length to its bucket directory after the write succeeds.
+The readers check short transfers and logical counts and keep the
+producer and drain order. Each range is advised away after its
+final scan. Successful drains and refcount sidecars gate the
+handoff. Scratch precheck, slot-bucket writeback checks and ordered
+output keep their existing boundaries. Explicit caller grants still
+size Pass A concurrency as before.
+
+`brokkr check` passed. Indexed Denmark `cmp` against `96932b56`
+matched the full PBF in both external modes.
+
+| Mode | Output bytes | SHA-256 |
+|---|---:|---|
+| External | 523,430,109 | `f33d62f8145586865c08bc02179d64abc451d7adc360b2c1ce5eadc6bf332be9` |
+| External with `--inject-prepass` | 531,544,046 | `587f92e1e2ec25ba6fd08cb1c8ac5265ae59c671379fa8e3352c14f81bb5351d` |
+
+The indexed Denmark `pbfhogg-verify add-locations-to-ways --mode all`
+run `1795980268-78-335585bcb2ea3eb8` passed both osmium comparisons
+and the sparse/external full-record parity check. It used `--pbfhogg`
+with Brokkr's release artifact after the default launcher peer lost
+its plan.
+
+### External request extent memory and writeback follow-up (bygg, 2026-11-29, against `96932b56`)
+
+The saved capped samples put the two original wall losses at the end
+of stage 2. After the join pool exited, A1 and B1 sampled about 0.6 and
+1.4 s with two threads remaining. A2 and B2 sampled about 0.8 and
+1.5 s. Request scans used fewer summed worker-seconds in B, and slot
+append lock waits were 1 to 4 summed worker-ms in the four cells.
+The original capped pairs read under 1 MiB from disk in stage 2.
+
+Two capped Germany diagnostics added extent pread and advice timers,
+timed the slot finish operations, and sampled glibc's allocator at
+phase boundaries. These retained the original per-bucket heap buffers
+and reclaimed the request files after slot finish. Both metadata
+walks were cold.
+
+| Run | Child wall | Peak anon (KiB) | Stage 2 workers | Slot finish | Slot sync | Request pread (worker-s) | Request advice (worker-s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `75e870bb` | 15.902 s | 2,540,500 | 6.340 s | 0.884 s | 0.723 s | 0.148 | 0.575 |
+| `0bb167f4` | 16.685 s | 2,375,092 | 7.376 s | 0.494 s | 0.333 s | 3.371 | 0.763 |
+
+Both cells still created 30 request files and wrote 4,671,285,008
+request bytes. Slot-buffer flushes took about 4 ms and the slot
+eviction pass took about 157 ms in each cell. The second cell read
+about 5.5 GB from disk during stage 2 and spent more time in worker
+preads. The original capped losses accumulated after those preads,
+during checked slot writeback. In the follow-up, stage 2 drops its
+readers and removes the disposable request files as soon as its
+workers join, before flushing and checking writeback on the slots.
+
+The first stage 2 samples in the old capped B cells were 658 to 845 MiB
+above A, before the join workers had filled their tables and slot
+buffers. Live arena allocations fell by 967 to 974 MB during the
+diagnostic drains, and free arena space rose by 298 to 299 MB. The
+per-producer request buffers now occupy one anonymous mapping, which
+unmaps when that producer finishes or aborts. This change ties those
+pages to Pass A without changing process allocator policy.
+
+The four rerun pairs used the commands above. A is `96932b56`, and B
+contains both fixes. The measured B artifact was
+`a6e73a9ec28febaa348ed3942590fa4d`.
+
+| Cap | Arm | Run | Child wall | Pass A | Stage 2 | Overall peak anon (KiB) |
+|---|---|---|---:|---:|---:|---:|
+| Default | A1 | `317c9976` | 17.255 s | 1.326 s | 8.340 s | 2,562,516 |
+| Default | B1 | `20bc6b7c` | 15.001 s | 0.757 s | 7.023 s | 2,539,828 |
+| Default | A2 | `b9a6a8e3` | 17.252 s | 1.552 s | 8.251 s | 2,584,956 |
+| Default | B2 | `6b95dd3d` | 14.578 s | 0.703 s | 7.232 s | 2,440,812 |
+| 1,024 | A1 | `8a2ee559` | 15.034 s | 0.739 s | 7.777 s | 2,304,504 |
+| 1,024 | B1 | `2158366a` | 14.466 s | 0.700 s | 7.149 s | 2,353,164 |
+| 1,024 | A2 | `62faf684` | 15.090 s | 0.766 s | 7.852 s | 2,345,788 |
+| 1,024 | B2 | `4a21b816` | 14.330 s | 0.696 s | 7.044 s | 2,343,052 |
+
+All four capped runs had warm metadata scans and under 1 MiB of
+stage 2 physical reads. Capped B wall improved 3.8% and 5.0%, with
+stage 2 shorter by 0.628 and 0.808 s. Request release took 17 to 20 ms.
+The new slot finish spans were 0.851 and 0.755 s, including 0.691
+and 0.584 s of checked sync. The two-thread tail occupied about 0.9
+and 0.8 s of capped B samples, versus 1.4 and 1.5 s before the fixes.
+The two default-limit A cells had cold metadata scans and read
+3.96 and 3.34 GB from disk during stage 2. Default B read 13.2 MB
+and under 1 MiB there, so those wall deltas include cache state.
+
+At stage 2 entry, B held 81 to 131 MB of free arena space, down from
+432 to 433 MB in the instrumented original B cells. Live arena
+allocations at that boundary were 1,497 MB in both versions. The
+revised capped stage 2 entry samples were within 9 MiB of their
+baselines. Whole-run peak anon fell 0.9% and 5.6% in the default
+pairs. Under the cap it rose 2.1% in the first pair and fell 0.1%
+in the second. Pass A peak anon fell 787 to 1,110 MiB across all
+four pairs.
+
+Keep the revised slice. Each candidate ran 30 producers, opened 30
+request files in stage 2, and made zero request stats. Request and
+slot bytes stayed at 4,671,285,008 and 7,006,927,512. With the same
+sidecars, their sum still bounds peak logical scratch at
+11,747,991,728 bytes. B releases request files before the final
+slot-buffer flushes. The precheck still required 13,446,983,758
+additional bytes after Pass A, and all eight outputs were
+5,485,790,670 bytes.
+
+`brokkr check` passed. Indexed Denmark verification passed both
+osmium comparisons and full-record sparse/external parity
+(`1795981887-78-20977e7ba267ce0a`). Full-file `cmp` against
+`96932b56` passed with and without `--inject-prepass`, with the
+same SHA-256 values as the initial trial.
+
 ### Whole-blob assembly in memory
 
 Measured on bygg on 2026-11-29. A is `cb7bf17f`, and B is the working

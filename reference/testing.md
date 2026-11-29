@@ -1469,8 +1469,8 @@ without procfs, a real shortage or a limit change. Under the hook cfg it
 witnesses the descriptor gate's per-run charge: it lists the open
 descriptors (less the listing's own), sets the soft limit to that count
 plus `TEST_HEAVY_RUN_FDS` (skipping if an open descriptor lies at or above
-it), and runs the largest external join a heavy grant admits, its stage-1
-fleets and relation input held open together by the fault plan's fleet
+it), and runs the largest external join a heavy grant admits, its stage 1
+producer files and relation input held open together by the fault plan's fleet
 rendezvous, then its four stage 3 workers' bucket files and stage 4's input
 and output held open together by its stage 3 and 4 peak rendezvous, both
 of which must end `Complete`, once per arm: External and Auto with

@@ -806,9 +806,9 @@ pub(crate) const ALTW_STAGE2_WORKERS_CAP: usize = 6;
 /// dense partition. Wider populated ranges are split before decoding.
 pub(crate) const ALTW_STAGE2_TABLE_BYTES: usize = 512 * 1024 * 1024;
 
-/// Stage 2 reads request shards in bounded batches. One extra shard word
-/// can be held across reads when a packed slot escapes.
-pub(crate) const ALTW_STAGE2_SHARD_READ_BYTES: usize = 1024 * 1024;
+/// Stage 1's per-bucket buffer capacity and stage 2's maximum request
+/// extent read. Drain only between records so packed escapes stay whole.
+pub(crate) const ALTW_REQUEST_EXTENT_BYTES: usize = 128 * 1024;
 
 /// Cap on the external join's stage 3 worker count (applied on top of the
 /// decode-worker sizing). Backed off from the pre-streaming cap of 6 because

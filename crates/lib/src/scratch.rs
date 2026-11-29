@@ -554,16 +554,6 @@ pub(crate) fn create(path: &ScratchPath) -> io::Result<ScratchFile> {
     File::create(&path.path).map(ScratchFile)
 }
 
-/// Append to a previously opened scratch file, or exclusively create it on
-/// the first open. A missing file on reopen is an error.
-pub(crate) fn open_append(path: &ScratchPath, first_open: bool) -> io::Result<ScratchFile> {
-    fs::OpenOptions::new()
-        .append(true)
-        .create_new(first_open)
-        .open(&path.path)
-        .map(ScratchFile)
-}
-
 /// [`create`], retaining the path in any error.
 pub(crate) fn create_file(path: &ScratchPath) -> crate::Result<ScratchFile> {
     create(path).map_err(|e| {

@@ -834,51 +834,29 @@ route and full-budget abort tests are part of that gate.
 
 Reported by: altw-external, pipeline.
 
-Stage 1's private descriptor cache restored 30 workers under a 1,024
-hard descriptor cap on Denmark. The remaining cost is the shard file
-count and per-worker buffers. Europe on bygg at `2a84ce00` was CPU-capped
-at 30 workers with up to 7,680 files and 1.875 GiB of shard buffers.
-[Descriptor cache measurements](../reference/performance/add-locations-to-ways.md#external-stage-1-private-descriptor-cache-bygg-2026-11-29-against-9d24d963).
+First slice kept after the writeback and memory follow-up. Pass A puts
+its extent buffers in one anonymous mapping per producer and releases
+it at handoff. Stage 2 removes the request files when its workers exit,
+before checked slot-bucket writeback. Both join paths read committed
+extents in producer and drain order and validate the logical counts.
 
-Redesign (altw-external): one or a few append-only private scratch files
-per producer with framed extents and a partition directory. First price
-file count, buffer capacity and stage 2 wall with the current handoff. A later
-per-output-group handoff could publish committed extents once all its
-contributors have finished. Manage cache and checked I/O errors over
-extent lifetimes before changing that handoff.
+On indexed Germany on bygg against `96932b56`, the revised slice
+retained all 30 workers with 30 request files in place of 7,680.
+Configured Pass A buffer capacity halved to 960 MiB. Both capped
+pairs were warm, and wall fell 3.8% and 5.0%. Whole-run peak anon
+rose 2.1% and fell 0.1% in those pairs. The default pairs had
+warmer candidate inputs and lower candidate peak anon.
+[Diagnostics, measurements and verification](../reference/performance/add-locations-to-ways.md#external-request-extent-memory-and-writeback-follow-up-bygg-2026-11-29-against-96932b56).
 
-Payoff: reduces shard files and buffer capacity at full worker concurrency.
-
-Risks: poorly sized extents fragment reads; publication, short transfers,
-cancellation, errors; a single shared arena reintroduces contention; an output
-group may depend on nearly every partition.
-
-Kind: high-conviction (altw-external).
-
-First-slice status: Germany hotpath run `862f694c` on bygg at `7476cd59`
-confirmed the full 30-worker shape. Stage 2 opened and statted 7,680 files.
-Stage 1 configured 1,920 MiB of shard buffers and wrote 4.67 GB over 21,419
-calls. Pass A took 1.045 s and the stage 2 join took 7.183 s. The live
-opportunity is fewer files and smaller buffers with the same concurrency.
-[HEAD measurement](../reference/performance/add-locations-to-ways.md#external-scratch-topology-at-head-bygg-2026-11-29-7476cd59).
-
-Defer the private extent slice. Give each producer one append-only file
-and a smaller byte budget across its bucket buffers. Append only complete
-records. Record offset and length after each successful drain, and publish
-the per-bucket lists after the existing checked finish. Have both stage 2
-paths read those ranges in producer and drain order, validate the logical
-counts, and evict ranges after their final consumer. Preserve the descriptor
-grant boundary and delete the files after stage 2. Bound the extent
-directory from the drain size. This is beyond a day because the new format
-needs both the default table reader and the sorted injected reader, plus
-short-transfer, cancellation, descriptor grant and scratch eviction tests.
-Run `brokkr check` and the indexed Denmark external verifier command in
-the preceding entry. Use two interleaved A/B pairs on indexed Germany to
-measure files, buffer capacity, peak anonymous RSS, reads, writes and
-stage 2 fragmentation. Confirm a material memory cut at comparable wall
-or a wall gain beyond 3% before changing the stage barrier. See the
+Remaining: price the per-output-group handoff. The stage barrier still
+holds until all producers have finished. Measure how many committed
+extents could be retired by early groups and how many would be reread
+when a group depends on nearly every ID partition. A trial needs a
+bounded directory and admission, checked write completion before range
+publication, and cache eviction after each range's last consumer.
+Keep the measured slot-manifest and ordered-output contracts. See the
 [technical implementation specification](../reference/technical-implementation-spec.md)
-for the full plan contract.
+for the plan contract.
 
 ## PERF-033 - Independently admitted external ALTW node encoding
 

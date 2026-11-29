@@ -847,6 +847,10 @@ struct ExtractPass3IdSets<'a> {
 use super::super::clean_partial_metadata;
 use crate::owned::element_metadata;
 
+// On Germany's Berlin extraction, the encode callbacks here and in the
+// speculative node writer together accounted for about 57 ms at the observed
+// worker rate. Full source tables would grow the rebuilt frames' uncompressed
+// dictionary fields from 58 MB to 756 MB. See reference/performance/extract.md.
 /// Process a single block for Pass 3 of smart extraction: write elements whose IDs
 /// were collected in Passes 1+2. Uses thread-local BlockBuilder and output buffer.
 #[hotpath::measure]

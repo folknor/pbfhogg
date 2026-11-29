@@ -416,6 +416,10 @@ pub(crate) fn tags_filter_to<'a>(
 // Single-pass filter (-R mode)
 // ---------------------------------------------------------------------------
 
+// For Germany's sparse primary-highway selection, rebuilding all selected
+// ways used about 9 ms at the scan's worker rate. Seeding full source string
+// tables grew the compressed data frames from 30 MB to 200 MB. Keep the
+// builder's compact table. See reference/performance/tags-filter.md.
 /// Process a single block through tag-filter expressions on a rayon thread.
 /// Returns per-block stats.
 fn filter_block_parallel(

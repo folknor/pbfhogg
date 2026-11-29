@@ -2,6 +2,30 @@
 
 ## Current baselines
 
+### Compact dictionaries for sparse one-pass selections (bygg, 2026-11-29, `ec55aa9f`)
+
+```sh
+brokkr bench --iterations 1 --hotpath tag-select --dataset germany --input indexed --filter 'w/highway=primary' --omit-referenced yes
+```
+
+Clean run `15108337` took 1.043 s. Inflation and validation took 7.54
+and 7.27 summed worker-seconds, respectively. Framing the output took
+0.65 worker-seconds. A temporary probe on the same commit (`13cffd97`,
+1.441 s with the extra work) timed selected-way reconstruction at 0.219
+worker-seconds, including clock overhead. At 24.9 busy cores in the
+clean scan, that is about 9 ms or 0.9% of command wall. Of 69.57 million
+ways walked, 240,728 survived in 131,760 contiguous runs within the
+input groups. 82,102 runs contained a single way.
+
+The probe also framed a second copy of each output block at the same codec
+and with the same element counts and block boundaries. The second builder
+pre-seeded every source slot, then used the same semantic encoder. The
+8,678 compact blocks contained 15.56 MB of uncompressed string-table fields
+and made 30.44 MB of compressed data frames. Full source tables made
+340.28 MB of string-table fields and 200.29 MB of compressed frames
+(6.58 times the compact output). Both frame totals exclude the file
+header. Keep compact tables for this sparse one-pass selection.
+
 ### Default two-pass PBF filtering validates the fields each pass uses (bygg)
 
 The baseline hotpath profile at HEAD `67510574` on bygg took 49.7 s

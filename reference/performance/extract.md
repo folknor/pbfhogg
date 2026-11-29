@@ -21,6 +21,36 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Smart Berlin extraction and source dictionary size (bygg, 2026-11-29, `ec55aa9f`)
+
+```sh
+brokkr bench --iterations 1 --hotpath region-extract --dataset germany --variant indexed --strategy smart
+```
+
+The Berlin bbox was `13.0,52.3,13.8,52.7`. Clean hotpath run
+`1a45387c` took 3.974 s, with 2.98 s in pass 1, including 1.26 s for
+cold header discovery. Pass 3's retained
+walk and encoder took 11.69 summed worker-seconds. The output was
+188.24 MB and held 12,530,694 elements.
+
+A temporary probe (`74be1ded`, 4.012 s) separated the encoder
+callbacks from the retained walk by timing one in 64 records.
+Extrapolated callback times, including the clocks, were 1.10
+worker-seconds in pass 3 and 0.61 in pass 1's speculative node
+encoding, including work later discarded. At about 30 busy cores in
+both phases, the combined estimate is 57 ms or 1.4% of command wall.
+Pass 3 retained 6.81 million
+records in 463,274 contiguous runs within their source groups.
+207,716 runs contained one record. There were also 5.72 million nodes
+in 39,569 speculative frames accepted for reuse.
+
+The output's rebuilt frames contained 58.15 MB of uncompressed
+string-table fields, of which 23.94 MB came from reused speculative
+frames. Keeping each rebuilt frame's full source table would give
+755.65 MB of string-table fields before compression. The full-table
+figure is a projection from the source fields. Keep compact tables and
+semantic encoding for this workload.
+
 ### Consumer-scoped validation
 
 The planet smart extract hotpath on bygg at `ae36d2c9` used the same

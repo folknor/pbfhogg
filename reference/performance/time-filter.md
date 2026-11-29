@@ -1,5 +1,39 @@
 # time-filter
 
+## Snapshot retained runs and encoding (bygg, 2026-11-29, `ec55aa9f`)
+
+```sh
+brokkr bench --iterations 1 --hotpath time-snapshot --dataset germany --variant indexed
+```
+
+Clean run `9ba6d1a5` took 5.989 s. Framing took 79.5 summed
+worker-seconds and the combined selection and encoding loop took
+46.68 worker-seconds before the final block flush. The scheduled
+phase averaged 30.1 busy cores.
+
+Temporary probe `3f91273a` (5.979 s) counted runs, then
+`8c3c549c` (6.031 s) separated selection from encoding by collecting
+and replaying the selected positions within each block. Both wrote
+the same 3.612 GB as the clean run. There were 416,112,308 survivors
+out of 499,677,776 versions (83.3%), in 15,279,734 same-kind runs
+within source groups. The mean was 27.2 survivors per run. Of
+those runs, 3,780,817 held one record and the longest held 8,000.
+
+The replay, including reconstruction of borrowed elements and the final
+builder flush, took 51.1 worker-seconds after subtracting framing.
+The instrumented order and cutoff scan, including collecting positions
+and counting runs, took 3.9 worker-seconds. Block timing avoids the
+per-record clock overhead in the first probe. The replay budget is about
+1.7 s at the clean worker rate if all of it could be removed. The 56,499
+output blocks used 428.65 MB of uncompressed string-table fields,
+versus 699.97 MB projected with each block's full source table.
+
+The dense path has enough retained work to consider copying packed
+runs. Defer until an encoder can retain the ordering, timestamp and
+field validation checks and repair the cumulative deltas where
+runs join. The source-table projection leaves room for dictionary
+compaction alongside that work.
+
 ## Snapshot schedule with warm and cold headers (bygg, 2026-11-29, `655663ea`)
 
 ```sh

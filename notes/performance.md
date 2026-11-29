@@ -1466,6 +1466,12 @@ derives run in a launch group. The recorded warm Denmark wall was
 dominated by the unindexed derive. See
 [verifier performance](../reference/performance/verifier.md#diff---format-osc-both-derives-in-one-launch-group).
 
+Validated range comparison now covers ways and relations. Against
+`9c85d526` on bygg, the raw Germany snapshot pair's plain OSC median
+fell from 30.587 s to 9.679 s and text from 25.002 s to 7.400 s.
+The repeated verifier pair preparation remains open.
+[Matched runs](../reference/performance/diff.md#validated-way-and-relation-ranges-for-unindexed-diff-and-derive-bygg-2026-11-29-against-9c85d526).
+
 The cold Denmark run on bygg at `6ad04cc0` spent 11.8 s in four
 roundtrip merges, reading 28.83 GB across 14.42 GB of unique OPL.
 Warm summaries settled all four pairs. Defer the four-way walk until it

@@ -725,29 +725,39 @@ impl PrimitiveBlock {
         &self.data.bytes[..self.data.wire.proto_len as usize]
     }
 
-    /// Bounds of an accepted, single-kind node block in element-walk order.
+    /// Bounds of an accepted, single-kind block in element-walk order.
     /// A backwards ID leaves the block for the streaming cursor to refuse
     /// when it reaches that row.
-    pub(crate) fn ordered_node_bounds(&self) -> Option<(u64, u64)> {
-        if self.element_kinds().single() != Some(crate::ElementKind::Node) {
-            return None;
-        }
+    pub(crate) fn ordered_bounds(&self, filter: crate::owned::TypeFilter) -> Option<(u64, u64)> {
+        use crate::ElementKind;
+
+        let kind = self
+            .element_kinds()
+            .single()
+            .filter(|&kind| filter.admits(kind))?;
         let mut first = None;
         let mut last = 0;
+        let mut ordered = |id| {
+            let key = crate::osm_id::osm_id_ordinal(id);
+            first.get_or_insert(key);
+            key >= std::mem::replace(&mut last, key)
+        };
         for group in self.groups() {
-            let dense = validated_dense(&group.group)
-                .map(|dense| super::elements::WayRefIter::delta_decoded(dense.id_data));
-            for id in dense
-                .into_iter()
-                .flatten()
-                .chain(group.nodes().map(|node| node.id()))
-            {
-                let key = crate::osm_id::osm_id_ordinal(id);
-                first.get_or_insert(key);
-                if key < last {
-                    return None;
+            let group_ordered = match kind {
+                ElementKind::Node => {
+                    let dense = validated_dense(&group.group)
+                        .map(|dense| super::elements::WayRefIter::delta_decoded(dense.id_data));
+                    dense
+                        .into_iter()
+                        .flatten()
+                        .chain(group.nodes().map(|node| node.id()))
+                        .all(&mut ordered)
                 }
-                last = key;
+                ElementKind::Way => group.ways().map(|way| way.id()).all(&mut ordered),
+                ElementKind::Relation => group.relations().map(|rel| rel.id()).all(&mut ordered),
+            };
+            if !group_ordered {
+                return None;
             }
         }
         first.map(|first| (first, last))

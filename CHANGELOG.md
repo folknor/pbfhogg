@@ -663,11 +663,14 @@
 
 ### Changed
 
-- **Unindexed diff compares nodes in parallel for text and OSC.** The
-  workers merge validated ID ranges and preserve duplicate ordering and
+- **Unindexed diff compares nodes, ways and relations in parallel for text and OSC.**
+  Workers merge validated ID ranges and preserve duplicate ordering and
   refusal priority. On bygg, Germany raw snapshot diff took 63% less time
-  for text and 59% less for plain OSC against `ec7b6018`.
-  [Germany measurements](reference/performance/diff.md#validated-node-ranges-for-unindexed-diff-and-derive-bygg-2026-11-29-against-ec7b6018).
+  for text and 59% less for plain OSC with node ranges against `ec7b6018`.
+  Extending ranges to ways and relations cut the wall time a further 70%
+  for text and 68% for plain OSC against `9c85d526`.
+  [Node measurements](reference/performance/diff.md#validated-node-ranges-for-unindexed-diff-and-derive-bygg-2026-11-29-against-ec7b6018),
+  [way and relation measurements](reference/performance/diff.md#validated-way-and-relation-ranges-for-unindexed-diff-and-derive-bygg-2026-11-29-against-9c85d526).
 
 - **`cat --dedupe` parallelizes large node overlap runs for two indexed inputs.**
   Two Denmark repacks with staggered blob boundaries took about 8.2 s

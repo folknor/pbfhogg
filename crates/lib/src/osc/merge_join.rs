@@ -14,6 +14,7 @@
 use crate::ElementKind;
 use crate::commands::diff::view::{BlockView, MetadataCursor, Pair, Row, Rows};
 use crate::osm_id::OsmIdKey;
+use crate::owned::TypeFilter;
 use crate::read::block::BlockBuffer;
 use crate::read::input::PinnedInput;
 use crate::read::pipeline::pair::{self, LocatedBlock, OrderedBlocks, RangeRead};
@@ -43,7 +44,7 @@ pub(crate) struct StreamingBlocks<'a> {
     /// offset in this input.
     source: Option<std::sync::Arc<std::path::Path>>,
     stashed: Option<Arc<LocatedBlock>>,
-    /// Lookahead handed back by the node planner before a serial suffix.
+    /// Lookahead handed back by the range planner before a serial suffix.
     replay: VecDeque<Arc<LocatedBlock>>,
     deferred: Option<crate::Error>,
     replay_cut: Option<u64>,
@@ -63,7 +64,7 @@ impl StreamingBlocks<'_> {
         new: &PinnedInput,
         direct_io: bool,
         jobs: usize,
-        node_ranges: bool,
+        range_kinds: TypeFilter,
         host: &crate::host::Entered<'_>,
         consume: impl for<'feed> FnOnce(
             &mut StreamingBlocks<'feed>,
@@ -78,7 +79,7 @@ impl StreamingBlocks<'_> {
         };
         let readers = [open(old)?, open(new)?];
         let [old_source, new_source] = readers.each_ref().map(|reader| reader.source().cloned());
-        pair::run(readers, jobs, node_ranges, host, |[old, new]| {
+        pair::run(readers, jobs, range_kinds, host, |[old, new]| {
             let make = |reader, source| StreamingBlocks {
                 reader,
                 source,
@@ -109,36 +110,44 @@ impl StreamingBlocks<'_> {
         Ok(next)
     }
 
-    /// Speculative node reads have no externally visible effects. Put any
+    /// Speculative range reads have no externally visible effects. Put any
     /// refusal back at its block position for the serial merge to encounter.
-    pub(crate) fn plan_node_block(&mut self) -> NodeRead {
+    pub(crate) fn plan_block(&mut self, kind: ElementKind) -> PlannedBlock {
         loop {
-            match self.reader.next_for_range() {
-                Ok(RangeRead::Block(block)) if block.block.element_kinds().is_empty() => {}
-                Ok(RangeRead::Block(block))
-                    if block.block.element_kinds().single() == Some(ElementKind::Node) =>
-                {
-                    return NodeRead::Block(block);
-                }
-                Ok(RangeRead::Block(block)) if block.block.element_kinds().single().is_some() => {
-                    self.stashed = Some(block);
-                    return NodeRead::End;
-                }
-                Ok(RangeRead::Block(block)) => {
-                    self.replay.push_back(block);
-                    return NodeRead::Serial;
-                }
-                Ok(RangeRead::End) => return NodeRead::End,
-                Ok(RangeRead::Warning) => return NodeRead::Serial,
+            // The preceding phase may already have pulled this phase's
+            // first block. Process it before asking the reader for more.
+            let read = match self.stashed.take() {
+                Some(block) => Ok(RangeRead::Block(block)),
+                None => self.reader.next_for_range(),
+            };
+            let block = match read {
+                Ok(RangeRead::Block(block)) => block,
+                Ok(RangeRead::End) => return PlannedBlock::End,
+                Ok(RangeRead::Warning) => return PlannedBlock::Serial,
                 Err(err) => {
                     self.deferred = Some(err);
-                    return NodeRead::Serial;
+                    return PlannedBlock::Serial;
+                }
+            };
+            let kinds = block.block.element_kinds();
+            if kinds.is_empty() {
+                continue;
+            }
+            match kinds.single() {
+                Some(found) if found == kind => return PlannedBlock::Block(block),
+                Some(found) if found > kind => {
+                    self.stashed = Some(block);
+                    return PlannedBlock::End;
+                }
+                _ => {
+                    self.replay.push_back(block);
+                    return PlannedBlock::Serial;
                 }
             }
         }
     }
 
-    pub(crate) fn replay_nodes(
+    pub(crate) fn replay_range(
         &mut self,
         mut blocks: VecDeque<Arc<LocatedBlock>>,
         cut: Option<u64>,
@@ -265,7 +274,7 @@ impl StreamingBlocks<'_> {
     }
 }
 
-pub(crate) enum NodeRead {
+pub(crate) enum PlannedBlock {
     Block(Arc<LocatedBlock>),
     End,
     Serial,

@@ -3,7 +3,7 @@
 //! Requires both inputs to declare `Sort.Type_then_ID`. Indexed inputs are
 //! compared by the block-pair merge over work units streamed from both
 //! inputs (`units`), at every `-j`. Inputs without indexdata use ordered
-//! decode read-ahead, with selected nodes compared in validated ranges
+//! decode read-ahead, with selected kinds compared in validated ranges
 //! when more than one worker is available. Memory is bounded by the
 //! units and decoded blocks in flight.
 //!
@@ -918,8 +918,12 @@ fn diff_element_stream<W: Write>(
             "DIFF_PHASE_REL_END",
         ),
     ];
-    let parallel_nodes = jobs > 1 && filter.nodes;
-    let (decode, compare) = if parallel_nodes {
+    let range_kinds = if jobs > 1 {
+        *filter
+    } else {
+        TypeFilter::none()
+    };
+    let (decode, compare) = if range_kinds != TypeFilter::none() {
         ranges::worker_split(jobs)
     } else {
         (jobs, 0)
@@ -929,15 +933,21 @@ fn diff_element_stream<W: Write>(
         new,
         direct_io,
         decode,
-        parallel_nodes,
+        range_kinds,
         host,
         |old_src, new_src| {
             for (kind, enabled, start, end) in phases {
                 if enabled {
                     host.invocation.marker(start);
-                    if kind != ElementKind::Node
-                        || !parallel_nodes
-                        || diff_node_ranges(old_src, new_src, compare, &mut sink, &host.invocation)?
+                    if compare == 0
+                        || diff_ranges(
+                            old_src,
+                            new_src,
+                            kind,
+                            compare,
+                            &mut sink,
+                            &host.invocation,
+                        )?
                     {
                         stream_merge_phase(old_src, new_src, kind, &mut sink)?;
                     }
@@ -955,7 +965,7 @@ fn diff_element_stream<W: Write>(
 /// order and with the same arguments as the serial merge. Common rows
 /// without output only add to the counts. Verbose modifications refer
 /// back to offsets in the unit's accepted blocks.
-enum NodeTextAction {
+enum RangeTextAction {
     Equal(i64, Option<i32>),
     OldOnly(i64, Option<i32>),
     NewOnly(i64, Option<i32>),
@@ -963,44 +973,44 @@ enum NodeTextAction {
     VerboseModified([usize; 2]),
 }
 
-struct NodeText {
-    range: ranges::NodeRange,
-    actions: Vec<NodeTextAction>,
+struct RangeText {
+    range: ranges::KeyRange,
+    actions: Vec<RangeTextAction>,
     counts: DiffStats,
     result: Result<()>,
 }
 
-impl<W: Write> crate::ordered_pool::StreamConsumer<(), NodeText> for DiffSink<'_, W> {
+impl<W: Write> crate::ordered_pool::StreamConsumer<(), RangeText> for DiffSink<'_, W> {
     fn item(&mut self, _: usize, (): ()) -> Result<()> {
         Ok(())
     }
 
-    fn finish_task(&mut self, _: usize, unit: NodeText) -> Result<()> {
+    fn finish_task(&mut self, _: usize, unit: RangeText) -> Result<()> {
         let mut rows = [unit.range.elements(0), unit.range.elements(1)];
         let mut next = [0; 2];
         let compact = |id, version| ChangeElement::Compact { id, version };
         for action in unit.actions {
             let action = match action {
-                NodeTextAction::Equal(id, version) => {
+                RangeTextAction::Equal(id, version) => {
                     BlockMergeAction::ElementEqual { id, version }
                 }
-                NodeTextAction::OldOnly(id, version) => {
+                RangeTextAction::OldOnly(id, version) => {
                     BlockMergeAction::ElementOldOnly(compact(id, version))
                 }
-                NodeTextAction::NewOnly(id, version) => {
+                RangeTextAction::NewOnly(id, version) => {
                     BlockMergeAction::ElementNewOnly(compact(id, version))
                 }
-                NodeTextAction::Modified(id, old, new) => BlockMergeAction::ElementModified {
+                RangeTextAction::Modified(id, old, new) => BlockMergeAction::ElementModified {
                     old: compact(id, old),
                     new: compact(id, new),
                 },
-                NodeTextAction::VerboseModified(at) => {
+                RangeTextAction::VerboseModified(at) => {
                     let [old, new] = rows.each_mut();
                     let old = old.nth(at[0] - next[0]);
                     let new = new.nth(at[1] - next[1]);
                     next = at.map(|slot| slot + 1);
                     let (Some(old), Some(new)) = (old, new) else {
-                        return Err(crate::Error::internal("diff node action outside its range"));
+                        return Err(crate::Error::internal("diff action outside its range"));
                     };
                     BlockMergeAction::ElementModified {
                         old: ChangeElement::Full(old),
@@ -1008,16 +1018,17 @@ impl<W: Write> crate::ordered_pool::StreamConsumer<(), NodeText> for DiffSink<'_
                     }
                 }
             };
-            self.record(ElementKind::Node, action)?;
+            self.record(unit.range.kind, action)?;
         }
         self.state.stats.add(&unit.counts);
         unit.result
     }
 }
 
-fn diff_node_ranges<'feed, W: Write>(
+fn diff_ranges<'feed, W: Write>(
     old: &mut StreamingBlocks<'feed>,
     new: &mut StreamingBlocks<'feed>,
+    kind: ElementKind,
     workers: usize,
     sink: &mut DiffSink<'_, W>,
     invocation: &crate::host::Recorder,
@@ -1028,9 +1039,10 @@ fn diff_node_ranges<'feed, W: Write>(
     let text = sink.output.is_some();
     ranges::run(
         [old, new],
+        kind,
         workers,
         if text {
-            2 * size_of::<NodeTextAction>()
+            2 * size_of::<RangeTextAction>()
         } else {
             0
         },
@@ -1041,7 +1053,7 @@ fn diff_node_ranges<'feed, W: Write>(
             let mut positions = [0; 2];
             let result = range.compare(equality, details.common_version, |action| {
                 if !text {
-                    return state.record(None::<&mut std::io::Sink>, ElementKind::Node, action);
+                    return state.record(None::<&mut std::io::Sink>, kind, action);
                 }
                 let action = match action {
                     BlockMergeAction::ElementEqual { id, version } => {
@@ -1050,29 +1062,27 @@ fn diff_node_ranges<'feed, W: Write>(
                             state.stats.common += 1;
                             return Ok(());
                         }
-                        NodeTextAction::Equal(id, version)
+                        RangeTextAction::Equal(id, version)
                     }
                     BlockMergeAction::ElementOldOnly(o) => {
                         positions[0] += 1;
-                        NodeTextAction::OldOnly(o.id(), o.version())
+                        RangeTextAction::OldOnly(o.id(), o.version())
                     }
                     BlockMergeAction::ElementNewOnly(n) => {
                         positions[1] += 1;
-                        NodeTextAction::NewOnly(n.id(), n.version())
+                        RangeTextAction::NewOnly(n.id(), n.version())
                     }
                     BlockMergeAction::ElementModified { old, new } => {
                         let at = positions;
                         positions = positions.map(|i| i + 1);
                         if options.verbose {
-                            NodeTextAction::VerboseModified(at)
+                            RangeTextAction::VerboseModified(at)
                         } else {
-                            NodeTextAction::Modified(old.id(), old.version(), new.version())
+                            RangeTextAction::Modified(old.id(), old.version(), new.version())
                         }
                     }
                     _ => {
-                        return Err(crate::Error::internal(
-                            "diff node range emitted a blob action",
-                        ));
+                        return Err(crate::Error::internal("diff range emitted a blob action"));
                     }
                 };
                 actions.push(action);
@@ -1080,7 +1090,7 @@ fn diff_node_ranges<'feed, W: Write>(
             });
             // Writes before an equality error still reach the output, and
             // a failure in that prefix takes precedence over the error.
-            Ok(NodeText {
+            Ok(RangeText {
                 range,
                 actions,
                 counts: state.stats,

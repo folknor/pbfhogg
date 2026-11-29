@@ -1,4 +1,4 @@
-//! Unindexed node comparison over validated, observed key ranges.
+//! Unindexed element comparison over validated, observed key ranges.
 //!
 //! An exclusive cut is at or before the last observed key of each open
 //! input. Every key below it has all its occurrences in the unit, including
@@ -12,33 +12,34 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use crate::Element;
 use crate::content::Equality;
 use crate::error::Result;
 use crate::ordered_pool::{Emitter, StreamConfig, StreamConsumer, run_ordered_streams_from};
 use crate::osc::merge_join::{
-    BlockMergeAction, ChangeElement, NodeRead, StreamingBlocks, compare_elements, element_id,
+    BlockMergeAction, ChangeElement, PlannedBlock, StreamingBlocks, compare_elements, element_id,
 };
 use crate::osm_id::osm_id_ordinal;
 use crate::read::pipeline::pair::LocatedBlock;
 use crate::tunables::{
-    DIFF_NODE_RANGE_CAP_BYTES, DIFF_NODE_RANGE_TARGET_BYTES, DIFF_NODE_RANGE_WINDOW_BYTES,
-    DIFF_OUTPUT_CHUNK_DEPTH, DIFF_STREAM_DECODE_WORKERS, DIFF_UNIT_WINDOW_SLACK,
+    DIFF_OUTPUT_CHUNK_DEPTH, DIFF_RANGE_CAP_BYTES, DIFF_RANGE_TARGET_BYTES,
+    DIFF_RANGE_WINDOW_BYTES, DIFF_STREAM_DECODE_WORKERS, DIFF_UNIT_WINDOW_SLACK,
 };
+use crate::{Element, ElementKind};
 
-/// The node workers share the command's jobs budget with the paired decoders.
+/// The range workers share the command's jobs budget with the paired decoders.
 pub(super) fn worker_split(jobs: usize) -> (usize, usize) {
     let decode = (jobs / 2).clamp(1, DIFF_STREAM_DECODE_WORKERS);
     (decode, jobs - decode)
 }
 
-pub(super) struct NodeRange {
+pub(super) struct KeyRange {
+    pub(super) kind: ElementKind,
     blocks: [Vec<Arc<LocatedBlock>>; 2],
     start: Option<u64>,
     end: Option<u64>,
 }
 
-impl NodeRange {
+impl KeyRange {
     pub(super) fn elements(&self, side: usize) -> impl Iterator<Item = Element<'_>> + '_ {
         self.blocks[side].iter().flat_map(move |b| {
             let (first, last) = bounds(b);
@@ -80,7 +81,7 @@ impl NodeRange {
                     new_head = new.next();
                     action
                 }
-                _ => return Err(crate::Error::internal("node range lost its merge head")),
+                _ => return Err(crate::Error::internal("key range lost its merge head")),
             };
             record(action)?;
         }
@@ -97,7 +98,7 @@ fn key(element: &Element<'_>) -> u64 {
     reason = "the planner only admits blocks with bounds"
 )]
 fn bounds(block: &LocatedBlock) -> (u64, u64) {
-    block.node_bounds.expect("validated node range")
+    block.bounds.expect("validated key range")
 }
 
 #[derive(Default)]
@@ -117,6 +118,7 @@ impl Side {
 }
 
 struct Planner {
+    kind: ElementKind,
     sides: [Side; 2],
     start: Option<u64>,
     bytes: usize,
@@ -126,7 +128,7 @@ struct Planner {
 }
 
 impl Planner {
-    fn next(&mut self, cursors: &mut [&mut StreamingBlocks<'_>; 2]) -> Option<NodeRange> {
+    fn next(&mut self, cursors: &mut [&mut StreamingBlocks<'_>; 2]) -> Option<KeyRange> {
         loop {
             let Some(side) = (0..2)
                 .filter(|&side| !self.sides[side].ended)
@@ -135,7 +137,7 @@ impl Planner {
                 return (self.bytes > 0).then(|| self.cut(None));
             };
             let frontier = self.sides[side].last();
-            if self.bytes >= DIFF_NODE_RANGE_TARGET_BYTES
+            if self.bytes >= DIFF_RANGE_TARGET_BYTES
                 && let Some(end) = frontier
                 && self.start.is_none_or(|start| start < end)
                 && self
@@ -146,21 +148,21 @@ impl Planner {
             {
                 return Some(self.cut(Some(end)));
             }
-            match cursors[side].plan_node_block() {
-                NodeRead::End => self.sides[side].ended = true,
-                NodeRead::Serial => {
+            match cursors[side].plan_block(self.kind) {
+                PlannedBlock::End => self.sides[side].ended = true,
+                PlannedBlock::Serial => {
                     self.serial = true;
                     return None;
                 }
-                NodeRead::Block(block) => {
+                PlannedBlock::Block(block) => {
                     self.bytes = self
                         .bytes
                         .saturating_add(charge(&block, self.per_element_bytes));
                     let ordered = block
-                        .node_bounds
+                        .bounds
                         .is_some_and(|(first, _)| frontier.is_none_or(|last| last <= first));
                     self.sides[side].blocks.push_back(block);
-                    if !ordered || self.bytes > DIFF_NODE_RANGE_CAP_BYTES {
+                    if !ordered || self.bytes > DIFF_RANGE_CAP_BYTES {
                         self.serial = true;
                         return None;
                     }
@@ -169,7 +171,7 @@ impl Planner {
         }
     }
 
-    fn cut(&mut self, end: Option<u64>) -> NodeRange {
+    fn cut(&mut self, end: Option<u64>) -> KeyRange {
         let blocks = self.sides.each_mut().map(|side| {
             let inside = |b: &&Arc<LocatedBlock>| end.is_none_or(|end| bounds(b).0 < end);
             let blocks = side.blocks.iter().take_while(inside).cloned().collect();
@@ -185,7 +187,8 @@ impl Planner {
             blocks
         });
         self.units += 1;
-        NodeRange {
+        KeyRange {
+            kind: self.kind,
             blocks,
             start: std::mem::replace(&mut self.start, end),
             end,
@@ -205,13 +208,15 @@ fn charge(block: &LocatedBlock, per_element_bytes: usize) -> usize {
 /// state across the handoff, including the derive repeat guard.
 pub(super) fn run<T: Send, E: Send>(
     mut cursors: [&mut StreamingBlocks<'_>; 2],
+    kind: ElementKind,
     workers: usize,
     per_element_bytes: usize,
     invocation: &crate::host::Recorder,
-    work: impl Fn(NodeRange, &Emitter<'_, T, E>) -> Result<E> + Sync,
+    work: impl Fn(KeyRange, &Emitter<'_, T, E>) -> Result<E> + Sync,
     consumer: &mut impl StreamConsumer<T, E>,
 ) -> Result<bool> {
     let mut planner = Planner {
+        kind,
         sides: [Side::default(), Side::default()],
         start: None,
         bytes: 0,
@@ -220,7 +225,7 @@ pub(super) fn run<T: Send, E: Send>(
         units: 0,
     };
     let mut source = || Ok(planner.next(&mut cursors));
-    let max_in_flight = DIFF_NODE_RANGE_WINDOW_BYTES / DIFF_NODE_RANGE_CAP_BYTES;
+    let max_in_flight = DIFF_RANGE_WINDOW_BYTES / DIFF_RANGE_CAP_BYTES;
     let window = workers
         .saturating_add(DIFF_UNIT_WINDOW_SLACK)
         .min(max_in_flight);
@@ -238,11 +243,16 @@ pub(super) fn run<T: Send, E: Send>(
         |(), _, range, out| work(range, out),
         consumer,
     );
-    invocation.counter("diff_unindexed_node_units", planner.units);
+    let counter = match kind {
+        ElementKind::Node => "diff_unindexed_node_units",
+        ElementKind::Way => "diff_unindexed_way_units",
+        ElementKind::Relation => "diff_unindexed_relation_units",
+    };
+    invocation.counter(counter, planner.units);
     result?;
     if planner.serial {
         for (cursor, side) in cursors.into_iter().zip(planner.sides) {
-            cursor.replay_nodes(side.blocks, planner.start);
+            cursor.replay_range(side.blocks, planner.start);
         }
     }
     Ok(planner.serial)
@@ -254,7 +264,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use crate::block_builder::{BlockBuilder, HeaderBuilder};
+    use crate::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
     use crate::host::{Host, Invocation, Parallelism};
     use crate::output::{Output, Overwrite};
     use crate::scratch::RunScratch;
@@ -264,15 +274,27 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct UnitCount(AtomicI64);
+    struct UnitCount([AtomicI64; 3]);
+
+    const KINDS: [ElementKind; 3] = [ElementKind::Node, ElementKind::Way, ElementKind::Relation];
+
+    impl UnitCount {
+        fn take(&self, kind: ElementKind) -> i64 {
+            self.0[usize::from(kind.ordinal())].swap(0, Ordering::Relaxed)
+        }
+    }
 
     impl crate::debug::InstrumentSink for UnitCount {
         fn marker(&self, _: &str) {}
 
         fn counter(&self, name: &str, value: i64) {
-            if name == "diff_unindexed_node_units" {
-                self.0.store(value, Ordering::Relaxed);
-            }
+            let kind = match name {
+                "diff_unindexed_node_units" => ElementKind::Node,
+                "diff_unindexed_way_units" => ElementKind::Way,
+                "diff_unindexed_relation_units" => ElementKind::Relation,
+                _ => return,
+            };
+            self.0[usize::from(kind.ordinal())].store(value, Ordering::Relaxed);
         }
     }
 
@@ -283,7 +305,9 @@ mod tests {
         (host, units)
     }
 
+    #[derive(Clone, Copy)]
     struct FixtureBlock<'a> {
+        kind: ElementKind,
         rows: &'a [(i64, i32)],
         padding: usize,
         lat_offset: u64,
@@ -291,8 +315,9 @@ mod tests {
 
     fn padded(rows: &[(i64, i32)]) -> FixtureBlock<'_> {
         FixtureBlock {
+            kind: ElementKind::Node,
             rows,
-            padding: DIFF_NODE_RANGE_TARGET_BYTES / 2,
+            padding: DIFF_RANGE_TARGET_BYTES / 2,
             lat_offset: 0,
         }
     }
@@ -305,8 +330,29 @@ mod tests {
             .unwrap();
         let mut builder = BlockBuilder::new();
         for block in blocks {
-            for &(id, lat) in block.rows {
-                builder.add_node(id, lat, 0, [("source", "range & units")], None);
+            for &(id, value) in block.rows {
+                let tags = [("source", "range & units")];
+                match block.kind {
+                    ElementKind::Node => builder.add_node(id, value, 0, tags, None),
+                    ElementKind::Way => {
+                        builder.add_way(id, tags, &[1, i64::from(value), 2], None);
+                    }
+                    ElementKind::Relation => builder.add_relation(
+                        id,
+                        tags,
+                        &[
+                            MemberData {
+                                id: crate::MemberId::Way(i64::from(value)),
+                                role: "outer & edge",
+                            },
+                            MemberData {
+                                id: crate::MemberId::Node(1),
+                                role: "",
+                            },
+                        ],
+                        None,
+                    ),
+                }
             }
             let mut bytes = builder.take_owned().unwrap().unwrap().bytes;
             if block.padding != 0 {
@@ -325,12 +371,13 @@ mod tests {
         new: &Path,
         host: &Host,
         jobs: NonZeroUsize,
+        type_filter: Option<crate::owned::TypeFilter>,
     ) -> (Vec<u8>, Result<super::super::DiffStats>) {
         let mut text = Vec::new();
         let options = DiffOptions {
             suppress_common: false,
             verbose: true,
-            type_filter: None,
+            type_filter,
             parallelism: Parallelism::Fixed(jobs),
             locations: false,
         };
@@ -371,30 +418,51 @@ mod tests {
         let new = dir.path().join("new.pbf");
         write_fixture(
             &old,
-            &[
+            &every_kind([
                 padded(&[(-1, 0), (-3, 0), (1, 0), (4, 40), (4, 41), (5, 50)]),
                 padded(&[(5, 51), (6, 0), (10, 0)]),
                 padded(&[(12, 0), (14, 0)]),
-            ],
+            ]),
         );
         write_fixture(
             &new,
-            &[
+            &every_kind([
                 padded(&[(-1, 0), (-2, 0), (-3, 0), (1, 10), (3, 0), (4, 40)]),
                 padded(&[(4, 41), (5, 50), (5, 51), (7, 0), (8, 0)]),
                 padded(&[(10, 10), (12, 0), (15, 0)]),
-            ],
+            ]),
         );
         let (host, units) = fixture_host();
         let many = NonZeroUsize::new(4).unwrap();
-        let (serial, stats) = test_diff(&old, &new, &host, NonZeroUsize::MIN);
-        let (parallel, parallel_stats) = test_diff(&old, &new, &host, many);
-        assert_eq!(parallel, serial);
-        let (mut left, mut right) = (Vec::new(), Vec::new());
-        stats.unwrap().write_summary(&mut left).unwrap();
-        parallel_stats.unwrap().write_summary(&mut right).unwrap();
-        assert_eq!(left, right);
-        assert!(units.0.swap(0, Ordering::Relaxed) > 1);
+        for filter in [
+            None,
+            Some(crate::owned::TypeFilter {
+                nodes: false,
+                ways: true,
+                relations: true,
+            }),
+            Some(crate::owned::TypeFilter {
+                nodes: false,
+                ways: false,
+                relations: true,
+            }),
+        ] {
+            let (serial, stats) = test_diff(&old, &new, &host, NonZeroUsize::MIN, filter);
+            let (parallel, parallel_stats) = test_diff(&old, &new, &host, many, filter);
+            assert_eq!(parallel, serial);
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            stats.unwrap().write_summary(&mut left).unwrap();
+            parallel_stats.unwrap().write_summary(&mut right).unwrap();
+            assert_eq!(left, right);
+            for kind in KINDS {
+                let count = units.take(kind);
+                if crate::owned::TypeFilter::or_all(filter).admits(kind) {
+                    assert!(count > 1, "{kind}: {count} ranges");
+                } else {
+                    assert_eq!(count, 0, "{kind}");
+                }
+            }
+        }
         for suffix in ["osc", "osc.gz"] {
             let serial = dir.path().join(format!("serial.{suffix}"));
             let parallel = dir.path().join(format!("parallel.{suffix}"));
@@ -402,8 +470,17 @@ mod tests {
                 test_derive(&old, &new, &serial, &host, NonZeroUsize::MIN).unwrap(),
                 test_derive(&old, &new, &parallel, &host, many).unwrap(),
             );
-            assert!(units.0.swap(0, Ordering::Relaxed) > 1);
+            for kind in KINDS {
+                assert!(units.take(kind) > 1, "{kind}");
+            }
         }
+    }
+
+    fn every_kind<'a>(blocks: [FixtureBlock<'a>; 3]) -> Vec<FixtureBlock<'a>> {
+        KINDS
+            .into_iter()
+            .flat_map(|kind| blocks.map(|block| FixtureBlock { kind, ..block }))
+            .collect()
     }
 
     #[test]
@@ -428,6 +505,7 @@ mod tests {
                 &[
                     padded(&[(-1, 0), (2, 0), (2, 0)]),
                     FixtureBlock {
+                        kind: ElementKind::Node,
                         rows: &[(next_id, 0)],
                         padding: 0,
                         lat_offset: bad_offset,
@@ -446,15 +524,64 @@ mod tests {
             assert!(parallel.contains(expected), "{parallel}");
             assert!(!out.exists());
 
-            let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN);
-            let (parallel, right) = test_diff(&old, &new, &host, many);
+            let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN, None);
+            let (parallel, right) = test_diff(&old, &new, &host, many, None);
             assert_eq!(serial, parallel, "text prefix");
             match (left, right) {
                 (Ok(_), Ok(_)) => assert_eq!((bad_offset, backwards), (0, false)),
                 (Err(left), Err(right)) => assert_eq!(left.to_string(), right.to_string()),
                 (left, right) => panic!("different text verdicts: {left:?}, {right:?}"),
             }
-            assert!(units.0.swap(0, Ordering::Relaxed) >= 1);
+            assert!(units.take(ElementKind::Node) >= 1);
+        }
+    }
+
+    #[test]
+    fn a_backwards_kind_after_a_range_takes_precedence_over_changed_duplicates() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let old = dir.path().join("old.pbf");
+        let new = dir.path().join("new.pbf");
+        let (host, units) = fixture_host();
+        let many = NonZeroUsize::new(4).unwrap();
+        for kind in [ElementKind::Way, ElementKind::Relation] {
+            write_fixture(
+                &old,
+                &[
+                    FixtureBlock {
+                        kind,
+                        ..padded(&[(-1, 0), (2, 0), (2, 0)])
+                    },
+                    FixtureBlock {
+                        padding: 0,
+                        ..padded(&[(3, 0)])
+                    },
+                ],
+            );
+            write_fixture(
+                &new,
+                &[FixtureBlock {
+                    kind,
+                    ..padded(&[(-1, 0), (2, 0), (2, 10), (3, 0)])
+                }],
+            );
+            let out = dir.path().join("refused.osc");
+            let describe = |err: crate::Error| err.to_string();
+            let serial = test_derive(&old, &new, &out, &host, NonZeroUsize::MIN).map_err(describe);
+            let parallel = test_derive(&old, &new, &out, &host, many).map_err(describe);
+            let expected = format!("found a node block during the {kind} phase");
+            assert_eq!(serial, parallel);
+            assert!(parallel.unwrap_err().contains(&expected));
+            assert!(!out.exists());
+            assert!(units.take(kind) > 0, "{kind}");
+
+            let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN, None);
+            let (parallel, right) = test_diff(&old, &new, &host, many, None);
+            assert_eq!(serial, parallel);
+            assert_eq!(
+                left.unwrap_err().to_string(),
+                right.unwrap_err().to_string(),
+            );
+            assert!(units.take(kind) > 0, "{kind}");
         }
     }
 
@@ -465,17 +592,16 @@ mod tests {
         let new = dir.path().join("new.pbf");
         let mut blocks = vec![padded(&[(1, 0), (2, 0)])];
         blocks.extend(
-            (0..DIFF_NODE_RANGE_CAP_BYTES / (DIFF_NODE_RANGE_TARGET_BYTES / 2))
-                .map(|_| padded(&[(2, 0)])),
+            (0..DIFF_RANGE_CAP_BYTES / (DIFF_RANGE_TARGET_BYTES / 2)).map(|_| padded(&[(2, 0)])),
         );
         blocks.push(padded(&[(4, 0)]));
         write_fixture(&old, &blocks);
         write_fixture(&new, &[padded(&[(1, 0), (2, 0), (3, 0), (4, 0)])]);
         let (host, units) = fixture_host();
-        let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN);
-        let (parallel, right) = test_diff(&old, &new, &host, NonZeroUsize::new(4).unwrap());
+        let (serial, left) = test_diff(&old, &new, &host, NonZeroUsize::MIN, None);
+        let (parallel, right) = test_diff(&old, &new, &host, NonZeroUsize::new(4).unwrap(), None);
         assert_eq!(left.unwrap().deleted, right.unwrap().deleted);
         assert_eq!(serial, parallel);
-        assert_eq!(units.0.load(Ordering::Relaxed), 1);
+        assert_eq!(units.take(ElementKind::Node), 1);
     }
 }

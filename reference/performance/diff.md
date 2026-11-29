@@ -120,7 +120,7 @@ byte-equal fast-path that skips decode for unchanged blobs; two
 independent snapshots (e.g. Geofabrik planets weeks apart) have no
 byte-level overlap and require reading and validating both payload streams. Indexed
 inputs run the streaming work-unit engine. Inputs without indexdata use
-ordered decode read-ahead and can compare nodes in validated key ranges.
+ordered decode read-ahead and can compare elements in validated key ranges.
 
 The script benches split the two input shapes: `diff-pair` feeds two
 independent PBFs, `diff-applied` applies an OSC to the base first so the
@@ -128,6 +128,65 @@ fast-path engages. Cells recorded before the script benches name the
 former typed commands, `brokkr diff-snapshots` and `brokkr diff`.
 
 ## Current baselines
+
+### Validated way and relation ranges for unindexed diff and derive (bygg, 2026-11-29, against `9c85d526`)
+
+The HEAD text sidecar (`ceab6848`, child 2) puts 20.385 s of its
+24.950 s wall in the way phase. It averaged 2.2 cores with four
+voluntary context switches. Paired decode was keeping the single merge fed.
+
+The trial extends the validated ranges to ways and relations using the
+existing 16 MiB per-range cap. [Diff pipeline](../pipeline.md#diff--derive-changes).
+
+On raw Germany snapshots `base` and `20260420`, each script ran
+A/B/A/B with default workers and one iteration per cell. A used
+`--commit HEAD` at `9c85d526`. B used the working tree on that commit.
+The text script makes both inputs cold. The OSC script leaves cache
+state as found.
+
+```sh
+brokkr bench --iterations 1 diff-unindexed --dataset germany --old base \
+  --old_variant raw --new 20260420 --new_variant raw
+brokkr bench --iterations 1 diff-pair --dataset germany --from base \
+  --to 20260420 --variant raw --to-variant raw --format osc
+```
+
+| Form | Cell | Run | Child wall | Node span | Way span | Way cores | Relation span | Peak anon |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Text | A1 | `ceab6848` | 24.950 s | 3.897 s | 20.385 s | 2.2 | 0.634 s | 117,176 KiB |
+| Text | B1 | `bebada26` | 7.394 s | 3.878 s | 3.369 s | 17.2 | 0.111 s | 146,300 KiB |
+| Text | A2 | `77a58302` | 25.054 s | 3.923 s | 20.463 s | 2.2 | 0.633 s | 118,472 KiB |
+| Text | B2 | `b66d79ce` | 7.407 s | 3.850 s | 3.382 s | 17.1 | 0.111 s | 156,016 KiB |
+| Plain OSC | A1 | `4347a585` | 30.898 s | 4.974 s | 24.117 s | 2.1 | 0.985 s | 222,120 KiB |
+| Plain OSC | B1 | `fb9ac90d` | 9.686 s | 5.010 s | 3.571 s | 17.3 | 0.280 s | 305,272 KiB |
+| Plain OSC | A2 | `d7a281d4` | 30.277 s | 4.971 s | 23.508 s | 2.1 | 0.974 s | 224,224 KiB |
+| Plain OSC | B2 | `2f508db2` | 9.672 s | 5.008 s | 3.581 s | 16.9 | 0.265 s | 327,460 KiB |
+
+Kept. Text wall fell 70.4% in both pairs. Plain OSC wall fell 68.7%
+and 68.1%, with the median down 68.4%. The way phase accounts for most
+of the gain. Node wall stayed within 2% and sampled way reads differed
+by less than 4% in each pair. OSC assembly stayed at about 0.68 s. The
+largest working-tree anonymous memory peak, about 320 MiB, occurred
+in the OSC relation phase. Each text B cell issued 5,968 way and 222
+relation ranges. Each OSC B cell issued 2,731 way and 208 relation ranges.
+
+Every cell reported 7,952,543 differences (3,918,841 creates, 3,460,983
+modifies, 572,719 deletes). The text runs also agreed on 495,644,074
+common elements. Every text output was 150,641,304 bytes and every plain
+OSC output was 1,949,482,408 bytes.
+
+`brokkr check` passed with 18,346 test executions across six test
+sweeps. The range fixtures compare serial and parallel verbose text,
+plain OSC and gzip OSC bytes, exercise filtered phases and signed
+duplicate IDs across block boundaries, and check refusal precedence
+and the byte-cap fallback.
+
+Denmark indexed verification, including inputs stripped of indexdata,
+passed for text in `1795952993-294-060102a3d528909c` and OSC in
+`1795953060-209-42127c2b2454711e`. Both used the verifier's
+`--pbfhogg` override with the Brokkr-built benchmark artifact
+`5de00f358a8eb905bef74fed50283069` to preserve the executable through
+the verifier's copy step.
 
 ### Validated node ranges for unindexed diff and derive (bygg, 2026-11-29, against `ec7b6018`)
 
@@ -137,7 +196,8 @@ on the open inputs, keeping any block that crosses the cut. The cut ID and all
 its occurrences belong to the following unit. The ordered pool drains
 text actions through the caller's writer and XML writes into the
 existing three plain OSC fragments. The final assembly still determines
-the gzip member boundaries. Ways and relations use the element stream.
+the gzip member boundaries. At that revision, ways and relations used
+the element stream.
 
 Each range charges retained decoded block capacity and, for text, its
 worst-case action storage. There is a 16 MiB cap per unit and a 512 MiB

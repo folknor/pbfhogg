@@ -9,6 +9,7 @@ use super::{BlobReader, BlobType, Decoder, EmitOnDrop, PipelineMetrics, Primitiv
 use crate::blob::{Blob, BlobSite, ByteOffset, warn_unrecognised_indexdata};
 use crate::error::{Error, Result};
 use crate::host::{Diagnostics, Entered, Recorder};
+use crate::owned::TypeFilter;
 use crate::read::frame::IndexWarning;
 use crate::read::reader::{ByteBudget, Charge};
 use crate::reorder_buffer::ReorderBuffer;
@@ -23,7 +24,7 @@ pub(crate) struct LocatedBlock {
     pub(crate) block: PrimitiveBlock,
     pub(crate) index: Option<u64>,
     pub(crate) offset: Option<ByteOffset>,
-    pub(crate) node_bounds: Option<(u64, u64)>,
+    pub(crate) bounds: Option<(u64, u64)>,
     pub(crate) capacity: usize,
 }
 
@@ -74,7 +75,7 @@ impl<'a> OrderedBlocks<'a> {
         }
     }
 
-    /// Read ahead for node ranges, leaving a warning at the cursor frontier
+    /// Read ahead for key ranges, leaving a warning at the cursor frontier
     /// for the serial merge to deliver when it actually needs this side.
     pub(crate) fn next_for_range(&mut self) -> Result<RangeRead> {
         self.invocation.check()?;
@@ -130,19 +131,19 @@ impl Drop for OrderedBlocks<'_> {
 pub(crate) fn run<R: Read + Send, T>(
     readers: [BlobReader<R>; 2],
     jobs: usize,
-    node_ranges: bool,
+    range_kinds: TypeFilter,
     host: &Entered<'_>,
     consume: impl FnOnce([OrderedBlocks<'_>; 2]) -> Result<T>,
 ) -> Result<T> {
     let budgets = [(); 2].map(|()| ByteBudget::new(DIFF_STREAM_DECODE_BYTES));
-    run_with_budgets(readers, &budgets, jobs, node_ranges, host, consume)
+    run_with_budgets(readers, &budgets, jobs, range_kinds, host, consume)
 }
 
 fn run_with_budgets<R: Read + Send, T>(
     readers: [BlobReader<R>; 2],
     budgets: &[ByteBudget; 2],
     jobs: usize,
-    node_ranges: bool,
+    range_kinds: TypeFilter,
     host: &Entered<'_>,
     consume: impl FnOnce([OrderedBlocks<'_>; 2]) -> Result<T>,
 ) -> Result<T> {
@@ -153,7 +154,7 @@ fn run_with_budgets<R: Read + Send, T>(
     let decode = DecodeState {
         metrics,
         scratch_pool: &AtomicU64::new(0),
-        node_ranges,
+        range_kinds,
     };
     let pool = crate::joined_pool::JoinedPool::build(
         "paired decode pool",
@@ -285,7 +286,7 @@ fn reservation(blob: &Blob) -> u64 {
 struct DecodeState<'a> {
     metrics: &'a PipelineMetrics,
     scratch_pool: &'a AtomicU64,
-    node_ranges: bool,
+    range_kinds: TypeFilter,
 }
 
 impl DecodeState<'_> {
@@ -302,20 +303,18 @@ impl DecodeState<'_> {
             scratch_pool: self.scratch_pool,
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (block, capacity) = if self.node_ranges {
-                decoder.buffer(|buffer| buffer.block_with_capacity())?
+            let (block, capacity, bounds) = if self.range_kinds == TypeFilter::none() {
+                (decoder.block()?, 0, None)
             } else {
-                (decoder.block()?, 0)
+                let (block, capacity) = decoder.buffer(|buffer| buffer.block_with_capacity())?;
+                let bounds = block.ordered_bounds(self.range_kinds);
+                (block, capacity, bounds)
             };
-            let node_bounds = self
-                .node_ranges
-                .then(|| block.ordered_node_bounds())
-                .flatten();
             Ok(LocatedBlock {
                 block,
                 index: blob.blob_index(),
                 offset: blob.offset(),
-                node_bounds,
+                bounds,
                 capacity,
             })
         }));
@@ -389,25 +388,32 @@ mod tests {
         let readers = [input(&blobs), input(&[(9, 0), (10, 0)])];
         let host = crate::host::Host::for_tests();
         let host = host.enter().unwrap();
-        run_with_budgets(readers, &budgets, 1, false, &host, |[mut old, mut new]| {
-            assert_eq!(old.budget.bytes_while_parked(1), large);
-            assert_eq!(
-                new.budget.bytes_while_parked(1),
-                small,
-                "oversize head admitted"
-            );
-            assert_eq!(first_id(&new.next_block()?.unwrap()), 9);
-            assert_eq!(first_id(&new.next_block()?.unwrap()), 10);
-            assert!(new.next_block()?.is_none());
-            assert_eq!(old.budget.bytes_while_parked(1), large, "old still full");
-            for (ordinal, &(id, _)) in (1u64..).zip(&blobs) {
-                let decoded = old.next_block()?.unwrap();
-                assert_eq!(first_id(&decoded), id);
-                assert_eq!(decoded.index, Some(ordinal));
-            }
-            assert!(old.next_block()?.is_none());
-            Ok(())
-        })
+        run_with_budgets(
+            readers,
+            &budgets,
+            1,
+            TypeFilter::none(),
+            &host,
+            |[mut old, mut new]| {
+                assert_eq!(old.budget.bytes_while_parked(1), large);
+                assert_eq!(
+                    new.budget.bytes_while_parked(1),
+                    small,
+                    "oversize head admitted"
+                );
+                assert_eq!(first_id(&new.next_block()?.unwrap()), 9);
+                assert_eq!(first_id(&new.next_block()?.unwrap()), 10);
+                assert!(new.next_block()?.is_none());
+                assert_eq!(old.budget.bytes_while_parked(1), large, "old still full");
+                for (ordinal, &(id, _)) in (1u64..).zip(&blobs) {
+                    let decoded = old.next_block()?.unwrap();
+                    assert_eq!(first_id(&decoded), id);
+                    assert_eq!(decoded.index, Some(ordinal));
+                }
+                assert!(old.next_block()?.is_none());
+                Ok(())
+            },
+        )
         .unwrap();
     }
 
@@ -423,7 +429,7 @@ mod tests {
         let decode = DecodeState {
             metrics: &host.invocation.metrics().pipeline,
             scratch_pool: &scratch_pool,
-            node_ranges: false,
+            range_kinds: TypeFilter::none(),
         };
         let mut input = input(&[(-2, 0), (1, 0)]);
         let first = input.next().unwrap().unwrap();

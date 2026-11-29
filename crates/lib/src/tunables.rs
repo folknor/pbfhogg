@@ -1045,17 +1045,17 @@ pub(crate) const DIFF_STREAM_DECODE_BYTES: u64 = 64 << 20;
 /// limit can lower the worker count further.
 pub(crate) const DIFF_STREAM_DECODE_WORKERS: usize = 8;
 
-/// Aim for several decoded node blocks per range to amortize ordered handoff.
-pub(crate) const DIFF_NODE_RANGE_TARGET_BYTES: usize = 4 << 20;
+/// Aim for several decoded blocks per range to amortize ordered handoff.
+pub(crate) const DIFF_RANGE_TARGET_BYTES: usize = 4 << 20;
 
 /// Hard per-range byte limit, including any output actions held until drain.
 /// Charge carried blocks to every range that holds them. An uncuttable range
 /// or oversized block resumes on the element stream.
-pub(crate) const DIFF_NODE_RANGE_CAP_BYTES: usize = 16 << 20;
+pub(crate) const DIFF_RANGE_CAP_BYTES: usize = 16 << 20;
 
-/// Bound issued node ranges even when the worker budget is large. The
+/// Bound issued key ranges even when the worker budget is large. The
 /// planner and the two paired read-ahead lanes have their own limits.
-pub(crate) const DIFF_NODE_RANGE_WINDOW_BYTES: usize = 512 << 20;
+pub(crate) const DIFF_RANGE_WINDOW_BYTES: usize = 512 << 20;
 
 /// Frames issued beyond one per worker by `read::frame_pool` (`check
 /// --index`, `cat --reindex`): the walk runs at most `workers +

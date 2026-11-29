@@ -589,6 +589,73 @@ migration and price the displaced warm keys on repeated cross-dataset
 traces before replacing recency. Wall-clock decay alone was sensitive to
 the half-life and to the duration of checks unrelated to retention.
 
+## Field-policy projection on warm Denmark (bygg, 2026-11-29, against `29bf38f4`)
+
+The `field-policies` check compares each one-field edit under FULL,
+NO_LOCATIONS, CONTENT and the policy chosen from the two headers. Reduced
+decodes are on its critical path: the next comparison waits for the prior
+one to finish, and the FULL comparison has already decoded both operands.
+The registered bench times the whole verifier child, using cached slice
+inputs and the same indexed Denmark input in both arms.
+
+```sh
+verifier_head=$(brokkr build --commit HEAD pbfhogg-verify)
+verifier_worktree=$(brokkr build pbfhogg-verify)
+policy_pbf=/home/folk/Programs/pbfhogg/.brokkr/artifacts/c67c796799acf320a3551fff976ce91d/pbfhogg
+brokkr bench --dry-run field-policies --dataset denmark --verifier "$verifier_head" --pbfhogg "$policy_pbf"
+brokkr bench --iterations 1 --commit HEAD field-policies --dataset denmark --verifier "$verifier_head" --pbfhogg "$policy_pbf"
+brokkr bench --iterations 1 field-policies --dataset denmark --verifier "$verifier_worktree" --pbfhogg "$policy_pbf"
+```
+
+Run the last two commands twice in A/B order. Brokkr pins the actual
+verifier as an external program. Standalone verifier builds avoid the
+host's pbfhogg I/O features, which a direct bench target would inherit.
+The check receives the same pbfhogg artifact for its executable
+binding in each cell. Its controls run osmium and the verifier itself.
+
+| Pair / arm | Brokkr run | Verifier run | Child wall | Osmium cats | Projections |
+|---|---|---|---:|---:|---:|
+| 1 A | `f291fa72` | `1795938133-1613-5c196b309660b304` | 270 ms | 77 | 0 |
+| 1 B | `b4b67c8e` | `1795938359-73-81238c82233482b2` | 213 ms | 55 | 30, 3 ms |
+| 2 A | `46ffb92f` | `1795938369-88-0f0ef4daaeef1bb8` | 263 ms | 77 | 0 |
+| 2 B | `efe946ac` | `1795938374-73-a515192252edbec2` | 209 ms | 55 | 30, 3 ms |
+
+All four cells passed. The four slice-building reference calls hit cache.
+The second pair measured 172 to 128 ms in osmium cat, 60 merges per arm,
+and 36 to 35 ms in cached getid. B replaces 30 literal launches with
+projections, then spends eight literal launches on the independent oracle.
+Measured child wall fell 21.1% and 20.5%. Keep projection for the
+field-policies merge when every missing operand already has a successful
+FULL decode. Keep the literal launch group on other verifier paths.
+
+Both projections matched the exact literal bytes for the real located
+slice and a small OPL fixture covering escaped separators, sparse metadata,
+mixed way locations, missing node coordinates, deletion, repetition and
+disorder. FULL refused an invalid inline longitude that the two reduced
+writers could omit successfully. On this libosmium, a bare `n0` input
+reference with no location renders as `n0xy` under FULL. The reader
+rejects that rendered token as an invalid location when it is fed back
+to FULL. The initial candidate cell `437b077b` caught that fixture
+mistake. The setup cell `24b87fa6` failed at build when the script tried
+to target `pbfhogg-verify` directly with inherited I/O features.
+
+The dry run and `brokkr check` passed (18,310 tests). Denmark
+`field-policies` passed on the full matrix and the new literal oracle
+(`1795938575-90-962c8725616435b9`). Cold `cat` on the located variant
+passed all three kinds and spent 5.1 s in the kind-view walk that uses
+the shared way-location helper (`1795938597-78-99c4b791681e3373`).
+
+```sh
+brokkr run --with pbfhogg --with-features linux-direct-io,linux-io-uring pbfhogg-verify -- field-policies --dataset denmark --variant indexed --verbose
+brokkr run pbfhogg-verify -- cat --dataset denmark --variant altw-keep-untagged --fresh-reference --pbfhogg /home/folk/Programs/pbfhogg/.brokkr/artifacts/bd85b8bfb9f103976b3aefe18bb4a69e/pbfhogg
+```
+
+The first cat invocation used the companion executable from `--with`.
+The verifier's executable snapshot could not start that launcher peer
+because the adjacent brokkr plan was missing
+(`1795938589-209-acaed133b63fb6ca`). The passing retry used the
+absolute pbfhogg artifact explicitly.
+
 ## Field-policies comparison reuse (bygg, 2026-11-28, against `fe9a7199`)
 
 **Declined.** Warm wall time stayed within noise, so the code is shelved in

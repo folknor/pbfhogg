@@ -1015,12 +1015,13 @@ What remains:
   whole group settles).
 - Across runs, the cache retains decoding summaries. Reusing record bytes
   across invocations would require a separate storage policy.
-- One decoding per policy. A file compared under two policies decodes
-  twice. A general projection from FULL to NO_LOCATIONS or CONTENT needs
-  a control that exercises the projected path and a consumer with duplicate
-  decodes on its critical path. The located extract listing trial on bygg
+- The field-policies verifier reuses its retained FULL decoding for
+  NO_LOCATIONS and CONTENT, proven byte-exact against literal osmium.
+  Keep the literal group for other consumers until a redundant decode
+  costs wall time there. The located extract listing trial on bygg
   against `b866c948` removed two decodes with wall within noise.
-  [Located extract measurements](../reference/performance/verifier.md#located-present-members).
+  [Field-policy projection](../reference/performance/verifier.md#field-policy-projection-on-warm-denmark-bygg-2026-11-29-against-29bf38f4),
+  [located extract](../reference/performance/verifier.md#located-present-members).
 - The budget bounds retained idle bytes, not scratch headroom for the decode
   in flight or for producers. On indexed Germany, multi-extract now removes
   completed sequential decodings at last use. On bygg against `b866c948`

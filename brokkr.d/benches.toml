@@ -362,6 +362,21 @@ params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO or -FOO
 
 # -- compare
 
+[bench.field-policies]
+script_file = "../benches/compare/field-policies.lua"
+description = "Measure the verifier's field-policy controls on a small real slice"
+version = 1
+date = 2026-11-29
+changelog = [
+  { version = 1, date = 2026-11-29, note = "Measure the field-policies verifier as one child; reuse its normal reference cache" },
+]
+profile = "release"
+params.dataset = { from = "datasets", default = "denmark", help = "denmark or germany" }
+params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
+params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
+params.pbfhogg = { free = true, required = true, help = "absolute pbfhogg artifact path from brokkr build pbfhogg or brokkr run --with pbfhogg" }
+params.verifier = { free = true, required = true, help = "absolute verifier artifact path from brokkr build pbfhogg-verify" }
+
 [bench.vs-osmium]
 script_file = "../benches/compare/vs-osmium.lua"
 description = "One row of the guide's CLI command table, pbfhogg or osmium, inputs cold"

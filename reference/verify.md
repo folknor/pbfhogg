@@ -56,9 +56,14 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
   merge, a judged walk's drain), under any policy, since every policy
   writes the kind and ID alike. The store keeps the record bytes of each
   policy separately. A call pins its retained operands before it makes any
-  missing one, and makes its missing ones together, as one launch group (see
-  Processes): one decode per distinct source and policy, a pin per operand,
-  every operand path watched and its stamp rechecked once the group settles.
+  missing one. The field-policies merge can project a missing reduced
+  decoding from a successful retained FULL file for the same source.
+  It projects only when every missing operand qualifies, then watches
+  and rechecks those operands like a literal group. A different record
+  layout sends the whole group through the literal path. That path
+  makes missing decodings together as one launch group (see Processes),
+  one decode per distinct source and policy, with a pin per operand.
+  Literal decodings supply the persistent summary keys.
   Idle decodings are evicted least recently used down to
   `DECODING_BUDGET` (`crates/verify/src/tunables.rs`) after each use, one
   larger than the budget first, and before each group of new decodes down
@@ -526,8 +531,13 @@ a new probe, once its launch group settled; a decoding whose key did not
 hold publishes no summary. Publication revalidates every watched input
 first. A malformed or mismatched summary file is a miss and is removed.
 Field-policies reruns the comparison controls on every invocation to
-observe the current merge reading each claimed field. Reference cache
-hits can supply its expensive slice acquisition artifacts.
+observe the current merge reading each claimed field. It also compares
+FULL projected to NO_LOCATIONS and CONTENT with independently specified
+literal osmium writes, byte for byte. The witnesses cover a real located
+slice, escaped text, absent fields, repeated and disordered records,
+and a defined inline coordinate that FULL refuses while the reduced
+writers succeed. Reference cache hits can supply its expensive slice
+acquisition artifacts.
 
 A strict comparison (`compare`, `compare_judged`; the harness's element
 equality and judged order walks, diff's comparison and the element-diff

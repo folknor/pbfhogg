@@ -180,8 +180,9 @@ impl Entry {
 /// source's stamp holds, plus each source's order and counts once some
 /// decoding of it was read whole for its keys. Every policy writes the
 /// object key (kind and ID) the same, so a scan read under one policy
-/// answers order and counts under any; record bytes are never projected
-/// across policies. Retention is bounded: idle (unpinned) decodings are
+/// answers order and counts under any. The field-policies check can reuse a
+/// FULL decoding for a narrower merge after proving the projection against
+/// literal osmium output. Retention is bounded: idle (unpinned) decodings are
 /// evicted least recently used down to `tunables::DECODING_BUDGET` bytes
 /// after every release, and before every new decode down to the budget less
 /// that decode's estimate (all idle ones when the estimate alone exceeds
@@ -545,6 +546,8 @@ fn by_summaries(
     Ok(Some(merged))
 }
 
+type PendingDecode<'a> = (Source, Policy, Operand<'a>, Vec<usize>);
+
 /// Decode every operand of `sides` whose slot is still empty, as one launch
 /// group: the osmium decodes run together, so a comparison's decode wall is
 /// its slowest operand's, not their sum. Operands of one source and policy
@@ -558,11 +561,12 @@ fn acquire_missing(
     harness: &mut Harness,
     sides: &[(Operand<'_>, Policy)],
     slots: &mut [Option<PathBuf>],
+    project: bool,
 ) -> Result<(), Error> {
     // Each unique missing (source, policy), with the slots it fills. One
     // source is one file, written by one producer, so its operands share
     // the origin the first of them names.
-    let mut plan: Vec<(Source, Policy, Operand<'_>, Vec<usize>)> = Vec::new();
+    let mut plan: Vec<PendingDecode<'_>> = Vec::new();
     // Each missing operand's own planned source. The watch comes first, so
     // a replacement between it and the stat makes the next revalidation
     // fail rather than bless the new file.
@@ -596,6 +600,9 @@ fn acquire_missing(
         .run
         .decodings
         .trim(crate::tunables::DECODING_BUDGET.saturating_sub(estimate))?;
+    if project && project_missing(harness, &plan, slots)? {
+        return validate_planned(harness, sides, planned);
+    }
     // Each decode's persistent key, planned before the launch under one
     // identity observation; it is kept below only if the same observation,
     // made again once the group settled, still gives it.
@@ -638,37 +645,120 @@ fn acquire_missing(
                 pbf.display()
             )));
         }
-        let bytes = std::fs::metadata(opl)?.len();
-        harness.run.decodings.tick += 1;
-        let tick = harness.run.decodings.tick;
-        harness.run.decodings.entries.push(Entry {
+        pin_decoding(
+            &mut harness.run.decodings,
             source,
             policy,
-            path: opl.clone(),
-            bytes,
-            pins: u32::try_from(fills.len()).map_err(|e| Error::tool(e.to_string()))?,
-            used: tick,
-            kept: false,
-            key: None,
-        });
-        for i in fills {
-            slots[i] = Some(opl.clone());
-        }
+            opl,
+            fills,
+            slots,
+        )?;
     }
     let opls: Vec<&Path> = runs.iter().map(|(_, _, opl)| opl.as_path()).collect();
     seal_keys(harness, planned_keys, &key_runs, &opls)?;
+    validate_planned(harness, sides, planned)
+}
+
+fn pin_decoding(
+    store: &mut Decodings,
+    source: Source,
+    policy: Policy,
+    path: &Path,
+    fills: Vec<usize>,
+    slots: &mut [Option<PathBuf>],
+) -> Result<(), Error> {
+    let bytes = std::fs::metadata(path)?.len();
+    let pins = u32::try_from(fills.len()).map_err(|e| Error::tool(e.to_string()))?;
+    store.tick += 1;
+    store.entries.push(Entry {
+        source,
+        policy,
+        path: path.to_path_buf(),
+        bytes,
+        pins,
+        used: store.tick,
+        kept: false,
+        key: None,
+    });
+    for i in fills {
+        slots[i] = Some(path.to_path_buf());
+    }
+    Ok(())
+}
+
+fn validate_planned(
+    harness: &Harness,
+    sides: &[(Operand<'_>, Policy)],
+    planned: Vec<(usize, Source)>,
+) -> Result<(), Error> {
     // Aliases: every operand, not only the one osmium read, must still be
     // the source its slot's decoding was planned from.
     for (i, source) in planned {
         let pbf = sides[i].0.0;
         if Source::of(pbf)? != source {
             return Err(Error::Environment(format!(
-                "{} changed while osmium decoded it",
+                "{} changed while acquiring its OPL decoding",
                 pbf.display()
             )));
         }
     }
     harness.run.revalidate()
+}
+
+/// Project only when every missing operand has a retained FULL decoding.
+/// A mixed group keeps its concurrent literal launches. No projected file
+/// is installed until all its siblings are ready, so an unsupported record
+/// can fall back to the entire literal group in the original order.
+fn project_missing(
+    harness: &mut Harness,
+    plan: &[PendingDecode<'_>],
+    slots: &mut [Option<PathBuf>],
+) -> Result<bool, Error> {
+    let full: Option<Vec<_>> = plan
+        .iter()
+        .map(|(source, policy, _, _)| {
+            (!policy.locations).then_some(())?;
+            harness
+                .run
+                .decodings
+                .entries
+                .iter()
+                .find(|entry| entry.source == *source && entry.policy == Policy::FULL)
+                .map(|entry| entry.path.clone())
+        })
+        .collect();
+    let Some(full) = full else {
+        return Ok(false);
+    };
+    harness.run.revalidate()?;
+    let dir = harness.run.dir.join("decodings");
+    let mut paths = Vec::with_capacity(full.len());
+    for (input, (_, policy, _, _)) in full.iter().zip(plan) {
+        harness.checkpoint()?;
+        harness.run.decodings.made += 1;
+        let path = dir.join(format!("{}.opl", harness.run.decodings.made));
+        let ok = harness.timed("opl policy projection", || {
+            project_full(input, &path, *policy)
+        })?;
+        paths.push(path);
+        if !ok {
+            for path in paths {
+                std::fs::remove_file(path)?;
+            }
+            return Ok(false);
+        }
+    }
+    for ((source, policy, _, fills), path) in plan.iter().zip(paths) {
+        pin_decoding(
+            &mut harness.run.decodings,
+            source.clone(),
+            *policy,
+            &path,
+            fills.clone(),
+            slots,
+        )?;
+    }
+    Ok(true)
 }
 
 /// Run `work` over pinned decodings of `sides` (each a file and its
@@ -684,6 +774,15 @@ pub(super) fn with_decodings<T>(
     sides: &[(Operand<'_>, Policy)],
     work: impl FnOnce(&mut Harness, &[PathBuf]) -> Result<(T, bool), Error>,
 ) -> Result<T, Error> {
+    with_decoding_mode(harness, sides, false, work)
+}
+
+fn with_decoding_mode<T>(
+    harness: &mut Harness,
+    sides: &[(Operand<'_>, Policy)],
+    project: bool,
+    work: impl FnOnce(&mut Harness, &[PathBuf]) -> Result<(T, bool), Error>,
+) -> Result<T, Error> {
     let mut slots: Vec<Option<PathBuf>> = vec![None; sides.len()];
     let mut outcome = Ok(None);
     for (((pbf, _), policy), slot) in sides.iter().zip(&mut slots) {
@@ -696,7 +795,7 @@ pub(super) fn with_decodings<T>(
         }
     }
     if outcome.is_ok()
-        && let Err(e) = acquire_missing(harness, sides, &mut slots)
+        && let Err(e) = acquire_missing(harness, sides, &mut slots, project)
     {
         outcome = Err(e);
     }
@@ -772,7 +871,18 @@ pub(crate) fn compare_merged(
     policy: Policy,
     each: impl FnMut(Group),
 ) -> Result<Merged, Error> {
-    walk(harness, first, second, listing, policy, true, each, |_| {})
+    walk_keyed(
+        harness,
+        first,
+        second,
+        listing,
+        policy,
+        true,
+        each,
+        |_| {},
+        None,
+        true,
+    )
 }
 
 /// [`compare`] for streams in any order: the merge walk advances the side
@@ -833,6 +943,7 @@ pub(crate) fn compare_paired(
         each,
         paired,
         Some(&mut keys),
+        false,
     )?;
     Ok((merged, keys))
 }
@@ -999,7 +1110,7 @@ fn walk(
     paired: impl FnMut(Pair<'_>),
 ) -> Result<Merged, Error> {
     walk_keyed(
-        harness, first, second, listing, policy, strict, each, paired, None,
+        harness, first, second, listing, policy, strict, each, paired, None, false,
     )
 }
 
@@ -1015,11 +1126,12 @@ fn walk_keyed(
     each: impl FnMut(Group),
     paired: impl FnMut(Pair<'_>),
     keys: Option<&mut [Option<Key>; 2]>,
+    project: bool,
 ) -> Result<Merged, Error> {
     let sides = [(first, policy), (second, policy)];
     // The listing holds every differing record from both sides, so a
     // completed merge keeps no decoding beside it, even when they differ.
-    with_decodings(harness, &sides, |harness, held| {
+    with_decoding_mode(harness, &sides, project, |harness, held| {
         let (a, b) = (&held[0], &held[1]);
         let (merged, summaries) =
             harness.timed(MERGE_STEP, || merge(a, b, listing, strict, each, paired))?;
@@ -1779,6 +1891,81 @@ pub(crate) fn parse_key(line: &[u8]) -> Result<(usize, i64), &'static str> {
     Ok((kind, id))
 }
 
+/// Project an osmium FULL decoding in its original record order. The
+/// output always carries the original object, tags, node positions and
+/// members, byte for byte. Only the metadata prefix and inline way-node
+/// position suffixes can be dropped. An unfamiliar layout refuses the
+/// projection so its caller can request another literal decoding.
+pub(crate) fn project_full(input: &Path, output: &Path, target: Policy) -> Result<bool, Error> {
+    let mut stream = Stream::open(input)?;
+    let mut writer = BufWriter::new(File::create(output)?);
+    let mut projected = Vec::new();
+    while let Some((kind, _)) = stream.read_record()? {
+        if !project_full_line(kind, stream.line(), target, &mut projected) {
+            return Ok(false);
+        }
+        writer.write_all(&projected)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(true)
+}
+
+fn project_full_line(kind: usize, line: &[u8], target: Policy, out: &mut Vec<u8>) -> bool {
+    let mut fields = line.splitn(8, |&b| b == b' ');
+    let Some(object) = fields.next() else {
+        return false;
+    };
+    for letter in b"vdctiu" {
+        if fields.next().and_then(|field| field.first()) != Some(letter) {
+            return false;
+        }
+    }
+    let Some(content) = fields.next().filter(|tail| tail.starts_with(b"T")) else {
+        return false;
+    };
+    out.clear();
+    let prefix = if target.metadata {
+        &line[..line.len() - content.len()]
+    } else {
+        out.extend_from_slice(object);
+        b" "
+    };
+    out.extend_from_slice(prefix);
+    if kind == 1 && !target.locations {
+        append_way_without_locations(content, out)
+    } else {
+        out.extend_from_slice(content);
+        true
+    }
+}
+
+/// Append a way's OPL fields with inline node coordinates dropped. OPL
+/// always places the node list last. Within it, each FULL item has either
+/// `x<LON>y<LAT>` or the bare `xy` emitted for an undefined location.
+pub(super) fn append_way_without_locations(line: &[u8], out: &mut Vec<u8>) -> bool {
+    let Some(start) = memchr::memrchr(b' ', line) else {
+        return false;
+    };
+    let Some(refs) = line[start + 1..].strip_prefix(b"N") else {
+        return false;
+    };
+    out.extend_from_slice(&line[..start + 2]);
+    if refs.is_empty() {
+        return true;
+    }
+    for (i, node) in refs.split(|&b| b == b',').enumerate() {
+        let Some(x) = memchr::memchr(b'x', node) else {
+            return false;
+        };
+        if i != 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&node[..x]);
+    }
+    true
+}
+
 /// Merge two OPL files (see the module documentation), writing each
 /// differing identity's lines to `listing` and handing every paired
 /// identity to `paired`; `strict` holds each stream to strict order.
@@ -2009,6 +2196,46 @@ fn pair_streams<A: std::io::Read, B: std::io::Read>(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::unwrap_in_result)]
     use super::*;
+
+    #[test]
+    fn policy_projection_preserves_sequence_and_strict_failure() {
+        let scratch = pbfhogg_test_scratch::scratch();
+        let input = scratch.path().join("full.opl");
+        let output = scratch.path().join("content.opl");
+        std::fs::write(
+            &input,
+            b"w2 v2 dD c0 t i0 u Tname=n1x2y3 Nn0xy,n-2x1y2\n\
+              n1 v0 dV c0 t i0 u T x y\n\
+              n1 v1 dV c0 t i0 u T x0 y0\n",
+        )
+        .unwrap();
+        assert!(project_full(&input, &output, Policy::CONTENT).unwrap());
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            b"w2 Tname=n1x2y3 Nn0,n-2\nn1 T x y\nn1 T x0 y0\n"
+        );
+        for path in [&input, &output] {
+            let mut stream = Stream::open(path).unwrap();
+            assert_eq!(stream.next().unwrap(), Some((1, 2)));
+            crate::test_support::refused(stream.next(), "line 2: an object at or below");
+        }
+    }
+
+    #[test]
+    fn policy_projection_requires_full_fields_and_complete_records() {
+        let scratch = pbfhogg_test_scratch::scratch();
+        let input = scratch.path().join("full.opl");
+        let output = scratch.path().join("reduced.opl");
+        std::fs::write(&input, b"w2 v0 dV c0 t i0 q T Nn1xy\n").unwrap();
+        assert!(!project_full(&input, &output, Policy::CONTENT).unwrap());
+        std::fs::write(&input, b"w2 v0 dV c0 t i0 u T Nn1\n").unwrap();
+        assert!(!project_full(&input, &output, Policy::NO_LOCATIONS).unwrap());
+        std::fs::write(&input, b"w2 v0 dV c0 t i0 u T Nn1xy").unwrap();
+        crate::test_support::refused(
+            project_full(&input, &output, Policy::CONTENT),
+            "no terminating newline",
+        );
+    }
 
     fn run(a: &str, b: &str) -> Result<(Merged, Vec<Group>, String), Error> {
         walk_test(a, b, true)

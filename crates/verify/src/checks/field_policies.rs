@@ -34,6 +34,12 @@
 //! and between them, in both orders, NO_LOCATIONS and CONTENT must report
 //! identical.
 //!
+//! A separate oracle checks that projecting FULL records yields the exact
+//! bytes of each literal reduced-policy decode, on the real slice and on
+//! a witness with sparse metadata, escaped text and unordered identities.
+//! A bad inline location witnesses why a successful FULL decode is a
+//! prerequisite for projection.
+//!
 //! Visibility is not a control: libosmium writes the visible flag only to a
 //! history file, so a non-history PBF cannot carry a change to it (which is
 //! why a policy without metadata is sound only for non-history files of
@@ -579,17 +585,7 @@ fn write_lines(path: &Path, lines: &[String]) -> Result<(), Error> {
 /// or a FULL that lost a field would drop that field's controls with it.
 /// Every record must carry every field of its kind.
 fn literal_decode(harness: &mut Harness, pbf: &Path, opl: &Path) -> Result<Vec<String>, Error> {
-    let captured = harness.reference(
-        &ToolRun::osmium("field-policies-opl.1")
-            .arg("cat")
-            .input(pbf, Origin::Other)
-            .args(&["-f", "opl,locations_on_ways=true", "-o"])
-            .output(opl)
-            .arg("--overwrite")
-            .uncached(),
-        &opl.with_extension("stdout"),
-    )?;
-    harness.require_success(&captured, "osmium cat to OPL")?;
+    literal_cat(harness, pbf, opl, "opl,locations_on_ways=true")?;
     let lines = read_lines(opl)?;
     for line in &lines {
         parse(line).map_err(|why| {
@@ -601,6 +597,92 @@ fn literal_decode(harness: &mut Harness, pbf: &Path, opl: &Path) -> Result<Vec<S
         })?;
     }
     Ok(lines)
+}
+
+fn literal_cat(harness: &mut Harness, input: &Path, opl: &Path, format: &str) -> Result<(), Error> {
+    let captured = harness.reference(
+        &ToolRun::osmium("field-policies-opl.1")
+            .arg("cat")
+            .input(input, Origin::Other)
+            .args(&["-f", format, "-o"])
+            .output(opl)
+            .arg("--overwrite")
+            .uncached(),
+        &opl.with_extension("stdout"),
+    )?;
+    harness.require_success(&captured, "osmium cat to OPL")
+}
+
+// The format strings belong to the oracle, independently of Policy::format.
+const REDUCED: [(Policy, &str, &str); 2] = [
+    (Policy::NO_LOCATIONS, "no-locations", "opl"),
+    (Policy::CONTENT, "content", "opl,add_metadata=false"),
+];
+
+fn projection_oracle(harness: &mut Harness, input: &Path, full: &Path) -> Result<(), Error> {
+    for (policy, name, format) in REDUCED {
+        let literal = full.with_extension(format!("literal-{name}.opl"));
+        let projected = full.with_extension(format!("projected-{name}.opl"));
+        literal_cat(harness, input, &literal, format)?;
+        if !opl_compare::project_full(full, &projected, policy)?
+            || std::fs::read(&literal)? != std::fs::read(&projected)?
+        {
+            return Err(Error::tool(format!(
+                "FULL projection of {} under {name} differs from literal osmium: {} and {}",
+                input.display(),
+                projected.display(),
+                literal.display()
+            )));
+        }
+        harness.msg(&format!(
+            "  FULL projection of {} under {name}: matches literal osmium PASS",
+            input.display()
+        ));
+    }
+    Ok(())
+}
+
+fn projection_edge_cases(harness: &mut Harness, outdir: &Path) -> Result<(), Error> {
+    let source = outdir.join("projection-source.opl");
+    // Signed and zero refs, mixed defined and undefined coordinates, an
+    // empty list, an absent node position, defaulted metadata, a deletion,
+    // repeated and out-of-order IDs, and escaped OPL separators in text.
+    std::fs::write(
+        &source,
+        b"w2 v3 dD u%20%%25%%2c%%3d%%40% Tname=n1x2y3 Nn-1x12.5y-55,n0,n2x0y0\n\
+          n-1 Tname=%20%%25%%2c%%3d%%40%\n\
+          n-1 v2 x-180 y90\n\
+          w0 N\n\
+          r0 Tname=@ Mn-1@%40%%2c%%20%,w2@\n",
+    )?;
+    let full = outdir.join("projection-full.opl");
+    literal_decode(harness, &source, &full)?;
+    projection_oracle(harness, &source, &full)?;
+
+    // Input parsing accepts a defined inline coordinate outside WGS84.
+    // The located writer checks its range; the two reduced writers omit it.
+    let invalid = outdir.join("projection-bad-location.opl");
+    std::fs::write(&invalid, b"w1 Nn1x181y0\n")?;
+    let rejected = outdir.join("projection-bad-full.opl");
+    match literal_cat(harness, &invalid, &rejected, "opl,locations_on_ways=true") {
+        Err(Error::Tool(why)) if why.to_ascii_lowercase().contains("invalid location") => {}
+        Err(error) => return Err(error),
+        Ok(()) => {
+            return Err(Error::tool(
+                "osmium FULL accepted an invalid inline location",
+            ));
+        }
+    }
+    for (_, name, format) in REDUCED {
+        literal_cat(
+            harness,
+            &invalid,
+            &outdir.join(format!("projection-bad-{name}.opl")),
+            format,
+        )?;
+    }
+    harness.msg("  invalid inline coordinate: FULL fails and both reduced decodes pass");
+    Ok(())
 }
 
 /// [`literal_decode`] of `pbf`, the OPL removed once read.
@@ -1079,6 +1161,8 @@ fn controls(harness: &mut Harness, pbf: &Path) -> Result<Option<String>, Error> 
     let slice_opl = outdir.join("slice.opl");
     let base_opl = literal_decode(harness, &slice, &slice_opl)?;
     harness.msg(&format!("  slice: {} records", base_opl.len()));
+    projection_oracle(harness, &slice, &slice_opl)?;
+    projection_edge_cases(harness, &outdir)?;
     let base = outdir.join("base.osm.pbf");
     write_pbf(harness, &slice_opl, &base, true)?;
     let undeclared = outdir.join("undeclared.osm.pbf");

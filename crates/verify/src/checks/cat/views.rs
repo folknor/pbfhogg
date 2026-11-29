@@ -192,7 +192,10 @@ fn write_views(opl: &Path, outdir: &Path, policy: Policy) -> Result<(Observation
         if kind == 1
             && let Some(sink) = &mut unlocated
         {
-            without_locations(line, &mut projected)?;
+            projected.clear();
+            if !opl_compare::append_way_without_locations(line, &mut projected) {
+                return Err(Error::tool("OPL way has an invalid located node list"));
+            }
             sink.push(key, &projected, preserved)?;
         }
     }
@@ -205,36 +208,6 @@ fn write_views(opl: &Path, outdir: &Path, policy: Policy) -> Result<(Observation
         kinds: [nodes.finish(0)?, way, relations.finish(2)?],
     };
     Ok((observed, stream.summary()))
-}
-
-/// OPL places the way's `N` field last, with comma-separated references.
-/// With locations enabled each reference is `n<ID>x<LON>y<LAT>` (or
-/// `n<ID>xy`); with them disabled it is just `n<ID>`. Other fields have
-/// identical encodings, including tags whose content looks like a ref.
-fn without_locations(line: &[u8], projected: &mut Vec<u8>) -> Result<(), Error> {
-    let start = line
-        .iter()
-        .rposition(|&b| b == b' ')
-        .ok_or_else(|| Error::tool("OPL way has no node list"))?
-        + 1;
-    let refs = line[start..]
-        .strip_prefix(b"N")
-        .ok_or_else(|| Error::tool("OPL way has no final N field"))?;
-    projected.clear();
-    projected.extend_from_slice(&line[..=start]);
-    if !refs.is_empty() {
-        for (i, node) in refs.split(|&b| b == b',').enumerate() {
-            let x = node
-                .iter()
-                .position(|&b| b == b'x')
-                .ok_or_else(|| Error::tool("OPL way reference has no coordinate fields"))?;
-            if i != 0 {
-                projected.push(b',');
-            }
-            projected.extend_from_slice(&node[..x]);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

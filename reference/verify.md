@@ -842,6 +842,14 @@ strict order excludes repeated IDs. With it, outputs must be strictly
 ordered and a reference sort claim requires pbfhogg's claim. Getparents
 refuses negative IDs and negative references osmium could fold.
 
+For each getparents request, osmium runs add-self on the reference input
+and then runs the same plain request on that result. Plain parents form
+a subset of the add-self result because each object qualifies by its own
+refs or members. The way add-self result supplies the first way ref for
+the node request. Each plain and add-self pbfhogg output is produced from
+the original input and held to its own reference, order, and header
+checks. [Getparents measurements](performance/verifier.md#getparents-parent-subsets-bygg-2026-11-29-15de0883).
+
 The sort check's strict input scan proves every kind and ID key is unique
 and already in osmium order, so no version or timestamp tiebreaker can
 move a record. The old reference's PBF reader has already reduced

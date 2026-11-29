@@ -1,5 +1,9 @@
 //! Verify: getparents - pbfhogg getparents against osmium getparents, each
 //! request with and without pbfhogg's `--add-self` (osmium's `-s`).
+//! Osmium scans the full reference input with `-s` for each request. Its
+//! plain mode then selects the parents from that result. Every parent is
+//! present in the superset, and matching still uses only each object's
+//! own refs or members. Both pbfhogg commands read the original input.
 //!
 //! Both tools select the same objects: a way that references a requested
 //! node, a relation with a requested member of any kind, and with add-self
@@ -157,7 +161,7 @@ fn run_mode(
     harness: &mut Harness,
     outdir: &Path,
     pbf: &Path,
-    order: &InputOrder,
+    reference_input: &Path,
     request: &Request,
     add_self: bool,
     direct_io: bool,
@@ -201,7 +205,7 @@ fn run_mode(
     let theirs = outdir.join(format!("osmium-{stem}.osm.pbf"));
     let mut run = ToolRun::osmium("getparents.1")
         .arg("getparents")
-        .input(&order.reference_input, Origin::Other);
+        .input(reference_input, Origin::Other);
     for id in &args {
         run = run.arg(id.as_str());
     }
@@ -358,8 +362,27 @@ pub fn run(harness: &mut Harness, pbf: &Path, direct_io: bool) -> Result<Option<
                        modes: &mut Vec<Mode>,
                        gaps: &mut Vec<String>|
      -> Result<Option<i64>, Error> {
-        let plain = run_mode(harness, &outdir, pbf, &order, request, false, direct_io)?;
-        let with_self = run_mode(harness, &outdir, pbf, &order, request, true, direct_io)?;
+        let with_self = run_mode(
+            harness,
+            &outdir,
+            pbf,
+            &order.reference_input,
+            request,
+            true,
+            direct_io,
+        )?;
+        // Osmium selects direct parents by reading their own references.
+        // Every such parent is already in this request's add-self file,
+        // including requested objects that are themselves parents.
+        let plain = run_mode(
+            harness,
+            &outdir,
+            pbf,
+            &with_self.theirs,
+            request,
+            false,
+            direct_io,
+        )?;
         gaps.extend(missing(request, &plain.shown, &with_self.shown));
         let way_ref = with_self.shown.way_ref;
         modes.push(plain);

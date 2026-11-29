@@ -1285,13 +1285,9 @@ mixed-timestamp condition, exact decompressed parity in default mode.
 
 Kind: rewrite and bounded orchestration for large OSC inputs.
 
-## PERF-081 - Getparents and tags-filter run separate selections
+## PERF-081 - Tags-filter runs separate selections
 
 Reported by: other-codex, other-opus.
-
-Getparents makes separate requests. Its node request depends on the
-selected way, and each request has its own add-self semantics. Sharing
-the scan would need to preserve both dependencies.
 
 Tags-filter scans separately for each expression, including its OSC
 reference cases. A shared scan would need to preserve each expression's

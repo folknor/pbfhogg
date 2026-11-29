@@ -33,7 +33,7 @@ const OBJECTS: [&str; 8] = [
     "n5 T x1 y1",
     "n6 Tname=six x2 y2",
     "n60 T x3 y3",
-    "w7 T Nn5,n6",
+    "w7 T Nn6,n5",
     "w50 T Nn60",
     "r1 T Mn5@,w7@,r2@",
     "r2 T Mr3@",
@@ -158,8 +158,33 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
 fn clean_proof(dir: &Path, name: &str, input: &Path, unsorted: bool, claim: Option<&str>) {
     let expected = unsorted.then_some(crate::verify_input_order::CLAIM_UNSORTED);
     assert_eq!(claim, expected, "{name}");
+    let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+    if !unsorted {
+        let oracle: Vec<_> = calls
+            .lines()
+            .filter(|line| line.starts_with("getparents ") && line.contains(" -o "))
+            .collect();
+        assert_eq!(oracle.len(), 8, "{name}: {calls}");
+        let original = format!("getparents {} ", input.display());
+        let (pairs, _) = oracle.as_chunks::<2>();
+        for (kind, [with_self, plain]) in ["w", "r", "n", "m"].into_iter().zip(pairs) {
+            let with_self = with_self.strip_prefix(&original).unwrap();
+            let (ids, _) = with_self.split_once(" -s ").unwrap();
+            let (_, plain) = plain
+                .split_once(&format!("osmium-getparents-{kind}-add-self.osm.pbf "))
+                .unwrap();
+            assert_eq!(plain.split_once(" -o ").unwrap().0, ids, "{name}: {calls}");
+            if matches!(kind, "n" | "m") {
+                // The first way ref adds n6, outside the extrema and the
+                // first node member of a relation already requested.
+                assert!(
+                    ids.split_whitespace().any(|id| id == "n6"),
+                    "{name}: {calls}"
+                );
+            }
+        }
+    }
     if unsorted {
-        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
         let shown = input.to_str().unwrap();
         assert!(
             calls

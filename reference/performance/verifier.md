@@ -1,5 +1,77 @@
 # pbfhogg-verify
 
+## Getparents parent subsets (bygg, 2026-11-29, `15de0883`)
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- getparents --dataset denmark --variant indexed --fresh-reference --verbose
+brokkr run --with pbfhogg pbfhogg-verify -- getparents --dataset denmark --variant indexed
+```
+
+Cold reference run `1795926761-129-071e12a242930041` passed in 4.8 s.
+Osmium getparents took 2.6 s over eight calls, pbfhogg getparents took
+1.1 s over eight calls, and osmium fileinfo and cat took 688 ms and
+285 ms. The normal-cache run `1795926799-90-ff5c507aa7d8c981` passed in
+325 ms. Pbfhogg getparents took 278 ms and the eight osmium getparents
+cache hits took about 1 ms together. Cold refers to the verifier reference
+cache, with normal kernel page-cache behavior in both runs.
+
+The first ref of the first requested way in osmium's way add-self output
+was node `571329`. The node and mixed requests included it. Each request
+had different kind coverage or witnesses. In probe
+`1795926874-131-f4769a50112d7398` the cold run again took 4.8 s. Outer
+elapsed time around individual launches was:
+
+| Request | Pbfhogg plain | Pbfhogg add-self | Osmium plain | Osmium add-self |
+|---|---:|---:|---:|---:|
+| Way | 116 ms | 119 ms | 199 ms | 290 ms |
+| Relation | 124 ms | 119 ms | 200 ms | 200 ms |
+| Node | 174 ms | 176 ms | 304 ms | 602 ms |
+| Mixed | 174 ms | 180 ms | 308 ms | 597 ms |
+
+The four literal plain scans cost 1.01 s on the full input. Osmium's
+add-self branch adds matching objects and otherwise applies the plain
+predicate against each object's own refs or members. Its result therefore
+contains every plain parent in input order. Running the same plain request
+against this subset retains a requested object that independently qualifies
+as a parent, including a relation or way. The additional read/write uses
+osmium's own PBF encoding, with coordinates requested wherever the original
+input declares them. Both pbfhogg modes still run independently, with their
+own output checks, on the original input. The probe timers were removed.
+
+### Match the cold oracle scans
+
+```sh
+brokkr test -p pbfhogg-verify verifier_getparents_check --sweep all
+brokkr check
+brokkr run --with pbfhogg pbfhogg-verify -- getparents --dataset denmark --variant altw-keep-untagged --fresh-reference
+brokkr run --commit HEAD --with pbfhogg pbfhogg-verify -- getparents --dataset denmark --variant indexed --fresh-reference --verbose
+brokkr run --with pbfhogg pbfhogg-verify -- getparents --dataset denmark --variant indexed --fresh-reference --verbose
+```
+
+`verifier_getparents_check` passed. The fixture witnesses each plain
+oracle selecting from its corresponding add-self PBF and the first
+way ref introducing a new node ID into N and M. `brokkr check` passed
+all sweeps (`1795927066074-2`). The LocationsOnWays input passed all
+comparisons (`1795927159-129-9a414361c900e3e2`, 4.3 s).
+
+The last two commands alternated A/B/A/B. A is HEAD `15de0883`, B is
+its working tree, and both used the same pbfhogg CLI artifact
+`16f25db7f248f030393b3394cb6f5836`.
+
+| Cell | Verify run | Check wall | Osmium getparents | Pbfhogg getparents |
+|---|---|---:|---:|---:|
+| A1 | `1795927201-1501-0adf68c1df0d7643` | 4.7 s | 2.6 s | 1.1 s |
+| B1 | `1795927211-92-457cada6bb9269b2` | 3.5 s | 1.7 s | 850 ms |
+| A2 | `1795927219-124-38dbdcb511600bb6` | 4.7 s | 2.6 s | 1.1 s |
+| B2 | `1795927228-92-f73f20001eab874d` | 3.4 s | 1.7 s | 847 ms |
+
+Kept. Cold wall fell about 26%, with about 0.9 s saved in the osmium
+stage. The pbfhogg stage still made eight calls with the same arguments
+and file. All the modes passed and `571329` still entered both dependent
+requests in each cell. The normal-cache B run `1795927234-90-4812dfeb7551b798`
+passed in 337 ms, with eight cached getparents references. The 325 ms
+normal-cache baseline and this control are single observations.
+
 ## Cross-file frame payload reuse in cold degrade (bygg, 2026-11-29, `60315294`)
 
 ```sh

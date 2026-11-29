@@ -1,5 +1,73 @@
 # Read Pipeline
 
+## Four outstanding direct reads (bygg, 2026-11-30, against `69cd67db`)
+
+A used `--commit HEAD`. B was the uncommitted trial. On sequential regular
+files, four workers each issued an aligned 256 KiB positional read on the
+already-open direct descriptor. The reader took completions in file order
+and passed bytes through the existing frame parser and owned frame buffers.
+Including the current extent, the pool held up to 1.25 MiB of aligned
+input storage per reader. The first extent and recovery from short transfers
+or interruptions used synchronous direct reads. Forward skips kept their
+existing validation.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD index-integrity --dataset germany --variant indexed --direct-io yes
+brokkr bench --iterations 1 index-integrity --dataset germany --variant indexed --direct-io yes
+brokkr bench --iterations 1 --commit HEAD file-info --dataset germany --variant indexed --mode extended --direct-io yes
+brokkr bench --iterations 1 file-info --dataset germany --variant indexed --mode extended --direct-io yes
+```
+
+Before each cell, advise the 4,748,739,680-byte input out with
+`POSIX_FADV_DONTNEED`. For warm cells, read the whole file through buffered
+I/O with `dd if=FILE of=/dev/null bs=8M`. `fincore --bytes` measured zero
+resident bytes for cold cells and full page-rounded residency for warm
+cells, both before and after each call. Each child exited 0. Peak anonymous
+memory is the sidecar's sample for `CHECK_INDEX` or the extended inspect
+command span.
+
+| Order | Workload | Page cache | Arm | Run | Child wall (s) | Peak anon (KiB) |
+|---:|---|---|---|---|---:|---:|
+| 1 | Index integrity | Cold | A | `f2a00f0052ee4d9eabd77b49c626357b` | 1.652 | 40,064 |
+| 2 | Index integrity | Cold | B | `b19b208cf5a34808a9fc81424950e164` | 1.618 | 84,700 |
+| 3 | Index integrity | Warm | A | `95930446978948198632f3e361bd2f6e` | 1.418 | 83,868 |
+| 4 | Index integrity | Warm | B | `b475a93d772c4be5a8ec80c68a4461a0` | 1.697 | 40,396 |
+| 5 | Extended inspect | Cold | A | `38bdcb3d7bd84fffaab2f83278f90afd` | 1.782 | 40,180 |
+| 6 | Extended inspect | Cold | B | `ce8a220b1f544d30a301bc8dcb0050cb` | 1.689 | 40,936 |
+| 7 | Index integrity | Warm | B | `575eb9ad7b8d4f8d8a7b2e8380364c26` | 1.633 | 45,800 |
+| 8 | Index integrity | Warm | A | `1de60c8823ac4ff69fd4aebce6ff4ef0` | 1.447 | 38,564 |
+| 9 | Index integrity | Cold | B | `bd2b5f627d7544b49778daff7f75b0c2` | 1.621 | 84,000 |
+| 10 | Index integrity | Cold | A | `5be05d51f6bb457185c40924cd2046c0` | 1.661 | 40,068 |
+
+Cold index integrity saved 2.1% and 2.5%, and cold extended inspect saved
+5.2%. The cold sidecars measured a peak of eight device requests in flight
+with B against two with A. The first cold `CHECK_INDEX` pair's summed worker
+job and job-lock wait fell from 28.68 to 27.38 thread-seconds. Sampled peak
+anonymous memory roughly doubled in both cold index pairs, well beyond the
+1 MiB added pool capacity.
+
+Warm index integrity took 19.7% and 12.9% longer. Roughly 378 MiB of device
+writes overlapped B in the first pair. The reverse pair sampled zero device
+writes in either arm and still moved `CHECK_INDEX` from 1.444 to 1.631 s.
+Its summed job and job-lock waits rose from 22.79 to 27.83 thread-seconds.
+The two warm baselines were faster than both cold baselines even with
+O_DIRECT. These measurements leave the cause of the warm difference open.
+
+Decline concurrent reads with this pool and restore the single-refill
+reader. The cold gains came with a larger warm regression. The trial still
+copied the full input from aligned storage into frame buffers, leaving that
+cost open for a design that leases payloads.
+
+`brokkr check` passed all seven tier-1 sweeps. The added tests exercised
+refill ordering after short transfers and interruptions, joining with
+outstanding reads, and framing and refusal parity across extent boundaries.
+Indexed Denmark direct and buffered JSON reports matched byte for byte for
+`check --index` (7,396 clean data blobs) and `inspect --extended`. The
+Denmark direct repack and cat verifiers passed in
+`1795994518-143-92176f349d7b0eca` and `1795994542-78-b7d220b694905886`.
+Both used the Brokkr build artifact through the verifier's `--pbfhogg`
+option after the default peer launcher copy lost its plan.
+
 ## Borrowing uncompressed inspect payloads (bygg, 2026-11-29, `08dd2a13`)
 
 ```sh

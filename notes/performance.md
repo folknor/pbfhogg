@@ -77,17 +77,24 @@ Its job and job-lock waits nearly doubled. The direct-refill test,
 The code was restored. [Matched cells](../reference/performance/check.md#1-mib-direct-index-transfers-declined),
 [saved trial](stashed-perf-001-wide-direct-index-transfers.patch).
 
-Defer multiple in-flight leased extents. Start under index integrity
-with regular files, using a small ordered queue of aligned positional
-reads on the same pinned input. Keep the allocation leased until the
-last frame or raw block releases it. Copy a frame that straddles two
-extents in the first slice. A read error stays at its logical frontier,
-and cancellation joins the read workers before releasing the last
-buffers. Test split frames, partial and interrupted transfers, late
-truncation and raw-block leases. Track issue wait, copy bytes and peak
-retained extent bytes in the indexed Germany direct check. Run
-`brokkr check` and compare direct and buffered index reports on indexed
-Denmark. This first leased route touches the reader, frame walker and
+A four-worker 256 KiB direct-read pool on bygg at `69cd67db` saved
+2.1-2.5% on cold indexed Germany index integrity and 5.2% on cold
+extended inspect. Warm index integrity took 12.9% longer in the repeat
+with zero sampled device writes. Standalone read concurrency was declined
+and the reader was restored.
+[Matched cells](../reference/performance/read-pipeline.md#four-outstanding-direct-reads-bygg-2026-11-30-against-69cd67db),
+[saved trial](stashed-perf-001-concurrent-direct-reads.patch).
+
+The compressed-byte copies remain open. Price a leased route under index
+integrity with regular files before adopting a queue depth. Keep each
+extent leased until the last frame or raw block releases it. Copy a frame
+that straddles extents until segmented ownership is supported. Keep read
+errors at the logical frontier and join outstanding I/O before releasing
+its buffers. Test split frames, partial and interrupted transfers, late
+truncation and raw-block leases. Measure both cold and warm indexed
+Germany, tracking issue wait, copied bytes and peak retained extent bytes.
+Run `brokkr check` and compare direct and buffered index reports on
+indexed Denmark. The leased route touches the reader, frame walker and
 worker admission together. See the
 [technical implementation specification](../reference/technical-implementation-spec.md).
 

@@ -378,6 +378,7 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
     let mut write_slots: Vec<WriteSlot> = Vec::new();
     let mut node_positions = Vec::new();
     let mut all_indexed = true;
+    let mut any_indexed = false;
     while let Some(meta) = walker.next_header()? {
         if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
             continue;
@@ -405,6 +406,7 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         // blob whose bbox understates its nodes is skipped by
         // `filter.wants_index` (reference/indexdata-trust.md).
         if let Some(idx) = idx {
+            any_indexed = true;
             if filter.wants_index(idx) {
                 match idx.kind {
                     crate::ElementKind::Node => {
@@ -433,6 +435,9 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
             // into_replicated`, and `multi::try_extract_multi_single_pass`
             // does.
             node_schedule.push(entry);
+            if node_frame_options.is_some() {
+                node_positions.push(write_slots.len());
+            }
             way_schedule.push(entry);
             relation_schedule.push(entry);
             write_slots.push(WriteSlot::Unindexed);
@@ -463,7 +468,10 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         &node_positions,
         region,
         &exact_bbox,
-        node_frame_options.filter(|_| all_indexed),
+        // Fully unindexed input observes every node extent. A mixed file
+        // can still skip indexed blobs by bbox, so leave it on the original
+        // write path.
+        node_frame_options.filter(|_| all_indexed || !any_indexed),
         &mut bbox_node_ids,
         host,
     )?;

@@ -178,7 +178,8 @@ pub(super) enum WriteSpan {
     Nodes(Extent),
     Ways(Extent),
     Relations(Extent),
-    /// An unindexed blob (the `--force` path) may hold any kind: always read.
+    /// An unindexed blob may hold any kind, so keep it on the write schedule.
+    /// An isolated node frame can fill its slot without a reread.
     Unindexed,
 }
 

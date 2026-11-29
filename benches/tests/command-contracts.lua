@@ -143,6 +143,20 @@ for _, case in ipairs(cases) do
     end)
 end
 
+test("region-extract forces only dependency children in the all strategy", function()
+    local args = { "--bbox", "0,0,1,1", "--strategy", "all", "--force-extract", "yes" }
+    local r = invoke("region-extract", args, {
+        { outputs = { ["simple.osm.pbf"] = "a" } },
+        { outputs = { ["complete.osm.pbf"] = "b" } },
+        { outputs = { ["smart.osm.pbf"] = "c" } },
+    })
+    assert(r.outcome == "completed", r.reason)
+    assert(#r.calls == 3)
+    assert(not has(r.calls[1].argv, "--force"))
+    contains(r.calls[2].argv, "--force")
+    contains(r.calls[3].argv, "--force")
+end)
+
 -- Params a bench does not declare are refused by brokkr's binding, before
 -- any child: the benches carry no refusal-only params of their own.
 for _, case in ipairs({
@@ -168,6 +182,8 @@ for _, case in ipairs({
     { "tag-select", { "--omit-referenced", "yes", "--jobs", "2" }, "--omit-referenced refuses" },
     { "tag-select", { "--input-kind", "osc", "--input", "9", "--remove-tags", "yes" }, "OSC input refuses" },
     { "file-info", { "--mode", "metadata", "--jobs", "2" }, "--jobs requires" },
+    { "region-extract", { "--bbox", "0,0,1,1", "--strategy", "simple", "--force-extract", "yes" },
+        "--force-extract yes requires" },
 }) do
     test(case[1] .. " refuses invalid combination " .. case[3], function()
         local r = invoke(case[1], case[2], {})

@@ -579,6 +579,7 @@ description = "Extract one bbox or polygon, or multiple longitude strips and dat
 version = 1
 date = 2026-11-09
 changelog = [
+  { date = 2026-11-29, note = "Forward optional --force-extract for complete and smart on unindexed input; existing workloads unchanged" },
   { date = 2026-11-11, note = "--bbox and --regions checked by typed domains at bind; a leading + or zero is refused, and the bbox needs WGS84 range and strict order; workload unchanged" },
   { date = 2026-11-09, note = "Use shared compression, stop, profiling helpers; workload unchanged" },
   { version = 1, date = 2026-11-09, note = "Ported typed extract and multi-extract: bbox fallback, ordered polygons, all strategies, region counts, snapshots, compression, I/O modes and profiling with marker stops" },
@@ -592,6 +593,7 @@ params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
 params.mode = { choices = ["single", "multi"], default = "single", help = "single: typed extract; multi: typed multi-extract" }
 params.strategy = { choices = ["simple", "complete", "smart", "all"], help = "omitted: all for single, simple for multi; all runs three children sequentially" }
+params.force-extract = { choices = ["yes", "no"], help = "yes: forward --force to complete and smart children for unindexed input" }
 params.bbox = { bbox = true, help = "lon_min,lat_min,lon_max,lat_max, each minimum below its maximum; omitted uses the dataset bbox" }
 params.polygon = { from = "datasets.{dataset}.polygon", many = true, split = false, help = "registered polygon name per flag, in order; single takes one instead of bbox, multi appends them after the strips" }
 params.regions = { integer = "u64", min = 1, help = "positive longitude-strip count for multi, omitted means 5" }

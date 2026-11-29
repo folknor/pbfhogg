@@ -232,9 +232,9 @@ fn frame_multi_nodes(
     Ok(Some(framed))
 }
 
-/// Collect the region's IDs and, on the indexed single-region route, retain
-/// frames for isolated node blobs. Eligibility for final reuse also depends
-/// on completion IDs, which are collected after this phase.
+/// Collect the region's IDs and retain frames for isolated node blobs.
+/// Eligibility for final reuse also depends on completion IDs, which are
+/// collected after this phase.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn classify_nodes(
     input: &InputFile,
@@ -265,6 +265,7 @@ pub(super) fn classify_nodes(
     }
     let budget = options.as_ref().map(|o| Mutex::new(Budget::new(o.limits)));
     let mut frames = RetainedFrames::default();
+    let mut observed = 0;
     let metrics = &host.invocation.metrics().writer;
     parallel_project_phase(
         input,
@@ -280,11 +281,17 @@ pub(super) fn classify_nodes(
             };
             let (hits, extent) = node_hits::<true>(&block, columns, region, bbox)?;
             let frame = extent.and_then(|(lo, hi)| {
-                // The write schedule still trusts the claimed range. Keep
-                // a frame only when the observed extent fits inside it, so
-                // any of its local hits also selects that schedule entry.
-                let claim = write_schedule[positions[seq]].index?;
-                if lo < claim.min_id || hi > claim.max_id {
+                let eligible = match write_schedule[positions[seq]].index {
+                    // Indexed scheduling still uses the claimed range.
+                    // A local hit must select this write slot.
+                    Some(claim) => lo >= claim.min_id && hi <= claim.max_id,
+                    // A retained frame replaces the whole write slot. Mixed
+                    // blobs still contribute their observed node extents.
+                    None => {
+                        !block.has_kind(ElementKind::Way) && !block.has_kind(ElementKind::Relation)
+                    }
+                };
+                if !eligible {
                     return None;
                 }
                 speculate(&buffer, &hits, (lo, hi), options, budget, builder, metrics)
@@ -298,6 +305,7 @@ pub(super) fn classify_nodes(
             if options.is_some() {
                 let pos = positions[seq];
                 extents[pos] = extent;
+                observed += usize::from(extent.is_some());
                 if let Some(frame) = frame {
                     frames.insert(write_schedule[pos].frame_offset, frame);
                 }
@@ -306,6 +314,8 @@ pub(super) fn classify_nodes(
         host,
     )?;
     Ok(options.map(|_| {
+        host.invocation
+            .counter("extract_node_blobs_observed", observed);
         host.invocation
             .counter("extract_node_frames_encoded", frames.len());
         retain_isolated(&extents, write_schedule, &mut frames);
@@ -817,33 +827,35 @@ mod tests {
     #[test]
     fn way_and_smart_completion_inside_hit_blobs_require_rereads() {
         let dir = crate::path_guard::tests::scratch();
-        let input = dir.path().join("input.pbf");
-        fixture(
-            &input,
-            &[
-                &[(1, 0), (2, OUTSIDE)],
-                &[(3, 0), (4, OUTSIDE)],
-                &[(5, 0), (6, OUTSIDE)],
-                &[(7, 0), (8, OUTSIDE)],
-            ],
-            &[&[3, 4], &[6]],
-            &[
-                MemberData {
-                    id: MemberId::Way(10),
-                    role: "outer",
-                },
-                MemberData {
-                    id: MemberId::Node(2),
-                    role: "",
-                },
-                MemberData {
-                    id: MemberId::Way(11),
-                    role: "inner",
-                },
-            ],
-            true,
-        );
-        parity(&input, SMALL, Route::Public, [[4, 4, 3], [4, 4, 1]]);
+        for indexed in [true, false] {
+            let input = dir.path().join(format!("input-{indexed}.pbf"));
+            fixture(
+                &input,
+                &[
+                    &[(1, 0), (2, OUTSIDE)],
+                    &[(3, 0), (4, OUTSIDE)],
+                    &[(5, 0), (6, OUTSIDE)],
+                    &[(7, 0), (8, OUTSIDE)],
+                ],
+                &[&[3, 4], &[6]],
+                &[
+                    MemberData {
+                        id: MemberId::Way(10),
+                        role: "outer",
+                    },
+                    MemberData {
+                        id: MemberId::Node(2),
+                        role: "",
+                    },
+                    MemberData {
+                        id: MemberId::Way(11),
+                        role: "inner",
+                    },
+                ],
+                indexed,
+            );
+            parity(&input, SMALL, Route::Public, [[4, 4, 3], [4, 4, 1]]);
+        }
     }
 
     #[test]
@@ -866,11 +878,54 @@ mod tests {
     }
 
     #[test]
-    fn unindexed_input_uses_the_original_write_pass() {
+    fn unindexed_frames_use_observed_extents_for_spatially_rejected_nodes() {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
-        fixture(&input, &[&[(1, 0)], &[(2, 0)]], &[], &[], false);
-        parity(&input, SMALL, Route::Public, [[0, 0, 0]; 2]);
+        fixture(
+            &input,
+            &[&[(1, 0), (3, 0)], &[(3, OUTSIDE), (4, OUTSIDE)], &[(5, 0)]],
+            &[],
+            &[],
+            false,
+        );
+        parity(&input, SMALL, Route::Public, [[2, 1, 1]; 2]);
+    }
+
+    #[test]
+    fn unindexed_blob_with_nodes_and_a_selected_way_still_decodes() {
+        use crate::read::wire_fixtures::{Group, block, dense, way};
+
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        let mut writer = PbfWriter::new(
+            std::fs::File::create(&input).expect("create input"),
+            Compression::None,
+        );
+        writer
+            .write_header(&HeaderBuilder::new().sorted().build().expect("header"))
+            .expect("write header");
+        let strings = ["", "name", "mixed"];
+        let first = [Group {
+            dense: Some(dense(&[(1, 0, 0)], &[])),
+            ..Group::default()
+        }];
+        let mixed = [
+            Group {
+                dense: Some(dense(&[(2, 0, 0), (3, OUTSIDE.into(), 0)], &[])),
+                ..Group::default()
+            },
+            Group {
+                ways: vec![way(10, &[2, 3], (1, 2))],
+                ..Group::default()
+            },
+        ];
+        for groups in [first.as_slice(), mixed.as_slice()] {
+            writer
+                .write_primitive_block_no_indexdata(&block(&strings, groups))
+                .expect("write unindexed block");
+        }
+        writer.flush().expect("flush fixture");
+        parity(&input, SMALL, Route::Public, [[1, 1, 1]; 2]);
     }
 
     #[test]

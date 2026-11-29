@@ -561,20 +561,22 @@ spans before comparing walls. The patch carries `blob_merge.rs`, `sweep.rs`,
 and the `SORT_RANGE_MIN_RECORDS`, `SORT_RANGE_TARGET_RECORDS` and
 `SORT_RANGE_TARGET_BYTES` tunables.
 
-## PERF-019 - Node-frame reuse beyond indexed bbox plans
+## PERF-019 - Node-frame reuse for remaining extract plans
 
 Reported by: spatial, framing.
 
-Retained frames cover indexed single-region smart and complete-ways and
-multi-region plans of up to 64 bounding boxes. Multi-region reuse admits
-the blob's whole output under shared work and byte budgets and requires
-its isolated extent clear of possible completion IDs across all regions.
-The remaining multi-region shapes are polygon plans, plans over 64
-regions, and reusing a destination's frame when another destination still
-requires a decode. Unindexed reuse requires establishing isolation
-against every observed node extent before retaining a frame. Germany raw
-is registered. The `region-extract` bench still needs a switch to forward
-`--force` for the complete-ways or smart arm. [Indexed
+Sorted single-region smart and complete-ways retain frames on indexed
+and fully unindexed input. The latter observes every node extent and
+retains only isolated node-only blobs clear of completion IDs. [Unindexed
+single-region measurements](../reference/performance/extract.md#retained-node-frames-on-sorted-unindexed-input-bygg-2026-11-29-against-d75a6087).
+
+Indexed multi-region plans of up to 64 bboxes admit the blob's whole
+output under shared work and byte budgets and require its isolated
+extent to be clear of possible completion IDs across all regions.
+Unindexed, polygon and over-64-region plans are still open, along with
+reusing a destination's frame when another destination still requires a
+decode. Partially indexed single-region input still needs an isolation
+proof that covers indexed node blobs skipped by bbox. [Indexed
 multi-region measurements](../reference/performance/multi-extract.md#node-frame-reuse-in-five-indexed-bbox-extracts-bygg-2026-11-28-against-a7296cf0).
 
 ## PERF-020 - Polygon coordinate projection in simple and unsorted extract

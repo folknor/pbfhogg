@@ -7,6 +7,7 @@
 -- child walls individually, since the iteration wall includes all three and
 -- config generation. Each strategy has fresh outputs under the host scratch's
 -- bench-iterations. Hidden config inputs/outputs are declared on the child.
+-- --force-extract yes forwards --force to complete and smart only.
 -- Profiling and marker stops combine; a stop ends the iteration immediately.
 -- Build overrides, commits and iteration counts belong to the bench runner.
 --
@@ -28,6 +29,10 @@ local function bbox(params)
     return bboxes.parse(value), value
 end
 
+local function strategy(params)
+    return params.strategy or (params.mode == "multi" and "simple" or "all")
+end
+
 function validate(params)
     local polygons = params.polygon or {}
     if params.mode == "single" then
@@ -39,13 +44,16 @@ function validate(params)
         -- --regions is a positive u64 by its typed domain in the registry.
         bbox(params)
     end
+    if params["force-extract"] == "yes" and strategy(params) == "simple" then
+        fail("--force-extract yes requires --strategy complete, smart or all")
+    end
     compression.parse(params.compression)
     stops.resolve(params.stop)
 end
 
 function bench(params)
-    local strategy = params.strategy or (params.mode == "multi" and "simple" or "all")
-    local strategies = strategy == "all" and { "simple", "complete", "smart" } or { strategy }
+    local selected = strategy(params)
+    local strategies = selected == "all" and { "simple", "complete", "smart" } or { selected }
     record.strategies = {}
     for _, current in ipairs(strategies) do
         local options = profiling.options(current, params.stop)
@@ -91,6 +99,7 @@ function bench(params)
         table.insert(args, {
             simple = current == "simple",
             smart = current == "smart",
+            force = current ~= "simple" and params["force-extract"] == "yes",
             overwrite = true,
             ["direct-io"] = params["direct-io"] == "yes",
             ["io-uring"] = params["io-uring"] == "yes",

@@ -21,6 +21,57 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Retained node frames on sorted unindexed input (bygg, 2026-11-29, against `d75a6087`)
+
+The existing Germany raw input reaches smart's forced fallback. The
+bench now accepts `--force-extract yes` for complete and smart. This
+command passed the dry run and measured the working tree. A used the
+same command with `--commit HEAD` before the bench name.
+
+```sh
+brokkr bench --iterations 1 region-extract --dataset germany --variant raw \
+  --mode single --strategy smart --force-extract yes --bbox 13.0,52.3,13.8,52.7
+```
+
+| Arm | Child wall (s) | Header scan (s) | Node classify (s) | Write execute (s) | Run |
+|---|---:|---:|---:|---:|---|
+| A, cold header scan | 5.890 | 1.251 | 0.939 | 1.746 | `6310f19e` |
+| B | 4.266 | 0.033 | 1.389 | 0.863 | `ccb2bda6` |
+| A | 4.671 | 0.033 | 0.949 | 1.719 | `630087f2` |
+| B | 4.259 | 0.033 | 1.381 | 0.860 | `039e3d78` |
+| A | 4.668 | 0.033 | 0.940 | 1.717 | `33b008e2` |
+| B | 4.248 | 0.034 | 1.380 | 0.864 | `8145dc44` |
+
+The first A read 2.05 GiB from disk during header discovery. The two
+warm A/B pairs establish wall savings of 8.8% and 9.0%. Observing
+extents and encoding in classification added about 0.44 s and took
+about 0.86 s out of write execution, which averaged 30.1 cores in both
+warm arms. Sampled peak anonymous RSS rose from 1.62-1.65 GiB to
+1.70-1.73 GiB.
+
+The node phase observed 53,654 node-bearing blobs among 62,461 OsmData
+blobs. It encoded 46,863 frames within the existing budget and all passed
+the extent isolation check. Completion-ID checks left 39,569 reusable
+frames. Node-bearing blobs decoded again by the writer fell from 53,654
+to 14,085. Total write decodes fell from 62,461 to 22,892. All six runs
+reported the same element counts and 188,239,144 output bytes.
+
+Keep reuse for single-region complete-ways and smart on sorted input
+with no indexdata. Every node extent is known there. A block holding a
+way or relation contributes its node extent and remains on the ordinary
+write path. A partially indexed input still takes the original route
+because the node phase can skip indexed blobs by spatial claims.
+
+`brokkr check` passed, including byte parity with frame reuse disabled
+on unindexed fixtures covering overlapping extents, mixed-kind blobs
+and completion IDs. The indexed Denmark verifier
+(`brokkr run --with pbfhogg pbfhogg-verify -- extract --dataset denmark --variant indexed`)
+passed in run `1795930143-175-8829db3b8bfa1a61`. On Denmark raw
+(`data/denmark-20260220-seq4704.osm.pbf`), `brokkr run pbfhogg -- extract`
+with `--force --bbox=12.4,55.6,12.7,55.8` passed `osmium diff -q` against
+`osmium extract -s complete_ways` and, with `--smart`, against
+`osmium extract -s smart -S types=multipolygon,boundary`.
+
 ### Smart Berlin extraction and source dictionary size (bygg, 2026-11-29, `ec55aa9f`)
 
 ```sh

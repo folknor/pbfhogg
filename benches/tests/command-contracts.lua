@@ -4,7 +4,7 @@ local HOST = { datasets = { fixture = {
     pbf = { indexed = { file = "base.pbf" } },
     osc = { ["9"] = { file = "9.osc.gz" }, ["10"] = { file = "10.osc.gz" } },
 } } }
-local function invoke(name, args, calls, keys_counted)
+local function invoke(name, args, calls, keys_counted, preflight_calls)
     local params = { "--dataset", "fixture" }
     for _, arg in ipairs(args) do params[#params + 1] = arg end
     -- files holds only the inputs this arm binds.
@@ -22,7 +22,8 @@ local function invoke(name, args, calls, keys_counted)
         end
     end
     return run { bench = name, program = "pbfhogg", host = HOST, params = params,
-        files = files, calls = calls, since = { ["9c4d6c81"] = keys_counted ~= false } }
+        files = files, calls = calls, preflight_calls = preflight_calls,
+        since = { ["9c4d6c81"] = keys_counted ~= false } }
 end
 local function has(argv, key, value)
     for i, arg in ipairs(argv) do
@@ -33,6 +34,24 @@ end
 local function contains(argv, key, value)
     assert(has(argv, key, value), table.concat(argv, " "))
 end
+
+test("embed-locations checks the hard fd cap without forwarding the bench param", function()
+    local args = { "--index-type", "external", "--nofile", "1024" }
+    local r = invoke("embed-locations", args, { { outputs = { ["locations.osm.pbf"] = "pbf" } } },
+        nil, { { stdout = "1024\n" } })
+    assert(r.outcome == "completed", r.reason)
+    assert(r.preflight_calls[1].program == "sh")
+    contains(r.preflight_calls[1].argv, "-c", "ulimit -Hn")
+    assert(not has(r.calls[1].argv, "--nofile"))
+end)
+
+test("embed-locations refuses a mismatched hard fd cap", function()
+    local r = invoke("embed-locations", { "--index-type", "external", "--nofile", "1024" },
+        {}, nil, { { stdout = "4096\n" } })
+    assert(r.stage == "preflight", r.stage)
+    assert(r.outcome == "refused", r.reason)
+    assert(r.reason:find("have 4096", 1, true), r.reason)
+end)
 
 local cases = {
     { name = "geocode-build", command = "build-geocode-index",

@@ -13,14 +13,16 @@
 //!     Stage 2 partitions the slice by `[min_id, max_id]` to find
 //!     blobs intersecting each id bucket.
 
-use std::io::{BufWriter, Write as _};
+use std::io::{self, BufWriter, Write as _};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
 
 use super::super::Result;
 use super::blob_meta::BlobMeta;
 use super::keys::NodeKeyLayout;
 use super::{ID_WORD_SIZE, NodeBlobInfo, ShardCodec, ShardFormat};
 use crate::error::Error;
-use crate::scratch::{RunScratch, ScratchPath};
+use crate::scratch::{RunScratch, ScratchFile, ScratchPath};
 use crate::tunables::{
     BUCKET_BUF_SIZE, DECODE_WORKERS_FALLBACK, DECODE_WORKERS_MIN, DECODE_WORKERS_RESERVED,
     NUM_BUCKETS, PER_WAY_REFCOUNT_SIDECAR_BUF_BYTES, REF_COUNT_SIDECAR_BUF_BYTES,
@@ -53,6 +55,58 @@ crate::counters::counter_set! {
         id_shard_bytes_written => "s1a_id_shard_bytes_written",
         id_shard_write_ns => "s1a_id_shard_write_ms" / 1_000_000,
         id_shard_write_calls => "s1a_id_shard_write_calls",
+        id_shard_open_calls => "s1a_id_shard_open_calls",
+        id_shard_reopen_calls => "s1a_id_shard_reopen_calls",
+        id_shard_open_ns => "s1a_id_shard_open_ns",
+        id_shard_reopen_ns => "s1a_id_shard_reopen_ns",
+    }
+}
+
+enum ShardFile {
+    Open(ScratchFile),
+    Cached {
+        path: ScratchPath,
+        bucket: usize,
+        cache: Arc<Mutex<DescriptorCache>>,
+        opened: bool,
+    },
+}
+
+/// One worker's cache. All shard buffers survive eviction, so draining
+/// still writes the existing batches to independent inodes. The mutex
+/// is only taken on drains and belongs to one worker at a time, including
+/// when the shard moves to the final drain thread.
+struct DescriptorCache(Vec<Option<(usize, ScratchFile)>>);
+
+impl DescriptorCache {
+    fn file(
+        &mut self,
+        bucket: usize,
+        path: &ScratchPath,
+        opened: &mut bool,
+        counters: &PassACounters,
+    ) -> io::Result<&mut ScratchFile> {
+        let index = bucket % self.0.len();
+        let slot = &mut self.0[index];
+        let file = match slot.take() {
+            Some((cached, file)) if cached == bucket => file,
+            evicted => {
+                // Close before opening so the cap also holds on misses.
+                drop(evicted);
+                let t = crate::counters::Stopwatch::start();
+                let file = crate::scratch::open_append(path, !*opened)?;
+                if *opened {
+                    t.record_ns(&counters.id_shard_reopen_ns);
+                    counters.id_shard_reopen_calls.fetch_add(1, Relaxed);
+                } else {
+                    t.record_ns(&counters.id_shard_open_ns);
+                    counters.id_shard_open_calls.fetch_add(1, Relaxed);
+                    *opened = true;
+                }
+                file
+            }
+        };
+        Ok(&mut slot.insert((bucket, file)).1)
     }
 }
 
@@ -65,23 +119,48 @@ crate::counters::counter_set! {
 /// atomics are shared across workers; at ~583 K drains per planet run
 /// the fetch_add cost is noise.
 struct TimedShardWriter<'a> {
-    file: crate::scratch::ScratchFile,
+    file: ShardFile,
     counters: &'a PassACounters,
 }
 
 impl std::io::Write for TimedShardWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let t = crate::counters::Stopwatch::start();
-        let n = self.file.write(buf)?;
-        t.record_ns(&self.counters.id_shard_write_ns);
-        self.counters
-            .id_shard_write_calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(n)
+        match &mut self.file {
+            ShardFile::Open(file) => Self::write_file(file, self.counters, buf),
+            ShardFile::Cached {
+                path,
+                bucket,
+                cache,
+                opened,
+            } => {
+                let mut cache = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let file = cache.file(*bucket, path, opened, self.counters)?;
+                Self::write_file(file, self.counters, buf)
+            }
+        }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.file {
+            ShardFile::Open(file) => file.flush(),
+            ShardFile::Cached { .. } => Ok(()),
+        }
+    }
+}
+
+impl TimedShardWriter<'_> {
+    fn write_file(
+        file: &mut ScratchFile,
+        counters: &PassACounters,
+        buf: &[u8],
+    ) -> io::Result<usize> {
+        let t = crate::counters::Stopwatch::start();
+        let n = file.write(buf)?;
+        t.record_ns(&counters.id_shard_write_ns);
+        counters.id_shard_write_calls.fetch_add(1, Relaxed);
+        Ok(n)
     }
 }
 
@@ -98,10 +177,8 @@ pub(super) struct WayBlobTask {
 /// can be flushed (and their errors surfaced) after the workers join.
 struct Stage1Shard<'a> {
     worker_id: usize,
-    /// Lazy-initialised on the worker's first blob so a creation error
-    /// fails that blob, in order. All or nothing: the set is built aside and
-    /// installed whole, because a partial set would be indexed past its end
-    /// on the next blob.
+    /// The worker installs its entire writer set on the first blob. Each
+    /// cached writer opens its file when its first buffer drains.
     id_shard_writers: Vec<BufWriter<TimedShardWriter<'a>>>,
     id_rec_buf: [u8; 2 * ID_WORD_SIZE],
     id_bucket_local_counts: Vec<u64>,
@@ -393,6 +470,7 @@ pub(super) fn stage1_pass_a(
     input: &crate::read::input::PinnedInput,
     schedule: &[WayBlobTask],
     num_workers: usize,
+    fds_per_worker: usize,
     scratch: &RunScratch,
     layout: &NodeKeyLayout,
     format: ShardFormat,
@@ -463,7 +541,6 @@ pub(super) fn stage1_pass_a(
             group_starts: Vec::new(),
         },
         |shard: &mut Stage1Shard<'_>, local: &mut Stage1Local, idx| {
-            use std::sync::atomic::Ordering::Relaxed;
             let Stage1Local {
                 read_buf,
                 decompress_buf,
@@ -563,15 +640,32 @@ pub(super) fn stage1_pass_a(
                 let t_id = crate::counters::Stopwatch::start();
                 if id_shard_writers.is_empty() {
                     let mut fresh = Vec::with_capacity(NUM_BUCKETS);
+                    let cache = (fds_per_worker < NUM_BUCKETS).then(|| {
+                        Arc::new(Mutex::new(DescriptorCache(
+                            std::iter::repeat_with(|| None)
+                                .take(fds_per_worker)
+                                .collect(),
+                        )))
+                    });
                     for bucket_idx in 0..NUM_BUCKETS {
                         let path = super::radix::id_shard_path(scratch_ref, worker_id, bucket_idx)?;
-                        let f = crate::scratch::create(&path).map_err(|e| {
-                            Error::from(e).context(format!("create id shard {}", path.display()))
-                        })?;
+                        let file = if let Some(cache) = &cache {
+                            ShardFile::Cached {
+                                path,
+                                bucket: bucket_idx,
+                                cache: Arc::clone(cache),
+                                opened: false,
+                            }
+                        } else {
+                            ShardFile::Open(crate::scratch::create(&path).map_err(|e| {
+                                Error::from(e)
+                                    .context(format!("create id shard {}", path.display()))
+                            })?)
+                        };
                         fresh.push(BufWriter::with_capacity(
                             BUCKET_BUF_SIZE,
                             TimedShardWriter {
-                                file: f,
+                                file,
                                 counters: counters_ref,
                             },
                         ));
@@ -718,14 +812,11 @@ pub(super) fn stage1_way_pass(
 ) -> Result<Stage1Output> {
     let schedule = build_way_schedule(blob_meta, &host.invocation)?;
 
-    // Cap num_workers against the file descriptor allowance. Pass A
-    // below holds `num_workers * NUM_BUCKETS` id-shard files open
-    // concurrently. A default soft ulimit of 1024 cannot support four
-    // workers, so ask the caller's process actions for an allowance - the
-    // descriptors this run may open on top of those already open - and
-    // floor the worker count to what fits. The CLI raises the soft limit
-    // to the hard cap; NoProcessActions only probes it. Report the outcome
-    // through the caller's diagnostics.
+    // Pass A prefers to keep one descriptor per shard open. Ask the
+    // caller's process actions how many descriptors the run may open on top
+    // of those already open. The CLI raises the soft limit to the hard cap;
+    // NoProcessActions only probes it. Report the result through the
+    // caller's diagnostics.
     // Do not restore the process limit here: ADR-0016 leaves mutation and
     // its lifetime with the caller, and restoring a snapshot could undo a
     // concurrent host adjustment. Fixed host grants also make this arithmetic
@@ -741,10 +832,10 @@ pub(super) fn stage1_way_pass(
     // Workers queue on common buckets; whether that is reference locality,
     // holder stalls or the final drain was not separated. A buffered ext4
     // write holds the inode lock for its copy, so lock-free appends at
-    // reserved offsets to one shared file would queue the same way. A shape
-    // that bounds descriptors without sharing inodes (private files opened
-    // on flush from a bounded descriptor cache) is untried. The run is in
-    // reference/performance/add-locations-to-ways.md, "Shared per-bucket id shards".
+    // reserved offsets to one shared file would queue the same way. Private
+    // descriptor caches restored 30 workers at a hard limit of 1,024 with
+    // about 1 ms of summed reopen time and 12% less wall on Denmark.
+    // See reference/performance/add-locations-to-ways.md for both trials.
     //
     // Unlike stages 2 and 3, the CPU-side count carries no fixed cap, on
     // purpose. A cap of 8 (30 workers uncapped on a 32-CPU host) was tried
@@ -754,8 +845,6 @@ pub(super) fn stage1_way_pass(
     // overlap each one's serial pread, decode and emit chain; later-phase
     // deltas were mixed in sign and smaller than cell-to-cell drift. The
     // run is in reference/performance/add-locations-to-ways.md, "External stage 1 worker cap".
-    // Descriptor exhaustion is handled by the fd cap below, not by a CPU
-    // cap.
     let cpu_cap = crate::host::sized_workers(
         &*host.resources,
         DECODE_WORKERS_RESERVED,
@@ -785,10 +874,26 @@ pub(super) fn stage1_way_pass(
             &fd_budget, min_needed,
         )));
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let fd_cap = ((available - STAGE1_HEADROOM_FDS) / buckets_per_worker) as usize;
-    let num_workers = cpu_cap.min(fd_cap).max(1);
-    if num_workers < cpu_cap {
+    let shard_budget = usize::try_from(available - STAGE1_HEADROOM_FDS).unwrap_or(usize::MAX);
+    let fd_cap = shard_budget / NUM_BUCKETS;
+    // A probed process cap can limit how many files we can keep open.
+    // Divide the shard budget among private caches to retain CPU concurrency.
+    // An explicit host grant continues to size full shard fleets, so a
+    // caller can use it to control worker count and its buffer footprint.
+    let (num_workers, fds_per_worker) = if fd_cap < cpu_cap && fd_budget.probe.is_some() {
+        let workers = cpu_cap.min(shard_budget);
+        (workers, shard_budget / workers)
+    } else {
+        (cpu_cap.min(fd_cap), NUM_BUCKETS)
+    };
+    if fds_per_worker < NUM_BUCKETS {
+        crate::host::diag!(
+            host.diagnostics,
+            Developer,
+            "altw.external.workers",
+            "[altw external] num_workers = {num_workers} with {fds_per_worker} cached shard descriptors each"
+        );
+    } else if num_workers < cpu_cap {
         crate::host::diag!(
             host.diagnostics,
             Developer,
@@ -812,6 +917,8 @@ pub(super) fn stage1_way_pass(
     host.invocation.counter("extjoin_fd_available", available);
     host.invocation.counter("extjoin_cpu_cap_workers", cpu_cap);
     host.invocation.counter("extjoin_fd_cap_workers", fd_cap);
+    host.invocation
+        .counter("extjoin_stage1_fds_per_worker", fds_per_worker);
 
     let format = ShardFormat::for_layout(layout, schedule.len() as u64)?;
     if let ShardFormat::Packed(codec) = format {
@@ -822,6 +929,7 @@ pub(super) fn stage1_way_pass(
         input,
         &schedule,
         num_workers,
+        fds_per_worker,
         scratch,
         layout,
         format,
@@ -895,6 +1003,50 @@ fn fd_allowance_too_low(allowance: &crate::process::FdAllowance, need: u64) -> S
              every descriptor {limit} allows; close descriptors or raise the limit",
             std::io::Error::from_raw_os_error(errno)
         ),
+    }
+}
+
+#[cfg(test)]
+mod descriptor_cache_tests {
+    use super::{DescriptorCache, PassACounters, Relaxed};
+    use std::io::{Read as _, Write as _};
+
+    #[test]
+    fn evicted_id_shard_reopens_for_append() {
+        let dir = crate::path_guard::tests::scratch();
+        let scratch = crate::scratch::RunScratch::create(
+            dir.path(),
+            &crate::host::Host::for_tests().entered(),
+        )
+        .expect("run scratch");
+        let first = scratch.file("first").expect("name");
+        let second = scratch.file("second").expect("name");
+        let counters = PassACounters::new();
+        let mut cache = DescriptorCache(vec![None]);
+        let (mut first_opened, mut second_opened) = (false, false);
+        for (bucket, path, opened, bytes) in [
+            (0, &first, &mut first_opened, b"one"),
+            (1, &second, &mut second_opened, b"two"),
+        ] {
+            cache
+                .file(bucket, path, opened, &counters)
+                .expect("create")
+                .write_all(bytes)
+                .expect("write");
+        }
+        cache
+            .file(0, &first, &mut first_opened, &counters)
+            .expect("reopen")
+            .write_all(b"end")
+            .expect("append");
+        let mut bytes = Vec::new();
+        crate::scratch::open(&first)
+            .expect("open")
+            .read_to_end(&mut bytes)
+            .expect("read");
+        assert_eq!(bytes, b"oneend");
+        assert_eq!(counters.id_shard_open_calls.load(Relaxed), 2);
+        assert_eq!(counters.id_shard_reopen_calls.load(Relaxed), 1);
     }
 }
 

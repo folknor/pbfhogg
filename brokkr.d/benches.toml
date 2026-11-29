@@ -55,6 +55,7 @@ description = "Embed node coordinates in ways using sparse, external or automati
 version = 2
 date = 2026-11-09
 changelog = [
+  { date = 2026-11-29, note = "Optional --nofile pins the inherited hard descriptor cap for external joins" },
   { version = 2, date = 2026-11-09, note = "Normalize -FOO_END without doubling the suffix; refuse -_END consistently" },
   { version = 1, date = 2026-11-09, note = "Ported typed add-locations-to-ways: index modes, prepass, node retention, forced fallback, snapshots, I/O and profiling with marker stops" },
 ]
@@ -70,6 +71,7 @@ params.compression = { validated = true, help = "none, zlib[:0-9] or zstd[:signe
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END; also works with profiling" }
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }
 params.index-type = { choices = ["sparse", "external", "auto"], help = "node index type; omitted keeps the built revision's default" }
+params.nofile = { integer = "u64", min = 1, help = "require this inherited hard RLIMIT_NOFILE; external only (launch brokkr via prlimit)" }
 params.force-altw = { choices = ["yes", "no"], default = "no", help = "yes: forward --force for input without indexdata; pbfhogg judges combinations" }
 params.inject-prepass = { choices = ["yes", "no"], default = "no", help = "yes: emit WayMembers-v1 and SharedNodePins-v1 extensions" }
 params.keep-untagged-nodes = { choices = ["yes", "no"], default = "no", help = "yes: retain untagged nodes" }

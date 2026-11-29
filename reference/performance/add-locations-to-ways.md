@@ -374,6 +374,56 @@ Linux discard the pages before stage 3. The larger producer-private
 extent design remains open for descriptor-constrained hosts and lower
 buffer or scratch use. The temporary timers were removed.
 
+### External stage 1 private descriptor cache (bygg, 2026-11-29, against `9d24d963`)
+
+Indexed Denmark under an inherited hard `RLIMIT_NOFILE` of 1,024.
+`--nofile` checks that hard limit before the measured child and records it
+in the result's bound parameters. Both arms used 486,656,520 bytes of ID
+shards. The CLI saw 1,014-1,015 descriptors available and a CPU cap of 30
+workers. A ran three workers with 256 descriptors each. B ran 30 workers
+with a private 31-entry descriptor cache apiece, a maximum of 930 open
+shard descriptors with 64 reserved for other opens. Eviction closes the
+descriptor, and the 256 KiB buffer and shard file stay with their bucket.
+Explicit host grants size full shard fleets so the caller can bound the
+worker count and buffer capacity.
+
+```sh
+prlimit --nofile=1024:1024 -- brokkr bench --dry-run embed-locations --dataset denmark --variant indexed --index-type external --nofile 1024
+prlimit --nofile=1024:1024 -- brokkr bench --iterations 1 --commit HEAD embed-locations --dataset denmark --variant indexed --index-type external --nofile 1024
+prlimit --nofile=1024:1024 -- brokkr bench --iterations 1 embed-locations --dataset denmark --variant indexed --index-type external --nofile 1024
+```
+
+The benchmark commands ran twice in A/B order. Phase times are from
+`brokkr sidecar UUID --durations --human`; peak is sampled anonymous RSS
+from `--stat anon`.
+
+| Pair / arm | Run | Wall | Pass A | Stage 2 | Streaming | Peak anon |
+|---|---|---:|---:|---:|---:|---:|
+| 1 A | `1d21097d` | 2.174 s | 514 ms | 890 ms | 722 ms | 713 MiB |
+| 1 B | `4acf9256` | 1.909 s | 240 ms | 903 ms | 726 ms | 815 MiB |
+| 2 A | `ebf981b3` | 2.155 s | 525 ms | 871 ms | 720 ms | 754 MiB |
+| 2 B | `0776d084` | 1.897 s | 202 ms | 910 ms | 743 ms | 827 MiB |
+
+`brokkr sidecar UUID --counters --human` shows 769 and 783 reopens on B,
+costing 1.068 and 1.074 summed worker-ms. First opens created 7,628 and
+7,627 files and spent 4.863 and 3.968 summed worker-seconds. File creation
+is the larger cost here, and stage 2 also visited about ten times as many
+shards. Keep the cache for descriptor-constrained process probes. The
+12.2% and 12.0% whole-command wins came from pass A despite the larger
+shard fleet. Peak anonymous RSS rose by 73-102 MiB. The shard buffer
+capacity bound rises from 192 MiB to 1,920 MiB when going from 3 to 30
+workers. Producer-private extents remain an option for reducing the
+shard file count and buffer capacity while keeping this concurrency.
+
+`brokkr check` passed, including the eviction/append test and the
+bench's hard-limit preflight contracts. The capped Denmark verifier
+matched osmium's inline way coordinates record for record and passed
+`check --locations --agreement`.
+
+```sh
+prlimit --nofile=1024:1024 -- brokkr run --with pbfhogg --with-features linux-direct-io,linux-io-uring pbfhogg-verify -- add-locations-to-ways --mode external --dataset denmark --variant indexed
+```
+
 ### Stage 4 packed per-way payload budget (bygg, 2026-11-29, `499b7f53`)
 
 ```sh
@@ -1378,10 +1428,9 @@ way. Cell 3 also shows that untrimmed does not always mean slow: the
 baseline's pass A was 22.6 s untrimmed after a trimmed cell.
 
 Ruling: the shared-file topology is refused at this batch size and lock
-granularity. What stays open: bounding descriptors with private files
-opened on flush from a bounded descriptor cache, which keeps every inode
-single-writer, and striping a bucket across several files. Neither was
-built.
+granularity. The later [private descriptor cache trial](#external-stage-1-private-descriptor-cache-bygg-2026-11-29-against-9d24d963)
+kept each inode single-writer and bounded the open descriptors. Striping a
+bucket across several files was left open.
 
 ### External stage 1 worker cap (bygg, 2026-10-28)
 
@@ -1413,10 +1462,11 @@ wall wins in pairs 2 and 3 sit in stage 2 and streaming, opposite in sign
 to pair 1 and smaller than the drift between consecutive cells.
 
 Verdict: a cap of 8 did not show a reliable whole-command improvement, and
-stage 1 stays uncapped on the CPU side; the descriptor cap still bounds it.
+stage 1 stays uncapped on the CPU side.
 This does not show that 30 workers are free when the drive is slow, only
-that capping did not pay. Decoupling file count and buffer RAM from the
-worker count is the open alternative.
+that capping did not pay. The later [private descriptor cache trial](#external-stage-1-private-descriptor-cache-bygg-2026-11-29-against-9d24d963)
+decoupled open descriptors from worker count under a process limit.
+Decoupling file count and buffer RAM is still open.
 
 ### Eager passthrough under `--keep-untagged-nodes` (bygg, 2026-11-09, at `b58e8ef3`)
 

@@ -13,6 +13,7 @@
 --
 --   brokkr bench --dry-run embed-locations --index-type sparse,external,auto
 --   brokkr bench --alloc embed-locations --index-type external --stop -ALTW_EXT
+--   prlimit --nofile=1024:1024 -- brokkr bench embed-locations --index-type external --nofile 1024
 
 local compression = require("compression")
 local stops = require("stop")
@@ -21,6 +22,20 @@ local profiling = require("profiling")
 function validate(params)
     compression.parse(params.compression)
     stops.resolve(params.stop)
+    if params.nofile and params["index-type"] ~= "external" then
+        fail("--nofile requires --index-type external")
+    end
+end
+
+function preflight(params)
+    if not params.nofile then return end
+    local r = binary_with({program = "sh"}, "-c", "ulimit -Hn"):ok()
+    local limit = r.stdout:match("%S+") or "unknown"
+    if tonumber(limit) ~= tonumber(params.nofile) then
+        local n = tostring(params.nofile)
+        fail("--nofile " .. n .. " requires matching inherited hard limit (have " .. limit
+            .. "); launch brokkr with prlimit --nofile=" .. n .. ":" .. n .. " -- brokkr bench ...")
+    end
 end
 
 function bench(params)

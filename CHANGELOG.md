@@ -663,6 +663,11 @@
 
 ### Changed
 
+- **External `add-locations-to-ways` keeps more workers under low file
+  descriptor limits.** Workers reuse a bounded set of open shard
+  descriptors. On bygg, indexed Denmark took about 12% less time with a
+  hard limit of 1,024 descriptors. [Denmark measurements against `9d24d963`](reference/performance/add-locations-to-ways.md#external-stage-1-private-descriptor-cache-bygg-2026-11-29-against-9d24d963).
+
 - **Sort parallelizes large overlap components.** A connected component
   of at least one million records can spill to scratch and merge disjoint
   key ranges on parallel workers. The wide-overlap Denmark sort took

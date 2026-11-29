@@ -1,5 +1,43 @@
 # Read Pipeline
 
+## Shared decode pool lock cost (bygg, 2026-11-29, `f65e4444`)
+
+```sh
+brokkr bench --iterations 1 --hotpath file-info --dataset germany --variant indexed --mode extended
+brokkr results 50595e41 --top 22
+brokkr sidecar 50595e41 --counters --grep decompress_pool --human
+brokkr sidecar 50595e41 --stalls --human
+brokkr sidecar 50595e41 --human
+```
+
+Extended inspect `50595e41` ran on the working tree at `f65e4444` with
+temporary timers. It took 1.404 s at 26.1 busy cores with zero sampled
+device reads. Its projection returns the decode buffer on the worker
+before sending the summary. The run checked out and returned one buffer
+for each of 62,461 blobs. No buffers were rejected by pool limits.
+
+| Scope | Summed elapsed time | Contended acquisitions | Time acquiring after a busy first attempt |
+|---|---:|---:|---:|
+| Pool checkout | 9.71 worker-ms | 6,893 | 4.405 worker-ms |
+| Pool return | 7.51 worker-ms | 1,109 | 0.472 worker-ms |
+| `decompress_pooled`, inclusive | 14.50 worker-s | | |
+| Codec dispatch, decompression and size checks | 14.48 worker-s | | |
+| Block validation and inspect projection, inclusive | 20.08 worker-s | | |
+
+The wait timers ran only after `try_lock` found the mutex busy, and
+recorded the elapsed acquisition after that attempt. The total contended
+acquisition time was 4.88 worker-ms, or 0.35% of wall even if serialized.
+The entire checkout and return methods together summed to 17.22 worker-ms,
+or 1.23% of wall under the same assumption. These scopes are nested in
+the decode and projection figures above. The codec scope includes sizing
+work, so its timing is the cost of decompressing and checking the blob.
+
+Keep the shared pool for projections. The measured acquisition and reuse
+work is too small to justify a separate borrowing path here. Owned blocks
+still need the `Bytes` owner to return buffers and keep the invocation
+permit alive past worker exit. The older `a6ebbfe5` revert measured a pool
+shared by rewrite workers and a writer. The temporary probes were removed.
+
 ## Frame-pool reads and ordered folds (bygg, 2026-11-29, `ded4bf80`)
 
 ```sh

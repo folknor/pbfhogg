@@ -990,10 +990,9 @@ requires sorted indexed input.
 
 Kind: reuse join algorithms; generalize later.
 
-## PERF-059 - Read-side local changes
+## PERF-059 - Copy of raw blob payloads
 
-Reported by: framing, pipeline. Narrowed 2026-11-26 to the two bullets no
-measurement covers; both unmeasured.
+Reported by: framing, pipeline.
 
 - Raw (uncompressed) blobs are copied into a mutable `Vec`
   (`decompress_parsed_blob_body`, `decompress_blob_raw` Raw arms) because
@@ -1002,13 +1001,6 @@ measurement covers; both unmeasured.
   tables") prices the append, not this copy, so it does not settle it. No
   registered dataset is uncompressed; a measurement first needs one
   (`repack --compression none`, promoted as a snapshot).
-- The shared `Mutex` `DecompressPool` takes its lock on checkout and on
-  return for every pooled decode, including fused projections that finish
-  with the buffer on the worker. The escaping lifetime is real for `Blocks`
-  and the owned iterator (the `Bytes` keeps the allocation and the pool's
-  permit alive past the worker), not for every projection; a worker-local
-  buffer needs a borrowing transform contract first. The 2026-03 pool revert
-  (`a6ebbfe5`) was a different pool and gives no number for this one.
 
 ## PERF-061 - Copy-shaped local changes
 

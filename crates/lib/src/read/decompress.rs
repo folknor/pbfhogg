@@ -73,6 +73,11 @@ thread_local! {
 /// The pool holds `Vec<u8>` buffers returned by [`PooledBuffer`]'s `Drop` impl.
 /// Buffers are popped via [`DecompressPool::get`] and returned automatically when
 /// the `Bytes` (and the `PrimitiveBlock` holding slices of it) is dropped.
+/// Extended inspect returns each buffer on its decode worker. On indexed
+/// Germany, checkout and return together took 17.2 worker-ms across 62,461
+/// blobs, including 4.88 ms of contended acquisition. That bounds the mutex
+/// savings from a worker-local projection buffer. See the shared decode
+/// pool lock measurement in `reference/performance/read-pipeline.md`.
 pub(crate) struct DecompressPool {
     /// The idle buffers and the sum of their capacities, kept together so
     /// `retained_bytes` is always exactly what the pool holds idle.

@@ -2,6 +2,54 @@
 
 ## Current baselines
 
+### Shorter dense-node search with `--remove-tags` (bygg, 2026-11-29, against `286336a8`)
+
+Indexed Germany (`a5499f39`), `--iterations 1`. Each pair ran A then B.
+A is clean HEAD `286336a8` and B is the patched working tree on that commit.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD tag-select --dataset germany --input-kind pbf --input indexed --filter 'w/highway=primary' --remove-tags yes
+brokkr bench --iterations 1 tag-select --dataset germany --input-kind pbf --input indexed --filter 'w/highway=primary' --remove-tags yes
+```
+
+| Pair | A run | B run | Wall A / B | Pass 1 A / B | Pass 2 A / B | Wall saving |
+|---|---|---|---:|---:|---:|---:|
+| 1 | `0f66ae39` | `8d84eba8` | 1.921 / 1.881 s | 620 / 627 ms | 1,282 / 1,234 ms | 2.1 % |
+| 2 | `f1883740` | `114f21b9` | 1.929 / 1.873 s | 623 / 625 ms | 1,288 / 1,229 ms | 2.9 % |
+| 3 | `9feb13b3` | `71653b64` | 1.949 / 1.858 s | 621 / 625 ms | 1,290 / 1,208 ms | 4.6 % |
+| 4 (unequal cache) | `bb00ec57` | `f4041dc5` | 3.229 / 2.216 s | 1,838 / 960 ms | 1,368 / 1,227 ms | 31.4 % |
+| 5 | `c2e5c962` | `13423b1a` | 2.451 / 2.394 s | 1,135 / 1,143 ms | 1,289 / 1,223 ms | 2.3 % |
+
+Walls come from `brokkr results`, pass spans from `brokkr sidecar --durations`
+and disk readings from `brokkr sidecar --compare A B --human`. The pass-1
+schedule scan in pair 4 read 2,080 MB on A and 1,011 MB on B. The unequal
+cache explains most of that wall delta, so the estimate uses pairs 1, 2, 3
+and 5. Their median paired wall saving was 57 ms (2.6 % median paired
+percentage). Pass 2 shortened by 48 to 83 ms in those four pairs while
+pass 1 ran 2 to 8 ms longer. Pass 2 recorded zero process disk reads in the
+first three pairs and 8 / 7 MB in pair 5. Every cell reported the same
+1,080,188 dependent nodes, 240,728 matched ways and zero direct node matches.
+
+Repeating the workload with `--hotpath` on both arms isolated the selection
+work. The visitor ran 62,350 times in each arm.
+
+| Arm | Run | Wall | Pass 1 | Pass 2 | Visitor worker-seconds |
+|---|---|---:|---:|---:|---:|
+| A | `6e2e0bcd` | 2.039 s | 714 ms | 1,296 ms | 20.85 s |
+| B | `9f691e62` | 2.042 s | 780 ms | 1,233 ms | 19.00 s |
+
+`SelectionBlock::visit` saved 1.85 summed worker-seconds (8.9 %), in line
+with the earlier probe's 1.94 worker-seconds spent on the extra ID lookups.
+The profiled pass 2 was 62 ms shorter by the paired markers even though B
+read 157 MB from disk against A's 10 MB in that span. B's longer pass 1
+offset the pass-2 saving in the profile's total wall.
+
+Keep the change. When pass 1 finds zero direct node matches, one flag lets
+pass 2 stop the initial search at the first stripped dependent. The fixture
+covers a later direct match and malformed stripped tag framing.
+`brokkr check` passed, and the indexed Denmark `tags-filter` verifier
+passed all seven osmium cases using `--pbfhogg` with the Brokkr-built artifact.
+
 ### Encode-to-writer handoff (bygg, 2026-11-29, `d9961909`)
 
 ```sh
@@ -156,9 +204,11 @@ brokkr bench --iterations 1 tag-select --dataset germany --input-kind pbf --inpu
 The trial saved 60 ms and 23 ms in the pass-2 spans. All four cells
 reported the same output counts and recorded zero disk reads in pass 2.
 The median command wall saving was 2.0 %, with 3.3 % in the first pair
-and 0.7 % in the second, so the change was stashed. Phase timing came
-from `brokkr sidecar --durations --human`, with core and disk readings
-from `brokkr sidecar --human` and `brokkr sidecar --compare A B --human`.
+and 0.7 % in the second, so the change was initially shelved under the
+then-current threshold. The later [retest](#shorter-dense-node-search-with---remove-tags-bygg-2026-11-29-against-286336a8)
+kept it. Phase timing came from `brokkr sidecar --durations --human`, with
+core and disk readings from `brokkr sidecar --human` and
+`brokkr sidecar --compare A B --human`.
 
 ### Validation in indexed relation dependency scans (bygg, 2026-11-28, against `0ab584e8`)
 

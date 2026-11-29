@@ -1546,15 +1546,19 @@ impl SelectionBlock {
     /// before a retained record reaches `visit`. A dense column is shared by
     /// the group and is checked when any retained node needs it. The visitor
     /// must keep its work provisional until success. `select` must give the
-    /// same answer for an ID throughout the walk.
+    /// same answer for an ID throughout the walk. With `may_keep_dense_tags`
+    /// false, the selector can only strip or discard nodes.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn visit<'a>(
         &'a self,
+        may_keep_dense_tags: bool,
         select: impl Fn(crate::ElementKind, i64) -> Selection,
         visit: impl FnMut(Element<'a>, bool) -> Result<()>,
     ) -> Result<()> {
         self.visit_selected(
-            DenseSelection::WholeTags,
+            DenseSelection::WholeTags {
+                may_keep_dense_tags,
+            },
             select,
             None::<&fn(SelectionRefs<'_>) -> bool>,
             visit,
@@ -1895,7 +1899,7 @@ pub(crate) enum SelectionRefs<'a> {
 
 #[derive(Clone, Copy)]
 enum DenseSelection {
-    WholeTags,
+    WholeTags { may_keep_dense_tags: bool },
     RetainedTags,
     Scoped { select_nodes: bool },
 }
@@ -2029,10 +2033,6 @@ fn visit_selected_dense<'a>(
     use super::elements::WayRefIter;
     use crate::ElementKind::Node;
 
-    // A stripped dependent can precede a direct match that needs tags.
-    // Shortening this search when no nodes match directly saved about 2 %
-    // of command wall in the Germany --remove-tags trial, within noise.
-    // See reference/performance/tags-filter.md.
     let Some(bytes) = group.dense()? else {
         return Ok(false);
     };
@@ -2050,13 +2050,24 @@ fn visit_selected_dense<'a>(
         validate_dense_info(&dense, count)?;
         return Ok(false);
     }
+    // A stripped dependent can precede a node that keeps its tags. Once the
+    // caller rules that out, the first retained node settles the group's tag
+    // projection. The tag column still gets its framing check, and replay
+    // still selects every node.
+    let seek_tagged_match = !dense.keys_vals_data.is_empty()
+        && !matches!(
+            dense_fields,
+            DenseSelection::WholeTags {
+                may_keep_dense_tags: false
+            }
+        );
     let mut selection = Selection::Discard;
     for id in WayRefIter::delta_decoded(dense.id_data) {
         match select(Node, id) {
             Selection::Discard => continue,
             Selection::StripTags => {
                 selection = Selection::StripTags;
-                if dense.keys_vals_data.is_empty() {
+                if !seek_tagged_match {
                     break;
                 }
             }
@@ -2066,18 +2077,19 @@ fn visit_selected_dense<'a>(
             }
         }
     }
-    let retained_through =
-        if !matches!(dense_fields, DenseSelection::WholeTags) && selection == Selection::KeepTags {
-            validate_retained_dense_tags(&dense, count, wire.stringtable.len(), select)?
-        } else {
-            project_dense_tags(
-                &mut dense,
-                selection == Selection::KeepTags,
-                count,
-                wire.stringtable.len(),
-            )?;
-            count
-        };
+    let retained_through = if !matches!(dense_fields, DenseSelection::WholeTags { .. })
+        && selection == Selection::KeepTags
+    {
+        validate_retained_dense_tags(&dense, count, wire.stringtable.len(), select)?
+    } else {
+        project_dense_tags(
+            &mut dense,
+            selection == Selection::KeepTags,
+            count,
+            wire.stringtable.len(),
+        )?;
+        count
+    };
     if selection != Selection::Discard {
         validate_dense_info(&dense, count)?;
         for node in DenseNodeIter::new(wire, dense).take(retained_through) {
@@ -4066,7 +4078,7 @@ mod strict_validation_tests {
         let (mut st, mut groups) = (Vec::new(), Vec::new());
         BlockBuffer::new(buffer, None, &mut st, &mut groups, None)
             .for_selection()?
-            .visit(|_, _| Selection::KeepTags, |_, _| Ok(()))
+            .visit(true, |_, _| Selection::KeepTags, |_, _| Ok(()))
     }
 
     fn assert_extract_refusal<T>(result: crate::Result<T>, full: &crate::Error) {

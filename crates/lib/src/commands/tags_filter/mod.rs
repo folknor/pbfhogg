@@ -651,6 +651,7 @@ fn filter_block_pass2(
     buffer: BlockBuffer<'_>,
     ids: &Pass2IdSets<'_>,
     remove_tags: bool,
+    may_keep_dense_tags: bool,
     coords: crate::owned::WayCoords,
     bb: &mut BlockBuilder,
     output: &mut Vec<OwnedBlock>,
@@ -668,6 +669,7 @@ fn filter_block_pass2(
     let block = buffer.for_selection()?;
     let mut members = Vec::new();
     block.visit(
+        may_keep_dense_tags,
         |kind, id| ids.select(kind, id, remove_tags),
         |element, keep_tags| {
             match element {
@@ -1136,6 +1138,9 @@ fn tags_filter_two_pass(
         way_dep_node_ids: &way_dep_node_ids,
         relation_dep_node_ids: &relation_dep_node_ids,
     };
+    // With tags stripped from dependencies, only a direct node match can
+    // require dense tags. Pass 1 already counted every direct match.
+    let may_keep_dense_tags = !remove_tags || matched_records[0] != 0;
 
     // pread-from-workers: parallel decode + filter, written in schedule order.
     //
@@ -1196,8 +1201,15 @@ fn tags_filter_two_pass(
             || (BlockBuilder::new(), Vec::<OwnedBlock>::new()),
             |buffer, (bb, output_blocks): &mut (BlockBuilder, Vec<OwnedBlock>)| {
                 output_blocks.clear();
-                let block_stats =
-                    filter_block_pass2(buffer, &id_sets, remove_tags, coords, bb, output_blocks)?;
+                let block_stats = filter_block_pass2(
+                    buffer,
+                    &id_sets,
+                    remove_tags,
+                    may_keep_dense_tags,
+                    coords,
+                    bb,
+                    output_blocks,
+                )?;
                 flush_local(bb, output_blocks)?;
                 crate::commands::split::fit_blocks(output_blocks, &limits)?;
                 Ok((std::mem::take(output_blocks), block_stats))

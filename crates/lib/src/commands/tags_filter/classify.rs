@@ -309,6 +309,7 @@ mod tests {
             buffer,
             &ids,
             remove_tags,
+            !remove_tags || !matches.matched_nodes.is_empty(),
             WayCoords::Drop,
             &mut builder,
             &mut output,
@@ -428,6 +429,49 @@ mod tests {
         assert_eq!(
             std::mem::discriminant(output.kind()),
             std::mem::discriminant(full.kind())
+        );
+    }
+
+    #[test]
+    fn remove_tags_checks_whether_a_later_dense_node_matches_directly() {
+        let nodes = [(1, 0, 0), (2, 10, -10), (3, 20, -20)];
+        let input = |dense| {
+            block(
+                &["", "k", "v"],
+                &[Group {
+                    dense: Some(dense),
+                    ..Group::default()
+                }],
+            )
+        };
+        for direct in [vec![], vec![3]] {
+            let selected = Classified {
+                matched_nodes: direct,
+                ..Classified::default()
+            };
+            let bytes = input(dense(&nodes, &[1, 2, 0, 1, 2, 0, 1, 2, 0]));
+            let output = pass2(bytes, &selected, &[1, 3], true).unwrap();
+            assert_eq!(output.len(), 1);
+            let output = PrimitiveBlock::from_vec(output.into_iter().next().unwrap()).unwrap();
+            let nodes: Vec<_> = output
+                .elements()
+                .map(|element| {
+                    let Element::DenseNode(node) = element else {
+                        panic!("expected dense node")
+                    };
+                    (node.id(), node.tags().next())
+                })
+                .collect();
+            let direct_tags = (!selected.matched_nodes.is_empty()).then_some(("k", "v"));
+            assert_eq!(nodes, [(1, None), (3, direct_tags)]);
+        }
+
+        let mut broken_tags = dense(&nodes, &[]);
+        field_bytes(&mut broken_tags, 10, &[0x80]);
+        crate::test_support::assert_err_kind!(
+            pass2(input(broken_tags), &Classified::default(), &[1], true),
+            crate::ErrorKind::WireFormat { .. },
+            "stripped tag columns still require complete varint framing"
         );
     }
 

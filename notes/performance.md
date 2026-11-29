@@ -216,8 +216,10 @@ cover the persistence machinery. See the
 
 Default two-pass PBF `tags-filter` now uses consumer-scoped validation.
 Pass 1 checks tags for kinds with predicates and skips metadata. Pass 2
-checks retained fields before re-encoding. The planet workload was about
-19 % faster in the warm pair on bygg, comparing HEAD `67510574` with its
+checks retained fields before re-encoding. With `--remove-tags` and zero
+direct node matches, its initial dense ID search stops at the first retained
+dependent in each group. The scoped validation made the planet workload
+about 19 % faster in the warm pair on bygg, comparing HEAD `67510574` with its
 working tree. See [tags-filter measurements](../reference/performance/tags-filter.md).
 
 Extract now scopes validation for simple, complete-ways and smart, in

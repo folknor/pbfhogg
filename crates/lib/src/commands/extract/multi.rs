@@ -1272,6 +1272,10 @@ pub(super) type RegionFrames = (Vec<Vec<Vec<u8>>>, Vec<u64>);
 /// region's frames for its input blob and returns its credit only once the
 /// consumer has handed all of them to the writers. It counts tasks, not
 /// bytes; a slot holds that blob's whole framed fanout.
+///
+/// Re-decoding and packing rebuilt tails across source blobs cut bytes.
+/// The warm write path took longer with both the synchronous packer and
+/// shared output workers. See reference/performance/extract.md.
 pub(super) struct RegionFraming<'a> {
     compression: Compression,
     destinations: Vec<&'a std::path::Path>,

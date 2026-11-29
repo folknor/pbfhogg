@@ -16,6 +16,25 @@ the 256 KiB per-output buffer, the shared region membership (they used one
 `IdSet` per region and kind) and the fused pass. 5 disjoint longitude strips
 per configured bench.
 
+### Destination queues and tail packing (bygg, 2026-11-29, against `1d2bed18`)
+
+The port preserved the retained node frames in the dependency writer.
+Queueing alone kept output sizes and gave no consistent write-phase
+improvement in four warm Germany pairs. Packing without queues cut
+Germany output 35.5% for simple and 17.2% for complete-ways, with a
+large serial rebuild cost. With four shared output workers, simple's
+drain and complete-ways' wait for byte credit still made their warm
+runs 9.8% and 21.2% slower. The Denmark verifier confirmed strict order
+and element parity across the changed rebuilt boundaries.
+
+On cold planet, the complete-ways write span shrank 123-196 ms in two
+pairs and packing cut 21.0% of output. Simple cut 34.5% of output and
+the two wall deltas changed sign. Keep the synchronous consumer and
+per-blob framing. The small cold complete-ways gain comes with a second
+scheduler, a second encode pass and the warm regressions above.
+
+[Cell IDs, cache state, phase splits and byte counts](extract.md#multi-extract-output-re-judgment-bygg-2026-11-29-against-1d2bed18).
+
 ### Node frame reuse in five indexed bbox extracts (bygg, 2026-11-28, against `a7296cf0`)
 
 Run `3459d47f` at HEAD `a7296cf0` and shadow run `4eebe4b4` on its working

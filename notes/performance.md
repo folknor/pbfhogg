@@ -707,31 +707,6 @@ the unsorted passes in `simple.rs` and `smart.rs` need separate activation
 and phase measurements before a change. Preserve exact membership near
 edges and holes, checked coordinates, and plain nodes on every trial.
 
-## PERF-021 - Multi-extract tail packing and measured slow sinks
-
-Reported by: spatial, pipeline, output.
-
-The registered Denmark layout resolved same-device volume skew. A
-dedicated queue for the destination holding most bytes was neutral.
-Reopen independent queues on a workload with demonstrated destination
-throttling or different backing devices. Measure the shared consumer's
-blocked write time and the separate destination's throughput before
-adding queues. [Skewed
-workload](../reference/performance/extract.md#skewed-destination-output-and-frame-sharing-bygg-2026-11-29-against-72258dc8).
-
-`MultiLocal` and the fused and dependency writers flush rebuilt blocks at
-input-blob boundaries. Standalone packing materially shrinks sparse strips.
-An inline design must keep a bounded aggregate budget and flush before
-interleaved raw frames and kind transitions. Measure output bytes,
-re-decoding or accumulator cost, and wall independently of writer queueing.
-
-The historical combined prototype is saved in
-`stashed-perf-021-multi-extract-destination-queues.patch` against `b4e65632`
-on bygg. It omits the `mod multi_output;` declaration in `extract/mod.rs`
-and tunables `EXTRACT_MULTI_OUTPUT_BYTES = 64 MiB`,
-`EXTRACT_MULTI_OUTPUT_WORKERS = 4` and `EXTRACT_MULTI_PACK_BYTES = 256 KiB`.
-[Five-strip measurements](../reference/performance/extract.md#multi-extract-destination-queues-and-tail-packing-bygg-b4e65632).
-
 ## PERF-023 - Export should consume the ALTW join directly
 
 Reported by: spatial.

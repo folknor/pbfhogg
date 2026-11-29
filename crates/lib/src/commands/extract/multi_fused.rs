@@ -734,7 +734,11 @@ fn finish(
 ///
 /// On the same-device Denmark workload, a dedicated four-frame queue for
 /// the destination with 79% of output changed wall by at most 1.1%. The
-/// consumer mostly waited for worker results (reference/performance/extract.md).
+/// consumer mostly waited for worker results. Shared destination queues
+/// also failed to shorten the fused spans in matched warm Germany cells.
+/// On cold planet the packed variant shortened those spans and wrote
+/// fewer bytes, with opposite signs for the wall delta. See
+/// reference/performance/extract.md.
 struct Consumer<'a> {
     writers: &'a mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
     stats: &'a mut [ExtractStats],

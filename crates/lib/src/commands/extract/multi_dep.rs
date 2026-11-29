@@ -895,7 +895,10 @@ struct WriteLocal {
 ///
 /// In the 32-strip Germany complete-ways run on bygg, completed results
 /// held at most 23 MB across producers and the consumer. The task gate and
-/// result sends never stalled. See reference/performance/extract.md.
+/// result sends never stalled. In the later five-strip run, tail packing
+/// on destination queues preserved frame reuse and added 584 ms of
+/// output-credit waits to the warm write pass. See
+/// reference/performance/extract.md.
 type RegionWrite = (Vec<Vec<Vec<u8>>>, Vec<ExtractStats>);
 
 struct WriteConsumer<'a> {

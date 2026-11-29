@@ -683,8 +683,187 @@ used five strips. The rows are in run order.
 The prototype stayed out of production. On bygg, B versus A at `b4e65632`
 was about 2 % faster for simple, within noise, and about 4 % faster in
 the single complete pair. Those results did not justify the byte-layout
-change on this workload. The later skewed workload below prices the
-queue and layout questions separately.
+change on this workload. The current port below measures the queues
+and packing separately.
+
+### Multi-extract output re-judgment (bygg, 2026-11-29, against `1d2bed18`)
+
+The port kept the whole-node-frame reuse added in `4da96e8f`. Retained
+frames enter each destination at their existing schedule positions and
+fence any pending tail pack for that destination, as do raw copies and
+other already-framed blocks. The baseline is A (`--commit HEAD`).
+B runs the 64 MiB shared queue with up to four output workers and the
+original block cuts. C packs tails at the synchronous writers. D combines
+that packing with the queues. A pack has the builder's 8,000-element cap
+and a 256 KiB limit on input fragment payload.
+
+```sh
+brokkr bench --iterations 1 region-extract --dataset germany --variant indexed \
+  --mode multi --regions 5 --strategy simple
+brokkr bench --iterations 1 region-extract --dataset germany --variant indexed \
+  --mode multi --regions 5 --strategy complete
+```
+
+The benchmark divides the configured Berlin box into five longitude
+strips. Wall is the CLI child time. Write is the sum of the three
+`MULTI_*_FUSED` spans for simple or `MULTI_DEP_WRITE` for complete-ways.
+The first simple A ran after the baseline build. For subsequent Germany
+runs the 4,748,739,680-byte input was read sequentially before the cell
+and `fincore` confirmed full residency. Two A cells waited behind another
+project's check after that warmup. The sidecar records cold scans in both,
+so the first three simple pairs are retained here outside the matched
+comparison. The four remaining pairs had zero sampled process disk reads.
+
+#### Destination queues
+
+| Strategy | Arm | Run | Wall (ms) | Schedule (ms) | Write (ms) | Sampled read (KiB) |
+|---|---|---|---:|---:|---:|---:|
+| Simple | A1 | `b4c0eab3` | 2876.540 | 390 | 2408 | 680,684 |
+| Simple | B1 | `b4364261` | 2490.939 | 33 | 2365 | 0 |
+| Simple | A2 | `b5bdea20` | 3789.681 | 1235 | 2463 | 3,771,044 |
+| Simple | B2 | `1c8b3144` | 2486.075 | 34 | 2366 | 0 |
+| Simple | A3 | `28c65003` | 3659.859 | 1131 | 2453 | 3,953,160 |
+| Simple | B3 | `d4585ac5` | 2491.326 | 31 | 2371 | 0 |
+| Simple | A4 | `028555a6` | 2512.259 | 31 | 2361 | 0 |
+| Simple | B4 | `791f39e3` | 2484.976 | 32 | 2364 | 0 |
+| Complete | A1 | `023fd7b9` | 2819.614 | 33 | 978 | 0 |
+| Complete | B1 | `7ba90099` | 2860.414 | 33 | 1025 | 0 |
+| Complete | B2 | `c87e2150` | 2812.707 | 32 | 988 | 0 |
+| Complete | A2 | `3dad58fd` | 2849.746 | 33 | 1014 | 0 |
+| Simple | B5 | `a1dbd62d` | 2490.608 | 31 | 2372 | 0 |
+| Simple | A5 | `4ffd67b7` | 2494.142 | 32 | 2354 | 0 |
+
+In the warm simple pairs B saved 27.3 and 3.5 ms of wall. The fused
+spans grew by 3 and 18 ms. The wall differences occur after those
+spans, where the port also moves work across the end marker. Complete
+wall changed by +40.8 and -37.0 ms, and its write span changed by +47
+and -26 ms. Mean device write wait moved in the same direction as
+complete's wall in each pair (0.17 to 0.36 ms and 0.26 to 0.19 ms).
+The summed writer handoff time also grew in all four warm pairs.
+
+All A and B output sizes matched per destination. Totals were 215,783,423 B
+for simple and 217,613,871 B for complete. Every complete arm reused
+36,939 source blobs. The queue reached 2.54 to 4.16 MB of charged
+payload, with zero budget waits. Peak anonymous RSS in warm cells was
+396 to 400 MiB (simple A), 395 to 406 MiB (simple B), 469 to 505 MiB
+(complete A) and 494 to 532 MiB (complete B).
+
+#### Synchronous tail packing
+
+The synchronous packer holds one open pack per destination. It flushes
+packs under the same aggregate payload cap and re-decodes and rebuilds
+multi-fragment packs on the ordered consumer. It keeps a single
+fragment's original encoding.
+
+| Strategy | Arm | Run | Wall (ms) | Schedule (ms) | Write (ms) | Output bytes |
+|---|---|---|---:|---:|---:|---:|
+| Simple | A5 | `4ffd67b7` | 2494.142 | 32 | 2354 | 215,783,423 |
+| Simple | C1 | `b19dfbd4` | 5002.849 | 32 | 4892 | 139,265,810 |
+| Complete | A3 | `4cd220cc` | 2865.078 | 32 | 1026 | 217,613,871 |
+| Complete | C1 | `da5b3533` | 5012.101 | 33 | 3182 | 180,224,960 |
+
+Packing cut output 35.5% for simple and 17.2% for complete while
+increasing wall 100.6% and 74.9%. Neither pair recorded sampled process
+disk reads. Compression time fell from 4.84 to 2.43 worker-s for simple
+and from 5.70 to 4.60 worker-s for complete. The larger fused and write
+spans show the cost of decoding and rebuilding the packed tails in
+series. The complete arms again reused the same 36,939 source blobs.
+
+#### Tail packing on the destination queues
+
+| Strategy | Arm | Run | Wall (ms) | Schedule (ms) | Write (ms) | Output bytes |
+|---|---|---|---:|---:|---:|---:|
+| Simple | A6, cold | `34d1d8d5` | 3770.803 | 1240 | 2452 | 215,783,423 |
+| Simple | D1 | `700403af` | 2730.469 | 33 | 2297 | 139,265,810 |
+| Simple | A7 | `961e4079` | 2487.112 | 33 | 2362 | 215,783,423 |
+| Complete | D1 | `72715b32` | 3424.087 | 34 | 1569 | 194,284,371 |
+| Complete | A4 | `024f31d0` | 2824.647 | 34 | 965 | 217,613,871 |
+
+Simple A6 followed another lock wait and read 3,785,948 KiB. The two
+warm pairs recorded zero sampled reads. Simple D cut 65 ms from the
+fused spans, then spent 383 ms between the relation span and publication
+versus 78 ms at HEAD. The drain consumed the saving and wall grew 9.8%.
+Output shrank 35.5%, the same size as in C. Charged output held up to
+62.0 MiB with zero budget waits.
+
+Complete D kept reusing 36,939 source blobs. Its queue reached 64 MiB
+and the producer waited 584 ms for byte credit, within a write span
+that grew by 604 ms. Wall grew 21.2%. Output shrank 10.7%. Flushing
+open packs to release credit also left D with 14,059,411 more bytes than
+the synchronous packer's output. Peak anonymous RSS increased from
+398 to 423 MiB (simple) and 484 to 577 MiB (complete).
+
+All Germany cells in each strategy reported identical element summaries
+per destination.
+
+#### Cold-cache planet with five Berlin strips
+
+The same bench commands used `--dataset planet` and the same configured
+Berlin box. Before each cell, `dd iflag=nocache count=0` evicted the
+92,010,514,804-byte indexed input and `fincore` reported zero resident
+pages. The table follows run order. Read is sampled process disk reads.
+
+| Strategy | Arm | Run | Wall (s) | Schedule (s) | Write (s) | Read (GiB) | Output bytes |
+|---|---|---|---:|---:|---:|---:|---:|
+| Simple | A1 | `a9f52746` | 46.335 | 7.061 | 39.227 | 85.28 | 245,578,613 |
+| Simple | D1 | `e5b28ab0` | 46.244 | 7.069 | 39.127 | 85.51 | 160,769,976 |
+| Complete | D1 | `dd66ece9` | 49.996 | 7.069 | 15.490 | 131.60 | 195,702,155 |
+| Complete | A1 | `77c454b0` | 50.062 | 7.070 | 15.613 | 131.84 | 247,751,885 |
+| Simple | D2 | `1df16653` | 46.376 | 7.067 | 39.262 | 85.47 | 160,769,976 |
+| Simple | A2 | `f5e3a37c` | 46.212 | 6.457 | 39.708 | 85.47 | 245,578,613 |
+| Complete | A2 | `b00e94ae` | 49.713 | 6.476 | 15.589 | 132.42 | 247,751,885 |
+| Complete | D2 | `dbb1501b` | 49.433 | 6.494 | 15.393 | 132.42 | 195,702,155 |
+
+Simple's fused spans shrank by 100 and 446 ms. The first pair saved
+92 ms of wall. The reverse pair lost 164 ms because its schedule scan
+grew by 610 ms despite the same starting input residency. Simple D2
+started with 1.37 GB of dirty host memory versus 8.7 MB in A2, and
+mean device write wait was 0.29 and 0.87 ms respectively. Compression
+time fell from about 7.00 to 3.84-3.87 worker-s. The ordered consumer
+spent 38.8-39.4 s waiting for results in all four cells. Packing saved
+84,808,637 B (34.5%) in both pairs.
+
+Complete D saved 66 and 280 ms of wall (0.13% and 0.56%) and 123 and
+196 ms in the write span. Both pairs reused 20,098 source blobs in
+each arm. Compression fell from 8.14-8.31 to 7.11-7.15 worker-s.
+The second pair sampled essentially the same process disk reads
+(within 652 KiB) and the same 0.09 ms mean device write wait per
+request. Its write phase read 48,245 and 48,191 MiB at 25.8 and 25.9
+cores. Together the pairs support a small complete-ways gain with
+cold input on this host. The output was 52,049,730 B smaller (21.0%)
+in both pairs. All planet D cells had zero waits for output credit
+and reached 3.8-5.0 MB of charged payload. Peak anonymous RSS was
+834-870 MiB in A and 845-903 MiB in D.
+
+#### Verdict
+
+Keep per-blob framing and the synchronous consumer. The queues alone
+add a scheduler with destination ordering, byte credit, worker wakeups
+and failure teardown. The warm fused spans grew in both simple pairs,
+and the complete-ways write delta changed sign. Packing cuts bytes and compression work. It
+also decodes rebuilt blocks again and repeats metadata handling and
+element emission. The packed planet complete-ways gain comes with
+substantial warm write regressions and the complexity of maintaining
+both the scheduler and pack fences for raw and retained frames.
+Changed rebuilt block boundaries are permitted by the extract contract.
+
+A separate-device or throttled-destination trial needs evidence of
+blocked writes on the shared consumer and a measure of the slow sink's
+throughput. Packing without re-decoding rebuilt fragments would also
+be a separate trial.
+
+#### Validation
+
+`brokkr check` passed on the full port with 18,413 test executions.
+The port's fixtures exercised element parity across rebuilt block cuts,
+raw frame positions, cleaned metadata, LocationsOnWays and ordered queue
+admission. The indexed Denmark verifier passed for all three strategies
+in run `1795974228-78-64a70c5d81f7ed0f`. It confirmed strict order and
+per-region element parity with sequential extracts in both the five-strip
+and mixed polygon configs. The default launcher lost its plan before the
+first extract in run `1795974217-294-28c21db087d2a89b`. The retry used
+the Brokkr-built artifact `9a17241bd8b88968866db9abacfc7192` via
+`--pbfhogg`.
 
 ### Skewed destination output and frame sharing (bygg, 2026-11-29, against `72258dc8`)
 
@@ -789,10 +968,9 @@ counted the data blobs and `osmium diff -q INPUT OUTPUT` passed for both.
 
 The standalone repack prices attainable size with a full element-cap
 pack. The two strips together saved 2.45 MB, or 0.39% of the full
-workload. An inline tail pack needs its own measured tradeoff under a
-shared memory budget, retaining per-destination order and raw frame
-positions. Defer it as a size and encoding design separate from the
-writer queue trial.
+workload. The [inline trial](#multi-extract-output-re-judgment-bygg-2026-11-29-against-1d2bed18)
+measured that tradeoff with a shared budget and destination-local frame
+fences on five Berlin strips.
 
 ### Admission in 32 Berlin strips (bygg, 2026-11-29, `2f6a6b79`)
 

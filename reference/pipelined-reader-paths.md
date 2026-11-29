@@ -230,7 +230,9 @@ should stay that way:
 - `sort` - direct pread per blob
 - `diff`, `derive_changes` (aka `diff --format osc`) - one sequential
   `BlobReader` stream per input, cut into work units for the ordered pool,
-  for indexed inputs at every `-j`; `StreamingBlocks` for unindexed inputs
+  for indexed inputs at every `-j`. Unindexed inputs use paired decode
+  read-ahead with parallel comparison of validated node ranges when
+  more than one worker is available.
 - `apply-changes` - descriptor-first scanner + worker pool, pread
   per blob (`crates/lib/src/commands/apply_changes/`)
 - `renumber` - external-join style stages (`pass1.rs`, `stage2.rs`,

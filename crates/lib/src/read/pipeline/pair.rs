@@ -23,6 +23,8 @@ pub(crate) struct LocatedBlock {
     pub(crate) block: PrimitiveBlock,
     pub(crate) index: Option<u64>,
     pub(crate) offset: Option<ByteOffset>,
+    pub(crate) node_bounds: Option<(u64, u64)>,
+    pub(crate) capacity: usize,
 }
 
 // Drop the result before its charge on abandoned work. The cursor releases
@@ -37,6 +39,7 @@ type Sequenced<'a> = (usize, Item<'a>);
 pub(crate) struct OrderedBlocks<'a> {
     rx: Receiver<Sequenced<'a>>,
     pending: ReorderBuffer<Item<'a>>,
+    warned_item: Option<Item<'a>>,
     budget: &'a ByteBudget,
     invocation: &'a Recorder,
     diagnostics: &'a Diagnostics,
@@ -49,7 +52,7 @@ impl<'a> OrderedBlocks<'a> {
             // Speculative reads can already be queued when cancellation is
             // observed. Check at the same boundary as a cursor starting a read.
             self.invocation.check()?;
-            let Some(item) = self.recv_ordered()? else {
+            let Some(item) = self.next_item()? else {
                 return Ok(None);
             };
             if let Some(warning) = item.warning {
@@ -71,6 +74,29 @@ impl<'a> OrderedBlocks<'a> {
         }
     }
 
+    /// Read ahead for node ranges, leaving a warning at the cursor frontier
+    /// for the serial merge to deliver when it actually needs this side.
+    pub(crate) fn next_for_range(&mut self) -> Result<RangeRead> {
+        self.invocation.check()?;
+        let Some(item) = self.next_item()? else {
+            return Ok(RangeRead::End);
+        };
+        if item.warning.is_some() {
+            self.warned_item = Some(item);
+            return Ok(RangeRead::Warning);
+        }
+        Ok(item
+            .result?
+            .map_or(RangeRead::End, |block| RangeRead::Block(Arc::new(block))))
+    }
+
+    fn next_item(&mut self) -> Result<Option<Item<'a>>> {
+        if let Some(item) = self.warned_item.take() {
+            return Ok(Some(item));
+        }
+        self.recv_ordered()
+    }
+
     fn recv_ordered(&mut self) -> Result<Option<Item<'a>>> {
         loop {
             if let Some(item) = self.pending.pop_ready() {
@@ -83,6 +109,12 @@ impl<'a> OrderedBlocks<'a> {
             }
         }
     }
+}
+
+pub(crate) enum RangeRead {
+    Block(Arc<LocatedBlock>),
+    End,
+    Warning,
 }
 
 impl Drop for OrderedBlocks<'_> {
@@ -98,17 +130,19 @@ impl Drop for OrderedBlocks<'_> {
 pub(crate) fn run<R: Read + Send, T>(
     readers: [BlobReader<R>; 2],
     jobs: usize,
+    node_ranges: bool,
     host: &Entered<'_>,
     consume: impl FnOnce([OrderedBlocks<'_>; 2]) -> Result<T>,
 ) -> Result<T> {
     let budgets = [(); 2].map(|()| ByteBudget::new(DIFF_STREAM_DECODE_BYTES));
-    run_with_budgets(readers, &budgets, jobs, host, consume)
+    run_with_budgets(readers, &budgets, jobs, node_ranges, host, consume)
 }
 
 fn run_with_budgets<R: Read + Send, T>(
     readers: [BlobReader<R>; 2],
     budgets: &[ByteBudget; 2],
     jobs: usize,
+    node_ranges: bool,
     host: &Entered<'_>,
     consume: impl FnOnce([OrderedBlocks<'_>; 2]) -> Result<T>,
 ) -> Result<T> {
@@ -119,6 +153,7 @@ fn run_with_budgets<R: Read + Send, T>(
     let decode = DecodeState {
         metrics,
         scratch_pool: &AtomicU64::new(0),
+        node_ranges,
     };
     let pool = crate::joined_pool::JoinedPool::build(
         "paired decode pool",
@@ -156,6 +191,7 @@ fn lane<'a>(
     let cursor = OrderedBlocks {
         rx,
         pending: ReorderBuffer::with_max_window(window, window),
+        warned_item: None,
         budget,
         invocation: &host.invocation,
         diagnostics: &host.diagnostics,
@@ -249,9 +285,14 @@ fn reservation(blob: &Blob) -> u64 {
 struct DecodeState<'a> {
     metrics: &'a PipelineMetrics,
     scratch_pool: &'a AtomicU64,
+    node_ranges: bool,
 }
 
 impl DecodeState<'_> {
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "the BlockBuffer method path is not generic over the buffer lifetime"
+    )]
     fn block(&self, blob: &Blob, source: Option<&Arc<Path>>) -> Result<LocatedBlock> {
         let decoder = Decoder {
             blob,
@@ -260,15 +301,27 @@ impl DecodeState<'_> {
             metrics: self.metrics,
             scratch_pool: self.scratch_pool,
         };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder.block()));
-        let block = result
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (block, capacity) = if self.node_ranges {
+                decoder.buffer(|buffer| buffer.block_with_capacity())?
+            } else {
+                (decoder.block()?, 0)
+            };
+            let node_bounds = self
+                .node_ranges
+                .then(|| block.ordered_node_bounds())
+                .flatten();
+            Ok(LocatedBlock {
+                block,
+                index: blob.blob_index(),
+                offset: blob.offset(),
+                node_bounds,
+                capacity,
+            })
+        }));
+        result
             .unwrap_or_else(|payload| Err(crate::error::panic_error("decode task", payload)))
-            .map_err(|err| blob.locate_error(source, err))?;
-        Ok(LocatedBlock {
-            block,
-            index: blob.blob_index(),
-            offset: blob.offset(),
-        })
+            .map_err(|err| blob.locate_error(source, err))
     }
 }
 
@@ -336,7 +389,7 @@ mod tests {
         let readers = [input(&blobs), input(&[(9, 0), (10, 0)])];
         let host = crate::host::Host::for_tests();
         let host = host.enter().unwrap();
-        run_with_budgets(readers, &budgets, 1, &host, |[mut old, mut new]| {
+        run_with_budgets(readers, &budgets, 1, false, &host, |[mut old, mut new]| {
             assert_eq!(old.budget.bytes_while_parked(1), large);
             assert_eq!(
                 new.budget.bytes_while_parked(1),
@@ -370,6 +423,7 @@ mod tests {
         let decode = DecodeState {
             metrics: &host.invocation.metrics().pipeline,
             scratch_pool: &scratch_pool,
+            node_ranges: false,
         };
         let mut input = input(&[(-2, 0), (1, 0)]);
         let first = input.next().unwrap().unwrap();

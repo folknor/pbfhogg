@@ -1455,11 +1455,11 @@ Residue:
   stays at about 71 s, 27.8 s of it osmium `cat`. Streaming that decode
   is PERF-064.
 
-## PERF-076 - diff and derive-changes prepare each input pair repeatedly
+## PERF-076 - the diff verifier prepares each input pair repeatedly
 
 Reported by: other-codex, other-opus, orchestration-codex, engine-codex.
 
-On the verifier side, the first derive pair checks order, the in-run
+The first derive pair checks order, the in-run
 store reuses decodes while its budget permits, and the four ordinary
 roundtrip pairs can be decided from equal strict summaries. The two
 derives run in a launch group. The recorded warm Denmark wall was
@@ -1473,34 +1473,6 @@ can admit all live files and preserve each pair's order verdict, cursor
 errors and listing. At larger scale, price whether idle eviction
 requires another decode before choosing that admission shape.
 [Cold and warm measurements](../reference/performance/verifier.md#cold-derive-and-text-comparison).
-
-On the production side, both unindexed inputs now decode and validate in
-parallel ahead of the single merge. The pair workers release oversized
-string-table and group scratch after a block. The shared
-`pipeline_decode_tasks` metric counts dispatched work, so use actual
-decompression observations when comparing reader paths. The Germany OSC
-node phase remains bound by the merge at about 1.4 cores. [Germany
-measurements](../reference/performance/diff.md#parallel-decode-for-unindexed-diff-and-derive-bygg-2026-11-28-against-d5dd14b0).
-
-On bygg at `29ff24a1`, `88b2be10` stopped after the raw Germany OSC node
-phase at 49.930 s and 1.4 cores. A full compressed `OSMData` body census
-found no cross-file byte matches across 125,341 bodies. Close that shortcut
-for this pair. First comparison-unit slice: plan validated node ranges
-on the paired feed only, close a unit beyond the entire boundary ID
-cluster of both sources, charge retained decoded bytes and emit the ordered
-OSC fragments through the existing sink. Keep the serial refusal positions
-and independent serializer verdicts. [Phase split and census](../reference/performance/diff.md#unindexed-osc-node-merge-at-head-bygg-2026-11-29-29ff24a1).
-
-Redesigns:
-
-- Production side (other-codex): plan comparison work from actual payload
-  key ranges. Compare byte-identical ranges once validated and counted,
-  and merge divergent ranges by key. Preserve duplicate clusters at range
-  boundaries and keep each serializer's comparison independent.
-
-Risks: buffering large divergent ranges; duplicates at range boundaries.
-
-Kind: high-conviction rewrite (other-codex).
 
 ## PERF-079 - merge-changes and the OSC listing path sort pointers into text
 

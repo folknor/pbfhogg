@@ -16,8 +16,10 @@ use crate::commands::diff::view::{BlockView, MetadataCursor, Pair, Row, Rows};
 use crate::osm_id::OsmIdKey;
 use crate::read::block::BlockBuffer;
 use crate::read::input::PinnedInput;
-use crate::read::pipeline::pair::{self, OrderedBlocks};
+use crate::read::pipeline::pair::{self, LocatedBlock, OrderedBlocks, RangeRead};
 use crate::{Element, PrimitiveBlock};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::error::Result;
 
@@ -40,7 +42,11 @@ pub(crate) struct StreamingBlocks<'a> {
     /// Captured once; failures are located with the blob's true index and
     /// offset in this input.
     source: Option<std::sync::Arc<std::path::Path>>,
-    stashed: Option<PrimitiveBlock>,
+    stashed: Option<Arc<LocatedBlock>>,
+    /// Lookahead handed back by the node planner before a serial suffix.
+    replay: VecDeque<Arc<LocatedBlock>>,
+    deferred: Option<crate::Error>,
+    replay_cut: Option<u64>,
     /// `(blob index, offset)` of the block read last. The stash, when there
     /// is one, is that block, and so is any block being classified or
     /// converted, so errors about a block are located here.
@@ -57,8 +63,12 @@ impl StreamingBlocks<'_> {
         new: &PinnedInput,
         direct_io: bool,
         jobs: usize,
+        node_ranges: bool,
         host: &crate::host::Entered<'_>,
-        consume: impl FnOnce(&mut StreamingBlocks<'_>, &mut StreamingBlocks<'_>) -> Result<T>,
+        consume: impl for<'feed> FnOnce(
+            &mut StreamingBlocks<'feed>,
+            &mut StreamingBlocks<'feed>,
+        ) -> Result<T>,
     ) -> Result<T> {
         let open = |source: &PinnedInput| {
             let mut reader = crate::blob::BlobReader::open_in(source, direct_io, host)?;
@@ -68,11 +78,14 @@ impl StreamingBlocks<'_> {
         };
         let readers = [open(old)?, open(new)?];
         let [old_source, new_source] = readers.each_ref().map(|reader| reader.source().cloned());
-        pair::run(readers, jobs, host, |[old, new]| {
+        pair::run(readers, jobs, node_ranges, host, |[old, new]| {
             let make = |reader, source| StreamingBlocks {
                 reader,
                 source,
                 stashed: None,
+                replay: VecDeque::new(),
+                deferred: None,
+                replay_cut: None,
                 last_blob: (None, None),
                 last_element: None,
             };
@@ -80,15 +93,59 @@ impl StreamingBlocks<'_> {
         })
     }
 
-    fn next_block(&mut self) -> Result<Option<PrimitiveBlock>> {
-        if let Some(b) = self.stashed.take() {
-            return Ok(Some(b));
-        }
-        let Some(decoded) = self.reader.next_block()? else {
-            return Ok(None);
+    fn next_block(&mut self) -> Result<Option<Arc<LocatedBlock>>> {
+        let next = if let Some(block) = self.replay.pop_front() {
+            Some(block)
+        } else if let Some(err) = self.deferred.take() {
+            return Err(err);
+        } else if let Some(block) = self.stashed.take() {
+            Some(block)
+        } else {
+            self.reader.next_block()?.map(Arc::new)
         };
-        self.last_blob = (decoded.index, decoded.offset);
-        Ok(Some(decoded.block))
+        if let Some(block) = &next {
+            self.last_blob = (block.index, block.offset);
+        }
+        Ok(next)
+    }
+
+    /// Speculative node reads have no externally visible effects. Put any
+    /// refusal back at its block position for the serial merge to encounter.
+    pub(crate) fn plan_node_block(&mut self) -> NodeRead {
+        loop {
+            match self.reader.next_for_range() {
+                Ok(RangeRead::Block(block)) if block.block.element_kinds().is_empty() => {}
+                Ok(RangeRead::Block(block))
+                    if block.block.element_kinds().single() == Some(ElementKind::Node) =>
+                {
+                    return NodeRead::Block(block);
+                }
+                Ok(RangeRead::Block(block)) if block.block.element_kinds().single().is_some() => {
+                    self.stashed = Some(block);
+                    return NodeRead::End;
+                }
+                Ok(RangeRead::Block(block)) => {
+                    self.replay.push_back(block);
+                    return NodeRead::Serial;
+                }
+                Ok(RangeRead::End) => return NodeRead::End,
+                Ok(RangeRead::Warning) => return NodeRead::Serial,
+                Err(err) => {
+                    self.deferred = Some(err);
+                    return NodeRead::Serial;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn replay_nodes(
+        &mut self,
+        mut blocks: VecDeque<Arc<LocatedBlock>>,
+        cut: Option<u64>,
+    ) {
+        self.replay_cut = cut;
+        blocks.append(&mut self.replay);
+        self.replay = blocks;
     }
 
     /// Locate an error at the block read last.
@@ -126,7 +183,7 @@ impl StreamingBlocks<'_> {
             let Some(block) = self.next_block()? else {
                 return Ok(());
             };
-            let kinds = block.element_kinds();
+            let kinds = block.block.element_kinds();
             if kinds.is_empty() {
                 continue;
             }
@@ -155,12 +212,12 @@ impl StreamingBlocks<'_> {
     /// groups' first fields say (dense and plain node groups side by side,
     /// an empty dense group beside ways), and a block of several is refused
     /// before any of its elements reaches the merge.
-    fn next_phase_block(&mut self, kind: ElementKind) -> Result<Option<PrimitiveBlock>> {
+    fn next_phase_block(&mut self, kind: ElementKind) -> Result<Option<Arc<LocatedBlock>>> {
         loop {
             let Some(block) = self.next_block()? else {
                 return Ok(None);
             };
-            let kinds = block.element_kinds();
+            let kinds = block.block.element_kinds();
             if kinds.is_empty() {
                 continue;
             }
@@ -206,6 +263,12 @@ impl StreamingBlocks<'_> {
         self.last_element = Some((ordinal, key));
         Ok(element)
     }
+}
+
+pub(crate) enum NodeRead {
+    Block(Arc<LocatedBlock>),
+    End,
+    Serial,
 }
 
 fn element_kind(element: &Element<'_>) -> ElementKind {
@@ -266,12 +329,20 @@ macro_rules! pull_head {
             if let Some(it) = $iter.as_mut()
                 && let Some(element) = it.next()
             {
-                break Some($src.admit(element, $kind)?);
+                let element = $src.admit(element, $kind)?;
+                if let Some(cut) = $src.replay_cut {
+                    if crate::osm_id::osm_id_ordinal(element_id(&element)) < cut {
+                        continue;
+                    }
+                    $src.replay_cut = None;
+                }
+                break Some(element);
             }
             drop($block.take());
             $block = $src.next_phase_block($kind)?;
-            $iter = $block.as_ref().map(PrimitiveBlock::elements);
+            $iter = $block.as_ref().map(|block| block.block.elements());
             if $iter.is_none() {
+                $src.replay_cut = None;
                 $ended = true;
                 break None;
             }
@@ -309,8 +380,8 @@ pub(crate) fn stream_merge_phase(
     let equality = sink.equality();
     let common_version = sink.details().common_version;
     let mut on_action = |action: BlockMergeAction<'_>| sink.record(kind, action);
-    let mut old_block: Option<PrimitiveBlock> = None;
-    let mut new_block: Option<PrimitiveBlock> = None;
+    let mut old_block: Option<Arc<LocatedBlock>> = None;
+    let mut new_block: Option<Arc<LocatedBlock>> = None;
     let mut old_iter: Option<crate::BlockElementsIter<'_>> = None;
     let mut new_iter: Option<crate::BlockElementsIter<'_>> = None;
     let mut old_head: Option<Element<'_>> = None;
@@ -339,20 +410,29 @@ pub(crate) fn stream_merge_phase(
                     old_head = Some(o);
                 }
                 std::cmp::Ordering::Equal => {
-                    if equality.equal(&o, &n)? {
-                        on_action(BlockMergeAction::ElementEqual {
-                            id: element_id(&o),
-                            version: common_version.then(|| element_version(&o)).flatten(),
-                        })?;
-                    } else {
-                        on_action(BlockMergeAction::ElementModified {
-                            old: ChangeElement::Full(o),
-                            new: ChangeElement::Full(n),
-                        })?;
-                    }
+                    on_action(compare_elements(o, n, equality, common_version)?)?;
                 }
             },
         }
+    }
+}
+
+pub(crate) fn compare_elements<'a>(
+    old: Element<'a>,
+    new: Element<'a>,
+    equality: crate::content::Equality,
+    common_version: bool,
+) -> Result<BlockMergeAction<'a>> {
+    if equality.equal(&old, &new)? {
+        Ok(BlockMergeAction::ElementEqual {
+            id: element_id(&old),
+            version: common_version.then(|| element_version(&old)).flatten(),
+        })
+    } else {
+        Ok(BlockMergeAction::ElementModified {
+            old: ChangeElement::Full(old),
+            new: ChangeElement::Full(new),
+        })
     }
 }
 

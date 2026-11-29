@@ -725,6 +725,34 @@ impl PrimitiveBlock {
         &self.data.bytes[..self.data.wire.proto_len as usize]
     }
 
+    /// Bounds of an accepted, single-kind node block in element-walk order.
+    /// A backwards ID leaves the block for the streaming cursor to refuse
+    /// when it reaches that row.
+    pub(crate) fn ordered_node_bounds(&self) -> Option<(u64, u64)> {
+        if self.element_kinds().single() != Some(crate::ElementKind::Node) {
+            return None;
+        }
+        let mut first = None;
+        let mut last = 0;
+        for group in self.groups() {
+            let dense = validated_dense(&group.group)
+                .map(|dense| super::elements::WayRefIter::delta_decoded(dense.id_data));
+            for id in dense
+                .into_iter()
+                .flatten()
+                .chain(group.nodes().map(|node| node.id()))
+            {
+                let key = crate::osm_id::osm_id_ordinal(id);
+                first.get_or_insert(key);
+                if key < last {
+                    return None;
+                }
+                last = key;
+            }
+        }
+        first.map(|first| (first, last))
+    }
+
     /// Returns an iterator over the elements in this `PrimitiveBlock`,
     /// skipping metadata (version, timestamp, changeset, uid, user) for
     /// dense nodes. Use this for scan-only passes that only need IDs,
@@ -1317,6 +1345,12 @@ impl<'w> BlockBuffer<'w> {
     pub(crate) fn block(self) -> Result<PrimitiveBlock> {
         let (NoProjection, validated) = self.project(|_, _| NoProjection)?;
         Ok(validated.into_block())
+    }
+
+    /// The validated block and the capacity retained by its backing bytes.
+    pub(crate) fn block_with_capacity(self) -> Result<(PrimitiveBlock, usize)> {
+        let (NoProjection, validated) = self.project(|_, _| NoProjection)?;
+        Ok(validated.into_block_with_capacity())
     }
 
     /// Frame a block for classification or a selective write. The returned
@@ -2084,15 +2118,21 @@ impl ValidatedBlock<'_> {
 
     /// The block: its offset tables appended to the bytes, from the scan
     /// that validated them.
-    pub(crate) fn into_block(mut self) -> PrimitiveBlock {
+    pub(crate) fn into_block(self) -> PrimitiveBlock {
+        self.into_block_with_capacity().0
+    }
+
+    fn into_block_with_capacity(mut self) -> (PrimitiveBlock, usize) {
         let mut buffer = std::mem::take(&mut self.buffer);
         let meta = WireBlock::inline_tables(&mut buffer, self.st, self.groups, self.scan.fields);
-        PrimitiveBlock::assemble(
+        let capacity = buffer.capacity();
+        let block = PrimitiveBlock::assemble(
             crate::blob::pool_wrap(buffer, self.pool),
             &meta,
             self.scan.kinds,
             self.scan.element_count,
-        )
+        );
+        (block, capacity)
     }
 }
 

@@ -279,7 +279,7 @@ never silently means something new:
   writes no scratch, `-j` on a path with no worker pool, a PBF-only flag on
   OSC input, and so on. The refusal names the flags involved.
 - **A fallback the host or the input selects at run time is not grounds for
-  refusal**: an unindexed input taking diff's sequential path, `-j 0`
+  refusal**: an unindexed input taking diff's fallback path, `-j 0`
   resolving to one worker on a one-core host. The same
   command line must not be valid on one machine or file and invalid on
   another. Whether a fallback prints a `Note:` depends on the command and
@@ -314,13 +314,14 @@ budget according to the inputs it finds.
 
 - **diff** (text and `--format osc`): with both inputs indexed, `N` workers
   merge the work units both inputs are streamed into, at any `N`. When the
-  initial probe finds an unindexed input, diff uses the sequential element
-  merge with a shared decode pool of up to eight workers, capped at `N`.
-  It prints `Note: Using sequential comparison: missing indexdata`
-  only if the resolved worker count exceeds one. Automatic sizing uses the
+  initial probe finds an unindexed input, up to eight workers decode
+  ahead on a shared pool. With `N > 1`, selected nodes compare in parallel
+  over validated ID ranges within the same worker budget. Ways, relations
+  and any node suffix the planner cannot safely cut use the element stream.
+  The unindexed-route note retains its spelling,
+  `Note: Using sequential comparison: missing indexdata`, and is printed
+  when the resolved worker count exceeds one. Automatic sizing uses the
   host's reported parallelism, or one worker if the host reports none.
-  Resolving `-j 0` to one worker is silent, and `-j 1` also produces no
-  fallback note.
 
 `apply-changes -j 1` runs one worker beside the scanner and drain threads;
 its automatic sizing still starts at two. Its single worker decodes,
@@ -377,7 +378,7 @@ expressions check rather than clap's.
 has no fallback, so an unindexed blob is a hard error. `getparents`,
 `time-filter`, `diff`, `digest`, `check` and `export` never refuse unindexed
 input, so they have no `--force` either. See [Worker threads](#worker-threads)
-for when `diff` prints a note about its sequential path.
+for when `diff` prints its unindexed-route note.
 
 `build-geocode-index` is the exception: its indexdata switch is
 `--allow-unindexed`, and its `--force` is a legacy shorthand for both
@@ -2007,7 +2008,7 @@ pbfhogg diff [OPTIONS] <OLD> <NEW>
 | `--staging-dir <DIR>` | Stage the output in `DIR` instead of beside it (see [Staging directory](#staging-directory)). Requires `-o` |
 | `-t, --type <TYPE>` | Filter by element type (text only) |
 | `--locations` | Also compare inline `LocationsOnWays` way coordinates at 1e-7 degrees; both inputs must declare `LocationsOnWays` (text only, see above) |
-| `-j, --jobs <N>` | Worker threads for the comparison of indexed inputs (see [Worker threads](#worker-threads)). `0` (default) uses one per core. Each input is read once, as one sequential stream, and cut into work units by ID range that the workers merge; the text reaches the output in order as the run goes. The answer is the same at any `-j`. Applies to both text and `--format osc` |
+| `-j, --jobs <N>` | Worker threads for decoding and ID-range comparison (see [Worker threads](#worker-threads)). `0` (default) uses one per core. Each input is streamed in file order and output reaches the sink in ID order. The answer is the same at any `-j`. Applies to both text and `--format osc` |
 | `--increment-version` | Bump versions of deleted elements by 1 (osc only). If a deleted element is already at version 2147483647, exit 2 without publishing an OSC. |
 | `--update-timestamp` | Set delete timestamp to current time (osc only) |
 | `--tmp-dir <DIR>` | Directory for this run's scratch files (see [Scratch files](#scratch-files)); `--format osc` only, which keeps per-action XML there, removed on completion. From indexed inputs creates are written straight into the output and only modifies and deletes are kept, plus any create output a busy worker ran ahead with, until it is copied: gzip-compressed for a `.osc.gz`, plain for a `.osc`, so a modify- or delete-heavy diff can still approach the output's size. From unindexed inputs every action is kept, as plain XML several times the size of a `.osc.gz` output. Must exist and be writable; checked before any input is read. Default: the output's directory. A text diff writes no scratch and refuses it |
@@ -2021,13 +2022,13 @@ With `--format osc`, roundtrips content - applying the derived OSC to the old PB
 
 **Unrepresentable coordinates.** A compared node whose coordinate does not fit an `i32` decimicrodegree, on either side, is refused (exit `2`) rather than compared at a wrapped value, which could call a node at 429 degrees latitude identical to one at 0; under `--locations` so is a compared way whose inline location does not fit an `i64` nanodegree, and both location lists are read to the end so `-c` and `-v` refuse the same pairs. Only elements the comparison decodes are judged: a byte-identical pair it skips and a node present on one side only are not.
 
-A comparison whose ID ranges give no point to cut a work unit within 1 GiB of blobs (one ID repeated across that many adjacent blobs) is refused as a resource limit.
+An indexed comparison whose ID ranges give no point to cut a work unit within 1 GiB of blobs (one ID repeated across that many adjacent blobs) is refused as a resource limit.
 
 **Input checks.** Both inputs must claim `Sort.Type_then_ID`. With both inputs indexed, the comparison is one engine at every `-j` and `-t`, and every blob header of both files is checked: it refuses a truncated or malformed frame anywhere in either file, a data blob without indexdata, and blobs out of canonical order as far as their indexdata ID ranges prove it. Every blob the comparison decodes is also refused (exit `2`) unless its indexdata is exact (its count and its least and greatest ID are what the blob holds) and its elements are in canonical order; a blob whose range spans negative and positive IDs must also start after the blob before it ends. Each header is checked as the input's stream reaches it, and the rest of both files is read before the run succeeds, so a defect late in a file can be refused after earlier text was written. The body of a blob of a kind `-t` excludes is never read.
 
 With `-c`, `-q` or `--format osc`, the comparison can skip decoding a pair when both blobs are fresh (neither has a partially consumed block), both claimed ranges are wholly inside the work unit, their claimed ranges and counts match, the range does not span negative and positive IDs, and their compression, declared `raw_size` and compressed bytes match. A corrupt payload in a skipped pair can pass undetected, and its indexdata is believed: a false range or count on a skipped pair can change the common total and how the blobs around it pair, so the answer can be wrong without a refusal. A diff that prints common elements decodes the pair. Use `check --index` to verify claimed ranges and counts.
 
-Without indexdata the comparison is sequential at every `-j` and decodes every block of both files to learn its kind: a block of an earlier kind after a later one, and elements going backwards within a selected kind, are refused as unsorted, while blocks of excluded kinds are classified and dropped without converting their elements, so faults only a conversion sees (a role or user whose string index is out of range) are not refused there; a tag string index out of range is refused when the block is built, whatever its kind.
+Without indexdata the comparison decodes every block of both files to learn its kind. A block of an earlier kind after a later one, and elements going backwards within a selected kind, are refused as unsorted. Blocks of excluded kinds are classified and dropped without converting their elements, so faults only a conversion sees (a role or user whose string index is out of range) are not refused there. A tag string index out of range is refused when the block is built, whatever its kind. Parallel node ranges cut only at IDs the decoder has observed in canonical order. A node range that cannot be closed within the memory limit resumes on the element stream.
 
 Created and deleted totals come from the decoded blocks. Only the common
 total of a byte-identical pair skipped undecoded comes from its claimed

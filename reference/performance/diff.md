@@ -119,8 +119,8 @@ shape depends on the inputs: two PBFs with byte-level blob overlap
 byte-equal fast-path that skips decode for unchanged blobs; two
 independent snapshots (e.g. Geofabrik planets weeks apart) have no
 byte-level overlap and require reading and validating both payload streams. Indexed
-inputs run the streaming work-unit engine; inputs without indexdata use a single element merge with ordered decode
-read-ahead.
+inputs run the streaming work-unit engine. Inputs without indexdata use
+ordered decode read-ahead and can compare nodes in validated key ranges.
 
 The script benches split the two input shapes: `diff-pair` feeds two
 independent PBFs, `diff-applied` applies an OSC to the base first so the
@@ -128,6 +128,66 @@ fast-path engages. Cells recorded before the script benches name the
 former typed commands, `brokkr diff-snapshots` and `brokkr diff`.
 
 ## Current baselines
+
+### Validated node ranges for unindexed diff and derive (bygg, 2026-11-29, against `ec7b6018`)
+
+The paired decode workers check canonical node ID order on accepted
+payloads. The range planner uses the smaller of the last keys observed
+on the open inputs, keeping any block that crosses the cut. The cut ID and all
+its occurrences belong to the following unit. The ordered pool drains
+text actions through the caller's writer and XML writes into the
+existing three plain OSC fragments. The final assembly still determines
+the gzip member boundaries. Ways and relations use the element stream.
+
+Each range charges retained decoded block capacity and, for text, its
+worst-case action storage. There is a 16 MiB cap per unit and a 512 MiB
+charged window across issued units. If a range cannot be closed inside
+the budget, or lookahead encounters a warning or input fault, the
+element stream continues from the last cut with the retained blocks and
+the same readers. A pending repeated-ID refusal from derive closes
+when the next action reaches the sink or the node phase ends.
+
+The comparison used the raw Germany snapshots `base` and `20260420`
+with default worker sizing. A was `--commit HEAD` at `ec7b6018`, and B
+was its uncommitted working tree. Each command ran A/B/A/B, one
+iteration per cell. The text script makes both inputs cold before the
+measured child. The OSC script leaves cache state as found.
+
+```sh
+brokkr bench --iterations 1 diff-unindexed --dataset germany --old base \
+  --old_variant raw --new 20260420 --new_variant raw
+brokkr bench --iterations 1 diff-pair --dataset germany --from base \
+  --to 20260420 --variant raw --to-variant raw --format osc
+```
+
+| Form | Cell | Run | Child wall | Node span | Node cores | Way span | Peak anon |
+|---|---|---|---:|---:|---:|---:|---:|
+| Text | A1 | `a81b157c` | 68.167 s | 46.630 s | 1.39 | 20.873 s | 67,340 KiB |
+| Text | B1 | `6d8aaac7` | 25.384 s | 3.882 s | 27.89 | 20.830 s | 114,864 KiB |
+| Text | A2 | `d691ca98` | 67.819 s | 46.317 s | 1.39 | 20.845 s | 66,560 KiB |
+| Text | B2 | `6e813d7a` | 25.172 s | 3.889 s | 27.78 | 20.584 s | 112,288 KiB |
+| Plain OSC | A1 | `10325e6b` | 75.242 s | 50.247 s | 1.36 | 23.022 s | 66,784 KiB |
+| Plain OSC | B1 | `3e256685` | 30.916 s | 4.979 s | 23.36 | 23.945 s | 222,336 KiB |
+| Plain OSC | A2 | `5466e43a` | 74.972 s | 50.037 s | 1.36 | 23.165 s | 65,080 KiB |
+| Plain OSC | B2 | `f9fbb982` | 30.266 s | 4.978 s | 23.36 | 23.437 s | 217,172 KiB |
+
+Kept. Text wall fell 62.8% and 62.9%, with the median down 62.8%.
+OSC wall fell 58.9% and 59.6%, with the median down 59.3%. The node
+span accounts for the gain. The way phase takes most of the remaining
+wall. Sampled node reads were within 3.5% in all four pairs. The text
+action reservation cut 15,426 ranges in each text B cell. Each OSC B
+cell cut 3,034 ranges and spent under 0.9 s in final document assembly.
+Both forms reported 7,952,543 differences. All text cells wrote
+150,641,304 bytes, and all OSC cells wrote 1,949,482,408 bytes.
+
+`brokkr check` passed. The test fixtures cover duplicates across range
+edges, a range too large to cut, refusal priority across a cut and
+byte parity for verbose text, plain OSC and gzip OSC. Denmark indexed
+verification, including stripped inputs, passed for text in
+`1795950926-209-9b76e55b2e70c230` and OSC in
+`1795950950-209-d9d87540e5c16469`. Both used the verifier's
+`--pbfhogg` override with the Brokkr-built CLI because copying the
+default peer launcher into the verify directory loses its launch plan.
 
 ### Parallel decode for unindexed diff and derive (bygg, 2026-11-28, against `d5dd14b0`)
 
@@ -180,13 +240,10 @@ equal decoded elements or payloads. Close compressed-body elision on
 this independent snapshot pair. The existing indexed applied-diff
 shortcut has a different workload.
 
-Defer real-range comparison units. Start with a bounded node-only raw
-range planner. After validation, find a common boundary across both
-streams beyond every held occurrence of that ID, with admission charged
-to the retained decoded bytes. Produce ordered OSC fragments and keep
-each serializer's comparison verdict. A production trial needs a plan
-for ordered refusals and duplicate histories before it can replace the
-serial stream.
+This probe motivated the bounded node-range trial. It uses validated
+keys to keep every occurrence of an ID in one unit and leaves the
+serializer's verdict and refusal position in merge order.
+[Range comparison trial](#validated-node-ranges-for-unindexed-diff-and-derive-bygg-2026-11-29-against-ec7b6018).
 
 ### Borrowed comparison views for indexed diff and derive (bygg, `b4e65632`)
 

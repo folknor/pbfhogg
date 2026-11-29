@@ -1,5 +1,5 @@
 -- diff-unindexed: text `diff -c` of two snapshots of one dataset, both
--- without indexdata, so the comparison takes the sequential element stream
+-- without indexdata, so the comparison takes the paired decode path
 -- (the block-pair engine needs both inputs indexed). Registered in
 -- brokkr.d/benches.toml. The typed `brokkr diff` cannot reach this path: it
 -- builds its new side with apply-changes, using --force for an unindexed
@@ -10,8 +10,7 @@
 -- brokkr advises both out after admitting the call and fails the iteration
 -- unless none of either is resident before launch. Warm is not offered: a
 -- germany pair (two 4.7 GB files) does not stay cached under the bench's
--- memory limit, so a warm state cannot be held. The path runs on one
--- thread well below the drive's read rate, so cold costs little. The call
+-- memory limit, so a warm state cannot be held. The call
 -- is `measured`, so the result is the diff child's wall, without the
 -- preparation. Take one iteration per invocation and alternate the commits
 -- under comparison:
@@ -40,8 +39,8 @@ end
 -- Match the diff dispatch probe, rather than the whole-file `indexed`
 -- answer: that answer is false for partially indexed inputs too, including
 -- ones whose first blob would select the indexed diff engine. This proves
--- the sequential path. No indexed-blob count is needed to prove the rest
--- of each file unindexed: the sequential path reads both inputs whole
+-- the unindexed route. No indexed-blob count is needed to prove the rest
+-- of each file unindexed: the paired path reads both inputs whole
 -- through armed readers, which refuse a partially indexed file in either
 -- order (reference/indexdata-trust.md), so a completed diff behind two
 -- refused probes had no indexed blob anywhere. That holds for revisions

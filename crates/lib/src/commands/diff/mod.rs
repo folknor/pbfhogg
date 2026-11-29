@@ -2,9 +2,10 @@
 //!
 //! Requires both inputs to declare `Sort.Type_then_ID`. Indexed inputs are
 //! compared by the block-pair merge over work units streamed from both
-//! inputs (`units`), at every `-j`; inputs without indexdata by the
-//! element-level merge over `StreamingBlocks` cursors. Memory is bounded
-//! by the units and decoded blocks in flight either way.
+//! inputs (`units`), at every `-j`. Inputs without indexdata use ordered
+//! decode read-ahead, with selected nodes compared in validated ranges
+//! when more than one worker is available. Memory is bounded by the
+//! units and decoded blocks in flight.
 //!
 //! # Design: content equality, not version ordering
 //!
@@ -15,6 +16,7 @@
 //! of whether metadata (version, timestamp, changeset, uid) is present, partial, or absent.
 
 pub mod derive;
+mod ranges;
 mod seq;
 mod units;
 pub(crate) mod view;
@@ -24,7 +26,8 @@ use crate::Element;
 use crate::ElementKind;
 use crate::coord_fmt::{format_coord, from_decimicro};
 use crate::osc::merge_join::{
-    BlockMergeAction, ElementDetail, MergeDetails, MergeSink, StreamingBlocks, stream_merge_phase,
+    BlockMergeAction, ChangeElement, ElementDetail, MergeDetails, MergeSink, StreamingBlocks,
+    stream_merge_phase,
 };
 use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
@@ -50,7 +53,7 @@ pub struct DiffOptions {
     pub verbose: bool,
     /// Restrict the comparison to these element types. `None` = all.
     pub type_filter: Option<TypeFilter>,
-    /// Worker budget for the indexed merge or unindexed decode. `Fixed(n)`
+    /// Worker budget for decode and range comparison. `Fixed(n)`
     /// sets the budget to `n`; `Auto` uses one per core the host reports
     /// (one when it reports none). The answer is the same at any count.
     pub parallelism: crate::host::Parallelism,
@@ -190,8 +193,7 @@ pub fn diff<'a, 'b>(
 /// The comparison is the one [`diff`] runs with `suppress_common` on,
 /// `verbose` off and the same `type_filter`, `parallelism` and `locations`
 /// (see [`DiffOptions::locations`]): the same
-/// paths (parallel work units for indexed inputs, a single merge with
-/// decode read-ahead otherwise) and the same input checks. Like `diff -c`, it skips a fresh
+/// paths and input checks as the text command. Like `diff -c`, it skips a fresh
 /// pair of byte-equal blobs without decoding it, so `common` counts such a
 /// pair by the blobs' claimed `index.count` and a corrupt blob that is
 /// byte-identical on both sides is not noticed. Every blob it decodes has its
@@ -289,9 +291,8 @@ fn compare<W: Write>(
         "Streaming diff merge-walks both inputs in id order.",
     )?;
     let both_indexed = old_indexed && new_indexed;
-    // pbfhogg-verify's diff check matches this note's rendered line exactly
-    // to judge each run's route (at a fixed `--jobs 2`); a reword fails that
-    // check closed, so change its matcher with the text.
+    // Preserve the existing unindexed-route note. The verifier matches
+    // its rendered line at a fixed `--jobs 2`.
     if jobs > 1 && !both_indexed {
         crate::host::diag!(
             host.diagnostics,
@@ -917,18 +918,177 @@ fn diff_element_stream<W: Write>(
             "DIFF_PHASE_REL_END",
         ),
     ];
-    StreamingBlocks::with_pair(old, new, direct_io, jobs, host, |old_src, new_src| {
-        for (kind, enabled, start, end) in phases {
-            if enabled {
-                host.invocation.marker(start);
-                stream_merge_phase(old_src, new_src, kind, &mut sink)?;
-                host.invocation.marker(end);
-            } else {
-                skip_kind(old_src, new_src, kind)?;
+    let parallel_nodes = jobs > 1 && filter.nodes;
+    let (decode, compare) = if parallel_nodes {
+        ranges::worker_split(jobs)
+    } else {
+        (jobs, 0)
+    };
+    StreamingBlocks::with_pair(
+        old,
+        new,
+        direct_io,
+        decode,
+        parallel_nodes,
+        host,
+        |old_src, new_src| {
+            for (kind, enabled, start, end) in phases {
+                if enabled {
+                    host.invocation.marker(start);
+                    if kind != ElementKind::Node
+                        || !parallel_nodes
+                        || diff_node_ranges(old_src, new_src, compare, &mut sink, &host.invocation)?
+                    {
+                        stream_merge_phase(old_src, new_src, kind, &mut sink)?;
+                    }
+                    host.invocation.marker(end);
+                } else {
+                    skip_kind(old_src, new_src, kind)?;
+                }
             }
+            Ok(sink.state.stats)
+        },
+    )
+}
+
+/// Keep the caller's Write operations on the caller thread, in the same
+/// order and with the same arguments as the serial merge. Common rows
+/// without output only add to the counts. Verbose modifications refer
+/// back to offsets in the unit's accepted blocks.
+enum NodeTextAction {
+    Equal(i64, Option<i32>),
+    OldOnly(i64, Option<i32>),
+    NewOnly(i64, Option<i32>),
+    Modified(i64, Option<i32>, Option<i32>),
+    VerboseModified([usize; 2]),
+}
+
+struct NodeText {
+    range: ranges::NodeRange,
+    actions: Vec<NodeTextAction>,
+    counts: DiffStats,
+    result: Result<()>,
+}
+
+impl<W: Write> crate::ordered_pool::StreamConsumer<(), NodeText> for DiffSink<'_, W> {
+    fn item(&mut self, _: usize, (): ()) -> Result<()> {
+        Ok(())
+    }
+
+    fn finish_task(&mut self, _: usize, unit: NodeText) -> Result<()> {
+        let mut rows = [unit.range.elements(0), unit.range.elements(1)];
+        let mut next = [0; 2];
+        let compact = |id, version| ChangeElement::Compact { id, version };
+        for action in unit.actions {
+            let action = match action {
+                NodeTextAction::Equal(id, version) => {
+                    BlockMergeAction::ElementEqual { id, version }
+                }
+                NodeTextAction::OldOnly(id, version) => {
+                    BlockMergeAction::ElementOldOnly(compact(id, version))
+                }
+                NodeTextAction::NewOnly(id, version) => {
+                    BlockMergeAction::ElementNewOnly(compact(id, version))
+                }
+                NodeTextAction::Modified(id, old, new) => BlockMergeAction::ElementModified {
+                    old: compact(id, old),
+                    new: compact(id, new),
+                },
+                NodeTextAction::VerboseModified(at) => {
+                    let [old, new] = rows.each_mut();
+                    let old = old.nth(at[0] - next[0]);
+                    let new = new.nth(at[1] - next[1]);
+                    next = at.map(|slot| slot + 1);
+                    let (Some(old), Some(new)) = (old, new) else {
+                        return Err(crate::Error::internal("diff node action outside its range"));
+                    };
+                    BlockMergeAction::ElementModified {
+                        old: ChangeElement::Full(old),
+                        new: ChangeElement::Full(new),
+                    }
+                }
+            };
+            self.record(ElementKind::Node, action)?;
         }
-        Ok(sink.state.stats)
-    })
+        self.state.stats.add(&unit.counts);
+        unit.result
+    }
+}
+
+fn diff_node_ranges<'feed, W: Write>(
+    old: &mut StreamingBlocks<'feed>,
+    new: &mut StreamingBlocks<'feed>,
+    workers: usize,
+    sink: &mut DiffSink<'_, W>,
+    invocation: &crate::host::Recorder,
+) -> Result<bool> {
+    let options = sink.state.options;
+    let details = sink.details();
+    let equality = sink.equality();
+    let text = sink.output.is_some();
+    ranges::run(
+        [old, new],
+        workers,
+        if text {
+            2 * size_of::<NodeTextAction>()
+        } else {
+            0
+        },
+        invocation,
+        |range, _| {
+            let mut actions = Vec::new();
+            let mut state = DiffState::new(options);
+            let mut positions = [0; 2];
+            let result = range.compare(equality, details.common_version, |action| {
+                if !text {
+                    return state.record(None::<&mut std::io::Sink>, ElementKind::Node, action);
+                }
+                let action = match action {
+                    BlockMergeAction::ElementEqual { id, version } => {
+                        positions = positions.map(|i| i + 1);
+                        if options.suppress_common {
+                            state.stats.common += 1;
+                            return Ok(());
+                        }
+                        NodeTextAction::Equal(id, version)
+                    }
+                    BlockMergeAction::ElementOldOnly(o) => {
+                        positions[0] += 1;
+                        NodeTextAction::OldOnly(o.id(), o.version())
+                    }
+                    BlockMergeAction::ElementNewOnly(n) => {
+                        positions[1] += 1;
+                        NodeTextAction::NewOnly(n.id(), n.version())
+                    }
+                    BlockMergeAction::ElementModified { old, new } => {
+                        let at = positions;
+                        positions = positions.map(|i| i + 1);
+                        if options.verbose {
+                            NodeTextAction::VerboseModified(at)
+                        } else {
+                            NodeTextAction::Modified(old.id(), old.version(), new.version())
+                        }
+                    }
+                    _ => {
+                        return Err(crate::Error::internal(
+                            "diff node range emitted a blob action",
+                        ));
+                    }
+                };
+                actions.push(action);
+                Ok(())
+            });
+            // Writes before an equality error still reach the output, and
+            // a failure in that prefix takes precedence over the error.
+            Ok(NodeText {
+                range,
+                actions,
+                counts: state.stats,
+                result,
+            })
+        },
+        sink,
+    )
 }
 
 /// Advance both cursors past a kind the type filter excludes, wherever it

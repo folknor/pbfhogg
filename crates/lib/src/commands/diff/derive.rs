@@ -3,9 +3,10 @@
 //! Merges both files. For indexed inputs the work units' creates are
 //! written into the output as they arrive, in unit order, and their
 //! modifies and deletes are deferred to scratch and appended after the
-//! creates; the unindexed element stream writes one temp file per action
-//! and assembles the output from them in a single pass. Memory is bounded by the units and decoded blocks in flight, not
-//! total change count.
+//! creates. The unindexed path compares validated node ranges when more
+//! than one worker is available. It writes one temp file per action and
+//! assembles the output from them in a single pass. Memory is bounded
+//! by the units and decoded blocks in flight.
 //! Requires both inputs to declare `Sort.Type_then_ID`.
 
 use std::io::{self, Write};
@@ -57,7 +58,8 @@ impl DeriveChangesStats {
 /// Generate an OSC diff from two sorted PBF snapshots.
 ///
 /// Performs a merge-join by (type, id), over streaming work units for
-/// indexed inputs or with ordered decode read-ahead for unindexed inputs.
+/// indexed inputs or validated node ranges with ordered decode read-ahead
+/// for unindexed inputs.
 /// `parallelism` bounds the workers in either case. Changes are written as
 /// OsmChange XML in order
 /// (indexed inputs write creates straight into the output and hold modifies
@@ -163,9 +165,8 @@ pub(crate) fn derive_changes_to(
         "Streaming diff merge-walks both inputs in id order.",
     )?;
     let both_indexed = old_indexed && new_indexed;
-    // pbfhogg-verify's derive-changes check matches this note's rendered
-    // line exactly to judge each run's route (at a fixed `--jobs 2`); a
-    // reword fails that check closed, so change its matcher with the text.
+    // Preserve the existing unindexed-route note. The verifier matches
+    // its rendered line at a fixed `--jobs 2`.
     if jobs > 1 && !both_indexed {
         let reason = "missing indexdata";
         crate::host::diag!(
@@ -1194,9 +1195,8 @@ fn unit_output_limits(invocation: &crate::host::Recorder) -> (usize, usize) {
     }
 }
 
-/// Fallback path for inputs without indexdata: the element-level streaming
-/// merge, borrowed elements straight from each side's current block, fed
-/// through the same [`ChangeSink::record`] as the block-pair path.
+/// Fallback path for inputs without indexdata. Validated node ranges and
+/// the element stream use the same comparison and XML writer.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn derive_changes_element_stream(
     old: &PinnedInput,
@@ -1223,15 +1223,151 @@ fn derive_changes_element_stream(
             "DERIVECHANGES_PHASE_REL_END",
         ),
     ];
-    StreamingBlocks::with_pair(old, new, direct_io, jobs, host, |old_src, new_src| {
-        for (kind, start, end) in phases {
-            host.invocation.marker(start);
-            stream_merge_phase(old_src, new_src, kind, &mut sink.w)?;
-            sink.w.repeats.finish()?;
-            host.invocation.marker(end);
+    let parallel_nodes = jobs > 1;
+    let (decode, compare) = if parallel_nodes {
+        super::ranges::worker_split(jobs)
+    } else {
+        (jobs, 0)
+    };
+    StreamingBlocks::with_pair(
+        old,
+        new,
+        direct_io,
+        decode,
+        parallel_nodes,
+        host,
+        |old_src, new_src| {
+            for (kind, start, end) in phases {
+                host.invocation.marker(start);
+                if kind != ElementKind::Node
+                    || !parallel_nodes
+                    || derive_node_ranges(old_src, new_src, compare, sink, &host.invocation)?
+                {
+                    stream_merge_phase(old_src, new_src, kind, &mut sink.w)?;
+                }
+                sink.w.repeats.finish()?;
+                host.invocation.marker(end);
+            }
+            Ok(())
+        },
+    )
+}
+
+enum NodeXml {
+    FirstAction,
+    Writes(XmlWrites),
+}
+
+/// Keep scratch writes in action order, including writes before an error
+/// partway through an element. Preserve each write boundary so scratch I/O
+/// errors have the same priority over input refusals as in the serial sink.
+#[derive(Default)]
+struct XmlWrites {
+    bytes: Vec<u8>,
+    writes: Vec<(Section, usize)>,
+}
+
+struct NodeXmlEnd {
+    stats: DeriveChangesStats,
+    repeats: RepeatGuard,
+}
+
+type NodeXmlEmitter<'e, 'a> = &'e crate::ordered_pool::Emitter<'a, NodeXml, NodeXmlEnd>;
+
+struct RecordXml<'r, 'e, 'a> {
+    section: Section,
+    pending: &'r std::cell::RefCell<XmlWrites>,
+    out: NodeXmlEmitter<'e, 'a>,
+}
+
+impl Write for RecordXml<'_, '_, '_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut pending = self.pending.borrow_mut();
+        pending.bytes.extend_from_slice(bytes);
+        pending.writes.push((self.section, bytes.len()));
+        if pending.bytes.len() + pending.writes.len() * size_of::<(Section, usize)>()
+            >= crate::tunables::DIFF_OUTPUT_CHUNK_BYTES
+        {
+            self.out
+                .send(NodeXml::Writes(std::mem::take(&mut *pending)))
+                .map_err(io::Error::from)?;
         }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    })
+    }
+}
+
+impl crate::ordered_pool::StreamConsumer<NodeXml, NodeXmlEnd> for ChangeSink {
+    fn item(&mut self, _: usize, item: NodeXml) -> Result<()> {
+        match item {
+            // The original guard closes the old ID only after comparison
+            // succeeds on the first action of a larger ID.
+            NodeXml::FirstAction => self.w.repeats.finish(),
+            NodeXml::Writes(chunk) => {
+                let mut bytes = chunk.bytes.as_slice();
+                for (section, len) in chunk.writes {
+                    let (write, rest) = bytes.split_at(len);
+                    self.w.section(section).get_mut().write_all(write)?;
+                    bytes = rest;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish_task(&mut self, _: usize, end: NodeXmlEnd) -> Result<()> {
+        self.w.create_count += end.stats.creates;
+        self.w.modify_count += end.stats.modifies;
+        self.w.delete_count += end.stats.deletes;
+        self.w.repeats = end.repeats;
+        Ok(())
+    }
+}
+
+fn derive_node_ranges<'feed>(
+    old: &mut StreamingBlocks<'feed>,
+    new: &mut StreamingBlocks<'feed>,
+    workers: usize,
+    sink: &mut ChangeSink,
+    invocation: &crate::host::Recorder,
+) -> Result<bool> {
+    let increment_version = sink.w.increment_version;
+    let timestamp = sink.w.timestamp;
+    super::ranges::run(
+        [old, new],
+        workers,
+        0,
+        invocation,
+        |range, out| {
+            let pending = std::cell::RefCell::new(XmlWrites::default());
+            let [creates, modifies, deletes] = SECTIONS.map(|section| RecordXml {
+                section,
+                pending: &pending,
+                out,
+            });
+            let mut writers =
+                ChangeWriters::new(creates, modifies, deletes, increment_version, timestamp);
+            let mut first = true;
+            let result = range.compare(writers.equality(), false, |action| {
+                if std::mem::take(&mut first) {
+                    out.send(NodeXml::FirstAction)?;
+                }
+                writers.record(ElementKind::Node, action)
+            });
+            let stats = writers.stats();
+            let repeats = writers.repeats;
+            let chunk = pending.into_inner();
+            if !chunk.writes.is_empty() {
+                out.send(NodeXml::Writes(chunk))?;
+            }
+            result?;
+            Ok(NodeXmlEnd { stats, repeats })
+        },
+        sink,
+    )
 }
 
 // ---------------------------------------------------------------------------

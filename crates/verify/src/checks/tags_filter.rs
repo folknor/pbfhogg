@@ -123,6 +123,9 @@ pub fn run(harness: &mut Harness, pbf: &Path, direct_io: bool) -> Result<Option<
     let order = InputOrder::of(harness, pbf, &outdir)?;
     let unindexed = pbf_frames::framing(pbf, Origin::Other)? == Framing::Unindexed;
 
+    // Run each literal oracle on the full reference input. Using the
+    // untyped highway matches and closure as inputs to the way-only
+    // filters saved two scans, with a median Denmark wall gain within noise.
     let mut history_read = false;
     for case in CASES {
         if case.by_id && !history_read {

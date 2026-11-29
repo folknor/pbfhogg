@@ -1285,13 +1285,17 @@ mixed-timestamp condition, exact decompressed parity in default mode.
 
 Kind: rewrite and bounded orchestration for large OSC inputs.
 
-## PERF-081 - Tags-filter runs separate selections
+## PERF-081 - Ordered tags-filter replay on large change listings
 
 Reported by: other-codex, other-opus.
 
-Tags-filter scans separately for each expression, including its OSC
-reference cases. A shared scan would need to preserve each expression's
-membership, dependency closure and pruning.
+On bygg at `1462b002`, Germany daily OSC 4705 spent 18 to 20 ms
+per expected replay in a 1.9 s check. Revisit shared replay only on a
+change listing where repeated scanning and parsing alone are material.
+Each expression still needs its own match decisions, input order and
+delete bodies. The Denmark PBF subset trial is saved in
+`stashed-perf-081-tags-filter-reference-subsets.patch`.
+[Verifier measurements](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
 
 Kind: medium.
 

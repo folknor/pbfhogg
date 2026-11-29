@@ -886,6 +886,8 @@ error when osmium fileinfo finds an ID repeated in the input osmium read,
 a FAIL otherwise. On unindexed input the arms pbfhogg would refuse get
 `--force`; `--invert-match` and the `-R` arms naming every element type
 never read indexdata and take no `--force`.
+Each expression runs its own literal osmium command on the full reference
+input, with a separate output comparison for closure and tag pruning.
 
 Check-refs reads pbfhogg's original input and osmium's sorted copy when
 needed. Both pbfhogg reports are judged against osmium's `-r` report. The
@@ -1238,11 +1240,12 @@ property before judging. Scratch is declared only for multiple-input,
 non-simplifying runs with jobs other than 1.
 
 OSC tags-filter runs four cases: `highway=primary`, `amenity=restaurant`,
-`w/highway=primary`, and `n/amenity r/type=route`. Osmium filters the input
-OPL with `-R`; the expected listing consumes matches in lockstep, keeping
-matching creates/modifies and every delete. Output keeps the kept changes in
-input order, each under its input action. PASS counts selected changes and bodied
-deletes, without claiming section-boundary identity.
+`w/highway=primary`, and `n/amenity r/type=route`. Osmium filters the full
+input OPL with `-R` for each case. Its expected listing consumes matches
+in lockstep, keeping matching creates/modifies and every delete. The
+selected changes stay in input order, each under its input action. PASS
+counts selected changes and bodied deletes, without claiming
+section-boundary identity.
 
 
 Diff accepts `--format text|osc` (default text), `--osc-seq` or one fixture

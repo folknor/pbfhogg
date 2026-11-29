@@ -1,5 +1,100 @@
 # pbfhogg-verify
 
+## Tags-filter reference subsets (bygg, 2026-11-29, `1462b002`)
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- tags-filter --dataset denmark --variant indexed --fresh-reference
+brokkr run --with pbfhogg pbfhogg-verify -- tags-filter --dataset germany --input-kind osc --osc-seq 4705 --fresh-reference
+```
+
+The clean Denmark PBF run `1795927401-90-f11df3f7a38c232a` passed in
+34.4 s, including 12.6 s of osmium tags-filter, 9.3 s of osmium cat,
+3.3 s of OPL merge and 2.9 s of pbfhogg tags-filter. The clean Germany
+OSC run `1795927508-90-69927fd3899b3c54` passed in 2.0 s, including 856 ms
+of pbfhogg, 504 ms of osmium cat and 260 ms of osmium tags-filter.
+Cold refers to the verifier reference cache. The kernel page cache followed
+its normal behavior.
+
+The same commands with temporary per-case timers passed in 34.2 s
+(PBF, `1795927576-129-74a473b7e829636b`) and 1.9 s (OSC,
+`1795927616-90-71e63345e76c2b12`). Times include the reference invocation
+and its harness overhead. Output sizes are bytes.
+
+| PBF expression and flag | Osmium time | Output |
+|---|---:|---:|
+| `highway=primary -R` | 834 ms | 447,730 |
+| `amenity=restaurant -R` | 798 ms | 284,904 |
+| `w/highway=primary -R` | 372 ms | 447,730 |
+| `highway=primary` | 1.674 s | 910,355 |
+| `r/type=route_master` | 1.659 s | 3,928,084 |
+| `w/highway=primary -t` | 1.241 s | 886,845 |
+| `highway=primary -i` | 5.803 s | 483,040,756 |
+
+The two way-only oracle scans cost 1.61 s together. Every way that
+matches the typed `-R` expression is in the untyped `-R` output. The
+untyped default output keeps all matching ways and their node dependencies
+with their tags, so the typed `-t` invocation can compute its own closure
+and prune tags there. The restaurant, route-master and complement requests
+each need the full reference input for their membership decisions.
+
+| OSC expression | Osmium time | Ordered replay | Output OPL |
+|---|---:|---:|---:|
+| `highway=primary` | 76.7 ms | 17.7 ms | 83,667 |
+| `amenity=restaurant` | 68.2 ms | 18.1 ms | 35,061 |
+| `w/highway=primary` | 50.4 ms | 18.5 ms | 83,667 |
+| `n/amenity r/type=route` | 67.8 ms | 19.7 ms | 5,218,039 |
+
+The OSC input OPL was 23,724,017 bytes. The typed call cost 50.4 ms.
+Reusing the untyped match set would still require a typed invocation on
+the smaller OPL. Eliminating three entire replays could save 54 to 56 ms
+before accounting for each case's expected output writes and delete and
+match decisions. Those bounds put the individual changes below 3% on
+this workload. The OSC cases use literal scans and per-case replay. Both
+runs kept 44,296 deletes across the four cases, including 99 matching
+deletes, and passed the serial parity checks. Shared replay needs a
+larger change listing where input scanning and parsing alone cost enough
+to justify retaining the distinct outputs in one walk.
+
+### Match the cold PBF oracle scans
+
+```sh
+brokkr test -p pbfhogg-verify verifier_read_checks --sweep all
+brokkr check
+brokkr run --with pbfhogg pbfhogg-verify -- tags-filter --dataset denmark --variant altw-keep-untagged --fresh-reference
+brokkr run --commit HEAD --with pbfhogg pbfhogg-verify -- tags-filter --dataset denmark --variant indexed --fresh-reference
+brokkr run --with pbfhogg pbfhogg-verify -- tags-filter --dataset denmark --variant indexed --fresh-reference
+```
+
+The targeted test passed (`1795927671035-2`), including the literal
+expressions and flags, the original pbfhogg inputs and the subset
+oracle paths. The tier1 check passed all seven sweeps
+(`1795927707466-2`). The Denmark LocationsOnWays check passed in 37.2 s
+(`1795927799-129-aa4889aee1295a22`).
+
+The last two commands alternated A/B/A/B, with `--keep` on the first
+pair to retain the PBFs. A is HEAD `1462b002`, B is the subset trial,
+and all cells used pbfhogg CLI artifact
+`16f25db7f248f030393b3394cb6f5836`.
+
+| Cell | Verify run | Check wall | Osmium tags-filter | Osmium cat | OPL merge |
+|---|---|---:|---:|---:|---:|
+| A1 | `1795927879-1499-0f3fc11c23365bd4` | 34.5 s | 12.6 s | 9.4 s | 3.3 s |
+| B1 | `1795927920-90-93d4e8082e02dac0` | 33.4 s | 11.2 s | 9.1 s | 3.6 s |
+| A2 | `1795927970-122-3cec7e2b21c8fcc8` | 34.4 s | 12.7 s | 9.3 s | 3.3 s |
+| B2 | `1795928014-90-740532361b024a31` | 33.6 s | 11.2 s | 9.4 s | 3.5 s |
+
+The first pair's way-only `-R` and `-t` oracle files matched byte for
+byte across A and B at 447,730 and 886,845 bytes. In A1 the untyped
+and way-only `-R` files also matched byte for byte.
+
+Restored the full-input oracle calls. The median check wall moved from
+34.45 s to 33.50 s (2.8%). The filter phase saved 1.4 to 1.5 s, with
+the rest of the check dominated by OPL decoding and comparison. Whole
+process walls, which include verifier setup and cleanup, were 35.1 and
+34.9 s for A and 33.8 and 34.0 s for B. The second pair was within 3%
+on both clocks. The restored tree with the site comments passed all
+seven tier1 sweeps (`1795928145941-2`).
+
 ## Getparents parent subsets (bygg, 2026-11-29, `15de0883`)
 
 ```sh

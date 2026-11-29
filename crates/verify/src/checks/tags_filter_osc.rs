@@ -117,6 +117,9 @@ pub fn run(harness: &mut Harness, osc: &Path) -> Result<Option<String>, Error> {
     let input = listing::listing(harness, (osc, Origin::Other), &outdir, "input")?;
     let mut kept = Kept::default();
 
+    // Reusing the untyped highway matches only saves the typed case's
+    // input scan, which is below wall noise on a daily OSC. Each case
+    // replays the original listing to judge action order and all deletes.
     for (name, expressions) in CASES {
         let what = format!("tags-filter --input-kind osc {}", expressions.join(" "));
         harness.msg(&format!("--- {what} ---"));

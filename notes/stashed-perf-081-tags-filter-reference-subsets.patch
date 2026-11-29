@@ -1,0 +1,142 @@
+diff --git a/crates/verify/src/checks/tags_filter.rs b/crates/verify/src/checks/tags_filter.rs
+index 3a99210e..35317724 100644
+--- a/crates/verify/src/checks/tags_filter.rs
++++ b/crates/verify/src/checks/tags_filter.rs
+@@ -34,6 +34,8 @@ struct Case {
+     osmium_flag: Option<&'static str>,
+     expr: &'static str,
+     label: &'static str,
++    /// Label of an earlier osmium output that contains this oracle's inputs.
++    reference_from: Option<&'static str>,
+     /// Whether the run selects by ID (no `-R`): the sign and repeat domain
+     /// applies.
+     by_id: bool,
+@@ -43,12 +45,16 @@ struct Case {
+     force_unindexed: bool,
+ }
+ 
++const HIGHWAY_MATCHES: &str = "highway-R";
++const HIGHWAY_CLOSURE: &str = "highway";
++
+ const CASES: &[Case] = &[
+     Case {
+         pbfhogg_flag: Some("--omit-referenced"),
+         osmium_flag: Some("-R"),
+         expr: "highway=primary",
+-        label: "highway-R",
++        label: HIGHWAY_MATCHES,
++        reference_from: None,
+         by_id: false,
+         force_unindexed: false,
+     },
+@@ -57,6 +63,7 @@ const CASES: &[Case] = &[
+         osmium_flag: Some("-R"),
+         expr: "amenity=restaurant",
+         label: "amenity-R",
++        reference_from: None,
+         by_id: false,
+         force_unindexed: false,
+     },
+@@ -65,6 +72,9 @@ const CASES: &[Case] = &[
+         osmium_flag: Some("-R"),
+         expr: "w/highway=primary",
+         label: "w-highway-R",
++        // Both -R predicates read only each record's own tags. The untyped
++        // filter keeps every way the typed filter can match.
++        reference_from: Some(HIGHWAY_MATCHES),
+         by_id: false,
+         force_unindexed: true,
+     },
+@@ -74,7 +84,8 @@ const CASES: &[Case] = &[
+         pbfhogg_flag: None,
+         osmium_flag: None,
+         expr: "highway=primary",
+-        label: "highway",
++        label: HIGHWAY_CLOSURE,
++        reference_from: None,
+         by_id: true,
+         force_unindexed: true,
+     },
+@@ -84,6 +95,7 @@ const CASES: &[Case] = &[
+         osmium_flag: None,
+         expr: "r/type=route_master",
+         label: "r-route-master",
++        reference_from: None,
+         by_id: true,
+         force_unindexed: true,
+     },
+@@ -92,6 +104,10 @@ const CASES: &[Case] = &[
+         osmium_flag: Some("-t"),
+         expr: "w/highway=primary",
+         label: "w-highway-t",
++        // The untyped closure keeps every matching way and its nodes with
++        // tags intact. Osmium still selects the way closure and strips the
++        // dependency tags itself, using those original tags and references.
++        reference_from: Some(HIGHWAY_CLOSURE),
+         by_id: true,
+         force_unindexed: true,
+     },
+@@ -103,6 +119,7 @@ const CASES: &[Case] = &[
+         osmium_flag: Some("-i"),
+         expr: "highway=primary",
+         label: "highway-i",
++        reference_from: None,
+         by_id: true,
+         force_unindexed: false,
+     },
+@@ -174,10 +191,15 @@ fn run_case(
+ 
+     // osmium first on a default arm: a fold witness in its output refuses
+     // the comparison before a pbfhogg verdict could be recorded.
+-    let osmium_out = outdir.join(format!("osmium-{}.osm.pbf", case.label));
++    let reference_output = |label| outdir.join(format!("osmium-{label}.osm.pbf"));
++    let osmium_out = reference_output(case.label);
++    let subset = case.reference_from.map(reference_output);
+     let mut osmium = ToolRun::osmium("tags-filter.1")
+         .arg("tags-filter")
+-        .input(&order.reference_input, Origin::Other)
++        .input(
++            subset.as_deref().unwrap_or(&order.reference_input),
++            Origin::Other,
++        )
+         .arg(case.expr);
+     if let Some(flag) = case.osmium_flag {
+         osmium = osmium.arg(flag);
+diff --git a/crates/verify/tests/read_fixture.rs b/crates/verify/tests/read_fixture.rs
+index 16a5a864..5e9ccb15 100644
+--- a/crates/verify/tests/read_fixture.rs
++++ b/crates/verify/tests/read_fixture.rs
+@@ -425,6 +425,23 @@ fn write_located(fault: &str, input: &Path, output: &Path, engine: Option<&str>)
+     fake_pbf::write(output, &[SORTED, LOW], marker);
+ }
+ 
++/// These two osmium runs take the earlier oracle's PBF and must still
++/// run their own expression and flag. Pbfhogg reads the fixture itself.
++fn tags_filter_input(args: &[&str], output: &Path) {
++    let input = Path::new(args[1]).file_name().unwrap().to_str().unwrap();
++    match output.file_name().unwrap().to_str().unwrap() {
++        "osmium-w-highway-R.osm.pbf" => {
++            assert_eq!(input, "osmium-highway-R.osm.pbf");
++            assert_eq!(&args[2..4], ["w/highway=primary", "-R"]);
++        }
++        "osmium-w-highway-t.osm.pbf" => {
++            assert_eq!(input, "osmium-highway.osm.pbf");
++            assert_eq!(&args[2..4], ["w/highway=primary", "-t"]);
++        }
++        _ => assert!(!input.starts_with("osmium-"), "{args:?}"),
++    }
++}
++
+ #[allow(
+     clippy::too_many_lines,
+     clippy::cognitive_complexity,
+@@ -465,6 +482,9 @@ pub fn tool(args: &[OsString]) -> i32 {
+     }
+     match args[0] {
+         "cat" | "tags-filter" => {
++            if args[0] == "tags-filter" {
++                tags_filter_input(&args, output());
++            }
+             if args.contains(&"--output") {
+                 assert!(args.contains(&"--direct-io"));
+                 assert!(args.contains(&"--staging-dir"));

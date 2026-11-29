@@ -522,6 +522,10 @@ sorted + indexed input):
    `coord_payloads`
 4. Assembly → pread workers reframe way blobs, splicing coord payloads
 
+Stage 2 flushes each slot bucket before handing off its manifest. On Linux
+it checks writeback for I/O errors and then advises away the clean scratch
+pages to make room for the stage 3 working set.
+
 Bounded memory with high scratch-disk demand. See
 [performance/add-locations-to-ways.md](performance/add-locations-to-ways.md) for measured resource use. Requires sorted
 input with indexdata.

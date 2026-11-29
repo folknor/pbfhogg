@@ -767,30 +767,24 @@ assembly and way alignment.
 
 Kind: high-conviction architectural change.
 
-## PERF-032 - External ALTW private extents and stage 2 scratch writeback
+## PERF-032 - External ALTW producer-private scratch extents
 
 Reported by: altw-external, pipeline.
 
-Mechanism: stage 1 opens 256 buffered shard files per worker, so CPU
-parallelism is capped by descriptor allowance and buffers scale workers x
-buckets; stage 2 has one shared writer per bucket, flushing under a mutex that
-can be held across a file write; `finish` serially flushes, `sync_data`s and
-evicts every bucket before stage 3. Stage 1 copies each way's refs into a
-blob-wide `blob_node_ids` vector and walks it again.
+Stage 1 opens 256 buffered shard files per worker. Europe on bygg at
+`2a84ce00` was CPU-capped at 30 workers with up to 7,680 files and 1.875 GiB
+of shard buffers. Price a private descriptor cache under a low descriptor
+allowance to test whether it restores worker concurrency at an acceptable
+reopen cost. [Measurements](../reference/performance/add-locations-to-ways.md#external-ref-staging-and-slot-writeback-bygg-2026-11-29-2a84ce00).
 
-Redesign (altw-external): one or a few append-only private scratch files per
-producer, large framed extents and a partition directory; readers `pread`
-committed extents; publish completion per output group from the request
-manifest so assembly starts when its contributors finish, without a global
-sync-and-evict; cache management follows extent lifetime; intermediate files
-need no durability. Emit fragments from the scanner callback with a blob-local
-slot counter. Redesign (pipeline): a bounded descriptor cache over private
-shard files to decouple CPU concurrency from open files (conditional value on
-descriptor-constrained hosts). Keep the stage 1 extents producer-private.
-The stage 2 slot writer and writeback barrier are a separate measurement.
+Redesign (altw-external): one or a few append-only private scratch files
+per producer with framed extents and a partition directory. First price
+descriptor and buffer savings with the current stage 2 handoff. A later
+per-output-group handoff could publish committed extents once all its
+contributors have finished. Manage cache and checked I/O errors over
+extent lifetimes before changing that handoff.
 
-Payoff: removes descriptor-bound utilization, append serialization and a forced
-storage barrier.
+Payoff: uncouples the worker cap from open files and reduces shard buffers.
 
 Risks: poorly sized extents fragment reads; publication, short transfers,
 cancellation, errors; a single shared arena reintroduces contention; an output

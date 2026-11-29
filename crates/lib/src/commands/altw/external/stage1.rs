@@ -503,6 +503,10 @@ pub(super) fn stage1_pass_a(
                 t1.record_ms(&counters_ref.decompress_ms);
 
                 let t2 = crate::counters::Stopwatch::start();
+                // Stage one blob's refs so scan and claim errors surface
+                // before opening the worker's shards or appending these refs.
+                // On Europe the copies took about 2.45 worker-seconds over 453
+                // million ways. Shard emission took about 90 worker-seconds.
                 let mut blob_node_ids: Vec<i64> = Vec::new();
                 let mut per_way_rcs: Vec<u32> = Vec::new();
                 let mut closure_slots: Vec<bool> = Vec::new();

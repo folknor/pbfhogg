@@ -1,5 +1,62 @@
 # Add Locations To Ways
 
+### External ref staging and slot writeback (bygg, 2026-11-29, `2a84ce00`)
+
+```sh
+brokkr results dc4e0d37
+brokkr sidecar dc4e0d37 --counters --human
+brokkr sidecar 447d6525 --durations --human
+brokkr sidecar 447d6525 --counters --human
+brokkr bench --iterations 1 --hotpath embed-locations --dataset europe --variant indexed --index-type external --stop EXTJOIN_STAGE2
+brokkr results a7118578
+brokkr sidecar a7118578 --durations --human
+brokkr sidecar a7118578 --human
+brokkr sidecar a7118578 --counters --human
+```
+
+The stored Germany run `dc4e0d37` at `499b7f53` spent 2.20 summed
+worker-ms waiting for slot-bucket locks and wrote 7.01 GB of slot records.
+The stored Europe run `447d6525` at `678c53a7` wrote 56.28 GB, with
+10.88 worker-ms of lock wait. Neither timed the post-join finish. The new
+Europe probe `a7118578`, with temporary timers on `2a84ce00`, measured
+that tail at the larger write volume. It stopped at `EXTJOIN_STAGE2_END`
+after 101.60 s and published no output.
+
+Pass A took 8.93 s. The probe timed 7,086,430 of 453,531,475 way-ref
+copies, rotating the sample offset by blob. Subtracting the empty timer
+and scaling gives about 2.45 summed worker-seconds for the blob-vector
+copies. That is about 160 ms at the pass's observed process CPU rate and
+2.4% of the stopped run's wall even if the estimated copy time is charged
+serially. The copies staged 4.69 billion refs (37.52 GB across the run),
+and the largest vector held 10.19 MB of capacity. The 30 workers opened
+up to 7,680 shard files with 1.875 GiB of writer buffers. The descriptor
+allowance would have supported 2,047 workers, so CPU count set the limit.
+Shard emission took 90.17 summed worker-seconds, including at least
+51.93 in file writes over 147,011 calls. That write counter truncates each
+call to whole milliseconds.
+
+Stage 2 took 80.85 s with six workers and wrote 56.28 GB. Across 249,437
+appends, the locks cost 17.75 summed worker-ms of waiting. The writes
+under the locks took 6.66 worker-seconds, while the old millisecond
+counter summed to 151 ms because it truncated each append. After the
+workers joined, the serial finish accounted for the following times.
+
+| Finish operation | Wall |
+|---|---:|
+| Flush 256 buffered writers | 4.76 ms |
+| Checked `sync_data` | 952.63 ms |
+| `DONTNEED` advice | 224.52 ms |
+| Entire finish | 1.182 s |
+
+Close direct ref emission as a local copy optimization. The small copy
+budget buys a validation boundary before shard I/O for that blob. Close
+local changes to the shared slot append locks and the finish loop. The
+entire finish is 1.5% of stage 2 and 1.2% of time through stage 2. Checked
+writeback surfaces scratch I/O errors before manifest handoff and lets
+Linux discard the pages before stage 3. The larger producer-private
+extent design remains open for descriptor-constrained hosts and lower
+buffer or scratch use. The temporary timers were removed.
+
 ### Stage 4 packed per-way payload budget (bygg, 2026-11-29, `499b7f53`)
 
 ```sh

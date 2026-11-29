@@ -697,6 +697,12 @@
   the adjacent swap is settled, output blocks are encoded in parallel
   instead of by one central builder. Output is unchanged.
 
+- **`degrade --unsort-intra` takes about 80% less time on Denmark.** After
+  the first two ID runs are settled, workers encode later blobs at the
+  existing input boundaries. The measured run dropped from about 7.4 s
+  to 1.4 s with byte-identical output.
+  [Denmark measurements on bygg against `d40542bf`](reference/performance/repack-degrade.md#intra-blob-unsort-after-the-id-swap-bygg-2026-11-29-d40542bf).
+
 - **Plain `merge-changes --simplify` uses less memory.** It writes the
   surviving XML through a fixed-size buffer after validation, eliminating
   a second full copy of the output. The bytes match at the same worker

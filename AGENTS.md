@@ -88,8 +88,9 @@ after the selected base's replication sequence. Optional `--prepare-osc`
 advances the base first and counts as a separate child in the iteration
 wall. Read the merge and final apply child walls for catch-up time.
 `perturb-pbf` requires at least one of `--strip-indexdata yes`,
-`--strip-locations yes` or `--unsort yes`. Snapshot promotion is not supported
-by these scripts; see the snapshot model below.
+`--strip-locations yes`, `--unsort yes`, `--unsort-intra yes` or `--drop-ids N:SEED`.
+The two unsort modes are mutually exclusive. Snapshot promotion is not
+supported by these scripts; see the snapshot model below.
 
 `inspect` describes a file; `check` verifies claims and invariants. Flags that
 answer "is this file right?" belong on `check`; descriptive flags on `inspect`.

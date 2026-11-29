@@ -50,6 +50,8 @@ local cases = {
     { name = "perturb-pbf", command = "degrade", out = "degrade.pbf",
         args = { "--strip-indexdata", "yes", "--strip-locations", "yes", "--unsort", "yes", "--io-uring", "yes" },
         flags = { { "--strip-indexdata" }, { "--strip-locations" }, { "--unsort" }, { "--io-uring" }, { "--overwrite" } } },
+    { name = "perturb-pbf", command = "degrade", out = "degrade.pbf",
+        args = { "--unsort-intra", "yes" }, flags = { { "--unsort-intra" } } },
     { name = "reencode-pbf", command = "repack", out = "repack.pbf",
         args = { "--elements-per-blob", "17", "--force-repack", "yes", "--io-uring", "yes" },
         flags = { { "--elements-per-blob", "17" }, { "--force" }, { "--io-uring" }, { "--overwrite" } } },
@@ -193,6 +195,7 @@ end
 
 for _, case in ipairs({
     { "perturb-pbf", {}, "at least one" },
+    { "perturb-pbf", { "--unsort", "yes", "--unsort-intra", "yes" }, "mutually exclusive" },
     { "id-select", { "--add-referenced", "yes", "--invert", "yes" }, "mutually exclusive" },
     { "copy-pbf", { "--dedupe", "yes", "--clean", "yes" }, "takes neither" },
     { "copy-pbf", { "--io-uring", "yes" }, "requires --dedupe" },

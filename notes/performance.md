@@ -474,17 +474,9 @@ Iterator or column inputs for way refs and relation members also need a
 profile showing material work. Builders using `lend_encoded` already
 expose the encoded buffer directly to compression.
 
-## PERF-014 - Intra-blob unsort encoding and repack grow string interning
+## PERF-014 - Repack grow string interning
 
 Reported by: copy, decode, encoding.
-
-`--unsort-intra` sends selected records to a central builder. Its first two
-same-kind ID runs determine the splice, and the remaining input-blob
-boundaries give cuts for worker encoding. Measure intra-blob unsort with
-its own bench selector before pricing that change. The historical
-Germany slowdown and planet run stopped after 12 minutes were for
-cross-blob unsort. The later Germany cross-blob encoder changes have
-their own [measurement record](../reference/performance/repack-degrade.md#cross-blob-unsort-encoder-batches-bygg-2026-11-28-against-c9ff3a2d).
 
 Repack grow profiles on Denmark `1k` at `c9ff3a2d` on bygg isolate material
 destination interning (about 2.1 summed worker-seconds in 7.53 s of slice

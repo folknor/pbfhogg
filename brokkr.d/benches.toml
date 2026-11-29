@@ -391,6 +391,7 @@ description = "Strip indexdata or inline locations, perturb blob ordering or dro
 version = 1
 date = 2026-11-26
 changelog = [
+  { date = 2026-11-29, note = "Add optional --unsort-intra for inversions within a blob; existing workloads unchanged" },
   { date = 2026-11-26, note = "Add optional --drop-ids and --force; default workload unchanged" },
   { version = 1, date = 2026-11-09, note = "Ported typed degrade: command flags, compression, snapshots, I/O and profiling with marker stops; snapshot promotion awaits brokkr 145" },
 ]
@@ -409,6 +410,7 @@ params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print t
 params.strip-indexdata = { choices = ["yes", "no"], default = "no", help = "yes: clear every OsmData blob's indexdata" }
 params.strip-locations = { choices = ["yes", "no"], default = "no", help = "yes: drop LocationsOnWays and inline way coordinates" }
 params.unsort = { choices = ["yes", "no"], default = "no", help = "yes: clear Sort.Type_then_ID and overlap adjacent same-kind blob ID ranges" }
+params.unsort-intra = { choices = ["yes", "no"], default = "no", help = "yes: clear Sort.Type_then_ID and invert an ID pair inside one blob per kind; conflicts with --unsort yes" }
 params.drop-ids = { free = true, split = false, help = "drop N distinct IDs using SEED, as N:SEED; pbfhogg validates the pair" }
 params.force = { choices = ["yes", "no"], default = "no", help = "yes: accept unindexed input on the decode path" }
 

@@ -130,6 +130,85 @@ batches and a final partial block. `brokkr run --with pbfhogg pbfhogg-verify
 -- degrade --dataset denmark --variant indexed` passed, including the
 unsort swaps, layout and record sequence against osmium.
 
+## Intra-blob unsort after the ID swap (bygg, 2026-11-29, `d40542bf`)
+
+The new `perturb-pbf --unsort-intra yes` selector binds the ordinary
+indexed Denmark base. A sequential read of the base to `/dev/null` warmed
+it before each timed cell. The dry run and the bench contracts passed.
+
+```sh
+brokkr bench --dry-run perturb-pbf --dataset denmark --variant indexed --unsort-intra yes
+brokkr bench --iterations 1 --hotpath perturb-pbf --dataset denmark --variant indexed --unsort-intra yes
+brokkr bench --iterations 1 --hotpath perturb-pbf --dataset denmark --variant indexed --strip-locations yes
+```
+
+The unmodified intra-blob path took 7.676 s (`66ef2c09a99c496aa9393c1183ea4afc`).
+All three swaps fired. It ran the node phase for 5.793 s at 3.5 busy
+cores and the way phase for 1.642 s at 5.1 cores. The ordered decode
+workers accumulated 205.1 worker-seconds waiting to send results and
+the writer waited 7.395 s for work. The consumer's `take_owned` covered
+573 ms of encoding flushes and excluded the preceding per-element
+builder work.
+
+The existing per-blob worker encoder was the control before changing any
+code. `--strip-locations` on the same unlocated base took 0.850 s
+(`4f3ff5173b6e4171932715f04361b359`), with a 437 ms node span and 241 ms
+way span. Both controls wrote 59,152,282 elements in 7,396 blobs. This
+control has the per-input boundary cuts and leaves the record order in
+place. It establishes headroom for moving the settled suffix off the
+consumer. Its workers also avoid building the owned records that the
+intra-blob path still uses.
+
+The trial keeps the original swap and replay on the ordered consumer.
+After the first two ID runs swap or the cap rules out a swap, the
+consumer marks the prefix settled. A worker can then encode the records
+of its later input blob with the same cap and a final boundary flush.
+Already-admitted decoded results can still reach the consumer as owned
+records. It closes any pending block before writing worker blocks.
+The writer still frames them in source order with the same strip flags.
+There is one input blob per worker task under the existing ordered window.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD perturb-pbf --dataset denmark --variant indexed --unsort-intra yes
+brokkr bench --iterations 1 perturb-pbf --dataset denmark --variant indexed --unsort-intra yes
+```
+
+The pairs ran in A/B/A/B order, with A at HEAD `d40542bf` and B on the
+working tree at that revision.
+
+| Arm | Wall (s) | Nodes (s) | Ways (s) | Relations (ms) | Peak anon (MiB) | Run |
+|---|---:|---:|---:|---:|---:|---|
+| A1 | 7.313 | 5.444 | 1.653 | 46 | 901 | `3db20bbb1cca405284d0ebfc3d135110` |
+| B1 | 1.461 | 0.753 | 0.489 | 51 | 646 | `99411c5be326495dbffdaee18acb933f` |
+| A2 | 7.373 | 5.524 | 1.631 | 46 | 896 | `53a24840a70e4bb8a2207f332abe1d68` |
+| B2 | 1.419 | 0.746 | 0.453 | 55 | 664 | `da6bafe1fc1f4847898bb543ec1720e4` |
+
+Wall fell 80-81%. All four runs wrote 59,152,282 elements in 7,396 blobs
+and 495,850,312 bytes, with all three swaps firing. B1 encoded 6,522 node
+and 742 way input blobs on workers. B2 encoded 6,544 nodes and 760 ways
+there, or 7,304 of the file's 7,396 blobs. All six relation blobs arrived
+as owned tails. The repeat pair had zero
+sampled disk reads and major faults. Node utilization rose from 3.5 to
+31.2 busy cores and way utilization from 5.0 to 21.2 in that pair.
+Result-send waits fell from 197.45 to 6.15 worker-seconds and the writer's
+input wait fell from 7.12 to 1.16 s. The final flush stayed about 0.15 s.
+
+Keep the worker encoding after the intra-blob splice. Running `degrade
+--unsort-intra` on the same Denmark base through both builds with
+`brokkr run` produced byte-identical files (`cmp`, SHA-256
+`acddf56708eba15baa3618a0dd75bcc56de9c4fb68074034f0f849fc7854370c`).
+`brokkr run pbfhogg -- check --index` passed on all 7,396 output blobs.
+`brokkr check` passed (18,296 tests), including the CLI regression for
+the split repeated-ID prefix and an over-cap replay. The focused test
+and the Denmark degrade verifier also passed. The verifier run was
+`1795936560-1495-7047e8b98f3ba518`.
+
+```sh
+brokkr test -p pbfhogg-cli degrade_unsort_intra_keeps_cuts_after_a_split_history_prefix --sweep all
+brokkr run --with pbfhogg --with-features linux-direct-io,linux-io-uring \
+  pbfhogg-verify -- degrade --dataset denmark --variant indexed
+```
+
 ## Repack shrink way and relation fields (bygg, 2026-11-29, `d877f634`)
 
 The Germany 4,000-element shrink went through per-input-blob workers

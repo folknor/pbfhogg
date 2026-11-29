@@ -39,10 +39,11 @@
 //!   blob whole, cap-sized blocks and then the remaining `M % cap` elements
 //!   as their own block, so output blobs follow input blob boundaries
 //!   (sort preserved) and the merge thread only writes frames. Under
-//!   either unsort mode, workers ship every element as `Owned*` so the
-//!   merge thread can apply the swap per kind. Once the cross-blob swap
-//!   settles, workers encode batches of complete output blocks. The
-//!   pipelined writer frames the blocks in output order.
+//!   either unsort mode, the merge thread applies the swap per kind to
+//!   owned records. Once the cross-blob swap settles, workers encode
+//!   batches of complete output blocks. After the intra-blob swap settles,
+//!   the decode workers encode later input blobs at their own boundaries.
+//!   The pipelined writer frames the blocks in output order.
 //!
 //! Both unsort modes clear `Sort.Type_then_ID` and swap one adjacent
 //! same-kind element pair per kind. On input repeating an ID (a history
@@ -87,6 +88,7 @@
 use super::output_header::{Bbox, Order, OutputFacts, Ways};
 use crate::read::wire_schema::BlobHeaderField;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use rustc_hash::FxHashSet;
 
@@ -307,8 +309,8 @@ impl Reencode {
     /// Cross-blob unsort suppresses the per-input-blob boundary flush so
     /// the central `BlockBuilder` packs to `block_cap` and the swap straddles
     /// a genuine output-blob boundary (adjacent blobs overlap). Every other
-    /// re-encode keeps output blobs mirroring input blobs: [`Unsort::IntraBlob`]
-    /// through this flush, the rest by encoding each blob on its worker.
+    /// re-encode keeps output blobs mirroring input blobs, with this flush
+    /// for the intra-blob splice and per-blob worker encoding for settled input.
     /// (The intra-blob swap is confined to a single
     /// blob by its hold-at-position-1 placement, not by the flush, so it
     /// stays intra-blob regardless of input blob sizes.)
@@ -920,6 +922,31 @@ impl KindPayload {
             Self::Relations(v) => v.len(),
         }
     }
+
+    /// Encode one input blob's records, closing its last block at the
+    /// same boundary as the consumer's intra-blob path.
+    fn encode(self, bb: &mut BlockBuilder) -> Result<Vec<OwnedBlock>> {
+        let mut blocks = Vec::new();
+        match self {
+            Self::Nodes(records) => {
+                for node in records {
+                    crate::owned::write_single_node_local(&node, bb, &mut blocks)?;
+                }
+            }
+            Self::Ways(records) => {
+                for way in records {
+                    crate::owned::write_single_way_local(&way, bb, &mut blocks)?;
+                }
+            }
+            Self::Relations(records) => {
+                for relation in records {
+                    crate::owned::write_single_relation_local(&relation, bb, &mut blocks)?;
+                }
+            }
+        }
+        flush_local(bb, &mut blocks)?;
+        Ok(blocks)
+    }
 }
 
 /// One worker's output for one input blob.
@@ -929,7 +956,13 @@ enum WorkerOutput {
     /// own block, which is the block the merge thread's boundary flush made
     /// of it when it re-encoded remainders itself.
     Framed { frames: Vec<Vec<u8>>, elements: u64 },
-    /// Under either unsort mode: every matching element, owned. Cross-blob
+    /// After the intra-blob splice settles, the worker encodes a whole input
+    /// blob and the ordered consumer sends its blocks to the framing writer.
+    Encoded {
+        blocks: Vec<OwnedBlock>,
+        elements: u64,
+    },
+    /// An input tail for the ordered splice or cross-blob batch. Cross-blob
     /// unsort charges the allocation to its encoder batch.
     Owned { records: KindPayload, bytes: usize },
 }
@@ -1403,15 +1436,14 @@ struct PhaseStats {
 /// and frames its blob whole (blocks of the cap, then the remainder as its
 /// own block), so output blobs follow the input's blob boundaries, IDs stay
 /// ascending, and the merge thread only writes frames in schedule order.
-/// Under either unsort mode workers ship every matching element as
-/// `Owned*` so the merge thread can run the adjacent-pair swap in its
-/// central `BlockBuilder`. `--unsort` additionally suppresses the boundary
+/// Under either unsort mode the merge thread applies the adjacent-pair
+/// swap to owned records in its central builder. `--unsort` suppresses the boundary
 /// flush so the central builder packs to cap and the swap straddles a real
 /// output-blob boundary (cross-blob overlap). Once the swap settles, the
 /// consumer dispatches complete cap-sized blocks to the executor and
 /// keeps only the boundary block in the builder. `--unsort-intra` keeps the
-/// flush and swaps the first two same-kind elements, so the inversion
-/// stays inside the first output block (intra-blob inversion).
+/// flush so the inversion stays inside the first output block. Once its
+/// swap settles, decode workers can encode whole later input blobs.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn run_kind_phase(
@@ -1448,11 +1480,14 @@ fn run_kind_phase(
     let mut cross_blob = reencode
         .suppress_boundary_flush()
         .then(|| cross_blob::Batch::new(kind, cap, prealloc_bound, flags, host));
+    // A worker that sees this flag can only be processing a blob after
+    // those the ordered consumer already took for the splice. It needs
+    // no data from that consumer beyond the decision to encode locally.
+    let intra_settled = AtomicBool::new(false);
+    let mut intra_worker_blobs = 0_u64;
 
     let mut blobs: u64 = 0;
     let mut elements: u64 = 0;
-    // Ordinal of the next owned tail, for the intra unsort's boundary replay.
-    let mut tail_ordinal: u64 = 0;
 
     // Results arrive in schedule order through the ordered pool, whose window
     // bounds the decoded payloads in flight. A write or encode error ends the
@@ -1479,6 +1514,7 @@ fn run_kind_phase(
                 block,
                 kind,
                 reencode,
+                &intra_settled,
                 drop,
                 worker,
                 refs_buf,
@@ -1490,7 +1526,7 @@ fn run_kind_phase(
                 ),
             )
         },
-        |_position, out| {
+        |position, out| {
             match out {
                 WorkerOutput::Framed {
                     frames,
@@ -1504,6 +1540,20 @@ fn run_kind_phase(
                         writer.write_raw_owned(frame)?;
                     }
                     elements += n;
+                }
+                WorkerOutput::Encoded {
+                    mut blocks,
+                    elements: n,
+                } => {
+                    // A preceding owned tail can leave a partial block at
+                    // its input boundary. Close it before the worker's blocks.
+                    if !bb.is_empty() {
+                        flush_local(&mut bb, &mut output)?;
+                        blobs += write_central(&mut output, writer, flags)?;
+                    }
+                    blobs += write_central(&mut blocks, writer, flags)?;
+                    elements += n;
+                    intra_worker_blobs += 1;
                 }
                 WorkerOutput::Owned { records, bytes } => {
                     let tail_n = records.len() as u64;
@@ -1532,8 +1582,11 @@ fn run_kind_phase(
                     if !reencode.suppress_boundary_flush() && !bb.is_empty() {
                         flush_local(&mut bb, &mut output)?;
                     }
-                    feed_tail_unsort(records, tail_ordinal, state, &mut bb, &mut output)?;
-                    tail_ordinal += 1;
+                    let was_done = state.done;
+                    feed_tail_unsort(records, position as u64, state, &mut bb, &mut output)?;
+                    if !was_done && state.done && state.mode == Unsort::IntraBlob {
+                        intra_settled.store(true, Relaxed);
+                    }
                     blobs += write_central(&mut output, writer, flags)?;
                     elements += tail_n;
                 }
@@ -1562,6 +1615,15 @@ fn run_kind_phase(
     // adversarial test inputs, where a few hundred MB of peak is no cost.
     blobs += write_central(&mut output, writer, flags)?;
 
+    if reencode.unsort == Some(Unsort::IntraBlob) {
+        let counter = match kind {
+            ElementKind::Node => "degrade_intra_worker_blobs_nodes",
+            ElementKind::Way => "degrade_intra_worker_blobs_ways",
+            ElementKind::Relation => "degrade_intra_worker_blobs_relations",
+        };
+        host.invocation.counter(counter, intra_worker_blobs);
+    }
+
     Ok(PhaseStats {
         blobs,
         elements,
@@ -1572,14 +1634,15 @@ fn run_kind_phase(
 /// Worker body: decode and filter to one kind. Without an unsort mode,
 /// re-encode every matching element through the worker's builder, each
 /// block framed as it fills, the remainder as its own block. Under either
-/// unsort mode, ship every matching element owned so the merge thread can
-/// apply the cap-1 swap.
+/// unsort mode the decoder gathers owned records. Once the intra-blob
+/// splice settles, the worker encodes them at the input boundary.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_arguments)]
 fn worker_decode_kind(
     block: &crate::PrimitiveBlock,
     kind: ElementKind,
     reencode: Reencode,
+    intra_settled: &AtomicBool,
     drop: Option<&FxHashSet<i64>>,
     worker: &mut crate::commands::WorkerBuilder,
     refs_buf: &mut Vec<i64>,
@@ -1610,6 +1673,12 @@ fn worker_decode_kind(
                 (Element::Relation(r), KindPayload::Relations(v)) => v.push(read_relation(r)?),
                 _ => {}
             }
+        }
+        if reencode.unsort == Some(Unsort::IntraBlob) && intra_settled.load(Relaxed) {
+            return Ok(WorkerOutput::Encoded {
+                elements: tail.len() as u64,
+                blocks: tail.encode(worker.task()?)?,
+            });
         }
         let bytes = if reencode.suppress_boundary_flush() {
             cross_blob::record_bytes(&tail)

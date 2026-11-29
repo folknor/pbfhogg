@@ -2445,6 +2445,31 @@ fn degrade_unsort_intra_swaps_whole_id_runs_or_none() {
     );
 }
 
+/// The splice crosses an input boundary and leaves a partial block before
+/// later workers can encode independently. An over-cap splice falls back
+/// to the same per-input cuts without swapping either ID run.
+#[test]
+fn degrade_unsort_intra_keeps_cuts_after_a_split_history_prefix() {
+    let mut ids = vec![1, 1, 2, 2];
+    ids.extend(3..=620);
+
+    let mut swapped = vec![vec![2, 2, 1, 1], vec![3, 4]];
+    swapped.extend(ids[6..].chunks(3).map(<[i64]>::to_vec));
+    assert_eq!(
+        unsort_history_node_blobs(&ids, 3, "--unsort-intra", 4),
+        swapped
+    );
+
+    let original: Vec<_> = ids
+        .chunks(5)
+        .flat_map(|blob| blob.chunks(3).map(<[i64]>::to_vec))
+        .collect();
+    assert_eq!(
+        unsort_history_node_blobs(&ids, 5, "--unsort-intra", 3),
+        original
+    );
+}
+
 /// `--elements-per-blob 0` is rejected up front.
 #[test]
 fn degrade_rejects_zero_block_cap() {

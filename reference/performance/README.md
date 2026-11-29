@@ -167,6 +167,26 @@ usually small.
   `*_send_ms` and `r1_scan_ms` gone, `*_window_wait_ns` and `*_reframe_ns`
   added): denmark cells before it (`6a8e9463`) do not compare with later
   ones on those counters.
+- **External add-locations-to-ways per-event timers (2026-11-29).** The
+  counters below retire their per-event millisecond totals. Stored rows
+  under the old names sum the truncated samples. The replacements sum
+  nanoseconds and keep the same timing boundaries, so the old totals
+  cannot be recovered by unit conversion. `scripts/altw_cells.py` marks
+  old totals with `~` when it falls back to them.
+
+  | Retired counters (grouped by prefix) | Replacement |
+  |---|---|
+  | `s1a_{pread,decompress,scan_way_refs,id_emit}_ms` | Same stems with `_ns` |
+  | `s2_{node_pread,node_decompress,node_extract,node_walk,resolve,bucket_load,request_scan,table_join,prepare_parse,prepare_sort,slot_flush_write}_ms` | Same stems with `_ns`. The four `s2_node_*_ns` counters were already recorded. |
+  | `s2_slot_flush_lock_wait_ms` | `s2_slot_flush_lock_ns` measures the entire acquisition. `s2_slot_flush_lock_wait_ns` still counts only contended acquisitions. |
+  | `s3_{open,read,scatter,encode,straddler_copy}_ms` | Same stems with `_ns` |
+  | `s4_{pread,decompress,assemble,way_reframe,nonway_assemble,coord_payload_pread,passthrough_pread,consumer_write}_ms` | Same stems with `_ns` |
+  | `s4_send_ms`, `s4_consumer_recv_ms` | `s4_result_send_ns`, `s4_result_recv_ns`, including fast paths. For blocking time use the stage 4 increments of `ordered_pool_result_send_wait_ns` and `ordered_pool_result_recv_wait_ns`. |
+
+  `s1a_id_shard_write_ms`, `s3_tmp_pwrite_ms` and the other totals that
+  already convert to milliseconds at emission retain their names and
+  precision. Single wall spans such as `s4_flush_ms` still report
+  milliseconds. [Measured examples](add-locations-to-ways.md#external-ref-staging-and-slot-writeback-bygg-2026-11-29-2a84ce00).
 - **Rows across the late-October 2026 changes.** `6592af1f` (protohoggr
   0.5.0) changed output bytes: `BlockBuilder` writes dense uid and
   user_sid deltas of magnitude `2^30` or more five bytes shorter, so

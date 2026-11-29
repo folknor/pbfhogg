@@ -22,9 +22,7 @@
 //!
 //! Stored brokkr results are compared by counter name across commits, so a
 //! refactor keeps every emitted counter's name, unit, recording point and
-//! aggregation, and the `WAIT_*` span names. That includes per-sample
-//! truncation where an existing `_ms` counter uses it (see [`Stopwatch`]); it
-//! does not ask new counters to truncate. A counter whose meaning has to
+//! aggregation, and the `WAIT_*` span names. A counter whose meaning has to
 //! change is retired and replaced under a new name rather than redefined, so
 //! a name-keyed comparison against old rows finds no counterpart instead of
 //! a false one; the retirement is recorded in `reference/performance/README.md`.
@@ -245,14 +243,8 @@ pub(crate) fn record_max(field: &AtomicU64, candidate: u64) {
 /// [`elapsed_ns`](Self::elapsed_ns) / [`elapsed_ms`](Self::elapsed_ms) and
 /// reuses it.
 ///
-/// Millisecond counters truncate **per sample**: each recording adds whole
-/// milliseconds, so a sample under 1 ms adds nothing and a counter fed by
-/// many short samples undercounts. That is deliberate continuity - the
-/// existing `_ms` counters were kept with this meaning so they stay
-/// comparable with earlier result sets, and nanosecond twins were added where
-/// resolution mattered. New timed counters should accumulate nanoseconds and,
-/// if they must be reported in milliseconds, divide at emission (the
-/// `counter_set!` divisor).
+/// Sum repeated samples in nanoseconds. For a millisecond total, divide at
+/// emission (`counter_set!` supports this). Use `elapsed_ms` for a single span.
 #[derive(Clone, Copy, Debug)]
 #[must_use]
 pub(crate) struct Stopwatch(Instant);
@@ -269,7 +261,7 @@ impl Stopwatch {
         Self::duration_ns(self.0.elapsed())
     }
 
-    /// Whole milliseconds since the start (truncated, see the type docs).
+    /// Whole milliseconds in a single span since the start.
     #[inline]
     pub(crate) fn elapsed_ms(&self) -> u64 {
         Self::duration_ms(self.0.elapsed())
@@ -289,12 +281,6 @@ impl Stopwatch {
     #[inline]
     pub(crate) fn record_ns(&self, into: &AtomicU64) {
         into.fetch_add(self.elapsed_ns(), Relaxed);
-    }
-
-    /// Add the whole milliseconds since the start to `into`.
-    #[inline]
-    pub(crate) fn record_ms(&self, into: &AtomicU64) {
-        into.fetch_add(self.elapsed_ms(), Relaxed);
     }
 }
 

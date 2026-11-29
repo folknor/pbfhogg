@@ -337,7 +337,6 @@ impl NodeReads {
                     "stage2: node keys did not fit their partition",
                 ));
             }
-            t_extract.record_ms(&c.node_extract_ms);
             t_extract.record_ns(&c.node_extract_ns);
             self.blobs += 1;
             self.straddlers += u64::from(span.lo < partition.lo || span.hi >= partition.hi);
@@ -405,7 +404,7 @@ impl Requests<'_, '_, '_> {
                 self.bucket,
             )));
         }
-        t_load.record_ms(&c.request_scan_ms);
+        t_load.record_ns(&c.request_scan_ns);
         c.request_scans.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -530,7 +529,7 @@ pub(super) fn join_bucket<C: ShardCodec>(
     c.node_blobs_read.fetch_add(reads.blobs as u64, Relaxed);
     c.node_straddler_blobs.fetch_add(reads.straddlers, Relaxed);
     c.pread_calls.fetch_add(reads.blobs as u64, Relaxed);
-    t_resolve.record_ms(&c.table_join_ms);
+    t_resolve.record_ns(&c.table_join_ns);
     let worker_bytes = reads.buffer_peak
         + w.loader.data_buf.capacity()
         + w.slot_bufs.iter().map(Vec::capacity).sum::<usize>();

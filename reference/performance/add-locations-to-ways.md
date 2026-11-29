@@ -1,5 +1,32 @@
 # Add Locations To Ways
 
+### External per-event timer correction (bygg, 2026-11-29, `f0e917df`)
+
+```sh
+brokkr check
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type external --keep-untagged-nodes yes
+brokkr results 679383ce
+brokkr sidecar 679383ce --counters --human
+brokkr sidecar 679383ce --stalls --human
+python3 scripts/altw_cells.py 7f3dddba 679383ce
+```
+
+Germany `679383ce` used the corrected counters on the working tree at
+`f0e917df` and completed in 15.21 s. The stored Germany cell `7f3dddba`
+at `e08d4f00` had the same 53,765 passthrough frames, 84,784 slot appends,
+7,006,927,512 slot bytes and 7,507,933,640 output bytes.
+
+| Operation | Stored `7f3dddba`, per-event millisecond total | Corrected `679383ce` counter | Corrected total |
+|---|---:|---|---:|
+| Ordered passthrough allocation and pread | 0 ms | `s4_passthrough_pread_ns` | 327.63 ms |
+| Slot appends under lock | 0 ms | `s2_slot_flush_write_ns` | 725.20 worker-ms |
+| Way-ref scan | 34 ms | `s1a_scan_way_refs_ns` | 4.86 worker-s |
+
+Stage 2's genuine append-lock waits totaled 1.54 worker-ms in
+`s2_slot_flush_lock_wait_ns`. The full lock acquisitions, including fast
+paths, took 3.67 worker-ms in `s2_slot_flush_lock_ns`. The script loaded
+both runs and flagged the old truncated values. [Counter retirement record](README.md#reading-rules).
+
 ### External ref staging and slot writeback (bygg, 2026-11-29, `2a84ce00`)
 
 ```sh
@@ -31,15 +58,17 @@ serially. The copies staged 4.69 billion refs (37.52 GB across the run),
 and the largest vector held 10.19 MB of capacity. The 30 workers opened
 up to 7,680 shard files with 1.875 GiB of writer buffers. The descriptor
 allowance would have supported 2,047 workers, so CPU count set the limit.
-Shard emission took 90.17 summed worker-seconds, including at least
-51.93 in file writes over 147,011 calls. That write counter truncates each
-call to whole milliseconds.
+Shard emission took 90.17 summed worker-seconds, including 51.93 in file
+writes over 147,011 calls. `s1a_id_shard_write_ms` already accumulates in
+nanoseconds and converts the total at emission.
 
 Stage 2 took 80.85 s with six workers and wrote 56.28 GB. Across 249,437
 appends, the locks cost 17.75 summed worker-ms of waiting. The writes
-under the locks took 6.66 worker-seconds, while the old millisecond
-counter summed to 151 ms because it truncated each append. After the
-workers joined, the serial finish accounted for the following times.
+under the locks took 6.66 worker-seconds. The retired
+`s2_slot_flush_write_ms` reported 151 ms because it truncated each
+append. `s2_slot_flush_write_ns` now sums every append in nanoseconds.
+After the workers joined, the serial finish accounted for the following
+times.
 
 | Finish operation | Wall |
 |---|---:|
@@ -67,8 +96,8 @@ brokkr bench --iterations 1 --hotpath embed-locations --dataset germany --varian
 
 The clean Germany run `dc4e0d37` took 14.677 s including 6.229 s
 streaming. The stage 4 way reframe used 16.79 summed worker-seconds,
-and compression used 145.37 worker-seconds. The consumer waited
-29 ms for ordered results in its millisecond counter, and stage 4
+and compression used 145.37 worker-seconds. The old consumer receive
+counter reported 29 ms with per-receive truncation, and stage 4
 recorded zero parked router waits.
 
 The same command with a temporary probe (`a2776e31`, 14.439 s)
@@ -184,8 +213,8 @@ The sparse consumer spent a combined 1.322 s waiting for the ordered
 results in the node and way passes. The workers spent 50.67 summed
 seconds in result sends, with 4.47 s when at least one send was blocked.
 The way reframe including coordinate lookups took 89.70 worker-seconds.
-For external, stage 4's receive wait was 12 ms in its millisecond
-counter, and stage 4's result sends took 89.45 summed worker-seconds.
+For external, the old stage 4 counters reported 12 ms in receives and
+89.45 summed worker-seconds in sends, with per-event truncation.
 The span with any stage 4 sender blocked covered 4.59 s. The router
 reported zero parked readiness waits. The way reframe after the join
 took 17.38 worker-seconds.
@@ -284,9 +313,10 @@ external cells came from stage 2.
 The external probe summed durations at nanosecond resolution, separating
 consumer allocation and pread from writer submission. Allocation and
 pread took 307 ms across all unchanged frames, including 65 ms of
-requests for zeroed buffers. The existing
-`s4_passthrough_pread_ms` sums per-frame whole milliseconds. It reported
-0 and 1 ms on these two cells.
+requests for zeroed buffers. The retired `s4_passthrough_pread_ms`
+reported 0 and 1 ms on these two cells because it summed per-frame
+whole milliseconds. `s4_passthrough_pread_ns` now sums allocation
+and pread in nanoseconds across all unchanged frames.
 
 The external node prefix took 418 ms including 292 ms for read
 and allocation and 119 ms for submission. The first way worker finished

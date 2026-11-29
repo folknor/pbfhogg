@@ -26,9 +26,9 @@
 //!   bottleneck, workers block sending into that full channel, each holding
 //!   one finished result, so ordinary run-ahead stays near the channel depth
 //!   plus one result per worker, and the wait shows where the old pools
-//!   showed it (stage 4's `s4_send_ms`, the `WAIT_*_SEND` spans). The window
-//!   is the hard bound behind a slow head: while the consumer waits for task
-//!   `consumed` it keeps draining the channel into its reorder buffer, so
+//!   showed it (the `WAIT_*_SEND` spans and `ordered_pool_result_send_wait_ns`).
+//!   The window is the hard bound behind a slow head. While the consumer waits
+//!   for task `consumed` it keeps draining the channel into its reorder buffer, so
 //!   later results pile up there, up to the window, and workers then park at
 //!   the admission gate; that backlog stays alive until it is consumed, so
 //!   the total bound, slow head or not, is the window. A channel as deep as
@@ -401,39 +401,18 @@ impl Drop for CloseOnUnwind<'_> {
     }
 }
 
-/// A timed counter and the unit it accumulates in. Millisecond counters
-/// truncate per sample, as `crate::counters::Stopwatch` documents, so a pool
-/// that inherited a `_ms` counter keeps recording it the way it always was.
-#[derive(Clone, Copy)]
-pub(crate) enum Timer<'a> {
-    Ns(&'a AtomicU64),
-    Ms(&'a AtomicU64),
-}
-
-impl Timer<'_> {
-    fn record(self, since: crate::counters::Stopwatch) {
-        match self {
-            Timer::Ns(c) => since.record_ns(c),
-            Timer::Ms(c) => since.record_ms(c),
-        }
-    }
-}
-
-/// The per-site counters a pool kept from before this engine, under their
-/// old names and units. Every field is optional; a pool with no counter set
-/// of its own passes `Waits::default()`. A timer that is set times every
-/// call, blocked or not, as it always did (one that is not set reads no
-/// clock); the engine's own gated stall counters are
-/// [`OrderedPoolMetrics`], recorded for every run whatever is passed here.
+/// Optional per-site nanosecond totals for whole calls, including fast paths.
+/// The engine records its own gated stall counters ([`OrderedPoolMetrics`])
+/// for every run.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Waits<'a> {
     /// Workers parked because the consumer is a full window behind.
-    pub(crate) window: Option<Timer<'a>>,
+    pub(crate) window: Option<&'a AtomicU64>,
     /// The consumer idle for want of a finished task.
-    pub(crate) recv: Option<Timer<'a>>,
+    pub(crate) recv: Option<&'a AtomicU64>,
     /// Workers handing a result to the consumer (blocked only when the
     /// result channel is full), timed around the whole send.
-    pub(crate) send: Option<Timer<'a>>,
+    pub(crate) send: Option<&'a AtomicU64>,
     /// Entered only when a send finds the result channel full (after a
     /// failed `try_send`), so unblocked sends never touch it.
     pub(crate) send_stall: Option<&'a crate::counters::StallGauge>,
@@ -652,7 +631,7 @@ impl<T> WorkerShared<'_, T> {
                 .map(|timer| (timer, crate::counters::Stopwatch::start()));
             let admitted = self.gate.admit(task, self.window, Some(self.metrics));
             if let Some((timer, t)) = timed {
-                timer.record(t);
+                t.record_ns(timer);
             }
             if !admitted {
                 return;
@@ -698,7 +677,7 @@ impl<T> WorkerShared<'_, T> {
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
         }
         if let Some((timer, t)) = timed {
-            timer.record(t);
+            t.record_ns(timer);
         }
         true
     }
@@ -873,7 +852,7 @@ fn deliver<T, C: OrderedConsumer<T>>(
             .map(|timer| (timer, crate::counters::Stopwatch::start()));
         let msg = recv_counted(rx, metrics);
         if let Some((timer, t)) = timed {
-            timer.record(t);
+            t.record_ns(timer);
         }
         let Ok((task, result)) = msg else {
             break;

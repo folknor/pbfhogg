@@ -30,9 +30,9 @@ crate::counters::counter_set! {
     /// Stage 3 counters, shared by every slot-reorder worker; bumped per
     /// slot bucket or per way blob it emits, never per slot.
     struct Stage3Counters {
-        open_ms => "s3_open_ms",
-        read_ms => "s3_read_ms",
-        scatter_ms => "s3_scatter_ms",
+        open_ns => "s3_open_ns",
+        read_ns => "s3_read_ns",
+        scatter_ns => "s3_scatter_ns",
         buckets_loaded => "s3_buckets_loaded",
         bytes_read => "s3_bytes_read",
         scatter_stores => "s3_scatter_stores",
@@ -41,8 +41,8 @@ crate::counters::counter_set! {
         fadvise_calls => "s3_fadvise_calls",
         /// Bytes of those buckets; zero off Linux.
         fadvise_bytes => "s3_fadvise_bytes",
-        encode_ms => "s3_encode_ms",
-        straddler_copy_ms => "s3_straddler_copy_ms",
+        encode_ns => "s3_encode_ns",
+        straddler_copy_ns => "s3_straddler_copy_ns",
         worker_tmp_bytes => "s3_worker_tmp_bytes",
         tmp_pwrite_ns => "s3_tmp_pwrite_ms" / 1_000_000,
         tmp_pwrite_calls => "s3_tmp_pwrite_calls",
@@ -396,7 +396,7 @@ pub(super) fn stage3_slot_reorder(
                                     bucket_path.display()
                                 ))
                             })?;
-                        t_open.record_ms(&c.open_ms);
+                        t_open.record_ns(&c.open_ns);
                         // Test-only: the stage 3 and 4 peak rendezvous,
                         // held with this bucket's file open.
                         #[cfg(pbfhogg_test_hooks)]
@@ -415,8 +415,8 @@ pub(super) fn stage3_slot_reorder(
                             c.fadvise_bytes.fetch_add(expected_len as u64, Relaxed);
                         }
                         let read_ns = t_read.elapsed_ns().saturating_sub(scatter.scatter_ns);
-                        c.read_ms.fetch_add(read_ns / 1_000_000, Relaxed);
-                        c.scatter_ms.fetch_add(scatter.scatter_ns / 1_000_000, Relaxed);
+                        c.read_ns.fetch_add(read_ns, Relaxed);
+                        c.scatter_ns.fetch_add(scatter.scatter_ns, Relaxed);
                         c.bytes_read.fetch_add(expected_len as u64, Relaxed);
                         c.scatter_stores.fetch_add(scatter.stores, Relaxed);
                         let worker_bytes = (read_buf.capacity() + scatter_buf.capacity()) as u64;
@@ -562,7 +562,7 @@ fn emit_integrated_intersections(
                     encode_scratch,
                 )
                 .map_err(|e| e.context(format!("encode blob {blob_idx}")))?;
-                t_enc.record_ms(&counters.encode_ms);
+                t_enc.record_ns(&counters.encode_ns);
 
                 let byte_offset = *tmp_byte_pos;
                 let byte_length = encode_scratch.len() as u64;
@@ -596,7 +596,7 @@ fn emit_integrated_intersections(
 
                 let t_copy = crate::counters::Stopwatch::start();
                 let bytes = slice.to_vec();
-                t_copy.record_ms(&counters.straddler_copy_ms);
+                t_copy.record_ns(&counters.straddler_copy_ns);
                 router
                     .publish_straddler_half(
                         blob_idx,
@@ -621,7 +621,7 @@ fn emit_integrated_intersections(
 
                 let t_copy = crate::counters::Stopwatch::start();
                 let bytes = slice.to_vec();
-                t_copy.record_ms(&counters.straddler_copy_ms);
+                t_copy.record_ns(&counters.straddler_copy_ns);
                 router
                     .publish_straddler_half(
                         blob_idx,

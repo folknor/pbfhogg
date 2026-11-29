@@ -13,7 +13,7 @@ use super::super::Result;
 use super::{Phase, StageCounters};
 use crate::blob_meta::BlobIndex;
 use crate::error::Error;
-use crate::ordered_pool::{ConsumeFn, PoolConfig, Timer, Waits, default_window, run_ordered};
+use crate::ordered_pool::{ConsumeFn, PoolConfig, Waits, default_window, run_ordered};
 
 /// One rewritten blob, as a parallel stage's worker hands it to the writer.
 pub(super) struct Rewritten {
@@ -108,8 +108,8 @@ where
             window: default_window(states.len()),
             cancel: &cancel,
             waits: Waits {
-                window: Some(Timer::Ns(&counters.window_wait_ns)),
-                recv: Some(Timer::Ns(&counters.consumer_recv_wait_ns)),
+                window: Some(&counters.window_wait_ns),
+                recv: Some(&counters.consumer_recv_wait_ns),
                 ..Waits::default()
             },
         },

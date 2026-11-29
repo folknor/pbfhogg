@@ -31,9 +31,9 @@ crate::counters::counter_set! {
     /// Pass A counters, shared by every pass A worker; bumped once per way
     /// blob (or per shard drain), never per ref.
     struct PassACounters {
-        pread_ms => "s1a_pread_ms",
-        decompress_ms => "s1a_decompress_ms",
-        scan_way_refs_ms => "s1a_scan_way_refs_ms",
+        pread_ns => "s1a_pread_ns",
+        decompress_ns => "s1a_decompress_ns",
+        scan_way_refs_ns => "s1a_scan_way_refs_ns",
         bytes_read => "s1a_bytes_read",
         pread_calls => "s1a_pread_calls",
         per_way_sidecar_bytes => "s1a_per_way_sidecar_bytes",
@@ -42,7 +42,7 @@ crate::counters::counter_set! {
         /// those slots fall through to stage 4 as zero-coord missing
         /// locations, matching the existing missing-ref behaviour pinned by
         /// `missing_node_refs_get_zero_coordinates`.
-        id_emit_ms => "s1a_id_emit_ms",
+        id_emit_ns => "s1a_id_emit_ns",
         id_records_emitted => "s1a_id_records_emitted",
         id_records_skipped => "s1a_id_records_skipped",
         /// Records whose slot did not fit the packed word and took a second
@@ -58,7 +58,7 @@ crate::counters::counter_set! {
 
 /// `io::Write` shim between the id-shard `BufWriter`s and their files
 /// that attributes real write calls (BufWriter buffer drains, 256 KB
-/// granularity). `s1a_id_emit_ms` times the whole emission loop -
+/// granularity). `s1a_id_emit_ns` times the whole emission loop -
 /// locate + closure staging + record encode + BufWriter memcpy + any
 /// drains it triggers - so without this split, "CPU-limited emit" and
 /// "disk-limited writeback" are indistinguishable in one run. The
@@ -491,7 +491,7 @@ pub(super) fn stage1_pass_a(
                 let raw = read_buf
                     .read_exact_at(&**file, task.data_offset, task.data_size)
                     .map_err(|e| in_input(Error::from(e).context("pass A pread")))?;
-                t0.record_ms(&counters_ref.pread_ms);
+                t0.record_ns(&counters_ref.pread_ns);
                 counters_ref
                     .bytes_read
                     .fetch_add(task.data_size as u64, Relaxed);
@@ -500,7 +500,7 @@ pub(super) fn stage1_pass_a(
                 let t1 = crate::counters::Stopwatch::start();
                 crate::blob::decompress_blob_raw(raw, decompress_buf)
                     .map_err(|e| in_input(e.context("pass A decompress")))?;
-                t1.record_ms(&counters_ref.decompress_ms);
+                t1.record_ns(&counters_ref.decompress_ns);
 
                 let t2 = crate::counters::Stopwatch::start();
                 // Stage one blob's refs so scan and claim errors surface
@@ -554,7 +554,7 @@ pub(super) fn stage1_pass_a(
                     return Err(in_input(e));
                 }
                 let first_way = walk.finish().map_err(in_input)?;
-                t2.record_ms(&counters_ref.scan_way_refs_ms);
+                t2.record_ns(&counters_ref.scan_way_refs_ns);
 
                 // Emit one record per ref into id-bucket
                 // shards. Refs no node blob's claim can hold
@@ -610,7 +610,7 @@ pub(super) fn stage1_pass_a(
                     escaped: blob_escaped,
                     bytes: blob_bytes,
                 } = tally;
-                t_id.record_ms(&counters_ref.id_emit_ms);
+                t_id.record_ns(&counters_ref.id_emit_ns);
                 counters_ref
                     .id_records_emitted
                     .fetch_add(blob_emitted, Relaxed);

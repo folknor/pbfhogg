@@ -771,8 +771,8 @@ pub(super) fn write_output_passthrough(
                 window: crate::ordered_pool::default_window(decode_threads),
                 cancel: &host.invocation,
                 waits: crate::ordered_pool::Waits {
-                    recv: Some(crate::ordered_pool::Timer::Ns(&p2_recv_ns)),
-                    send: Some(crate::ordered_pool::Timer::Ns(&p2_counters.send_ns)),
+                    recv: Some(&p2_recv_ns),
+                    send: Some(&p2_counters.send_ns),
                     send_stall: Some(&p2_send_stall),
                     ..crate::ordered_pool::Waits::default()
                 },
@@ -831,8 +831,8 @@ pub(super) fn write_output_passthrough(
             window: crate::ordered_pool::default_window(decode_threads),
             cancel: &host.invocation,
             waits: crate::ordered_pool::Waits {
-                recv: Some(crate::ordered_pool::Timer::Ns(&p2_recv_ns)),
-                send: Some(crate::ordered_pool::Timer::Ns(&p2_counters.send_ns)),
+                recv: Some(&p2_recv_ns),
+                send: Some(&p2_counters.send_ns),
                 send_stall: Some(&p2_send_stall),
                 ..crate::ordered_pool::Waits::default()
             },

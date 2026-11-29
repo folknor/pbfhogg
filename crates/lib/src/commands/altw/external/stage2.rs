@@ -47,14 +47,8 @@ impl<R> LoaderScratch<R> {
 crate::counters::counter_set! {
     /// Stage 2 counters, shared by every node-join worker. Bumped per id
     /// bucket, per node blob read, or per slot-buffer flush; never per
-    /// record. The `_ms` timers keep their historical per-sample
-    /// truncation; the `_ns` twins exist because that is lossy for
-    /// sub-millisecond blob phases (see `crate::counters::Stopwatch`).
+    /// record. Timers sum nanoseconds across all workers.
     struct Stage2Counters {
-        node_pread_ms => "s2_node_pread_ms",
-        node_decompress_ms => "s2_node_decompress_ms",
-        node_extract_ms => "s2_node_extract_ms",
-        node_walk_ms => "s2_node_walk_ms",
         node_pread_ns => "s2_node_pread_ns",
         node_decompress_ns => "s2_node_decompress_ns",
         node_extract_ns => "s2_node_extract_ns",
@@ -68,30 +62,29 @@ crate::counters::counter_set! {
         /// straddler density is expected to be high for sparse ID ranges.
         /// Watch this metric when diagnosing repeated node decompression.
         node_straddler_blobs => "s2_node_straddler_blobs",
-        resolve_ms => "s2_resolve_ms",
-        bucket_load_ms => "s2_bucket_load_ms",
+        resolve_ns => "s2_resolve_ns",
+        bucket_load_ns => "s2_bucket_load_ns",
         bucket_loads => "s2_bucket_loads",
         dense_partitions => "s2_dense_partitions",
         ranked_partitions => "s2_ranked_partitions",
         /// One request scan per lookup partition, even for an empty table.
         request_scans => "s2_request_scans",
         /// Includes decoding, lookup and emitting the resolved records.
-        request_scan_ms => "s2_request_scan_ms",
-        table_join_ms => "s2_table_join_ms",
-        prepare_parse_ms => "s2_prepare_parse_ms",
-        prepare_sort_ms => "s2_prepare_sort_ms",
+        request_scan_ns => "s2_request_scan_ns",
+        table_join_ns => "s2_table_join_ns",
+        prepare_parse_ns => "s2_prepare_parse_ns",
+        prepare_sort_ns => "s2_prepare_sort_ns",
         orphan_records => "s2_orphan_records",
-        slot_flush_lock_wait_ms => "s2_slot_flush_lock_wait_ms",
+        /// Total acquisition time across all appends, including fast paths.
+        slot_flush_lock_ns => "s2_slot_flush_lock_ns",
         /// Time workers spent blocked acquiring a shared slot-bucket writer's
         /// mutex, queued behind a peer flushing into the same bucket (the
         /// holder keeps it across its `write_all`, which can reach the
         /// file). The stage's one wait on another thread, as a `--stalls`
         /// counter: gated (an uncontended lock adds nothing) and in
-        /// nanoseconds. `s2_slot_flush_lock_wait_ms` keeps timing every
-        /// acquisition with per-sample millisecond truncation, so it reads
-        /// zero for any wait under a millisecond.
+        /// nanoseconds.
         slot_flush_lock_wait_ns => "s2_slot_flush_lock_wait_ns",
-        slot_flush_write_ms => "s2_slot_flush_write_ms",
+        slot_flush_write_ns => "s2_slot_flush_write_ns",
         slot_bytes_written => "s2_slot_bytes_written",
         slot_flush_calls => "s2_slot_flush_calls",
         nonempty_slot_buckets_total => "s2_nonempty_slot_buckets_total",
@@ -122,9 +115,9 @@ struct PreparedBucket<R> {
     stat_calls: u64,
     fadvise_calls: u64,
     fadvise_bytes: u64,
-    /// Sub-phase timings (ms).
-    parse_ms: u64,
-    sort_ms: u64,
+    /// Sub-phase timings in nanoseconds.
+    parse_ns: u64,
+    sort_ns: u64,
 }
 
 #[hotpath::measure]
@@ -147,8 +140,7 @@ fn prepare_bucket<C: ShardCodec>(
             "stage2 bucket {bucket_idx}: {expected_records} records do not fit in memory"
         ))
     })?;
-    // `s2_prepare_parse_ms` has always covered the reserve as well as the
-    // decode, so the reserve is timed into it.
+    // `s2_prepare_parse_ns` covers the reserve and the decode.
     let t_reserve = crate::counters::Stopwatch::start();
     loader.records.reserve(expected);
     let mut parse_ns: u64 = t_reserve.elapsed_ns();
@@ -193,7 +185,6 @@ fn prepare_bucket<C: ShardCodec>(
             .map_err(|e| e.context(format!("id shard {}", path.display())))?;
         parse_ns += t_parse.elapsed_ns();
     }
-    let parse_ms = parse_ns / 1_000_000;
 
     // A partial worker write that did not flush, or a lost file, leaves
     // whole words; only the count pass A recorded catches it.
@@ -208,7 +199,7 @@ fn prepare_bucket<C: ShardCodec>(
     // tuples advances both pointers monotonically.
     let t_sort = crate::counters::Stopwatch::start();
     loader.records.sort_unstable_by_key(ShardRecord::local);
-    let sort_ms = t_sort.elapsed_ms();
+    let sort_ns = t_sort.elapsed_ns();
 
     Ok(PreparedBucket {
         records: std::mem::take(&mut loader.records),
@@ -216,8 +207,8 @@ fn prepare_bucket<C: ShardCodec>(
         stat_calls,
         fadvise_calls,
         fadvise_bytes,
-        parse_ms,
-        sort_ms,
+        parse_ns,
+        sort_ns,
     })
 }
 
@@ -621,10 +612,10 @@ fn join_bucket_sorted<C: ShardCodec>(
         &mut w.loader,
         &host.invocation,
     )?;
-    t_load.record_ms(&c.bucket_load_ms);
+    t_load.record_ns(&c.bucket_load_ns);
     c.bucket_loads.fetch_add(1, Relaxed);
-    c.prepare_parse_ms.fetch_add(bkt.parse_ms, Relaxed);
-    c.prepare_sort_ms.fetch_add(bkt.sort_ms, Relaxed);
+    c.prepare_parse_ns.fetch_add(bkt.parse_ns, Relaxed);
+    c.prepare_sort_ns.fetch_add(bkt.sort_ns, Relaxed);
     c.open_calls.fetch_add(bkt.open_calls, Relaxed);
     c.stat_calls.fetch_add(bkt.stat_calls, Relaxed);
     c.fadvise_calls.fetch_add(bkt.fadvise_calls, Relaxed);
@@ -715,7 +706,6 @@ fn join_bucket_sorted<C: ShardCodec>(
             w.node_tuples.iter().map(|t| t.id)
         })
         .map_err(in_input)?;
-        t_ex.record_ms(&c.node_extract_ms);
         t_ex.record_ns(&c.node_extract_ns);
 
         // The family's tuples: in a canonically ordered blob (checked just
@@ -761,7 +751,6 @@ fn join_bucket_sorted<C: ShardCodec>(
                 &mut out,
             )?,
         }
-        t_walk.record_ms(&c.node_walk_ms);
         t_walk.record_ns(&c.node_walk_ns);
         bucket_blobs_read += 1;
         // The node read and decode buffers follow their retention limits
@@ -781,7 +770,7 @@ fn join_bucket_sorted<C: ShardCodec>(
 
     c.node_blobs_read.fetch_add(bucket_blobs_read, Relaxed);
     c.node_straddler_blobs.fetch_add(bucket_straddlers, Relaxed);
-    t_resolve.record_ms(&c.resolve_ms);
+    t_resolve.record_ns(&c.resolve_ns);
     c.pread_calls.fetch_add(bucket_blobs_read, Relaxed);
 
     // Track max live buffer bytes for this worker.
@@ -818,14 +807,12 @@ fn read_node_blob(
     let raw = read_buf
         .read_exact_at(pbf_file, blob.data_offset, blob.data_size)
         .map_err(|e| in_input(Error::from(e).context("stage2 node pread")))?;
-    t_pr.record_ms(&c.node_pread_ms);
     t_pr.record_ns(&c.node_pread_ns);
     c.node_bytes_read.fetch_add(blob.data_size as u64, Relaxed);
 
     let t_dc = crate::counters::Stopwatch::start();
     crate::blob::decompress_blob_raw(raw, decompress_buf)
         .map_err(|e| in_input(e.context("stage2 node decompress")))?;
-    t_dc.record_ms(&c.node_decompress_ms);
     t_dc.record_ns(&c.node_decompress_ns);
     Ok(())
 }
@@ -862,14 +849,14 @@ fn flush_slot_buffer(
         &job.slot_buckets.writers[bucket],
         &c.slot_flush_lock_wait_ns,
     );
-    t_lock.record_ms(&c.slot_flush_lock_wait_ms);
+    t_lock.record_ns(&c.slot_flush_lock_ns);
     let t_wr = crate::counters::Stopwatch::start();
     let flush_bytes = buf.len() as u64;
     writer
         .write_all(buf)
         .map_err(|e| job.slot_buckets.write_error(bucket, e))?;
     drop(writer);
-    t_wr.record_ms(&c.slot_flush_write_ms);
+    t_wr.record_ns(&c.slot_flush_write_ns);
     c.slot_bytes_written.fetch_add(flush_bytes, Relaxed);
     c.slot_flush_calls.fetch_add(1, Relaxed);
     job.slot_buckets.entry_counts[bucket].fetch_add(*count, Relaxed);

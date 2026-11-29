@@ -63,19 +63,20 @@ crate::counters::counter_set! {
     /// per scheduled blob. Consumer-side counters stay plain locals on the
     /// single consumer thread.
     struct Stage4WorkerCounters {
-        pread_ms => "s4_pread_ms",
-        decompress_ms => "s4_decompress_ms",
-        assemble_ms => "s4_assemble_ms",
-        way_reframe_ms => "s4_way_reframe_ms",
-        nonway_assemble_ms => "s4_nonway_assemble_ms",
+        pread_ns => "s4_pread_ns",
+        decompress_ns => "s4_decompress_ns",
+        assemble_ns => "s4_assemble_ns",
+        way_reframe_ns => "s4_way_reframe_ns",
+        nonway_assemble_ns => "s4_nonway_assemble_ns",
         way_blobs_processed => "s4_way_blobs_processed",
         nonway_blobs_processed => "s4_nonway_blobs_processed",
-        send_ms => "s4_send_ms",
+        /// Total send time, including fast paths.
+        result_send_ns => "s4_result_send_ns",
         blobs => "s4_blobs",
         bytes_read => "s4_bytes_read",
         pread_calls => "s4_pread_calls",
         max_worker_buf_bytes => "s4_max_worker_buf_bytes",
-        coord_payload_pread_ms => "s4_coord_payload_pread_ms",
+        coord_payload_pread_ns => "s4_coord_payload_pread_ns",
         coord_payload_bytes => "s4_coord_payload_bytes",
         /// Streaming-router readiness wait. `wait_ready` is called at the
         /// top of the way-blob branch, ahead of the input pread, so a decode
@@ -93,7 +94,7 @@ crate::counters::counter_set! {
         /// senders count and it can exceed the channel's capacity by up to
         /// one per worker. A worker counts before it tries to send, so a
         /// value at or past capacity does not by itself prove the channel
-        /// filled (`s4_send_ms`, the `WAIT_S4_SEND` span and
+        /// filled (the `WAIT_S4_SEND` span and
         /// `ordered_pool_result_send_wait_ns` are that evidence); staying
         /// well below it says the workers never could.
         channel_high_water => "s4_channel_high_water",
@@ -197,9 +198,9 @@ struct S4Consumer<'a> {
     total_stats: Stats,
     bytes_written: u64,
     write_calls: u64,
-    write_ms: u64,
+    write_ns: u64,
     passthrough_blobs: u64,
-    passthrough_pread_ms: u64,
+    passthrough_pread_ns: u64,
     passthrough_bytes: u64,
     cancel: &'a crate::host::Recorder,
 }
@@ -209,8 +210,8 @@ impl S4Consumer<'_> {
     /// it verbatim.
     ///
     /// In the indexed Germany keep-untagged run, allocation and these reads
-    /// took 307 ms, about 2.3% of wall. The legacy millisecond counter
-    /// truncates each frame's time before adding it. See
+    /// took 307 ms, about 2.3% of wall. `s4_passthrough_pread_ns` sums
+    /// these allocation and read times across all passthrough frames. See
     /// reference/performance/add-locations-to-ways.md.
     fn passthrough(&mut self, position: usize) -> Result<()> {
         use std::os::unix::fs::FileExt as _;
@@ -235,14 +236,14 @@ impl S4Consumer<'_> {
             .map_err(|e| {
                 Error::from(e).locate(crate::error::Location::at_offset(self.input, frame_offset))
             })?;
-        self.passthrough_pread_ms += t_pread.elapsed_ms();
+        self.passthrough_pread_ns += t_pread.elapsed_ns();
         self.passthrough_bytes += frame_size as u64;
 
         let t_w = crate::counters::Stopwatch::start();
         self.bytes_written += frame_size as u64;
         self.write_calls += 1;
         self.writer.write_raw_owned(frame)?;
-        self.write_ms += t_w.elapsed_ms();
+        self.write_ns += t_w.elapsed_ns();
 
         self.passthrough_blobs += 1;
         // Credited by the claimed count, checked: the claim is unbounded.
@@ -294,7 +295,7 @@ impl S4Consumer<'_> {
             self.write_calls += 1;
             let t_w = crate::counters::Stopwatch::start();
             self.writer.write_primitive_block_owned(block)?;
-            self.write_ms += t_w.elapsed_ms();
+            self.write_ns += t_w.elapsed_ns();
         }
         Ok(())
     }
@@ -533,9 +534,8 @@ pub(super) fn stage4_assembly(
         "WAIT_S4_SEND_END",
         &host.invocation,
     );
-    // The consumer's receive wait, in whole milliseconds per sample as it
-    // always was.
-    let s4_recv_ms = std::sync::atomic::AtomicU64::new(0);
+    // Total receive time, including calls that find a ready result.
+    let s4_result_recv_ns = std::sync::atomic::AtomicU64::new(0);
 
     let mut consumer = S4Consumer {
         router: coord_payloads_reader,
@@ -547,9 +547,9 @@ pub(super) fn stage4_assembly(
         total_stats: skipped_stats,
         bytes_written: 0,
         write_calls: 0,
-        write_ms: 0,
+        write_ns: 0,
         passthrough_blobs: 0,
-        passthrough_pread_ms: 0,
+        passthrough_pread_ns: 0,
         passthrough_bytes: 0,
         cancel: &host.invocation,
     };
@@ -572,8 +572,8 @@ pub(super) fn stage4_assembly(
             window: crate::ordered_pool::default_window(decode_threads),
             cancel: &host.invocation,
             waits: crate::ordered_pool::Waits {
-                recv: Some(crate::ordered_pool::Timer::Ms(&s4_recv_ms)),
-                send: Some(crate::ordered_pool::Timer::Ms(&c.send_ms)),
+                recv: Some(&s4_result_recv_ns),
+                send: Some(&c.result_send_ns),
                 send_stall: Some(&s4_send_stall),
                 queue_high_water: Some(&c.channel_high_water),
                 ..crate::ordered_pool::Waits::default()
@@ -665,13 +665,13 @@ pub(super) fn stage4_assembly(
                     let raw = read_buf
                         .read_exact_at(&**file, desc.data_offset, desc.data_size)
                         .map_err(|e| at_frame(Error::from(e)))?;
-                    t0.record_ms(&c.pread_ms);
+                    t0.record_ns(&c.pread_ns);
                     c.bytes_read.fetch_add(desc.data_size as u64, Relaxed);
                     c.pread_calls.fetch_add(1, Relaxed);
 
                     let t1 = crate::counters::Stopwatch::start();
                     crate::blob::decompress_blob_raw(raw, decompress_buf).map_err(at_frame)?;
-                    t1.record_ms(&c.decompress_ms);
+                    t1.record_ns(&c.decompress_ns);
 
                     let t2 = crate::counters::Stopwatch::start();
                     output_blocks.clear();
@@ -682,7 +682,7 @@ pub(super) fn stage4_assembly(
                         let t_cpread = crate::counters::Stopwatch::start();
                         coord_payloads_reader
                             .pread_blob_payload(desc.way_blob_idx, coord_payload_buf)?;
-                        t_cpread.record_ms(&c.coord_payload_pread_ms);
+                        t_cpread.record_ns(&c.coord_payload_pread_ns);
                         c.coord_payload_bytes
                             .fetch_add(coord_payload_buf.len() as u64, Relaxed);
 
@@ -744,9 +744,9 @@ pub(super) fn stage4_assembly(
                             ..Stats::default()
                         };
                         // One sample, so the pair agrees exactly.
-                        let elapsed = t2.elapsed_ms();
-                        c.assemble_ms.fetch_add(elapsed, Relaxed);
-                        c.way_reframe_ms.fetch_add(elapsed, Relaxed);
+                        let elapsed = t2.elapsed_ns();
+                        c.assemble_ns.fetch_add(elapsed, Relaxed);
+                        c.way_reframe_ns.fetch_add(elapsed, Relaxed);
                         c.blobs.fetch_add(1, Relaxed);
                         c.way_blobs_processed.fetch_add(1, Relaxed);
                         return Ok((blocks, block_stats));
@@ -804,9 +804,9 @@ pub(super) fn stage4_assembly(
                     .map_err(at_frame)?;
                     block_stats.blobs_decoded = 1;
                     flush_local(bb, output_blocks).map_err(at_frame)?;
-                    let elapsed = t2.elapsed_ms();
-                    c.assemble_ms.fetch_add(elapsed, Relaxed);
-                    c.nonway_assemble_ms.fetch_add(elapsed, Relaxed);
+                    let elapsed = t2.elapsed_ns();
+                    c.assemble_ns.fetch_add(elapsed, Relaxed);
+                    c.nonway_assemble_ns.fetch_add(elapsed, Relaxed);
                     c.nonway_blobs_processed.fetch_add(1, Relaxed);
                     c.blobs.fetch_add(1, Relaxed);
 
@@ -830,7 +830,7 @@ pub(super) fn stage4_assembly(
             crate::retention::release_scratch(gr_scratch);
 
             guard.disarm();
-            // The pool times the send (`s4_send_ms`), opens the
+            // The pool times the send (`s4_result_send_ns`), opens the
             // WAIT_S4_SEND span only when the result channel is full,
             // and records the channel's depth high-water
             // (`s4_channel_high_water`): workers count up before a
@@ -846,20 +846,19 @@ pub(super) fn stage4_assembly(
         total_stats,
         bytes_written: s4_bytes_written,
         write_calls: s4_write_calls,
-        write_ms: s4_write_ms,
+        write_ns: s4_write_ns,
         passthrough_blobs: s4_passthrough_blobs,
-        passthrough_pread_ms: s4_passthrough_pread_ms,
+        passthrough_pread_ns: s4_passthrough_pread_ns,
         passthrough_bytes: s4_passthrough_bytes,
         ..
     } = consumer;
-    let s4_recv_ms = s4_recv_ms.into_inner();
+    let s4_result_recv_ns = s4_result_recv_ns.into_inner();
 
     // Time the final writer flush. `write_raw_owned` and
     // `write_primitive_block_owned` hand work to the writer thread
     // (compression + file I/O); were the pool's result channel made deeper,
-    // backpressure that surfaces as `s4_send_ms` would shift into
-    // the writer pipeline and only materialises here. Isolating
-    // flush makes the channel-vs-writer attribution legible.
+    // backpressure would move from `ordered_pool_result_send_wait_ns` into
+    // the writer pipeline. Timing this flush helps attribute that time.
     let t_flush = crate::counters::Stopwatch::start();
     // An abort that landed after the last handoff stops the run before the
     // flush finalizes an output the run will report as failed.
@@ -879,11 +878,12 @@ pub(super) fn stage4_assembly(
     host.invocation
         .counter("s4_passthrough_blobs", s4_passthrough_blobs);
     host.invocation
-        .counter("s4_passthrough_pread_ms", s4_passthrough_pread_ms);
+        .counter("s4_passthrough_pread_ns", s4_passthrough_pread_ns);
     host.invocation
         .counter("s4_passthrough_bytes", s4_passthrough_bytes);
-    host.invocation.counter("s4_consumer_recv_ms", s4_recv_ms);
-    host.invocation.counter("s4_consumer_write_ms", s4_write_ms);
+    host.invocation
+        .counter("s4_result_recv_ns", s4_result_recv_ns);
+    host.invocation.counter("s4_consumer_write_ns", s4_write_ns);
     host.invocation.counter("s4_flush_ms", s4_flush_ms);
     host.invocation.counter("s4_decode_threads", decode_threads);
     host.invocation.counter("s4_output_bytes", s4_output_bytes);
@@ -1142,7 +1142,7 @@ fn reframe_way_blob_with_locations(
     // Published once at function exit so 453M+ way iterations produce
     // ~57K atomic publishes instead of 4× that per way × 6 contending
     // workers. The atomics were previously a real chunk of the
-    // "unaccounted" time inside s4_way_reframe_ms.
+    // "unaccounted" time inside s4_way_reframe_ns.
     let mut blob_refs_present: u64 = 0;
     let mut blob_max_refs_per_way: u64 = 0;
     let mut blob_lat_bytes: u64 = 0;

@@ -452,7 +452,10 @@ pub(super) fn encode_relation<'t, M: EncodeMetadata>(
         metadata,
     );
 
-    // Members: three parallel packed arrays
+    // Members occupy three parallel packed arrays. On bygg, the Germany cat
+    // clean and shrink repack probes put member collection plus ID/type
+    // packing under 0.4 summed worker-seconds per run. Roles still need
+    // to reach the output dictionary. See reference/performance/write-pipeline.md.
     if !members.is_empty() {
         // Field 8: roles_sid (packed int32)
         packed.clear();

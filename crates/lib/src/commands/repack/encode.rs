@@ -208,6 +208,11 @@ impl WorkerScratch {
 
 /// Preserve the distinction between a way with inline coordinates and a
 /// plain way, even under a LocationsOnWays header.
+///
+/// On bygg, the Germany 4,000-element shrink spent about 6.2 summed
+/// worker-seconds unpacking and packing refs. At the observed worker rate
+/// that is about 2.8% of wall before charging the packed-field copy.
+/// See reference/performance/write-pipeline.md.
 fn encode_way(
     bb: &mut BlockBuilder,
     way: &crate::Way<'_>,

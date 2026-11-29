@@ -130,6 +130,15 @@ batches and a final partial block. `brokkr run --with pbfhogg pbfhogg-verify
 -- degrade --dataset denmark --variant indexed` passed, including the
 unsort swaps, layout and record sequence against osmium.
 
+## Repack shrink way and relation fields (bygg, 2026-11-29, `d877f634`)
+
+The Germany 4,000-element shrink went through per-input-blob workers
+for all ways. It took 7.294 s in `5503ff62`. The probe `56504ac7`
+measured 6.19 summed worker-seconds of ref decode and pack out of
+23.45 s in way reconstruction. Even eliminating the whole ref slice
+would be about 2.8% of wall at the observed worker rate. Keep the
+current ref path. [Ordinary-field measurements](write-pipeline.md#packed-refs-and-member-columns-in-ordinary-rewrites-bygg-2026-11-29-d877f634).
+
 ## Repack grow string costs (bygg, 2026-11-28, `c9ff3a2d`)
 
 `brokkr bench --iterations 1 --hotpath reencode-pbf --dataset denmark

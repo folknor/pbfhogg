@@ -1,5 +1,58 @@
 # Write Pipeline
 
+## Packed refs and member columns in ordinary rewrites (bygg, 2026-11-29, `d877f634`)
+
+```sh
+brokkr bench --iterations 1 --hotpath copy-pbf --dataset germany --variant indexed --clean yes
+brokkr bench --iterations 1 --hotpath reencode-pbf --dataset germany --variant indexed --elements-per-blob 4000
+```
+
+The temporary probe timed semantic reconstruction after input
+validation, subtracting framing from that span. It sampled every
+127th call per thread for each individual ref or member operation,
+subtracted the measured empty timer cost and scaled up. These are
+summed worker-seconds.
+
+| Work | Cat clean `851014ba` | Repack shrink `56504ac7` |
+|---|---:|---:|
+| Node reconstruction | 47.70 s | 42.90 s |
+| Way reconstruction | 23.51 s | 23.45 s |
+| Way ref decode into scratch | 3.12 s | 3.17 s |
+| Way ref packing and field emission | 3.02 s | 3.03 s |
+| Relation reconstruction | 0.96 s | 0.91 s |
+| Relation member collection, including role resolution | 0.26 s | 0.24 s |
+| Relation ID and type packing and field emission | 0.14 s | 0.14 s |
+| Way framing, including compression | 54.99 s | 55.67 s |
+| Compression across all kinds | 205.10 s | 109.80 s |
+
+Both way probes covered all 8,696 input way blobs. The shrink
+path handled 110 of 111 relation blobs, with one going through grow.
+Each way ref operation had 547,776 samples, and each member operation
+had 6,946. The way phases averaged 30.1 busy cores.
+
+| Run | Wall | Ways | Final writer flush |
+|---|---:|---:|---:|
+| Cat baseline `3e398083` | 10.573 s | 3.131 s | 536 ms |
+| Repeat cat control `4cd1d7e3` | 10.565 s | 3.149 s | 518 ms |
+| Cat probes `851014ba` | 10.674 s | 3.162 s | 519 ms |
+| Repack baseline `5503ff62` | 7.294 s | 3.098 s | 533 ms |
+| Repack probes `56504ac7` | 7.572 s | 3.119 s | 731 ms |
+
+The repeat cat control ran before the timers were attached. All cat
+cells wrote 6,839,413,587 bytes, and both repack cells wrote
+5,119,431,693 bytes. Most of the repack wall difference sat in final
+flush. Baseline compression totaled 201.76 s on cat and 109.01 s on
+repack.
+
+At the observed way-phase rate, eliminating all measured ref work
+would be worth about 2% of cat wall and 2.8% of repack wall. Copying
+packed refs still emits the field, and input validation still scans
+its packed values. The relation slice is smaller and role resolution
+and interning still run for the destination dictionary. Keep the
+ordinary ref and member paths. A broader attempt would need to remove
+other reconstruction work, such as dictionary lookups or metadata
+rebuilding. All probes were removed.
+
 ## Uncompressed repack assembly and packing (bygg, 2026-11-29, `accfa1bb`)
 
 ```sh

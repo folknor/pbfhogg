@@ -1159,6 +1159,10 @@ fn process_block(
             }
             Element::Way(w) if filter_way => {
                 ensure_way_capacity_local(bb, output)?;
+                // On bygg, decoding and repacking refs together accounted
+                // for about 2% of Germany cat clean wall at the observed
+                // worker rate. Keep the semantic path for this slice.
+                // See reference/performance/write-pipeline.md.
                 refs_buf.clear();
                 refs_buf.extend(w.refs());
                 let meta = clean_partial_metadata(

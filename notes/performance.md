@@ -254,13 +254,19 @@ provenance before choosing representation. For an unchanged retained way:
 decode ref deltas, materialize a `Vec`, resolve SIDs to strings, hash into a
 new table, delta-encode again, rebuild metadata and nested messages.
 Paths: tags-filter `filter_block_parallel` and `filter_block_pass2`, extract
-`extract_block_pass2` and smart's writer, cat clean `process_block`, repack
-shrink, time-filter, sort sweep `Output::encode` and sparse ALTW filtered
-node output (`process_block`). Apply-changes already preserves wire spans
+`extract_block_pass2` and smart's writer, time-filter, sort sweep
+`Output::encode` and sparse ALTW filtered node output (`process_block`).
+Apply-changes already preserves wire spans
 for eligible survivors. `pre_seed` copies and hashes every source string
 table entry, including unused ones.
 Sparse selections also flush at every input-block boundary, producing output
 blocks sized by input partition.
+
+For cat clean and repack shrink, the remaining scope is dictionary and
+metadata reconstruction or a representation change that removes several
+components together. The local ref and member copy question is settled
+on the measured workloads.
+[Ordinary-field measurements](../reference/performance/write-pipeline.md#packed-refs-and-member-columns-in-ordinary-rewrites-bygg-2026-11-29-d877f634).
 
 Precedents already in the tree: raw accessors on ways and relations
 (`elements.rs`), apply-changes raw surviving-base writers, ALTW `reframe.rs`,

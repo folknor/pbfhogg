@@ -1,5 +1,100 @@
 # Diff
 
+## Indexed planner and ordered-head waits (bygg, 2026-11-29, `d272fa86`)
+
+```sh
+brokkr bench --iterations 1 --hotpath diff-pair --dataset germany --from base \
+  --to 20260420 --variant indexed --to-variant indexed
+brokkr bench --iterations 1 diff-text --dataset denmark --old base \
+  --old_variant indexed --new 320k --new_variant indexed
+```
+
+The Germany baseline `4d2978fe` took 4.728 s with roughly 8.7 GB of
+sampled device reads. It issued 311 units, with 183 node, 122 way and
+six relation units. It reported 7,952,543 differences and wrote
+150,641,304 bytes. The profile shows 119 worker-seconds in indexed merge,
+including 52.7 in decode and validation and 65.8 in paired element merge.
+
+The temporary probes in `units.rs` and `merge_join.rs` timed the one
+planner's header and payload calls and its sends on a full plan queue.
+They also timed the calling thread only when it found the plan queue
+empty, splitting the first unit, the rest of the pre-spawn refill and
+the refills after a unit ended. Head wait is the calling thread waiting
+for the ordered unit's next item or terminal. Worker job-lock wait is
+summed across idle workers queued behind a peer that holds the mutex on
+the job receiver. It describes idle worker time and can overlap the
+calling thread's planner or head waits.
+
+| Run | Child wall | First unit | Rest of initial fill | Steady planner receive | Ordered head receive | Job-lock wait |
+|---|---:|---:|---:|---:|---:|---:|
+| Germany baseline `4d2978fe` | 4.728 s | | | | 2.211 s | 10.92 worker-s |
+| Germany cold probe `8c1e8cc6` | 4.861 s | 14.0 ms | 390.0 ms | 2.320 s | 1.977 s | 12.61 worker-s |
+| Germany warm probe `f479276d` | 4.398 s | 5.6 ms | 180.6 ms | 232.0 ms | 3.842 s | 4.44 worker-s |
+| Denmark warm common-output probe `216a72a2` | 1.259 s | 0.5 ms | 13.3 ms | 17.5 ms | 769 ms | 3.41 worker-s |
+
+Cold was prepared with `POSIX_FADV_DONTNEED` on both files. Warm was
+preceded by reading both input files and sampled zero physical reads.
+Each Germany probe pulled 9.488 GB of blob bodies. Header reads and parsing took
+207 ms cold and 45 ms warm. Reading the bodies, including allocating the
+per-frame storage, took 3.381 s cold and 1.250 s warm. The planner's
+blocked sends into the full bounded queue took 0.702 s cold and 2.418 s
+warm. The planner spent less time waiting on a full queue when storage
+was slow, and the caller spent more time waiting for it. Warm time is
+dominated by the ordered merge once it starts. Before the trial, the
+initial full-window fill was on the startup path in both regimes.
+
+Denmark's common-output control wrote 945.4 MB. The planner spent 155 ms
+reading 957 MB of bodies and 679 ms blocked on a full queue. Its 17.5 ms
+steady receive is 1.4% of wall even if eliminated in full. No worker
+blocked sending results. This separates the head delay from the older
+`5432aac7` trace's 17 worker-seconds of mutex wait and 2.4 s of head
+wait. The temporary counters were removed.
+
+### Start indexed workers on the first unit
+
+```sh
+brokkr test first_streamed_job_runs_while_the_source_refills --sweep all
+brokkr check
+brokkr run --with pbfhogg pbfhogg-verify -- diff --dataset denmark --format text
+brokkr run --with pbfhogg pbfhogg-verify -- diff --dataset denmark --format osc
+brokkr bench --iterations 1 --commit HEAD diff-pair --dataset germany --from base \
+  --to 20260420 --variant indexed --to-variant indexed
+brokkr bench --iterations 1 diff-pair --dataset germany --from base \
+  --to 20260420 --variant indexed --to-variant indexed
+```
+
+The trial starts indexed diff and derive workers when the first unit is
+queued, then refills the same window. It leaves the unit size, bounded
+channels and planner's failure position in order. The regression test
+waited for the first worker before reporting a source error during refill,
+and confirmed that the first unit's error reaches the caller. `brokkr
+check` passed (`1795925586647-2`). The Denmark text and OSC checks passed
+in `1795925751-175-62ab6204779b3b0e` and
+`1795925774-90-99b595ecf73416b9`.
+
+The last two commands ran A/B/A/B, with A at `d272fa86` and B on its
+working tree. Both inputs were advised out of cache before each cell.
+
+| Cell | Run | Wall | `DIFF_SCAN` | Sampled reads during scan | Peak anon | Job-lock wait |
+|---|---|---:|---:|---:|---:|---:|
+| A1 | `5a1a0aa1` | 4.798 s | 4.689 s | 8.27 GiB | 1,448,024 KiB | 11.46 worker-s |
+| B1 | `9ab6b854` | 4.502 s | 4.451 s | 8.13 GiB | 1,456,856 KiB | 18.21 worker-s |
+| A2 | `ba6736d4` | 4.737 s | 4.668 s | 8.18 GiB | 1,450,204 KiB | 11.43 worker-s |
+| B2 | `6f55b212` | 4.522 s | 4.428 s | 8.08 GiB | 1,442,112 KiB | 17.88 worker-s |
+
+Kept. Wall fell 6.2% and 4.5%, with the median down 5.4%. The scan
+itself saved about 239 ms in each pair. Sampled device reads differed by
+less than 2% within each pair, and all four printed identical summary counts
+and wrote 150,641,304 bytes. The earlier workers had more time to park
+on the job mutex during refill, so the summed wait rose while wall fell.
+The matched trial measures the gain for cold indexed Germany.
+
+Close a planner-throughput change for the measured warm common-output
+workload. Defer parallel body readers for cold inputs. Their comparison
+needs matched device reads and bounded admission with the same header
+checks and planner refusal order. Earlier worker startup addresses the
+initial dependency. Steady cold body-read waits remain a separate cost.
+
 ## Reused OSC writer buffers and owned text chunks (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 OSC writers format numbers into reused buffers; the text sink fills owned

@@ -74,6 +74,7 @@ where
         // Terminal-only tasks: one slot lets a worker deposit its result and
         // take the next frame without waiting for the fold.
         depth: 1,
+        start_workers_after_first: false,
         cancel: &host.invocation,
     };
     let mut source = || -> Result<Option<(P, Location)>> {

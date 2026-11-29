@@ -300,6 +300,9 @@ fn drive<C: UnitConsumer>(
         window: std::num::NonZeroUsize::new(workers + DIFF_UNIT_WINDOW_SLACK)
             .unwrap_or(std::num::NonZeroUsize::MIN),
         depth: DIFF_OUTPUT_CHUNK_DEPTH,
+        // Indexed units carry both bodies. Merge the first units while
+        // the planner reads enough frames to fill the rest of the window.
+        start_workers_after_first: true,
         cancel: invocation,
     };
     let work = |(): &mut (),

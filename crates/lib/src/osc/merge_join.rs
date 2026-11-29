@@ -848,6 +848,10 @@ pub(crate) fn missing_index_error() -> crate::Error {
 /// [`crate::blob::BlobReader`], so it honours `--direct-io` and the host's
 /// page-cache eviction, and refuses a partially indexed file through the
 /// frame walk's own guard.
+/// With warm Denmark common output, the caller spent only 17.5 ms waiting
+/// for steady refills and 769 ms waiting on the ordered head. On cold
+/// Germany, body reads dominated the planner's active time. See
+/// `reference/performance/diff.md` for the separate waits.
 ///
 /// Every check is made as each header arrives, in file order: every data
 /// header, of a selected kind or not, is observed once by

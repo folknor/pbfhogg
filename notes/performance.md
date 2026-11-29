@@ -990,22 +990,20 @@ Reported by: framing, pipeline.
   registered dataset is uncompressed; a measurement first needs one
   (`repack --compression none`, promoted as a snapshot).
 
-## PERF-061 - Copy-shaped local changes
+## PERF-061 - Cold indexed diff payload reads
 
-Reported by: copy, osc, merge. Narrowed 2026-11-26: plain cat's unindexed
-scan now runs on the frame pool, the dedupe sweep's loser validation stages
-no members, and the interner and tags-count kind-filter proposals were declined
-at their code sites.
-Further narrowed 2026-11-26: forced `degrade --drop-ids` selects in one
-`KindIds` pass (denmark forced -20 %, reference/performance/
-repack-degrade.md), the OSC writers and the text diff sink no longer
-allocate or copy per value or piece (planet diff neutral,
-reference/performance/diff.md), and dedupe winners stream relation members
-(denmark neutral).
+Reported by: copy, osc, merge.
 
-- The serial diff planner reads both payload streams on one thread; the
-  denmark common-output record already shows planner and head delays, with no
-  evidence it limits planet today.
+On bygg against `d272fa86`, starting indexed diff workers after the first
+unit improved cold Germany wall by 5.4%. The cold attribution probe spent
+2.32 s awaiting steady refills and 3.38 s reading 9.49 GB of blob bodies;
+warm Germany waited 232 ms for steady refills and Denmark common output
+waited 17.5 ms. These waits can overlap work on other units.
+[Planner measurements](../reference/performance/diff.md#indexed-planner-and-ordered-head-waits-bygg-2026-11-29-d272fa86).
+
+Limit the remaining work to whether concurrent, byte-bounded readers can
+increase cold input throughput. Keep each header's validation and refusal
+position, ordered units, and the current buffered and direct-read support.
 
 # pbfhogg-verify (2026-11-21 hunt)
 

@@ -434,6 +434,7 @@ fn index_over<P: PayloadRead>(
         // Terminal-only tasks: one slot lets a worker deposit its result and
         // take the next task without waiting for the fold.
         depth: 1,
+        start_workers_after_first: false,
         cancel: &host.invocation,
     };
     let base: &crate::host::Host = host;
@@ -1645,6 +1646,7 @@ pub(crate) fn write_plan(
             crate::ordered_pool::StreamConfig {
                 window,
                 depth: crate::tunables::OVERLAP_RUN_CHANNEL_DEPTH,
+                start_workers_after_first: false,
                 cancel: &host.invocation,
             },
             |_| FrameBuf::default(),

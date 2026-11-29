@@ -953,6 +953,8 @@ pub(crate) struct StreamConfig<'a> {
     /// Messages one task's channel holds (its terminal included) before its
     /// worker blocks.
     pub(crate) depth: usize,
+    /// Let workers take jobs while the source fills the initial window.
+    pub(crate) start_workers_after_first: bool,
     pub(crate) cancel: &'a crate::host::Recorder,
 }
 
@@ -1196,7 +1198,8 @@ where
 /// each carrying its own payload, instead of a count known up front.
 ///
 /// `source` runs on the calling thread whenever a task can be issued: up to
-/// `window` up front, then one each time the consumer finishes a task. It
+/// `window` up front, then one each time the consumer finishes a task. The
+/// initial refill can run beside the workers. The source
 /// answers `Ok(Some(payload))` for the next task, `Ok(None)` once there are
 /// no more, or an error, which becomes a failure at the position of the task
 /// it did not produce: every earlier task is still consumed first, so an
@@ -1268,6 +1271,7 @@ where
     let StreamConfig {
         window,
         depth,
+        start_workers_after_first,
         cancel,
     } = config;
     cancel.check()?;
@@ -1303,19 +1307,19 @@ where
             &mut pending,
             &mut next_to_issue,
         );
-        refill(
-            source,
-            job_tx.as_ref(),
-            window.get(),
-            depth,
-            &mut pending,
-            &mut next_to_issue,
-            &mut state,
-        );
-        // On `None` or a source error the job queue closes, so idle workers
-        // exit once it drains.
-        if !matches!(state, Issue::Open) {
-            job_tx = None;
+        if !start_workers_after_first {
+            refill(
+                source,
+                job_tx.as_ref(),
+                window.get(),
+                depth,
+                &mut pending,
+                &mut next_to_issue,
+                &mut state,
+            );
+            if !matches!(state, Issue::Open) {
+                job_tx = None;
+            }
         }
         // Declared after every channel end, so it drops first: the flag is
         // up before the receivers and the queue's sender go.
@@ -1357,6 +1361,22 @@ where
         // Workers hold the only job receivers now, so their exit drops any
         // task sender still queued.
         drop(job_rx);
+
+        if start_workers_after_first {
+            refill(
+                source,
+                job_tx.as_ref(),
+                window.get(),
+                depth,
+                &mut pending,
+                &mut next_to_issue,
+                &mut state,
+            );
+            // On `None` or an error idle workers exit once the queue drains.
+            if !matches!(state, Issue::Open) {
+                job_tx = None;
+            }
+        }
 
         let mut task = 0_usize;
         while let Some(rx) = pending.front() {
@@ -2220,6 +2240,7 @@ mod tests {
             StreamConfig {
                 window: NonZeroUsize::new(window).unwrap(),
                 depth,
+                start_workers_after_first: false,
                 cancel: &crate::host::Call::detached(),
             },
             |_| (),
@@ -2227,6 +2248,43 @@ mod tests {
             consumer,
             metrics,
         )
+    }
+
+    #[test]
+    fn first_streamed_job_runs_while_the_source_refills() {
+        let err = within_deadline(|| {
+            let first_running = Flag::default();
+            let mut supplied_first = false;
+            let mut source = || {
+                if std::mem::replace(&mut supplied_first, true) {
+                    assert!(
+                        first_running.wait(),
+                        "initial refill waited to start workers"
+                    );
+                    Err(Error::internal("later source error"))
+                } else {
+                    Ok(Some(()))
+                }
+            };
+            run_ordered_streams_from(
+                &mut source,
+                1,
+                StreamConfig {
+                    window: NonZeroUsize::new(2).unwrap(),
+                    depth: 1,
+                    start_workers_after_first: true,
+                    cancel: &crate::host::Call::detached(),
+                },
+                |_| (),
+                |(), _, (), _| {
+                    first_running.raise();
+                    Err(Error::internal("first job error"))
+                },
+                &mut Recorder::default(),
+            )
+            .unwrap_err()
+        });
+        assert_eq!(err.to_string(), "first job error");
     }
 
     /// Task `task` emits `task % 7` items then ends with its item count.

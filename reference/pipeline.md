@@ -364,6 +364,11 @@ Two-pointer merge-join over two sorted PBFs. Three phases per element type (node
 - `diff` → text or summary output
 - `diff --format osc` (derive-changes) → OSC XML output
 
+The indexed pool starts workers after the first unit is ready. The
+planner can fill the rest of the same bounded window while they merge.
+Planner errors still follow every earlier unit in the output and error
+order. [Startup measurements](performance/diff.md#indexed-planner-and-ordered-head-waits-bygg-2026-11-29-d272fa86).
+
 For indexed OSC, the comparison and full output cursors share the
 validated new-side block. The reader appends offset tables from the
 existing validation. Each full cursor walks forward from the start of

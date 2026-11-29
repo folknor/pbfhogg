@@ -1349,13 +1349,17 @@ mod tests {
 
     /// `flush` must surface a destination-I/O error that happened downstream.
     ///
-    /// This is the half a dispatch-only flush structurally cannot deliver:
-    /// when `flush` returns before the writer thread has run, the error does
-    /// not exist yet, so `Ok(())` is the only answer it can give.
+    /// Hold the sink until `flush` has queued its barrier. Four full chunks
+    /// and the barrier fit in the two-worker reorder window. The sink's
+    /// error can then arrive through the barrier, after `write_all` and
+    /// the barrier submission have both succeeded.
     #[test]
     fn flush_propagates_a_downstream_write_error() {
         let sink = ProbeSink::new(true);
+        let hold = std::sync::Arc::clone(&sink.hold);
         let mut gz = ParallelGzipWriter::new(sink, 1024, 2, &crate::host::Call::detached());
+        hold.set(std::sync::Arc::clone(&gz.flush_waiting))
+            .expect("hold set once");
         gz.write_all(&[7u8; 4096]).unwrap();
         let err = gz.flush().expect_err("flush must report the sink's ENOSPC");
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);

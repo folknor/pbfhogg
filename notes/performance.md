@@ -158,12 +158,14 @@ Mechanism: `issue_job` creates a fresh channel per task even for callers
 that produce one terminal result. Affects cat reindex, repair, raw cat
 and check-index.
 
-One-frame read-ahead while waiting for the head has an estimated overlap
-of 72 ms on buffered indexed Germany check and 80 ms on warm raw cat on
-bygg at `ded4bf80`, before any added handoff cost. Revisit it with bounded
-read admission and reusable result slots. Preserve frame-ordered failures
+The one-frame read-ahead trial on bygg against `c9deb348` was within
+noise on Germany buffered index integrity and warm raw cat. Both cold
+controls were within 0.4%. Saved as
+`notes/stashed-perf-005-frame-pool-readahead.patch`. Consider further
+read-ahead alongside admission or reusable result slots only if that
+design changes the overlap available. Preserve frame-ordered failures
 and cancellation when the source is a stream.
-[Read measurements](../reference/performance/read-pipeline.md#frame-pool-reads-and-ordered-folds-bygg-2026-11-29-ded4bf80).
+[Read measurements](../reference/performance/read-pipeline.md#one-frame-read-ahead-trial-bygg-2026-11-29-against-c9deb348).
 
 Kind: high-conviction (part of PERF-004 architecture).
 

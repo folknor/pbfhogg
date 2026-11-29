@@ -45,6 +45,56 @@ another handoff, with no measurement of a dedicated reader. Carry that
 opportunity forward with bounded read-ahead and admission, including
 ordered failure and cancellation on streams. All probes were removed.
 
+### One-frame read-ahead trial (bygg, 2026-11-29, against `c9deb348`)
+
+On buffered regular files, the caller tried to read one extra frame
+when the ordered head's result channel was empty. The existing worker
+and result window stayed in force. The frame or read failure remained
+unissued until its slot opened, so an earlier worker or fold error still
+won. The caller did the read on its existing thread. FIFO and direct
+input used the original read path. The regression test
+made the head worker wait for a read failure and checked the successful
+fold, worker-error and fold-error outcomes. `brokkr check` passed.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- cat --dataset denmark --variant raw
+brokkr run --with pbfhogg pbfhogg-verify -- cat --dataset denmark --variant indexed
+brokkr run --with pbfhogg pbfhogg-verify -- check-ids --dataset denmark --variant indexed
+brokkr bench --iterations 1 --commit HEAD index-integrity --dataset germany --variant indexed
+brokkr bench --iterations 1 index-integrity --dataset germany --variant indexed
+brokkr bench --iterations 1 --commit HEAD copy-pbf --dataset germany --variant raw
+brokkr bench --iterations 1 copy-pbf --dataset germany --variant raw
+```
+
+The raw cat verifier refused its type-filtered command because the
+input lacked indexdata. Indexed cat and check-ids passed. The latter
+used plain cat when building indexed fixtures.
+
+Warm cells were preceded by a sequential read of the exact input
+file. For each cold cell the input file was advised out of cache with
+`POSIX_FADV_DONTNEED`. Sidecars reported at most 112 KiB of device
+reads during warm measured phases, about 4.55 GB for cold index, and
+4.71 GB for cold raw cat. A is HEAD and B is the trial.
+
+| Germany workload | Cache and pair | A wall | B wall | A/B ordered result wait | A/B writer flush |
+|---|---|---:|---:|---:|---:|
+| Index integrity | Warm 1 | `579d216a` 897.9 ms | `4f14b631` 903.3 ms | 310/310 ms | |
+| Index integrity | Warm 2 | `ca448d24` 909.5 ms | `76426d56` 889.6 ms | 318/296 ms | |
+| Index integrity | Cold | `5270fc70` 1,362.2 ms | `2c5154a4` 1,357.9 ms | 7/8 ms | |
+| Raw cat | Warm 1 | `1811f4ad` 1,673.2 ms | `b974f9a8` 1,696.8 ms | 477/474 ms | 552/588 ms |
+| Raw cat | Warm 2 | `1520d10a` 1,638.2 ms | `1a0662b1` 1,686.9 ms | 466/457 ms | 535/584 ms |
+| Raw cat | Cold | `011c85c9` 2,291.9 ms | `79f53f7d` 2,287.2 ms | 27/17 ms | 499/539 ms |
+
+Warm index wall moved 0.6% slower and 2.2% faster. Average busy cores
+were 26.4/26.3 and 26.0/27.2 in the two A/B pairs. Warm raw cat
+was 1.4% and 2.97% slower, with the extra flush time accounting for
+the wall differences. Before flush the two warm cat pairs saved
+about 12 ms and 0 ms. All raw cat cells wrote 4,878,750,591 bytes.
+Cold walls differed by less than 0.4%. The estimated overlap from
+the earlier probes failed to turn into a repeatable wall gain above
+3%. Restore the original pool and keep the measurement as the ruling
+for one-frame read-ahead on the caller.
+
 ## Direct frame allocation and header copy (bygg, 2026-11-29, `884f0680`)
 
 ```sh

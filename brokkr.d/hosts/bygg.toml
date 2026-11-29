@@ -235,6 +235,13 @@ download_date = "2026-11-29"
 file = "denmark-uncompressed-indexed-52374d510061e433949145d722a67408.osm.pbf"
 xxhash = "52374d510061e433949145d722a67408"
 
+[bygg.datasets.denmark.snapshot.scattered-refs]
+download_date = "2026-11-29"
+
+[bygg.datasets.denmark.snapshot.scattered-refs.pbf.indexed]
+file = "denmark-scattered-refs-indexed-7d80572342bb0a6440e1493fe393e598.osm.pbf"
+xxhash = "7d80572342bb0a6440e1493fe393e598"
+
 [bygg.datasets.denmark.expect.diff-snapshots]
 "41e60ca3c5fdcf3593f9e86bfbefd755+55760485369644887ae34df411b8034e" = "same"
 "55760485369644887ae34df411b8034e+821b40d87bd637a45c07fde6b42f6f27" = "same"

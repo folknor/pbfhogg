@@ -1417,6 +1417,12 @@ fn collect_way_referenced_node_ids(
             let t_union = crate::counters::Stopwatch::start();
             union_refs_total += blob_ref_count;
             spilled_refs_total += refs_vec.len() as u64;
+            // Keep dense promotion in this serial union. On the
+            // scattered signed fixture, promoting to lazy 64 KiB pages
+            // saved 74% of set capacity and raised union time from
+            // 98-100 ms to 159-167 ms over 12.58 million spilled refs.
+            // See reference/performance/add-locations-to-ways.md,
+            // "Scattered signed IDs in sparse pass 0".
             // Split on `shared` rather than branching per ref: the plain
             // path must not pay the shared-detection `get`, which only
             // exists to feed prepass injection. Branching inside the loop

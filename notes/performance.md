@@ -632,11 +632,18 @@ Kind: architectural direction.
 
 Reported by: indexdata, altw-sparse, tags, check.
 
-Price partitioned insertion owners on a bounded fixture with scattered
-signed IDs that still spills substantial reference volume. Compare chunk
-promotion, the footprint of both sets with injected prepass, and serial
-union time before adding owner channels. Sparse-ID inputs need an
-occupancy-driven bound on materialized chunks.
+The 39 MB signed, scattered fixture on bygg against `1129fda0` spilled
+12,582,912 refs and promoted 65 chunks per injected-prepass set. Dense
+serial union occupied 98-100 ms of 256-260 ms wall. Lazy pages cut the
+two sets' capacity about 74% and raised wall 17.5-26.7%.
+[Measurements](../reference/performance/add-locations-to-ways.md#scattered-signed-ids-in-sparse-pass-0-bygg-2026-11-29-against-1129fda0).
+
+Price a bounded worker handoff for uncovered refs by signed chunk.
+One owner per chunk must reconcile first and repeated visits across
+all admitted blobs. Preserve the covered worker atomics, move disjoint
+chunks into the final two sets, and count live queue bytes and owner
+wait as well as the set footprint. Test against the scattered fixture
+before broadening admission.
 
 ## PERF-028 - Compare ALTW memory charges near the route boundary
 

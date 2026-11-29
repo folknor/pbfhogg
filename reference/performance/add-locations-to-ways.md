@@ -79,6 +79,78 @@ injection off passed osmium and location agreement in verify run
 `1795924039-175-9b7ce22dba605d64`. The injected extensions are covered
 by the sparse/external parity test.
 
+### Scattered signed IDs in sparse pass 0 (bygg, 2026-11-29, against `1129fda0`)
+
+The synthetic `denmark/scattered-refs` snapshot is 39,132,752 bytes
+(`7d80572342bb0a6440e1493fe393e598`). It holds 83,200 nodes and 16,384
+ways of 1,024 refs each. One positive chunk is within the atomic
+reservation. The other 64 chunks are scattered across both signs, with
+1,280 distinct IDs over 16 of the 64 bitmap pages in each chunk.
+Every ID repeats. The 256-element repack cap gives pass 0 64 way blobs.
+
+```sh
+mkdir -p data/bench-tmp/scattered-altw
+set -o pipefail
+python3 scripts/make_scattered_altw_fixture.py | osmium cat -F opl -f pbf --output-header=sorting=Type_then_ID -o data/bench-tmp/scattered-altw/raw.osm.pbf -
+brokkr run --features linux-direct-io,linux-io-uring pbfhogg -- repack data/bench-tmp/scattered-altw/raw.osm.pbf --force --elements-per-blob 256 -o data/bench-tmp/scattered-altw/indexed.osm.pbf
+brokkr run --with pbfhogg --with-features linux-direct-io,linux-io-uring pbfhogg-datasets -- promote denmark data/bench-tmp/scattered-altw/indexed.osm.pbf --producer repack --as-snapshot scattered-refs
+brokkr bench --dry-run embed-locations --dataset denmark --snapshot scattered-refs --variant indexed --index-type sparse --inject-prepass yes
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset denmark --snapshot scattered-refs --variant indexed --index-type sparse --inject-prepass yes
+brokkr bench --iterations 1 embed-locations --dataset denmark --snapshot scattered-refs --variant indexed --index-type sparse --inject-prepass yes
+```
+
+The last two commands ran twice in A/B order. A uses current 4 MiB
+bitmap promotion. B promotes uncovered chunks to existing lazy 64 KiB
+bitmap pages for both injected-prepass sets. The serial spill consumer
+uses the existing atomic page insertion. The worker reservation is the
+same in both arms. Pass 0 is the paired marker span.
+Worker insert time is summed across workers and includes both atomic
+inserts and routing uncovered refs into result vectors.
+
+| Pair / arm | Run | Child wall | Pass 0 | Serial union | Worker insert | Sampled peak anon |
+|---|---|---:|---:|---:|---:|---:|
+| 1 A | `1ece1872` | 259.9 ms | 117 ms | 98 ms | 308 ms | 610 MiB |
+| 1 B | `6cc639fb` | 305.4 ms | 179 ms | 167 ms | 306 ms | 269 MiB |
+| 2 A | `2366100a` | 256.5 ms | 119 ms | 100 ms | 295 ms | 622 MiB |
+| 2 B | `531e6119` | 324.9 ms | 170 ms | 159 ms | 288 ms | 418 MiB |
+
+All four cells admitted 16,777,216 refs. Workers inserted 4,194,304
+into the reservation and passed 12,582,912 to serial union, about
+101 MB of logical spill IDs across the worker results. Each of the
+referenced and shared sets held 83,200 IDs in 65 chunks. In A the 65
+dense bitmaps account for 260 MiB per set before directories. B
+measured 71,421,712 bytes per unranked set, including directories,
+about 136 MiB combined. The sparse coordinate store was 665,600 bytes
+in both arms. The short runs provided only three or four RSS samples.
+Both pairs show the regression in pass 0 even though the rest of the
+pipeline varied.
+
+Keep dense promotion for the serial spill union. The tested paged
+path saved about 74% of set capacity and increased whole-command wall
+17.5% and 26.7%. The serial union on A is 38-39% of total wall on this
+fixture. A future ownership trial can route uncovered refs by signed
+chunk, leave covered writes with their current atomic workers, and
+account for queue bytes along with both sets. Measure the handoff and
+both insertion rates before changing any dense default.
+
+The fixture passed full signed ID, reference, and indexdata checks.
+`brokkr check` passed on the paged trial, including signed membership
+and numeric ranks after merging the spill sets. The two injected outputs
+matched byte for byte and reported zero missing locations. Their SHA-256
+was `76f957e5e3ceeb8e1fb717de652822be660e90737fcd7640c9dc1eafe972777c`.
+The sparse verifier passed on the same fixture with injection off
+(`1795939685-117-cdda2db2211b22ca`). Every inline coordinate matched
+osmium at 1e-7 degrees.
+
+```sh
+scatter_pbf=data/denmark-scattered-refs-indexed-7d80572342bb0a6440e1493fe393e598.osm.pbf
+brokkr run --features linux-direct-io,linux-io-uring pbfhogg -- check "$scatter_pbf" --ids --full --refs --index
+brokkr run --commit HEAD --features linux-direct-io,linux-io-uring pbfhogg -- add-locations-to-ways "$scatter_pbf" --index-type sparse --inject-prepass -o data/bench-tmp/scattered-altw/dense-located.osm.pbf
+brokkr run --features linux-direct-io,linux-io-uring pbfhogg -- add-locations-to-ways "$scatter_pbf" --index-type sparse --inject-prepass -o data/bench-tmp/scattered-altw/paged-located.osm.pbf
+cmp data/bench-tmp/scattered-altw/dense-located.osm.pbf data/bench-tmp/scattered-altw/paged-located.osm.pbf
+brokkr run pbfhogg-verify -- add-locations-to-ways --dataset denmark --snapshot scattered-refs --mode sparse --pbfhogg /home/folk/Programs/pbfhogg/.brokkr/artifacts/bc3fbfceee538be87804f8a5b7b25533/pbfhogg
+```
+
 ### Sparse pass 2 rank and coordinate loads (bygg, 2026-11-29, `a441cd21`)
 
 ```sh

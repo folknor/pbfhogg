@@ -1,5 +1,38 @@
 # Add Locations To Ways
 
+### Filtered node encoding in sparse mode (bygg, 2026-11-29, `7bc83bbd`)
+
+```sh
+brokkr bench --iterations 1 --hotpath embed-locations --dataset germany --variant indexed --index-type sparse
+```
+
+Clean run `b12703c3` took 7.784 s. The all-node store route
+(`altw_sparse_all_nodes=1`) held 3.43 GB of coordinates. The node pass
+took 1.739 s and the way pass, including final flush, took 5.652 s.
+Across workers, `process_block` took 25.45 s for the full node walk
+and retained-element encoding. This excludes block validation and the
+final builder flush. The way reframe, including the coordinate lookups,
+took 90.28 summed worker-seconds, and the writer spent 175.55
+worker-seconds compressing nodes and ways.
+
+Temporary probe `c951cb83` (7.630 s) timed 332,284 retained nodes,
+approximately one in 64 with the starting offset rotated across blobs.
+The sample included capacity checks, metadata, checked coordinates,
+tags and builder adds. Extrapolating the 80.47 ms sample, including
+clock overhead, gives 5.15 worker-seconds. Final builder flushes took
+2.24 worker-seconds and the output fit checks took 10 ms. At the 30-31
+busy-core rate sampled in the node pass, removing all of the retained
+encoder and final builder flush would save about 240 ms, or 3.1% of
+wall. Packed copying still has to assemble blocks, emit compact
+dictionaries and regenerate their indexdata.
+
+Both runs wrote 21,265,304 of 429,229,409 nodes (4.95%) and produced
+5,485,790,670 output bytes. The probe counted 7,783,482 contiguous
+retained runs within input blobs, averaging 2.73 nodes. This count
+allows adjacency across group boundaries in a blob. Of the counted
+runs, 5,000,573 were singletons (64.2%). Close local packed-run copying
+for the measured sparse filter. The probes were removed.
+
 ### Ordered passthrough with untagged nodes kept (bygg, 2026-11-29, `e08d4f00`)
 
 ```sh

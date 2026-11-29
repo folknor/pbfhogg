@@ -254,8 +254,8 @@ provenance before choosing representation. For an unchanged retained way:
 decode ref deltas, materialize a `Vec`, resolve SIDs to strings, hash into a
 new table, delta-encode again, rebuild metadata and nested messages.
 Paths: two-pass tags-filter `filter_block_pass2`, extract
-`extract_block_pass2`, history time-filter, sort sweep `Output::encode`
-and sparse ALTW filtered node output (`process_block`).
+`extract_block_pass2`, history time-filter and sort sweep
+`Output::encode`.
 Apply-changes already preserves wire spans
 for eligible survivors. `pre_seed` copies and hashes every source string
 table entry, including unused ones.

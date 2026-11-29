@@ -1702,6 +1702,12 @@ use crate::owned::{dense_node_metadata, element_metadata};
 /// foreign kind first, so a way reaching the node-only rebuild is a broken
 /// invariant.
 ///
+/// Packed runs have little room to save work in Germany's default sparse
+/// filter. It keeps about 5% of nodes, and retained-node encoding plus
+/// the entire final builder flush accounts for about 3% of command wall
+/// at the measured worker rate. A packed writer would still emit the
+/// compact dictionary and indexdata. See reference/performance/add-locations-to-ways.md.
+///
 /// Way refs resolve via inline `SparseArrayIndex::get`. The earlier
 /// `resolve_batch_locations` pre-pass that converted random sparse mmap
 /// I/O to a sorted sequential scan was removed in favour of straight

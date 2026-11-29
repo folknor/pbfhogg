@@ -386,7 +386,18 @@ every region. Writer constants prescribe 16 write workers, eight queued
 operations per worker, 64 framing permits and a 512-item window
 (`tunables.rs`), counting unlike things. In apply-changes the sequence window
 charges a cheap passthrough descriptor and an enormous rewritten result the same
-token, returned only after ordered drain, so one slow blob stops discovery.
+token, returned only after ordered drain.
+
+On bygg at `2f6a6b79`, the Germany 32-strip complete extract write pool
+had zero admission and send waits. Its completed frames peaked at 23 MB
+against about 0.9 GiB anonymous memory. Keep the local gate until a
+larger or skewed fan-out has measured pressure. Germany daily apply
+filled the sequence window and parked the scanner for 129-133 ms.
+At the probe's reorder count peak 488 of 508 entries were metadata-only,
+and the byte peak occurred separately. Separate planning credit from
+payload and completed-result credit before widening this window.
+[Extract measurements](../reference/performance/extract.md#admission-in-32-berlin-strips-bygg-2026-11-29-2f6a6b79),
+[Apply measurements](../reference/performance/apply-changes.md#daily-germany-sequence-and-byte-peaks-bygg-2026-11-29-2f6a6b79).
 
 Redesign: account CPU work and retained bytes separately; completed frames
 release decode storage but keep output credit until committed; compact

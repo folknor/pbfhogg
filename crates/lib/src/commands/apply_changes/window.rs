@@ -13,6 +13,11 @@
 //! every output frame its walk produced, and that grows with the OSC
 //! creates falling in its range, so a count is not a byte ceiling.
 //!
+//! On bygg, Germany OSC 4705 filled the sequence window primarily with
+//! copy descriptors. The drain's count peak held about 1 MB of estimated
+//! reorder storage, while its separate byte peak reached 54.5 MB.
+//! See reference/performance/apply-changes.md.
+//!
 //! Liveness: the head seq always holds a token, and the drain receives
 //! every message whatever the window state, so the head arrives and is
 //! processed, returning its token. The scanner holds a token while blocked

@@ -1333,6 +1333,51 @@ what is in flight; a window under about 420 would start to bind at planet.
 The window caps the worst case, not these runs' peak: the reorder map
 still reaches 174 items / 415 MB on the first zstd:1 variant cell.
 
+#### Daily Germany sequence and byte peaks (bygg, 2026-11-29, `2f6a6b79`)
+
+```sh
+brokkr bench --iterations 1 apply-diff --dataset germany --variant indexed --osc 4705
+```
+
+The clean cell `22fccdeb` and the temporary probe `22e1bb2b` wrote the
+same 4,816,422,673 bytes. Of those, 3.16 GB passed through as source
+ranges and 1.65 GB were rewritten. The OSC heap was 27.7 MB.
+
+| Measure | Clean | With probe |
+|---|---:|---:|
+| Wall | 3.014 s | 3.036 s |
+| Peak anonymous memory | 508 MiB | 490 MiB |
+| Sequence high water | 512 | 512 |
+| Scanner sequence-credit wait | 133.3 ms | 128.8 ms |
+| Drain reorder count / estimated byte peaks | 510 / 52.9 MB | 508 / 54.5 MB |
+| Writer window wait | 0.76 ms | 0.67 ms |
+| Writer pipeline send wait | 374 ms | 381 ms |
+| Writer reorder slots / capacity high water | 1 / 2.75 MB | 1 / 2.75 MB |
+| Writer flush | 529 ms | 545 ms |
+
+At the probe's count peak, 488 of 508 entries carried only copy
+metadata. The entire reorder map then held an estimated 986,176 bytes.
+The 54.5 MB byte peak occurred at a different point. Active inflated
+buffers after decompression reached 72.2 MB of capacity. The sum of
+per-worker compressed read-buffer capacity peaks was 36.1 MB. Those
+figures cover different lifetimes and do not account for the whole
+anonymous peak.
+
+Of the scanner's 128.8 ms credit wait, 114.6 ms came while trying to
+issue a copy descriptor. The drain recorded 1.848 s inside receives
+with a nonempty reorder map, including immediate receives, against
+1.3 ms with an empty map. The latter is what the existing gap counter
+reports. The window wait quantifies scanner time, and any wall saving
+depends on whether additional lookahead prepares work the drain can
+use sooner.
+
+Defer a credit change. Separate cheap planning from expanded work and
+held results before choosing another limit. The head must be able to
+receive and publish even if later work has filled its allowance, and
+oversized rewrites need the bounded stream path. A writer window
+increase would target less than 1 ms of measured wait. All probes
+were removed.
+
 ### Apply-changes overlay: superseded records (bygg, 2026-10-31)
 
 Measured at `3f8d9f35` with temporary per-record length counters in the

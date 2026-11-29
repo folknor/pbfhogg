@@ -394,6 +394,42 @@ change on this workload. A slow or skewed destination workload, such as
 many regions with one huge region, could show a larger effect. No registered
 bench exercises that shape.
 
+### Admission in 32 Berlin strips (bygg, 2026-11-29, `2f6a6b79`)
+
+```sh
+brokkr bench --iterations 1 region-extract --dataset germany --variant indexed --mode multi --regions 32 --strategy complete
+```
+
+The default Berlin bbox is split into 32 longitude strips. The clean
+cell `a4d48228` took 3.657 s, and the temporary byte probe `29dbe09a`
+took 3.678 s. Both wrote 297,561,603 bytes across all 32 files, with
+individual outputs from 2.45 to 20.24 MB.
+
+| Measure | Clean | With probe |
+|---|---:|---:|
+| Header and schedule phase | 32 ms | 33 ms |
+| Write phase | 1.735 s | 1.720 s |
+| Peak anonymous memory | 891 MiB | 878 MiB |
+| Caller result receive wait during write pool | 1.382 s | 1.382 s |
+| Worker admission and result send waits | 0 | 0 |
+
+At the end of discovery, the initialized scheduling tables and masks
+accounted for 12.0 MB. Selected node frames retained across phases held
+27.9 MB entering the write pass. During that pass, active inflated
+buffers peaked at 64.1 MB of capacity after inflation. Completed
+results held at most 23.0 MB of frame capacity from worker completion
+through the ordered fold. The largest single completed result was
+3.12 MB. The byte peaks need not coincide and exclude idle buffers,
+builder scratch and dependency sets.
+
+The caller waited for the pool to produce the next result. The process
+averaged 27.1 busy cores across the write phase. The full
+23.0 MB of completed result capacity is about 2.5% of the observed
+anonymous peak. Tightening result admission has little memory to
+recover in this shape and the existing task gate has zero measured
+stall cost. Keep the gate. Revisit under a measured larger or skewed
+fan-out. All probes were removed.
+
 ### Extract
 
 #### PASS1 schedule reuse (commits `d4ea760`, `0b085b1`, 2026-04-10/11)

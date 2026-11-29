@@ -95,6 +95,42 @@ the earlier probes failed to turn into a repeatable wall gain above
 3%. Restore the original pool and keep the measurement as the ruling
 for one-frame read-ahead on the caller.
 
+### Per-task result channels (bygg, 2026-11-29, against `a937217a`)
+
+```sh
+brokkr bench --iterations 1 --alloc copy-pbf --dataset germany --variant raw
+```
+
+The input was read sequentially before the cell to warm the cache.
+The probe run `81ea921f` had zero device reads in `CAT_SCAN` and wrote
+4,878,750,591 bytes in 1.712 s. The same source code at `c9deb348`
+had warm uninstrumented walls of 1.673 s and 1.638 s (`1811f4ad`,
+`1520d10a`). The caller handles the first unindexed frame before
+starting the pool. The remaining 62,460 frames each used one
+depth-one result channel.
+
+| Operation | Allocated | Time |
+|---|---:|---:|
+| Construct result channels | 680 bytes each, 40.5 MiB cumulative | 3.24 ms on the caller |
+| Drop result receivers | | 5.21 ms on the caller |
+| Drop result senders | | 5.85 ms summed across workers |
+| Read raw frames | 4.4 GiB cumulative | 553 ms on the caller |
+
+The queue held up to 32 pending receivers, whose channels account for
+about 21 KiB at that bound. A worker can still be dropping its sender as
+the caller finishes a result. Channel lifetime through the ordered fold
+averaged 0.567 ms and peaked at 10.76 ms. Frame residence from the start
+of the read through completion of its worker averaged 0.480 ms.
+Raw cat's worker drops the input frame after
+building the reframed output, which travels on the result channel.
+
+Creation and both endpoint drops together took 14.3 ms, or 0.84% of
+wall, even counting parallel drops in full. The same run spent 473 ms
+waiting at the ordered head, with zero result send wait, and spent
+575 ms in writer flush. Keep the per-task channels for this path.
+The measured allocation and release time leaves little for reuse
+to recover. All temporary probes were removed.
+
 ## Direct frame allocation and header copy (bygg, 2026-11-29, `884f0680`)
 
 ```sh

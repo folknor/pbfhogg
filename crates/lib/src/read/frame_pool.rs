@@ -102,6 +102,9 @@ where
 
 /// The calling thread's side: every task ends in exactly one result and
 /// emits no items.
+///
+/// Creating and dropping the channel for each result cost less than 1%
+/// of wall on warm Germany raw cat on bygg.
 struct Fold<F>(F);
 
 impl<E, F: FnMut(E) -> Result<()>> StreamConsumer<Infallible, E> for Fold<F> {

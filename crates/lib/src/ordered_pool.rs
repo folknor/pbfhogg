@@ -1444,6 +1444,12 @@ where
 
 /// Issue one task: make its channel, keep the receiver in task order and
 /// queue the job.
+///
+/// On bygg, warm Germany raw cat created 62,460 depth-one channels at
+/// 680 bytes each. Creation and both endpoint drops together took
+/// 14.3 ms summed across threads in a 1.71 s run. Keep the per-task
+/// channel for its disconnect behavior. See
+/// reference/performance/read-pipeline.md.
 fn issue_job<P, T, E>(
     job_tx: Option<&std::sync::mpsc::SyncSender<PayloadJob<P, T, E>>>,
     payload: P,

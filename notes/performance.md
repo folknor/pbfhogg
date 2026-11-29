@@ -136,7 +136,10 @@ into extent reads. Redesign (apply-core, copy): for repeated update chains or
 repeated queries, the output side retains a compact blob directory (offsets,
 lengths, kinds, counts, bounds) bound to the exact file so the next run need
 not probe headers. Redesign (pipeline): a validated frame directory from the
-I/O side would unlock parallel initial range discovery.
+I/O side would unlock parallel initial range discovery. Charge read-ahead
+and ordered results to its admission window. The caller-side prototype is
+saved in `notes/stashed-perf-005-frame-pool-readahead.patch`.
+[Read-ahead measurements](../reference/performance/read-pipeline.md#one-frame-read-ahead-trial-bygg-2026-11-29-against-c9deb348).
 
 Payoff: removes whole dependent traversals and overlaps discovery with work.
 
@@ -149,25 +152,6 @@ windows behind slow consumers.
 
 Kind: high-conviction architecture (dense scans); conditional for sparse; lower
 conviction for the persisted directory on one-off runs.
-
-## PERF-005 - Terminal result slots and bounded read-ahead at the ordered head
-
-Reported by: framing, pipeline.
-
-Mechanism: `issue_job` creates a fresh channel per task even for callers
-that produce one terminal result. Affects cat reindex, repair, raw cat
-and check-index.
-
-The one-frame read-ahead trial on bygg against `c9deb348` was within
-noise on Germany buffered index integrity and warm raw cat. Both cold
-controls were within 0.4%. Saved as
-`notes/stashed-perf-005-frame-pool-readahead.patch`. Consider further
-read-ahead alongside admission or reusable result slots only if that
-design changes the overlap available. Preserve frame-ordered failures
-and cancellation when the source is a stream.
-[Read measurements](../reference/performance/read-pipeline.md#one-frame-read-ahead-trial-bygg-2026-11-29-against-c9deb348).
-
-Kind: high-conviction (part of PERF-004 architecture).
 
 ## PERF-006 - Validation, then a second walk to decode what was validated
 

@@ -152,6 +152,10 @@ with hotpath and fold probes. Folding took 40.9 ms cold (`e43591e0`)
 and 30.2 ms warm (`4c55b156`), under 2% of wall. The fold stays on the
 frame reader. [Read and fold measurements](read-pipeline.md#frame-pool-reads-and-ordered-folds-bygg-2026-11-29-ded4bf80).
 
+The warm raw allocation profile on bygg at `a937217a` (`81ea921f`)
+spent 14.3 ms creating and dropping the per-frame result channels,
+under 1% of wall. [Channel measurements](read-pipeline.md#per-task-result-channels-bygg-2026-11-29-against-a937217a).
+
 The `--clean` path measured below ran `parallel_classify_phase` once per
 kind with framed output streamed via `ReorderBuffer` (commits `6184602` +
 `b347c0a`, 2026-04-27). Planet `cat --clean version`: **5m34s wall, 750 MB

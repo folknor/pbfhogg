@@ -208,13 +208,23 @@ pairs. The warm control had nearly the same snapshot span. The complete
 walk still decides framing refusals, including a late partial index,
 before staged output can be published. [Matched cells](../reference/performance/time-filter.md#streaming-snapshot-schedule-bygg-2026-11-29-against-5592cd50).
 
-The remaining work concerns other consumers and the repeated payload
-reads. All-kind `cat --clean` could use the same producer with its
-partial-index exemption. Repack's unindexed arm has one file-order pass
-and could use it with its existing result window and per-kind spool.
-Retain completed walks where global sizing needs them. Earlier cross-phase
-schedule reuse is closed. A persistent exact-file directory still needs a
-repeated cold workload that can pay for it. See the
+All-kind `cat --clean` uses the same producer with its partial-index
+exemption and 64-result window. Indexed Germany on bygg against
+`99b31fdb` saved 9.4% and 10.1% wall in two cold pairs.
+[Matched cells](../reference/performance/cat.md#streaming-all-kind-cleanup-bygg-2026-11-29-against-99b31fdb).
+
+Remaining dense walks on Germany took 1.262 s for forced raw node stats,
+1.259 s for an indexed `getid --id-osm-file` ID list, 1.257 s for unfiltered
+indexed tag counts and 1.244 s for forced raw repack. Repack's unindexed
+arm already feeds an ordered pool and can keep its result window and
+per-kind spool. The inspect and ID-list paths use unordered pools, so
+streaming them needs to preserve their own reduction and failure behavior.
+[Cold walk measurements](../reference/performance/read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
+
+Repeated payload reads remain open. Retain completed walks where global
+sizing needs them. Earlier cross-phase schedule reuse is closed. A
+persistent exact-file directory still needs a repeated cold workload that
+can pay for it. See the
 [technical implementation specification](../reference/technical-implementation-spec.md).
 
 ## PERF-006 - Validation, then a second walk to decode what was validated

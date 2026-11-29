@@ -1,5 +1,53 @@
 # Cat
 
+## Streaming all-kind cleanup (bygg, 2026-11-29, against `99b31fdb`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD copy-pbf --dataset germany --clean yes
+brokkr bench --iterations 1 copy-pbf --dataset germany --clean yes
+```
+
+A is HEAD at `99b31fdb`. B streams bounded batches of descriptors to
+the ordered pool and keeps the 64-result window. Before each cold cell,
+Python opened the indexed Germany input read-only and called
+`os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)`. Before each warm
+cell, a sequential read to `/dev/null` filled the cache and `fincore`
+confirmed full residency. A1 also served as the ranking cell. The other
+discovery probes ran between A1 and B1.
+
+| Order | Cache | Arm | Child wall | `SCHEDULE_SCAN_LOOP` | `CAT_FILTERED` | Run |
+|---|---|---|---:|---:|---:|---|
+| 1 | Cold | A | 11.842 s | 1.266 s | 10.021 s | `5ee728ae` |
+| 2 | Cold | B | 10.734 s | 9.755 s | 10.194 s | `89ca9b2e` |
+| 3 | Cold | A | 11.853 s | 1.257 s | 10.072 s | `1a288496` |
+| 4 | Cold | B | 10.660 s | 9.724 s | 10.161 s | `9b025f4d` |
+| 5 | Warm | A | 10.932 s | 32 ms | 10.045 s | `624655ba` |
+| 6 | Warm | B | 10.491 s | 9.540 s | 9.993 s | `a5440abd` |
+
+Keep the streaming route. Cold wall fell 9.4% and 10.1%. The scan
+span in B includes time spent waiting for descriptor queue space while
+the workers decode and the consumer writes. The scan and ordered pass
+together saved 1.09 s and 1.17 s before the final writer flush. In the
+first cold pair, the baseline's scan used 0.2 cores and the main node
+output span averaged 30 busy cores in both arms. The warm pair spent
+about 84 ms less before flush, with about 358 ms of the wall difference
+after the ordered pass. Each cold cell opened 77 header prefetch episodes
+and each warm cell recorded zero header cache misses. All six cells
+processed 62,461 input blobs and wrote 499,677,776 elements in
+6,839,413,587 output bytes.
+
+Both routes accept partially indexed inputs. A regression test exercises
+an unindexed tail beyond the queue, and a truncated tail taking
+precedence over a malformed earlier payload after the writer has staged
+a frame. `brokkr check` passed with 18,433 tests. The Denmark cat verifier
+passed in `1795987448-209-12ef1e7b0d554a1f` with `--pbfhogg` set to the
+release artifact, after the copied peer launcher lost its launch plan.
+The all-kind clean outputs from HEAD and B on indexed Denmark were
+byte-identical at 722,383,734 bytes. B passed `check --ids --index`, and
+its complete OPL stream matched `osmium cat --clean version` over
+59,152,282 elements.
+[Pipeline contract](../pipeline.md#cat---clean).
+
 ## Connected overlap between two indexed inputs (bygg, 2026-11-29, `7476cd59`)
 
 ```sh

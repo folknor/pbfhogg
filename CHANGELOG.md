@@ -668,10 +668,13 @@
 
 ### Changed
 
-- **`time-filter` overlaps cold header discovery with snapshot filtering.**
-  On indexed Germany on bygg against `5592cd50`, two cold pairs took
-  17-18% less time with byte-identical snapshot output verified on Denmark.
-  [Measurements](reference/performance/time-filter.md#streaming-snapshot-schedule-bygg-2026-11-29-against-5592cd50).
+- **`time-filter` and all-kind `cat --clean` overlap cold header discovery
+  with payload work.** On indexed Germany on bygg, two cold snapshot
+  pairs took 17-18% less time against `5592cd50`, and two cold cleanup
+  pairs took about 10% less time against `99b31fdb`. Both paths produce
+  byte-identical output on Denmark.
+  [Snapshot measurements](reference/performance/time-filter.md#streaming-snapshot-schedule-bygg-2026-11-29-against-5592cd50),
+  [cleanup measurements](reference/performance/cat.md#streaming-all-kind-cleanup-bygg-2026-11-29-against-99b31fdb).
 
 - **Unindexed diff compares nodes, ways and relations in parallel for text and OSC.**
   Workers merge validated ID ranges and preserve duplicate ordering and

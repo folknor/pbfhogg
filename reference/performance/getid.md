@@ -1,5 +1,15 @@
 # Getid
 
+## Cold discovery for a PBF ID list (bygg, 2026-11-29, `99b31fdb`)
+
+The `--id-osm-file` reader scheduled every indexed Germany data blob
+before projecting IDs. A temporary bench passed the same file as the ID
+list and stopped at `SCHEDULE_SCAN_LOOP_END`. The framing span was
+1.259 s (`fb9a3783`) after file-scoped `POSIX_FADV_DONTNEED`. The
+production ID-list reader uses the unordered pool. Streaming it would
+need to preserve its worker failure behavior and serial ID-set merge.
+[Dense consumer comparison](read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
+
 ## getid scopes validation to selection and retained output
 
 The PBF ID-list read and dependency discovery use selective projection

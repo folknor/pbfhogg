@@ -225,6 +225,37 @@ streaming scan span included about 3.4 GB accepted by the output writer and
 averaged about 29 busy cores. [Matched cells](time-filter.md#streaming-snapshot-schedule-bygg-2026-11-29-against-5592cd50),
 [pipeline contract](../pipeline.md#ordered-pread-pool).
 
+### Cold header walks by dense consumer (bygg, 2026-11-29, `99b31fdb`)
+
+For each Germany input, a read-only file descriptor received
+`POSIX_FADV_DONTNEED` immediately before launching the bench. The times
+measure `SCHEDULE_SCAN_LOOP` from its START and END markers. The cat
+cell ran to completion. The other diagnostics asked Brokkr to stop at
+the walk's end marker.
+
+| Consumer | Input | Cold walk | Run |
+|---|---|---:|---|
+| All-kind `cat --clean version` | Indexed | 1.266 s | `5ee728ae` |
+| Forced `inspect --nodes` | Raw | 1.262 s | `dc01747f` |
+| `getid --id-osm-file` ID-list read | Indexed | 1.259 s | `fb9a3783` |
+| Unfiltered `inspect tags` | Indexed | 1.257 s | `4468448f` |
+| Forced `repack` | Raw | 1.244 s | `8c95886e` |
+
+The measured walks are within 22 ms. Cat was the first trial because it
+had the longest measured walk and already consumed results in file
+order. Unindexed repack also uses an ordered pool. The inspect and
+ID-list readers use unordered pools with their own reduction and failure
+behavior. Indexed per-kind passes, schedules that select only some blobs,
+and consumers that size result storage or ID sets from the full schedule
+have different dependencies. [Repack](repack-degrade.md#cold-discovery-for-unindexed-repack-bygg-2026-11-29-99b31fdb),
+[Inspect](inspect.md#cold-discovery-for-dense-tag-and-node-scans-bygg-2026-11-29-99b31fdb),
+[Getid](getid.md#cold-discovery-for-a-pbf-id-list-bygg-2026-11-29-99b31fdb).
+
+All-kind `cat --clean` now uses the shared producer with partial-index
+acceptance. The two cold pairs saved 9.4% and 10.1% wall. Both savings
+were already present before the final flush. The warm pair also kept up
+with the resident input. [Matched cells](cat.md#streaming-all-kind-cleanup-bygg-2026-11-29-against-99b31fdb).
+
 ### Per-task result channels (bygg, 2026-11-29, against `a937217a`)
 
 ```sh

@@ -1,5 +1,16 @@
 # Inspect
 
+## Cold discovery for dense tag and node scans (bygg, 2026-11-29, `99b31fdb`)
+
+Indexed Germany `file-info --mode tags` without type or expression filters
+spent 1.257 s in `SCHEDULE_SCAN_LOOP` (`4468448f`). A temporary bench
+running `inspect --nodes --force` on raw Germany spent 1.262 s there
+(`dc01747f`). Both inputs were evicted with file-scoped
+`POSIX_FADV_DONTNEED` and both runs stopped at `SCHEDULE_SCAN_LOOP_END`.
+These routes schedule every data blob. Tags share a sharded count table
+and node stats merge per-worker summaries. Both use the unordered
+accumulate pool. [Dense consumer comparison](read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
+
 ### inspect full-decode scan on the decode pipeline (bygg, 2026-10-30)
 
 `inspect --extended` (and every other full-decode inspect mode) used to

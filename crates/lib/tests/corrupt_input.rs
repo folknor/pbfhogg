@@ -401,6 +401,105 @@ fn cat_rejects_oversized_header_length() {
     );
 }
 
+#[test]
+fn clean_cat_accepts_a_late_mixed_index_and_prioritizes_framing() {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct Walk {
+        finished: AtomicBool,
+        wrote_during_scan: AtomicBool,
+    }
+    impl pbfhogg::debug::InstrumentSink for Walk {
+        fn marker(&self, name: &str) {
+            if name == "SCHEDULE_SCAN_LOOP_END" {
+                self.finished.store(true, Ordering::Relaxed);
+            } else if name == "CAT_NODES_START" && !self.finished.load(Ordering::Relaxed) {
+                self.wrote_during_scan.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn counter(&self, _: &str, _: i64) {}
+    }
+
+    let scratch = crate::common::test_scratch();
+    let input = scratch.path().join("mixed.pbf");
+    let mut block = BlockBuilder::new();
+    block.add_node(2, 0, 0, [], None);
+    let mut writer = PbfWriter::new(Vec::new(), Compression::None);
+    writer
+        .write_primitive_block_no_indexdata(block.take().unwrap().unwrap())
+        .unwrap();
+    let tail = writer.into_inner().unwrap();
+    // This many blobs put the tail beyond the producer queue and the
+    // issued window, so the writer has to stage results during discovery.
+    let indexed = 2_048_usize;
+    let mut bytes = write_header_only_pbf();
+    let single = write_one_block_pbf();
+    assert!(single.starts_with(&bytes));
+    let frame = &single[bytes.len()..];
+    let second = bytes.len() + frame.len();
+    for _ in 0..indexed {
+        bytes.extend_from_slice(frame);
+    }
+    let tail_offset = bytes.len();
+    bytes.extend_from_slice(&tail);
+
+    let run = |dest: &Path, bytes: &[u8]| {
+        std::fs::write(&input, bytes).unwrap();
+        let walk = Arc::new(Walk::default());
+        let host = pbfhogg::host::Host {
+            invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&walk) as Arc<_>),
+            ..crate::common::test_host()
+        };
+        let result = pbfhogg::cat::cat(
+            &[input.as_path()],
+            crate::common::out(dest),
+            None,
+            &pbfhogg::cat::CleanAttrs {
+                version: true,
+                ..pbfhogg::cat::CleanAttrs::default()
+            },
+            &pbfhogg::write::WriteOptions::default(),
+            &pbfhogg::HeaderOverrides::default(),
+            &host,
+        );
+        assert!(walk.wrote_during_scan.load(Ordering::Relaxed));
+        result
+    };
+    let dest = scratch.path().join("clean.pbf");
+    assert_eq!(
+        run(&dest, &bytes).unwrap().blobs_reencoded,
+        indexed as u64 + 1
+    );
+
+    let header_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+    bytes[second + 4 + header_len..second + frame.len()].fill(0xff);
+    let dest = scratch.path().join("refused.pbf");
+    let Err(payload) = run(&dest, &bytes) else {
+        panic!("cat accepted a malformed Blob");
+    };
+    assert_eq!(
+        payload.byte_offset(),
+        Some(pbfhogg::ByteOffset(second as u64))
+    );
+    bytes.pop().unwrap();
+    let Err(framing) = run(&dest, &bytes) else {
+        panic!("cat accepted a truncated tail");
+    };
+    assert!(
+        matches!(framing.kind(), ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+    assert_eq!(framing.source_path(), Some(input.as_path()));
+    assert_eq!(
+        framing.byte_offset(),
+        Some(pbfhogg::ByteOffset(tail_offset as u64))
+    );
+    assert!(!dest.exists());
+}
+
 /// `check_refs` decodes the leading `OSMHeader` payload rather than
 /// trusting its frame type: a correctly framed header whose payload is the
 /// one-byte truncated varint `0x80` is refused, not reported as an empty,

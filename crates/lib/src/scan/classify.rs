@@ -1564,21 +1564,35 @@ pub(crate) fn parallel_project_phase_ordered<S, R: Send>(
     })
 }
 
+/// Indexdata policy of a dense schedule.
+#[derive(Clone, Copy)]
+pub(crate) enum StreamIndex {
+    RefusePartial(KindClaims),
+    /// Cat repairs partially indexed inputs and rebuilds their kind claims.
+    AcceptPartial,
+}
+
 /// Project every data blob as the header walk discovers it. For a dense pass
 /// that needs neither the final schedule size nor another view of its entries.
 /// `merge` must stage its effects until this returns successfully: the full
 /// walk still takes precedence over payload and merge refusals, which are
 /// themselves delivered in source order.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_project_phase_ordered<S, R: Send>(
     source: InputSource<'_>,
-    claims: KindClaims,
+    index: StreamIndex,
     threads: Option<usize>,
+    window: Option<std::num::NonZeroUsize>,
     worker_init: impl Fn() -> S + Sync,
     project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Sync,
     merge: impl FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
-    let walker = open_schedule_walker(source, false, host)?.skipping_tagdata();
+    let (accept_partial, claims) = match index {
+        StreamIndex::RefusePartial(claims) => (false, claims),
+        StreamIndex::AcceptPartial => (true, KindClaims::Unchecked),
+    };
+    let walker = open_schedule_walker(source, accept_partial, host)?.skipping_tagdata();
     let input = walker.input();
     let workers = resolve_thread_count(threads, &*host.resources);
     crate::threads::scope(&host.invocation, |scope| {
@@ -1629,7 +1643,7 @@ pub(crate) fn stream_project_phase_ordered<S, R: Send>(
             },
             workers,
             crate::ordered_pool::StreamConfig {
-                window: crate::ordered_pool::default_window(workers),
+                window: window.unwrap_or_else(|| crate::ordered_pool::default_window(workers)),
                 depth: 1,
                 start_workers_after_first: true,
                 cancel: &host.invocation,
@@ -2174,8 +2188,9 @@ mod tests {
         let mut merged = false;
         let err = super::stream_project_phase_ordered(
             path.as_path().into(),
-            UNCHECKED,
+            super::StreamIndex::RefusePartial(UNCHECKED),
             Some(1),
+            None,
             || (),
             |buffer, ()| Ok(buffer.block()?.elements().count()),
             |_, entry, count| {

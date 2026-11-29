@@ -107,8 +107,9 @@ the same `ordered_pool_*_wait_ns` counters, and its workers' wait for a job
 to `ordered_pool_job_lock_wait_ns` and `ordered_pool_job_recv_wait_ns`. The
 read pipeline above keeps its own permit gate.
 
-Snapshot `time-filter` uses `stream_project_phase_ordered` and the ordered
-pool's `run_ordered_streams_from` entry point. After the leading header
+Snapshot `time-filter` and all-kind `cat --clean` use
+`stream_project_phase_ordered` and the ordered pool's
+`run_ordered_streams_from` entry point. After the leading header
 check, a scoped `HeaderWalker` publishes batches of 256 descriptors. Two
 batches fit in the queue. The pool issues individual blob jobs within its
 result window, using the walker's file description for positional reads.
@@ -118,8 +119,9 @@ The producer returns its framing outcome separately. On a consumer error,
 dropping the descriptor receiver releases the producer from queue waits so
 it can finish validation. Framing refusals keep the full schedule's
 precedence, including a partial-index refusal located at an earlier
-unindexed frame. Worker and merge refusals still surface in file order.
-Effects are staged until both the walk and the ordered pass succeed.
+unindexed frame on routes that refuse partial indexdata. Worker and merge
+refusals still surface in file order. Effects are staged until both the
+walk and the ordered pass succeed.
 
 ### Blob Filtering (pre-decode)
 
@@ -251,16 +253,15 @@ by element kind and re-encoded.
 
 ### cat --clean
 
-One pass per input: a header walk schedules every data blob except those
-whose indexdata names an unselected kind; pread workers decode each scheduled
-blob once, keep the selected elements by actual kind, clean and re-encode them
-through `BlockBuilder` and frame the output; the ordered pool
-(`parallel_classify_phase_ordered`) merges in schedule order, so output order
-is input order, with at most its admission window of results alive. Sidecar
-phases: one `CAT_FILTERED_*` pair per input, with `CAT_NODES_*`,
-`CAT_WAYS_*` and `CAT_RELATIONS_*` nested inside as write-side kind
-transitions, not barriers (see `reference/performance/README.md` before comparing
-them with the per-kind shape). Migrated
+One pass per input. With every kind selected, the header walk feeds the
+ordered pread pool as it discovers blobs. A kind filter still builds a
+complete schedule and uses indexdata to skip unselected blobs. Both routes
+accept partial indexdata and decode every scheduled blob once. Workers keep
+selected elements by their actual kind, clean and re-encode them through
+`BlockBuilder`, and frame the output. The ordered merge writes in file order
+with a 64-result admission window. `CAT_FILTERED_*` covers the ordered pass,
+including discovery on the all-kind route. `CAT_NODES_*`, `CAT_WAYS_*` and
+`CAT_RELATIONS_*` inside it mark write-side kind transitions. Migrated
 off the earlier `into_blocks_pipelined` + batch-budget path, then off one
 phase per kind (see `crates/lib/src/commands/cat/mod.rs`).
 

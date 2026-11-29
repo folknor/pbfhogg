@@ -1,5 +1,14 @@
 # Repack Degrade
 
+## Cold discovery for unindexed repack (bygg, 2026-11-29, `99b31fdb`)
+
+`reencode-pbf --dataset germany --variant raw --force-repack yes`
+spent 1.244 s in `SCHEDULE_SCAN_LOOP` (`8c95886e`). The input was
+evicted with file-scoped `POSIX_FADV_DONTNEED` and the run stopped at
+`SCHEDULE_SCAN_LOOP_END`. The unindexed arm schedules every data blob
+and feeds an ordered planner with a retained-source budget and a spool
+for later kinds. [Dense consumer comparison](read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
+
 ## Header-only degrade direct fill (bygg, 2026-11-29, against `e7499cb7`)
 
 The shelved trial applied cleanly to current HEAD. It writes the edited

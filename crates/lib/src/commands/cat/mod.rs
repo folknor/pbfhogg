@@ -24,6 +24,7 @@ use crate::error::Error;
 use crate::file_writer::FileWriter;
 use crate::read::frame::Frames;
 use crate::read::input::{InputSource, PinnedInput};
+use crate::scan::classify::{self, StreamIndex};
 use raw::RawInput;
 
 /// Which metadata attributes to strip via `--clean`.
@@ -1218,9 +1219,9 @@ fn dense_meta<'a>(
 /// type filter).
 ///
 /// One pass per input: a header walk schedules every data blob, minus those
-/// whose indexdata claims an unselected kind, and
-/// `parallel_classify_phase_ordered` decodes each scheduled blob exactly
-/// once. The worker keeps the selected elements by their actual kind,
+/// whose indexdata claims an unselected kind. When every kind is selected,
+/// workers start during the walk. Each scheduled blob is decoded once.
+/// The worker keeps the selected elements by their actual kind,
 /// rebuilds them through a worker-local `BlockBuilder` (a new block at each
 /// change of kind and at the element cap) and frames the output blobs; the
 /// ordered merge writes them in schedule order.
@@ -1278,32 +1279,16 @@ fn cat_filtered(
     let kind_filter = (tf.count() < 3).then(|| BlobFilter::new(tf.nodes, tf.ways, tf.relations));
 
     for file in files {
-        // cat is the remedy for a partially indexed file, so this walk is
-        // exempt from the command-input refusal: a blob without indexdata is
-        // scheduled whatever the selection and decoded like the rest.
-        let (schedule, shared_file, _) =
-            crate::scan::classify::build_classify_schedule_blob_filtered_accepting_partial(
-                file,
-                None,
-                kind_filter.as_ref(),
-                host,
-            )?;
-        // The ordered pass of one input, kind phases nested inside (see
-        // `KindPhase`). Closed before an error propagates, so the pair holds
-        // on a failing run too.
-        host.invocation.marker("CAT_FILTERED_START");
-        let pass = run_filtered_pass(
-            &shared_file,
-            &schedule,
+        let (b, e) = run_filtered_pass(
+            file,
+            kind_filter.as_ref(),
             tf,
             clean,
             compression,
             &mut writer,
             repair.then_some(&mut tally),
             host,
-        );
-        host.invocation.marker("CAT_FILTERED_END");
-        let (b, e) = pass?;
+        )?;
         blobs_decoded += b;
         elements += e;
     }
@@ -1337,16 +1322,29 @@ fn cat_filtered(
 /// several smaller blobs, still bounded by that one block.
 #[allow(clippy::too_many_arguments)]
 fn run_filtered_pass(
-    input: &crate::read::input::InputFile,
-    schedule: &[crate::scan::classify::ScheduledBlob],
+    file: &PinnedInput,
+    kind_filter: Option<&BlobFilter>,
     tf: TypeFilter,
     clean: &CleanAttrs,
     compression: Compression,
     writer: &mut PbfWriter<crate::file_writer::FileWriter>,
-    repair: Option<&mut repair::RepairTally>,
+    mut repair: Option<&mut repair::RepairTally>,
     host: &crate::host::Entered<'_>,
 ) -> Result<(u64, u64)> {
-    type PassResult = crate::Result<(Vec<(ElementKind, Vec<u8>)>, u64)>;
+    // Cat accepts partial indexdata on both routes. A blob without a claim
+    // is decoded even with a kind filter, so it can be written under fresh
+    // indexdata. Keep the existing pruned schedule for a type selection.
+    let schedule = kind_filter
+        .map(|filter| {
+            classify::build_classify_schedule_blob_filtered_accepting_partial(
+                file,
+                None,
+                Some(filter),
+                host,
+            )
+        })
+        .transpose()?;
+    host.invocation.marker("CAT_FILTERED_START");
     let mut blobs_decoded: u64 = 0;
     let mut total_elements: u64 = 0;
     let mut phase = KindPhase::default();
@@ -1372,33 +1370,40 @@ fn run_filtered_pass(
             Vec::<i64>::new(),
         )
     };
-    let work = |block: &PrimitiveBlock,
-                (worker, refs_buf): &mut (super::WorkerBuilder, Vec<i64>)|
-     -> PassResult {
+    let repairing = repair.is_some();
+    let work = |buffer: crate::read::block::BlockBuffer<'_>,
+                (worker, refs_buf): &mut (super::WorkerBuilder, Vec<i64>)| {
+        let (block, merged) = if repairing {
+            buffer.block_rescuing(repair::rescue, repair::MERGED_CONTEXT)?
+        } else {
+            (buffer.block()?, None)
+        };
         let bb = worker.task()?;
         let mut output =
             super::FramedBlocks::new(compression, &host.invocation.metrics().writer).cutting();
-        let count = process_block(block, bb, &mut output, &tf, clean, refs_buf)?;
+        let count = process_block(&block, bb, &mut output, &tf, clean, refs_buf)?;
         flush_local(bb, &mut output)?;
         crate::retention::release_scratch(refs_buf);
-        Ok((output.frames, count))
+        Ok((output.frames, count, merged))
     };
-    // Called in schedule order; a write error ends the pass at once.
-    let mut write_blob = |(framed, count): (Vec<(ElementKind, Vec<u8>)>, u64)| -> Result<()> {
+    // Called in schedule order. The writer stages frames until the whole
+    // command succeeds, so a later framing refusal cannot publish them.
+    let mut write_blob = |(framed, count, merged)| -> Result<()> {
         blobs_decoded += 1;
         for (kind, blob) in framed {
             phase.enter(kind, &host.invocation);
             writer.write_raw_owned(blob)?;
         }
         total_elements += count;
+        if let Some((tally, merged)) = repair.as_deref_mut().zip(merged) {
+            tally.add(merged);
+        }
         Ok(())
     };
-    // The route is chosen here, once: without repair the pool runs exactly
-    // the closure it always ran.
-    let pass = match repair {
-        None => crate::scan::classify::parallel_classify_phase_ordered(
-            input,
-            schedule,
+    let pass = match schedule {
+        Some((schedule, input, _)) => classify::parallel_project_phase_ordered(
+            &input,
+            &schedule,
             None,
             window,
             worker_init,
@@ -1406,28 +1411,19 @@ fn run_filtered_pass(
             |_position, result| write_blob(result),
             host,
         ),
-        Some(tally) => crate::scan::classify::parallel_project_phase_ordered(
-            input,
-            schedule,
+        None => classify::stream_project_phase_ordered(
+            file.into(),
+            StreamIndex::AcceptPartial,
             None,
             window,
             worker_init,
-            |buffer, state| {
-                let (block, merged) =
-                    buffer.block_rescuing(repair::rescue, repair::MERGED_CONTEXT)?;
-                Ok((work(&block, state)?, merged))
-            },
-            |_position, (result, merged)| {
-                write_blob(result)?;
-                if let Some(merged) = merged {
-                    tally.add(merged);
-                }
-                Ok(())
-            },
+            work,
+            |_, _, result| write_blob(result),
             host,
         ),
     };
     phase.close(&host.invocation);
+    host.invocation.marker("CAT_FILTERED_END");
     pass?;
 
     Ok((blobs_decoded, total_elements))

@@ -619,16 +619,20 @@ decompression and decoding to cross a command boundary. Extract of a located
 input now keeps the locations, so extract followed by export works, but still
 pays that boundary twice.
 
-Redesign: put the export sink right after coordinate resolution - sparse
-exposes the completed coordinate store to geometry workers, external delivers
-per-way coordinate spans before PBF field conversion; filter before join
-requests; include member ways needed for relation geometry; a future GeoParquet
-writer builds geometry and property columns on the same workers with parallel
-row groups and an ordered assembler, not via GeoJSON.
+The registered `locate-export` bench measures that boundary. On bygg at
+`861a8dc3`, Berlin used 7.63 s of ALTW and 1.76 s of export for a 5.486 GB
+intermediate and a 147 MB output. The intermediate reread was cached, but
+the profile measured 172.78 worker-seconds of PBF framing and 13.72 of
+way-frame decompression. Full Germany sampled 3.485 GB of intermediate
+disk reads while writing 30.872 GB of GeoJSON. [Runs and attribution](../reference/performance/export.md#joined-altw-and-export-baseline-bygg-2026-11-29-861a8dc3).
 
-Risks: the join seam must expose missing-coordinate status and positional
-association with refs; ALTW's output policy must not silently become export's
-invalid-geometry policy.
+Defer the direct sink. The first slice is sorted indexed sparse input
+with ways-only output. Reuse export's geometry and property selection
+over resolved positions. Preserve ALTW's missing-reference refusal on the
+same input, export's invalid-geometry accounting, ordered output and a
+bounded writer handoff. Compare byte-for-byte output on the selective
+bench before pricing the fused route. External ALTW and any new output
+format can follow a measured improvement on that slice.
 
 Kind: architectural direction.
 

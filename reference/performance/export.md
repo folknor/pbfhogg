@@ -1,5 +1,81 @@
 # export
 
+## Joined ALTW and export baseline (bygg, 2026-11-29, `861a8dc3`)
+
+`locate-export` binds an unlocated indexed PBF, runs `add-locations-to-ways`,
+then passes the resulting PBF to `export`. Its result is the whole block
+wall. The ALTW and export child walls are stored separately, and the
+record carries the intermediate and final file sizes. The files and the
+join scratch are iteration-owned. Both unlocated indexed bases declared
+`Sort.Type_then_ID`.
+
+The cells used sparse ALTW and the default intermediate compression.
+The full export used GeoJSON sequence with every tagged node and way and
+all tag properties. The selective export used the city box, only ways
+matching `w/highway`, and the `name,highway` property whitelist. Metadata
+was off in both. Before each run a sequential read of the indexed base
+into `/dev/null` populated the page cache.
+
+```sh
+brokkr bench --iterations 1 locate-export --dataset denmark --variant indexed \
+  --type way --bbox=12.4,55.6,12.7,55.8 --expression=w/highway --properties=name,highway
+brokkr bench --iterations 1 locate-export --dataset denmark --variant indexed
+brokkr bench --iterations 1 locate-export --dataset germany --variant indexed \
+  --type way --bbox=13.0,52.3,13.8,52.7 --expression=w/highway --properties=name,highway
+brokkr bench --iterations 1 --hotpath locate-export --dataset germany --variant indexed \
+  --type way --bbox=13.0,52.3,13.8,52.7 --expression=w/highway --properties=name,highway
+brokkr bench --iterations 1 locate-export --dataset germany --variant indexed
+brokkr results 61c894dc --top 25
+brokkr sidecar e80c5ce3 --child 0 --durations
+brokkr sidecar d74115ef --child 1 --samples --fields t,rd,wr,anon
+```
+
+The device column is the NVMe write delta sampled inside the whole block.
+It includes filesystem traffic and depends on when buffered writeback
+reaches the device. The two file columns are exact logical lengths.
+
+| Dataset and selection | Block (s) | ALTW / export (s) | Located PBF (GB) | GeoJSON (GB) | Device writes (GB) | Run |
+|---|---:|---:|---:|---:|---:|---|
+| Denmark, Copenhagen | 1.093 | 0.929 / 0.163 | 0.523 | 0.024 | 0.529 | `957a2daba159459b80817abb5f9d38fc` |
+| Denmark, full | 2.325 | 0.927 / 1.396 | 0.523 | 3.510 | 3.948 | `21920b9e2bc042ff80649702a68ad70b` |
+| Germany, Berlin | 9.392 | 7.632 / 1.760 | 5.486 | 0.147 | 5.497 | `e80c5ce3474e4ce68e53a242b0060bed` |
+| Germany, Berlin hotpath | 9.350 | 7.615 / 1.734 | 5.486 | 0.147 | 5.579 | `61c894dc0bd04c61bb99871bfb81ab77` |
+| Germany, full | 14.973 | 7.575 / 7.396 | 5.486 | 30.872 | 36.103 | `d74115efd65c4a56be30b949df956756` |
+
+The PBF is the same size in every selection of a dataset. On Berlin the
+ALTW child charged 5.486 GB of writes and the export sampled only 4 KiB of
+disk reads. Full Germany's export charged 30.872 GB of writes and sampled
+3.485 GB of reads, consistent with a larger export contending with the
+cached intermediate. Peak sampled anonymous RSS in the Germany baseline
+was 6.91-6.92 GiB for ALTW, 98 MiB for Berlin export and 266 MiB for full
+export. The ALTW node and way marker spans on Berlin were 1.691 and
+5.575 s, respectively.
+
+The Berlin profile measured 172.78 worker-seconds in 62,316
+`frame_blob_into` calls across the PBF writer, including compression.
+`reframe_way_blob_with_locations` took 87.83 worker-seconds, including
+coordinate lookup that a direct sink still needs. Export inflated the
+8,696 way frames in 13.72 worker-seconds and validated them in 9.74
+worker-seconds. The ALTW writer flush took 448 ms. Worker sums overlap
+each other and the writer waits. They price individual scopes without
+predicting a wall saving.
+
+Both selections passed `brokkr bench --dry-run` on both datasets and
+the bench's `brokkr bench --test` contracts passed. `brokkr check`
+passed the seven tier-1 sweeps. Outside the bench,
+the Copenhagen selectors produced 91,652 byte-identical features from
+the staged PBF and the registered `altw-keep-untagged` variant.
+
+Keep the staged bench and defer a direct sink. The selective case has a
+37-times-larger intermediate than final output, and even a cached reread
+pays inflation and another validation pass. Begin with ways-only export
+on sorted indexed sparse input, using the existing exporter for geometry
+and properties. A comparable route needs the same missing-coordinate
+refusals, invalid-geometry accounting, and ordered output, with bounded
+state while the output writer is busy. Use identical selection and
+properties against this baseline when that route exists. Full Germany
+still has about 31 GB of final output to write.
+
 ## Escaped string cache and the fused way walk (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Each string-table entry is escaped at most once per block, and a way's

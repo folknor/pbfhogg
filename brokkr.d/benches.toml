@@ -571,6 +571,29 @@ params.expression = { validated = true, help = "one tag expression, as export -e
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }
 params.bbox = { bbox = true, help = "min_lon,min_lat,max_lon,max_lat export bounds; omitted leaves the export unbounded" }
 
+[bench.locate-export]
+script_file = "../benches/export/locate-export.lua"
+description = "Embed way locations and export GeoJSON, measuring the complete two-command pipeline"
+version = 1
+date = 2026-11-29
+changelog = [
+  { version = 1, date = 2026-11-29, note = "Measure ALTW and export as separate children with one iteration-owned PBF between them" },
+]
+profile = "release"
+hotpath_features = ["hotpath"]
+alloc_features = ["hotpath-alloc"]
+params.dataset = { from = "datasets", default = "denmark", help = "the dataset" }
+params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
+params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "select indexed input without LocationsOnWays" }
+params.index-type = { choices = ["sparse", "external", "auto"], default = "sparse", help = "node index type for add-locations-to-ways" }
+params.compression = { validated = true, help = "intermediate PBF compression; omitted keeps the binary's default" }
+params.format = { choices = ["geojsonseq", "geojson"], default = "geojsonseq", help = "the output format" }
+params.type = { choices = ["all", "way"], default = "all", help = "both kinds or ways only" }
+params.metadata = { choices = ["yes", "no"], default = "no", help = "yes: emit element metadata properties" }
+params.expression = { validated = true, split = false, help = "one export tag expression" }
+params.properties = { validated = true, split = false, help = "comma-separated list of export tag property keys" }
+params.bbox = { bbox = true, help = "min_lon,min_lat,max_lon,max_lat export bounds; omitted leaves the export unbounded" }
+
 # -- extract
 
 [bench.region-extract]

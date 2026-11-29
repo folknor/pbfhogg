@@ -319,14 +319,110 @@ with one fstrim at the head of the planet suite.
 Neutral on this workload. `merge_loc_node_blobs_scanned` was 32152 of
 about 32.8 k node blobs on B. A daily planet OSC requests coordinates
 from almost every node blob. The experiment remains stashed and uncommitted.
-Only small or geographically concentrated changes are candidates for a
-payoff, and no bench registers such a workload.
+The later one-way Denmark workload below isolates the sparse case.
 
 Skipping a blob also relaxes refusals because malformed contents in that
 blob go unseen. The prototype fixed a signed-ordering bug in its own
 intersection logic. Requests sort zero first, then negative IDs by
 magnitude, then positive IDs. Blob ranges use numeric order, so range
 intersection must account for the different ordering.
+
+### Sparse location requests and OSC-way lookups (bygg, 2026-11-29, against `fa8e3c81`)
+
+The scoped `denmark/apply-one-way` snapshot uses a cat-promoted copy of
+the indexed keep-untagged base, with its sequence 4704. The matching OSC
+extracted the `modify` for way 126121122, version 2, from the primary
+4705 feed. Its version 1 in the base has the same three refs
+(1399012411, 1399012412 and 1399012413), all present as node records.
+The OSC carries the way's original edit and no node or relation changes.
+
+```sh
+brokkr run pbfhogg -- cat data/denmark-20260220-seq4704-altw-keep-untagged.osm.pbf \
+  -o data/bench-tmp/perf-034/located-base.osm.pbf
+brokkr run --with pbfhogg pbfhogg-datasets -- promote denmark \
+  data/bench-tmp/perf-034/located-base.osm.pbf --producer cat --as-snapshot apply-one-way
+brokkr run pbfhogg -- merge-changes data/bench-tmp/perf-034/one-way.osc \
+  -o data/denmark-seq4705-apply-one-way.osc.gz
+```
+
+`one-way.osc` wraps the selected way and its children in a single
+`osmChange` / `modify` section. The dataset registry pins the resulting
+349-byte gzip and the promoted PBF separately from the primary feed.
+Both workloads passed `brokkr bench --dry-run` with the arguments below.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD apply-diff --dataset denmark \
+  --snapshot apply-one-way --variant indexed --osc 4705 --locations-on-ways yes
+brokkr bench --iterations 1 --commit HEAD apply-diff --dataset denmark \
+  --snapshot base --variant altw-keep-untagged --osc 4705 --locations-on-ways yes
+```
+
+The diagnostic sorted base requests by signed numeric ID to intersect the
+indexed ranges. It let a node blob splice on the one-way fixture when
+neither a base request nor a node change met its range. The daily arm
+counted the intersections and kept the production route. B used the same
+commands without `--commit HEAD`.
+
+| Workload | Arm | Child wall (ms) | Streaming span (ms) | Node decodes | Run |
+|---|---|---:|---:|---:|---|
+| One way | A | 492.7 | 208 | 6,562 | `1ce37b99` |
+| One way | B, selective | 320.0 | 22 | 1 | `692a215d` |
+| One way | A | 495.5 | 209 | 6,562 | `0d6075a0` |
+| One way | B, selective | 320.2 | 23 | 1 | `745009f6` |
+| Daily | A | 676.2 | 464 | 6,562 | `4b1b40ae` |
+| Daily | B, counters only | 674.5 | 468 | 6,562 | `026caf8b` |
+
+The one-way arm reached one 63,915-byte node frame out of 325,759,607
+node-frame bytes. Neither arm needed a way refresh scan. The diagnostic
+saved 35.1% and 35.4% wall. Each one-way cell wrote 768,909,780 bytes.
+Sampled peak anonymous RSS went from 102-103 MiB to about 8 MiB. The
+shorter span comes from splicing 6,561 otherwise decoded frames.
+
+The daily change requested base coordinates in 964 of 6,562 node blobs.
+Node changes brought the union to 1,106 blobs and 55,989,252 bytes. It
+also scanned 526 extra way blobs for refresh. This comparison describes
+selectivity on the Denmark feed.
+
+| Coordinate join measure | One way | Daily |
+|---|---:|---:|
+| OSC ways | 1 | 1,667 |
+| Ref occurrences | 3 | 22,152 |
+| Distinct requested IDs | 3 | 19,581 |
+| Distinct IDs still needed from base | 3 | 12,790 |
+| Estimated needed-set table bytes | 52 | 147,472 |
+| Estimated published coordinate-map bytes | 84 | 557,072 |
+| Estimated worker-slot table bytes freed at publication | 0 | 348,640 |
+| Warm ref-order coordinate hash lookup replay | 3 ns | 28.47 us |
+| Warm ref-order ordinal lookup replay | 1 ns | 10.03 us |
+
+The table byte counts use the bucket-capacity estimate already used by
+the retention counters. Lookup replay reads each occurrence in OSC
+order from the actual completed coordinate table, or from precomputed
+ordinal slots. It excludes slot construction, metadata and encoding.
+A second replay across every 64th node blob in the daily cell sampled
+824,000 ID membership probes in 4.59 summed worker-ms. Extrapolating to
+roughly 52.5 million nodes gives about 0.29 worker-s under the sampled
+cache conditions. The daily coordinate scan, including decoding and
+scaling, used 0.962 worker-s.
+
+Defer selective decompression. The current CLI contract checks
+`i32` coordinate representability for every base node. Trusting ranges
+for splicing would omit that check and block validation on the skipped
+bodies. The measured payoff warrants a deliberate contract decision
+or proof tied to the input, including how signed requests meet numeric
+ranges. Keep the hash lookup for OSC-way emission. Replacing just that
+lookup has a negligible measured ceiling. An ordinal base join still
+depends on the routing and validation decision. The diagnostic was
+removed.
+
+The registered fixture passed the located apply verifier, including
+strict order and the inline location check, in
+`1795931827-175-651d57643cb4c602`:
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- apply-changes --dataset denmark \
+  --snapshot apply-one-way --variant indexed --osc-seq 4705 --locations-on-ways
+```
 
 ### Grouped rewritten-frame writes and hit-driven refresh (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 

@@ -194,6 +194,20 @@ download_date = "2026-11-26"
 file = "denmark-zstd3-indexed-be36259ac211e5281a90153d3e1cc24b.osm.pbf"
 xxhash = "be36259ac211e5281a90153d3e1cc24b"
 
+# Benchmark-only snapshot. The cat-promoted PBF keeps LocationsOnWays and
+# every node. Its OSC is only way 126121122 from the primary 4705 feed.
+[bygg.datasets.denmark.snapshot.apply-one-way]
+download_date = "2026-11-29"
+
+[bygg.datasets.denmark.snapshot.apply-one-way.pbf.indexed]
+file = "denmark-apply-one-way-indexed-3971aa70e79ee8945f79d40ef49cee94.osm.pbf"
+xxhash = "3971aa70e79ee8945f79d40ef49cee94"
+seq = 4704
+
+[bygg.datasets.denmark.snapshot.apply-one-way.osc.4705]
+file = "denmark-seq4705-apply-one-way.osc.gz"
+xxhash = "727c9fe31e79c5f7e197a8059da2979e"
+
 [bygg.datasets.denmark.expect.diff-snapshots]
 "41e60ca3c5fdcf3593f9e86bfbefd755+55760485369644887ae34df411b8034e" = "same"
 "55760485369644887ae34df411b8034e+821b40d87bd637a45c07fde6b42f6f27" = "same"

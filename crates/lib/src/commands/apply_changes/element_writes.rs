@@ -79,6 +79,10 @@ pub(super) fn add_osc_node_bare_plain(
 /// inputs to the builder was proposed and refused (2026-11-26). These run
 /// once per OSC create or modify, a diff's worth of elements against a
 /// planet's worth of base elements, so the allocations cannot show in wall.
+/// The daily Denmark replay also put the final map reads for all 22,152
+/// ref occurrences at about 29 microseconds with the table warm. Keep the
+/// lookup here unless a different base join already supplies the ordinals
+/// (reference/performance/apply-changes.md).
 pub(super) fn add_osc_way(
     bb: &mut BlockBuilder,
     way: &crate::osc::CompactWayRef<'_>,

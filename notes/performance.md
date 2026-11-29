@@ -771,7 +771,7 @@ while the ordered staging writer drains. Preserve the join's error
 precedence and decoded claim checks. Price scratch contention from earlier
 output against the measured prefix. [Measurements](../reference/performance/add-locations-to-ways.md#external-node-output-budget-bygg-2026-11-29-6c6bfacc).
 
-## PERF-034 - apply-changes location mode decodes every node blob and forces a whole-way refresh scan
+## PERF-034 - apply-changes location routing and whole-way refresh
 
 Reported by: apply-locations, apply-core.
 
@@ -780,19 +780,23 @@ decompression in location mode; each node is coordinate-decoded and checked
 against `needed_set`, then the blob is fully parsed and classified, even when no
 OSC way needs a base coordinate. `NodeLocationIndex` builds needed IDs in sorted
 order and keeps them as a hash set, so the scanner cannot exclude node ranges.
-Coordinates move through a local hash map, a worker slot map and a merged map;
-`add_osc_way` collects refs and coordinates into fresh vectors. Any node
-upsert enables `refresh_ways`, sending every indexed way blob through
+Coordinates move through a local hash map, a worker slot map and a merged
+map. Any node upsert enables `refresh_ways`, sending every indexed way blob through
 decompression and probing; the blocked Bloom filter makes misses cheaper but
 not the population-wide work. Way indexdata describes way IDs, not referenced
 node IDs.
 
-Redesign: give each distinct requested node an ordinal and each OSC-way ref a
-slot; intersect sorted requests with node-blob ranges; decode a node blob only
-if actual node changes or coordinate requests intersect it, resolving its
-request slice during the core merge traversal into an ordinal array with
-presence; OSC ways consume slots as prepared location payloads. For the
-whole-way search, maintain a compressed exact reverse index from node IDs to
+The one-way Denmark snapshot now exposes the sparse routing ceiling. Keep
+full decoding under the current CLI contract that every base node's
+coordinate fit an `i32` decimicrodegree. A selective route needs a
+deliberate refusal-contract change or proof tied to the base, including
+validation of the bodies it would splice. If that exists, intersect
+numeric request IDs with blob ranges and price a bounded ordinal join
+alongside the route. Keep the existing final OSC-way map lookup as a
+standalone path. [Sparse and daily
+measurements](../reference/performance/apply-changes.md#sparse-location-requests-and-osc-way-lookups-bygg-2026-11-29-against-fa8e3c81).
+
+For the whole-way search, maintain a compressed exact reverse index from node IDs to
 stable way or logical block identities plus an identity-to-range directory,
 published atomically with the PBF, falling back to scanning when absent or
 mismatched (apply-locations calls this the largest asymptotic opportunity;
@@ -813,16 +817,7 @@ changes still touch many blobs; Bloom summaries per blob can admit most blobs.
 
 Kind: high conviction (requested join); larger storage redesign (reverse index).
 
-The selective node-blob decode experiment is stashed and uncommitted.
-It decoded a blob only when a node change or coordinate request intersected
-its range. On bygg, HEAD `c0ec89ca` ran in 4m22s (`50507100`) and 4m21s
-(`05c983ef`). The prototype on `c0ec89ca` ran in 4m20s (`7c9e0669`) and
-4m17s (`cba32b06`). The result is neutral. A daily planet OSC touches almost
-every node blob for coordinates. A retry needs a small or geographically
-concentrated change workload, which no bench currently registers, and a
-decision on the relaxed refusals for malformed contents in skipped blobs.
-
-To resurface: the code is in
+The historical selective decode and ordinal prototype is in
 `notes/stashed-perf-034-apply-requested-node-join.patch` (made against
 `c0ec89ca`; it touches `apply_changes/` and `crates/lib/tests/fault_apply_changes.rs`)
 and, on bygg only, in the git stash named "PERF-034 apply-changes -l

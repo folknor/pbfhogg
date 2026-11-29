@@ -248,6 +248,10 @@ fn scan<P: Positional>(
         // doesn't overlap the diff. Relation blobs are still eligible for
         // the splice fast-path under LOW, and way blobs are when the OSC
         // changes no node (see the last paragraph).
+        // The one-way Denmark probe reduced node decodes from 6,562 to
+        // one. Keep full node decoding to enforce the location mode's
+        // checked coordinate conversion for nodes outside the request
+        // and change ranges too (reference/performance/apply-changes.md).
         //
         // "Node" here is an indexdata claim, not an observed payload kind.
         // A node blob mislabelled Way/Relation can bypass extraction (via

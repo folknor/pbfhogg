@@ -1029,7 +1029,7 @@ fn tally_block(_blocks: &std::sync::atomic::AtomicU64, _bell: &crate::counters::
     }
 }
 
-/// A worker's next schedule position from the shared descriptor receiver, or
+/// A worker's next job from the shared descriptor receiver, or
 /// `None` once the dispatcher has finished (or gone). The guard covers only
 /// the receive; the blob's work, the caller's callbacks and any send run
 /// after it is released. The mutex guards no application state that recovery
@@ -1043,10 +1043,10 @@ fn tally_block(_blocks: &std::sync::atomic::AtomicU64, _bell: &crate::counters::
 /// blob dispatch is not a bottleneck"). A batch drain or an atomic claim
 /// needs a measurement showing this lock binding first; an atomic claim
 /// would also have to re-home the dispatcher's advancing `WILLNEED` cursor.
-fn next_position(
-    rx: &std::sync::Mutex<std::sync::mpsc::Receiver<usize>>,
+fn next_descriptor<D>(
+    rx: &std::sync::Mutex<std::sync::mpsc::Receiver<D>>,
     metrics: &UnorderedPoolMetrics,
-) -> Option<usize> {
+) -> Option<D> {
     let guard = crate::counters::lock_recording_wait(rx, &metrics.desc_lock_wait_ns);
     crate::counters::recv_recording_wait(&guard, &metrics.desc_recv_wait_ns).ok()
 }
@@ -1247,7 +1247,7 @@ fn run_unordered_per_blob<L, R: Send>(
                 let mut read_buf = crate::read::read_buf::ReadBuf::default();
                 let mut state = local_ref();
 
-                while let Some(position) = next_position(&rx, metrics) {
+                while let Some(position) = next_descriptor(&rx, metrics) {
                     let entry = &schedule[position];
 
                     let r: crate::error::Result<R> = (|| {
@@ -1588,13 +1588,45 @@ pub(crate) fn stream_project_phase_ordered<S, R: Send>(
     merge: impl FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
+    with_schedule_stream(source, None, index, host, |input, rx| {
+        let workers = resolve_thread_count(threads, &*host.resources);
+        let mut entries = rx.into_iter().flatten();
+        let mut consumer = ScheduleConsumer { input, merge };
+        crate::ordered_pool::run_ordered_streams_from(
+            &mut || Ok(entries.next()),
+            workers,
+            crate::ordered_pool::StreamConfig {
+                window: window.unwrap_or_else(|| crate::ordered_pool::default_window(workers)),
+                depth: 1,
+                start_workers_after_first: true,
+                cancel: &host.invocation,
+            },
+            |_| project_local(worker_init(), &host.invocation),
+            |local, _, entry, _| {
+                project_entry(input, &entry, local, &project, &host.invocation)
+                    .map(|result| (entry, result))
+            },
+            &mut consumer,
+        )
+    })
+}
+
+/// Own the framing producer and arbitrate its verdict against the pool's.
+/// `consume` drops its receiver before returning, so an early worker error
+/// releases the producer to finish checking framing.
+fn with_schedule_stream(
+    source: InputSource<'_>,
+    kind_filter: Option<crate::ElementKind>,
+    index: StreamIndex,
+    host: &crate::host::Entered<'_>,
+    consume: impl FnOnce(&InputFile, std::sync::mpsc::Receiver<Vec<ScheduledBlob>>) -> Result<()>,
+) -> Result<()> {
     let (accept_partial, claims) = match index {
         StreamIndex::RefusePartial(claims) => (false, claims),
         StreamIndex::AcceptPartial => (true, KindClaims::Unchecked),
     };
     let walker = open_schedule_walker(source, accept_partial, host)?.skipping_tagdata();
     let input = walker.input();
-    let workers = resolve_thread_count(threads, &*host.resources);
     crate::threads::scope(&host.invocation, |scope| {
         let (tx, rx) =
             std::sync::mpsc::sync_channel::<Vec<ScheduledBlob>>(SCHEDULE_STREAM_QUEUE_BATCHES);
@@ -1604,7 +1636,7 @@ pub(crate) fn stream_project_phase_ordered<S, R: Send>(
                 let mut sending = true;
                 visit_schedule(
                     walker,
-                    None,
+                    kind_filter,
                     None,
                     claims,
                     |entry, _| {
@@ -1628,39 +1660,12 @@ pub(crate) fn stream_project_phase_ordered<S, R: Send>(
             })
             .map_err(|e| Error::from(e).context("spawn schedule scanner"))?;
 
-        let mut batch = Vec::new().into_iter();
-        let mut consumer = ScheduleConsumer {
-            input: &input,
-            merge,
-        };
-        let work = crate::ordered_pool::run_ordered_streams_from(
-            &mut || {
-                if let Some(entry) = batch.next() {
-                    return Ok(Some(entry));
-                }
-                batch = rx.recv().unwrap_or_default().into_iter();
-                Ok(batch.next())
-            },
-            workers,
-            crate::ordered_pool::StreamConfig {
-                window: window.unwrap_or_else(|| crate::ordered_pool::default_window(workers)),
-                depth: 1,
-                start_workers_after_first: true,
-                cancel: &host.invocation,
-            },
-            |_| project_local(worker_init(), &host.invocation),
-            |local, _, entry, _| {
-                project_entry(&input, &entry, local, &project, &host.invocation)
-                    .map(|result| (entry, result))
-            },
-            &mut consumer,
-        );
+        let work = consume(&input, rx);
 
         // A failed consumer drops its receiver before joining. The producer
         // stops publishing but keeps validating framing, just as the full
         // schedule did before workers ran. A partial-index error can name a
         // blob earlier than the one where the walker detected the mixture.
-        drop(rx);
         let discovery: Result<()> = match producer.join() {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
@@ -1898,7 +1903,7 @@ pub(crate) fn parallel_classify_accumulate<S: Send>(
     merge: impl FnMut(S),
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
-    run_accumulate_decoded(
+    parallel_project_accumulate(
         input,
         schedule,
         threads,
@@ -1979,27 +1984,77 @@ pub(crate) fn parallel_project_accumulate<S: Send>(
     merge: impl FnMut(S),
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
-    run_accumulate_decoded(input, schedule, threads, worker_init, project, merge, host)
+    let mut willneed = WillneedPrefetch::new(schedule, &host.invocation);
+    host.invocation.check()?;
+    if schedule.is_empty() {
+        return Ok(());
+    }
+    let entries = schedule.iter().enumerate().map(move |(position, entry)| {
+        willneed.before_dispatch(input.file(), entry);
+        position
+    });
+    run_accumulate_decoded(
+        input,
+        entries,
+        |position| schedule[position],
+        threads,
+        worker_init,
+        project,
+        merge,
+        host,
+    )
+}
+
+/// Accumulate through a streaming header walk. A full framing refusal
+/// outranks worker errors, and after a clean walk the existing unordered
+/// worker failure rule applies. The accumulator stays private until success.
+pub(crate) fn stream_project_accumulate<S: Send>(
+    source: InputSource<'_>,
+    kind_filter: Option<crate::ElementKind>,
+    threads: Option<usize>,
+    worker_init: impl Fn() -> S + Send + Sync,
+    project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<()> + Send + Sync,
+    merge: impl FnMut(S),
+    host: &crate::host::Entered<'_>,
+) -> Result<()> {
+    with_schedule_stream(
+        source,
+        kind_filter,
+        StreamIndex::RefusePartial(KindClaims::Refuse),
+        host,
+        |input, rx| {
+            let Ok(first) = rx.recv() else {
+                return Ok(());
+            };
+            host.invocation.check()?;
+            run_accumulate_decoded(
+                input,
+                first.into_iter().chain(rx.into_iter().flatten()),
+                |entry| entry,
+                threads,
+                worker_init,
+                project,
+                merge,
+                host,
+            )
+        },
+    )
 }
 
 /// The pool behind [`parallel_project_accumulate`]: each worker carries one `S` across all
 /// its blobs, hands each blob's decompressed buffer to `work`, and sends
 /// `S` once when the schedule is exhausted.
-fn run_accumulate_decoded<S: Send>(
+#[allow(clippy::too_many_arguments)]
+fn run_accumulate_decoded<S: Send, D: Send>(
     input: &InputFile,
-    schedule: &[ScheduledBlob],
+    entries: impl Iterator<Item = D> + Send,
+    scheduled: impl Fn(D) -> ScheduledBlob + Sync,
     threads: Option<usize>,
     worker_init: impl Fn() -> S + Send + Sync,
     work: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<()> + Send + Sync,
     mut merge: impl FnMut(S),
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
-    let mut willneed = WillneedPrefetch::new(schedule, &host.invocation);
-    host.invocation.check()?;
-    if schedule.is_empty() {
-        return Ok(());
-    }
-
     let decode_threads = resolve_thread_count(threads, &*host.resources);
     let cancel = &host.invocation;
     // Raised by the first worker to fail, or by a refused worker spawn
@@ -2010,7 +2065,7 @@ fn run_accumulate_decoded<S: Send>(
     let stop = std::sync::atomic::AtomicBool::new(false);
     let stop = &stop;
 
-    let (desc_tx, desc_rx) = std::sync::mpsc::sync_channel::<usize>(POOL_DESCRIPTOR_CHANNEL_DEPTH);
+    let (desc_tx, desc_rx) = std::sync::mpsc::sync_channel(POOL_DESCRIPTOR_CHANNEL_DEPTH);
     let desc_rx = std::sync::Arc::new(std::sync::Mutex::new(desc_rx));
     // One slot per worker, and each worker sends at most once, so a send
     // never blocks: no stall counter on it, nor on the consumer's receive,
@@ -2026,11 +2081,10 @@ fn run_accumulate_decoded<S: Send>(
     crate::threads::scope(&host.invocation, |scope| -> Result<()> {
         scope
             .spawn(move || {
-                for (position, entry) in schedule.iter().enumerate() {
-                    willneed.before_dispatch(shared_file, entry);
+                for descriptor in entries {
                     if crate::counters::send_recording_wait_observing(
                         &desc_tx,
-                        position,
+                        descriptor,
                         &metrics.dispatch_send_wait_ns,
                         || tally_block(&metrics.dispatch_send_blocks, &metrics.blocked),
                         |watch| watch.elapsed_ns(),
@@ -2049,6 +2103,7 @@ fn run_accumulate_decoded<S: Send>(
             let file = std::sync::Arc::clone(shared_file);
             let work_ref = &work;
             let worker_init_ref = &worker_init;
+            let scheduled = &scheduled;
             let spawned = scope.spawn(move || {
                 let mut read_buf = crate::read::read_buf::ReadBuf::default();
                 let worker_pool = crate::blob::DecompressPool::new(cancel);
@@ -2071,10 +2126,10 @@ fn run_accumulate_decoded<S: Send>(
                         if stop.load(std::sync::atomic::Ordering::Relaxed) {
                             return Ok(false);
                         }
-                        let Some(position) = next_position(&rx, metrics) else {
+                        let Some(descriptor) = next_descriptor(&rx, metrics) else {
                             return Ok(true);
                         };
-                        let entry = &schedule[position];
+                        let entry = scheduled(descriptor);
 
                         let blob = (|| -> crate::error::Result<()> {
                             let raw = read_buf.read_exact_at(
@@ -2088,7 +2143,7 @@ fn run_accumulate_decoded<S: Send>(
                                 entry.buffer(buf, &worker_pool, &mut st_scratch, &mut gr_scratch);
                             work_ref(buffer, &mut state)
                         })()
-                        .map_err(|e| input.locate_blob(entry, e));
+                        .map_err(|e| input.locate_blob(&entry, e));
                         read_buf.release_outlier(cancel);
                         blob?;
                     }

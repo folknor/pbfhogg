@@ -256,6 +256,13 @@ acceptance. The two cold pairs saved 9.4% and 10.1% wall. Both savings
 were already present before the final flush. The warm pair also kept up
 with the resident input. [Matched cells](cat.md#streaming-all-kind-cleanup-bygg-2026-11-29-against-99b31fdb).
 
+Forced raw `inspect --nodes` now feeds its unordered accumulate pool
+from the same producer. On bygg against `4f23e216`, the two cold Germany
+pairs saved 33.8% and 33.2%, and the warm pair saved 5.3%. The first
+cold baseline spent 1.254 s in discovery and 1.076 s draining the pool
+afterward. The streaming pass had 35 ms of work after discovery.
+[Matched cells](inspect.md#streaming-forced-node-statistics-bygg-2026-11-29-against-4f23e216).
+
 ### Per-task result channels (bygg, 2026-11-29, against `a937217a`)
 
 ```sh

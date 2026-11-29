@@ -213,12 +213,18 @@ exemption and 64-result window. Indexed Germany on bygg against
 `99b31fdb` saved 9.4% and 10.1% wall in two cold pairs.
 [Matched cells](../reference/performance/cat.md#streaming-all-kind-cleanup-bygg-2026-11-29-against-99b31fdb).
 
-Remaining dense walks on Germany took 1.262 s for forced raw node stats,
-1.259 s for an indexed `getid --id-osm-file` ID list, 1.257 s for unfiltered
-indexed tag counts and 1.244 s for forced raw repack. Repack's unindexed
-arm already feeds an ordered pool and can keep its result window and
-per-kind spool. The inspect and ID-list paths use unordered pools, so
-streaming them needs to preserve their own reduction and failure behavior.
+Forced unindexed `inspect --nodes` streams into the existing unordered
+accumulate pool. Raw Germany on bygg against `4f23e216` saved 33.8% and
+33.2% wall in two cold pairs. A late partial-index refusal still takes
+precedence over worker errors.
+[Matched cells](../reference/performance/inspect.md#streaming-forced-node-statistics-bygg-2026-11-29-against-4f23e216).
+
+Remaining dense walks on Germany took 1.259 s for an indexed
+`getid --id-osm-file` ID list, 1.257 s for unfiltered indexed tag counts
+and 1.244 s for forced raw repack. Repack's unindexed arm already feeds
+an ordered pool and can keep its result window and per-kind spool. The
+tag count and ID-list paths use unordered pools with their own reduction
+and failure behavior.
 [Cold walk measurements](../reference/performance/read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
 
 Repeated payload reads remain open. Retain completed walks where global

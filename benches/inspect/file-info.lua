@@ -5,6 +5,7 @@
 -- wall also includes Lua bookkeeping. Profiling and marker stops combine.
 --
 -- --expr takes one whole expression per flag, commas included, in order.
+-- --force-nodes yes runs node statistics on input without indexdata.
 -- Features live in the registry; unsupported writer flags are refused.
 --
 --   brokkr bench --dry-run file-info --mode tags --expr 'a=b,c'
@@ -20,6 +21,9 @@ function validate(params)
     -- --jobs is a u64 by its typed domain in the registry.
     if params.jobs and params.mode ~= "nodes" and params.mode ~= "tags" then
         fail("--jobs requires --mode nodes or tags")
+    end
+    if params["force-nodes"] == "yes" and params.mode ~= "nodes" then
+        fail("--force-nodes yes requires --mode nodes")
     end
     for _, expr in ipairs(params.expr or {}) do
         if type(expr) ~= "string" or expr:sub(1, 1) == "-" or expr:find("%z") then
@@ -56,6 +60,7 @@ function bench(params)
         nodes = params.mode == "nodes",
         extended = params.mode == "extended",
         jobs = params.jobs,
+        force = params["force-nodes"] == "yes",
         ["direct-io"] = params["direct-io"] == "yes",
     })
     local options = profiling.options("inspect", params.stop)

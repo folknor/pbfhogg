@@ -2,6 +2,7 @@ use crate::read::columnar::{decimicro, dense_decimicro_coords};
 use crate::read::input::InputSource;
 use crate::read::project_ids::Span;
 use crate::read::wire::WireInfo;
+use crate::scan::classify::{self, KindClaims};
 
 use crate::commands::require_indexdata;
 use crate::error::Result;
@@ -412,8 +413,7 @@ impl CoordScratch {
 
 /// Analyze node coordinate statistics from a PBF file.
 ///
-/// Streams through all node blobs in parallel (pread workers via
-/// `parallel_project_accumulate`), each blob read through the
+/// Streams through all node blobs in parallel on pread workers, each blob read through the
 /// `NodeCoords` projection on the block validator rather than a built
 /// block, collecting coordinate ranges and FOR block bit-width
 /// distributions into per-worker accumulators that are merged at
@@ -455,7 +455,7 @@ fn node_stats_inner(
     // them cannot have its indexdata probed in one file and its nodes read
     // from the other. Taken before either.
     let pin = input.pin(host)?;
-    require_indexdata(
+    let indexed = require_indexdata(
         &pin,
         direct_io,
         force,
@@ -466,39 +466,56 @@ fn node_stats_inner(
 
     host.invocation.marker("NODESTATS_START");
 
-    use crate::scan::classify::{KindClaims::Refuse, build_classify_schedule as schedule_of};
-    let (schedule, shared_file) = schedule_of(&pin, Some(crate::ElementKind::Node), Refuse, host)?;
-
     // `None` keeps the classify pool's own host-derived sizing.
     let thread_override = parallelism.fixed();
     let mut global = WorkerAccum::new();
-
-    crate::scan::classify::parallel_project_accumulate(
-        &shared_file,
-        &schedule,
-        thread_override,
-        || WorkerState {
-            accum: WorkerAccum::new(),
-            coords: CoordScratch::default(),
-        },
-        |buffer, WorkerState { accum, coords }| {
-            let (NodeCoords { .. }, accepted) =
-                buffer.project(|fields, _| NodeCoords::new(fields, coords))?;
-            coords.each(accepted.bytes(), |lat, lon| accum.record(lat, lon))?;
-            accum.end_blob();
-            Ok(())
-        },
-        |WorkerState { accum: worker, .. }| {
-            global.node_count += worker.node_count;
-            global.min_lat = global.min_lat.min(worker.min_lat);
-            global.max_lat = global.max_lat.max(worker.max_lat);
-            global.min_lon = global.min_lon.min(worker.min_lon);
-            global.max_lon = global.max_lon.max(worker.max_lon);
-            global.lat_stats.merge(&worker.lat_stats);
-            global.lon_stats.merge(&worker.lon_stats);
-        },
-        host,
-    )?;
+    let init = || WorkerState {
+        accum: WorkerAccum::new(),
+        coords: CoordScratch::default(),
+    };
+    let project = |buffer: crate::read::block::BlockBuffer<'_>,
+                   WorkerState { accum, coords }: &mut WorkerState| {
+        let (NodeCoords { .. }, accepted) =
+            buffer.project(|fields, _| NodeCoords::new(fields, coords))?;
+        coords.each(accepted.bytes(), |lat, lon| accum.record(lat, lon))?;
+        accum.end_blob();
+        Ok(())
+    };
+    let merge = |WorkerState { accum: worker, .. }| {
+        global.node_count += worker.node_count;
+        global.min_lat = global.min_lat.min(worker.min_lat);
+        global.max_lat = global.max_lat.max(worker.max_lat);
+        global.min_lon = global.min_lon.min(worker.min_lon);
+        global.max_lon = global.max_lon.max(worker.max_lon);
+        global.lat_stats.merge(&worker.lat_stats);
+        global.lon_stats.merge(&worker.lon_stats);
+    };
+    let kind = Some(crate::ElementKind::Node);
+    if indexed {
+        let (schedule, input) =
+            classify::build_classify_schedule(&pin, kind, KindClaims::Refuse, host)?;
+        classify::parallel_project_accumulate(
+            &input,
+            &schedule,
+            thread_override,
+            init,
+            project,
+            merge,
+            host,
+        )?;
+    } else {
+        // A forced unindexed scan schedules every blob. Keep the node
+        // filter and the full walk's refusal of a later mixed index.
+        classify::stream_project_accumulate(
+            (&pin).into(),
+            kind,
+            thread_override,
+            init,
+            project,
+            merge,
+            host,
+        )?;
+    }
 
     if global.node_count == 0 {
         global.min_lat = 0;

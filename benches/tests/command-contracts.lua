@@ -221,6 +221,7 @@ for _, case in ipairs({
     { "tag-select", { "--omit-referenced", "yes", "--jobs", "2" }, "--omit-referenced refuses" },
     { "tag-select", { "--input-kind", "osc", "--input", "9", "--remove-tags", "yes" }, "OSC input refuses" },
     { "file-info", { "--mode", "metadata", "--jobs", "2" }, "--jobs requires" },
+    { "file-info", { "--mode", "tags", "--force-nodes", "yes" }, "--force-nodes yes requires" },
     { "region-extract", { "--bbox", "0,0,1,1", "--strategy", "simple", "--force-extract", "yes" },
         "--force-extract yes requires" },
     { "region-extract", { "--bbox", "0,0,1,1", "--region-bbox", "0,0,2,2" },
@@ -264,6 +265,12 @@ for _, mode in ipairs({ "metadata", "nodes" }) do
         assert(r.outcome == "completed", r.reason)
     end)
 end
+
+test("file-info passes --force for node statistics", function()
+    local r = invoke("file-info", { "--mode", "nodes", "--force-nodes", "yes" }, { {} })
+    assert(r.outcome == "completed", r.reason)
+    contains(r.calls[1].argv, "--force")
+end)
 
 test("copy-pbf dedupe repeats the input and enables uring", function()
     local r = invoke("copy-pbf", { "--dedupe", "yes", "--io-uring", "yes" },

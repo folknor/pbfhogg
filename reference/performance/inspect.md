@@ -1,5 +1,48 @@
 # Inspect
 
+## Streaming forced node statistics (bygg, 2026-11-29, against `4f23e216`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD file-info --dataset germany --variant raw --mode nodes --force-nodes yes
+brokkr bench --iterations 1 file-info --dataset germany --variant raw --mode nodes --force-nodes yes
+```
+
+A is local HEAD at `4f23e216`. B feeds the existing unordered accumulate
+pool from the streaming schedule. Before each cold cell Python opened
+the exact raw file read-only and applied file-scoped
+`POSIX_FADV_DONTNEED`. Before each warm cell a sequential read to
+`/dev/null` filled the cache and `fincore` confirmed full residency.
+
+| Order | Cache | Arm | Child wall | `SCHEDULE_SCAN_LOOP` | `NODESTATS` | Run |
+|---|---|---|---:|---:|---:|---|
+| 1 | Cold | A | 2.334 s | 1.254 s | 2.331 s | `e2e53453` |
+| 2 | Cold | B | 1.545 s | 1.507 s | 1.543 s | `3f93b970` |
+| 3 | Cold | A | 2.289 s | 1.232 s | 2.285 s | `53e5dbef` |
+| 4 | Cold | B | 1.529 s | 1.491 s | 1.527 s | `b0aec3b8` |
+| 5 | Warm | A | 1.074 s | 30 ms | 1.072 s | `61c3a702` |
+| 6 | Warm | B | 1.017 s | 948 ms | 1.015 s | `ab94b2e5` |
+
+Keep the streaming route. Cold wall fell 33.8% and 33.2%. The B scan
+span includes descriptor queue waits while workers read and project
+payloads. The first cold walk averaged 0.2 busy cores in A and 19.7 in
+B. After discovery the first cold A still spent 1.076 s in the pool,
+compared with 35 ms in B. All six cells scheduled 62,461 data blobs.
+The cold walks opened 76 prefetch episodes each. The warm walks had
+zero header cache misses, and warm wall fell 5.3%.
+
+The 16-descriptor dispatch queue still feeds one accumulator and scratch
+state per worker. The partial-index test puts an indexed tail beyond the
+queues and an invalid payload near the front, then checks that the late
+framing refusal wins and names the first unindexed frame. `brokkr check`
+passed with 18,437 tests.
+
+The 966-byte raw Denmark report was byte-identical to HEAD and to the
+report from the indexed route. `osmium fileinfo -e -j --no-crc` agreed
+on all four coordinate bounds and the count of 52,489,653 nodes. The
+Denmark `inspect-tags` verifier also passed on the shared accumulate
+pool in `1795988721-209-c6cae14f0d030a45`.
+[Pipeline contract](../pipeline.md#unordered-pread-accumulation).
+
 ## Cold discovery for dense tag and node scans (bygg, 2026-11-29, `99b31fdb`)
 
 Indexed Germany `file-info --mode tags` without type or expression filters

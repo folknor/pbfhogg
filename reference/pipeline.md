@@ -37,11 +37,21 @@ Used by most commands. See Sequential Read below for exceptions.
 
 Single-threaded: `BlobReader` → decompress → `PrimitiveBlock` on the calling thread. Much slower than pipelined on large files, since decode does not run in parallel, but avoids cross-thread allocation/free churn.
 
+### Unordered pread accumulation
+
 `inspect tags` uses pread workers through `parallel_project_accumulate`,
 reading each blob through a projection on the block validator; every worker
 merges its blob's counts into one count table sharded by row hash (a key
 row's key, a pair row's key and value), a mutex per shard, so no single
 thread merges.
+
+Forced `inspect --nodes` on unindexed input feeds the same accumulate pool
+from the streaming header walk. The batched producer feeds the existing
+16-descriptor dispatch queue. Each worker accumulates coordinate statistics
+and returns one summary. The framing walk finishes even after a worker
+error, so a late partial index takes precedence and the report is returned
+only after both stages succeed. Indexed input uses a completed schedule
+pruned by kind.
 
 ### Ordered pread pool
 

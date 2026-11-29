@@ -1501,27 +1501,3 @@ delete bodies.
 [OSC replay measurements](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
 
 Kind: medium.
-
-## PERF-088 - Single buffered writer still has a writeback tail on ext4
-
-Reported by: the daily apply range timing follow-up.
-
-On bygg at `1c39f5c9`, the staged writer's truncating reopen triggered
-ext4's delayed allocation on close. Germany daily apply and indexed cat
-spent 524 ms and 642 ms respectively inside the writer descriptor close.
-The parallel writer trial opened the empty stage without truncating it.
-It moved about 0.5 s from writer flush to the existing publication sync
-and saved 0.6% and 1.4% wall on daily Germany apply.
-[Syscalls, filesystem probe and matched cells](../reference/performance/write-pipeline.md#ext4-delayed-allocation-at-writer-close-bygg-2026-11-29-1c39f5c9).
-
-The staged parallel writer now submits completed ranges through a
-bounded helper. It cut daily Germany apply wall 13.0% in both pairs on
-bygg against `0111fd6f`. Direct submissions from the dispatcher consumed
-over 0.8 s there and left the second wall gain within noise.
-[Streaming writeback measurements](../reference/performance/write-pipeline.md#staged-parallel-writeback-during-streaming-bygg-2026-11-29-against-0111fd6f).
-
-The single buffered writer remains open. Start with indexed Germany
-`copy-pbf`, whose buffered close spent 642 ms on bygg at `1c39f5c9`.
-Price a completed byte prefix after buffer drains and raw splices.
-Keep the same publication sync and compare the combined close and sync
-with streaming stalls and sampled dirty bytes.

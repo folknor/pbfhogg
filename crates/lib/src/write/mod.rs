@@ -38,6 +38,7 @@ pub(crate) mod parallel_gzip;
 pub(crate) mod parallel_writer;
 mod pipeline;
 mod pool_failure;
+mod range_writeback;
 mod string_table;
 
 pub(crate) mod metrics;

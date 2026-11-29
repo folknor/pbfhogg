@@ -700,11 +700,14 @@
   instead of 19.4 s, using 4.18 GB of scratch. The temporary spill is capped
   at 4 GiB. [Denmark measurements on bygg against `7476cd59`](reference/performance/cat.md#bounded-node-range-dedupe-same-host-and-baseline).
 
-- **Daily `apply-changes` overlaps output writeback with rewriting.**
-  The staged parallel writer starts completed output ranges on a
-  separate thread on 64-bit Linux. Indexed Germany daily apply took
-  about 13% less time on bygg against `0111fd6f`.
-  [Measurements](reference/performance/write-pipeline.md#staged-parallel-writeback-during-streaming-bygg-2026-11-29-against-0111fd6f).
+- **`apply-changes` and buffered `cat` overlap output writeback with streaming.**
+  The staged writers start writeback of completed output ranges on a
+  separate thread on 64-bit Linux. On bygg, indexed Germany daily apply
+  took about 13% less time against `0111fd6f`. Indexed Germany cat took
+  11% to 30% less time with cached input and 3% less time with cold input
+  against `42be8325`.
+  [Parallel measurements](reference/performance/write-pipeline.md#staged-parallel-writeback-during-streaming-bygg-2026-11-29-against-0111fd6f),
+  [single buffered measurements](reference/performance/write-pipeline.md#staged-single-buffered-writeback-bygg-2026-11-29-against-42be8325).
 
 - **External `add-locations-to-ways` uses one request file per worker.**
   On indexed Germany, 30 workers wrote 30 request files instead of 7,680,

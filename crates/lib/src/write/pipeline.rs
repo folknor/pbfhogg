@@ -216,8 +216,8 @@ pub(crate) trait OutputSink {
 
     /// Steady-state maintenance after each received item has been pushed and
     /// its ready run handed off: io_uring's non-blocking CQE reap, the
-    /// `pwrite` pool's stopped check. Outside every timer (see
-    /// `writer_handoff_ns`). Not called before the first receive, where io_uring
+    /// `pwrite` pool's stopped check, and writeback checkpoints. Outside
+    /// every handoff timer. Not called before the first receive, where io_uring
     /// could otherwise reap a failed header write ahead of the stream's own
     /// first error.
     fn after_drain(&mut self) -> Result<()> {
@@ -282,38 +282,48 @@ pub(crate) fn write_accepted<W: Write + ?Sized>(
 }
 
 /// Default sink that wraps a [`FileWriter`] (buffered or O_DIRECT).
-pub(crate) struct FileOutputSink {
+pub(super) struct FileOutputSink<'a> {
     writer: FileWriter,
     finish: super::Finish,
+    /// Logical offset including the header and pending buffered bytes.
+    offset: u64,
+    writeback: Option<super::range_writeback::RangeWriteback<'a>>,
     /// Checked between `copy_file_range` calls of a queued splice; the
     /// writer's counters record into its invocation.
     cancel: crate::host::Permit,
 }
 
-impl FileOutputSink {
-    pub(crate) fn new(
+impl FileOutputSink<'_> {
+    pub(super) fn new(
         writer: FileWriter,
         finish: super::Finish,
+        header_len: u64,
         cancel: crate::host::Permit,
     ) -> Self {
         Self {
             writer,
             finish,
+            offset: header_len,
+            writeback: None,
             cancel,
         }
     }
 }
 
-impl OutputSink for FileOutputSink {
+impl OutputSink for FileOutputSink<'_> {
     const BACKEND: &'static str = "pipelined writer";
 
     fn write_owned(&mut self, bytes: Vec<u8>) -> Result<()> {
-        Ok(self.writer.write_all(&bytes)?)
+        self.writer.write_all(&bytes)?;
+        self.offset += bytes.len() as u64;
+        Ok(())
     }
 
     fn write_chunks(&mut self, chunks: Vec<Vec<u8>>, metrics: &WriterMetrics) -> Result<()> {
         if chunks.len() > 1 && self.writer.write_buffered_group(&chunks)? {
-            metrics.record_accepted(chunks.iter().map(|chunk| chunk.len() as u64).sum());
+            let len = chunks.iter().map(|chunk| chunk.len() as u64).sum::<u64>();
+            self.offset += len;
+            metrics.record_accepted(len);
             Ok(())
         } else {
             accept_chunks(self, chunks, metrics)
@@ -336,13 +346,26 @@ impl OutputSink for FileOutputSink {
             len,
             &self.cancel,
         )?;
+        self.offset += len;
         // Hold the input open until the splice has actually happened.
         drop(in_file);
         Ok(())
     }
+
+    fn after_drain(&mut self) -> Result<()> {
+        if let Some(writeback) = &mut self.writeback {
+            // The logical offset includes the header, completed cursor
+            // copies, and bytes still waiting in the BufWriter.
+            let pending = self.writer.buffered().map_or(0, |w| w.buffer().len());
+            if !writeback.advance(self.offset - pending as u64, |_| true)? {
+                self.writeback = None;
+            }
+        }
+        Ok(())
+    }
 }
 
-impl FileOutputSink {
+impl FileOutputSink<'_> {
     /// End of stream: finalize *and* make durable.
     ///
     /// This is the pipeline's finalization, not a `Write::flush`, so it asks
@@ -918,12 +941,41 @@ pub(super) fn deliver_in_order<S: OutputSink>(
 #[allow(clippy::needless_pass_by_value)] // Thread entry point owns the receiver moved into std::thread::spawn.
 pub(super) fn writer_thread(
     inbox: Inbox,
-    mut sink: FileOutputSink,
+    mut sink: FileOutputSink<'_>,
     expected: &SeqTotal,
 ) -> Result<()> {
+    use super::pool_failure::FirstFailure;
+    use super::range_writeback::{self, RangeWriteback};
+
     let invocation = sink.cancel.clone();
-    deliver_in_order(&inbox, &mut sink, expected, &invocation.metrics().writer)?;
-    sink.finish()
+    let deliver = |mut sink: FileOutputSink<'_>| {
+        deliver_in_order(&inbox, &mut sink, expected, &invocation.metrics().writer)?;
+        sink.finish()
+    };
+    if !range_writeback::enabled(sink.finish) {
+        return deliver(sink);
+    }
+    let Some(buffered) = sink.writer.buffered() else {
+        return deliver(sink);
+    };
+    // The helper borrows a duplicate of the writer's descriptor while
+    // the sink keeps sole use of the cursor. Range writeback is positional.
+    let file = buffered
+        .get_ref()
+        .try_clone()
+        .map_err(|e| Error::from(e).context("duplicate staged output descriptor for writeback"))?;
+    let failure = FirstFailure::new();
+    crate::threads::scope(&invocation, |scope| {
+        let (writeback, handle) = RangeWriteback::spawn(scope, &file, &failure, &invocation)?;
+        sink.writeback = Some(writeback);
+        if let Err(e) = deliver(sink) {
+            failure.record(e);
+        }
+        if let Err(payload) = handle.join() {
+            failure.record_panic("staged output writeback", payload);
+        }
+        failure.take().map_or(Ok(()), |e| Err(e.into()))
+    })
 }
 
 #[cfg(test)]
@@ -935,6 +987,61 @@ mod tests {
     };
     use crate::error::Result;
     use std::sync::mpsc::sync_channel;
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn buffered_writeback_counts_drained_bytes_and_cursor_copies() {
+        use super::FileOutputSink;
+        use crate::read::input::InputFile;
+        use crate::tunables::WRITEBACK_RANGE_BYTES as SPAN;
+        use crate::write::range_writeback::RangeWriteback;
+        use crate::write::{Finish, file_writer::FileWriter, pool_failure::FirstFailure};
+        use std::io::{Seek as _, SeekFrom};
+        use std::sync::Arc;
+
+        let dir = crate::path_guard::tests::scratch();
+        let invocation = crate::host::Call::detached();
+        let metrics = &invocation.metrics().writer;
+        let mut writer = FileWriter::buffered_in(&dir.path().join("output"), &invocation).unwrap();
+        // Seek across sparse prefixes so the test needs only a few written bytes.
+        writer
+            .flush_and_file()
+            .unwrap()
+            .unwrap()
+            .seek(SeekFrom::Start(SPAN - 2))
+            .unwrap();
+
+        let failure = FirstFailure::new();
+        let (tx, rx) = sync_channel(1);
+        let mut sink = FileOutputSink::new(writer, Finish::Deferred, SPAN - 2, invocation.permit());
+        sink.writeback = Some(RangeWriteback::new(tx, &failure, metrics));
+
+        sink.write_owned(b"ab".to_vec()).unwrap();
+        sink.after_drain().unwrap();
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+
+        sink.write_chunks(vec![b"c".to_vec(), b"d".to_vec()], metrics)
+            .unwrap();
+        sink.after_drain().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), 0);
+
+        let input_path = dir.path().join("input");
+        std::fs::write(&input_path, b"ef").unwrap();
+        let input = InputFile::from_parts(
+            Arc::new(std::fs::File::open(&input_path).unwrap()),
+            Arc::from(input_path.as_path()),
+        );
+        sink.offset = 2 * SPAN - 2;
+        sink.writer
+            .flush_and_file()
+            .unwrap()
+            .unwrap()
+            .seek(SeekFrom::Start(sink.offset))
+            .unwrap();
+        sink.copy_range(input, 0, 2).unwrap();
+        sink.after_drain().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), SPAN);
+    }
 
     /// Records what actually reached the backend, and how often the loop ran
     /// the sink's between-items maintenance.

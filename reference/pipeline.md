@@ -197,13 +197,16 @@ publication, which runs after the command's phase markers have ended
 On ext4, reopening the empty stage with `O_TRUNC` can put that work in
 `writer_flush_ns`. [Close and publication measurements](performance/write-pipeline.md#ext4-delayed-allocation-at-writer-close-bygg-2026-11-29-1c39f5c9).
 
-On 64-bit Linux the staged parallel writer starts data writeback during
-streaming. Per-worker completed offsets bound the completed prefix. A
-scoped helper submits 128 MiB ranges through a one-slot queue. The
-dispatcher skips a full queue and can try again at a later checkpoint.
-The helper joins with the writer. Publication checks the reserved file
-descriptor with `fsync` before install and syncs the changed directories.
-[Writeback measurements](performance/write-pipeline.md#staged-parallel-writeback-during-streaming-bygg-2026-11-29-against-0111fd6f).
+On 64-bit Linux the staged parallel and single buffered writers start data
+writeback during streaming. The parallel writer uses per-worker completed
+offsets to bound the completed prefix. The single buffered writer uses the
+output offset minus pending buffered bytes. A scoped helper submits
+128 MiB ranges through a one-slot queue. The writer skips a full queue
+and can try again at a later checkpoint. It joins the helper before
+reporting completion. Publication checks the reserved file descriptor
+with `fsync` before install and syncs the changed directories after install.
+[Parallel measurements](performance/write-pipeline.md#staged-parallel-writeback-during-streaming-bygg-2026-11-29-against-0111fd6f),
+[single buffered measurements](performance/write-pipeline.md#staged-single-buffered-writeback-bygg-2026-11-29-against-42be8325).
 
 Special: raw passthrough for unmodified blobs via `write_raw()` / `write_raw_chunks()` - zero decompression/recompression, uses `copy_file_range` on Linux.
 

@@ -796,7 +796,7 @@ impl PbfWriter<FileWriter> {
         metrics.time_handoff(|| write_accepted(&mut writer, &framed_header, metrics))?;
 
         // Spawn the writer thread and hand it the writer wrapped in a sink.
-        let sink = FileOutputSink::new(writer, finish, cancel.clone());
+        let sink = FileOutputSink::new(writer, finish, framed_header.len() as u64, cancel.clone());
         let pipeline = WritePipeline::spawn(executor, cancel.clone(), move |rx, expected| {
             writer_thread(rx, sink, expected)
         })?;

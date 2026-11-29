@@ -543,8 +543,7 @@ brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed 
 
 Keep the scoped helper for staged parallel output on 64-bit Linux.
 The publication descriptor still checks the file before install and
-the existing directory sync follows install. The single buffered writer
-needs its own streaming-writeback trial.
+the existing directory sync follows install.
 
 `brokkr check` passed all seven sweeps, including queue saturation,
 incomplete-stream and spawn-refusal cases. The helper propagates a
@@ -564,6 +563,63 @@ brokkr run --commit HEAD --features linux-direct-io,linux-io-uring pbfhogg -- ap
 cmp data/bench-tmp/writeback-088/head.osm.pbf data/bench-tmp/writeback-088/helper.osm.pbf
 brokkr run pbfhogg-verify -- apply-changes --dataset denmark --variant indexed --osc-seq 4705 --pbfhogg "$PWD/target/release/pbfhogg"
 brokkr run pbfhogg-verify -- add-locations-to-ways --dataset denmark --variant indexed --mode all --pbfhogg "$PWD/target/release/pbfhogg"
+```
+
+## Staged single buffered writeback (bygg, 2026-11-29, against `42be8325`)
+
+Indexed Germany `copy-pbf` passed through 62,461 blobs and wrote
+4,748,739,686 bytes in every cell. The single buffered writer uses the
+parallel writer's scoped helper on 64-bit Linux. It counts the header and
+successful writes, vectored groups and cursor copies, then subtracts bytes
+still in its buffer to find the completed prefix. The helper borrows a
+duplicate of the writer's descriptor and submits completed 128 MiB ranges
+through the same one-slot queue. The writer joins it before reporting
+completion. Publication recorded two sync calls in every cell.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD copy-pbf --dataset germany --variant indexed
+brokkr bench --iterations 1 copy-pbf --dataset germany --variant indexed
+```
+
+Pairs ran in AB, BA, AB, BA order. A is HEAD and B is the working tree.
+Read, write and timing data are from the child sidecar. Pre-flush scan is
+the `CAT_SCAN` span minus `writer_flush_ns`, which includes the final writer
+join and close. Dirty peak is host-wide during `CAT_SCAN`, including flush.
+
+| Cell | Run | Child wall | Pre-flush scan | Writer flush | Publish syncs | Peak dirty | Writeback calls / full queue |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 A | `b4f70d5a` | 2.224 s | 1675 ms | 544 ms | 2.5 ms | 2898 MiB | 0 / 0 |
+| 1 B | `e923ff2b` | 2.158 s | 2148 ms | 4 ms | 4.2 ms | 157 MiB | 35 / 0 |
+| 2 B | `01e21fe7` | 0.932 s | 549 ms | 378 ms | 4.9 ms | 1784 MiB | 22 / 13 |
+| 2 A | `e57c1251` | 1.242 s | 502 ms | 735 ms | 2.6 ms | 3790 MiB | 0 / 0 |
+| 3 A | `3c114bcd` | 1.332 s | 633 ms | 695 ms | 2.5 ms | 3515 MiB | 0 / 0 |
+| 3 B | `5cfb0791` | 0.937 s | 560 ms | 372 ms | 3.6 ms | 1674 MiB | 22 / 13 |
+| 4 B | `78109b5f` | 1.302 s | 592 ms | 703 ms | 4.5 ms | 3754 MiB | 8 / 27 |
+| 4 A | `5c5bbfe5` | 1.457 s | 516 ms | 938 ms | 1.5 ms | 4217 MiB | 0 / 0 |
+
+Host dirty pages started at 1 to 36 MiB and host writeback started at 0
+to 0.1 MiB. Pair 1 read 4.42 GiB and 4.36 GiB from disk. The helper
+submitted all 35 full ranges in 845 ms. The pre-flush scan grew 473 ms
+as writes moved into it, and the child finished 3.0% sooner. The other
+pairs read at most 8 KiB from disk and saved 24.9%, 29.7% and 10.7%.
+The warm writer advanced faster than the helper. In pair 4 the helper
+submitted only 1 GiB in 622 ms, with host device write wait at 6.9 ms
+per request during the scan. The queue left more work for close, while
+the combined flush and publication syncs still fell from 939 to 708 ms.
+Keep the shared helper for the single buffered writer.
+
+The first candidate launch (`d438d437`) failed Brokkr's fresh-artifact
+probe during the build and produced no timing. The retry yielded cell 1 B.
+
+`brokkr check` passed all seven sweeps, including a test for writeback
+eligibility after a buffered drain, a vectored group and a cursor copy.
+Indexed Denmark cat passed all three osmium comparisons in verifier run
+`1795993200-78-1caa4b6fdd0dfd02`. The copied launcher lost its plan, so
+the verifier used Brokkr's release artifact.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- cat --dataset denmark --variant indexed
+brokkr run pbfhogg-verify -- cat --dataset denmark --variant indexed --pbfhogg "$PWD/target/release/pbfhogg"
 ```
 
 ### Tag-key set as a bitset (bygg, 2026-11-26, against `c3621ccb`)

@@ -2532,7 +2532,7 @@ fn execute(
     }
     // Make every new generation durable before it replaces anything, so a
     // delayed write error stops the publication instead of surfacing after
-    // the previous output is gone. A staged parallel writer can start data
+    // the previous output is gone. Staged buffered writers can start data
     // writeback during streaming. This checked sync on the reserved file
     // descriptor establishes durability before install.
     for target in targets.iter() {

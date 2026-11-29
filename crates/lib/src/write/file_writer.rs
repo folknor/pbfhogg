@@ -43,6 +43,14 @@ enum Inner {
 }
 
 impl FileWriter {
+    pub(super) fn buffered(&self) -> Option<&BufWriter<File>> {
+        match &self.inner {
+            Inner::Buffered(writer) => Some(writer),
+            #[cfg(feature = "linux-direct-io")]
+            Inner::Direct(_) => None,
+        }
+    }
+
     /// A buffered (256 KiB) file writer under `invocation`, the invocation
     /// of the `PbfWriter` that will own it: its write and sync counters
     /// record there.

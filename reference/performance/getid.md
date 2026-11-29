@@ -1,13 +1,67 @@
 # Getid
 
+## Streaming a PBF ID list (bygg, 2026-11-29, against `60a723ad`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD id-select --dataset denmark --ids-dataset germany --id-osm-file indexed
+brokkr bench --iterations 1 id-select --dataset denmark --ids-dataset germany --id-osm-file indexed
+```
+
+A is local HEAD at `60a723ad`. Indexed Germany supplied the ID list and
+indexed Denmark was the selection target. Before each cold cell a
+sequential read warmed the Denmark file, then Python opened the Germany
+file read-only and applied file-scoped `POSIX_FADV_DONTNEED`. The valid
+warm pair added `--warm-inputs yes` to both commands, so Brokkr prepared
+and verified residency under the lock before each child. Walls exclude
+cache preparation.
+
+| Cache | Arm | Child wall | ID-list `SCHEDULE_SCAN_LOOP` | `GETID_SCAN_START` from launch | Denmark `GETID_SCAN` | Run |
+|---|---|---:|---:|---:|---:|---|
+| Cold 1 | A | 4.832 s | 1.262 s | 3.055 s | 1.769 s | `4263fe4d` |
+| Cold 1 | B | 4.124 s | 2.131 s | 2.305 s | 1.797 s | `16f88213` |
+| Cold 2 | A | 4.877 s | 1.244 s | 3.104 s | 1.766 s | `f95a3e11` |
+| Cold 2 | B | 4.206 s | 2.162 s | 2.397 s | 1.780 s | `59344e0a` |
+| Warm | A | 3.844 s | 35 ms | 2.048 s | 1.769 s | `b2492944` |
+| Warm | B | 3.803 s | 1.615 s | 1.977 s | 1.796 s | `66a789c2` |
+
+Keep streaming. Cold wall fell 14.7% and 13.8%, with 750 and 708 ms
+saved before the Denmark scan. The streaming walk includes time waiting
+for descriptor queue space while workers decode and the consumer merges
+ID batches. In the first cold pair, discovery averaged 0.2 busy cores
+in A and 10.4 in B. Each cold German walk opened 77 prefetch episodes.
+Both inputs had zero header cache misses in the valid warm pair, which
+was within 1.1% wall. The Denmark target walk also had zero misses in all
+four cold cells. Every matched cell scheduled 62,461 Germany blobs and
+wrote 68,627 Denmark elements.
+
+The first shell-warmed A (`88dcb547`, 3.651 s) had zero header misses.
+B (`591287a7`, 4.890 s) waited for the lock and then had misses and
+sampled device reads on both files. The next B (`9cee7503`, 4.254 s)
+also had misses on both files and `fincore` had already shown partial
+residency at launch. Those cells were replaced by the matched
+`--warm-inputs yes` pair above.
+
+The 16-descriptor and 32-result queues keep the per-blob merge bounded.
+The partial-index regression puts an unindexed tail beyond the queues
+and a corrupt payload earlier in the file. The framing refusal wins
+after workers have run. `brokkr check` passed with 18,443 tests.
+
+On indexed Denmark, `getid -I` using that file as both the ID list and
+the selection target produced a byte-identical 495,850,755-byte PBF
+against HEAD. The candidate passed `check --ids --index`, and its full
+OPL stream matched `osmium getid -I` across 59,152,282 elements.
+The Denmark `getid-removeid` and `getparents` verifies passed in
+`1795989887-937-92b7bf985df8474d` and `1795989889-1663-47d2d004aeffcd47`.
+[Pipeline contract](../pipeline.md#getid--getparents).
+
 ## Cold discovery for a PBF ID list (bygg, 2026-11-29, `99b31fdb`)
 
 The `--id-osm-file` reader scheduled every indexed Germany data blob
 before projecting IDs. A temporary bench passed the same file as the ID
 list and stopped at `SCHEDULE_SCAN_LOOP_END`. The framing span was
 1.259 s (`fb9a3783`) after file-scoped `POSIX_FADV_DONTNEED`. The
-production ID-list reader uses the unordered pool. Streaming it would
-need to preserve its worker failure behavior and serial ID-set merge.
+ID-list reader used a completed schedule and the unordered pool with
+a serial ID-set merge.
 [Dense consumer comparison](read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
 
 ## getid scopes validation to selection and retained output

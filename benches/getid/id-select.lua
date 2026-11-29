@@ -2,7 +2,9 @@
 -- Use dataset-level getid_ids even for snapshots, as the typed runner does;
 -- otherwise use its fixed Denmark IDs. Keep their order and canonicalize
 -- leading zeros without converting 64-bit IDs to Lua numbers.
--- No cache preparation. Child wall matches the typed workload; iteration
+-- --ids-dataset and --id-osm-file select a PBF ID list instead.
+-- --warm-inputs yes warms and checks both PBF inputs under the bench lock.
+-- Child wall matches the typed workload; iteration
 -- wall also includes Lua bookkeeping. Output is iteration-owned under
 -- bench-iterations on the host's resolved scratch.
 -- Profiling and marker stops combine; a stop makes no complete-run claim.
@@ -32,6 +34,9 @@ local stops = require("stop")
 local profiling = require("profiling")
 
 function validate(params)
+    if params["ids-dataset"] and not params["id-osm-file"] then
+        fail("--ids-dataset requires --id-osm-file")
+    end
     if params["add-referenced"] == "yes" and params.invert == "yes" then
         fail("--add-referenced and --invert are mutually exclusive")
     end
@@ -40,17 +45,23 @@ function validate(params)
 end
 
 function bench(params)
-    local ids = selected_ids(params)
+    local id_pbf = params["id-osm-file"]
+    local ids = id_pbf and {} or selected_ids(params)
     local args = { "getid", params.variant.file }
     for _, id in ipairs(ids) do table.insert(args, id) end
     table.insert(args, {
         output = output("selected.pbf"),
+        ["id-osm-file"] = id_pbf and id_pbf.file or nil,
         ["add-referenced"] = params["add-referenced"] == "yes",
         invert = params.invert == "yes",
         ["direct-io"] = params["direct-io"] == "yes",
         compression = compression.parse(params.compression),
     })
     local options = profiling.options("getid", params.stop)
+    if params["warm-inputs"] == "yes" then
+        options.warm = { params.variant.file }
+        if id_pbf then options.warm[2] = id_pbf.file end
+    end
     local r = binary_with(options, table.unpack(args)):ok()
     record.ids = ids
     record.summary = r.stderr

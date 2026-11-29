@@ -3,7 +3,7 @@ local DATA = project_root .. "/data/"
 local HOST = { datasets = { fixture = {
     pbf = { indexed = { file = "base.pbf" } },
     osc = { ["9"] = { file = "9.osc.gz" }, ["10"] = { file = "10.osc.gz" } },
-} } }
+}, ids = { pbf = { indexed = { file = "ids.pbf" } } } } }
 local function invoke(name, args, calls, keys_counted, preflight_calls)
     local params = { "--dataset", "fixture" }
     for _, arg in ipairs(args) do params[#params + 1] = arg end
@@ -15,6 +15,7 @@ local function invoke(name, args, calls, keys_counted, preflight_calls)
     end
     if name ~= "merge-diffs" and not osc_input then files[DATA .. "base.pbf"] = "base" end
     for i, arg in ipairs(params) do
+        if arg == "--id-osm-file" then files[DATA .. "ids.pbf"] = "ids" end
         if arg == "--osc" or (arg == "--input" and osc_input) then
             for seq in params[i + 1]:gmatch("%d+") do
                 files[DATA .. seq .. ".osc.gz"] = seq
@@ -216,6 +217,7 @@ for _, case in ipairs({
     { "perturb-pbf", {}, "at least one" },
     { "perturb-pbf", { "--unsort", "yes", "--unsort-intra", "yes" }, "mutually exclusive" },
     { "id-select", { "--add-referenced", "yes", "--invert", "yes" }, "mutually exclusive" },
+    { "id-select", { "--ids-dataset", "ids" }, "--ids-dataset requires --id-osm-file" },
     { "copy-pbf", { "--dedupe", "yes", "--clean", "yes" }, "takes neither" },
     { "copy-pbf", { "--io-uring", "yes" }, "requires --dedupe" },
     { "tag-select", { "--omit-referenced", "yes", "--jobs", "2" }, "--omit-referenced refuses" },
@@ -270,6 +272,17 @@ test("file-info passes --force for node statistics", function()
     local r = invoke("file-info", { "--mode", "nodes", "--force-nodes", "yes" }, { {} })
     assert(r.outcome == "completed", r.reason)
     contains(r.calls[1].argv, "--force")
+end)
+
+test("id-select reads the bound PBF ID list", function()
+    local r = invoke("id-select", { "--ids-dataset", "ids", "--id-osm-file", "indexed", "--warm-inputs", "yes" }, { {} })
+    assert(r.outcome == "completed", r.reason)
+    local argv = r.calls[1].argv
+    assert(argv[2] == DATA .. "base.pbf")
+    contains(argv, "--id-osm-file", DATA .. "ids.pbf")
+    assert(not has(argv, "n115722"))
+    local warm = r.calls[1].warm
+    assert(#warm == 2 and warm[1] == DATA .. "base.pbf" and warm[2] == DATA .. "ids.pbf")
 end)
 
 test("copy-pbf dedupe repeats the input and enables uring", function()

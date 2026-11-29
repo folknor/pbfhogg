@@ -947,6 +947,47 @@ pub(crate) fn parallel_project_phase<S: Send, R: Send>(
     )
 }
 
+/// Project blobs from a streaming header walk and merge the bounded
+/// per-blob results in completion order. The caller keeps merged effects
+/// private until the full framing walk and the worker pool both succeed.
+pub(crate) fn stream_project_phase_unordered<S: Send, R: Send>(
+    source: InputSource<'_>,
+    worker_init: impl Fn() -> S + Send + Sync,
+    project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Send + Sync,
+    mut merge: impl FnMut(R),
+    host: &crate::host::Entered<'_>,
+) -> Result<()> {
+    with_schedule_stream(
+        source,
+        None,
+        StreamIndex::RefusePartial(KindClaims::Refuse),
+        host,
+        |input, rx| {
+            let Ok(first) = rx.recv() else {
+                return Ok(());
+            };
+            host.invocation.check()?;
+            run_unordered_per_blob_from(
+                input,
+                first
+                    .into_iter()
+                    .chain(rx.into_iter().flatten())
+                    .enumerate(),
+                |job| job,
+                None,
+                || DecodeLocal::new(&worker_init, &host.invocation),
+                |local, _, entry, raw| local.project(entry, raw, &project),
+                |_, result| {
+                    merge(result);
+                    std::ops::ControlFlow::Continue(())
+                },
+                host,
+                &host.invocation.metrics().unordered,
+            )
+        },
+    )
+}
+
 crate::counters::counter_set! {
     /// Blocking time in this module's two unordered pools,
     /// [`run_unordered_per_blob`] (behind [`parallel_project_phase`],
@@ -1125,22 +1166,11 @@ fn run_unordered_decoded<S: Send, R: Send>(
         input,
         schedule,
         threads,
-        || DecodeLocal {
-            pool: crate::blob::DecompressPool::new(&host.invocation),
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
-            state: worker_init(),
-        },
-        |local: &mut DecodeLocal<S>, position, raw: &[u8]| {
-            let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
-            crate::blob::decompress_blob_raw(raw, &mut buf)?;
-            let buffer = schedule[position].buffer(
-                buf,
-                &local.pool,
-                &mut local.st_scratch,
-                &mut local.gr_scratch,
-            );
-            work(position, buffer, &mut local.state)
+        || DecodeLocal::new(&worker_init, &host.invocation),
+        |local, position, raw| {
+            local.project(&schedule[position], raw, |buffer, state| {
+                work(position, buffer, state)
+            })
         },
         merge,
         host,
@@ -1155,6 +1185,29 @@ struct DecodeLocal<S> {
     st_scratch: Vec<(u32, u32)>,
     gr_scratch: Vec<(u32, u32)>,
     state: S,
+}
+
+impl<S> DecodeLocal<S> {
+    fn new(worker_init: impl FnOnce() -> S, invocation: &crate::host::Recorder) -> Self {
+        Self {
+            pool: crate::blob::DecompressPool::new(invocation),
+            st_scratch: Vec::new(),
+            gr_scratch: Vec::new(),
+            state: worker_init(),
+        }
+    }
+
+    fn project<R>(
+        &mut self,
+        entry: &ScheduledBlob,
+        raw: &[u8],
+        project: impl FnOnce(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R>,
+    ) -> Result<R> {
+        let mut buf = crate::blob::pool_get(Some(&self.pool), 0);
+        crate::blob::decompress_blob_raw(raw, &mut buf)?;
+        let buffer = entry.buffer(buf, &self.pool, &mut self.st_scratch, &mut self.gr_scratch);
+        project(buffer, &mut self.state)
+    }
 }
 
 /// The unordered per-blob pool behind [`parallel_classify_phase_abortable`]
@@ -1192,7 +1245,7 @@ fn run_unordered_per_blob<L, R: Send>(
     threads: Option<usize>,
     local: impl Fn() -> L + Sync,
     work: impl Fn(&mut L, usize, &[u8]) -> Result<R> + Sync,
-    mut merge: impl FnMut(usize, R) -> std::ops::ControlFlow<()>,
+    merge: impl FnMut(usize, R) -> std::ops::ControlFlow<()>,
     host: &crate::host::Entered<'_>,
     metrics: &UnorderedPoolMetrics,
 ) -> Result<()> {
@@ -1201,10 +1254,39 @@ fn run_unordered_per_blob<L, R: Send>(
     if schedule.is_empty() {
         return Ok(());
     }
+    let positions = schedule.iter().enumerate().map(move |(position, entry)| {
+        willneed.before_dispatch(input.file(), entry);
+        position
+    });
+    run_unordered_per_blob_from(
+        input,
+        positions,
+        |position| (position, schedule[position]),
+        threads,
+        local,
+        |local, position, _, raw| work(local, position, raw),
+        merge,
+        host,
+        metrics,
+    )
+}
 
+/// Drive the same per-blob pool from materialized positions or descriptors.
+#[allow(clippy::too_many_arguments)]
+fn run_unordered_per_blob_from<L, R: Send, D: Send>(
+    input: &InputFile,
+    descriptors: impl Iterator<Item = D> + Send,
+    scheduled: impl Fn(D) -> (usize, ScheduledBlob) + Sync,
+    threads: Option<usize>,
+    local: impl Fn() -> L + Sync,
+    work: impl Fn(&mut L, usize, &ScheduledBlob, &[u8]) -> Result<R> + Sync,
+    mut merge: impl FnMut(usize, R) -> std::ops::ControlFlow<()>,
+    host: &crate::host::Entered<'_>,
+    metrics: &UnorderedPoolMetrics,
+) -> Result<()> {
     let decode_threads = resolve_thread_count(threads, &*host.resources);
 
-    let (desc_tx, desc_rx) = std::sync::mpsc::sync_channel::<usize>(POOL_DESCRIPTOR_CHANNEL_DEPTH);
+    let (desc_tx, desc_rx) = std::sync::mpsc::sync_channel(POOL_DESCRIPTOR_CHANNEL_DEPTH);
     let desc_rx = std::sync::Arc::new(std::sync::Mutex::new(desc_rx));
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<(usize, crate::error::Result<R>)>(
         POOL_RESULT_CHANNEL_DEPTH,
@@ -1220,11 +1302,10 @@ fn run_unordered_per_blob<L, R: Send>(
         // born workers' sends fail, and the join finds every thread leaving.
         scope
             .spawn(move || {
-                for (position, entry) in schedule.iter().enumerate() {
-                    willneed.before_dispatch(shared_file, entry);
+                for descriptor in descriptors {
                     if crate::counters::send_recording_wait_observing(
                         &desc_tx,
-                        position,
+                        descriptor,
                         &metrics.dispatch_send_wait_ns,
                         || tally_block(&metrics.dispatch_send_blocks, &metrics.blocked),
                         |watch| watch.elapsed_ns(),
@@ -1243,12 +1324,13 @@ fn run_unordered_per_blob<L, R: Send>(
             let file = std::sync::Arc::clone(shared_file);
             let work_ref = &work;
             let local_ref = &local;
+            let scheduled = &scheduled;
             let spawned = scope.spawn(move || {
                 let mut read_buf = crate::read::read_buf::ReadBuf::default();
                 let mut state = local_ref();
 
-                while let Some(position) = next_descriptor(&rx, metrics) {
-                    let entry = &schedule[position];
+                while let Some(descriptor) = next_descriptor(&rx, metrics) {
+                    let (position, entry) = scheduled(descriptor);
 
                     let r: crate::error::Result<R> = (|| {
                         let raw = read_buf.read_exact_at(
@@ -1256,9 +1338,9 @@ fn run_unordered_per_blob<L, R: Send>(
                             entry.data_offset(),
                             entry.data_size(),
                         )?;
-                        work_ref(&mut state, position, raw)
+                        work_ref(&mut state, position, &entry, raw)
                     })()
-                    .map_err(|e| input.locate_blob(entry, e));
+                    .map_err(|e| input.locate_blob(&entry, e));
                     read_buf.release_outlier(&host.invocation);
                     if crate::counters::send_recording_wait(
                         &tx,

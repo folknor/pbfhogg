@@ -219,12 +219,16 @@ accumulate pool. Raw Germany on bygg against `4f23e216` saved 33.8% and
 precedence over worker errors.
 [Matched cells](../reference/performance/inspect.md#streaming-forced-node-statistics-bygg-2026-11-29-against-4f23e216).
 
-Remaining dense walks on Germany took 1.259 s for an indexed
-`getid --id-osm-file` ID list, 1.257 s for unfiltered indexed tag counts
-and 1.244 s for forced raw repack. Repack's unindexed arm already feeds
-an ordered pool and can keep its result window and per-kind spool. The
-tag count and ID-list paths use unordered pools with their own reduction
-and failure behavior.
+The PBF ID-list reader streams into the existing unordered per-blob
+pool. On bygg against `60a723ad`, indexed Germany as `--id-osm-file`
+with indexed Denmark as the target saved 14.7% and 13.8% cold wall. The
+serial ID-set merge and the pool's completion-order refusals are kept.
+[Matched cells](../reference/performance/getid.md#streaming-a-pbf-id-list-bygg-2026-11-29-against-60a723ad).
+
+Remaining dense walks on Germany took 1.257 s for unfiltered indexed
+tag counts and 1.244 s for forced raw repack. Repack's unindexed arm
+already feeds an ordered pool and can keep its result window and per-kind
+spool. Tag counts use the unordered accumulate pool.
 [Cold walk measurements](../reference/performance/read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
 
 Repeated payload reads remain open. Retain completed walks where global

@@ -83,6 +83,80 @@ fn read_raw_way_meta(path: &std::path::Path) -> Vec<RawWayMeta> {
 // Tests
 // ---------------------------------------------------------------------------
 
+#[test]
+fn pbf_id_list_refuses_a_late_partial_index_after_workers_start() {
+    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::getid::parse_ids_from_pbf;
+    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::{ByteOffset, ErrorKind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct PoolRan(AtomicBool);
+    impl pbfhogg::debug::InstrumentSink for PoolRan {
+        fn marker(&self, _: &str) {}
+
+        fn counter(&self, name: &str, _: i64) {
+            if name == "classify_unordered_result_recv_wait_ns" {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let scratch = crate::common::test_scratch();
+    let input = scratch.path().join("ids.pbf");
+    // The tail is farther away than the producer and worker queues can hold.
+    const NODE_BLOBS: usize = 2_048;
+    crate::common::write_many_block_pbf(&input, NODE_BLOBS);
+    let set = parse_ids_from_pbf(&input, false, &crate::common::test_host()).expect("read ID list");
+    assert_eq!(set.node_ids.iter_canonical().count(), NODE_BLOBS * 3);
+    assert_eq!(
+        set.way_ids.iter_canonical().collect::<Vec<_>>(),
+        [1000, 2000]
+    );
+    assert_eq!(
+        set.relation_ids.iter_canonical().collect::<Vec<_>>(),
+        [5000]
+    );
+
+    let indexed = std::fs::read(&input).expect("read indexed fixture");
+    let broken = crate::common::adversarial::mutate_blob_payload(&indexed, 2, |payload| {
+        *payload = vec![0xff];
+    });
+    let run = |bytes: &[u8]| {
+        std::fs::write(&input, bytes).expect("write fixture");
+        let ran = Arc::new(PoolRan::default());
+        let host = pbfhogg::host::Host {
+            invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
+            ..crate::common::test_host()
+        };
+        let Err(error) = parse_ids_from_pbf(&input, false, &host) else {
+            panic!("accepted malformed ID list");
+        };
+        assert!(ran.0.load(Ordering::Relaxed));
+        error
+    };
+    assert_eq!(run(&broken).blob_index(), Some(2));
+
+    let tail_offset = broken.len() as u64;
+    let mut writer = PbfWriter::new(broken, Compression::None);
+    let mut tail = BlockBuilder::new();
+    tail.add_node(1, 0, 0, [], None);
+    writer
+        .write_primitive_block_no_indexdata(tail.take().expect("build node").expect("node block"))
+        .expect("write unindexed tail");
+    let mixed = writer.into_inner().expect("mixed fixture");
+    let error = run(&mixed);
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::MissingIndexdata { partial: true, .. }
+    ));
+    assert_eq!(error.source_path(), Some(input.as_path()));
+    assert_eq!(error.blob_index(), Some(NODE_BLOBS as u64 + 3));
+    assert_eq!(error.byte_offset(), Some(ByteOffset(tail_offset)));
+}
+
 /// `report_found` collects the requested IDs that were written, on the
 /// write path. The set must be exactly the requested IDs present in the
 /// input - not the requested set (which would hide misses) and not every

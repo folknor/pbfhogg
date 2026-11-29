@@ -263,6 +263,13 @@ cold baseline spent 1.254 s in discovery and 1.076 s draining the pool
 afterward. The streaming pass had 35 ms of work after discovery.
 [Matched cells](inspect.md#streaming-forced-node-statistics-bygg-2026-11-29-against-4f23e216).
 
+The PBF ID-list reader now streams into the unordered per-blob pool.
+On bygg against `60a723ad`, using indexed Germany for the ID list and
+warm indexed Denmark as the selection target, cold wall fell 14.7% and
+13.8%. The savings before the target scan were 750 and 708 ms. The warm
+control was within 1.1% wall.
+[Matched cells](getid.md#streaming-a-pbf-id-list-bygg-2026-11-29-against-60a723ad).
+
 ### Per-task result channels (bygg, 2026-11-29, against `a937217a`)
 
 ```sh

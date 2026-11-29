@@ -668,15 +668,18 @@
 
 ### Changed
 
-- **`time-filter`, all-kind `cat --clean` and forced `inspect --nodes`
-  overlap cold header discovery with payload work.** On bygg, indexed
-  Germany snapshots took 17-18% less time against `5592cd50`, indexed
+- **`time-filter`, all-kind `cat --clean`, forced `inspect --nodes` and
+  `--id-osm-file` overlap cold header discovery with payload work.** On
+  bygg, indexed Germany snapshots took 17-18% less time against `5592cd50`, indexed
   Germany cleanup took about 10% less time against `99b31fdb`, and raw
   Germany node statistics took 33-34% less time against `4f23e216`.
-  All three produce byte-identical output against their Denmark baselines.
+  `getid` took 14-15% less time against `60a723ad` with an indexed
+  Germany ID list and an indexed Denmark selection target. All four
+  produce byte-identical output against their Denmark baselines.
   [Snapshot measurements](reference/performance/time-filter.md#streaming-snapshot-schedule-bygg-2026-11-29-against-5592cd50),
   [cleanup measurements](reference/performance/cat.md#streaming-all-kind-cleanup-bygg-2026-11-29-against-99b31fdb),
-  [node statistics measurements](reference/performance/inspect.md#streaming-forced-node-statistics-bygg-2026-11-29-against-4f23e216).
+  [node statistics measurements](reference/performance/inspect.md#streaming-forced-node-statistics-bygg-2026-11-29-against-4f23e216),
+  [ID-list measurements](reference/performance/getid.md#streaming-a-pbf-id-list-bygg-2026-11-29-against-60a723ad).
 
 - **Unindexed diff compares nodes, ways and relations in parallel for text and OSC.**
   Workers merge validated ID ranges and preserve duplicate ordering and

@@ -254,9 +254,10 @@ fn id_file_token(raw: &str) -> Option<&str> {
 /// returned `ElementIds`. No member or reference IDs are collected - only
 /// top-level element IDs (matching osmium's `--id-osm-file` behavior).
 ///
-/// Every data blob is decoded and its IDs read from the elements, so
-/// indexdata decides nothing here; a partially indexed file is still
-/// refused, as by every command input walk (`Frames::refuse_partial_index`).
+/// The header walk feeds every data blob to workers that project its IDs
+/// and enforce its kind claim. The consumer merges results into local sets.
+/// The full walk's framing verdict takes precedence, including a late
+/// partial index.
 ///
 /// The input is opened once, and that one description serves the whole
 /// read, so a path reads one file without a pin. A caller that pins it
@@ -274,13 +275,6 @@ pub fn parse_ids_from_pbf<'a>(
     let host = &host.enter()?;
     let mut set = ElementIds::empty();
 
-    let (schedule, shared_file) = crate::scan::classify::build_classify_schedule(
-        input,
-        None,
-        crate::scan::classify::KindClaims::Refuse,
-        host,
-    )?;
-
     struct IdBatch {
         node_ids: Vec<i64>,
         way_ids: Vec<i64>,
@@ -294,12 +288,10 @@ pub fn parse_ids_from_pbf<'a>(
     for kind in [ElementKind::Node, ElementKind::Way, ElementKind::Relation] {
         all_kinds.add(kind);
     }
-    crate::scan::classify::parallel_project_phase(
-        &shared_file,
-        &schedule,
-        None,
+    crate::scan::classify::stream_project_phase_unordered(
+        input.into(),
         crate::read::project_ids::IdScratch::default,
-        |_, buffer, scratch| {
+        |buffer, scratch| {
             let (crate::read::project_ids::KindIds { .. }, accepted) = buffer
                 .project_ids_and_refs(|_, _| {
                     crate::read::project_ids::KindIds::new(all_kinds, &mut *scratch)
@@ -319,7 +311,7 @@ pub fn parse_ids_from_pbf<'a>(
             })?;
             Ok(batch)
         },
-        |_seq, batch| {
+        |batch| {
             insert_all(&mut set.node_ids, batch.node_ids);
             insert_all(&mut set.way_ids, batch.way_ids);
             insert_all(&mut set.relation_ids, batch.relation_ids);

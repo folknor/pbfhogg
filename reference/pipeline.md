@@ -503,6 +503,14 @@ encodings (see `reference/blob-density.md`). `getid --invert`
 (removeid) is pinned to the walker arm; its streaming full-scan
 counterpart doesn't exist yet.
 
+Both commands read `--id-osm-file` before dispatching the query. The
+header walk publishes batches to the unordered projection pool, which
+keeps its 16-descriptor and 32-result queues. Workers project one ID
+batch per blob and the consumer merges those batches into private sets
+in completion order. The complete framing verdict, including a late
+partial-index refusal, takes precedence before those sets can reach the
+query.
+
 - `getid`: optional `--add-referenced`, as osmium's `getid -r`. Pass 1
   follows the references from one header walk: when a relation is
   requested, a read of the relation blobs collects the requested

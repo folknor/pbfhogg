@@ -109,6 +109,53 @@ cross-blob order before submitting a rewrite and handles any final
 size cut. A local trial has to preserve that refusal order and budget
 codec work alongside the substantial backend handoff.
 
+### Node worker framing (bygg, 2026-11-29, against `29ff24a1`)
+
+```sh
+brokkr bench --iterations 1 --hotpath id-remap --dataset denmark --variant indexed
+```
+
+HEAD profile `e7f40107` took 589 ms in the CLI child. The 166 ms node
+pass spent 88.4 ms submitting output and 74.7 ms waiting for the ordered
+head. The 107 ms way pass spent 17.8 ms submitting output and 88.5 ms
+waiting for the head. All stages accumulated 76.6 ms of writer permit
+wait, 23.66 MB peak writer reorder capacity and 5.19 worker-seconds of
+compression. The writer flush took 155.6 ms. Denmark has enough node
+submission work to price this slice without Germany or planet.
+
+The trial frames the node pass's ordinary blocks on the rewrite workers
+and sends finished frames through the current ordered result window.
+Cross-blob order is checked before a frame or its error is consumed.
+Blocks that may need a payload-size cut still reach the ordered cut and
+writer, preserving its refusal order and bounded output staging.
+
+The interleaved timing cells used the same workload without `--hotpath`.
+A used `--commit HEAD`. All four wrote 558,794,720 bytes, and both trial
+cells passed exactly 6,562 pre-framed node blobs to the writer. `brokkr
+check` passed 18,322 tests across seven sweeps. Indexed Denmark verifier
+run `1795947515-78-fc66d9c68b00b522` passed on the trial artifact
+`32be2b8190ef9815ef6275157447f9dd`.
+
+| Arm | Run | Child wall | Node pass | Node submit | Node ordered receive | Writer flush | Peak anonymous |
+|---|---|---:|---:|---:|---:|---:|---:|
+| A1 | `af7564a1` | 673.6 ms | 169 ms | 89.7 ms | 77.4 ms | 225.6 ms | 1,806.5 MiB |
+| B1 | `f3c3e31c` | 534.1 ms | 148 ms | 20.0 ms | 125.2 ms | 130.3 ms | 1,837.7 MiB |
+| A2 | `0af2a08f` | 633.9 ms | 170 ms | 98.2 ms | 69.0 ms | 206.0 ms | 1,788.0 MiB |
+| B2 | `9f62779e` | 776.5 ms | 145 ms | 18.3 ms | 123.7 ms | 376.5 ms | 1,845.8 MiB |
+
+The node pass shortened by 21-25 ms in both pairs. Writer permit wait
+fell from 96-102 ms to 49-51 ms. More of the node pass moved into ordered
+receive, so the 70-80 ms submission gain greatly overstates the change
+in phase duration. Writer reorder capacity rose from 21-23 MB to 25-50 MB,
+and peak anonymous memory rose 31 and 58 MiB. The measured wall fell 20.7%
+then rose 22.5%, largely with the final writer flush, which varied by
+95 and 170 ms. The two phase comparisons attributed no sampled input
+disk reads to the node scans.
+
+Restore the existing handoff. This node-only trial did not clear the
+wall or memory gate. The way-pass handoff on large workloads and its
+overlap with backend writes remain separate questions.
+
 ## Paged ID sets and the single-search rank (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Reserved chunks now materialise 64 KiB pages on first write instead of a

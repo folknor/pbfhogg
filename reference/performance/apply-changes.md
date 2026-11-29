@@ -198,6 +198,54 @@ no copy on the finalization path. Sparse updates that leave a much
 longer range remain a separate workload for extent balancing. All
 temporary probes were removed.
 
+### Sparse apply copy extents (bygg, 2026-11-29, against `29ff24a1`)
+
+Use the indexed Denmark `apply-one-way` snapshot with OSC 4705 and the
+default positional writer. The OSC has one modified way. The base retains
+every node and declares `LocationsOnWays`. This run uses plain apply, which
+drops the declaration. The remaining data frames can be copied in long
+contiguous runs. Denmark exposed the skew without a planet cell.
+
+The HEAD hotpath cell `7b1640a3` took 421.6 ms, including 273.5 ms in
+writer flush and 2.3 ms in publication sync. Four copy jobs transferred
+768,194,918 bytes for 7,395 unchanged frames. Every copy used the kernel
+path and there were no streaming writeback submissions. One frame was
+rewritten. One of the four extents transferred at least 192 MB.
+
+The trial caps each positional copy extent at 32 MiB when appending the
+next complete frame. The existing writer places each extent in output
+order and gives it to its worker pool. An oversized frame remains whole.
+The boundary test covers contiguous runs at and beyond the cap, gaps and
+oversized frames. `brokkr check` passed 18,328 tests across seven sweeps.
+The plain apply verifier passed on the same snapshot and OSC against the
+candidate artifact `7288cd4b5ca34c0e958d39428f08e37d`, in run
+`1795945460-78-97e99b2b22b8e236`.
+
+Two interleaved single-iteration pairs used the same parameters without
+`--hotpath`. A built `--commit HEAD`. All four transferred the same
+unchanged bytes through the kernel and wrote 768,511,866 bytes.
+
+| Arm | Run | Wall | Scanner | Writer flush | Summed pool write | Copy jobs |
+|---|---|---:|---:|---:|---:|---:|
+| A1 | `36f6ffe5` | 506.2 ms | 141 ms | 353.9 ms | 301 ms | 4 |
+| B1 | `2e99d3b7` | 299.5 ms | 16 ms | 277.9 ms | 1,289 ms | 25 |
+| A2 | `14b1da3b` | 309.2 ms | 16 ms | 287.5 ms | 234 ms | 4 |
+| B2 | `7f6f8d5d` | 351.5 ms | 170 ms | 175.2 ms | 773 ms | 25 |
+
+Wall fell 40.8% and rose 13.7% across the ordered pairs. A1 incurred
+225 MB of attributed disk reads during the final drain segment. B2
+waited nearly three minutes for the machine lock. Both of those cells had
+much longer scanner spans than the other two. Comparing the two 16 ms
+scanner cells alone gives a 3.1% gap. The cap shortened flush in both
+pairs and increased time accumulated inside pool write operations by
+3.3x to 4.3x. Streaming writeback still submitted zero bytes.
+
+Verdict: restore the unbounded coalescer. This split did not show
+repeatable wall savings or reduce memory or scratch. Workers had more
+independent jobs, but the measurements do not locate the contention
+inside the kernel copy path. A shared source-segment design needs a sink
+that can cut bytes read or carry ownership through I/O on its own.
+
 ## Weekly OSC catch-up (bygg, `ebffbee6-dirty`)
 
 Planet run `f0c463f3` was one cell on the indexed primary snapshot:
@@ -326,6 +374,70 @@ blob go unseen. The prototype fixed a signed-ordering bug in its own
 intersection logic. Requests sort zero first, then negative IDs by
 magnitude, then positive IDs. Blob ranges use numeric order, so range
 intersection must account for the different ordering.
+
+### Reverse way dependency index budget (bygg, 2026-11-29, `29ff24a1`)
+
+```sh
+brokkr bench --iterations 1 --hotpath apply-diff --dataset germany --variant altw-keep-untagged --osc 4705 --locations-on-ways yes
+brokkr results b75e6cf7
+brokkr sidecar b75e6cf7 --human
+brokkr sidecar b75e6cf7 --counters --human
+```
+
+The production profile `b75e6cf7` took 6.480 s, including a 3.702 s
+way-dominated scanner segment at 27 busy cores. It searched 4,013 way
+blobs for refresh and rewrote 449 solely for refresh. The search cost
+3.488 summed worker-seconds, about 129 ms at the sampled core rate,
+before counting its frame reads and inflates. It refreshed 17,153
+references in 4,875 surviving ways. Output compression cost 72.45
+summed worker-seconds across all kinds.
+
+A temporary read-only mode of `stale_way_blobs` read indexed way frames
+from the located Germany base and checked their decoded count, ID range
+and order. It sorted and deduplicated a `u64` key per `(node ID, way
+occurrence ordinal)` and kept an ordinal-to-way-ID table. Build took
+3.522 s, with 21 ms for the header walk, 1.760 s for reading and
+assembling the keys, and 1.740 s for sorting and deduplicating them.
+The 534,667,350 unique keys used 4,277,338,800 bytes and the way ID
+table used 556,531,592 bytes, about 4.83 GB for both arrays. This is
+logical uncompressed size and excludes spare capacity, the frame
+directory and update state. The probe held the arrays in memory.
+
+For OSC 4705 the index identified 5,898 surviving ways with a live
+node edit, in agreement with the existing full `stale_way_blobs` scan.
+Direct way edits required 4,683 frames. Another 613 needed a dependency
+check, including tag-only node changes. This leaves 3,400 of the 4,013
+refresh-only candidates whose reads and inflates a validated index
+could avoid. Those frames carry 1,767,568,773 compressed bytes. The
+bytes would still be copied to output. Of the surviving ways that
+referenced an edited node, 4,875 actually needed new coordinates.
+
+The probe replayed way lists in feed order. Each query hid base lists
+replaced or deleted earlier and searched the current lists from the
+overlay as well. Queries exclude ways modified or deleted by that same
+OSC. The physical frame estimate applies to 4705 only because later
+production outputs can move or recut frames. The query and update times
+exclude OSC parsing and index persistence.
+
+| OSC | Surviving ways referencing live edited nodes | Query | Way overlay update |
+|---|---:|---:|---:|
+| 4705 | 5,898 | 24.5 ms | 2.3 ms |
+| 4706 | 6,438 | 24.0 ms | 2.3 ms |
+| 4707 | 5,484 | 23.6 ms | 1.9 ms |
+| 4708 | 6,221 | 22.2 ms | 2.9 ms |
+| 4709 | 6,034 | 28.9 ms | 1.8 ms |
+| 4710 | 6,423 | 27.6 ms | 2.0 ms |
+| 4711 | 5,365 | 28.2 ms | 2.6 ms |
+| 4712 | 6,684 | 39.2 ms | 5.3 ms |
+
+Defer a production index. Amortizing this build, queries and overlay
+maintenance across eight feeds requires about 470 ms saved per apply
+before paying for persistence, physical remapping and publication.
+The avoided frame count establishes selectivity. The existing counter
+prices only the in-blob search, so these runs do not establish an end-to-end
+payback. First price skip-only reads and inflates on the same input and
+measure a compact postings form with stable way identities. The temporary
+mode was removed.
 
 ### Sparse location requests and OSC-way lookups (bygg, 2026-11-29, against `fa8e3c81`)
 

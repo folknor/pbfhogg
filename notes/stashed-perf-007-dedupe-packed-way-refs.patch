@@ -1,0 +1,262 @@
+diff --git a/crates/lib/src/commands/blob_merge/sweep.rs b/crates/lib/src/commands/blob_merge/sweep.rs
+index 491cb30f..acc0c613 100644
+--- a/crates/lib/src/commands/blob_merge/sweep.rs
++++ b/crates/lib/src/commands/blob_merge/sweep.rs
+@@ -579,8 +579,15 @@ impl<'s> Output<'s> {
+                 Element::Way(w) => {
+                     crate::commands::ensure_way_capacity_local(&mut self.bb, &mut self.filled)?;
+                     let meta = element_metadata(ElementKind::Way, w.id(), &w.info())?;
+-                    self.way.prepare(w, self.coords)?;
+-                    self.way.write(&mut self.bb, w.tags(), meta.as_ref());
++                    if self.coords == crate::owned::WayCoords::Drop
++                        && let Some(refs) = w.canonical_refs_data()
++                    {
++                        self.bb
++                            .add_way_partial_with_packed_refs(w, refs, meta.as_ref());
++                    } else {
++                        self.way.prepare(w, self.coords)?;
++                        self.way.write(&mut self.bb, w.tags(), meta.as_ref());
++                    }
+                 }
+                 Element::Relation(r) => self.encode_held_relation(r)?,
+             },
+@@ -1304,6 +1311,64 @@ impl Sweep<'_, '_> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn unlocated_sweep_writes_the_same_bytes_for_both_ref_spellings() {
++        use crate::read::wire_fixtures::{Group, block, field_bytes, field_varint};
++
++        let mut ways = Vec::new();
++        for (id, refs) in [(1, &[2, 0][..]), (2, &[0x82, 0, 0][..])] {
++            let mut way = Vec::new();
++            field_varint(&mut way, 1, id);
++            field_bytes(&mut way, 2, &[2]);
++            field_bytes(&mut way, 3, &[1]);
++            field_bytes(&mut way, 4, &[8, 3]);
++            field_bytes(&mut way, 8, refs);
++            field_bytes(&mut way, 9, &[2, 0]);
++            field_bytes(&mut way, 10, &[0, 0]);
++            ways.push(way);
++        }
++        let bytes = block(
++            &["", "primary", "highway"],
++            &[Group {
++                ways,
++                ..Group::default()
++            }],
++        );
++        let input = PrimitiveBlock::from_vec(bytes).expect("decode");
++        let mut cursor = Cursor::open(input, ElementKind::Way, None, false, (0, 0)).expect("open");
++        let metrics = WriterMetrics::new();
++        let mut out = Output::new(false, &Compression::None, &metrics);
++        for canonical in [true, false] {
++            let head = cursor.head.take().expect("way");
++            let Item::Held(Held {
++                elem: Element::Way(w),
++                ..
++            }) = &head
++            else {
++                panic!("expected a borrowed way");
++            };
++            assert_eq!(w.canonical_refs_data().is_some(), canonical);
++            out.encode(&head).expect("encode");
++            cursor.advance().expect("advance");
++        }
++        let mut expected = BlockBuilder::new();
++        let metadata = crate::block_builder::PartialMetadata {
++            version: Some(3),
++            ..Default::default()
++        };
++        for id in [1, 2] {
++            expected.add_way_partial(id, [("highway", "primary")], &[1, 1], Some(&metadata));
++        }
++        let actual = out.bb.take_owned().expect("take").expect("output block");
++        let expected = expected
++            .take_owned()
++            .expect("take")
++            .expect("expected block");
++        assert_eq!(actual.bytes, expected.bytes);
++        assert_eq!(actual.index.count, 2);
++        assert_eq!(actual.tagdata, expected.tagdata);
++    }
++
+     /// A node block holding `ids` in the given order, without metadata.
+     fn node_block(ids: &[i64]) -> PrimitiveBlock {
+         let mut bb = BlockBuilder::new();
+diff --git a/crates/lib/src/read/elements.rs b/crates/lib/src/read/elements.rs
+index 3fab215c..db5f31a1 100644
+--- a/crates/lib/src/read/elements.rs
++++ b/crates/lib/src/read/elements.rs
+@@ -371,6 +371,13 @@ impl<'a> Way<'a> {
+         self.way.refs_data
+     }
+ 
++    /// The block has validated the array. A terminal zero after a
++    /// continuation byte is the only valid nonminimal varint spelling.
++    pub(crate) fn canonical_refs_data(&self) -> Option<&[u8]> {
++        let refs = self.refs_data();
++        (!refs.windows(2).any(|pair| pair[0] >= 0x80 && pair[1] == 0)).then_some(refs)
++    }
++
+     /// Raw Info submessage bytes (if present).
+     pub(crate) fn info_data(&self) -> Option<&[u8]> {
+         self.way.info_data
+diff --git a/crates/lib/src/write/block_builder.rs b/crates/lib/src/write/block_builder.rs
+index 8d6da0ca..f5a70e36 100644
+--- a/crates/lib/src/write/block_builder.rs
++++ b/crates/lib/src/write/block_builder.rs
+@@ -51,7 +51,7 @@ use protohoggr::{
+ };
+ 
+ use super::encode::{
+-    KeySet, collect_checked_keys, encode_relation, encode_relation_prefix,
++    KeySet, WayRefs, collect_checked_keys, encode_relation, encode_relation_prefix,
+     encode_relation_raw_bytes, encode_way, encode_way_raw_bytes,
+     encode_way_raw_bytes_with_locations, encode_way_with_locations,
+ };
+@@ -1337,36 +1337,37 @@ impl BlockBuilder {
+         refs: &[i64],
+         metadata: Option<&Metadata<'_>>,
+     ) {
+-        if !self.can_add_way() {
+-            self.refuse(BlockType::Ways, id);
+-            return;
+-        }
+-        self.block_type = Some(BlockType::Ways);
+-        encode_way(
+-            &mut self.string_table,
+-            &mut self.group_buf,
+-            &mut self.elem_scratch,
+-            &mut self.packed_scratch,
+-            &mut self.packed_vals_scratch,
+-            &mut self.info_scratch,
+-            &mut self.tag_key_indices,
+-            id,
+-            tags,
+-            refs,
+-            metadata,
+-        );
+-        self.track_id(id);
+-        self.count += 1;
++        self.add_way_refs(id, tags, WayRefs::Ids(refs), metadata);
+     }
+ 
+     /// Add an element while preserving each metadata field's presence.
+-    #[allow(clippy::too_many_arguments)]
+     pub fn add_way_partial<'t>(
+         &mut self,
+         id: i64,
+         tags: impl IntoIterator<Item = (&'t str, &'t str)>,
+         refs: &[i64],
+         metadata: Option<&PartialMetadata<'_>>,
++    ) {
++        self.add_way_refs(id, tags, WayRefs::Ids(refs), metadata);
++    }
++
++    /// Add a way with its validated canonical refs and rebuild its strings
++    /// and metadata in the destination block's dictionary.
++    pub(crate) fn add_way_partial_with_packed_refs(
++        &mut self,
++        way: &crate::Way<'_>,
++        refs: &[u8],
++        metadata: Option<&PartialMetadata<'_>>,
++    ) {
++        self.add_way_refs(way.id(), way.tags(), WayRefs::Packed(refs), metadata);
++    }
++
++    fn add_way_refs<'t, M: super::encode::EncodeMetadata>(
++        &mut self,
++        id: i64,
++        tags: impl IntoIterator<Item = (&'t str, &'t str)>,
++        refs: WayRefs<'_>,
++        metadata: Option<&M>,
+     ) {
+         if !self.can_add_way() {
+             self.refuse(BlockType::Ways, id);
+diff --git a/crates/lib/src/write/encode.rs b/crates/lib/src/write/encode.rs
+index 14cdb2ed..8242d24b 100644
+--- a/crates/lib/src/write/encode.rs
++++ b/crates/lib/src/write/encode.rs
+@@ -244,6 +244,12 @@ pub(super) fn encode_tags<'t>(
+     }
+ }
+ 
++#[derive(Clone, Copy)]
++pub(super) enum WayRefs<'a> {
++    Ids(&'a [i64]),
++    Packed(&'a [u8]),
++}
++
+ /// Encode a Way and append it as `PrimitiveGroup.ways` (field 3) to `group_buf`.
+ #[allow(clippy::too_many_arguments)]
+ pub(super) fn encode_way<'t, M: EncodeMetadata>(
+@@ -256,7 +262,7 @@ pub(super) fn encode_way<'t, M: EncodeMetadata>(
+     tag_key_indices: &mut KeySet,
+     id: i64,
+     tags: impl IntoIterator<Item = (&'t str, &'t str)>,
+-    refs: &[i64],
++    refs: WayRefs<'_>,
+     metadata: Option<&M>,
+ ) {
+     elem.clear();
+@@ -281,17 +287,21 @@ pub(super) fn encode_way<'t, M: EncodeMetadata>(
+     }
+ 
+     // Field 8: refs (packed sint64, delta-encoded)
+-    if !refs.is_empty() {
+-        packed_keys.clear();
+-        let mut last_ref: i64 = 0;
+-        for &r in refs {
+-            // PBF sint64 deltas are modular; keep signed-boundary inputs
+-            // consistent between debug and release builds.
+-            encode_varint(packed_keys, zigzag_encode_64(r.wrapping_sub(last_ref)));
+-            last_ref = r;
++    let refs_data = match refs {
++        WayRefs::Ids(refs) => {
++            packed_keys.clear();
++            let mut last_ref: i64 = 0;
++            for &r in refs {
++                // PBF sint64 deltas are modular; keep signed-boundary inputs
++                // consistent between debug and release builds.
++                encode_varint(packed_keys, zigzag_encode_64(r.wrapping_sub(last_ref)));
++                last_ref = r;
++            }
++            packed_keys.as_slice()
+         }
+-        encode_bytes_field(elem, 8, packed_keys);
+-    }
++        WayRefs::Packed(data) => data,
++    };
++    encode_bytes_field(elem, 8, refs_data);
+ 
+     // Wrap as PrimitiveGroup field 3 (Way submessage)
+     encode_bytes_field_always(group_buf, 3, elem);
+@@ -580,7 +590,7 @@ pub(super) fn collect_checked_keys(
+ #[cfg(test)]
+ #[allow(clippy::unwrap_used)]
+ mod tests {
+-    use super::{encode_relation, encode_way, encode_way_with_locations, varint_len};
++    use super::{WayRefs, encode_relation, encode_way, encode_way_with_locations, varint_len};
+ 
+     /// `varint_len` counts what `encode_varint` writes, at zero, at every
+     /// width transition and at the largest value.
+@@ -630,7 +640,7 @@ mod tests {
+             &mut tag_key_indices,
+             1,
+             [],
+-            &[i64::MIN, i64::MAX],
++            WayRefs::Ids(&[i64::MIN, i64::MAX]),
+             None::<&super::Metadata<'_>>,
+         );
+ 
+@@ -747,7 +757,7 @@ mod tests {
+             &mut keys,
+             0,
+             [],
+-            &[],
++            WayRefs::Ids(&[]),
+             none,
+         );
+         assert_eq!(group, way, "encode_way");

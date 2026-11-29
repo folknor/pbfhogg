@@ -124,6 +124,60 @@ atomic OR per run of IDs sharing a word. Planet `ref-integrity`,
 `7f0363ce`; `6808a7c1` 26.6 s `a54f2b63`, 26.6 s `a5221b5d`. About 3 %, at
 the noise floor: the replay was not what bounds the check.
 
+## Direct index check transfer size (bygg, 2026-11-29, `29ff24a1`)
+
+```sh
+brokkr bench --iterations 1 --hotpath index-integrity --dataset germany --variant indexed --direct-io yes
+brokkr results 5459fc65
+brokkr sidecar 5459fc65 --human
+brokkr sidecar 5459fc65 --stalls --human
+```
+
+Run `5459fc65` took 1.667 s. The `CHECK_INDEX` span was 1.663 s at
+13.0 busy cores. `Frames::next_raw` used 1.61 s on the reader thread.
+Workers spent 28.91 summed seconds waiting for jobs or the job lock,
+against 5 ms for the ordered result head. The 62,461 data blobs used
+13.29 worker-seconds of inflation. The run used the artifact of the
+clean `29ff24a1` profile even though the results row was dirty from a
+notes patch.
+
+A header census measured 4,745,928,916 blob body bytes and 2,810,764
+prefix and header bytes across 62,462 frames including the file header.
+The current direct path copies the whole 4,748,739,680-byte stream out
+of aligned scratch. Earlier temporary timers on the same dataset split
+synchronous read service and the copy.
+[Direct read and copy measurements](read-pipeline.md#direct-frame-allocation-and-header-copy-bygg-2026-11-29-884f0680).
+
+### 1 MiB direct index transfers declined
+
+```sh
+brokkr bench --iterations 1 --commit HEAD index-integrity --dataset germany --variant indexed --direct-io yes
+brokkr bench --iterations 1 index-integrity --dataset germany --variant indexed --direct-io yes
+```
+
+Two interleaved pairs on bygg at `29ff24a1`. A reads 256 KiB at a time.
+B uses 1 MiB for index integrity in the uncommitted tree at that revision.
+
+| Order | Arm | Run | Wall | Busy cores in `CHECK_INDEX` | Peak anon in `CHECK_INDEX` | Summed job wait plus lock wait |
+|---|---|---|---:|---:|---:|---:|
+| 1 | A | `e6012fce` | 1.656 s | 12.9 | 39,144 KiB | 28.671 s |
+| 2 | B | `6cd7ef75` | 2.630 s | 8.2 | 80,508 KiB | 57.686 s |
+| 3 | A | `a25289f6` | 1.643 s | 13.2 | 40,336 KiB | 28.375 s |
+| 4 | B | `6298ed29` | 2.651 s | 8.1 | 48,032 KiB | 58.319 s |
+
+Wall rose 58.8% and 61.4%. The whole difference falls in the index
+span. Its busy core-seconds stayed near 21-22, and the ordered result
+wait stayed under 6 ms. A larger synchronous transfer made the stream
+slower to feed on this input. The sidecar does not identify the kernel
+or device cause. This closes the larger-transfer trial while leaving
+the multiple-outstanding-read and copy budgets open.
+
+`brokkr check` passed all seven sweeps with a new split-refill and
+partial-tail test. The direct and buffered Denmark JSON reports were
+byte-identical and passed all 7,396 indexed blobs. The Denmark repack
+verifier with `--direct-io` passed against the candidate snapshot
+(`1795944618-78-1ccfa3775568aa92`). The trial was restored.
+
 ## check --index stops computing what it discards (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Intra-blob sortedness is no longer tracked and coordinate extents only

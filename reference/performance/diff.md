@@ -157,6 +157,37 @@ was about 71 MB on B. The node phase now hits the serial merge limit.
 `brokkr check` passed. The Denmark verifier's `diff` check passed
 with both `--format text` and `--format osc`.
 
+#### Unindexed OSC node merge at HEAD (bygg, 2026-11-29, `29ff24a1`)
+
+```sh
+brokkr bench --iterations 1 --hotpath diff-pair --dataset germany --from base --to 20260420 --variant raw --to-variant raw --format osc --stop DERIVECHANGES_PHASE_NODE
+```
+
+Cell `88b2be10` stopped without publishing output. The node span took
+49.930 s at 1.4 busy cores. It sampled 5,151,744 KiB in disk reads and
+42,212 KiB peak anonymous memory. The profile recorded 107,732 blob
+decompressions taking 12.45 worker-seconds and 2.92 worker-seconds of
+block validation. The 49.930 s node span is consistent with the earlier
+50.6 s pass. The shared worker counters reported dispatches, so the
+profile's decompression counts identify the actual calls.
+
+An offline frame census hash-filtered complete `OSMData` `Blob` bodies
+of those exact files by length and BLAKE2b-128, with an exact byte compare
+for any hit. It read 62,461 old bodies (4,705,523,683 bytes) and 62,880
+new bodies (4,742,233,509 bytes) in 13.386 s. There were zero exact
+matches anywhere across the two files. The census says nothing about
+equal decoded elements or payloads. Close compressed-body elision on
+this independent snapshot pair. The existing indexed applied-diff
+shortcut has a different workload.
+
+Defer real-range comparison units. Start with a bounded node-only raw
+range planner. After validation, find a common boundary across both
+streams beyond every held occurrence of that ID, with admission charged
+to the retained decoded bytes. Produce ordered OSC fragments and keep
+each serializer's comparison verdict. A production trial needs a plan
+for ordered refusals and duplicate histories before it can replace the
+serial stream.
+
 ### Borrowed comparison views for indexed diff and derive (bygg, `b4e65632`)
 
 Indexed diff and derive compare views borrowed from validated block bytes.

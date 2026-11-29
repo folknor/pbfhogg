@@ -64,6 +64,33 @@ decode.
 
 Kind: high-conviction architectural rewrite.
 
+Indexed Germany at `29ff24a1` on bygg (`5459fc65`) still spent 1.61 s
+of 1.667 s in the frame reader. Workers waited about 28.91 thread-seconds
+for input and the job lock. The direct path copies 4,745,928,916 blob
+body bytes plus 2,810,764 prefix and header bytes into owned frames.
+[HEAD measurement](../reference/performance/check.md#direct-index-check-transfer-size-bygg-2026-11-29-29ff24a1).
+
+A 1 MiB direct transfer trial limited to `check --index` was slower
+than 256 KiB in both indexed Germany pairs at `29ff24a1` on bygg.
+Its job and job-lock waits nearly doubled. The direct-refill test,
+`brokkr check`, Denmark report comparison and repack verifier passed.
+The code was restored. [Matched cells](../reference/performance/check.md#1-mib-direct-index-transfers-declined),
+[saved trial](stashed-perf-001-wide-direct-index-transfers.patch).
+
+Defer multiple in-flight leased extents. Start under index integrity
+with regular files, using a small ordered queue of aligned positional
+reads on the same pinned input. Keep the allocation leased until the
+last frame or raw block releases it. Copy a frame that straddles two
+extents in the first slice. A read error stays at its logical frontier,
+and cancellation joins the read workers before releasing the last
+buffers. Test split frames, partial and interrupted transfers, late
+truncation and raw-block leases. Track issue wait, copy bytes and peak
+retained extent bytes in the indexed Germany direct check. Run
+`brokkr check` and compare direct and buffered index reports on indexed
+Denmark. This first leased route touches the reader, frame walker and
+worker admission together. See the
+[technical implementation specification](../reference/technical-implementation-spec.md).
+
 ## PERF-003 - Source ranges are not a first-class output representation
 
 Reported by: output, framing, copy, altw-sparse, altw-external, apply-core,
@@ -79,8 +106,13 @@ External ALTW reads unchanged frames on the ordered consumer. Sparse ALTW
 can read interleaved kept node frames again on unsorted input. On sorted
 input the node pass forwards the original frame from the coordinate scan.
 A coalesced range is one operation on a parallel-writer worker. For
-apply-changes, splitting remains open for sparse updates that leave a long
-untouched run and have a measured copy skew on the critical path. The io_uring
+apply-changes, the indexed Denmark one-way fixture copied 768 MB in four
+jobs at `29ff24a1` on bygg. Capping positional ranges at 32 MiB made 25 jobs
+and cut the flush span, but total wall fell 40.8% and rose 13.7% across
+the pairs. Summed pool write time rose 3.3x to 4.3x. The cap is saved in
+`stashed-perf-003-apply-copy-extents.patch`.
+[Sparse apply measurements](../reference/performance/apply-changes.md#sparse-apply-copy-extents-bygg-2026-11-29-against-29ff24a1).
+The io_uring
 `CopyRange` (`UringSink::copy_range`) reads into userspace on its single
 writer thread although `supports_copy_range()` includes io_uring.
 
@@ -159,6 +191,26 @@ windows behind slow consumers.
 
 Kind: high-conviction architecture (dense scans); conditional for sparse; lower
 conviction for the persisted directory on one-off runs.
+
+At `29ff24a1` on bygg, indexed Germany time-snapshot rediscovered the
+cold bound (`9d8c455e`, 1.268 s of 6.314 s) and the small warm sum
+(`bce0be27`, 33 ms of 5.131 s). Each cell scheduled 62,461 blobs in one
+walk. Work after discovery inside the snapshot span took 4.495 s for
+both. [Current measurements](../reference/performance/time-filter.md#discovery-split-at-29ff24a1-bygg-2026-11-29).
+
+Defer the executing catalog. For indexed time-snapshot, open a producer
+over the pinned source and append compact descriptors as framing is
+checked. Let the existing ordered workers consume a bounded window
+before the catalog reaches EOF. Use staged output so a late truncation
+or partial-index refusal cannot publish any prefix. Retain observed
+payload facts separately from header claims. Use the indexed Germany
+`time-snapshot` bench with file-specific cold eviction between cells
+and a warm control, plus indexed Denmark verification of time-filter.
+The first incremental route needs scheduler and error-order changes.
+Price an exact-file persistent directory only after this route or a
+repeated cold user workload pays. The measured warm scan alone cannot
+cover the persistence machinery. See the
+[technical implementation specification](../reference/technical-implementation-spec.md).
 
 ## PERF-006 - Validation, then a second walk to decode what was validated
 
@@ -265,13 +317,20 @@ on the measured workloads.
 For cat dedupe, the Denmark connected-overlap run `1304aa6c` at `7476cd59`
 on bygg was serial for 19.277 s. With node range merge, `f7f9fb3a` and
 `49df7808` spent about 6.7 s after that range merge, including the way and
-relation sweeps and scratch teardown. This still leaves an ordinary-element
-opportunity. The total cannot isolate SID translation, wire-field copying
-or reconstruction. Defer the rewrite. First profile the way sweep on this
-pair and separate the cost of building output dictionaries from refs and
-metadata reconstruction and compression. Try one source-keyed lazy SID
-map per output block only if that split clears the wall gate. Preserve
-loser validation, inline locations and output SID order. [Dedupe record](../reference/performance/cat.md#bounded-node-range-dedupe-same-host-and-baseline).
+relation sweeps and scratch teardown. The profile at `29ff24a1` on bygg
+(`1a505c6c`) separated 175 ms of destination interning from roughly 308 ms
+preparing refs and 136 ms reconstructing metadata in the 6.665 s way
+sweep. Interning alone accounts for 2.1% of wall, before the replacement
+map would pay for lookups. Close a dictionary-only trial on this pair.
+Any broader translation needs a use that removes more work together and
+preserves loser validation, inline locations and destination SID order.
+[Dedupe reconstruction profile](../reference/performance/cat.md#ordinary-way-reconstruction-after-node-range-dedupe-bygg-2026-11-29-29ff24a1).
+
+The same pair's packed way ref trial reused canonical source bytes in
+the unlocated sweep. It shortened the post-node phase by 166-188 ms and
+whole-command wall by 0.8% and 0.5%. Checks and both Denmark verifiers
+passed. The source is restored and the candidate is saved in
+`stashed-perf-007-dedupe-packed-way-refs.patch`.
 
 Precedents already in the tree: raw accessors on ways and relations
 (`elements.rs`), apply-changes raw surviving-base writers, ALTW `reframe.rs`,
@@ -345,6 +404,15 @@ and size-cut refusal order in a trial.
 [External ALTW measurements](../reference/performance/add-locations-to-ways.md#encode-to-writer-handoff-bygg-2026-11-29-d9961909).
 [Renumber measurements](../reference/performance/renumber.md#ordered-rewrite-and-writer-admission-bygg-2026-11-29-d9961909).
 
+Indexed Denmark at `29ff24a1` on bygg (`e7f40107`) spent 88 ms submitting
+node output and 18 ms submitting way output. The node-only trial framed
+ordinary blocks on the rewrite workers and kept the ordered size-cut
+fallback. It shortened the node pass by 21-25 ms. Command wall moved in
+opposite directions, following writer flush. Peak anonymous memory and
+the writer's reorder capacity grew in both pairs. The source is restored
+and the trial is saved in `stashed-perf-009-renumber-pass1-worker-framing.patch`.
+[Runs and verification](../reference/performance/renumber.md#node-worker-framing-bygg-2026-11-29-against-29ff24a1).
+
 The saved indexed sparse ALTW trial on `d9961909` reduced writer reorder
 capacity from 94.40 MB to 2.69 MB in warm Germany, with wall within noise.
 [Saved trial](stashed-perf-009-sparse-altw-worker-framing.patch).
@@ -400,6 +468,14 @@ deadlock; teardown semantics.
 
 Kind: high conviction in architecture; workload-dependent gain; full
 execution-engine rewrite.
+
+First shared-executor slice: use one phase with measured oversubscription
+and a paid worker handoff before moving another command. Account for ready
+CPU jobs separately from the caller, reader and writer threads. Test a
+single-thread caller executor, cancellation while credits are exhausted and
+ordered refusal. The Denmark renumber trial moved codec work between pools
+and lowered node-pass time, with mixed command walls and a higher memory
+peak. It does not establish a payoff for a common executor.
 
 ## PERF-011 - Task-count backpressure instead of memory-aware admission
 
@@ -462,6 +538,13 @@ Measure registered-buffer packing and range reads separately for
 io_uring. Shared ready work sized by destination bytes can also split
 giant ranges (PERF-003).
 
+First slice for the remaining segment design: retain one encoded body
+allocation through framing and positional output for ordinary repack.
+Price removed copies and output fragments on the uncompressed Germany
+arm before adding a shared recipe type. For io_uring, separately time
+source-range reads and registered-buffer packing on a range-heavy input
+before scheduling either away from the writer.
+
 The local queue scan trial for indexed Germany daily apply shortened
 handoff by 69 and 121 ms, with warm wall changes of 3.2% faster and
 1.7% slower. Saved as `notes/stashed-perf-012-parallel-writer-queue-scan.patch`.
@@ -484,6 +567,15 @@ assembly or deciding partial-node size without materializing both forms.
 Iterator or column inputs for way refs and relation members also need a
 profile showing material work. Builders using `lend_encoded` already
 expose the encoded buffer directly to compression.
+
+Indexed Germany shrink repack at `29ff24a1` on bygg (`5bc1a883`) called
+neither optional-node encoder or resolver across 499.7 million elements.
+Keep the existing size choice pending a workload with materially more
+partial metadata. For direct ordinary assembly, first separate wrapper
+assembly and buffer copies from actual ref and member coding. The prior
+ordinary ref budget was below 3% in parallel repack, and the serial
+Denmark trial also stayed below 1% of wall.
+[Encoder measurements](../reference/performance/write-pipeline.md#partial-node-sizing-in-shrink-repack-bygg-2026-11-29-29ff24a1).
 
 ## PERF-014 - Repack grow string interning
 
@@ -664,6 +756,16 @@ bounded writer handoff. Compare byte-for-byte output on the selective
 bench before pricing the fused route. External ALTW and any new output
 format can follow a measured improvement on that slice.
 
+The same Copenhagen selection at HEAD on bygg (`29ff24a1`, `c4b50dfc`)
+spent 839 ms in sparse ALTW and 165 ms in export. It staged 523 MB to
+produce 23.8 MB. The ALTW framing work was 17.23 worker-seconds, and
+the export reread reinflated and revalidated 828 way blobs. Keep this as
+the byte-identity witness for the first resolved-geometry sink. On this
+slice the adapter needs all-way missing-ref validation even for ways the
+export selection discards. Plan bounded ordered batches with the existing
+geometry and property formatter before adding a new format.
+[Selective profile](../reference/performance/export.md#selective-denmark-profile-at-head-bygg-2026-11-29-29ff24a1).
+
 Kind: architectural direction.
 
 ## PERF-025 - Sparse-ID insertion owners
@@ -701,6 +803,16 @@ Compare against external's known per-stage caps and bounded tallies of
 the way workload. Preserve the unknown-budget fallback. A resident plus
 spill join remains conditional on inputs that miss both existing
 envelopes and enough resident partitions to reduce scratch I/O.
+
+At `29ff24a1` on bygg, the same default indexed Germany workload routed
+external, referenced sparse and all-node sparse at modeled 7.4, 7.6 and
+13.2 GB. The referenced route used 406 chunks, with 1.809 GB of ranked set
+capacity and a 3.319 GB coordinate mmap. The fixed resources drive routing
+only. No shared regime failure was observed. The first hybrid slice needs
+a real bounded input where both routes are costly, then one class of
+resident ID buckets selected from measured retained bytes and spill I/O.
+Keep existing unknown-budget fallback and the external route's slot order.
+[Fixed-resource runs](../reference/performance/add-locations-to-ways.md#fixed-resource-route-boundary-on-germany-bygg-2026-11-29-29ff24a1).
 
 ## PERF-030 - External ALTW request deduplication and fragment formats
 
@@ -905,6 +1017,30 @@ range intersection admits negative requests outside the blob. Preserve
 the signed-range fix in the prototype during any revival.
 See the [apply-changes performance record](../reference/performance/apply-changes.md).
 
+Reverse dependency first slice measured at `29ff24a1` on bygg. Germany
+`b75e6cf7` searched 4,013 refresh candidates in 3.488 worker-seconds
+before frame read and inflate costs. The exact prototype priced 3,400
+avoidable frame decodes for OSC 4705, matching the existing full-scan
+diagnostic. Across 4705-4712, the in-memory build took 3.522 s and used
+4.83 GB of logical arrays. Queries took 22-39 ms and way-list updates
+1.8-5.3 ms. That is a 470 ms per-apply payback floor over the eight feeds
+before persistence or physical remapping. [Measurements](../reference/performance/apply-changes.md#reverse-way-dependency-index-budget-bygg-2026-11-29-29ff24a1),
+[read-only probe](stashed-perf-034-reverse-way-index-probe.patch).
+
+Defer production routing. Price reads and inflates of the 3,400 proven
+skip candidates separately in a Germany located daily apply. If that
+wall budget can cover the build and updates, replace packed pairs with
+delta-coded postings to stable way IDs. Bind the directory and its
+validation proof to the exact base file. For each OSC, update only the
+edited way lists and bind its new frame directory at publication. Fall
+back to the full scan when the base or validation proof differs. Test
+way edits, deletes, split frames and failed publication, then run
+`brokkr check` and the indexed Denmark located apply verifier. Use the
+Germany command in the performance record without `--hotpath` for
+the wall pairs and include build and maintenance in the chain total.
+See the [technical implementation specification](../reference/technical-implementation-spec.md)
+for the full plan contract.
+
 ## PERF-041 - Indexed OSC output replays dense rows across gaps between emissions
 
 Reported by: decode, osc, merge.
@@ -1003,6 +1139,16 @@ coordinate file per candidate, geometry in source way order; segments examined
 through several cells; fine and coarse indexes duplicate references; search
 walks empty grid cells.
 
+On bygg at `29ff24a1`, warm indexed Germany (`dadd7619`) spent 53% of
+query time in level searches. In `52c7cd8c`, repeat street projections
+were 4.6% of occurrences and cost an inclusive 56.6 ms over 400,000
+queries, about 1% of query time before a dedupe lookup. Close that local
+trial. The remaining layout slice needs a reused index and a cold-query
+mode. First price mmap misses for one class and compare exact ranked
+answers with the existing walk. Preserve raw occurrence order, tie keys
+and error positions when evaluating any page-local representation.
+[Query measurements](../reference/performance/geocode.md#query-walks-and-the-way-store-bygg-2026-11-29-29ff24a1).
+
 Redesign: one bulk-loaded page-packed hierarchy over address points and
 original street and interpolation segments, leaves holding coordinates, internal
 nodes with conservative bounds and class presence, best-first search with
@@ -1027,6 +1173,16 @@ Mechanism: the indexed build reads relations, ways (writing a compact store),
 nodes, then resolves ways from scratch; about one full payload decode plus a
 separate whole-file digest read; unindexed classification adds decoding. The
 rank-indexed join resembles sparse ALTW.
+
+At `29ff24a1` on bygg, indexed Germany through Pass 2b (`c53fa5bb`)
+spent 712 ms in Pass 1.5 writing a 923 MB way store and 462 ms in
+Pass 2b with zero sampled device reads. Address nodes and the
+117,292,492-reference coordinate table still have to be built. First
+join slice needs a budgeted resolved-street producer with ordered handoff,
+spilling outside its byte allowance and using today's store for the other
+geometry classes. Price removed bytes before adopting new classes. Keep
+exact coordinate conflicts, missing-node refusal or omission as appropriate
+and interpolation completeness. [Measured stop](../reference/performance/geocode.md#query-walks-and-the-way-store-bygg-2026-11-29-29ff24a1).
 
 Redesign: consume resolved way batches and produce spatial fragments
 immediately; for bounded memory adapt the external ID-bucket join and slot
@@ -1130,6 +1286,28 @@ What remains:
   material headroom pressure after that change. [Measurements](../reference/performance/verifier.md#extract-decoding-lifetimes-and-policies-bygg-2026-11-28-against-b866c948).
 
 Redesigns (as filed, for the residue):
+
+On bygg at `29ff24a1`, indexed Denmark fresh degrade
+`1795947661-78-d1b579bc46a3d8bf` spent 27.9 s in six osmium decodes. The
+fresh summary already avoids the merge for the unchanged strip case.
+First streaming slice: start with that output only. Add a bounded stdout
+drain under the one-leader supervisor, accumulating a provisional strict
+summary. Join the drain and settle descendants before accepting the exit,
+revalidate file stamps and decoder identity, then publish on equality.
+Replay into the existing file-backed listing on mismatch with the same
+binding. Test stderr overflow, partial records, an early consumer error,
+signal cancellation and a descendant holding the stdout pipe open before
+exposing the adapter to launch groups. This changes process settlement and
+failure arbitration, so defer the production slice.
+
+The normal-cache run `1795947803-78-592854a9ded01dba` decoded only the
+shared input, at 4.5 s in 31.5 s. Its 5.86 GB expected OPL compressed to
+978 MB in 7.74 s and replayed to `/dev/null` in 2.70 s. The ideal price
+needs five hits even before cache work. First persistent slice needs a
+repeated workload with real listings, verified admission of one policy key
+under an independent budget and hash-checked replay without rebuilding a
+second raw artifact. Keep filename sensitivity and immutable publication.
+[Measurements](../reference/performance/verifier.md#cold-single-use-decode-and-persistent-opl-budget-bygg-2026-11-29-29ff24a1).
 
 - orchestration-opus: a run-wide, single-flight `Decodings` service keyed by
   osmium identity, policy and content. It streams `osmium cat -o -`, derives
@@ -1304,6 +1482,15 @@ decompression observations when comparing reader paths. The Germany OSC
 node phase remains bound by the merge at about 1.4 cores. [Germany
 measurements](../reference/performance/diff.md#parallel-decode-for-unindexed-diff-and-derive-bygg-2026-11-28-against-d5dd14b0).
 
+On bygg at `29ff24a1`, `88b2be10` stopped after the raw Germany OSC node
+phase at 49.930 s and 1.4 cores. A full compressed `OSMData` body census
+found no cross-file byte matches across 125,341 bodies. Close that shortcut
+for this pair. First comparison-unit slice: plan validated node ranges
+on the paired feed only, close a unit beyond the entire boundary ID
+cluster of both sources, charge retained decoded bytes and emit the ordered
+OSC fragments through the existing sink. Keep the serial refusal positions
+and independent serializer verdicts. [Phase split and census](../reference/performance/diff.md#unindexed-osc-node-merge-at-head-bygg-2026-11-29-29ff24a1).
+
 Redesigns:
 
 - Production side (other-codex): plan comparison work from actual payload
@@ -1327,6 +1514,17 @@ survivors again by action. Germany's eight-diff runs on bygg against
 `337f2de9` measured about 16 s in osmium cat, 11.3 s in listing construction
 with bulk spans, and 2.9 s in the models. See the
 [verifier performance record](../reference/performance/verifier.md#merge-changes-xml-scans-and-parity-bygg-2026-11-28-against-337f2de9).
+
+The fresh Germany HEAD run on bygg (`29ff24a1`,
+`1795948992-78-c589a8f44a152372`) passed in 54.1 s, including 16.2 s of
+osmium cat. It still refuses the same first replay regression and checks
+the permissive body listing independently. The earlier replay model's
+1.602 s is about 3% before replacement costs. Defer replay-only reuse.
+For the combined pipeline, start with one input decode. Join the strict
+XML claims and independent libosmium body records by signed identity and
+ordinal, with bounded batches. Require the same identities, exact presence,
+delete bodies and first error before reusing occurrence storage or moving
+to replay. [HEAD run](../reference/performance/verifier.md#eight-diff-verifier-at-head-bygg-2026-11-29-29ff24a1).
 
 Redesigns:
 

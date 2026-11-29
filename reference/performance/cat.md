@@ -98,6 +98,53 @@ osmium cat "$work/actual.osm.pbf" -f opl | sha256sum
 osmium cat "$work/oracle.osm.pbf" -f opl | sha256sum
 ```
 
+### Ordinary way reconstruction after node range dedupe (bygg, 2026-11-29, `29ff24a1`)
+
+The warm Denmark grow pair uses the command above. Its timer probe
+`1a505c6c` took 8.444 s and wrote the same 496,150,723 bytes. The probe
+ran with the node range change at HEAD. The ordinary way sweep took
+6.665 s and encoded 6,616,526 borrowed ways. No way cursor demotions
+changed that count. The probe sampled every 127th operation, subtracted
+one empty timer sample per measured call and scaled up. The timers
+below are approximate, especially for the brief interning calls.
+
+| Work | Sampled estimate | Inclusive of |
+|---|---:|---|
+| Rebuild each winner's partial metadata | 136 ms | Read, timestamp and user conversion |
+| Prepare way refs | 308 ms | Decode and append absolute refs to scratch |
+| Encode the prepared way | 663 ms | Tags, metadata, refs and protobuf wrappers |
+| Intern strings in the way sweep, 29.47 million calls | 175 ms | Destination dictionary lookup, insertion and growth |
+
+Interning is part of encoding. Its full estimated cost is 2.1% of
+command wall. A source-to-output SID map would still need lookups and
+initial translations. Keep the existing dictionary path for this pair.
+Ref preparation alone cost 3.6% of wall before the encoder re-packed the
+same deltas. This is a serial sweep. The earlier parallel clean-cat and
+shrink-repack profiles had a smaller ref-copy wall budget.
+[Parallel rewrite measurements](write-pipeline.md#packed-refs-and-member-columns-in-ordinary-rewrites-bygg-2026-11-29-d877f634).
+
+The trial skips decoding and re-packing refs for a borrowed way when the
+sweep drops inline locations and the validated source varints are already
+minimal. Nonminimal spellings still normalize to the same output bytes.
+The unit test covers both forms, repeated refs, tags, metadata and
+dropping embedded locations. `brokkr check` passed 18,328 tests across seven
+sweeps. Denmark cat-dedupe (`1795946515-78-66b3955f4086bb37`) and indexed
+unsorted sort (`1795946549-78-fea7e30c0487e672`) passed with artifact
+`9363badbf0d0aa7821f4ada7cac0393f`.
+
+| Arm | Run | Child wall | Post-node write loop | Flush |
+|---|---|---:|---:|---:|
+| A1, HEAD | `5526c440` | 8.254 s | 6.741 s | 103 ms |
+| B1, packed refs | `d61500a2` | 8.185 s | 6.575 s | 168 ms |
+| A2, HEAD | `db597276` | 8.219 s | 6.765 s | 21 ms |
+| B2, packed refs | `4453fda3` | 8.176 s | 6.577 s | 154 ms |
+
+Every cell spilled the same 4,181,726,588 bytes for the node range pass
+and removed 59,152,282 duplicates. The post-node write loop stayed at
+one busy core and shortened by 166-188 ms. Whole-command wall fell 0.8%
+and 0.5% and peak anonymous memory was comparable. Restore the existing
+encoder. The total savings from this one field fall below the gate.
+
 ## Whole-frame reuse across separate dedupe inputs (bygg, 2026-11-29, `c2ad5979`)
 
 ```sh

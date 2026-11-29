@@ -106,6 +106,28 @@ accounts for 17.4% in this cell. Hiding it needs bounded discovery and
 payload work to overlap while preserving input order and framing
 refusals. Keep the existing local schedule.
 
+### Discovery split at `29ff24a1` (bygg, 2026-11-29)
+
+The same indexed Germany benchmark ran cold after advising this file
+`POSIX_FADV_DONTNEED`, then warm with no intervening eviction. Both runs
+used the same built artifact as the clean `29ff24a1` apply profile. The
+results store marks them dirty due to a notes patch.
+
+| Run | Wall | `SCHEDULE_SCAN_LOOP` | Work after discovery inside `TIMEFILTER_SNAPSHOT` |
+|---|---:|---:|---:|
+| Cold `9d8c455e` | 6.314 s | 1.268 s | 4.495 s |
+| Warm `bce0be27` | 5.131 s | 33 ms | 4.495 s |
+
+Cold discovery sampled 2,228,992 KiB of device reads and opened 77
+prefetch episodes. Warm discovery reported zero misses and episodes.
+Both scheduled 62,461 data blobs in one walk. A persistent catalog
+has at most 33 ms of warm discovery to replace on this workload before
+paying its own validation and lookup costs. The cold discovery bound is
+still real. Defer overlapping it with payload work until a bounded
+producer can preserve the complete framing walk and ordered output
+refusals. The reader and writer also compete for device time during the
+overlap, so the 1.268 s is a ceiling rather than an expected saving.
+
 ## Projected selection with winner positions (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Selection reads only ID, version, timestamp and visibility from a

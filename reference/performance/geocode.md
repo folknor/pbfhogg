@@ -1,5 +1,42 @@
 # Geocode
 
+## Query walks and the way store (bygg, 2026-11-29, `29ff24a1`)
+
+```sh
+brokkr bench --iterations 1 --hotpath geocode-query --dataset germany --variant indexed --bbox 5.9,47.3,15.0,55.0 --queries 100000 --rounds 3
+brokkr bench --iterations 1 --hotpath geocode-build --dataset germany --variant indexed --stop GEOCODE_PASS2B
+```
+
+Query cell `dadd7619` took 6.548 s in the measured child with 957 ms
+index open, 1.402 s warm-up and 4.179 s of timed queries. The best round
+was 13.89 us per query. Across 400,000 lookups, `Reader::query` took
+5.57 s, including 2.97 s in the fine and coarse searches and 2.45 s in
+ranked admin lookup. There were no device reads or major faults during
+the timed rounds. The preceding index build took 5.411 s and is outside
+the measured query child.
+
+A repeat-candidate probe on the same query (`52c7cd8c`) tracked exact
+`(way_index, segment_index)` pairs within each level and kept doing the
+usual projection for every occurrence. Out of 25,006,360 street
+projections, 1,147,828 (4.6%) repeated within that level. The inclusive
+repeat timer measured 56.6 ms for record lookup, endpoint reads and
+distance calculation, about 1.0% of the uninstrumented 5.57 s query
+time. A real dedupe table also pays for every lookup. Keep the present
+ranked search and raw occurrence handling on this shape. The probes
+were removed. The two query runs do not test cold locality, since the
+bench builds the index before measuring and warms the query walk.
+
+Build cell `c53fa5bb` stopped after Pass 2b at 2.201 s without publishing
+an index. Pass 1.5 ran 712 ms and wrote a 923,226,260-byte compact way
+store. Pass 2a took 767 ms and built the coordinate table for 117,292,492
+referenced nodes. Pass 2b took 462 ms at 16.5 busy cores, with zero sampled
+device reads and a 2,790,264 KiB peak anonymous sample. Pass 2b resolves
+and emits geometry together. Its full wall is a ceiling on removing just
+the store read, and the 923 MB of scratch is a separate target. Keep the
+existing way-store path until a bounded producer and consumer for one
+geometry class avoids enough of that storage while still reading every
+address node and enforcing missing-node and conflict rules.
+
 ## Dense validation in Pass 2a (bygg, 2026-11-29, `bd508d77`)
 
 ```sh

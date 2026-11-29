@@ -1,0 +1,146 @@
+diff --git a/crates/lib/src/commands/blob_merge/sweep.rs b/crates/lib/src/commands/blob_merge/sweep.rs
+index 491cb30f..c2ae9195 100644
+--- a/crates/lib/src/commands/blob_merge/sweep.rs
++++ b/crates/lib/src/commands/blob_merge/sweep.rs
+@@ -474,6 +474,8 @@ struct Output<'s> {
+     /// The frame being packed, in pieces (reused, so it grows only when a frame needs more pieces than any before).
+     pieces: Vec<Vec<u8>>,
+     way: crate::owned::WayScratch,
++    way_calls: u64,
++    way_sample_ns: [u64; 4],
+     /// The sweep's [`Sweep::keep_locations`], as the way encoder's policy.
+     coords: crate::owned::WayCoords,
+     compression: &'s Compression,
+@@ -496,6 +498,8 @@ impl<'s> Output<'s> {
+             chunk_bytes: 0,
+             pieces: Vec::new(),
+             way: crate::owned::WayScratch::default(),
++            way_calls: 0,
++            way_sample_ns: [0; 4],
+             coords: if keep_locations {
+                 crate::owned::WayCoords::Keep
+             } else {
+@@ -578,9 +582,24 @@ impl<'s> Output<'s> {
+                 }
+                 Element::Way(w) => {
+                     crate::commands::ensure_way_capacity_local(&mut self.bb, &mut self.filled)?;
++                    let sample = self.way_calls % 127 == 0;
++                    self.way_calls += 1;
++                    let empty = sample.then(std::time::Instant::now);
++                    let overhead = empty.map_or(0, |t| t.elapsed().as_nanos() as u64);
++                    let t = sample.then(std::time::Instant::now);
+                     let meta = element_metadata(ElementKind::Way, w.id(), &w.info())?;
++                    let metadata = t.map_or(0, |t| t.elapsed().as_nanos() as u64);
++                    let t = sample.then(std::time::Instant::now);
+                     self.way.prepare(w, self.coords)?;
++                    let prepare = t.map_or(0, |t| t.elapsed().as_nanos() as u64);
++                    let t = sample.then(std::time::Instant::now);
+                     self.way.write(&mut self.bb, w.tags(), meta.as_ref());
++                    if let Some(t) = t {
++                        self.way_sample_ns[0] += overhead;
++                        self.way_sample_ns[1] += metadata;
++                        self.way_sample_ns[2] += prepare;
++                        self.way_sample_ns[3] += t.elapsed().as_nanos() as u64;
++                    }
+                 }
+                 Element::Relation(r) => self.encode_held_relation(r)?,
+             },
+@@ -824,6 +843,24 @@ impl Sweep<'_, '_> {
+     ///
+     /// [`SWEEP_CHECKPOINT_REMOVALS`]: crate::tunables::SWEEP_CHECKPOINT_REMOVALS
+     pub(super) fn run(&self, frame_buf: &mut FrameBuf) -> Result<RunCounts> {
++        let started = std::time::Instant::now();
++        let string_timing = &crate::write::string_table::SWEEP_STRING_TIMING;
++        if self.kind == ElementKind::Way {
++            string_timing.with(|state| state.set(Some((0, 0, 0))));
++        }
++        let result = self.run_inner(frame_buf);
++        if self.kind == ElementKind::Way {
++            if let Some((calls, elapsed, overhead)) = string_timing.with(|state| state.take()) {
++                self.cancel.counter("dedupe_probe_way_sweep_ns", started.elapsed().as_nanos() as u64);
++                self.cancel.counter("dedupe_probe_way_intern_calls", calls);
++                self.cancel.counter("dedupe_probe_way_intern_sample_ns", elapsed);
++                self.cancel.counter("dedupe_probe_way_timer_sample_ns", overhead);
++            }
++        }
++        result
++    }
++
++    fn run_inner(&self, frame_buf: &mut FrameBuf) -> Result<RunCounts> {
+         let mut shared = SharedBlocks::new();
+         let mut prepared = None;
+         let mut entries = self.entries;
+@@ -907,6 +944,12 @@ impl Sweep<'_, '_> {
+         let origin = out.origin;
+         out.ship(self.emitter, &|e| self.locate_origin(origin, e))?;
+         out.send(self.emitter)?;
++        if self.kind == ElementKind::Way {
++            self.cancel.counter("dedupe_probe_held_way_calls", out.way_calls);
++            for (name, value) in ["timer", "metadata", "prepare", "encode"].into_iter().zip(out.way_sample_ns) {
++                self.cancel.counter(&format!("dedupe_probe_way_{name}_ns"), value);
++            }
++        }
+         counts.pinned_high_water = merge.pinned_high_water;
+         counts.demoted = merge.demoted;
+         counts.chunks = out.chunks;
+diff --git a/crates/lib/src/write/mod.rs b/crates/lib/src/write/mod.rs
+index fb9a6c62..620ada51 100644
+--- a/crates/lib/src/write/mod.rs
++++ b/crates/lib/src/write/mod.rs
+@@ -38,7 +38,7 @@ pub(crate) mod parallel_gzip;
+ pub(crate) mod parallel_writer;
+ mod pipeline;
+ mod pool_failure;
+-mod string_table;
++pub(crate) mod string_table;
+ 
+ pub(crate) mod metrics;
+ 
+diff --git a/crates/lib/src/write/string_table.rs b/crates/lib/src/write/string_table.rs
+index 94d58709..ac7c99e2 100644
+--- a/crates/lib/src/write/string_table.rs
++++ b/crates/lib/src/write/string_table.rs
+@@ -11,6 +11,12 @@ use protohoggr::encode_bytes_field_always;
+ use crate::PrimitiveBlock;
+ use crate::read::wire_schema::{primitive_block, string_table};
+ 
++thread_local! {
++    pub(crate) static SWEEP_STRING_TIMING: std::cell::Cell<Option<(u64, u64, u64)>> = const {
++        std::cell::Cell::new(None)
++    };
++}
++
+ /// Block-local string table. Index 0 is always the empty string.
+ ///
+ /// ## Storage: one arena, no allocation per string
+@@ -100,6 +106,30 @@ impl StringTable {
+     /// it).
+     #[allow(clippy::cast_possible_truncation)]
+     pub(super) fn add(&mut self, s: &str) -> u32 {
++        let mut sample = None;
++        SWEEP_STRING_TIMING.with(|state| {
++            if let Some((calls, elapsed, overhead)) = state.get() {
++                state.set(Some((calls + 1, elapsed, overhead)));
++                if calls % 127 == 0 {
++                    let empty = std::time::Instant::now();
++                    let baseline = empty.elapsed().as_nanos() as u64;
++                    sample = Some((std::time::Instant::now(), baseline));
++                }
++            }
++        });
++        let sid = self.add_inner(s);
++        if let Some((start, baseline)) = sample {
++            let elapsed = start.elapsed().as_nanos() as u64;
++            SWEEP_STRING_TIMING.with(|state| {
++                if let Some((calls, total, overhead)) = state.get() {
++                    state.set(Some((calls, total + elapsed, overhead + baseline)));
++                }
++            });
++        }
++        sid
++    }
++
++    fn add_inner(&mut self, s: &str) -> u32 {
+         let key = s.as_bytes();
+         let h = hash(key);
+         let (bytes, slots) = (&self.bytes, &self.slots);

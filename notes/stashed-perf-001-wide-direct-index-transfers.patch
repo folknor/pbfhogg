@@ -1,0 +1,192 @@
+diff --git a/crates/lib/src/commands/check/index.rs b/crates/lib/src/commands/check/index.rs
+index ef6d1d02..f4f79b7e 100644
+--- a/crates/lib/src/commands/check/index.rs
++++ b/crates/lib/src/commands/check/index.rs
+@@ -598,7 +598,12 @@ fn check_index_inner(
+ ) -> Result<IndexReport> {
+     let path = input.path();
+     let mut frames = Frames::of_file_input(
+-        FileReader::open_in(input, opts.direct_io, &host.invocation)?,
++        FileReader::open_in_with_direct_capacity(
++            input,
++            opts.direct_io,
++            &host.invocation,
++            crate::tunables::CHECK_INDEX_DIRECT_READ_BYTES,
++        )?,
+         path,
+         host,
+     );
+diff --git a/crates/lib/src/direct_io.rs b/crates/lib/src/direct_io.rs
+index f4abb45d..2de419a4 100644
+--- a/crates/lib/src/direct_io.rs
++++ b/crates/lib/src/direct_io.rs
+@@ -28,8 +28,8 @@
+ //! unavailable query is not an explicit zero report.
+ //!
+ //! A reported requirement this design cannot keep - not a power of two, or
+-//! larger than the [`IO_BUF_BYTES`] transfer buffer every backend reads and
+-//! writes whole - is refused at open as a `direct-io` platform refusal
++//! larger than the default [`IO_BUF_BYTES`] transfer buffer - is refused
++//! at open as a `direct-io` platform refusal
+ //! (exit 3), rather than failing mid-run with `EINVAL`. A writer has already
+ //! created (and truncated) its file by then; an `Output` stages that file,
+ //! a public path constructor's caller sees it truncated.
+diff --git a/crates/lib/src/read/direct_reader.rs b/crates/lib/src/read/direct_reader.rs
+index 6fd3b34f..454ce2c0 100644
+--- a/crates/lib/src/read/direct_reader.rs
++++ b/crates/lib/src/read/direct_reader.rs
+@@ -333,12 +333,19 @@ impl DirectReader {
+         // Ordinary failures name the path in the caller (`FileReader::direct`),
+         // as the input helpers do; a platform refusal already names it.
+         let (file, align) = crate::direct_io::open_for_read(path)?;
+-        Self::from_opened(file, align, path)
++        Self::from_opened(file, align, path, IO_BUF_BYTES)
+     }
+ 
+     /// A reader over `file`, already opened `O_DIRECT` by `crate::direct_io`
+     /// with the alignment `align` it reported; `path` names it in a failure.
+-    pub(crate) fn from_opened(file: File, align: usize, path: &Path) -> Result<Self> {
++    /// `capacity` is a nonzero multiple of the supported alignment.
++    pub(crate) fn from_opened(
++        file: File,
++        align: usize,
++        path: &Path,
++        capacity: usize,
++    ) -> Result<Self> {
++        assert!(capacity >= align && capacity.is_multiple_of(align));
+         let metadata = file.metadata().map_err(|e| {
+             crate::Error::from(e).context(format!("failed to stat {}", path.display()))
+         })?;
+@@ -347,7 +354,7 @@ impl DirectReader {
+         } else {
+             u64::MAX
+         };
+-        let buf = AlignedReadBuffer::new(IO_BUF_BYTES, align)?;
++        let buf = AlignedReadBuffer::new(capacity, align)?;
+         Ok(Self {
+             file,
+             buf,
+@@ -842,12 +849,16 @@ mod tests {
+ 
+     impl Harness {
+         fn new(len: usize, chunks: &[usize]) -> Self {
++            Self::with_capacity(len, chunks, IO_BUF_BYTES)
++        }
++
++        fn with_capacity(len: usize, chunks: &[usize], capacity: usize) -> Self {
+             let dir = crate::path_guard::tests::scratch();
+             let path = dir.path().join("sequential.bin");
+             let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+             std::fs::write(&path, &data).unwrap();
+             let file = File::open(&path).unwrap();
+-            let reader = DirectReader::from_opened(file, ALIGN, &path).unwrap();
++            let reader = DirectReader::from_opened(file, ALIGN, &path, capacity).unwrap();
+             Self {
+                 _dir: dir,
+                 reader,
+@@ -914,6 +925,21 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn index_check_extent_crosses_refills_and_ends_on_a_partial_transfer() {
++        let capacity = crate::tunables::CHECK_INDEX_DIRECT_READ_BYTES;
++        let len = capacity + 17;
++        let mut h = Harness::with_capacity(len, &[usize::MAX], capacity);
++        let mut out = Vec::new();
++        assert_eq!(h.append(capacity - 3, &mut out).unwrap(), capacity - 3);
++        assert_eq!(h.fake.calls, 1);
++        assert_eq!(h.append(24, &mut out).unwrap(), 20);
++        assert_eq!(h.fake.calls, 2);
++        assert_eq!(out, h.fake.data);
++        assert_eq!(h.append(1, &mut out).unwrap(), 0);
++        assert_eq!(h.fake.calls, 2);
++    }
++
+     /// The zero-free append crosses buffer refills, short unaligned
+     /// transfers and interrupted fills, keeps what `out` held, interleaves
+     /// with skips, and is a short count at the end.
+diff --git a/crates/lib/src/read/file_reader.rs b/crates/lib/src/read/file_reader.rs
+index ef9628b3..d8499eb4 100644
+--- a/crates/lib/src/read/file_reader.rs
++++ b/crates/lib/src/read/file_reader.rs
+@@ -110,13 +110,14 @@ impl FileReader {
+     /// direct I/O alignment.
+     #[cfg(feature = "linux-direct-io")]
+     pub fn direct(path: &Path) -> Result<Self> {
+-        Self::direct_from(InputSource::Path(path), None)
++        Self::direct_from(InputSource::Path(path), None, crate::write::IO_BUF_BYTES)
+     }
+ 
+     #[cfg(feature = "linux-direct-io")]
+     fn direct_from(
+         source: InputSource<'_>,
+         invocation: Option<&crate::host::Recorder>,
++        capacity: usize,
+     ) -> Result<Self> {
+         let path = source.path();
+         // A platform refusal already names the path inside its source, so
+@@ -124,7 +125,7 @@ impl FileReader {
+         // own refusal; any other failure gets the context.
+         let opened = source
+             .open_direct(invocation)
+-            .and_then(|(file, align)| DirectReader::from_opened(file, align, path));
++            .and_then(|(file, align)| DirectReader::from_opened(file, align, path, capacity));
+         Ok(Self::Direct(opened.map_err(|e| {
+             if matches!(
+                 e.kind(),
+@@ -149,13 +150,26 @@ impl FileReader {
+         source: impl Into<InputSource<'a>>,
+         direct: bool,
+         invocation: &crate::host::Invocation,
++    ) -> Result<Self> {
++        Self::open_in_with_direct_capacity(
++            source.into(),
++            direct,
++            invocation,
++            crate::write::IO_BUF_BYTES,
++        )
++    }
++
++    pub(crate) fn open_in_with_direct_capacity(
++        source: InputSource<'_>,
++        direct: bool,
++        invocation: &crate::host::Invocation,
++        #[cfg_attr(not(feature = "linux-direct-io"), allow(unused_variables))] capacity: usize,
+     ) -> Result<Self> {
+         let _call = invocation.call()?;
+-        let source = source.into();
+         if direct {
+             #[cfg(feature = "linux-direct-io")]
+             {
+-                return Self::direct_from(source, Some(&_call));
++                return Self::direct_from(source, Some(&_call), capacity);
+             }
+             #[cfg(not(feature = "linux-direct-io"))]
+             {
+diff --git a/crates/lib/src/tunables.rs b/crates/lib/src/tunables.rs
+index 299913ff..4d6f56e0 100644
+--- a/crates/lib/src/tunables.rs
++++ b/crates/lib/src/tunables.rs
+@@ -409,13 +409,17 @@ pub(crate) const NOFILE_PROBE_FAILED_ASSUMED_SOFT: u64 = 1024;
+ // Write path
+ // ---------------------------------------------------------------------------
+ 
+-/// Shared buffered and aligned I/O transfer size. Every direct backend reads
+-/// and writes in whole buffers of this size, so it bounds the direct I/O
+-/// alignment a file may require (a larger one is refused at open; see
+-/// `crate::direct_io`).
++/// Default buffered and aligned I/O transfer size. It bounds the direct
++/// I/O alignment a file may require (a larger one is refused at open; see
++/// `crate::direct_io`). Any larger direct buffer is a multiple of this size.
+ pub(crate) const IO_BUF_BYTES: usize = 256 * 1024;
+ const _: () = assert!(IO_BUF_BYTES.is_multiple_of(crate::direct_io::DIO_ALIGN_FLOOR));
+ 
++/// Direct transfers for the index check's full sequential scan. Larger
++/// extents amortize the synchronous read before the frame workers can start.
++pub(crate) const CHECK_INDEX_DIRECT_READ_BYTES: usize = 1024 * 1024;
++const _: () = assert!(CHECK_INDEX_DIRECT_READ_BYTES.is_multiple_of(IO_BUF_BYTES));
++
+ /// Default per-block element cap used by `BlockBuilder::new`.
+ ///
+ /// Matches the common PBF packing convention used by osmium. Non-zero by

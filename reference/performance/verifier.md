@@ -218,6 +218,43 @@ continues to serve repeated judges. A payload cache would still need to
 check each occurrence's framing and apply its own indexdata verdict.
 The probes and retained outputs were removed.
 
+### Cold single-use decode and persistent OPL budget (bygg, 2026-11-29, `29ff24a1`)
+
+Both indexed Denmark degrade checks passed with the HEAD pbfhogg
+artifact `9b546f9a2b2d85359dbc0ae6f3b66923`, built by Brokkr.
+The kernel page cache was left alone. The first run used
+`--fresh-reference --keep --verbose`, the second `--verbose` with the
+normal cache. The first flag bypasses summary reads and publication.
+
+| Run | Check wall | Osmium cat | OPL merge | Fresh summary scan |
+|---|---:|---:|---:|---:|
+| `1795947661-78-d1b579bc46a3d8bf`, fresh | 82 s | 27.9 s (6) | 33.0 s (4) | 1.6 s |
+| `1795947803-78-592854a9ded01dba`, normal | 31.5 s | 4.5 s (1) | 0 | 0 |
+
+In the fresh check, `--strip-locations` skipped its merge on a matching
+fresh summary. The four drop and unsort judgments needed their actual OPL
+listings. Osmium time matched the earlier cold profile closely. The four
+merges took more than twice the earlier 14.9 s, so these walls also include
+material differences in merge and scratch state. In the normal check the
+existing summaries avoided all output decodes. Its one `osmium cat` was
+the shared input for the expected file.
+
+The retained expected stream was 5,855,492,058 bytes. Its summary matched
+the `--strip-locations` decode. A standalone `zstd -1 -T1` compression of
+the expected file took 7.74 s and wrote 978,000,722 bytes. `zstd -dc` to
+`/dev/null` took 2.70 s, and an independent decompressed `cmp` passed.
+The codec probe used the page cache and measured neither verifier artifact
+publication nor promotion into the reference budget.
+
+For the shared input decode the ideal hot replay saving is 1.8 s per hit
+and takes at least five hits to repay the compression before key checks,
+artifact reads, synchronization or eviction. Publishing the raw OPL would
+consume 5.86 GB of the shared budget. Defer the persistent bytes, and keep
+using warm summaries for output equality. The cold strip-locations decode
+still offers one approximately 5.86 GB temporary file to remove through a
+streaming consumer. Its pipe must handle errors and cancellation under
+the same lifecycle as file-backed decodes. Retained trial files were removed.
+
 ## Extract decoding lifetimes and policies (bygg, 2026-11-28, against `b866c948`)
 
 Germany multi-extract used indexed input, five Berlin strips and the
@@ -365,6 +402,27 @@ Defer it pending bounded scratch and producer admission with the same
 verdict order. The measured split also gives a bound for a larger
 design to share XML inflation and occurrence storage with the
 independent osmium decode and replay model.
+
+### Eight-diff verifier at HEAD (bygg, 2026-11-29, `29ff24a1`)
+
+Germany OSC 4705 through 4712 with `--fresh-reference --verbose`, run
+`1795948992-78-c589a8f44a152372`, passed in 54.1 s. This used the HEAD
+pbfhogg artifact `9b546f9a2b2d85359dbc0ae6f3b66923`, built by Brokkr.
+The 29 `osmium cat` launches took 16.2 s, the 28 pbfhogg merge launches
+13.1 s, and six osmium merge launches 7.6 s. Those are close to the
+kept scanner's earlier wall and decoder split. The prior probes isolate
+11.3 s of listing construction and about 2.9 s of model work. This
+run used the uninstrumented verifier and did not retime those internals.
+
+The real input had 1,248,179 changes for 1,236,321 objects. Running it
+twice had 2,496,358 occurrences. Both strict arms still refused node
+18305474's version 3 below version 4, and the permissive oracle still
+matched by position. The check also held 96,470 bodied input deletes to
+their bodies. The previous 1.602 s replay-model timing alone is about
+3% of current wall before any occurrence reuse costs. Defer that local
+reuse. Sharing XML inflation with the independent body decoder needs an
+occurrence join, bounded ownership and the same malformed-input verdicts
+before any listing or model can be replaced.
 
 ## Verbose text listing judge (bygg, 2026-11-28, `4d840380`)
 

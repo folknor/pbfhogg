@@ -76,6 +76,30 @@ state while the output writer is busy. Use identical selection and
 properties against this baseline when that route exists. Full Germany
 still has about 31 GB of final output to write.
 
+### Selective Denmark profile at HEAD (bygg, 2026-11-29, `29ff24a1`)
+
+```sh
+brokkr bench --iterations 1 --hotpath locate-export --dataset denmark --variant indexed --type way --bbox=12.4,55.6,12.7,55.8 --expression=w/highway --properties=name,highway
+```
+
+Cell `c4b50dfc` took 1.005 s total: 838.6 ms in sparse ALTW and
+164.6 ms in export. It wrote a 523,430,109-byte intermediate and
+23,794,374 bytes of GeoJSON sequence for 91,652 ways. The target
+sampled zero device reads during the export command. The ALTW profile
+recorded 17.23 worker-seconds in framing, including compression, and
+9.18 in the way reframe including lookup. Export inflated all 828 way
+blobs in 1.22 worker-seconds and validated them in 838 ms summed time.
+Denmark shows the materialization cost without a larger input. There is
+no GeoParquet measurement here.
+
+Defer the shared join adapter. Start on the indexed sparse way pass and
+feed an ordered resolved-way stream to the existing GeoJSON formatter.
+Run the selector and bbox over the same geometry and preserve missing
+references on every way, including one the selector would discard. Keep
+invalid-geometry counts, exact properties, output failure and atomic
+publication. The first artifact should match the staged Copenhagen output
+before any change to the file format or the external join.
+
 ## Escaped string cache and the fused way walk (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Each string-table entry is escaped at most once per block, and a way's

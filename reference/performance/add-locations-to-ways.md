@@ -298,6 +298,44 @@ is the post-pass-0 recheck, where occupied positive and shared chunks
 can be charged and compared with an external bound using bounded tallies
 of the way workload. The temporary counters were removed.
 
+#### Fixed-resource route boundary on Germany (bygg, 2026-11-29, `29ff24a1`)
+
+The probe enabled the CLI's existing fixed-resource test hook and added
+the reference set's allocated chunk count and ranked byte estimate. It
+left the input, compression, output flags and routing rules identical for
+all cells. The values model available memory for the route and do not cap
+the process or operating-system page cache.
+
+```sh
+PBFHOGG_TEST_RESOURCES=32:7400000000 brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type auto --verbose yes
+PBFHOGG_TEST_RESOURCES=32:7600000000 brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type auto --verbose yes
+PBFHOGG_TEST_RESOURCES=32:13200000000 brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type auto --verbose yes
+```
+
+| Modeled available | Run | Chosen route | Wall | Peak anonymous |
+|---|---|---|---:|---:|
+| 7.4 GB | `3fc02d5b` | External | 15.493 s | 2.68 GB |
+| 7.6 GB | `be9bf151` | Referenced sparse | 7.997 s | 3.01 GB |
+| 13.2 GB | `2c592a74` | All-node sparse | 7.336 s | 7.34 GB |
+
+All cells wrote 5,485,790,670 bytes and reported zero missing locations.
+External wrote 7,680 ID shard files across 30 workers and 2.55 GB of
+worker coordinate scratch. Stage 2 took 7.954 s. The largest ID bucket
+held 10,340,242 requests and the largest slot bucket had 2,281,126 slots.
+At 7.6 GB the 563 ms Pass 0 found 414,849,582 referenced IDs. Its 406
+occupied chunks priced at 1,809,399,120 bytes with rank. The exact
+file-backed store was 3,318,796,656 bytes, and the negative charge was
+zero. The all-node route skipped Pass 0 and held 3,433,835,272 bytes of
+coordinate pairs, as predicted by the indexed count.
+
+The routes and their footprints are consistent with the previous model.
+The observed peaks plus the referenced sparse mmap fit the respective
+modeled amounts. Neither route shows a common unmet budget on this
+fixture. The times describe the actual unconstrained host and cannot
+measure memory-pressure effects near the cutoffs. Defer a hybrid until
+a capped or naturally constrained input exposes a gap and its partition
+histogram prices material resident savings. The probes were removed.
+
 ### External node output budget (bygg, 2026-11-29, `6c6bfacc`)
 
 ```sh

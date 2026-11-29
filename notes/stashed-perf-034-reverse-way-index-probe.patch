@@ -1,0 +1,222 @@
+diff --git a/crates/lib/examples/stale_way_blobs.rs b/crates/lib/examples/stale_way_blobs.rs
+index 87a68fb2..cf227d90 100644
+--- a/crates/lib/examples/stale_way_blobs.rs
++++ b/crates/lib/examples/stale_way_blobs.rs
+@@ -77,6 +77,9 @@ use rayon::prelude::*;
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use xxhash_rust::xxh3::xxh3_64;
+ 
++#[path = "stale_way_blobs/reverse_index.rs"]
++mod reverse_index;
++
+ /// Blobs decoded per parallel batch. Bounds the frames held in memory.
+ const BATCH_BLOBS: usize = 512;
+ 
+@@ -1706,6 +1709,9 @@ fn print_timing(t: &Totals, parse_s: f64, probe_s: f64, scan_s: f64) {
+ 
+ fn main() -> Result<(), Box<dyn Error>> {
+     let args: Vec<String> = std::env::args().collect();
++    if args.get(1).is_some_and(|arg| arg == "--reverse-index-probe") {
++        return reverse_index::run(&args[2..]);
++    }
+     let verify_output = match args.len() {
+         3 => None,
+         5 if args[3] == "--verify-output" => Some(Path::new(&args[4])),
+diff --git a/crates/lib/examples/stale_way_blobs/reverse_index.rs b/crates/lib/examples/stale_way_blobs/reverse_index.rs
+new file mode 100644
+index 00000000..b7347a2b
+--- /dev/null
++++ b/crates/lib/examples/stale_way_blobs/reverse_index.rs
+@@ -0,0 +1,192 @@
++use super::{WorkerResult, decode_indexdata, read_frame_header};
++use pbfhogg::osc::parse_osc_file;
++use pbfhogg::{BlobReader, ByteOffset, Element, ElementKind};
++use rayon::prelude::*;
++use rustc_hash::{FxHashMap, FxHashSet};
++use std::error::Error;
++use std::fs::File;
++use std::path::Path;
++use std::time::Instant;
++
++// Fixture-only layout. Germany needs 27 bits for a way occurrence ordinal.
++const WAY_BITS: u32 = 27;
++const WAY_MASK: u64 = (1 << WAY_BITS) - 1;
++
++struct Frame {
++    offset: u64,
++    bytes: u64,
++    start: u64,
++    count: u64,
++    min: i64,
++    max: i64,
++}
++
++fn frames(path: &Path) -> WorkerResult<(Vec<Frame>, u64)> {
++    let file = File::open(path)?;
++    let len = file.metadata()?.len();
++    let mut offset = 0;
++    let mut start = 0;
++    let mut frames: Vec<Frame> = Vec::new();
++    while offset < len {
++        let header = read_frame_header(&file, offset)?;
++        let end = header.body_offset + header.datasize.ok_or("missing datasize")?;
++        if offset != 0 {
++            let (kind, min, max, count) = header
++                .indexdata
++                .as_deref()
++                .and_then(decode_indexdata)
++                .ok_or("unreadable indexdata")?;
++            if kind == ElementKind::Way.ordinal() {
++                if frames.last().is_some_and(|frame| frame.max >= min) {
++                    return Err("way ranges are not strictly disjoint".into());
++                }
++                frames.push(Frame { offset, bytes: end - offset, start, count, min, max });
++                start += count;
++            }
++        }
++        offset = end;
++    }
++    if offset != len || start > 1 << WAY_BITS {
++        return Err("bad frame extent or too many ways for probe".into());
++    }
++    Ok((frames, start))
++}
++
++fn read_batch(path: &Path, frames: &[Frame]) -> WorkerResult<(Vec<u64>, Vec<i64>)> {
++    let mut reader = BlobReader::seekable_from_path(path)?;
++    let mut postings = Vec::new();
++    let mut ids = Vec::new();
++    for frame in frames {
++        let block = reader.blob_from_offset(ByteOffset(frame.offset))?.to_primitiveblock()?;
++        let base = ids.len();
++        for (i, element) in block.elements().enumerate() {
++            let Element::Way(way) = element else {
++                return Err("non-way in indexed way blob".into());
++            };
++            if ids.last().is_some_and(|&last| last >= way.id()) {
++                return Err("ways are not strictly increasing".into());
++            }
++            ids.push(way.id());
++            let ordinal = frame.start + i as u64;
++            for node in way.refs() {
++                let node = u64::try_from(node)?;
++                if node > (u64::MAX >> WAY_BITS) || ordinal > WAY_MASK {
++                    return Err("reference exceeds the probe's packed key".into());
++                }
++                postings.push((node << WAY_BITS) | ordinal);
++            }
++        }
++        if ids.len() - base != frame.count as usize
++            || ids.get(base).copied() != Some(frame.min)
++            || ids.last().copied() != Some(frame.max)
++        {
++            return Err("way blob contradicts indexdata".into());
++        }
++    }
++    Ok((postings, ids))
++}
++
++pub(super) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
++    let [base, diffs @ ..] = args else { return Err("need base and OSC files".into()); };
++    let path = Path::new(base);
++    let begin = Instant::now();
++    let (frames, count) = frames(path).map_err(|e| e.to_string())?;
++    let layout = begin.elapsed();
++    let batches: Vec<_> = frames.par_chunks(16)
++        .map(|batch| read_batch(path, batch))
++        .collect::<WorkerResult<_>>()
++        .map_err(|e| e.to_string())?;
++    let entries: usize = batches.iter().map(|(rows, _)| rows.len()).sum();
++    let mut postings = Vec::with_capacity(entries);
++    let mut ids = Vec::with_capacity(count as usize);
++    for (mut rows, mut way_ids) in batches {
++        postings.append(&mut rows);
++        ids.append(&mut way_ids);
++    }
++    let read = begin.elapsed() - layout;
++    postings.par_sort_unstable();
++    postings.dedup();
++    let sort = begin.elapsed() - layout - read;
++    println!(
++        "frames={} ways={} refs={entries} unique_pairs={} postings_bytes={} way_id_bytes={} layout_ms={:.3} scan_ms={:.3} sort_ms={:.3} build_ms={:.3}",
++        frames.len(), ids.len(), postings.len(), postings.len() * 8, ids.len() * 8,
++        layout.as_secs_f64() * 1000.0, read.as_secs_f64() * 1000.0,
++        sort.as_secs_f64() * 1000.0, begin.elapsed().as_secs_f64() * 1000.0,
++    );
++
++    // Track sequential way-list changes separately from the immutable base.
++    // This gives logical way ID counts. Only the first feed prices physical
++    // frames because subsequent output can recut or move the base frames.
++    let mut edited: FxHashMap<i64, Vec<i64>> = FxHashMap::default();
++    for (step, path) in diffs.iter().enumerate() {
++        let osc = parse_osc_file(Path::new(path))?;
++        let begin = Instant::now();
++        let changed: FxHashSet<_> = osc.node_ids().copied().collect();
++        let deleted = osc.deleted_ids(ElementKind::Node);
++        let current: FxHashSet<_> = osc.way_ids().copied()
++            .chain(osc.deleted_ids(ElementKind::Way).iter().copied()).collect();
++        let mut hit_ways = FxHashSet::default();
++        let mut hit_frames = vec![false; frames.len()];
++        for &node in changed.iter().chain(deleted) {
++            let node = u64::try_from(node)?;
++            if node > u64::MAX >> WAY_BITS {
++                return Err("query node exceeds packed key".into());
++            }
++            let start = postings.partition_point(|&key| key < node << WAY_BITS);
++            for &key in postings[start..].iter().take_while(|&&key| key >> WAY_BITS == node) {
++                let ordinal = key & WAY_MASK;
++                let way = ids[ordinal as usize];
++                if current.contains(&way) || edited.contains_key(&way) {
++                    continue;
++                }
++                if step == 0 {
++                    let frame = frames.partition_point(|frame| frame.start <= ordinal) - 1;
++                    hit_frames[frame] = true;
++                }
++                if changed.contains(&(node as i64)) {
++                    hit_ways.insert(way);
++                }
++            }
++        }
++        for (&way, refs) in &edited {
++            if !current.contains(&way) && refs.iter().any(|node| changed.contains(node)) {
++                hit_ways.insert(way);
++            }
++        }
++        let query = begin.elapsed();
++        let begin = Instant::now();
++        for &way in osc.deleted_ids(ElementKind::Way) {
++            edited.insert(way, Vec::new());
++        }
++        for &way in osc.way_ids() {
++            edited.insert(way, osc.get_way(way).ok_or("missing live way")?.refs().collect());
++        }
++        println!(
++            "diff={path} upsert_nodes={} deleted_nodes={} surviving_way_hits={} query_ms={:.3} update_ms={:.3} updated_ways={}",
++            changed.len(), deleted.len(), hit_ways.len(), query.as_secs_f64() * 1000.0,
++            begin.elapsed().as_secs_f64() * 1000.0, edited.len(),
++        );
++        if step == 0 {
++            let mut way_edits: Vec<_> = current.into_iter().collect();
++            way_edits.sort_unstable();
++            let mut direct = 0;
++            let mut keep = 0;
++            let mut skipped_bytes = 0;
++            for (frame, hit) in frames.iter().zip(hit_frames) {
++                let at = way_edits.partition_point(|&way| way < frame.min);
++                if way_edits.get(at).is_some_and(|&way| way <= frame.max) {
++                    direct += 1;
++                } else if hit {
++                    keep += 1;
++                } else {
++                    skipped_bytes += frame.bytes;
++                }
++            }
++            println!(
++                "direct_way_frames={direct} dependency_frames={keep} avoided_frame_decodes={} avoided_frame_bytes={skipped_bytes}",
++                frames.len() - direct - keep,
++            );
++        }
++    }
++    Ok(())
++}

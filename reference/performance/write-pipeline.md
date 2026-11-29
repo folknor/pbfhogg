@@ -53,6 +53,25 @@ ordinary ref and member paths. A broader attempt would need to remove
 other reconstruction work, such as dictionary lookups or metadata
 rebuilding. All probes were removed.
 
+### Partial-node sizing in shrink repack (bygg, 2026-11-29, `29ff24a1`)
+
+The temporary hotpath probes on `push_optional_node` and
+`resolve_optional_run` recorded no calls in `5bc1a883`:
+
+```sh
+brokkr bench --iterations 1 --hotpath reencode-pbf --dataset germany --variant indexed --elements-per-blob 4000
+brokkr results 5bc1a883 --top 100
+brokkr sidecar 5bc1a883 --durations --human
+```
+
+The indexed Germany input produced 124,921 output blocks for 499,677,776
+elements. The cell took 8.480 s, with 1.261 s in the discovery walk,
+3.419 s in nodes, 3.097 s in ways, 162 ms in relations and 528 ms in
+writer flush. Framing totaled 108.36 worker-seconds across 124,922 calls.
+The two-form partial-node candidate did no work on this run. The builder
+fixtures cover sparse metadata and both forms chosen by the size rule.
+Defer changing the rule until a real input takes that branch often enough.
+
 ## Uncompressed repack assembly and packing (bygg, 2026-11-29, `accfa1bb`)
 
 ```sh

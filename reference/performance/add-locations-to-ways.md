@@ -1,5 +1,67 @@
 # Add Locations To Ways
 
+### External node output budget (bygg, 2026-11-29, `6c6bfacc`)
+
+```sh
+brokkr bench --iterations 1 --hotpath embed-locations --dataset germany --variant indexed --index-type external
+brokkr results 2933ab09
+brokkr sidecar 2933ab09 --markers
+brokkr sidecar 2933ab09 --durations --human
+brokkr sidecar 2933ab09 --counters --human
+brokkr sidecar 2933ab09 --samples --range 8.199..9.828
+brokkr sidecar 679383ce --counters --human
+```
+
+Germany `2933ab09` on the `6c6bfacc` working tree used temporary timers
+for node input and writer compression by indexdata kind. The run took
+14.64 s, including 7.20 s in stage 2 and 6.35 s streaming. Stage 4
+read all 53,654 node blobs because they lacked tagdata. It retained
+21.27 million of 429.23 million nodes (5.0%).
+
+| Work during streaming | Summed worker time |
+|---|---:|
+| Stage 4 node pread (2.66 GB of compressed payloads) | 0.46 s |
+| Stage 4 node inflate (6.27 GB expanded) | 9.54 s |
+| Node parse, filter, validation and rebuild | 34.21 s |
+| Node output size checks and cuts | 0.013 s |
+| Writer node compression | 14.74 s |
+| Writer way compression | 133.17 s |
+
+The stage 4 consumer handed off the last node 1.63 s into streaming.
+Stage 3 had published the first way blob's coordinates at 35 ms and
+continued producing until about 3.92 s. Across process samples inside
+the node prefix the process averaged 30.9 cores. Removing all node pread
+and inflate work amounts to about 0.32 s (2.2% of command wall) at that
+rate. This estimates the cost if every such read and inflate can be
+reused. The 1.63 s prefix also includes work that must still run, and
+overlaps stage 3, so it does not predict the wall gain from moving it.
+
+Stage 2 averaged 5.3 busy cores. Overlapping assembly and compression
+alone would require the equivalent of 6.8 additional workers running
+throughout its 7.20 s window, before queueing and output I/O. Early
+output would hand 951 MB of rebuilt blocks to the writer and produce
+644 MB of framed nodes while the join is reading and writing scratch.
+Stage 2 read node blobs 53,909 times, including 510 visits to straddlers,
+so it cannot use a successful read as an unconditional output assignment.
+
+Defer the independent encoder to a trial with byte-bounded admission,
+one owner per output blob across key partitions, and a fallback for
+retained blobs that stage 2 does not reach. The ordered staging output
+would have to drain during the join, preserve claim checks and error
+precedence, and publish only after all phases succeed. Measure the
+overlap with concurrent scratch I/O and with tagdata that lets stage 4
+skip whole blobs.
+The [capped-worker trial](#external-node-output-from-stage-2-refused-bygg-baseline-5973bfc4)
+added 53.4 s in stage 2 to save 14.8 s of streaming in the recorded
+default planet split.
+
+Close independent forwarding for keep-all on this evidence. With no
+node rebuild or compression to move, the earlier Germany split
+(`b7353670`) measured 292 ms of node reads and allocation, and the
+corrected counter on `679383ce` measured 328 ms including relations,
+2.2% of total wall. The earlier planet keep-all forwarding was neutral.
+The temporary timers were removed.
+
 ### External per-event timer correction (bygg, 2026-11-29, `f0e917df`)
 
 ```sh

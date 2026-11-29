@@ -511,7 +511,9 @@ pub(super) fn stage4_assembly(
     // traffic never takes a worker, a channel slot or a window slot. This
     // mirrors extract's `pread_execute`. Moving node output onto the
     // capped join workers slowed the default planet case, and moving
-    // keep-all passthrough there was neutral.
+    // keep-all passthrough there was neutral. Keep-all does no node
+    // reconstruction here. Germany spent 292 ms reading and allocating
+    // node frames at the head of the schedule, under 3% of command wall.
     let decode_at =
         crate::ordered_pool::DecodeSchedule::from_items(&schedule, |d| !d.is_passthrough);
     let decode_at = &decode_at;

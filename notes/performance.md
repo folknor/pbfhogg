@@ -796,12 +796,20 @@ Kind: high-conviction (altw-external).
 
 Reported by: altw-external.
 
-Stage 4 rereads retained node blobs for output after stage 2 has joined
-coordinates. Price its node rereads and rebuild work separately from way
-compression. If they bound stage 4, consider an independent encoder with
-its own admission and ordering, fed from leased node work. Keep output
-ownership unambiguous at partition boundaries and bound the work waiting
-behind an early blob. Treat keep-untagged passthrough separately.
+Default Germany on bygg at `6c6bfacc` (`2933ab09`) handed off the rebuilt
+node prefix in 1.63 s after streaming started. The first way payload was
+ready at 35 ms. Removing every stage 4 node read and inflate prices at
+about 0.32 s at the observed core rate. The larger opportunity is to run
+34.2 worker-seconds of assembly and 14.7 of node compression during the
+7.20 s join. Germany lacked node tagdata, so stage 4 had to examine every
+node blob. Establish the eligible prefix and overlap on inputs whose
+tagdata lets it skip whole blobs.
+
+Any trial needs one output owner per input blob across key partitions, a
+path for retained blobs the join never decodes, and byte-bounded admission
+while the ordered staging writer drains. Preserve the join's error
+precedence and decoded claim checks. Price scratch contention from earlier
+output against the measured prefix. [Measurements](../reference/performance/add-locations-to-ways.md#external-node-output-budget-bygg-2026-11-29-6c6bfacc).
 
 ## PERF-034 - apply-changes location mode decodes every node blob and forces a whole-way refresh scan
 

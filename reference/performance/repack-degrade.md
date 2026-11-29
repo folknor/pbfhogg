@@ -1,5 +1,70 @@
 # Repack Degrade
 
+## Header-only degrade direct fill (bygg, 2026-11-29, against `e7499cb7`)
+
+The shelved trial applied cleanly to current HEAD. It writes the edited
+wire header first and reads each unchanged payload into the output frame.
+The frame reader still checks for truncation and partial indexdata before
+reporting a header rewrite error. The helper rewrites the header, and the
+loop handles the payload and writer handoff.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD perturb-pbf --dataset germany --variant indexed --strip-indexdata yes
+brokkr bench --iterations 1 perturb-pbf --dataset germany --variant indexed --strip-indexdata yes
+```
+
+A is HEAD `e7499cb7`. B is the working tree with the trial applied. The
+cells ran in A/B order. Before each cell a sequential read to `/dev/null`
+warmed the indexed Germany input, and `fincore` confirmed full residency.
+Host writeback was zero at the start of each cell. A1 had 48 KiB of
+sampled process disk reads and the other cells had zero. Every cell
+wrote 62,461 data blobs and 4,746,990,772 output bytes.
+
+Times are in ms. Submission sums the writer send, permit and delivery
+window timers. Outside submission is the passthrough span less that sum.
+Passthrough and flush use their START and END markers.
+
+| Pair | A run | B run | Wall A / B | Passthrough A / B | Submission A / B | Outside submission A / B | Flush A / B |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | `9244c701` | `53f02fde` | 1314.737 / 1347.895 | 552 / 652 | 87 / 30 | 465 / 622 | 758 / 691 |
+| 2 | `e88663d7` | `6095f889` | 1358.285 / 1522.897 | 596 / 510 | 69 / 183 | 527 / 327 | 753 / 1006 |
+| 3 | `7f4579d6` | `5078d8fd` | 1388.554 / 1348.152 | 730 / 635 | 27 / 84 | 703 / 552 | 648 / 703 |
+| 4 | `23414ca6` | `894c6ed9` | 1753.947 / 1223.731 | 680 / 498 | 52 / 187 | 629 / 311 | 1064 / 717 |
+| 5 | `6510374f` | `1974b877` | 1282.962 / 1341.384 | 510 / 654 | 117 / 29 | 393 / 625 | 766 / 679 |
+| 6 | `dac4e597` | `fa843524` | 1763.737 / 1241.174 | 717 / 548 | 28 / 166 | 689 / 382 | 1035 / 685 |
+| 7 | `066e8619` | `8046b974` | 1306.149 / 1269.671 | 545 / 538 | 92 / 167 | 453 / 371 | 753 / 727 |
+| 8 | `d8933032` | `d40a48ae` | 1301.312 / 1287.051 | 552 / 493 | 85 / 186 | 467 / 307 | 741 / 787 |
+| 9 | `02bb117c` | `1fbb2ebe` | 1275.769 / 1607.902 | 503 / 559 | 118 / 112 | 385 / 447 | 764 / 1041 |
+| 10 | `121452e0` | `294023a2` | 1257.151 / 1912.433 | 547 / 530 | 84 / 213 | 463 / 317 | 706 / 1367 |
+| 11 | `6047fdac` | `1af7b8ad` | 1284.565 / 1220.927 | 560 / 501 | 86 / 193 | 474 / 308 | 717 / 714 |
+| 12 | `79fec3fc` | `955ccda9` | 1308.486 / 1300.379 | 507 / 595 | 139 / 101 | 368 / 493 | 792 / 699 |
+
+The trial reduced passthrough outside writer submission in eight pairs.
+Its median fell from 466 to 377 ms while median submission rose from
+86 to 166 ms. Near-exit sampled process CPU fell from a median of
+1.080 to 0.985 s and minor faults fell in eleven pairs. This is evidence
+that the direct fill saves producer work on warm input.
+
+Wall improved in seven pairs, with a median paired saving of 11 ms.
+The per-arm medians went from a 22 ms saving after eight pairs to a
+14 ms increase after twelve, from 1.307 to 1.321 s. Slow HEAD flushes
+account for 346 and 350 ms of the two largest B wins. B2, B9 and B10
+also had flushes at least 250 ms longer than their paired A runs. In
+B10, flush took 661 ms longer and device write wait averaged 18.70 ms
+per request, up from 5.62 ms in A10. The wall results remain sensitive
+to output I/O despite the producer savings.
+
+`brokkr check` passed with 18,379 tests, including the added regression
+for truncation taking precedence over a header rewrite error. The
+indexed Denmark degrade verifier passed in
+`1795960092-78-a5fc6f40a816e5e8` with `--pbfhogg` pointing to Brokkr's
+release artifact after the copied peer launcher lost its launch plan.
+
+Verdict is to keep the original path. The direct fill is readable and
+reuses the frame reader's checks. The measured producer savings did
+not establish a repeatable wall gain on the buffered strip-indexdata
+workload.
+
 ## Header-only degrade frame assembly (bygg, 2026-11-28, against `e3646ded`)
 
 `brokkr bench --iterations 1 --hotpath perturb-pbf --dataset germany
@@ -44,9 +109,9 @@ a truncated data body whose header also lacks indexdata to corrupt.
 `brokkr run --with pbfhogg pbfhogg-verify -- degrade --dataset denmark
 --variant indexed` passed on B, run `1795906033-175-d8470c5a61ea9028`.
 
-Verdict: close the local direct-fill change and restore the original
-path. Wall gains of 0.5% and 10.8% did not clear the 3% threshold in
-both pairs. The writer absorbed part of the reduction in producer work.
+The original verdict shelved the local direct-fill change under the
+3% wall threshold. The two pairs saved 0.5% and 10.8%, and the writer
+absorbed part of the reduction in producer work.
 
 ## Parallel grow partitions and single-decode forced repack (bygg)
 

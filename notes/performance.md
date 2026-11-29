@@ -128,8 +128,11 @@ apply-changes, header and probe bytes plus compressed candidate payload bytes
 (copy gives a per-command budget table in its report). For seekable degrade,
 the remaining design needs a sink that can compose short headers with source
 ranges cheaply while still diagnosing truncation. Streams require the
-sequential body read. The local trial that filled the final frame directly is
-saved in `stashed-perf-003-degrade-read-into-frame.patch`.
+sequential body read. The direct-fill trial stays shelved because the
+buffered strip-indexdata workload showed mixed wall results across
+twelve matched pairs. It is saved in
+`stashed-perf-003-degrade-read-into-frame.patch`.
+[Degrade measurements](../reference/performance/repack-degrade.md#header-only-degrade-direct-fill-bygg-2026-11-29-against-e7499cb7).
 
 Payoff: removes frame allocation, userspace payload reads, synchronous reads on
 ordered consumers and transport of unchanged bytes through result queues. An

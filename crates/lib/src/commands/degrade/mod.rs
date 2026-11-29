@@ -708,9 +708,10 @@ fn degrade_passthrough(
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<DegradeStats> {
-    // Reading into the rewritten frame saved 0.5% and 10.8% wall on two
-    // buffered Germany strip-indexdata pairs. Writer submission blocked
-    // longer on both trials, and final flush still took about 0.74 s.
+    // Keep the raw-frame walk and copy. Reading directly into the rewritten
+    // frame usually saved producer time on buffered Germany strip-indexdata.
+    // More time went into writer submission, and flush variation left wall
+    // results mixed across twelve warm pairs.
     // See reference/performance/repack-degrade.md.
 
     // One open, one sequential traversal: the header frame and then every

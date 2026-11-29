@@ -39,11 +39,11 @@ Single-threaded: `BlobReader` → decompress → `PrimitiveBlock` on the calling
 
 ### Unordered pread accumulation
 
-`inspect tags` uses pread workers through `parallel_project_accumulate`,
-reading each blob through a projection on the block validator; every worker
-merges its blob's counts into one count table sharded by row hash (a key
-row's key, a pair row's key and value), a mutex per shard, so no single
-thread merges.
+`inspect tags` uses pread workers to project each blob and merge its counts
+into a shared table with one mutex per row-hash shard. When no blob filter
+applies, the header walk streams descriptors to the accumulate pool.
+Runs with a kind or tag blob filter use a completed schedule and report any
+tag-index skips. The table stays private until framing and counting succeed.
 
 Forced `inspect --nodes` on unindexed input feeds the same accumulate pool
 from the streaming header walk. The batched producer feeds the existing

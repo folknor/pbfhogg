@@ -37,6 +37,82 @@ fn pair(k: &str, v: &str, n: u64) -> (String, Option<String>, u64) {
     (k.to_string(), Some(v.to_string()), n)
 }
 
+#[test]
+fn tag_counts_refuse_a_late_partial_index_after_workers_start() {
+    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::writer::{Compression, PbfWriter};
+    use pbfhogg::{ByteOffset, ErrorKind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct PoolRan(AtomicBool);
+    impl pbfhogg::debug::InstrumentSink for PoolRan {
+        fn marker(&self, _: &str) {}
+
+        fn counter(&self, name: &str, _: i64) {
+            if name == "classify_unordered_dispatch_send_wait_ns" {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("late-index.osm.pbf");
+    let opts = TagCountOptions {
+        force: false,
+        ..default_opts()
+    };
+    // The tail lies beyond the producer batches and the dispatch queue.
+    const NODE_BLOBS: usize = 2_048;
+    crate::common::write_many_block_pbf(&input, NODE_BLOBS);
+    let clean = tags_count(&input, &opts, &crate::common::test_host()).expect("count indexed tags");
+    assert_eq!(
+        listed(clean.rows),
+        [
+            key("building", 1),
+            key("highway", 1),
+            key("name", NODE_BLOBS as u64 * 3),
+            key("type", 1)
+        ]
+    );
+
+    let indexed = std::fs::read(&input).expect("read indexed fixture");
+    let broken = crate::common::adversarial::mutate_blob_payload(&indexed, 2, |payload| {
+        *payload = vec![0xff];
+    });
+    let run = |bytes: &[u8]| {
+        std::fs::write(&input, bytes).expect("write fixture");
+        let ran = Arc::new(PoolRan::default());
+        let host = pbfhogg::host::Host {
+            invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
+            ..crate::common::test_host()
+        };
+        let Err(error) = tags_count(&input, &opts, &host) else {
+            panic!("counted tags in a malformed fixture");
+        };
+        assert!(ran.0.load(Ordering::Relaxed));
+        error
+    };
+    assert_eq!(run(&broken).blob_index(), Some(2));
+
+    let tail_offset = broken.len() as u64;
+    let mut writer = PbfWriter::new(broken, Compression::None);
+    let mut tail = BlockBuilder::new();
+    tail.add_node(1, 0, 0, [("tail", "yes")], None);
+    writer
+        .write_primitive_block_no_indexdata(tail.take().expect("build tail").expect("node block"))
+        .expect("write unindexed tail");
+    let error = run(&writer.into_inner().expect("mixed fixture"));
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::MissingIndexdata { partial: true, .. }
+    ));
+    assert_eq!(error.source_path(), Some(input.as_path()));
+    assert_eq!(error.blob_index(), Some(NODE_BLOBS as u64 + 3));
+    assert_eq!(error.byte_offset(), Some(ByteOffset(tail_offset)));
+}
+
 /// amenity=cafe 3 and shop=bakery 2 on nodes; highway=primary 3 and
 /// highway=secondary 1 on ways, one of the primary ways also `amenity`
 /// with the empty value.

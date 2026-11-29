@@ -225,10 +225,15 @@ with indexed Denmark as the target saved 14.7% and 13.8% cold wall. The
 serial ID-set merge and the pool's completion-order refusals are kept.
 [Matched cells](../reference/performance/getid.md#streaming-a-pbf-id-list-bygg-2026-11-29-against-60a723ad).
 
-Remaining dense walks on Germany took 1.257 s for unfiltered indexed
-tag counts and 1.244 s for forced raw repack. Repack's unindexed arm
-already feeds an ordered pool and can keep its result window and per-kind
-spool. Tag counts use the unordered accumulate pool.
+Unfiltered `inspect tags` streams into the unordered accumulate pool.
+Indexed Germany on bygg against `60b8230c` saved 34.3% and 33.8% cold
+wall. Kind and tag blob filters keep their completed schedule and skip
+diagnostics.
+[Matched cells](../reference/performance/inspect.md#streaming-unfiltered-tag-counts-bygg-2026-11-29-against-60b8230c).
+
+Forced raw repack remains a dense candidate. Its Germany walk took
+1.244 s, and the unindexed arm already feeds an ordered pool that can
+keep its result window and per-kind spool.
 [Cold walk measurements](../reference/performance/read-pipeline.md#cold-header-walks-by-dense-consumer-bygg-2026-11-29-99b31fdb).
 
 Repeated payload reads remain open. Retain completed walks where global

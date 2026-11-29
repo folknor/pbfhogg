@@ -1,7 +1,8 @@
 -- file-info: the typed `brokkr inspect` workload, one child per iteration.
 -- Metadata, extended metadata, nodes and tags share the typed defaults;
 -- tags always uses --min-count 999999999 to avoid sorting/printing rows.
--- No cache preparation. Child wall matches the typed workload; iteration
+-- --warm-inputs yes warms and checks the PBF under the bench lock.
+-- Child wall matches the typed workload; iteration
 -- wall also includes Lua bookkeeping. Profiling and marker stops combine.
 --
 -- --expr takes one whole expression per flag, commas included, in order.
@@ -64,6 +65,7 @@ function bench(params)
         ["direct-io"] = params["direct-io"] == "yes",
     })
     local options = profiling.options("inspect", params.stop)
+    if params["warm-inputs"] == "yes" then options.warm = { params.variant.file } end
     local r = binary_with(options, table.unpack(args)):ok()
     record.summary = r.stderr
     if r.stopped_at then

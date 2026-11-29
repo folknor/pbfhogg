@@ -270,6 +270,12 @@ warm indexed Denmark as the selection target, cold wall fell 14.7% and
 control was within 1.1% wall.
 [Matched cells](getid.md#streaming-a-pbf-id-list-bygg-2026-11-29-against-60a723ad).
 
+Unfiltered `inspect tags` also feeds the unordered accumulate pool
+from the shared producer. Indexed Germany on bygg against `60b8230c`
+saved 34.3% and 33.8% wall in the cold pairs. The warm pair differed by
+1.6%. In the first cold pair the work after discovery fell from 1.038 s
+to 40 ms. [Matched cells](inspect.md#streaming-unfiltered-tag-counts-bygg-2026-11-29-against-60b8230c).
+
 ### Per-task result channels (bygg, 2026-11-29, against `a937217a`)
 
 ```sh

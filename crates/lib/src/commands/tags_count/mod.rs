@@ -9,7 +9,8 @@ use super::require_indexdata;
 use super::tags_filter::masks::TagPredicates;
 use crate::ElementKind;
 use crate::owned::TypeFilter;
-use crate::read::input::InputSource;
+use crate::read::input::{InputSource, PinnedInput};
+use crate::scan::classify::{self, KindClaims};
 use crate::tag_expr::{Expression, parse_expressions};
 
 use super::Result;
@@ -183,7 +184,7 @@ pub struct TagCountOptions<'a> {
 /// many distinct rows of each kind were counted and how many the thresholds
 /// kept.
 ///
-/// Parallel workers via `parallel_project_accumulate`: each worker reads a
+/// Parallel pread workers: each worker reads a
 /// blob through a validator projection (`tally`), counts its tags by string
 /// table index, and merges the blob's distinct rows into one table shared by
 /// every worker, sharded by row hash with a mutex per shard (`table`). No
@@ -238,9 +239,9 @@ fn tags_count_inner(
         Some(parse_expressions(opts.expressions)?)
     };
 
-    // The input is opened twice, each through its own open file description:
-    // the indexdata probe, then the schedule walk whose descriptor the
-    // classify pool preads. Both are derived from this one pin, so a file
+    // The optional indexdata probe and the schedule walk each open their own
+    // file description. The classify pool preads through the walker's
+    // descriptor. Both opens use this one pin, so a file
     // renamed over the input between them cannot be probed as one file and
     // counted as the other: where `/proc/self/fd` reopens the pin both opens
     // reach the pinned file, otherwise on Unix a replaced input fails the run
@@ -271,40 +272,7 @@ fn tags_count_inner(
 
     host.invocation.marker("TAGSCOUNT_START");
 
-    // The schedule skips on the plan's kind and blob filters (see `Plan`).
-    let (schedule, shared_file, blobs_skipped_by_tag) =
-        crate::scan::classify::build_classify_schedule_blob_filtered(
-            &pin,
-            plan.kind_filter,
-            plan.blob_filter.as_ref(),
-            crate::scan::classify::KindClaims::Refuse,
-            host,
-        )?;
-    if blobs_skipped_by_tag > 0 {
-        crate::host::diag!(
-            host.diagnostics,
-            Note,
-            "tags_count.blobs_skipped_by_tag",
-            "{blobs_skipped_by_tag} blobs skipped by tag index"
-        );
-    }
-    let thread_override = opts.parallelism.fixed();
-    let table = table::CountTable::new();
-    // Distinct per worker, so the workers start their shard walks apart.
-    let seeds = std::sync::atomic::AtomicUsize::new(0);
-
-    // Each worker merges its own blobs into the shared table (see `table`),
-    // so the accumulate pool's per-worker state is only scratch and nothing
-    // is handed back at the end.
-    crate::scan::classify::parallel_project_accumulate(
-        &shared_file,
-        &schedule,
-        thread_override,
-        || tally::BlobTally::new(seeds.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
-        |buffer, tally| tally.add_blob(buffer, plan.tf, &selection, &table, &host.invocation),
-        drop,
-        host,
-    )?;
+    let table = count_blobs(&pin, &plan, &selection, opts.parallelism.fixed(), host)?;
 
     host.invocation.marker("TAGSCOUNT_DRAIN_START");
     let (mut results, stats) = table.into_counts(
@@ -345,4 +313,71 @@ fn tags_count_inner(
         rows: results,
         stats,
     })
+}
+
+fn count_blobs(
+    pin: &PinnedInput,
+    plan: &Plan,
+    selection: &Selection<'_>,
+    thread_override: Option<usize>,
+    host: &crate::host::Entered<'_>,
+) -> Result<table::CountTable> {
+    // Blob filters use the completed schedule and its skip count. A dense
+    // pass can feed the same pool while the walk is still validating frames.
+    let schedule = match (plan.kind_filter, plan.blob_filter.as_ref()) {
+        (None, None) => None,
+        (kind, filter) => {
+            let (schedule, file, blobs_skipped_by_tag) =
+                classify::build_classify_schedule_blob_filtered(
+                    pin,
+                    kind,
+                    filter,
+                    KindClaims::Refuse,
+                    host,
+                )?;
+            if blobs_skipped_by_tag > 0 {
+                crate::host::diag!(
+                    host.diagnostics,
+                    Note,
+                    "tags_count.blobs_skipped_by_tag",
+                    "{blobs_skipped_by_tag} blobs skipped by tag index"
+                );
+            }
+            Some((schedule, file))
+        }
+    };
+    let table = table::CountTable::new();
+    // Distinct per worker, so the workers start their shard walks apart.
+    let seeds = std::sync::atomic::AtomicUsize::new(0);
+
+    // Each worker merges its own blobs into the shared table (see `table`),
+    // so the accumulate pool's per-worker state is only scratch and nothing
+    // is handed back at the end.
+    let init = || tally::BlobTally::new(seeds.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let tally_blob = |buffer: crate::read::block::BlockBuffer<'_>, tally: &mut tally::BlobTally| {
+        tally.add_blob(buffer, plan.tf, selection, &table, &host.invocation)
+    };
+    if let Some((schedule, file)) = schedule {
+        classify::parallel_project_accumulate(
+            &file,
+            &schedule,
+            thread_override,
+            init,
+            tally_blob,
+            drop,
+            host,
+        )?;
+    } else {
+        classify::stream_project_accumulate(
+            pin.into(),
+            None,
+            thread_override,
+            init,
+            tally_blob,
+            drop,
+            host,
+        )?;
+    }
+
+    Ok(table)
 }

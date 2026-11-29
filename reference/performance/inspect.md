@@ -1,5 +1,51 @@
 # Inspect
 
+## Streaming unfiltered tag counts (bygg, 2026-11-29, against `60b8230c`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD file-info --dataset germany --variant indexed --mode tags
+brokkr bench --iterations 1 file-info --dataset germany --variant indexed --mode tags
+```
+
+A is local HEAD at `60b8230c`. B feeds the same accumulate pool from the
+header walker when the plan has no blob filter. Before each cold cell
+Python opened the exact Germany input read-only and applied file-scoped
+`POSIX_FADV_DONTNEED`. The warm pair added `--warm-inputs yes` to both
+commands, so Brokkr checked full residency under the lock before each
+child. The table reports child walls.
+
+| Cache | Arm | Child wall | `SCHEDULE_SCAN_LOOP` | `TAGSCOUNT` | Run |
+|---|---|---:|---:|---:|---|
+| Cold 1 | A | 2.303 s | 1.261 s | 2.300 s | `ef118ae3` |
+| Cold 1 | B | 1.514 s | 1.470 s | 1.512 s | `e4bfa6bc` |
+| Cold 2 | A | 2.278 s | 1.241 s | 2.275 s | `93adff47` |
+| Cold 2 | B | 1.507 s | 1.464 s | 1.505 s | `5b717250` |
+| Warm | A | 1.065 s | 30 ms | 1.064 s | `9d0deacc` |
+| Warm | B | 1.048 s | 962 ms | 1.046 s | `5cb1aad1` |
+
+Keep streaming. Cold wall fell 34.3% and 33.8%. B's scan span includes
+descriptor queue waits while workers decode and merge tag counts into
+the sharded table. The first cold walk averaged 0.2 busy cores in A and
+20.6 in B, with 1.038 s versus 40 ms in the pool after discovery. The
+four cold cells each recorded 308 header cache misses and 77 prefetch
+episodes. Both warm cells had zero misses and differed by 1.6% wall.
+All cells scheduled 62,461 blobs and counted 31,387 key rows, retaining
+zero under the bench's `--min-count 999999999`.
+
+The per-worker scratch and the 16-descriptor dispatch queue remain in
+use. Runs with kind or tag blob filters keep their completed schedule
+and skip diagnostics. The regression exercises a late partial index
+overriding an earlier payload error after workers have started.
+
+`brokkr check` passed with 18,449 tests on rerun. The first pass stopped
+when the musl gzip writer test surfaced its injected `ENOSPC` in
+`write_all` before reaching `flush`. The indexed Denmark report was
+byte-identical to HEAD and to B on raw Denmark, including the count
+summary. It contained 5,318 key rows in 111,319 bytes. The Denmark
+`inspect-tags` verifier matched osmium for the all-kind and way-only
+reports in `1795990892-709-422327b3c19ea1c1`.
+[Pipeline contract](../pipeline.md#unordered-pread-accumulation).
+
 ## Streaming forced node statistics (bygg, 2026-11-29, against `4f23e216`)
 
 ```sh

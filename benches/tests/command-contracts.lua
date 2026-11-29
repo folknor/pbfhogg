@@ -268,10 +268,12 @@ for _, mode in ipairs({ "metadata", "nodes" }) do
     end)
 end
 
-test("file-info passes --force for node statistics", function()
-    local r = invoke("file-info", { "--mode", "nodes", "--force-nodes", "yes" }, { {} })
+test("file-info passes --force for node statistics and warms the input", function()
+    local r = invoke("file-info", { "--mode", "nodes", "--force-nodes", "yes", "--warm-inputs", "yes" }, { {} })
     assert(r.outcome == "completed", r.reason)
     contains(r.calls[1].argv, "--force")
+    local warm = r.calls[1].warm
+    assert(#warm == 1 and warm[1] == DATA .. "base.pbf")
 end)
 
 test("id-select reads the bound PBF ID list", function()

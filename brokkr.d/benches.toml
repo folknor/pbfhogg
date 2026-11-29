@@ -732,6 +732,7 @@ description = "Inspect metadata, extended metadata, node statistics or tag count
 version = 2
 date = 2026-11-09
 changelog = [
+  { date = 2026-11-29, note = "Add --warm-inputs to warm the PBF under the bench lock" },
   { date = 2026-11-29, note = "Add --force-nodes for node statistics on unindexed input" },
   { date = 2026-11-11, note = "--jobs checked by its typed u64 domain at bind, so a leading + or zero is refused; workload unchanged" },
   { date = 2026-11-09, note = "Use shared stop, profiling helpers; workload unchanged" },
@@ -751,6 +752,7 @@ params.type = { choices = ["node", "way", "relation"], help = "restrict tag coun
 params.expr = { validated = true, many = true, split = false, help = "one tag expression per flag, in order, commas included" }
 params.jobs = { integer = "u64", help = "worker threads for nodes or tags; 0 is auto, omitted uses pbfhogg's default" }
 params.force-nodes = { choices = ["yes", "no"], default = "no", help = "yes: forward --force for node statistics on unindexed input" }
+params.warm-inputs = { choices = ["yes", "no"], default = "no", help = "yes: warm and check the PBF before launching the child" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: read with O_DIRECT" }
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END; also works with profiling" }
 

@@ -395,6 +395,10 @@ fn judge_header(
 // ---------------------------------------------------------------------------
 
 /// Successful audits are memoized by the same file stamp as run watches.
+/// For a different file, the walk reads its framing and judges its claims
+/// against its own payloads. Cold Denmark degrade put cross-file payload
+/// reuse below the wall-time noise floor, even with exact byte matches.
+/// See `reference/performance/verifier.md`.
 #[derive(Default)]
 pub(crate) struct FrameStore {
     entries: Vec<(crate::run::Stamp, Rc<FrameAudit>)>,

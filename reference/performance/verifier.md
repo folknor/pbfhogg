@@ -1,5 +1,56 @@
 # pbfhogg-verify
 
+## Cross-file frame payload reuse in cold degrade (bygg, 2026-11-29, `60315294`)
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- degrade --dataset denmark --variant indexed --fresh-reference
+brokkr run --with pbfhogg pbfhogg-verify -- degrade --dataset denmark --variant indexed --fresh-reference --keep
+```
+
+The clean run `1795926383-175-d0e9ec508cc001d2` passed in about 70 s.
+Six osmium `cat` decodes took 27.4 s, four OPL merges 14.9 s, and six
+pbfhogg producers 16.2 s. The second command ran with temporary frame
+timers and retained its files for byte comparison. It also passed, in
+about 68 s (`1795926515-129-4986c15ecc483fea`). Its osmium `cat` took
+27.6 s and OPL merges 13.6 s. Both runs bypassed the verifier reference
+cache and left the kernel page cache alone.
+
+The probe timed each audit's framing, result receives and fold, including
+worker join. It timed each worker reading the body, inflating it and
+scanning IDs separately. After the verifier passed, an offline pass used
+the recorded body extents. It grouped compressed streams by codec, size
+and digest, then checked the actual stream and complete `Blob` bytes
+against earlier audited files. Each repeated occurrence is counted once,
+independent of its header. The byte-identical repeat of the first drop
+seed already shares its whole verdict, so it made no audit in either run.
+
+| Audited file | Audit wall | Exact repeats | Repeated compressed bytes | Ideal batch saving |
+|---|---:|---:|---:|---:|
+| Indexed input | 824 ms | 0 | 0 | 0 |
+| `strip-locations` | 716 ms | 0 | 0 | 0 |
+| `drop-a` | 681 ms | 1,894 | 122,745,457 | 25 ms |
+| `drop-b` | 697 ms | 1,944 | 125,382,266 | 29 ms |
+| `unsort` | 696 ms | 7,390 | 486,666,006 | 563 ms |
+| `unsort-intra` | 682 ms | 7,393 | 487,643,715 | 553 ms |
+| Total | 4.296 s | 18,621 of 44,376 | 1,222,437,444 of 2,932,107,927 | 1.170 s |
+
+Every repeated compressed stream also matched at the complete `Blob`
+level, including `raw_size`. The verifier spent 1.31 worker-seconds
+reading, 10.31 inflating, and 2.08 scanning the 44,376 payloads. The
+repeats accounted for 5.12 worker-seconds of inflate and scan combined.
+The ideal batch estimate holds the existing four-slot dispatch and
+read times fixed, removes the decode and scan times on hits, and
+compares the longest worker time in each batch before and after. A cache
+would also need lookup and byte-proof work. Most savings fall in the
+two almost-entirely repeated unsort walks. Misses in mixed drop batches
+still set the longest worker time.
+
+Close cross-file decode reuse for this workload. Even the idealized
+1.17 s is about 1.7% of the clean verify wall. File-identity audit reuse
+continues to serve repeated judges. A payload cache would still need to
+check each occurrence's framing and apply its own indexdata verdict.
+The probes and retained outputs were removed.
+
 ## Extract decoding lifetimes and policies (bygg, 2026-11-28, against `b866c948`)
 
 Germany multi-extract used indexed input, five Berlin strips and the

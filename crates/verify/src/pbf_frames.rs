@@ -682,6 +682,11 @@ pub(crate) struct FrameAudit {
 
 /// A bounded pool with one in-flight blob per worker. Collect slots in
 /// dispatch order, including a framing error discovered after those slots.
+/// Cold Denmark degrade had 1.22 GB of repeated compressed payloads across
+/// audited files. At this batch width, skipping all matching inflate and ID
+/// scans would save about 1.17 s in a 70 s verification before lookup costs.
+/// See the cross-file frame audit measurement in
+/// `reference/performance/verifier.md`.
 pub(crate) struct TruthWalk {
     claims: Claims,
     workers: Vec<DecodeWorker>,

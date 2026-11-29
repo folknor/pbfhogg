@@ -1094,7 +1094,10 @@ exact ID range by the verifier's own decode of every blob
 (`pbf_frames::index_truth`, raw or zlib; any other compression is an error),
 and bounding box and tag index by `pbfhogg check --index`. The frame decoder
 reads payloads through one open file, using a small worker pool and folding
-results in file order. The predictions reuse the input claims collected by
+results in file order. Run-local audit reuse follows file identity. Each
+distinct audited file supplies its own framing and indexdata checks.
+[Cross-file payload reuse measurements](performance/verifier.md#cross-file-frame-payload-reuse-in-cold-degrade-bygg-2026-11-29-60315294).
+The predictions reuse the input claims collected by
 the verifier's indexdata check and walk each output's blob headers in order.
 An indexed input must pass both indexdata checks before its claims can feed
 a prediction. Every output must also claim

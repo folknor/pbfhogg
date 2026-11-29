@@ -1250,30 +1250,6 @@ Risks: buffering large divergent ranges; duplicates at range boundaries.
 
 Kind: high-conviction rewrite (other-codex).
 
-## PERF-077 - The verifier's own frame reader is serial and reopens per blob
-
-Reported by: engine-opus, engine-codex, heavy-opus, heavy-codex,
-orchestration-opus.
-
-Narrowed 2026-11-26: `index_truth` reads through one open file and
-inflates on a worker pool folding in file order, and header-only walks use
-positional reads with `POSIX_FADV_RANDOM` (verifier.md, "Shared expected
-file and the pooled frame reader"). Further narrowed 2026-11-26: frame
-audits are memoized per file identity within a run and shared by the
-header, indexdata, size, layout and unsort checks; dedupe reads IDs and
-group shape in one walk with reused buffers.
-
-Residue: codex-engine's reuse of decode results for byte-equal payloads
-across related files (an output and its input share most blobs), judging
-each occurrence's framing separately. Unmeasured; warm runs no longer
-inflate much, so this pays only cold.
-
-Risks: sharing buffers only where both interpretations see the bytes they need;
-keep `check --index` and the header-only paths.
-
-Kind: medium local (engine-opus, heavy-opus); high-conviction rewrite
-(engine-codex, its second).
-
 ## PERF-079 - merge-changes and the OSC listing path sort pointers into text
 
 Reported by: engine-codex, heavy-codex, heavy-opus, engine-opus.

@@ -526,6 +526,9 @@ fn build_generation(
     // relation blobs (see `pass1_5::build_schedules`). Consolidating what were
     // two walks saved ~26 s at Europe / ~80 s at planet (2026-04-18 bench
     // `bf8f2038`).
+    // The remaining indexed planet walk on bygg took 6.47 s with cold
+    // headers and little CPU time. Any further overlap has to start during
+    // discovery. See reference/performance/geocode.md.
     // -----------------------------------------------------------------------
     host.invocation.marker("GEOCODE_SCHEDULES_START");
     let pass1_5::Schedules {

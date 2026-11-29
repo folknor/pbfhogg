@@ -130,6 +130,10 @@ crate::counters::counter_set! {
 /// cold-walk penalty only, near zero where the store fits page cache;
 /// consolidating the other walks but not this one left it walking cold after
 /// pass 1's eviction (+3.8 %). See reference/blob-density.md.
+/// On bygg, the Japan all-node store starts after both this walk and the
+/// relation schedule. The cold estimate warmed their headers and the two
+/// later walks cost 39 ms together. See
+/// reference/performance/add-locations-to-ways.md.
 #[hotpath::measure]
 fn build_schedule(
     input: &PinnedInput,

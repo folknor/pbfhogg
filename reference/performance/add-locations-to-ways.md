@@ -178,6 +178,33 @@ exceeds the budget on bygg and stays on the reference-selected path.
 Germany `verify add-locations-to-ways` passed on B, with sparse and external
 agreeing.
 
+#### Japan all-node schedule walks (bygg, 2026-11-29, `655663ea`)
+
+```sh
+brokkr bench --iterations 1 embed-locations --dataset japan --variant indexed --index-type sparse
+```
+
+Run `09854470` took 4.810 s and wrote 2,608,797,320 bytes. The
+`altw_sparse_all_nodes=1` counter and absence of pass 0 confirm the eager
+store, which retained 2,409,165,072 bytes of coordinates. There were three
+full header walks through the same pinned input.
+
+| Walk | Time | Purpose |
+|---|---:|---|
+| Sparse estimate | 521 ms | Count nodes for the store decision |
+| Relation-member schedule | 18 ms | Select the 28 relation blobs |
+| Shared node and output schedule | 21 ms | Plan node ingest and output |
+
+The estimate had 249 cache misses and sampled about 1.47 GB of device
+reads. Both later walks recorded zero misses and ran before store
+ingestion. The relation phase was 34 ms including member collection,
+node ingestion and output took 965 ms, and the remaining output phase
+took 3.185 s. Sharing the warm metadata could recover at most about
+39 ms (0.8% of wall) in this cell. The first walk would still be needed.
+Keep the current walks for the fitting regime. The earlier consolidation
+trial remains the record for the reference-selected path.
+[Sparse walk history](../blob-density.md#the-walk-term-a-dependency-chain-and-the-read-ahead-that-shortens-it).
+
 ### Sparse node blobs decoded once, relation scan before pass 1 (bygg, 2026-11-26, baseline `17304b00`)
 
 Pass 1 used to decode every node blob for the store, and pass 2 decoded it

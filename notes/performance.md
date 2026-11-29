@@ -120,11 +120,16 @@ but `HeaderWalker::next_header` exposes metadata only and `pread_data` reads the
 payload again into another buffer. `schedule_walk` finishes the whole walk and
 materializes `Vec<ScheduledBlob>` before workers start, and
 `WillneedPrefetch` walks that vector again; workers then issue one positional
-read per entry and block on it inside `run_unordered_per_blob`. Commands
-rediscover framing repeatedly: sparse ALTW walks headers for its size
-estimate, reference collection, node collection, relation members and output
-schedule; `time_filter_snapshot` builds a full schedule although it schedules
-every data blob. Coalescing prefetch advice is not coalescing reads.
+read per entry and block on it inside `run_unordered_per_blob`.
+Coalescing prefetch advice leaves separate payload reads. The remaining
+dense opportunity is the cold first walk: indexed Germany time-snapshot
+on bygg at `655663ea` spent 1.257 s of 7.237 s on discovery when cold,
+and 26 ms when warm. Geocode already derives all kind schedules from
+one header walk. The all-node sparse ALTW path keeps repeated warm walks
+below 1% of the measured Japan wall.
+[Snapshot schedule](../reference/performance/time-filter.md#snapshot-schedule-with-warm-and-cold-headers-bygg-2026-11-29-655663ea),
+[Geocode schedules](../reference/performance/geocode.md#earlier-planet-build-baseline-bygg-working-tree-on-63e4e397),
+[Sparse schedule walks](../reference/performance/add-locations-to-ways.md#japan-all-node-schedule-walks-bygg-2026-11-29-655663ea).
 
 Redesign (indexdata): one executing catalog per command (ordinal, offsets,
 lengths, complete index claim, optional compact tag metadata, observed facts
@@ -132,7 +137,9 @@ kept apart from claims, views of blob IDs, explicit completion and failure)
 that publishes bounded batches to workers while appending entries; later
 phases plan from it without touching headers. Dense consumers build the
 catalog during consumption; sparse ones keep probing and batch nearby ranges
-into extent reads. Redesign (apply-core, copy): for repeated update chains or
+into extent reads. Reuse the observed framing within the lifetime of the
+pinned input and validate claims at the consuming pass. Redesign (apply-core,
+copy): for repeated update chains or
 repeated queries, the output side retains a compact blob directory (offsets,
 lengths, kinds, counts, bounds) bound to the exact file so the next run need
 not probe headers. Redesign (pipeline): a validated frame directory from the

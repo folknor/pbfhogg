@@ -102,6 +102,18 @@ in `validate_block`.
 | `GEOCODE_PASS2` | 29.3 s | 26.9 s |
 | `GEOCODE_PASS3` | 41.6 s | 43.3 s |
 
+The archived `ecfe45ac` sidecar puts 6.470 s of 91.519 s in
+`GEOCODE_SCHEDULES`. Its indexed primary input produced 32,835 node
+entries and 17,529 way entries from the one serial walk. The span includes
+projection into the three kind schedules and their final ordering. The
+payload classification fallback for unindexed blobs is separate in the
+code and was unused in this cell. The sidecar sampled 661,040 KiB of
+device reads and less than 0.1 busy core during the span. For comparison,
+the header-warm archived control `c98a41fc` on bygg at `364e45e6`
+spent 579 ms in the same span with 14,492 KiB sampled device reads.
+These cells price the first walk and its cache sensitivity. The passes
+already share the resulting schedules and one reader description.
+
 The smoke test accounts for most of the wall gain. Pass 3 held within
 run-to-run variation. Its largest spans on `ecfe45ac` were stage B fine
 (18.7 s), stage A streets (11.1 s) and stage B coarse (8.7 s).

@@ -1,5 +1,33 @@
 # time-filter
 
+## Snapshot schedule with warm and cold headers (bygg, 2026-11-29, `655663ea`)
+
+```sh
+brokkr bench --iterations 1 --hotpath time-snapshot --dataset germany --variant indexed
+```
+
+The benchmark used the registered 2024-01-01 cutoff. Before the second
+cell, `POSIX_FADV_DONTNEED` advised away the indexed input's cached pages.
+Both cells visited 62,461 data blobs, scanned 499,677,776 versions and
+wrote 416,112,308 elements.
+
+| Run | Wall | Header discovery | Scheduled work after discovery | Busy cores during scheduled work |
+|---|---:|---:|---:|---:|
+| Warm `f3c8c450` | 6.104 s | 26 ms | 5.421 s | 29.9 |
+| Cold `1c0c2bc8` | 7.237 s | 1.257 s | 5.404 s | 30.2 |
+
+The warm walk recorded no cache misses. The cold walk sampled about
+2.25 GB of device reads and opened 77 prefetch episodes. Framing and
+compression took 79.2 and 79.6 thread-seconds. Selection and encoding
+took 47.9 and 46.9 thread-seconds, and inflation about 15.2 in each.
+The writer's final flush follows the scheduled phase.
+
+The snapshot makes one all-data schedule. With warm headers, removing
+it entirely could save only about 0.4% of wall. The cold first traversal
+accounts for 17.4% in this cell. Hiding it needs bounded discovery and
+payload work to overlap while preserving input order and framing
+refusals. Keep the existing local schedule.
+
 ## Projected selection with winner positions (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Selection reads only ID, version, timestamp and visibility from a

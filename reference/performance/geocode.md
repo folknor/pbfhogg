@@ -1,5 +1,46 @@
 # Geocode
 
+## Cell ID prefix directory trial (bygg, 2026-11-29, against `386431a6`)
+
+Indexed Germany, bbox `5.9,47.3,15.0,55.0`, 100,000 points, seed 1, and
+three timed rounds after one warm-up. A is HEAD. B adds a reader-only
+directory over the validated fine and coarse cell IDs. Each exact lookup
+searches the contiguous range with the same ID prefix, up to 19 high bits.
+The query visits the same cells and reads the same records in the same
+order, including repeated raw candidates and dangling entries.
+
+| Arm and run | Best us/query | Timed rounds | Open | Measured child |
+|---|---:|---:|---:|---:|
+| A1 `ae4f8705` | 13.42 | 4.030 s | 946 ms | 6.367 s |
+| B1 `50aaed83` | 13.21 | 4.037 s | 937 ms | 6.328 s |
+| A2 `92a81162` | 13.49 | 4.067 s | 924 ms | 6.346 s |
+| B2 `87cf9baf` | 13.21 | 3.972 s | 945 ms | 6.257 s |
+
+The initial B1 attempt (`f36fae61`) stopped at Brokkr's cargo launch
+probe before measurement. The retry completed. Best latency fell by
+1.6% and 2.1%, below the 3% keep threshold. The first pair's total
+timed rounds were flat and the second pair's fell by 2.3%.
+The second pair's timed rounds used one core, with zero sampled device
+reads and anonymous peaks of 1,844 KiB and 1,864 KiB.
+
+| Hotpath arm and run | `Reader::query` | `search_level` | `search_admin_ranked` | Best us/query |
+|---|---:|---:|---:|---:|
+| A `74de58d3` | 5.50 s | 2.96 s | 2.38 s | 13.62 |
+| B `77b19f1e` | 5.47 s | 2.87 s | 2.42 s | 13.70 |
+
+The profiles cover 400,000 queries and 779,308 level searches in each arm.
+The level search saved about 0.23 us per query. The profile measures the
+whole level search, which also pays for cell geometry and candidate
+evaluation. Close the prefix directory trial and retain the full-table
+lookup. This workload prices warm queries. Cold locality and page-local
+candidate layout remain open.
+
+The trial passed Tier 1 and the indexed Denmark geocode verifier's 1,727
+oracle queries. The verifier copied its executable into the run directory,
+so the default Brokkr peer launcher lost access to its adjacent plan.
+A retry through Brokkr passed with `--pbfhogg` pointing to the CLI artifact
+captured by the original run.
+
 ## Query walks and the way store (bygg, 2026-11-29, `29ff24a1`)
 
 ```sh

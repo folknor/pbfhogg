@@ -1149,6 +1149,14 @@ answers with the existing walk. Preserve raw occurrence order, tie keys
 and error positions when evaluating any page-local representation.
 [Query measurements](../reference/performance/geocode.md#query-walks-and-the-way-store-bygg-2026-11-29-29ff24a1).
 
+A reader-only prefix directory cut best warm query latency by 1.6% and
+2.1% in the two indexed Germany pairs on bygg at `386431a6`. It narrowed
+each fine and coarse exact lookup to the records sharing the cell ID's
+high bits. The trial fell below the 3% keep threshold and was restored.
+The page-local layout and cold-query measurement remain open.
+[Matched cells](../reference/performance/geocode.md#cell-id-prefix-directory-trial-bygg-2026-11-29-against-386431a6),
+[saved trial](stashed-perf-055-cell-id-prefix-directory.patch).
+
 Redesign: one bulk-loaded page-packed hierarchy over address points and
 original street and interpolation segments, leaves holding coordinates, internal
 nodes with conservative bounds and class presence, best-first search with

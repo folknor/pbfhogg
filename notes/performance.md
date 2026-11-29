@@ -653,21 +653,18 @@ operands (`1304aa6c`) took 7 ms for the header and plan walk and inflated
 each contributor only during the sweep. [Sort profile](../reference/performance/sort.md#pass-1-decode-on-chained-denmark-bygg-2026-11-29-7476cd59),
 [cat baseline](../reference/performance/cat.md#connected-overlap-between-two-indexed-inputs-bygg-2026-11-29-7476cd59).
 
-Defer pass 1 reuse. First try provisional reuse for indexed sort input
-whose headers lack the sorted claim. Track overlap candidates by their
-carried ranges, retain their validated decoded bodies within a fixed byte
-budget, then bind each retained frame to the final plan in the same pinned
-invocation. Frames displaced from the budget and ranges invalidated by
-the pass-1 scan use the existing range prepare path. Price the overlap
-fixture and a mostly passthrough control because speculative retention
-starts before the final plan is known. A useful slice needs both the
-selection and bounded-body lifetime, plus tests for false index claims,
-restructured blocks and validation order. Use the `sort-pbf` command in
-the profile record without `--hotpath` for the interleaved pairs and run
-`brokkr check` and the Denmark sort verifier. The spilled bytes and
-inflate count matter alongside wall. See the
-[technical implementation specification](../reference/technical-implementation-spec.md)
-for the full plan contract.
+Close speculative decoded-block retention with bounded header lookahead.
+On bygg at `5bd0c9e4`, 16,384 header jobs and a 512 MiB allocation budget
+saved 3,205 data-frame inflates on Denmark `sort-wide-overlap`. Warm range
+preparation saved 27-32 ms, index build added 15-19 ms, and child wall
+fell 0.2-0.7% with about half a GiB more peak anonymous RSS. The patch is
+in `stashed-perf-015-sort-pass1-reuse.patch` and the code was restored.
+[Trial record](../reference/performance/sort.md#bounded-pass-1-decoded-block-reuse-trial-bygg-2026-11-29-against-5bd0c9e4).
+
+The remaining decode reuse work needs a way to produce the final range
+representation during pass 1 without charging passthroughs for speculative
+block construction and without moving pass-2 failures ahead of pass 1.
+The whole-blob merge frontier and wider cat dedupe coverage remain open.
 
 ## PERF-019 - Node-frame reuse for remaining extract plans
 

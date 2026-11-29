@@ -1,5 +1,73 @@
 # Sort
 
+## Bounded pass-1 decoded-block reuse trial (bygg, 2026-11-29, against `5bd0c9e4`)
+
+The trial looked ahead up to 16,384 buffered header jobs on indexed input
+without the sorted claim. The carried ranges nominated overlap candidates.
+Pass 1 still checked each payload and the final plan used the scanned ranges.
+Candidates with matching ranges, internally disordered blocks and mixed-kind
+blocks could retain their validated decoded block. The 512 MiB budget charged
+allocation capacity including inline tables before admitting a block to the
+ordered fold. Both the serial sweep and range preparation could borrow the
+retained bytes. A miss followed the existing frame read. Failed speculative
+validation deferred to the original pass-2 read, and passthrough dropped its
+retained block. Declared-sorted indexed input still took the header-only walk
+and raw copy.
+
+`brokkr bench --iterations 1 [--commit HEAD] sort-pbf --dataset DATASET`
+used `--snapshot KEY --variant indexed` on Denmark and
+`--variant raw --force-sort yes` on Germany. A was `5bd0c9e4` through
+`--commit HEAD` and B was the uncommitted trial on that commit. Each row ran
+A then B. Walls are the sort child's time from the sidecar, rounded to ms.
+
+| Dataset and input | Pair | A wall (ms), run | B wall (ms), run | A / B index build (ms) | B reused entries |
+|---|---:|---|---|---:|---:|
+| Denmark `sort-wide-overlap` | 1 | 1445 `880271f7` | 1323 `540f374f` | 215 / 125 | 3205 |
+| Denmark `sort-wide-overlap` | 2 | 1335 `6b12498f` | 1333 `d0584276` | 104 / 123 | 3205 |
+| Denmark `sort-wide-overlap` | 3 | 1327 `d2d46dc9` | 1318 `0a58cd74` | 107 / 122 | 3205 |
+| Denmark `unsorted` | 1 | 426 `c419eeaa` | 326 `020983c4` | 222 / 110 | 6 |
+| Denmark `unsorted` | 2 | 324 `9b7eac99` | 327 `fda8a2bc` | 106 / 111 | 6 |
+| Denmark `unsorted-intra` | 1 | 395 `8f66314e` | 320 `fda51dfc` | 199 / 108 | 3 |
+| Denmark `unsorted-intra` | 2 | 313 `ad302ab2` | 325 `acc5a78e` | 103 / 107 | 3 |
+| Germany raw | 1 | 3175 `c2e89d2a` | 2253 `17d1f649` | 1876 / 1007 | 0 |
+| Germany raw | 2 | 2663 `e3781fec` | 2683 `58f775e1` | 1011 / 1008 | 0 |
+
+The first A cells had longer index builds on cold input. The three
+Denmark builds sampled 224-239 MB of device reads and Germany sampled
+4.29 GB. The first B builds sampled zero. In the warm `unsorted` and
+`unsorted-intra` pairs the index build took 4-5 ms longer with lookahead.
+The extra 8 ms of pass 2 on
+`unsorted-intra` coincided with a 12 ms longer writer flush. Germany raw
+passed through all 62,461 frames with new headers and retained no bodies.
+
+The wide fixture reused 3,205 of 6,560 rewritten frames, saving that many
+of 13,958 data-frame inflates (23%, derived from the frame and reuse
+counters). The cache charged 511.9 MiB. The third pair sampled 147 MiB
+peak anonymous RSS for A and 661 MiB for B. Both arms spilled exactly
+2,090,116,081 bytes on every wide-overlap cell. Warm range preparation fell
+from 427 to 400 ms and from 425 to 393 ms. Pass 1 took 19 and 15 ms longer,
+respectively. The warm child walls moved by 2.5 and 8.6 ms (0.2% and 0.7%).
+The first B attempt, `765fe618`, ended in the artifact probe before timing
+the sort.
+
+`brokkr check` passed 18,433 tests on the trial. The indexed Denmark base,
+`unsorted`, and `unsorted-intra` passed the sort verifier in runs
+`1795984079-210-e9100aa353e9f792`, `1795984084-210-b3fbbee3e0f04d3c`, and
+`1795984085-481-5577ea085d3733f4`. The verifier needed `--pbfhogg` pointed at
+brokkr's CLI artifact because its copy of the default peer launcher lost
+the companion plan file.
+
+The wide-overlap trial and HEAD wrote byte-identical 491,606,381-byte PBFs
+(`cmp`, SHA-256 `8369028e5501a96b0cd632642de298e131fdfc8ce3d2773b41fda5b42cb202d0`).
+The trial's complete OPL stream also matched the independent osmium sort
+oracle, including repeated IDs (SHA-256
+`e01f529146954ce38a02c40ff8c2f00ac4e7e5f9c295477adb346f5a4d332d9a`).
+
+Set aside this bounded speculative retention path. The duplicate
+inflate savings are measurable in range preparation. On warm input the
+extra pass-1 work consumes most of that time and the remaining wall delta
+is within run variation, with about half a GiB of extra anonymous memory.
+
 ## Sort view collection on intra-blob disorder (bygg, 2026-11-29, `d1ea5de8`)
 
 ```sh

@@ -711,36 +711,22 @@ edges and holes, checked coordinates, and plain nodes on every trial.
 
 Reported by: spatial.
 
-Mechanism: export requires inline way locations and currently does no lookup;
-producing an ALTW PBF first pays delta encoding, compression, intermediate I/O,
-decompression and decoding to cross a command boundary. Extract of a located
-input now keeps the locations, so extract followed by export works, but still
-pays that boundary twice.
+Kept the sorted indexed, sparse, ways-only GeoJSON slice. The opt-in
+`export --type way --resolve-way-locations -o FILE` hands checked,
+uncompressed way blocks to the existing ordered formatter. It preserves
+the complete join's refusals and exports from the same way payloads as
+the two-step route. Copenhagen GeoJSON sequence matched byte for byte.
+On bygg at `b3c7f14d` with the patch, Berlin wall fell 52-53% across two
+interleaved pairs. Full Germany ways-only wall fell 8-35% across two
+pairs. The direct cells' spread tracked device write waits.
+[Runs and attribution](../reference/performance/export.md#direct-sparse-altw-sink-bygg-2026-11-29-worktree-at-b3c7f14d).
 
-The registered `locate-export` bench measures that boundary. On bygg at
-`861a8dc3`, Berlin used 7.63 s of ALTW and 1.76 s of export for a 5.486 GB
-intermediate and a 147 MB output. The intermediate reread was cached, but
-the profile measured 172.78 worker-seconds of PBF framing and 13.72 of
-way-frame decompression. Full Germany sampled 3.485 GB of intermediate
-disk reads while writing 30.872 GB of GeoJSON. [Runs and attribution](../reference/performance/export.md#joined-altw-and-export-baseline-bygg-2026-11-29-861a8dc3).
-
-Defer the direct sink. The first slice is sorted indexed sparse input
-with ways-only output. Reuse export's geometry and property selection
-over resolved positions. Preserve ALTW's missing-reference refusal on the
-same input, export's invalid-geometry accounting, ordered output and a
-bounded writer handoff. Compare byte-for-byte output on the selective
-bench before pricing the fused route. External ALTW and any new output
-format can follow a measured improvement on that slice.
-
-The same Copenhagen selection at HEAD on bygg (`29ff24a1`, `c4b50dfc`)
-spent 839 ms in sparse ALTW and 165 ms in export. It staged 523 MB to
-produce 23.8 MB. The ALTW framing work was 17.23 worker-seconds, and
-the export reread reinflated and revalidated 828 way blobs. Keep this as
-the byte-identity witness for the first resolved-geometry sink. On this
-slice the adapter needs all-way missing-ref validation even for ways the
-export selection discards. Plan bounded ordered batches with the existing
-geometry and property formatter before adding a new format.
-[Selective profile](../reference/performance/export.md#selective-denmark-profile-at-head-bygg-2026-11-29-29ff24a1).
+Remaining scope: external ALTW and any new output format. The first
+handoff keeps sparse ALTW's wire splice, size checks and export's block
+validation to preserve staged behavior. A handoff of raw resolved
+positions would need to preserve those checks, all-way missing-ref
+accounting and ordered bounded delivery. GeoParquet still has no
+measurement here.
 
 Kind: architectural direction.
 

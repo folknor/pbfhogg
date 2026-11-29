@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Command, DiffFormat, TmpDirArg};
+use super::{Command, DiffFormat};
 
 /// An output a command line names.
 pub(crate) enum NamedOutput {
@@ -40,10 +40,10 @@ impl ScratchSite {
     /// `--tmp-dir`, else the directory of `output` (the file or index
     /// directory the command writes), else the current directory, when the
     /// output name has no directory part or there is no output.
-    fn new(tmp: &TmpDirArg, output: Option<&Path>) -> Self {
-        match &tmp.tmp_dir {
+    fn new(tmp_dir: Option<&Path>, output: Option<&Path>) -> Self {
+        match tmp_dir {
             Some(dir) => Self {
-                parent: dir.clone(),
+                parent: dir.to_path_buf(),
                 explicit: true,
             },
             None => Self {
@@ -174,7 +174,10 @@ impl CommandPaths {
                 paths.inputs.push(input.clone());
                 paths.outputs.push(file(&output.output));
                 paths.staging.clone_from(&output.staging_dir);
-                paths.scratch = Some(ScratchSite::new(tmp, Some(&output.output)));
+                paths.scratch = Some(ScratchSite::new(
+                    tmp.tmp_dir.as_deref(),
+                    Some(&output.output),
+                ));
             }
             Command::TagsFilter {
                 file: input,
@@ -212,12 +215,17 @@ impl CommandPaths {
                 output,
                 overwrite,
                 expressions_file,
+                resolve_way_locations,
+                tmp_dir,
                 ..
             } => {
                 paths.inputs.push(input.clone());
                 paths.inputs.extend(expressions_file.clone());
                 paths.outputs.extend(output.as_ref().map(file));
                 paths.staging.clone_from(&overwrite.staging_dir);
+                if *resolve_way_locations {
+                    paths.scratch = Some(ScratchSite::new(tmp_dir.as_deref(), output.as_deref()));
+                }
             }
             Command::Diff {
                 old,
@@ -232,7 +240,8 @@ impl CommandPaths {
                 paths.outputs.extend(output.as_ref().map(file));
                 paths.staging.clone_from(&overwrite.staging_dir);
                 if diff_writes_scratch(*format) {
-                    paths.scratch = Some(ScratchSite::new(tmp, output.as_deref()));
+                    paths.scratch =
+                        Some(ScratchSite::new(tmp.tmp_dir.as_deref(), output.as_deref()));
                 }
                 // Older versions wrote `diff-par-*` shards beside the old
                 // input.
@@ -280,7 +289,10 @@ impl CommandPaths {
                 paths.outputs.push(file(&output.output));
                 paths.staging.clone_from(&output.staging_dir);
                 if merge_changes_writes_scratch(*simplify, changes.len(), *jobs) {
-                    paths.scratch = Some(ScratchSite::new(tmp, Some(&output.output)));
+                    paths.scratch = Some(ScratchSite::new(
+                        tmp.tmp_dir.as_deref(),
+                        Some(&output.output),
+                    ));
                 }
             }
             Command::BuildGeocodeIndex {
@@ -295,7 +307,7 @@ impl CommandPaths {
                     .outputs
                     .push(NamedOutput::IndexDir(output_dir.clone()));
                 paths.staging.clone_from(staging_dir);
-                paths.scratch = Some(ScratchSite::new(tmp, Some(output_dir)));
+                paths.scratch = Some(ScratchSite::new(tmp.tmp_dir.as_deref(), Some(output_dir)));
             }
             Command::Inspect {
                 subcommand, file, ..
@@ -512,7 +524,7 @@ impl LeftoverScanner {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
 mod tests {
-    use super::{ScratchSite, TmpDirArg, merge_changes_writes_scratch};
+    use super::{ScratchSite, merge_changes_writes_scratch};
     use crate::host;
 
     /// The CLI's host over fixed resources: these tests make scratch and
@@ -562,10 +574,7 @@ mod tests {
         let output = out_dir.join("result.pbf");
         let host = test_cli_host();
 
-        let explicit = TmpDirArg {
-            tmp_dir: Some(tmp.clone()),
-        };
-        let scratch = ScratchSite::new(&explicit, Some(&output))
+        let scratch = ScratchSite::new(Some(&tmp), Some(&output))
             .create(&host)
             .unwrap();
         assert_eq!(scratch.path().parent(), Some(tmp.as_path()));
@@ -575,10 +584,7 @@ mod tests {
         drop(scratch);
         assert!(std::fs::read_dir(&tmp).unwrap().next().is_none());
 
-        let default = TmpDirArg { tmp_dir: None };
-        let scratch = ScratchSite::new(&default, Some(&output))
-            .create(&host)
-            .unwrap();
+        let scratch = ScratchSite::new(None, Some(&output)).create(&host).unwrap();
         assert_eq!(scratch.path().parent(), Some(out_dir.as_path()));
         assert!(scratch.path().is_dir());
         assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 1);
@@ -591,9 +597,8 @@ mod tests {
     #[test]
     fn a_bare_output_name_or_none_places_scratch_in_the_current_directory() {
         let host = test_cli_host();
-        let default = TmpDirArg { tmp_dir: None };
         for output in [Some(std::path::Path::new("out.pbf")), None] {
-            let scratch = ScratchSite::new(&default, output).create(&host).unwrap();
+            let scratch = ScratchSite::new(None, output).create(&host).unwrap();
             assert_eq!(scratch.path().parent(), Some(std::path::Path::new(".")));
             assert!(scratch.path().is_dir());
         }
@@ -604,10 +609,7 @@ mod tests {
         let dir = pbfhogg_test_scratch::scratch();
         let missing = dir.path().join("missing");
         let host = test_cli_host();
-        let tmp = TmpDirArg {
-            tmp_dir: Some(missing.clone()),
-        };
-        let err = ScratchSite::new(&tmp, None)
+        let err = ScratchSite::new(Some(&missing), None)
             .create(&host)
             .err()
             .unwrap()

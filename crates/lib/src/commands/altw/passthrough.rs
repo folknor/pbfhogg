@@ -54,7 +54,7 @@ use super::Result;
 use super::eager;
 use super::inject_metrics::InjectMetrics;
 use super::reframe::{WayReframeScratch, reframe_way_blob_with_locations};
-use super::{NodeIndex, Stats, process_block};
+use super::{NodeIndex, Stats, Target, WaySink, process_block};
 
 /// Per-blob descriptor produced once up front by the header walk and
 /// consumed by both the worker pool (decode) and the consumer thread
@@ -609,11 +609,21 @@ impl IndexedStore {
     }
 }
 
+enum IndexedWriter<'a, S> {
+    Pbf(&'a mut PbfWriter<crate::file_writer::FileWriter>),
+    Export(S),
+}
+
+enum WayPassOut<B> {
+    Blocks(Vec<OwnedBlock>),
+    Export(B),
+}
+
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub(super) fn write_output_passthrough(
+pub(super) fn write_output_passthrough<S: WaySink>(
     input: &PinnedInput,
-    output: &crate::output::BoundOutput,
+    target: Target<'_, S>,
     mut store: Option<super::sparse::StoreBuild>,
     keep_untagged_nodes: bool,
     relation_member_node_ids: Option<&IdSet>,
@@ -628,13 +638,28 @@ pub(super) fn write_output_passthrough(
     let (schedule, header_bytes, shared_file) =
         build_schedule(input, overrides, keep_untagged_nodes, inject_prepass, host)?;
 
-    let mut writer = writer_from_header_bytes(
-        output,
-        write.compression,
-        &header_bytes,
-        write.backend.parallel_by_default(),
-        host,
-    )?;
+    let export_options = match &target {
+        Target::Pbf(_) => None,
+        Target::Export(sink) => Some(sink.options()),
+    };
+    let mut pbf_writer;
+    let mut writer = match target {
+        Target::Pbf(output) => {
+            pbf_writer = writer_from_header_bytes(
+                output,
+                write.compression,
+                &header_bytes,
+                write.backend.parallel_by_default(),
+                host,
+            )?;
+            IndexedWriter::Pbf(&mut pbf_writer)
+        }
+        Target::Export(sink) => {
+            // Preserve the staged route's header limits too.
+            PbfWriter::new(std::io::sink(), write.compression).write_header(&header_bytes)?;
+            IndexedWriter::Export(sink)
+        }
+    };
 
     let decode_threads = crate::host::sized_workers(
         &*host.resources,
@@ -686,7 +711,7 @@ pub(super) fn write_output_passthrough(
         .counter("altw_pass2_decode_threads", decode_threads);
     let decode_at = &decode_at;
     let schedule = suffix;
-    let limits = &crate::commands::split::Limits::new(writer.compression());
+    let limits = &crate::commands::split::Limits::new(write.compression);
 
     // Worker-side cumulative counters + the depth-gated WAIT span for
     // workers blocked handing results to the consumer (same StallGauge
@@ -855,6 +880,13 @@ pub(super) fn write_output_passthrough(
                 p2_counters_ref,
                 limits,
             )
+            .map(|(blocks, stats)| {
+                let out = match &export_options {
+                    Some(opts) if desc.is_way_blob => WayPassOut::Export(S::prepare(blocks, opts)),
+                    _ => WayPassOut::Blocks(blocks),
+                };
+                (out, stats)
+            })
             // Cold: only a failure builds the location, from the true
             // blob index and frame start the walker handed out.
             .map_err(|e| {
@@ -887,7 +919,9 @@ pub(super) fn write_output_passthrough(
     } = consumer;
     let p2_recv_ns = p2_recv_ns.into_inner();
 
-    writer.flush()?;
+    if let IndexedWriter::Pbf(writer) = writer {
+        writer.flush()?;
+    }
     host.invocation.marker("ALTW_PASS2_END");
 
     p2_counters.emit_all(&host.invocation);
@@ -911,7 +945,7 @@ pub(super) fn write_output_passthrough(
 /// Pass 2's consumer: decoded blobs from the workers and passthrough raw
 /// frames it preads itself, written in schedule order. Its counters are
 /// plain fields on the single consumer thread.
-struct Pass2Consumer<'a> {
+struct Pass2Consumer<'a, 'writer, S> {
     interleaved: crate::ordered_pool::Interleaved<'a>,
     schedule: &'a [BlobDescriptor],
     /// Node pass only: how many of its tasks have output positions in the
@@ -920,7 +954,7 @@ struct Pass2Consumer<'a> {
     output_tasks: usize,
     rested: bool,
     file: &'a std::fs::File,
-    writer: &'a mut PbfWriter<crate::file_writer::FileWriter>,
+    writer: &'a mut IndexedWriter<'writer, S>,
     total_stats: Stats,
     write_ns: u64,
     pt_pread_ns: u64,
@@ -930,7 +964,7 @@ struct Pass2Consumer<'a> {
     cancel: &'a crate::host::Recorder,
 }
 
-impl Pass2Consumer<'_> {
+impl<S> Pass2Consumer<'_, '_, S> {
     /// pread the passthrough frame at schedule position `position` and write
     /// it verbatim.
     ///
@@ -951,7 +985,9 @@ impl Pass2Consumer<'_> {
         self.pt_bytes += frame_size as u64;
         self.pt_blobs += 1;
         let t_write = crate::counters::Stopwatch::start();
-        self.writer.write_raw_owned(frame)?;
+        if let IndexedWriter::Pbf(writer) = &mut self.writer {
+            writer.write_raw_owned(frame)?;
+        }
         self.write_ns += t_write.elapsed_ns();
         // Credited by the claimed count, checked: the claim is unbounded.
         let mut delta = Stats {
@@ -982,7 +1018,7 @@ impl Pass2Consumer<'_> {
 // wait from writer permits to ordered results. Writer reorder capacity fell
 // from 94 MB to one frame, with warm wall within noise. Keep the writer's
 // framing dispatch here. See reference/performance/add-locations-to-ways.md.
-impl Pass2Consumer<'_> {
+impl<S> Pass2Consumer<'_, '_, S> {
     /// Write the prefix's passthrough frames after its last node blob, once:
     /// on reaching the first store-only task, or after the node pass.
     fn end_prefix(&mut self) -> Result<()> {
@@ -998,8 +1034,10 @@ impl Pass2Consumer<'_> {
     fn write_blocks(&mut self, blocks: Vec<OwnedBlock>, block_stats: &Stats) -> Result<()> {
         self.total_stats.merge(block_stats)?;
         let t_write = crate::counters::Stopwatch::start();
-        for block in blocks {
-            self.writer.write_primitive_block_owned(block)?;
+        if let IndexedWriter::Pbf(writer) = &mut self.writer {
+            for block in blocks {
+                writer.write_primitive_block_owned(block)?;
+            }
         }
         self.write_ns += t_write.elapsed_ns();
         // Emit the progress counter every 64 blobs (the decode-all path's
@@ -1014,7 +1052,7 @@ impl Pass2Consumer<'_> {
     }
 }
 
-impl crate::ordered_pool::OrderedConsumer<NodeOut> for Pass2Consumer<'_> {
+impl<S> crate::ordered_pool::OrderedConsumer<NodeOut> for Pass2Consumer<'_, '_, S> {
     fn before_item(&mut self, ordinal: usize) -> crate::Result<()> {
         if ordinal < self.output_tasks {
             for position in self.interleaved.before(ordinal) {
@@ -1033,7 +1071,9 @@ impl crate::ordered_pool::OrderedConsumer<NodeOut> for Pass2Consumer<'_> {
                 self.pt_bytes += frame.len() as u64;
                 self.pt_blobs += 1;
                 let t_write = crate::counters::Stopwatch::start();
-                self.writer.write_raw_owned(frame)?;
+                if let IndexedWriter::Pbf(writer) = &mut self.writer {
+                    writer.write_raw_owned(frame)?;
+                }
                 self.write_ns += t_write.elapsed_ns();
                 self.total_stats.merge(&delta)
             }
@@ -1042,7 +1082,9 @@ impl crate::ordered_pool::OrderedConsumer<NodeOut> for Pass2Consumer<'_> {
     }
 }
 
-impl crate::ordered_pool::OrderedConsumer<(Vec<OwnedBlock>, Stats)> for Pass2Consumer<'_> {
+impl<S: WaySink> crate::ordered_pool::OrderedConsumer<(WayPassOut<S::Batch>, Stats)>
+    for Pass2Consumer<'_, '_, S>
+{
     fn before_item(&mut self, ordinal: usize) -> crate::Result<()> {
         for position in self.interleaved.before(ordinal) {
             self.passthrough(position)?;
@@ -1053,9 +1095,23 @@ impl crate::ordered_pool::OrderedConsumer<(Vec<OwnedBlock>, Stats)> for Pass2Con
     fn consume(
         &mut self,
         _ordinal: usize,
-        (blocks, block_stats): (Vec<OwnedBlock>, Stats),
+        (out, block_stats): (WayPassOut<S::Batch>, Stats),
     ) -> crate::Result<()> {
-        self.write_blocks(blocks, &block_stats)
+        match out {
+            WayPassOut::Blocks(blocks) => self.write_blocks(blocks, &block_stats),
+            WayPassOut::Export(block) => {
+                self.total_stats.merge(&block_stats)?;
+                let IndexedWriter::Export(sink) = &mut self.writer else {
+                    return Err(crate::Error::internal(
+                        "GeoJSON reached the ALTW PBF writer",
+                    ));
+                };
+                let t_write = crate::counters::Stopwatch::start();
+                sink.consume(block)?;
+                self.write_ns += t_write.elapsed_ns();
+                Ok(())
+            }
+        }
     }
 }
 

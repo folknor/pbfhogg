@@ -375,10 +375,12 @@ expressions check rather than clap's.
 | apply-changes | every path | `--locations-on-ways`, which needs an indexed base whatever `--force` says |
 
 `renumber` has no `--force`: its schedule needs indexdata on every blob and
-has no fallback, so an unindexed blob is a hard error. `getparents`,
-`time-filter`, `diff`, `digest`, `check` and `export` never refuse unindexed
-input, so they have no `--force` either. See [Worker threads](#worker-threads)
-for when `diff` prints its unindexed-route note.
+has no fallback, so an unindexed blob is a hard error. `export
+--resolve-way-locations` also requires indexdata on every data blob.
+Ordinary `export`, `getparents`, `time-filter`, `diff`, `digest` and `check`
+accept wholly unindexed input. These commands have no `--force`.
+See [Worker threads](#worker-threads) for when `diff` prints its
+unindexed-route note.
 
 `build-geocode-index` is the exception: its indexdata switch is
 `--allow-unindexed`, and its `--force` is a legacy shorthand for both
@@ -725,7 +727,7 @@ staging-directory refusal.
 
 ## Scratch files
 
-`add-locations-to-ways`, `diff --format osc`, `merge-changes` (several inputs, without `--simplify`, not at `-j 1`) and `build-geocode-index` write
+`add-locations-to-ways`, `export --resolve-way-locations`, `diff --format osc`, `merge-changes` (several inputs, without `--simplify`, not at `-j 1`) and `build-geocode-index` write
 scratch: disposable files that can be very large (hundreds of GB for `add-locations-to-ways
 --index-type external` at planet scale). Each run makes **one** hidden directory,
 `.pbfhogg-run-<pid>-<random>`, holds everything it writes in there and removes it when it ends,
@@ -799,7 +801,7 @@ to own cleanup is to give each run directories of its own. When both `--staging-
 `--tmp-dir` are given, pbfhogg creates every staging entry under `--staging-dir` and all run
 scratch under `--tmp-dir`. They may be one directory: staging entries and run directories have
 distinct names, and a directory named by both is scanned once. `--tmp-dir` exists only on the
-commands that make run scratch (`add-locations-to-ways`, `diff`, `merge-changes`, `build-geocode-index`), and
+commands that make run scratch (`add-locations-to-ways`, `export`, `diff`, `merge-changes`, `build-geocode-index`), and
 is accepted only on their command lines that do (see [Scratch files](#scratch-files)); every
 other command line makes none, and `--staging-dir` alone holds everything disposable it leaves.
 After every process using those directories has stopped, the caller
@@ -1934,8 +1936,9 @@ pbfhogg tags-filter [OPTIONS] --output <OUTPUT> <FILE> [EXPRESSIONS]...
 Stream a PBF to GeoJSON. Tagged nodes become Points. Tagged ways become
 LineStrings, or Polygons when they are closed and satisfy the built-in area
 rules. Untagged nodes and ways are skipped. Relation features are not emitted.
-Way export requires the input header to declare `LocationsOnWays`; `--type
-node` works without it.
+Way export reads inline locations declared by the input's `LocationsOnWays`
+header feature. With `--resolve-way-locations`, the sparse join supplies
+node coordinates from the input. Node-only export needs no locations on ways.
 
 The default `geojsonseq` format writes one Feature object per newline with no
 RFC 8142 record-separator byte. `geojson` writes one FeatureCollection.
@@ -1955,6 +1958,9 @@ pbfhogg export [OPTIONS] <FILE> [EXPRESSIONS]...
 | `--properties <KEYS>` | Comma-separated whitelist of tag property keys |
 | `-b, --bbox <BBOX>` | `min_lon,min_lat,max_lon,max_lat`, inclusive, with each edge and each position at the decimicrodegree it rounds to, as for `extract`; ways match by vertex containment only, so crossing or enclosing geometry without an inside vertex is omitted |
 | `--metadata` | Add available `@version`, `@timestamp`, `@changeset`, `@uid`, `@user`, and `@visible` properties |
+| `--resolve-way-locations` | Resolve way-node coordinates with sparse `add-locations-to-ways` inside export. Requires `--type way`, `-o`, a `Sort.Type_then_ID` header and indexdata on every data blob |
+| `--ignore-missing-nodes` | With `--resolve-way-locations`, fill missing coordinates with `(0, 0)` and report their count |
+| `--tmp-dir <DIR>` | With `--resolve-way-locations`, use this existing writable directory for join [scratch](#scratch-files). Defaults to the output's directory |
 
 Every feature includes `@id` and `@type`. Metadata timestamps are RFC 3339 UTC
 strings: a whole second prints as `YYYY-MM-DDTHH:MM:SSZ`, and a sub-second
@@ -1975,11 +1981,24 @@ signed area at the emitted precision (collinear, or collapsed by rounding).
 Features are formatted on the read's decode workers and written in input
 order. A failed write (a closed stdout pipe included) stops the read at once
 rather than after the rest of the input; a refused element still leaves the
-features before it written. On indexed input, export skips without decoding a
-blob whose indexdata claims relations, or under `--type` the kind not
+features before it written. Ordinary export on indexed input skips without
+decoding a blob whose indexdata claims relations, or under `--type` the kind not
 selected, and refuses a decoded blob holding a kind its claim does not name
 (see the kind claim in
 [indexdata-trust](https://github.com/folknor/pbfhogg/blob/main/reference/indexdata-trust.md)).
+
+With `--resolve-way-locations`, export uses the same sparse join and
+PBF output checks as `add-locations-to-ways --index-type sparse` with its
+default node retention and compression. It hands the checked way blocks
+to the GeoJSON formatter in memory. All way references count, including
+those on untagged ways and ways outside the export selection. Unresolved
+references refuse the run with exit `2` unless `--ignore-missing-nodes`
+is given. Referenced nodes outside the join's geographic domain and
+conflicting duplicate node coordinates still refuse the run, as does
+a way that exceeds ALTW's PBF output limits. The GeoJSON summary counts
+invalid geometry among the selected ways, such as zero-area rings.
+Either GeoJSON format can be used. The destination is published only
+after the join and export succeed.
 
 ### diff
 

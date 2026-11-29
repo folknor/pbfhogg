@@ -393,6 +393,15 @@ const ROWS: &[Row] = &[
         gaps: &[],
     },
     Row {
+        command: "export",
+        label: RESOLVED_EXPORT_LABEL,
+        build: export_with_way_locations,
+        kind: Kind::File,
+        tmp_dir: true,
+        ok_codes: &[0],
+        gaps: &[],
+    },
+    Row {
         command: "diff",
         label: "diff (text)",
         build: diff_text,
@@ -581,6 +590,13 @@ fn export(c: &Ctx, i: Input) -> Invocation {
         .out("-o", c.out.join("out.geojsonseq"))
 }
 
+fn export_with_way_locations(c: &Ctx, i: Input) -> Invocation {
+    Invocation::new(&["export", "--type", "way", "--resolve-way-locations"])
+        .arg(c.fx.history(i))
+        .words(&["--format", "geojson"])
+        .out("-o", c.out.join("out.geojson"))
+}
+
 fn diff_text(c: &Ctx, i: Input) -> Invocation {
     Invocation::new(&["diff"])
         .arg(c.fx.pbf(i))
@@ -651,6 +667,7 @@ fn add_locations_to_ways(c: &Ctx, i: Input) -> Invocation {
 /// That store is unlinked as soon as it is mapped, so a paused run never
 /// shows scratch payload; the interruption sweeps still require it to leave
 /// no destination and no staging entry.
+const RESOLVED_EXPORT_LABEL: &str = "export --resolve-way-locations";
 const SPARSE_ALTW_LABEL: &str = "add-locations-to-ways --index-type sparse";
 
 fn add_locations_to_ways_sparse(c: &Ctx, i: Input) -> Invocation {
@@ -1875,7 +1892,9 @@ fn interrupted_run_leaves_nothing(fx: &Fx, row: &Row) -> Result<(), String> {
         "no pause observed a populated staging entry ({count} checkpoints, pauses at {ks:?})"
     );
     ensure!(
-        !row.tmp_dir || row.label == SPARSE_ALTW_LABEL || scratch_seen,
+        !row.tmp_dir
+            || matches!(row.label, SPARSE_ALTW_LABEL | RESOLVED_EXPORT_LABEL)
+            || scratch_seen,
         "no pause observed scratch payload in the run directory ({count} checkpoints, pauses \
          at {ks:?})"
     );

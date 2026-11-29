@@ -1,5 +1,77 @@
 # export
 
+## Direct sparse ALTW sink (bygg, 2026-11-29, worktree at `b3c7f14d`)
+
+`export --type way --resolve-way-locations -o FILE` consumes the ordered
+way payloads from the indexed sparse join. The handoff follows the ALTW
+splice and block-size checks, so the GeoJSON formatter sees the same
+way bytes as in the staged route. Node rebuilds and relation validation
+still run. The direct route removes intermediate data framing,
+compression, file writes and reads, and inflation. It retains inline
+coordinate encoding and export's block validation.
+
+The ordered pool bounds the number of in-flight blocks. Workers cap the
+text they queue, and the consumer batches oversized blocks or formats
+the pieces of a split one at a time. ALTW validates every way's refs,
+including those excluded by export. An export-side data refusal is
+retained until the join succeeds, so the join has the same priority as
+when the two commands run in sequence. The existing staged output
+publishes the GeoJSON only if both the join and export succeed.
+
+For Denmark with the Copenhagen bbox, `w/highway`, and the
+`name,highway` whitelist, `cmp` matched all 23,794,374 bytes and the two
+export summaries agreed on 91,652 features. SHA-256 was
+`e6b2fedf14e7323f23b7b3f8c2666f46ebb8ad916a882a0bf0fb27b999d611e8`.
+
+The eight `locate-export` v2 cells used the same release artifact from
+the dirty worktree, in staged/direct/staged/direct order for each
+selection. A sequential read warmed the Germany indexed input before
+each cell, and `fincore` reported the whole input resident. No trim.
+Both selections used GeoJSON sequence without metadata. The Berlin
+selector was `--bbox=13.0,52.3,13.8,52.7 --expression=w/highway
+--properties=name,highway`. Full Germany used every tagged way and all
+tag properties. The historical full cell below included tagged nodes.
+
+```sh
+brokkr bench --iterations 1 locate-export --dataset germany --type way --route staged \
+  --bbox=13.0,52.3,13.8,52.7 --expression=w/highway --properties=name,highway
+brokkr bench --iterations 1 locate-export --dataset germany --type way --route direct \
+  --bbox=13.0,52.3,13.8,52.7 --expression=w/highway --properties=name,highway
+brokkr bench --iterations 1 locate-export --dataset germany --type way --route staged
+brokkr bench --iterations 1 locate-export --dataset germany --type way --route direct
+```
+
+| Selection | Pair | Route | Wall (s) | ALTW / export (s) | NVMe writes (GiB) | Peak anon (GiB) | Run |
+|---|---:|---|---:|---:|---:|---:|---|
+| Berlin | 1 | Staged | 8.875 | 7.308 / 1.566 | 5.25 | 6.92 | `c0c71d2668344d78ab093dd60af97c8d` |
+| Berlin | 1 | Direct | 4.225 | - | 0.14 | 6.58 | `08105ea98ed8460c92fa6467861acadd` |
+| Berlin | 2 | Staged | 9.154 | 7.361 / 1.792 | 5.25 | 6.92 | `434f9ffa37ea45fa9ab87610afcf2576` |
+| Berlin | 2 | Direct | 4.273 | - | 0.36 | 6.58 | `6034e2adfed5436cb3d8755ce36c2ea8` |
+| Full Germany | 1 | Staged | 13.352 | 7.344 / 6.006 | 31.01 | 6.92 | `79d89dc0e8b048bd8c74d7de74300b6f` |
+| Full Germany | 1 | Direct | 8.719 | - | 24.34 | 6.87 | `cacd1ee494dd4dae9e09bb299c7db0fa` |
+| Full Germany | 2 | Staged | 13.923 | 7.351 / 6.571 | 29.45 | 6.92 | `81946afacabe499c8aec7c79b7fb47a5` |
+| Full Germany | 2 | Direct | 12.748 | - | 24.68 | 6.97 | `267e9a6b275a40d1b02c8d74b1266171` |
+
+NVMe writes are device-wide through the post-block sample and include
+filesystem traffic. Every staged cell wrote a 5,485,790,670-byte
+intermediate. Berlin emitted 590,648 features and 147,030,601 bytes in
+each arm. Full Germany emitted 69,091,547 features and 26,126,618,240
+bytes in each arm. The full staged export children sampled 1.38 and
+2.63 GB of device reads. The full direct children sampled zero device
+reads.
+
+Keep the direct sink. Berlin wall fell 52-53%, with the way pass and
+formatting together taking about 2.48 s on both runs. The full direct
+cells saved 35% and 8%. Their 4.03 s spread came with higher device
+write wait (5.99 to 18.75 ms per request). The node pass stayed near
+1.34 s. In the way pass, consumer time writing rose from 5.38 to
+8.55 s and the longest worker send stall rose from 36 ms to 3.23 s.
+The interval from way-pass completion to publication start grew from
+1.08 to 2.10 s. Full-output wall is sensitive to sustained device
+writes, and these cells do not isolate the device state. The repeatable
+Berlin gain and the removal of intermediate reads and writes support
+keeping the slice.
+
 ## Joined ALTW and export baseline (bygg, 2026-11-29, `861a8dc3`)
 
 `locate-export` binds an unlocated indexed PBF, runs `add-locations-to-ways`,

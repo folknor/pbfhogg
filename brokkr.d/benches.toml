@@ -592,10 +592,11 @@ params.bbox = { bbox = true, help = "min_lon,min_lat,max_lon,max_lat export boun
 
 [bench.locate-export]
 script_file = "../benches/export/locate-export.lua"
-description = "Embed way locations and export GeoJSON, measuring the complete two-command pipeline"
-version = 1
+description = "Measure GeoJSON export with a staged located PBF or the direct sparse join"
+version = 2
 date = 2026-11-29
 changelog = [
+  { version = 2, date = 2026-11-29, note = "Bind the staged or direct route; the staged workload is unchanged" },
   { version = 1, date = 2026-11-29, note = "Measure ALTW and export as separate children with one iteration-owned PBF between them" },
 ]
 profile = "release"
@@ -604,6 +605,7 @@ alloc_features = ["hotpath-alloc"]
 params.dataset = { from = "datasets", default = "denmark", help = "the dataset" }
 params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "select indexed input without LocationsOnWays" }
+params.route = { choices = ["staged", "direct"], default = "staged", help = "two commands with a located PBF, or one ways-only export with the sparse join" }
 params.index-type = { choices = ["sparse", "external", "auto"], default = "sparse", help = "node index type for add-locations-to-ways" }
 params.compression = { validated = true, help = "intermediate PBF compression; omitted keeps the binary's default" }
 params.format = { choices = ["geojsonseq", "geojson"], default = "geojsonseq", help = "the output format" }

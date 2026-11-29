@@ -5,6 +5,7 @@
 //! writes them in file order and stops the read at the first failure.
 
 mod geometry;
+mod located;
 mod properties;
 mod writer;
 
@@ -22,6 +23,9 @@ use crate::{Element, ElementKind, ElementReader, PrimitiveBlock};
 use geometry::{Ordinate, Positions, is_area_tags, way_shape, write_point, write_way};
 use properties::{EscapedStrings, MetaClaims, SeenKeys, Stop, reserve, write_properties};
 use writer::FeatureWriter;
+
+pub(super) use located::LocatedExport;
+pub use located::export_with_way_locations;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -218,23 +222,29 @@ impl DecodeTransform for ExportBlocks<'_> {
         {
             return None;
         }
-        Some(decode.block().map(|block| {
-            let mut chunk = Chunk::default();
-            let mut positions = Positions::default();
-            let mut escaped = EscapedStrings::default();
-            match format_block(
-                &block,
-                self.opts,
-                &mut positions,
-                &mut escaped,
-                &mut chunk,
-                self.cap,
-                &mut |_| true,
-            ) {
-                Ok(()) => Formatted::Chunk(chunk),
-                Err(Overflow) => Formatted::Oversize(block, escaped),
-            }
-        }))
+        Some(
+            decode
+                .block()
+                .map(|block| format_for_worker(block, self.opts, self.cap)),
+        )
+    }
+}
+
+fn format_for_worker(block: PrimitiveBlock, opts: &ExportOptions, cap: usize) -> Formatted {
+    let mut chunk = Chunk::default();
+    let mut positions = Positions::default();
+    let mut escaped = EscapedStrings::default();
+    match format_block(
+        &block,
+        opts,
+        &mut positions,
+        &mut escaped,
+        &mut chunk,
+        cap,
+        &mut |_| true,
+    ) {
+        Ok(()) => Formatted::Chunk(chunk),
+        Err(Overflow) => Formatted::Oversize(block, escaped),
     }
 }
 
@@ -527,65 +537,103 @@ fn export_capped<W: Write>(
     // claim.
     let reader = reader.refusing_kind_claims();
 
-    let mut writer = FeatureWriter::new(out, opts.format)?;
-    let mut stats = ExportStats::default();
-    let mut positions = Positions::default();
-    let mut oversize = 0_u64;
+    let mut consumer = FeatureConsumer::new(out, opts)?;
 
-    // Everything reaches this consumer in file order, a worker's refusal
-    // included (carried in its chunk, after the features before it), so the
-    // first failure in file order wins, as in a serial walk. A write error
-    // ends the read here, and the engine stops reading behind it, finishing
-    // only work already admitted and joining its threads. Cancellation is
-    // the engine's rule: checked here before each wait and on each arrival.
-    reader.for_each_fused_blob(ExportBlocks { opts, cap }, |formatted| match formatted {
-        Formatted::Chunk(chunk) => drain(&mut writer, &mut stats, chunk),
-        Formatted::Oversize(block, mut escaped) => {
-            oversize += 1;
-            let mut chunk = Chunk::default();
-            let mut failed = None;
-            let fits = format_block(
-                &block,
-                opts,
-                &mut positions,
-                &mut escaped,
-                &mut chunk,
-                usize::MAX,
-                &mut |chunk| {
-                    if chunk.bytes.len() < EXPORT_CONSUMER_BATCH_BYTES {
-                        return true;
-                    }
-                    match write_chunk(&mut writer, chunk) {
-                        Ok(()) => {
-                            stats.add(&chunk.stats);
-                            chunk.clear();
-                            true
-                        }
-                        Err(error) => {
-                            failed = Some(error);
-                            false
-                        }
-                    }
-                },
-            );
-            if let Some(error) = failed {
-                return Err(error.into());
-            }
-            if fits.is_err() {
-                return Err(crate::Error::internal(
-                    "export overflowed a buffer with no cap",
-                ));
-            }
-            drain(&mut writer, &mut stats, chunk)
-        }
+    // A refusal arrives in file order after any complete features before
+    // it. A failed write stops the read and joins its workers.
+    reader.for_each_fused_blob(ExportBlocks { opts, cap }, |formatted| {
+        consumer.consume(formatted)?.map_or(Ok(()), Err)
     })?;
-    // Blocks formatted on the consumer, past the worker's cap.
-    host.invocation.counter("export_oversize_blocks", oversize);
-    writer.finish()?;
-    // The completion decision (the caller publishes, or has streamed to its
-    // own writer).
-    host.invocation.check()?;
-    Ok(stats)
+    consumer.finish(host)
+}
+
+/// Ordered output shared by the file reader and the ALTW join. Element
+/// refusals are returned separately from sink failures so a join can finish
+/// its own checks before reporting a refusal from the export step.
+struct FeatureConsumer<'o, W> {
+    opts: &'o ExportOptions,
+    writer: FeatureWriter<W>,
+    stats: ExportStats,
+    positions: Positions,
+    oversize: u64,
+}
+
+impl<'o, W: Write> FeatureConsumer<'o, W> {
+    fn new(out: W, opts: &'o ExportOptions) -> crate::Result<Self> {
+        Ok(Self {
+            opts,
+            writer: FeatureWriter::new(out, opts.format)?,
+            stats: ExportStats::default(),
+            positions: Positions::default(),
+            oversize: 0,
+        })
+    }
+
+    fn consume(&mut self, formatted: Formatted) -> crate::Result<Option<crate::Error>> {
+        match formatted {
+            Formatted::Chunk(chunk) => self.drain(chunk),
+            Formatted::Oversize(block, mut escaped) => {
+                self.oversize += 1;
+                self.format_and_write(&block, &mut escaped)
+            }
+        }
+    }
+
+    fn format_and_write(
+        &mut self,
+        block: &PrimitiveBlock,
+        escaped: &mut EscapedStrings,
+    ) -> crate::Result<Option<crate::Error>> {
+        let mut chunk = Chunk::default();
+        let mut failed = None;
+        let fits = format_block(
+            block,
+            self.opts,
+            &mut self.positions,
+            escaped,
+            &mut chunk,
+            usize::MAX,
+            &mut |chunk| {
+                if chunk.bytes.len() < EXPORT_CONSUMER_BATCH_BYTES {
+                    return true;
+                }
+                match write_chunk(&mut self.writer, chunk) {
+                    Ok(()) => {
+                        self.stats.add(&chunk.stats);
+                        chunk.clear();
+                        true
+                    }
+                    Err(error) => {
+                        failed = Some(error);
+                        false
+                    }
+                }
+            },
+        );
+        if let Some(error) = failed {
+            return Err(error.into());
+        }
+        if fits.is_err() {
+            return Err(crate::Error::internal(
+                "export overflowed a buffer with no cap",
+            ));
+        }
+        self.drain(chunk)
+    }
+
+    fn drain(&mut self, chunk: Chunk) -> crate::Result<Option<crate::Error>> {
+        write_chunk(&mut self.writer, &chunk)?;
+        self.stats.add(&chunk.stats);
+        Ok(chunk.error)
+    }
+
+    fn finish(self, host: &crate::host::Entered<'_>) -> crate::Result<ExportStats> {
+        host.invocation
+            .counter("export_oversize_blocks", self.oversize);
+        self.writer.finish()?;
+        host.invocation.check()?;
+        Ok(self.stats)
+    }
 }
 
 /// Writes a chunk's complete features, one at a time.
@@ -596,17 +644,6 @@ fn write_chunk<W: Write>(writer: &mut FeatureWriter<W>, chunk: &Chunk) -> std::i
         start = end;
     }
     Ok(())
-}
-
-/// Writes a chunk's features, then counts it, then returns its refusal.
-fn drain<W: Write>(
-    writer: &mut FeatureWriter<W>,
-    stats: &mut ExportStats,
-    chunk: Chunk,
-) -> crate::Result<()> {
-    write_chunk(writer, &chunk)?;
-    stats.add(&chunk.stats);
-    chunk.error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

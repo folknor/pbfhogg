@@ -6,6 +6,7 @@ mod passthrough;
 mod reframe;
 mod sparse;
 
+use std::convert::Infallible;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -23,6 +24,8 @@ use crate::idset::IdSet;
 use crate::read::input::{InputSource, PinnedInput};
 
 use super::Result;
+#[cfg(feature = "commands")]
+use super::export::LocatedExport;
 use crate::error::Error;
 
 use self::passthrough::write_output_passthrough;
@@ -484,10 +487,96 @@ pub fn add_locations_to_ways<'a>(
 
 /// [`add_locations_to_ways`] writing to a borrowed output it does not publish.
 #[hotpath::measure]
-#[allow(clippy::too_many_lines)]
 pub(crate) fn add_locations_to_ways_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
+    options: &AltwOptions,
+    overrides: &HeaderOverrides,
+    host: &crate::host::Entered<'_>,
+    scratch: &crate::scratch::RunScratch,
+) -> Result<Stats> {
+    locate_to::<Infallible>(
+        input,
+        Target::Pbf(output),
+        options,
+        overrides,
+        host,
+        scratch,
+    )
+}
+
+enum Target<'a, S> {
+    Pbf(&'a crate::output::BoundOutput),
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
+    Export(S),
+}
+
+impl<'a, S> Target<'a, S> {
+    fn pbf(&self) -> Result<&'a crate::output::BoundOutput> {
+        match self {
+            Self::Pbf(output) => Ok(output),
+            Self::Export(_) => Err(Error::internal("export requires indexed sparse ALTW")),
+        }
+    }
+}
+
+/// The indexed join hands off only blocks that passed the PBF output checks.
+pub(super) trait WaySink {
+    type Options: Sync;
+    type Batch: Send;
+
+    fn options(&self) -> Self::Options;
+    fn prepare(blocks: Vec<OwnedBlock>, options: &Self::Options) -> Self::Batch;
+    fn consume(&mut self, batch: Self::Batch) -> Result<()>;
+}
+
+impl WaySink for Infallible {
+    type Options = Infallible;
+    type Batch = Infallible;
+
+    fn options(&self) -> Self::Options {
+        match *self {}
+    }
+
+    fn prepare(_blocks: Vec<OwnedBlock>, options: &Self::Options) -> Self::Batch {
+        match *options {}
+    }
+
+    fn consume(&mut self, batch: Self::Batch) -> Result<()> {
+        match batch {}
+    }
+}
+
+#[cfg(feature = "commands")]
+pub(super) fn locate_for_export(
+    input: &Path,
+    sink: &mut LocatedExport<'_>,
+    ignore_missing_nodes: bool,
+    host: &crate::host::Entered<'_>,
+    scratch: &crate::scratch::RunScratch,
+) -> Result<u64> {
+    let options = AltwOptions {
+        keep_untagged_nodes: false,
+        write: WriteOptions::default(),
+        index_type: IndexType::Sparse,
+        inject_prepass: false,
+        ignore_missing_nodes,
+    };
+    let stats = locate_to(
+        input,
+        Target::Export(sink),
+        &options,
+        &HeaderOverrides::default(),
+        host,
+        scratch,
+    )?;
+    Ok(stats.missing_locations)
+}
+
+#[allow(clippy::too_many_lines)]
+fn locate_to<'a, S: WaySink>(
+    input: impl Into<InputSource<'a>>,
+    target: Target<'_, S>,
     options: &AltwOptions,
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
@@ -511,6 +600,15 @@ pub(crate) fn add_locations_to_ways_to<'a>(
     // and the external join check scratch space once their first pass has
     // the counts needed to size it.
     let mut front = InputFront::open(input, options.write.direct_reads, host)?;
+    let exports = matches!(target, Target::Export(_));
+    if exports {
+        super::require_sorted(
+            front.is_sorted()?,
+            input.path(),
+            "input PBF",
+            "Resolving way locations during export needs sorted indexed input.",
+        )?;
+    }
     // Auto-select: sparse unless the input qualifies for external AND a
     // known page-cache budget is exceeded by the estimated store (see
     // IndexType::Auto).
@@ -529,13 +627,25 @@ pub(crate) fn add_locations_to_ways_to<'a>(
 
     // External join has its own pipeline - dispatch early.
     if backend == ResolvedBackend::External {
-        return run_external(input, front, output, options, overrides, host, scratch);
+        return run_external(
+            input,
+            front,
+            target.pbf()?,
+            options,
+            overrides,
+            host,
+            scratch,
+        );
     }
 
     let indexdata_present = front.require_indexdata(
         options.write.force,
-        "input PBF has no blob-level indexdata. Without indexdata, every blob must be \
-         decompressed and re-encoded (significantly slower).",
+        if exports {
+            "resolving way locations during export requires blob-level indexdata"
+        } else {
+            "input PBF has no blob-level indexdata. Without indexdata, every blob must be \
+             decompressed and re-encoded (significantly slower)."
+        },
         host,
     )?;
 
@@ -543,8 +653,10 @@ pub(crate) fn add_locations_to_ways_to<'a>(
     // selection only. When auto resolved to sparse it has already explained
     // why on stderr (the store fits, or no budget could justify external);
     // hinting external there would contradict that note.
-    let hint_external =
-        options.index_type == IndexType::Sparse && indexdata_present && front.is_sorted()?;
+    let hint_external = !exports
+        && options.index_type == IndexType::Sparse
+        && indexdata_present
+        && front.is_sorted()?;
     drop(front);
     if hint_external {
         crate::host::diag!(
@@ -587,7 +699,15 @@ pub(crate) fn add_locations_to_ways_to<'a>(
         {
             drop((referenced, shared));
             let front = InputFront::open(input, options.write.direct_reads, host)?;
-            return run_external(input, front, output, options, overrides, host, scratch);
+            return run_external(
+                input,
+                front,
+                target.pbf()?,
+                options,
+                overrides,
+                host,
+                scratch,
+            );
         }
         (SparseNodes::Referenced(referenced), shared)
     };
@@ -620,7 +740,7 @@ pub(crate) fn add_locations_to_ways_to<'a>(
     let inject_metrics = inject_metrics::InjectMetrics::default();
     let stats = write_output_checked(
         input,
-        output,
+        target,
         scratch,
         nodes,
         options.keep_untagged_nodes,
@@ -1558,9 +1678,9 @@ enum SparseNodes {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_output_checked(
+fn write_output_checked<S: WaySink>(
     input: &PinnedInput,
-    output: &crate::output::BoundOutput,
+    target: Target<'_, S>,
     scratch: &crate::scratch::RunScratch,
     nodes: SparseNodes,
     keep_untagged_nodes: bool,
@@ -1594,7 +1714,7 @@ fn write_output_checked(
         };
         write_output_passthrough(
             input,
-            output,
+            target,
             store,
             keep_untagged_nodes,
             relation_member_node_ids,
@@ -1616,7 +1736,7 @@ fn write_output_checked(
         host.invocation.marker("ALTW_PASS2_START");
         let stats = write_output_decode_all(
             input,
-            output,
+            target.pbf()?,
             &index,
             keep_untagged_nodes,
             relation_member_node_ids,

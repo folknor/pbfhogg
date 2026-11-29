@@ -45,3 +45,40 @@ test("locate-export requires the indexed variant", function()
     assert(r.stage == "validate" and r.outcome == "refused", r.reason)
     assert(r.reason:find("--variant must be indexed", 1, true), r.reason)
 end)
+
+test("locate-export direct joins and exports in one child", function()
+    local r = run {
+        bench = "locate-export", program = "pbfhogg", host = HOST,
+        params = { "--dataset", "fixture", "--route", "direct", "--type", "way",
+            "--bbox=-2,50,0,52", "--expression=w/highway", "--properties=name,highway" },
+        files = { [INPUT] = "base" },
+        calls = { { outputs = { ["out.geojsonseq"] = "features" } } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    assert(#r.calls == 1)
+    local export = r.calls[1]
+    assert(export.argv[1] == "export" and export.argv[2] == INPUT)
+    assert(export.hotpath == "export" and not export.measured)
+    assert(export.argv[5] == "--output" and export.origins[6] == "output")
+    assert(export.argv[7] == "--resolve-way-locations")
+    assert(export.argv[8] == "--tmp-dir" and export.origins[9] == "scratch")
+    assert(export.argv[10] == "--type" and export.argv[11] == "way")
+    assert(export.argv[12] == "--bbox=-2,50,0,52")
+    assert(export.argv[13] == "--properties=name,highway")
+    assert(export.argv[14] == "--" and export.argv[15] == "w/highway")
+    assert(r.record.intermediate_bytes == nil and r.record.output_bytes == 8)
+end)
+
+test("locate-export direct refuses choices unique to staging", function()
+    for _, shape in ipairs({
+        { { "--type", "all" }, "--type way" },
+        { { "--type", "way", "--index-type", "external" }, "--index-type sparse" },
+        { { "--type", "way", "--compression", "zstd:1" }, "--compression" },
+    }) do
+        local params = { "--dataset", "fixture", "--route", "direct" }
+        for _, arg in ipairs(shape[1]) do params[#params + 1] = arg end
+        local r = run { bench = "locate-export", host = HOST, params = params }
+        assert(r.stage == "validate" and r.outcome == "refused", r.reason)
+        assert(r.reason:find(shape[2], 1, true), r.reason)
+    end
+end)

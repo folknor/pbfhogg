@@ -612,6 +612,14 @@ fn validate_command(
 ) -> Result<Option<TagsFilterPlan>, Box<dyn std::error::Error>> {
     match command {
         Command::TagsFilter { .. } => validate_tags_filter(command, matches, host).map(Some),
+        Command::Export {
+            resolve_way_locations: true,
+            type_filter,
+            ..
+        } if *type_filter != Some(pbfhogg::export::ExportTypes::WaysOnly) => Err(usage(
+            &["export"],
+            "--resolve-way-locations requires --type way",
+        )),
         Command::Diff { .. } => validate_diff(command, quiet).map(|()| None),
         // `-q` is global, so its conflicts are checked here rather than by
         // clap: a clap conflict on a global flag is not seen when the flag is
@@ -1800,7 +1808,7 @@ enum Command {
     },
     /// Export a PBF to GeoJSON or newline-delimited GeoJSONSeq.
     Export {
-        /// Input PBF. LocationsOnWays is required for way export.
+        /// Input PBF. Way export reads LocationsOnWays or resolves locations with --resolve-way-locations.
         file: PathBuf,
         /// Output file. Omit to write to stdout.
         #[arg(short, long)]
@@ -1828,6 +1836,16 @@ enum Command {
         /// Include OSM metadata properties.
         #[arg(long = "metadata")]
         metadata: bool,
+        /// Resolve locations with sparse add-locations-to-ways on sorted indexed input.
+        /// Requires --type way and an output file.
+        #[arg(long, requires_all = ["type_filter", "output"])]
+        resolve_way_locations: bool,
+        /// Allow missing way-node references, filling their coordinates with (0, 0).
+        #[arg(long, requires = "resolve_way_locations")]
+        ignore_missing_nodes: bool,
+        /// Scratch directory for the sparse node index. Defaults to the output's directory.
+        #[arg(long, value_name = "DIR", requires = "resolve_way_locations")]
+        tmp_dir: Option<PathBuf>,
     },
     /// Compare two PBF files and show differences.
     ///
@@ -3119,6 +3137,9 @@ pub fn run() -> process::ExitCode {
                     properties,
                     bbox,
                     metadata,
+                    resolve_way_locations,
+                    ignore_missing_nodes,
+                    tmp_dir: _,
                 } => {
                     // The options (expressions included) are built before the
                     // output is reserved, so a malformed expression is refused
@@ -3132,12 +3153,26 @@ pub fn run() -> process::ExitCode {
                         bbox,
                         metadata,
                     )?;
-                    run_export(
-                        &file,
-                        overwrite.open(output.as_deref(), &host)?,
-                        &options,
-                        &host,
-                    )
+                    let output = overwrite.open(output.as_deref(), &host)?;
+                    if resolve_way_locations {
+                        let output =
+                            output.ok_or("--resolve-way-locations requires an output file")?;
+                        let scratch = paths.create_scratch(&host)?;
+                        let stats = pbfhogg::export::export_with_way_locations(
+                            &file,
+                            output,
+                            &options,
+                            ignore_missing_nodes,
+                            &host,
+                            scratch,
+                        )?;
+                        stats.write_summary(
+                            &mut host.diagnostics.summary_writer("export_to.summary"),
+                        )?;
+                        Ok(())
+                    } else {
+                        run_export(&file, output, &options, &host)
+                    }
                 }
                 Command::Diff {
                     old,

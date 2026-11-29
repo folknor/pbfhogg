@@ -316,8 +316,8 @@ page cache and a direct one reads again from the device.
 
 ### export
 
-One pipelined read (`for_each_fused_blob`). Rejects up front if way
-export is requested and the header lacks `LocationsOnWays`. A data blob
+Ordinary export uses one pipelined read (`for_each_fused_blob`). It
+refuses inline way export if the header lacks `LocationsOnWays`. A data blob
 whose indexdata claims a kind export does not emit (relations always,
 the other kind under `--type`) is skipped undecoded, and a decoded block
 holding a kind its claim does not name is refused
@@ -337,6 +337,14 @@ writes it a batch at a time. `geojsonseq` writes one Feature per line.
 which the writer closes at the end. Untagged nodes/ways and nodes/ways
 with invalid geometry (including any emitted position outside the
 geographic domain) are skipped and counted, not errored.
+
+`--resolve-way-locations` uses the indexed sparse ALTW worker pool
+and the same formatter and ordered writer. Workers pass their checked
+way payloads in memory after the ALTW splice and any split. Each result
+queues one capped text chunk or its source blocks for the consumer to
+format and write in batches. Node and relation checks, plus missing
+reference accounting on all ways, come from sparse ALTW. Publication
+waits for both the join and the formatter.
 
 ### apply-changes (merge)
 

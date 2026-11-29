@@ -584,6 +584,11 @@
 
 ### Added
 
+- **Export ways directly from a sorted indexed PBF.** Use
+  `export --type way --resolve-way-locations -o FILE` to resolve coordinates
+  with the sparse join and write GeoJSON without a located PBF. Missing
+  references refuse the run unless `--ignore-missing-nodes` is given.
+
 - **Occurrence count for missing node refs in ways.** `check --refs`
   appends the number of way node refs to missing nodes when it exceeds
   the distinct missing IDs (`Missing node refs in ways: 1 (2

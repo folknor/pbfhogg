@@ -635,3 +635,231 @@ fn closed_stdout_keeps_an_input_error_and_ends_a_good_run_quietly() {
         failed.stderr_str()
     );
 }
+
+fn write_locate_fixture(path: &Path, lat: i32, missing: bool, timestamp: i64) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::default());
+    writer
+        .write_header(&HeaderBuilder::new().sorted().build().unwrap())
+        .unwrap();
+    let mut builder = BlockBuilder::new();
+    builder.add_node(-1, lat, 5, [], None);
+    builder.add_node(1, 20, 0, [], None);
+    builder.add_node(2, 0, 20, [], None);
+    write_block(&mut writer, &mut builder);
+
+    let meta = Metadata {
+        version: 3,
+        timestamp,
+        changeset: 42,
+        uid: 7,
+        user: "mapper",
+        visible: true,
+    };
+    builder.add_way(
+        10,
+        [("highway", "primary"), ("name", "line \"A\"")],
+        &[-1, 1, 2],
+        Some(&meta),
+    );
+    builder.add_way(11, [("building", "yes")], &[-1, 1, 2, -1], None);
+    builder.add_way(12, [("building", "yes")], &[1, 2, 2, 1], None);
+    write_block(&mut writer, &mut builder);
+
+    if missing {
+        // Missing in both a filtered-out way and a selected way, in a
+        // later blob. Repeating the ID still counts each unresolved position.
+        builder.add_way(13, [("railway", "rail")], &[1, 99, 99], None);
+        builder.add_way(14, [("highway", "service")], &[1, 99], None);
+        write_block(&mut writer, &mut builder);
+    }
+    writer.flush().unwrap();
+}
+
+#[test]
+fn resolved_way_export_matches_sparse_altw_then_export() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let temp = crate::common::test_scratch();
+    let input = temp.path().join("input.pbf");
+    let located = temp.path().join("located.pbf");
+    let direct = temp.path().join("direct.json");
+    let join_scratch = temp.path().join("join-scratch");
+    std::fs::create_dir(&join_scratch).unwrap();
+    write_locate_fixture(&input, 10, false, 1_700_000_000);
+
+    CliInvoker::new(&invocation_scratch)
+        .args(["add-locations-to-ways", "--index-type", "sparse", "-o"])
+        .arg(&located)
+        .arg(&input)
+        .assert_success();
+    for format in ["geojson", "geojsonseq"] {
+        let args = [
+            "export",
+            "--type",
+            "way",
+            "--format",
+            format,
+            "--metadata",
+            "--bbox=-1,-1,1,1",
+            "--properties=name,building,highway",
+        ];
+        let staged = CliInvoker::new(&invocation_scratch)
+            .args(args)
+            .arg(&located)
+            .args(["--", "w/highway", "w/building"])
+            .assert_success();
+        staged.assert_stderr_contains("1 invalid ways");
+        let result = CliInvoker::new(&invocation_scratch)
+            .args(args)
+            .args(["--resolve-way-locations", "--overwrite", "--tmp-dir"])
+            .arg(&join_scratch)
+            .arg("-o")
+            .arg(&direct)
+            .arg(&input)
+            .args(["--", "w/highway", "w/building"])
+            .assert_success();
+        assert_eq!(std::fs::read(&direct).unwrap(), staged.stdout);
+        assert_eq!(result.stderr, staged.stderr);
+        assert!(std::fs::read_dir(&join_scratch).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn resolved_way_export_applies_altw_missing_policy_before_export_refusals() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let temp = crate::common::test_scratch();
+    let input = temp.path().join("input.pbf");
+    let located = temp.path().join("located.pbf");
+    let direct = temp.path().join("direct.json");
+    // Export would refuse this timestamp if ALTW let it reach the formatter.
+    write_locate_fixture(&input, 10, true, 253_402_300_800);
+
+    let altw = || {
+        CliInvoker::new(&invocation_scratch)
+            .args(["add-locations-to-ways", "--index-type", "sparse", "-o"])
+            .arg(&located)
+            .arg(&input)
+    };
+    let export = || {
+        CliInvoker::new(&invocation_scratch)
+            .args(["export", "--type", "way", "--resolve-way-locations", "-o"])
+            .arg(&direct)
+    };
+    let refusal = "could not be resolved to a node location";
+    let staged = altw().assert_refused(refusal);
+    std::fs::write(&direct, "previous output").unwrap();
+    let fused = export()
+        .args(["--overwrite", "--metadata"])
+        .arg(&input)
+        .args(["--", "w/highway"])
+        .assert_refused(refusal);
+    assert_eq!(std::fs::read(&direct).unwrap(), b"previous output");
+    // ALTW additionally offers its external index on this sorted input.
+    let staged_stderr = staged.stderr_str();
+    let direct_stderr = fused.stderr_str();
+    let staged_error = staged_stderr.lines().find(|s| s.starts_with("Error:"));
+    let direct_error = direct_stderr.lines().find(|s| s.starts_with("Error:"));
+    assert!(staged_error.is_some());
+    assert_eq!(direct_error, staged_error);
+    assert!(!located.exists());
+
+    altw()
+        .arg("--ignore-missing-nodes")
+        .assert_success()
+        .assert_stderr_contains("3 missing locations");
+    export()
+        .args(["--overwrite", "--ignore-missing-nodes", "--metadata"])
+        .arg(&input)
+        .assert_refused("outside years 0000 to 9999");
+    assert_eq!(std::fs::read(&direct).unwrap(), b"previous output");
+
+    let staged = CliInvoker::new(&invocation_scratch)
+        .args(["export", "--type", "way"])
+        .arg(&located)
+        .args(["--", "w/highway"])
+        .assert_success();
+    export()
+        .args(["--overwrite", "--ignore-missing-nodes"])
+        .arg(&input)
+        .args(["--", "w/highway"])
+        .assert_success()
+        .assert_stderr_contains("3 missing locations");
+    let bytes = std::fs::read(&direct).unwrap();
+    assert_eq!(bytes, staged.stdout);
+    assert_eq!(
+        features(&bytes)[1]["geometry"]["coordinates"][1],
+        serde_json::json!([0, 0])
+    );
+}
+
+#[test]
+fn resolved_way_export_refuses_invalid_join_coordinates_even_for_unselected_ways() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let temp = crate::common::test_scratch();
+    let input = temp.path().join("input.pbf");
+    let direct = temp.path().join("direct.json");
+    let located = temp.path().join("located.pbf");
+    write_locate_fixture(&input, 900_000_001, false, 1_700_000_000);
+    let refusal = "outside the geographic domain";
+    CliInvoker::new(&invocation_scratch)
+        .args(["add-locations-to-ways", "--index-type", "sparse", "-o"])
+        .arg(&located)
+        .arg(&input)
+        .assert_refused(refusal);
+    CliInvoker::new(&invocation_scratch)
+        .args(["export", "--type", "way", "--resolve-way-locations", "-o"])
+        .arg(&direct)
+        .arg(&input)
+        .args(["--", "w/railway"])
+        .assert_refused(refusal);
+    assert!(!direct.exists() && !located.exists());
+}
+
+#[test]
+fn resolved_way_export_requires_way_type_output_and_sorted_indexed_input() {
+    use crate::common::{FixtureFraming, TestWay, encode_fixture_blocks, frame_fixture_blocks};
+
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let temp = crate::common::test_scratch();
+    let input = temp.path().join("input.pbf");
+    let out = temp.path().join("out.json");
+    let export = || {
+        CliInvoker::new(&invocation_scratch)
+            .arg("export")
+            .arg(&input)
+    };
+
+    export()
+        .args(["--type", "way", "--resolve-way-locations"])
+        .assert_usage("--output");
+    export()
+        .args(["--type", "node,way", "--resolve-way-locations", "-o"])
+        .arg(&out)
+        .assert_usage("requires --type way");
+    export()
+        .arg("--ignore-missing-nodes")
+        .assert_usage("--resolve-way-locations");
+
+    let blocks = encode_fixture_blocks(
+        &[],
+        &[TestWay {
+            id: 1,
+            refs: vec![],
+            tags: vec![],
+            meta: None,
+        }],
+        &[],
+        None,
+    );
+    for (framing, refusal) in [
+        (FixtureFraming::INDEXED.unsorted(), "Sort.Type_then_ID"),
+        (FixtureFraming::NON_INDEXED, "requires blob-level indexdata"),
+    ] {
+        frame_fixture_blocks(&input, &blocks, framing);
+        export()
+            .args(["--type", "way", "--resolve-way-locations", "-o"])
+            .arg(&out)
+            .assert_refused(refusal);
+        assert!(!out.exists());
+    }
+}

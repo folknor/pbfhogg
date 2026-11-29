@@ -579,8 +579,15 @@ impl<'s> Output<'s> {
                 Element::Way(w) => {
                     crate::commands::ensure_way_capacity_local(&mut self.bb, &mut self.filled)?;
                     let meta = element_metadata(ElementKind::Way, w.id(), &w.info())?;
-                    self.way.prepare(w, self.coords)?;
-                    self.way.write(&mut self.bb, w.tags(), meta.as_ref());
+                    if self.coords == crate::owned::WayCoords::Drop
+                        && let Some(refs) = w.canonical_refs_data()
+                    {
+                        self.bb
+                            .add_way_partial_with_packed_refs(w, refs, meta.as_ref());
+                    } else {
+                        self.way.prepare(w, self.coords)?;
+                        self.way.write(&mut self.bb, w.tags(), meta.as_ref());
+                    }
                 }
                 Element::Relation(r) => self.encode_held_relation(r)?,
             },
@@ -1303,6 +1310,64 @@ impl Sweep<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlocated_sweep_writes_the_same_bytes_for_both_ref_spellings() {
+        use crate::read::wire_fixtures::{Group, block, field_bytes, field_varint};
+
+        let mut ways = Vec::new();
+        for (id, refs) in [(1, &[2, 0][..]), (2, &[0x82, 0, 0][..])] {
+            let mut way = Vec::new();
+            field_varint(&mut way, 1, id);
+            field_bytes(&mut way, 2, &[2]);
+            field_bytes(&mut way, 3, &[1]);
+            field_bytes(&mut way, 4, &[8, 3]);
+            field_bytes(&mut way, 8, refs);
+            field_bytes(&mut way, 9, &[2, 0]);
+            field_bytes(&mut way, 10, &[0, 0]);
+            ways.push(way);
+        }
+        let bytes = block(
+            &["", "primary", "highway"],
+            &[Group {
+                ways,
+                ..Group::default()
+            }],
+        );
+        let input = PrimitiveBlock::from_vec(bytes).expect("decode");
+        let mut cursor = Cursor::open(input, ElementKind::Way, None, false, (0, 0)).expect("open");
+        let metrics = WriterMetrics::new();
+        let mut out = Output::new(false, &Compression::None, &metrics);
+        for canonical in [true, false] {
+            let head = cursor.head.take().expect("way");
+            let Item::Held(Held {
+                elem: Element::Way(w),
+                ..
+            }) = &head
+            else {
+                panic!("expected a borrowed way");
+            };
+            assert_eq!(w.canonical_refs_data().is_some(), canonical);
+            out.encode(&head).expect("encode");
+            cursor.advance().expect("advance");
+        }
+        let mut expected = BlockBuilder::new();
+        let metadata = crate::block_builder::PartialMetadata {
+            version: Some(3),
+            ..Default::default()
+        };
+        for id in [1, 2] {
+            expected.add_way_partial(id, [("highway", "primary")], &[1, 1], Some(&metadata));
+        }
+        let actual = out.bb.take_owned().expect("take").expect("output block");
+        let expected = expected
+            .take_owned()
+            .expect("take")
+            .expect("expected block");
+        assert_eq!(actual.bytes, expected.bytes);
+        assert_eq!(actual.index.count, 2);
+        assert_eq!(actual.tagdata, expected.tagdata);
+    }
 
     /// A node block holding `ids` in the given order, without metadata.
     fn node_block(ids: &[i64]) -> PrimitiveBlock {

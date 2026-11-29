@@ -244,6 +244,12 @@ pub(super) fn encode_tags<'t>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum WayRefs<'a> {
+    Ids(&'a [i64]),
+    Packed(&'a [u8]),
+}
+
 /// Encode a Way and append it as `PrimitiveGroup.ways` (field 3) to `group_buf`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_way<'t, M: EncodeMetadata>(
@@ -256,7 +262,7 @@ pub(super) fn encode_way<'t, M: EncodeMetadata>(
     tag_key_indices: &mut KeySet,
     id: i64,
     tags: impl IntoIterator<Item = (&'t str, &'t str)>,
-    refs: &[i64],
+    refs: WayRefs<'_>,
     metadata: Option<&M>,
 ) {
     elem.clear();
@@ -281,17 +287,21 @@ pub(super) fn encode_way<'t, M: EncodeMetadata>(
     }
 
     // Field 8: refs (packed sint64, delta-encoded)
-    if !refs.is_empty() {
-        packed_keys.clear();
-        let mut last_ref: i64 = 0;
-        for &r in refs {
-            // PBF sint64 deltas are modular; keep signed-boundary inputs
-            // consistent between debug and release builds.
-            encode_varint(packed_keys, zigzag_encode_64(r.wrapping_sub(last_ref)));
-            last_ref = r;
+    let refs_data = match refs {
+        WayRefs::Ids(refs) => {
+            packed_keys.clear();
+            let mut last_ref: i64 = 0;
+            for &r in refs {
+                // PBF sint64 deltas are modular; keep signed-boundary inputs
+                // consistent between debug and release builds.
+                encode_varint(packed_keys, zigzag_encode_64(r.wrapping_sub(last_ref)));
+                last_ref = r;
+            }
+            packed_keys.as_slice()
         }
-        encode_bytes_field(elem, 8, packed_keys);
-    }
+        WayRefs::Packed(data) => data,
+    };
+    encode_bytes_field(elem, 8, refs_data);
 
     // Wrap as PrimitiveGroup field 3 (Way submessage)
     encode_bytes_field_always(group_buf, 3, elem);
@@ -580,7 +590,7 @@ pub(super) fn collect_checked_keys(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{encode_relation, encode_way, encode_way_with_locations, varint_len};
+    use super::{WayRefs, encode_relation, encode_way, encode_way_with_locations, varint_len};
 
     /// `varint_len` counts what `encode_varint` writes, at zero, at every
     /// width transition and at the largest value.
@@ -630,7 +640,7 @@ mod tests {
             &mut tag_key_indices,
             1,
             [],
-            &[i64::MIN, i64::MAX],
+            WayRefs::Ids(&[i64::MIN, i64::MAX]),
             None::<&super::Metadata<'_>>,
         );
 
@@ -747,7 +757,7 @@ mod tests {
             &mut keys,
             0,
             [],
-            &[],
+            WayRefs::Ids(&[]),
             none,
         );
         assert_eq!(group, way, "encode_way");

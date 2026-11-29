@@ -142,8 +142,54 @@ unsorted sort (`1795946549-78-fea7e30c0487e672`) passed with artifact
 Every cell spilled the same 4,181,726,588 bytes for the node range pass
 and removed 59,152,282 duplicates. The post-node write loop stayed at
 one busy core and shortened by 166-188 ms. Whole-command wall fell 0.8%
-and 0.5% and peak anonymous memory was comparable. Restore the existing
-encoder. The total savings from this one field fall below the gate.
+and 0.5% and peak anonymous memory was comparable. The trial was shelved
+under the wall-time threshold used for that decision.
+
+### Packed way refs in the overlap sweep (bygg, 2026-11-29, against `78edb35b`)
+
+Re-ran the same warm Denmark grow pair using the A/B commands above.
+A used `--commit HEAD` at `78edb35b` (artifact
+`180784e4a2b1c151ef875f1a55606671`). B used the packed-ref patch applied
+directly to that revision (artifact `efa313809b7544e8db534a18434e00e6`).
+Brokkr verified all 494,540,173 bytes of `grow-9001` and 493,213,681 bytes
+of `grow-10007` resident at each launch. The kernel and performance
+governor matched across all eight cells.
+
+| Order | Arm | Run | Child wall | Node prepare | Node merge | Post-node write loop | Flush |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 1 | A1 | `81b615ae` | 8.285 s | 852 ms | 542 ms | 6.796 s | 72 ms |
+| 2 | B1 | `1ec1ec28` | 7.958 s | 851 ms | 535 ms | 6.505 s | 41 ms |
+| 3 | A2 | `4923e3a2` | 8.303 s | 848 ms | 557 ms | 6.807 s | 67 ms |
+| 4 | B2 | `c3e7ce00` | 7.987 s | 843 ms | 539 ms | 6.554 s | 22 ms |
+| 5 | A3 | `bb054521` | 8.320 s | 835 ms | 538 ms | 6.757 s | 164 ms |
+| 6 | B3 | `923cd883` | 8.104 s | 848 ms | 540 ms | 6.555 s | 137 ms |
+| 7 | A4 | `6c581aca` | 8.201 s | 849 ms | 548 ms | 6.761 s | 21 ms |
+| 8 | B4 | `dd4c4c2e` | 8.087 s | 841 ms | 560 ms | 6.548 s | 113 ms |
+
+Keep the packed-ref path. All four pairs won, by 114-327 ms (1.4-3.9%),
+with a median paired wall saving of 266 ms (3.2%). Even the slowest B
+finished 97 ms ahead of the fastest A. From `DEDUPE_RANGE_MERGE_END` to
+`MERGEPBF_WRITE_LOOP_END`, the way-dominated write interval shortened by
+202-291 ms in every pair. That interval includes the relation sweep and
+spill teardown. It averaged about one user core, with zero disk reads and
+major faults in all cells. Sampled process CPU fell by 180-300 ms in that
+interval. Pair 4 still won with a 93 ms longer flush in B.
+
+Every cell merged 656 node ranges, spilled 4,181,726,588 bytes, rewrote
+12,487 input blobs with zero passthrough, removed 59,152,282 duplicates,
+and emitted 6,616,526 ways and 496,150,723 bytes. No cursors were demoted.
+Observed peak anonymous RSS was 159-164 MiB.
+
+One branch in the borrowed-way sweep selects the packed path when it drops
+locations and the validated ref bytes are canonical. The builder shares
+the same way framing, tag and metadata encoder across both ref forms.
+The byte-parity fixture covers canonical refs, normalization of overlong
+refs, repeated refs, tags, metadata and discarded locations.
+
+`brokkr check` passed all seven sweeps (18,381 tests). The indexed Denmark
+cat-dedupe verifier passed all six cat runs (`1795962994-78-5da290f1a5817fa1`)
+with B's artifact passed via `--pbfhogg`. The initial `--with` launcher
+lost its companion plan when copied by the verifier.
 
 ## Whole-frame reuse across separate dedupe inputs (bygg, 2026-11-29, `c2ad5979`)
 

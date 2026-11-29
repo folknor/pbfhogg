@@ -371,6 +371,13 @@ impl<'a> Way<'a> {
         self.way.refs_data
     }
 
+    /// The block has validated the array. A terminal zero after a
+    /// continuation byte is the only valid nonminimal varint spelling.
+    pub(crate) fn canonical_refs_data(&self) -> Option<&[u8]> {
+        let refs = self.refs_data();
+        (!refs.windows(2).any(|pair| pair[0] >= 0x80 && pair[1] == 0)).then_some(refs)
+    }
+
     /// Raw Info submessage bytes (if present).
     pub(crate) fn info_data(&self) -> Option<&[u8]> {
         self.way.info_data

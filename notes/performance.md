@@ -331,11 +331,10 @@ Any broader translation needs a use that removes more work together and
 preserves loser validation, inline locations and destination SID order.
 [Dedupe reconstruction profile](../reference/performance/cat.md#ordinary-way-reconstruction-after-node-range-dedupe-bygg-2026-11-29-29ff24a1).
 
-The same pair's packed way ref trial reused canonical source bytes in
-the unlocated sweep. It shortened the post-node phase by 166-188 ms and
-whole-command wall by 0.8% and 0.5%. Checks and both Denmark verifiers
-passed. The source is restored and the candidate is saved in
-`stashed-perf-007-dedupe-packed-way-refs.patch`.
+The borrowed-way sweep now reuses canonical packed refs when dropping
+locations. Dictionary and metadata reconstruction remain in scope for
+the broader rewrite.
+[Packed-ref measurements](../reference/performance/cat.md#packed-way-refs-in-the-overlap-sweep-bygg-2026-11-29-against-78edb35b).
 
 Precedents already in the tree: raw accessors on ways and relations
 (`elements.rs`), apply-changes raw surviving-base writers, ALTW `reframe.rs`,

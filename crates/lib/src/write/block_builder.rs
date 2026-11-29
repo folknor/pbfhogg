@@ -51,7 +51,7 @@ use protohoggr::{
 };
 
 use super::encode::{
-    KeySet, collect_checked_keys, encode_relation, encode_relation_prefix,
+    KeySet, WayRefs, collect_checked_keys, encode_relation, encode_relation_prefix,
     encode_relation_raw_bytes, encode_way, encode_way_raw_bytes,
     encode_way_raw_bytes_with_locations, encode_way_with_locations,
 };
@@ -1337,36 +1337,37 @@ impl BlockBuilder {
         refs: &[i64],
         metadata: Option<&Metadata<'_>>,
     ) {
-        if !self.can_add_way() {
-            self.refuse(BlockType::Ways, id);
-            return;
-        }
-        self.block_type = Some(BlockType::Ways);
-        encode_way(
-            &mut self.string_table,
-            &mut self.group_buf,
-            &mut self.elem_scratch,
-            &mut self.packed_scratch,
-            &mut self.packed_vals_scratch,
-            &mut self.info_scratch,
-            &mut self.tag_key_indices,
-            id,
-            tags,
-            refs,
-            metadata,
-        );
-        self.track_id(id);
-        self.count += 1;
+        self.add_way_refs(id, tags, WayRefs::Ids(refs), metadata);
     }
 
     /// Add an element while preserving each metadata field's presence.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_way_partial<'t>(
         &mut self,
         id: i64,
         tags: impl IntoIterator<Item = (&'t str, &'t str)>,
         refs: &[i64],
         metadata: Option<&PartialMetadata<'_>>,
+    ) {
+        self.add_way_refs(id, tags, WayRefs::Ids(refs), metadata);
+    }
+
+    /// Add a way with its validated canonical refs and rebuild its strings
+    /// and metadata in the destination block's dictionary.
+    pub(crate) fn add_way_partial_with_packed_refs(
+        &mut self,
+        way: &crate::Way<'_>,
+        refs: &[u8],
+        metadata: Option<&PartialMetadata<'_>>,
+    ) {
+        self.add_way_refs(way.id(), way.tags(), WayRefs::Packed(refs), metadata);
+    }
+
+    fn add_way_refs<'t, M: super::encode::EncodeMetadata>(
+        &mut self,
+        id: i64,
+        tags: impl IntoIterator<Item = (&'t str, &'t str)>,
+        refs: WayRefs<'_>,
+        metadata: Option<&M>,
     ) {
         if !self.can_add_way() {
             self.refuse(BlockType::Ways, id);

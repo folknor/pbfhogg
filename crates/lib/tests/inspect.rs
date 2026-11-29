@@ -1384,6 +1384,35 @@ fn full_decode_refuses_a_corrupt_leading_data_frame_as_header_less() {
     }
 }
 
+/// A raw projection still checks the Blob's declared decompressed length.
+#[test]
+fn inspect_extended_checks_raw_size_before_projecting() {
+    let dir = crate::common::test_scratch();
+    let clean = dir.path().join("clean.osm.pbf");
+    write_simple_pbf(&clean);
+    let bytes = std::fs::read(clean).expect("read");
+    let header = &bytes[..first_frame_len(&bytes)];
+    let input = dir.path().join("raw.osm.pbf");
+    let opts = full_decode_opts(true);
+    let host = crate::common::test_host();
+    for declared in [4, 3] {
+        // The raw block has only a string table with an empty first entry.
+        let body = [0x0a, 4, 0x0a, 2, 0x0a, 0, 0x10, declared];
+        let mut file = header.to_vec();
+        file.extend(raw_frame("OSMData", &body));
+        std::fs::write(&input, file).expect("write");
+        let result = pbfhogg::inspect::inspect(&input, &opts, &host);
+        if declared == 4 {
+            result.expect("correct raw_size");
+        } else {
+            let Err(err) = result else {
+                panic!("wrong raw_size was accepted");
+            };
+            assert!(err.to_string().contains("Blob raw_size disagrees"), "{err}");
+        }
+    }
+}
+
 /// Node blocks with the given IDs, one block per slice.
 fn write_node_id_blocks(path: &std::path::Path, blocks: &[&[i64]]) {
     let header = block_builder::HeaderBuilder::new()

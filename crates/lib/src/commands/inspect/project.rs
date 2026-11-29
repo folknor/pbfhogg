@@ -3,9 +3,9 @@
 //! `PrimitiveBlock` built, no offset tables appended to the payload and no
 //! per-element `Element` values.
 //!
-//! Validation is block construction's own call (`BlockBuffer::project`,
-//! which construction runs with an empty projection), so a blob is refused
-//! here exactly when building its block would refuse it. Each statistic is a function of one validated column or
+//! The projection shares block construction's validator, so a blob is
+//! refused here exactly when building its block would refuse it. Each
+//! statistic is a function of one validated column or
 //! one validated element, decoded with the readers' own decoders and
 //! arithmetic (wrapping delta sums, `offset + granularity * raw` wrapping,
 //! the packed iterators' narrowing), so it is the value the element walk
@@ -20,8 +20,9 @@
 //! its dense message, so each group keeps the two apart and joins them dense
 //! first, as the element iterator yields them.
 
-use crate::read::block::{BlockBuffer, GroupProjection};
+use crate::read::block::{BlockScan, GroupProjection};
 use crate::read::claims::scale_milli_timestamp;
+use crate::read::pipeline::Decoder;
 use crate::read::wire::{
     BlockFields, PackedInt32Iter, PackedSint32Iter, PackedSint64Iter, PackedUint32Iter,
     WireDenseInfo, WireDenseNodes, WireInfo, WireNode, WireRelation, WireWay,
@@ -35,47 +36,18 @@ use super::keys::InspectGetNeed::{
 };
 use super::types::{BlockKind, ScanState, TypeIdRange, UserNames, classify_block, count_metadata};
 
-/// Scan one decompressed data block into a fresh [`ScanState`] with the
-/// collectors the flags name, validating it through the inspect projection
-/// (`BlockBuffer::project`, which also applies the buffer's kind-claim
-/// refusal); returns the state with the block's kind and element count.
-///
-/// Measured once per data blob, so a `--hotpath` profile of the full-decode
-/// inspect splits validation plus projection from decompression.
-#[hotpath::measure]
-pub(super) fn scan_block_buffer(
-    buffer: BlockBuffer<'_>,
+/// Validate one data blob and collect the statistics named by the flags.
+pub(super) fn scan_blob(
+    decode: Decoder<'_>,
     show_id_ranges: bool,
     show_locations: bool,
     need: InspectGetNeed,
-) -> Result<(ScanState, BlockKind, u64)> {
-    let (mut projection, accepted) = buffer.project(|fields, st| {
-        let state = ScanState::for_need(show_id_ranges, show_locations, need);
-        let users = matches!(need, Extended | Users)
-            .then(|| UserNames::from_lengths(st.iter().map(|&(_, len)| len as usize)));
-        InspectProjection {
-            state,
-            need,
-            fields: *fields,
-            st_len: st.len(),
-            users,
-            dense_ids: TypeIdRange::new(),
-            plain_ids: TypeIdRange::new(),
-            timestamp_error: None,
-        }
+) -> Result<(ScanState, BlockKind, u64, usize)> {
+    let (projection, scan, raw_size) = decode.project(|fields, st| {
+        InspectProjection::new(*fields, st, show_id_ranges, show_locations, need)
     })?;
-    // Construction's refusals come first; the census's own refusal after.
-    if let Some(e) = projection.timestamp_error.take() {
-        return Err(e);
-    }
-    let scan = *accepted.scan();
-    let kinds = scan.kinds;
-    let kind = classify_block(
-        kinds.has(ElementKind::Node),
-        kinds.has(ElementKind::Way),
-        kinds.has(ElementKind::Relation),
-    );
-    Ok((projection.state, kind, scan.element_count))
+    let (state, kind, elements) = projection.finish(scan)?;
+    Ok((state, kind, elements, raw_size))
 }
 
 struct InspectProjection {
@@ -95,6 +67,40 @@ struct InspectProjection {
 }
 
 impl InspectProjection {
+    fn new(
+        fields: BlockFields,
+        st: &[(u32, u32)],
+        show_id_ranges: bool,
+        show_locations: bool,
+        need: InspectGetNeed,
+    ) -> Self {
+        let users = matches!(need, Extended | Users)
+            .then(|| UserNames::from_lengths(st.iter().map(|&(_, len)| len as usize)));
+        Self {
+            state: ScanState::for_need(show_id_ranges, show_locations, need),
+            need,
+            fields,
+            st_len: st.len(),
+            users,
+            dense_ids: TypeIdRange::new(),
+            plain_ids: TypeIdRange::new(),
+            timestamp_error: None,
+        }
+    }
+
+    fn finish(self, scan: BlockScan) -> Result<(ScanState, BlockKind, u64)> {
+        // Construction's refusals come first; the census's own refusal after.
+        if let Some(e) = self.timestamp_error {
+            return Err(e);
+        }
+        let kind = classify_block(
+            scan.kinds.has(ElementKind::Node),
+            scan.kinds.has(ElementKind::Way),
+            scan.kinds.has(ElementKind::Relation),
+        );
+        Ok((self.state, kind, scan.element_count))
+    }
+
     /// Whether a tag pair's two string indices both fall inside the table:
     /// what makes `tags().next()` yield. Bounds only, the table's UTF-8 is
     /// checked later.
@@ -411,6 +417,17 @@ mod tests {
     use crate::commands::inspect::types::{BlockKind, ScanState, TypeIdRange};
     use crate::{MemberId, PrimitiveBlock};
 
+    fn scan_block_buffer(
+        buffer: crate::read::block::BlockBuffer<'_>,
+        ids: bool,
+        locs: bool,
+        need: super::InspectGetNeed,
+    ) -> crate::Result<(ScanState, BlockKind, u64)> {
+        let (projection, accepted) = buffer
+            .project(|fields, st| super::InspectProjection::new(*fields, st, ids, locs, need))?;
+        projection.finish(*accepted.scan())
+    }
+
     /// The projection scan of `bytes` as the decode workers run it, on a
     /// claimless buffer.
     fn scan_block_bytes(
@@ -423,7 +440,7 @@ mod tests {
     ) -> crate::Result<((ScanState, BlockKind, u64), ())> {
         let buffer = crate::read::block::BlockBuffer::new(bytes.to_vec(), None, st, gr, None);
         let need = if ext { super::Extended } else { super::Scan };
-        super::scan_block_buffer(buffer, ids, locs, need).map(|scan| (scan, ()))
+        scan_block_buffer(buffer, ids, locs, need).map(|scan| (scan, ()))
     }
 
     fn range(r: Option<&TypeIdRange>) -> String {
@@ -749,7 +766,7 @@ mod tests {
         let (mut st, mut gr) = (Vec::new(), Vec::new());
         let buffer =
             crate::read::block::BlockBuffer::new(bytes.to_vec(), None, &mut st, &mut gr, None);
-        super::scan_block_buffer(buffer, false, false, need).map(|(state, _, _)| state)
+        scan_block_buffer(buffer, false, false, need).map(|(state, _, _)| state)
     }
 
     #[test]

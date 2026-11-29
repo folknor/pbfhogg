@@ -534,18 +534,8 @@ impl crate::read::pipeline::DecodeTransform for SummarizeBlob {
         // The block is validated as construction validates it and scanned
         // in the same pass, without building it (see `project`).
         Some(
-            decode
-                .buffer(|buffer| {
-                    let raw_size = buffer.len();
-                    let scan = super::project::scan_block_buffer(
-                        buffer,
-                        self.show_id_ranges,
-                        self.show_locations,
-                        self.need,
-                    )?;
-                    Ok((scan, raw_size))
-                })
-                .map(|((state, kind, elements), raw_size)| BlobSummary {
+            super::project::scan_blob(decode, self.show_id_ranges, self.show_locations, self.need)
+                .map(|(state, kind, elements, raw_size)| BlobSummary {
                     state,
                     kind,
                     elements,

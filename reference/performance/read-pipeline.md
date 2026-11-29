@@ -1,5 +1,88 @@
 # Read Pipeline
 
+## Borrowing uncompressed inspect payloads (bygg, 2026-11-29, `08dd2a13`)
+
+```sh
+work=data/bench-tmp/raw-payload-copy
+base=data/denmark-20260220-seq4704-with-indexdata.osm.pbf
+mkdir -p "$work"
+brokkr run pbfhogg -- repack "$base" --compression none -o "$work/denmark-uncompressed.osm.pbf"
+brokkr run pbfhogg -- check --index "$work/denmark-uncompressed.osm.pbf"
+brokkr run --with pbfhogg pbfhogg-datasets -- promote denmark \
+  "$work/denmark-uncompressed.osm.pbf" --producer repack --as-snapshot uncompressed
+brokkr bench --dry-run file-info --dataset denmark --snapshot uncompressed --variant indexed --mode extended
+```
+
+The 1,259,029,761-byte file has 7,396 data blobs. Each carries indexdata
+and a raw `Blob` payload. Those payloads sum to 1,252,363,090 bytes, so
+the existing pipelined route copies exactly that many bytes into pooled
+decode buffers during the extended scan. The borrowing trial projects
+directly from the input blob's existing read allocation after the usual
+payload limit and `raw_size` checks. It shares the block validator and
+kind-claim policy with the pooled route. A borrowed projection ends on
+its worker, before the blob's read allocation can be reclaimed.
+
+Both arms construct string and group offset tables in worker scratch.
+The 5,373,127 string entries and 7,396 group entries represent 43,044,184
+bytes of such pairs over the scan. That is cumulative work, with each
+worker reusing its tables across blobs. Extended inspect builds no
+`PrimitiveBlock` and appends no inline tables in either arm.
+
+Warm the promoted file with `cat FILE > /dev/null` before each cell.
+Run two interleaved pairs with one iteration per cell. A uses HEAD and
+B uses the borrowing candidate in the working tree.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD file-info --dataset denmark \
+  --snapshot uncompressed --variant indexed --mode extended
+```
+
+| Arm | Child wall (ms) | Sampled peak anon (MiB) | Busy cores | Run |
+|---|---:|---:|---:|---|
+| Pooled copy | 171.788 | 33.3 | 12.8 | `ad4afc891c924f4186c0c653f32e0bac` |
+| Borrow | 152.050 | 10.8 | 12.9 | `9d07217f3da14e208469759cf7df0648` |
+| Pooled copy | 130.188 | 50.2 | 17.6 | `425efaaeb4ba46988089c4efb3fb8681` |
+| Borrow | 123.432 | 20.4 | 18.0 | `54c7a6ee68b34e1eb30f77fa0b81575d` |
+
+The first pair saved 11.5% wall and the repeat saved 5.2%. The first
+baseline sampled five major faults and 160 KiB of disk reads. The
+second pair had zero of both, and averaged more busy cores in both arms.
+The 100 ms sampler caught one in-command RSS sample per cell, so the
+table gives sampled peaks. The warm repeat's combined worker offset
+scratch capacity peaked at 3,933,120 bytes in both arms.
+
+The two attribution runs used `brokkr bench --iterations 1 --hotpath
+file-info --dataset denmark --snapshot uncompressed --variant indexed
+--mode extended`, with a warm file and temporary probes on
+`decompress_parsed_blob_body` and `scan_block_fields`. Each active scope
+below made 7,396 calls. The table scan includes top-level framing and
+construction of the scratch entries. Times in those columns are summed
+over workers and overlap on the wall clock.
+
+| Arm | Child wall (ms) | Raw copy branch (worker-ms) | Offset scan (worker-ms) | Full validator (worker-s) | Run |
+|---|---:|---:|---:|---:|---|
+| Pooled copy | 153.779 | 50.49 | 9.59 | 1.60 | `8738aa838efa46acb566bc0978b666a0` |
+| Borrow | 143.664 | 0 calls | 11.73 | 1.63 | `49bd4541d0664290a3d4a5ce6a501a33` |
+
+Keep the borrowed reader for inspect. The worker projects while the
+read buffer is live and releases its scratch under the same policy.
+Compressed inputs continue through the decode pool. The probes were
+removed. The owned and pread decoders still need a measured raw copy
+bound on a caller that uses those paths.
+
+`brokkr check` passed all seven tier-1 sweeps, including the inspect
+regression test for a mismatched raw `raw_size`. `brokkr run pbfhogg --
+inspect FILE --extended --json` produced byte-identical reports against
+`--commit HEAD` on the compressed base and the uncompressed fixture.
+`--direct-io` on the uncompressed fixture also matched the buffered report.
+The Denmark repack verifier passed in run
+`1795934876-781-be607e8c815906b0`.
+
+```sh
+brokkr run --with pbfhogg --with-features linux-direct-io,linux-io-uring \
+  pbfhogg-verify -- repack --dataset denmark --snapshot uncompressed --variant indexed
+```
+
 ## Shared decode pool lock cost (bygg, 2026-11-29, `f65e4444`)
 
 ```sh
@@ -32,8 +115,8 @@ or 1.23% of wall under the same assumption. These scopes are nested in
 the decode and projection figures above. The codec scope includes sizing
 work, so its timing is the cost of decompressing and checking the blob.
 
-Keep the shared pool for projections. The measured acquisition and reuse
-work is too small to justify a separate borrowing path here. Owned blocks
+Keep the shared pool for compressed projections. The measured acquisition
+and reuse work is too small to justify replacing it. Owned blocks
 still need the `Bytes` owner to return buffers and keep the invocation
 permit alive past worker exit. The older `a6ebbfe5` revert measured a pool
 shared by rewrite workers and a writer. The temporary probes were removed.

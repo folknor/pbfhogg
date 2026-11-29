@@ -468,16 +468,42 @@ impl Decoder<'_> {
             self.blob.decompress_into(&mut buf)?;
             buf
         };
-        let claim = if self.refuse_kinds {
+        self.with_scratch(|st, gr| {
+            f(super::block::BlockBuffer::new(
+                buf,
+                self.pool,
+                st,
+                gr,
+                self.kind_claim(),
+            ))
+        })
+    }
+
+    /// Validate and summarize without owning the payload. Raw blobs can
+    /// lend their bytes for the duration of the worker's projection.
+    pub(crate) fn project<P: super::block::GroupProjection>(
+        self,
+        make: impl FnOnce(&super::wire::BlockFields, &[(u32, u32)]) -> P,
+    ) -> Result<(P, super::block::BlockScan, usize)> {
+        let Some(bytes) = self.blob.checked_raw_payload()? else {
+            return self.buffer(|buffer| {
+                let (projection, accepted) = buffer.project(make)?;
+                Ok((projection, *accepted.scan(), accepted.bytes().len()))
+            });
+        };
+        self.with_scratch(|st, gr| {
+            let (projection, scan) =
+                super::block::validate_in_place(bytes, st, gr, self.kind_claim(), make)?;
+            Ok((projection, scan, bytes.len()))
+        })
+    }
+
+    fn kind_claim(&self) -> Option<crate::ElementKind> {
+        if self.refuse_kinds {
             self.blob.index().map(|index| index.kind)
         } else {
             None
-        };
-        self.with_scratch(|st, gr| {
-            f(super::block::BlockBuffer::new(
-                buf, self.pool, st, gr, claim,
-            ))
-        })
+        }
     }
 }
 

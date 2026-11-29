@@ -279,6 +279,19 @@ impl Blob {
         decompress_wire_blob_into(&self.blob, buf)
     }
 
+    /// Borrow the uncompressed payload after the same size checks as a
+    /// decode into owned storage. The bytes live in this blob's read buffer.
+    /// Extended inspect can finish its projection within that lifetime.
+    /// See the uncompressed inspect results in `reference/performance/read-pipeline.md`.
+    pub(super) fn checked_raw_payload(&self) -> Result<Option<&[u8]>> {
+        let Some(super::blob_wire::BlobData::Raw(bytes)) = &self.blob.data else {
+            return Ok(None);
+        };
+        super::decompress::check_raw_payload_limit(bytes.len())?;
+        super::blob_wire::check_raw_size(self.blob.raw_size, bytes.len())?;
+        Ok(Some(bytes))
+    }
+
     /// Returns the blob-level index from the header's `indexdata` field, if present.
     ///
     /// PBFs written by pbfhogg embed indexdata automatically. Third-party PBFs

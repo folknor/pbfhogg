@@ -1234,11 +1234,6 @@ impl<'w> BlockBuffer<'w> {
         }
     }
 
-    /// The decompressed size of the block.
-    pub(crate) fn len(&self) -> usize {
-        self.buffer.len()
-    }
-
     /// Validate the block with `make`'s projection riding on the validator
     /// ([`validate_block`]), then refuse it when it holds a kind its blob's
     /// claim denies (`ElementKindSet::refuse_under`, the error unlocated: the caller

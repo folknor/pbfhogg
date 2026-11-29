@@ -65,15 +65,16 @@ thread_local! {
 
 /// Thread-safe pool of decompression buffers for reuse across pipeline blobs.
 ///
-/// In the pipelined read path, each blob decompresses into a fresh `Vec<u8>`
-/// (~1.4 MB average), which is then wrapped as `Bytes` for zero-copy protobuf
-/// parsing. Without pooling, this causes 10.2 GB of cumulative alloc/dealloc for
-/// Denmark (483 MB), or ~1.7 TB for a planet file.
+/// The pipelined read path decodes into a `Vec<u8>` when it needs owned
+/// payload storage. The resulting buffer can be wrapped as `Bytes` for
+/// zero-copy protobuf parsing. Without pooling, that path incurs a fresh
+/// allocation per data blob.
 ///
 /// The pool holds `Vec<u8>` buffers returned by [`PooledBuffer`]'s `Drop` impl.
 /// Buffers are popped via [`DecompressPool::get`] and returned automatically when
 /// the `Bytes` (and the `PrimitiveBlock` holding slices of it) is dropped.
-/// Extended inspect returns each buffer on its decode worker. On indexed
+/// Extended inspect returns each compressed blob's decode buffer on its
+/// worker and borrows uncompressed payloads from the read buffer. On indexed
 /// Germany, checkout and return together took 17.2 worker-ms across 62,461
 /// blobs, including 4.88 ms of contended acquisition. That bounds the mutex
 /// savings from a worker-local projection buffer. See the shared decode
@@ -578,27 +579,24 @@ pub(super) fn decompress_parsed_blob_into(blob: &WireBlob, buf: &mut Vec<u8>) ->
     super::blob_wire::check_raw_size(blob.raw_size, buf.len())
 }
 
+/// The raw arm accepts a payload at the limit, like the compressed codecs.
+pub(super) fn check_raw_payload_limit(len: usize) -> Result<()> {
+    let size = len as u64;
+    if size > MAX_BLOB_MESSAGE_SIZE {
+        return Err(new_blob_error(BlobError::MessageTooBig { size }));
+    }
+    Ok(())
+}
+
 #[allow(clippy::cast_sign_loss)]
 fn decompress_parsed_blob_body(blob: &WireBlob, buf: &mut Vec<u8>) -> Result<()> {
     buf.clear();
     match &blob.data {
         Some(BlobData::Raw(bytes)) => {
-            // Reject only when strictly greater than the cap, so a payload at
-            // exactly MAX_BLOB_MESSAGE_SIZE is accepted - matching the Zlib and
-            // Zstd branches below (which error on `size > MAX`) and the sibling
-            // `decompress_wire_blob_into` / `decompress_blob_raw` / `decompress_blob`
-            // Raw checks. This gives every decompression helper identical
-            // boundary semantics; the earlier strict `<` here made the pipelined
-            // path (then through a copying slice helper) reject an exact-cap Raw blob
-            // that the sequential and pread paths accepted.
-            let size = bytes.len() as u64;
-            if size > MAX_BLOB_MESSAGE_SIZE {
-                Err(new_blob_error(BlobError::MessageTooBig { size }))
-            } else {
-                buf.reserve_exact(bytes.len());
-                buf.extend_from_slice(bytes);
-                Ok(())
-            }
+            check_raw_payload_limit(bytes.len())?;
+            buf.reserve_exact(bytes.len());
+            buf.extend_from_slice(bytes);
+            Ok(())
         }
         Some(BlobData::Zlib(bytes)) => {
             let cap = blob.estimated_capacity();

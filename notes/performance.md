@@ -945,17 +945,19 @@ requires sorted indexed input.
 
 Kind: reuse join algorithms; generalize later.
 
-## PERF-059 - Copy of raw blob payloads
+## PERF-059 - Raw payload copies in pread and owned readers
 
 Reported by: framing, pipeline.
 
-- Raw (uncompressed) blobs are copied into a mutable `Vec`
-  (`decompress_parsed_blob_body`, `decompress_blob_raw` Raw arms) because
-  block construction appends its lookup tables to the payload. The
-  table-append measurement (`read-pipeline.md`, "Cost of appending the offset
-  tables") prices the append, not this copy, so it does not settle it. No
-  registered dataset is uncompressed; a measurement first needs one
-  (`repack --compression none`, promoted as a snapshot).
+Inspect's full-decode projection now borrows raw payloads from the pipelined
+read buffer. On indexed uncompressed Denmark at `08dd2a13` on bygg, it
+avoided 1,252,363,090 bytes of copying and cut wall 5.2-11.5% in the two
+matched pairs. [Fixture, timings and attribution](../reference/performance/read-pipeline.md#borrowing-uncompressed-inspect-payloads-bygg-2026-11-29-08dd2a13).
+
+The raw arms of `decompress_blob_raw` and the owned block decoder still
+fill a mutable `Vec`. Revisit a pread or owned-block consumer whose raw
+copy share is material in its own profile. An owned block needs storage
+for its offset tables and must keep the payload alive after worker return.
 
 ## PERF-061 - Cold indexed diff payload reads
 

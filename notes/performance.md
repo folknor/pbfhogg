@@ -254,8 +254,8 @@ provenance before choosing representation. For an unchanged retained way:
 decode ref deltas, materialize a `Vec`, resolve SIDs to strings, hash into a
 new table, delta-encode again, rebuild metadata and nested messages.
 Paths: two-pass tags-filter `filter_block_pass2`, extract
-`extract_block_pass2`, time-filter, sort sweep `Output::encode` and sparse
-ALTW filtered node output (`process_block`).
+`extract_block_pass2`, history time-filter, sort sweep `Output::encode`
+and sparse ALTW filtered node output (`process_block`).
 Apply-changes already preserves wire spans
 for eligible survivors. `pre_seed` copies and hashes every source string
 table entry, including unused ones.
@@ -267,15 +267,6 @@ metadata reconstruction or a representation change that removes several
 components together. The local ref and member copy question is settled
 on the measured workloads.
 [Ordinary-field measurements](../reference/performance/write-pipeline.md#packed-refs-and-member-columns-in-ordinary-rewrites-bygg-2026-11-29-d877f634).
-
-For time-snapshot, focus on the dense survivor encoder. On bygg at
-`ec55aa9f`, the Germany snapshot kept 83.3% of records, with 27.2
-survivors per same-kind run on average. A block-timed replay used 51.1
-worker-seconds before framing. Retaining full source tables would yield
-700 MB of uncompressed dictionary fields versus 429 MB now. A packed-run
-design needs checked delta repair and the current validation and order
-checks, plus a dictionary choice that accounts for the retained strings.
-[Snapshot measurements](../reference/performance/time-filter.md#snapshot-retained-runs-and-encoding-bygg-2026-11-29-ec55aa9f).
 
 Precedents already in the tree: raw accessors on ways and relations
 (`elements.rs`), apply-changes raw surviving-base writers, ALTW `reframe.rs`,

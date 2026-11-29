@@ -663,6 +663,12 @@
 
 ### Changed
 
+- **`time-filter` takes about 16 % less time on a Germany snapshot.** Dense
+  survivor runs copy packed columns and repair their deltas at gaps.
+  Output dictionaries stay compact and the measured compressed size
+  stays the same.
+  [Germany measurements on bygg against `41f3d624`](reference/performance/time-filter.md#copying-packed-snapshot-runs-bygg-2026-11-29-against-41f3d624).
+
 - **Indexed complete-ways and smart multi-extracts reuse node frames for
   bounding box plans of up to 64 regions.** The five-region Germany
   complete-ways workload took about 13 % less time. An isolated node

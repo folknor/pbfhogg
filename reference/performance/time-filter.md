@@ -1,5 +1,52 @@
 # time-filter
 
+## Copying packed snapshot runs (bygg, 2026-11-29, against `41f3d624`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD time-snapshot --dataset germany --variant indexed
+brokkr bench --iterations 1 time-snapshot --dataset germany --variant indexed
+```
+
+The fixed cutoff was 2024-01-01. A is HEAD at `41f3d624` and B is the
+packed snapshot encoder on that commit. Scheduled work starts after header
+discovery and ends before the final writer flush.
+
+| Order | Arm | Wall | Header discovery | Scheduled work | Run |
+|---|---|---:|---:|---:|---|
+| 1 | A | 6.291 s | 462 ms | 5.423 s | `d3741709` |
+| 2 | B | 5.027 s | 33 ms | 4.487 s | `51b45cef` |
+| 3 | A | 5.920 s | 32 ms | 5.391 s | `1ea669c1` |
+| 4 | B | 4.992 s | 32 ms | 4.484 s | `dbab69a8` |
+
+The first baseline read 1.11 GB from disk during discovery and 2.42 GB
+during scheduled work. Use the warm pair for the wall result. It saved
+15.7% overall and 16.8% in scheduled work, with 30.1 busy cores and zero
+sampled disk reads during scheduled work in both cells. Peak anonymous
+memory in that phase was 246,336 KiB in A and 250,708 KiB in B.
+All four cells wrote 416,112,308 elements in 56,499 data frames totaling
+3,611,810,082 compressed bytes. With the file header, each output was
+3,611,810,270 bytes.
+
+The dense path copies canonical packed values within retained runs in a
+single dense group at the default coordinate and timestamp framing. It
+repairs the first delta of each run and maps retained tag and user SIDs
+into a compact dictionary in semantic traversal order. Full block
+validation precedes the cutoff and order checks. Coordinates and user
+names still have their retained-value checks. Uncommon shapes and
+normalization cases use the semantic path, which also determines the
+first refusal if the packed attempt cannot finish. Snapshot ways and
+relations copy canonical ref and member ID/type columns while resolving
+their metadata and strings. The usual frame limits and index generation
+apply.
+
+The focused unit tests checked byte equality and refusal order, and
+`brokkr check` passed. The installed `pbfhogg-verify` has no
+`time-filter` check. On indexed Denmark at the same cutoff, the
+`brokkr run pbfhogg -- time-filter` output was byte-identical to the
+`--commit HEAD` output (393,891,415 bytes). Its entire OPL decoding
+matched `osmium time-filter -f opl` for 50,643,382 elements, and
+`brokkr run pbfhogg -- check --ids --index` passed on the candidate.
+
 ## Snapshot retained runs and encoding (bygg, 2026-11-29, `ec55aa9f`)
 
 ```sh
@@ -28,11 +75,8 @@ per-record clock overhead in the first probe. The replay budget is about
 output blocks used 428.65 MB of uncompressed string-table fields,
 versus 699.97 MB projected with each block's full source table.
 
-The dense path has enough retained work to consider copying packed
-runs. Defer until an encoder can retain the ordering, timestamp and
-field validation checks and repair the cumulative deltas where
-runs join. The source-table projection leaves room for dictionary
-compaction alongside that work.
+The encoder above uses the measured run shape while preserving the
+validation and rebuilding a compact dictionary.
 
 ## Snapshot schedule with warm and cold headers (bygg, 2026-11-29, `655663ea`)
 

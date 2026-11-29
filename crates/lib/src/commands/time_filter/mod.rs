@@ -42,6 +42,7 @@ use crate::scan::classify::{build_classify_schedule, parallel_project_phase_orde
 use crate::write::WriteOptions;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind, ElementReader, PrimitiveBlock};
+mod dense_runs;
 
 mod project;
 use project::Records;
@@ -901,8 +902,13 @@ fn time_filter_snapshot(
         &schedule,
         None,
         None,
-        || crate::commands::WorkerBuilder::new(BlockBuilder::new()),
-        |buffer, worker| -> PhaseResult {
+        || {
+            (
+                crate::commands::WorkerBuilder::new(BlockBuilder::new()),
+                dense_runs::Scratch::default(),
+            )
+        },
+        |buffer, (worker, scratch)| -> PhaseResult {
             let (records, validated) = project_records(buffer)?;
             let block = validated.into_block();
             let bb = worker.task()?;
@@ -910,14 +916,20 @@ fn time_filter_snapshot(
                 crate::commands::FramedBlocks::new(compression, &host.invocation.metrics().writer)
                     .cutting();
             let mut bounds: Bounds = None;
-            let block_stats = filter_block_snapshot(
-                &records,
-                &block,
-                cutoff_timestamp,
-                bb,
-                &mut output,
-                &mut bounds,
-            )?;
+            let block_stats = match scratch.encode(&records, &block, cutoff_timestamp, bb)? {
+                Some((stats, packed_bounds)) => {
+                    bounds = packed_bounds;
+                    stats
+                }
+                None => filter_block_snapshot(
+                    &records,
+                    &block,
+                    cutoff_timestamp,
+                    bb,
+                    &mut output,
+                    &mut bounds,
+                )?,
+            };
             flush_local(bb, &mut output)?;
             let framed = output.frames.into_iter().map(|(_, frame)| frame).collect();
             Ok((framed, block_stats, bounds))
@@ -998,35 +1010,95 @@ fn filter_block_snapshot(
 
     let mut element_at = records.encoder(block);
     for (position, record) in records.records.iter().enumerate() {
-        stats.versions_seen += 1;
-        // Check every input key before the gate can drop the record.
-        let (kind, id) = (record.kind, record.id);
-        let key = order_key(kind, id);
-        match bounds.as_mut() {
-            None => *bounds = Some((key, key)),
-            Some((_, last)) => {
-                match key.cmp(last) {
-                    std::cmp::Ordering::Less => return Err(order_violation(kind, id, *last)),
-                    std::cmp::Ordering::Equal => return Err(snapshot_duplicate(kind, id)),
-                    std::cmp::Ordering::Greater => {}
-                }
-                *last = key;
-            }
-        }
-        let Some(()) = snapshot_gate(
-            record.timestamp(records.date_granularity),
-            (kind.as_str(), id),
-            record.visible,
+        if select_snapshot_record(
+            record,
+            records.date_granularity,
             cutoff_timestamp,
             &mut stats,
-        )?
-        else {
-            continue;
-        };
-        encode_kept(&element_at(position)?, bb, output, &mut bufs)?;
-        stats.elements_written += 1;
+            bounds,
+        )? {
+            encode_snapshot_kept(&element_at(position)?, bb, output, &mut bufs)?;
+            stats.elements_written += 1;
+        }
     }
     Ok(stats)
+}
+
+fn select_snapshot_record(
+    record: &project::Record,
+    date_granularity: i64,
+    cutoff_timestamp: i64,
+    stats: &mut TimeFilterStats,
+    bounds: &mut Option<(OrderKey, OrderKey)>,
+) -> Result<bool> {
+    stats.versions_seen += 1;
+    // Check every input key before the gate can drop the record.
+    let (kind, id) = (record.kind, record.id);
+    let key = order_key(kind, id);
+    match bounds.as_mut() {
+        None => *bounds = Some((key, key)),
+        Some((_, last)) => {
+            match key.cmp(last) {
+                std::cmp::Ordering::Less => return Err(order_violation(kind, id, *last)),
+                std::cmp::Ordering::Equal => return Err(snapshot_duplicate(kind, id)),
+                std::cmp::Ordering::Greater => {}
+            }
+            *last = key;
+        }
+    }
+    Ok(snapshot_gate(
+        record.timestamp(date_granularity),
+        (kind.as_str(), id),
+        record.visible,
+        cutoff_timestamp,
+        stats,
+    )?
+    .is_some())
+}
+
+fn encode_snapshot_kept<'a>(
+    element: &Element<'a>,
+    bb: &mut BlockBuilder,
+    output: &mut impl crate::commands::BlockSink,
+    bufs: &mut EncodeBufs<'a>,
+) -> Result<()> {
+    match element {
+        Element::Way(way) if canonical_deltas(way.refs_data()) => {
+            ensure_way_capacity_local(bb, output)?;
+            let meta = element_metadata(ElementKind::Way, way.id(), &way.info())?;
+            bb.add_snapshot_packed(
+                ElementKind::Way,
+                way.id(),
+                way.tags(),
+                meta.as_ref(),
+                way.refs_data(),
+                None,
+            )
+        }
+        Element::Relation(rel)
+            if rel.types_data().iter().all(|&kind| kind <= 2)
+                && canonical_deltas(rel.memids_data()) =>
+        {
+            ensure_relation_capacity_local(bb, output)?;
+            rel.members_into(&mut bufs.members)?;
+            let meta = element_metadata(ElementKind::Relation, rel.id(), &rel.info())?;
+            bb.add_snapshot_packed(
+                ElementKind::Relation,
+                rel.id(),
+                rel.tags(),
+                meta.as_ref(),
+                rel.memids_data(),
+                Some((&bufs.members, rel.types_data())),
+            )
+        }
+        _ => encode_kept(element, bb, output, bufs),
+    }
+}
+
+/// After full varint validation, a zero immediately after a continuation
+/// byte is the only spelling that would shrink on sint64 re-encoding.
+fn canonical_deltas(data: &[u8]) -> bool {
+    memchr::memchr_iter(0, data).all(|zero| zero == 0 || data[zero - 1] < 128)
 }
 
 /// Reused scratch for [`encode_kept`], borrowing from one block.

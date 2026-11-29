@@ -27,6 +27,7 @@ pub(super) struct Records {
     pub(super) date_granularity: i64,
     group_lengths: Vec<usize>,
     group_start: usize,
+    dense_count: usize,
 }
 
 impl Records {
@@ -36,7 +37,14 @@ impl Records {
             date_granularity: i64::from(date_granularity),
             group_lengths: Vec::new(),
             group_start: 0,
+            dense_count: 0,
         }
+    }
+
+    pub(super) fn single_dense_group(&self) -> bool {
+        self.group_lengths.len() == 1
+            && self.dense_count != 0
+            && self.dense_count == self.records.len()
     }
 
     fn plain(&mut self, kind: ElementKind, id: i64, info: Option<&WireInfo>) {
@@ -121,6 +129,7 @@ impl GroupProjection for Records {
         }
         // The validator visits dense last, while elements() puts dense first.
         let dense_count = self.records.len() - dense_start;
+        self.dense_count += dense_count;
         self.records[self.group_start..].rotate_right(dense_count);
     }
 

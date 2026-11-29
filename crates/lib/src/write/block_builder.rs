@@ -787,6 +787,93 @@ impl BlockBuilder {
         self.reset();
     }
 
+    /// Intern strings in the order the semantic dense encoder encounters
+    /// them, while a caller assembles one packed group. A caller with a
+    /// source-SID map can record a key once even if that SID recurs.
+    pub(crate) fn intern_packed_node_string(&mut self, value: &str) -> u32 {
+        self.string_table.add(value)
+    }
+
+    pub(crate) fn track_packed_node_key(&mut self, output_sid: u32) {
+        self.tag_key_indices.insert(output_sid);
+    }
+
+    /// Stage a fully checked DenseNodes body under default framing. The
+    /// caller supplies its fresh index and interns every referenced string
+    /// before staging. The ordinary block finalizer writes the dictionary,
+    /// tagdata and blob, including the usual overflow cutting path.
+    pub(crate) fn stage_packed_dense(&mut self, index: BlobIndex, dense: &[u8]) -> Result<()> {
+        let count = usize::try_from(index.count).unwrap_or(usize::MAX);
+        if !self.is_empty() || count == 0 || count > self.cap || index.kind != ElementKind::Node {
+            return Err(crate::error::Error::internal(
+                "cannot stage packed dense nodes",
+            ));
+        }
+        let bbox = index.bbox.ok_or_else(|| {
+            crate::error::Error::internal("packed dense nodes have no bounding box")
+        })?;
+        append_dense_group(&mut self.node_groups, dense)?;
+        self.block_type = Some(BlockType::DenseNodes);
+        self.count = count;
+        (self.min_id, self.max_id) = (index.min_id, index.max_id);
+        (self.min_lat, self.max_lat) = (bbox.min_lat, bbox.max_lat);
+        (self.min_lon, self.max_lon) = (bbox.min_lon, bbox.max_lon);
+        Ok(())
+    }
+
+    /// Write a snapshot way or relation with canonical packed target IDs.
+    /// Tags, metadata and roles still pass through the ordinary interner.
+    pub(crate) fn add_snapshot_packed<'t>(
+        &mut self,
+        kind: ElementKind,
+        id: i64,
+        tags: impl IntoIterator<Item = (&'t str, &'t str)>,
+        metadata: Option<&PartialMetadata<'_>>,
+        packed_ids: &[u8],
+        relation: Option<(&[MemberData<'_>], &[u8])>,
+    ) -> Result<()> {
+        let (block_type, field, fits) = match kind {
+            ElementKind::Way => (BlockType::Ways, 3, self.can_add_way()),
+            ElementKind::Relation => (BlockType::Relations, 4, self.can_add_relation()),
+            ElementKind::Node => {
+                return Err(crate::error::Error::internal("expected way or relation"));
+            }
+        };
+        if !fits {
+            return Err(self.raw_refusal(block_type, id));
+        }
+        encode_relation_prefix(
+            &mut self.string_table,
+            &mut self.elem_scratch,
+            &mut self.packed_scratch,
+            &mut self.packed_vals_scratch,
+            &mut self.info_scratch,
+            &mut self.tag_key_indices,
+            id,
+            tags,
+            metadata,
+        );
+        if let Some((members, types)) = relation {
+            self.packed_scratch.clear();
+            for member in members {
+                let role = self.string_table.add(member.role);
+                protohoggr::encode_varint(&mut self.packed_scratch, u64::from(role));
+            }
+            encode_bytes_field(&mut self.elem_scratch, 8, &self.packed_scratch);
+            encode_bytes_field(&mut self.elem_scratch, 9, packed_ids);
+            encode_bytes_field(&mut self.elem_scratch, 10, types);
+        } else {
+            // Snapshot ways drop embedded locations because the node
+            // coordinates they describe need not have survived at the cutoff.
+            encode_bytes_field(&mut self.elem_scratch, 8, packed_ids);
+        }
+        protohoggr::encode_bytes_field_always(&mut self.group_buf, field, &self.elem_scratch);
+        self.block_type = Some(block_type);
+        self.track_id(id);
+        self.count += 1;
+        Ok(())
+    }
+
     /// Returns `true` if the block has reached its per-block element cap
     /// (default [`DEFAULT_ELEMENT_CAP`]; configurable via
     /// [`Self::with_element_cap_prealloc`]).
@@ -2830,17 +2917,7 @@ impl BlockBuilder {
         // Both fields are written whatever the body's length; a dense block
         // holds at least one node, so the body is never empty and the output
         // is what the skip-if-empty wrapper this replaced wrote too.
-        let overflow = || crate::error::Error::internal("dense node group length overflows usize");
-        let dense_len = self.group_buf.len();
-        let group_len = super::encode::len_field_size(dense_len).ok_or_else(overflow)?;
-        self.encode_buf
-            .reserve(super::encode::len_field_size(group_len).ok_or_else(overflow)?);
-        for len in [group_len, dense_len] {
-            protohoggr::encode_tag(&mut self.encode_buf, 2, protohoggr::WIRE_LEN);
-            protohoggr::encode_varint(&mut self.encode_buf, len as u64);
-        }
-        self.encode_buf.extend_from_slice(&self.group_buf);
-        Ok(())
+        append_dense_group(&mut self.encode_buf, &self.group_buf)
     }
 
     fn reset(&mut self) {
@@ -3040,6 +3117,18 @@ struct SubsetScratch {
     vals: Vec<u8>,
     roles: Vec<u8>,
     info: Vec<u8>,
+}
+
+fn append_dense_group(output: &mut Vec<u8>, dense: &[u8]) -> Result<()> {
+    let overflow = || crate::error::Error::internal("dense node group length overflows usize");
+    let group_len = super::encode::len_field_size(dense.len()).ok_or_else(overflow)?;
+    output.reserve(super::encode::len_field_size(group_len).ok_or_else(overflow)?);
+    for len in [group_len, dense.len()] {
+        protohoggr::encode_tag(output, 2, protohoggr::WIRE_LEN);
+        protohoggr::encode_varint(output, len as u64);
+    }
+    output.extend_from_slice(dense);
+    Ok(())
 }
 
 /// Copy a raw `Info` message into `out` with its user index passed through

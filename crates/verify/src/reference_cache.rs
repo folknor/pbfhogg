@@ -549,8 +549,9 @@ fn place_one(src: &Path, dest: &Path) -> Result<(), Error> {
 /// re-derives it from the exit status alone.
 #[derive(Debug)]
 pub(crate) enum Settled {
-    /// An accepted outcome with every declared output and stdout present as
-    /// regular files, placed at the check's paths. `cached` is a lookup hit.
+    /// An accepted exit. File-backed launches placed every declared output
+    /// and stdout at the check's paths. A streaming launch returns the fold
+    /// separately. `cached` is a lookup hit.
     Complete {
         ended: crate::process::Ended,
         cached: bool,
@@ -600,10 +601,7 @@ fn judge(
     outputs: &[(String, &Path)],
     ended: crate::process::Ended,
 ) -> Result<Settled, Error> {
-    if !ended
-        .code()
-        .is_some_and(|c| run.completes(c, &ended.stderr))
-    {
+    if !accepted(run, &ended) {
         return Ok(Settled::Unaccepted { ended });
     }
     let invalid = invalid_artifacts(
@@ -618,6 +616,12 @@ fn judge(
     } else {
         Ok(Settled::InvalidOutputs { ended, invalid })
     }
+}
+
+fn accepted(run: &ToolRun, ended: &crate::process::Ended) -> bool {
+    ended
+        .code()
+        .is_some_and(|c| run.completes(c, &ended.stderr))
 }
 
 /// Place a validated published `entry` and settle it as a complete hit with
@@ -883,8 +887,60 @@ impl ReferenceCache {
         })
     }
 
-    /// Run uncached reference runs together as one launch group, each with
-    /// its standard output in its sink, and settle each in run order. Every
+    /// Fold stdout of a lone uncached run with no file outputs. The
+    /// provisional result is available only after settlement and input
+    /// revalidation. The caller judges the exit before using that result.
+    pub(crate) fn execute_stdout<T: Send>(
+        &mut self,
+        life: &mut crate::process::Lifecycle,
+        watched: &mut crate::run::Run,
+        tools: &crate::reference::Tools,
+        run: &ToolRun,
+        consume: impl FnOnce(&mut dyn std::io::Read) -> T + Send,
+    ) -> Result<(Settled, std::io::Result<T>), Error> {
+        if !run.uncached || !run.outputs()?.is_empty() {
+            return Err(Error::tool(
+                "streaming requires an uncached run with only stdout",
+            ));
+        }
+        for input in run.inputs() {
+            watched.watch(input)?;
+        }
+        let mut track = Vec::new();
+        let result = (|| {
+            let staging = self.staging(run, &mut track)?;
+            let launch = crate::process::Launch {
+                program: &tools.osmium,
+                args: staged_args(run, &staging),
+                env: crate::reference::run_env(&staging),
+                cwd: &staging,
+                sink: &staging.join(ARTIFACTS).join(STDOUT),
+            };
+            watched.revalidate()?;
+            let result = life.run_stdout(&launch, &mut || watched.revalidate(), consume);
+            let validation = watched.revalidate();
+            let (ended, value) = result?;
+            validation?;
+            let settled = if accepted(run, &ended) {
+                Settled::Complete {
+                    ended,
+                    cached: false,
+                }
+            } else {
+                Settled::Unaccepted { ended }
+            };
+            Ok((settled, value))
+        })();
+        if !matches!(result, Err(Error::Unsettled(_))) {
+            for staging in &track {
+                remove_tree(staging);
+            }
+        }
+        result
+    }
+
+    /// Uncached reference runs started together as one launch group, each
+    /// with its standard output in its sink, and settle each in run order. Every
     /// watched input is observed at each member's exit and again once the
     /// group has settled; every member is judged before any is placed, and
     /// a group that did not settle cleanly places nothing. A later member's

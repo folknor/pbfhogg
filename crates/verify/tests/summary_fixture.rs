@@ -136,6 +136,11 @@ fn encoding(h: &mut harness::Harness, exe: &Path, dir: &Path, input: &Path) {
         start(h, exe, dir, input, phase);
         let judged = super::judge(h, "repack", |h| checks::repack::run(h, input, false));
         assert_eq!(judged.status, harness::CheckStatus::Passed, "{judged:?}");
+        assert_eq!(
+            fs::read_dir(h.run.dir.join("decodings")).unwrap().count(),
+            1,
+            "{phase}: only the shared input needs an OPL file"
+        );
         for stem in ["default-cap", "cap-3000", "cap-64000", "unindexed---force"] {
             let listing = h
                 .run
@@ -255,7 +260,7 @@ pub fn tool(args: &[OsString]) -> i32 {
         "cat" if fake_pbf::is_opl_cat(&args) => {
             let marker = fake_pbf::full_marker(Path::new(args[1]));
             let (_, opl) = marker.split_once('\n').unwrap();
-            fs::write(arg("-o").unwrap(), fake_pbf::project(&args, opl)).unwrap();
+            fake_pbf::write_opl(&args, &fake_pbf::project(&args, opl));
         }
         "sort" => write_pbf(output(), &variant(), NODES, true, true, None),
         "renumber" => {

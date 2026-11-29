@@ -33,6 +33,10 @@ fn verifier_lifecycle() {
         "group=rendezvous-write,rendezvous-read",
         "group=orphan,parked",
         "group=overflow,parked",
+        "stream=stdout-and-exit",
+        "stream=stdout-orphan",
+        "stream=interrupt",
+        "stream=overflow",
     ] {
         let dir = scratch.cell();
         run_worker(role, &dir);
@@ -271,7 +275,7 @@ fn verifier_encoding_summary_predictions() {
     let detail = summary_worker("encoding");
     let cold = phase(&detail, "repack cold");
     assert!(
-        cold.contains("/default-cap.diff.opl: decided by the fresh decoding summary")
+        cold.contains("/default-cap.diff.opl: decided by the fresh streamed decoding summary")
             && !cold.contains("OPL merge "),
         "{cold}"
     );

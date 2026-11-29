@@ -71,6 +71,8 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
     judge_locations_faults(&mut h, exe, &dir, &input, &low, &undeclared);
     judge_undeclared_repack(&mut h, exe, &dir, &undeclared);
     judge_shared_reference(&mut h, exe, &dir, &undeclared);
+    judge_partial_opl(&mut h, exe, &dir, &input);
+    judge_missing_empty_opl(&mut h, exe, &dir, &input);
     // Only the exact refusal with no published output is accepted.
     for (fault, accepted) in [
         ("refused", true),
@@ -110,6 +112,58 @@ fn assert_content_listing(run: &Path, arms: &[(&str, u32)]) {
             b"-n1 v1 Ta=bc\n+n1 v1 Tab=c\n"
         );
     }
+    assert_eq!(
+        std::fs::read_dir(run.join("decodings")).unwrap().count(),
+        1 + stems.len(),
+        "expected a retained input decode and each mismatching output decode"
+    );
+}
+
+fn judge_partial_opl(h: &mut harness::Harness, exe: &Path, dir: &Path, input: &Path) {
+    std::fs::write(dir.join("fault"), "partial-opl").unwrap();
+    h.run = run::Run::create(dir, exe, true).unwrap();
+    let judged = super::judge(h, "repack", |h| checks::repack::run(h, input, true));
+    let diagnostic = judged.error.unwrap();
+    let opl = h.run.dir.join("decodings/2.opl");
+    assert!(
+        diagnostic.contains(&format!(
+            "OPL {} line 4: no terminating newline",
+            opl.display()
+        )),
+        "{diagnostic}"
+    );
+    assert!(!std::fs::read(opl).unwrap().ends_with(b"\n"));
+}
+
+fn judge_missing_empty_opl(h: &mut harness::Harness, exe: &Path, dir: &Path, input: &Path) {
+    use crate::{error::Error, opl_compare, reference::Origin, reference_cache::Summary};
+
+    std::fs::write(dir.join("fault"), "empty-omitted").unwrap();
+    h.run = run::Run::create(dir, exe, true).unwrap();
+    let pbf = h.run.dir.join("repack-empty.osm.pbf");
+    std::fs::copy(input, &pbf).unwrap();
+    let expected = h.run.dir.join("expected.opl");
+    std::fs::File::create(&expected).unwrap();
+    let listing = h.run.dir.join("diff.opl");
+    let result = opl_compare::compare_sequence_with_opl(
+        h,
+        &expected,
+        None,
+        (&pbf, Origin::Pbfhogg),
+        &listing,
+        opl_compare::Policy::FULL,
+        Some(&Summary {
+            ordered: true,
+            counts: [0; 3],
+            digest: format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b"")),
+        }),
+        |_| Ok(None),
+    );
+    assert!(
+        matches!(result, Err(Error::Tool(ref why)) if why.contains("declared output") && why.contains("is missing")),
+        "{result:?}"
+    );
+    assert!(!listing.exists());
 }
 
 /// The coordinate requirement and witness on each input and fault.
@@ -322,6 +376,9 @@ pub fn tool(args: &[OsString]) -> i32 {
             // the output alone: a version, and an inline coordinate its
             // input lacks.
             let ours = name.starts_with("repack") || name.starts_with("degrade");
+            if ours && fault == "empty-omitted" {
+                return 0;
+            }
             // The way-tag fault gives the input's way a tag its plain
             // reference lacks, beside the coordinate: not a witness.
             // undeclared.pbf carries coordinates without declaring
@@ -340,9 +397,12 @@ pub fn tool(args: &[OsString]) -> i32 {
                 "Ta=bc"
             };
             let version = if fault == "metadata" && ours { 2 } else { 1 };
-            let output = args[args.iter().position(|a| *a == "-o").unwrap() + 1];
             let opl = format!("n1 v{version} {tag}\nn2 v1\nn3 v1\n{way}\n");
-            std::fs::write(output, crate::fake_pbf::project(&args, &opl)).unwrap();
+            let mut opl = crate::fake_pbf::project(&args, &opl);
+            if ours && fault == "partial-opl" {
+                opl.pop();
+            }
+            crate::fake_pbf::write_opl(&args, &opl);
         }
         "repack" | "degrade" => {
             assert!(args.contains(&"--staging-dir"));

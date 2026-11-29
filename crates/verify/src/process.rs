@@ -1,20 +1,22 @@
 //! The one owner of every child the verifier starts.
 //!
-//! The verifier is single-threaded. [`Lifecycle::install`] runs before any
-//! thread could exist: it blocks SIGTERM, SIGINT and SIGHUP and reads them
+//! One thread owns all launches and waits. [`Lifecycle::install`] runs before
+//! any thread could exist: it blocks SIGTERM, SIGINT and SIGHUP and reads them
 //! from a signalfd instead, and makes the verifier a child subreaper, so
 //! every descendant of a launch is reparented here when its parent exits.
 //!
 //! Every launch - pbfhogg, a reference tool, a provisioning or probe tool -
-//! goes through [`Lifecycle::run_group`] ([`Lifecycle::run`] is a group of
-//! one). The members of a group start together, and the group settles
-//! before any of its outputs is read or another group starts: every
+//! uses the same group supervisor ([`Lifecycle::run`] is a group of one).
+//! The members of a group start together, and the group settles
+//! before any of its outputs becomes usable or another group starts: every
 //! leader's status is collected, then any descendant still alive is killed
 //! and reaped until `waitpid` reports ECHILD. A descendant that outlived its
 //! leader is an environment outcome for the whole group (its outputs may be
 //! partial, and with siblings alive it cannot be attributed to one); one
 //! that cannot be reaped is [`Error::Unsettled`], after which nothing may
 //! run.
+//! A lone streaming launch can drain stdout provisionally in a worker;
+//! the worker's result remains private until settlement and its own join.
 //!
 //! Cancellation: `brokkr kill` and Ctrl-C reach this process as a signal,
 //! and brokkr follows its SIGTERM with SIGKILL after a short grace. While a
@@ -27,7 +29,7 @@
 //! verifier killed by SIGKILL, and nothing here contains it.
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, PipeReader, PipeWriter, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -38,8 +40,8 @@ use crate::error::Error;
 use crate::tunables;
 
 /// One launch: an absolute program, its arguments, its whole environment
-/// (nothing is inherited), its working directory and the file its stdout
-/// goes to.
+/// (nothing is inherited), its working directory and its file-backed stdout
+/// destination. A streaming launch supplies its own pipe.
 pub(crate) struct Launch<'a> {
     pub(crate) program: &'a Path,
     pub(crate) args: Vec<OsString>,
@@ -158,6 +160,58 @@ impl Lifecycle {
             .ok_or_else(|| Error::tool("a launch group of one ended empty"))
     }
 
+    /// Stream one launch's stdout into a private computation. The consumer
+    /// must leave publication and diagnostics to its caller. Even if it
+    /// returns early, drain the pipe so the actual exit is observed. A group
+    /// abort cancels the drain, including when settlement cannot kill every
+    /// writer. No bytes or result escape a failed settlement.
+    pub(crate) fn run_stdout<T: Send>(
+        &mut self,
+        launch: &Launch<'_>,
+        observe: &mut dyn FnMut() -> Result<(), Error>,
+        consume: impl FnOnce(&mut dyn Read) -> T + Send,
+    ) -> Result<(Ended, io::Result<T>), Error> {
+        self.checkpoint()?;
+        let (pipe, writer) = io::pipe()?;
+        // SAFETY: fcntl on a live descriptor with a scalar size. A kernel
+        // refusal leaves the pipe usable at its original capacity.
+        unsafe {
+            libc::fcntl(
+                writer.as_raw_fd(),
+                libc::F_SETPIPE_SZ,
+                tunables::STDOUT_PIPE_CAPACITY,
+            );
+        }
+        let (cancelled, cancel) = io::pipe()?;
+        let (mut ended, value) = std::thread::scope(|scope| {
+            let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut reader = LiveStdout { pipe, cancelled };
+                let value = consume(&mut reader);
+                io::copy(&mut reader, &mut io::sink())?;
+                Ok(value)
+            })?;
+            let ended = match self.run_group_to(std::slice::from_ref(launch), observe, Some(writer))
+            {
+                Ok(ended) => ended,
+                Err(e) => {
+                    drop(cancel);
+                    // Settlement owns the error even if the drain failed too.
+                    drop(reader.join());
+                    return Err(e);
+                }
+            };
+            let value = reader
+                .join()
+                .map_err(|_| Error::tool("stdout reader panicked"))?;
+            Ok((ended, value))
+        })?;
+        self.checkpoint()?;
+        let ended = ended
+            .pop()
+            .ok_or_else(|| Error::tool("a launch group of one ended empty"))?;
+        Ok((ended, value))
+    }
+
     /// Start every launch of `launches` together, wait for all of them and
     /// settle the whole group once: the barrier is where results become
     /// usable, and nothing of any member is handed back before it. The exit
@@ -181,9 +235,18 @@ impl Lifecycle {
         launches: &[Launch<'_>],
         observe: &mut dyn FnMut() -> Result<(), Error>,
     ) -> Result<Vec<Ended>, Error> {
+        self.run_group_to(launches, observe, None)
+    }
+
+    fn run_group_to(
+        &mut self,
+        launches: &[Launch<'_>],
+        observe: &mut dyn FnMut() -> Result<(), Error>,
+        writer: Option<PipeWriter>,
+    ) -> Result<Vec<Ended>, Error> {
         self.checkpoint()?;
         let mut members = Vec::with_capacity(launches.len());
-        let mut waited = self.spawn_all(launches, &mut members);
+        let mut waited = self.spawn_all(launches, &mut members, writer);
         if waited.is_ok() {
             waited = self.wait_group(&mut members, observe);
         }
@@ -245,11 +308,17 @@ impl Lifecycle {
         &mut self,
         launches: &[Launch<'_>],
         members: &mut Vec<Member>,
+        mut writer: Option<PipeWriter>,
     ) -> Result<(), Error> {
         for launch in launches {
             self.checkpoint()?;
-            let sink = File::create(launch.sink)
-                .map_err(|e| Error::tool(format!("create {}: {e}", launch.sink.display())))?;
+            let sink =
+                match writer.take() {
+                    Some(writer) => Stdio::from(writer),
+                    None => Stdio::from(File::create(launch.sink).map_err(|e| {
+                        Error::tool(format!("create {}: {e}", launch.sink.display()))
+                    })?),
+                };
             let mut cmd = Command::new(launch.program);
             cmd.env_clear()
                 .args(&launch.args)
@@ -316,9 +385,9 @@ impl Lifecycle {
                     // this PID, which may be reused, as a live leader.
                     m.status = Some(status);
                     m.pidfd = None;
-                    // The leader is gone. What a surviving descendant writes
-                    // later is not collected: such a descendant makes the
-                    // group an environment outcome anyway.
+                    // Collect the remaining stderr at the leader's exit.
+                    // A surviving descendant makes the group an environment
+                    // outcome, regardless of what it writes later.
                     m.drain()?;
                     m.stderr = None;
                     observe()?;
@@ -355,6 +424,34 @@ impl Lifecycle {
                 -1
             };
             poll(&mut fds, timeout)?;
+        }
+    }
+}
+
+struct LiveStdout {
+    pipe: PipeReader,
+    cancelled: PipeReader,
+}
+
+impl Read for LiveStdout {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut fds = [
+            pollfd(self.pipe.as_raw_fd()),
+            pollfd(self.cancelled.as_raw_fd()),
+        ];
+        // loop-ends: stdout becomes readable or closes, or the supervisor
+        // closes the cancellation pipe after an abort.
+        loop {
+            poll(&mut fds, -1)?;
+            if fds[1].revents != 0 {
+                return Err(io::Error::other("stdout drain cancelled"));
+            }
+            if fds[0].revents != 0 {
+                return self.pipe.read(buf);
+            }
         }
     }
 }

@@ -67,6 +67,7 @@ pub(crate) mod verify_fileinfo;
 
 use std::io::{Read, Write};
 use std::path::Path;
+use std::process::Stdio;
 
 #[path = "apply_fixture.rs"]
 pub(crate) mod apply_fixture;
@@ -289,6 +290,9 @@ fn driver(role: &str, dir: &Path) {
     if let Some(members) = role.strip_prefix("group=") {
         return group_driver(&mut lifecycle, &exe, dir, members);
     }
+    if let Some(role) = role.strip_prefix("stream=") {
+        return stream_driver(&mut lifecycle, &exe, dir, role);
+    }
     let sink = dir.join("stdout");
     let result = lifecycle.run(&process::Launch {
         program: &exe,
@@ -331,6 +335,56 @@ fn driver(role: &str, dir: &Path) {
         "wrong-parent" => assert_eq!(result.unwrap().code(), Some(127)),
         _ => panic!("unknown driver role"),
     }
+    no_children();
+}
+
+fn stream_driver(life: &mut process::Lifecycle, exe: &Path, dir: &Path, role: &str) {
+    let sink = dir.join("stdout");
+    let launch = process::Launch {
+        program: exe,
+        args: vec![role.into()],
+        env: vec![],
+        cwd: dir,
+        sink: &sink,
+    };
+    let mut observed = false;
+    let result = life.run_stdout(
+        &launch,
+        &mut || {
+            observed = true;
+            Ok(())
+        },
+        |stdout| {
+            // The consumer stops early. The remaining bytes must still
+            // drain so the writer, which fills the pipe, gets to its exit.
+            let mut first = [0u8; 1];
+            stdout.read_exact(&mut first)?;
+            assert_eq!(first, *b"x");
+            Err::<(), _>(std::io::Error::other("early consumer error"))
+        },
+    );
+    match role {
+        "stdout-and-exit" => {
+            let (ended, read) = result.unwrap();
+            assert!(observed);
+            assert_eq!(ended.code(), Some(7));
+            assert_eq!(
+                read.unwrap().unwrap_err().to_string(),
+                "early consumer error"
+            );
+        }
+        "stdout-orphan" => assert!(
+            matches!(result, Err(error::Error::Environment(_))),
+            "{result:?}"
+        ),
+        "interrupt" => assert!(matches!(result, Err(error::Error::Interrupted))),
+        "overflow" => assert!(
+            matches!(result, Err(error::Error::Tool(ref why)) if why.contains("stderr exceeded")),
+            "{result:?}"
+        ),
+        _ => panic!("unknown stream role"),
+    }
+    assert!(!sink.exists());
     no_children();
 }
 
@@ -386,7 +440,7 @@ fn parent_death() {
     use std::os::unix::process::ExitStatusExt;
     // This process is already a subreaper. After the driver dies its child
     // is adopted here, so we can prove the backstop killed it and reap it.
-    let status = descendant("dying-parent").wait().unwrap();
+    let status = descendant("dying-parent", Stdio::null()).wait().unwrap();
     assert_eq!(status.signal(), Some(libc::SIGKILL));
     let mut status = 0;
     // SAFETY: writable status; the only remaining child is the adopted worker.
@@ -398,14 +452,14 @@ fn parent_death() {
     no_children();
 }
 
-fn descendant(role: &str) -> std::process::Child {
+fn descendant(role: &str, stdout: Stdio) -> std::process::Child {
     let exe = std::env::current_exe().unwrap();
     let mut cmd = std::process::Command::new(exe);
     cmd.env_clear()
         .arg(role)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::null());
     cmd.spawn().unwrap()
 }
 
@@ -451,13 +505,29 @@ fn worker(role: &str) {
             std::thread::park();
         }
         "orphan" => {
-            let _child = descendant("parked");
+            let _child = descendant("parked", Stdio::null());
+        }
+        "stdout-orphan" => {
+            std::io::stdout().write_all(b"x").unwrap();
+            let _child = descendant("parked", Stdio::inherit());
+        }
+        "stdout-and-exit" => {
+            let mut stdout = std::io::stdout().lock();
+            let bytes = 2 * usize::try_from(tunables::STDOUT_PIPE_CAPACITY).unwrap();
+            stdout.write_all(&vec![b'x'; bytes]).unwrap();
+            stdout.flush().unwrap();
+            std::process::exit(7);
         }
         "chain" => {
-            assert!(descendant("orphan").wait().unwrap().success());
+            assert!(
+                descendant("orphan", Stdio::null())
+                    .wait()
+                    .unwrap()
+                    .success()
+            );
         }
         "interrupt" => {
-            let _child = descendant("parked");
+            let _child = descendant("parked", Stdio::null());
             // SAFETY: the parent is the live lifecycle driver waiting for us.
             assert_eq!(unsafe { libc::kill(libc::getppid(), libc::SIGTERM) }, 0);
             std::thread::park();

@@ -406,12 +406,16 @@ fn acquire_hit(
 /// It is never launched and the origin is not keyed, so the origin it
 /// declares judges nothing.
 fn key_run(pbf: &Path, policy: Policy) -> ToolRun {
-    ToolRun::osmium("opl-compare.1")
-        .arg("cat")
-        .input(pbf, Origin::Other)
-        .args(&["-f", &policy.format(), "-o"])
+    decode_run((pbf, Origin::Other), policy)
         .output(Path::new("decoding.opl"))
         .arg("--overwrite")
+}
+
+fn decode_run((pbf, origin): Operand<'_>, policy: Policy) -> ToolRun {
+    ToolRun::osmium("opl-compare.1")
+        .arg("cat")
+        .input(pbf, origin)
+        .args(&["-f", &policy.format(), "-o"])
         .uncached()
 }
 
@@ -614,16 +618,12 @@ fn acquire_missing(
     let dir = harness.run.dir.join("decodings");
     std::fs::create_dir_all(&dir)?;
     let mut runs = Vec::with_capacity(plan.len());
-    for (_, policy, (pbf, origin), _) in &plan {
+    for (_, policy, operand, _) in &plan {
         harness.run.decodings.made += 1;
         let opl = dir.join(format!("{}.opl", harness.run.decodings.made));
-        let run = ToolRun::osmium("opl-compare.1")
-            .arg("cat")
-            .input(pbf, *origin)
-            .args(&["-f", &policy.format(), "-o"])
+        let run = decode_run(*operand, *policy)
             .output(&opl)
-            .arg("--overwrite")
-            .uncached();
+            .arg("--overwrite");
         runs.push((run, opl.with_extension("stdout"), opl));
     }
     let group: Vec<(&ToolRun, &Path)> = runs
@@ -1243,10 +1243,13 @@ pub(crate) fn order_as(
 
 /// The key scan of [`order`] over one OPL file, with its summary.
 fn scan_order(opl: &Path) -> Result<(bool, [u64; 3], Summary), Error> {
-    let mut stream = Stream::open(opl)?;
+    let summary = summarize(Stream::open(opl)?)?;
+    Ok((summary.ordered, summary.counts, summary))
+}
+
+fn summarize(mut stream: Stream<impl std::io::Read>) -> Result<Summary, Error> {
     while stream.read_record()?.is_some() {}
-    let summary = stream.summary();
-    Ok((summary.ordered, stream.counts, summary))
+    Ok(stream.summary())
 }
 
 /// Whether a record can stand in for its plain PBF roundtrip. The reader
@@ -1593,7 +1596,8 @@ fn sequence_by_summary(
 /// the run's, kept on failure, and `expected` is kept. With `basis`, an
 /// output whose stored summary matches the stream `predict` names is
 /// decided without a decode ([`sequence_by_summary`]). For whole-stream
-/// equality, a fresh decoding can also decide from its summary.
+/// equality, a single-use output streams a fresh summary before falling
+/// back to a materialized decode and merge for differences or diagnostics.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compare_sequence_with_opl(
     harness: &mut Harness,
@@ -1618,7 +1622,13 @@ pub(crate) fn compare_sequence_with_opl(
     {
         return Ok(merged);
     }
-    decoded(harness, pbf, policy, |harness, b| {
+    if let Some(want) = equality
+        && let Some(merged) = streamed_sequence(harness, expected, pbf, listing, policy, want)?
+    {
+        return Ok(merged);
+    }
+    with_decodings(harness, &[(pbf, policy)], |harness, paths| {
+        let b = &paths[0];
         if let Some(want) = equality
             && File::open(expected).is_ok()
             && let Ok((_, _, summary)) = harness.timed("opl summary scan", || scan_order(b))
@@ -1631,15 +1641,84 @@ pub(crate) fn compare_sequence_with_opl(
                 summary.digest,
                 merged.same
             ));
-            return Ok(merged);
+            return Ok((merged, false));
         }
         let (merged, [_, summary]) = harness.timed(MERGE_STEP, || {
             merge(expected, b, listing, false, |_| {}, |_| {})
         })?;
         publish_summary(harness, b, &summary)?;
         log_merge(harness, listing, &merged);
-        Ok(merged)
+        let keep = equality.is_some() && !merged.identical();
+        Ok((merged, keep))
     })
+}
+
+/// Reduce one new decoding to a provisional summary. A changed binding,
+/// ordinary tool refusal, parse error or mismatch goes back to the
+/// file-backed comparison, which owns the listing and any OPL evidence.
+fn streamed_sequence(
+    harness: &mut Harness,
+    expected: &Path,
+    (pbf, origin): Operand<'_>,
+    listing: &Path,
+    policy: Policy,
+    want: &Summary,
+) -> Result<Option<Merged>, Error> {
+    // A silent exit and a valid empty stream look alike on a pipe. Keep
+    // the file-backed check for a declared empty OPL artifact.
+    if want.counts == [0; 3] {
+        return Ok(None);
+    }
+    harness.run.watch(pbf)?;
+    let source = Source::of(pbf)?;
+    if harness
+        .run
+        .decodings
+        .entries
+        .iter()
+        .any(|e| e.source == source && e.policy == policy)
+    {
+        return Ok(None);
+    }
+    let keys = [key_run(pbf, policy)];
+    let planned = harness.summary_keys(&keys, true)?;
+    let run = decode_run((pbf, origin), policy).args(&["-", "--overwrite"]);
+    let summary = match harness.reference_stdout(&run, |reader| {
+        summarize(Stream::from_reader(reader, pbf)).ok()
+    }) {
+        Ok(Some(summary)) => summary,
+        Ok(None) | Err(Error::Failed(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if &summary != want || File::open(expected).is_err() {
+        return Ok(None);
+    }
+    if planned.is_some() && harness.summary_keys(&keys, false)? != planned {
+        return Ok(None);
+    }
+    harness.run.revalidate()?;
+    harness.checkpoint()?;
+    // The materialized path keeps its OPL evidence if the listing fails.
+    let Ok(Some(merged)) = equal_sequence(want, &summary, listing) else {
+        return Ok(None);
+    };
+    if let Some(key) = planned.as_ref().and_then(|keys| keys.first()) {
+        harness.publish_summary(key, &summary)?;
+    }
+    harness.run.decodings.record(
+        source,
+        Scan {
+            ordered: summary.ordered,
+            counts: summary.counts,
+        },
+    );
+    harness.msg(&format!(
+        "  OPL comparison {}: decided by the fresh streamed decoding summary (xxh3-128 {}), same={}",
+        listing.display(),
+        summary.digest,
+        summary.counts.iter().sum::<u64>()
+    ));
+    Ok(Some(merged))
 }
 
 /// Only equality may bypass the merge. The merge owns all differences and

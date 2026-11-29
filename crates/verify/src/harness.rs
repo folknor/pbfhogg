@@ -517,6 +517,23 @@ impl Harness {
         self.settled_reference(run, settled)
     }
 
+    /// A private stdout fold of a lone reference launch. Judge the settled
+    /// exit before returning the fold. A read or consumer failure leaves
+    /// the caller without a fold.
+    pub(crate) fn reference_stdout<T: Send>(
+        &mut self,
+        run: &ToolRun,
+        consume: impl FnOnce(&mut dyn std::io::Read) -> Option<T> + Send,
+    ) -> Result<Option<T>, Error> {
+        let started = Instant::now();
+        let (settled, value) =
+            self.cache
+                .execute_stdout(&mut self.life, &mut self.run, &self.tools, run, consume)?;
+        self.step(&format!("{} streamed", run.label()), started.elapsed());
+        self.settled_reference(run, settled)?;
+        Ok(value.ok().flatten())
+    }
+
     /// The persistent decoding-summary keys of `runs`, under one identity
     /// observation ([`crate::reference_cache::ReferenceCache::summary_keys`]).
     pub(crate) fn summary_keys(

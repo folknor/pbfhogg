@@ -240,7 +240,6 @@ pub fn is_opl_cat(args: &[&str]) -> bool {
 /// format.
 pub fn opl_cat(args: &[&str]) {
     let input = Path::new(args[1]);
-    let output = args[args.iter().position(|a| *a == "-o").unwrap() + 1];
     let content: String = marker(input)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -250,7 +249,17 @@ pub fn opl_cat(args: &[&str]) {
     if let Some(x) = way {
         writeln!(opl, "w1 v{version} dV c1 t i1 u T Nn1x{x}y1").unwrap();
     }
-    std::fs::write(output, project(args, &opl)).unwrap();
+    write_opl(args, &project(args, &opl));
+}
+
+pub fn write_opl(args: &[&str], opl: &str) {
+    let output = args[args.iter().position(|a| *a == "-o").unwrap() + 1];
+    if output == "-" {
+        use std::io::Write;
+        std::io::stdout().write_all(opl.as_bytes()).unwrap();
+    } else {
+        std::fs::write(output, opl).unwrap();
+    }
 }
 
 /// `opl`, written with every field, as osmium writes it under the `-f`

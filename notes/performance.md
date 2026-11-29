@@ -1221,9 +1221,9 @@ Reported by: all eight (orchestration, engine, heavy and other, both models).
 Landed: a run-owned decoding store (`opl_compare::Decodings`, owned by
 `run::Run`, files in `RUN/decodings/`) keyed by the file's identity stamp
 (dev, ino, size, mtime) plus its name from the first dot, and the policy.
-Every comparison, order scan, counts call, reencode reference and
-apply-changes model read takes its decoding from it; order and counts are
-recorded per source once any decoding of it was read whole for its keys.
+File-backed comparisons, order scans, counts calls, reencode references and
+apply-changes model reads share it. Order and counts are recorded per source
+once a decoding of it was read whole for its keys.
 Idle decodings are bounded by `DECODING_BUDGET` with LRU eviction; failed
 calls keep theirs. reference/verify.md "Decoding reuse" is the contract.
 Measured once on plantasjen, denmark `verify cat-dedupe` PASS: 11 osmium cat
@@ -1232,12 +1232,14 @@ on this host.
 
 What remains:
 
-- A call's missing decodes now run together as one launch group, but they
-  are still written to files and read back, never streamed (`-o -`): a pipe
-  needs the launch group to hand out stdout pipes and the merge to read
-  while the group runs, which barrier settlement forbids (a settled
-  ruling of the launch-group work: no member output is read before its
-  whole group settles).
+- The nonempty whole-sequence equality outputs of repack and degrade now stream
+  through a singleton launch into a private summary. The supervisor settles
+  the process tree before the verifier can use that summary. A mismatch or
+  an unusable fold re-decodes into the existing file-backed comparison.
+  The others still materialize their OPL. Streaming a merge of several
+  missing decodes would need a group design that isolates provisional
+  computation and preserves the barrier for results, diagnostics and
+  cache publication.
 - Across runs, the cache retains decoding summaries. Reusing record bytes
   across invocations would require a separate storage policy.
 - The field-policies verifier reuses its retained FULL decoding for
@@ -1259,16 +1261,9 @@ Redesigns (as filed, for the residue):
 
 On bygg at `29ff24a1`, indexed Denmark fresh degrade
 `1795947661-78-d1b579bc46a3d8bf` spent 27.9 s in six osmium decodes. The
-fresh summary already avoids the merge for the unchanged strip case.
-First streaming slice: start with that output only. Add a bounded stdout
-drain under the one-leader supervisor, accumulating a provisional strict
-summary. Join the drain and settle descendants before accepting the exit,
-revalidate file stamps and decoder identity, then publish on equality.
-Replay into the existing file-backed listing on mismatch with the same
-binding. Test stderr overflow, partial records, an early consumer error,
-signal cancellation and a descendant holding the stdout pipe open before
-exposing the adapter to launch groups. This changes process settlement and
-failure arbitration, so defer the production slice.
+fresh summary already avoided the merge for the unchanged strip case.
+The first streaming slice now covers that output and repack's equivalent
+cases. [Measurements](../reference/performance/verifier.md#streamed-one-use-equality-decodes-bygg-2026-11-30-against-eaedf60f).
 
 The normal-cache run `1795947803-78-592854a9ded01dba` decoded only the
 shared input, at 4.5 s in 31.5 s. Its 5.86 GB expected OPL compressed to
@@ -1404,7 +1399,7 @@ during checks that do no cacheable work. Resolve how older manifests
 are priced and compare both datasets' misses before changing LRU. The
 policy addresses post-run retention. [Measurements and replay](../reference/performance/verifier.md#cross-dataset-reference-cache-retention-bygg-2026-11-28-2c5dfc74).
 
-## PERF-070 - degrade and repack still decode and merge on cold runs
+## PERF-070 - Cold degrade still materializes OPL for drop and unsort
 
 Reported by: heavy-opus, heavy-codex, engine-codex. Narrowed 2026-11-22.
 
@@ -1417,13 +1412,16 @@ input, the stripped expected file is built once per run, and the layout
 predictors walk the claims once (warm denmark degrade 56.4 s to 41 s,
 repack 32.5 s to 22.2 s).
 
-Residue:
+The cold whole-stream equality cases now stream nonempty outputs directly
+into the summary scan. This covered every Denmark repack output and
+degrade's `--strip-locations`. The shared input still materializes the reusable
+expected records. [Measurements](../reference/performance/verifier.md#streamed-one-use-equality-decodes-bygg-2026-11-30-against-eaedf60f).
 
-- A cold whole-stream equality case now decides from the summary scan
-  (cold repack 54.8 s to 48.4 s), but cold drop and unsort cases still
-  merge, since their judges need the removal or swap listing; cold degrade
-  stays at about 71 s, 27.8 s of it osmium `cat`. Streaming that decode
-  is PERF-064.
+Cold drop and unsort still materialize OPL and merge with the expected
+records. Their judges require the removal or swap listing. A future
+single-output stream would need to stage the merged listing and verdict
+until settlement, then reproduce the file-backed diagnostics and evidence
+on failure.
 
 ## PERF-076 - the diff verifier prepares each input pair repeatedly
 

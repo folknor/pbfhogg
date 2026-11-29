@@ -9,6 +9,11 @@ pub(crate) const STDERR_LIMIT: usize = 1 << 20;
 /// Read buffer for draining a child's stderr pipe.
 pub(crate) const DRAIN_BUFFER: usize = 64 * 1024;
 
+/// A best-effort larger pipe between osmium's OPL writer and the summary
+/// scanner. Both can stay busy across a buffer refill on Linux hosts
+/// that grant this capacity.
+pub(crate) const STDOUT_PIPE_CAPACITY: i32 = 1 << 20;
+
 /// How long killing and reaping a process tree may take before the verifier
 /// gives up on establishing quiescence. Generous: a killed process only has
 /// to be torn down by the kernel.

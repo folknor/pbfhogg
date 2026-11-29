@@ -1,5 +1,56 @@
 # pbfhogg-verify
 
+## Streamed one-use equality decodes (bygg, 2026-11-30, against `eaedf60f`)
+
+A is `eaedf60f`. B streams each new nonempty whole-sequence equality output
+through the existing OPL summary reader. [Verifier process contract](../verify.md#processes).
+
+Both arms used the same Brokkr-built pbfhogg artifact, XXH3-128
+`93998d84bedd7e5202abe4b50bda7c9f`, passed explicitly with `--pbfhogg`.
+Every cell used indexed Denmark and passed. Cold means `--fresh-reference`.
+Warm used the normal reference cache. The filesystem page cache was left
+in place. Pre-command samples for the scripted cold pairs found the Denmark
+PBF fully resident and less than 8 MiB dirty plus writeback.
+
+```sh
+brokkr run --commit eaedf60f pbfhogg-verify -- repack --dataset denmark --pbfhogg "$cli" --fresh-reference --verbose
+brokkr run pbfhogg-verify -- repack --dataset denmark --pbfhogg "$cli" --fresh-reference --verbose
+```
+
+| Check and reference cache | Order | A run | B run | Check wall A / B (s) | OPL decode and summary scan A / B (s) |
+|---|---|---|---|---:|---:|
+| Repack cold | A, B | `1795995449-1498-8ad12bd434c34b0d` | `1795995534-122-cdd9d1bca3c53335` | 42.3 / 35.9 | 29.3 / 23.1 |
+| Repack cold | B, A | `1795995681-1088-2159029ce1fea263` | `1795995623-123-b9c06a160d2260c1` | 42.0 / 35.5 | 29.2 / 22.6 |
+| Degrade cold, initial | A, B | `1795994949-295-dbf700d58fa50b2a` | `1795995333-118-6e4fd6c10e813e08` | ~62 / 59.8 | 29.7 / 27.5 |
+| Degrade cold | B, A | `1795995874-1643-810e1f145cb1549d` | `1795995798-86-f432665b023ae906` | ~61 / 59.1 | 29.2 / 27.7 |
+| Repack warm | A, B | `1795996201-119-595e972aad630240` | `1795996217-877-de55263e93a21908` | 15.3 / 15.4 | 4.5 / 4.5 |
+| Degrade warm | B, A | `1795996267-2988-6eb39742bd448817` | `1795996233-1635-3774f5fc5d8796af` | 34.5 / 33.9 | 4.5 / 4.5 |
+
+Repack saved 6.4 and 6.5 s (15.3% by the two medians). Four streamed
+outputs matched the expected digest and counts. This avoided about
+23.4 GB of OPL writes and subsequent reads per check, using the measured
+5.86 GB expected stream below. The shared input still needs its records
+to build the expected stream.
+
+Degrade removed one 5.86 GB OPL write and read for `--strip-locations`.
+The decode and summary phase saved 2.2 s in the initial comparison and
+1.5 s in the reverse order. The four drop and unsort merges accounted for
+12.4 to 13.3 s across the cells. The earlier 82 s cold run had spent 33 s
+in those merges. The initial degrade cells had no matched residency and
+dirty samples, and B in the reverse pair waited for the Brokkr lock.
+Keep the slice on the repeated phase savings and the avoided OPL I/O.
+
+In every warm cell, stored summaries decided the output comparisons
+and only the shared input was decoded. An unpaired early B degrade run
+also passed at 36.4 s with one input decode at 4.4 s
+(`1795995191-248-0b6aa64d60e6783a`). The warm runs give no reason to
+persist the OPL bytes. The compressed replay cost below still needs at
+least five hits to repay encoding.
+
+`brokkr check` passed tier1 with 18,459 tests. The verifier fixtures
+exercised the missing and partial OPL diagnostics, retained evidence on
+mismatch, and a stdout pipe held open by an adopted descendant.
+
 ## Tags-filter reference subsets re-judgment (bygg, 2026-11-29, against `ef8a0794`)
 
 A is HEAD `ef8a0794`. B is the same revision with the two way-only

@@ -21,7 +21,7 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
 
 - **Element equality** is the verifier's merge of osmium's decodings
   (`opl_compare`): `osmium cat -f opl[,add_metadata=false][,locations_on_ways=true]`
-  writes PBF decodings to the run's store (`RUN/decodings/`, below). A
+  normally writes PBF decodings to the run's store (`RUN/decodings/`, below). A
   comparison reads those decodings or the expected streams projected from
   them, then performs a streaming merge
   keyed by kind and ID in osmium's object order (kind node, way, relation;
@@ -41,8 +41,8 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
   store, never evicted or removed, so the path an error names survives in
   the kept run directory.
 
-  **Decoding reuse.** Within one run a decoding is made once per source and
-  policy and reused by every later comparison, order scan and model read,
+  **Decoding reuse.** Within one run a file-backed decoding is made once
+  per source and policy and reused by every later comparison, order scan and model read,
   across checks: the source is the file's identity stamp (device, inode,
   size, mtime, the same stamp input identity uses) plus its name from the
   first dot, since osmium chooses its reader from the name. Cache-placed
@@ -63,7 +63,9 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
   layout sends the whole group through the literal path. That path
   makes missing decodings together as one launch group (see Processes),
   one decode per distinct source and policy, with a pin per operand.
-  Literal decodings supply the persistent summary keys.
+  Literal decodings supply the persistent summary keys. Repack and degrade
+  can stream a single-use output into a summary for whole-sequence equality.
+  A successful streamed comparison retains order and counts for the source.
   Idle decodings are evicted least recently used down to
   `DECODING_BUDGET` (`crates/verify/src/tunables.rs`) after each use, one
   larger than the budget first, and before each group of new decodes down
@@ -322,6 +324,10 @@ rebuild during the run cannot mix executables. The verifier targets the
 current CLI contract and does not probe flags: an executable that refuses an
 argument fails the check that passed it.
 
+If Brokkr hands over a peer launcher, pass its raw built CLI artifact with
+`--pbfhogg`. The launcher looks for its `.brokkr-plan` companion beside its
+own executable, and the verifier's snapshot copies only the executable.
+
 Each pbfhogg launch writing an output gets a private `--staging-dir`; a
 launch whose invocation shape writes run scratch gets a private `--tmp-dir`.
 `--overwrite` is never passed: every output lands in a fresh directory.
@@ -336,10 +342,10 @@ removed unless `--keep`; any other run is kept and its path printed.
 
 ## Processes
 
-The verifier is single-threaded and owns every child it starts. It is a
-child subreaper; stop signals (SIGTERM, SIGINT, SIGHUP) arrive on a signalfd
-polled beside each child. Launches run in groups, every member started from
-the one thread; a lone launch is a group of one. Grouped launches are an
+One verifier thread owns every child it starts. The verifier is a child
+subreaper. Stop signals (SIGTERM, SIGINT, SIGHUP) arrive on a signalfd
+polled beside each child. Launches run in groups, every member started and
+waited for on that thread. A lone launch is a group of one. Grouped launches are an
 OPL comparison's missing decodes, uncached reference runs, and the
 independent pbfhogg runs of diff, diff --format osc, cat --dedupe and
 geocode's two `build-geocode-index` builds, each exit judged at settlement (at
@@ -349,12 +355,21 @@ unindexed derives together, or the indexed derive alone when a strip
 failed; the indexed exit is judged at settlement, while the strips' exits
 and the unindexed derive's exit and fallback note are judged at the parity
 verdict, after the roundtrip verdicts; a group abort is raised at the group
-boundary). A
-group settles before any
-of its outputs is read or another group starts: every leader's status is
-collected, then any surviving descendant is killed and reaped until none
-remains. Inputs are revalidated at each member's exit and again after the
-group settles.
+boundary). A group settles before the verifier uses its outputs or starts
+another group. Settlement collects every leader's status, then kills and
+reaps surviving descendants until none remains. Inputs are revalidated at
+each member's exit and again after the group settles.
+
+The verifier ordinarily opens outputs only after settlement. One uncached
+OPL decode at a time may drain its stdout pipe in a scoped worker while
+its group of one runs. The worker computes a private, provisional summary
+and creates no artifacts. The result can affect a listing, summary cache
+entry or verdict only after the same exit collection, descendant settlement
+and input revalidation as a file-backed launch, and after the worker joins.
+The supervisor still polls signals and drains stderr. An early consumer
+error discards the remaining stdout so the writer can finish and its exit
+can be judged. A group abort discards the summary and wakes the worker
+even if a writer still holds the pipe.
 
 For a group that requests shared fixtures, memo misses launch alongside
 unshared members. Repeated keys within the group reserve one launch. The
@@ -567,11 +582,19 @@ binding, and the output's stored summary has the counts and XXH3-128 the
 verifier computed for the expected file as it wrote it: byte-identical
 streams pair every record equal in any order, so the listing is written
 empty. If the stored summary misses or differs for a whole-stream equality
-case, the verifier scans osmium's fresh OPL decoding for its order, counts,
-and XXH3-128. A match against the prepared expected stream gives the same
-empty listing and counts as the merge. Check detail identifies the fresh
-summary decision. A mismatch or scan error goes to the original merge for
-the verdict, diagnostics, and listing. Where the
+case, the verifier scans osmium's fresh OPL decoding for its order, counts
+and XXH3-128. It uses a retained decoding if available. For a nonempty
+expected sequence, a new single-use output decodes with `osmium cat -o -`
+under the same OPL policy. The empty case uses the file-backed artifact
+check so a silent exit is distinguishable from a valid empty OPL.
+A match after settlement gives the same empty listing and counts as the
+merge. Where the verifier planned a persistent summary key, its binding
+must still hold before the streamed summary is used or published.
+`--fresh-reference` bypasses persistent summaries as on the file-backed
+path. Check detail identifies the streamed summary decision. On a
+mismatch, a read or parse error, or an ordinary decode refusal, the
+file-backed path decodes again and owns the verdict, diagnostics, listing
+and kept OPL evidence. Where the
 output differs from the expected sequence by design, the stored summary is held
 instead to a predicted stream the verifier derives by walking the expected
 file once (whose own bytes are re-digested and held to the file's recorded
@@ -616,12 +639,16 @@ tests choose per fixture: those whose fake osmium answers every decode from the 
 summaries live. The summary fixture uses separate verifier runs with one
 cache and an oracle that reads the operand's bytes. It asserts sort's
 two-hit and one-hit decisions and mismatch fallback, renumber's canonical
-decisions from one or two hits and its mismatch fallback, and the repack
-and degrade predictions, including the merge and
-failure diagnostic when a stored degrade output has the wrong sequence.
+decisions from one or two hits and its mismatch fallback, repack's
+streamed equality decisions, and the warm repack and degrade predictions.
+It also checks the merge and diagnostic when a stored degrade output has
+the wrong sequence.
 The separate encoding fixture runs fresh because its fake decodes by file
-name and a fault side file, and the diff fixture because its cached reference runs (derive-changes
-round trip, renumber) would replay one case's output into another. A summary
+name and a fault side file. It checks the listing and kept raw OPL on a
+stream mismatch, and the file-backed diagnostic and evidence for a
+truncated record. The diff fixture runs fresh because its cached reference
+runs (derive-changes round trip, renumber) would replay one case's output
+into another. A summary
 hit alone does not skip a merge: a difference still falls through to it.
 Retention keeps the most recently used `SUMMARY_RETAIN`
 summaries (`crates/verify/src/tunables.rs`) after a normally concluded run;

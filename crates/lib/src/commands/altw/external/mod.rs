@@ -906,11 +906,11 @@ pub(super) fn slot_bucket_bounds(
 /// The total is the way pass's real ref count, but highly compressible
 /// refs reach it in a file far smaller than that, so it is an input limit
 /// of this backend, refused like [`BucketLayout::new`]'s. Stage 3 then
-/// sizes one bucket's scatter buffer (`width * COORD_SLOT_SIZE` bytes) and
-/// its entry buffer (at most one `RESOLVED_ENTRY_SIZE` record per slot),
-/// and indexes the scatter buffer by local slot: both sizes are checked
-/// here to be representable allocations on this target, so stage 3's
-/// `usize` arithmetic on them cannot wrap.
+/// sizes one bucket's scatter buffer (`width * COORD_SLOT_SIZE` bytes)
+/// and checks its input file length (at most one `RESOLVED_ENTRY_SIZE`
+/// record per slot). The layout guard keeps both sizes within the same
+/// platform limit. Stage 3 reads the input in bounded chunks and indexes
+/// the scatter buffer by local slot.
 fn validate_slot_layout(starts: &[u64], total: u64, buckets: usize) -> Result<()> {
     if buckets == 0 || starts.first().is_some_and(|&start| start != 0) {
         return Err(crate::Error::internal(

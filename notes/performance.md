@@ -748,8 +748,7 @@ array, encodes per-blob payloads, `pwrite`s them, publishes locations through a
 router, and stage 4 `pread`s them back; concurrency does not remove the
 storage. Stage 3 emits interleaved latitude and longitude varints
 (`coord_payloads.rs`); stage 4 walks every reference to find varint boundaries
-and copies into separate buffers, then into way, group and block. Stage 3 holds
-the whole 12-byte record bucket beside the scatter array.
+and copies into separate buffers, then into way, group and block.
 
 Redesign (altw-external): a bounded group of whole way blobs, sized by
 reference count with boundaries between blobs, is the assembly unit; one worker
@@ -760,8 +759,7 @@ implicit queue. Payload format, even if the split stays: per-way entries that
 are complete appendable PBF fields (9 packed lat deltas, 10 packed lon deltas,
 20 optional pin bitmap), so stage 4 appends one range per way and computes
 enclosing lengths directly into the block. Redesign (encoding): stage 3 emits
-per-way lat and lon spans with lengths and optional field headers. Local:
-chunked reads scatter straight into the destination array.
+per-way lat and lon spans with lengths and optional field headers.
 
 Payoff: removes a materialization, billions of varint checks and several copies;
 highest-conviction change in the external scope.
@@ -786,8 +784,9 @@ To resurface: the code is in `notes/stashed-perf-031-external-altw-payload.patch
 (made against `d64b3548`; it touches `altw/external/` coord_payloads, space,
 stage3 and stage4, plus the id_signs inventory count) and, on bygg only, in
 the git stash named "PERF-031 external ALTW payload experiment, inconclusive
-on planet". Its `STAGE3_SLOT_READ_CHUNK_BYTES` is a local const that moves to
-`tunables.rs` if it lands.
+on planet". The saved bundle includes an older version of the chunked slot
+reader. The current reader was measured and kept separately.
+[Stage 3 measurements](../reference/performance/add-locations-to-ways.md#stage-3-slot-bucket-input-memory-bygg-2026-11-29-4f9b49cf).
 
 ## PERF-032 - External ALTW private extents and stage 2 scratch writeback
 

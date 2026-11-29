@@ -814,6 +814,10 @@ pub(crate) const ALTW_STAGE2_SHARD_READ_BYTES: usize = 1024 * 1024;
 /// scratch precheck counts one payload file per worker.
 pub(crate) const ALTW_STAGE3_WORKERS_CAP: usize = 4;
 
+/// Maximum input scratch per stage 3 scatter worker. The reader rounds it
+/// down to whole resolved-slot records and reuses it across buckets.
+pub(crate) const ALTW_STAGE3_SLOT_READ_BYTES: usize = 1024 * 1024;
+
 /// Node IDs sparse pass 0's shared way-reference bitmaps may cover per input
 /// byte, all its sets together, passed to `IdSet::file_bounded_max_id`
 /// against the node blobs' claimed `max_id`. Workers insert covered refs

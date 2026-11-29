@@ -1,5 +1,72 @@
 # Add Locations To Ways
 
+### Stage 3 slot-bucket input memory (bygg, 2026-11-29, `4f9b49cf`)
+
+```sh
+brokkr bench --iterations 1 --hotpath embed-locations --dataset germany --variant indexed --index-type external
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type external
+```
+
+The Germany hotpath cell `7f46745a` took 14.623 s, with stage 3 workers
+active for 3.891 s inside 6.471 s of streaming. Its four stage 3 workers
+read 7,006,927,512 bytes and scattered 583,910,626 entries in 256 buckets.
+Reads including eviction took 4.99 summed worker-seconds. Scattering
+took 1.63 worker-seconds by hotpath and 1.50 by the per-bucket counter.
+Stage 4 recorded zero blocked readiness waits.
+
+Clean Germany cell `ad65907c` took 14.758 s. Its largest combined
+input and scatter buffer capacity on one worker was 63,867,912 bytes.
+A full input bucket held about 27.37 MB, so replacing four such buffers
+with 1 MiB each can remove about 105 MB of allocations. The process
+peaked at 2,784,884 KiB of anonymous memory in stage 1. It reached
+2,212,212 KiB during stage 3's live interval and 2,254,080 KiB after
+stage 3 counters were emitted.
+
+The recorded planet run `a23591d0` on the bounded stage 2 table trial
+against `b25180b3` used the same stage 3 code. Its overall anonymous
+peak, 10,291,996 KiB, occurred while stage 3 was live. It used four
+workers and 256 buckets over 12,435,459,911 slots. From those counts,
+the four full input buckets account for about 2.33 GB of allocations
+that a bounded reader could avoid, with the 8-byte scatter array still
+required. This is a capacity projection from the existing run.
+
+#### Chunked reads into the stage 3 scatter array
+
+```sh
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset germany --variant indexed --index-type external
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type external
+```
+
+A is `4f9b49cf` on bygg. B reads at most 1 MiB of whole records per
+worker and scatters each chunk as it arrives. Stage 2's manifest still
+sets the input length. A short read, trailing bytes or an I/O error
+outranks a corrupt slot position, and all checks finish before any
+payload from the bucket is published.
+
+| Order | Arm | Run | Wall | Streaming wall | Active stage 3 peak anon | Overall peak anon |
+|---|---|---|---:|---:|---:|---:|
+| 1 | A | `28cef403` | 16.060 s | 6.195 s | 2,234,740 KiB | 2,938,848 KiB |
+| 2 | B | `26efe9b2` | 14.449 s | 6.222 s | 2,121,952 KiB | 2,853,324 KiB |
+| 3 | A | `d60c7bc3` | 14.718 s | 6.248 s | 2,315,584 KiB | 2,788,352 KiB |
+| 4 | B | `fd7e559b` | 14.850 s | 6.296 s | 2,097,896 KiB | 2,839,220 KiB |
+
+The first baseline spent about 1.1 s before stage 1 on the cold walk.
+In the warm pair, total and streaming wall moved by less than 1%.
+Stage 3 read time rose from 5.093 to 5.694 summed worker-seconds while
+scatter time fell from 1.528 to 0.777. Stage 4 recorded zero parked
+readiness waits in all four cells and each run wrote 5,485,790,670 bytes.
+
+Keep the bounded reader for memory. Maximum combined read and scatter
+buffer capacity per worker fell from 63,867,912 to 37,542,972 bytes
+(41.2%) in both pairs. The process peak while stage 3 was active
+(samples between the worker-count and final stage 3 counters, with
+stage 4 concurrent) fell by 5.0% and 9.4%. Germany's overall peak
+occurred in stage 1.
+
+The chunk-boundary and manifest-length tests passed, as did
+`brokkr check` and `pbfhogg-verify add-locations-to-ways --mode
+external --dataset denmark` (`1795917936-175-b9853444280c84fd`).
+
 ### Encode-to-writer handoff (bygg, 2026-11-29, `d9961909`)
 
 ```sh

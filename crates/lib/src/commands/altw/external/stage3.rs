@@ -49,55 +49,88 @@ crate::counters::counter_set! {
     }
 }
 
-/// Read slot bucket `path` into `data_buf`, which must come back exactly
-/// `expected_len` bytes long: the length the stage 2 manifest committed.
-/// The manifest, not the file, sizes the read, so a file grown past it
-/// cannot drive the allocation; a short or long file is refused, never
-/// read as fewer or more entries. I/O errors keep their kind.
-///
-/// This holds the file to its length, not its contents. The run's scratch
-/// directory is trusted (ADR-0018): a same-length file whose records were
-/// altered (one slot's entry overwritten with another's, say) is not
-/// detected, because catching it would take a per-entry presence check in
-/// the scatter loop, a hot-path cost that defends only against corrupt
-/// scratch. The guard here is against our own code turning a failure it
-/// observed into an answer, as a failed `stat` read as an empty bucket once
-/// did.
-fn read_slot_bucket(
+const SLOT_READ_BYTES: usize =
+    crate::tunables::ALTW_STAGE3_SLOT_READ_BYTES / RESOLVED_ENTRY_SIZE * RESOLVED_ENTRY_SIZE;
+const _: () = assert!(SLOT_READ_BYTES >= RESOLVED_ENTRY_SIZE);
+
+struct ScatterStats {
+    stores: u64,
+    scatter_ns: u64,
+}
+
+/// Read the number of bytes committed by stage 2, scattering each complete
+/// chunk before reading the next. The whole file is still held to the
+/// manifest. A one-byte probe catches trailing data without allocating
+/// from the file length. As before, scratch contents are trusted
+/// (ADR-0018), and I/O and length errors precede invalid slot positions.
+fn read_and_scatter_slot_bucket(
     file: &crate::scratch::ScratchFile,
     path: &crate::scratch::ScratchPath,
+    bucket_idx: usize,
     expected_len: usize,
-    data_buf: &mut Vec<u8>,
-) -> crate::Result<()> {
+    read_buf: &mut Vec<u8>,
+    scatter_buf: &mut [u8],
+) -> Result<ScatterStats> {
     use std::io::Read;
-    let read_error = |e: std::io::Error| {
-        Error::from(e).context(format!("failed to read slot bucket {}", path.display()))
-    };
-    data_buf.clear();
-    data_buf.reserve_exact(expected_len);
-    (&mut &*file)
-        .take(expected_len as u64)
-        .read_to_end(data_buf)
-        .map_err(read_error)?;
-    let mut probe = [0u8; 1];
-    // loop-ends: retries only an interrupted read; any result or other
-    // error leaves.
-    let extra = loop {
-        match (&mut &*file).read(&mut probe) {
-            Ok(n) => break n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(read_error(e)),
+    let mut reader = file;
+    let mut read = |destination: &mut [u8]| {
+        // loop-ends: retry only an interrupted read; every other result returns
+        loop {
+            match reader.read(destination) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                result => {
+                    return result.map_err(|e| {
+                        Error::from(e)
+                            .context(format!("failed to read slot bucket {}", path.display()))
+                    });
+                }
+            }
         }
     };
-    if data_buf.len() != expected_len || extra != 0 {
-        return Err(Error::internal(format!(
-            "slot bucket {} holds {}{} bytes, but stage 2 wrote {expected_len}",
+    let wrong_length = |actual, suffix| {
+        Error::internal(format!(
+            "slot bucket {} holds {actual}{suffix} bytes, but stage 2 wrote {expected_len}",
             path.display(),
-            data_buf.len(),
-            if extra == 0 { "" } else { " or more" },
-        )));
+        ))
+    };
+
+    let chunk_bytes = expected_len.min(SLOT_READ_BYTES);
+    read_buf.reserve_exact(chunk_bytes.saturating_sub(read_buf.len()));
+    read_buf.resize(chunk_bytes, 0);
+    let mut read_len = 0;
+    let mut scatter_ns = 0;
+    let mut stores: Result<u64> = Ok(0);
+    // loop-ends: a complete chunk advances read_len; early EOF or an I/O error returns
+    while read_len < expected_len {
+        let chunk_len = chunk_bytes.min(expected_len - read_len);
+        let chunk = &mut read_buf[..chunk_len];
+        let mut filled = 0;
+        // loop-ends: each read advances filled or returns on EOF or error
+        while filled < chunk_len {
+            let n = read(&mut chunk[filled..])?;
+            if n == 0 {
+                return Err(wrong_length(read_len + filled, ""));
+            }
+            filled += n;
+        }
+        read_len += chunk_len;
+
+        // Keep reading after an out-of-range position so the manifest guard
+        // still decides first. No payload is published until both succeed.
+        stores = stores.and_then(|prior| {
+            let timer = crate::counters::Stopwatch::start();
+            let next = scatter_bucket_entries(chunk, bucket_idx, scatter_buf)?;
+            scatter_ns += timer.elapsed_ns();
+            Ok(prior + next)
+        });
     }
-    Ok(())
+    if read(&mut [0])? != 0 {
+        return Err(wrong_length(read_len, " or more"));
+    }
+    Ok(ScatterStats {
+        stores: stores?,
+        scatter_ns,
+    })
 }
 
 #[hotpath::measure]
@@ -224,7 +257,7 @@ pub(super) fn stage3_slot_reorder(
                 // worker would leave stage 4 blocked indefinitely.
                 let abort_guard = AbortOnDrop::new(router, "stage 3 worker");
 
-                let mut data_buf: Vec<u8> = Vec::new();
+                let mut read_buf: Vec<u8> = Vec::new();
                 let mut scatter_buf: Vec<u8> = Vec::new();
                 let mut encode_scratch: Vec<u8> = Vec::new();
                 let mut tmp_byte_pos: u64 = 0;
@@ -297,10 +330,9 @@ pub(super) fn stage3_slot_reorder(
                     // `validate_slot_layout` checked before stage 2 that the
                     // widest bucket's slot count, times `COORD_SLOT_SIZE` (the
                     // scatter buffer) and times `RESOLVED_ENTRY_SIZE` (at most
-                    // one entry per slot, the bucket file `data_buf` reads), is
-                    // a representable allocation, so the `usize` casts below
-                    // and the local-slot offsets into the scatter buffer cannot
-                    // wrap.
+                    // one entry per slot, the manifest's bucket file length), are
+                    // representable byte lengths, so the `usize` casts below
+                    // and the local-slot offsets cannot wrap.
                     let bucket_slots = bucket_end - bucket_start;
 
                     let (bucket_path, bucket_entries) = &buckets[bucket_idx];
@@ -357,7 +389,6 @@ pub(super) fn stage3_slot_reorder(
                                  exceeds its {bucket_slots} slots"
                             )))?;
                         let t_open = crate::counters::Stopwatch::start();
-                        data_buf.clear();
                         let bucket_file =
                             crate::scratch::open(bucket_path).map_err(|e| {
                                 Error::from(e).context(format!(
@@ -375,32 +406,21 @@ pub(super) fn stage3_slot_reorder(
                         );
 
                         let t_read = crate::counters::Stopwatch::start();
-                        read_slot_bucket(
-                            &bucket_file, bucket_path, expected_len, &mut data_buf,
+                        let scatter = read_and_scatter_slot_bucket(
+                            &bucket_file, bucket_path, bucket_idx, expected_len,
+                            &mut read_buf, &mut scatter_buf,
                         )?;
                         if crate::fadvise::evict_scratch(&bucket_file, cancel) {
                             c.fadvise_calls.fetch_add(1, Relaxed);
-                            c.fadvise_bytes.fetch_add(data_buf.len() as u64, Relaxed);
+                            c.fadvise_bytes.fetch_add(expected_len as u64, Relaxed);
                         }
-                        t_read.record_ms(&c.read_ms);
-                        c.bytes_read.fetch_add(data_buf.len() as u64, Relaxed);
-
-                        // Direct scatter from raw bytes. This removes the
-                        // bucket-local Vec<ResolvedEntry> materialization and
-                        // its extra memory traffic; parsing happens in lockstep
-                        // with the scatter stores.
-                        let t_scatter = crate::counters::Stopwatch::start();
-                        let stores =
-                            scatter_bucket_entries(&data_buf, bucket_idx, &mut scatter_buf)?;
-                        t_scatter.record_ms(&c.scatter_ms);
-                        c.scatter_stores.fetch_add(stores, Relaxed);
-
-                        // Track max live buffer bytes for this worker.
-                        {
-                            let worker_bytes = data_buf.capacity() as u64
-                                + scatter_buf.capacity() as u64;
-                            crate::counters::record_max(&c.max_worker_buf_bytes, worker_bytes);
-                        }
+                        let read_ns = t_read.elapsed_ns().saturating_sub(scatter.scatter_ns);
+                        c.read_ms.fetch_add(read_ns / 1_000_000, Relaxed);
+                        c.scatter_ms.fetch_add(scatter.scatter_ns / 1_000_000, Relaxed);
+                        c.bytes_read.fetch_add(expected_len as u64, Relaxed);
+                        c.scatter_stores.fetch_add(scatter.stores, Relaxed);
+                        let worker_bytes = (read_buf.capacity() + scatter_buf.capacity()) as u64;
+                        crate::counters::record_max(&c.max_worker_buf_bytes, worker_bytes);
 
                         c.buckets_loaded.fetch_add(1, Relaxed);
 
@@ -692,14 +712,26 @@ mod tests {
         )
         .expect("run scratch");
         let path = scratch.file("slots-0").expect("name");
+        // Invalid local slot positions must not outrank a wrong file length.
         std::fs::write(path.as_path(), [7u8; 24]).expect("write bucket");
         let read = |expected: usize| {
             let file = crate::scratch::open(&path).expect("open bucket");
-            let mut buf = Vec::new();
-            super::read_slot_bucket(&file, &path, expected, &mut buf).map(|()| buf)
+            super::read_and_scatter_slot_bucket(
+                &file,
+                &path,
+                0,
+                expected,
+                &mut Vec::new(),
+                &mut [0; 16],
+            )
+            .map(|stats| stats.stores)
         };
 
-        assert_eq!(read(24).expect("exact length"), vec![7u8; 24]);
+        let bad_slot = read(24).expect_err("an out-of-bounds slot must be refused");
+        assert!(
+            bad_slot.to_string().contains("outside bucket slot span"),
+            "{bad_slot}"
+        );
         let short = read(36).expect_err("a short file must be refused");
         assert!(
             short
@@ -712,5 +744,49 @@ mod tests {
             long.to_string().contains("holds 12 or more bytes"),
             "{long}"
         );
+    }
+    #[test]
+    fn slot_bucket_scatter_crosses_chunks_with_bounded_scratch() {
+        use super::{COORD_SLOT_SIZE, RESOLVED_ENTRY_SIZE, SLOT_READ_BYTES};
+        let temp = crate::path_guard::tests::scratch();
+        let scratch = crate::scratch::RunScratch::create(
+            temp.path(),
+            &crate::host::Host::for_tests().entered(),
+        )
+        .expect("run scratch");
+        let path = scratch.file("slots-0").expect("name");
+        let count = SLOT_READ_BYTES / RESOLVED_ENTRY_SIZE + 3;
+        let mut entries = Vec::with_capacity(count * RESOLVED_ENTRY_SIZE);
+        let coordinates = |slot: u32| {
+            let mut bytes = [0; COORD_SLOT_SIZE];
+            bytes[..4].copy_from_slice(&slot.to_le_bytes());
+            bytes[4..].copy_from_slice(&(!slot).to_le_bytes());
+            bytes
+        };
+        let count_u32 = u32::try_from(count).expect("fixture fits in u32");
+        for slot in (0..count_u32).rev() {
+            entries.extend_from_slice(&slot.to_le_bytes());
+            entries.extend_from_slice(&coordinates(slot));
+        }
+        std::fs::write(path.as_path(), &entries).expect("write bucket");
+        let file = crate::scratch::open(&path).expect("open bucket");
+        let mut read = Vec::new();
+        let mut scatter = vec![0; count * COORD_SLOT_SIZE];
+        let stats = super::read_and_scatter_slot_bucket(
+            &file,
+            &path,
+            0,
+            entries.len(),
+            &mut read,
+            &mut scatter,
+        )
+        .expect("scatter bucket");
+        assert_eq!(stats.stores, count as u64);
+        assert_eq!(read.capacity(), SLOT_READ_BYTES);
+        let (slots, trailing) = scatter.as_chunks::<COORD_SLOT_SIZE>();
+        assert!(trailing.is_empty());
+        for (slot, coordinates_out) in (0..count_u32).zip(slots) {
+            assert_eq!(*coordinates_out, coordinates(slot));
+        }
     }
 }

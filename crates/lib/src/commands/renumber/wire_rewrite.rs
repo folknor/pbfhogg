@@ -858,8 +858,9 @@ fn reframe_way(
     }
 
     // Decode old ref deltas, resolve via rank, delta-encode new refs.
-    // Batching lookups was neutral on planet. The lookup-heavy profile
-    // sampled just 18 blobs and could not establish the stage's wall bound.
+    // Batches of 32 added about two worker-seconds to the way rewrite and
+    // 51-69 ms to stage 2d in every warm Germany pair. The batches also
+    // needed to hold wire errors until earlier refs had been resolved.
     // See reference/performance/renumber.md.
     refs_out.clear();
     let mut orphans: u64 = 0;
@@ -1130,6 +1131,8 @@ fn reframe_relation(
     })?;
 
     // ---- Patch memids: decode old deltas + types, look up new ids ----
+    // Batches of 32 left relation rewrite time within the scalar run's
+    // spread on Germany. See reference/performance/renumber.md.
     memids_out.clear();
     let mut orphans: u64 = 0;
     if !old_memids_data.is_empty() || !types_data.is_empty() {

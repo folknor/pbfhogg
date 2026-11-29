@@ -1,5 +1,129 @@
 # Renumber
 
+## Batched lookups and interleaved ranks re-judgment (bygg, 2026-11-29, against `39b35a2b`)
+
+The earlier planet trial combined the two changes in its interleaved arm.
+Here A is HEAD `39b35a2b`. The batching arm decodes, ranks and encodes
+way references and relation members in groups of 32. The interleaving
+arm pairs membership bits with rank in frozen chunks.
+The timing arms use the existing stage counters without the prototype's
+sampled lookup timers.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD id-remap --dataset germany --variant indexed
+brokkr bench --iterations 1 id-remap --dataset germany --variant indexed
+```
+
+The 4,748,739,680-byte input was read sequentially before each cell.
+`fincore` confirmed full residency. Wall is the CLI child time. Stage
+2d uses the matching START and END markers. Rewrite worker time sums
+the inclusive `stage2d_reframe_ns` timer over way blobs. Flush is
+`writer_flush_ns`.
+
+### Batching
+
+| Pair | A run | B run | Wall A / B (ms) | Stage 2d A / B (ms) | Way rewrite A / B (worker-s) | Flush A / B (ms) |
+|---|---|---|---:|---:|---:|---:|
+| 1 | `aca130df` | `2af70b89` | 3399.931 / 3467.522 | 1293.1 / 1348.3 | 26.074 / 27.994 | 479.7 / 477.7 |
+| 2 | `dbc9d96e` | `5edd8e04` | 3432.747 / 3451.085 | 1290.9 / 1342.0 | 26.122 / 28.165 | 501.7 / 468.2 |
+| 3 | `7ca5b0a7` | `f8810856` | 3400.057 / 3467.380 | 1289.2 / 1358.6 | 25.974 / 28.079 | 468.2 / 461.5 |
+| 4 | `a01d0ab6` | `59a8b944` | 3377.572 / 3392.447 | 1287.1 / 1352.5 | 26.241 / 28.252 | 458.7 / 399.4 |
+
+Batching lost all four pairs, with a median paired loss of 42.8 ms
+(1.26%). Stage 2d took 51 to 69 ms longer and its workers spent 1.92
+to 2.11 more seconds rewriting. Relation rewrite took 0.75 to 0.81
+worker-s across both arms. Flush was shorter with batching in every
+pair. All sampled process disk reads, at most 132 KiB per cell, occurred
+after R2d. Peak anonymous memory ranged from 2,551 to 2,574 MiB across
+both arms.
+
+Keep scalar reference lookup. The batch loops need separate ID and rank
+buffers and must defer a way's decode error until earlier refs have been
+resolved. That preserves error precedence at the cost of additional
+state and three passes over each batch.
+
+### Interleaved ranks
+
+| Pair | A run | B run | Wall A / B (ms) | Stage 2d A / B (ms) | Way rewrite A / B (worker-s) | Node rank build A / B (ms) | Flush A / B (ms) |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | `80491da4` | `528555ff` | 3378.967 / 3774.803 | 1294.6 / 1228.3 | 25.883 / 22.407 | 71 / 488 | 440.7 / 437.3 |
+| 2 | `00f4de1d` | `55746ed1` | 3397.836 / 3779.533 | 1284.9 / 1231.8 | 26.271 / 23.078 | 72 / 489 | 480.5 / 442.7 |
+| 3 | `75f71fc1` | `30626660` | 3378.828 / 3773.573 | 1295.4 / 1223.3 | 26.134 / 23.192 | 70 / 487 | 442.8 / 444.9 |
+| 4 | `588a637c` | `94122ad9` | 3412.713 / 3788.070 | 1295.8 / 1217.6 | 25.785 / 22.905 | 69 / 487 | 475.9 / 467.5 |
+
+Interleaving cut 2.88 to 3.48 worker-s from the way rewrite and 53 to
+78 ms from stage 2d in every Germany pair. R2d shrank 16 to 24 ms.
+Building the node rank index cost an extra 417 to 418 ms and the way
+rank build an extra 43 to 46 ms. The whole command took 375 to 396 ms
+longer. Peak sampled anonymous memory rose from 2.47-2.51 GiB to
+4.82-4.88 GiB. The only sampled disk read was 16 KiB during the first
+interleaved cell's flush. Every Germany timing cell wrote 5,389,348,706
+bytes and reported 499,677,776 elements and 1,268,068 orphan references.
+
+All timing cells started with zero sampled host writeback. Dirty memory
+at the timed start was 586.5 MiB in batching B3 and 166.5 and 364.7 MiB
+in rank A1 and A2. The remaining Germany timing cells started below
+30 MiB. The way rewrite differences have the same sign in the pairs
+with low dirty memory on both sides. Stage 2d averaged 31.1 to 31.6
+busy cores and recorded no sampled major faults or process disk reads.
+
+### Germany hotpath
+
+The same commands with `--hotpath` before `id-remap` profiled
+`stage2d_parallel_way_assembly`. All three profiles recorded zero
+sampled process disk reads.
+
+| Arm | Run | Wall (ms) | Stage 2d (ms) | Way rewrite (worker-s) |
+|---|---|---:|---:|---:|
+| HEAD | `7a9a49b8` | 3413.688 | 1294.0 | 26.791 |
+| Batching | `9d231590` | 3502.670 | 1359.2 | 28.197 |
+| Interleaving | `8fa89a99` | 3739.566 | 1205.2 | 22.810 |
+
+### Cold-cache planet interleaving
+
+Planet has 16.8 times as many ways as Germany to amortize the rank
+build. The rank-only arm ran in A1, B1, B2, A2 order using the same
+commands with `--dataset planet`. Before each cell, `dd iflag=nocache
+count=0` evicted the input and `fincore` confirmed zero resident pages.
+Host writeback was zero at every timed start. Initial dirty memory
+was 567.3 MiB in A1 and 1.8 to 13.1 MiB in the following cells. All
+cells read 85.92 to 86.14 GiB in sampled process reads, wrote
+109,442,890,878 bytes and reported 11,627,453,260 elements.
+
+| Pair | A run | B run | Wall A / B (s) | Pass 1 A / B (s) | Stage 2d A / B (s) | Way rewrite A / B (worker-s) | Flush A / B (s) | Peak anon A / B (GiB) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | `00a34222` | `5faebb75` | 75.633 / 82.990 | 37.337 / 48.547 | 25.296 / 21.653 | 271.319 / 259.006 | 0.269 / 0.212 | 4.34 / 6.94 |
+| 2 | `83b757ae` | `376cf5d4` | 73.553 / 72.855 | 39.616 / 38.605 | 23.027 / 22.385 | 300.619 / 256.289 | 0.240 / 0.805 | 4.61 / 6.13 |
+
+In the first pair, B took 7.357 s longer overall and 11.210 s longer
+in pass 1. Mean device write wait during pass 1 rose from 11.01 to
+35.38 ms. In the reverse pair, B saved 0.698 s overall and 1.011 s in
+pass 1, where write wait fell from 23.05 to 19.06 ms. The new rank
+layout is built after pass 1. Adding node and way rank build time cost
+462 ms in the first pair and 440 ms in the second. The way stage
+shrunk in both pairs, but its device write wait also fell from 18.28 to
+8.42 ms and from 10.24 to 8.93 ms. The warm Germany cells isolate the
+rewrite saving. The cold planet pairs leave the wall gain unresolved.
+
+Keep separate rank prefixes. Interleaving speeds up the rewrite
+itself, and on Germany the extra serial build costs more than the
+rewrite saves. The implementation adds a frozen variant to the mutable
+chunk enum, with special cases for query, iteration, allocation and
+mutation. That cost in shared code and the Germany loss settle this
+port without more planet cells. The existing stage counters and the
+hotpath profiles supplied the attribution, so the lookup probes were
+removed from the port.
+
+### Validation
+
+`brokkr check` on the combined port passed with 18,423 test executions.
+The prototype's parity tests covered batch boundaries, wire-error order
+and rank queries across both signs and bitmap chunk layouts.
+Indexed Denmark renumber passed against osmium in run
+`1795972667-80-1a2537e4eb20c7b7`. The default verifier launcher lost
+its plan, so the retry supplied the Brokkr-built combined artifact
+`7dfc5fccbf531fe57dd4c481801e0577` with `--pbfhogg`.
+
 ## Local rewrite and relation tail budget (bygg, 2026-11-29, `d1ea5de8`)
 
 ```sh
@@ -198,6 +322,7 @@ width" below.
 
 The prototype rewrites references in batches of 32 and offers an opt-in
 interleaved membership and rank word layout in `idset.rs`.
+[Isolated re-judgment](#batched-lookups-and-interleaved-ranks-re-judgment-bygg-2026-11-29-against-39b35a2b).
 
 On bygg, A is HEAD `b25180b3` and B is the working tree on
 `b25180b3`. The planet cells ran interleaved with `--iterations 1`, with

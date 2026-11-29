@@ -809,11 +809,15 @@ impl Iterator for ChunkOffsetsRev<'_> {
 
 /// Prefix-sum index behind one bitmap's ranks. Built and dropped as one
 /// unit, so no component can outlive the chunks it describes.
-/// Interleaving a prefix with every membership word would roughly double
-/// bitmap storage. The renumber trial was within noise. In ranked sparse
-/// ALTW on Japan, all resident rank work priced at about 160 ms of 5.66 s
-/// at the observed core rate. A larger index would compete with the mmap
-/// store. See reference/performance/add-locations-to-ways.md.
+/// Interleaving a prefix with every membership word shortened renumber's
+/// way stage by 53-78 ms on warm Germany, while rebuilding the node and
+/// way ranks added about 460 ms and peak anonymous memory nearly doubled.
+/// Planet wall results varied with device write wait. See
+/// reference/performance/renumber.md.
+///
+/// In ranked sparse ALTW on Japan, all resident rank work priced at about
+/// 160 ms of 5.66 s at the observed core rate. A larger index would compete
+/// with the mmap store. See reference/performance/add-locations-to-ways.md.
 struct RankIndex {
     /// `chunk_prefix[cid]` = members in direct chunks `0..cid`; the last
     /// entry (index `chunks.len()`) is the direct total.

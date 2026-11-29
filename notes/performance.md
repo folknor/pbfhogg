@@ -1087,6 +1087,13 @@ cache and writer state on both arms. The trial retains ordered wire and
 ID checks. The remaining question is whether delivering R2d about 200 ms
 earlier improves end-to-end wall after the writer drains.
 
+The [saved lookup trial](stashed-perf-050-renumber-batched-lookups.patch)
+stays shelved. On bygg at `39b35a2b`, batching slowed all four warm
+Germany pairs. Interleaving shortened the rewrite, but building the
+larger rank tables made Germany slower overall. The two cold planet
+pairs had opposite wall results as device write wait varied.
+[Matched cells and verdict](../reference/performance/renumber.md#batched-lookups-and-interleaved-ranks-re-judgment-bygg-2026-11-29-against-39b35a2b).
+
 ## PERF-053 - Geocode admin boundary lookup still scans whole rings
 
 Reported by: geocode.

@@ -688,36 +688,24 @@ serial union. Raising the bound trades memory for time. Partitioned
 owners remain a separate option for sparse-ID inputs where parallel
 insertion needs occupancy-driven chunks.
 
-## PERF-028 - ALTW routing models only sparse's page-cache store
+## PERF-028 - Compare ALTW memory charges near the route boundary
 
 Reported by: altw-sparse.
 
-Sparse already skips reference collection when its all-node store fits.
-Germany peak anonymous memory rose from 3.36 GB at HEAD `31d469b5` to
-7.27 GB on the working tree on `31d469b5`, on bygg. See
-[the sparse all-node measurement](../reference/performance/add-locations-to-ways.md#sparse-all-node-store-skips-reference-collection-when-it-fits-bygg).
+Germany on bygg at `fec02d8c` peaked at 7.45 GB anonymous for eager sparse,
+5.27 GB for reference-selected sparse with prepass and 2.90 GB for default
+external. The injected bitmaps used equal bytes for 415 million and 101
+million IDs because both touched all 406 reserved chunks. The latter two
+routes were measured with different flags. [Measurements and pre-route
+terms](../reference/performance/add-locations-to-ways.md#memory-terms-before-altw-routing-bygg-2026-11-29-fec02d8c).
 
-Auto's initial estimate charges the sparse file-backed store (8 bytes
-per indexed node on files with ways) against available memory less a
-fixed 3 GiB anonymous allowance. At initial routing the budget models
-neither backend's
-input-dependent anonymous memory. External grows with reference
-occurrences per bucket at capped concurrency. Reference-selected sparse
-can grow with the number and shape of occupied ID chunks. The sparse
-recheck charges negative ID sets, and the eager all-node route has a
-different footprint. See the [auto routing contract](../reference/pipeline.md#add-locations-to-ways).
-
-Redesign: account for each regime's anonymous memory in routing, including
-the resident all-node store and the reference-selected sparse path. Near the
-boundary or with skewed input, consider resident partitions plus a bounded
-spill join publishing into one ordered assembly. Sparse and external converge
-in lifecycle and assembly, keeping different physical joins.
-
-Risks: the hybrid is medium-confidence (duplicates, skew, scratch lifetime,
-backpressure, keeping resident and spilled results in sync); choosing resident
-versus bounded correctly is higher confidence.
-
-Kind: high conviction (routing); medium (hybrid).
+Measure matched inputs near a known memory budget with the same flags.
+At the post-pass-0 recheck, price occupied positive and shared chunks in
+addition to the exact mmap store and existing negative-family charges.
+Compare against external's known per-stage caps and bounded tallies of
+the way workload. Preserve the unknown-budget fallback. A resident plus
+spill join remains conditional on inputs that miss both existing
+envelopes and enough resident partitions to reduce scratch I/O.
 
 ## PERF-030 - External ALTW request deduplication and fragment formats
 

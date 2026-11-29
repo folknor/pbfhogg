@@ -604,19 +604,14 @@ The below-headroom case is a compatibility rule, not a resource model. The
 host's memory would leave a zero budget that sends even a store of a few
 megabytes to external. The rule is not monotonic in memory: a large store
 routes external with a little more than 3 GiB available and sparse with a
-little less. A monotone rule was weighed and refused: the model charges
-only sparse's page-cache store, never either backend's input-dependent
-anon. External's anon grows with reference occurrences per bucket at
-capped worker concurrency (recorded peaks about 3 GB on germany, 6.9 GB on
-europe, 11.6 GB on planet), while sparse's store is a file-backed map that
-is evicted rather than killed, so sending large inputs to external under
-severe memory pressure is not the safe side; sparse's own anon can also
-grow with the referenced-ID set's shape (scattered negative IDs promote
-whole bitmap chunks). Monotonicity needs a footprint model of both
-backends, not a different threshold. The footprint depends on the
-reference distribution and ID set shape as well as the store size.
-See the [Germany all-node comparison](performance/add-locations-to-ways.md#sparse-all-node-store-skips-reference-collection-when-it-fits-bygg)
-for the time and memory trade when the all-node store fits.
+little less. A monotone rule needs both backends' input-dependent anonymous
+footprints. The all-node sparse path charges coordinates, a bound on keys,
+and metadata against the budget. The reference-selected path maps its
+coordinate store from a file and allocates bitmaps as refs touch chunks.
+External can price its shard writer capacity and default coordinate table
+cap before scanning ways. The sorted prepass join's request buckets and
+stage 3's scatter storage depend on the actual way refs. [Germany memory
+breakdown](performance/add-locations-to-ways.md#memory-terms-before-altw-routing-bygg-2026-11-29-fec02d8c).
 
 The store estimate's header walk refuses a partially indexed input (some
 OsmData blobs indexed, others not) with the missing-indexdata error, so a

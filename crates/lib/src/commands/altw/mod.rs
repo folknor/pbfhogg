@@ -1061,14 +1061,15 @@ struct RouteWalk {
 ///
 /// Making it monotonic (external whenever a known budget is small) was
 /// weighed and refused: the model charges only sparse's page-cache store,
-/// and neither backend's input-dependent anon. External's anon grows with
-/// reference occurrences per bucket at capped worker concurrency (recorded
-/// peaks about 3 GB germany, 6.9 GB europe, 11.6 GB planet), while sparse's
-/// store is a file-backed map that is evicted rather than killed, so routing
-/// large inputs external under severe memory pressure is not the safe side.
-/// Sparse's own anon can also grow with the shape of the referenced-ID set
-/// (scattered negative IDs promote whole bitmap chunks). A monotone rule
-/// needs a footprint model of both backends, not a different threshold.
+/// and neither backend's input-dependent anon. Stage 1's shard buffers and
+/// the default stage 2 table cap are known. The sorted prepass join needs the
+/// largest ID-bucket request count and stage 3 needs the widest slot bucket,
+/// both learned by scanning ways. A reference-selected sparse store is
+/// file-backed; its bitmaps are anonymous and depend on which chunks the
+/// refs touch. Germany's prepass used identical bitmap bytes for 415 million
+/// referenced IDs and 101 million shared IDs. See
+/// `reference/performance/add-locations-to-ways.md`, "Memory terms before
+/// ALTW routing".
 fn page_cache_budget_bytes(available: Option<u64>) -> Option<u64> {
     available
         .filter(|&bytes| bytes > AUTO_ANON_HEADROOM_BYTES)
@@ -1250,7 +1251,9 @@ fn reserve_pass0_sets(
     let per_byte =
         crate::tunables::ALTW_PASS0_PREALLOC_IDS_PER_BYTE / if shared.is_some() { 2 } else { 1 };
     // Below 2^43 a reservation is lazy (chunks materialise on first write);
-    // above it `pre_allocate` would allocate eagerly.
+    // above it `pre_allocate` would allocate eagerly. This caps the atomic
+    // directory's ID range. The observed refs decide how many bit arrays
+    // it owns, and spilled IDs can allocate chunks outside the reservation.
     let bound = IdSet::file_bounded_max_id(claim, file_len, per_byte).min((1i64 << 43) - 1);
     referenced.pre_allocate(bound);
     if let Some(shared) = shared {

@@ -1,5 +1,94 @@
 # Add Locations To Ways
 
+### Memory terms before ALTW routing (bygg, 2026-11-29, `fec02d8c`)
+
+```sh
+brokkr sidecar e546563d --human
+brokkr sidecar 0424426e --human
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type sparse
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type external
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type sparse --inject-prepass yes
+```
+
+The three Germany cells used temporary capacity counters on `fec02d8c`.
+Sidecar `--counters`, `--markers` and `--samples` give the allocation
+terms and phase peaks. The caller reported 30.71 to 31.03 GB available.
+Capacity measurements and RSS miss allocator overhead and untouched
+pages in different ways, and process RSS excludes unmapped page cache.
+
+| Forced route | Run | Wall | Coordinate store | Peak anonymous RSS |
+|---|---|---:|---|---:|
+| Sparse, eager all-node | `b766f630` | 7.76 s | 3.434 GB anonymous pairs | 7.45 GB |
+| External, default | `17f2ce98` | 14.96 s | partitioned scratch | 2.90 GB |
+| Sparse, reference-selected with prepass | `5538073d` | 9.10 s | 3.319 GB file-backed mmap | 5.27 GB |
+
+The injected cell needs a second ID set and changes the work and output,
+so its wall is descriptive. The comparable historical default sparse
+cells at `31d469b5` were `e546563d` (reference-selected) and `0424426e`
+(eager trial). They used the same respective coordinate stores as above
+and peaked at 3,365,332 and 7,288,728 KiB anonymous (3.45 and 7.46 GB).
+
+The eager index used 2.332 GB of keys and 4.28 MB of finished metadata
+in addition to its pairs, for 5.770 GB total. The pre-route guard can
+price eight coordinate bytes per indexed node, at most eight more for
+keys, and a per-blob metadata bound. Here those terms total 6.878 GB,
+including at most 9.87 MB of metadata. The existing 35% test on the
+coordinate pairs is tighter than the 80% test on that total for this file.
+At the measured budget auto predicts eager for the default run and
+reference-selected sparse for prepass, which disables eager. With the
+same headers, the current rule predicts the default external route when
+known available memory lies above 3 GiB and below 7.51 GB, then
+reference-selected sparse until about 13.03 GB, then eager sparse.
+An unknown budget or one at or below 3 GiB keeps reference-selected
+sparse, without a header estimate walk. These thresholds come from the
+routing arithmetic and the measured cells ran at the host's usual budget.
+
+For reference-selected sparse, header node count prices 3.434 GB of
+coordinate slots, 115 MB above the exact 414,849,582 distinct refs times
+eight bytes. From the file length, highest claimed ID and prepass flag,
+the reservation rule predicts the atomic directory's limit. Here each
+set reserved through ID 13,596,564,006, covering 406 lazy 4 MiB chunks.
+The reference set and the shared set both touched all 406 and each held
+1.703 GB, even though the shared set held only 101,068,737 IDs (24% as
+many). The main set's rank index brings its estimated allocation to
+1.809 GB. No refs spilled in this run. Before decoding ways, neither
+the reservation limit nor the indexed node count gives the occupied
+chunks, spill footprint or exact mmap size. The post-pass recheck has
+that information, including the actual shape of the positive and negative
+sets. The existing recheck bills the negative families separately.
+
+External's stage 1 peak was 2.896 GB. Its 30 CPU-limited workers each
+opened 256 shard writers with 256 KiB buffers, a capacity term of
+2.013 GB calculable from concurrency. The descriptor budget can lower
+that worker count. Stage 2 peaked at 2.102 GB anonymous. Its default
+coordinate tables have a 512 MiB per-worker cap on six workers here.
+The largest recorded worker scratch, including table, read buffers and
+slot buffers, was 200.3 MB. The biggest ID bucket held 10,340,242
+requests, 4.5 times the mean. The default path streams those requests.
+The sorted injected-prepass path loads a bucket's records and would
+need that maximum for a tighter prediction. It was outside this
+external cell.
+
+The external streaming peak was 2.220 GB. Stage 3 used four workers
+and 256 slot buckets over 583,910,626 refs. The widest bucket held
+2,281,126 slots. Its logical scatter and bounded read scratch need
+`8 * 2,281,126 + 1,048,572` bytes, or 19.30 MB. The largest reported
+worker capacity was 37,542,972 bytes, exactly twice the regular bucket's
+scatter bytes plus the read buffer. That is consistent with the vector
+doubling when reused for the last bucket, which is just 226 slots larger.
+Stage 1 still set the peak. Bucket width, straddler buffers and the
+ID-bucket request maximum depend on the distribution of the decoded way
+refs. Page cache and the writer's concurrent allocations are separate
+from these per-stage terms.
+
+Close using header node count or the pass 0 reservation as a complete
+anonymous memory model. Retain the eager guard and unknown-budget
+behavior. Defer changes to the route boundary until matched inputs put
+both backends near a known budget with the same flags. A first candidate
+is the post-pass-0 recheck, where occupied positive and shared chunks
+can be charged and compared with an external bound using bounded tallies
+of the way workload. The temporary counters were removed.
+
 ### External node output budget (bygg, 2026-11-29, `6c6bfacc`)
 
 ```sh
@@ -528,7 +617,8 @@ counter reports 1 for the all-node path and 0 for the reference-selected path.
 | B | 7.6 s | `f00aa3cd` |
 
 Verdict: kept for the fitting regime. Germany wall time fell about 9 %,
-while peak anonymous memory rose from 3.36 GB (A) to 7.27 GB (B). Planet
+while peak anonymous memory rose from 3,365,332 KiB (A) to 7,288,728 KiB
+(B), or 3.45 to 7.46 GB. Planet
 exceeds the budget on bygg and stays on the reference-selected path.
 Germany `verify add-locations-to-ways` passed on B, with sparse and external
 agreeing.

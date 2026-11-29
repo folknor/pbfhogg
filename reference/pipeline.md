@@ -48,10 +48,9 @@ thread merges.
 **Workers in any order, results in schedule order, bounded** -
 `crates/lib/src/ordered_pool.rs`
 
-Every pool that hands results to its caller in schedule order runs on one
-engine, `ordered_pool::run_ordered`: classify's ordered phase
+Materialized schedules use `ordered_pool::run_ordered`: classify's ordered phase
 (`parallel_classify_phase_ordered`: cat `--clean`, geocode pass 2, repack,
-degrade, getparents, time-filter's snapshot path, tags-filter pass 2,
+degrade, getparents, tags-filter pass 2,
 multi-extract's region writer), renumber's rewrite stages, extract's
 `pread_execute`, multi-extract's node pass, and altw's sparse passthrough,
 external stage 1 pass A and external stage 4. Workers claim tasks from an
@@ -107,6 +106,20 @@ reading, so no gate is involved. Its result send and receive waits go to
 the same `ordered_pool_*_wait_ns` counters, and its workers' wait for a job
 to `ordered_pool_job_lock_wait_ns` and `ordered_pool_job_recv_wait_ns`. The
 read pipeline above keeps its own permit gate.
+
+Snapshot `time-filter` uses `stream_project_phase_ordered` and the ordered
+pool's `run_ordered_streams_from` entry point. After the leading header
+check, a scoped `HeaderWalker` publishes batches of 256 descriptors. Two
+batches fit in the queue. The pool issues individual blob jobs within its
+result window, using the walker's file description for positional reads.
+The initial precondition reader uses its own description of the same pin.
+
+The producer returns its framing outcome separately. On a consumer error,
+dropping the descriptor receiver releases the producer from queue waits so
+it can finish validation. Framing refusals keep the full schedule's
+precedence, including a partial-index refusal located at an earlier
+unindexed frame. Worker and merge refusals still surface in file order.
+Effects are staged until both the walk and the ordered pass succeed.
 
 ### Blob Filtering (pre-decode)
 
@@ -750,7 +763,7 @@ ranges, and the alternatives add more storage or work than they save.
 
 Two paths, picked from the header's `HistoricalInformation` (`crates/lib/src/commands/time_filter/mod.rs`):
 - **History input**: fused read (`for_each_fused_blob`) on the reader that read the header. Each decode worker selects its blob's versions from identity, version, timestamp and visibility, decides and encodes every object the blob closes (latest version with `timestamp <= cutoff`, omitted when deleted), and pre-encodes the blob's last block both without and with the last object's candidate (the second on a clone of the builder taken before the candidate, so the block's other elements are encoded once). The ordered consumer joins objects across blob seams (order and strict version checks, one count per object), writes nothing it did not receive encoded, and picks one of the two endings once the straddling object resolves; it holds at most one blob's ending.
-- **Snapshot input**: each object appears once, so blocks are independent: a classify schedule walk feeds `parallel_classify_phase_ordered`, each worker filters and frames one blob, and the ordered pool delivers them in file order within its window.
+- **Snapshot input**: each object appears once, so blocks are independent. The streaming schedule feeds workers during the header walk. Workers filter and frame one blob at a time, and the consumer checks cross-blob order and stages the frames in file order.
 
 The input is pinned before the header read (see "One input, one file, across passes").
 

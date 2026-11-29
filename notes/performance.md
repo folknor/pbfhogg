@@ -152,8 +152,8 @@ Reported by: framing, pipeline, indexdata, apply-core, copy, altw-sparse.
 
 Mechanism: `PreadSource::refill` reads probe windows that can contain payload,
 but `HeaderWalker::next_header` exposes metadata only and `pread_data` reads the
-payload again into another buffer. `schedule_walk` finishes the whole walk and
-materializes `Vec<ScheduledBlob>` before workers start, and
+payload again into another buffer. The materialized `schedule_walk` finishes
+the whole walk and collects a `Vec<ScheduledBlob>` before workers start, and
 `WillneedPrefetch` walks that vector again; workers then issue one positional
 read per entry and block on it inside `run_unordered_per_blob`.
 Coalescing prefetch advice leaves separate payload reads. The remaining
@@ -201,18 +201,20 @@ cold bound (`9d8c455e`, 1.268 s of 6.314 s) and the small warm sum
 walk. Work after discovery inside the snapshot span took 4.495 s for
 both. [Current measurements](../reference/performance/time-filter.md#discovery-split-at-29ff24a1-bygg-2026-11-29).
 
-Defer the executing catalog. For indexed time-snapshot, open a producer
-over the pinned source and append compact descriptors as framing is
-checked. Let the existing ordered workers consume a bounded window
-before the catalog reaches EOF. Use staged output so a late truncation
-or partial-index refusal cannot publish any prefix. Retain observed
-payload facts separately from header claims. Use the indexed Germany
-`time-snapshot` bench with file-specific cold eviction between cells
-and a warm control, plus indexed Denmark verification of time-filter.
-The first incremental route needs scheduler and error-order changes.
-Price an exact-file persistent directory only after this route or a
-repeated cold user workload pays. The measured warm scan alone cannot
-cover the persistence machinery. See the
+Snapshot `time-filter` now streams bounded batches of descriptors from
+the framing walk into the ordered projection pool. On indexed Germany
+on bygg against `5592cd50`, it saved 18.0% and 17.3% wall in two cold
+pairs. The warm control had nearly the same snapshot span. The complete
+walk still decides framing refusals, including a late partial index,
+before staged output can be published. [Matched cells](../reference/performance/time-filter.md#streaming-snapshot-schedule-bygg-2026-11-29-against-5592cd50).
+
+The remaining work concerns other consumers and the repeated payload
+reads. All-kind `cat --clean` could use the same producer with its
+partial-index exemption. Repack's unindexed arm has one file-order pass
+and could use it with its existing result window and per-kind spool.
+Retain completed walks where global sizing needs them. Earlier cross-phase
+schedule reuse is closed. A persistent exact-file directory still needs a
+repeated cold workload that can pay for it. See the
 [technical implementation specification](../reference/technical-implementation-spec.md).
 
 ## PERF-006 - Validation, then a second walk to decode what was validated

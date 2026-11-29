@@ -185,6 +185,15 @@ pub(crate) const DERIVE_GZIP_WORKERS_FALLBACK: usize = 4;
 /// workers.
 pub(crate) const POOL_DESCRIPTOR_CHANNEL_DEPTH: usize = 16;
 
+/// Descriptors published together by a streaming header walk. A batch is
+/// 6 KiB and feeds the default result window for 32 decode workers.
+pub(crate) const SCHEDULE_STREAM_BATCH_BLOBS: usize = 256;
+
+/// Full batches buffered between the walker and the ordered pool. The
+/// producer and receiver can also each hold a batch, independently of the
+/// pool's window of issued jobs.
+pub(crate) const SCHEDULE_STREAM_QUEUE_BATCHES: usize = 2;
+
 /// Depth of the result channel a decode pool's workers send to: the
 /// unordered classify pools, extract's hand-built ones, and every ordered
 /// pool (`crate::ordered_pool`, capped there at the run's window). Altw stage

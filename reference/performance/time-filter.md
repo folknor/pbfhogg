@@ -1,5 +1,55 @@
 # time-filter
 
+## Streaming snapshot schedule (bygg, 2026-11-29, against `5592cd50`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD time-snapshot --dataset germany --variant indexed
+brokkr bench --iterations 1 time-snapshot --dataset germany --variant indexed
+```
+
+A is HEAD at `5592cd50` and B is the streaming working tree on that
+commit. Before **each** cold cell, Python opened the exact indexed input
+read-only, called `os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)` to
+advise away that file's cached pages, then closed it. Before each warm cell,
+`cat` read the same file sequentially into `/dev/null`. The fixed cutoff
+was 2024-01-01.
+
+| Order | Cache | Arm | Child wall | `SCHEDULE_SCAN_LOOP` | `TIMEFILTER_SNAPSHOT` | Run |
+|---|---|---|---:|---:|---:|---|
+| 1 | Cold | A | 6.339 s | 1.275 s | 5.791 s | `675650d1` |
+| 2 | Cold | B | 5.199 s | 4.449 s | 4.642 s | `09a9ed84` |
+| 3 | Cold | A | 6.323 s | 1.244 s | 5.750 s | `ddc252d6` |
+| 4 | Cold | B | 5.226 s | 4.492 s | 4.674 s | `e1527abf` |
+| 5 | Warm | A | 5.402 s | 33 ms | 4.535 s | `738d2657` |
+| 6 | Warm | B | 5.093 s | 4.295 s | 4.484 s | `325e979d` |
+
+Streaming reduced cold wall by 18.0% and 17.3% in the two pairs. In B the
+scan span includes waiting for descriptor queue space. About 29 cores were
+busy during that span and the writer accepted about 3.4 GB before discovery
+ended. A's serial scan used about 0.2 cores and wrote zero bytes. All cold
+cells opened 77 prefetch episodes and sampled about 4 GiB of input reads
+across the snapshot span. Both warm cells recorded zero header cache
+misses and zero device reads in the snapshot span. The warm wall was 5.7%
+shorter, with 275 ms of the difference after `TIMEFILTER_SNAPSHOT_END` and
+only 51 ms in the snapshot span itself. The warm pair establishes that the
+streaming path kept up with the resident input.
+
+Each cell scheduled 62,461 blobs, scanned 499,677,776 versions and
+wrote 416,112,308 elements in 56,499 frames. The complete output size was
+3,611,810,270 bytes in all six cells. The failed launch-probe attempt
+`7a74766e` ran no workload and has no timing.
+
+The late-partial-index test forces a payload result before the walker can
+reach the mixed tail and checks that the framing refusal wins at its
+original offset. `brokkr check` passed. There is no `time-filter`
+subcommand in `pbfhogg-verify`, so the indexed Denmark check used
+`brokkr run pbfhogg -- time-filter` at the same cutoff on both arms. The
+393,891,415-byte outputs were identical. The candidate passed `check
+--ids --index`, and a SHA-256 comparison of the full OPL streams matched
+`osmium time-filter` over all 50,643,382 elements.
+
+[Ordered pipeline contract](../pipeline.md#ordered-pread-pool).
+
 ## Copying packed snapshot runs (bygg, 2026-11-29, against `41f3d624`)
 
 ```sh
@@ -104,7 +154,7 @@ The snapshot makes one all-data schedule. With warm headers, removing
 it entirely could save only about 0.4% of wall. The cold first traversal
 accounts for 17.4% in this cell. Hiding it needs bounded discovery and
 payload work to overlap while preserving input order and framing
-refusals. Keep the existing local schedule.
+refusals.
 
 ### Discovery split at `29ff24a1` (bygg, 2026-11-29)
 
@@ -123,10 +173,8 @@ prefetch episodes. Warm discovery reported zero misses and episodes.
 Both scheduled 62,461 data blobs in one walk. A persistent catalog
 has at most 33 ms of warm discovery to replace on this workload before
 paying its own validation and lookup costs. The cold discovery bound is
-still real. Defer overlapping it with payload work until a bounded
-producer can preserve the complete framing walk and ordered output
-refusals. The reader and writer also compete for device time during the
-overlap, so the 1.268 s is a ceiling rather than an expected saving.
+still real. The reader and writer compete for device time during overlap,
+so the 1.268 s was a ceiling on the expected saving.
 
 ## Projected selection with winner positions (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 

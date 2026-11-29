@@ -38,7 +38,7 @@ use crate::commands::split::Limits;
 use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, ValidatedBlock};
 use crate::read::input::{InputSource, PinnedInput};
-use crate::scan::classify::{build_classify_schedule, parallel_project_phase_ordered};
+use crate::scan::classify::{KindClaims, stream_project_phase_ordered};
 use crate::write::WriteOptions;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind, ElementReader, PrimitiveBlock};
@@ -78,8 +78,8 @@ impl TimeFilterStats {
 /// Requires sorted input (`Sort.Type_then_ID`) so each object's versions are
 /// contiguous and the snapshot can be computed in one streaming pass.
 ///
-/// A snapshot input is read in two passes, and which path runs is only known
-/// once the header is read, so the input must be a regular file or a block
+/// Snapshot filtering opens the input again for scheduling and payload reads.
+/// The path is picked from the header, so the input must be a regular file or a block
 /// device on either path (`InvalidArgument` otherwise), and is pinned for the
 /// run (see [`PinnedInput`](crate::read::input::PinnedInput)); a caller's pin
 /// is used as it is. Where a later open cannot reach the pinned file, an
@@ -181,10 +181,7 @@ pub(crate) fn time_filter_to(
             &host.invocation,
         )?
     } else {
-        // Drop the reader before the snapshot path - the migrated
-        // snapshot path opens the input via HeaderWalker through
-        // build_classify_schedule, not ElementReader, so holding the
-        // reader open here would just keep an extra fd around.
+        // The snapshot's HeaderWalker owns the next open of the pin.
         drop(reader);
         time_filter_snapshot(&pin, &mut writer, cutoff_timestamp, compression, host)?
     };
@@ -865,27 +862,6 @@ fn time_filter_snapshot(
     // comparisons; these samples are inert unless the invocation has a sink.
     crate::debug::emit_mallinfo2(&host.invocation, "timefilter_snapshot_start_mallinfo");
 
-    // No kind or blob filter: every OsmData blob is scheduled whatever its
-    // indexdata says or lacks, and `filter_block_snapshot` works on the
-    // decoded elements by their actual kind. A partially indexed file is
-    // refused by the walk all the same, as by every command-input read
-    // (reference/indexdata-trust.md, "Missing and partial indexdata").
-    // Germany on bygg spent 26 ms discovering warm headers and 1.26 s
-    // discovering cold headers. There is one schedule. Hiding the cold
-    // cost needs a walk that feeds payload workers as it discovers frames.
-    // See reference/performance/time-filter.md.
-    let (schedule, shared_file) = build_classify_schedule(
-        input,
-        None,
-        crate::scan::classify::KindClaims::Unchecked,
-        host,
-    )?;
-
-    if schedule.is_empty() {
-        host.invocation.marker("TIMEFILTER_SNAPSHOT_END");
-        return Ok(stats);
-    }
-
     // A block's first and last input keys, `None` for a block holding no
     // element, so the drain can hold consecutive blocks to the sorted claim
     // whatever the gate kept of them.
@@ -896,11 +872,12 @@ fn time_filter_snapshot(
     // Each worker keeps one BlockBuilder across blobs and frames every block
     // as it fills, straight from the builder's buffer; the same worker shape
     // as cat --clean's. The ordered pool's window bounds the framed results
-    // alive between decode and write.
-    parallel_project_phase_ordered(
-        &shared_file,
-        &schedule,
-        None,
+    // alive between decode and write. The header walk discovers every
+    // data blob beside that work and still refuses partial indexdata.
+    // Workers judge the decoded elements by their actual kind.
+    stream_project_phase_ordered(
+        input.into(),
+        KindClaims::Unchecked,
         None,
         || {
             (
@@ -934,7 +911,7 @@ fn time_filter_snapshot(
             let framed = output.frames.into_iter().map(|(_, frame)| frame).collect();
             Ok((framed, block_stats, bounds))
         },
-        |position, (framed, block_stats, bounds)| {
+        |input, entry, (framed, block_stats, bounds)| {
             // Called in schedule order; a write error ends the pass at once.
             // A failed blob ends it too, located with its input.
             if let Some((first, last)) = bounds {
@@ -946,7 +923,7 @@ fn time_filter_snapshot(
                         std::cmp::Ordering::Greater => None,
                     };
                     if let Some(e) = refusal {
-                        return Err(shared_file.locate_blob(&schedule[position], e));
+                        return Err(input.locate_blob(entry, e));
                     }
                 }
                 previous_last = Some(last);

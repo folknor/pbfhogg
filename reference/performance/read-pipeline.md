@@ -216,6 +216,15 @@ the earlier probes failed to turn into a repeatable wall gain above
 3%. Restore the original pool and keep the measurement as the ruling
 for one-frame read-ahead on the caller.
 
+### Streaming a dense projection schedule (bygg, 2026-11-29, against `5592cd50`)
+
+The shared ordered pool can start consuming a dense header schedule during
+discovery. Indexed Germany `time-snapshot` saved 18.0% and 17.3% wall in two
+cold pairs. The warm snapshot span changed by 51 ms on 4.535 s. The cold
+streaming scan span included about 3.4 GB accepted by the output writer and
+averaged about 29 busy cores. [Matched cells](time-filter.md#streaming-snapshot-schedule-bygg-2026-11-29-against-5592cd50),
+[pipeline contract](../pipeline.md#ordered-pread-pool).
+
 ### Per-task result channels (bygg, 2026-11-29, against `a937217a`)
 
 ```sh

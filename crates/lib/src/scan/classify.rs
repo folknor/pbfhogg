@@ -35,6 +35,7 @@
 //! [`build_classify_schedules_split`].
 
 use crate::error::{Error, Result};
+use crate::read::header_walker::HeaderWalker;
 use crate::read::input::{InputFile, InputSource};
 
 /// One blob of a pread schedule: where its frame starts, which blob of the
@@ -249,8 +250,8 @@ impl ScheduledBlob {
 
 use crate::tunables::{
     DECODE_WORKERS_FALLBACK, DECODE_WORKERS_MIN, DECODE_WORKERS_RESERVED,
-    POOL_DESCRIPTOR_CHANNEL_DEPTH, POOL_RESULT_CHANNEL_DEPTH, WILLNEED_COALESCE_GAP_BYTES,
-    WILLNEED_WINDOW_BYTES,
+    POOL_DESCRIPTOR_CHANNEL_DEPTH, POOL_RESULT_CHANNEL_DEPTH, SCHEDULE_STREAM_BATCH_BLOBS,
+    SCHEDULE_STREAM_QUEUE_BATCHES, WILLNEED_COALESCE_GAP_BYTES, WILLNEED_WINDOW_BYTES,
 };
 
 /// Coalesce body ranges in a walker-derived schedule. Schedule entries retain
@@ -591,10 +592,32 @@ fn schedule_walk<'a>(
     mut indexes: Option<&mut Vec<Option<crate::blob_meta::BlobIndex>>>,
     host: &crate::host::Entered<'_>,
 ) -> Result<(Vec<ScheduledBlob>, InputFile, u64)> {
-    let source = input.into();
+    let walker = open_schedule_walker(input.into(), accept_partial, host)?;
+    let mut schedule = Vec::new();
+    let (file, skipped) = visit_schedule(
+        walker,
+        kind_filter,
+        blob_filter,
+        claims,
+        |entry, index| {
+            schedule.push(entry);
+            if let Some(indexes) = indexes.as_deref_mut() {
+                indexes.push(index);
+            }
+        },
+        host,
+    )?;
+    Ok((schedule, file, skipped))
+}
+
+fn open_schedule_walker(
+    source: InputSource<'_>,
+    accept_partial: bool,
+    host: &crate::host::Entered<'_>,
+) -> Result<HeaderWalker> {
     let input = source.path();
     host.invocation.marker("SCHEDULE_SCANNER_OPEN_START");
-    let mut walker = crate::read::header_walker::HeaderWalker::open(source, host)?;
+    let mut walker = HeaderWalker::open(source, host)?;
     if accept_partial {
         walker = walker.accepting_partial_index();
     }
@@ -607,9 +630,19 @@ fn schedule_walk<'a>(
     // Subsequent non-OsmData blobs are filtered below.
     consume_leading_header(&mut walker, input)?;
     host.invocation.marker("SCHEDULE_SCANNER_OPEN_END");
+    Ok(walker)
+}
 
+fn visit_schedule(
+    mut walker: HeaderWalker,
+    kind_filter: Option<crate::ElementKind>,
+    blob_filter: Option<&crate::blob_meta::BlobFilter>,
+    claims: KindClaims,
+    mut visit: impl FnMut(ScheduledBlob, Option<crate::blob_meta::BlobIndex>),
+    host: &crate::host::Entered<'_>,
+) -> Result<(InputFile, u64)> {
     host.invocation.marker("SCHEDULE_SCAN_LOOP_START");
-    let mut schedule: Vec<ScheduledBlob> = Vec::new();
+    let mut scheduled = 0_usize;
     let mut blobs_skipped_by_tag: u64 = 0;
     while let Some(meta) = walker.next_header()? {
         if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
@@ -641,10 +674,8 @@ fn schedule_walk<'a>(
         // body running past EOF, located at this blob's frame (see
         // `reference/truncation-handling.md`, shape 4). Every walker-built
         // schedule inherits that, so no builder repeats it.
-        schedule.push(ScheduledBlob::from_meta(&meta, claims)?);
-        if let Some(indexes) = indexes.as_deref_mut() {
-            indexes.push(meta.index);
-        }
+        visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index);
+        scheduled += 1;
     }
     host.invocation.marker("SCHEDULE_SCAN_LOOP_END");
 
@@ -653,10 +684,10 @@ fn schedule_walk<'a>(
     drop(walker);
     host.invocation.marker("SCHEDULE_SCANNER_DROP_END");
 
-    host.invocation.counter("schedule_blobs", schedule.len());
+    host.invocation.counter("schedule_blobs", scheduled);
     host.invocation
         .counter("schedule_tagidx_skipped_blobs", blobs_skipped_by_tag);
-    Ok((schedule, shared_file, blobs_skipped_by_tag))
+    Ok((shared_file, blobs_skipped_by_tag))
 }
 
 /// What one header walk knows about a file's data blobs, by kind: the blobs
@@ -1533,6 +1564,118 @@ pub(crate) fn parallel_project_phase_ordered<S, R: Send>(
     })
 }
 
+/// Project every data blob as the header walk discovers it. For a dense pass
+/// that needs neither the final schedule size nor another view of its entries.
+/// `merge` must stage its effects until this returns successfully: the full
+/// walk still takes precedence over payload and merge refusals, which are
+/// themselves delivered in source order.
+pub(crate) fn stream_project_phase_ordered<S, R: Send>(
+    source: InputSource<'_>,
+    claims: KindClaims,
+    threads: Option<usize>,
+    worker_init: impl Fn() -> S + Sync,
+    project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Sync,
+    merge: impl FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>,
+    host: &crate::host::Entered<'_>,
+) -> Result<()> {
+    let walker = open_schedule_walker(source, false, host)?.skipping_tagdata();
+    let input = walker.input();
+    let workers = resolve_thread_count(threads, &*host.resources);
+    crate::threads::scope(&host.invocation, |scope| {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<Vec<ScheduledBlob>>(SCHEDULE_STREAM_QUEUE_BATCHES);
+        let producer = scope
+            .spawn(move || {
+                let mut batch = Vec::with_capacity(SCHEDULE_STREAM_BATCH_BLOBS);
+                let mut sending = true;
+                visit_schedule(
+                    walker,
+                    None,
+                    None,
+                    claims,
+                    |entry, _| {
+                        if sending {
+                            batch.push(entry);
+                            if batch.len() == SCHEDULE_STREAM_BATCH_BLOBS {
+                                let full = std::mem::replace(
+                                    &mut batch,
+                                    Vec::with_capacity(SCHEDULE_STREAM_BATCH_BLOBS),
+                                );
+                                sending = tx.send(full).is_ok();
+                            }
+                        }
+                    },
+                    host,
+                )?;
+                if !batch.is_empty() {
+                    drop(tx.send(batch));
+                }
+                Ok(())
+            })
+            .map_err(|e| Error::from(e).context("spawn schedule scanner"))?;
+
+        let mut batch = Vec::new().into_iter();
+        let mut consumer = ScheduleConsumer {
+            input: &input,
+            merge,
+        };
+        let work = crate::ordered_pool::run_ordered_streams_from(
+            &mut || {
+                if let Some(entry) = batch.next() {
+                    return Ok(Some(entry));
+                }
+                batch = rx.recv().unwrap_or_default().into_iter();
+                Ok(batch.next())
+            },
+            workers,
+            crate::ordered_pool::StreamConfig {
+                window: crate::ordered_pool::default_window(workers),
+                depth: 1,
+                start_workers_after_first: true,
+                cancel: &host.invocation,
+            },
+            |_| project_local(worker_init(), &host.invocation),
+            |local, _, entry, _| {
+                project_entry(&input, &entry, local, &project, &host.invocation)
+                    .map(|result| (entry, result))
+            },
+            &mut consumer,
+        );
+
+        // A failed consumer drops its receiver before joining. The producer
+        // stops publishing but keeps validating framing, just as the full
+        // schedule did before workers ran. A partial-index error can name a
+        // blob earlier than the one where the walker detected the mixture.
+        drop(rx);
+        let discovery: Result<()> = match producer.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        match discovery {
+            Err(e) if !matches!(e.kind(), crate::ErrorKind::Cancelled) => Err(e),
+            discovery => work.and(discovery),
+        }
+    })
+}
+
+struct ScheduleConsumer<'a, M> {
+    input: &'a InputFile,
+    merge: M,
+}
+
+impl<R, M: FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>>
+    crate::ordered_pool::StreamConsumer<std::convert::Infallible, (ScheduledBlob, R)>
+    for ScheduleConsumer<'_, M>
+{
+    fn item(&mut self, _: usize, item: std::convert::Infallible) -> Result<()> {
+        match item {}
+    }
+
+    fn finish_task(&mut self, _: usize, (entry, result): (ScheduledBlob, R)) -> Result<()> {
+        (self.merge)(self.input, &entry, result)
+    }
+}
+
 /// The pool run behind [`parallel_project_phase_ordered`], given its
 /// consumer.
 #[allow(clippy::too_many_arguments)]
@@ -1546,7 +1689,6 @@ fn run_project_ordered<S, R: Send, M: FnMut(usize, R) -> Result<()>>(
     mut consumer: ClassifyConsumer<'_, M>,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
-    let file = input.file();
     let mut workers = vec![(); decode_threads];
     crate::ordered_pool::run_ordered(
         schedule.len(),
@@ -1556,39 +1698,57 @@ fn run_project_ordered<S, R: Send, M: FnMut(usize, R) -> Result<()>>(
             cancel: &host.invocation,
             waits: crate::ordered_pool::Waits::default(),
         },
-        |_| ClassifyLocal {
-            read_buf: crate::read::read_buf::ReadBuf::default(),
-            pool: crate::blob::DecompressPool::new(&host.invocation),
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
-            state: worker_init(),
-        },
+        |_| project_local(worker_init(), &host.invocation),
         |(), local: &mut ClassifyLocal<S>, position| {
-            let entry = &schedule[position];
-            let result = (|| {
-                let raw = local.read_buf.read_exact_at(
-                    &**file,
-                    entry.data_offset(),
-                    entry.data_size(),
-                )?;
-                let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
-                crate::blob::decompress_blob_raw(raw, &mut buf)?;
-                let buffer = entry.buffer(
-                    buf,
-                    &local.pool,
-                    &mut local.st_scratch,
-                    &mut local.gr_scratch,
-                );
-                project(buffer, &mut local.state)
-            })()
-            .map_err(|e| input.locate_blob(entry, e));
-            // The read buffer follows the read-buffer retention limit once
-            // the blob is done with it (read/read_buf.rs).
-            local.read_buf.release_outlier(&host.invocation);
-            result
+            project_entry(
+                input,
+                &schedule[position],
+                local,
+                &project,
+                &host.invocation,
+            )
         },
         &mut consumer,
     )
+}
+
+fn project_local<S>(state: S, invocation: &crate::host::Recorder) -> ClassifyLocal<S> {
+    ClassifyLocal {
+        read_buf: crate::read::read_buf::ReadBuf::default(),
+        pool: crate::blob::DecompressPool::new(invocation),
+        st_scratch: Vec::new(),
+        gr_scratch: Vec::new(),
+        state,
+    }
+}
+
+fn project_entry<S, R>(
+    input: &InputFile,
+    entry: &ScheduledBlob,
+    local: &mut ClassifyLocal<S>,
+    project: &impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R>,
+    invocation: &crate::host::Recorder,
+) -> Result<R> {
+    let result = (|| {
+        let raw = local.read_buf.read_exact_at(
+            &**input.file(),
+            entry.data_offset(),
+            entry.data_size(),
+        )?;
+        let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
+        crate::blob::decompress_blob_raw(raw, &mut buf)?;
+        let buffer = entry.buffer(
+            buf,
+            &local.pool,
+            &mut local.st_scratch,
+            &mut local.gr_scratch,
+        );
+        project(buffer, &mut local.state)
+    })()
+    .map_err(|e| input.locate_blob(entry, e));
+    // The read buffer follows the retention limit once the blob is done with it.
+    local.read_buf.release_outlier(invocation);
+    result
 }
 
 /// Per-blob streaming scan over decompressed blob bytes (no `PrimitiveBlock`
@@ -1982,6 +2142,59 @@ mod tests {
         }
         writer.flush().unwrap();
         path
+    }
+
+    #[test]
+    fn streaming_schedule_refuses_a_partial_index_after_payload_work() {
+        use crate::block_builder::BlockBuilder;
+        use crate::tunables::{SCHEDULE_STREAM_BATCH_BLOBS, SCHEDULE_STREAM_QUEUE_BATCHES};
+        use crate::writer::{Compression, PbfWriter};
+
+        let dir = crate::path_guard::tests::scratch();
+        // Larger than the producer queue and issued window together. The
+        // walker cannot reach the mixed tail before the first merge runs.
+        let indexed = (SCHEDULE_STREAM_QUEUE_BATCHES + 2) * SCHEDULE_STREAM_BATCH_BLOBS
+            + crate::ordered_pool::default_window(1).get();
+        let path = write_many_blob_pbf(dir.path(), indexed);
+        let tail_offset = std::fs::metadata(&path).unwrap().len();
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::None);
+        let mut tail = BlockBuilder::new();
+        tail.add_node(i64::try_from(indexed).unwrap() + 1, 0, 0, [], None);
+        writer
+            .write_primitive_block_no_indexdata(tail.take().unwrap().unwrap())
+            .unwrap();
+        writer.flush().unwrap();
+
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        let mut merged = false;
+        let err = super::stream_project_phase_ordered(
+            path.as_path().into(),
+            UNCHECKED,
+            Some(1),
+            || (),
+            |buffer, ()| Ok(buffer.block()?.elements().count()),
+            |_, entry, count| {
+                assert_eq!(entry.blob_index(), Some(1));
+                assert_eq!(count, 1);
+                merged = true;
+                Err(crate::Error::internal("speculative merge refusal"))
+            },
+            &host,
+        )
+        .unwrap_err();
+        assert!(merged);
+        assert!(matches!(
+            err.kind(),
+            crate::ErrorKind::MissingIndexdata { partial: true, .. }
+        ));
+        assert_eq!(err.blob_index(), Some(indexed as u64 + 1));
+        assert_eq!(err.byte_offset(), Some(crate::ByteOffset(tail_offset)));
+        assert_eq!(err.source_path(), Some(path.as_path()));
     }
 
     /// A node blob, then a way blob whose indexdata claims nodes.

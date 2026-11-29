@@ -591,9 +591,116 @@ used five strips. The rows are in run order.
 The prototype stayed out of production. On bygg, B versus A at `b4e65632`
 was about 2 % faster for simple, within noise, and about 4 % faster in
 the single complete pair. Those results did not justify the byte-layout
-change on this workload. A slow or skewed destination workload, such as
-many regions with one huge region, could show a larger effect. No registered
-bench exercises that shape.
+change on this workload. The later skewed workload below prices the
+queue and layout questions separately.
+
+### Skewed destination output and frame sharing (bygg, 2026-11-29, against `72258dc8`)
+
+The registered workload appends three explicit bboxes to the sixteen
+strips of the indexed Denmark base's Copenhagen bbox. The first explicit
+bbox covers nearly all of the input. The other two overlap each other and
+the strips, with different extents.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD region-extract \
+  --dataset denmark --variant indexed --mode multi --strategy simple --regions 16 \
+  --region-bbox 7.4,54.4,16,58 --region-bbox 12.32,55.55,12.68,55.81 \
+  --region-bbox 12.4,55.6,12.72,55.86
+```
+
+The same args after `brokkr bench --dry-run` bound successfully. Drop
+`--commit HEAD` for the diagnostic worktrees. Run `91a6e704` uses
+`--strategy complete` in the same config. The simple baseline
+`16febf5f` took 1.401 s. The output census `c11bfe03` took 1.403 s
+with timers around per-region framing and exact comparison of nonempty
+rebuilt frame batches from the same source blob.
+
+| Destination | File bytes | Rebuilt frames | Frames under 4 KiB |
+|---|---:|---:|---:|
+| Strip 0 | 2,769,691 | 2,021 | 1,931 |
+| Strip 1 | 2,252,470 | 2,041 | 1,954 |
+| Strip 2 | 3,437,496 | 2,360 | 2,239 |
+| Strip 3 | 3,893,036 | 2,344 | 2,200 |
+| Strip 4 | 3,972,684 | 2,633 | 2,498 |
+| Strip 5 | 3,914,199 | 2,864 | 2,720 |
+| Strip 6 | 3,832,877 | 3,033 | 2,901 |
+| Strip 7 | 4,583,897 | 3,263 | 3,107 |
+| Strip 8 | 4,620,012 | 3,415 | 3,233 |
+| Strip 9 | 5,466,063 | 3,686 | 3,484 |
+| Strip 10 | 3,988,799 | 3,027 | 2,885 |
+| Strip 11 | 1,886,020 | 1,970 | 1,907 |
+| Strip 12 | 1,241,888 | 1,257 | 1,210 |
+| Strip 13 | 611,551 | 809 | 793 |
+| Strip 14 | 322,245 | 388 | 376 |
+| Strip 15 | 39,253 | 50 | 47 |
+| Large bbox | 495,777,192 | 7,396 | 0 |
+| Overlap 1 | 44,041,858 | 5,829 | 3,562 |
+| Overlap 2 | 38,324,353 | 5,732 | 3,717 |
+
+The large bbox produced 79.3% of the 624,975,584 bytes. The census saw
+no raw copies in this cell. Of 54,118 rebuilt frames, 40,764 were under
+4 KiB and accounted for 37,479,775 bytes (6.0% of output).
+
+#### Independent queue for the large destination
+
+The queue probe kept frame boundaries and handed the large destination
+to a dedicated writer with a four-frame queue. The consumer wrote the
+other destinations synchronously. The writer drained before each kind
+ended. All four cells recorded the same per-file sizes.
+Attempt `3b10bfd5` stopped at build before timing because the probe
+referenced an absent channel crate. The completed cells used a standard
+library synchronous channel.
+
+| Arm | Wall (ms) | Node fused (ms) | Way fused (ms) | Queue wait (ms) | Run |
+|---|---:|---:|---:|---:|---|
+| A | 1,401.3 | 757 | 374 | - | `16febf5f` |
+| Queue | 1,400.8 | 760 | 374 | 22.8 | `95872658` |
+| A | 1,408.9 | 757 | 376 | - | `42baaaed` |
+| Queue | 1,393.7 | 760 | 374 | 32.9 | `6bde462b` |
+
+The wall savings of 0.0% and 1.1% are within noise. In the clean simple
+cells the caller waited 846-861 ms for worker results, synchronous
+handoff took 111-115 ms, and sampled anonymous peaks were 651-655 MiB.
+The clean complete cell took 1.538 s with 845 ms of result receive wait,
+114 ms of writer handoff, and zero result send waits. Keep the common
+consumer on this same-device workload. A different device or measured
+write throttling remains a separate workload.
+
+#### Identical rebuilt batches
+
+Exact byte comparison found 1,999 duplicate batches within their source
+blob. Of those, 1,896 were node batches and 103 were way batches. The two
+overlapping bboxes alone matched in 1,002 node batches and 61 way batches.
+The duplicate batches held 14,312,877 bytes and 1,932,935 of the
+69,752,255 emitted occurrences. Each file still needs its own copy.
+
+Duplicate batches spent 0.308 out of 13.694 summed worker-seconds in
+framing. At the measured 30.1 average cores in the node and way phases,
+that is about 10 ms of parallel work before finding equivalent selections.
+Close framing-only sharing on
+this workload. Price any earlier builder reuse with occurrence equality
+and selection-discovery cost included.
+
+#### Packing across source blobs
+
+Replayed the simple config through `brokkr run pbfhogg -- extract` with
+local output paths and took strips 1 and 9, a medium and the largest
+strip. The replay sizes matched the recorded bench sizes. Each strip
+ran through `brokkr run pbfhogg -- repack INPUT --elements-per-blob 8000 -o OUTPUT`
+with the same default zlib level. `brokkr run pbfhogg -- inspect FILE --get blocks.total`
+counted the data blobs and `osmium diff -q INPUT OUTPUT` passed for both.
+
+| Strip | Data blobs before | Data blobs packed | Bytes before | Bytes packed | Reduction |
+|---|---:|---:|---:|---:|---:|
+| 1 | 2,041 | 21 | 2,252,470 | 1,632,520 | 27.5% |
+| 9 | 3,686 | 38 | 5,466,063 | 3,640,694 | 33.4% |
+
+The standalone repack prices attainable size with a full element-cap
+pack. The two strips together saved 2.45 MB, or 0.39% of the full
+workload. An inline tail pack needs its own measured tradeoff under a
+shared memory budget, retaining per-destination order and raw frame
+positions. Defer it as a size and encoding design separate from the
+writer queue trial.
 
 ### Admission in 32 Berlin strips (bygg, 2026-11-29, `2f6a6b79`)
 

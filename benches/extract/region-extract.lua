@@ -1,7 +1,7 @@
 -- region-extract: typed extract and multi-extract without cache preparation.
 -- Single mode uses a bbox (explicit or dataset-level) or one dataset polygon.
--- Multi mode cuts the bbox into equal longitude strips, then appends the
--- selected polygons in order. Polygon params bind files, not unchecked paths.
+-- Multi mode cuts the bbox into equal longitude strips, then appends ordered
+-- --region-bbox values and selected polygons. Polygon params bind files.
 -- Omitted strategy means all for single, simple for multi, matching the typed
 -- defaults. all runs simple, complete and smart sequentially; compare their
 -- child walls individually, since the iteration wall includes all three and
@@ -37,6 +37,7 @@ function validate(params)
     local polygons = params.polygon or {}
     if params.mode == "single" then
         if params.regions then fail("--regions requires --mode multi") end
+        if #(params["region-bbox"] or {}) > 0 then fail("--region-bbox requires --mode multi") end
         if #polygons > 1 then fail("single mode takes at most one polygon") end
         if #polygons > 0 and params.bbox then fail("choose --bbox or --polygon in single mode") end
     end
@@ -72,6 +73,11 @@ function bench(params)
                     bbox = { coords[1] + width * i, coords[2],
                         i + 1 == count and coords[3] or coords[1] + width * (i + 1), coords[4] },
                 })
+            end
+            for i, value in ipairs(params["region-bbox"] or {}) do
+                local out = output(current .. "-bbox-" .. i .. ".osm.pbf")
+                table.insert(outputs, out)
+                table.insert(extracts, { output = out.path, bbox = bboxes.parse(value) })
             end
             options.reads = {}
             for i, polygon in ipairs(params.polygon or {}) do

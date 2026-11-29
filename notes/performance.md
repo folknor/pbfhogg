@@ -278,8 +278,11 @@ Dictionaries: borrow and preserve IDs for single-source output; for
 multi-source output a lazy `(source dictionary, SID) -> output SID` map built
 once per source and output block; compact referenced entries for sparse output;
 pack survivors across contiguous input ranges. Clean rewrites only selected
-`Info` / `DenseInfo` fields. For multi-region extract, encode each distinct
-selection once and share its frame.
+`Info` / `DenseInfo` fields. For multi-region extract, the remaining sharing
+question is whether identical retained occurrences can be detected before
+builder work without rescanning membership. Framing-only sharing is closed
+for the measured overlapping Denmark layout. [Frame sharing
+measurements](../reference/performance/extract.md#skewed-destination-output-and-frame-sharing-bygg-2026-11-29-against-72258dc8).
 
 Payoff: removes hashing, reference reconstruction, metadata reconstruction and
 memory traffic for partial selections and modifications where whole-blob
@@ -599,46 +602,30 @@ the unsorted passes in `simple.rs` and `smart.rs` need separate activation
 and phase measurements before a change. Preserve exact membership near
 edges and holes, checked coordinates, and plain nodes on every trial.
 
-## PERF-021 - Multi-extract writes all destinations from one consumer
+## PERF-021 - Multi-extract tail packing and measured slow sinks
 
 Reported by: spatial, pipeline, output.
 
-Mechanism: `write_regions` drains every destination serially from one
-aggregate result through synchronous writers; one slow destination stalls
-others; admission credit covers an input blob's whole fan-out. `MultiLocal`
-flushes every region's builder at each input-block boundary, making small
-blocks for sparse matches. The multi-region complete-ways and smart engine
-(`extract/multi_dep.rs` `write_pass`) has the same shape: its ordered-pool
-consumer writes every region's frames for a blob through each region's
-synchronous writer in turn (found by the 2026-11-26 spar accounting).
+The registered Denmark layout resolved same-device volume skew. A
+dedicated queue for the destination holding most bytes was neutral.
+Reopen independent queues on a workload with demonstrated destination
+throttling or different backing devices. Measure the shared consumer's
+blocked write time and the separate destination's throughput before
+adding queues. [Skewed
+workload](../reference/performance/extract.md#skewed-destination-output-and-frame-sharing-bygg-2026-11-29-against-72258dc8).
 
-Redesign: per-destination ordered frontiers and write queues under one shared
-byte budget and one shared output scheduler (not a full pool per region); pack
-output across input blocks.
+`MultiLocal` and the fused and dependency writers flush rebuilt blocks at
+input-blob boundaries. Standalone packing materially shrinks sparse strips.
+An inline design must keep a bounded aggregate budget and flush before
+interleaved raw frames and kind transitions. Measure output bytes,
+re-decoding or accumulator cost, and wall independently of writer queueing.
 
-Payoff: removes artificial coupling between unrelated files and poor
-compression from tiny blocks.
-
-Risks: aggregate budget fairness.
-
-Kind: high conviction (as part of PERF-011); local change (output).
-
-Measurement on bygg: planet `region-extract --mode multi` with five simple
-strips was about 2 % faster (noise), and one `--strategy complete` pair
-was about 4 % faster, comparing the working tree on `b4e65632` with HEAD
-`b4e65632`. The prototype did not land. The gains on this workload did
-not justify changing rebuilt block boundaries. A retry needs a slow or
-skewed destination workload, such as many regions with one huge region.
-No registered bench has that shape. See the [multi-extract measurements](../reference/performance/extract.md#multi-extract-destination-queues-and-tail-packing-bygg-b4e65632).
-
-To resurface: the code is in
-`notes/stashed-perf-021-multi-extract-destination-queues.patch` (made against
-`b4e65632` on bygg). It edits `extract/multi.rs`, `extract/multi_fused.rs`
-and `extract/multi_dep.rs` and adds `extract/multi_output.rs`. Restore
-`mod multi_output;` in `extract/mod.rs`, which the saved patch omits.
-Restore the tunables used by the measured prototype in `tunables.rs`:
-`EXTRACT_MULTI_OUTPUT_BYTES = 64 MiB`, `EXTRACT_MULTI_OUTPUT_WORKERS = 4`
-and `EXTRACT_MULTI_PACK_BYTES = 256 KiB`.
+The historical combined prototype is saved in
+`stashed-perf-021-multi-extract-destination-queues.patch` against `b4e65632`
+on bygg. It omits the `mod multi_output;` declaration in `extract/mod.rs`
+and tunables `EXTRACT_MULTI_OUTPUT_BYTES = 64 MiB`,
+`EXTRACT_MULTI_OUTPUT_WORKERS = 4` and `EXTRACT_MULTI_PACK_BYTES = 256 KiB`.
+[Five-strip measurements](../reference/performance/extract.md#multi-extract-destination-queues-and-tail-packing-bygg-b4e65632).
 
 ## PERF-023 - Export should consume the ALTW join directly
 

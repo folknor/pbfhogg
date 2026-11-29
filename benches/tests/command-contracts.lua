@@ -157,6 +157,23 @@ test("region-extract forces only dependency children in the all strategy", funct
     contains(r.calls[3].argv, "--force")
 end)
 
+test("region-extract appends explicit bboxes in flag order", function()
+    local args = { "--mode", "multi", "--strategy", "simple", "--regions", "1",
+        "--bbox", "0,0,1,1", "--region-bbox", "-1,-1,2,2", "--region-bbox", "0.5,0,1.5,1" }
+    local r = invoke("region-extract", args, { { outputs = {
+        ["simple-strip-0.osm.pbf"] = "a",
+        ["simple-bbox-1.osm.pbf"] = "bb",
+        ["simple-bbox-2.osm.pbf"] = "ccc",
+    } } })
+    assert(r.outcome == "completed", r.reason)
+    assert(#r.calls == 1)
+    local call = r.calls[1]
+    contains(call.argv, "--config")
+    assert(#call.writes == 3)
+    local sizes = r.record.strategies[1].output_bytes
+    assert(#sizes == 3 and sizes[1] == 1 and sizes[2] == 2 and sizes[3] == 3)
+end)
+
 -- Params a bench does not declare are refused by brokkr's binding, before
 -- any child: the benches carry no refusal-only params of their own.
 for _, case in ipairs({
@@ -184,6 +201,8 @@ for _, case in ipairs({
     { "file-info", { "--mode", "metadata", "--jobs", "2" }, "--jobs requires" },
     { "region-extract", { "--bbox", "0,0,1,1", "--strategy", "simple", "--force-extract", "yes" },
         "--force-extract yes requires" },
+    { "region-extract", { "--bbox", "0,0,1,1", "--region-bbox", "0,0,2,2" },
+        "--region-bbox requires --mode multi" },
 }) do
     test(case[1] .. " refuses invalid combination " .. case[3], function()
         local r = invoke(case[1], case[2], {})

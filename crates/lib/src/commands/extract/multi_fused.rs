@@ -713,6 +713,10 @@ fn finish(
     for i in 0..n {
         flush_local(&mut local.bbs[i], &mut local.output[i])?;
     }
+    // The overlapping Denmark workload spent 0.308 of 13.694 worker-seconds
+    // framing identical rebuilt batches. At the measured concurrency this
+    // leaves under 1% of wall for framing-only sharing before the lookup cost
+    // (reference/performance/extract.md).
     let mut frames = Vec::with_capacity(n);
     for (i, blocks) in local.output.iter_mut().enumerate() {
         frames.push(framing.frame_region(i, blocks.drain(..))?);
@@ -727,6 +731,10 @@ fn finish(
 
 /// The ordered consumer: membership pages installed and region frames (or a
 /// verified raw frame) written in schedule order.
+///
+/// On the same-device Denmark workload, a dedicated four-frame queue for
+/// the destination with 79% of output changed wall by at most 1.1%. The
+/// consumer mostly waited for worker results (reference/performance/extract.md).
 struct Consumer<'a> {
     writers: &'a mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
     stats: &'a mut [ExtractStats],

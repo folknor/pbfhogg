@@ -575,10 +575,11 @@ params.bbox = { bbox = true, help = "min_lon,min_lat,max_lon,max_lat export boun
 
 [bench.region-extract]
 script_file = "../benches/extract/region-extract.lua"
-description = "Extract one bbox or polygon, or multiple longitude strips and dataset polygons"
+description = "Extract one bbox or polygon, or a mix of strips, explicit bboxes and dataset polygons"
 version = 1
 date = 2026-11-09
 changelog = [
+  { date = 2026-11-29, note = "Append explicit --region-bbox entries in multi mode; existing workload unchanged" },
   { date = 2026-11-29, note = "Forward optional --force-extract for complete and smart on unindexed input; existing workloads unchanged" },
   { date = 2026-11-11, note = "--bbox and --regions checked by typed domains at bind; a leading + or zero is refused, and the bbox needs WGS84 range and strict order; workload unchanged" },
   { date = 2026-11-09, note = "Use shared compression, stop, profiling helpers; workload unchanged" },
@@ -597,6 +598,7 @@ params.force-extract = { choices = ["yes", "no"], help = "yes: forward --force t
 params.bbox = { bbox = true, help = "lon_min,lat_min,lon_max,lat_max, each minimum below its maximum; omitted uses the dataset bbox" }
 params.polygon = { from = "datasets.{dataset}.polygon", many = true, split = false, help = "registered polygon name per flag, in order; single takes one instead of bbox, multi appends them after the strips" }
 params.regions = { integer = "u64", min = 1, help = "positive longitude-strip count for multi, omitted means 5" }
+params.region-bbox = { bbox = true, many = true, split = false, help = "explicit bbox per flag, appended in order after strips and before polygons in multi mode" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: use O_DIRECT" }
 params.io-uring = { choices = ["yes", "no"], default = "no", help = "yes: use io_uring output" }
 params.compression = { validated = true, help = "none, zlib[:0-9] or zstd[:signed 32-bit level]; omitted keeps the CLI default" }

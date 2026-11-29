@@ -1,5 +1,49 @@
 # Add Locations To Ways
 
+### Stage 4 packed per-way payload budget (bygg, 2026-11-29, `499b7f53`)
+
+```sh
+brokkr sidecar 6131f50d --durations --human
+brokkr sidecar 6669d313 --durations --human
+brokkr bench --iterations 1 --hotpath embed-locations --dataset germany --variant indexed --index-type external
+```
+
+The clean Germany run `dc4e0d37` took 14.677 s including 6.229 s
+streaming. The stage 4 way reframe used 16.79 summed worker-seconds,
+and compression used 145.37 worker-seconds. The consumer waited
+29 ms for ordered results in its millisecond counter, and stage 4
+recorded zero parked router waits.
+
+The same command with a temporary probe (`a2776e31`, 14.439 s)
+timed 1,086,976 of 69,566,449 ways, with the sample offset rotated
+by blob. After subtracting the measured empty timer cost, the
+estimate is 11.02 worker-seconds for de-interleaving and 1.97 for
+rebuilding the way and appending it to the group. Eliminating all
+of both gives about 438 ms at the clean cell's sampled 29.7 busy
+cores, or 3.0% of command wall. That estimate includes the way bytes
+and enclosing lengths the packed route still has to write.
+
+The probe counted 2,909,287,783 bytes of complete coordinate fields,
+including tags and lengths, against 2,630,059,412 bytes of interleaved
+coordinate scratch. Under the default flags, the packed layout would
+add 279,228,371 bytes (10.6%) to the stage 3 write and the stage 4 read.
+Both Germany runs produced the same 5,485,790,670-byte PBF size.
+
+The old planet pair on `d64b3548` moved streaming from 132.42 s
+(`6131f50d`) to 147.35 s (`6669d313`), with the other pair faster
+on the variant. In the second pair the union of parked router spans
+grew from 44.86 to 69.72 s. Stage 4 payload bytes grew from 54.83 GB
+to 59.54 GB, and the scratch precheck rose from 266.39 GiB to
+347.46 GiB. Drive-state drift affected that trial. The later
+interleaved planet run `a23591d0` on the bounded stage 2 table trial
+against `b25180b3` read the same 54.83 GB of payload and still
+recorded 930 summed worker-seconds parked on router readiness.
+
+Close the packed per-way scratch format. The Germany assembly budget
+is small relative to compression, and the planet results give no
+consistent streaming gain for the extra scratch. The temporary
+counters were removed.
+
 ### Stage 3 slot-bucket input memory (bygg, 2026-11-29, `4f9b49cf`)
 
 ```sh
@@ -1102,9 +1146,8 @@ materially to the wall time.
 The uncommitted variant writes complete packed latitude, longitude and pin
 fields per way in stage 3, allowing stage 4 to append one range per way. The
 scratch precheck uses a worst case of 18 bytes per ref, raising the planet
-free-space threshold from about 267 GB to 348 GB on bygg. Expected growth in
-actual planet payloads is about 5 GB. The higher threshold is a cost on
-smaller hosts.
+free-space threshold from 266.39 GiB to 347.46 GiB on bygg. The measured
+planet payload grew by 4.70 GB.
 
 `embed-locations --dataset planet --index-type external`, `--iterations 1`,
 on bygg after one `fstrim`. A is HEAD `d64b3548` and B is the experimental
@@ -1119,10 +1162,9 @@ working tree on `d64b3548`.
 
 Stage 1 ran identical code and slowed in every successive cell. Drive-state
 drift dominates the wall comparison, and the streaming span moved in opposite
-directions across the two pairs. The result is inconclusive. The variant
-remains stashed and uncommitted. A new matched suite needs equal predecessor
-workloads and equivalent first-after-trim positions, with a fresh trim at
-the start of the suite. Denmark and Germany
+directions across the two pairs. The trial was inconclusive. The later
+[stage 4 budget](#stage-4-packed-per-way-payload-budget-bygg-2026-11-29-499b7f53)
+closed the packed per-way format. Denmark and Germany
 `verify add-locations-to-ways --mode external` passed on B.
 
 ### Add-locations-to-ways

@@ -755,11 +755,7 @@ reference count with boundaries between blobs, is the assembly unit; one worker
 reconstructs its coordinates, reads the way blobs, splices and compresses; no
 straddler halves or readiness router; an oversized group has an explicit
 bounded path; removes the 2P round trip and stops page cache acting as an
-implicit queue. Payload format, even if the split stays: per-way entries that
-are complete appendable PBF fields (9 packed lat deltas, 10 packed lon deltas,
-20 optional pin bitmap), so stage 4 appends one range per way and computes
-enclosing lengths directly into the block. Redesign (encoding): stage 3 emits
-per-way lat and lon spans with lengths and optional field headers.
+implicit queue.
 
 Payoff: removes a materialization, billions of varint checks and several copies;
 highest-conviction change in the external scope.
@@ -770,23 +766,6 @@ stale-location stripping, pin semantics, framing checks, publication; straddler
 assembly and way alignment.
 
 Kind: high-conviction architectural change.
-
-The packed per-way payload variant remains stashed and uncommitted. On bygg
-against HEAD `d64b3548`, the working tree on `d64b3548` showed no consistent
-effect on the streaming span, and drive-state drift dominated planet wall
-time. The worst-case precheck rose from about 267 GB to 348 GB, with about
-5 GB of expected actual payload growth. A new matched suite needs equal
-predecessor workloads and a fresh trim at its start. See the
-[external payload measurements](../reference/performance/add-locations-to-ways.md#external-packed-per-way-payloads-inconclusive-bygg-baseline-d64b3548)
-for the cells and verification results.
-
-To resurface: the code is in `notes/stashed-perf-031-external-altw-payload.patch`
-(made against `d64b3548`; it touches `altw/external/` coord_payloads, space,
-stage3 and stage4, plus the id_signs inventory count) and, on bygg only, in
-the git stash named "PERF-031 external ALTW payload experiment, inconclusive
-on planet". The saved bundle includes an older version of the chunked slot
-reader. The current reader was measured and kept separately.
-[Stage 3 measurements](../reference/performance/add-locations-to-ways.md#stage-3-slot-bucket-input-memory-bygg-2026-11-29-4f9b49cf).
 
 ## PERF-032 - External ALTW private extents and stage 2 scratch writeback
 

@@ -1074,6 +1074,12 @@ impl WayReframeScratch {
 /// copying raw varint bytes into `packed_lats` and `packed_lons` without
 /// zigzag-decoding or re-encoding.
 ///
+/// All de-interleaving and way rebuilding in Germany accounted for
+/// about 3% of wall at the observed core rate. Writing
+/// appendable fields into scratch would add 279 MB of field headers.
+/// The planet format trial had mixed streaming times and a higher scratch
+/// floor. See reference/performance/add-locations-to-ways.md.
+///
 /// The whole-pipeline missing-location count is computed once in
 /// `external_join_in`, after stage 2, from the total and resolved slot
 /// counts, and a strict run is refused there before this stage starts. Stage 3 has

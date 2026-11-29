@@ -27,6 +27,10 @@ use super::super::Result;
 /// sidecars and ID shards already exist and are reflected in free space. Add
 /// per-file allocation slack for every slot bucket and payload file. The
 /// final PBF is separate.
+///
+/// Storing complete way fields also charges per-way tags and lengths.
+/// That trial raised the planet precheck by 81 GiB. Keep this bound for
+/// the interleaved payload. See reference/performance/add-locations-to-ways.md.
 fn remaining_scratch_bytes(refs: u64, slot_buckets: usize, payload_files: usize) -> Result<u64> {
     let record_bytes = super::RESOLVED_ENTRY_SIZE as u64 + 11;
     refs.checked_mul(record_bytes)

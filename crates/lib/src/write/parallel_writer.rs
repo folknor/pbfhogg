@@ -47,10 +47,11 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 use crate::error::{Error, Result};
-use crate::tunables::{PER_WORKER_CAPACITY, POOL_SIZE};
+use crate::tunables::{PARALLEL_WRITEBACK_RANGE_BYTES, PER_WORKER_CAPACITY, POOL_SIZE};
 #[cfg(test)]
 use crate::write::pipeline::PipelineItem;
 use crate::write::pipeline::{Inbox, OutputSink, SeqTotal, deliver_in_order};
@@ -78,6 +79,21 @@ enum WriteOp {
         src_offset: u64,
         len: u64,
     },
+}
+
+impl WriteOp {
+    fn end(&self) -> u64 {
+        match self {
+            Self::Write { offset, bytes } => offset + bytes.len() as u64,
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            Self::WriteGroup { offset, chunks } => {
+                offset + chunks.iter().map(|chunk| chunk.len() as u64).sum::<u64>()
+            }
+            Self::CopyRange {
+                out_offset, len, ..
+            } => out_offset + len,
+        }
+    }
 }
 
 /// Writer-thread entry point. Opens the output file, writes the header
@@ -160,9 +176,20 @@ fn parallel_writer_thread_inner(
     // worker spawn fails the constructor instead of a later write.
     let failure = FirstFailure::new();
     let header_len = framed_header.len() as u64;
+    let progress = (cfg!(all(target_os = "linux", target_pointer_width = "64"))
+        && finish == super::Finish::Deferred)
+        .then(|| std::array::from_fn(|_| AtomicU64::new(header_len)));
     crate::threads::scope(cancel, |s| {
         run_pool(
-            s, &rx, &file, &failure, header_len, expected, init_tx, cancel,
+            s,
+            &rx,
+            &file,
+            &failure,
+            header_len,
+            expected,
+            init_tx,
+            cancel,
+            progress.as_ref(),
         );
     });
 
@@ -205,12 +232,14 @@ fn run_pool<'w, 'scope, 'env>(
     expected: &SeqTotal,
     init_tx: SyncSender<Result<()>>,
     cancel: &'scope crate::host::Recorder,
+    progress: Option<&'scope [AtomicU64; POOL_SIZE]>,
 ) {
     let mut worker_txs: Vec<SyncSender<WriteOp>> = Vec::with_capacity(POOL_SIZE);
     let mut worker_handles: Vec<Handle<'w, 'scope, 'env, ()>> = Vec::with_capacity(POOL_SIZE);
     for index in 0..POOL_SIZE {
         let (wtx, wrx) = sync_channel::<WriteOp>(PER_WORKER_CAPACITY);
-        match s.spawn(move || pool_worker(index, wrx, file, failure, cancel)) {
+        let completed = progress.map(|ends| &ends[index]);
+        match s.spawn(move || pool_worker(index, wrx, file, failure, cancel, completed)) {
             Ok(handle) => {
                 worker_txs.push(wtx);
                 worker_handles.push(handle);
@@ -224,6 +253,23 @@ fn run_pool<'w, 'scope, 'env>(
             }
         }
     }
+
+    let (writeback_tx, writeback_handle) = if progress.is_some() && !failure.stopped() {
+        // One pending range and one syscall in progress. A busy helper must
+        // never hold up the output dispatcher.
+        let (tx, rx) = sync_channel(1);
+        match s.spawn(move || writeback_worker(rx, file, failure, cancel)) {
+            Ok(handle) => (Some(tx), Some(handle)),
+            Err(e) => {
+                let error = Error::from(e).context("spawn parallel writer writeback helper");
+                init_tx.send(Err(error.clone())).ok();
+                failure.record(error);
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
 
     if !failure.stopped() {
         init_tx.send(Ok(())).ok();
@@ -240,6 +286,13 @@ fn run_pool<'w, 'scope, 'env>(
                     failure,
                     offset: header_len,
                     next_worker: 0,
+                    writeback: progress.zip(writeback_tx).map(|(ends, tx)| RangeWriteback {
+                        tx,
+                        ends,
+                        metrics: &cancel.metrics().writer,
+                        next_probe: PARALLEL_WRITEBACK_RANGE_BYTES,
+                        submitted: 0,
+                    }),
                 },
                 expected,
                 &cancel.metrics().writer,
@@ -250,6 +303,8 @@ fn run_pool<'w, 'scope, 'env>(
             Ok(Err(e)) => failure.record(e),
             Err(payload) => failure.record_panic("parallel writer dispatcher", payload),
         }
+    } else {
+        drop(writeback_tx);
     }
 
     // Close pool channels to signal end of input, then join EVERY worker.
@@ -266,6 +321,11 @@ fn run_pool<'w, 'scope, 'env>(
         if let Err(payload) = handle.join() {
             failure.record_panic("parallel writer pool worker", payload);
         }
+    }
+    if let Some(handle) = writeback_handle
+        && let Err(payload) = handle.join()
+    {
+        failure.record_panic("parallel writer writeback", payload);
     }
 }
 
@@ -288,6 +348,124 @@ struct PoolDispatch<'a> {
     /// Output offset of the next operation; starts after the header.
     offset: u64,
     next_worker: usize,
+    writeback: Option<RangeWriteback<'a>>,
+}
+
+/// Request writeback for a completed, contiguous part of a staged file.
+/// The progress of the slowest worker bounds this prefix, since each
+/// worker drains its own increasing offsets in order. Round-robin can
+/// leave a different worker behind at each checkpoint.
+struct RangeWriteback<'a> {
+    tx: SyncSender<u64>,
+    ends: &'a [AtomicU64],
+    metrics: &'a super::metrics::WriterMetrics,
+    next_probe: u64,
+    submitted: u64,
+}
+
+impl RangeWriteback<'_> {
+    fn ready(&self, dispatched: u64) -> bool {
+        dispatched >= self.next_probe
+            && self.ends.iter().all(|end| {
+                end.load(Ordering::Acquire) >= self.submitted + PARALLEL_WRITEBACK_RANGE_BYTES
+            })
+    }
+
+    /// Return false once the helper is gone. A full queue leaves this
+    /// range ready for another dispatch checkpoint.
+    fn advance(&mut self, dispatched: u64) -> bool {
+        if dispatched < self.next_probe {
+            return true;
+        }
+        let ready = self.ready(dispatched);
+        self.next_probe =
+            (dispatched / PARALLEL_WRITEBACK_RANGE_BYTES + 1) * PARALLEL_WRITEBACK_RANGE_BYTES;
+        if !ready {
+            return true;
+        }
+        match self.tx.try_send(self.submitted) {
+            Ok(()) => {
+                self.submitted += PARALLEL_WRITEBACK_RANGE_BYTES;
+                true
+            }
+            Err(TrySendError::Full(_)) => {
+                self.metrics
+                    .writeback_queue_full
+                    .fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+}
+
+fn writeback_worker(
+    rx: Receiver<u64>,
+    file: &File,
+    failure: &FirstFailure,
+    cancel: &crate::host::Recorder,
+) {
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let metrics = &cancel.metrics().writer;
+        while let Ok(start) = rx.recv() {
+            if failure.stopped() || cancel.is_cancelled() {
+                break;
+            }
+            let started = crate::counters::Stopwatch::start();
+            let result = start_range_writeback(file, start);
+            started.record_ns(&metrics.writeback_submit_ns);
+            metrics
+                .writeback_submit_calls
+                .fetch_add(1, Ordering::Relaxed);
+            match result {
+                Ok(()) => {
+                    metrics
+                        .writeback_submit_bytes
+                        .fetch_add(PARALLEL_WRITEBACK_RANGE_BYTES, Ordering::Relaxed);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM)
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => {
+                    failure.record(Error::from(e).context("start staged output writeback"));
+                    break;
+                }
+            }
+        }
+    }));
+    if let Err(payload) = result {
+        failure.record_panic("parallel writer writeback", payload);
+    }
+    drop(rx);
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn start_range_writeback(file: &File, start: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let start = i64::try_from(start).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    #[allow(clippy::cast_possible_wrap)]
+    let len = PARALLEL_WRITEBACK_RANGE_BYTES as i64;
+    // SAFETY: the borrowed file keeps its fd live. The range is in the
+    // completed prefix, with a positive fixed length. WRITE starts data
+    // writeback without requesting a wait or a metadata sync.
+    if unsafe { libc::sync_file_range(file.as_raw_fd(), start, len, libc::SYNC_FILE_RANGE_WRITE) }
+        == 0
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn start_range_writeback(_file: &File, _start: u64) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 impl PoolDispatch<'_> {
@@ -372,6 +550,11 @@ impl OutputSink for PoolDispatch<'_> {
                 "parallel writer stopped after a pool failure",
             ));
         }
+        if let Some(writeback) = &mut self.writeback
+            && !writeback.advance(self.offset)
+        {
+            self.writeback = None;
+        }
         Ok(())
     }
 }
@@ -387,11 +570,12 @@ fn pool_worker(
     file: &File,
     failure: &FirstFailure,
     cancel: &crate::host::Recorder,
+    completed: Option<&AtomicU64>,
 ) {
     #[cfg(pbfhogg_test_hooks)]
     let _live = cancel.faults().live_pool_worker();
     let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        worker_loop(index, &rx, file, failure, cancel);
+        worker_loop(index, &rx, file, failure, cancel, completed);
     }));
     if let Err(payload) = caught {
         failure.record_panic("parallel writer pool worker", payload);
@@ -409,6 +593,7 @@ fn worker_loop(
     file: &File,
     failure: &FirstFailure,
     cancel: &crate::host::Recorder,
+    completed: Option<&AtomicU64>,
 ) {
     #[cfg(not(pbfhogg_test_hooks))]
     let _ = index;
@@ -425,6 +610,7 @@ fn worker_loop(
         #[cfg(pbfhogg_test_hooks)]
         cancel.faults().on_pool_op(index);
 
+        let end = completed.map(|_| op.end());
         let t = crate::counters::Stopwatch::start();
         let result = match op {
             WriteOp::Write { offset, bytes } => {
@@ -461,6 +647,9 @@ fn worker_loop(
         if let Err(e) = result {
             failure.record(e);
             return;
+        }
+        if let Some((completed, end)) = completed.zip(end) {
+            completed.store(end, Ordering::Release);
         }
     }
 }
@@ -509,6 +698,35 @@ mod tests {
     use crate::write::pipeline::OutputChunk;
     use std::io::Read;
 
+    #[test]
+    fn writeback_waits_for_the_slowest_workers_complete_range() {
+        let span = PARALLEL_WRITEBACK_RANGE_BYTES;
+        let ends = [AtomicU64::new(3 * span), AtomicU64::new(span - 1)];
+        let metrics = crate::write::metrics::WriterMetrics::new();
+        let (tx, rx) = sync_channel(1);
+        let mut writeback = RangeWriteback {
+            tx,
+            ends: &ends,
+            metrics: &metrics,
+            next_probe: span,
+            submitted: 0,
+        };
+        assert!(!writeback.ready(3 * span));
+        ends[1].store(span, Ordering::Release);
+        assert!(!writeback.ready(span - 1));
+        assert!(writeback.ready(3 * span));
+        assert!(writeback.advance(3 * span));
+        assert_eq!(rx.try_recv().ok(), Some(0));
+        assert!(!writeback.ready(3 * span));
+        ends[1].store(3 * span, Ordering::Release);
+        assert!(writeback.advance(4 * span));
+        assert!(writeback.advance(5 * span));
+        assert_eq!(metrics.writeback_queue_full.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.try_recv().ok(), Some(span));
+        assert!(writeback.advance(6 * span));
+        assert_eq!(rx.try_recv().ok(), Some(2 * span));
+    }
+
     /// The pool's ordered-delivery loop over `worker_txs`, as `run_pool` runs
     /// it, with the header taking no space.
     fn dispatch_loop(
@@ -524,6 +742,7 @@ mod tests {
                 failure,
                 offset: 0,
                 next_worker: 0,
+                writeback: None,
             },
             expected,
             &crate::write::metrics::WriterMetrics::new(),

@@ -445,6 +445,10 @@ pub(crate) const POOL_SIZE: usize = 16;
 /// the dispatcher one blocked on a full queue.
 pub(crate) const PER_WORKER_CAPACITY: usize = 8;
 
+/// Staged parallel output requests writeback in complete, page-aligned
+/// ranges. One request per dispatch checkpoint keeps submission coarse.
+pub(crate) const PARALLEL_WRITEBACK_RANGE_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Capacity of the ordered channel between producers and the writer thread.
 ///
 /// # Why this equals [`PIPELINE_DISPATCH_PERMITS`]

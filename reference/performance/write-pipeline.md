@@ -210,6 +210,118 @@ The sampled device writes moved from the tail of the merge to
 parallel writer trial was removed. Reducing the overall tail would
 require overlapping more of the writes with work earlier in the run.
 
+## Staged parallel writeback during streaming (bygg, 2026-11-29, against `0111fd6f`)
+
+Indexed Germany daily apply (OSC 4705) writes 4,816,422,673 bytes. Same
+ext4 mount as the close trace, with delayed allocation. Both trials keep
+each worker's last completed offset. The smallest of those offsets
+bounds the contiguous prefix because each worker consumes increasing
+offsets in order. At each 128 MiB dispatch checkpoint, a completed
+128 MiB range is eligible for Linux `sync_file_range(WRITE)`. The range
+call requests data writeback. Both final publication syncs still run.
+
+```sh
+brokkr bench --dry-run apply-diff --dataset germany --variant indexed --osc 4705
+brokkr bench --iterations 1 --commit HEAD apply-diff --dataset germany --variant indexed --osc 4705
+brokkr bench --iterations 1 apply-diff --dataset germany --variant indexed --osc 4705
+```
+
+The first two interleaved pairs submitted writeback from the dispatcher,
+outside the timed handoff. Measurements below separate that submission
+time from the handoff and sum writer flush and publish syncs for the
+tail. Writer flush includes the pool join and the descriptor close.
+
+| Pair / arm | Run | Child wall | Streaming | Handoff | Writeback calls / time | Flush + publish syncs |
+|---|---|---:|---:|---:|---:|---:|
+| 1 A | `f259c667` | 3.375 s | 2.644 s | 135 ms | 0 | 505 ms |
+| 1 B | `e9ff625b` | 2.941 s | 2.679 s | 526 ms | 34 / 827 ms | 44 ms |
+| 2 A | `51530a72` | 3.065 s | 2.289 s | 533 ms | 0 | 554 ms |
+| 2 B | `38ca18a0` | 2.995 s | 2.704 s | 433 ms | 34 / 814 ms | 68 ms |
+
+The dispatcher submitted 4,563,402,752 bytes in both B cells. The tail
+shrank in both pairs, and the second streaming span grew by 415 ms.
+Whole-command savings were 12.9% and 2.3%. Reject synchronous dispatcher
+submission at this range size. The calls occupied the dispatcher for
+over 0.8 s, enough to lose most of the second tail reduction.
+
+### Scoped writeback helper
+
+The next two pairs used the same commands. The helper submits requests
+from a one-slot queue. The dispatcher skips the checkpoint if the queue
+is full and can retry the same range later. The helper and pool workers
+join before the writer returns.
+
+| Pair / arm | Run | Child wall | Streaming | Handoff | Writeback calls / time | Flush + publish syncs |
+|---|---|---:|---:|---:|---:|---:|
+| 1 A | `06e92012` | 3.042 s | 2.334 s | 603 ms | 0 | 488 ms |
+| 1 B | `278cb0ab` | 2.646 s | 2.339 s | 625 ms | 33 / 767 ms | 88 ms |
+| 2 A | `be5535bc` | 3.023 s | 2.264 s | 552 ms | 0 | 535 ms |
+| 2 B | `3dbcc078` | 2.632 s | 2.346 s | 682 ms | 34 / 790 ms | 65 ms |
+
+The helper passed 4.43 GB and 4.56 GB of completed ranges to the
+kernel. The nonblocking dispatcher found the queue full once in the
+first cell and zero times in the second. Streaming took 5 ms and 82 ms
+longer, while total wall fell 13.0% in both pairs. All four runs wrote
+4,816,422,673 bytes and made two publication syncs.
+
+Host samples from `brokkr sidecar RUN` show device write deltas summed
+over sampled segments within `MERGE_STREAMING` and from its end
+through `PUBLISH_END`. The deltas omit gaps across segment boundaries.
+Dirty peaks are host-wide observations. Short candidate tails
+provided at most one reading per segment, leaving their device deltas
+unavailable.
+
+| Run | Streaming writes | Streaming peak dirty | Tail writes | Tail peak dirty |
+|---|---:|---:|---:|---:|
+| `06e92012` | 1.70 GiB | 2.71 GiB | 2.04 GiB | 2.21 GiB |
+| `278cb0ab` | 3.89 GiB | 410 MiB | unavailable | 230 MiB |
+| `be5535bc` | 1.74 GiB | 2.74 GiB | 2.51 GiB | 2.61 GiB |
+| `3dbcc078` | 4.00 GiB | 300 MiB | unavailable | 135 MiB |
+
+The dispatcher trial likewise brought streaming device writes from
+1.59-1.77 GiB to 4.05-4.13 GiB and peak dirty from 2.75-2.79 GiB to
+255-275 MiB. Submitting those writes off the dispatcher makes the
+overlap a repeatable wall win.
+
+One matched control covered the other command that defaults to the
+parallel writer. Sparse ALTW on indexed Germany with untagged nodes
+kept wrote 7,507,933,640 bytes in both arms.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset germany --variant indexed --index-type sparse --keep-untagged-nodes yes
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type sparse --keep-untagged-nodes yes
+```
+
+| Arm | Run | Child wall | Pass 2 | Handoff | Writeback calls / time | Flush + publish syncs |
+|---|---|---:|---:|---:|---:|---:|
+| A | `9dea613e` | 6.976 s | 5.869 s | 352 ms | 0 | 429 ms |
+| B | `bcc4a8a7` | 6.460 s | 5.331 s | 329 ms | 54 / 1,562 ms | 106 ms |
+
+Keep the scoped helper for staged parallel output on 64-bit Linux.
+The publication descriptor still checks the file before install and
+the existing directory sync follows install. The single buffered writer
+needs its own streaming-writeback trial.
+
+`brokkr check` passed all seven sweeps, including queue saturation,
+incomplete-stream and spawn-refusal cases. The helper propagates a
+refused spawn through the writer pool's first-failure path. The final
+Denmark apply output matched HEAD byte for byte with SHA-256
+`a1ceab1fb944dc4f8a549ec929e3ec25e927ab16c96ee621b43cea49a27632f4`.
+The Denmark apply verifier passed (`1795941035-78-bba0925349037f15`).
+Both Denmark ALTW engines matched osmium inline positions and each
+other's full element records (`1795941055-78-d6d3f5da45fb3560`).
+
+```sh
+mkdir -p data/bench-tmp/writeback-088
+writeback_base=data/denmark-20260220-seq4704-with-indexdata.osm.pbf
+writeback_osc=data/denmark-20260221-seq4705.osc.gz
+brokkr run --features linux-direct-io,linux-io-uring pbfhogg -- apply-changes "$writeback_base" "$writeback_osc" -o data/bench-tmp/writeback-088/helper.osm.pbf
+brokkr run --commit HEAD --features linux-direct-io,linux-io-uring pbfhogg -- apply-changes "$writeback_base" "$writeback_osc" -o data/bench-tmp/writeback-088/head.osm.pbf
+cmp data/bench-tmp/writeback-088/head.osm.pbf data/bench-tmp/writeback-088/helper.osm.pbf
+brokkr run pbfhogg-verify -- apply-changes --dataset denmark --variant indexed --osc-seq 4705 --pbfhogg "$PWD/target/release/pbfhogg"
+brokkr run pbfhogg-verify -- add-locations-to-ways --dataset denmark --variant indexed --mode all --pbfhogg "$PWD/target/release/pbfhogg"
+```
+
 ### Tag-key set as a bitset (bygg, 2026-11-26, against `c3621ccb`)
 
 `BlockBuilder` tracks the tag keys behind each block's tagdata in a

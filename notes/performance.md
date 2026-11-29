@@ -1272,7 +1272,7 @@ delete bodies. The Denmark PBF subset trial is saved in
 
 Kind: medium.
 
-## PERF-088 - Staged buffered output has a writeback tail on ext4
+## PERF-088 - Single buffered writer still has a writeback tail on ext4
 
 Reported by: the daily apply range timing follow-up.
 
@@ -1284,11 +1284,14 @@ It moved about 0.5 s from writer flush to the existing publication sync
 and saved 0.6% and 1.4% wall on daily Germany apply.
 [Syscalls, filesystem probe and matched cells](../reference/performance/write-pipeline.md#ext4-delayed-allocation-at-writer-close-bygg-2026-11-29-1c39f5c9).
 
-The open question is whether bounded writeback during streaming can
-overlap more of that device work with rewrite or frame production without
-increasing submission stalls. Price the writer close and publication
-together, with device writes and dirty-page residency by phase. Keep
-the writer's completion checks, the reservation descriptor's pre-install
-`fsync`, the rename and the changed-directory syncs.
+The staged parallel writer now submits completed ranges through a
+bounded helper. It cut daily Germany apply wall 13.0% in both pairs on
+bygg against `0111fd6f`. Direct submissions from the dispatcher consumed
+over 0.8 s there and left the second wall gain within noise.
+[Streaming writeback measurements](../reference/performance/write-pipeline.md#staged-parallel-writeback-during-streaming-bygg-2026-11-29-against-0111fd6f).
 
-Kind: writeback overlap, with a measured tail on these buffered workloads.
+The single buffered writer remains open. Start with indexed Germany
+`copy-pbf`, whose buffered close spent 642 ms on bygg at `1c39f5c9`.
+Price a completed byte prefix after buffer drains and raw splices.
+Keep the same publication sync and compare the combined close and sync
+with streaming stalls and sampled dirty bytes.

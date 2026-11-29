@@ -92,6 +92,14 @@ crate::counters::counter_set! {
         /// failed operations too. Thread-time: up to the pool size times wall.
         /// Zero on every other backend, which has no pool.
         pub pool_write_ns => "writer_pool_write_ns",
+        /// Time spent requesting writeback on staged parallel outputs.
+        /// The helper overlaps the dispatcher's handoffs. Bytes count
+        /// ranges accepted by the kernel.
+        pub writeback_submit_ns => "writer_writeback_submit_ns",
+        pub writeback_submit_calls => "writer_writeback_submit_calls",
+        pub writeback_submit_bytes => "writer_writeback_submit_bytes",
+        /// Dispatch checkpoints that found the writeback queue full.
+        pub writeback_queue_full => "writer_writeback_queue_full",
         pub flush_ns => "writer_flush_ns",
         pub bytes_framed => "writer_bytes_framed",
         /// Bytes covered by successful handoff operations, header frame

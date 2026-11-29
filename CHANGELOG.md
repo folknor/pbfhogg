@@ -663,6 +663,12 @@
 
 ### Changed
 
+- **Daily `apply-changes` overlaps output writeback with rewriting.**
+  The staged parallel writer starts completed output ranges on a
+  separate thread on 64-bit Linux. Indexed Germany daily apply took
+  about 13% less time on bygg against `0111fd6f`.
+  [Measurements](reference/performance/write-pipeline.md#staged-parallel-writeback-during-streaming-bygg-2026-11-29-against-0111fd6f).
+
 - **External `add-locations-to-ways` keeps more workers under low file
   descriptor limits.** Workers reuse a bounded set of open shard
   descriptors. On bygg, indexed Denmark took about 12% less time with a

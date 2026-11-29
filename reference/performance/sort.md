@@ -273,10 +273,85 @@ No cell showed a `SORT_RANGE_PREPARE` or `SORT_RANGE_MERGE` span. No tested
 component crossed the threshold, so the parallel path was unmeasurable on
 bygg. The change was not landed.
 
-To resurface, first create a bench input whose disorder forms a large overlap
-component, for example by shuffling elements across the whole file. No such
-bench input exists yet. Confirm that the patched arm emits both range spans
-before comparing walls.
+The later Denmark wide-overlap fixture below crosses the range threshold.
+The earlier cells only describe workloads that stayed on the serial sweep.
+
+### Wide node overlap on Denmark (bygg, 2026-11-29, against `5a554654`)
+
+The fixture adds 11,623 traffic-signal node occurrences to the indexed
+Denmark base. Repacking those nodes into two sparse frames makes their ID
+ranges bridge short base ranges across the country. The source data stays
+at one Denmark extract plus those 11,623 occurrences.
+
+```sh
+base=data/denmark-20260220-seq4704-with-indexdata.osm.pbf
+work=data/bench-tmp/perf-015
+mkdir -p "$work"
+brokkr run pbfhogg -- tags-filter "$base" 'n/highway=traffic_signals' \
+  --omit-referenced -o "$work/selected.osm.pbf"
+brokkr run pbfhogg -- repack "$work/selected.osm.pbf" --elements-per-blob 8000 \
+  -o "$work/wide-node-frames.osm.pbf"
+brokkr run pbfhogg -- cat "$base" "$work/wide-node-frames.osm.pbf" \
+  -o "$work/sort-wide-overlap.osm.pbf"
+brokkr run pbfhogg -- check --index "$work/sort-wide-overlap.osm.pbf"
+brokkr run --with pbfhogg pbfhogg-datasets -- promote denmark \
+  "$work/sort-wide-overlap.osm.pbf" --producer cat --as-snapshot sort-wide-overlap
+osmium sort --strategy multipass "$work/sort-wide-overlap.osm.pbf" \
+  -o data/denmark-sort-wide-overlap-osmium-sorted.osm.pbf
+```
+
+`check --index` verified all 7,398 blob claims. In sorted indexdata range
+order, the two new node intervals (115,733 through 9,989,436,023 and
+9,989,436,024 through 13,564,906,982) connect one component of 6,560 blobs
+and 52,475,623 records. The other 838 blobs pass through. The input
+omits `Sort.Type_then_ID`, so both arms scan bodies in pass 1.
+
+Osmium's canonical sort has 52,501,276 nodes, 6,616,526 ways and 46,103
+relations in order. The serial pbfhogg output matched its complete OPL
+stream by SHA-256
+(`e01f529146954ce38a02c40ff8c2f00ac4e7e5f9c295477adb346f5a4d332d9a`).
+The independently sorted PBF is kept as the oracle. This comparison
+includes repeated IDs. The standard sort verifier requires unique IDs.
+
+```sh
+brokkr bench --dry-run sort-pbf --dataset denmark --snapshot sort-wide-overlap --variant indexed
+brokkr bench --iterations 1 --commit HEAD sort-pbf \
+  --dataset denmark --snapshot sort-wide-overlap --variant indexed
+```
+
+Both B cells used the ported working tree without `--commit HEAD` and
+emitted both required spans. Rows are in run order.
+
+| Arm | Child wall (s) | Pass 1 (s) | Range prepare / merge (s) | Peak anon (MiB) | Run |
+|---|---:|---:|---:|---:|---|
+| Serial | 10.302 | 0.113 | - | 44.5 | `1b2c14d2124b4aafb4eb43a822d20c9a` |
+| Ranges | 1.324 | 0.101 | 0.427 / 0.539 | 180.0 | `f81f59d9a66a48fab11aa4bedc521ccf` |
+| Serial | 10.277 | 0.103 | - | 44.2 | `8036893f48714a79964032fe5d13f177` |
+| Ranges | 1.327 | 0.103 | 0.425 / 0.540 | 181.7 | `95c43cf5e4d942f4bb58d68e56c392a8` |
+
+The range path reduced wall by about 87% in both pairs. The serial
+write loop took 10.0 s at one busy core. The range preparation averaged
+23.6 cores and the merge averaged 22.1-22.2 cores. Both ranged cells
+spilled 2,090,116,081 bytes, mapped that spill during the merge, and
+emitted 319 ranges. Peak sampled RSS was about 2.0 GiB including mapped
+pages. The direct spill-size counter measures allocated work more
+consistently than device write samples on this page-cache-resident input.
+
+Keep the sort-only range path. The working set is one component's
+spill, bounded queues of prepared frames and range output, and
+file-backed pages. The 16-byte per-record key index, encoded record
+bodies and per-frame strings determine the spill size. The ordinary
+sweep still handles smaller components and the compatibility fallback.
+The ranged file was 491,606,381 bytes against 491,326,902 bytes in the
+serial arm, with extra block boundaries at the range cuts.
+
+The ranged output matched the serial and osmium OPL SHA-256 above.
+For this check, `brokkr run --features linux-direct-io,linux-io-uring pbfhogg -- sort`
+sorted the promoted fixture to a temporary file before `osmium cat -f opl`
+decoded it. `brokkr check` passed the range tests for metadata, signed IDs,
+history ties, inline locations, exact index claims and legacy refusal order.
+`brokkr run --with pbfhogg pbfhogg-verify -- sort --dataset denmark --snapshot unsorted --variant indexed`
+passed the standard unique-ID comparison in run `1795932914-175-204e2803f79b5cce`.
 
 ### Sort
 

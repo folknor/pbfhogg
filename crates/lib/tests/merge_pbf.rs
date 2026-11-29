@@ -1385,6 +1385,71 @@ fn sparse_tails_are_demoted_within_the_pinned_budget() {
     );
 }
 
+/// A believed sorted claim does not excuse a descent in an overlap run.
+/// Exercise both production routes. Dropping a staged writer is valid
+/// refusal cleanup; the unit-test drop assertion would mask the error.
+#[test]
+fn a_believed_blob_internally_out_of_order_is_still_refused() {
+    use pbfhogg::block_builder::{BlockBuilder, DEFAULT_ELEMENT_CAP, HeaderBuilder};
+    use pbfhogg::writer::{Compression, PbfWriter};
+
+    // 128 full blobs share one range and exceed the one-million-record
+    // threshold. Build the repeated payload once to keep the fixture cheap.
+    for (overlapping_blobs, expected_fallbacks) in [(1, 0), (128, 1)] {
+        let dir = crate::common::test_scratch();
+        let input = dir.path().join("false-order.pbf");
+        let output = dir.path().join("failed.pbf");
+        let file = std::fs::File::create(&input).expect("create fixture");
+        let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::None);
+        writer
+            .write_header(&HeaderBuilder::new().sorted().build().expect("header"))
+            .expect("write header");
+        let mut builder = BlockBuilder::new();
+        for id in [3, 1] {
+            builder.add_node(id, 2, 3, [], None);
+        }
+        writer
+            .write_primitive_block(builder.take().expect("encode").expect("descending nodes"))
+            .expect("write descending nodes");
+        let cap = i64::try_from(DEFAULT_ELEMENT_CAP.get()).expect("small cap");
+        for id in 2..2 + cap {
+            builder.add_node(id, 2, 3, [], None);
+        }
+        let block = builder.take().expect("encode").expect("overlapping nodes");
+        for _ in 0..overlapping_blobs {
+            writer.write_primitive_block(block).expect("write nodes");
+        }
+        writer.flush().expect("flush fixture");
+        drop(writer);
+
+        let (host, counters) = recording_host(4);
+        let Err(error) = pbfhogg::commands::sort::sort(
+            input.as_path(),
+            crate::common::out(&output),
+            &uncompressed_opts(),
+            &pbfhogg::HeaderOverrides::default(),
+            &host,
+        ) else {
+            panic!("sort accepted a descending blob");
+        };
+        assert!(
+            matches!(error.kind(), pbfhogg::ErrorKind::Unsorted { .. }),
+            "{}",
+            error.report(),
+        );
+        assert!(!output.exists(), "a refused sort published output");
+        assert_eq!(counters.get("sort_overlap_runs"), 1);
+        let fallbacks = counters
+            .0
+            .lock()
+            .expect("sink")
+            .iter()
+            .filter(|(name, _)| name == "sort_range_legacy_fallback")
+            .count();
+        assert_eq!(fallbacks, expected_fallbacks, "wrong route for fixture");
+    }
+}
+
 /// An internally unsorted blob is merged through views sorted by ID, one
 /// `Element` per element, which outweigh the decoded block itself; the run's
 /// charge counts them.

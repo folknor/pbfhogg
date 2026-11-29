@@ -663,6 +663,12 @@
 
 ### Changed
 
+- **Sort parallelizes large overlap components.** A connected component
+  of at least one million records can spill to scratch and merge disjoint
+  key ranges on parallel workers. The wide-overlap Denmark sort took
+  about 1.3 s instead of 10.3 s and used 2.09 GB of scratch.
+  [Denmark measurements on bygg against `5a554654`](reference/performance/sort.md#wide-node-overlap-on-denmark-bygg-2026-11-29-against-5a554654).
+
 - **Polygon extracts with dependency completion classify dense nodes in
   columns.** On sorted indexed Denmark, complete-ways took 12-15% less wall
   time for the Copenhagen municipal boundary. The shared multi-extract

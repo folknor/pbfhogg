@@ -20,9 +20,9 @@
 //! Overlap runs are swept on worker threads, which frame their own blocks
 //! and stream them to the write loop in run order, through a bounded channel
 //! per run and an admission window over the runs (see [`write_plan`] for the
-//! memory bound and the shutdown protocol). A run is one serial sweep however
-//! large, so a single giant overlap component streams rather than being held
-//! whole.
+//! memory bound and the shutdown protocol). Large sort components first
+//! spill decoded records into indexed runs, then merge their ID ranges on
+//! independent workers. The output uses the same ordered drain.
 //!
 //! The commands differ only in their [`IndexPolicy`] and in whether the sweep
 //! drops exact duplicates; their markers, counters and diagnostic keys stay
@@ -39,6 +39,7 @@ use crate::blob_meta::{
 };
 use crate::error::{Error, Result};
 use crate::file_writer::FileWriter;
+use crate::ordered_pool::StreamConsumer;
 use crate::read::header_walker::{BlobHeaderMeta, HeaderWalker, Positional};
 use crate::read::input::{InputFile, PinnedInput};
 use crate::tunables::{
@@ -1608,6 +1609,32 @@ pub(crate) fn write_plan(
     compression: crate::writer::Compression,
     host: &crate::host::Entered<'_>,
 ) -> Result<WriteCounts> {
+    write_plan_inner(plan, sources, writer, dedupe, compression, None, host)
+}
+
+pub(super) use sweep::ranges::Config as SortRanges;
+
+#[hotpath::measure]
+pub(super) fn write_sort_plan(
+    plan: &Plan,
+    sources: &Sources,
+    writer: &mut PbfWriter<FileWriter>,
+    compression: crate::writer::Compression,
+    ranges: Option<SortRanges<'_>>,
+    host: &crate::host::Entered<'_>,
+) -> Result<WriteCounts> {
+    write_plan_inner(plan, sources, writer, false, compression, ranges, host)
+}
+
+fn write_plan_inner(
+    plan: &Plan,
+    sources: &Sources,
+    writer: &mut PbfWriter<FileWriter>,
+    dedupe: bool,
+    compression: crate::writer::Compression,
+    ranges: Option<SortRanges<'_>>,
+    host: &crate::host::Entered<'_>,
+) -> Result<WriteCounts> {
     // The writer's invocation, whose framing counters the sweeps record into
     // now that they frame their own blocks.
     let writer_invocation = writer.cancel_token().permit();
@@ -1625,6 +1652,7 @@ pub(crate) fn write_plan(
         copy: CopyRun::default(),
         frame_buf: FrameBuf::default(),
         cursor: 0,
+        run_offset: 0,
         resources: RunResources::default(),
     };
     if !plan.runs.is_empty() {
@@ -1634,39 +1662,55 @@ pub(crate) fn write_plan(
             crate::tunables::DECODE_WORKERS_RESERVED,
             crate::tunables::DECODE_WORKERS_MIN,
             crate::tunables::DECODE_WORKERS_FALLBACK,
-        )
-        .clamp(1, plan.runs.len());
-        let window = std::num::NonZeroUsize::new(
-            workers.saturating_mul(crate::tunables::OVERLAP_RUN_WINDOW_PER_WORKER),
-        )
-        .unwrap_or(std::num::NonZeroUsize::MIN);
-        crate::ordered_pool::run_ordered_streams(
-            plan.runs.len(),
-            workers,
-            crate::ordered_pool::StreamConfig {
-                window,
-                depth: crate::tunables::OVERLAP_RUN_CHANNEL_DEPTH,
-                start_workers_after_first: false,
-                cancel: &host.invocation,
-            },
-            |_| FrameBuf::default(),
-            |frame_buf: &mut FrameBuf, k, emitter| {
-                let run = &plan.runs[k];
-                sweep::Sweep {
-                    entries: &plan.entries[run.start..run.end],
-                    frames: &plan.frames,
-                    sources,
-                    kind: run.kind,
-                    dedupe,
-                    keep_locations: plan.keep_locations,
-                    cancel: &host.invocation,
-                    emitter,
-                    compression: &compression,
-                    metrics,
+        );
+        let mut start = 0;
+        if let Some(config) = ranges {
+            for (k, run) in plan.runs.iter().enumerate() {
+                let count = plan.entries[run.start..run.end]
+                    .iter()
+                    .fold(0u64, |sum, entry| sum.saturating_add(entry.index.count));
+                if count < config.min_records {
+                    continue;
                 }
-                .run(frame_buf)
-            },
-            &mut out,
+                out.sweep_runs(
+                    start..k,
+                    workers,
+                    dedupe,
+                    &compression,
+                    &host.invocation,
+                    metrics,
+                )?;
+                out.run_offset = k;
+                out.before_task(0)?;
+                match sweep::ranges::write(
+                    &mut out,
+                    run,
+                    config,
+                    &compression,
+                    metrics,
+                    workers,
+                    host,
+                )? {
+                    Some(emitted) => out.finish_task(0, emitted)?,
+                    None => out.sweep_runs(
+                        k..k + 1,
+                        workers,
+                        dedupe,
+                        &compression,
+                        &host.invocation,
+                        metrics,
+                    )?,
+                }
+                start = k + 1;
+            }
+        }
+        out.sweep_runs(
+            start..plan.runs.len(),
+            workers,
+            dedupe,
+            &compression,
+            &host.invocation,
+            metrics,
         )?;
         out.resources.emit(&host.invocation);
     }
@@ -1697,11 +1741,60 @@ struct PlanWriter<'a> {
     frame_buf: FrameBuf,
     /// The next plan entry to write.
     cursor: usize,
+    /// Run index of the current pool's first task.
+    run_offset: usize,
     /// The runs' resource figures, folded as each run finishes.
     resources: RunResources,
 }
 
 impl PlanWriter<'_> {
+    fn sweep_runs(
+        &mut self,
+        runs: std::ops::Range<usize>,
+        workers: usize,
+        dedupe: bool,
+        compression: &crate::writer::Compression,
+        cancel: &crate::host::Recorder,
+        metrics: &crate::write::metrics::WriterMetrics,
+    ) -> Result<()> {
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let plan = self.plan;
+        let sources = self.sources;
+        let workers = workers.clamp(1, runs.len());
+        self.run_offset = runs.start;
+        let batch = &plan.runs[runs];
+        crate::ordered_pool::run_ordered_streams(
+            batch.len(),
+            workers,
+            crate::ordered_pool::StreamConfig {
+                window: run_window(workers),
+                depth: crate::tunables::OVERLAP_RUN_CHANNEL_DEPTH,
+                start_workers_after_first: false,
+                cancel,
+            },
+            |_| FrameBuf::default(),
+            |frame_buf: &mut FrameBuf, k, emitter| {
+                let run = &batch[k];
+                sweep::Sweep {
+                    entries: &plan.entries[run.start..run.end],
+                    frames: &plan.frames,
+                    sources,
+                    kind: run.kind,
+                    dedupe,
+                    keep_locations: plan.keep_locations,
+                    cancel,
+                    emitter,
+                    compression,
+                    metrics,
+                }
+                .run(frame_buf)
+            },
+            self,
+        )
+    }
+
     /// Write the passthrough entries from the cursor up to `end`. Every one
     /// must be a copy: a rewrite entry the runs do not start at is a plan
     /// defect.
@@ -1740,9 +1833,9 @@ impl PlanWriter<'_> {
     }
 }
 
-impl crate::ordered_pool::StreamConsumer<sweep::Chunk, RunCounts> for PlanWriter<'_> {
+impl StreamConsumer<sweep::Chunk, RunCounts> for PlanWriter<'_> {
     fn before_task(&mut self, k: usize) -> Result<()> {
-        let start = self.plan.runs[k].start;
+        let start = self.plan.runs[self.run_offset + k].start;
         self.passthrough_until(start)?;
         if self.cursor != start {
             return Err(Error::internal("rewrite entry outside its planned run"));
@@ -1755,7 +1848,7 @@ impl crate::ordered_pool::StreamConsumer<sweep::Chunk, RunCounts> for PlanWriter
     }
 
     fn finish_task(&mut self, k: usize, emitted: RunCounts) -> Result<()> {
-        let run = &self.plan.runs[k];
+        let run = &self.plan.runs[self.run_offset + k];
         match run.kind {
             ElementKind::Node => self.counts.nodes += emitted.elements,
             ElementKind::Way => self.counts.ways += emitted.elements,
@@ -1766,6 +1859,13 @@ impl crate::ordered_pool::StreamConsumer<sweep::Chunk, RunCounts> for PlanWriter
         self.cursor = run.end;
         Ok(())
     }
+}
+
+fn run_window(workers: usize) -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(
+        workers.saturating_mul(crate::tunables::OVERLAP_RUN_WINDOW_PER_WORKER),
+    )
+    .unwrap_or(std::num::NonZeroUsize::MIN)
 }
 
 /// The in-flight `copy_file_range` stretch: (source, start, end).

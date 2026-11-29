@@ -493,12 +493,12 @@ translation until tags, metadata users and relation roles can carry source
 SIDs to the builder. Scope each translation to the source dictionary and
 current output dictionary. [Repack grow string costs](../reference/performance/repack-degrade.md#repack-grow-string-costs-bygg-2026-11-28-c9ff3a2d).
 
-## PERF-015 - Sort and blob merge serialize each overlap component on one worker
+## PERF-015 - Reuse sort's first-pass decode and parallelize blob-merge dedupe
 
 Reported by: sort, merge, encoding, copy.
 
 Mechanism: the planner groups intersecting blob ranges into connected
-components and `write_plan` gives each to one `Sweep::run`, which reads,
+components and dedupe gives each to one `Sweep::run`, which reads,
 decompresses, keeps the cursor heap, resolves duplicates, encodes and
 compresses on its worker. Parallelism is only between components. Scrambled
 input or two files with different blob boundaries chain into one component
@@ -510,12 +510,11 @@ mixed-kind frames can be decoded per kind. A single internally ordered blob
 with two far apart IDs connects a long section and forces all of it through
 decode and re-encode.
 
-Redesign (sort): one adaptive engine - trusted ordered extents stay compressed;
-small disorder is repaired in bounded memory; large disorder forms bounded
-sorted runs (compact arenas and columns, small key-and-offset records, spill
-when the budget fills) merged in parallel over disjoint key ranges with bounded
-fan-in and skew splitting; the pass-1 scan produces the run representation;
-the merge frontier supports whole-blob transfer when a blob's full range
+Sort now prepares and spills large rewrite components, then merges their
+disjoint key ranges in parallel. Pass 1 still scans and discards the payload
+decode when it has to establish order. The remaining sort work is to produce
+the run representation during that scan. The merge frontier should support
+whole-blob transfer when a blob's full range
 precedes every competing head and unopened range, so only blobs with actual
 insertion points are rebuilt, and the sweep emits source extents as well as
 framed chunks. Redesign (merge): range-partitioned executor - decode
@@ -541,28 +540,11 @@ retain every occurrence independently of merge deduplication.
 
 Kind: high-conviction full rewrite.
 
-Status: the sort half is stashed against `5a8af88b`. Large overlap components
-above `SORT_RANGE_MIN_RECORDS` (1 million records in the patch tested on bygg)
-decode once, spill packed records and merge disjoint key ranges in parallel.
-On bygg, the Denmark `unsorted` A/B cells on `5a8af88b` and the patched B cells
-for Denmark `unsorted-intra` and planet `history2` raw with `--force-sort`
-emitted neither range span. No component crossed the threshold. The walls
-and run IDs are in [sort performance](../reference/performance/sort.md#parallel-key-ranges-for-large-sort-overlap-components-stashed).
-None of those workloads exercised the prototype. Before timing a new
-fixture, verify its canonical output independently. The historical planet
-`8k` repack had seven relation-order violations and its current order is
-unverified. See the [command defect ledger](bugs-commands.md#cmd-091---the-planet-8k-snapshot-had-relations-out-of-id-order-after-repack).
-The blob-merge redesign remains open.
-
-To resurface, create a bench input whose disorder forms a large overlap
-component, such as an element-level shuffle across the whole file. No such
-bench input exists yet. Apply
-[notes/stashed-perf-015-sort-parallel-key-ranges.patch](stashed-perf-015-sort-parallel-key-ranges.patch)
-against `5a8af88b` and confirm both `SORT_RANGE_PREPARE` and `SORT_RANGE_MERGE`
-spans before comparing walls. The patch carries `blob_merge.rs`, `sweep.rs`,
-`sweep/ranges.rs` and `sweep/ranges/`, `sort/mod.rs`, `tests/merge_pbf.rs`,
-and the `SORT_RANGE_MIN_RECORDS`, `SORT_RANGE_TARGET_RECORDS` and
-`SORT_RANGE_TARGET_BYTES` tunables.
+The Denmark `sort-wide-overlap` snapshot activates both range spans and has
+an independent canonical oracle. Use it for further sort work. The
+historical planet `8k` repack order remains unverified. [Denmark sort
+measurements](../reference/performance/sort.md#wide-node-overlap-on-denmark-bygg-2026-11-29-against-5a554654),
+[command defect ledger](bugs-commands.md#cmd-091---the-planet-8k-snapshot-had-relations-out-of-id-order-after-repack).
 
 ## PERF-019 - Node-frame reuse for remaining extract plans
 

@@ -142,6 +142,7 @@ use crate::write::metrics::WriterMetrics;
 use crate::writer::{Compression, frame_blob_pipelined_pieces};
 use crate::{Element, ElementKind, PrimitiveBlock};
 
+pub(super) mod ranges;
 mod raw_copy;
 
 /// One run's chunk of framed output, written in order: whole frames, or the
@@ -485,7 +486,30 @@ struct Output<'s> {
     staged_high_water: usize,
 }
 
-impl Output<'_> {
+impl<'s> Output<'s> {
+    fn new(keep_locations: bool, compression: &'s Compression, metrics: &'s WriterMetrics) -> Self {
+        Self {
+            bb: BlockBuilder::new(),
+            origin: None,
+            filled: Vec::new(),
+            chunk: Vec::new(),
+            chunk_bytes: 0,
+            pieces: Vec::new(),
+            way: crate::owned::WayScratch::default(),
+            coords: if keep_locations {
+                crate::owned::WayCoords::Keep
+            } else {
+                crate::owned::WayCoords::Drop
+            },
+            compression,
+            limits: crate::commands::split::Limits::new(*compression),
+            metrics,
+            chunks: 0,
+            chunk_high_water: 0,
+            staged_high_water: 0,
+        }
+    }
+
     fn encode_held_relation(&mut self, relation: &crate::Relation<'_>) -> Result<()> {
         crate::commands::ensure_relation_capacity_local(&mut self.bb, &mut self.filled)?;
         let members = relation.members().enumerate().map(|(position, member)| {
@@ -839,7 +863,7 @@ impl Sweep<'_, '_> {
             }
             prepared = Some(cursor);
         }
-        let mut out = self.output();
+        let mut out = Output::new(self.keep_locations, self.compression, self.metrics);
         let mut merge = Merge {
             cursors: Vec::with_capacity(entries.len()),
             heap: BinaryHeap::new(),
@@ -891,29 +915,6 @@ impl Sweep<'_, '_> {
         Ok(counts)
     }
 
-    fn output(&self) -> Output<'_> {
-        Output {
-            bb: BlockBuilder::new(),
-            origin: None,
-            filled: Vec::new(),
-            chunk: Vec::new(),
-            chunk_bytes: 0,
-            pieces: Vec::new(),
-            way: crate::owned::WayScratch::default(),
-            coords: if self.keep_locations {
-                crate::owned::WayCoords::Keep
-            } else {
-                crate::owned::WayCoords::Drop
-            },
-            compression: self.compression,
-            limits: crate::commands::split::Limits::new(*self.compression),
-            metrics: self.metrics,
-            chunks: 0,
-            chunk_high_water: 0,
-            staged_high_water: 0,
-        }
-    }
-
     fn advance_to(
         &self,
         entry: &BlobEntry,
@@ -932,7 +933,6 @@ impl Sweep<'_, '_> {
         }
         Ok(())
     }
-
     /// An isolated repeated frame can only compete with itself. Try the
     /// byte proof before building a PrimitiveBlock. On a miss, decode from
     /// the same read buffer and let the usual sweep do its validation.

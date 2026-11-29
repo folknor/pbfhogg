@@ -737,6 +737,11 @@ no writable location and refuses `--tmp-dir`. For a `merge-changes` of several i
 `--simplify`, `-j 0` is not such a guarantee even where it resolves to one worker: that is the
 host's choice, so it keeps the directory and the flag.
 
+`sort` creates scratch only after it plans a qualifying large overlap
+component. It puts one temporary directory at a time beside the staging
+file, including under `--staging-dir` when supplied, and removes it after
+that component. See [sort](#sort) for how to budget the spill.
+
 - `--tmp-dir <DIR>` chooses the directory the run directory is made in. It must exist and be
   writable, and it is checked before any input is opened, so a bad value fails at once. Without
   it the scratch goes in the output's directory (the current directory for an output name with
@@ -1543,9 +1548,18 @@ no single index describes, are handled as `cat --dedupe` handles them (see
 [cat](#cat), "Blocks no single index describes").
 
 Blobs whose ID ranges overlap are merged into new blocks of up to 8000
-elements each, the same for `sort` and `cat --dedupe`. Records gathered
-from several input blobs can make such a block too large for one blob (the
-32 MiB payload limit, or, compressed, a body past the 32 MiB blob size)
+elements each, the same for `sort` and `cat --dedupe`. In `sort`, a
+connected overlap component of at least one million records can use
+parallel key ranges. It spills a 16-byte index key per record, the
+encoded records and their string tables to scratch beside the staging
+file, then maps the spill for the range workers. One component's spill
+is live at a time and is removed after the range merge. Its size depends
+on the decoded records and can exceed the size of the compressed input.
+See [Scratch files](#scratch-files).
+
+Records gathered from several input blobs can make such a block too large
+for one blob (the 32 MiB payload limit, or, compressed, a body past the
+32 MiB blob size)
 although every input blob fits. That block is cut between elements into
 blobs that fit, each indexed from its own content: first with every piece
 keeping the block's whole string table, and where that cannot fit, with a

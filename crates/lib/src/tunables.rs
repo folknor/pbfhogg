@@ -926,6 +926,21 @@ pub(crate) const SWEEP_CHECKPOINT_REMOVALS: usize = 4096;
 /// sizes where a scan dominates serves.
 pub(crate) const SWEEP_GROUP_INDEX_THRESHOLD: usize = 32;
 
+/// Sort spills a large overlap component into indexed runs before merging
+/// its key ranges. A million records amortize the spill and the extra pool
+/// startup over work that would otherwise occupy one sweep worker.
+pub(crate) const SORT_RANGE_MIN_RECORDS: u64 = 1_000_000;
+
+/// Maximum records per parallel sort range when an ID group permits the
+/// cut. This gives a worker about 32 full output blocks per task while
+/// leaving several tasks available in a component at the spill threshold.
+pub(crate) const SORT_RANGE_TARGET_RECORDS: u64 = 256_000;
+
+/// Packed bodies per sort range when an ID group permits the cut. This
+/// limits work on ways and relations whose ref or member lists can make a
+/// record count alone a poor estimate of encode and compression time.
+pub(crate) const SORT_RANGE_TARGET_BYTES: usize = 64 << 20;
+
 // ---------------------------------------------------------------------------
 // Diff
 // ---------------------------------------------------------------------------

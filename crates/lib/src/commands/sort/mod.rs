@@ -4,9 +4,9 @@
 //! `cat --dedupe` (`commands::blob_merge`): index each blob's element type +
 //! ID range, order the index, write in order. Non-overlapping blobs pass
 //! through as raw bytes; overlapping blobs are decoded and merged via a
-//! streaming sweep. Memory is O(num_blobs) for non-overlapping inputs, plus
-//! each active sweep's overlap depth and a bounded window of re-encoded
-//! blocks when blobs overlap.
+//! streaming sweep. Large overlap components spill indexed records into
+//! scratch on the output's filesystem and merge disjoint ID ranges on
+//! parallel workers. Each path streams framed output in plan order.
 
 use crate::commands::blob_merge::{self, IndexPolicy};
 use crate::read::input::InputSource;
@@ -70,9 +70,10 @@ pub(crate) fn omitted_clause(omitted: u64) -> String {
 
 /// Sort a PBF file into standard order (nodes -> ways -> relations, by ID).
 ///
-/// Uses blob-level permutation sort: O(num_blobs) memory. Non-overlapping
-/// blobs are passed through as raw bytes; overlapping blobs are decoded,
-/// sorted, and re-encoded.
+/// Uses blob-level permutation sort. Non-overlapping blobs are passed
+/// through as raw bytes; overlapping blobs are decoded, sorted, and
+/// re-encoded. Large overlap components use scratch beside the staging
+/// output to merge concurrently over disjoint ID ranges.
 ///
 /// The input is read in several passes, so it must be a regular file
 /// (`InvalidArgument` otherwise), and is pinned for the run
@@ -137,13 +138,32 @@ pub fn sort_with<'a>(
 }
 
 /// [`sort_with`] writing to a borrowed output it does not publish.
-#[allow(clippy::too_many_lines)]
 #[hotpath::measure]
 pub(crate) fn sort_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
     opts: &SortOptions,
     overrides: &HeaderOverrides,
+    host: &crate::host::Entered<'_>,
+) -> Result<SortStats> {
+    let ranges = blob_merge::SortRanges {
+        parent: output
+            .path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(".")),
+        min_records: crate::tunables::SORT_RANGE_MIN_RECORDS,
+        target_records: crate::tunables::SORT_RANGE_TARGET_RECORDS,
+    };
+    sort_to_with_ranges(input, output, opts, overrides, Some(ranges), host)
+}
+
+#[allow(clippy::too_many_lines)]
+fn sort_to_with_ranges<'a>(
+    input: impl Into<InputSource<'a>>,
+    output: &crate::output::BoundOutput,
+    opts: &SortOptions,
+    overrides: &HeaderOverrides,
+    ranges: Option<blob_merge::SortRanges<'_>>,
     host: &crate::host::Entered<'_>,
 ) -> Result<SortStats> {
     let SortOptions {
@@ -332,7 +352,8 @@ pub(crate) fn sort_to<'a>(
     // SORT_WRITE_LOOP spans both (the separate SORT_OVERLAP_PARALLEL phase of
     // the earlier collect-then-write shape no longer exists).
     host.invocation.marker("SORT_WRITE_LOOP_START");
-    let counts = blob_merge::write_plan(&plan, &sources, &mut writer, false, compression, host)?;
+    let counts =
+        blob_merge::write_sort_plan(&plan, &sources, &mut writer, compression, ranges, host)?;
     host.invocation.marker("SORT_WRITE_LOOP_END");
 
     host.invocation
@@ -368,6 +389,323 @@ pub(crate) fn sort_to<'a>(
         blobs_omitted: plan.omitted,
         blobs_total: plan.blobs_total(),
     })
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    use crate::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
+    use crate::content::{Prepass, write_full_record};
+    use crate::osm_id::osm_id_ordinal;
+    use crate::writer::{Compression, PbfWriter};
+    use crate::{BlobReader, Element, ElementReader};
+    use protohoggr::{
+        encode_bytes_field, encode_int64_field, encode_sint64_field, encode_varint,
+        zigzag_encode_64,
+    };
+    use std::io::{BufReader, BufWriter};
+    use std::path::Path;
+
+    fn fixture(
+        path: &Path,
+        header: HeaderBuilder<'_>,
+        write: impl FnOnce(&mut PbfWriter<BufWriter<std::fs::File>>),
+    ) {
+        let file = std::fs::File::create(path).expect("fixture");
+        let mut writer = PbfWriter::new(BufWriter::new(file), Compression::default());
+        writer
+            .write_header(&header.build().expect("header"))
+            .expect("write header");
+        write(&mut writer);
+        writer.flush().expect("flush fixture");
+    }
+
+    fn run(input: &Path, output: &Path, target: Option<u64>) -> Result<SortStats> {
+        let owner = crate::host::Host::for_tests();
+        let host = owner.entered();
+        let output = crate::output::Output::new(
+            output,
+            crate::output::Overwrite::Refuse,
+            &crate::host::Diagnostics::discard(),
+        )?
+        .bind(&owner.invocation)?;
+        let options = SortOptions {
+            write: WriteOptions {
+                force: true,
+                ..WriteOptions::default()
+            },
+            distrust_metadata: false,
+        };
+        let ranges = target.map(|target_records| blob_merge::SortRanges {
+            parent: input.parent().expect("fixture directory"),
+            min_records: 1,
+            target_records,
+        });
+        let stats = sort_to_with_ranges(
+            input,
+            &output,
+            &options,
+            &HeaderOverrides::default(),
+            ranges,
+            &host,
+        )?;
+        output.publish()?;
+        Ok(stats)
+    }
+
+    fn read(path: &Path, visit: impl for<'a> FnMut(Element<'a>)) {
+        let file = std::fs::File::open(path).expect("open output");
+        ElementReader::for_tests(BufReader::new(file))
+            .expect("read header")
+            .for_each(visit)
+            .expect("read elements");
+    }
+
+    fn full_stream(path: &Path) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        read(path, |element| {
+            let id = match &element {
+                Element::Node(n) => n.id(),
+                Element::DenseNode(n) => n.id(),
+                Element::Way(w) => w.id(),
+                Element::Relation(r) => r.id(),
+            };
+            write_full_record(&element, id, Prepass::default(), None, &mut bytes)
+                .expect("element record");
+        });
+        bytes
+    }
+
+    fn compare(input: &Path, target: u64, check: impl FnOnce(&Path, &Path, SortStats)) {
+        let baseline = input.with_extension("serial.pbf");
+        let partitioned = input.with_extension("ranges.pbf");
+        let expected = run(input, &baseline, None).expect("serial sort");
+        let actual = run(input, &partitioned, Some(target)).expect("range sort");
+        assert_eq!(full_stream(&baseline), full_stream(&partitioned));
+        assert_eq!(actual.nodes, expected.nodes);
+        assert_eq!(actual.ways, expected.ways);
+        assert_eq!(actual.relations, expected.relations);
+        assert_eq!(actual.blobs_rewritten, expected.blobs_rewritten);
+        assert_eq!(actual.blobs_passthrough, expected.blobs_passthrough);
+        assert_eq!(actual.passthrough_claimed, expected.passthrough_claimed);
+        check(&baseline, &partitioned, actual);
+    }
+
+    #[test]
+    fn scrambled_component_is_split_at_many_points() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let input = dir.path().join("scrambled.pbf");
+        fixture(&input, HeaderBuilder::new(), |writer| {
+            let mut builder = BlockBuilder::new();
+            for frame in (1..=24).rev() {
+                for row in (0..100).rev() {
+                    let metadata = Metadata {
+                        version: 1,
+                        timestamp: 123,
+                        changeset: 4,
+                        uid: 5,
+                        user: "mapper",
+                        visible: true,
+                    };
+                    builder.add_node(
+                        i64::from(row) * 24 + frame,
+                        row,
+                        0,
+                        [("k", "v")],
+                        (row % 2 == 0).then_some(&metadata),
+                    );
+                }
+                writer
+                    .write_primitive_block(builder.take().expect("encode").expect("nodes"))
+                    .expect("write nodes");
+            }
+        });
+        compare(&input, 47, |_, partitioned, stats| {
+            assert_eq!((stats.nodes, stats.blobs_rewritten), (2400, 24));
+            let file = std::fs::File::open(partitioned).expect("open output");
+            let decoded = BlobReader::new(BufReader::new(file))
+                .collect::<Result<Vec<_>>>()
+                .expect("read blobs");
+            assert!(
+                decoded.len() > 50,
+                "range tasks must have flushed their own blocks"
+            );
+        });
+    }
+
+    #[test]
+    fn an_aligned_split_preserves_bytes() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let input = dir.path().join("aligned.pbf");
+        let cap = i64::try_from(crate::tunables::DEFAULT_ELEMENT_CAP.get()).expect("small cap");
+        fixture(&input, HeaderBuilder::new(), |writer| {
+            let mut builder = BlockBuilder::new();
+            for first_id in [1, 2] {
+                for index in (0..cap).rev() {
+                    let id = 2 * index + first_id;
+                    builder.add_node(id, 10, -20, [], None);
+                }
+                writer
+                    .write_primitive_block(builder.take().expect("encode").expect("nodes"))
+                    .expect("write nodes");
+            }
+        });
+        compare(&input, cap.unsigned_abs(), |baseline, partitioned, _| {
+            assert_eq!(
+                std::fs::read(baseline).expect("serial bytes"),
+                std::fs::read(partitioned).expect("range bytes"),
+            );
+        });
+    }
+
+    #[test]
+    fn history_keeps_versions_and_occurrences_in_file_order_within_ties() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let input = dir.path().join("history.pbf");
+        let header = HeaderBuilder::new()
+            .historical()
+            .optional_feature(crate::HeaderBlock::LOCATIONS_ON_WAYS);
+        fixture(&input, header, |writer| {
+            let mut builder = BlockBuilder::new();
+            for frame in [
+                &[
+                    (8, 1, "last"),
+                    (4, 3, "v3"),
+                    (4, 1, "first"),
+                    (4, 1, "again"),
+                ][..],
+                &[(4, 2, "v2"), (1, 1, "low"), (4, 1, "later frame")][..],
+            ] {
+                for &(id, version, name) in frame {
+                    let metadata = Metadata {
+                        version,
+                        timestamp: 12_345,
+                        changeset: 2,
+                        uid: 3,
+                        user: "mapper",
+                        visible: version != 3,
+                    };
+                    builder.add_way_with_locations(
+                        id,
+                        [("name", name)],
+                        &[1, 2],
+                        &[(12, 34), (56, 78)],
+                        Some(&metadata),
+                    );
+                }
+                writer
+                    .write_primitive_block(builder.take().expect("encode").expect("ways"))
+                    .expect("write ways");
+            }
+        });
+        compare(&input, 1, |_, partitioned, stats| {
+            assert_eq!(stats.ways, 7);
+            let mut names = Vec::new();
+            read(partitioned, |element| {
+                let Element::Way(way) = element else {
+                    panic!("expected way")
+                };
+                if way.id() == 4 {
+                    let (_, name) = way.tags().next().expect("name tag");
+                    names.push(name.to_owned());
+                }
+            });
+            assert_eq!(names, ["first", "again", "later frame", "v2", "v3"]);
+        });
+    }
+
+    #[test]
+    fn signed_ids_use_osm_order_including_extremes() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let input = dir.path().join("signed.pbf");
+        let frames = [[i64::MIN, -2, 0, 21], [-1, i64::MAX, -i64::MAX, 1]];
+        fixture(&input, HeaderBuilder::new(), |writer| {
+            let mut builder = BlockBuilder::new();
+            for frame in frames {
+                for id in frame {
+                    builder.add_node(id, 1, 2, [], None);
+                }
+                writer
+                    .write_primitive_block(builder.take().expect("encode").expect("nodes"))
+                    .expect("write nodes");
+            }
+        });
+        compare(&input, 1, |_, partitioned, _| {
+            let mut seen = Vec::new();
+            read(partitioned, |element| {
+                let Element::DenseNode(node) = element else {
+                    panic!("expected dense node")
+                };
+                seen.push(node.id());
+            });
+            let mut expected: Vec<_> = frames.into_iter().flatten().collect();
+            expected.sort_by_key(|&id| osm_id_ordinal(id));
+            assert_eq!(seen, expected);
+        });
+    }
+
+    #[test]
+    fn mixed_groups_and_kinds_are_partitioned_in_kind_order() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let input = dir.path().join("mixed.pbf");
+        fixture(&input, HeaderBuilder::new(), |writer| {
+            for ids in [[8, 1], [5, 3]] {
+                let mut group = Vec::new();
+                for id in ids {
+                    let mut way = Vec::new();
+                    encode_int64_field(&mut way, 1, id);
+                    encode_bytes_field(&mut group, 3, &way);
+                    let mut node = Vec::new();
+                    encode_sint64_field(&mut node, 1, id);
+                    encode_sint64_field(&mut node, 8, 10);
+                    encode_sint64_field(&mut node, 9, -20);
+                    encode_bytes_field(&mut group, 1, &node);
+                    let mut relation = Vec::new();
+                    encode_int64_field(&mut relation, 1, id);
+                    let mut member = Vec::new();
+                    encode_varint(&mut member, zigzag_encode_64(id));
+                    encode_bytes_field(&mut relation, 8, &[1]); // role string index
+                    encode_bytes_field(&mut relation, 9, &member);
+                    encode_bytes_field(&mut relation, 10, &[1]); // member is a way
+                    encode_bytes_field(&mut group, 4, &relation);
+                }
+                let mut block = Vec::new();
+                encode_bytes_field(&mut block, 1, b"\x0a\x00\x0a\x05outer");
+                encode_bytes_field(&mut block, 2, &group);
+                writer
+                    .write_primitive_block_no_indexdata(&block)
+                    .expect("mixed blob");
+            }
+        });
+        compare(&input, 1, |_, _, stats| {
+            assert_eq!((stats.nodes, stats.ways, stats.relations), (4, 4, 4));
+            assert_eq!(stats.blobs_rewritten, 2);
+        });
+    }
+
+    #[test]
+    fn sorted_indexed_frames_still_pass_through() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let input = dir.path().join("ordered.pbf");
+        fixture(&input, HeaderBuilder::new().sorted(), |writer| {
+            let mut builder = BlockBuilder::new();
+            for ids in [[1, 2], [3, 4]] {
+                for id in ids {
+                    builder.add_node(id, 2, 3, [], None);
+                }
+                writer
+                    .write_primitive_block(builder.take().expect("encode").expect("nodes"))
+                    .expect("write nodes");
+            }
+        });
+        compare(&input, 1, |baseline, partitioned, stats| {
+            assert_eq!((stats.blobs_passthrough, stats.blobs_rewritten), (2, 0));
+            assert_eq!(
+                std::fs::read(baseline).expect("serial bytes"),
+                std::fs::read(partitioned).expect("range bytes"),
+            );
+        });
+    }
 }
 
 #[cfg(test)]

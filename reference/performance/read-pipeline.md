@@ -1,5 +1,50 @@
 # Read Pipeline
 
+## Frame-pool reads and ordered folds (bygg, 2026-11-29, `ded4bf80`)
+
+```sh
+brokkr bench --iterations 1 --hotpath index-integrity --dataset germany --variant indexed
+brokkr bench --iterations 1 --hotpath copy-pbf --dataset germany --variant raw
+```
+
+The frame pool issues a bounded window before starting its workers,
+then reads one more frame after each ordered fold. It already overlaps
+reads with worker decompression and scans. The index command folds
+verdicts. Raw cat folds by submitting owned frames to its writer and
+updating the report.
+
+| Run | Wall | Frame walk | Ordered result wait | Fold | Writer flush | Avg busy cores in phase |
+|---|---:|---:|---:|---:|---:|---:|
+| `1b5302c9`, index, clean hotpath | 913.5 ms | 564 ms | 292 ms | | | 26.7 |
+| `8f40c149`, index with probes | 936.1 ms | 577 ms | 293 ms | 1.4 ms | | 26.0 |
+| `e43591e0`, raw cat with probes, cold | 2.319 s | 1,620 ms | 29.5 ms | 40.9 ms | 551 ms | 11.6 |
+| `4c55b156`, raw cat with probes, warm | 1.724 s | 540 ms | 477 ms | 30.2 ms | 588 ms | 17.2 |
+
+Raw cat wrote 4,878,750,591 bytes in each cell. The cold cell sampled
+about 4.4 GB of device reads during `CAT_SCAN`. The repeated cell sampled
+zero, with the same writer and output. The cat core averages include
+final flush. Initial frame-pool fill took 0.56 ms on index integrity
+and 1.56 ms cold or 0.42 ms warm on raw cat.
+
+The probes paired each refill's next source call with the preceding
+head wait and fold. The sum of the shorter time in each pair is the
+overlap available to one-frame lookahead in those observed timings,
+assuming free synchronization and unchanged operation times.
+
+| Run | Can overlap with head wait | Can overlap with head wait and fold | Extra overlap from fold |
+|---|---:|---:|---:|
+| `8f40c149` | 72.0 ms | 73.3 ms | 1.2 ms |
+| `e43591e0` | 4.2 ms | 44.1 ms | 39.9 ms |
+| `4c55b156` | 79.7 ms | 102.9 ms | 23.3 ms |
+
+Keep reads and folds on the caller for this scope. Folding alone is
+under 2% of wall in every probe. Most of the warm one-frame overlap
+comes from waits on the ordered head, which the fold itself cannot
+shorten. The estimate prices possible overlap before the cost of
+another handoff, with no measurement of a dedicated reader. Carry that
+opportunity forward with bounded read-ahead and admission, including
+ordered failure and cancellation on streams. All probes were removed.
+
 ## Direct frame allocation and header copy (bygg, 2026-11-29, `884f0680`)
 
 ```sh

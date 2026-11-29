@@ -132,6 +132,11 @@ where a stored bbox is compared. Germany `index-integrity`, `--iterations
 `da1f1a55` 934 ms `ee1e53c0`, 927 ms `3049b003`. About 4 % against the warm
 baseline cell.
 
+Buffered Germany `check --index` on bygg at `ded4bf80` waited 292 ms
+for ordered results in `1b5302c9`; folding itself took 1.4 ms in
+`8f40c149`. The fold stays on the frame reader.
+[Read and fold measurements](read-pipeline.md#frame-pool-reads-and-ordered-folds-bygg-2026-11-29-ded4bf80).
+
 ## check --ids --full rereads only blobs that may share an ID (bygg, 2026-11-26, against `99c4743c`)
 
 The proof pass now keeps each blob's canonical ID interval and whether it

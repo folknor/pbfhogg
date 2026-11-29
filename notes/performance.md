@@ -150,23 +150,20 @@ windows behind slow consumers.
 Kind: high-conviction architecture (dense scans); conditional for sparse; lower
 conviction for the persisted directory on one-off runs.
 
-## PERF-005 - frame_pool reads and folds on one thread
+## PERF-005 - Terminal result slots and bounded read-ahead at the ordered head
 
 Reported by: framing, pipeline.
 
-Mechanism: `frame_pool` uses `run_ordered_streams_from` with the frame reader as
-source; `run_streams_core` fills the initial window before starting workers and
-the consumer refills it between folds, so reads and folds cannot overlap, a
-blocked read stops consumption of finished results and a fold blocked on writer
-backpressure stops input. `issue_job` creates a fresh channel per task though
-each produces one result. Affects cat reindex, repair and check-index.
+Mechanism: `issue_job` creates a fresh channel per task even for callers
+that produce one terminal result. Affects cat reindex, repair, raw cat
+and check-index.
 
-Redesign: separate storage completion, worker execution and ordered
-consumption with reusable result slots.
-
-Payoff: overlap of input and fold on dense lightweight passes.
-
-Risks: changing which failure reaches the caller first.
+One-frame read-ahead while waiting for the head has an estimated overlap
+of 72 ms on buffered indexed Germany check and 80 ms on warm raw cat on
+bygg at `ded4bf80`, before any added handoff cost. Revisit it with bounded
+read admission and reusable result slots. Preserve frame-ordered failures
+and cancellation when the source is a stream.
+[Read measurements](../reference/performance/read-pipeline.md#frame-pool-reads-and-ordered-folds-bygg-2026-11-29-ded4bf80).
 
 Kind: high-conviction (part of PERF-004 architecture).
 

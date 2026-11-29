@@ -147,6 +147,11 @@ germany split already shows the serial scan gone.
 Passthrough honours `--direct-io` on its reads and writes (the I/O
 capability matrix in `docs/cli/commands.md`); the cells above are buffered.
 
+The follow-up on bygg at `ded4bf80` timed the same buffered raw workload
+with hotpath and fold probes. Folding took 40.9 ms cold (`e43591e0`)
+and 30.2 ms warm (`4c55b156`), under 2% of wall. The fold stays on the
+frame reader. [Read and fold measurements](read-pipeline.md#frame-pool-reads-and-ordered-folds-bygg-2026-11-29-ded4bf80).
+
 The `--clean` path measured below ran `parallel_classify_phase` once per
 kind with framed output streamed via `ReorderBuffer` (commits `6184602` +
 `b347c0a`, 2026-04-27). Planet `cat --clean version`: **5m34s wall, 750 MB

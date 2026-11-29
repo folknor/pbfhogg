@@ -9,6 +9,12 @@
 //! order, so a report or an output built from them is the one a sequential
 //! loop would build.
 //!
+//! On bygg, the fold took 1.4 ms on buffered Germany index integrity and
+//! 30 to 41 ms on raw cat, under 2% of wall in each case. The larger warm
+//! opportunity for read-ahead came from waiting for the ordered head.
+//! A separate fold or reader thread solely to overlap the fold has little
+//! work to hide. See reference/performance/read-pipeline.md.
+//!
 //! It runs on [`run_ordered_streams_from`] with terminal-only tasks: the walk
 //! is the source, so a failure to read frame `k` surfaces only after every
 //! earlier frame's result has been folded, and a worker's failure at frame

@@ -1,5 +1,24 @@
 # Renumber
 
+## Ordered rewrite and writer admission (bygg, 2026-11-29, `d9961909`)
+
+```sh
+brokkr bench --iterations 1 id-remap --dataset germany --variant indexed
+```
+
+Run `f4bd0c7b` took 3.390 s. Pass 1 took 1.033 s, including 408 ms
+waiting for the ordered head and 613 ms submitting output. Stage 2d
+took 1.279 s, including 814 ms waiting for the ordered head and 462 ms
+submitting output. Across the run the writer waited 949 ms for framing
+permits and 2.5 ms for delivery credits. Its reorder slots held up to
+23.64 MB. Compression took 58.79 summed worker-seconds and backend
+handoff took 1.23 s on the writer.
+
+Defer worker framing here. Renumber's ordered consumer currently checks
+cross-blob order before submitting a rewrite and handles any final
+size cut. A local trial has to preserve that refusal order and budget
+codec work alongside the substantial backend handoff.
+
 ## Paged ID sets and the single-search rank (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Reserved chunks now materialise 64 KiB pages on first write instead of a

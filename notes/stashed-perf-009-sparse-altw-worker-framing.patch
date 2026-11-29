@@ -1,0 +1,274 @@
+diff --git a/crates/lib/src/commands/altw/passthrough.rs b/crates/lib/src/commands/altw/passthrough.rs
+index a3045ce0..bb5cecad 100644
+--- a/crates/lib/src/commands/altw/passthrough.rs
++++ b/crates/lib/src/commands/altw/passthrough.rs
+@@ -16,17 +16,16 @@
+ //!   `HeaderWalker` builds a `Vec<BlobDescriptor>` (cheap, no body
+ //!   reads) -> partition into decode-eligible vs passthrough-eligible
+ //!   -> fixed-size worker pool runs `pread` + decompress + reframe (or
+-//!   re-encode) per descriptor -> bounded ordered channel feeds a
+-//!   single consumer thread that only writes -> writer pipeline
+-//!   compresses + writes in parallel.
++//!   re-encode) and compression per descriptor -> bounded ordered channel
++//!   feeds a single consumer that writes finished frames.
+ //!
+ //! The previous shape was a read-batch-rayon-drain stop-and-wait
+ //! loop: each batch read, decoded, drained, flushed before reading
+ //! the next batch. Decode was parallel within a batch, but read +
+ //! decode + write never overlapped. The descriptor-first form lets
+ //! all three overlap: read on the consumer (passthrough preads on
+-//! demand) + workers (decode preads via shared file) + decode on
+-//! workers + compress + write on the writer pool.
++//! demand) and workers (decode preads via shared file), decode and
++//! compression on those workers, and writes on the writer thread.
+ //!
+ //! Relation blobs are always passthrough. Node blobs are passthrough
+ //! only when `keep_untagged_nodes` is set (otherwise per-element
+@@ -48,7 +47,7 @@ use crate::read::input::PinnedInput;
+ use crate::write::WriteOptions;
+ use crate::writer::PbfWriter;
+ 
+-use crate::commands::{HeaderOverrides, flush_local, writer_from_header_bytes};
++use crate::commands::{FramedBlocks, HeaderOverrides, flush_local, writer_from_header_bytes};
+ 
+ use super::Result;
+ use super::eager;
+@@ -238,10 +237,29 @@ impl WorkerScratch {
+     }
+ }
+ 
++/// Framing runs after the ordinary per-blob cut and keeps its indexdata,
++/// tagdata and injected way-member bitmap. Only finished frames cross the
++/// pool's ordered window.
++struct OutputFramer<'a> {
++    limits: crate::commands::split::Limits,
++    compression: crate::writer::Compression,
++    metrics: &'a crate::write::metrics::WriterMetrics,
++}
++
++impl OutputFramer<'_> {
++    fn frame(&self, pieces: Vec<OwnedBlock>) -> Result<Vec<Vec<u8>>> {
++        let mut output = FramedBlocks::new(self.compression, self.metrics);
++        for piece in pieces {
++            output.push_fitted(&piece)?;
++        }
++        Ok(output.frames.into_iter().map(|(_, frame)| frame).collect())
++    }
++}
++
+ /// What one node-pass task hands the consumer.
+ enum NodeOut {
+-    /// The blob's rebuilt blocks (untagged nodes filtered out).
+-    Blocks(Vec<OwnedBlock>, Stats),
++    /// The blob's rebuilt and framed blocks (untagged nodes filtered out).
++    Rebuilt(Vec<Vec<u8>>, Stats),
+     /// The blob's original frame, to be copied verbatim
+     /// (`--keep-untagged-nodes`).
+     Raw(Vec<u8>, Stats),
+@@ -304,7 +322,7 @@ fn node_task(
+     relation_member_node_ids: Option<&IdSet>,
+     scratch: &mut WorkerScratch,
+     counters: &Pass2Counters,
+-    limits: &crate::commands::split::Limits,
++    framer: &OutputFramer<'_>,
+ ) -> crate::Result<NodeOut> {
+     let t_pread = crate::counters::Stopwatch::start();
+     // A raw copy reads the whole frame, which the writer takes as it is, and
+@@ -401,8 +419,9 @@ fn node_task(
+             block_stats.blobs_decoded = 1;
+             t_nonway.record_ns(&counters.nonway_ns);
+             counters.nonway_blobs.fetch_add(1, Relaxed);
+-            let (blocks, _) = super::fit_output(std::mem::take(&mut scratch.output), limits)?;
+-            Ok(NodeOut::Blocks(blocks, block_stats))
++            let (blocks, _) =
++                super::fit_output(std::mem::take(&mut scratch.output), &framer.limits)?;
++            Ok(NodeOut::Rebuilt(framer.frame(blocks)?, block_stats))
+         }
+     }
+ }
+@@ -466,8 +485,8 @@ fn decode_one(
+     inject_metrics: &InjectMetrics,
+     scratch: &mut WorkerScratch,
+     counters: &Pass2Counters,
+-    limits: &crate::commands::split::Limits,
+-) -> crate::Result<(Vec<OwnedBlock>, Stats)> {
++    framer: &OutputFramer<'_>,
++) -> crate::Result<(Vec<Vec<u8>>, Stats)> {
+     let t_pread = crate::counters::Stopwatch::start();
+     scratch
+         .read_buf
+@@ -533,7 +552,7 @@ fn decode_one(
+             }),
+         });
+         let (blocks, field5_bytes) =
+-            super::fit_output(std::mem::take(&mut scratch.output), limits)?;
++            super::fit_output(std::mem::take(&mut scratch.output), &framer.limits)?;
+         if inject_prepass {
+             inject_metrics.record_blob(scratch.way_scratch.pin_tally, field5_bytes);
+         }
+@@ -545,7 +564,7 @@ fn decode_one(
+         };
+         t_reframe.record_ns(&counters.way_reframe_ns);
+         counters.way_blobs.fetch_add(1, Relaxed);
+-        return Ok((blocks, block_stats));
++        return Ok((framer.frame(blocks)?, block_stats));
+     }
+ 
+     // Non-way decode (Node decode when keep_untagged_nodes=false; Unknown).
+@@ -591,8 +610,8 @@ fn decode_one(
+     block_stats.blobs_decoded = 1;
+     t_nonway.record_ns(&counters.nonway_ns);
+     counters.nonway_blobs.fetch_add(1, Relaxed);
+-    let (blocks, _) = super::fit_output(std::mem::take(&mut scratch.output), limits)?;
+-    Ok((blocks, block_stats))
++    let (blocks, _) = super::fit_output(std::mem::take(&mut scratch.output), &framer.limits)?;
++    Ok((framer.frame(blocks)?, block_stats))
+ }
+ 
+ enum IndexedStore {
+@@ -686,7 +705,11 @@ pub(super) fn write_output_passthrough(
+         .counter("altw_pass2_decode_threads", decode_threads);
+     let decode_at = &decode_at;
+     let schedule = suffix;
+-    let limits = &crate::commands::split::Limits::new(writer.compression());
++    let framer = &OutputFramer {
++        limits: crate::commands::split::Limits::new(writer.compression()),
++        compression: writer.compression(),
++        metrics: &host.invocation.metrics().writer,
++    };
+ 
+     // Worker-side cumulative counters + the depth-gated WAIT span for
+     // workers blocked handing results to the consumer (same StallGauge
+@@ -792,7 +815,7 @@ pub(super) fn write_output_passthrough(
+                     relation_member_node_ids,
+                     scratch,
+                     p2_counters_ref,
+-                    limits,
++                    framer,
+                 )
+                 .map_err(|e| {
+                     e.locate(crate::error::Location::new(
+@@ -853,7 +876,7 @@ pub(super) fn write_output_passthrough(
+                 inject_metrics,
+                 scratch,
+                 p2_counters_ref,
+-                limits,
++                framer,
+             )
+             // Cold: only a failure builds the location, from the true
+             // blob index and frame start the walker handed out.
+@@ -991,11 +1014,11 @@ impl Pass2Consumer<'_> {
+         Ok(())
+     }
+ 
+-    fn write_blocks(&mut self, blocks: Vec<OwnedBlock>, block_stats: &Stats) -> Result<()> {
++    fn write_frames(&mut self, frames: Vec<Vec<u8>>, block_stats: &Stats) -> Result<()> {
+         self.total_stats.merge(block_stats)?;
+         let t_write = crate::counters::Stopwatch::start();
+-        for block in blocks {
+-            self.writer.write_primitive_block_owned(block)?;
++        for frame in frames {
++            self.writer.write_raw_owned(frame)?;
+         }
+         self.write_ns += t_write.elapsed_ns();
+         // Emit the progress counter every 64 blobs (the decode-all path's
+@@ -1024,7 +1047,7 @@ impl crate::ordered_pool::OrderedConsumer<NodeOut> for Pass2Consumer<'_> {
+ 
+     fn consume(&mut self, _ordinal: usize, out: NodeOut) -> crate::Result<()> {
+         match out {
+-            NodeOut::Blocks(blocks, block_stats) => self.write_blocks(blocks, &block_stats),
++            NodeOut::Rebuilt(frames, block_stats) => self.write_frames(frames, &block_stats),
+             NodeOut::Raw(frame, delta) => {
+                 self.pt_bytes += frame.len() as u64;
+                 self.pt_blobs += 1;
+@@ -1038,7 +1061,7 @@ impl crate::ordered_pool::OrderedConsumer<NodeOut> for Pass2Consumer<'_> {
+     }
+ }
+ 
+-impl crate::ordered_pool::OrderedConsumer<(Vec<OwnedBlock>, Stats)> for Pass2Consumer<'_> {
++impl crate::ordered_pool::OrderedConsumer<(Vec<Vec<u8>>, Stats)> for Pass2Consumer<'_> {
+     fn before_item(&mut self, ordinal: usize) -> crate::Result<()> {
+         for position in self.interleaved.before(ordinal) {
+             self.passthrough(position)?;
+@@ -1049,9 +1072,9 @@ impl crate::ordered_pool::OrderedConsumer<(Vec<OwnedBlock>, Stats)> for Pass2Con
+     fn consume(
+         &mut self,
+         _ordinal: usize,
+-        (blocks, block_stats): (Vec<OwnedBlock>, Stats),
++        (frames, block_stats): (Vec<Vec<u8>>, Stats),
+     ) -> crate::Result<()> {
+-        self.write_blocks(blocks, &block_stats)
++        self.write_frames(frames, &block_stats)
+     }
+ }
+ 
+diff --git a/crates/lib/src/commands/mod.rs b/crates/lib/src/commands/mod.rs
+index 0c1f9e8a..8433a274 100644
+--- a/crates/lib/src/commands/mod.rs
++++ b/crates/lib/src/commands/mod.rs
+@@ -157,6 +157,21 @@ impl<'a> FramedBlocks<'a> {
+ }
+ 
+ impl FramedBlocks<'_> {
++    /// Frame a block that has already passed a command's fit checks.
++    /// Retain any way-member bitmap carried by the fitted piece.
++    pub(crate) fn push_fitted(&mut self, block: &OwnedBlock) -> Result<()> {
++        let t_frame = crate::counters::Stopwatch::start();
++        let frame = self.frame(
++            &block.bytes,
++            &block.index,
++            block.tagdata.as_deref(),
++            block.way_members.as_deref(),
++        )?;
++        self.frames.push((block.index.kind, frame));
++        self.frame_ns += t_frame.elapsed_ns();
++        Ok(())
++    }
++
+     /// Flush like [`BlockSink::flush`], except that a block too large for a
+     /// PBF data blob ([`is_block_overflow`]) is returned as `Ok(Some(error))`
+     /// rather than failing: no frame is pushed, and the builder is reset and
+@@ -190,6 +205,7 @@ impl FramedBlocks<'_> {
+         bytes: &[u8],
+         index: &crate::blob_meta::BlobIndex,
+         tagdata: Option<&[u8]>,
++        way_members: Option<&[u8]>,
+     ) -> Result<Vec<u8>> {
+         let indexdata = index.serialize();
+         crate::writer::frame_blob_pipelined(
+@@ -197,7 +213,7 @@ impl FramedBlocks<'_> {
+             &self.compression,
+             self.keep_indexdata.then_some(indexdata.as_slice()),
+             if self.keep_tagdata { tagdata } else { None },
+-            None,
++            way_members,
+             self.metrics,
+         )
+     }
+@@ -209,7 +225,7 @@ impl FramedBlocks<'_> {
+     ) -> Result<Option<crate::error::Error>> {
+         let outcome = bb.lend_encoded(|block| {
+             let t_frame = crate::counters::Stopwatch::start();
+-            match self.frame(block.bytes, &block.index, block.tagdata) {
++            match self.frame(block.bytes, &block.index, block.tagdata, None) {
+                 Ok(frame) => {
+                     self.frames.push((block.index.kind, frame));
+                     self.frame_ns += t_frame.elapsed_ns();
+@@ -225,16 +241,7 @@ impl FramedBlocks<'_> {
+                         block.index.kind,
+                         block.index.count,
+                         &limits,
+-                        &mut |piece| {
+-                            // Only each piece's framing is timed, as for a
+-                            // block that frames whole; the plan is not.
+-                            let t_piece = crate::counters::Stopwatch::start();
+-                            let frame =
+-                                self.frame(&piece.bytes, &piece.index, piece.tagdata.as_deref())?;
+-                            self.frames.push((piece.index.kind, frame));
+-                            self.frame_ns += t_piece.elapsed_ns();
+-                            Ok(())
+-                        },
++                        &mut |piece| self.push_fitted(&piece),
+                     )?;
+                     Ok(if cut { None } else { Some(error) })
+                 }

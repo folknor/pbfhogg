@@ -1,5 +1,67 @@
 # Add Locations To Ways
 
+### Encode-to-writer handoff (bygg, 2026-11-29, `d9961909`)
+
+```sh
+brokkr bench --iterations 1 --hotpath embed-locations --dataset germany --variant indexed --index-type sparse
+brokkr bench --iterations 1 --hotpath embed-locations --dataset germany --variant indexed --index-type external
+```
+
+| Route | Run | Wall | Way pass or streaming | Writer permit wait | Delivery-credit wait | Writer reorder peak capacity | Compression across workers |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Sparse | `60f1386c` | 7.685 s | 5.610 s | 5.199 s | 2.7 ms | 90.91 MB | 174.28 s |
+| External | `d06ce04d` | 14.689 s | 6.263 s | 4.482 s | 3.0 ms | 102.48 MB | 147.27 s |
+
+The sparse consumer spent a combined 1.322 s waiting for the ordered
+results in the node and way passes. The workers spent 50.67 summed
+seconds in result sends, with 4.47 s when at least one send was blocked.
+The way reframe including coordinate lookups took 89.70 worker-seconds.
+For external, stage 4's receive wait was 12 ms in its millisecond
+counter, and stage 4's result sends took 89.45 summed worker-seconds.
+The span with any stage 4 sender blocked covered 4.59 s. The router
+reported zero parked readiness waits. The way reframe after the join
+took 17.38 worker-seconds.
+
+Dispatch-permit waits include the wait for compression throughput.
+The delivery window itself rarely ran out of credits. Backend handoff
+took 168 ms in the sparse run and 961 ms in the external run. Defer
+external worker framing separately so a trial can account for stage 3
+overlap and preserve the router abort and publication boundaries.
+
+#### Indexed sparse worker framing trial
+
+```sh
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset germany --variant indexed --index-type sparse
+brokkr bench --iterations 1 embed-locations --dataset germany --variant indexed --index-type sparse
+```
+
+A is `d9961909` on bygg. B fits the same blocks, then frames them on the
+workers before the ordered window. The caller writes the finished frames
+in schedule order. The fit, split and way-member bitmap rules are shared
+with A.
+
+| Order | Arm | Run | Wall | Estimate walk | Node pass | Way pass |
+|---|---|---|---:|---:|---:|---:|
+| 1 | A | `ea9d68e9` | 8.847 s | 1.213 s | 1.682 s | 5.593 s |
+| 2 | B | `8b63ef59` | 7.835 s | 30 ms | 1.673 s | 5.785 s |
+| 3 | A | `21fe2ed2` | 7.624 s | 31 ms | 1.691 s | 5.565 s |
+| 4 | B | `8d999d12` | 7.785 s | 32 ms | 1.677 s | 5.723 s |
+
+The first estimate walk was cold. In the warm pair, B was 2.1% slower
+overall, within noise. Writer permit wait went from 5.267 s to 2.1 ms
+and worker result-send time from 51.78 summed seconds to 58 ms.
+The consumer's ordered result wait went from 1.233 s to 6.588 s.
+Writer reorder capacity fell from 94.40 MB to one 2.69 MB frame. Peak
+anonymous memory went from 7,246,592 KiB to 7,032,000 KiB (210 MiB
+less). All four runs wrote 5,485,790,670 bytes. The queue reduction
+did not shorten the command. Keep writer-side framing for this route.
+
+`brokkr check` passed, as did the focused CLI tests
+`backend_parity_inject_prepass` and
+`a_way_blob_grown_past_the_limit_is_cut_with_its_member_bits`.
+Denmark `pbfhogg-verify add-locations-to-ways --mode sparse` passed
+with inline coordinates (`1795916900-175-8f03b7be080b321e`).
+
 ### Filtered node encoding in sparse mode (bygg, 2026-11-29, `7bc83bbd`)
 
 ```sh

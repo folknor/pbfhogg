@@ -321,14 +321,26 @@ covered in the [apply-changes performance record](../reference/performance/apply
 
 Reported by: pipeline, output, encoding, altw-sparse, sort, tags, apply-locations, apply-core.
 
-Mechanism: in several routes a worker encodes, the uncompressed `OwnedBlock`
-goes through an ordered pool to a serial consumer, which reserves a writer
-window token and dispatch permit and spawns a `FramingJob`; the writer then
-reorders again. Examples: single-pass tags-filter (decode + filter + encode ->
-ordered consumer -> writer dispatch -> compress + frame -> ordered writer),
-tags-filter pass 2, ALTW decode-all and both scheduled ALTW output consumers,
-sparse ALTW `passthrough.rs` worker output, renumber's rewrite stage
-(`pool.rs`).
+Mechanism: a worker encodes, the uncompressed `OwnedBlock` goes through
+an ordered pool to a serial consumer, and the consumer reserves a writer
+window token and dispatch permit and spawns a `FramingJob`. The writer
+then reorders again. The remaining measured cases are external ALTW
+stage 4 and renumber's rewrite stage (`pool.rs`). ALTW decode-all also
+uses the split handoff.
+
+On bygg at `d9961909`, external Germany stage 4 had 4.48 s of writer
+permit wait and 102.48 MB in writer reorder slots. Test its overlap
+with stage 3 and router abort boundaries before moving compression.
+Renumber had 949 ms of permit wait, 1.23 s of backend handoff, and
+814 ms waiting for the stage 2d head. Preserve its cross-blob order
+and size-cut refusal order in a trial.
+[External ALTW measurements](../reference/performance/add-locations-to-ways.md#encode-to-writer-handoff-bygg-2026-11-29-d9961909).
+[Renumber measurements](../reference/performance/renumber.md#ordered-rewrite-and-writer-admission-bygg-2026-11-29-d9961909).
+
+The saved indexed sparse ALTW trial on `d9961909` reduced writer reorder
+capacity from 94.40 MB to 2.69 MB in warm Germany, with wall within noise.
+[Saved trial](stashed-perf-009-sparse-altw-worker-framing.patch).
+
 `take_owned` gives the builder allocation away (`lend_encoded` is the
 alternative). The stronger kernel already exists in `FramedBlocks`
 (repack worker output, apply-changes worker framing, extract, cat clean)

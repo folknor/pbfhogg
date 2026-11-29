@@ -568,6 +568,10 @@ fn tags_filter_single_pass(
 
     let limits = crate::commands::split::Limits::new(writer.compression());
     let predicates = TagPredicates::new(expressions);
+    // The Germany primary-highway one-pass consumer spent 841 ms waiting
+    // for decoded results and 1.5 ms on writer credits. Its writer reorder
+    // capacity peaked at 0.33 MB. Keep compression after the ordered fold
+    // for this route. See reference/performance/tags-filter.md.
     reader.for_each_fused_block(
         |block| {
             // A builder per blob, deliberately. Keeping one per decode worker
@@ -1181,6 +1185,9 @@ fn tags_filter_two_pass(
         // its window, a failed blob located with the input, its ordinal and
         // its frame offset. Each worker keeps one BlockBuilder and output
         // vector across blobs, built on its own thread.
+        // Germany primary-highway pass 2 spent 1.09 s waiting for decoded
+        // results and 18 ms on writer credits. The writer reordered up to
+        // 0.63 MB of frames. See reference/performance/tags-filter.md.
         crate::scan::classify::parallel_project_phase_ordered(
             &input_file,
             &schedule,

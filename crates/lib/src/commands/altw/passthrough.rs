@@ -978,6 +978,10 @@ impl Pass2Consumer<'_> {
     }
 }
 
+// Framing on the indexed sparse decode workers shifted the Germany consumer
+// wait from writer permits to ordered results. Writer reorder capacity fell
+// from 94 MB to one frame, with warm wall within noise. Keep the writer's
+// framing dispatch here. See reference/performance/add-locations-to-ways.md.
 impl Pass2Consumer<'_> {
     /// Write the prefix's passthrough frames after its last node blob, once:
     /// on reaching the first store-only task, or after the node pass.

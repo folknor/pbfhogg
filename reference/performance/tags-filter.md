@@ -2,6 +2,27 @@
 
 ## Current baselines
 
+### Encode-to-writer handoff (bygg, 2026-11-29, `d9961909`)
+
+```sh
+brokkr bench --iterations 1 --hotpath tag-select --dataset germany --input indexed --filter 'w/highway=primary' --omit-referenced yes
+brokkr bench --iterations 1 --hotpath tag-select --dataset germany --input indexed --filter 'w/highway=primary'
+```
+
+| Route | Run | Wall | Ordered result wait | Writer permit and delivery wait | Writer reorder peak capacity | Compression across workers |
+|---|---|---:|---:|---:|---:|---:|
+| One pass | `608fccc0` | 1.021 s | 841 ms | 1.5 ms | 0.33 MB | 0.634 s |
+| Two passes | `ac67e626` | 3.187 s | 1.094 s | 17.9 ms | 0.63 MB | 1.445 s |
+
+The ordered result wait is the one-pass decoded pipeline receive or the
+two-pass output pool receive. Two-pass output took 1.290 s and framed
+58,671 blocks. The one-pass route framed 8,678. Writer submission
+totaled 114 and 119 ms respectively, including the waits in the table
+and work a raw submission would still do. The writer's reorder buffer
+held up to 22 or 218 frames, but the frames were small. For these
+selections, keeping the compression dispatch after the ordered
+transform keeps both writer credit cost and queued output bytes small.
+
 ### Compact dictionaries for sparse one-pass selections (bygg, 2026-11-29, `ec55aa9f`)
 
 ```sh

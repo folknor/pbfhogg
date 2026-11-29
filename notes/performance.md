@@ -239,6 +239,13 @@ scan uses. Writers check retained fields before re-encoding. See the
 [getid](../reference/performance/getid.md) and
 [getparents](../reference/performance/getparents.md) measurements.
 
+The standalone `check --ids` order scan now judges IDs during scoped
+validation, including the `--full` proof pass. Duplicate replay still
+writes shared sets after block acceptance. Resident Germany measurements
+on bygg at `12ce23ab` showed a 4.6% median paired wall saving, and profiling
+confirmed the separate replay disappeared. See the
+[check measurements](../reference/performance/check.md).
+
 - Explore reusing extract's group framing from classification in the
   write pass.
 
@@ -254,11 +261,11 @@ re-decode spans. Raw scanners avoid this but materialize: node scans build all
 `(id, lat, lon)` tuples, way scans always build a full reference `Vec`, and
 callbacks cannot return errors. `blob_meta` `Walk::run` does nearly the same
 work for ID-only and tag-only requests. Examples of the second walk include
-ID checks, reference checks, inspect tagged-node count, extended inspect
-metadata, location checking's separate raw scanners, and diff element
-iteration that decodes dense metadata content equality ignores. Single-pass
-`tags-filter` dense output still advances coordinates and metadata before
-selection, including for rejected nodes.
+duplicate replay in ID checks, reference checks, inspect tagged-node count,
+extended inspect metadata, location checking's separate raw scanners, and
+diff element iteration that decodes dense metadata content equality ignores.
+Single-pass `tags-filter` dense output still advances coordinates and metadata
+before selection, including for rejected nodes.
 
 Redesign: one block scan establishes framing, string table and group layout;
 the consumer states which fields need values and which only validation; values

@@ -892,7 +892,7 @@ pub(crate) fn packed_varint_count(data: &[u8]) -> Result<usize> {
         return packed_varint_count_exact(data);
     }
     if run != 0 {
-        return Err(new_wire_error("packed varint array ends mid-varint"));
+        return Err(truncated_packed_varint_err());
     }
     Ok(count)
 }
@@ -920,9 +920,15 @@ fn packed_varint_count_exact(data: &[u8]) -> Result<usize> {
         }
     }
     if pos != 0 {
-        return Err(new_wire_error("packed varint array ends mid-varint"));
+        return Err(truncated_packed_varint_err());
     }
     Ok(count)
+}
+
+#[cold]
+#[inline(never)]
+fn truncated_packed_varint_err() -> crate::error::Error {
+    new_wire_error("packed varint array ends mid-varint")
 }
 
 /// A varint that runs past ten bytes or carries payload past bit 63 - one the
@@ -1320,13 +1326,31 @@ impl<'w> BlockBuffer<'w> {
 
     /// Project IDs and reference arrays with the structural checks of the
     /// tag projection. No consumer of this projection reads tags or Info.
-    /// ID consumers replay spans after acceptance. This avoids publishing
-    /// provisional IDs and keeps the validator independent of judging.
+    /// Consumers that update shared sets replay spans after acceptance.
     pub(crate) fn project_ids_and_refs<P: GroupProjection>(
         self,
         make: impl FnOnce(&super::wire::BlockFields, &[(u32, u32)]) -> P,
     ) -> Result<(P, ValidatedBlock<'w, false>)> {
         self.project_tags([false; 3], make)
+    }
+
+    /// Visit selected IDs in element order under the ID and reference
+    /// scope. The sink and group projection must keep their results local
+    /// to this block and discard them on error, including late UTF-8 and
+    /// kind-claim failures.
+    #[cfg(any(feature = "commands", test))]
+    pub(crate) fn project_ids(
+        self,
+        kinds: crate::element_kind::ElementKindSet,
+        sink: impl FnMut(crate::ElementKind, i64),
+        groups: &mut impl GroupProjection,
+    ) -> Result<()> {
+        self.project_ids_and_refs(|_, _| StreamingIds {
+            kinds,
+            sink,
+            groups,
+        })
+        .map(drop)
     }
 
     fn project_fields<const FULL: bool, P: GroupProjection>(
@@ -2262,23 +2286,29 @@ impl<const FULL: bool> Drop for ValidatedBlock<'_, FULL> {
     }
 }
 
-/// What a block scan hands each piece of a block to once that piece passed
-/// its checks. With [`BlockBuffer::project`] all fields have their full
+/// Hooks for projections that ride the block validator.
+/// With [`BlockBuffer::project`] all fields have their full
 /// validation. [`BlockBuffer::project_tags`] clears the unused tag and
 /// metadata fields and retains the structural checks on the rest.
 ///
-/// A hook sees data that passed its own checks, not a validated block: a
-/// later piece of the same group may still fail, and the string table's
-/// UTF-8 is checked only after every group. So a hook never fails, keeps
-/// what it gathers provisional (discarded when the scan fails), and reads
-/// string table entries only by index bound and length, never as `str`.
+/// Element hooks see data that passed its own checks. A later piece of
+/// the group may still fail, and the string table's UTF-8 is checked after
+/// all groups. Projections keep what they gather provisional, discard it
+/// when the scan fails, and read string-table entries by index and length.
 ///
 /// Within a group the hooks fire in validation order (plain nodes, ways,
 /// relations, then the dense message), not element iteration order (dense
-/// nodes first): a projection whose statistics depend on element order
-/// keeps each group's parts apart and joins them at [`Self::group_end`].
+/// nodes first). A projection can join the parts at [`Self::group_end`]
+/// or opt in to visiting dense IDs before ordinary element hooks.
 pub(crate) trait GroupProjection {
     fn group_begin(&mut self) {}
+    fn dense_ids_first(&self) -> bool {
+        false
+    }
+    /// Validate and count the dense ID array for early delivery.
+    fn read_dense_ids(&mut self, data: &[u8]) -> Result<usize> {
+        packed_varint_count(data)
+    }
     /// A plain node and its parsed `Info`, if it carries one.
     fn node(&mut self, _node: &WireNode<'_>, _info: Option<&super::wire::WireInfo>) {}
     fn way(&mut self, _way: &WireWay<'_>, _info: Option<&super::wire::WireInfo>) {}
@@ -2416,6 +2446,71 @@ fn fill_tag_matches<'a>(
     matches.extend(strings.map(predicate));
 }
 
+/// IDs are delivered as they are checked. The group observer receives each
+/// completed group's kinds, even for kinds the sink skips.
+#[cfg(any(feature = "commands", test))]
+struct StreamingIds<'a, F, G> {
+    kinds: crate::element_kind::ElementKindSet,
+    sink: F,
+    groups: &'a mut G,
+}
+
+#[cfg(any(feature = "commands", test))]
+impl<F, G> GroupProjection for StreamingIds<'_, F, G>
+where
+    F: FnMut(crate::ElementKind, i64),
+    G: GroupProjection,
+{
+    fn dense_ids_first(&self) -> bool {
+        self.kinds.has(crate::ElementKind::Node)
+    }
+
+    fn read_dense_ids(&mut self, data: &[u8]) -> Result<usize> {
+        let mut cursor = super::wire::Cursor::new(data);
+        let mut id = 0_i64;
+        let mut count = 0;
+        while !cursor.is_empty() {
+            let delta = cursor.read_sint64().map_err(dense_id_varint_err)?;
+            id = id.wrapping_add(delta);
+            count += 1;
+            (self.sink)(crate::ElementKind::Node, id);
+        }
+        Ok(count)
+    }
+
+    fn node(&mut self, node: &WireNode<'_>, _info: Option<&super::wire::WireInfo>) {
+        if self.kinds.has(crate::ElementKind::Node) {
+            (self.sink)(crate::ElementKind::Node, node.id);
+        }
+    }
+
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&super::wire::WireInfo>) {
+        if self.kinds.has(crate::ElementKind::Way) {
+            (self.sink)(crate::ElementKind::Way, way.id);
+        }
+    }
+
+    fn relation(&mut self, relation: &WireRelation<'_>, _info: Option<&super::wire::WireInfo>) {
+        if self.kinds.has(crate::ElementKind::Relation) {
+            (self.sink)(crate::ElementKind::Relation, relation.id);
+        }
+    }
+
+    fn group_end(&mut self, kinds: crate::element_kind::ElementKindSet) {
+        self.groups.group_end(kinds);
+    }
+}
+
+#[cfg(any(feature = "commands", test))]
+#[cold]
+fn dense_id_varint_err(err: protohoggr::WireError) -> crate::error::Error {
+    match err {
+        protohoggr::WireError::TruncatedVarint => truncated_packed_varint_err(),
+        protohoggr::WireError::VarintOverflow => overlong_varint_err(),
+        _ => crate::error::Error::internal("unexpected error reading a dense ID varint"),
+    }
+}
+
 /// Validate every group of a block (`group(i)` for `i` in `0..group_count`)
 /// and hand each validated piece to `projection`. Returns the kinds the
 /// block holds and its element count. The group part of [`validate_block`],
@@ -2444,6 +2539,12 @@ fn validate_groups<'a, const FULL: bool, P: GroupProjection>(
 
         let group = WireGroup::new(data);
         projection.group_begin();
+
+        // Deliver dense IDs before plain nodes, but resolve any dense
+        // error at the usual step so ordinary element errors still win.
+        let early_dense = projection
+            .dense_ids_first()
+            .then(|| prepare_dense(&group, |data| projection.read_dense_ids(data)));
 
         // 2. Every element sub-message, its optional Info sub-message, and
         //    every packed array it carries - both well-formedness and the
@@ -2495,9 +2596,9 @@ fn validate_groups<'a, const FULL: bool, P: GroupProjection>(
 
         // 3. The dense group, and the parallel-array invariant every dense
         //    consumer indexes on.
-        if let Some(dense_data) = group.dense()? {
-            let mut dense = WireDenseNodes::parse(dense_data)?;
-            let ids = validate_dense_coordinates(&dense)?;
+        let dense = early_dense.unwrap_or_else(|| prepare_dense(&group, packed_varint_count))?;
+        if let Some((mut dense, ids)) = dense {
+            validate_dense_coordinate_counts(&dense, ids)?;
             project_dense_tag_scope::<FULL>(&mut dense, node_tags, ids, strings)?;
             let info = if FULL {
                 validate_dense_info(&dense, ids)?
@@ -2526,8 +2627,25 @@ fn validate_group_framing(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn prepare_dense<'a>(
+    group: &WireGroup<'a>,
+    count_ids: impl FnOnce(&[u8]) -> Result<usize>,
+) -> Result<Option<(WireDenseNodes<'a>, usize)>> {
+    let Some(data) = group.dense()? else {
+        return Ok(None);
+    };
+    let dense = WireDenseNodes::parse(data)?;
+    let ids = count_ids(dense.id_data)?;
+    Ok(Some((dense, ids)))
+}
+
 fn validate_dense_coordinates(dense: &WireDenseNodes<'_>) -> Result<usize> {
     let ids = packed_varint_count(dense.id_data)?;
+    validate_dense_coordinate_counts(dense, ids)?;
+    Ok(ids)
+}
+
+fn validate_dense_coordinate_counts(dense: &WireDenseNodes<'_>, ids: usize) -> Result<()> {
     let lats = packed_varint_count(dense.lat_data)?;
     let lons = packed_varint_count(dense.lon_data)?;
     if ids != lats || ids != lons {
@@ -2535,7 +2653,7 @@ fn validate_dense_coordinates(dense: &WireDenseNodes<'_>) -> Result<usize> {
             "dense group has mismatched id/lat/lon array lengths",
         ));
     }
-    Ok(ids)
+    Ok(())
 }
 
 #[inline]
@@ -3709,6 +3827,88 @@ mod selected_tag_tests {
 mod strict_validation_tests {
     use super::{BlockBuffer, PrimitiveBlock, Selection};
     use crate::read::elements::Element;
+
+    #[test]
+    fn streaming_ids_match_scoped_replay() {
+        use super::NoProjection;
+        use crate::ElementKind;
+        use crate::element_kind::ElementKindSet;
+        use crate::read::project_ids::{IdScratch, KindIds};
+        use crate::read::wire_fixtures::{
+            Group, block, dense, mutations, plain_node, projection_fixtures,
+        };
+
+        let wrapping = block(
+            &[""],
+            &[Group {
+                nodes: vec![plain_node(-2, 0, 0, &[], None)],
+                dense: Some(dense(&[(i64::MAX, 0, 0), (i64::MIN, 0, 0)], &[])),
+                ..Group::default()
+            }],
+        );
+        let mut bad_dense_and_plain = len_field(2, &len_field(1, &[2, 0x80]));
+        bad_dense_and_plain.extend(len_field(1, &[0x12, 0x05]));
+        let fixtures = projection_fixtures().into_iter().chain([
+            ("wrapping IDs", wrapping),
+            (
+                "two malformed fields",
+                block_with_groups(&[bad_dense_and_plain]),
+            ),
+        ]);
+        let mut kinds = ElementKindSet::default();
+        for kind in [ElementKind::Node, ElementKind::Way, ElementKind::Relation] {
+            kinds.add(kind);
+        }
+        for (name, bytes) in fixtures {
+            let (mut st, mut groups) = (Vec::new(), Vec::new());
+            let mut scratch = IdScratch::default();
+            let cases = mutations(&bytes)
+                .into_iter()
+                .chain([(String::new(), bytes)]);
+            for (change, input) in cases {
+                for claim in [None, Some(ElementKind::Node)] {
+                    let buffer = BlockBuffer::new(input.clone(), None, &mut st, &mut groups, claim);
+                    let replay = match buffer
+                        .project_ids_and_refs(|_, _| KindIds::new(kinds, &mut scratch))
+                    {
+                        Ok((KindIds { .. }, accepted)) => {
+                            let mut ids = [vec![], vec![], vec![]];
+                            scratch
+                                .each(&accepted, |kind, id| {
+                                    ids[usize::from(kind.ordinal())].push(id);
+                                    Ok(())
+                                })
+                                .map(|()| ids)
+                        }
+                        Err(err) => Err(err),
+                    };
+                    let mut ids = [vec![], vec![], vec![]];
+                    let streamed =
+                        BlockBuffer::new(input.clone(), None, &mut st, &mut groups, claim)
+                            .project_ids(
+                                kinds,
+                                |kind, id| ids[usize::from(kind.ordinal())].push(id),
+                                &mut NoProjection,
+                            );
+                    match (replay, streamed) {
+                        (Ok(expected), Ok(())) => {
+                            assert_eq!(expected, ids, "{name}, {change}, {claim:?}");
+                        }
+                        (Err(expected), Err(actual)) => {
+                            assert_eq!(
+                                expected.to_string(),
+                                actual.to_string(),
+                                "{name}, {change}, {claim:?}"
+                            );
+                        }
+                        (expected, actual) => panic!(
+                            "{name}, {change}, {claim:?}: replay {expected:?}, streamed {actual:?}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
 
     /// Wrap `body` as protobuf field `field`, wire type 2 (length-delimited).
     /// Every fixture here is small enough for a single-byte length varint,

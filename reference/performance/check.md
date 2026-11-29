@@ -1,5 +1,60 @@
 # Check
 
+## check --ids judges IDs during validation (bygg, 2026-11-29, `12ce23ab`)
+
+The port uses the current ID and reference validation scope. For the order
+scan, including the `--full` proof pass, it counts and decodes dense IDs in
+one walk and judges ordinary IDs as the validator visits them. Dense IDs
+are delivered before plain nodes. Dense errors are reported at their
+original validation step, preserving error precedence on mixed groups.
+The judge and group spans stay local until the block passes, including its
+UTF-8 and kind-claim checks. Duplicate replay updates shared sets only
+after block acceptance.
+
+```sh
+brokkr bench --iterations 1 --commit HEAD id-order --dataset germany --variant indexed
+brokkr bench --iterations 1 id-order --dataset germany --variant indexed
+```
+
+A is HEAD `12ce23ab`. B is the port in its working tree. Germany's 4.75 GB
+input fit in page cache and resolved the effect. `fincore` showed full
+residency before every cell. Sidecars recorded zero device reads and zero
+major faults in the sampled scan phases.
+
+| Pair | Order | A child wall and run | B child wall and run | B saving |
+|---|---|---:|---:|---:|
+| 1 | A then B | 849.0 ms `ffe88849` | 799.8 ms `2692107d` | 49.2 ms |
+| 2 | A then B | 845.8 ms `5f2344c5` | 807.6 ms `e34dc1c2` | 38.2 ms |
+| 3 | A then B | 838.5 ms `5e5f60e4` | 800.2 ms `db2b1fc2` | 38.3 ms |
+| 4 | A then B | 835.9 ms `859fa38b` | 833.3 ms `6bcb34c2` | 2.6 ms |
+| 5 | B then A | 842.0 ms `2f8b63bd` | 798.3 ms `778f0c01` | 43.7 ms |
+
+B won all five pairs. The median paired saving was 38.3 ms (4.6%).
+Arm medians were 842.0 ms and 800.2 ms (5.0%). The median node span
+fell from 344 to 319 ms and the median way span from 441 to 426 ms.
+In the closest pair, B averaged 27.3 busy cores in the node span
+against A's 30.3, while its way span still saved 14 ms.
+
+One resident Germany hotpath cell per arm, with the same temporary probes
+on `verify_blob` and `IdScratch::each`. Times sum elapsed durations across
+workers over 62,461 blobs. The verdict uses the uninstrumented walls above.
+
+| Scope | A `ae728c22` | B `641fda0c` |
+|---|---:|---:|
+| Child wall | 845 ms | 815 ms |
+| Decompression | 14.72 worker-s | 14.47 worker-s |
+| Group validation | 5.56 worker-s | 6.75 worker-s |
+| Separate ID replay | 2.06 worker-s | 0 calls |
+| Whole per-blob validation and ID judgment | 8.77 worker-s | 7.93 worker-s |
+
+Keep the port. The validation span absorbs ID judgment, and the total
+per-blob cost falls by 0.84 worker-seconds. The opt-in dense ID hooks reuse
+the shared structural checks and make the order and error constraints
+explicit. The scoped replay parity test covers mutated wire fixtures, mixed
+groups, wrapping IDs and kind claims. Tier 1 passed all seven sweeps, and
+Denmark `pbfhogg-verify check-ids` passed with the brokkr-built artifact
+supplied via `--pbfhogg` after copying the default launcher lost its plan.
+
 ## check --ids and --refs scope validation to IDs and references
 
 On bygg, A is HEAD `aa824014` and B is the working tree on that commit.
@@ -540,6 +595,9 @@ not bound planet `check --ids`. Decompression is the likely bottleneck.
 Tier 1 and `pbfhogg-verify check-ids` on denmark and germany passed on B.
 The measured effect did not justify changing the shared validator, so the
 prototype did not land.
+
+The [ported trial on Germany](#check---ids-judges-ids-during-validation-bygg-2026-11-29-12ce23ab)
+later resolved a repeatable gain with the scoped validator.
 
 #### check --refs (commits `8f0ccbb`, `053def6`, `fbf591c`, 2026-04-17)
 

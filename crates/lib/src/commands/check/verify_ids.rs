@@ -1,11 +1,12 @@
 //! Validate PBF ID integrity: monotonicity, type ordering, and optional duplicate detection.
 
 use crate::ElementKind;
+use crate::element_kind::ElementKindSet;
 use crate::error::Result;
 use crate::idset::IdSet;
 use crate::osm_id::osm_id_cmp;
 use crate::owned::TypeFilter;
-use crate::read::block::BlockBuffer;
+use crate::read::block::{BlockBuffer, NoProjection};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::read::project_ids::{IdScratch, KindIds};
 use crate::scan::classify::KindSchedules;
@@ -288,10 +289,9 @@ fn violation_to_json(v: &IdViolation) -> serde_json::Value {
 /// Two internal paths depending on `opts.full`:
 ///
 /// - **Streaming (default):** one parallel phase per kind via
-///   `parallel_project_phase`, each blob read through the `KindIds`
-///   projection on the block validator (no block built), no IdSet
-///   population. Monotonicity + offset-based type-order only (no
-///   duplicate detection).
+///   `parallel_project_phase`. Each blob's IDs are judged during validation,
+///   without building a block or populating an ID set. This checks ID
+///   monotonicity and offset-based type order.
 /// - **Full:** the streaming scan first, which proves a kind with no order
 ///   violation duplicate-free (strictly increasing under `osm_id_cmp`), then
 ///   for each kind it found out of order only, a second read with a shared
@@ -731,12 +731,9 @@ fn push_bounded(ids: &mut Vec<i64>, id: i64, limit: Option<usize>) {
     }
 }
 
-/// Check a blob's structure and kind claim through [`KindIds`], then judge
-/// its IDs of `kind` ([`KindJudge`]). The projection picks the IDs by each
-/// element's kind. Fusing the judging into validation saved about 2% on
-/// planet, within noise. Decompression is a likely bound. Revisit for a
-/// consumer with a profile showing material replay cost. See
-/// reference/performance/check.md.
+/// Judge IDs locally while checking the blob's structure and kind claim.
+/// When recording duplicates, replay through [`KindIds`] after acceptance
+/// so only a valid blob can update the shared set.
 fn verify_blob(
     buffer: BlockBuffer<'_>,
     kind: ElementKind,
@@ -744,15 +741,18 @@ fn verify_blob(
     limit: Option<usize>,
     scratch: &mut IdScratch,
 ) -> Result<BlobVerifyResult> {
-    let (KindIds { .. }, accepted) =
-        buffer.project_ids_and_refs(|_, _| KindIds::of(kind, &mut *scratch))?;
     let mut judge = KindJudge::new(kind, limit);
-    scratch.each(&accepted, |_, id| {
-        judge.push(id, atomic_ids);
-        Ok(())
-    })?;
-    // The bytes go back to their pool.
-    drop(accepted);
+    if let Some(atomic_ids) = atomic_ids {
+        let (_, accepted) = buffer.project_ids_and_refs(|_, _| KindIds::of(kind, &mut *scratch))?;
+        scratch.each(&accepted, |_, id| {
+            judge.push(id, Some(atomic_ids));
+            Ok(())
+        })?;
+    } else {
+        let mut kinds = ElementKindSet::default();
+        kinds.add(kind);
+        buffer.project_ids(kinds, |_, id| judge.push(id, None), &mut NoProjection)?;
+    }
     Ok(judge.r)
 }
 
@@ -789,10 +789,9 @@ fn kind_phase(
     Ok(per_blob)
 }
 
-/// The one pass over an unindexed file: each blob validated once through
-/// [`KindIds`] of the selected kinds, its IDs judged per kind as
-/// [`verify_blob`] judges one kind's (the projection yields each kind's IDs
-/// in element-walk order), the results returned per kind by blob position,
+/// The one pass over an unindexed file: each blob validated once, its
+/// selected IDs judged per kind as [`verify_blob`] judges one kind's, and
+/// the results returned per kind by blob position,
 /// a kind not selected holding empty ones. Under `--full` each kind's
 /// overflow is settled in its own side set. Beside them, where each kind's
 /// elements first and last appear in the file, at `(blob position, group
@@ -806,7 +805,7 @@ fn unindexed_pass(
     limit: Option<usize>,
     host: &crate::host::Entered<'_>,
 ) -> Result<(PerKind, KindSpans<(usize, usize)>)> {
-    let mut kinds = crate::element_kind::ElementKindSet::default();
+    let mut kinds = ElementKindSet::default();
     for kind in KINDS {
         if selects(type_filter, kind) {
             kinds.add(kind);
@@ -815,22 +814,32 @@ fn unindexed_pass(
     let mut per_kind: PerKind = std::array::from_fn(|_| (0..blobs.len()).map(|_| None).collect());
     let mut overflow: [IdSet; 3] = std::array::from_fn(|_| IdSet::new());
     let mut spans: KindSpans<(usize, usize)> = [None; 3];
+    let replay = sets.iter().any(Option::is_some);
     crate::scan::classify::parallel_project_phase(
         file,
         blobs,
         None,
         IdScratch::default,
         |_, buffer, scratch| -> Result<([BlobVerifyResult; 3], KindSpans<usize>)> {
-            let ((KindIds { .. }, groups), accepted) = buffer.project_ids_and_refs(|_, _| {
-                (KindIds::new(kinds, &mut *scratch), GroupKinds::default())
-            })?;
             let mut judges = KINDS.map(|kind| KindJudge::new(kind, limit));
-            scratch.each(&accepted, |kind, id| {
-                let index = usize::from(kind.ordinal());
-                judges[index].push(id, sets[index]);
-                Ok(())
-            })?;
-            drop(accepted);
+            let mut groups = GroupKinds::default();
+            if replay {
+                let ((_, projected_groups), accepted) = buffer.project_ids_and_refs(|_, _| {
+                    (KindIds::new(kinds, &mut *scratch), GroupKinds::default())
+                })?;
+                scratch.each(&accepted, |kind, id| {
+                    let index = usize::from(kind.ordinal());
+                    judges[index].push(id, sets[index]);
+                    Ok(())
+                })?;
+                groups = projected_groups;
+            } else {
+                buffer.project_ids(
+                    kinds,
+                    |kind, id| judges[usize::from(kind.ordinal())].push(id, None),
+                    &mut groups,
+                )?;
+            }
             Ok((judges.map(|judge| judge.r), groups.spans))
         },
         |seq, (results, groups)| {

@@ -936,6 +936,9 @@ impl Sweep<'_, '_> {
     /// An isolated repeated frame can only compete with itself. Try the
     /// byte proof before building a PrimitiveBlock. On a miss, decode from
     /// the same read buffer and let the usual sweep do its validation.
+    /// Indexed Denmark copies in separate files yielded 7,396 isolated
+    /// runs with unchanged winners. Default compression produced different
+    /// frames in every run. See `reference/performance/cat.md`.
     fn read_isolated(
         &self,
         entry: &BlobEntry,

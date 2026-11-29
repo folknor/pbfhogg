@@ -249,6 +249,11 @@ phase per kind (see `crates/lib/src/commands/cat/mod.rs`).
 ### cat --dedupe
 
 K-way sorted merge of multiple PBFs. Blob-level passthrough for non-overlapping ranges, decode + dedup for overlaps. All inputs must be sorted. The same engine as `sort` (below, `crates/lib/src/commands/blob_merge.rs`), over several inputs, keeping one element per (type, id, version), the copy from the earliest input, then frame, then position; an absent version is 0.
+
+The sweep can reuse an isolated aliased frame when its wire bytes prove
+the rebuild would emit the exact same frame, including its payload,
+compression and header. [Whole-frame reuse measurements](performance/cat.md#whole-frame-reuse-across-separate-dedupe-inputs-bygg-2026-11-29-c2ad5979).
+
 Sidecar phases: `MERGEPBF_*` spans both passes (from after the input pins
 and indexdata probes to the writer's flush, before publication), with
 `MERGEPBF_PASS1_*` (index walk and plan) and `MERGEPBF_PASS2_*` inside it,

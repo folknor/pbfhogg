@@ -561,17 +561,6 @@ spans before comparing walls. The patch carries `blob_merge.rs`, `sweep.rs`,
 and the `SORT_RANGE_MIN_RECORDS`, `SORT_RANGE_TARGET_RECORDS` and
 `SORT_RANGE_TARGET_BYTES` tunables.
 
-## PERF-016 - Broader raw passthrough for cat --dedupe
-
-Reported by: copy, merge.
-
-Passthrough currently covers isolated raw dense-node frames with strictly
-ordered unique IDs, no tags or metadata, and framing equal to the sweep's.
-Those frames are rare in real files. Extending passthrough requires proving
-that the retained records and framing match the sweep's output. Indexdata
-alone cannot prove uniqueness. See the
-[self-dedupe measurements](../reference/performance/cat.md).
-
 ## PERF-019 - Node-frame reuse beyond indexed bbox plans
 
 Reported by: spatial, framing.

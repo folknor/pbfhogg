@@ -2,6 +2,10 @@
 //! containing one dense node group without tags or metadata. The original
 //! frame can be reused if the sweep would keep every node in place and the
 //! builder, size policy and framer would produce exactly these bytes.
+//! On indexed Denmark, 6,385 isolated dedupe runs rebuilt the same
+//! uncompressed payload, and every run changed the compressed stream and
+//! header. See the whole-frame reuse measurement in
+//! `reference/performance/cat.md`.
 
 use crate::ElementKind;
 use crate::blob_meta::{BlobBbox, BlobIndex};

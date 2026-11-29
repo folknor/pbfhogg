@@ -1,5 +1,52 @@
 # Cat
 
+## Whole-frame reuse across separate dedupe inputs (bygg, 2026-11-29, `c2ad5979`)
+
+```sh
+brokkr bench --iterations 1 dedupe-pair --dataset denmark --base base \
+  --base_variant indexed --with twin --with_variant indexed --cache warm
+brokkr bench --iterations 1 dedupe-pair --dataset denmark --base base \
+  --base_variant indexed --with dedupe-probe-copy --with_variant indexed --cache warm
+brokkr sidecar c5ffeda0 --durations --human
+brokkr sidecar c5ffeda0 --counters --human
+brokkr sidecar 2112643e --counters --grep dedupe_probe --human
+brokkr sidecar cab20fb2 --counters --grep dedupe_probe --human
+```
+
+The registered `twin` run `13751201` was refused before planning.
+That fixture concatenates Denmark with itself for sort and lacks the
+`Sort.Type_then_ID` header that `cat --dedupe` requires. For the second
+command, `dedupe-probe-copy` temporarily pointed to `cp --reflink=auto`
+of the indexed base. The files had separate inodes and the same input
+digest (`55760485369644887ae34df411b8034e`), so the sweep used distinct
+sources even though each input frame had an exact peer. Both inputs
+were fully resident at launch.
+
+Clean run `c5ffeda0` took 1.195 s. The index and plan took 6 ms, the
+write loop 1.040 s at 28.8 busy cores, and flush 143 ms. The sweep put
+14,792 input frames into 7,396 overlap runs, with zero passthrough or
+copy ranges. It removed 59,152,282 duplicates and wrote 495,850,755 bytes.
+Compression of the output took 11.07 worker-seconds.
+
+In probe run `2112643e` (1.330 s), all 7,396 runs had a single input
+range and byte-identical frame contents across both files. The probe
+independently decoded the representative and checked its kind, strict
+canonical ID order, uniqueness and count. The normal sweep checked the
+range and verified both copies. Each run emitted the first copy's
+entire record set and one rebuilt output frame. Of those 7,396 frames,
+6,385 (86.3%) had exactly the same uncompressed `PrimitiveBlock` bytes
+and zero had the same complete frame bytes.
+
+Probe `cab20fb2` (1.337 s) split the comparison into framing layers.
+Zero `BlobHeader`s, zero `Blob` envelopes and zero codec streams matched.
+The codec comparison checks the payload field's encoding and bytes
+independently of the framing fields. Both probes wrote the same total
+bytes as the clean cell. Close broader whole-frame reuse for this input
+shape. Copying the compressed stream under a regenerated header also has
+zero coverage under the sweep's current output encoding. Keep the
+existing raw dense-node proof and treat changed encoding as a separate
+proposal. The probes and temporary snapshot were removed.
+
 ## Self-dedupe shares pinned inputs (bygg, baseline `d64b3548`)
 
 Repeated pinned files, including hard links, are indexed once. Alias frames

@@ -215,41 +215,14 @@ Maintainer recommendation (2026-11-30): decline; keep the documented
 compression gain from larger blocks is a codec lever the project does not
 pursue as a performance argument.
 
-## PERF-009 - External ALTW stage 4 queues uncompressed blocks ahead of compression
+## PERF-009 - Frame external ALTW stage 4 results on the writer pool before ordered delivery
 
-Open decision for the maintainer: a memory-for-time trade in external
-mode.
-
-Stage 4 workers hand `OwnedBlock`s through the ordered pool to the
-consumer. The consumer passes each block to a writer framing job, which
-compresses it on the writer's pool. Uncompressed blocks therefore wait in
-the ordered window and in framing jobs.
-
-Framing on the stage 4 workers was measured on bygg at `5d4e90ef`
-(reference/performance/add-locations-to-ways.md, "Stage 4 worker
-framing"). Germany wall was level and peak anonymous memory 0.1-0.4 GB
-lower. On planet, stage 3/4 peak anonymous memory fell from 8.10-8.30 GB
-to 6.37-6.44 GB (22%), and the stage 3/4 span grew 4.5-8% (about 2-3% of
-command wall). The writer's pool compresses while the workers wait on
-reads and stage 3; folded into the workers, compression waits behind
-them. The trial is `notes/stashed-perf-009-external-stage4-worker-framing.patch`.
-
-Options:
-- Take the trade as it stands, for external mode's low-memory role.
-- Try the unmeasured shape: submit each completed stage 4 result to the
-  writer's executor for framing before ordered delivery. A byte budget
-  would cover uncompressed work from assembly through framing, with
-  credit reserved so the head task can always progress (a shared budget
-  later tasks can drain deadlocks the head). That keeps reads and
-  compression on independent pools, and the long reorder window would
-  then hold compressed frames.
-- Keep HEAD.
-
-Settled by the same trial, and not to be reopened without a change to
-the mechanism: renumber's rewrite stages and the ALTW decode-all fallback
-keep writer-side framing. Renumber planet was slower in every phase, and
-decode-all gained no wall and only 2.5% memory. Comments at
-`run_rewrite_stage` and `write_output_decode_all` record this.
+Measure submitting each completed stage 4 result to the writer's executor
+for framing before ordered delivery. This would let compression run while
+stage 4 workers wait on reads or stage 3, with compressed frames held in
+the reorder window. Bound uncompressed bytes from assembly through
+framing and reserve credit for the head task so later tasks cannot
+exhaust the budget and block ordered progress.
 
 ## PERF-010 - Several independently sized CPU pools instead of one scheduler
 
@@ -558,6 +531,26 @@ precedence and decoded claim checks. Price scratch contention from earlier
 output against the measured prefix. [Measurements](../reference/performance/add-locations-to-ways.md#external-node-output-budget-bygg-2026-11-29-6c6bfacc).
 
 Commits `9550e5f1`, `5bd0c9e4` and `02734efa` changed overlap and join scratch load. Reprice independently admitted node output on that layout.
+
+## PERF-089 - External ALTW stage 4 parks on stage 3 readiness at planet
+
+Reported by: the spar accounting of the external ALTW request-extent
+census, from a scout lateral (2026-11-30); counters re-read by the filer.
+
+The maintainer recommendation on the stage 3 to 4 scratch entry declines
+further in-memory assembly partly because "the remaining coordinate files
+are off the critical path: router readiness park was zero". That reading
+rests on Germany cells. At planet the park is not zero: bench run
+`862b4abd` (bygg, `5d4e90ef`, 290.9 s wall) recorded
+`s4_readiness_wait_ns` of 638.5 worker-seconds over 17,529 blobs, with a
+913 ms worst single wait, and its `WAIT_S4_ROUTER` spans total 26.1 s;
+run `3c97283b` shows 9.25 s of router waits. On planet, stage 4 does wait
+for stage 3 to publish buckets, so the coordinate stream between them is
+on the critical path there. Attribute that wait on a planet stage-span
+reading (is stage 3 bound by its scratch writes, its slot reads, or its
+own CPU?) before the in-memory assembly question is decided on the
+Germany figure, and keep the memory constraint that external mode must
+fit planet on a 30 GB-class host.
 
 ## PERF-041 - Indexed OSC output replays dense rows across gaps between emissions
 

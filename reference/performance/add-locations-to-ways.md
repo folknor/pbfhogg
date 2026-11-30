@@ -1253,11 +1253,11 @@ CPU-saturated, which hides this. An April 2026 attempt at the same move
 (`b641095a`, reverted in `1050111f`) lost 30 s of a 255 s planet stage
 4 on plantasjen.
 
-Not landed: it costs more than noise on the stage it changes. The
-memory-for-time trade at planet is the maintainer's decision. A shape
-that might keep the overlap is to submit each completed stage 4 result
-to the writer's executor for framing before ordered delivery, under a
-byte budget on uncompressed work. Nothing has measured it.
+Landed for external mode. The maintainer accepted the estimated 2-3%
+command-wall cost as within noise for a 1.8 GB (22%) reduction in peak
+anonymous memory during planet's stage 3/4 span. Framing on the writer's
+executor before ordered delivery, with a byte budget for uncompressed
+work, remains unmeasured.
 
 Germany decode-all fallback (`--force` on input without indexdata),
 pass 2 span:

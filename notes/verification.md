@@ -94,6 +94,43 @@ frame truncated mid-body whose header also lacks indexdata, expecting
 
 Kind: coverage gap.
 
+## VER-170 - No test drives single-region node-frame reuse with a polygon region
+
+Reported by: the spar accounting of the multi-extract node-frame widening,
+from a scout lateral (2026-11-30); read from source by the filer.
+
+Single-region complete-ways and smart extract speculate node frames for
+polygon regions too: `node_hits` in
+`crates/lib/src/commands/extract/node_frames.rs` takes its non-bbox branch
+and tests each dense column point with `Region::contains_decimicro`. Every
+single-region frame test in that module builds a `Region::Bbox`; only the
+multi test (`multi_extract_reuses_all_destinations_only_without_completion`)
+uses a polygon, through the multi classifier, not `node_hits`. No record
+reports frame counters for a single-region polygon run either. Add a
+byte-parity cell against the frames-disabled run for a polygon region on
+indexed and unindexed input, with a node on the polygon boundary and a
+completion ID inside a hit blob.
+
+Kind: coverage gap.
+
+## VER-171 - No CLI cell pins multi-extract's refusal of partially indexed input
+
+Reported by: the spar accounting of the multi-extract node-frame widening,
+from a scout lateral (2026-11-30); read from source by the filer.
+
+The partial-index table in `crates/cli/tests/cli_input_contract.rs` has
+rows for single-region `extract` (complete, `--simple`, `--smart`) as
+refusing partial input, but none for `extract --config`, although
+`extract_config` is a defined row builder used elsewhere in the file. No
+library test drives a partially indexed file into the multi dependency
+engine either. Since multi node-frame eligibility became per blob, the
+engine has no input-wide indexdata gate, and the ruling that removed it
+rests on the shared frame walk refusing partial input before
+classification. Nothing pins that refusal on the multi route. Add `extract --config` rows (complete-ways and smart, with and
+without `--force`) expecting the partial-index refusal.
+
+Kind: coverage gap.
+
 ## VER-169 - No test drives the oversize cut on ALTW's decode-all fallback
 
 Reported by: the spar accounting of the worker-framing item, from a scout

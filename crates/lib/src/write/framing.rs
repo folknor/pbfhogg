@@ -343,29 +343,38 @@ impl EncodedFrame {
     }
 }
 
-/// [`frame_blob_pipelined`] for a worker that owns the encoded block: under
-/// `Compression::None` the block becomes the frame's body segment instead
-/// of being copied into a contiguous frame (see [`frame_owned_blob`]).
+/// Frame an encoded block on the worker that built it, with the header
+/// fields the writer's own framing job gives a block it is handed
+/// (`write_primitive_block_owned`): its index, its tagdata and its
+/// WayMembers payload, each exactly as carried. The frame is the same bytes
+/// either route writes. Under `Compression::None` the block becomes the
+/// frame's body segment instead of being copied into a contiguous frame
+/// (see [`frame_owned_blob`]).
 pub(crate) fn frame_owned_block_pipelined(
-    block: Vec<u8>,
+    block: crate::block_builder::OwnedBlock,
     compression: &Compression,
-    indexdata: Option<&[u8]>,
-    tagdata: Option<&[u8]>,
     metrics: &WriterMetrics,
 ) -> Result<EncodedFrame> {
+    let crate::block_builder::OwnedBlock {
+        bytes,
+        index,
+        tagdata,
+        way_members,
+    } = block;
+    let indexdata = index.serialize();
     let framed = PIPELINE_SCRATCH.with_borrow_mut(|scratch| {
         frame_owned_blob(
             "OSMData",
-            &block,
+            &bytes,
             compression,
-            indexdata,
-            tagdata,
-            None,
+            Some(&indexdata),
+            tagdata.as_deref(),
+            way_members.as_deref(),
             scratch,
             metrics,
         )
     })?;
-    Ok(framed.with_block(block))
+    Ok(framed.with_block(bytes))
 }
 
 /// [`frame_blob_into`] for a caller that owns the block and can hand it to

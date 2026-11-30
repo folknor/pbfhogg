@@ -73,15 +73,9 @@ impl BlockSink for RepackFrames<'_> {
         let Some(block) = bb.take_owned()? else {
             return Ok(());
         };
-        let indexdata = block.index.serialize();
-        let frame = frame_owned_block_pipelined(
-            block.bytes,
-            &self.lent.compression,
-            Some(&indexdata),
-            block.tagdata.as_deref(),
-            self.lent.metrics,
-        )?;
-        self.frames.push((block.index.kind, frame));
+        let kind = block.index.kind;
+        let frame = frame_owned_block_pipelined(block, &self.lent.compression, self.lent.metrics)?;
+        self.frames.push((kind, frame));
         Ok(())
     }
 }

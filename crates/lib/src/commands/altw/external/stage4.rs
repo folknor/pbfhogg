@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::block_builder::{BlockBuilder, OwnedBlock};
 use crate::write::WriteOptions;
+use crate::writer::EncodedFrame;
 use crate::{Element, PrimitiveBlock};
 
 use super::super::Stats;
@@ -198,9 +199,8 @@ struct S4Consumer<'a> {
     input: &'a Path,
     writer: &'a mut crate::writer::PbfWriter<crate::file_writer::FileWriter>,
     total_stats: Stats,
-    /// `s4_bytes_written`: uncompressed bytes of the decoded blocks handed
-    /// to the writer plus the passthrough frames' wire bytes. Not the
-    /// output size, which `s4_output_bytes` reports.
+    /// Wire bytes of every frame handed to the writer, decoded and
+    /// passthrough alike (`s4_bytes_written`): the output less its header.
     bytes_written: u64,
     write_calls: u64,
     write_ns: u64,
@@ -286,27 +286,27 @@ impl S4Consumer<'_> {
     fn consume_inner(
         &mut self,
         ordinal: usize,
-        (blocks, block_stats): (Vec<OwnedBlock>, Stats),
+        (frames, block_stats): (Vec<EncodedFrame>, Stats),
     ) -> crate::Result<()> {
         #[cfg(pbfhogg_test_hooks)]
         self.cancel.faults().on_altw_stage4_consume(ordinal)?;
         #[cfg(not(pbfhogg_test_hooks))]
         let _ = ordinal;
         self.total_stats.merge(&block_stats)?;
-        for block in blocks {
+        for frame in frames {
             // Each output handoff is a boundary for the router abort.
             self.router.check()?;
-            self.bytes_written += block.bytes.len() as u64;
+            self.bytes_written += frame.len();
             self.write_calls += 1;
             let t_w = crate::counters::Stopwatch::start();
-            self.writer.write_primitive_block_owned(block)?;
+            self.writer.write_encoded_frame(frame)?;
             self.write_ns += t_w.elapsed_ns();
         }
         Ok(())
     }
 }
 
-impl crate::ordered_pool::OrderedConsumer<(Vec<OwnedBlock>, Stats)> for S4Consumer<'_> {
+impl crate::ordered_pool::OrderedConsumer<(Vec<EncodedFrame>, Stats)> for S4Consumer<'_> {
     // Each callback disarms its guard on every return, an error included, so
     // only a panic aborts through it; a returned error reaches the router
     // through `abandon` with its own message.
@@ -317,7 +317,7 @@ impl crate::ordered_pool::OrderedConsumer<(Vec<OwnedBlock>, Stats)> for S4Consum
         result
     }
 
-    fn consume(&mut self, ordinal: usize, item: (Vec<OwnedBlock>, Stats)) -> crate::Result<()> {
+    fn consume(&mut self, ordinal: usize, item: (Vec<EncodedFrame>, Stats)) -> crate::Result<()> {
         let guard = AbortOnDrop::new(self.router, "stage 4 consumer");
         let result = self.consume_inner(ordinal, item);
         guard.disarm();
@@ -522,7 +522,10 @@ pub(super) fn stage4_assembly(
         crate::ordered_pool::DecodeSchedule::from_items(&schedule, |d| !d.is_passthrough);
     let decode_at = &decode_at;
     let schedule = &schedule;
-    let limits = &crate::commands::split::Limits::new(writer.compression());
+    let output_compression = writer.compression();
+    let compression = &output_compression;
+    let limits = &crate::commands::split::Limits::new(output_compression);
+    let writer_metrics = &host.invocation.metrics().writer;
 
     // Worker-side cumulative counters.
     let worker_counters = Stage4WorkerCounters::new();
@@ -565,8 +568,7 @@ pub(super) fn stage4_assembly(
     let source_arc: std::sync::Arc<Path> = std::sync::Arc::from(input);
     let source = &source_arc;
     // Worker threads: pread -> decompress -> PrimitiveBlock -> assemble.
-    // Dedicated threads, NOT global rayon (PbfWriter uses rayon for
-    // compression). Cancellation is checked on the consumer; workers parked
+    // Dedicated threads, which also compress their own output. Cancellation is checked on the consumer; workers parked
     // in `wait_ready` are woken by stage 3, which observes the same token
     // per bucket and aborts the router. A worker panic (task body or local
     // init) aborts the router through the worker's own guard.
@@ -651,8 +653,32 @@ pub(super) fn stage4_assembly(
                 reframe_output,
                 coord_payload_buf,
             } = l;
-            let result: crate::error::Result<(Vec<OwnedBlock>, Stats)> =
-                (|| -> crate::error::Result<(Vec<OwnedBlock>, Stats)> {
+            // Each output block is framed here, on the worker that built
+            // it, so the ordered window and the writer hold finished frames
+            // rather than uncompressed blocks waiting for compression. On
+            // bygg Germany at 5d4e90ef, against the writer's framing jobs:
+            // identical bytes, wall within 1%, peak anonymous memory
+            // 2.27-2.41 GB against 2.50-2.70 GB, writer permit wait 4.40 s
+            // to 2 ms. Stage 4 is CPU-bound there, so the pool that
+            // compresses does not change throughput. On planet it cost
+            // 4.5-8% of the stage 3/4 span for 22% less peak anonymous
+            // memory there; see reference/performance/add-locations-to-ways.md,
+            // "Stage 4 worker framing".
+            let frame_blocks =
+                |blocks: Vec<OwnedBlock>| -> crate::error::Result<Vec<EncodedFrame>> {
+                    blocks
+                        .into_iter()
+                        .map(|block| {
+                            crate::writer::frame_owned_block_pipelined(
+                                block,
+                                compression,
+                                writer_metrics,
+                            )
+                        })
+                        .collect()
+                };
+            let result: crate::error::Result<(Vec<EncodedFrame>, Stats)> =
+                (|| -> crate::error::Result<(Vec<EncodedFrame>, Stats)> {
                     // For way blobs: block on the router's readiness
                     // BEFORE the input pread/decompress so a stalled
                     // decode thread never holds an already-expanded
@@ -776,7 +802,7 @@ pub(super) fn stage4_assembly(
                         c.way_reframe_ns.fetch_add(elapsed, Relaxed);
                         c.blobs.fetch_add(1, Relaxed);
                         c.way_blobs_processed.fetch_add(1, Relaxed);
-                        return Ok((blocks, block_stats));
+                        return Ok((frame_blocks(blocks).map_err(at_frame)?, block_stats));
                     }
 
                     // Non-way blobs: full PrimitiveBlock decode + BlockBuilder.
@@ -836,7 +862,7 @@ pub(super) fn stage4_assembly(
                     let (blocks, _) =
                         crate::commands::altw::fit_output(std::mem::take(output_blocks), limits)
                             .map_err(at_frame)?;
-                    Ok((blocks, block_stats))
+                    Ok((frame_blocks(blocks).map_err(at_frame)?, block_stats))
                 })();
 
             // Track max live buffer bytes for this worker.
@@ -877,10 +903,9 @@ pub(super) fn stage4_assembly(
     } = consumer;
     let s4_result_recv_ns = s4_result_recv_ns.into_inner();
 
-    // Time the final writer flush. `write_primitive_block_owned` hands each
-    // block to a writer framing job for compression and `write_raw_owned`
-    // hands a frame to the writer thread for file I/O; were the pool's
-    // result channel made deeper, backpressure would move from
+    // Time the final writer flush. The consumer hands finished frames to
+    // the writer, which only orders and writes them; were the pool's result
+    // channel made deeper, backpressure would move from
     // `ordered_pool_result_send_wait_ns` into the writer pipeline. Timing
     // this flush helps attribute that time.
     let t_flush = crate::counters::Stopwatch::start();

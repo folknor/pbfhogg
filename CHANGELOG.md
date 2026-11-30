@@ -673,6 +673,12 @@
 
 ### Changed
 
+- **External `add-locations-to-ways` compresses output blocks before
+  ordered delivery.** On planet, this reduced peak anonymous memory
+  during stages 3 and 4 by about 1.8 GB (22%) on bygg against
+  `5d4e90ef`. Those stages took 4.5-8% longer, equivalent to about 2-3%
+  of command wall time.
+
 - **Complete-ways and smart multi-extracts reuse node frames for polygon
   plans and unindexed input.** Plans of up to 64 regions now reuse frames
   whatever mix of boxes and polygons they hold, and on sorted input

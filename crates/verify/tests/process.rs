@@ -14,6 +14,17 @@ use worker::{
 const EXE: &str = env!("CARGO_BIN_EXE_pbfhogg-verify-test-worker");
 
 #[test]
+fn verifier_snapshots_peer_launch_plan() {
+    let _bound = pbfhogg_test_scratch::HangBound::arm(
+        tunables::TEST_HANG_BOUND,
+        tunables::TEST_REPORT_GRACE,
+        "verifier peer launcher snapshot",
+    );
+    let scratch = pbfhogg_test_scratch::scratch();
+    run_worker("peer-snapshot", scratch.path());
+}
+
+#[test]
 fn verifier_lifecycle() {
     let _bound = pbfhogg_test_scratch::HangBound::arm(
         tunables::TEST_HANG_BOUND,

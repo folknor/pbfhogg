@@ -120,7 +120,11 @@ pub(crate) fn judge(
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let role = args[1].to_str().unwrap();
-    if role == "--version" {
+    if role == "peer-plan" {
+        let mut plan = std::env::current_exe().unwrap().into_os_string();
+        plan.push(".brokkr-plan");
+        assert_eq!(std::fs::read(plan).unwrap(), b"original plan");
+    } else if role == "--version" {
         println!("fixture-reference-v1");
     } else if role == "sort"
         && args
@@ -245,6 +249,31 @@ fn driver(role: &str, dir: &Path) {
         return;
     }
     let exe = std::env::current_exe().unwrap();
+    if role == "peer-snapshot" {
+        let launcher = dir.join("fixture.peer");
+        std::fs::copy(&exe, &launcher).unwrap();
+        let plan = dir.join("fixture.peer.brokkr-plan");
+        std::fs::write(&plan, b"original plan").unwrap();
+        let run = run::Run::create(dir, &launcher, true).unwrap();
+        std::fs::write(&plan, b"changed plan").unwrap();
+        std::fs::write(&launcher, b"rebuilt launcher").unwrap();
+        let result = lifecycle.run(&process::Launch {
+            program: &run.pbfhogg,
+            args: vec!["peer-plan".into()],
+            env: vec![],
+            cwd: dir,
+            sink: &dir.join("stdout"),
+        });
+        let ended = result.unwrap();
+        assert!(
+            ended.status.success(),
+            "{}: {}",
+            ended.status,
+            String::from_utf8_lossy(&ended.stderr)
+        );
+        no_children();
+        return;
+    }
     if let Some(check) = role.strip_prefix("summaries=") {
         summary_fixture::driver(lifecycle, &exe, dir, check);
         no_children();

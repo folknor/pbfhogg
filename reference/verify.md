@@ -324,9 +324,11 @@ rebuild during the run cannot mix executables. The verifier targets the
 current CLI contract and does not probe flags: an executable that refuses an
 argument fails the check that passed it.
 
-If Brokkr hands over a peer launcher, pass its raw built CLI artifact with
-`--pbfhogg`. The launcher looks for its `.brokkr-plan` companion beside its
-own executable, and the verifier's snapshot copies only the executable.
+For a Brokkr peer launcher, the verifier also copies its
+`NAME.brokkr-plan` companion to `pbfhogg.brokkr-plan` beside the private
+launcher. The launcher finds the copied plan through `/proc/self/exe`.
+The plan preserves Brokkr's launch environment and points to the CLI
+artifact Brokkr snapshotted for the invocation.
 
 Each pbfhogg launch writing an output gets a private `--staging-dir`; a
 launch whose invocation shape writes run scratch gets a private `--tmp-dir`.

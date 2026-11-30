@@ -673,6 +673,16 @@
 
 ### Changed
 
+- **`check --index --direct-io` and plain `cat --direct-io` read ahead.**
+  Direct input on these walks is now read by two background threads, a
+  whole 8 MiB extent per read, instead of one 256 KiB read at a time on the
+  walking thread. On indexed Germany on bygg against `826fc69b`,
+  `check --index --direct-io` fell 43% (1.53 to 0.87 s) and
+  `cat --direct-io` 22-35%, 27-28% with `--io-uring` output. Peak memory
+  rises by up to about 60 MB of read-ahead extents. A read failure is still
+  reported at the frame that needs the failing bytes.
+  [Measurements](reference/performance/check.md#whole-extent-read-ahead-on-the-leased-direct-source-bygg-2026-11-30-against-826fc69b).
+
 - **Uncompressed `add-locations-to-ways` output is faster.** With
   `--compression none`, each encoded block now travels to the writer as
   the frame body instead of being copied into a contiguous frame first.

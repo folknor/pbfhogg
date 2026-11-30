@@ -1,5 +1,56 @@
 # Check
 
+## Whole-extent read-ahead on the leased direct source (bygg, 2026-11-30, against `826fc69b`)
+
+Question: what limits direct `check --index`, and which read-ahead shape
+lifts it. At `826fc69b` Germany indexed direct took 1,534 ms (`a56525d2`)
+against 899 ms buffered with the file in page cache (`ee9d12de`).
+
+Read-issue probe first (`crates/lib/examples/read_issue_probe.rs`, run
+with `brokkr run -F linux-io-uring read_issue_probe -- FILE cold SPEC...`,
+which evicts the file before each spec). Whole-file reads of the 4.75 GB
+Germany indexed file, GB/s, cold, across three runs:
+
+| Shape | In flight | GB/s |
+|---|---:|---:|
+| one 256 KiB direct `pread` at a time | 256 KiB | 3.10-3.55 |
+| io_uring, 1 or 2 x 256 KiB | 256-512 KiB | 3.49-3.82 |
+| io_uring or 4 threads, 4 x 256 KiB | 1 MiB | 3.10-3.99 |
+| one 1 MiB direct `pread` at a time | 1 MiB | 2.09 |
+| one 2 / 4 / 8 MiB direct `pread` at a time | 2-8 MiB | 5.00 / 5.66 / 6.27 |
+| io_uring 8 x 256 KiB, 4 x 1 MiB, 16 x 256 KiB | 2-4 MiB | 6.72-7.09 |
+| threads 8 x 256 KiB, 4 x 1 MiB, 2 x 4 MiB | 2-8 MiB | 6.60-6.99 |
+| buffered, one 256 KiB `pread` at a time | kernel readahead | 3.92-3.94 |
+
+The drive doubles its rate once 2 MiB or more are in flight, whatever
+issues the reads. Both lost read-ahead trials (below, and the copying
+trial in read-pipeline.md) kept 1 MiB in flight. Wide reads alone do not
+help: making the walk's own read fill the rest of its 8 MiB extent ran
+1,521 ms (`2a38d402`), because the walk cannot dispatch frames while it
+blocks.
+
+Landed: two worker threads each fill a whole 8 MiB extent per transfer,
+four extents issued, replies taken in file order; a body spanning two
+extents is copied; anything irregular hands the rest of the input to the
+single-read source. A is `826fc69b` (`--commit`), B the working tree.
+Interleaved `brokkr bench --iterations 1 index-integrity --dataset germany
+--direct-io yes` cells (direct input bypasses the page cache, so there is
+no warm variant to run):
+
+| Order | Arm | Run | Wall (ms) |
+|---:|---|---|---:|
+| 1 | A | `f3987b79` | 1,556.8 |
+| 2 | B | `5d3e0bd0` | 864.6 |
+| 3 | A | `ccc644a7` | 1,531.1 |
+| 4 | B | `c31ae422` | 874.9 |
+| 5 | A | `58e2a98b` | 1,391.2 |
+| 6 | B | `debaa6fb` | 881.4 |
+
+Median 1,531 to 875 ms, -43%, level with the page-cache buffered run. B
+leased 4,657,776,504 body bytes and copied 88,152,412 spanning ones
+(1.9%); it waited 12.3 ms in all for read-ahead replies, handed over
+never, and held at most 72 MiB of extents (A: 40 MiB).
+
 ## check --ids judges IDs during validation (bygg, 2026-11-29, `12ce23ab`)
 
 The port uses the current ID and reference validation scope. For the order
@@ -273,6 +324,10 @@ Declined: the single-read leased source stays. Threaded synchronous
 read-ahead has now lost twice (here, and the copying four-reader trial at
 `69cd67db`); read-ahead stays open for a different issuing mechanism,
 io_uring reads being the next to try.
+
+Later finding: the issuing mechanism was not the cause. Four 256 KiB
+reads in flight, on threads or on io_uring, read the drive no faster than
+one; see "Whole-extent read-ahead" above.
 
 ## Direct index check transfer size (bygg, 2026-11-29, `29ff24a1`)
 

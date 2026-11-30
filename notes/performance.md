@@ -50,35 +50,26 @@ apply-locations, merge (merge-changes, blob merge and diff), sort (sort and
 renumber), copy (copy-shaped commands and ID lookups), tags (tag selection),
 spatial (extract and export), geocode.
 
-## PERF-001 - Single outstanding direct read
+## PERF-001 - Single outstanding direct read outside the leased walk
 
 Reported by: framing.
 
-Direct input still issues one synchronous 256 KiB read at a time. Leased
-direct extents landed (`read::direct_extents`, reached through
-`Frames::next_leased`): `check --index` and plain `cat` lend every body
-byte from the extent instead of copying it, and uncompressed output carries
-its body to the writer as a segment. Read-ahead remains open.
+The leased direct source (`read::direct_extents`, direct `check --index`
+and plain `cat`) now reads ahead in whole 8 MiB extents on two threads
+(-43% and -22 to -35% on Germany,
+[record](../reference/performance/check.md#whole-extent-read-ahead-on-the-leased-direct-source-bygg-2026-11-30-against-826fc69b)).
+Every other direct input still goes through `DirectReader`, one
+synchronous 256 KiB read at a time: `BlobReader` and `FileReader` streams
+under `--direct-io`, indexed diff's two planner inputs among them.
 
-Two trials of threaded synchronous direct reads lost on indexed Germany
-index integrity on bygg. Four outstanding reads at `69cd67db`, still
-copying bodies, saved 2.1-2.5% cold but lost 12.9-19.7% warm
-([record](../reference/performance/read-pipeline.md#four-outstanding-direct-reads-bygg-2026-11-30-against-69cd67db)).
-Four positional-read workers with owned reservations into leased extents
-lost about 30% cold and 15% warm against the single-read leased source,
-waiting about 1.7 s per run in in-order read retirement
-([record](../reference/performance/check.md#four-outstanding-reads-into-leased-extents-bygg-2026-11-30)).
-That trial is kept as `notes/stashed-perf-001-leased-readahead.patch`
-(against snapshot `d236550f`); its tests and the requirements it met
-(owned write reservations, retiring reads at switches without waiting on
-leases, deferred failures at their offsets, joining outstanding reads on
-drop) carry over to the next mechanism.
-
-Next to try: io_uring read issuing on the extent source, measured cold and
-warm Germany against the single-read source, recording issue wait, moved
-bytes and extent high water. For io_uring, follow the writer's teardown
-proof: closing the ring is not proof the kernel is done with the memory.
-PERF-061's cold diff body reads depend on the same question.
+What the leased work established, for whoever picks this up: on bygg's
+drive the rate doubles once 2 MiB or more are in flight, whatever issues
+the reads, and 1 MiB in flight (four 256 KiB reads, or one 1 MiB read) is
+no faster than one 256 KiB read, which is why the two earlier threaded
+trials lost. A wide read on the consuming thread does not help either; it
+blocks dispatch. Price a `DirectReader` route only where its reads are on
+the critical path: indexed diff's are not on Germany
+([record](../reference/performance/diff.md#cold-indexed-diff-is-not-read-bound-bygg-2026-11-30-826fc69b)).
 
 ## PERF-003 - Compose replacement headers and source ranges through output
 
@@ -848,29 +839,6 @@ Owned block decoders still copy raw input into a Vec that survives the
 worker's read buffer. Revisit with the direct input lease work. The block
 must keep its payload alive after worker return and retain its own offset
 tables.
-
-## PERF-061 - Cold indexed diff payload reads
-
-Reported by: copy, osc, merge.
-
-On bygg against `d272fa86`, starting indexed diff workers after the first
-unit improved cold Germany wall by 5.4%. The cold attribution probe spent
-2.32 s awaiting steady refills and 3.38 s reading 9.49 GB of blob bodies;
-warm Germany waited 232 ms for steady refills and Denmark common output
-waited 17.5 ms. These waits can overlap work on other units.
-[Planner measurements](../reference/performance/diff.md#indexed-planner-and-ordered-head-waits-bygg-2026-11-29-d272fa86).
-
-Limit the remaining work to whether concurrent, byte-bounded readers can
-increase cold input throughput. Keep each header's validation and refusal
-position, ordered units, and the current buffered and direct-read support.
-
-Maintainer recommendation (2026-11-30): fund a bounded experiment. Diffs
-are one-off per file pair and large inputs are rarely cached, so the cold
-case is the production case. Show a cold win with no warm regression (the
-four-reader check trial lost 13-20% warm), and measure read-issue
-throughput before designing a queue. Shape the reader so PERF-001's leased
-extents can reuse it, or make diff that work's second adopter if both go
-ahead.
 
 # pbfhogg-verify (2026-11-21 hunt)
 

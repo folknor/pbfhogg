@@ -437,13 +437,31 @@ pub(crate) const DIRECT_EXTENT_BYTES: usize = 8 << 20;
 const _: () = assert!(DIRECT_EXTENT_BYTES.is_multiple_of(IO_BUF_BYTES));
 
 /// Cap on the extent storage one leased direct source allocates, held by
-/// leases or cached. The frames in flight pin extents (a frame pool issues
-/// `workers + FRAME_POOL_WINDOW_SLACK` frames ahead of its fold); past the
-/// cap the source copies bodies out of its own buffer instead of waiting.
+/// leases, by read-ahead jobs or cached. The frames in flight pin extents (a
+/// frame pool issues `workers + FRAME_POOL_WINDOW_SLACK` frames ahead of its
+/// fold); past the cap the source stops reading ahead and copies bodies out
+/// of its own buffer instead of waiting. Bodies copied because they span two
+/// extents are owned allocations outside the cap.
 /// Above the largest frame the format allows, so no frame size alone is
 /// refused.
 #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
 pub(crate) const DIRECT_EXTENT_CAP_BYTES: usize = 256 << 20;
+
+/// Read-ahead threads per leased direct source, each filling one whole
+/// `DIRECT_EXTENT_BYTES` extent per transfer. On bygg's NVMe drive a cold
+/// sequential direct read ran at 3.1-4.0 GB/s with up to 1 MiB in flight
+/// (one 256 KiB read, or four 256 KiB reads on threads or io_uring) and at
+/// 6.3-7.1 GB/s with 2 MiB or more in flight; two threads of 4 MiB reads
+/// gave 7.0 GB/s (`crates/lib/examples/read_issue_probe.rs`). What raises
+/// throughput is the bytes in flight, not the issuing mechanism.
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+pub(crate) const DIRECT_READ_AHEAD_WORKERS: usize = 2;
+
+/// Read-ahead jobs (whole extents) a leased direct source keeps issued: one
+/// in each worker and one queued behind it, so a worker never idles while
+/// the walk consumes a reply. Each is charged to the extent cap.
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+pub(crate) const DIRECT_READ_AHEAD_JOBS: usize = 4;
 
 /// Default per-block element cap used by `BlockBuilder::new`.
 ///

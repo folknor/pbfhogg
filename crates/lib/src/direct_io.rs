@@ -71,6 +71,11 @@ crate::counters::counter_set! {
         pub(crate) extent_tail_move_bytes => "direct_extent_tail_move_bytes",
         /// Most extent storage one source held at once, leased or cached.
         pub(crate) extent_bytes_high_water => "direct_extent_bytes_high_water",
+        /// Nanoseconds the walk waited for read-ahead to deliver an extent.
+        pub(crate) extent_read_wait_ns => "direct_extent_read_wait_ns",
+        /// Sources whose read-ahead stopped before the end of the input and
+        /// handed the rest to one-transfer-at-a-time demand reads.
+        pub(crate) extent_demand_handoffs => "direct_extent_demand_handoffs",
     }
 }
 

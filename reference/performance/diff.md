@@ -1,5 +1,32 @@
 # Diff
 
+## Cold indexed diff is not read-bound (bygg, 2026-11-30, `826fc69b`)
+
+Question: would concurrent payload readers make the cold indexed planner
+faster. `brokkr bench --iterations 1 diff-pair --dataset germany --from
+base --to 20260420`, buffered (the bench has no direct-I/O parameter),
+cold cells prepared with `scripts/evict_page_cache.py` on both inputs:
+
+| Cache | Run | Disk read | Wall (ms) |
+|---|---|---:|---:|
+| evicted (partly re-read by the runner) | `b8927e83` | 4.0 GB | 4,058.9 |
+| warm | `e2c57e77` | - | 4,287.4 |
+| evicted | `7fcfdaf2` | 8.5 GB | 4,315.2 |
+| warm | `e3e36cfc` | - | 4,284.5 |
+
+The runs are marked dirty only for the untracked probe example; the
+library was `826fc69b`.
+
+The fully cold run matches the warm ones. The node and way phases ran
+25-32 of the host's 32 hardware threads, so comparison work, not the
+planner's reads, sets the wall here. The same host's drive reads 3.9 GB/s
+with one buffered read at a time, 7 GB/s with several MiB in flight (probe
+in check.md), well above the 2.2 GB/s the planner draws from both inputs
+over this wall. Declined for this host and pair: no reader change.
+A larger pair, slower storage or a cheaper comparison could make the reads
+matter again; the planner's steady refill wait is the first number to
+read when that is asked.
+
 ## Indexed planner and ordered-head waits (bygg, 2026-11-29, `d272fa86`)
 
 ```sh

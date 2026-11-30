@@ -1,5 +1,24 @@
 # Cat
 
+## Direct passthrough with whole-extent read-ahead (bygg, 2026-11-30, against `826fc69b`)
+
+Plain `cat --direct-io` reads through the leased direct source, which
+now reads ahead in whole 8 MiB extents on two threads (the probe and the
+mechanism are in check.md, "Whole-extent read-ahead"). A is `826fc69b`
+(`--commit`), B the working tree; interleaved `brokkr bench --iterations 1
+copy-pbf --dataset germany --direct-io yes`, the io_uring arm adding
+`--io-uring yes`:
+
+| Output | A runs (ms) | B runs (ms) |
+|---|---|---|
+| direct | `2b04c8da` 2,314.3, `422aa9e4` 2,460.7 | `557022bf` 1,810.9, `9399a239` 1,608.8 |
+| io_uring | `68989b64` 2,173.9, `8bd65a1b` 2,123.4 | `b78a1b59` 1,563.5, `5ed1bb3e` 1,547.2 |
+
+Direct output fell 22-35%, io_uring output 27-28%; the phase split puts
+it all in `CAT_SCAN`. B copied 88 MB of spanning bodies (1.9%), handed
+over never, and peaked at 93 MB RSS against 34 MB (extent high water
+92 MB).
+
 ## Bounded way range dedupe (bygg, 2026-11-30, against `361ff996`)
 
 ```sh

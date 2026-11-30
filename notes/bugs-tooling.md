@@ -239,3 +239,15 @@ add-locations-to-ways hit it too). Workaround: pass
 `brokkr run`. Either the launcher builds the handed binary with the feature
 when the check asks for direct I/O, or the verifier refuses the flag up front
 as a verifier error naming the missing feature.
+
+## TOOL-067 - diff-pair cannot measure direct-I/O diff
+
+Reported by: lateral of the direct read-ahead work (2026-11-30, against
+`826fc69b`).
+
+`benches/diff/diff-pair.lua` takes no `--direct-io` parameter, while
+`crates/cli/src/io_reach.rs` documents diff as reading every PBF input
+direct under the flag. Every recorded indexed diff cell is buffered, so a
+direct diff, the route still on one synchronous 256 KiB read at a time,
+cannot be measured through the registered bench. Add a `--direct-io
+yes|no` parameter forwarded to `pbfhogg diff`.

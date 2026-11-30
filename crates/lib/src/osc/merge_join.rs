@@ -975,8 +975,12 @@ pub(crate) fn missing_index_error() -> crate::Error {
 /// frame walk's own guard.
 /// With warm Denmark common output, the caller spent only 17.5 ms waiting
 /// for steady refills and 769 ms waiting on the ordered head. On cold
-/// Germany, body reads dominated the planner's active time. See
-/// `reference/performance/diff.md` for the separate waits.
+/// Germany, body reads dominated the planner's active time, yet the cold
+/// wall matched the warm one (4.32 s against 4.28-4.29 s on bygg at
+/// `826fc69b`) with the comparison workers holding nearly every core: the
+/// planner's reads overlap that work and are not what sets the wall, so
+/// concurrent readers here were declined. See
+/// `reference/performance/diff.md` for the separate waits and that record.
 ///
 /// Every check is made as each header arrives, in file order: every data
 /// header, of a selected kind or not, is observed once by

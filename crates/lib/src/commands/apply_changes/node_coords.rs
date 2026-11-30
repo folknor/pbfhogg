@@ -1,7 +1,9 @@
 //! Checked node-coordinate extraction for `--locations-on-ways`.
 //!
-//! Under `--locations-on-ways` every base node blob is decompressed so the
-//! worker pool can collect the coordinates OSC ways reference. This module
+//! Under `--locations-on-ways` a base node blob is decompressed when its
+//! claimed range may hold a node an OSC way references (or an edit reaches
+//! it), so the worker pool can collect those coordinates; every node of a
+//! decompressed blob goes through the checked conversion below. This module
 //! is apply-changes' entry point to that extractor, which is the shared node
 //! scanner in `crate::scan::node`. It reads the decompressed `PrimitiveBlock` bytes
 //! directly (no string table, no `PrimitiveBlock` construction) and covers

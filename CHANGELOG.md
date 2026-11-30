@@ -668,6 +668,15 @@
 
 ### Changed
 
+- **`apply-changes --locations-on-ways` opens only the node blobs it
+  needs.** A base node blob is decompressed when its ID range holds a node
+  a changed way takes its coordinate from, or when the OSC's node edits
+  reach it as they would without the flag. Every other node blob is copied
+  without decompression, so a node
+  coordinate that does not fit an `i32` decimicrodegree in such a blob no
+  longer fails the run. Decoded blobs are judged as before. See
+  [DEVIATIONS.md](DEVIATIONS.md#apply-changes---locations-on-ways-reads-only-the-node-blobs-it-needs).
+
 - **External `add-locations-to-ways` writes less scratch for compact node
   keys.** On indexed Germany on bygg, request scratch fell by 1.30 GB
   (27.8%) and total scratch writes fell by 9.5% against `68ebf4d8`.

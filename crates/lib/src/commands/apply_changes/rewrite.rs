@@ -223,6 +223,7 @@ fn wire_locations(
     let loc_map: LocMapHandle = Arc::new(OnceLock::new());
     let scanner = ScannerLocations {
         refresh_ways: probe.has_upserts(),
+        requested: index.requested,
         barrier_rx,
         boundary_tx: Arc::clone(drain_tx),
     };

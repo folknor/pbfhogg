@@ -246,6 +246,51 @@ independent jobs, but the measurements do not locate the contention
 inside the kernel copy path. A shared source-segment design needs a sink
 that can cut bytes read or carry ownership through I/O on its own.
 
+## Requested node-blob routing in location mode (bygg, 2026-11-30, against `0e9a434c`)
+
+Under `--locations-on-ways` the scanner now sends an indexed node blob to
+a worker only when its claimed range holds a node a changed way needs
+from the base, or the edit-overlap check selects it; the rest are copied
+undecompressed, and the `i32` representability check covers only decoded
+blobs. The coordinate join itself (hash set, worker slots, merged map) is
+unchanged. A is clean `0e9a434c` (`--commit HEAD`), B the uncommitted
+routing change, interleaved `--iterations 1` cells, `--locations-on-ways
+yes`. Planet cells ran after one `brokkr fstrim`.
+
+| Workload | Arm | Wall (ms) | Node decodes | Run |
+|---|---|---:|---:|---|
+| Denmark daily 4705, `altw-keep-untagged` | A | 537 | 6,562 | `58420c51` |
+| Denmark daily 4705, `altw-keep-untagged` | B | 403 | 1,106 | `ef8d2e30` |
+| Denmark daily 4705, `altw-keep-untagged` | A | 522.8 | 6,562 | `c154c180` |
+| Denmark daily 4705, `altw-keep-untagged` | B | 389.6 | 1,106 | `0f2d59db` |
+| Denmark one way, `apply-one-way` snapshot | A | 448 | 6,562 | `6b58b2f3` |
+| Denmark one way, `apply-one-way` snapshot | B | 273 | 1 | `aa5c56ea` |
+| Planet daily 4913, `altw-keep-untagged` | A | 188,498.8 | 32,835 | `afc0256b` |
+| Planet daily 4913, `altw-keep-untagged` | B | 188,044.7 | 32,152 | `70fd7bc0` |
+| Planet daily 4913, `altw-keep-untagged` | A | 187,196.2 | 32,835 | `84219a23` |
+| Planet daily 4913, `altw-keep-untagged` | B | 185,679.0 | 32,152 | `33e50a80` |
+
+Verdict: landed. The Denmark daily feed decodes 1,106 of 6,562 node blobs
+(964 hold a coordinate request, the rest only an edit overlap) and runs
+about 25% faster; the one-way feed about 39%. Planet daily still decodes
+98% of node blobs and is neutral (under 1%), as the stashed prototype's
+planet cells below were. The earlier Denmark daily figure (676 ms,
+`4b1b40ae`) is superseded by this same-day pair.
+
+Rulings that close the remaining location-mode proposals:
+
+- The ordinal request join (canonical requests with ordinals and atomic
+  coordinate slots in place of the hash set, worker slots and merged map)
+  is declined. The stashed prototype measured routing and join together
+  and showed no clear planet gain; nothing has demonstrated an incremental
+  payoff for the join. The prototype is in git at `b25180b3`.
+- A persistent reverse node-to-way index for the refresh search is
+  declined on the available evidence: the measured probe needs about
+  470 ms per apply to break even over eight Germany feeds before
+  persistence and frame remapping, and the wall saving of the avoidable
+  way-blob reads was never isolated. Osmium has no such index; it decodes
+  every base way. The probe is in git at `ec7b6018`.
+
 ## Weekly OSC catch-up (bygg, `ebffbee6-dirty`)
 
 Planet run `f0c463f3` was one cell on the indexed primary snapshot:
@@ -430,7 +475,8 @@ exclude OSC parsing and index persistence.
 | 4711 | 5,365 | 28.2 ms | 2.6 ms |
 | 4712 | 6,684 | 39.2 ms | 5.3 ms |
 
-Defer a production index. Amortizing this build, queries and overlay
+Verdict at the time (since ruled: declined, see "Requested node-blob
+routing in location mode" above): defer a production index. Amortizing this build, queries and overlay
 maintenance across eight feeds requires about 470 ms saved per apply
 before paying for persistence, physical remapping and publication.
 The avoided frame count establishes selectivity. The existing counter
@@ -517,7 +563,9 @@ roughly 52.5 million nodes gives about 0.29 worker-s under the sampled
 cache conditions. The daily coordinate scan, including decoding and
 scaling, used 0.962 worker-s.
 
-Defer selective decompression. The current CLI contract checks
+Verdict at the time (since superseded: the contract was relaxed and the
+routing landed, see "Requested node-blob routing in location mode"
+above): defer selective decompression. The then CLI contract checked
 `i32` coordinate representability for every base node. Trusting ranges
 for splicing would omit that check and block validation on the skipped
 bodies. The measured payoff warrants a deliberate contract decision

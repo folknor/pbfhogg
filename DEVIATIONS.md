@@ -200,6 +200,33 @@ is a mismatch between base and OSC; it is left as it was, and counted where
 the run searched the way, rather than resolved with a coordinate chosen for
 a node the output no longer holds.
 
+## apply-changes: --locations-on-ways reads only the node blobs it needs
+
+**osmium behavior:** `osmium apply-changes --locations-on-ways` decodes
+every node of the base, looking each one up among the nodes the change
+file's ways reference. Its PBF decoder narrows each coordinate to `int32`
+unchecked, so it refuses no coordinate on representability.
+
+**pbfhogg behavior:** A base node blob is decompressed only when its
+indexdata ID range holds a node a changed way still needs from the base,
+or when the merge's conservative edit-overlap check selects it (an OSC
+node edit within the range, or between its records in ID order), as it
+would without the flag. Every node of a decompressed blob must fit an
+`i32` decimicrodegree, under any `int32` granularity, or the run fails
+with nothing published. Every other node blob is copied byte for byte
+without decompression, as `apply-changes` without the flag copies every
+node blob the OSC leaves alone, so its payload is not judged: not its
+payload framing, its encoding, its order within the blob, or its
+coordinates. The ID ranges are believed (`reference/indexdata-trust.md`);
+`check --index` verifies them.
+
+**Rationale:** An unopened node feeds no output way and its bytes are
+copied unchanged, so judging it decides nothing the run writes. Reading
+every node blob only to judge it cost the full node decode on applies
+whose changed ways need coordinates from a few blobs. A node whose
+coordinate an output way takes is still decoded and checked, with the
+geographic-domain and duplicate-record rules above.
+
 ## diff: content equality vs version ordering
 
 **osmium behavior:** Matches elements by `(type, id, version, timestamp)` ordering,

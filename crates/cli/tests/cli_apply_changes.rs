@@ -1925,6 +1925,18 @@ fn write_low_pbf_raw_nodes(
     ways: &[(i64, Vec<i64>, Vec<(i32, i32)>)],
     index_way_blob: bool,
 ) {
+    write_low_pbf_raw_node_blobs(path, &[node_block], ways, index_way_blob);
+}
+
+/// [`write_low_pbf_raw_nodes`] with one node blob per entry of
+/// `node_blocks`, in order.
+#[allow(clippy::type_complexity)]
+fn write_low_pbf_raw_node_blobs(
+    path: &Path,
+    node_blocks: &[&[u8]],
+    ways: &[(i64, Vec<i64>, Vec<(i32, i32)>)],
+    index_way_blob: bool,
+) {
     let file = std::fs::File::create(path).expect("create file");
     let buf = std::io::BufWriter::with_capacity(256 * 1024, file);
     let mut writer = PbfWriter::new(buf, Compression::default());
@@ -1934,7 +1946,9 @@ fn write_low_pbf_raw_nodes(
         .build()
         .expect("build header");
     writer.write_header(&header).expect("write header");
-    writer.write_primitive_block(node_block).expect("node blob");
+    for node_block in node_blocks {
+        writer.write_primitive_block(node_block).expect("node blob");
+    }
 
     let mut bb = BlockBuilder::new();
     for (id, refs, locations) in ways {
@@ -2023,8 +2037,8 @@ fn merge_locations_on_ways_fails_loudly_on_undecodable_node_coordinates() {
 
     write_low_pbf_raw_nodes(
         &base,
-        // Node 4 is referenced by no way: validation must not depend on
-        // whether a node is needed.
+        // Node 4 is referenced by no way, but its blob is opened for nodes
+        // 1 and 3: every node of a decoded blob is judged, needed or not.
         &plain_node_block(&[
             (1, 100_000_000, 200_000_000),
             (2, 300_000_000, 400_000_000),
@@ -2049,6 +2063,78 @@ fn merge_locations_on_ways_fails_loudly_on_undecodable_node_coordinates() {
     out.assert_stderr_contains("base.osm.pbf, blob 1, at byte offset");
     out.assert_stderr_contains("does not fit in an i32");
     assert!(!output.exists(), "failed merge must leave no output");
+}
+
+/// Under --locations-on-ways a node blob is opened only when its range holds
+/// a node a changed way needs from the base, or an edit lands in it. Node 4
+/// overflows an `i32` decimicrodegree and is never itself requested: its
+/// blob is copied unopened (and the run succeeds) unless a way requests its
+/// neighbour 5 or the OSC edits node 5, and then the overflow is refused.
+#[test]
+fn merge_locations_on_ways_judges_only_the_node_blobs_it_opens() {
+    let dir = crate::common::test_scratch();
+    let base = dir.path().join("base.osm.pbf");
+    let requested = plain_node_block(&[
+        (1, 100_000_000, 200_000_000),
+        (2, 300_000_000, 400_000_000),
+        (3, 500_000_000, 600_000_000),
+    ]);
+    let unrequested = plain_node_block(&[(4, i64::from(i32::MAX) + 1, 0), (5, 0, 0)]);
+    write_low_pbf_raw_node_blobs(
+        &base,
+        &[&requested, &unrequested],
+        &[(10, vec![1, 3], vec![(0, 0), (0, 0)])],
+        true,
+    );
+    let osc_with = |body: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<osmChange version="0.6">{body}</osmChange>"#
+        )
+    };
+    let arms = [
+        ("unopened", LOW_WAY_EDIT_OSC.to_owned(), true),
+        (
+            "neighbour-requested",
+            osc_with(r#"<create><way id="30" version="1"><nd ref="5"/></way></create>"#),
+            false,
+        ),
+        (
+            "neighbour-edited",
+            osc_with(r#"<modify><node id="5" version="2" lat="1.0" lon="1.0"/></modify>"#),
+            false,
+        ),
+    ];
+    for (name, body, accepted) in arms {
+        let osc = dir.path().join(format!("{name}.osc.gz"));
+        let output = dir.path().join(format!("{name}-out.osm.pbf"));
+        write_osc(&osc, &body);
+        let out = run_apply_changes(&base, &osc, &output, low_opts());
+        if accepted {
+            assert!(
+                out.status.success(),
+                "{name}: stderr:\n{}",
+                out.stderr_str()
+            );
+            assert!(
+                passed_through(&output, &raw_frames(&base)[2]),
+                "{name}: the unopened node blob must be copied byte for byte"
+            );
+        } else {
+            assert_eq!(
+                out.status.code(),
+                Some(EXIT_FAILED),
+                "{name}: stderr:\n{}",
+                out.stderr_str()
+            );
+            out.assert_stderr_contains("base.osm.pbf, blob 2, at byte offset");
+            out.assert_stderr_contains("does not fit in an i32");
+            assert!(
+                !output.exists(),
+                "{name}: failed merge must leave no output"
+            );
+        }
+    }
 }
 
 /// A base node an OSC way references becomes an inline way location, so

@@ -2457,9 +2457,11 @@ longitude within +-180, judged on the decimicrodegree value): one outside it
 fails the run with nothing published, as add-locations-to-ways refuses it.
 So does a node such a way needs from the base whose records occur more than
 once at different coordinates; identical repeats are accepted.
-Base nodes no changed way references are not judged. Every base node's
-coordinate must still fit an `i32` decimicrodegree, under any `int32`
-block granularity. Only coordinates that
+Base nodes no changed way references are not judged against the domain or
+for duplicates. Every node of a base node blob the run decompresses (see
+"What is read") must still fit an `i32` decimicrodegree, under any `int32`
+block granularity; a node blob the run copies without decompressing is not
+judged ([DEVIATIONS.md](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#apply-changes---locations-on-ways-reads-only-the-node-blobs-it-needs)). Only coordinates that
 differ count as refreshed: a tag-only node edit refreshes nothing where the
 inline coordinate already agrees, and costs a way blob no rewrite.
 
@@ -2470,8 +2472,12 @@ diff: a changed way can reference unchanged untagged nodes whose records are
 in neither file. Make the base with `--keep-untagged-nodes`; osmium documents
 the same requirement.
 
-**What is read.** Node blobs are always decompressed, for their coordinates.
-When the OSC creates or modifies at least one node, every way blob is
+**What is read.** A node blob is decompressed when its claimed ID range
+holds a node a changed way still needs from the base, or when the merge's
+edit-overlap check selects it, as it would without `--locations-on-ways`
+(that check is conservative: an OSC node edit within the range, or one
+falling between the blob's records in ID order, selects it). Every other
+node blob is copied without being decompressed. When the OSC creates or modifies at least one node, every way blob is
 decompressed as well: one the merge would otherwise copy is searched at the
 wire level (refs and coordinate arrays, without a full parse) and still
 copied unchanged unless it holds a stale coordinate, in which case it is

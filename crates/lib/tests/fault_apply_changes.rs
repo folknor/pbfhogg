@@ -1008,17 +1008,18 @@ mod apply_changes {
             "a reframed unindexed blob is not an index hit: {figures:?}"
         );
 
-        // --locations-on-ways: node blobs [1, 3], [5, 7], [9, 11], one blob
-        // per way, a relation blob. Node 1 moves, so way 100's blob is
-        // rewritten only for that; way 101 is modified; way 102's blob misses
-        // the way diff and holds no stale way, so a refresh scan passes it
-        // through. Node 6 is deleted inside the second node blob's range (a
-        // false positive), and the third node blob is decompressed only for
-        // its coordinates. Four blobs pass through.
+        // --locations-on-ways: node blobs [1, 3], [5, 7], [9, 11], [13, 15],
+        // one blob per way, a relation blob. Node 1 moves, so way 100's blob
+        // is rewritten only for that; way 101 is modified; way 102's blob
+        // misses the way diff and holds no stale way, so a refresh scan
+        // passes it through. Node 6 is deleted inside the second node blob's
+        // range (a false positive), the third node blob is decompressed only
+        // for its coordinates, and the fourth, which nothing requests or
+        // edits, is copied without decompression. Five blobs pass through.
         let low = dir.path().join("low.osm.pbf");
         write_low_base(
             &low,
-            &[1, 3, 5, 7, 9, 11],
+            &[1, 3, 5, 7, 9, 11, 13, 15],
             2,
             &[(100, vec![1, 3]), (101, vec![5, 7]), (102, vec![9, 11])],
             &[(500, 100)],
@@ -1029,23 +1030,31 @@ mod apply_changes {
             &format!(
                 "<modify><node id=\"1\" lat=\"1.5\" lon=\"2.5\" version=\"2\"/>{}</modify>\
                  <delete><node id=\"6\" version=\"2\"/></delete>",
-                osc_way(101, 2, &[5, 7]),
+                // Node 9 opens the third node blob for coordinates; a node
+                // blob no changed way needs and no edit reaches is copied
+                // unopened.
+                osc_way(101, 2, &[5, 7, 9]),
             ),
         );
-        // Splice: the three node blobs and three way blobs are candidates,
-        // two node blobs false positives (the refresh-clean way blob is not
-        // counted as one). Owned: also the relation blob, and four blobs
-        // leave as the frames read.
+        // Splice: the first three node blobs and three way blobs are
+        // candidates, two node blobs false positives (the refresh-clean way
+        // blob is not counted as one). Owned: also the fourth node blob and
+        // the relation blob, and five blobs leave as the frames read.
         let figures = merge_on_both_routes(
             &low,
             &low_osc,
             &low_options(2),
             "locations",
-            [[6, 6, 2, 0], [7, 7, 2, 4]],
+            [[6, 6, 2, 0], [8, 8, 2, 5]],
         );
         assert_eq!(figure(&figures, "blobs_rewritten"), 3, "{figures:?}");
-        assert_eq!(figure(&figures, "blobs_passthrough"), 4, "{figures:?}");
-        assert_eq!(figure(&figures, "blobs_index_hit"), 4, "{figures:?}");
+        assert_eq!(figure(&figures, "blobs_passthrough"), 5, "{figures:?}");
+        assert_eq!(figure(&figures, "blobs_index_hit"), 5, "{figures:?}");
+        assert_eq!(
+            figure(&figures, "loc_node_blobs_scanned"),
+            3,
+            "the fourth node blob is not decompressed: {figures:?}"
+        );
         assert_eq!(figure(&figures, "loc_refresh_only_blobs"), 1, "{figures:?}");
         assert_eq!(
             figure(&figures, "loc_refresh_blobs_scanned"),
@@ -1200,7 +1209,9 @@ mod apply_changes {
         use std::sync::atomic::Ordering::SeqCst;
         for &jobs in JOBS {
             for owned in [false, true] {
-                for refs in [&[1, 4][..], &[1, 999]] {
+                // Node 2 (seq 1) is requested, so its blob reaches a worker
+                // on both routes.
+                for refs in [&[2, 4][..], &[2, 999]] {
                     let label = format!("jobs={jobs} owned={owned} refs={refs:?}");
                     let host = assert_barrier_failure(
                         &label,
@@ -1237,10 +1248,12 @@ mod apply_changes {
         for &jobs in JOBS {
             for owned in [false, true] {
                 let label = format!("jobs={jobs} owned={owned}");
+                // Every node is requested, so every node blob is a candidate
+                // on the splice route too and the channel can fill.
                 let host = assert_barrier_failure(
                     &label,
                     120,
-                    &[1, 4],
+                    &(1..=120).collect::<Vec<i64>>(),
                     jobs,
                     owned,
                     |f| {
@@ -1351,14 +1364,17 @@ mod apply_changes {
     // ---------------------------------------------------------------------
 
     /// A change whose ways reference nodes neither file supplies, with the
-    /// distinct count the refusal must report and the number of node blobs
-    /// in its base (the only blobs a refusal at the barrier lets a worker
-    /// see).
+    /// distinct count the refusal must report, the number of node blobs in
+    /// its base (the only blobs a refusal at the barrier lets a worker see:
+    /// all of them on the owned route, which reads the ones it copies too)
+    /// and the number of those whose range holds a requested node or meets
+    /// an edit (the only ones a worker sees on the splice route).
     struct RefusalShape {
         name: &'static str,
         write: fn(&Path, &Path),
         missing: u64,
         node_blobs: u64,
+        opened_node_blobs: u64,
     }
 
     const REFUSAL_SHAPES: &[RefusalShape] = &[
@@ -1391,6 +1407,8 @@ mod apply_changes {
             },
             missing: 2,
             node_blobs: 6,
+            // Node 1's edit, nodes 5 and 6, node 7.
+            opened_node_blobs: 3,
         },
         // A node the change deletes, though the base holds it.
         RefusalShape {
@@ -1413,6 +1431,8 @@ mod apply_changes {
             },
             missing: 1,
             node_blobs: 3,
+            // Node 3, and node 5's delete.
+            opened_node_blobs: 2,
         },
         // No base blobs: the boundary is the empty one, at end of input.
         RefusalShape {
@@ -1430,6 +1450,7 @@ mod apply_changes {
             },
             missing: 1,
             node_blobs: 0,
+            opened_node_blobs: 0,
         },
         // Nodes only: the boundary is sent at end of input and the scanner
         // is in its barrier wait when the drain refuses.
@@ -1444,6 +1465,8 @@ mod apply_changes {
             },
             missing: 2,
             node_blobs: 3,
+            // Node 2.
+            opened_node_blobs: 1,
         },
         // Ways only: the empty boundary, sent at the first way.
         RefusalShape {
@@ -1461,6 +1484,7 @@ mod apply_changes {
             },
             missing: 1,
             node_blobs: 0,
+            opened_node_blobs: 0,
         },
     ];
 
@@ -1493,7 +1517,8 @@ mod apply_changes {
     /// with the distinct count, publishes nothing, leaves no scratch, and
     /// refuses at the barrier: the map is never published, the drain
     /// handles nothing past the node phase (no way or relation item, no
-    /// trailing create), and the workers process exactly the node blobs.
+    /// trailing create), and the workers process exactly the node blobs
+    /// the route sends them.
     #[test]
     fn missing_nodes_are_refused_at_the_barrier_however_it_lands() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -1534,8 +1559,24 @@ mod apply_changes {
                         }
                         assert_eq!(
                             faults.apply_changes_worker_counter("merge_streaming_blobs_processed"),
-                            Some(shape.node_blobs),
+                            Some(if owned {
+                                shape.node_blobs
+                            } else {
+                                shape.opened_node_blobs
+                            }),
                             "{label}: no way or relation blob may reach a worker"
+                        );
+                        // The worker count above no longer shows that the
+                        // drain went through the node blobs copied on the
+                        // splice route; its next seq does.
+                        assert_eq!(
+                            faults.apply_changes_drain_next_seq.load(SeqCst),
+                            shape.node_blobs,
+                            "{label}: the drain must process every node blob before refusing"
+                        );
+                        assert!(
+                            !faults.apply_changes_non_node_dispatched.load(SeqCst),
+                            "{label}: no way or relation descriptor may be dispatched"
                         );
                         assert!(
                             !faults.apply_changes_drain_past_nodes.load(SeqCst),
@@ -1864,9 +1905,11 @@ mod apply_changes {
                     6,
                     "{label}: the scanner must walk no header past the first way"
                 );
+                // On the splice route only the node blob holding node 4 is
+                // opened; the owned route also reads the four it copies.
                 assert_eq!(
                     faults.apply_changes_worker_counter("merge_streaming_blobs_processed"),
-                    Some(5),
+                    Some(if owned { 5 } else { 1 }),
                     "{label}: only the node blobs may reach a worker"
                 );
             }

@@ -73,6 +73,10 @@ pub(super) struct ScannerLocations {
     /// inline coordinate: every indexed way blob goes to the workers to be
     /// searched (`refresh.rs`), not only those whose range meets the diff.
     pub refresh_ways: bool,
+    /// The node IDs still needed from the base, in plain signed numeric
+    /// order (`NodeLocationIndex::requested`). An indexed node blob goes to
+    /// a worker for coordinates only when its claimed range holds one.
+    pub requested: Vec<i64>,
     /// Drain → scanner signal. The drain sends one unit value after it has
     /// processed the last node blob and published the merged `Arc<loc_map>`,
     /// and keeps its sender until it returns, so a closed channel means the
@@ -242,16 +246,27 @@ fn scan<P: Positional>(
         // slow-path. Under `--direct-io`, the splice fast-path is
         // unavailable and passthroughs are routed through workers.
         //
-        // Under `--locations-on-ways`, Node blobs CANNOT take the
-        // splice fast-path: workers must decompress them to extract
-        // coord tuples for the barrier merge, even when the blob
-        // doesn't overlap the diff. Relation blobs are still eligible for
-        // the splice fast-path under LOW, and way blobs are when the OSC
-        // changes no node (see the last paragraph).
-        // The one-way Denmark probe reduced node decodes from 6,562 to
-        // one. Keep full node decoding to enforce the location mode's
-        // checked coordinate conversion for nodes outside the request
-        // and change ranges too (reference/performance/apply-changes.md).
+        // Under `--locations-on-ways`, a node blob whose claimed range may
+        // hold a node an OSC way still needs from the base CANNOT take the
+        // splice fast-path: a worker decompresses it to extract coordinates
+        // for the barrier merge, even when the diff misses it. Every other
+        // node blob routes as without the mode: spliced or passed through
+        // unopened when the diff misses it, so its coordinates are not
+        // judged. The `i32` conversion check covers every node of a blob
+        // the run decodes, as in every command (CORRECTNESS.md, "Coordinate
+        // domain checks"). The request test is exact numeric membership;
+        // edit overlap stays the canonical `range_overlaps` below. Every
+        // occurrence of a requested ID is inside its blob's claimed range,
+        // so duplicate records of it all reach extraction and its conflict
+        // checks. The one-way Denmark probe reduced node decodes from 6,562
+        // to one (reference/performance/apply-changes.md). Relation blobs
+        // are eligible for the splice fast-path under LOW, and way blobs
+        // are when the OSC changes no node (see the last paragraph).
+        //
+        // The claimed range is believed here as it is for edits: a forged
+        // range can hide a requested node's record, which the barrier then
+        // reports missing unless another copy resolves it, or one of two
+        // conflicting records of it (reference/indexdata-trust.md).
         //
         // "Node" here is an indexdata claim, not an observed payload kind.
         // A node blob mislabelled Way/Relation can bypass extraction (via
@@ -277,9 +292,20 @@ fn scan<P: Positional>(
         // using it, and the OSC need not touch the way. Workers decompress
         // each one and pass it through unchanged unless a way in it is stale
         // (`refresh.rs`). Like the node rule, this rests on the kind claim; a
-        // way blob labelled otherwise is not searched.
-        let low_must_decompress = (locations.is_some() && matches!(kind, ElementKind::Node))
-            || (refresh_ways && matches!(kind, ElementKind::Way));
+        // way blob labelled otherwise is not searched. A persistent reverse
+        // node-to-way index that would narrow this search to the dependent
+        // blobs was priced and declined: its break-even is about 470 ms per
+        // Germany apply before persistence, and osmium, the reference,
+        // decodes every base way (reference/performance/apply-changes.md,
+        // "Requested node-blob routing in location mode").
+        let node_requested = matches!(kind, ElementKind::Node)
+            && locations.as_ref().is_some_and(|l| {
+                id_range.is_none_or(|(min, max)| {
+                    super::node_locations::requests_in(&l.requested, min, max)
+                })
+            });
+        let low_must_decompress =
+            node_requested || (refresh_ways && matches!(kind, ElementKind::Way));
         let item = if let Some(drain_tx) = splice_tx
             && has_indexdata
             && !low_must_decompress
@@ -310,8 +336,8 @@ fn scan<P: Positional>(
         {
             // No-overlap indexed blob under --direct-io: route through
             // the worker pool so a worker can pread the full frame and
-            // emit `DrainItem::OwnedBytes`. Skipped for Node blobs under
-            // LOW, and way blobs under a refresh - those route as
+            // emit `DrainItem::OwnedBytes`. Skipped for requested Node
+            // blobs under LOW, and way blobs under a refresh - those route as
             // `Candidate` below so workers decompress them.
             ScannerEmit::Candidate(ScannedBlob::Passthrough(descriptor))
         } else {

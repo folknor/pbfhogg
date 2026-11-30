@@ -71,8 +71,9 @@ pub struct MergeStats {
     /// deletes. Non-zero fails the merge unless `--ignore-missing-nodes`
     /// asked for the (0,0) fallback.
     pub loc_missing: u64,
-    /// Base node blobs decompressed for coordinate extraction (every node
-    /// blob, whether it was then passed through or rewritten).
+    /// Base node blobs decompressed for coordinate extraction (those whose
+    /// range holds a requested node or that an edit selects, whether then
+    /// passed through or rewritten; the rest are copied undecompressed).
     pub loc_node_blobs_scanned: u64,
     /// Way blobs with no merge work of their own, searched for surviving
     /// base ways whose inline coordinates the OSC makes stale. Most were

@@ -819,7 +819,7 @@ name changed premises for follow-up shapes with a remaining workload.
 | **Done.** [009 renumber pass-1 framing](../stashed-perf-009-renumber-pass1-worker-framing.patch), [050 R1 parallel decode](../stashed-perf-050-renumber-r1-parallel-decode.patch) | `7476cd59` and `69cd67db` changed writer completion. The `29ff24a1` node trial already included the parallel helper, while R1's `d1ea5de8` trial predated both. Flush absorbed phase gains, so account for the backend if considering either again. The node port also had a memory penalty. |
 | **Done.** [050 batched lookups](../stashed-perf-050-renumber-batched-lookups.patch) | `1d2bed18` split and retested the two ideas against `39b35a2b`. The resident Germany results distinguish slow batching from slow interleaved index construction. Both stay shelved. |
 | **Done.** [021 multi-extract destination queues](../stashed-perf-021-multi-extract-destination-queues.patch) | `4da96e8f` added node-frame retention. `ef8a0794` re-judged queues and packing with retention preserved, then closed both measured shapes. `361ff996` further changed the polygon producer. |
-| **Done.** [034 apply requested-node join](../stashed-perf-034-apply-requested-node-join.patch) | `5a554654` supplied a paid one-way workload after the neutral daily result. The selective diagnostic gained about 35%. The full-coordinate validation contract still blocks direct adoption. |
+| **Done.** 034 apply requested-node join (patch removed; in git at `b25180b3`) | The requested-blob routing landed with the relaxed coordinate contract; the ordinal join was declined. See the apply-changes performance record, "Requested node-blob routing in location mode". |
 | **Done.** [054 geocode Pass 2 consumer](../stashed-perf-054-geocode-pass2-consumer.patch) | `53c1f364` kept parallel stage A streets and recorded the consumer trial with that improvement on both sides. Pass 2a used about 29 cores and moved from 17.5 to 18.0 s. |
 | **Done.** [055 geocode street repeat probe](../stashed-perf-055-geocode-street-repeat-probe.patch) | `286336a8` reduced exact cell lookup work with a prefix directory, preserving raw occurrences. The old probe bounded a different part of the walk and still gives no case for local dedupe. |
 | **Done.** [080 extract present-member projection](../stashed-perf-080-extract-present-members-projection.patch) | `1129fda0` proved projection from accepted FULL in field-policies. Located extract itself remains within noise. Last-use retirement and the diagnostic-source correction landed separately in `e3646ded`. |
@@ -834,8 +834,8 @@ measured their respective post-parallel-writeback baselines. The
 [paged spill](../stashed-perf-025-paged-spill-chunks.patch) and
 [geocode location join](../stashed-perf-056-geocode-location-join.patch)
 still have their measured resource or warm-wall penalties. The
-[reverse index probe](../stashed-perf-034-reverse-way-index-probe.patch)
-still supplies the production payback floor.
+reverse index probe (removed; in git at `ec7b6018`) priced the
+production payback floor, and the index was declined.
 
 Several formerly shelved files were removed when a narrower port
 landed. `e7499cb7` replaced the stripped-dense tags-filter probe,

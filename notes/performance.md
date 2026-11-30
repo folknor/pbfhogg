@@ -818,15 +818,24 @@ external `embed-locations` improved about 5-8 % wall and 13 % in stage 2,
 comparing HEAD `b25180b3` with the working tree on `b25180b3`. See the
 [external stage 2 measurements](../reference/performance/add-locations-to-ways.md#external-stage-2-coordinate-table-bygg-baseline-b25180b3).
 
-Remaining: frame requests with one blob identity and count per fragment,
-then use destination deltas in requests and replies. Germany at
+First format slice kept. Compact table joins frame one blob identity and
+base slot per fragment, with 16-bit offsets and bounded repeat-key
+back-references. On indexed Germany on bygg against `68ebf4d8`, both pairs
+saved 1.30 GB of request scratch (27.8%, or 9.5% of all scratch writes).
+The warm walls were within 0.3%. The pin-counting prepass and wide-key
+requests retain their occurrence records.
+[Measured cells](../reference/performance/add-locations-to-ways.md#compact-external-request-frames-bygg-2026-11-30-against-68ebf4d8).
+
+Remaining: price reply framing and destination deltas against the smaller
+request stream. Germany at
 `678c53a7` on bygg modeled 29.2% fewer bytes across both streams.
 Coordinate dictionaries and implicit reply slots modeled 5.6% fewer
-bytes beyond that, with another rank map and about 20 ns per occurrence
-in the in-memory replay. Price that incremental cost against the simpler
-frames before adopting dictionaries. A new scratch format needs bounded
-framing, a route for straddling blobs, and coverage for wide keys, missing
-locations and closure flags. See the [request traffic record](../reference/performance/add-locations-to-ways.md#external-request-scans-and-fragment-traffic-bygg-2026-11-28-678c53a7).
+bytes beyond the earlier plain frame model, with another rank map and
+about 20 ns per occurrence in the in-memory replay. A reply format needs
+bounded frames and a route for straddling blobs, with coverage for wide
+keys, missing locations and closure flags. Update the free-space estimate
+if the bound on stage 2 or 3 writes changes. See the
+[request traffic record](../reference/performance/add-locations-to-ways.md#external-request-scans-and-fragment-traffic-bygg-2026-11-28-678c53a7).
 
 ## PERF-031 - External ALTW materializes a third scratch stream between stage 3 and 4
 

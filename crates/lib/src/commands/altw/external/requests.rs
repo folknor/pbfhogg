@@ -6,7 +6,8 @@ use std::io::Write;
 use std::os::unix::fs::FileExt as _;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::{Result, ShardCodec, stage1::PassACounters};
+use super::request_frame::{Frame, HEADER_BYTES, LITERAL_BYTES};
+use super::{IdRecord, Result, ShardCodec, stage1::PassACounters};
 use crate::counters::Stopwatch;
 use crate::error::Error;
 use crate::host::Recorder;
@@ -24,11 +25,13 @@ pub(super) struct RequestWriter {
     directory: RequestFile,
     buffers: memmap2::MmapMut,
     buffered: [usize; NUM_BUCKETS],
+    frames: Vec<Frame>,
+    repeats: u64,
     end: u64,
 }
 
 impl RequestWriter {
-    pub(super) fn new(scratch: &RunScratch, worker: usize) -> Result<Self> {
+    pub(super) fn new(scratch: &RunScratch, worker: usize, framed: bool) -> Result<Self> {
         let path = scratch.file(&format!("id-W{worker}"))?;
         let file = crate::scratch::create_file(&path)?;
         // The buffer bank lives exactly as long as this producer. Small
@@ -46,8 +49,36 @@ impl RequestWriter {
             },
             buffers,
             buffered: [0; NUM_BUCKETS],
+            frames: vec![Frame::EMPTY; if framed { NUM_BUCKETS } else { 0 }],
+            repeats: 0,
             end: 0,
         })
+    }
+
+    #[inline]
+    pub(super) fn push_framed(
+        &mut self,
+        bucket: usize,
+        record: IdRecord,
+        counters: &PassACounters,
+    ) -> Result<()> {
+        let mut len = self.buffered[bucket];
+        let start = bucket * ALTW_REQUEST_EXTENT_BYTES;
+        if len + LITERAL_BYTES > ALTW_REQUEST_EXTENT_BYTES || !self.frames[bucket].continues(record)
+        {
+            if len + HEADER_BYTES + LITERAL_BYTES > ALTW_REQUEST_EXTENT_BYTES {
+                self.drain(bucket, counters)?;
+                len = 0;
+            }
+            let buffer = &mut self.buffers[start..start + ALTW_REQUEST_EXTENT_BYTES];
+            self.frames[bucket].finish(buffer, len);
+            len = self.frames[bucket].start(buffer, len, record);
+        }
+        let dst = &mut self.buffers[start + len..start + len + LITERAL_BYTES];
+        let bytes = self.frames[bucket].push(dst, record);
+        self.buffered[bucket] = len + bytes;
+        self.repeats += u64::from(bytes != LITERAL_BYTES);
+        Ok(())
     }
 
     #[inline]
@@ -71,6 +102,12 @@ impl RequestWriter {
     #[cold]
     fn drain(&mut self, bucket: usize, counters: &PassACounters) -> Result<()> {
         let start = bucket * ALTW_REQUEST_EXTENT_BYTES;
+        if let Some(frame) = self.frames.get_mut(bucket) {
+            frame.finish(
+                &mut self.buffers[start..start + self.buffered[bucket]],
+                self.buffered[bucket],
+            );
+        }
         let buffer = &self.buffers[start..start + self.buffered[bucket]];
         let t = Stopwatch::start();
         let extent = append_extent(&mut self.file, &mut self.end, buffer)
@@ -80,6 +117,9 @@ impl RequestWriter {
         self.directory.buckets[bucket].push(extent);
         t.record_ns(&counters.id_shard_write_ns);
         counters.id_shard_write_calls.fetch_add(1, Relaxed);
+        counters
+            .id_shard_bytes_written
+            .fetch_add(extent.len as u64, Relaxed);
         self.buffered[bucket] = 0;
         Ok(())
     }
@@ -95,6 +135,9 @@ impl RequestWriter {
                 self.drain(bucket, counters)?;
             }
         }
+        counters
+            .id_records_repeated
+            .fetch_add(self.repeats, Relaxed);
         // All bytes reached the unbuffered file through checked writes.
         // Closing it releases the producer descriptor. This run-local
         // stream has no durability requirement.
@@ -114,7 +157,7 @@ fn append_extent(mut file: impl Write, end: &mut u64, bytes: &[u8]) -> Result<Ex
 }
 
 /// Published after the producer has drained every bucket successfully.
-/// Every non-tail extent holds at least the buffer size minus one record.
+/// Every non-tail extent holds at least the buffer size minus a header and record.
 /// Each producer has at most one smaller tail per bucket.
 pub(super) struct RequestFile {
     path: ScratchPath,
@@ -205,9 +248,56 @@ impl RequestReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::altw::external::{ID_WORD_SIZE, IdCodec, ShardRecord};
+    use crate::commands::altw::external::{ID_WORD_SIZE, IdCodec, ShardRecord, UnframedCodec};
     use crate::host::Host;
     use crate::test_support::assert_err_kind;
+
+    #[test]
+    fn request_frames_preserve_occurrences_across_extents_and_slot_gaps() {
+        use super::super::request_frame::FrameCodec;
+
+        let temp = crate::path_guard::tests::scratch();
+        let host = Host::for_tests();
+        let call = host.entered();
+        let scratch = RunScratch::create(temp.path(), &call).expect("scratch");
+        let counters = PassACounters::new();
+        let mut writer = RequestWriter::new(&scratch, 0, true).expect("writer");
+        let mut expected = Vec::new();
+        for (blob, slots) in [(u32::MAX, 0u32..40_000), (0, 99_999..100_001)] {
+            for slot in slots.chain([200_000]) {
+                let record = IdRecord {
+                    local_node_id: if slot.is_multiple_of(3) { 7 } else { 6 },
+                    blob_idx: blob,
+                    blob_local_slot: slot,
+                };
+                writer.push_framed(1, record, &counters).expect("request");
+                expected.push(record);
+            }
+        }
+        let file = writer.finish(&counters, &call.invocation).expect("finish");
+        assert!(file.buckets[1].len() > 1);
+        let reader = file.open().expect("open");
+        let mut stats = ReadStats::default();
+        let mut records = Vec::new();
+        reader
+            .visit(
+                1,
+                &mut Vec::new(),
+                FrameCodec,
+                false,
+                &call.invocation,
+                &mut stats,
+                |record| {
+                    records.push(record);
+                    Ok(())
+                },
+            )
+            .expect("read");
+        assert_eq!(records, expected);
+        assert!(counters.id_records_repeated.load(Relaxed) > 39_000);
+        assert_eq!(stats.bytes, counters.id_shard_bytes_written.load(Relaxed));
+        assert!(stats.bytes < expected.len() as u64 * 5);
+    }
 
     #[test]
     fn request_extents_preserve_interleaved_bucket_order_and_escaped_records() {
@@ -216,7 +306,7 @@ mod tests {
         let call = host.entered();
         let scratch = RunScratch::create(temp.path(), &call).expect("scratch");
         let counters = PassACounters::new();
-        let mut writer = RequestWriter::new(&scratch, 0).expect("writer");
+        let mut writer = RequestWriter::new(&scratch, 0, false).expect("writer");
         let codec = IdCodec::new((1 << 31) - 1, 1 << 31).expect("packed codec");
         let mut word = [0; 2 * ID_WORD_SIZE];
         let len = codec.encode(7, false, 0, 0, &mut word).expect("one word");
@@ -287,7 +377,7 @@ mod tests {
         let call = host.entered();
         let scratch = RunScratch::create(temp.path(), &call).expect("scratch");
         let counters = PassACounters::new();
-        let mut writer = RequestWriter::new(&scratch, 0).expect("writer");
+        let mut writer = RequestWriter::new(&scratch, 0, false).expect("writer");
         writer.push(2, &[0; 16], &counters).expect("record");
         let file = writer.finish(&counters, &call.invocation).expect("finish");
         let mut short = crate::scratch::create_file(&file.path).expect("truncate");
@@ -322,7 +412,7 @@ mod tests {
         let call = host.entered();
         let scratch = RunScratch::create(temp.path(), &call).expect("scratch");
         let counters = PassACounters::new();
-        let mut writer = RequestWriter::new(&scratch, 0).expect("writer");
+        let mut writer = RequestWriter::new(&scratch, 0, false).expect("writer");
         writer.push(0, &[0; 8], &counters).expect("record");
         host.invocation.cancel();
         assert_err_kind!(

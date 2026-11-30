@@ -668,6 +668,11 @@
 
 ### Changed
 
+- **External `add-locations-to-ways` writes less scratch for compact node
+  keys.** On indexed Germany on bygg, request scratch fell by 1.30 GB
+  (27.8%) and total scratch writes fell by 9.5% against `68ebf4d8`.
+  [Measurements](reference/performance/add-locations-to-ways.md#compact-external-request-frames-bygg-2026-11-30-against-68ebf4d8).
+
 - **`time-filter`, all-kind `cat --clean`, forced `inspect --nodes`,
   unfiltered `inspect tags`, `--id-osm-file` and forced raw `repack`
   overlap cold header discovery with payload work.** On bygg, indexed

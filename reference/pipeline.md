@@ -575,14 +575,19 @@ builds no negative rank index.
 
 **External** (`altw/external/`, 4-stage bounded-memory join; requires
 sorted + indexed input):
-1. Way pass groups `(node key, slot_pos)` records into 256 node-key buckets
-   in producer-private request files.
+1. Way pass groups requests into 256 node-key buckets in producer-private
+   files. The compact table join writes frames with the way-blob ordinal
+   and first slot once per frame, then bucket-local keys and 16-bit slot
+   offsets. A bounded per-frame cache lets a repeated key use a short
+   back-reference. Large slot spans and extent boundaries start new
+   frames.
 2. Node join builds a bounded coordinate table for each node-key partition
-   and streams its requests. With `--inject-prepass`, it sorts requests by
-   node key for the pin-counting merge walk. Both paths emit resolved
-   coordinates into slot buckets. The manifest handed to stage 3 holds the
-   committed count per slot bucket, and their sum must equal the resolved
-   count.
+   and streams its requests, expanding back-references to the original
+   keys and slots in occurrence order. With `--inject-prepass`, it sorts
+   requests by node key for the pin-counting merge walk. Both paths emit
+   resolved coordinates into slot buckets. The manifest handed to stage 3
+   holds the committed count per slot bucket, and their sum must equal the
+   resolved count.
 3. Slot reorder → per bucket, read exactly the manifest's entries (a file
    shorter or longer is refused; a zero-count bucket is not opened),
    and scatter them by bucket-local slot. For wholly contained way blobs,
@@ -599,13 +604,13 @@ sorted + indexed input):
 
 Each active way-pass producer appends to its own file, with a 128 KiB
 buffer per node-key bucket. The buffers share one producer-owned
-anonymous mapping that is released at the handoff. Drains stop at
-record boundaries and record their offset and length in an in-memory
+anonymous mapping that is released at the handoff. Drains stop at frame
+or record boundaries and record their offset and length in an in-memory
 directory after a successful write. The directory is handed off after
 the final drains and refcount sidecars finish. These request files have
 no durability requirement.
 Stage 2 opens each file once and preads extents in producer and drain
-order for each bucket. It checks the logical record count and advises
+order for each bucket. It checks the expanded occurrence count and advises
 away each range after its final read. It removes the request files
 after the join workers exit, ahead of checked slot-bucket writeback.
 
@@ -633,11 +638,13 @@ that holds both families (its claim reaches below and above zero) is
 decoded by the metadata scan, which gives its exact per-family ranges and
 holds its first element to the sorted order its range cannot show. A
 layout whose keys fit 256 equal buckets of at most 2^30 (keys up to about
-2^38) writes one packed 8-byte record per ref; any other writes a 16-byte
-wide record carrying the whole key, with each family's bucket boundaries
-placed at node-blob ranges by claimed node count, so IDs far from zero
-still spread over buckets. Auto routing never chooses the wide record
-(see below); `--index-type external` runs it.
+2^38) uses framed requests for the table join. The pin-counting prepass
+uses packed 8-byte records with an extra word for a slot that exceeds
+its packed field. A wide layout writes 16-byte records carrying the whole
+key. Its bucket boundaries are placed at node-blob ranges by claimed node
+count, so IDs far from zero still spread over buckets.
+`--index-type external` accepts both layouts. Auto routing admits the
+compact layout (see below).
 
 Its scratch records carry fixed-width fields, so the backend has encoding
 limits the sparse index does not, each refused as invalid data naming the
@@ -656,7 +663,8 @@ Free space is checked once, between the way pass and the node join, on
 Linux: the way pass yields the exact ref count, and the join then refuses
 unless the scratch filesystem holds 23 bytes per ref (12-byte resolved
 records plus at most 11 payload bytes per ref) plus per-file slack, on
-top of the way pass's own request files already on disk. Indexdata counts
+top of the way pass's own request files already on disk. Smaller request
+files show up as more free space at the same precheck. Indexdata counts
 elements, not refs, so no earlier figure is exact without an extra
 decode of every way blob; a full scratch filesystem during the way pass
 itself still fails as an ordinary write error within that pass. The

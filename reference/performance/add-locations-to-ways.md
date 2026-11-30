@@ -1,5 +1,49 @@
 # Add Locations To Ways
 
+### Compact external request frames (bygg, 2026-11-30, against `68ebf4d8`)
+
+Indexed Germany, `embed-locations --dataset germany --variant indexed
+--index-type external`, interleaved with `--iterations 1`. A is HEAD
+`68ebf4d8` and B is the working tree on that commit. Times are child wall
+and START/END spans. Stages 3 and 4 share the streaming span.
+Scratch is logical bytes written across the request, slot, coordinate
+payload and refcount files. Peak anon is the maximum sampled over the
+child.
+
+| Cell | Run | Wall (s) | Metadata (s) | Stage 1 (s) | Stage 2 (s) | Stages 3/4 (s) | Requests (bytes) | Total scratch (bytes) | Peak anon (KiB) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A1 | `8c3575bd` | 15.180 | 1.257 | 1.086 | 7.013 | 5.710 | 4,671,285,008 | 13,723,539,993 | 2,703,144 |
+| B1 | `7e9254cf` | 13.901 | 0.033 | 0.893 | 7.190 | 5.669 | 3,370,869,174 | 12,423,449,271 | 2,760,716 |
+| A2 | `34811851` | 13.778 | 0.032 | 0.915 | 6.971 | 5.747 | 4,671,285,008 | 13,723,522,443 | 2,823,132 |
+| B2 | `32a26044` | 13.814 | 0.032 | 0.908 | 7.020 | 5.732 | 3,370,871,994 | 12,423,541,101 | 2,717,340 |
+
+Kept for scratch. The candidate wrote and read back 1.30 GB fewer request
+bytes (27.8%), saving 9.5% of total scratch writes in both pairs. About
+81.46 million of 583.91 million occurrences used a back-reference
+(14.0%). The earlier sample's 17.7% counted every duplicate across the
+full way-blob/bucket fragment. Boundaries and cache collisions reduce
+reuse. Stage 2 wrote 7,006,927,512 reply bytes in every cell. Stage 3 wrote
+about 1.976 GB of coordinate payloads, with small variation in which
+buckets received the memory allowance. The free-space precheck budget
+was 13,446,983,758 bytes in every cell, after the requests were already
+written. All cells produced 5,485,790,670 output bytes.
+
+The first A cell read 2.17 million KiB during the metadata scan while the
+other three scans were warm. The warm pair had a 6 ms Pass A increase
+(0.669 to 0.675 s) and a 49 ms stage 2 increase, including 26 ms more
+slot writeback time. Summed request scan time was 24.69 versus 24.67
+worker-s. Warm child wall differed by 0.27% and peak anon fell 3.7%. In the
+first pair peak anon rose 2.1%. Germany resolved the scratch savings
+directly, so the trial used no Europe cells.
+
+`brokkr check` passed the tier 1 profile across seven sweeps, with
+18,477 tests passed. Denmark verification passed in `--mode all`
+(`1796001219-294-9ea24804f7b3d024`), including sparse/external parity
+and osmium's per-coordinate comparison. A separate HEAD/candidate
+`cmp` of the indexed Denmark external outputs matched all 523,430,109
+bytes. Their SHA-256 was
+`f33d62f8145586865c08bc02179d64abc451d7adc360b2c1ce5eadc6bf332be9`.
+
 ### Sparse injected pass 0 reservation (bygg, 2026-11-29, `63e614d9`)
 
 ```sh
@@ -1167,7 +1211,8 @@ emission and decoding in stages 1 and 2. Reply framing also needs stage 3
 scatter changes and a bounded mapping to the existing slot buckets.
 Dictionaries add a membership stream and a rank lookup for every
 destination. Simple framing accounts for most of the modeled byte
-savings. Its wall time would establish the baseline for a dictionary arm.
+savings. The later [compact request-only trial](#compact-external-request-frames-bygg-2026-11-30-against-68ebf4d8)
+measured the standalone request savings.
 
 ### Sparse all-node store skips reference collection when it fits (bygg)
 

@@ -1,7 +1,7 @@
 //! Stage 1: Single-pass way scan + node-blob mapping.
 //!
-//!   Pass A: parallel scan of way blobs. Per ref it emits one record
-//!     into the appropriate id-bucket shard (1 of 256, by the ref's node
+//!   Pass A: parallel scan of way blobs. It routes each ref
+//!     into the appropriate id-bucket stream (1 of 256, by the ref's node
 //!     key; see `keys.rs`) and accumulates a per-way refcount sidecar plus
 //!     the total ref count. A ref no node blob's claim can hold (outside
 //!     its key family's range, or in a family the input has no node of) is
@@ -20,7 +20,7 @@ use super::super::Result;
 use super::blob_meta::BlobMeta;
 use super::keys::NodeKeyLayout;
 use super::requests::{RequestFile, RequestWriter};
-use super::{ID_WORD_SIZE, NodeBlobInfo, ShardCodec, ShardFormat};
+use super::{ID_WORD_SIZE, IdRecord, NodeBlobInfo, ShardFormat, UnframedCodec};
 use crate::error::Error;
 use crate::scratch::{RunScratch, ScratchPath};
 use crate::tunables::{
@@ -52,7 +52,8 @@ crate::counters::counter_set! {
         /// includes them. Zero under the wide record, whose two words are
         /// its fixed size, not an escape.
         id_records_escaped => "s1a_id_records_escaped",
-        id_shard_bytes_written => "s1a_id_shard_bytes_written",
+        pub(super) id_records_repeated => "s1a_id_records_repeated",
+        pub(super) id_shard_bytes_written => "s1a_id_shard_bytes_written",
         pub(super) id_shard_write_ns => "s1a_id_shard_write_ms" / 1_000_000,
         pub(super) id_shard_write_calls => "s1a_id_shard_write_calls",
     }
@@ -225,28 +226,26 @@ struct EmitTally {
     emitted: u64,
     skipped: u64,
     escaped: u64,
-    bytes: u64,
 }
 
 /// Emit one record per ref of `refs` that a node blob's claim can hold;
 /// every other ref is skipped, its slot left unresolved.
 #[inline]
-fn emit_refs<C: ShardCodec>(
-    codec: C,
+fn emit_refs<const WIDE: bool>(
     layout: &NodeKeyLayout,
     refs: &BlobRefs<'_>,
     sink: &mut EmitSink<'_>,
+    mut push: impl FnMut(&mut EmitSink<'_>, usize, u64, bool, u32) -> Result<bool>,
 ) -> Result<EmitTally> {
     let mut tally = EmitTally {
         emitted: 0,
         skipped: 0,
         escaped: 0,
-        bytes: 0,
     };
     for (i, &node_id) in refs.ids.iter().enumerate() {
         let blob_local_slot = u32::try_from(i)
             .map_err(|_| Error::invalid_data(format!("way blob has > u32::MAX refs (i={i})")))?;
-        let location = if C::WIDE {
+        let location = if WIDE {
             layout.locate_wide(node_id)
         } else {
             layout.locate_compact(node_id)
@@ -256,15 +255,49 @@ fn emit_refs<C: ShardCodec>(
             continue;
         };
         let closure = refs.inject_prepass && refs.closure[i];
-        let len = codec.encode(local, closure, refs.seq, blob_local_slot, sink.buf)?;
-        sink.requests
-            .push(bucket_idx, &sink.buf[..len], sink.counters)?;
+        let escaped = push(sink, bucket_idx, local, closure, blob_local_slot)?;
         sink.counts[bucket_idx] += 1;
         tally.emitted += 1;
-        tally.escaped += u64::from(!C::WIDE && len > ID_WORD_SIZE);
-        tally.bytes += len as u64;
+        tally.escaped += u64::from(escaped);
     }
     Ok(tally)
+}
+
+fn emit_unframed<C: UnframedCodec>(
+    codec: C,
+    layout: &NodeKeyLayout,
+    refs: &BlobRefs<'_>,
+    sink: &mut EmitSink<'_>,
+) -> Result<EmitTally> {
+    let push = |sink: &mut EmitSink<'_>, bucket, local, closure, slot| {
+        let len = codec.encode(local, closure, refs.seq, slot, sink.buf)?;
+        sink.requests
+            .push(bucket, &sink.buf[..len], sink.counters)?;
+        Ok(!C::WIDE && len > ID_WORD_SIZE)
+    };
+    if C::WIDE {
+        emit_refs::<true>(layout, refs, sink, push)
+    } else {
+        emit_refs::<false>(layout, refs, sink, push)
+    }
+}
+
+fn emit_framed(
+    layout: &NodeKeyLayout,
+    refs: &BlobRefs<'_>,
+    sink: &mut EmitSink<'_>,
+) -> Result<EmitTally> {
+    emit_refs::<false>(layout, refs, sink, |sink, bucket, local, _, slot| {
+        // locate_compact admits only keys within the compact layout's mask.
+        #[allow(clippy::cast_possible_truncation)]
+        let record = IdRecord {
+            local_node_id: local as u32,
+            blob_idx: refs.seq,
+            blob_local_slot: slot,
+        };
+        sink.requests.push_framed(bucket, record, sink.counters)?;
+        Ok(false)
+    })
 }
 
 /// Build the way-blob schedule from the shared blob metadata scan.
@@ -489,7 +522,8 @@ fn stage1_pass_a(
                 let requests = match requests {
                     Some(requests) => requests,
                     slot @ None => {
-                        let requests = slot.insert(RequestWriter::new(scratch, worker_id)?);
+                        let framed = matches!(format, ShardFormat::Framed);
+                        let requests = slot.insert(RequestWriter::new(scratch, worker_id, framed)?);
                         #[cfg(pbfhogg_test_hooks)]
                         host.invocation.faults().on_altw_stage1_fleet(
                             crate::test_hooks::FleetParty::Worker(worker_id),
@@ -513,14 +547,16 @@ fn stage1_pass_a(
                 // One dispatch per blob: each format's loop is compiled on
                 // its own, so the packed loop carries no wide branch.
                 let tally = match format {
-                    ShardFormat::Packed(codec) => emit_refs(codec, layout_ref, &refs, &mut sink)?,
-                    ShardFormat::Wide(codec) => emit_refs(codec, layout_ref, &refs, &mut sink)?,
+                    ShardFormat::Framed => emit_framed(layout_ref, &refs, &mut sink)?,
+                    ShardFormat::Packed(codec) => {
+                        emit_unframed(codec, layout_ref, &refs, &mut sink)?
+                    }
+                    ShardFormat::Wide(codec) => emit_unframed(codec, layout_ref, &refs, &mut sink)?,
                 };
                 let EmitTally {
                     emitted: blob_emitted,
                     skipped: blob_skipped,
                     escaped: blob_escaped,
-                    bytes: blob_bytes,
                 } = tally;
                 t_id.record_ns(&counters_ref.id_emit_ns);
                 counters_ref
@@ -532,9 +568,6 @@ fn stage1_pass_a(
                 counters_ref
                     .id_records_escaped
                     .fetch_add(blob_escaped, Relaxed);
-                counters_ref
-                    .id_shard_bytes_written
-                    .fetch_add(blob_bytes, Relaxed);
 
                 Ok((blob_node_ids.len() as u64, per_way_rcs, first_way))
             })();
@@ -698,7 +731,7 @@ pub(super) fn stage1_way_pass(
     host.invocation.counter("extjoin_fd_cap_workers", fd_cap);
     host.invocation.counter("extjoin_stage1_fds_per_worker", 1);
 
-    let format = ShardFormat::for_layout(layout, schedule.len() as u64)?;
+    let format = ShardFormat::for_layout(layout, schedule.len() as u64, inject_prepass)?;
     if let ShardFormat::Packed(codec) = format {
         host.invocation
             .counter("extjoin_id_codec_slot_bits", u64::from(codec.slot_bits()));

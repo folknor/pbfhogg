@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use super::super::Result;
 use super::keys::{Family, NodeKeyLayout, NodeSpans};
+use super::request_frame::FrameCodec;
 use super::requests::{ReadStats, RequestFile, RequestReader};
 use super::{
     NodeBlobInfo, RESOLVED_ENTRY_SIZE, ResolvedEntry, ShardCodec, ShardFormat, ShardRecord,
@@ -413,6 +414,7 @@ pub(super) fn stage2_node_join(
     // One dispatch per stage: each record form gets its own join.
     let counters = Stage2Counters::new();
     let resolved_count = match format {
+        ShardFormat::Framed => node_join(FrameCodec, &job, &counters),
         ShardFormat::Packed(codec) => node_join(codec, &job, &counters),
         ShardFormat::Wide(codec) => node_join(codec, &job, &counters),
     }?;

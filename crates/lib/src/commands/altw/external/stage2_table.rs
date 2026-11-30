@@ -484,9 +484,10 @@ fn resolve_partition<C: ShardCodec>(
 mod tests {
     use super::*;
     use crate::commands::altw::external::{
-        ID_WORD_SIZE, ShardFormat,
+        ID_WORD_SIZE, IdRecord, ShardFormat, UnframedCodec,
         keys::{FamilyPlan, KeyPlan, NodeKeyLayout, NodeSpans},
         radix::slot_bucket_path,
+        request_frame::FrameCodec,
         requests::{RequestFile, RequestWriter},
         stage1::PassACounters,
         stage2::{SharedSlotBuckets, join_bucket_sorted},
@@ -616,12 +617,20 @@ mod tests {
             host: &host,
         };
         let counters = Stage2Counters::new();
-        match ShardFormat::for_layout(&layout, 1)? {
+        let format = ShardFormat::for_layout(&layout, 1, budget.is_none())?;
+        let files = write_requests(format, &job, &scratch, family, refs)?;
+        let readers: Vec<_> = files.iter().map(RequestFile::open).collect::<Result<_>>()?;
+        let job = Stage2Job {
+            requests: &readers,
+            ..job
+        };
+        match format {
+            ShardFormat::Framed => test_join(FrameCodec, &job, &counters, budget)?,
             ShardFormat::Packed(codec) => {
-                test_join(codec, &job, &scratch, &counters, family, refs, budget)?;
+                test_join(codec, &job, &counters, budget)?;
             }
             ShardFormat::Wide(codec) => {
-                test_join(codec, &job, &scratch, &counters, family, refs, budget)?;
+                test_join(codec, &job, &counters, budget)?;
             }
         }
         writers.finish(&counters, &host.invocation)?;
@@ -645,51 +654,76 @@ mod tests {
         Ok(out)
     }
 
-    fn test_join<C: ShardCodec>(
-        codec: C,
+    fn write_requests(
+        format: ShardFormat,
         job: &Stage2Job<'_, '_>,
         scratch: &RunScratch,
-        c: &Stage2Counters,
         family: Family,
         refs: &[i64],
-        budget: Option<usize>,
-    ) -> Result<()> {
+    ) -> Result<Vec<RequestFile>> {
         let (_, bucket_lo, _) = job.layout.bucket(0).unwrap();
         let counters = PassACounters::new();
         let mut files = Vec::new();
         let mut slot = 0;
         for (worker, refs) in refs.chunks(refs.len().div_ceil(2)).enumerate() {
-            let mut writer = RequestWriter::new(scratch, worker)?;
+            let mut writer =
+                RequestWriter::new(scratch, worker, matches!(format, ShardFormat::Framed))?;
             for &id in refs {
-                let mut record = [0; 2 * ID_WORD_SIZE];
-                let len = codec.encode(
-                    family.key(id) - bucket_lo,
-                    slot % 11 == 0,
-                    0,
-                    slot,
-                    &mut record,
-                )?;
-                writer.push(0, &record[..len], &counters)?;
+                let local = family.key(id) - bucket_lo;
+                match format {
+                    ShardFormat::Framed => {
+                        writer.push_framed(
+                            0,
+                            IdRecord {
+                                local_node_id: u32::try_from(local).unwrap(),
+                                blob_idx: 0,
+                                blob_local_slot: slot,
+                            },
+                            &counters,
+                        )?;
+                    }
+                    ShardFormat::Packed(codec) => {
+                        write_unframed(codec, &mut writer, local, slot, &counters)?;
+                    }
+                    ShardFormat::Wide(codec) => {
+                        write_unframed(codec, &mut writer, local, slot, &counters)?;
+                    }
+                }
                 slot += 1;
             }
             files.push(writer.finish(&counters, &job.host.invocation)?);
         }
-        let readers: Vec<_> = files.iter().map(RequestFile::open).collect::<Result<_>>()?;
-        let job = Stage2Job {
-            requests: &readers,
-            ..*job
-        };
+        Ok(files)
+    }
 
+    fn write_unframed<C: UnframedCodec>(
+        codec: C,
+        writer: &mut RequestWriter,
+        local: u64,
+        slot: u32,
+        counters: &PassACounters,
+    ) -> Result<()> {
+        let mut record = [0; 2 * ID_WORD_SIZE];
+        let len = codec.encode(local, slot.is_multiple_of(11), 0, slot, &mut record)?;
+        writer.push(0, &record[..len], counters)
+    }
+
+    fn test_join<C: ShardCodec>(
+        codec: C,
+        job: &Stage2Job<'_, '_>,
+        c: &Stage2Counters,
+        budget: Option<usize>,
+    ) -> Result<()> {
         let file = job.input_pbf.file();
         let mut w = WorkerBufs::new(job.slot_bucket_count);
         if let Some(budget) = budget {
-            join_bucket(codec, &job, c, file, 0, &mut w, budget)?;
+            join_bucket(codec, job, c, file, 0, &mut w, budget)?;
             assert!(w.table.bytes() <= budget);
             assert_eq!(w.loader.records.capacity(), 0);
             assert_eq!(w.node_tuples.capacity(), 0);
             assert!(w.loader.data_buf.capacity() <= ALTW_REQUEST_EXTENT_BYTES);
         } else {
-            join_bucket_sorted(codec, &job, c, file, 0, &mut w)?;
+            join_bucket_sorted(codec, job, c, file, 0, &mut w)?;
         }
         assert_eq!(
             job.id_bucket_counts[0] - w.local_resolved,

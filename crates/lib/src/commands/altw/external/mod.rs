@@ -4,7 +4,7 @@
 //! Instead of building a large random-access node index, this module
 //! pre-computes the way-node join using sequential I/O and bounded memory:
 //!
-//! 1. **Way pass**: stream ways, emit `(node key, slot_pos)` COO pairs into
+//! 1. **Way pass**: stream ways, emit requests carrying a node key and slot into
 //!    256 node buckets partitioned by node key (signed node IDs fall into two
 //!    key families sharing the buckets; see `keys.rs`).
 //! 2. **Node join**: build a bounded coordinate table per node-key
@@ -32,6 +32,7 @@ mod coord_payloads;
 mod keys;
 mod radix;
 mod relation_scan;
+mod request_frame;
 mod requests;
 mod space;
 mod stage1;
@@ -336,15 +337,6 @@ pub(super) trait ShardCodec: Copy + Send + Sync + 'static {
     /// Whether the layout this format serves is a cut layout
     /// ([`keys::NodeKeyLayout::locate_wide`]).
     const WIDE: bool;
-    /// Encode one record into `out`, returning the bytes used.
-    fn encode(
-        self,
-        local: u64,
-        closure: bool,
-        blob_idx: u32,
-        slot: u32,
-        out: &mut [u8; 2 * ID_WORD_SIZE],
-    ) -> Result<usize>;
     /// Visit the complete records in one extent, in their written order.
     fn visit_records(
         self,
@@ -362,20 +354,39 @@ pub(super) trait ShardCodec: Copy + Send + Sync + 'static {
     }
 }
 
+pub(super) trait UnframedCodec: ShardCodec {
+    /// Encode one record into `out`, returning the bytes used.
+    fn encode(
+        self,
+        local: u64,
+        closure: bool,
+        blob_idx: u32,
+        slot: u32,
+        out: &mut [u8; 2 * ID_WORD_SIZE],
+    ) -> Result<usize>;
+}
+
 /// The run's id-shard format, chosen once from the key layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShardFormat {
+    Framed,
     Packed(IdCodec),
     Wide(WideCodec),
 }
 
 impl ShardFormat {
     /// The format `layout` needs for `way_blobs` way blobs.
-    fn for_layout(layout: &keys::NodeKeyLayout, way_blobs: u64) -> Result<Self> {
+    fn for_layout(
+        layout: &keys::NodeKeyLayout,
+        way_blobs: u64,
+        inject_prepass: bool,
+    ) -> Result<Self> {
         if layout.wide() {
             Ok(Self::Wide(WideCodec))
-        } else {
+        } else if inject_prepass {
             Ok(Self::Packed(IdCodec::new(layout.max_local(), way_blobs)?))
+        } else {
+            Ok(Self::Framed)
         }
     }
 }
@@ -448,7 +459,7 @@ impl IdCodec {
     /// Encode `rec` into `out`, returning the bytes used (8 or 16).
     #[cfg(test)]
     fn encode_record(self, rec: &IdRecord, out: &mut [u8; 2 * ID_WORD_SIZE]) -> Result<usize> {
-        ShardCodec::encode(
+        UnframedCodec::encode(
             self,
             rec.local(),
             rec.closure(),
@@ -459,10 +470,7 @@ impl IdCodec {
     }
 }
 
-impl ShardCodec for IdCodec {
-    type Record = IdRecord;
-    const WIDE: bool = false;
-
+impl UnframedCodec for IdCodec {
     /// Pass A's ids come from the layout and its ordinals from the schedule
     /// this codec was sized from, so neither can overflow its field; a value
     /// that does is refused rather than written into a neighbouring field.
@@ -497,6 +505,11 @@ impl ShardCodec for IdCodec {
             Ok(ID_WORD_SIZE)
         }
     }
+}
+
+impl ShardCodec for IdCodec {
+    type Record = IdRecord;
+    const WIDE: bool = false;
 
     /// Each extent is checked on its own, so a truncated tail cannot borrow
     /// the next extent's first word: the length must be whole
@@ -560,10 +573,7 @@ impl ShardCodec for IdCodec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WideCodec;
 
-impl ShardCodec for WideCodec {
-    type Record = WideIdRecord;
-    const WIDE: bool = true;
-
+impl UnframedCodec for WideCodec {
     #[inline]
     fn encode(
         self,
@@ -585,6 +595,11 @@ impl ShardCodec for WideCodec {
         out[ID_WORD_SIZE..].copy_from_slice(&tail.to_le_bytes());
         Ok(2 * ID_WORD_SIZE)
     }
+}
+
+impl ShardCodec for WideCodec {
+    type Record = WideIdRecord;
+    const WIDE: bool = true;
 
     #[inline]
     fn visit_records(
@@ -620,8 +635,8 @@ impl ShardCodec for WideCodec {
 #[cfg(test)]
 mod id_record_tests {
     use super::{
-        CLOSURE_FLAG, ID_WORD_SIZE, IdCodec, IdRecord, ShardCodec, ShardRecord, WideCodec,
-        WideIdRecord, keys,
+        CLOSURE_FLAG, ID_WORD_SIZE, IdCodec, IdRecord, ShardCodec, ShardRecord, UnframedCodec,
+        WideCodec, WideIdRecord, keys,
     };
     use crate::test_support::assert_err_kind;
 

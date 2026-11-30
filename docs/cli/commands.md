@@ -1991,7 +1991,11 @@ selected, and refuses a decoded blob holding a kind its claim does not name
 With `--resolve-way-locations`, export uses the same sparse join and
 PBF output checks as `add-locations-to-ways --index-type sparse` with its
 default node retention and compression. It hands the checked way blocks
-to the GeoJSON formatter in memory. All way references count, including
+to the GeoJSON formatter in memory. If the sparse store estimate or the
+exact reference-selected store and its extra memory costs exceed the
+threshold used by automatic ALTW routing, export refuses before allocating
+the store. Run `add-locations-to-ways` first, then export the resulting
+PBF without `--resolve-way-locations`. All way references count, including
 those on untagged ways and ways outside the export selection. Unresolved
 references refuse the run with exit `2` unless `--ignore-missing-nodes`
 is given. Referenced nodes outside the join's geographic domain and

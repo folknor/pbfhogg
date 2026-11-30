@@ -672,7 +672,8 @@ fn locate_to<'a, S: WaySink>(
         );
     }
 
-    let all_nodes = indexdata_present && allow_eager && route.fits_all_nodes(input, host)?;
+    let all_nodes =
+        indexdata_present && allow_eager && route.fits_all_nodes(input, exports, host)?;
     let (nodes, shared) = if all_nodes {
         (SparseNodes::AllNodes, None)
     } else {
@@ -689,14 +690,15 @@ fn locate_to<'a, S: WaySink>(
         let referenced_count = referenced.len();
         host.invocation
             .counter("altw_referenced_node_ids", referenced_count);
-        if let Some(budget) = route.budget.filter(|_| route.recheck)
+        if let Some(budget) = route.budget.filter(|_| route.recheck || exports)
             && exact_store_exceeds_budget(
                 referenced_count,
                 &referenced,
                 shared.as_ref(),
                 budget,
+                exports,
                 host,
-            )
+            )?
         {
             drop((referenced, shared));
             let front = InputFront::open(input, options.write.direct_reads, host)?;
@@ -780,7 +782,8 @@ fn run_external(
 
 /// The post-pass-0 recheck: whether the exact sparse store, now that pass 0
 /// has counted it, exceeds the share of the page-cache budget auto routed
-/// sparse on. Emits its note only when it re-routes.
+/// sparse on. An over-budget export refuses here before creating the store;
+/// automatic ALTW routing emits a note and switches to external.
 ///
 /// The header estimate counts indexed nodes, so it misses referenced IDs
 /// the input does not hold (each takes a slot all the same) and charges
@@ -798,8 +801,9 @@ fn exact_store_exceeds_budget(
     referenced: &IdSet,
     shared: Option<&IdSet>,
     budget: u64,
+    exports: bool,
     host: &crate::host::Entered<'_>,
-) -> bool {
+) -> Result<bool> {
     let anon = u128::from(referenced.negative_footprint_bytes(true))
         + u128::from(shared.map_or(0, |s| s.negative_footprint_bytes(false)));
     let (over, store) = recheck_routes_external(referenced_count, anon, budget);
@@ -812,6 +816,9 @@ fn exact_store_exceeds_budget(
         u64::try_from(anon).unwrap_or(u64::MAX),
     );
     if over {
+        if exports {
+            return Err(export_sparse_budget_error(store, anon, budget));
+        }
         crate::host::diag!(
             host.diagnostics,
             Note,
@@ -825,7 +832,15 @@ fn exact_store_exceeds_budget(
             budget as f64 / 1e9,
         );
     }
-    over
+    Ok(over)
+}
+
+fn export_sparse_budget_error(store: u128, anon: u128, budget: u64) -> crate::Error {
+    crate::error::new_error(crate::ErrorKind::SparseExportOverBudget {
+        store_bytes: store,
+        extra_anon_bytes: anon,
+        budget_bytes: budget,
+    })
 }
 
 /// The recheck's rule, pure: `referenced_count` slots of 8 bytes and
@@ -1036,7 +1051,12 @@ impl SparseRoute {
         }
     }
 
-    fn fits_all_nodes(&self, input: &PinnedInput, host: &crate::host::Entered<'_>) -> Result<bool> {
+    fn fits_all_nodes(
+        &self,
+        input: &PinnedInput,
+        exports: bool,
+        host: &crate::host::Entered<'_>,
+    ) -> Result<bool> {
         let Some(budget) = self.budget else {
             return Ok(false);
         };
@@ -1049,6 +1069,14 @@ impl SparseRoute {
             host.invocation.marker("ALTW_SPARSE_ESTIMATE_WALK_END");
             &walk
         };
+        // Located export has no external backend. Use the same estimate as
+        // auto even when the external join would decline this input.
+        if exports
+            && let Some(store) = counts.store_estimate
+            && route_sorted_indexed(Some(store), budget) == ResolvedBackend::External
+        {
+            return Err(export_sparse_budget_error(u128::from(store), 0, budget));
+        }
         Ok(counts.saw_way
             && counts
                 .store_estimate
@@ -2115,6 +2143,69 @@ mod tests {
         .unwrap();
         assert!(mode.collected_refs.load(Relaxed));
         assert_eq!(mode.all_nodes.load(Relaxed), 0);
+    }
+
+    #[cfg(feature = "commands")]
+    #[test]
+    fn located_export_refuses_over_budget_before_allocating_the_store() {
+        use crate::commands::export::{
+            ExportFormat, ExportOptions, ExportTypes, export_with_way_locations,
+        };
+
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("fixture.pbf");
+        let mut writer = PbfWriter::to_path_sync(&input, Compression::None).unwrap();
+        writer
+            .write_header(&HeaderBuilder::new().sorted().build().unwrap())
+            .unwrap();
+        let mut builder = BlockBuilder::new();
+        builder.add_node(1, 100, 200, [], None);
+        writer
+            .write_primitive_block_owned(builder.take_owned().unwrap().unwrap())
+            .unwrap();
+        builder.add_way(100, [("highway", "residential")], &[1, 2, 3, 4], None);
+        writer
+            .write_primitive_block_owned(builder.take_owned().unwrap().unwrap())
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let opts = ExportOptions::new(
+            ExportFormat::GeoJsonSeq,
+            ExportTypes::WaysOnly,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let destination = dir.path().join("export.json");
+        // A one-byte budget fails the header estimate. A 24-byte budget
+        // passes that estimate but fails once missing references are counted.
+        for (budget, collects_refs) in [(1, false), (24, true)] {
+            let (host, mode) = sparse_test_host(Some(AUTO_ANON_HEADROOM_BYTES + budget));
+            let scratch = crate::scratch::RunScratch::create(dir.path(), &host).unwrap();
+            let output = crate::output::Output::new(
+                &destination,
+                crate::output::Overwrite::Refuse,
+                &host.diagnostics,
+            )
+            .unwrap();
+            let error = export_with_way_locations(&input, output, &opts, true, &host, scratch)
+                .err()
+                .unwrap();
+            assert!(
+                matches!(
+                    error.kind(),
+                    crate::ErrorKind::SparseExportOverBudget { budget_bytes, .. }
+                        if *budget_bytes == budget
+                ),
+                "{error}"
+            );
+            assert_eq!(mode.collected_refs.load(Relaxed), collects_refs);
+            assert_eq!(mode.all_nodes.load(Relaxed), -1);
+            assert!(!destination.exists());
+        }
     }
 
     /// A file without ways has an empty store, so even a node count far

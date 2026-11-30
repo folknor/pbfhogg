@@ -23,6 +23,25 @@ hunters proposed different redesigns for one bottleneck, the entry records
 each. Entries are in no order of importance. Defects found on the way are in
 `notes/bugs.md`.
 
+Entries marked "Maintainer recommendation (2026-11-30)" record the
+maintainer's lean from a decision walk over the gated work. They are
+recommendations, not rulings: an implementer who finds evidence against one
+reports it rather than following it. Standing context from that walk, for
+judging any entry here:
+
+- Production use is mostly cold. Large inputs are rarely in page cache and
+  diffs and extracts are one-off per input, so a cold win counts even where
+  the warm bench shows none. Warm still guards against regressions.
+- io_uring is the maintainer's default production output, so the io_uring
+  writer thread is a production critical path. Measure an io_uring arm
+  wherever output staging changes.
+- A win is a win: a real gain is taken even when small, if it is not a
+  hardware artifact and the code stays clean.
+- Building a located (ALTW) PBF once and consuming it is the established
+  workflow; several commands refuse early without locations on ways.
+- The verifier stays an independent oracle: its strict scans, models and
+  exact comparisons are not traded for speed.
+
 Scope names: framing (framing and blob I/O), decode (decompression and block
 decode), pipeline (pipelining and scheduling), encoding, output (compression
 and output I/O), indexdata (indexdata and scanning), check (check, inspect and
@@ -83,6 +102,16 @@ indexed Denmark. The leased route touches the reader, frame walker and
 worker admission together. See the
 [technical implementation specification](../reference/technical-implementation-spec.md).
 
+Maintainer recommendation (2026-11-30): fund it, one adopter first (index
+integrity or a dense streamed projection), likely as a chain. Measure cold
+and warm Germany plus an io_uring arm: copied bytes, issue wait and peak
+retained extent bytes. Warm is the acceptance test, because the body copy is
+what the losing four-reader trial kept. Spread to other commands only if
+the first adopter pays. Indexed diff's cold body reads (PERF-061) are the
+natural second adopter. Owned-block payload leases (PERF-059) and carrying
+encoded write allocations through framing (PERF-012) are folded into this
+work rather than built separately.
+
 ## PERF-003 - Compose replacement headers and source ranges through output
 
 An ordered recipe could combine owned headers with pinned source ranges for
@@ -94,6 +123,18 @@ The io_uring range path still reads into userspace on its writer thread.
 
 Commit `69cd67db` changed buffered close. Any mixed-segment trial needs a
 current flush and submission split.
+
+Maintainer recommendation (2026-11-30): decline the mixed header and
+source-range sink for cat, reindex and degrade. Every measured copy is
+1-2% or noise (degrade direct fill 1.307 against 1.321 s, raw cat reframe
+about 1.2%, ALTW passthrough 2.3%), and the large cat win came from
+writeback. It may grow out of PERF-001's ownership machinery later.
+io_uring range scheduling is the exception: io_uring is the maintainer's
+production output. Build a range workload on production commands
+(apply-changes daily catch-up at least) and time source preads and
+registered-buffer packing separately on the writer thread before choosing
+a remedy. Do not start from the 32 MiB split shape, which gave opposite
+signs and 3.3-4.3x the write work.
 
 ## PERF-004 - Overlap discovery and reuse payload bytes on remaining routes
 
@@ -190,6 +231,14 @@ can pay for it. See the
 
 Commit `60315294` removed indexed diff startup refill before its first unit. The six descriptor-streaming ports above address cold discovery independently.
 
+Maintainer recommendation (2026-11-30): continue the streamed schedule.
+Survey the remaining full-scan commands cold, reading the walk span before
+the first worker starts, and port each where work can begin before global
+facts are known. Check external ALTW in that survey. The six ports gained
+10-34% cold, the best return per effort given cold production use. The
+persisted exact-file directory still waits for a repeated cold workload.
+Leased probe-resident payloads belong to PERF-001.
+
 ## PERF-006 - Reuse checked framing and fuse remaining consumer-specific replay
 
 Explore retaining extract group framing from classification for its write
@@ -204,6 +253,16 @@ for retained tags or metadata on a workload where it matters. A numeric
 visitor should validate cardinality and cumulative values in bounded batches
 without reconstructing unused columns.
 
+Maintainer recommendation (2026-11-30): pursue two slices. First, profile
+rejected dense-row advancement in single-pass tags-filter after blob
+pruning on the primary-highway control, and build a selective node
+predicate if material. Keep strict accumulator replay and retained-row
+validation. The skip kernel may be shared with PERF-041. Second, reuse
+extract group framing from classify in the write pass: profile group-table
+work on a remaining complete-ways case, pricing table reuse and its pinned
+bytes apart from second inflates, and land it if the gain is real, however
+small.
+
 ## PERF-007 - Translate dictionaries and retained metadata together
 
 Look for a rewrite where source dictionary identity, retained wire fields
@@ -214,6 +273,15 @@ changed the critical path of the serial attribution workload.
 Price SID translation and metadata assembly on a current adopter, with
 loser validation, inline locations, destination SID order and existing wire
 refusals preserved. Price sparse payload packing across input-block boundaries.
+
+Maintainer recommendation (2026-11-30): carry source SIDs through one
+adopter, repack grow, where destination interning measured about 2.1 of
+7.53 worker-s on Denmark `1k` (see PERF-014). Price map reuse within each
+output dictionary and extend to clean, shrink and the sweeps only where
+material. Decline multi-extract output packing and equal-selection sharing:
+extracts are consumed right away, so time beats size, every packing design
+cost 10-100% wall, and the sharing census found about 0.3 worker-s. No
+opt-in packing flag.
 
 ## PERF-008 - Size apply output by encoded bytes on packed sources
 
@@ -229,6 +297,11 @@ covered in the [apply-changes performance record](../reference/performance/apply
   Changing the [documented element cap](../docs/cli/commands.md#apply-changes)
   requires covering size limits and overflow recovery across wire rewrites,
   builder fallback and creates. See the [encoded-byte cuts record](../reference/performance/apply-changes.md#encoded-byte-cuts-bygg-2026-11-28-4da96e8f).
+
+Maintainer recommendation (2026-11-30): decline; keep the documented
+8,000-element cap. Non-codec framing is 0.22% of codec time, and a
+compression gain from larger blocks is a codec lever the project does not
+pursue as a performance argument.
 
 ## PERF-009 - Encode and compress cross an ordered boundary between them
 
@@ -275,6 +348,15 @@ rewrite.
 Kind: high-conviction (pipeline, output); medium-value (altw-sparse, sort).
 
 Commit `d7f0f6e2` added an unframed export sink on sparse ALTW. Commits `7476cd59` and `69cd67db` changed writer completion, so further framing trials need backend-specific attribution.
+
+Maintainer recommendation (2026-11-30): reprice both remaining cases at
+HEAD, since the `d9961909` figures predate the writer completion and
+staging changes, then port with the existing worker-framing pattern if they
+pay. For external ALTW stage 4 the likely payoff is lower retained memory,
+which suits external mode, and wall if permit wait is still critical; keep
+router abort, size-cut and writer refusal order. For renumber's way stage
+and the decode-all ALTW handoff, keep cross-blob order and size-cut refusal
+timing and watch the memory rise the node trial showed.
 
 ## PERF-010 - Several independently sized CPU pools instead of one scheduler
 
@@ -376,6 +458,12 @@ Risks: buffer lifetime through async completion, short writes, non-overlapping
 direct extents, never publishing holes; keep an explicit proof every extent
 completed.
 
+Maintainer recommendation (2026-11-30): fold into PERF-001's ownership
+work rather than build alone. It stands out only on uncompressed output and
+is the write-side mirror of the read leases. Include an io_uring arm, since
+io_uring is the maintainer's production output and its registered-buffer
+packing copy is part of this.
+
 ## PERF-013 - Direct assembly for ordinary elements and the partial-node shadow
 
 Reported by: encoding.
@@ -394,6 +482,11 @@ across 499.7 million elements. Revisit the plain shadow when a workload
 takes that path often enough to profile it.
 [Encoder measurements](../reference/performance/write-pipeline.md#partial-node-sizing-in-shrink-repack-bygg-2026-11-29-29ff24a1).
 
+Maintainer recommendation (2026-11-30): decline direct way and relation
+wire assembly. Removing all ref work caps at 2-2.8% wall and the staging
+copies are a fraction of that; builder effort goes to SID translation
+(PERF-007, PERF-014). The plain shadow still waits for a workload.
+
 ## PERF-014 - Repack grow string interning
 
 Reported by: copy, decode, encoding.
@@ -404,6 +497,9 @@ encoding). Source string lookup is near the timer floor. Defer a SID-based
 translation until tags, metadata users and relation roles can carry source
 SIDs to the builder. Scope each translation to the source dictionary and
 current output dictionary. [Repack grow string costs](../reference/performance/repack-degrade.md#repack-grow-string-costs-bygg-2026-11-28-c9ff3a2d).
+
+Maintainer recommendation (2026-11-30): fund it with repack grow as the
+one adopter; see PERF-007.
 
 ## PERF-015 - Reuse sort's first-pass decode and parallelize blob-merge dedupe
 
@@ -481,6 +577,16 @@ two-input node and way slice needs a workload dominated by a residual
 case such as relations, aliasing, signed or overlapping intra-source
 ranges, or wider fan-in.
 
+Maintainer recommendation (2026-11-30): measure pass-1 reuse at scale
+before any redesign. The maintainer notes that the 12% pass-1 share on
+Denmark `chained` scales with input size. Two caveats: a redesign removes
+only the second inflate (the retention trial got 0.2-0.7%), and at planet
+scale it trades the cold input reread for a spill write and read. Build an
+unsorted Germany with `perturb-pbf --unsort yes`, sort it cold and read the
+pass-1 decode share and the pass-2 reread and inflate time. Fund the
+final-run-during-proof redesign if the duplicated work is still more than
+about 10% of wall; otherwise close it with the numbers.
+
 ## PERF-019 - Node-frame reuse for remaining extract plans
 
 Reported by: spatial, framing.
@@ -501,28 +607,15 @@ multi-region measurements](../reference/performance/multi-extract.md#node-frame-
 
 Commits `4da96e8f` and `361ff996` changed frame retention and polygon classification. Multi speculation still requires fully indexed input, all bbox regions and at most 64 regions.
 
-## PERF-023 - Export should consume the ALTW join directly
-
-Reported by: spatial.
-
-Kept the sorted indexed, sparse, ways-only GeoJSON slice. The opt-in
-`export --type way --resolve-way-locations -o FILE` hands checked,
-uncompressed way blocks to the existing ordered formatter. It preserves
-the complete join's refusals and exports from the same way payloads as
-the two-step route. Copenhagen GeoJSON sequence matched byte for byte.
-On bygg at `b3c7f14d` with the patch, Berlin wall fell 52-53% across two
-interleaved pairs. Full Germany ways-only wall fell 8-35% across two
-pairs. The direct cells' spread tracked device write waits.
-[Runs and attribution](../reference/performance/export.md#direct-sparse-altw-sink-bygg-2026-11-29-worktree-at-b3c7f14d).
-
-Remaining scope: external ALTW and any new output format. The first
-handoff keeps sparse ALTW's wire splice, size checks and export's block
-validation to preserve staged behavior. A handoff of raw resolved
-positions would need to preserve those checks, all-way missing-ref
-accounting and ordered bounded delivery. GeoParquet still has no
-measurement here.
-
-Kind: architectural direction.
+Maintainer recommendation (2026-11-30): widen multi speculation in two
+steps. Polygon first, with mixed bbox and polygon plans alongside, since
+polygon is the common real-world shape: census eligible isolated node
+frames and retained bytes on the existing municipal polygons, then widen
+the gate if it pays. Then fully unindexed sorted multi input, which is what
+users have straight from Geofabrik: census isolated node-only frames on raw
+Germany and extend the single-region extent proof to every destination's
+completion IDs, mixed-kind frames still excluded. Over 64 regions waits for
+a fan-out witness.
 
 ## PERF-028 - Compare ALTW memory charges near the route boundary
 
@@ -590,6 +683,11 @@ route and full-budget abort tests are part of that gate.
 
 Commit `9550e5f1` moved admitted whole blobs into memory. Price further scratch work on encoded fallback and straddlers.
 
+Maintainer recommendation (2026-11-30): decline further in-memory assembly.
+External mode exists to fit planet on a 30 GB-class host, and trading
+resident memory for scratch bytes works against that. The remaining
+coordinate files are off the critical path: router readiness park was zero.
+
 The Germany trial against `68ebf4d8` on bygg wrote about 3.371 GB requests, 7.007 GB replies and 1.976 GB coordinate payloads. Commit `e07f1b30` then removed 1.647 GB of reply traffic in each direction. The precheck still charges the full fallback after requests are on disk.
 
 ## PERF-032 - External ALTW producer-private scratch extents
@@ -621,6 +719,12 @@ Keep the measured slot-manifest and ordered-output contracts. See the
 for the plan contract.
 
 Commit `02734efa` reduced request traffic after the private-extent trial. Use current framed request bytes to price overlap.
+
+Maintainer recommendation (2026-11-30): census only. Count per-output-group
+key-partition dependencies and last-use extents on Germany, and design
+early publication only if groups prove separable. The goal is wall time
+through stage 1 and 2 overlap, with peak scratch secondary. Dense
+dependencies close the item with the census as its ruling.
 
 ## PERF-033 - Independently admitted external ALTW node encoding
 
@@ -726,6 +830,28 @@ for the full plan contract.
 
 Commit `5a554654` supplied a one-way workload where selective routing paid. Full-coordinate validation still requires a proof for bypass.
 
+Maintainer recommendation (2026-11-30), selective node decoding: relax the
+contract. Judge `i32` representability only in node blobs the run decodes,
+and let unreferenced node bodies pass through unjudged. The rule came from
+`3c1d750e`, which let the node scanner read any int32 granularity and
+refuse an unrepresentable result; the full scan made that refusal fire for
+every base node. It was a side effect, not a chosen promise. The same
+commit judges the geographic domain only where a coordinate joins an
+output way, never per scanned node. An unreferenced node feeds no output
+and its blob is copied byte for byte. Record the change in DEVIATIONS.md,
+`docs/cli/commands.md` and the CHANGELOG. Osmium decodes every base node,
+so the DEVIATIONS.md entry names the departure from the reference. With
+the contract settled, price the bounded ordinal join, with numeric range
+tests for negative requests.
+
+Maintainer recommendation (2026-11-30), reverse node-to-way index: lean
+toward declining. Osmium has no such index: it decodes every base way and
+overwrites each ref from a sparse location map (`update_nodes_if_way` in
+`research/osmium-tool/src/command_apply_changes.cpp`). pbfhogg already
+searches way blobs only when an OSC moves a node, at the wire level, and
+copies unchanged blobs. A new persistent artifact would go beyond the
+reference for a high payback floor.
+
 ## PERF-041 - Indexed OSC output replays dense rows across gaps between emissions
 
 Reported by: decode, osc, merge.
@@ -738,6 +864,11 @@ returned rows. That is a ceiling on the work available to a faster skip.
 The remaining opportunity is advancing densely encoded coordinates,
 tag runs and metadata across gaps while preserving the accumulators
 and checks that the next emitted row relies on. [Germany measurements](../reference/performance/diff.md#full-element-reads-for-indexed-osc-bygg-2026-11-28-against-40b18036).
+
+Maintainer recommendation (2026-11-30): attribute first. Time skip-only
+cost apart from the returned rows, then write the dense skip kernel if
+material, keeping the emitted row, metadata presence and refusal order.
+The kernel may also serve tags-filter's rejected rows (PERF-006).
 
 ## PERF-042 - Tags-count merges accepted rows through shared shards
 
@@ -752,6 +883,10 @@ a bounded handoff for rows currently borrowed from source blocks. Price
 that handoff and continued merge work against the measured lock wait.
 [Shard measurements](../reference/performance/inspect.md#shard-contention-in-inspect-tags-pair-counting-bygg-2026-11-28-c504a940).
 
+Maintainer recommendation (2026-11-30): price a bounded handoff of copied
+or leased rows to shard owners against the lock wait on the warm `*=*`
+path, and port it if it wins.
+
 ## PERF-046 - Location checking still rereads ways across coordinate partitions
 
 Reported by: check.
@@ -765,6 +900,11 @@ See the [check performance record](../reference/performance/check.md).
 Every partition still decompresses every way blob and scans every ref.
 Later partitions skip coordinate decoding for ways they do not own.
 
+The partition budget is not fixed: `store_budget` gives one partition's
+store a share (`CHECK_LOCATIONS_STORE_BUDGET_PCT`) of the memory available
+before the run, less a headroom and the key set. The figures below are what
+bygg had free in one run (another got 16.31 GB); on a smaller host planet
+needs more partitions, and every byte saved still removes way passes.
 At the recorded 16.09 GB planet budget, dropping from four partitions to
 three requires about 20.5% fewer encoded bytes. Getting to one needs about
 73.5% fewer, or 12.32 bits per key. Block descriptors and mismatch bits
@@ -776,6 +916,12 @@ and accurate partition and blob-decode counts. See the [partition size
 and node-backed replay](../reference/performance/check.md#partition-size-and-node-backed-replay-bygg-2026-11-28-2b52b8dd).
 
 Kind: scaling payoff (check).
+
+Maintainer recommendation (2026-11-30): fund a size-only codec study.
+Encode the stored payload with candidate schemes offline and measure bytes;
+run planet only once a candidate crosses the threshold for dropping a
+partition under the same available memory. Keep duplicate, disagreement,
+missing-ID and diagnostic order semantics.
 
 ## PERF-050 - Renumber relation-ID decode tail
 
@@ -794,6 +940,11 @@ ID checks. The remaining question is whether delivering R2d about 200 ms
 earlier improves end-to-end wall after the writer drains.
 
 Commits `7476cd59` and `69cd67db` changed writer completion after the R1 trial.
+
+Maintainer recommendation (2026-11-30): rerun the shelved patch in a
+controlled whole-command comparison at HEAD, with matched cache and writer
+state on both arms, and land it if the roughly 200 ms phase win reaches
+wall.
 
 ## PERF-053 - Geocode admin boundary lookup still scans whole rings
 
@@ -900,6 +1051,13 @@ fill a mutable `Vec`. Revisit a pread or owned-block consumer whose raw
 copy share is material in its own profile. An owned block needs storage
 for its offset tables and must keep the payload alive after worker return.
 
+Maintainer recommendation (2026-11-30): port the pread raw arm
+(`decompress_blob_raw`) now, in the same shape as the landed inspect
+borrow. The raw arm is separate from compressed decode, so compressed input
+cannot regress and the small real gain is worth taking. Owned blocks come
+only inside PERF-001's lease work, which builds the payload lifetime they
+need; the maintainer notes that part is risky.
+
 ## PERF-061 - Cold indexed diff payload reads
 
 Reported by: copy, osc, merge.
@@ -914,6 +1072,14 @@ waited 17.5 ms. These waits can overlap work on other units.
 Limit the remaining work to whether concurrent, byte-bounded readers can
 increase cold input throughput. Keep each header's validation and refusal
 position, ordered units, and the current buffered and direct-read support.
+
+Maintainer recommendation (2026-11-30): fund a bounded experiment. Diffs
+are one-off per file pair and large inputs are rarely cached, so the cold
+case is the production case. Show a cold win with no warm regression (the
+four-reader check trial lost 13-20% warm), and measure read-issue
+throughput before designing a queue. Shape the reader so PERF-001's leased
+extents can reuse it, or make diff that work's second adopter if both go
+ahead.
 
 # pbfhogg-verify (2026-11-21 hunt)
 
@@ -991,6 +1157,14 @@ second raw artifact. Keep filename sensitivity and immutable publication.
 
 Commit `1129fda0` proved projection from accepted FULL in field-policies. Further adopters need a paid decode and a literal control.
 
+Maintainer recommendation (2026-11-30): stream one more single-use judge.
+Count single-use decode bytes per judge and port the largest if material;
+grouped streaming of several missing decodes stays out of scope until a
+single adopter pays. Decline replacing OPL transport, whether by linked
+libosmium records or by broader summary hashing: OPL from the osmium binary
+is what keeps the verifier an independent oracle, and a linked adapter
+weakens that and adds a C++ build dependency.
+
 ## PERF-067 - Cost-aware retention across verifier datasets
 
 Reported by: orchestration-opus, other-opus.
@@ -1008,6 +1182,10 @@ Wall-clock decay was sensitive to the half-life and would age entries
 during checks that do no cacheable work. Resolve how older manifests
 are priced and compare both datasets' misses before changing LRU. The
 policy addresses post-run retention. [Measurements and replay](../reference/performance/verifier.md#cross-dataset-reference-cache-retention-bygg-2026-11-28-2c5dfc74).
+
+Maintainer recommendation (2026-11-30): decline; keep LRU. The cost is at
+most 30-65 s once per dataset switch, and a larger cache budget removes it
+without policy code. It is a dev-tool cost only.
 
 ## PERF-079 - merge-changes and the OSC listing path sort pointers into text
 
@@ -1048,6 +1226,17 @@ Risks: occurrence order, delete bodies, absent versus empty attributes, the
 mixed-timestamp condition, exact decompressed parity in default mode.
 
 Kind: rewrite and bounded orchestration for large OSC inputs.
+
+Maintainer recommendation (2026-11-30): decline all four remaining shapes.
+Concurrent producers across modes: pbfhogg producers already use most
+cores, so the ideal 7 s mostly vanishes under contention, and sequential
+runs keep verify failures and timing readable. Reading the XML once for
+the strict scan and osmium's bodies: about 2 s of 50 s, and the scan
+reading its own copy is part of the oracle's independence. Shared typed
+histories across replay and simplify: about a 3-6% ceiling, and the model
+is a deliberately simple re-derivation that should not become a second
+optimized implementation of what it checks. A normalized simplify parity
+gate: at most about 1.6 s, and it would weaken an exact check.
 
 ## PERF-081 - Ordered tags-filter replay on large change listings
 

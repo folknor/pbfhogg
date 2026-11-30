@@ -253,6 +253,11 @@ fn hint_for(error: &pbfhogg::Error, advice: &Advice) -> Option<String> {
             }
             Some(hint)
         }
+        ErrorKind::SparseExportOverBudget { .. } => Some(
+            ". Run add-locations-to-ways first, then run export on the resulting PBF \
+             without --resolve-way-locations."
+                .to_owned(),
+        ),
         // Only a data blob's parts: an element cap cannot shrink the
         // OSMHeader, and a part added later earns the advice by being listed.
         ErrorKind::BlobTooLarge {

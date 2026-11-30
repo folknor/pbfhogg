@@ -612,6 +612,7 @@ impl Error {
             | ErrorKind::Unsorted { .. }
             | ErrorKind::IndexdataMismatch { .. }
             | ErrorKind::MissingNodeLocations { .. }
+            | ErrorKind::SparseExportOverBudget { .. }
             | ErrorKind::InputReplaced
             | ErrorKind::BlobTooLarge { .. }
             | ErrorKind::VersionRegression { .. }
@@ -818,6 +819,13 @@ pub enum ErrorKind {
     /// placeholder for them was not allowed. Nothing was published. `count`
     /// is in the unit `counted` names, which differs by command.
     MissingNodeLocations { count: u64, counted: Unresolved },
+    /// Export's sparse way-location join exceeded the page-cache threshold.
+    /// The coordinate store was not created.
+    SparseExportOverBudget {
+        store_bytes: u128,
+        extra_anon_bytes: u128,
+        budget_bytes: u64,
+    },
     /// A command opens its input more than once, and a later open found a
     /// different file at the input's path than the one the run pinned at its
     /// start (the path was renamed over or replaced). The run stops rather
@@ -1514,6 +1522,10 @@ impl fmt::Display for Message<'_> {
             | ErrorKind::Unsorted { ref reason }
             | ErrorKind::IndexdataMismatch { ref reason, .. } => f.write_str(reason),
             ErrorKind::MissingNodeLocations { count, counted } => counted.describe(f, count),
+            ErrorKind::SparseExportOverBudget { budget_bytes, .. } => write!(
+                f,
+                "resolving way locations during export exceeds the sparse memory threshold for a {budget_bytes}-byte page-cache budget"
+            ),
             ErrorKind::InputReplaced => write!(
                 f,
                 "the input was replaced while the run was reading it: a later open found a \

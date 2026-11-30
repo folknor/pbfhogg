@@ -634,10 +634,14 @@ with two far apart IDs connects a long section and forces all of it through
 decode and re-encode.
 
 Sort now prepares and spills large rewrite components, then merges their
-disjoint key ranges in parallel. Cat dedupe also uses this for a bounded
-positive-node slice on two distinct indexed inputs. The Denmark pair at
-`7476cd59` on bygg fell 57.6% and 57.8% in matched pairs, using 4.18 GB of
-scratch and peaking at 157-163 MiB anonymous RSS. [Dedupe record](../reference/performance/cat.md#bounded-node-range-dedupe-same-host-and-baseline).
+disjoint key ranges in parallel. Cat dedupe uses this for positive node and
+way components on two distinct indexed inputs with disjoint ranges within
+each source. The Denmark node port against `7476cd59` on bygg saved
+57.6% and 57.8%, using 4.18 GB of scratch. The way port against `361ff996`
+saved another 68.4-73.1% with byte-identical PBF output. The 730 MB way
+spill follows the node spill under the same 4 GiB per-component cap.
+[Node measurements](../reference/performance/cat.md#bounded-node-range-dedupe-same-host-and-baseline),
+[way measurements](../reference/performance/cat.md#bounded-way-range-dedupe-bygg-2026-11-30-against-361ff996).
 Pass 1 still scans and discards the payload
 decode when it has to establish order. The remaining sort work is to produce
 the run representation during that scan. The merge frontier should support
@@ -691,7 +695,10 @@ in `stashed-perf-015-sort-pass1-reuse.patch` and the code was restored.
 The remaining decode reuse work needs a way to produce the final range
 representation during pass 1 without charging passthroughs for speculative
 block construction and without moving pass-2 failures ahead of pass 1.
-The whole-blob merge frontier and wider cat dedupe coverage remain open.
+The whole-blob merge frontier remains open. Dedupe coverage beyond this
+two-input node and way slice needs a workload dominated by a residual
+case such as relations, aliasing, signed or overlapping intra-source
+ranges, or wider fan-in.
 
 ## PERF-019 - Node-frame reuse for remaining extract plans
 

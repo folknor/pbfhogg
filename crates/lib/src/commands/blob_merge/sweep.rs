@@ -582,8 +582,12 @@ impl<'s> Output<'s> {
                     if self.coords == crate::owned::WayCoords::Drop
                         && let Some(refs) = w.canonical_refs_data()
                     {
-                        self.bb
-                            .add_way_partial_with_packed_refs(w, refs, meta.as_ref());
+                        self.bb.add_way_partial_with_packed_refs(
+                            w.id(),
+                            w.tags(),
+                            refs,
+                            meta.as_ref(),
+                        );
                     } else {
                         self.way.prepare(w, self.coords)?;
                         self.way.write(&mut self.bb, w.tags(), meta.as_ref());

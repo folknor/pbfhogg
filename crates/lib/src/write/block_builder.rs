@@ -1471,13 +1471,14 @@ impl BlockBuilder {
 
     /// Add a way with its validated canonical refs and rebuild its strings
     /// and metadata in the destination block's dictionary.
-    pub(crate) fn add_way_partial_with_packed_refs(
+    pub(crate) fn add_way_partial_with_packed_refs<'t>(
         &mut self,
-        way: &crate::Way<'_>,
+        id: i64,
+        tags: impl IntoIterator<Item = (&'t str, &'t str)>,
         refs: &[u8],
         metadata: Option<&PartialMetadata<'_>>,
     ) {
-        self.add_way_refs(way.id(), way.tags(), WayRefs::Packed(refs), metadata);
+        self.add_way_refs(id, tags, WayRefs::Packed(refs), metadata);
     }
 
     fn add_way_refs<'t, M: super::encode::EncodeMetadata>(

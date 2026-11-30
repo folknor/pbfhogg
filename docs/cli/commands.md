@@ -1396,13 +1396,14 @@ in its place. Exceptions: a blob holding no element is omitted, and an
 unindexed blob that is internally out of order or that no single index
 describes is rewritten even where it overlaps nothing.
 
-With two distinct indexed inputs, a node overlap run of at least one
-million input records can merge independent ID ranges in parallel.
-The node IDs must be positive and each input's blob ranges in the run
-must be disjoint within that input. The path can spill up to 4 GiB to
+With two distinct indexed inputs, a node or way overlap run of at least
+one million input records can merge independent ID ranges in parallel.
+The IDs must be positive and each input's blob ranges in the run must
+be disjoint within that input. The path can spill up to 4 GiB per run to
 [scratch](#scratch-files). If the spill exceeds that budget or runs out
 of writable space, the streaming sweep handles the run. Ranges cut
 between IDs, so every version and copy of an ID is judged together.
+Way range cuts also align with the sweep's output block boundaries.
 
 A blob that already carries indexdata is passed through with it, unchecked,
 so plain `cat` cannot repair false indexdata; `--reindex` (below) does.

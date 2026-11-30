@@ -705,6 +705,11 @@
   instead of 19.4 s, using 4.18 GB of scratch. The temporary spill is capped
   at 4 GiB. [Denmark measurements on bygg against `7476cd59`](reference/performance/cat.md#bounded-node-range-dedupe-same-host-and-baseline).
 
+- **`cat --dedupe` also parallelizes large way overlap runs for two indexed inputs.**
+  The same warm Denmark pair took 2.16-2.50 s instead of 7.93-8.04 s.
+  The way spill uses the same per-component scratch cap and preserves
+  the sweep's output bytes. [Denmark measurements on bygg against `361ff996`](reference/performance/cat.md#bounded-way-range-dedupe-bygg-2026-11-30-against-361ff996).
+
 - **`apply-changes` and buffered `cat` overlap output writeback with streaming.**
   The staged writers start writeback of completed output ranges on a
   separate thread on 64-bit Linux. On bygg, indexed Germany daily apply

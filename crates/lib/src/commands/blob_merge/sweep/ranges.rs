@@ -43,9 +43,7 @@ impl Config<'_> {
         count >= self.min_records
             && match self.mode {
                 Mode::Sort => true,
-                Mode::DedupeNodes { max_spill_bytes } => {
-                    count <= max_spill_bytes / INDEX_BYTES as u64
-                }
+                Mode::Dedupe { max_spill_bytes } => count <= max_spill_bytes / INDEX_BYTES as u64,
             }
     }
 }
@@ -53,12 +51,12 @@ impl Config<'_> {
 #[derive(Clone, Copy)]
 pub(in crate::commands) enum Mode {
     Sort,
-    DedupeNodes { max_spill_bytes: u64 },
+    Dedupe { max_spill_bytes: u64 },
 }
 
 impl Mode {
     fn accepts_scratch_error(self, error: &Error) -> bool {
-        matches!(self, Self::DedupeNodes { .. })
+        matches!(self, Self::Dedupe { .. })
             && matches!(error.kind(), crate::ErrorKind::Io(e) if matches!(
                 e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::PermissionDenied
             ))
@@ -259,12 +257,12 @@ impl Spill {
         self.size = start
             .checked_add(bytes.len())
             .ok_or_else(|| Error::internal("sort run spill exceeds address space"))?;
-        if let Mode::DedupeNodes { max_spill_bytes } = self.mode
+        if let Mode::Dedupe { max_spill_bytes } = self.mode
             && self.size as u64 > max_spill_bytes
         {
             return Err(Error::io_kind(
                 std::io::ErrorKind::StorageFull,
-                "node dedupe spill exceeded its scratch budget",
+                "dedupe spill exceeded its scratch budget",
             ));
         }
         self.file.write_all(bytes)?;
@@ -339,6 +337,10 @@ impl<'a> Work<'a> {
         // An exclusive upper bound for the left range. Even at a signed ID
         // extreme the cut is between distinct keys and both sides advance.
         let cut = min + (max - min).div_ceil(2);
+        Ok(self.split_at(cut))
+    }
+
+    fn split_at(self, cut: u64) -> (Self, Self) {
         let mut left = Vec::new();
         let mut right = Vec::new();
         for slice in self.slices {
@@ -362,21 +364,130 @@ impl<'a> Work<'a> {
                 });
             }
         }
-        Ok((Self::new(left), Self::new(right)))
+        (Self::new(left), Self::new(right))
+    }
+}
+
+/// Count surviving keys in the two ordered sources. A way range starts at
+/// both an ID boundary and a full output block boundary of the serial sweep.
+/// If versions span that boundary, wait for a later block boundary.
+fn way_cuts(
+    work: &Work<'_>,
+    frames: &[super::Frame],
+    target: u64,
+    cancel: &Recorder,
+) -> Result<Vec<u64>> {
+    // Preparation checked the disjoint frame ranges, so each source's
+    // indexes can be read as one sorted feed.
+    let mut sources = [Vec::new(), Vec::new()];
+    for slice in &work.slices {
+        sources[frames[slice.run.frame].source].push(slice.keys);
+    }
+    let [mut left, mut right] = sources.map(|frames| {
+        frames.into_iter().flatten().map(|bytes| {
+            let key = Key::decode(bytes);
+            (key.ordinal, key.version)
+        })
+    });
+    let mut a = left.next();
+    let mut b = right.next();
+    let mut cuts = Vec::new();
+    let mut last = None;
+    let mut visited = 0u64;
+    let mut next_target = target;
+    let mut winners = 0u64;
+    let cap = DEFAULT_ELEMENT_CAP.get() as u64;
+    while let Some(key) = match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    } {
+        if a == Some(key) {
+            a = left.next();
+        } else {
+            b = right.next();
+        }
+        if last != Some(key) {
+            if visited >= next_target
+                && winners.is_multiple_of(cap)
+                && last.is_some_and(|(id, _)| id != key.0)
+            {
+                cuts.push(key.0);
+                next_target = visited + target;
+            }
+            winners += 1;
+            last = Some(key);
+        }
+        visited += 1;
+        if visited.is_multiple_of(SWEEP_CHECKPOINT_REMOVALS as u64) {
+            cancel.check()?;
+        }
+    }
+    Ok(cuts)
+}
+
+// Split on the median cut so a frame is only visited along the branches
+// whose ID intervals it intersects. Stack order emits the lower range first.
+fn split_ways<'a>(work: Work<'a>, cuts: &[u64], pending: &mut Vec<Work<'a>>) {
+    let (left_cuts, rest) = cuts.split_at(cuts.len() / 2);
+    if let Some((&cut, right_cuts)) = rest.split_first() {
+        let (left, right) = work.split_at(cut);
+        split_ways(right, right_cuts, pending);
+        split_ways(left, left_cuts, pending);
+    } else {
+        pending.push(work);
     }
 }
 
 struct Schedule<'a> {
     pending: Vec<Work<'a>>,
-    target: u64,
+    target: Option<u64>,
     ordinal: u64,
 }
 
 impl<'a> Schedule<'a> {
+    fn new(
+        runs: &'a [FrameRun],
+        mapped: &'a [u8],
+        frames: &[super::Frame],
+        target: u64,
+        dedupe_ways: bool,
+        cancel: &Recorder,
+    ) -> Result<Self> {
+        let first = Work::new(
+            runs.iter()
+                .map(|run| Slice {
+                    run,
+                    keys: run.keys(mapped),
+                    body_end: run.bodies.len(),
+                })
+                .collect(),
+        );
+        let pending = if dedupe_ways {
+            cancel.counter("dedupe_way_range_input_records", first.count);
+            cancel.counter("dedupe_way_range_input_frames", runs.len());
+            cancel.marker("DEDUPE_WAY_RANGE_PLAN_START");
+            let cuts = way_cuts(&first, frames, target, cancel)?;
+            let mut pending = Vec::with_capacity(cuts.len() + 1);
+            split_ways(first, &cuts, &mut pending);
+            cancel.marker("DEDUPE_WAY_RANGE_PLAN_END");
+            pending
+        } else {
+            vec![first]
+        };
+        Ok(Self {
+            pending,
+            target: (!dedupe_ways).then_some(target),
+            ordinal: 0,
+        })
+    }
+
     fn next(&mut self, cancel: &Recorder) -> Result<Option<(u64, Work<'a>)>> {
         while let Some(work) = self.pending.pop() {
             cancel.check()?;
-            let work = if work.count > self.target || work.bytes > SORT_RANGE_TARGET_BYTES {
+            let work = if self
+                .target
+                .is_some_and(|target| work.count > target || work.bytes > SORT_RANGE_TARGET_BYTES)
+            {
                 match work.split() {
                     Ok((left, right)) => {
                         self.pending.push(right);
@@ -558,7 +669,10 @@ pub(in crate::commands::blob_merge) fn write(
 ) -> Result<Option<RunCounts>> {
     let (marker, counter, dedupe) = match config.mode {
         Mode::Sort => ("SORT_RANGE", "sort", false),
-        Mode::DedupeNodes { .. } => ("DEDUPE_RANGE", "dedupe", true),
+        Mode::Dedupe { .. } if run.kind == ElementKind::Way => {
+            ("DEDUPE_WAY_RANGE", "dedupe_way", true)
+        }
+        Mode::Dedupe { .. } => ("DEDUPE_RANGE", "dedupe", true),
     };
     let Some((_scratch, path, mut spill)) =
         config.mode.scratch_result(Spill::create(config, host))?
@@ -599,23 +713,15 @@ pub(in crate::commands::blob_merge) fn write(
         .map_err(|e| Error::from(e).context(format!("map {}", path.display())))?;
     host.invocation
         .counter(&format!("{counter}_range_spill_bytes"), spill.size);
-    let first = Work::new(
-        spill
-            .runs
-            .iter()
-            .map(|run| Slice {
-                run,
-                keys: run.keys(&mapped),
-                body_end: run.bodies.len(),
-            })
-            .collect(),
-    );
-    let mut schedule = Schedule {
-        pending: vec![first],
-        target: config.target_records,
-        ordinal: 0,
-    };
     let plan = out.plan;
+    let mut schedule = Schedule::new(
+        &spill.runs,
+        &mapped,
+        &plan.frames,
+        config.target_records,
+        dedupe && run.kind == ElementKind::Way,
+        &host.invocation,
+    )?;
     let merge = MergeRanges {
         mapped: &mapped,
         frames: &plan.frames,
@@ -677,13 +783,13 @@ fn prepare_runs(
                 use_legacy = spill.mode.accepts_scratch_error(error);
             }),
             Err(error) => {
-                use_legacy = !matches!(
-                    error.kind(),
-                    crate::ErrorKind::Io(_)
-                        | crate::ErrorKind::InputReplaced
-                        | crate::ErrorKind::Cancelled
-                        | crate::ErrorKind::Internal { .. }
-                );
+                use_legacy = match error.kind() {
+                    crate::ErrorKind::Cancelled | crate::ErrorKind::Internal { .. } => false,
+                    crate::ErrorKind::Io(_) | crate::ErrorKind::InputReplaced => {
+                        matches!(spill.mode, Mode::Dedupe { .. }) && run.kind == ElementKind::Way
+                    }
+                    _ => true,
+                };
                 Err(error)
             }
         }),

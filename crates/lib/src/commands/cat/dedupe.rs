@@ -282,7 +282,7 @@ fn write_merge(
             .unwrap_or_else(|| std::path::Path::new(".")),
         min_records: crate::tunables::SORT_RANGE_MIN_RECORDS,
         target_records: crate::tunables::SORT_RANGE_TARGET_RECORDS,
-        mode: blob_merge::RangeMode::DedupeNodes {
+        mode: blob_merge::RangeMode::Dedupe {
             max_spill_bytes: crate::tunables::DEDUPE_RANGE_MAX_SPILL_BYTES,
         },
     };
@@ -725,8 +725,10 @@ mod tests {
                     "overlap_run_frames_copied" => {
                         self.copied.store(value, Ordering::Relaxed);
                     }
-                    "dedupe_ranges" => self.ranges.store(value, Ordering::Relaxed),
-                    "dedupe_range_legacy_fallback" => {
+                    "dedupe_ranges" | "dedupe_way_ranges" => {
+                        self.ranges.store(value, Ordering::Relaxed);
+                    }
+                    "dedupe_range_legacy_fallback" | "dedupe_way_range_legacy_fallback" => {
                         self.range_fallbacks.store(value, Ordering::Relaxed);
                     }
                     _ => {}
@@ -833,6 +835,49 @@ mod tests {
             records
         }
 
+        fn merge_ranges(
+            plan: MergePlan,
+            destination: &Path,
+            ranges: blob_merge::RangeConfig<'_>,
+        ) -> Result<(MergePbfStats, i64, i64)> {
+            let counters = Arc::new(Counters::default());
+            let mut owner = crate::host::Host::for_tests();
+            owner.invocation = crate::host::Invocation::with_sink(
+                Arc::clone(&counters) as Arc<dyn crate::debug::InstrumentSink>
+            );
+            let output = crate::output::Output::new(
+                destination,
+                crate::output::Overwrite::Refuse,
+                &owner.diagnostics,
+            )?
+            .bind(&owner.invocation)?;
+            let stats = write_merge_with_ranges(
+                plan,
+                &output,
+                &WriteOptions {
+                    compression: Compression::None,
+                    ..WriteOptions::default()
+                },
+                &HeaderOverrides::default(),
+                ranges,
+                &owner.entered(),
+            )?;
+            output.publish()?;
+            for entry in std::fs::read_dir(ranges.parent)? {
+                assert!(
+                    !entry?
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".pbfhogg-run-")
+                );
+            }
+            Ok((
+                stats,
+                counters.ranges.load(Ordering::Relaxed),
+                counters.range_fallbacks.load(Ordering::Relaxed),
+            ))
+        }
+
         #[test]
         fn node_ranges_keep_versions_and_input_precedence_with_a_bounded_spill() {
             let dir = crate::path_guard::tests::scratch();
@@ -861,59 +906,18 @@ mod tests {
             );
 
             let merge = |name, min_records, max_spill_bytes| {
-                let counters = Arc::new(Counters::default());
-                let mut owner = crate::host::Host::for_tests();
-                owner.invocation = crate::host::Invocation::with_sink(
-                    Arc::clone(&counters) as Arc<dyn crate::debug::InstrumentSink>
-                );
-                let host = owner.entered();
                 let destination = path(name);
-                let output = crate::output::Output::new(
-                    &destination,
-                    crate::output::Overwrite::Refuse,
-                    &owner.diagnostics,
-                )
-                .expect("output")
-                .bind(&owner.invocation)
-                .expect("bind output");
-                let opts = WriteOptions {
-                    compression,
-                    ..WriteOptions::default()
-                };
                 let ranges = blob_merge::RangeConfig {
                     parent: dir.path(),
                     min_records,
                     target_records: 2,
-                    mode: blob_merge::RangeMode::DedupeNodes { max_spill_bytes },
+                    mode: blob_merge::RangeMode::Dedupe { max_spill_bytes },
                 };
-                let stats = write_merge_with_ranges(
-                    plan(&a, &b),
-                    &output,
-                    &opts,
-                    &HeaderOverrides::default(),
-                    ranges,
-                    &host,
-                )
-                .expect("merge");
-                output.publish().expect("publish");
+                let (stats, ranges, fallbacks) =
+                    merge_ranges(plan(&a, &b), &destination, ranges).expect("merge");
                 assert_eq!((stats.nodes, stats.duplicates_removed), (8, 3));
                 assert_eq!((stats.blobs_rewritten, stats.blobs_passthrough), (4, 0));
-                assert!(
-                    !std::fs::read_dir(dir.path())
-                        .expect("list scratch")
-                        .any(|entry| {
-                            entry
-                                .expect("directory entry")
-                                .file_name()
-                                .to_string_lossy()
-                                .starts_with(".pbfhogg-run-")
-                        })
-                );
-                (
-                    canonical_nodes(&destination),
-                    counters.ranges.load(Ordering::Relaxed),
-                    counters.range_fallbacks.load(Ordering::Relaxed),
-                )
+                (canonical_nodes(&destination), ranges, fallbacks)
             };
             let (serial, _, _) = merge("serial.pbf", u64::MAX, u64::MAX);
             let (parallel, ranges, fallbacks) = merge("parallel.pbf", 1, u64::MAX);
@@ -925,6 +929,155 @@ mod tests {
             let (limited, ranges, fallbacks) = merge("limited.pbf", 1, 176);
             assert_eq!((ranges, fallbacks), (0, 1));
             assert_eq!(limited, serial);
+        }
+
+        fn write_way_history(path: &Path, second: bool, declare: bool, bad_loser: bool) {
+            use crate::read::wire_fixtures::{Group, block, field_bytes, field_varint};
+
+            let file = std::fs::File::create(path).expect("create fixture");
+            let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::None);
+            let mut header = HeaderBuilder::new().sorted();
+            if declare {
+                header = header.optional_feature(crate::HeaderBlock::LOCATIONS_ON_WAYS);
+            }
+            writer
+                .write_header(&header.build().expect("header"))
+                .expect("write header");
+            let cap = crate::tunables::DEFAULT_ELEMENT_CAP.get() as u64;
+            let step = cap - if second { 11 } else { 3 };
+            let end = 2 * cap + 6;
+            let mut start = 1;
+            while start < end {
+                let mut ways = Vec::new();
+                for id in start..end.min(start + step) {
+                    let versions: &[u8] = match (id == cap, second) {
+                        (false, _) => &[1],
+                        (true, false) => &[2, 1, 1],
+                        (true, true) => &[1, 3],
+                    };
+                    for (occurrence, &version) in versions.iter().enumerate() {
+                        let mut way = Vec::new();
+                        field_varint(&mut way, 1, id);
+                        field_bytes(&mut way, 2, &[1]);
+                        field_bytes(
+                            &mut way,
+                            3,
+                            &[if second || occurrence == 2 { 3 } else { 2 }],
+                        );
+                        field_bytes(&mut way, 4, &[8, version]);
+                        let refs: &[u8] = if id == 1 { &[0x82, 0, 0] } else { &[2, 0] };
+                        field_bytes(&mut way, 8, refs);
+                        if !(bad_loser && id == 10) {
+                            field_bytes(&mut way, 9, &[2 + 2 * u8::from(second), 0]);
+                            field_bytes(&mut way, 10, &[0, 0]);
+                        }
+                        ways.push(way);
+                    }
+                }
+                let group = Group {
+                    ways,
+                    ..Group::default()
+                };
+                writer
+                    .write_primitive_block(&block(
+                        &["", "highway", "primary", "secondary"],
+                        &[group],
+                    ))
+                    .expect("write indexed way block");
+                start += step;
+            }
+            writer.flush().expect("flush fixture");
+        }
+
+        #[test]
+        fn way_ranges_match_sweep_bytes_and_validate_losing_locations() {
+            let dir = crate::path_guard::tests::scratch();
+            let a = dir.path().join("a.pbf");
+            let b = dir.path().join("b.pbf");
+            write_way_history(&a, false, true, false);
+            let config = |min_records| blob_merge::RangeConfig {
+                parent: dir.path(),
+                min_records,
+                target_records: 2,
+                mode: blob_merge::RangeMode::Dedupe {
+                    max_spill_bytes: u64::MAX,
+                },
+            };
+            let merge = |name, min_records| {
+                let destination = dir.path().join(name);
+                let result = merge_ranges(plan(&a, &b), &destination, config(min_records));
+                result.map(|(stats, ranges, fallbacks)| {
+                    assert_eq!(
+                        stats.ways,
+                        2 * crate::tunables::DEFAULT_ELEMENT_CAP.get() as u64 + 7
+                    );
+                    (
+                        std::fs::read(destination).expect("output bytes"),
+                        ranges,
+                        fallbacks,
+                    )
+                })
+            };
+            for (index, declare) in [false, true].into_iter().enumerate() {
+                write_way_history(&b, true, declare, false);
+                let (serial, _, _) = merge(format!("serial-{index}.pbf"), u64::MAX).expect("sweep");
+                let (parallel, ranges, fallbacks) =
+                    merge(format!("ranged-{index}.pbf"), 1).expect("ranges");
+                // The first block boundary falls inside ID 8000's versions.
+                assert_eq!((ranges, fallbacks), (2, 0));
+                assert!(
+                    parallel == serial,
+                    "output bytes changed with keep_locations={declare}"
+                );
+            }
+            write_way_history(&b, true, true, true);
+            let refusal = |name, min| {
+                let MergePlan { inputs, plan, .. } = plan(&a, &b);
+                let owner = crate::host::Host::for_tests();
+                let host = owner.entered();
+                let sources = blob_merge::open_sources(inputs, false, false, &host.invocation)
+                    .expect("open merge inputs");
+                let compression = Compression::None;
+                let output = crate::output::Output::new(
+                    dir.path().join(name),
+                    crate::output::Overwrite::Refuse,
+                    &owner.diagnostics,
+                )
+                .expect("scratch output")
+                .bind(&owner.invocation)
+                .expect("bind output");
+                let header = HeaderBuilder::new()
+                    .sorted()
+                    .optional_feature(crate::HeaderBlock::LOCATIONS_ON_WAYS)
+                    .build()
+                    .expect("header");
+                let mut writer = writer_from_header_bytes(
+                    &output,
+                    compression,
+                    &header,
+                    crate::write::OutputBackend::Buffered,
+                    &host,
+                )
+                .expect("open scratch writer");
+                let result = blob_merge::write_dedupe_plan(
+                    &plan,
+                    &sources,
+                    &mut writer,
+                    compression,
+                    config(min),
+                    &host,
+                );
+                // Keep the writer here so unit tests can settle it even on
+                // the expected failure path.
+                writer.flush().expect("settle scratch writer");
+                match result {
+                    Err(error) => error.to_string(),
+                    Ok(_) => panic!("accepted losing way without declared locations"),
+                }
+            };
+            let expected = refusal("bad-sweep.pbf", u64::MAX);
+            assert!(expected.contains("way 10"));
+            assert_eq!(refusal("bad-range.pbf", 1), expected);
         }
 
         #[test]

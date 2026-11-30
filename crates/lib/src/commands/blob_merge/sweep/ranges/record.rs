@@ -15,6 +15,7 @@ pub(super) struct Bodies {
     pub(super) bytes: Vec<u8>,
     pub(super) strings: Vec<u8>,
     slots: FxHashMap<String, usize>,
+    refs: Vec<u8>,
     locations: Vec<(i32, i32)>,
 }
 
@@ -142,22 +143,32 @@ impl Bodies {
 
     fn way(&mut self, way: &crate::Way<'_>, keep_locations: bool) -> Result<()> {
         let meta = element_metadata(ElementKind::Way, way.id(), &way.info())?;
-        let slot = self.slot();
-        let mut prev = 0i64;
-        let mut count = 0;
-        for id in way.refs() {
-            self.signed(id.wrapping_sub(prev));
-            prev = id;
-            count += 1;
-        }
-        self.fill(slot, count)?;
         if keep_locations {
+            let slot = self.slot();
+            let mut count = 0;
+            for delta in ref_deltas(way) {
+                self.number(delta);
+                count += 1;
+            }
+            self.fill(slot, count)?;
             declared_way_locations(way, count, &mut self.locations)?;
             let locations = std::mem::take(&mut self.locations);
             for &(lat, lon) in &locations {
                 self.coords(lat, lon);
             }
             self.locations = locations;
+        } else {
+            // The block validated the refs, but the destination uses minimal
+            // varints. Normalize overlong spellings once, before spilling.
+            let refs = way.canonical_refs_data().unwrap_or_else(|| {
+                self.refs.clear();
+                for delta in ref_deltas(way) {
+                    encode_varint(&mut self.refs, delta);
+                }
+                &self.refs
+            });
+            encode_varint(&mut self.bytes, refs.len() as u64);
+            self.bytes.extend_from_slice(refs);
         }
         self.metadata(Meta::Plain(meta));
         self.tags(way.tags());
@@ -222,6 +233,14 @@ impl Bodies {
         }
         Ok(needs_legacy)
     }
+}
+
+fn ref_deltas<'a>(way: &crate::Way<'a>) -> impl Iterator<Item = u64> + use<'a> {
+    way.refs().scan(0i64, |prev, id| {
+        let delta = id.wrapping_sub(*prev);
+        *prev = id;
+        Some(zigzag_encode_64(delta))
+    })
 }
 
 struct Body<'a> {
@@ -380,19 +399,24 @@ impl<'a> EncodeScratch<'a> {
     }
 
     fn way(&mut self, body: &mut Body<'a>, id: i64, out: &mut Output<'_>) -> Result<()> {
-        body.refs(&mut self.refs)?;
-        self.locations.clear();
-        let keep = out.coords == crate::owned::WayCoords::Keep;
-        if keep {
+        let packed = if out.coords == crate::owned::WayCoords::Keep {
+            body.refs(&mut self.refs)?;
+            self.locations.clear();
             for _ in 0..self.refs.len() {
                 self.locations.push((body.int()?, body.int()?));
             }
-        }
+            None
+        } else {
+            Some(body.cursor.read_len_delimited().map_err(|_| corrupt())?)
+        };
         let meta = body.metadata()?.plain()?;
         body.tags(&mut self.tags)?;
         crate::commands::ensure_way_capacity_local(&mut out.bb, &mut out.filled)?;
         let tags = self.tags.iter().copied();
-        if keep {
+        if let Some(refs) = packed {
+            out.bb
+                .add_way_partial_with_packed_refs(id, tags, refs, meta.as_ref());
+        } else {
             out.bb.add_way_with_locations_partial(
                 id,
                 tags,
@@ -400,8 +424,6 @@ impl<'a> EncodeScratch<'a> {
                 &self.locations,
                 meta.as_ref(),
             );
-        } else {
-            out.bb.add_way_partial(id, tags, &self.refs, meta.as_ref());
         }
         Ok(())
     }

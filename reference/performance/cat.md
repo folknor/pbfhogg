@@ -1,5 +1,64 @@
 # Cat
 
+## Bounded way range dedupe (bygg, 2026-11-30, against `361ff996`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD dedupe-pair --dataset denmark --base grow-9001 \
+  --base_variant indexed --with grow-10007 --with_variant indexed --cache warm
+brokkr bench --iterations 1 dedupe-pair --dataset denmark --base grow-9001 \
+  --base_variant indexed --with grow-10007 --with_variant indexed --cache warm
+```
+
+A used `361ff996`. B used the working tree on that revision. Brokkr
+confirmed both inputs were fully resident at all four launches. Timings
+below use the measured child's wall and the sidecar's marker pairs.
+
+| Order | Arm | Run | Child wall | Write loop | Way prepare / plan / merge | Final flush | Peak anon |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | A | `5efabc05b10c41798d1bc11f54dbc4f4` | 8.037 s | 7.967 s | n/a | 56 ms | 125.5 MiB |
+| 2 | B | `2664ed25c91741fbac0d7b87f315a135` | 2.159 s | 2.131 s | 228 / 25 / 233 ms | 17 ms | 245.0 MiB |
+| 3 | A | `d4f08ed43cd24566bd522e23dd7795e8` | 7.930 s | 7.858 s | n/a | 59 ms | 133.8 MiB |
+| 4 | B | `7599a1a2b4684f8799afd06110a5ba12` | 2.503 s | 2.141 s | 233 / 25 / 232 ms | 349 ms | 244.8 MiB |
+
+Keep the way range merge. The paired wall savings were 73.1% and 68.4%.
+The write loop in both B cells took about 2.14 s. The longer final
+flush accounts for most of the wall difference between the two B cells.
+A spent 6.46-6.52 s in the write loop after node merge at about one busy
+core. That interval included way and relation work and spill teardown.
+Both B cells showed the way prepare and merge spans at about 25-28 busy
+cores, with zero sampled reads and major faults in those spans.
+
+Each B cell admitted one way component with 1,398 frames and 13,233,052
+input records. It used 730,245,012 bytes of way scratch and merged 52
+ranges. The node spill was 4,181,726,588 bytes and 656 ranges in all cells.
+The two spills were sequential, with the same 4 GiB cap and peak scratch
+as A. The extra scratch traffic was 730 MB written and mapped for the
+way merge. After that merge the B write loop spent 121-126 ms on spill
+teardown and the relation sweep.
+
+All four cells rewrote 12,487 frames, emitted 6,616,526 ways, removed
+59,152,282 duplicates across all kinds and wrote 496,150,723 bytes.
+The 25 ms key-only planning pass counts survivors and places range cuts
+at whole-ID boundaries that coincide with the sweep's output block
+boundaries. The ranged path copies canonical packed refs when dropping
+locations and normalizes nonminimal varints before spilling.
+
+`brokkr check` passed with 18,483 tests across the configured tier1
+sweeps. The range fixture matches sweep bytes with and without declared
+locations. It covers a history ID spanning an output block boundary,
+conflicting duplicate copies, nonminimal refs and a losing way missing
+its declared locations.
+
+The indexed Denmark cat-dedupe verifier passed all six merges
+(`1796006488-294-50bca409b1367315`). The indexed Denmark `unsorted`
+sort verifier also passed (`1796006522-209-d2d81f176254783a`).
+
+A direct `cmp` of A and B on the timed inputs passed. Both files had
+SHA-256 `5a4c71cfd4d9a359bee7a2c442c5c4b02edca3f296101ba824b84bfee6d856bc`.
+An independent `osmium merge` on the same inputs and the B output both
+decoded to the OPL SHA-256
+`0b3fa0c60fbdd4d3ef014d04c8e77576336bb38e8cefa526663cb86d7038b9ae`.
+
 ## Streaming all-kind cleanup (bygg, 2026-11-29, against `99b31fdb`)
 
 ```sh

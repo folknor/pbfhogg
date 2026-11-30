@@ -1573,8 +1573,8 @@ impl RunResources {
 /// it (see [`open_sources`]).
 ///
 /// With no overlap runs (an already-sorted input: production `sort`) this is
-/// one serial loop and no thread starts. Eligible large node components can
-/// spill into parallel ID ranges. Each remaining run is one task of a
+/// one serial loop and no thread starts. Eligible large node and way
+/// components can spill into parallel ID ranges. Each remaining run is one task of a
 /// streamed ordered pool ([`crate::ordered_pool::run_ordered_streams`]):
 /// runs are swept on worker threads (sized as the decode pools are), each
 /// framing its own blocks and sending them, packed into chunks of at most
@@ -1666,16 +1666,16 @@ fn write_plan_inner(
             crate::tunables::DECODE_WORKERS_FALLBACK,
         );
         let mut start = 0;
+        let mut way_components = 0;
         if let Some(config) = ranges {
             for (k, run) in plan.runs.iter().enumerate() {
                 let count = plan.entries[run.start..run.end]
                     .iter()
                     .fold(0u64, |sum, entry| sum.saturating_add(entry.index.count));
-                if !config.admits_count(count)
-                    || (dedupe && !dedupe_node_ranges_eligible(plan, run))
-                {
+                if !config.admits_count(count) || (dedupe && !dedupe_ranges_eligible(plan, run)) {
                     continue;
                 }
+                way_components += usize::from(dedupe && run.kind == ElementKind::Way);
                 out.sweep_runs(
                     start..k,
                     workers,
@@ -1708,6 +1708,10 @@ fn write_plan_inner(
                 start = k + 1;
             }
         }
+        if way_components > 0 {
+            host.invocation
+                .counter("dedupe_way_range_components", way_components);
+        }
         out.sweep_runs(
             start..plan.runs.len(),
             workers,
@@ -1729,11 +1733,11 @@ fn write_plan_inner(
     Ok(counts)
 }
 
-/// The first dedupe range path covers two distinct indexed sources whose
-/// positive node ranges are strictly separated within each input. Keep the
+/// The dedupe range path covers two distinct indexed sources whose positive
+/// node or way ranges are strictly separated within each input. Keep the
 /// sweep for alias handling, reordered frames and wider overlap fan-in.
-fn dedupe_node_ranges_eligible(plan: &Plan, run: &Run) -> bool {
-    if run.kind != ElementKind::Node || run.end - run.start < 2 {
+fn dedupe_ranges_eligible(plan: &Plan, run: &Run) -> bool {
+    if !matches!(run.kind, ElementKind::Node | ElementKind::Way) || run.end - run.start < 2 {
         return false;
     }
     let mut high = [0; 2];

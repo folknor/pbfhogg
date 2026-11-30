@@ -206,6 +206,9 @@ fn charge(block: &LocatedBlock, per_element_bytes: usize) -> usize {
 
 /// Returns whether a serial suffix remains. The range consumers can keep
 /// state across the handoff, including the derive repeat guard.
+/// The independent raw Germany pair on bygg at 29ff24a1 had zero exact
+/// compressed-body matches. Keep validated key ranges and the ordered
+/// suffix on inputs that offer no safe cut.
 pub(super) fn run<T: Send, E: Send>(
     mut cursors: [&mut StreamingBlocks<'_>; 2],
     kind: ElementKind,

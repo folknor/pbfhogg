@@ -221,6 +221,10 @@ fn sort_to_with_ranges<'a>(
         host.invocation.counter("sort_total_bytes_in", meta.len());
     }
 
+    // On bygg at 5bd0c9e4, speculative block retention avoided 3,205
+    // inflates on Denmark wide overlap for 0.2-0.7% warm wall and about
+    // 512 MiB more peak anon. Keep the decoded blocks local to pass 1.
+    // Building final ranges during proof would need a separate trial.
     // Pass 1: Build blob index
     host.invocation.marker("SORT_PASS1_START");
     crate::host::diag!(

@@ -79,6 +79,10 @@ impl StrictOrder {
 /// schedule order. Counters are emitted under `stage`'s names once the stage
 /// ends.
 #[allow(clippy::too_many_arguments)]
+// Node worker framing on bygg at 29ff24a1 advanced the Denmark node
+// phase by 21-25 ms, with mixed wall as flush varied and higher peak
+// anon. Keep the ordered handoff unless a backend-matched trial shows
+// an end-to-end gain and accounts for retained frames.
 pub(super) fn run_rewrite_stage<S, W>(
     kind: &'static str,
     stage: Phase,

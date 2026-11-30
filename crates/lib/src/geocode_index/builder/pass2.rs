@@ -653,6 +653,10 @@ pub(super) struct Pass2Output {
     clippy::cognitive_complexity,
     clippy::too_many_arguments
 )]
+// Keep the dedicated node pass and staged way store. On bygg against
+// d7f0f6e2, sharing the sparse table and staging streets in memory cut
+// Germany scratch by 17.8% but grew the node pass about 300 ms and warm
+// wall 6.4%. Revisit if the node cost or saved staging wall changes.
 #[hotpath::measure]
 pub(super) fn run_pass2(
     output_dir: &std::path::Path,

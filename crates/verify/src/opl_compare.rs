@@ -1614,7 +1614,8 @@ pub(crate) enum SequenceFold<'a> {
 /// output whose stored summary matches the stream `predict` names is
 /// decided without a decode ([`sequence_by_summary`]). A single-use output
 /// can stream into the requested fold before falling back to a materialized
-/// decode for diagnostics.
+/// decode for diagnostics. The child settles before the fold can supply
+/// a verdict. File-backed fallback preserves comparison order and evidence.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compare_sequence_with_opl(
     harness: &mut Harness,

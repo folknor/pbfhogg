@@ -673,7 +673,8 @@ Free space is checked once, between the way pass and the node join, on
 Linux: the way pass yields the exact ref count, and the join then refuses
 unless the scratch filesystem holds 23 bytes per ref (up to 12 reply
 bytes and up to 11 payload bytes) plus per-file slack, on top of the way
-pass's own request files already on disk. A reply frame fits within the
+pass's own request files already on disk. Compact requests reduce space
+used before this check without changing its formula. A reply frame fits within the
 fixed-record size of the same replies, including its header. The indexed
 Germany model at `678c53a7` priced a further dictionary and implicit-slot
 scheme at 5.6% fewer bytes beyond plain frames and about 20 ns more replay

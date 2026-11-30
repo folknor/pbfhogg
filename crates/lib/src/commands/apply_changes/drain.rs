@@ -538,6 +538,8 @@ impl<'a> DrainState<'a> {
 /// submitted alone. Neither cap needs to include the reorder window,
 /// which tracks items still waiting for dispatch.
 ///
+/// Non-codec framing cost 0.22% of codec time on bygg at 4da96e8f.
+/// Any encoded-byte sizing trial needs a codec or output-size gain.
 /// Workers already compress these frames. On daily Germany and planet
 /// applies with locations, the writer's send and credit waits together
 /// took under 0.7% of wall, leaving little to recover at this handoff.
@@ -1080,6 +1082,10 @@ fn dispatch_variant(
 /// and ran for under 12 ms while all 15 peer writers handled work. The
 /// final copy finished before dispatch ended. See
 /// reference/performance/apply-changes.md for the range and flush timings.
+/// On bygg at 29ff24a1, a 32 MiB cap on Denmark one-way apply made
+/// 25 jobs from four, with opposite wall changes and 3.3-4.3x summed
+/// write time. Keep coalescing until a range-heavy workload demonstrates
+/// a repeatable flush bottleneck.
 fn flush_copy_range(
     state: &mut DrainState<'_>,
     cfg: &DrainConfig<'_>,

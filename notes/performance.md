@@ -70,21 +70,6 @@ for input and the job lock. The direct path copies 4,745,928,916 blob
 body bytes plus 2,810,764 prefix and header bytes into owned frames.
 [HEAD measurement](../reference/performance/check.md#direct-index-check-transfer-size-bygg-2026-11-29-29ff24a1).
 
-A 1 MiB direct transfer trial limited to `check --index` was slower
-than 256 KiB in both indexed Germany pairs at `29ff24a1` on bygg.
-Its job and job-lock waits nearly doubled. The direct-refill test,
-`brokkr check`, Denmark report comparison and repack verifier passed.
-The code was restored. [Matched cells](../reference/performance/check.md#1-mib-direct-index-transfers-declined),
-[saved trial](stashed-perf-001-wide-direct-index-transfers.patch).
-
-A four-worker 256 KiB direct-read pool on bygg at `69cd67db` saved
-2.1-2.5% on cold indexed Germany index integrity and 5.2% on cold
-extended inspect. Warm index integrity took 12.9% longer in the repeat
-with zero sampled device writes. Standalone read concurrency was declined
-and the reader was restored.
-[Matched cells](../reference/performance/read-pipeline.md#four-outstanding-direct-reads-bygg-2026-11-30-against-69cd67db),
-[saved trial](stashed-perf-001-concurrent-direct-reads.patch).
-
 The compressed-byte copies remain open. Price a leased route under index
 integrity with regular files before adopting a queue depth. Keep each
 extent leased until the last frame or raw block releases it. Copy a frame
@@ -98,62 +83,19 @@ indexed Denmark. The leased route touches the reader, frame walker and
 worker admission together. See the
 [technical implementation specification](../reference/technical-implementation-spec.md).
 
-## PERF-003 - Source ranges are not a first-class output representation
+## PERF-003 - Compose replacement headers and source ranges through output
 
-Reported by: output, framing, copy, altw-sparse, altw-external, apply-core,
-merge, sort.
+An ordered recipe could combine owned headers with pinned source ranges for
+unchanged frames and payloads. Start with seekable header-only degrade on
+a backend that executes mixed segments with overlapping reads and writes.
+Preserve frame order and late framing and truncation errors. Streams still
+need the sequential body read. Price transport separately from storage I/O.
+The io_uring range path still reads into userspace on its writer thread.
 
-Mechanism: range copy exists (`PbfWriter::write_raw_copy`, blob merge
-`CopyRun`), but many paths do not reach it: indexed `cat_passthrough` reads
-complete frames and hands buffers to the writer; type-filtered cat skips
-rejected bodies and buffers kept frames; header-only degrade still reads
-every payload, including for seekable sources; explicit `cat --reindex` uses
-`reframe_with` to copy the unchanged body under the edited header.
-External ALTW reads unchanged frames on the ordered consumer. Sparse ALTW
-can read interleaved kept node frames again on unsorted input. On sorted
-input the node pass forwards the original frame from the coordinate scan.
-A coalesced range is one operation on a parallel-writer worker. For
-apply-changes, the indexed Denmark one-way fixture copied 768 MB in four
-jobs at `29ff24a1` on bygg. Capping positional ranges at 32 MiB made 25 jobs
-and cut the flush span, but total wall fell 40.8% and rose 13.7% across
-the pairs. Summed pool write time rose 3.3x to 4.3x. The cap is saved in
-`stashed-perf-003-apply-copy-extents.patch`.
-[Sparse apply measurements](../reference/performance/apply-changes.md#sparse-apply-copy-extents-bygg-2026-11-29-against-29ff24a1).
-The io_uring
-`CopyRange` (`UringSink::copy_range`) reads into userspace on its single
-writer thread although `supports_copy_range()` includes io_uring.
+Commit `69cd67db` changed buffered close. Any mixed-segment trial needs a
+current flush and submission split.
 
-Redesign: an ordered output recipe of owned byte segments and source-file
-range references; a header rewrite becomes a small owned header plus a range
-for the original body; unchanged runs stay ranges end to end; the scheduler
-coalesces for planning and then splits into balanced, independently scheduled
-extents (parallel range execution for buffered, parallel aligned read and
-write for direct). Commands hand ranges and replacement segments instead of
-reading a frame to call `write_raw_owned`. Target userspace traffic for indexed cat,
-type-filtered cat and header-only degrade is roughly 0 % of payload; for
-apply-changes, header and probe bytes plus compressed candidate payload bytes
-(copy gives a per-command budget table in its report). For seekable degrade,
-the remaining design needs a sink that can compose short headers with source
-ranges cheaply while still diagnosing truncation. Streams require the
-sequential body read. The direct-fill trial stays shelved because the
-buffered strip-indexdata workload showed mixed wall results across
-twelve matched pairs. It is saved in
-`stashed-perf-003-degrade-read-into-frame.patch`.
-[Degrade measurements](../reference/performance/repack-degrade.md#header-only-degrade-direct-fill-bygg-2026-11-29-against-e7499cb7).
-
-Payoff: removes frame allocation, userspace payload reads, synchronous reads on
-ordered consumers and transport of unchanged bytes through result queues. An
-ALTW range-backed design needs a workload where unchanged-frame transport is
-material to wall.
-
-Risks: preserving framing and truncation checks; source lifetime until
-completion; backends without kernel copy; preserving which frames and header
-fields carry forward; header-only scans must still detect malformed framing.
-Kernel copy does not guarantee storage avoids the bytes.
-
-Kind: high-conviction rewrite.
-
-## PERF-004 - Header discovery and payload work are separate walks with a full-file barrier
+## PERF-004 - Overlap discovery and reuse payload bytes on remaining routes
 
 Reported by: framing, pipeline, indexdata, apply-core, copy, altw-sparse.
 
@@ -167,11 +109,9 @@ Coalescing prefetch advice leaves separate payload reads. The cold first
 walk showed the dense opportunity: indexed Germany time-snapshot
 on bygg at `655663ea` spent 1.257 s of 7.237 s on discovery when cold,
 and 26 ms when warm. Geocode already derives all kind schedules from
-one header walk. The all-node sparse ALTW path keeps repeated warm walks
-below 1% of the measured Japan wall.
+one header walk.
 [Snapshot schedule](../reference/performance/time-filter.md#snapshot-schedule-with-warm-and-cold-headers-bygg-2026-11-29-655663ea),
-[Geocode schedules](../reference/performance/geocode.md#earlier-planet-build-baseline-bygg-working-tree-on-63e4e397),
-[Sparse schedule walks](../reference/performance/add-locations-to-ways.md#japan-all-node-schedule-walks-bygg-2026-11-29-655663ea).
+[Geocode schedules](../reference/performance/geocode.md#earlier-planet-build-baseline-bygg-working-tree-on-63e4e397).
 
 Redesign (indexdata): one executing catalog per command (ordinal, offsets,
 lengths, complete index claim, optional compact tag metadata, observed facts
@@ -186,9 +126,7 @@ repeated queries, the output side retains a compact blob directory (offsets,
 lengths, kinds, counts, bounds) bound to the exact file so the next run need
 not probe headers. Redesign (pipeline): a validated frame directory from the
 I/O side would unlock parallel initial range discovery. Charge read-ahead
-and ordered results to its admission window. The caller-side prototype is
-saved in `notes/stashed-perf-005-frame-pool-readahead.patch`.
-[Read-ahead measurements](../reference/performance/read-pipeline.md#one-frame-read-ahead-trial-bygg-2026-11-29-against-c9deb348).
+and ordered results to its admission window.
 
 Payoff: removes whole dependent traversals and overlaps discovery with work.
 
@@ -245,167 +183,37 @@ indexed input.
 [Matched cells](../reference/performance/repack-degrade.md#streaming-forced-raw-repack-bygg-2026-11-29-against-e241a1dd).
 
 Repeated payload reads remain open. Retain completed walks where global
-sizing needs them. Earlier cross-phase schedule reuse is closed. A
+sizing needs them. A
 persistent exact-file directory still needs a repeated cold workload that
 can pay for it. See the
 [technical implementation specification](../reference/technical-implementation-spec.md).
 
-## PERF-006 - Validation, then a second walk to decode what was validated
+Commit `60315294` removed indexed diff startup refill before its first unit. The six descriptor-streaming ports above address cold discovery independently.
 
-Default two-pass PBF `tags-filter` now uses consumer-scoped validation.
-Pass 1 checks tags for kinds with predicates and skips metadata. Pass 2
-checks retained fields before re-encoding. With `--remove-tags` and zero
-direct node matches, its initial dense ID search stops at the first retained
-dependent in each group. The scoped validation made the planet workload
-about 19 % faster in the warm pair on bygg, comparing HEAD `67510574` with its
-working tree. See [tags-filter measurements](../reference/performance/tags-filter.md).
+## PERF-006 - Reuse checked framing and fuse remaining consumer-specific replay
 
-Extract now scopes validation for simple, complete-ways and smart, in
-single- and multi-region runs. Classification validates selection fields,
-and the write pass validates retained fields for re-encoding. Raw
-passthrough still uses full validation. See [extract measurements](../reference/performance/extract.md).
+Explore retaining extract group framing from classification for its write
+pass. Selection validates consumed fields and re-encoding checks retained
+fields. Raw passthrough requires full validation. Where checked-span replay
+is still material, fold values into bounded provisional batches during
+validation and publish after block acceptance. Duplicate-set insertion
+still follows acceptance. Indexed text checks metadata when printing a
+version. Indexed OSC full output and unindexed ranges retain full validation.
+Keep dense-first order and refusal precedence. Also price checked replay
+for retained tags or metadata on a workload where it matters. A numeric
+visitor should validate cardinality and cumulative values in bounded batches
+without reconstructing unused columns.
 
-ID and reference consumers now use scoped validation in `check --ids`,
-`check --refs` (standalone and combined), getid's PBF ID-list read,
-dependency discovery, include and invert paths, and getparents. The
-selective projection and checked-span replay validate the fields each
-scan uses. Writers check retained fields before re-encoding. See the
-[check](../reference/performance/check.md),
-[getid](../reference/performance/getid.md) and
-[getparents](../reference/performance/getparents.md) measurements.
+## PERF-007 - Translate dictionaries and retained metadata together
 
-The standalone `check --ids` order scan now judges IDs during scoped
-validation, including the `--full` proof pass. Duplicate replay still
-writes shared sets after block acceptance. Resident Germany measurements
-on bygg at `12ce23ab` showed a 4.6% median paired wall saving, and profiling
-confirmed the separate replay disappeared. See the
-[check measurements](../reference/performance/check.md).
-
-- Explore reusing extract's group framing from classification in the
-  write pass.
-
-Mechanism: `validate_groups` (block.rs) parses every ordinary element and its
-`Info`, checks every packed array and fully decodes dense `keys_vals`, then
-discards most of it; iteration parses messages again, `info()` again; group
-framing is walked by validation and again by separate searches for each kind.
-Dense tags are decoded three times (validation, `DenseNodeIter::next` to find
-runs, the tag iterator). `elements_skip_metadata` still pays construction-time
-metadata validation. `GroupProjection` / `BlockBuffer::project` hooks run after
-validation scanned the arrays, so `KindIds`, `WaySpans` and `IdScratch::each`
-re-decode spans. Raw scanners avoid this but materialize: node scans build all
-`(id, lat, lon)` tuples, way scans always build a full reference `Vec`, and
-callbacks cannot return errors. `blob_meta` `Walk::run` does nearly the same
-work for ID-only and tag-only requests. Examples of the second walk include
-duplicate replay in ID checks, reference checks, inspect tagged-node count,
-extended inspect metadata, location checking's separate raw scanners, and
-diff element iteration that decodes dense metadata content equality ignores.
-Single-pass `tags-filter` dense output still advances coordinates and metadata
-before selection, including for rejected nodes.
-
-Redesign: one block scan establishes framing, string table and group layout;
-the consumer states which fields need values and which only validation; values
-are decoded and consumed in the validating traversal into bounded numeric
-batches (prefix sums, coordinate conversion, classify, reuse), with fallible
-sinks, reference folds without a mandatory `Vec`, summaries accumulated in the
-same decode, and results kept provisional until the block passes. Per-consumer
-projection table in the decode report (IDs; IDs and coordinates; way refs;
-typed members; numeric tag pairs; timestamp and visibility; selection plus
-retained wire fields). Separate required validation from
-requested summaries (`packed_varint_count` can check cardinality without
-reconstructing values). Batch cumulative decoding in `protohoggr` is unused; a
-strict batch decoder that validates, counts and prefix-sums together is the
-stronger kernel, with SIMD inside it.
-
-Payoff: removes repeated interpretation across billions of elements and enables
-the fused passes in other entries; ID-only and coordinate-only consumers stop
-advancing unrelated streams.
-
-Risks: dense-first order in mixed groups; wrapping deltas, narrowing, metadata
-presence; provisional results discarded on late failure; descriptor-per-node
-memory; raw scanners and the full validator accept different malformed inputs,
-so unifying them must not change refusals; do not replace cheap validation of
-an unused column with full reconstruction.
-
-Kind: high-conviction architectural rewrite; medium conviction on whole-command
-payoff (indexdata).
-
-## PERF-007 - Transforms decode and rebuild fields they do not change
-
-Reported by: decode, encoding, tags, spatial, copy, merge, sort, apply-core,
-apply-locations, altw-sparse.
-
-Mechanism: `BlockBuilder` accepts semantic values, so commands lose source
-provenance before choosing representation. For an unchanged retained way:
-decode ref deltas, materialize a `Vec`, resolve SIDs to strings, hash into a
-new table, delta-encode again, rebuild metadata and nested messages.
-Paths: two-pass tags-filter `filter_block_pass2`, extract
-`extract_block_pass2`, history time-filter and sort sweep
-`Output::encode`.
-Apply-changes already preserves wire spans
-for eligible survivors. `pre_seed` copies and hashes every source string
-table entry, including unused ones.
-Sparse selections also flush at every input-block boundary, producing output
-blocks sized by input partition.
-
-For cat clean and repack shrink, the remaining scope is dictionary and
-metadata reconstruction or a representation change that removes several
-components together. The local ref and member copy question is settled
-on the measured workloads.
-[Ordinary-field measurements](../reference/performance/write-pipeline.md#packed-refs-and-member-columns-in-ordinary-rewrites-bygg-2026-11-29-d877f634).
-
-For cat dedupe, the Denmark connected-overlap run `1304aa6c` at `7476cd59`
-on bygg was serial for 19.277 s. With node range merge, `f7f9fb3a` and
-`49df7808` spent about 6.7 s after that range merge, including the way and
-relation sweeps and scratch teardown. The profile at `29ff24a1` on bygg
-(`1a505c6c`) separated 175 ms of destination interning from roughly 308 ms
-preparing refs and 136 ms reconstructing metadata in the 6.665 s way
-sweep. Interning alone accounts for 2.1% of wall, before the replacement
-map would pay for lookups. Close a dictionary-only trial on this pair.
-Any broader translation needs a use that removes more work together and
-preserves loser validation, inline locations and destination SID order.
-[Dedupe reconstruction profile](../reference/performance/cat.md#ordinary-way-reconstruction-after-node-range-dedupe-bygg-2026-11-29-29ff24a1).
-
-The borrowed-way sweep now reuses canonical packed refs when dropping
-locations. Dictionary and metadata reconstruction remain in scope for
-the broader rewrite.
-[Packed-ref measurements](../reference/performance/cat.md#packed-way-refs-in-the-overlap-sweep-bygg-2026-11-29-against-78edb35b).
-
-Precedents already in the tree: raw accessors on ways and relations
-(`elements.rs`), apply-changes raw surviving-base writers, ALTW `reframe.rs`,
-renumber `wire_rewrite.rs`, `pre_seed_string_table` and raw-way/raw-relation
-builder methods (the sweep and filters do not use them).
-
-Redesign: carry source ownership, dictionary identity, framing and field spans
-to output. Selection produces retained positions or runs; cleaning produces
-retained elements with specific metadata replacements; the output worker copies
-unchanged fields and encodes replacements. Way ref and relation member deltas
-reset per element so they survive reordering. Dense: unchanged groups keep
-packed columns; contiguous retained runs copy interior deltas and repair the
-first delta of each column; sparse selections re-delta but keep tag bytes.
-Dictionaries: borrow and preserve IDs for single-source output; for
-multi-source output a lazy `(source dictionary, SID) -> output SID` map built
-once per source and output block; compact referenced entries for sparse output;
-pack survivors across contiguous input ranges. Clean rewrites only selected
-`Info` / `DenseInfo` fields. For multi-region extract, the remaining sharing
-question is whether identical retained occurrences can be detected before
-builder work without rescanning membership. Framing-only sharing is closed
-for the measured overlapping Denmark layout. [Frame sharing
-measurements](../reference/performance/extract.md#skewed-destination-output-and-frame-sharing-bygg-2026-11-29-against-72258dc8).
-
-Payoff: removes hashing, reference reconstruction, metadata reconstruction and
-memory traffic for partial selections and modifications where whole-blob
-passthrough cannot help; broadest plausible payoff in encoding's reading.
-
-Risks: whole dictionaries retained for tiny subsets enlarge output and
-compression work; block-level coordinate and timestamp framing; dense metadata
-presence, signed wrapping, empty keys, duplicate strings, slot zero; pinned
-source buffers must be charged; recovery behaviour such as `cat --clean user`
-not resolving a discarded bad user SID; structural validation does not prove
-SIDs valid, so raw copy must not bypass the checks needed for valid output;
-commands that deliberately strip way locations must still strip them;
-multi-source merges flushing per source would create tiny blocks.
-
-Kind: high-conviction architectural rewrite.
+Look for a rewrite where source dictionary identity, retained wire fields
+and metadata can eliminate several reconstruction costs together. Snapshot
+copies packed survivor runs and the overlap sweep reuses canonical packed
+way refs where eligible. The parallel two-input way merge in `1070c8d8`
+changed the critical path of the serial attribution workload.
+Price SID translation and metadata assembly on a current adopter, with
+loser validation, inline locations, destination SID order and existing wire
+refusals preserved. Price sparse payload packing across input-block boundaries.
 
 ## PERF-008 - Size apply output by encoded bytes on packed sources
 
@@ -417,7 +225,7 @@ covered in the [apply-changes performance record](../reference/performance/apply
 - Size packed-source output by encoded bytes if larger blocks measurably
   reduce codec time or output bytes. Germany at `4da96e8f` on bygg had
   almost one framing call per rewritten source blob, versus roughly 33 on
-  the planet run. Non-compression framing was 0.22% of codec time on both.
+  the planet run.
   Changing the [documented element cap](../docs/cli/commands.md#apply-changes)
   requires covering size limits and overflow recovery across wire rewrites,
   builder fallback and creates. See the [encoded-byte cuts record](../reference/performance/apply-changes.md#encoded-byte-cuts-bygg-2026-11-28-4da96e8f).
@@ -442,19 +250,6 @@ and size-cut refusal order in a trial.
 [External ALTW measurements](../reference/performance/add-locations-to-ways.md#encode-to-writer-handoff-bygg-2026-11-29-d9961909).
 [Renumber measurements](../reference/performance/renumber.md#ordered-rewrite-and-writer-admission-bygg-2026-11-29-d9961909).
 
-Indexed Denmark at `29ff24a1` on bygg (`e7f40107`) spent 88 ms submitting
-node output and 18 ms submitting way output. The node-only trial framed
-ordinary blocks on the rewrite workers and kept the ordered size-cut
-fallback. It shortened the node pass by 21-25 ms. Command wall moved in
-opposite directions, following writer flush. Peak anonymous memory and
-the writer's reorder capacity grew in both pairs. The source is restored
-and the trial is saved in `stashed-perf-009-renumber-pass1-worker-framing.patch`.
-[Runs and verification](../reference/performance/renumber.md#node-worker-framing-bygg-2026-11-29-against-29ff24a1).
-
-The saved indexed sparse ALTW trial on `d9961909` reduced writer reorder
-capacity from 94.40 MB to 2.69 MB in warm Germany, with wall within noise.
-[Saved trial](stashed-perf-009-sparse-altw-worker-framing.patch).
-
 `take_owned` gives the builder allocation away (`lend_encoded` is the
 alternative). The stronger kernel already exists in `FramedBlocks`
 (repack worker output, apply-changes worker framing, extract, cat clean)
@@ -478,6 +273,8 @@ moving blocking writer calls inside each encode closure is an incomplete
 rewrite.
 
 Kind: high-conviction (pipeline, output); medium-value (altw-sparse, sort).
+
+Commit `d7f0f6e2` added an unframed export sink on sparse ALTW. Commits `7476cd59` and `69cd67db` changed writer completion, so further framing trials need backend-specific attribution.
 
 ## PERF-010 - Several independently sized CPU pools instead of one scheduler
 
@@ -574,14 +371,6 @@ Price removed copies and output fragments on the uncompressed Germany
 arm before adding a shared recipe type. For io_uring, separately time
 source-range reads and registered-buffer packing on a range-heavy input
 before scheduling either away from the writer.
-
-The queue scan remains shelved after remeasurement with staged writeback.
-On bygg at `6df179e2`, handoff fell in all eight warm Germany daily apply
-pairs and summed pool write time rose in all eight. Wall split four wins
-and four losses, with a median paired saving of 0.9 ms. Keep round-robin
-dispatch. The [saved trial](stashed-perf-012-parallel-writer-queue-scan.patch)
-is based on the writer before staged writeback.
-[Queue measurements](../reference/performance/write-pipeline.md#private-positional-writer-queue-scan-with-staged-writeback-bygg-2026-11-29-against-6df179e2).
 
 Risks: buffer lifetime through async completion, short writes, non-overlapping
 direct extents, never publishing holes; keep an explicit proof every extent
@@ -684,14 +473,6 @@ operands (`1304aa6c`) took 7 ms for the header and plan walk and inflated
 each contributor only during the sweep. [Sort profile](../reference/performance/sort.md#pass-1-decode-on-chained-denmark-bygg-2026-11-29-7476cd59),
 [cat baseline](../reference/performance/cat.md#connected-overlap-between-two-indexed-inputs-bygg-2026-11-29-7476cd59).
 
-Close speculative decoded-block retention with bounded header lookahead.
-On bygg at `5bd0c9e4`, 16,384 header jobs and a 512 MiB allocation budget
-saved 3,205 data-frame inflates on Denmark `sort-wide-overlap`. Warm range
-preparation saved 27-32 ms, index build added 15-19 ms, and child wall
-fell 0.2-0.7% with about half a GiB more peak anonymous RSS. The patch is
-in `stashed-perf-015-sort-pass1-reuse.patch` and the code was restored.
-[Trial record](../reference/performance/sort.md#bounded-pass-1-decoded-block-reuse-trial-bygg-2026-11-29-against-5bd0c9e4).
-
 The remaining decode reuse work needs a way to produce the final range
 representation during pass 1 without charging passthroughs for speculative
 block construction and without moving pass-2 failures ahead of pass 1.
@@ -717,6 +498,8 @@ reusing a destination's frame when another destination still requires a
 decode. Partially indexed single-region input still needs an isolation
 proof that covers indexed node blobs skipped by bbox. [Indexed
 multi-region measurements](../reference/performance/multi-extract.md#node-frame-reuse-in-five-indexed-bbox-extracts-bygg-2026-11-28-against-a7296cf0).
+
+Commits `4da96e8f` and `361ff996` changed frame retention and polygon classification. Multi speculation still requires fully indexed input, all bbox regions and at most 64 regions.
 
 ## PERF-023 - Export should consume the ALTW join directly
 
@@ -745,7 +528,7 @@ Kind: architectural direction.
 
 Reported by: altw-sparse.
 
-Germany on bygg at `fec02d8c` peaked at 7.45 GB anonymous for eager sparse,
+In the historical resource layout on bygg at `fec02d8c`, Germany peaked at 7.45 GB anonymous for eager sparse,
 5.27 GB for reference-selected sparse with prepass and 2.90 GB for default
 external. The injected bitmaps used equal bytes for 415 million and 101
 million IDs because both touched all 406 reserved chunks. The latter two
@@ -770,6 +553,8 @@ resident ID buckets selected from measured retained bytes and spill I/O.
 Keep existing unknown-budget fallback and the external route's slot order.
 [Fixed-resource runs](../reference/performance/add-locations-to-ways.md#fixed-resource-route-boundary-on-germany-bygg-2026-11-29-29ff24a1).
 
+Commits `5bd0c9e4` and `02734efa` reduced Pass A capacity and request bytes. Use current external stage peaks when comparing routes.
+
 ## PERF-031 - External ALTW materializes a third scratch stream between stage 3 and 4
 
 Reported by: altw-external, encoding.
@@ -786,7 +571,6 @@ coordinate scratch in each direction (22.6%) in both pairs. Streaming wall
 was comparable. Overall wall varied with the cold metadata scan and stage 2.
 The peak charge was 529,168,800 bytes and streaming anonymous RSS rose by
 562 and 608 MiB. See the [matched cells and verification](../reference/performance/add-locations-to-ways.md#whole-blob-assembly-in-memory).
-The packed per-way scratch format remains closed.
 
 Remaining mechanism: when stage 3 gets ahead of the ordered way workers,
 the encoded scratch absorbs the excess. Germany admitted 58 of 256
@@ -803,6 +587,10 @@ where retained buckets exhaust the allowance. Preserve slot-manifest
 precedence, pinned input, stale-location stripping, pin bits, byte-bounded
 admission and the writer's ordered framing refusals. The first slice's mixed
 route and full-budget abort tests are part of that gate.
+
+Commit `9550e5f1` moved admitted whole blobs into memory. Price further scratch work on encoded fallback and straddlers.
+
+The Germany trial against `68ebf4d8` on bygg wrote about 3.371 GB requests, 7.007 GB replies and 1.976 GB coordinate payloads. Commit `e07f1b30` then removed 1.647 GB of reply traffic in each direction. The precheck still charges the full fallback after requests are on disk.
 
 ## PERF-032 - External ALTW producer-private scratch extents
 
@@ -832,6 +620,8 @@ Keep the measured slot-manifest and ordered-output contracts. See the
 [technical implementation specification](../reference/technical-implementation-spec.md)
 for the plan contract.
 
+Commit `02734efa` reduced request traffic after the private-extent trial. Use current framed request bytes to price overlap.
+
 ## PERF-033 - Independently admitted external ALTW node encoding
 
 Reported by: altw-external.
@@ -850,6 +640,8 @@ path for retained blobs the join never decodes, and byte-bounded admission
 while the ordered staging writer drains. Preserve the join's error
 precedence and decoded claim checks. Price scratch contention from earlier
 output against the measured prefix. [Measurements](../reference/performance/add-locations-to-ways.md#external-node-output-budget-bygg-2026-11-29-6c6bfacc).
+
+Commits `9550e5f1`, `5bd0c9e4` and `02734efa` changed overlap and join scratch load. Reprice independently admitted node output on that layout.
 
 ## PERF-034 - apply-changes location routing and whole-way refresh
 
@@ -932,6 +724,8 @@ the wall pairs and include build and maintenance in the chain total.
 See the [technical implementation specification](../reference/technical-implementation-spec.md)
 for the full plan contract.
 
+Commit `5a554654` supplied a one-way workload where selective routing paid. Full-coordinate validation still requires a proof for bypass.
+
 ## PERF-041 - Indexed OSC output replays dense rows across gaps between emissions
 
 Reported by: decode, osc, merge.
@@ -943,8 +737,7 @@ Calls with a nonzero skip took 10.29 worker-seconds including their
 returned rows. That is a ceiling on the work available to a faster skip.
 The remaining opportunity is advancing densely encoded coordinates,
 tag runs and metadata across gaps while preserving the accumulators
-and checks that the next emitted row relies on. A window-only seek has
-little leverage here. [Germany measurements](../reference/performance/diff.md#full-element-reads-for-indexed-osc-bygg-2026-11-28-against-40b18036).
+and checks that the next emitted row relies on. [Germany measurements](../reference/performance/diff.md#full-element-reads-for-indexed-osc-bygg-2026-11-28-against-40b18036).
 
 ## PERF-042 - Tags-count merges accepted rows through shared shards
 
@@ -1000,12 +793,7 @@ cache and writer state on both arms. The trial retains ordered wire and
 ID checks. The remaining question is whether delivering R2d about 200 ms
 earlier improves end-to-end wall after the writer drains.
 
-The [saved lookup trial](stashed-perf-050-renumber-batched-lookups.patch)
-stays shelved. On bygg at `39b35a2b`, batching slowed all four warm
-Germany pairs. Interleaving shortened the rewrite, but building the
-larger rank tables made Germany slower overall. The two cold planet
-pairs had opposite wall results as device write wait varied.
-[Matched cells and verdict](../reference/performance/renumber.md#batched-lookups-and-interleaved-ranks-re-judgment-bygg-2026-11-29-against-39b35a2b).
+Commits `7476cd59` and `69cd67db` changed writer completion after the R1 trial.
 
 ## PERF-053 - Geocode admin boundary lookup still scans whole rings
 
@@ -1038,10 +826,7 @@ through several cells; fine and coarse indexes duplicate references; search
 walks empty grid cells.
 
 On bygg at `29ff24a1`, warm indexed Germany (`dadd7619`) spent 53% of
-query time in level searches. In `52c7cd8c`, repeat street projections
-were 4.6% of occurrences and cost an inclusive 56.6 ms over 400,000
-queries, about 1% of query time before a dedupe lookup. Close that local
-trial. The remaining layout slice needs a reused index and a cold-query
+query time in level searches. The remaining layout slice needs a reused index and a cold-query
 mode. First price mmap misses for one class and compare exact ranked
 answers with the existing walk. Preserve raw occurrence order, tie keys
 and error positions when evaluating any page-local representation.
@@ -1066,6 +851,8 @@ duplicates, ordering and interpolation indices.
 
 Kind: larger end-to-end rewrite.
 
+Commit `286336a8` changed exact cell lookup with a prefix directory. Profile the current path before pricing a page-local representation.
+
 ## PERF-056 - Geocode build should consume resolved ALTW coordinates
 
 Reported by: geocode.
@@ -1085,17 +872,6 @@ geometry classes. Price removed bytes before adopting new classes. Keep
 exact coordinate conflicts, missing-node refusal or omission as appropriate
 and interpolation completeness. [Measured stop](../reference/performance/geocode.md#query-walks-and-the-way-store-bygg-2026-11-29-29ff24a1).
 
-The [shared sparse table and resident street trial](stashed-perf-056-geocode-location-join.patch)
-on bygg at `d7f0f6e2` stays shelved. Indexed Germany kept byte-identical
-indexes and cut way-store scratch by 17.8%, but the warm pair was 6.4%
-slower. Pass 2a took about 300 ms more in both B cells, with the same
-sampled core use and no device I/O in the warm pair. Way staging and
-resolution together were flat in that pair. Sparse ALTW already checked
-conflicting duplicates on this baseline. Revisit this shape only with a
-node-pass change that addresses the measured cost or a workload where
-bounded staging demonstrably removes wall time.
-[Matched cells and verdict](../reference/performance/geocode.md#shared-sparse-coordinates-and-resident-street-staging-bygg-2026-11-29-against-d7f0f6e2).
-
 Redesign: consume resolved way batches and produce spatial fragments
 immediately; for bounded memory adapt the external ID-bucket join and slot
 reordering, stopping before PBF encoding. Do not materialize an ALTW PBF.
@@ -1107,6 +883,8 @@ interpolation completeness (zero substitution changes results); external
 requires sorted indexed input.
 
 Kind: reuse join algorithms; generalize later.
+
+Commit `53c1f364` parallelized stage A streets. Price further producer/consumer changes with that path on both arms.
 
 ## PERF-059 - Raw payload copies in pread and owned readers
 
@@ -1156,7 +934,7 @@ repack, cat, cat-dedupe, renumber, merge-changes, field-policies), other
 (geocode, extract, multi-extract, check-ids, check-refs, getid, getparents,
 diff, derive-changes, tags-filter, inspect-tags).
 
-## PERF-064 - OPL decodings are reused within a run, but still serial, file-materialized and per policy
+## PERF-064 - Extend verifier decoding reuse and scratch admission
 
 Reported by: all eight (orchestration, engine, heavy and other, both models).
 
@@ -1178,7 +956,9 @@ What remains:
   through a singleton launch into a private summary. The supervisor settles
   the process tree before the verifier can use that summary. A mismatch or
   an unusable fold re-decodes into the existing file-backed comparison.
-  The others still materialize their OPL. Streaming a merge of several
+  Degrade also streams four drop and unsort outputs. Shared inputs still
+  materialize. Grouped launches and one- and two-hit summaries already
+  cover other callers. Streaming a merge of several
   missing decodes would need a group design that isolates provisional
   computation and preserves the barrier for results, diagnostics and
   cache publication.
@@ -1191,10 +971,7 @@ What remains:
 - The field-policies verifier reuses its retained FULL decoding for
   NO_LOCATIONS and CONTENT, proven byte-exact against literal osmium.
   Keep the literal group for other consumers until a redundant decode
-  costs wall time there. The located extract listing trial on bygg
-  against `b866c948` removed two decodes with wall within noise.
-  [Field-policy projection](../reference/performance/verifier.md#field-policy-projection-on-warm-denmark-bygg-2026-11-29-against-29bf38f4),
-  [located extract](../reference/performance/verifier.md#located-present-members).
+  costs wall time there.
 - The budget bounds retained idle bytes, not scratch headroom for the decode
   in flight or for producers. On indexed Germany, multi-extract now removes
   completed sequential decodings at last use. On bygg against `b866c948`
@@ -1203,15 +980,7 @@ What remains:
   pairs and needed no OPL scratch. Broader admission needs a workload with
   material headroom pressure after that change. [Measurements](../reference/performance/verifier.md#extract-decoding-lifetimes-and-policies-bygg-2026-11-28-against-b866c948).
 
-Redesigns (as filed, for the residue):
-
-On bygg at `29ff24a1`, indexed Denmark fresh degrade
-`1795947661-78-d1b579bc46a3d8bf` spent 27.9 s in six osmium decodes. The
-fresh summary already avoided the merge for the unchanged strip case.
-The first streaming slice now covers that output and repack's equivalent
-cases. [Measurements](../reference/performance/verifier.md#streamed-one-use-equality-decodes-bygg-2026-11-30-against-eaedf60f).
-
-The normal-cache run `1795947803-78-592854a9ded01dba` decoded only the
+On bygg at `29ff24a1`, the normal-cache run `1795947803-78-592854a9ded01dba` decoded only the
 shared input, at 4.5 s in 31.5 s. Its 5.86 GB expected OPL compressed to
 978 MB in 7.74 s and replayed to `/dev/null` in 2.70 s. The ideal price
 needs five hits even before cache work. First persistent slice needs a
@@ -1220,112 +989,7 @@ under an independent budget and hash-checked replay without rebuilding a
 second raw artifact. Keep filename sensitivity and immutable publication.
 [Measurements](../reference/performance/verifier.md#cold-single-use-decode-and-persistent-opl-budget-bygg-2026-11-29-29ff24a1).
 
-- orchestration-opus: a run-wide, single-flight `Decodings` service keyed by
-  osmium identity, policy and content. It streams `osmium cat -o -`, derives
-  order, counts and first/last key once per decoding, and stores zstd OPL
-  chunks with per-chunk summaries (about 1 GB for denmark FULL).
-  - Blob granularity: chunks are keyed by (osmium identity, format, header
-    features, Blob payload digest). Synthetic PBFs of the missing blobs are
-    decoded and the output split per blob by `pbf_frames::blob_ids` counts,
-    refusing the split if first/last keys disagree. Passthrough outputs then
-    decode only their rewritten blobs, and the merge skips whole chunks whose
-    stored digests match.
-  - Proposed sequencing: local fixes first, then an in-run file-granular memo
-    plus the fixture store, then streaming plus the concurrent launcher, and
-    blob granularity plus persistence last.
-- engine-opus: one streamed decoding per distinct content digest, always at
-  FULL (`opl,locations_on_ways=true`).
-  - NO_LOCATIONS and CONTENT become field-level projections of the FULL line.
-  - A `Summary` is folded while streaming: per-kind counts, the strict-order
-    verdict with its first violation (never an early error), XXH3-128 stream
-    digests per policy, and the header facts. Hashing is chunk-parallel on
-    worker threads.
-  - A comparison is decided from the summaries when both sides are ordered and
-    the digests are equal. Otherwise it runs a concurrent streamed merge that
-    writes today's listings unchanged.
-  - Record adapters replace the files written only to be read back
-    (apply-changes expected, derive omission model, kind filters).
-  - API sketch: `Engine { identity, summary, records, compare }`,
-    `Summary { counts, order, digest {full, no_locations, content},
-    locations_declared }`.
-- heavy-opus: plan-then-execute inside each check. Producers run first. The
-  check declares its decodings as (file, policy), memoized by content digest,
-  and its relations: sequence, strict, against_expected, order and counts. An
-  executor starts one piped `osmium cat` per distinct decoding (pipe enlarged
-  with `F_SETPIPE_SZ`) and broadcasts line-aligned `Arc<[u8]>` chunks over
-  bounded channels to consumer threads that run today's walk bodies unchanged.
-  The wait graph is acyclic. Measured against this design, degrade goes 14 to
-  7 decodes, add-locations to 3, and cat --dedupe to one pass of the input plus
-  6 outputs.
-- other-opus: a `Decoded` handle per (content, policy), with keys, counts and
-  order as by-products, and an N-way merge that writes every pair's listing
-  byte-identical to today. derive-changes becomes 4 decodes instead of 10,
-  extract 6 per region instead of 16 (with `present_members` turned into a
-  sorted intersection), getid-removeid 4 instead of 9 full-size, and getparents
-  16 instead of 32. Order becomes a recorded verdict that keeps scanning, after
-  which the same error is raised.
-- codex-orchestration: one decoded record source per immutable PBF. It feeds
-  order, duplicates, counts and comparisons from one ordered scan, streams
-  single-use outputs into their judges, and keeps a replayable block-oriented
-  form for high-fan-out artifacts (base, updated PBF, roundtrips, locations
-  reference). The decoder is libosmium-backed: it first emits the OPL
-  projection through bounded streams, then structured records once equivalence
-  is shown.
-- codex-engine: libosmium as the semantic decoder through a thin batch adapter
-  over `osmium cat`'s reader. It produces compact batches holding identity,
-  source position, normalized metadata, coordinates, ordered tags, refs and
-  members, with key-only projections for counts. Two batch cursors accumulate
-  order and counts and deliver typed pairs to the judges, and OPL is generated
-  only for diagnostics. It copies the architecture of pbfhogg's
-  `into_blocks_pipelined` and its fused transforms without linking them. It
-  also sorts compact identity indexes for comparison-only sorting, and turns
-  repack's stable kind partition into a projection instead of 3 filtered cats
-  plus a join.
-
-The hunters disagree in four places:
-
-- **Wire format.** engine-opus keeps OPL as the wire and calls a
-  verifier-owned decoder a later two-tier option at most. Both codex hunters
-  propose a libosmium-backed typed decoder.
-- **Projections from FULL.** engine-opus derives NO_LOCATIONS and CONTENT from
-  FULL by projection, proved once on denmark and kept as a field-policies
-  control. heavy-opus (its L9) says to decode once per (file, policy) without
-  projection until field-policies gains that control.
-- **Equality by hash.** engine-opus and orchestration-opus accept a PASS
-  decided by XXH3-128 digest equality, noting the cache already trusts that
-  hash, with BLAKE3 or comparing chunk digests of the decoded text as the
-  conservative alternatives. heavy-opus would rather cache compressed text
-  than hash streams.
-- **pbfhogg's library readers.** Every Opus hunter and codex-engine reject the
-  library as a decoder, because the crate links no pbfhogg and a shared
-  decoder bug would hide. codex-orchestration and codex-heavy cite
-  `ElementReader` for pbfhogg-native observations only.
-
-Payoff: heavy-opus expects about 2x on the heavy checks from the local
-removals alone and 3-5x overall. other-opus expects 4-8x on getid-removeid and
-derive-changes. engine-opus says that if decode and compare are at least half
-the run, they shrink by 3-4x. Every redesign also removes tens of GB of scratch
-writes per run, a recorded wall-time hazard on these drives.
-
-Risks:
-
-- One shared decoding feeds many checks.
-- Per-blob decode equivalence under a synthetic header needs its own control.
-- Header-dependent decoding.
-- Specific strictness diagnostics and byte-identical listings must survive.
-- The storage budget on germany.
-- Hash-equality trust.
-- Streaming loses the "OPL pair kept on error" property; re-decode on the
-  failure path.
-- CPU oversubscription from several osmium pools (`OSMIUM_POOL_THREADS`).
-- Lifecycle concurrency (launch groups settle at a barrier; see
-  reference/verify.md "Processes").
-- An extra FULL decode for files only ever compared under CONTENT.
-- renumber's attribution needs paired events even for equal records, and
-  degrade needs ordered removal events, so the merge must be exposed, not only
-  its verdict (codex-engine, codex-heavy).
-
-Kind: high-conviction rewrite (all eight).
+Commit `1129fda0` proved projection from accepted FULL in field-policies. Further adopters need a paid decode and a literal control.
 
 ## PERF-067 - Cost-aware retention across verifier datasets
 
@@ -1358,13 +1022,12 @@ construction down from 11.0-11.1 s to 7.2-7.3 s. Osmium cat still accounts
 for about 16 s. Listing bytes, replay's first regression and permissive
 delete-body checks agreed. [Matched runs and attribution](../reference/performance/verifier.md#osc-listing-scratch-bygg-2026-11-30-against-f90e58a6).
 
-The OSC path still reads each file twice. Merge-changes concatenates the
-listings for each case, externally sorts the occurrence descriptors, seeks
+The verifier still reads each OSC twice. Its independent merge-changes
+model concatenates listings for each case, sorts occurrence descriptors, seeks
 back into the text per survivor and sorts the survivors by action. The
 per-case models together take about 2.9 s. The earlier replay model alone
 took 1.602 s, about 3% before replacement costs. Replay-only reuse stays
-deferred. The earlier probe closed fixture-model reuse, an in-place UTF-8
-validator and within-mode overlap. [Previous probes](../reference/performance/verifier.md#merge-changes-xml-scans-and-parity-bygg-2026-11-28-against-337f2de9).
+deferred.
 
 Redesigns:
 
@@ -1375,15 +1038,11 @@ Redesigns:
   water mark, first regression and winner. Emit the survivors as three
   already-ordered action streams with no second sort. Replay reuses the
   occurrence storage.
-- A normalized serial simplify comparison would need to prove the same
-  listing equality as the existing independent judge, including metadata
-  and delete bodies. The Germany inputs produce different XML section
-  boundaries under auto and jobs=1. Both workers must name the first
-  regression on refusal.
 - Group across modes with bounded producer and scratch admission and hold
   the current verdict order. Ignoring contention, overlapping all pbfhogg
   producers in each real case could save about 7 s total on the measured
-  workload on bygg against `337f2de9`.
+  workload on bygg against `337f2de9`. Measure the model, XML scan and
+  producers separately. Their ceilings do not add directly to wall savings.
 
 Risks: occurrence order, delete bodies, absent versus empty attributes, the
 mixed-timestamp condition, exact decompressed parity in default mode.
@@ -1392,13 +1051,6 @@ Kind: rewrite and bounded orchestration for large OSC inputs.
 
 ## PERF-081 - Ordered tags-filter replay on large change listings
 
-Reported by: other-codex, other-opus.
-
-On bygg at `1462b002`, Germany daily OSC 4705 spent 18 to 20 ms
-per expected replay in a 1.9 s check. Revisit shared replay only on a
-change listing where repeated scanning and parsing alone are material.
-Each expression still needs its own match decisions, input order and
-delete bodies.
-[OSC replay measurements](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
-
-Kind: medium.
+Revisit sharing when repeated scans are material on a large change listing.
+Keep per-expression decisions, action order and delete bodies.
+[Daily replay bound](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).

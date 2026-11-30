@@ -141,6 +141,10 @@ impl Run<'_> {
     }
 
     /// [`reencode::compare`] of one output against the expected sequence.
+    ///
+    /// Eligible one-use outputs stream against the shared input records.
+    /// The decoder settles before the fold can supply a verdict.
+    /// Diagnostics materialize the output on fallback.
     fn compare(
         &mut self,
         stem: &str,

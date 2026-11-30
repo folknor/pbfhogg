@@ -294,7 +294,10 @@ impl NodeSink<'_> {
 /// the scanner's kinds are judged against the claim before any slot is
 /// written (a way or relation under a node claim would be met by no pass),
 /// the exact range and count are held to the claim while storing, and only
-/// then is the block built, kind-checked again and rebuilt.
+/// then is the block built, kind-checked again and rebuilt. On bygg at
+/// 7bc83bbd, Germany retained 4.95% of nodes and 64.2% of survivor runs were
+/// singletons. All retained encoding and flush cost 3.1% of wall. Keep the
+/// checked rebuild until a workload with longer runs pays for wire splicing.
 #[allow(clippy::too_many_arguments)]
 fn node_task(
     desc: &BlobDescriptor,
@@ -1017,7 +1020,8 @@ impl<S> Pass2Consumer<'_, '_, S> {
 // Framing on the indexed sparse decode workers shifted the Germany consumer
 // wait from writer permits to ordered results. Writer reorder capacity fell
 // from 94 MB to one frame, with warm wall within noise. Keep the writer's
-// framing dispatch here. See reference/performance/add-locations-to-ways.md.
+// framing dispatch here. The located export sink also consumes unframed
+// way blocks. See reference/performance/add-locations-to-ways.md.
 impl<S> Pass2Consumer<'_, '_, S> {
     /// Write the prefix's passthrough frames after its last node blob, once:
     /// on reaching the first store-only task, or after the node pass.

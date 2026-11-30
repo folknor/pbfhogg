@@ -1580,6 +1580,10 @@ impl PbfWriter<FileWriter> {
     /// output is written, so `--direct-io` never reaches the sink's own
     /// refusal of a splice into an O_DIRECT file: that refusal is a backstop
     /// for a direct library caller, not where a flag combination is checked.
+    ///
+    /// This queues a whole range. Scheduling depends on the backend.
+    /// Buffered cat's serial range trial lost its read/write overlap
+    /// (see reference/performance/cat.md).
     pub fn write_raw_copy(
         &mut self,
         in_file: &crate::read::input::InputFile,

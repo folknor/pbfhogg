@@ -264,9 +264,9 @@ pub(super) fn try_extract_multi_single_pass(
     let shared_file = walker.input();
     drop(walker);
 
-    // Phase 1: Parallel node classification → N bbox_node_ids.
-    // Both decode paths use one classifier for the region set. Bbox-only
-    // regions use coordinate columns and polygon regions use element iteration.
+    // Phase 1: classify nodes against the region set. Both bbox and polygon
+    // regions use coordinate columns, with the same exact point predicates
+    // and plain-node coverage. Fused speculation still requires all bboxes.
     let all_bbox = regions
         .iter()
         .all(|region| matches!(region, Region::Bbox(_)));

@@ -192,6 +192,8 @@ fn extract_simple_two_pass(
     // loops"). The parse scratch is reused.
     let mut decompress_buf: Vec<u8> = Vec::new();
     let (mut st_scratch, mut gr_scratch) = (Vec::new(), Vec::new());
+    // Polygon columns use the same exact coordinate predicate as the
+    // scalar path and still visit plain nodes in mixed groups.
     let mut columns = matches!(region, Region::Polygon(_)).then(DenseNodeColumns::new);
     for phase in [
         ClassifyPhase::Nodes,

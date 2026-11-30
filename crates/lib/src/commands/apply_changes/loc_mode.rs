@@ -42,6 +42,10 @@ impl<'a> LocMode<'a> {
     /// Gate one way write. `Ok(None)` means write it refs-only,
     /// `Ok(Some(map))` means write it with locations, and `Pending` is a
     /// hard error naming the way.
+    ///
+    /// Final OSC-way replay on daily Denmark at fa8e3c81 on bygg took
+    /// about 29 us for 22,152 refs. Keep the map here and price any
+    /// selective base-node join independently.
     pub(super) fn for_way(self, way_id: i64) -> Result<Option<&'a LocMap>> {
         match self {
             Self::Off => Ok(None),

@@ -327,7 +327,9 @@ fn scan<P: Positional>(
         // the signal that loc_map is published; it and every later
         // descriptor are then dispatched directly. Every node descriptor
         // before it is already dispatched, which is all the drain needs to
-        // reach the barrier.
+        // reach the barrier. On bygg at a01df138, the planet run spent
+        // 226 ms here out of 185.5 s. Keep the published-map boundary
+        // unless a design can preserve the refusal order and show wall gain.
         if let Some(loc) = locations.as_ref()
             && !barrier_signalled
             && matches!(kind, ElementKind::Way | ElementKind::Relation)

@@ -356,6 +356,9 @@ struct PassAOutput {
 /// sidecars in blob order. The exact counts let stage 2 skip empty buckets.
 #[hotpath::measure]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+// A cap of eight shared appenders on bygg at 49a03ebb lost about a
+// quarter of fast-drive Pass A. Keep producer-private request extents
+// and judge writeback at the checked handoff to the join.
 fn stage1_pass_a(
     input: &crate::read::input::PinnedInput,
     schedule: &[WayBlobTask],

@@ -2924,6 +2924,10 @@ impl BlockBuilder {
         self.clear_dense_run();
     }
 
+    // The packed columns give exact wrapped lengths here. An eager width
+    // prepass slowed the node phase on bygg (see the packed dense
+    // re-judgment in reference/performance/write-pipeline.md). The optional
+    // plain shadow still provides the bytes when that form wins.
     fn write_sealed_dense_run(&mut self) -> Result<()> {
         let lengths = self.dense.lengths(self.dense_columns)?;
         if self.dense_optional {

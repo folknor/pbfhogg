@@ -2209,6 +2209,9 @@ impl Reader {
 
     /// The candidates of one cell, for the classes `kinds` names.
     #[allow(clippy::too_many_arguments)]
+    // Warm Germany on bygg at 29ff24a1 spent 56.6 ms on repeated street
+    // projections across 400,000 queries, before any dedupe lookups.
+    // Keep raw occurrence order. Reprice a layout change on cold lookups.
     fn search_cell<'a, S: SearchSink<'a>>(
         &'a self,
         ctx: &QueryContext,

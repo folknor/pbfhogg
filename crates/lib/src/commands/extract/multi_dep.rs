@@ -898,7 +898,10 @@ struct WriteLocal {
 /// result sends never stalled. In the later five-strip run, tail packing
 /// on destination queues preserved frame reuse and added 584 ms of
 /// output-credit waits to the warm write pass. See
-/// reference/performance/extract.md.
+/// reference/performance/extract.md. Sharing only compressed frames has a
+/// small budget: identical framing in the fused Denmark run represented
+/// about 10 ms of wall at measured concurrency. Reprice reuse when it
+/// also avoids reconstruction.
 type RegionWrite = (Vec<Vec<Vec<u8>>>, Vec<ExtractStats>);
 
 struct WriteConsumer<'a> {

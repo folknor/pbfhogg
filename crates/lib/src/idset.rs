@@ -1885,6 +1885,10 @@ impl IdSet {
     /// inside would be per chunk of a tight in-memory loop; if a stop ever
     /// proves too slow, chunk the build and check per chunk, with a matched
     /// A/B showing the untripped check costs nothing.
+    ///
+    /// Keep the separate rank prefixes. Interleaving rank data on bygg
+    /// against 39b35a2b shortened the renumber rewrite but added 375-396 ms
+    /// to warm Germany wall and roughly doubled peak anon.
     pub fn into_ranked(self) -> RankedIdSet {
         let nonneg_rank = self.nonneg.rank_index();
         let neg_rank = self.neg.has_any().then(|| self.neg.rank_index());

@@ -246,6 +246,11 @@ impl DirectReader {
     /// occupied 1.28 s of a 1.67 s run. Keeping more than one read in flight
     /// would need independently owned buffers for the extents that supply
     /// the frames. See reference/performance/read-pipeline.md.
+    /// On bygg at 29ff24a1, 1 MiB transfers took 59-61% longer for
+    /// Germany index integrity. Four 256 KiB reads in flight at 69cd67db
+    /// saved 2.1-2.5% cold but lost 12.9-19.7% warm. Header copy and frame
+    /// allocation together cost about 17 ms at 884f0680. Revisit refill
+    /// concurrency when leased extents also eliminate the body copy.
     fn fill_with<P>(&mut self, pread: &mut P) -> io::Result<usize>
     where
         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,

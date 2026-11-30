@@ -550,6 +550,9 @@ impl Judged {
 /// merged in object order: the merged listing's groups and pbfhogg's
 /// records. An identity the listing lacks is byte-identical on both sides,
 /// so a pbfhogg record for it is a mismatch.
+// The cold Denmark daily listing walk on bygg at 6ad04cc0 took about
+// 12 ms. Keep the detailed renderer checks unless a larger listing
+// makes their cost material.
 fn judge_listing(
     osmium_listing: &Path,
     pbfhogg_listing: &Path,

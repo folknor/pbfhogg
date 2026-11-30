@@ -598,6 +598,9 @@ fn check_index_inner(
 ) -> Result<IndexReport> {
     let path = input.path();
     let mut frames = Frames::of_file_input(
+        // Germany index trials on bygg favored the default refill over
+        // wider transfers and warm read concurrency. The remaining cost
+        // worth targeting here is the body copy (see the direct reader).
         FileReader::open_in(input, opts.direct_io, &host.invocation)?,
         path,
         host,

@@ -332,6 +332,8 @@ fn by_object(
 }
 
 /// Build the model of `concatenated` (the case's inputs as one listing).
+// The independent verifier owns these listing sorts and survivor seeks.
+// Price changes here separately from the command and the XML scan.
 fn model(concatenated: &Path, dir: &Path) -> Result<Model, Error> {
     let (mut sorted, changes, deletes_with_body) = by_object(concatenated, dir)?;
     let mut records = ListingFile::open(concatenated)?;

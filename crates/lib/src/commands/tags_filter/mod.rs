@@ -1140,6 +1140,9 @@ fn tags_filter_two_pass(
     };
     // With tags stripped from dependencies, only a direct node match can
     // require dense tags. Pass 1 already counted every direct match.
+    // With no direct match the dense search can stop on its first
+    // retained dependent. Retained coordinate and metadata checks
+    // still run before re-encoding.
     let may_keep_dense_tags = !remove_tags || matched_records[0] != 0;
 
     // pread-from-workers: parallel decode + filter, written in schedule order.
@@ -1509,7 +1512,8 @@ fn publish_way_refs(set: &IdSet, reservation: Option<i64>, refs: &mut Vec<i64>) 
 }
 
 /// Scan all way blobs and add the node refs of the closure's member ways
-/// (direct matches collected theirs in pass 1).
+/// (direct matches collected theirs in pass 1). Keep this full validation
+/// path local. The getid dependency scans consume a narrower projection.
 ///
 /// `schedule` comes from [`kind_schedule`], which widens it to every OsmData
 /// blob under `--distrust-metadata`.

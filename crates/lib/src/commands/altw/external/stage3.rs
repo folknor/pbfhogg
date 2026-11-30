@@ -509,6 +509,10 @@ struct PayloadWriter<'a> {
     encode_scratch: Vec<u8>,
 }
 
+// A packed per-way handoff would add 279 MB on Germany at 499b7f53
+// on bygg, against a 3% ceiling for removing the entire rebuild. Keep
+// the interleaved encoding for fallback and straddlers. Whole blobs
+// with memory admission already bypass this scratch.
 impl PayloadWriter<'_> {
     fn write_blob(
         &mut self,

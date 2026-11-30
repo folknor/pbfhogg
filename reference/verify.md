@@ -329,7 +329,9 @@ For a Brokkr peer launcher, the verifier also copies its
 `NAME.brokkr-plan` companion to `pbfhogg.brokkr-plan` beside the private
 launcher. The launcher finds the copied plan through `/proc/self/exe`.
 The plan preserves Brokkr's launch environment and points to the CLI
-artifact Brokkr snapshotted for the invocation.
+artifact Brokkr snapshotted for the invocation. Commit `11b5052d` added
+companion staging, replacing the historical manual `--pbfhogg` workaround
+for a copied launcher with a missing plan.
 
 Each pbfhogg launch writing an output gets a private `--staging-dir`; a
 launch whose invocation shape writes run scratch gets a private `--tmp-dir`.

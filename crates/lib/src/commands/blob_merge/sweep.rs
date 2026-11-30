@@ -582,6 +582,11 @@ impl<'s> Output<'s> {
                     if self.coords == crate::owned::WayCoords::Drop
                         && let Some(refs) = w.canonical_refs_data()
                     {
+                        // The earlier serial Denmark sweep spent 175 ms
+                        // interning strings on bygg at 29ff24a1. A local
+                        // SID map would have saved at most 2.1% before its
+                        // own lookups. Reprice broader field translation
+                        // on the current range merge if it pays elsewhere.
                         self.bb.add_way_partial_with_packed_refs(
                             w.id(),
                             w.tags(),

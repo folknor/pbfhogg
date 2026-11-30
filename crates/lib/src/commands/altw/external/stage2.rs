@@ -385,7 +385,9 @@ pub(super) struct SlotBucket {
 ///
 /// Keeping node encoding on these capped join workers slowed both default
 /// planet pairs. An independent encoder would need its own admission and
-/// evidence that work on nodes bounds stage 4. See
+/// evidence that work on nodes bounds stage 4. Europe and planet each
+/// used 256 scans for 256 populated request buckets, with no excess read
+/// bytes. Keep one scan per populated bucket. See
 /// reference/performance/add-locations-to-ways.md.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage2_node_join(

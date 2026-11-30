@@ -142,17 +142,47 @@ Reported by: framing, pipeline, indexdata, apply-core, copy, altw-sparse.
 
 Mechanism: `PreadSource::refill` reads probe windows that can contain payload,
 but `HeaderWalker::next_header` exposes metadata only and `pread_data` reads the
-payload again into another buffer. The materialized `schedule_walk` finishes
-the whole walk and collects a `Vec<ScheduledBlob>` before workers start, and
-`WillneedPrefetch` walks that vector again; workers then issue one positional
-read per entry and block on it inside `run_unordered_per_blob`.
-Coalescing prefetch advice leaves separate payload reads. The cold first
-walk showed the dense opportunity: indexed Germany time-snapshot
-on bygg at `655663ea` spent 1.257 s of 7.237 s on discovery when cold,
-and 26 ms when warm. Geocode already derives all kind schedules from
-one header walk.
-[Snapshot schedule](../reference/performance/time-filter.md#snapshot-schedule-with-warm-and-cold-headers-bygg-2026-11-29-655663ea),
-[Geocode schedules](../reference/performance/geocode.md#earlier-planet-build-baseline-bygg-working-tree-on-63e4e397).
+payload again into another buffer. The completed `schedule_walk` and
+`split_walk` finish the whole walk before workers start. A cold Germany walk
+costs about 1.25 s on bygg, 30 ms warm.
+[Snapshot schedule](../reference/performance/time-filter.md#snapshot-schedule-with-warm-and-cold-headers-bygg-2026-11-29-655663ea).
+
+Streamed at 2026-11-30 (`with_schedule_stream` in `scan/classify.rs`, which
+takes kind and tag blob filters, and `stream_node_phase` for kind-phased
+passes): time-filter snapshot, `cat --clean` with or without `--type`, PBF
+ID lists, `inspect tags` with any filter, `inspect --nodes` on either input,
+forced raw repack, and indexed repack's node phase. Each port gained 7-34%
+cold on Germany except relation-only selections, whose blobs end the file
+(neutral). Measurements are in `reference/performance/` per command.
+
+Remaining completed-walk routes, surveyed and sparred (codex session
+`01a22bc9`) but not ported, with what could start before the walk ends:
+
+- degrade without `--drop-ids`: the same node-phase overlap as indexed
+  repack through `stream_node_phase`, once its ordered phase takes an entry
+  stream. Drop selection needs the whole schedule before the writer opens,
+  but its per-blob candidates could be computed during discovery.
+- geocode build: indexed relation Pass 1 can start as relation descriptors
+  arrive; `max_node_id` first matters in Pass 1.5.
+- tags-filter two-pass, sparse ALTW pass 0, `check --refs`: the claimed
+  maxima only size the atomic fast paths, and spill paths already accept
+  uncovered IDs, so collection could run during discovery into growable
+  sets. Reference checks still need complete node membership before
+  judging ways. The allocation change needs its own measurement.
+- renumber: `base_new_id` is a per-kind prefix sum of claimed counts, known
+  per blob as claims arrive; the whole-kind ID-range precheck must keep its
+  precedence over earlier payload errors.
+- `check --ids` and the bare check pair: per-blob judgements can start
+  with provisional outcomes; `stop_on_finding` and the front probe's finding
+  need separate arbitration.
+- external ALTW: stage 1 needs the whole-file order verdict and the
+  `KeyPlan` layout; only the optional relation-member scan could start
+  early.
+- smart extract's unsorted pass 2 has its dependency IDs before it builds
+  the fallback way schedule.
+
+Streamed routes issue no payload `WILLNEED`; measured neutral on the one
+selection where it could matter (relation tag counts).
 
 Redesign (indexdata): one executing catalog per command (ordinal, offsets,
 lengths, complete index claim, optional compact tag metadata, observed facts
@@ -181,63 +211,10 @@ windows behind slow consumers.
 Kind: high-conviction architecture (dense scans); conditional for sparse; lower
 conviction for the persisted directory on one-off runs.
 
-At `29ff24a1` on bygg, indexed Germany time-snapshot rediscovered the
-cold bound (`9d8c455e`, 1.268 s of 6.314 s) and the small warm sum
-(`bce0be27`, 33 ms of 5.131 s). Each cell scheduled 62,461 blobs in one
-walk. Work after discovery inside the snapshot span took 4.495 s for
-both. [Current measurements](../reference/performance/time-filter.md#discovery-split-at-29ff24a1-bygg-2026-11-29).
-
-Snapshot `time-filter` now streams bounded batches of descriptors from
-the framing walk into the ordered projection pool. On indexed Germany
-on bygg against `5592cd50`, it saved 18.0% and 17.3% wall in two cold
-pairs. The warm control had nearly the same snapshot span. The complete
-walk still decides framing refusals, including a late partial index,
-before staged output can be published. [Matched cells](../reference/performance/time-filter.md#streaming-snapshot-schedule-bygg-2026-11-29-against-5592cd50).
-
-All-kind `cat --clean` uses the same producer with its partial-index
-exemption and 64-result window. Indexed Germany on bygg against
-`99b31fdb` saved 9.4% and 10.1% wall in two cold pairs.
-[Matched cells](../reference/performance/cat.md#streaming-all-kind-cleanup-bygg-2026-11-29-against-99b31fdb).
-
-Forced unindexed `inspect --nodes` streams into the existing unordered
-accumulate pool. Raw Germany on bygg against `4f23e216` saved 33.8% and
-33.2% wall in two cold pairs. A late partial-index refusal still takes
-precedence over worker errors.
-[Matched cells](../reference/performance/inspect.md#streaming-forced-node-statistics-bygg-2026-11-29-against-4f23e216).
-
-The PBF ID-list reader streams into the existing unordered per-blob
-pool. On bygg against `60a723ad`, indexed Germany as `--id-osm-file`
-with indexed Denmark as the target saved 14.7% and 13.8% cold wall. The
-serial ID-set merge and the pool's completion-order refusals are kept.
-[Matched cells](../reference/performance/getid.md#streaming-a-pbf-id-list-bygg-2026-11-29-against-60a723ad).
-
-Unfiltered `inspect tags` streams into the unordered accumulate pool.
-Indexed Germany on bygg against `60b8230c` saved 34.3% and 33.8% cold
-wall. Kind and tag blob filters keep their completed schedule and skip
-diagnostics.
-[Matched cells](../reference/performance/inspect.md#streaming-unfiltered-tag-counts-bygg-2026-11-29-against-60b8230c).
-
-Forced raw repack streams into the ordered planner, keeping its result
-window and per-kind spool. On bygg against `e241a1dd`, raw Germany saved
-10.8% and 10.3% cold wall. The completed per-kind schedules still serve
-indexed input.
-[Matched cells](../reference/performance/repack-degrade.md#streaming-forced-raw-repack-bygg-2026-11-29-against-e241a1dd).
-
-Repeated payload reads remain open. Retain completed walks where global
-sizing needs them. A
-persistent exact-file directory still needs a repeated cold workload that
-can pay for it. See the
+Repeated payload reads remain open; leased probe-resident payloads belong
+to PERF-001. A persistent exact-file directory still needs a repeated cold
+workload that can pay for it. See the
 [technical implementation specification](../reference/technical-implementation-spec.md).
-
-Commit `60315294` removed indexed diff startup refill before its first unit. The six descriptor-streaming ports above address cold discovery independently.
-
-Maintainer recommendation (2026-11-30): continue the streamed schedule.
-Survey the remaining full-scan commands cold, reading the walk span before
-the first worker starts, and port each where work can begin before global
-facts are known. Check external ALTW in that survey. The six ports gained
-10-34% cold, the best return per effort given cold production use. The
-persisted exact-file directory still waits for a repeated cold workload.
-Leased probe-resident payloads belong to PERF-001.
 
 ## PERF-006 - Reuse checked framing and fuse remaining consumer-specific replay
 

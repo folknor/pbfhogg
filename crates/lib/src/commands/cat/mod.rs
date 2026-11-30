@@ -1331,19 +1331,9 @@ fn run_filtered_pass(
     mut repair: Option<&mut repair::RepairTally>,
     host: &crate::host::Entered<'_>,
 ) -> Result<(u64, u64)> {
-    // Cat accepts partial indexdata on both routes. A blob without a claim
-    // is decoded even with a kind filter, so it can be written under fresh
-    // indexdata. Keep the existing pruned schedule for a type selection.
-    let schedule = kind_filter
-        .map(|filter| {
-            classify::build_classify_schedule_blob_filtered_accepting_partial(
-                file,
-                None,
-                Some(filter),
-                host,
-            )
-        })
-        .transpose()?;
+    // Cat accepts partial indexdata. A blob without a claim is decoded even
+    // with a kind filter, so it can be written under fresh indexdata. The
+    // workers start on the first selected blob the header walk finds.
     host.invocation.marker("CAT_FILTERED_START");
     let mut blobs_decoded: u64 = 0;
     let mut total_elements: u64 = 0;
@@ -1400,28 +1390,20 @@ fn run_filtered_pass(
         }
         Ok(())
     };
-    let pass = match schedule {
-        Some((schedule, input, _)) => classify::parallel_project_phase_ordered(
-            &input,
-            &schedule,
-            None,
-            window,
-            worker_init,
-            work,
-            |_position, result| write_blob(result),
-            host,
-        ),
-        None => classify::stream_project_phase_ordered(
-            file.into(),
-            StreamIndex::AcceptPartial,
-            None,
-            window,
-            worker_init,
-            work,
-            |_, _, result| write_blob(result),
-            host,
-        ),
-    };
+    let pass = classify::stream_project_phase_ordered(
+        file.into(),
+        classify::StreamFilter {
+            kind: None,
+            blob: kind_filter,
+        },
+        StreamIndex::AcceptPartial,
+        None,
+        window,
+        worker_init,
+        work,
+        |_, _, result| write_blob(result),
+        host,
+    );
     phase.close(&host.invocation);
     host.invocation.marker("CAT_FILTERED_END");
     pass?;

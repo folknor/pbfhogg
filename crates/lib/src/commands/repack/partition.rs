@@ -9,8 +9,8 @@ use rayon::prelude::*;
 
 use crate::read::input::{InputFile, InputSource};
 use crate::scan::classify::{
-    KindClaims, ScheduledBlob, StreamIndex, parallel_project_phase_ordered,
-    stream_project_phase_ordered,
+    KindClaims, ScheduledBlob, StreamFilter, StreamIndex, parallel_project_phase_ordered,
+    run_stream_ordered, stream_project_phase_ordered,
 };
 use crate::tunables::{
     DECOMPRESS_POOL_MAX_RETAINED_CAPACITY, REPACK_DECODE_WINDOW, REPACK_GROW_BATCH_BLOCKS,
@@ -177,11 +177,32 @@ impl<'p, 'a, 'h, 'w> Planner<'p, 'a, 'h, 'w> {
         )
     }
 
+    /// [`Self::scan`] over entries that arrive while the header walk is
+    /// still running: the node phase of an indexed input.
+    pub fn scan_entries(
+        &mut self,
+        file: &InputFile,
+        entries: &mut dyn Iterator<Item = ScheduledBlob>,
+    ) -> Result<()> {
+        let config = self.config;
+        run_stream_ordered(
+            file,
+            entries,
+            None,
+            Some(REPACK_DECODE_WINDOW),
+            || config.worker(),
+            |buffer, worker| encode::decode(buffer.block()?, worker, config),
+            |_, entry, decoded| self.ingest(*entry, decoded),
+            config.host,
+        )
+    }
+
     pub fn scan_streamed(&mut self, input: InputSource<'_>) -> Result<usize> {
         let config = self.config;
         let mut blobs = 0;
         stream_project_phase_ordered(
             input,
+            StreamFilter::ALL,
             StreamIndex::RefusePartial(KindClaims::Refuse),
             None,
             Some(REPACK_DECODE_WINDOW),

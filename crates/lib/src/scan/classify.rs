@@ -505,7 +505,6 @@ pub(crate) fn build_classify_schedule_with_claims<'a>(
         input,
         kind_filter,
         None,
-        false,
         KindClaims::Refuse,
         Some(&mut indexes),
         host,
@@ -554,31 +553,7 @@ pub(crate) fn build_classify_schedule_blob_filtered<'a>(
     claims: KindClaims,
     host: &crate::host::Entered<'_>,
 ) -> Result<(Vec<ScheduledBlob>, InputFile, u64)> {
-    schedule_walk(input, kind_filter, blob_filter, false, claims, None, host)
-}
-
-/// [`build_classify_schedule_blob_filtered`] exempt from the partial-index
-/// refusal. Only for `cat --clean`: `cat` is the remedy for a partially
-/// indexed file, and its clean pass decodes every scheduled blob and keeps
-/// elements by their actual kind. For the same reason its entries carry no
-/// kind claim ([`KindClaims::Unchecked`]): the clean pass rewrites every
-/// element under fresh indexdata, so a false claim decides nothing it writes.
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn build_classify_schedule_blob_filtered_accepting_partial<'a>(
-    input: impl Into<InputSource<'a>>,
-    kind_filter: Option<crate::ElementKind>,
-    blob_filter: Option<&crate::blob_meta::BlobFilter>,
-    host: &crate::host::Entered<'_>,
-) -> Result<(Vec<ScheduledBlob>, InputFile, u64)> {
-    schedule_walk(
-        input,
-        kind_filter,
-        blob_filter,
-        true,
-        KindClaims::Unchecked,
-        None,
-        host,
-    )
+    schedule_walk(input, kind_filter, blob_filter, claims, None, host)
 }
 
 /// The one schedule walk. `indexes`, when given, receives each scheduled
@@ -587,12 +562,11 @@ fn schedule_walk<'a>(
     input: impl Into<InputSource<'a>>,
     kind_filter: Option<crate::ElementKind>,
     blob_filter: Option<&crate::blob_meta::BlobFilter>,
-    accept_partial: bool,
     claims: KindClaims,
     mut indexes: Option<&mut Vec<Option<crate::blob_meta::BlobIndex>>>,
     host: &crate::host::Entered<'_>,
 ) -> Result<(Vec<ScheduledBlob>, InputFile, u64)> {
-    let walker = open_schedule_walker(input.into(), accept_partial, host)?;
+    let walker = open_schedule_walker(input.into(), false, host)?;
     let mut schedule = Vec::new();
     let (file, skipped) = visit_schedule(
         walker,
@@ -959,9 +933,10 @@ pub(crate) fn stream_project_phase_unordered<S: Send, R: Send>(
 ) -> Result<()> {
     with_schedule_stream(
         source,
-        None,
+        StreamFilter::ALL,
         StreamIndex::RefusePartial(KindClaims::Refuse),
         host,
+        publish_all,
         |input, rx| {
             let Ok(first) = rx.recv() else {
                 return Ok(());
@@ -985,7 +960,8 @@ pub(crate) fn stream_project_phase_unordered<S: Send, R: Send>(
                 &host.invocation.metrics().unordered,
             )
         },
-    )
+    )?
+    .work
 }
 
 crate::counters::counter_set! {
@@ -1654,14 +1630,16 @@ pub(crate) enum StreamIndex {
     AcceptPartial,
 }
 
-/// Project every data blob as the header walk discovers it. For a dense pass
-/// that needs neither the final schedule size nor another view of its entries.
-/// `merge` must stage its effects until this returns successfully: the full
-/// walk still takes precedence over payload and merge refusals, which are
-/// themselves delivered in source order.
+/// Project every selected data blob as the header walk discovers it. For a
+/// pass that needs neither the final schedule size nor another view of its
+/// entries. `merge` must stage its effects until this returns successfully:
+/// the full walk still takes precedence over payload and merge refusals,
+/// which are themselves delivered in source order. Returns how many blobs
+/// the walk skipped by tag index.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_project_phase_ordered<S, R: Send>(
     source: InputSource<'_>,
+    filter: StreamFilter<'_>,
     index: StreamIndex,
     threads: Option<usize>,
     window: Option<std::num::NonZeroUsize>,
@@ -1669,45 +1647,111 @@ pub(crate) fn stream_project_phase_ordered<S, R: Send>(
     project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Sync,
     merge: impl FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>,
     host: &crate::host::Entered<'_>,
-) -> Result<()> {
-    with_schedule_stream(source, None, index, host, |input, rx| {
-        let workers = resolve_thread_count(threads, &*host.resources);
-        let mut entries = rx.into_iter().flatten();
-        let mut consumer = ScheduleConsumer { input, merge };
-        crate::ordered_pool::run_ordered_streams_from(
-            &mut || Ok(entries.next()),
-            workers,
-            crate::ordered_pool::StreamConfig {
-                window: window.unwrap_or_else(|| crate::ordered_pool::default_window(workers)),
-                depth: 1,
-                start_workers_after_first: true,
-                cancel: &host.invocation,
-            },
-            |_| project_local(worker_init(), &host.invocation),
-            |local, _, entry, _| {
-                project_entry(input, &entry, local, &project, &host.invocation)
-                    .map(|result| (entry, result))
-            },
-            &mut consumer,
+) -> Result<u64> {
+    let streamed = with_schedule_stream(source, filter, index, host, publish_all, |input, rx| {
+        run_stream_ordered(
+            input,
+            &mut rx.into_iter().flatten(),
+            threads,
+            window,
+            worker_init,
+            project,
+            merge,
+            host,
         )
-    })
+    })?;
+    streamed.work?;
+    Ok(streamed.tag_skipped)
+}
+
+/// The ordered pool over a stream of entries, merging each result in the
+/// stream's order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_stream_ordered<S, R: Send>(
+    input: &InputFile,
+    entries: &mut dyn Iterator<Item = ScheduledBlob>,
+    threads: Option<usize>,
+    window: Option<std::num::NonZeroUsize>,
+    worker_init: impl Fn() -> S + Sync,
+    project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Sync,
+    merge: impl FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>,
+    host: &crate::host::Entered<'_>,
+) -> Result<()> {
+    let workers = resolve_thread_count(threads, &*host.resources);
+    let mut consumer = ScheduleConsumer { input, merge };
+    crate::ordered_pool::run_ordered_streams_from(
+        &mut || Ok(entries.next()),
+        workers,
+        crate::ordered_pool::StreamConfig {
+            window: window.unwrap_or_else(|| crate::ordered_pool::default_window(workers)),
+            depth: 1,
+            start_workers_after_first: true,
+            cancel: &host.invocation,
+        },
+        |_| project_local(worker_init(), &host.invocation),
+        |local, _, entry, _| {
+            project_entry(input, &entry, local, &project, &host.invocation)
+                .map(|result| (entry, result))
+        },
+        &mut consumer,
+    )
+}
+
+/// Which data blobs a streamed schedule delivers: the same kind and blob
+/// filters, applied by the same rule, as the completed walks'.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StreamFilter<'f> {
+    pub(crate) kind: Option<crate::ElementKind>,
+    pub(crate) blob: Option<&'f crate::blob_meta::BlobFilter>,
+}
+
+impl StreamFilter<'_> {
+    pub(crate) const ALL: Self = Self {
+        kind: None,
+        blob: None,
+    };
+
+    pub(crate) fn kind(kind: Option<crate::ElementKind>) -> Self {
+        Self { kind, blob: None }
+    }
+}
+
+/// A streamed pass whose framing walk completed cleanly: the pool's own
+/// verdict, still to be applied, and how many blobs the walk skipped by tag
+/// index. A failed walk never produces one: its refusal is the pass's.
+pub(crate) struct Streamed<T> {
+    pub(crate) work: Result<T>,
+    pub(crate) tag_skipped: u64,
 }
 
 /// Own the framing producer and arbitrate its verdict against the pool's.
 /// `consume` drops its receiver before returning, so an early worker error
 /// releases the producer to finish checking framing.
-fn with_schedule_stream(
+///
+/// `route` sees every selected entry in file order, with its indexdata
+/// claim, before it is published, and says whether to publish it; a caller
+/// that keeps a view of the whole schedule (a later phase's entries) records
+/// it there, and reads it back once this returns.
+fn with_schedule_stream<T>(
     source: InputSource<'_>,
-    kind_filter: Option<crate::ElementKind>,
+    filter: StreamFilter<'_>,
     index: StreamIndex,
     host: &crate::host::Entered<'_>,
-    consume: impl FnOnce(&InputFile, std::sync::mpsc::Receiver<Vec<ScheduledBlob>>) -> Result<()>,
-) -> Result<()> {
+    mut route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>) -> bool + Send,
+    consume: impl FnOnce(&InputFile, std::sync::mpsc::Receiver<Vec<ScheduledBlob>>) -> Result<T>,
+) -> Result<Streamed<T>> {
     let (accept_partial, claims) = match index {
         StreamIndex::RefusePartial(claims) => (false, claims),
         StreamIndex::AcceptPartial => (true, KindClaims::Unchecked),
     };
-    let walker = open_schedule_walker(source, accept_partial, host)?.skipping_tagdata();
+    let mut walker = open_schedule_walker(source, accept_partial, host)?;
+    // Only a tag rule reads tagdata; without one the walk need not keep it.
+    if !filter
+        .blob
+        .is_some_and(crate::blob_meta::BlobFilter::has_tag_filter)
+    {
+        walker = walker.skipping_tagdata();
+    }
     let input = walker.input();
     crate::threads::scope(&host.invocation, |scope| {
         let (tx, rx) =
@@ -1716,13 +1760,13 @@ fn with_schedule_stream(
             .spawn(move || {
                 let mut batch = Vec::with_capacity(SCHEDULE_STREAM_BATCH_BLOBS);
                 let mut sending = true;
-                visit_schedule(
+                let (_, skipped) = visit_schedule(
                     walker,
-                    kind_filter,
-                    None,
+                    filter.kind,
+                    filter.blob,
                     claims,
-                    |entry, _| {
-                        if sending {
+                    |entry, index| {
+                        if route(&entry, index.as_ref()) && sending {
                             batch.push(entry);
                             if batch.len() == SCHEDULE_STREAM_BATCH_BLOBS {
                                 let full = std::mem::replace(
@@ -1738,7 +1782,7 @@ fn with_schedule_stream(
                 if !batch.is_empty() {
                     drop(tx.send(batch));
                 }
-                Ok(())
+                Ok(skipped)
             })
             .map_err(|e| Error::from(e).context("spawn schedule scanner"))?;
 
@@ -1748,15 +1792,99 @@ fn with_schedule_stream(
         // stops publishing but keeps validating framing, just as the full
         // schedule did before workers ran. A partial-index error can name a
         // blob earlier than the one where the walker detected the mixture.
-        let discovery: Result<()> = match producer.join() {
+        let discovery: Result<u64> = match producer.join() {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         };
         match discovery {
             Err(e) if !matches!(e.kind(), crate::ErrorKind::Cancelled) => Err(e),
-            discovery => work.and(discovery),
+            // A cancelled walk yields to the pool's own failure.
+            Err(cancelled) => Err(work.err().unwrap_or(cancelled)),
+            Ok(tag_skipped) => Ok(Streamed { work, tag_skipped }),
         }
     })
+}
+
+/// Publish every entry the walk selects.
+fn publish_all(_: &ScheduledBlob, _: Option<&crate::blob_meta::BlobIndex>) -> bool {
+    true
+}
+
+/// The schedule of a pass that runs kinds in phases, node then way then
+/// relation, of which the node phase ran on the stream while the walk
+/// discovered the rest. Built by [`stream_node_phase`].
+#[derive(Debug)]
+pub(crate) enum PhasedRest {
+    /// Every data blob carries indexdata. The node phase received every
+    /// node-claimed blob; these are the way and relation schedules, each in
+    /// file order, and the number of node blobs the phase received.
+    Indexed {
+        nodes: usize,
+        ways: Vec<ScheduledBlob>,
+        relations: Vec<ScheduledBlob>,
+    },
+    /// No data blob carries indexdata, so the node phase received nothing:
+    /// a phase cannot be chosen for a blob whose kind is unknown. Every
+    /// blob, in file order, for the caller's unindexed route.
+    Unindexed(Vec<ScheduledBlob>),
+}
+
+/// Run the node phase of a kind-phased pass on the header walk's stream: its
+/// entries are published as the walk finds them, while the way and relation
+/// entries are kept for the phases after it ([`PhasedRest`]). The walk
+/// refuses a partially indexed file, so the first data entry decides the
+/// route; a file whose first data blob is unindexed publishes nothing.
+///
+/// `node_phase` receives the node entries in file order and must stage its
+/// effects: a framing refusal from the full walk outranks its errors, as it
+/// does on every streamed route.
+pub(crate) fn stream_node_phase<T>(
+    source: InputSource<'_>,
+    claims: KindClaims,
+    host: &crate::host::Entered<'_>,
+    node_phase: impl FnOnce(&InputFile, &mut dyn Iterator<Item = ScheduledBlob>) -> Result<T>,
+) -> Result<(T, PhasedRest)> {
+    let mut nodes = 0_usize;
+    let mut ways = Vec::new();
+    let mut relations = Vec::new();
+    let mut unindexed = Vec::new();
+    let streamed = with_schedule_stream(
+        source,
+        StreamFilter::ALL,
+        StreamIndex::RefusePartial(claims),
+        host,
+        |entry, index| match index.map(|index| index.kind) {
+            Some(crate::ElementKind::Node) => {
+                nodes += 1;
+                true
+            }
+            Some(crate::ElementKind::Way) => {
+                ways.push(*entry);
+                false
+            }
+            Some(crate::ElementKind::Relation) => {
+                relations.push(*entry);
+                false
+            }
+            None => {
+                unindexed.push(*entry);
+                false
+            }
+        },
+        |input, rx| node_phase(input, &mut rx.into_iter().flatten()),
+    )?;
+    let done = streamed.work?;
+    // The walk refuses a mixture, so at most one of the two is non-empty.
+    let rest = if unindexed.is_empty() {
+        PhasedRest::Indexed {
+            nodes,
+            ways,
+            relations,
+        }
+    } else {
+        PhasedRest::Unindexed(unindexed)
+    };
+    Ok((done, rest))
 }
 
 struct ScheduleConsumer<'a, M> {
@@ -2090,20 +2218,24 @@ pub(crate) fn parallel_project_accumulate<S: Send>(
 /// Accumulate through a streaming header walk. A full framing refusal
 /// outranks worker errors, and after a clean walk the existing unordered
 /// worker failure rule applies. The accumulator stays private until success.
+/// The pool's verdict comes back inside [`Streamed`], beside the walk's tag
+/// skip count, so a caller can report a clean walk's skips whatever the
+/// workers did.
 pub(crate) fn stream_project_accumulate<S: Send>(
     source: InputSource<'_>,
-    kind_filter: Option<crate::ElementKind>,
+    filter: StreamFilter<'_>,
     threads: Option<usize>,
     worker_init: impl Fn() -> S + Send + Sync,
     project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<()> + Send + Sync,
     merge: impl FnMut(S),
     host: &crate::host::Entered<'_>,
-) -> Result<()> {
+) -> Result<Streamed<()>> {
     with_schedule_stream(
         source,
-        kind_filter,
+        filter,
         StreamIndex::RefusePartial(KindClaims::Refuse),
         host,
+        publish_all,
         |input, rx| {
             let Ok(first) = rx.recv() else {
                 return Ok(());
@@ -2325,6 +2457,7 @@ mod tests {
         let mut merged = false;
         let err = super::stream_project_phase_ordered(
             path.as_path().into(),
+            super::StreamFilter::ALL,
             super::StreamIndex::RefusePartial(UNCHECKED),
             Some(1),
             None,

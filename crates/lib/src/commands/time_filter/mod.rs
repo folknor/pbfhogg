@@ -38,7 +38,7 @@ use crate::commands::split::Limits;
 use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, ValidatedBlock};
 use crate::read::input::{InputSource, PinnedInput};
-use crate::scan::classify::{KindClaims, StreamIndex, stream_project_phase_ordered};
+use crate::scan::classify::{KindClaims, StreamFilter, StreamIndex, stream_project_phase_ordered};
 use crate::write::WriteOptions;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind, ElementReader, PrimitiveBlock};
@@ -877,6 +877,7 @@ fn time_filter_snapshot(
     // Workers judge the decoded elements by their actual kind.
     stream_project_phase_ordered(
         input.into(),
+        StreamFilter::ALL,
         StreamIndex::RefusePartial(KindClaims::Unchecked),
         None,
         None,

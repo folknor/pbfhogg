@@ -682,6 +682,19 @@
   (27.8%) and total scratch writes fell by 9.5% against `68ebf4d8`.
   [Measurements](reference/performance/add-locations-to-ways.md#compact-external-request-frames-bygg-2026-11-30-against-68ebf4d8).
 
+- **Indexed `repack`, indexed `inspect --nodes`, `inspect tags` with
+  `--type` or a tag filter, and `cat --clean --type` also overlap cold
+  header discovery with payload work.** On cold indexed Germany on bygg
+  against `79284838`: node statistics took 25% less time, way tag counts
+  23% less, way-only cleanup 14% less, and repack 7% less (its node phase
+  now runs while the walk finds the ways and relations). Relation-only
+  selections, whose blobs end the file, are unchanged. A clean header walk
+  now reports `inspect tags`' "blobs skipped by tag index" note after the
+  count rather than before it.
+  [Repack](reference/performance/repack-degrade.md#streaming-the-indexed-node-phase-bygg-2026-11-30-against-79284838),
+  [inspect](reference/performance/inspect.md#streaming-kind-pruned-node-statistics-and-tag-counts-bygg-2026-11-30-against-79284838),
+  [cat](reference/performance/cat.md#streaming-type-selected-cleanup-bygg-2026-11-30-against-79284838).
+
 - **`time-filter`, all-kind `cat --clean`, forced `inspect --nodes`,
   unfiltered `inspect tags`, `--id-osm-file` and forced raw `repack`
   overlap cold header discovery with payload work.** On bygg, indexed

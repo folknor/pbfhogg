@@ -2,7 +2,7 @@ use crate::read::columnar::{decimicro, dense_decimicro_coords};
 use crate::read::input::InputSource;
 use crate::read::project_ids::Span;
 use crate::read::wire::WireInfo;
-use crate::scan::classify::{self, KindClaims};
+use crate::scan::classify;
 
 use crate::commands::require_indexdata;
 use crate::error::Result;
@@ -455,7 +455,7 @@ fn node_stats_inner(
     // them cannot have its indexdata probed in one file and its nodes read
     // from the other. Taken before either.
     let pin = input.pin(host)?;
-    let indexed = require_indexdata(
+    require_indexdata(
         &pin,
         direct_io,
         force,
@@ -490,32 +490,20 @@ fn node_stats_inner(
         global.lat_stats.merge(&worker.lat_stats);
         global.lon_stats.merge(&worker.lon_stats);
     };
-    let kind = Some(crate::ElementKind::Node);
-    if indexed {
-        let (schedule, input) =
-            classify::build_classify_schedule(&pin, kind, KindClaims::Refuse, host)?;
-        classify::parallel_project_accumulate(
-            &input,
-            &schedule,
-            thread_override,
-            init,
-            project,
-            merge,
-            host,
-        )?;
-    } else {
-        // A forced unindexed scan schedules every blob. Keep the node
-        // filter and the full walk's refusal of a later mixed index.
-        classify::stream_project_accumulate(
-            (&pin).into(),
-            kind,
-            thread_override,
-            init,
-            project,
-            merge,
-            host,
-        )?;
-    }
+    // Workers start on the first node blob the header walk finds. An
+    // indexed walk delivers the node-claimed blobs, a forced unindexed one
+    // every blob; either way the full walk's refusal of a later mixed index
+    // outranks the workers' errors.
+    classify::stream_project_accumulate(
+        (&pin).into(),
+        classify::StreamFilter::kind(Some(crate::ElementKind::Node)),
+        thread_override,
+        init,
+        project,
+        merge,
+        host,
+    )?
+    .work?;
 
     if global.node_count == 0 {
         global.min_lat = 0;

@@ -59,6 +59,29 @@ An independent `osmium merge` on the same inputs and the B output both
 decoded to the OPL SHA-256
 `0b3fa0c60fbdd4d3ef014d04c8e77576336bb38e8cefa526663cb86d7038b9ae`.
 
+## Streaming type-selected cleanup (bygg, 2026-11-30, against `79284838`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD copy-pbf --dataset germany --type way --clean yes
+brokkr bench --iterations 1 copy-pbf --dataset germany --type way --clean yes
+```
+
+A is HEAD at `79284838`, which built a completed schedule pruned by the
+type's blob filter. B applies the same filter in the streaming walk with
+the partial-index exemption kept. Before each cold cell
+`scripts/evict_page_cache.py` applied file-scoped `POSIX_FADV_DONTNEED` to
+indexed Germany.
+
+| Order | Arm | Wall | Run |
+|---|---|---:|---|
+| 1 | A | 4.309 s | `510c60ce` |
+| 2 | B | 3.693 s | `27f03e1e` |
+| 3 | A | 4.289 s | `797fc7f5` |
+| 4 | B | 3.702 s | `700edeb8` |
+
+Keep. Cold wall fell 14.3% and 13.7%. `--type` without `--clean` takes
+the passthrough scan and is not this route.
+
 ## Streaming all-kind cleanup (bygg, 2026-11-29, against `99b31fdb`)
 
 ```sh

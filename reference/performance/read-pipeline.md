@@ -284,12 +284,13 @@ the earlier probes failed to turn into a repeatable wall gain above
 3%. Restore the original pool and keep the measurement as the ruling
 for one-frame read-ahead on the caller.
 
-The streaming adopters are time-snapshot, all-kind cat clean, PBF ID-list
-reads, unfiltered inspect tags, forced raw inspect nodes and forced raw
-repack. Completed schedules still serve routes that need global sizing or
-blob filters. Streaming keeps late framing refusals ahead of worker errors
-where the completed walk had that precedence. Probe windows and positional
-body reads still use separate storage.
+The streaming adopters are time-snapshot, cat clean with or without a type
+selection, PBF ID-list reads, inspect tags with any blob filter, inspect
+nodes on either input, forced raw repack, and indexed repack's node phase.
+Completed schedules still serve routes that size from global facts or plan
+across kinds before work. Streaming keeps late framing refusals ahead of
+worker errors where the completed walk had that precedence. Probe windows
+and positional body reads still use separate storage.
 
 ### Streaming a dense projection schedule (bygg, 2026-11-29, against `5592cd50`)
 

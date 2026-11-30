@@ -1,5 +1,36 @@
 # Repack Degrade
 
+## Streaming the indexed node phase (bygg, 2026-11-30, against `79284838`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD reencode-pbf --dataset germany
+brokkr bench --iterations 1 reencode-pbf --dataset germany
+```
+
+A is HEAD at `79284838`, which finished the split header walk before the
+node phase. B runs the node phase on the walk's stream and the way and
+relation phases on the descriptors the walk kept. Before each cold cell
+`scripts/evict_page_cache.py` applied file-scoped `POSIX_FADV_DONTNEED` to
+the indexed Germany input. The warm pair followed the cold cells with no
+eviction. Walls are child walls.
+
+| Order | Cache | Arm | Wall | Run |
+|---|---|---|---:|---|
+| 1 | Cold | A | 7.861 s | `ad18e7e4` |
+| 2 | Cold | B | 7.340 s | `001fd726` |
+| 3 | Cold | A | 7.855 s | `ad421401` |
+| 4 | Cold | B | 7.329 s | `d6b79c29` |
+| 5 | Warm | A | 6.639 s | `ff84d824` |
+| 6 | Warm | B | 6.556 s | `145fea47` |
+
+Keep. Cold wall fell 6.6% and 6.7%; warm fell 1.2%. The way and relation
+phases are unchanged (3.05 s and 0.16 s in both arms of the first,
+mismatched pair `07094431`/`334053d2`, whose A ran header-warm and is not
+in the table). The gain is the node share of the cold walk now overlapped
+with node encoding. No io_uring arm: io_uring is disabled on bygg by its
+memlock limit, and the change does not touch output staging. The Denmark
+`repack` verifier passed against osmium.
+
 ## Cold discovery for unindexed repack (bygg, 2026-11-29, `99b31fdb`)
 
 `reencode-pbf --dataset germany --variant raw --force-repack yes`

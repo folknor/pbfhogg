@@ -1,5 +1,37 @@
 # Inspect
 
+## Streaming kind-pruned node statistics and tag counts (bygg, 2026-11-30, against `79284838`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD file-info --dataset germany --mode nodes
+brokkr bench --iterations 1 file-info --dataset germany --mode nodes
+brokkr bench --iterations 1 [--commit HEAD] file-info --dataset germany --mode tags --type way
+brokkr bench --iterations 1 [--commit HEAD] file-info --dataset germany --mode tags --type relation
+```
+
+A is HEAD at `79284838`, which built a completed kind-pruned schedule for
+indexed node statistics and for tag counts with a kind or tag blob filter.
+B streams the same selection from the header walk into the accumulate
+pool. Before each cold cell `scripts/evict_page_cache.py` applied
+file-scoped `POSIX_FADV_DONTNEED` to the indexed Germany input; the warm
+pair used `--warm-inputs yes`. Walls are child walls.
+
+| Workload | Cache | A | B | Change | Runs (A, B) |
+|---|---|---:|---:|---:|---|
+| nodes | Cold | 1.730 s | 1.293 s | -25.3% | `6cb2d3bd`, `1fcb077d` |
+| nodes | Cold | 1.727 s | 1.292 s | -25.2% | `493f1a57`, `31704588` |
+| nodes | Warm | 1.468 s | 0.660 s | -55.0% | `69803534`, `7f9f6cfe` |
+| tags, ways | Cold | 1.888 s | 1.459 s | -22.7% | `e78ab668`, `45998f22` |
+| tags, relations | Cold | 1.277 s | 1.275 s | -0.2% | `fc14fc89`, `445f9e03` |
+
+Keep. Node statistics start on the first node blob instead of after the
+whole walk. Way tag counts gain as much, since the way blobs sit before
+the relation tail the walk still has to cross. Relation counts can start
+only at the end of the file, so the walk is the same either way and the
+loss of the completed route's payload `WILLNEED` advice did not show. The
+warm node delta was not investigated further; it does not regress. The
+Denmark `inspect-tags` verifier passed for every kind and for ways alone.
+
 ## Streaming unfiltered tag counts (bygg, 2026-11-29, against `60b8230c`)
 
 ```sh

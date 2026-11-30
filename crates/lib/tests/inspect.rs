@@ -910,6 +910,86 @@ fn forced_node_stats_refuses_a_late_partial_index_after_workers_start() {
     assert_eq!(error.byte_offset(), Some(ByteOffset(first)));
 }
 
+/// Indexed `inspect --nodes` streams its node-claimed blobs to the pool too:
+/// an unindexed tail found after the workers failed on an early payload is
+/// still the refusal, located at the tail.
+#[test]
+fn indexed_node_stats_refuses_a_late_partial_index_after_workers_start() {
+    use pbfhogg::{ByteOffset, ErrorKind, Parallelism};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct AccumulateRan(AtomicBool);
+    impl pbfhogg::debug::InstrumentSink for AccumulateRan {
+        fn marker(&self, _: &str) {}
+
+        fn counter(&self, name: &str, _: i64) {
+            if name == "classify_unordered_dispatch_send_wait_ns" {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("late-unindexed.osm.pbf");
+    let mut block = BlockBuilder::new();
+    block.add_node(1, 0, 0, [], None);
+    let block = block.take().expect("build node block").expect("node block");
+
+    let mut writer = PbfWriter::new(Vec::new(), Compression::None);
+    writer
+        .write_header(&block_builder::HeaderBuilder::new().build().expect("header"))
+        .expect("write header");
+    // The tail lies beyond both bounded queues.
+    for _ in 0..2_048 {
+        writer
+            .write_primitive_block(block)
+            .expect("indexed node blob");
+    }
+    let bytes = writer.into_inner().expect("indexed fixture");
+    std::fs::write(&input, &bytes).expect("indexed fixture");
+    assert_eq!(node_stats_at(&input, 1).node_count, 2_048);
+
+    let broken = crate::common::adversarial::mutate_blob_payload(&bytes, 2, |payload| {
+        *payload = vec![0xff];
+    });
+    let run = |bytes: &[u8]| {
+        std::fs::write(&input, bytes).expect("write fixture");
+        let ran = Arc::new(AccumulateRan::default());
+        let host = pbfhogg::host::Host {
+            invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
+            ..crate::common::test_host()
+        };
+        let Err(error) = pbfhogg::inspect::node_stats::node_stats(
+            &input,
+            false,
+            false,
+            Parallelism::from_jobs(1),
+            &host,
+        ) else {
+            panic!("node stats accepted the malformed fixture");
+        };
+        assert!(ran.0.load(Ordering::Relaxed));
+        error
+    };
+    assert!(run(&broken).byte_offset().is_some());
+
+    let tail = broken.len() as u64;
+    let mut writer = PbfWriter::new(broken, Compression::None);
+    writer
+        .write_primitive_block_no_indexdata(block)
+        .expect("unindexed tail");
+    let error = run(&writer.into_inner().expect("mixed fixture"));
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::MissingIndexdata { partial: true, .. }
+    ));
+    assert_eq!(error.source_path(), Some(input.as_path()));
+    assert_eq!(error.blob_index(), Some(2_049));
+    assert_eq!(error.byte_offset(), Some(ByteOffset(tail)));
+}
+
 /// `inspect --nodes` schedules node blobs on the claim, so a way blob
 /// claiming nodes is decoded and refused (its ways were skipped by kind
 /// before: the lie is made visible, the node statistics are unchanged).

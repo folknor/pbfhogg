@@ -149,12 +149,12 @@ pub(crate) fn repack_to(
         host,
     )?;
 
-    // The first-blob hint selects the raw path. The full walk still checks
-    // index coverage and framing. If the early size lookup fails, take
-    // the full-walk path so a framing refusal still has priority.
-    let (scheduled, input_size) = if let Some(meta) =
-        (!indexed).then(|| input.metadata().ok()).flatten()
-    {
+    // Both routes stream the header walk into the first pass: the raw one
+    // into its single pass over every blob, the indexed one into its node
+    // phase. The first-blob hint selects the route; the full walk still
+    // checks index coverage and framing. If the early size lookup fails,
+    // take the completed walk so a framing refusal still has priority.
+    let (scheduled, input_size) = if let Ok(meta) = input.metadata() {
         (None, meta.len())
     } else {
         let scheduled =
@@ -173,6 +173,8 @@ pub(crate) fn repack_to(
     };
     let phases = if let Some((schedules, file, _)) = scheduled {
         run_schedules(schedules, &file, &config, &mut writer, output.path())?
+    } else if indexed {
+        run_streamed_phases(input.into(), &config, &mut writer, output.path())?
     } else {
         run_unindexed(&config, &mut writer, output.path(), |plan| {
             plan.scan_streamed(input.into())
@@ -222,6 +224,70 @@ fn run_schedules(
                 Ok(schedule.len())
             });
         }
+    }
+    Ok(phases)
+}
+
+/// The indexed route: the node phase runs on the header walk's stream, and
+/// the way and relation phases on the schedules the walk kept. Frames the
+/// node phase writes are staged, so a refusal from the rest of the walk
+/// publishes none of them. A file the hint called indexed whose walk found
+/// no indexdata takes the unindexed route, before any frame is written.
+fn run_streamed_phases(
+    input: InputSource<'_>,
+    config: &encode::Config<'_, '_>,
+    writer: &mut crate::writer::PbfWriter<crate::file_writer::FileWriter>,
+    staging_path: &std::path::Path,
+) -> Result<[PhaseStats; 3]> {
+    use crate::scan::classify::PhasedRest;
+    let invocation = &config.host.invocation;
+    let mut phases = [PhaseStats::default(); 3];
+    let mut output = spool::FrameOutput::new(writer, None, config.host);
+    let (node_start, node_end) = PHASE_MARKERS[0];
+    invocation.marker(node_start);
+    let mut plan = partition::Planner::new(config, &mut output);
+    let (file, rest) = crate::scan::classify::stream_node_phase(
+        input,
+        KindClaims::Refuse,
+        config.host,
+        |file, entries| {
+            plan.scan_entries(file, entries)?;
+            Ok(file.clone())
+        },
+    )?;
+    let (nodes, ways, relations) = match rest {
+        PhasedRest::Indexed {
+            nodes,
+            ways,
+            relations,
+        } => (nodes, ways, relations),
+        PhasedRest::Unindexed(schedule) => {
+            drop(plan);
+            invocation.marker(node_end);
+            drop(output);
+            return run_unindexed(config, writer, staging_path, |plan| {
+                plan.scan(&file, &schedule)?;
+                Ok(schedule.len())
+            });
+        }
+    };
+    emit_input_counters([nodes, ways.len(), relations.len()], invocation);
+    phases[0] = plan.finish()?[0];
+    invocation.marker(node_end);
+    emit_phase_counters(ElementKind::Node, &phases[0], invocation);
+    for ((kind, schedule), (start, end)) in KINDS
+        .into_iter()
+        .zip([Vec::new(), ways, relations])
+        .zip(PHASE_MARKERS)
+        .skip(1)
+    {
+        invocation.marker(start);
+        let mut plan = partition::Planner::new(config, &mut output);
+        plan.scan(&file, &schedule)?;
+        let index = usize::from(kind.ordinal());
+        phases[index] = plan.finish()?[index];
+        invocation.marker(end);
+        emit_phase_counters(kind, &phases[index], invocation);
     }
     Ok(phases)
 }

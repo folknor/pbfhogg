@@ -10,7 +10,7 @@ use super::tags_filter::masks::TagPredicates;
 use crate::ElementKind;
 use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
-use crate::scan::classify::{self, KindClaims};
+use crate::scan::classify;
 use crate::tag_expr::{Expression, parse_expressions};
 
 use super::Result;
@@ -322,30 +322,6 @@ fn count_blobs(
     thread_override: Option<usize>,
     host: &crate::host::Entered<'_>,
 ) -> Result<table::CountTable> {
-    // Blob filters use the completed schedule and its skip count. A dense
-    // pass can feed the same pool while the walk is still validating frames.
-    let schedule = match (plan.kind_filter, plan.blob_filter.as_ref()) {
-        (None, None) => None,
-        (kind, filter) => {
-            let (schedule, file, blobs_skipped_by_tag) =
-                classify::build_classify_schedule_blob_filtered(
-                    pin,
-                    kind,
-                    filter,
-                    KindClaims::Refuse,
-                    host,
-                )?;
-            if blobs_skipped_by_tag > 0 {
-                crate::host::diag!(
-                    host.diagnostics,
-                    Note,
-                    "tags_count.blobs_skipped_by_tag",
-                    "{blobs_skipped_by_tag} blobs skipped by tag index"
-                );
-            }
-            Some((schedule, file))
-        }
-    };
     let table = table::CountTable::new();
     // Distinct per worker, so the workers start their shard walks apart.
     let seeds = std::sync::atomic::AtomicUsize::new(0);
@@ -357,27 +333,32 @@ fn count_blobs(
     let tally_blob = |buffer: crate::read::block::BlockBuffer<'_>, tally: &mut tally::BlobTally| {
         tally.add_blob(buffer, plan.tf, selection, &table, &host.invocation)
     };
-    if let Some((schedule, file)) = schedule {
-        classify::parallel_project_accumulate(
-            &file,
-            &schedule,
-            thread_override,
-            init,
-            tally_blob,
-            drop,
-            host,
-        )?;
-    } else {
-        classify::stream_project_accumulate(
-            pin.into(),
-            None,
-            thread_override,
-            init,
-            tally_blob,
-            drop,
-            host,
-        )?;
+    // The pool counts each blob as the header walk selects it; kind and tag
+    // blob filters prune in the walk by the completed schedule's rule.
+    let streamed = classify::stream_project_accumulate(
+        pin.into(),
+        classify::StreamFilter {
+            kind: plan.kind_filter,
+            blob: plan.blob_filter.as_ref(),
+        },
+        thread_override,
+        init,
+        tally_blob,
+        drop,
+        host,
+    )?;
+    // A clean walk reports its skips whatever the workers did, as the
+    // completed schedule did before they ran.
+    let blobs_skipped_by_tag = streamed.tag_skipped;
+    if blobs_skipped_by_tag > 0 {
+        crate::host::diag!(
+            host.diagnostics,
+            Note,
+            "tags_count.blobs_skipped_by_tag",
+            "{blobs_skipped_by_tag} blobs skipped by tag index"
+        );
     }
+    streamed.work?;
 
     Ok(table)
 }

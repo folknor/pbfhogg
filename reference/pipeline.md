@@ -40,18 +40,23 @@ Single-threaded: `BlobReader` → decompress → `PrimitiveBlock` on the calling
 ### Unordered pread accumulation
 
 `inspect tags` uses pread workers to project each blob and merge its counts
-into a shared table with one mutex per row-hash shard. When no blob filter
-applies, the header walk streams descriptors to the accumulate pool.
-Runs with a kind or tag blob filter use a completed schedule and report any
-tag-index skips. The table stays private until framing and counting succeed.
+into a shared table with one mutex per row-hash shard. The header walk
+streams descriptors to the accumulate pool, pruning by kind and tag blob
+filter with the completed schedule's rule; the walk keeps tagdata only when
+a tag filter reads it. A clean walk reports its tag-index skips even when a
+worker failed. The table stays private until framing and counting succeed.
 
-Forced `inspect --nodes` on unindexed input feeds the same accumulate pool
-from the streaming header walk. The batched producer feeds the existing
-16-descriptor dispatch queue. Each worker accumulates coordinate statistics
-and returns one summary. The framing walk finishes even after a worker
-error, so a late partial index takes precedence and the report is returned
-only after both stages succeed. Indexed input uses a completed schedule
-pruned by kind.
+`inspect --nodes` feeds the same accumulate pool from the streaming header
+walk: node-claimed blobs on indexed input, every blob on forced unindexed
+input. The batched producer feeds the existing 16-descriptor dispatch
+queue. Each worker accumulates coordinate statistics and returns one
+summary. The framing walk finishes even after a worker error, so a late
+partial index takes precedence and the report is returned only after both
+stages succeed.
+
+The streamed routes issue no payload `WILLNEED` advice ahead of the
+workers; the completed-schedule routes do. The walker's own prefetch
+episodes run ahead of discovery on a cold dense file.
 
 ### Ordered pread pool
 
@@ -59,8 +64,8 @@ pruned by kind.
 `crates/lib/src/ordered_pool.rs`
 
 Materialized schedules use `ordered_pool::run_ordered`: classify's ordered phase
-(`parallel_classify_phase_ordered`: cat `--clean`, geocode pass 2, repack,
-degrade, getparents, tags-filter pass 2,
+(`parallel_classify_phase_ordered`: geocode pass 2, indexed repack's way and
+relation phases, degrade, getparents, tags-filter pass 2,
 multi-extract's region writer), renumber's rewrite stages, extract's
 `pread_execute`, multi-extract's node pass, and altw's sparse passthrough,
 external stage 1 pass A and external stage 4. Workers claim tasks from an
@@ -117,7 +122,8 @@ the same `ordered_pool_*_wait_ns` counters, and its workers' wait for a job
 to `ordered_pool_job_lock_wait_ns` and `ordered_pool_job_recv_wait_ns`. The
 read pipeline above keeps its own permit gate.
 
-Snapshot `time-filter`, all-kind `cat --clean` and forced raw `repack` use
+Snapshot `time-filter`, `cat --clean` (with or without `--type`, whose
+kind blob filter prunes in the walk) and forced raw `repack` use
 `stream_project_phase_ordered` and the ordered pool's
 `run_ordered_streams_from` entry point. After the leading header
 check, a scoped `HeaderWalker` publishes batches of 256 descriptors. Two
@@ -128,8 +134,16 @@ The initial precondition reader uses its own description of the same pin.
 Forced raw `repack` feeds its existing planner with a 64-blob result
 window and the same retained-source budget. It writes nodes to staged
 output and spools ways and relations for replay in kind order. The replay
-starts after discovery and the ordered pass succeed. Indexed repack keeps
-the completed per-kind schedules.
+starts after discovery and the ordered pass succeed.
+
+Indexed `repack` runs its node phase on the stream (`stream_node_phase`):
+the walk publishes node-claimed descriptors to the planner and keeps the
+way and relation descriptors, which run as completed phases once the walk
+and the node phase both succeed. Node frames go to staged output, so a late
+refusal publishes none. A file whose first data blob proves unindexed
+publishes nothing to the node phase and takes the unindexed route. If the
+input's size cannot be read before the walk, repack takes the completed
+walk instead, so a framing refusal still precedes that failure.
 
 The producer returns its framing outcome separately. On a consumer error,
 dropping the descriptor receiver releases the producer from queue waits so

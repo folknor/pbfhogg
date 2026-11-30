@@ -224,3 +224,15 @@ becomes ENVIRONMENT and `all` continues. Decide which wins; the contract
 reads as if the verifier error should, so `Tool` probably belongs in the
 pass-through arm beside `Interrupted` and `Unsettled`. Left for the user
 because it changes which outcomes stop a suite.
+
+## TOOL-066 - verify apply-changes --direct-io cannot run as invoked
+
+Reported by: lateral of the apply-changes selective node routing work
+(2026-11-30, commit `79284838`); observed when run, not investigated.
+
+`brokkr run --with pbfhogg pbfhogg-verify -- apply-changes --direct-io`
+exits 64: the pbfhogg binary the verifier is handed is built without the
+`linux-direct-io` feature, so the direct-I/O arm of the check never runs.
+Either the launcher builds the handed binary with the feature when the check
+asks for direct I/O, or the verifier refuses the flag up front as a verifier
+error naming the missing feature.

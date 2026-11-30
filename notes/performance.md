@@ -215,60 +215,41 @@ Maintainer recommendation (2026-11-30): decline; keep the documented
 compression gain from larger blocks is a codec lever the project does not
 pursue as a performance argument.
 
-## PERF-009 - Encode and compress cross an ordered boundary between them
+## PERF-009 - External ALTW stage 4 queues uncompressed blocks ahead of compression
 
-Reported by: pipeline, output, encoding, altw-sparse, sort, tags, apply-locations, apply-core.
+Open decision for the maintainer: a memory-for-time trade in external
+mode.
 
-Mechanism: a worker encodes, the uncompressed `OwnedBlock` goes through
-an ordered pool to a serial consumer, and the consumer reserves a writer
-window token and dispatch permit and spawns a `FramingJob`. The writer
-then reorders again. The remaining measured cases are external ALTW
-stage 4 and renumber's rewrite stage (`pool.rs`). ALTW decode-all also
-uses the split handoff.
+Stage 4 workers hand `OwnedBlock`s through the ordered pool to the
+consumer. The consumer passes each block to a writer framing job, which
+compresses it on the writer's pool. Uncompressed blocks therefore wait in
+the ordered window and in framing jobs.
 
-On bygg at `d9961909`, external Germany stage 4 had 4.48 s of writer
-permit wait and 102.48 MB in writer reorder slots. Test its overlap
-with stage 3 and router abort boundaries before moving compression.
-Renumber had 949 ms of permit wait, 1.23 s of backend handoff, and
-814 ms waiting for the stage 2d head. Preserve its cross-blob order
-and size-cut refusal order in a trial.
-[External ALTW measurements](../reference/performance/add-locations-to-ways.md#encode-to-writer-handoff-bygg-2026-11-29-d9961909).
-[Renumber measurements](../reference/performance/renumber.md#ordered-rewrite-and-writer-admission-bygg-2026-11-29-d9961909).
+Framing on the stage 4 workers was measured on bygg at `5d4e90ef`
+(reference/performance/add-locations-to-ways.md, "Stage 4 worker
+framing"). Germany wall was level and peak anonymous memory 0.1-0.4 GB
+lower. On planet, stage 3/4 peak anonymous memory fell from 8.10-8.30 GB
+to 6.37-6.44 GB (22%), and the stage 3/4 span grew 4.5-8% (about 2-3% of
+command wall). The writer's pool compresses while the workers wait on
+reads and stage 3; folded into the workers, compression waits behind
+them. The trial is `notes/stashed-perf-009-external-stage4-worker-framing.patch`.
 
-`take_owned` gives the builder allocation away (`lend_encoded` is the
-alternative). The stronger kernel already exists in `FramedBlocks`
-(repack worker output, apply-changes worker framing, extract, cat clean)
-and `frame_blob_pipelined`.
+Options:
+- Take the trade as it stands, for external mode's low-memory role.
+- Try the unmeasured shape: submit each completed stage 4 result to the
+  writer's executor for framing before ordered delivery. A byte budget
+  would cover uncompressed work from assembly through framing, with
+  credit reserved so the head task can always progress (a shared budget
+  later tasks can drain deadlocks the head). That keeps reads and
+  compression on independent pools, and the long reorder window would
+  then hold compressed frames.
+- Keep HEAD.
 
-Redesign: one task reads, decompresses, transforms, encodes and compresses and
-returns finished segments or ranges with statistics; multi-blob tasks stream
-pieces keyed by `(input task, piece ordinal)` with an end marker so zero-output
-and one-to-many transforms work; one coordinator advances the frontier and
-assigns offsets; ordering is restored once, when committing bytes. Keep
-asynchronous compression behind genuinely serial encoders.
-
-Payoff: fewer ownership transfers, less queued uncompressed data, no barrier
-before compression, builder buffers stay with workers. Compression is already
-parallel, so this is medium value per path (altw-sparse, sort) and strongest
-where ordered consumers mediate much encoded output.
-
-Risks: load imbalance at expensive levels; large expansions; deadlock if
-workers block holding resources others need; admission must bound bytes;
-moving blocking writer calls inside each encode closure is an incomplete
-rewrite.
-
-Kind: high-conviction (pipeline, output); medium-value (altw-sparse, sort).
-
-Commit `d7f0f6e2` added an unframed export sink on sparse ALTW. Commits `7476cd59` and `69cd67db` changed writer completion, so further framing trials need backend-specific attribution.
-
-Maintainer recommendation (2026-11-30): reprice both remaining cases at
-HEAD, since the `d9961909` figures predate the writer completion and
-staging changes, then port with the existing worker-framing pattern if they
-pay. For external ALTW stage 4 the likely payoff is lower retained memory,
-which suits external mode, and wall if permit wait is still critical; keep
-router abort, size-cut and writer refusal order. For renumber's way stage
-and the decode-all ALTW handoff, keep cross-blob order and size-cut refusal
-timing and watch the memory rise the node trial showed.
+Settled by the same trial, and not to be reopened without a change to
+the mechanism: renumber's rewrite stages and the ALTW decode-all fallback
+keep writer-side framing. Renumber planet was slower in every phase, and
+decode-all gained no wall and only 2.5% memory. Comments at
+`run_rewrite_stage` and `write_output_decode_all` record this.
 
 ## PERF-010 - Several independently sized CPU pools instead of one scheduler
 

@@ -198,6 +198,9 @@ struct S4Consumer<'a> {
     input: &'a Path,
     writer: &'a mut crate::writer::PbfWriter<crate::file_writer::FileWriter>,
     total_stats: Stats,
+    /// `s4_bytes_written`: uncompressed bytes of the decoded blocks handed
+    /// to the writer plus the passthrough frames' wire bytes. Not the
+    /// output size, which `s4_output_bytes` reports.
     bytes_written: u64,
     write_calls: u64,
     write_ns: u64,
@@ -567,6 +570,18 @@ pub(super) fn stage4_assembly(
     // in `wait_ready` are woken by stage 3, which observes the same token
     // per bucket and aborts the router. A worker panic (task body or local
     // init) aborts the router through the worker's own guard.
+    //
+    // The workers hand blocks to the writer, whose framing jobs compress
+    // them on its own pool. Framing on these workers instead was tried
+    // twice. April 2026 (b641095a, reverted) lost 30 s of planet stage 4.
+    // On bygg at 5d4e90ef it wrote identical bytes; Germany wall was level
+    // with 0.2-0.4 GB less peak anon, but planet's stage 3/4 span grew
+    // 4.5-8% (118.1/123.3 s against 127.5/128.9 s) for 1.8 GB (22%) less
+    // peak anon. The writer's pool compresses while workers wait on reads
+    // and stage 3; folded in, compression queues behind those waits. The
+    // memory-for-time trade is open with the maintainer; see
+    // reference/performance/add-locations-to-ways.md, "Stage 4 worker
+    // framing".
     let mut workers = vec![(); decode_threads];
     crate::ordered_pool::run_ordered(
         decode_at.decode_count(),
@@ -862,11 +877,12 @@ pub(super) fn stage4_assembly(
     } = consumer;
     let s4_result_recv_ns = s4_result_recv_ns.into_inner();
 
-    // Time the final writer flush. `write_raw_owned` and
-    // `write_primitive_block_owned` hand work to the writer thread
-    // (compression + file I/O); were the pool's result channel made deeper,
-    // backpressure would move from `ordered_pool_result_send_wait_ns` into
-    // the writer pipeline. Timing this flush helps attribute that time.
+    // Time the final writer flush. `write_primitive_block_owned` hands each
+    // block to a writer framing job for compression and `write_raw_owned`
+    // hands a frame to the writer thread for file I/O; were the pool's
+    // result channel made deeper, backpressure would move from
+    // `ordered_pool_result_send_wait_ns` into the writer pipeline. Timing
+    // this flush helps attribute that time.
     let t_flush = crate::counters::Stopwatch::start();
     // An abort that landed after the last handoff stops the run before the
     // flush finalizes an output the run will report as failed.

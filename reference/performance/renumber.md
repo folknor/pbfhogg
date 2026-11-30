@@ -214,6 +214,57 @@ slower. The two pairs did not establish a repeatable wall gain beyond 3%,
 so the serial scan was restored. The local decode saving is established.
 A whole-command comparison needs matched warm inputs and writer state.
 
+## Worker framing on every rewrite stage (bygg, 2026-11-30, `5d4e90ef`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD id-remap --dataset germany
+brokkr bench --iterations 1 id-remap --dataset germany
+brokkr bench --iterations 1 --commit HEAD id-remap --dataset planet
+brokkr bench --iterations 1 id-remap --dataset planet
+```
+
+A is `5d4e90ef`. B frames each block within the sure bound on the
+rewrite worker, in pass 1, stage 2d and R2d. The framing result travels
+with the item, and the consumer reports a framing failure only after
+cross-blob order admits the blob. Larger blocks cross whole and are cut
+on the consumer, as in A, because cutting on the worker would let every
+window task hold all of a fanned-out cut's pieces. Every cell wrote the
+same bytes (Germany 5,389,348,706).
+
+The HEAD reprice `5a0207b3` took 2.989 s. It spent 1.03 s in writer
+permit wait, 1.26 s in backend handoff and 824 ms with stage 2d waiting
+for the ordered head. Stage 2d ran at about 30 of 32 cores.
+
+Germany:
+
+| Order | Arm | Run | Wall | Peak anonymous |
+|---|---|---|---:|---:|
+| 1 | A | `5a0207b3` | 2.989 s | - |
+| 2 | B | `f2494f94` | 2.948 s | 2.44 GB |
+| 3 | A | `da195b81` | 2.972 s | 2.64 GB |
+| 4 | B | `836683a6` | 2.958 s | 2.44 GB |
+| 5 | A | `6aafb343` | 3.039 s | 2.62 GB |
+
+Planet, in the same suite as the external ALTW cells, after them
+(reference/performance/add-locations-to-ways.md):
+
+| Order | Arm | Run | Wall | Pass 1 | Stage 2d | R1 | R2d |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | A | `52427248` | 73.2 s | 38.4 s | 23.3 s | 3.3 s | 1.33 s |
+| 2 | B | `8ce66748` | 75.1 s | 43.6 s | 25.1 s | 2.6 s | 2.19 s |
+| 3 | A | `90246c69` | 77.7 s | 47.2 s | 25.3 s | 3.0 s | 1.36 s |
+| 4 | B | `d19e9ada` | 105.3 s | 60.8 s | 36.2 s | 5.0 s | 2.21 s |
+
+Germany favoured B by 1-3% on wall and 7% on peak memory. Planet did
+not: R2d took 0.85 s longer in both pairs, and pass 1 and stage 2d were
+longer in both. The stage 2d workers spent 166-288 summed seconds in
+pread, and the consumer waited on the ordered head for about the whole
+stage. With A, the writer's pool compresses while the workers wait on
+reads. With B, compression joins those waits on the workers. Renumber
+flushes the writer after R2d, so some of A's framing work runs past the
+R2d boundary. That moves time between phases without removing it. Not
+landed. The comment at `run_rewrite_stage` records it.
+
 ## Ordered rewrite and writer admission (bygg, 2026-11-29, `d9961909`)
 
 ```sh

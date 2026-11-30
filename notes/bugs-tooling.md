@@ -251,3 +251,17 @@ direct under the flag. Every recorded indexed diff cell is buffered, so a
 direct diff, the route still on one synchronous 256 KiB read at a time,
 cannot be measured through the registered bench. Add a `--direct-io
 yes|no` parameter forwarded to `pbfhogg diff`.
+
+## TOOL-068 - embed-locations offers an io_uring arm the command refuses
+
+Reported by: lateral of the stage 4 worker framing trial (2026-11-30,
+against `5d4e90ef`).
+
+`benches/altw/embed-locations.lua` declares `--io-uring yes|no` ("use
+io_uring output") and forwards it. `add-locations-to-ways` has no
+io_uring output: `crates/cli/src/io_reach.rs` gives it no uring reach,
+and the CLI refuses the flag with exit 64 ("unexpected argument
+'--io-uring'"; run `936c2b8f` at `84e0160a`). The param can never
+succeed, and a reader planning an io_uring arm for ALTW finds out only by
+running it. Drop the param, or keep it and have `validate()` refuse it
+with the reason, until the command gains an io_uring output.

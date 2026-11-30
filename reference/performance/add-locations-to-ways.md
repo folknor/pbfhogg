@@ -1145,6 +1145,91 @@ did not shorten the command. Keep writer-side framing for this route.
 Denmark `pbfhogg-verify add-locations-to-ways --mode sparse` passed
 with inline coordinates (`1795916900-175-8f03b7be080b321e`).
 
+### Stage 4 worker framing (bygg, 2026-11-30, `5d4e90ef`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset germany --index-type external
+brokkr bench --iterations 1 embed-locations --dataset germany --index-type external
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset planet --index-type external
+brokkr bench --iterations 1 embed-locations --dataset planet --index-type external
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset germany --variant raw --force-altw yes --index-type sparse
+brokkr bench --iterations 1 embed-locations --dataset germany --variant raw --force-altw yes --index-type sparse
+```
+
+A is `5d4e90ef`. B frames each fitted output block on the worker that
+built it, with the same index, tagdata and WayMembers fields the
+writer's framing job uses, and the consumer writes the finished frames
+in order. In external mode that is the stage 4 workers; in the
+decode-all fallback it is the fused transform on the read pipeline's
+decode pool. Every B cell wrote the same bytes as A. The kernel was
+`frame_owned_block_pipelined` taking a whole `OwnedBlock`, so its
+WayMembers payload is framed as the writer frames it.
+
+The HEAD reprice, `c8927270`, took 15.100 s (its first walk was cold).
+Stage 4 ran at 31-32 of 32 cores for its last four seconds. Writer
+permit wait was 4.40 s, writer reorder peaked at 102.14 MB, and
+compression took 145.67 worker-seconds.
+
+Germany, external:
+
+| Order | Arm | Run | Wall | Peak anonymous |
+|---|---|---|---:|---:|
+| 1 | B | `cc89c13d` | 13.911 s | 2.27 GB |
+| 2 | A | `e07cac34` | 13.854 s | 2.68 GB |
+| 3 | B | `a514d9d6` | 14.033 s | 2.41 GB |
+| 4 | A | `5dcb2cec` | 13.903 s | 2.50 GB |
+| 5 | B | `f3d6c7b3` | 14.011 s | 2.28 GB |
+
+B was within 1% on wall and held 0.1-0.4 GB less peak anonymous
+memory. Writer permit wait fell from 4.40 s to 2 ms, writer reorder from
+102 MB to one 2.7 MB frame, and writer compression from 146 to 119
+worker-seconds.
+
+Planet, external, one `brokkr fstrim` at the head of the suite:
+
+| Order | Arm | Run | Wall | Stage 1 | Stage 3/4 span | Peak anonymous in the span |
+|---|---|---|---:|---:|---:|---:|
+| 1 | A | `862b4abd` | 290.9 s | 24.9 s | 123.3 s | 8.10 GB |
+| 2 | B | `68c62011` | 278.2 s | 19.0 s | 128.9 s | 6.37 GB |
+| 3 | A | `3c97283b` | 295.4 s | 44.2 s | 118.1 s | 8.30 GB |
+| 4 | B | `67af8102` | 279.7 s | 22.2 s | 127.5 s | 6.44 GB |
+
+The command-wall difference comes from stage 1, which the change does
+not touch. The stage 3/4 span, which this change does touch, was 4.5% and
+8% longer under B, and peak anonymous memory over it was 1.8 GB (22%)
+lower. The A cells show parked sends and readiness waits
+(`WAIT_S4_SEND`, `WAIT_S4_ROUTER`): at planet the workers wait on reads and
+on stage 3, and the writer's pool compresses meanwhile. Under B each
+worker finishes compressing before it starts its next blob. Germany is
+CPU-saturated, which hides this. An April 2026 attempt at the same move
+(`b641095a`, reverted in `1050111f`) lost 30 s of a 255 s planet stage
+4 on plantasjen.
+
+Not landed: it costs more than noise on the stage it changes. The
+memory-for-time trade at planet is the maintainer's decision. A shape
+that might keep the overlap is to submit each completed stage 4 result
+to the writer's executor for framing before ordered delivery, under a
+byte budget on uncompressed work. Nothing has measured it.
+
+Germany decode-all fallback (`--force` on input without indexdata),
+pass 2 span:
+
+| Order | Arm | Run | Wall | Pass 2 | Pass 2 anonymous p50 |
+|---|---|---|---:|---:|---:|
+| 1 | B | `62237532` | 12.283 s | 8.238 s | - |
+| 2 | A | `657db479` | 13.566 s | 8.262 s | - |
+| 3 | B | `a8dcd205` | 14.339 s | 9.054 s | - |
+| 4 | A | `619353ec` | 13.251 s | 7.980 s | - |
+| 5 | B | `c03c72e6` | 13.504 s | 8.191 s | 3.21 GB |
+| 6 | A | `b204de14` | 13.394 s | 8.065 s | 3.31 GB |
+| 7 | B | `1f3c19c0` | 13.466 s | 8.130 s | 3.24 GB |
+| 8 | A | `349d7a86` | 13.505 s | 8.204 s | 3.30 GB |
+
+Pass 2 medians were within 1% (B slower), with about 80 MB (2.5%) less
+anonymous memory. The first B cell's estimate walk ran warm, which is why
+its wall was lower. Not landed: no wall gain, and the decode pool would
+take on compression.
+
 ### Filtered node encoding in sparse mode (bygg, 2026-11-29, `7bc83bbd`)
 
 ```sh

@@ -1759,6 +1759,14 @@ fn write_output_decode_all(
 
     let mut decoded_blocks = 0_u64;
     let limits = &crate::commands::split::Limits::new(writer.compression());
+    // Blocks cross to the writer's framing jobs. Framing them inside the
+    // transform instead, on the decode pool, measured on bygg Germany at
+    // 5d4e90ef: identical bytes, pass 2 median about 1% slower (noise)
+    // and about 80 MB (2.5%) less peak anon. Not taken: the same move
+    // slowed renumber and external stage 4 on planet, where the writer's
+    // pool overlaps compression with the workers' waits. See
+    // reference/performance/add-locations-to-ways.md, "Stage 4 worker
+    // framing".
     reader.for_each_fused_block(
         |block| {
             let mut bb = BlockBuilder::new();

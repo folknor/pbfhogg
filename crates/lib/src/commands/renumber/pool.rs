@@ -79,10 +79,16 @@ impl StrictOrder {
 /// schedule order. Counters are emitted under `stage`'s names once the stage
 /// ends.
 #[allow(clippy::too_many_arguments)]
-// Node worker framing on bygg at 29ff24a1 advanced the Denmark node
-// phase by 21-25 ms, with mixed wall as flush varied and higher peak
-// anon. Keep the ordered handoff unless a backend-matched trial shows
-// an end-to-end gain and accounts for retained frames.
+// Blocks go to the writer's framing jobs, not framed on these workers.
+// Framing every fitting block on the workers (all three stages) measured
+// on bygg at 5d4e90ef: Germany, which is CPU-saturated here, 1-3% faster
+// with 7% less peak anon; planet, where the workers spend much of the
+// stage in pread, slower in every phase (stage 2d 23.3/25.3 s against
+// 25.1/36.2 s, R2d 1.33 s against 2.2 s). The writer's pool compresses
+// while workers wait on reads; folded into the workers, compression
+// queues behind those reads. Cutting on the worker as well would also
+// let each window task hold every piece of an oversize block, each with
+// its own string table. See reference/performance/renumber.md.
 pub(super) fn run_rewrite_stage<S, W>(
     kind: &'static str,
     stage: Phase,

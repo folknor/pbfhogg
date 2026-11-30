@@ -19,7 +19,7 @@
 use rustc_hash::FxHashMap;
 
 use super::Selection;
-use super::table::{CountTable, key_hash, pair_hash};
+use super::table::{CountTable, Shard, key_hash, pair_hash};
 use crate::ElementKind;
 use crate::commands::tags_filter::masks::MaskScratch;
 use crate::error::{Error, Result};
@@ -178,6 +178,9 @@ pub(super) struct BlobTally {
     /// Selected key-row occurrences per SID, across kinds and values.
     key_rows: KeyCounts,
     pending: Vec<Pending>,
+    /// Runs of `pending` (index ranges) whose shard a peer held on the
+    /// merge's first pass.
+    deferred: Vec<(usize, usize)>,
     /// Where the next blob starts walking the shards. Seeded per worker and
     /// stepped per blob, so workers do not all queue on the same shard.
     rotation: usize,
@@ -192,6 +195,7 @@ impl BlobTally {
             pairs: FxHashMap::default(),
             key_rows: KeyCounts::default(),
             pending: Vec::new(),
+            deferred: Vec::new(),
             rotation: seed.wrapping_mul(ROTATION_STEP),
         }
     }
@@ -276,8 +280,27 @@ impl BlobTally {
     }
 
     /// Merge the pending rows into `table`, one shard locked at a time,
-    /// starting at this blob's rotation and wrapping. Cancellation is
-    /// checked before each shard.
+    /// starting at this blob's rotation and wrapping, in two passes. The
+    /// first probes each shard once without waiting and passes over one a
+    /// peer holds; the second visits each passed-over shard once, waiting
+    /// for it if it is still held. A worker therefore parks only after it
+    /// has merged every shard it found free. Cancellation is checked once
+    /// per shard, before its first-pass probe, so the number of checkpoints
+    /// a blob passes does not depend on contention. The rows stay borrowed from `accepted` throughout; the
+    /// passed-over runs are the only added scratch (at most one per shard).
+    /// The time spent blocked reaches the table's
+    /// `tags_count_shard_lock_wait_ns` once per blob, outside any shard
+    /// lock.
+    ///
+    /// Partition owners (owner threads holding shards exclusively, workers
+    /// handing them copied rows through bounded queues) were built and
+    /// measured against this on warm Germany `*=*` pair counting: 16
+    /// owners beside the 32 decode workers measured within about 1% of the
+    /// pass-over merge's wall, at the cost of a copy of every row, 16 more
+    /// threads and about 60 MB more peak memory; with 8 owners, workers
+    /// blocked on full queues. The
+    /// cells are in `reference/performance/inspect.md`, "Shard lock
+    /// deferral and partition owners".
     fn merge(
         &mut self,
         accepted: &ValidatedBlock<'_>,
@@ -288,25 +311,39 @@ impl BlobTally {
         self.rotation = self.rotation.wrapping_add(ROTATION_STEP);
         let split = self.pending.partition_point(|p| p.shard < start);
         let (head, tail) = self.pending.split_at(split);
-        let mut held = None;
-        for p in tail.iter().chain(head) {
-            if held.as_ref().is_none_or(|(index, _)| *index != p.shard) {
-                // Release the previous shard before waiting on the next.
-                drop(held.take());
-                cancel.check()?;
-                held = Some((p.shard, table.lock(p.shard)?));
-            }
-            if let Some((_, shard)) = held.as_mut() {
-                match p.value {
-                    Some(value) => {
-                        let (k, v) = strings(accepted, p.key, value)?;
-                        shard.add(p.hash, k, v, p.count)?;
-                    }
-                    None => shard.add_key(p.hash, string(accepted, p.key)?, p.count)?,
+        let pending = &self.pending;
+        let deferred = &mut self.deferred;
+        deferred.clear();
+        // First pass: each shard's run of rows, in rotation order, passing
+        // over a shard a peer holds. Each run's one cancellation checkpoint
+        // is here, so the checkpoint count does not depend on contention.
+        let runs = shard_runs(tail)
+            .map(|(from, to)| (from + split, to + split))
+            .chain(shard_runs(head));
+        // loop-ends: one probe per shard run of this blob, never repeated;
+        // a held shard goes to the second pass instead of being retried
+        for run in runs {
+            cancel.check()?;
+            match table.try_lock(pending[run.0].shard)? {
+                Some(mut shard) => add_rows(&mut shard, &pending[run.0..run.1], accepted)?,
+                None => {
+                    table.note_passed_over();
+                    deferred.push(run);
                 }
             }
         }
-        Ok(())
+        // Second pass: the passed-over shards, waiting for each. Their
+        // checkpoints were taken on the first pass.
+        if !deferred.is_empty() {
+            table.note_blocking_pass();
+        }
+        let mut waited_ns = 0;
+        let merged = deferred.iter().try_for_each(|&(from, to)| {
+            let mut shard = table.lock(pending[from].shard, &mut waited_ns)?;
+            add_rows(&mut shard, &pending[from..to], accepted)
+        });
+        table.add_lock_wait(waited_ns);
+        merged
     }
 
     /// Drop scratch one outlier blob grew past
@@ -329,6 +366,33 @@ impl BlobTally {
             self.pending = Vec::new();
         }
     }
+}
+
+/// The runs of `rows` (sorted by shard) that share a shard, as index ranges.
+fn shard_runs(rows: &[Pending]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let first = rows.get(from)?;
+        let to = from + rows[from..].partition_point(|p| p.shard == first.shard);
+        let run = (from, to);
+        from = to;
+        Some(run)
+    })
+}
+
+/// Add one shard's run of pending rows to it, resolving their strings from
+/// the accepted block.
+fn add_rows(shard: &mut Shard, rows: &[Pending], accepted: &ValidatedBlock<'_>) -> Result<()> {
+    for p in rows {
+        match p.value {
+            Some(value) => {
+                let (k, v) = strings(accepted, p.key, value)?;
+                shard.add(p.hash, k, v, p.count)?;
+            }
+            None => shard.add_key(p.hash, string(accepted, p.key)?, p.count)?,
+        }
+    }
+    Ok(())
 }
 
 /// Call `f(kind, key index, value index)` for every tag the element walk
@@ -777,5 +841,81 @@ mod tests {
         assert!(got.iter().all(|r| r.value.is_none() && r.count == 2));
         let keys: std::collections::BTreeSet<&str> = got.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys.len(), 600);
+    }
+
+    /// A shard a peer holds is passed over and merged once it is free: with
+    /// one pair's shard held, the worker passes it over, merges every other
+    /// shard's rows before it waits, and lands the held shard's rows after
+    /// the release, each row exactly once.
+    #[test]
+    fn a_held_shard_is_passed_over_and_merged_after_release() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        let words: Vec<String> = (0..64).map(|i| format!("w{i}")).collect();
+        let mut strings: Vec<&str> = vec![""];
+        strings.extend(words.iter().map(String::as_str));
+        let tags: Vec<(u64, u64)> = (1..=64).map(|i| (1, i)).collect();
+        let bytes = block(
+            &strings,
+            &[Group {
+                nodes: vec![plain_node(1, 0, 0, &tags, None)],
+                ..Group::default()
+            }],
+        );
+        let star = parse_expressions(&["*=*".to_owned()]).unwrap();
+        let selection = Selection::new(Some(&star));
+        let table = CountTable::new();
+        let held = CountTable::shard_of(super::pair_hash(b"w0", b"w7"));
+        let held_pairs = words
+            .iter()
+            .filter(|v| CountTable::shard_of(super::pair_hash(b"w0", v.as_bytes())) == held)
+            .count();
+        let guard = table.lock(held, &mut 0).unwrap();
+
+        crate::threads::scope(&host.invocation, |scope| {
+            let worker = scope
+                .spawn(|| {
+                    let (mut st, mut gr) = (Vec::new(), Vec::new());
+                    let buffer = crate::read::block::BlockBuffer::new(
+                        bytes.clone(),
+                        None,
+                        &mut st,
+                        &mut gr,
+                        None,
+                    );
+                    BlobTally::new(0).add_blob(
+                        buffer,
+                        TypeFilter::all(),
+                        &selection,
+                        &table,
+                        &host.invocation,
+                    )
+                })
+                .unwrap();
+            let deadline = std::time::Instant::now() + crate::test_support::OBSERVE_BOUND;
+            assert!(
+                table
+                    .merge_bell
+                    .wait(deadline, || table.blocking_passes.load(Relaxed) > 0),
+                "the worker never reached its blocking pass"
+            );
+            assert_eq!(table.passed_over.load(Relaxed), 1);
+            // The worker holds no shard now and waits only on the held one:
+            // every other shard already has its rows.
+            let elsewhere: usize = (0..table.shard_count())
+                .filter(|&s| s != held)
+                .map(|s| table.lock(s, &mut 0).unwrap().pair_count())
+                .sum();
+            assert_eq!(elsewhere + held_pairs, 64);
+            drop(guard);
+            worker.join().unwrap().unwrap();
+        });
+
+        let (got, stats) = table.into_counts(|_| true, &host.invocation).unwrap();
+        assert_eq!(stats.pair_rows, 64);
+        assert!(got.iter().all(|r| r.key == "w0" && r.count == 1));
+        assert!(got.iter().any(|r| r.value.as_deref() == Some("w7")));
     }
 }

@@ -1471,9 +1471,15 @@ pub(crate) const INSPECT_ORDERING_HEAD_SEGMENTS: usize = 64;
 /// each behind its own mutex. Every decode worker merges its blob's distinct
 /// pairs into the shards itself, one shard locked at a time, so the merge is
 /// not serialised on one thread (a single consumer merging per-blob maps was
-/// the whole wall at planet, workers parked behind it). With many more
-/// shards than workers, two workers rarely want one shard at once; each blob
-/// takes each shard it touches once.
+/// the whole wall at planet, workers parked behind it). Each blob takes each
+/// shard it touches once, passing over a shard a peer holds and coming back
+/// to it last. Workers still meet on shards: warm Germany `*=*` pair counting
+/// waited about 3 thread-seconds on shard locks before the pass-over and
+/// about 1.4 after (`tags_count_shard_lock_wait_ns`). In one cell of an
+/// earlier pass-over variant, 1024 shards cut that wait to about 0.4
+/// thread-seconds with no wall gain, and raised the interned key slots
+/// across all shards from about 374 k to 675 k
+/// (`reference/performance/inspect.md`).
 pub(crate) const TAGS_COUNT_SHARD_BITS: u32 = 8;
 
 /// `inspect tags`: bytes per chunk of a count shard's string arena. A shard

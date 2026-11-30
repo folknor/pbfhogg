@@ -527,22 +527,21 @@ output against the measured prefix. [Measurements](../reference/performance/add-
 
 Commits `9550e5f1`, `5bd0c9e4` and `02734efa` changed overlap and join scratch load. Reprice independently admitted node output on that layout.
 
-## PERF-042 - Tags-count merges accepted rows through shared shards
+## PERF-042 - Tags-count updates the shared table for every recurring row
 
 Reported by: tags, decode.
 
-The Germany indexed `*=*` scan at `c504a940` on bygg averaged 27.5 cores in
-the clean cell. A diagnostic measured 6.00 CPU-seconds in shard merging
-and 3.25 summed thread-seconds of shard lock wait, up to 116 ms for one
-worker. The busiest shard received 1.69 times the median updates while
-final distinct pairs were evenly spread. A partition-owner rewrite needs
-a bounded handoff for rows currently borrowed from source blocks. Price
-that handoff and continued merge work against the measured lock wait.
-[Shard measurements](../reference/performance/inspect.md#shard-contention-in-inspect-tags-pair-counting-bygg-2026-11-28-c504a940).
+Every blob still merges each of its distinct rows into the shared shards,
+about 49 million updates for 9.7 million distinct pairs on Germany `*=*`.
+Workers now pass over a held shard and come back to it last. Copied-batch
+partition owners were built and matched that merge's wall at higher cost.
+[Measurements](../reference/performance/inspect.md#shard-lock-deferral-and-partition-owners-bygg-2026-11-30-against-fec263ac).
 
-Maintainer recommendation (2026-11-30): price a bounded handoff of copied
-or leased rows to shard owners against the lock wait on the warm `*=*`
-path, and port it if it wins.
+Unpriced: a bounded per-worker cache of recurring rows with owned bytes and
+summed counts, flushed to the shards in batches on eviction and at the end.
+Rows enter only after their blob is accepted, and a failed scan discards
+them. Measure first how often rows recur within a bounded per-worker window.
+A low hit rate adds a lookup to every update.
 
 ## PERF-046 - Location checking still rereads ways across coordinate partitions
 

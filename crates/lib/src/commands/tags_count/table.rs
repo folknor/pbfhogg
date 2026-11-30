@@ -20,12 +20,14 @@
 //! many.
 
 use std::hash::BuildHasher as _;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
 
 use super::{TagCount, TagCountStats};
+use crate::counters::Stopwatch;
 use crate::error::{Error, Result};
 use crate::tunables::{TAGS_COUNT_ARENA_CHUNK_BYTES, TAGS_COUNT_SHARD_BITS};
 
@@ -122,6 +124,14 @@ struct Entry {
     count: u64,
 }
 
+#[cfg(test)]
+impl Shard {
+    /// How many distinct pairs the shard holds.
+    pub(super) fn pair_count(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Shard {
     arena: ChunkArena,
@@ -215,6 +225,17 @@ impl Shard {
 /// The shards, `1 << TAGS_COUNT_SHARD_BITS` of them.
 pub(super) struct CountTable {
     shards: Vec<Mutex<Shard>>,
+    /// Summed time workers spent blocked on a shard a peer held.
+    lock_wait_ns: AtomicU64,
+    /// Test builds only: shard runs a merge passed over, merges that began
+    /// their blocking pass, and a bell rung after each of either, so a test
+    /// can hold a shard and observe what a worker did meanwhile.
+    #[cfg(test)]
+    pub(super) passed_over: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) blocking_passes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) merge_bell: crate::counters::TestBell,
 }
 
 /// A poisoned shard: a worker panicked while holding it, perhaps inside an
@@ -231,6 +252,34 @@ impl CountTable {
             shards: (0..1_usize << TAGS_COUNT_SHARD_BITS)
                 .map(|_| Mutex::new(Shard::default()))
                 .collect(),
+            lock_wait_ns: AtomicU64::new(0),
+            #[cfg(test)]
+            passed_over: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            blocking_passes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            merge_bell: crate::counters::TestBell::new(),
+        }
+    }
+
+    /// A merge passed over a held shard (tallied in test builds only).
+    #[inline]
+    pub(super) fn note_passed_over(&self) {
+        #[cfg(test)]
+        {
+            self.passed_over.fetch_add(1, Ordering::Relaxed);
+            self.merge_bell.ring();
+        }
+    }
+
+    /// A merge began its blocking pass over the shards it passed over,
+    /// holding no shard (tallied in test builds only).
+    #[inline]
+    pub(super) fn note_blocking_pass(&self) {
+        #[cfg(test)]
+        {
+            self.blocking_passes.fetch_add(1, Ordering::Relaxed);
+            self.merge_bell.ring();
         }
     }
 
@@ -253,14 +302,46 @@ impl CountTable {
         (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - TAGS_COUNT_SHARD_BITS)) as usize
     }
 
-    /// Shard `index`, locked. The caller holds one shard at a time, so no
-    /// lock order is needed.
-    pub(super) fn lock(&self, index: usize) -> Result<MutexGuard<'_, Shard>> {
+    fn shard(&self, index: usize) -> Result<&Mutex<Shard>> {
         self.shards
             .get(index)
-            .ok_or_else(|| Error::internal("inspect tags: shard index out of range"))?
-            .lock()
-            .map_err(|_| poisoned())
+            .ok_or_else(|| Error::internal("inspect tags: shard index out of range"))
+    }
+
+    /// Shard `index`, locked, if no peer holds it now.
+    pub(super) fn try_lock(&self, index: usize) -> Result<Option<MutexGuard<'_, Shard>>> {
+        match self.shard(index)?.try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(TryLockError::Poisoned(_)) => Err(poisoned()),
+            Err(TryLockError::WouldBlock) => Ok(None),
+        }
+    }
+
+    /// Shard `index`, locked, waiting for it if a peer holds it. Only a
+    /// wait is timed (a failed `try_lock` first), and added to the caller's
+    /// `waited_ns`, which it hands to [`Self::add_lock_wait`] once no shard
+    /// is held. The caller holds one shard at a time, so no lock order is
+    /// needed.
+    pub(super) fn lock(&self, index: usize, waited_ns: &mut u64) -> Result<MutexGuard<'_, Shard>> {
+        let shard = self.shard(index)?;
+        match shard.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(_)) => Err(poisoned()),
+            Err(TryLockError::WouldBlock) => {
+                let blocked = Stopwatch::start();
+                let guard = shard.lock().map_err(|_| poisoned());
+                *waited_ns += blocked.elapsed_ns();
+                guard
+            }
+        }
+    }
+
+    /// Add a worker's blocked time to `tags_count_shard_lock_wait_ns`; a
+    /// zero (no wait) touches nothing shared.
+    pub(super) fn add_lock_wait(&self, waited_ns: u64) {
+        if waited_ns > 0 {
+            self.lock_wait_ns.fetch_add(waited_ns, Ordering::Relaxed);
+        }
     }
 
     /// Every row whose count `keep` admits, as owned rows, unsorted, with
@@ -278,6 +359,10 @@ impl CountTable {
         keep: impl Fn(u64) -> bool,
         cancel: &crate::host::Recorder,
     ) -> Result<(Vec<TagCount>, TagCountStats)> {
+        cancel.counter(
+            "tags_count_shard_lock_wait_ns",
+            self.lock_wait_ns.load(Ordering::Relaxed),
+        );
         let shards = self
             .shards
             .into_iter()
@@ -436,7 +521,7 @@ mod tests {
         let pair = |k: &str, v: &str, n| {
             let hash = pair_hash(k.as_bytes(), v.as_bytes());
             table
-                .lock(CountTable::shard_of(hash))
+                .lock(CountTable::shard_of(hash), &mut 0)
                 .unwrap()
                 .add(hash, k, v, n)
                 .unwrap();
@@ -446,7 +531,7 @@ mod tests {
         pair("b", "y", 1);
         let hash = key_hash(b"a");
         table
-            .lock(CountTable::shard_of(hash))
+            .lock(CountTable::shard_of(hash), &mut 0)
             .unwrap()
             .add_key(hash, "a", 3)
             .unwrap();

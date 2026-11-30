@@ -1,5 +1,71 @@
 # Inspect
 
+## Shard lock deferral and partition owners (bygg, 2026-11-30, against `fec263ac`)
+
+```sh
+brokkr bench --iterations 1 [--commit HEAD] file-info --dataset germany --mode tags --expr '*=*' --warm-inputs yes
+brokkr bench --iterations 1 [--commit HEAD] file-info --dataset germany --mode tags --warm-inputs yes
+```
+
+A is HEAD at `fec263ac`, built clean through `--commit HEAD`; it has no
+wait counter. Every other arm ran from the working tree and was interleaved
+one cell at a time with A. Cold cells evicted the indexed Germany input
+with `scripts/evict_page_cache.py` before each cell. Walls are child walls.
+`tags_count_shard_lock_wait_ns` sums the time workers spent blocked on a
+shard lock a peer held, timed only after a failed `try_lock`. The owner
+arms report `tags_count_owner_send_wait_ns` instead, the time workers spent
+blocked on a full owner queue.
+
+| Arm | What changed | Warm `*=*` child walls | Wait |
+|---|---|---|---|
+| A | HEAD | 1,409, 1,419, 1,421, 1,423, 1,431, 1,439, 1,449 ms, then 1,433, 1,434, 1,437, 1,434 ms | not counted |
+| Counter only | HEAD plus the shard lock wait counter | 1,434 ms, one cell | shard lock 3.10 s |
+| Retry rounds | Pass over held shards and retry them in rounds; block only when a round merges nothing | 1,378, 1,383, 1,397, 1,400, 1,418, 1,421 ms | shard lock 1.34 s (one cell) |
+| Retry rounds, 1024 shards | As above with `TAGS_COUNT_SHARD_BITS = 10` | 1,411 ms, one cell | shard lock 0.41 s |
+| Owners, 8 | 8 owner threads hold the shards; 32 workers copy rows into 4,096-row batches, queue depth 4 | 1,404 ms, one cell | owner queue 1.57 s |
+| Owners, 16 | As above with 16 owners | 1,376, 1,385, 1,389, 1,389 ms | owner queue 0.96 s (one cell) |
+| Owners, 16, `--jobs 24` | 24 workers | 1,442 ms, one cell | owner queue 0.44 s |
+| Owners, 16, `--jobs 16` | 16 workers | about 2.0 s, one cell | - |
+| Kept | Pass over held shards, then one blocking pass; wait summed per blob outside the locks | 1,388, 1,391, 1,394, 1,389 ms, paired with A's last four | shard lock 1.31-1.43 s |
+
+Runs: A `8e04fc3d`, `cdf4f941`, `9d973c72`, `ad6308c3`, `2aaa1084` (the
+working tree held only the unused owner file), `204e8299`, `1dee59df`,
+`d15adf29`, `48fe4f9b`, `a177204d`, `594c252e`. Counter only `a19e192b`.
+Retry rounds `f4cc9f44`, `a54c073c`, `a7b9a12c`, `881320e4`, `a386a18f`,
+`48f60f2c`; wait from `d501494f`. 1024 shards `3b301599`. Owners, 8
+`5d6048f9`; 16 `a14bc7dc`, `d99e7358`, `9c88ee30`, `f10c6691`; `--jobs 24`
+`601fac00`; `--jobs 16` `eaa77c4f`. Kept `de4850db`, `648f3d8b`,
+`e259abc4`, `e9671eac`.
+
+Keep the pass-over with one blocking pass. As shipped, it ran 3.0-3.1%
+faster than A in each of four matched warm pairs. Rows stay borrowed from
+the validated block. It adds no threads; its only new scratch is the list
+of passed-over runs, at most one per shard. The cold and key-counting cells
+tested the retry-round variant, not the shipped shape. Cold `*=*` against A
+gave 1,659/1,657 and 1,665/1,649 ms (`da00b5b0`, `982e8a41`, `b1843801`,
+`4f3028ca`). Key counting with no expression gave 1,042/1,039 and
+1,033/1,047 ms (`95063b54`, `43066ace`, `2d052573`, `89acad9c`), no clear
+difference, with 1-27 ms of shard wait.
+
+Two observations, not a causal estimate. The shipped merge waited 54-58%
+less than the counter-only cell and its wall fell about 3%. The one
+1024-shard cell waited 87% less than the counter-only cell and showed no
+wall gain over the retry-round cells.
+
+Partition owners are declined as built. With 16 owners the wall measured
+within about 1% of the pass-over arms. That took a copy of every row, 16
+more threads and about 60 MB more peak anonymous memory. The pool's
+descriptor-receiver lock wait rose from about 0.15 to 2.93 thread-seconds
+in that cell, with 48 threads on 32 cores. With 8 owners, workers blocked
+on full owner queues. Giving fewer decode workers to the 16 owners
+increased wall.
+
+This closes the copied-batch handoff on warm Germany `*=*`, not ownership
+as a mechanism. A bounded per-worker cache of recurring rows, flushed in
+shard batches, could remove shared-table updates for hot rows. The
+owners' result says nothing about its ceiling. Its first question is how
+often rows recur within a bounded per-worker window.
+
 ## Streaming kind-pruned node statistics and tag counts (bygg, 2026-11-30, against `79284838`)
 
 ```sh
@@ -403,10 +469,11 @@ than final table skew.
 
 Verdict: defer partition owners. Lock wait is a measurable cost. The
 direct merge borrows strings from the validated block. An owner stage
-would need to buffer copied strings or lease their source bytes.
-The measured wait is the budget before that handoff and queue costs, and
+would need to buffer copied strings or lease their source bytes, and
 owner threads would still perform the table updates. The probe left the
-wall within 1% of the original profile and was removed.
+wall within 1% of the original profile and was removed. Owners were later
+built and measured. See "Shard lock deferral and partition owners", which
+also found the measured wait does not price the wall.
 
 ## inspect tags counts keys as osmium does (bygg, 2026-11-03, against `719ccf92`)
 

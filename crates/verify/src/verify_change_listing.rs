@@ -74,9 +74,7 @@ impl Change {
 
     /// The OPL `v` field (`0` when OPL prints none).
     pub(crate) fn opl_version(&self) -> Result<i64, Error> {
-        opl_field(&self.opl, 'v')
-            .map_or(Ok(0), str::parse)
-            .map_err(|_| Error::Failed(format!("OPL record {:?} has no integer version", self.opl)))
+        opl_version(&self.opl)
     }
 
     /// The OPL timestamp in seconds since the epoch, `None` when OPL prints
@@ -94,50 +92,17 @@ impl Change {
     }
 
     /// This change as pbfhogg's writers render it (see the module docs).
-    fn as_pbfhogg_writes(&self) -> Self {
+    fn into_pbfhogg_form(mut self) -> Self {
         // Only an empty `visible` is the attribute absent; every other
         // metadata attribute keeps its presence, empty included.
-        let meta = OscMeta {
-            visible: self.meta.visible.clone().filter(|s| !s.is_empty()),
-            ..self.meta.clone()
-        };
-        Self {
-            action: self.action,
-            kind: self.kind,
-            id: self.id,
-            meta,
-            opl: self.opl.clone(),
-        }
+        self.meta.visible = self.meta.visible.filter(|s| !s.is_empty());
+        self
     }
 
     /// The record line, newline included.
     pub(crate) fn record(&self) -> String {
         let mut line = String::with_capacity(self.opl.len() + 64);
-        line.push(action_letter(self.action));
-        line.push('\t');
-        match self.meta.version {
-            Some(v) => line.push_str(&v.to_string()),
-            None => line.push('-'),
-        }
-        for value in [
-            &self.meta.timestamp,
-            &self.meta.changeset,
-            &self.meta.uid,
-            &self.meta.user,
-            &self.meta.visible,
-        ] {
-            line.push('\t');
-            match value {
-                None => line.push('-'),
-                Some(v) => {
-                    line.push('=');
-                    escape_into(&mut line, v);
-                }
-            }
-        }
-        line.push('\t');
-        line.push_str(&self.opl);
-        line.push('\n');
+        append_record(&mut line, self.action, &self.meta, &self.opl);
         line
     }
 
@@ -190,6 +155,34 @@ impl Change {
     }
 }
 
+fn append_record(line: &mut String, action: OscAction, meta: &OscMeta, opl: &str) {
+    line.push(action_letter(action));
+    line.push('\t');
+    match meta.version {
+        Some(v) => line.push_str(&v.to_string()),
+        None => line.push('-'),
+    }
+    for value in [
+        &meta.timestamp,
+        &meta.changeset,
+        &meta.uid,
+        &meta.user,
+        &meta.visible,
+    ] {
+        line.push('\t');
+        match value {
+            None => line.push('-'),
+            Some(v) => {
+                line.push('=');
+                escape_into(line, v);
+            }
+        }
+    }
+    line.push('\t');
+    line.push_str(opl);
+    line.push('\n');
+}
+
 fn action_letter(action: OscAction) -> char {
     match action {
         OscAction::Create => 'c',
@@ -214,6 +207,12 @@ fn opl_fields(opl: &str) -> impl Iterator<Item = &str> {
 /// The value of the OPL field with letter `letter`, past the identity.
 fn opl_field(opl: &str, letter: char) -> Option<&str> {
     opl_fields(opl).skip(1).find_map(|f| f.strip_prefix(letter))
+}
+
+fn opl_version(opl: &str) -> Result<i64, Error> {
+    opl_field(opl, 'v')
+        .map_or(Ok(0), str::parse)
+        .map_err(|_| Error::Failed(format!("OPL record {opl:?} has no integer version")))
 }
 
 /// The kind and ID of an OPL object line.
@@ -327,7 +326,7 @@ pub(crate) fn listing(
     )?;
     harness.require_success(&captured, "osmium cat -f opl")?;
     let path = outdir.join(format!("{stem}.changes"));
-    let changes = zip(osc, &opl, &path)?;
+    let changes = harness.timed("osc listing", || zip(osc, &opl, &path))?;
     harness.msg(&format!("  {}: {changes} changes", osc.display()));
     Ok(Listing { path, opl })
 }
@@ -340,6 +339,7 @@ fn zip(osc: &Path, opl: &Path, out: &Path) -> Result<u64, Error> {
     let mut count: u64 = 0;
     let mut failure: Option<String> = None;
     let mut line = String::new();
+    let mut record = String::new();
     osc::scan_osc_changes(osc, |change| {
         if failure.is_some() {
             return;
@@ -362,22 +362,17 @@ fn zip(osc: &Path, opl: &Path, out: &Path) -> Result<u64, Error> {
                     change.kind, change.id
                 ));
             }
-            let record = Change {
-                action: change.action,
-                kind,
-                id,
-                meta: change.meta,
-                opl: opl_line.to_owned(),
-            };
-            let version = record.opl_version().map_err(|e| e.to_string())?;
-            if record.meta.version.unwrap_or(0) != version {
+            let version = opl_version(opl_line).map_err(|e| e.to_string())?;
+            if change.meta.version.unwrap_or(0) != version {
                 return Err(format!(
                     "the XML version {:?} is not osmium's v{version} in {opl_line:?}",
-                    record.meta.version
+                    change.meta.version
                 ));
             }
+            record.clear();
+            append_record(&mut record, change.action, &change.meta, opl_line);
             writer
-                .write_all(record.record().as_bytes())
+                .write_all(record.as_bytes())
                 .map_err(|e| e.to_string())
         })();
         if let Err(why) = step {
@@ -543,7 +538,7 @@ pub(crate) fn compare(expected: &Path, actual: &Path) -> Result<Comparison, Erro
         first_difference: None,
     };
     loop {
-        let l = left.next_record()?.map(|(_, c)| c.as_pbfhogg_writes());
+        let l = left.next_record()?.map(|(_, c)| c.into_pbfhogg_form());
         let r = right.next_record()?.map(|(_, c)| c);
         if l.is_none() && r.is_none() {
             return Ok(comparison);
@@ -650,6 +645,32 @@ mod tests {
     }
 
     #[test]
+    fn positional_join_encodes_metadata_and_keeps_the_opl_body() {
+        let scratch = pbfhogg_test_scratch::scratch();
+        let osc = scratch.path().join("input.osc");
+        let opl = scratch.path().join("input.opl");
+        let listing = scratch.path().join("input.changes");
+        std::fs::write(
+            &osc,
+            r#"<osmChange>
+            <delete><way id="-7" changeset="" user="a&#9;b%" visible=""><nd ref="3"/></way></delete>
+            <modify><way id="-7" version="0" timestamp="2020-01-01T00:00:00Z"/></modify>
+            </osmChange>"#,
+        )
+        .unwrap();
+        let delete = "w-7 v0 dD c0 t i0 u T Nn3";
+        let modify = "w-7 v0 dV c0 t2020-01-01T00:00:00Z i0 u T N";
+        std::fs::write(&opl, format!("{delete}\n{modify}\n")).unwrap();
+        assert_eq!(zip(&osc, &opl, &listing).unwrap(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&listing).unwrap(),
+            format!(
+                "d\t-\t-\t=\t-\t=a%09b%25\t=\t{delete}\nm\t0\t=2020-01-01T00:00:00Z\t-\t-\t-\t-\t{modify}\n"
+            )
+        );
+    }
+
+    #[test]
     fn pbfhogg_writes_a_delete_with_its_body_and_only_an_empty_visible_as_absent() {
         let d = change(
             OscAction::Delete,
@@ -657,13 +678,13 @@ mod tests {
         );
         assert!(d.has_body());
         assert!(d.has_field('N') && !d.has_field('M'));
-        let written = d.as_pbfhogg_writes();
+        let written = d.clone().into_pbfhogg_form();
         assert_eq!(written.opl, d.opl);
         assert_eq!(written.meta.changeset, Some(String::new()));
         assert_eq!(written.meta.visible, None);
         assert_eq!(written.meta.user, d.meta.user);
         let m = change(OscAction::Modify, "n1 v2 dV c0 t i0 u Ta=b x1 y2");
-        assert_eq!(m.as_pbfhogg_writes().opl, m.opl);
+        assert_eq!(m.clone().into_pbfhogg_form().opl, m.opl);
     }
 
     #[test]
@@ -686,7 +707,7 @@ mod tests {
         let dir = scratch_dir.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let a = change(OscAction::Delete, "n1 v2 dD c0 t i0 u Tx=y x1 y1");
-        let mut b = a.as_pbfhogg_writes();
+        let mut b = a.clone().into_pbfhogg_form();
         let expected = dir.join("e.changes");
         let actual = dir.join("a.changes");
         std::fs::write(&expected, a.record()).unwrap();

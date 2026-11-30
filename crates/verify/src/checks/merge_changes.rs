@@ -469,8 +469,10 @@ fn judge(
 ) -> Result<Model, Error> {
     harness.msg(&format!("--- {label}: {} inputs ---", inputs.len()));
     let concatenated = dir.join("expected-default.changes");
-    listing::concatenate(listings, &concatenated)?;
-    let model = model(&concatenated, dir)?;
+    harness.timed("osc concatenate", || {
+        listing::concatenate(listings, &concatenated)
+    })?;
+    let model = harness.timed("osc merge model", || model(&concatenated, dir))?;
     harness.msg(&format!(
         "  {} changes of {} objects; regression: {}; osmium -s picks another change for {}",
         model.changes,
@@ -491,7 +493,9 @@ fn judge(
     let captured = harness.pbfhogg_discard(argv(inputs, &default_out, dir, false, false, None)?)?;
     harness.require_success(&captured, "pbfhogg merge-changes")?;
     let actual = listing::listing(harness, (&default_out, Origin::Pbfhogg), dir, "default")?;
-    let cmp = listing::compare(&concatenated, &actual.path)?;
+    let cmp = harness.timed("osc listing compare", || {
+        listing::compare(&concatenated, &actual.path)
+    })?;
     cmp.report(
         harness,
         &format!("{label}: default mode as the inputs concatenated"),
@@ -505,7 +509,9 @@ fn judge(
     let captured =
         harness.pbfhogg_discard(argv(inputs, &serial_out, dir, false, false, Some(1))?)?;
     harness.require_success(&captured, "pbfhogg merge-changes --jobs 1")?;
-    match listing::same_content(&default_out, &serial_out)? {
+    match harness.timed("osc byte parity", || {
+        listing::same_content(&default_out, &serial_out)
+    })? {
         None => harness.msg(&format!("  {label}: --jobs 1 writes the same content PASS")),
         Some(why) => {
             harness.msg(&format!("  {label}: --jobs 1: {why} FAIL"));
@@ -545,40 +551,53 @@ fn judge(
         simplified_as_modelled(harness, &model, &out, dir, "simplify-allow", &what)?;
     }
 
-    // osmium's own -s, as the model predicts it.
-    if model.unordered == 0 {
-        let osmium_out = dir.join("osmium-simplify.opl");
-        let mut run = ToolRun::osmium("merge-changes-simplify.1")
-            .arg("merge-changes")
-            .arg("-s");
-        for input in inputs {
-            run = run.input(input, Origin::Other);
-        }
-        let run = run
-            .args(&["-f", "opl", "-o"])
-            .output(&osmium_out)
-            .arg("--overwrite");
-        let captured = harness.reference(&run, &dir.join("osmium-simplify.stdout"))?;
-        harness.require_success(&captured, "osmium merge-changes -s")?;
-        let cmp = listing::compare_lines(&model.osmium, &osmium_out)?;
-        cmp.report(
-            harness,
-            &format!("{label}: osmium merge-changes -s as modelled"),
-        );
-        if !cmp.is_equal() {
-            return Err(Error::Failed(format!(
-                "{label}: osmium merge-changes -s keeps other changes than brokkr's model of \
-                 it predicts, so the reading of the inputs cannot be trusted"
-            )));
-        }
-    } else {
+    judge_osmium(harness, dir, label, inputs, &model)?;
+    Ok(model)
+}
+
+/// Check osmium's simplify output against its own predicted winners.
+fn judge_osmium(
+    harness: &mut Harness,
+    dir: &Path,
+    label: &str,
+    inputs: &[PathBuf],
+    model: &Model,
+) -> Result<(), Error> {
+    if model.unordered > 0 {
         harness.msg(&format!(
             "  {label}: osmium merge-changes -s not run: {} objects mix changes with and \
              without a timestamp",
             model.unordered
         ));
+        return Ok(());
     }
-    Ok(model)
+    let osmium_out = dir.join("osmium-simplify.opl");
+    let mut run = ToolRun::osmium("merge-changes-simplify.1")
+        .arg("merge-changes")
+        .arg("-s");
+    for input in inputs {
+        run = run.input(input, Origin::Other);
+    }
+    let run = run
+        .args(&["-f", "opl", "-o"])
+        .output(&osmium_out)
+        .arg("--overwrite");
+    let captured = harness.reference(&run, &dir.join("osmium-simplify.stdout"))?;
+    harness.require_success(&captured, "osmium merge-changes -s")?;
+    let cmp = harness.timed("osc opl compare", || {
+        listing::compare_lines(&model.osmium, &osmium_out)
+    })?;
+    cmp.report(
+        harness,
+        &format!("{label}: osmium merge-changes -s as modelled"),
+    );
+    if !cmp.is_equal() {
+        return Err(Error::Failed(format!(
+            "{label}: osmium merge-changes -s keeps other changes than brokkr's model of \
+             it predicts, so the reading of the inputs cannot be trusted"
+        )));
+    }
+    Ok(())
 }
 
 fn jobs_flag(jobs: Option<usize>) -> String {
@@ -594,7 +613,9 @@ fn simplified_as_modelled(
     what: &str,
 ) -> Result<(), Error> {
     let actual = listing::listing(harness, (out, Origin::Pbfhogg), dir, stem)?;
-    let cmp = listing::compare(&model.simplified, &actual.path)?;
+    let cmp = harness.timed("osc listing compare", || {
+        listing::compare(&model.simplified, &actual.path)
+    })?;
     cmp.report(
         harness,
         &format!("{what} as the last change per object by position"),
@@ -936,21 +957,22 @@ mod tests {
         let changes = [
             // `-1` before `-7` is canonical order; numeric order is the
             // reverse.
-            (-7, Some(9)),
-            (-1, Some(8)),
-            (-7, None),
-            (-7, Some(7)),
-            (-1, Some(6)),
+            (-7, Some(9), "2020-01-01T00:00:00Z"),
+            (-1, Some(8), ""),
+            (-7, None, ""),
+            (-7, Some(7), ""),
+            (-1, Some(6), ""),
         ]
-        .map(|(id, version)| Change {
+        .map(|(id, version, timestamp)| Change {
             action: OscAction::Modify,
             kind: OscKind::Node,
             id,
             meta: OscMeta {
                 version,
+                timestamp: (!timestamp.is_empty()).then(|| timestamp.to_owned()),
                 ..Default::default()
             },
-            opl: format!("n{id} v{} x1 y2 T", version.unwrap_or(0)),
+            opl: format!("n{id} v{} t{timestamp} x1 y2 T", version.unwrap_or(0)),
         });
         let input = dir.join("input.changes");
         std::fs::write(
@@ -968,6 +990,7 @@ mod tests {
             format!("{}{}", changes[4].record(), changes[3].record())
         );
         assert_eq!((model.changes, model.objects, model.divergent), (5, 2, 2));
+        assert_eq!(model.unordered, 1, "only node -7 mixes timestamp presence");
     }
 
     #[test]

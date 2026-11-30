@@ -24,6 +24,7 @@
     reason = "shared verifier helpers consumed by the remaining family slices"
 )]
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufRead, Cursor, Read};
 use std::path::Path;
@@ -129,12 +130,11 @@ pub fn scan_osc_changes(path: &Path, mut each: impl FnMut(OscChange)) -> Result<
 /// The [`OscMeta`] of an entry's attribute text.
 fn parse_meta(attrs: &str) -> Result<OscMeta, String> {
     let mut meta = OscMeta::default();
-    let mut seen: Vec<&str> = Vec::new();
-    for (name, raw) in parse_attributes(attrs)? {
-        if seen.contains(&name) {
+    let attributes = parse_attributes(attrs)?;
+    for (i, &(name, raw)) in attributes.iter().enumerate() {
+        if attributes[..i].iter().any(|&(earlier, _)| earlier == name) {
             return Err(format!("attribute {name} repeated"));
         }
-        seen.push(name);
         let slot = match name {
             "version" => {
                 let value = decode_attribute(raw)?;
@@ -152,7 +152,7 @@ fn parse_meta(attrs: &str) -> Result<OscMeta, String> {
             "visible" => &mut meta.visible,
             _ => continue,
         };
-        *slot = Some(decode_attribute(raw)?);
+        *slot = Some(decode_attribute(raw)?.into_owned());
     }
     Ok(meta)
 }
@@ -190,7 +190,14 @@ fn parse_attributes(attrs: &str) -> Result<Vec<(&str, &str)>, String> {
 /// An attribute value as an XML parser reports it: a literal tab, line feed,
 /// carriage return or CR LF pair becomes one space, then the five predefined
 /// entities and numeric character references are resolved.
-fn decode_attribute(raw: &str) -> Result<String, String> {
+fn decode_attribute(raw: &str) -> Result<Cow<'_, str>, String> {
+    if !raw
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\r' | b'\n' | b'\t' | b'&'))
+    {
+        return Ok(Cow::Borrowed(raw));
+    }
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
@@ -224,7 +231,7 @@ fn decode_attribute(raw: &str) -> Result<String, String> {
             _ => out.push(c),
         }
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 /// A numeric character reference body (between `&` and `;`) as XML 1.0's
@@ -499,6 +506,8 @@ struct OscParser<F> {
     /// Whether the prolog already held a DOCTYPE; XML allows one.
     doctype_seen: bool,
     scan: ScanState,
+    /// Scratch for the current tag or markup prefix, reused across tags.
+    tag: Vec<u8>,
 }
 
 /// The lexer's state between bytes. Every markup form ends where XML 1.0
@@ -510,11 +519,10 @@ struct OscParser<F> {
 enum ScanState {
     #[default]
     Text,
-    Probe(Vec<u8>),
-    /// A tag's text so far, and the quote of the attribute value it is
-    /// inside, if any: XML allows a raw `>` in an attribute value, so only a
-    /// `>` outside quotes ends the tag.
-    Tag(Vec<u8>, Option<u8>),
+    Probe,
+    /// The open attribute quote, if any. Only a `>` outside quotes ends
+    /// the tag.
+    Tag(Option<u8>),
     /// A comment, with the run of trailing dashes (at most two) seen.
     Comment(u8),
     /// A processing instruction; the flag says the last byte was `?`.
@@ -588,36 +596,49 @@ impl<F: FnMut(OscAction, OscKind, i64, &str) -> Result<(), String>> OscParser<F>
             root: Root::Before,
             doctype_seen: false,
             scan: ScanState::Text,
+            tag: Vec::new(),
         }
     }
 
-    fn feed(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), String> {
+        // Keep the scratch borrow separate while tag handlers update parser state.
+        let mut tag = std::mem::take(&mut self.tag);
+        let result = self.feed_chunk(bytes, &mut tag);
+        self.tag = tag;
+        result
+    }
+
+    fn feed_chunk(&mut self, mut bytes: &[u8], tag: &mut Vec<u8>) -> Result<(), String> {
         while let Some((&byte, rest)) = bytes.split_first() {
             bytes = rest;
             let state = std::mem::take(&mut self.scan);
             self.scan = match state {
-                ScanState::Text if byte == b'<' => ScanState::Probe(Vec::new()),
+                ScanState::Text if byte == b'<' => {
+                    tag.clear();
+                    ScanState::Probe
+                }
                 ScanState::Text => {
                     let Some(next_tag) = memchr::memchr(b'<', bytes) else {
                         // Taking the state above already left it at Text.
                         return Ok(());
                     };
                     bytes = &bytes[next_tag + 1..];
-                    ScanState::Probe(Vec::new())
+                    tag.clear();
+                    ScanState::Probe
                 }
-                ScanState::Probe(mut prefix) => {
-                    prefix.push(byte);
-                    self.probe(prefix)?
+                ScanState::Probe => {
+                    tag.push(byte);
+                    self.probe(tag)?
                 }
-                ScanState::Tag(tag, None) if byte == b'>' => {
-                    self.process_tag(&tag)?;
+                ScanState::Tag(None) if byte == b'>' => {
+                    self.process_tag(tag)?;
                     ScanState::Text
                 }
                 // XML forbids a raw `<` anywhere in a tag, quoted values
                 // included; reading past one would let an attribute value
                 // swallow an entry's markup.
                 ScanState::Tag(..) if byte == b'<' => return Err("a raw < inside a tag".into()),
-                ScanState::Tag(mut tag, quote) => {
+                ScanState::Tag(quote) => {
                     tag.push(byte);
                     let quote = next_quote(quote, byte);
                     // Bulk-copy bytes with no effect on the current state.
@@ -631,7 +652,7 @@ impl<F: FnMut(OscAction, OscKind, i64, &str) -> Result<(), String>> OscParser<F>
                     .unwrap_or(bytes.len());
                     tag.extend_from_slice(&bytes[..end]);
                     bytes = &bytes[end..];
-                    ScanState::Tag(tag, quote)
+                    ScanState::Tag(quote)
                 }
                 ScanState::Comment(2) if byte == b'>' => ScanState::Text,
                 ScanState::Comment(2) => return Err("-- inside an XML comment".into()),
@@ -659,11 +680,10 @@ impl<F: FnMut(OscAction, OscKind, i64, &str) -> Result<(), String>> OscParser<F>
     /// The state after the bytes following a `<` so far: a markup form once
     /// its opening is complete, a tag once it cannot be one, still a probe
     /// while it may yet become one.
-    fn probe(&mut self, prefix: Vec<u8>) -> Result<ScanState, String> {
+    fn probe(&mut self, p: &[u8]) -> Result<ScanState, String> {
         const COMMENT: &[u8] = b"!--";
         const CDATA: &[u8] = b"![CDATA[";
         const DOCTYPE: &[u8] = b"!DOCTYPE";
-        let p = prefix.as_slice();
         if p == b"?" {
             return Ok(ScanState::Pi(false));
         }
@@ -685,7 +705,7 @@ impl<F: FnMut(OscAction, OscKind, i64, &str) -> Result<(), String>> OscParser<F>
         }
         if p.starts_with(b"!") {
             if [COMMENT, CDATA, DOCTYPE].iter().any(|m| m.starts_with(p)) {
-                return Ok(ScanState::Probe(prefix));
+                return Ok(ScanState::Probe);
             }
             return Err(format!(
                 "unsupported markup <{}",
@@ -700,7 +720,7 @@ impl<F: FnMut(OscAction, OscKind, i64, &str) -> Result<(), String>> OscParser<F>
             }
             byte => {
                 let quote = byte.and_then(|&b| next_quote(None, b));
-                Ok(ScanState::Tag(prefix, quote))
+                Ok(ScanState::Tag(quote))
             }
         }
     }
@@ -828,7 +848,7 @@ impl<F: FnMut(OscAction, OscKind, i64, &str) -> Result<(), String>> OscParser<F>
             ScanState::Pi(_) => return Err("unterminated processing instruction".to_owned()),
             ScanState::Cdata(_) => return Err("unterminated CDATA section".to_owned()),
             ScanState::Doctype(_) => return Err("unterminated DOCTYPE".to_owned()),
-            ScanState::Probe(_) | ScanState::Tag(..) => {
+            ScanState::Probe | ScanState::Tag(_) => {
                 return Err("incomplete XML tag".to_owned());
             }
         }

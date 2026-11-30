@@ -698,6 +698,14 @@ order check, `opl derive model` for the derive-changes model, `opl expected proj
 for apply-changes' validating pass over osmium's decoding. A stdout fold,
 including a merge with a streamed operand, is timed with its launch under
 `osmium cat streamed`.
+
+`osc listing` includes the strict XML scan, its positional join with the OPL,
+and writing the change listing. Merge-changes also reports `osc concatenate`
+for joining the input listings, `osc merge model` for the per-case model,
+`osc listing compare` for the production listing comparisons, `osc byte
+parity` for comparing the decompressed default outputs, and `osc opl compare`
+for comparing osmium's simplify output with the prediction.
+
 Detail is replayed only for a check that did not pass, or streamed with
 `--verbose`. A comparison failure recorded during a check is its verdict even
 if a later step ends it with an environment error. `all` runs every check in
@@ -1260,8 +1268,11 @@ resolved OSC. They refuse `--direct-io`; use `--osc`, never `--input`, for
 fixtures. The suite runs both on its single selected OSC.
 
 Every change listing joins osmium OPL with a strict XML scan by position,
-requiring equal kind, ID, version and length. The strict scan (also apply-changes'
-change model) refuses any element closed out of order, known or not, and
+requiring equal kind, ID, version and length. The scanner reuses scratch for
+tag text and borrows attribute values that need no XML normalization. The
+join formats from the current OPL line into a reusable record buffer.
+The same scanner supplies apply-changes' change model. It refuses any
+element closed out of order, known or not, and
 ends comments, processing instructions, CDATA and DOCTYPE where XML does, so
 on its own it guarantees element nesting and an account of every literal
 entry; full XML well-formedness is osmium's reading of the same document,

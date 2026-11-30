@@ -1428,33 +1428,32 @@ requires another decode before choosing that admission shape.
 
 Reported by: engine-codex, heavy-codex, heavy-opus, engine-opus.
 
-Mechanism: the OSC path reads each file twice, joins the XML metadata scan to
-osmium's OPL by position, and writes an escaped listing. merge-changes then
-concatenates the listings (again for replay), externally sorts occurrence
-descriptors, seeks back into the text one survivor at a time, sorts the
-survivors again by action. Germany's eight-diff runs on bygg against
-`337f2de9` measured about 16 s in osmium cat, 11.3 s in listing construction
-with bulk spans, and 2.9 s in the models. See the
-[verifier performance record](../reference/performance/verifier.md#merge-changes-xml-scans-and-parity-bygg-2026-11-28-against-337f2de9).
+Kept the first listing slice on bygg against `f90e58a6`. After the bulk
+span scan in `b866c948`, the scanner now reuses tag scratch and borrows
+literal attribute values. The join borrows the OPL line and reuses its
+record buffer. Comparison projects the expected record in place.
+Two cold Germany pairs moved from 54.2-54.4 s to 50.3-50.6 s, with listing
+construction down from 11.0-11.1 s to 7.2-7.3 s. Osmium cat still accounts
+for about 16 s. Listing bytes, replay's first regression and permissive
+delete-body checks agreed. [Matched runs and attribution](../reference/performance/verifier.md#osc-listing-scratch-bygg-2026-11-30-against-f90e58a6).
 
-The fresh Germany HEAD run on bygg (`29ff24a1`,
-`1795948992-78-c589a8f44a152372`) passed in 54.1 s, including 16.2 s of
-osmium cat. It still refuses the same first replay regression and checks
-the permissive body listing independently. The earlier replay model's
-1.602 s is about 3% before replacement costs. Defer replay-only reuse.
-For the combined pipeline, start with one input decode. Join the strict
-XML claims and independent libosmium body records by signed identity and
-ordinal, with bounded batches. Require the same identities, exact presence,
-delete bodies and first error before reusing occurrence storage or moving
-to replay. [HEAD run](../reference/performance/verifier.md#eight-diff-verifier-at-head-bygg-2026-11-29-29ff24a1).
+The OSC path still reads each file twice. Merge-changes concatenates the
+listings for each case, externally sorts the occurrence descriptors, seeks
+back into the text per survivor and sorts the survivors by action. The
+per-case models together take about 2.9 s. The earlier replay model alone
+took 1.602 s, about 3% before replacement costs. Replay-only reuse stays
+deferred. The earlier probe closed fixture-model reuse, an in-place UTF-8
+validator and within-mode overlap. [Previous probes](../reference/performance/verifier.md#merge-changes-xml-scans-and-parity-bygg-2026-11-28-against-337f2de9).
 
 Redesigns:
 
 - engine-codex and heavy-codex: one decompressed XML stream feeds the strict
-  scan and osmium's body decoder, joined by occurrence. Fold histories by
-  signed identity, keeping the first claim, high water mark, first regression
-  and winner. Emit the survivors as three already-ordered action streams with
-  no second sort. Replay reuses the occurrence storage.
+  scan and osmium's body decoder, joined in bounded batches by signed
+  identity and ordinal, preserving exact presence, bodies and the first
+  error. Fold histories by signed identity, keeping the first claim, high
+  water mark, first regression and winner. Emit the survivors as three
+  already-ordered action streams with no second sort. Replay reuses the
+  occurrence storage.
 - A normalized serial simplify comparison would need to prove the same
   listing equality as the existing independent judge, including metadata
   and delete bodies. The Germany inputs produce different XML section

@@ -1,5 +1,61 @@
 # pbfhogg-verify
 
+## OSC listing scratch (bygg, 2026-11-30, against `f90e58a6`)
+
+A is `f90e58a6` with verifier step timers. B adds reusable scratch for
+XML tag text and listing records, borrows literal attribute values during
+decoding, reuses the parsed attribute list to detect duplicates, and
+projects the owned expected record in place during comparison. Both arms
+used pbfhogg artifact XXH3-128 `afb3c25990a12eacf52e0aa17c2b2ebb`.
+
+The first Germany run passed in 54.4 s. `osmium cat` took 16.2 s,
+`pbfhogg merge-changes` 13.1 s, `osc listing` 11.1 s, and `osmium
+merge-changes` 7.6 s. The independent models took 2.9 s, listing
+comparisons 1.6 s, and exact decompressed default parity 1.2 s. Osmium
+OPL comparisons took 151 ms and input-listing concatenation 108 ms.
+Listing construction was the largest verifier-owned step. An earlier
+probe put reading and inflating the XML at 2.23 s, the ceiling for
+eliminating the verifier's copy of that work before transport costs.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- merge-changes --dataset germany --osc-range 4705..4712 --fresh-reference --verbose --keep
+brokkr run --with pbfhogg pbfhogg-verify -- merge-changes --dataset denmark --fresh-reference --verbose
+```
+
+Cold bypassed the verifier reference cache. Warm Denmark omitted
+`--fresh-reference` and hit all 23 cat and six merge reference results in
+each arm. The kernel page cache followed normal operation. Germany pair
+2 queued for Brokkr's lock in both arms. Pre-queue samples showed the
+compressed inputs nonresident and dirty memory of 15 MiB for A and
+2.5 GiB for B. The PASS clock starts after queueing and builds.
+
+| Dataset and cache | Order | A run | B run | Check wall A / B | Listing build A / B |
+|---|---|---|---|---:|---:|
+| Germany cold 1 | A, B | `1795999139-334-d4499ba4bb9e5e61` | `1795999285-248-d0c60dd39f152ee2` | 54.4 / 50.3 s | 11.1 / 7.2 s |
+| Germany cold 2 | B, A | `1795999554-254-8d3a3b6d7def8d16` | `1795999430-212-239c9732f46ac54c` | 54.2 / 50.6 s | 11.0 / 7.3 s |
+| Denmark cold | A, B | `1795999623-209-1da5c411fcdb88fc` | `1795999673-210-c1b1d4e80d0bd545` | 615 / 565 ms | 88 / 58 ms |
+| Denmark warm | A, B | `1795999630-211-fc3c050b9525c505` | `1795999664-251-def090ac11342fd2` | 317 / 286 ms | 82 / 54 ms |
+
+Keep the listing changes. Germany wall fell by 7.1% at the two medians.
+Listing construction saved 3.7 to 3.9 s per pair. The 29 osmium cat
+launches took 16.1 to 16.3 s across all four cells. Denmark saved about a
+third of the listing time with both cold and warm references.
+
+Both Germany pairs retained 49 `.changes` files per arm, including the
+independent expectations and the fixture probes. `cmp` matched all
+2,801,622,960 listing bytes in each pair. Both strict replay modes in
+each arm refused node 18305474 at version 3 below 4, the permissive replay
+matched the positional model, and the check counted 96,470 bodied input
+deletes. The fixed first-regression fixture also refused node 9 at
+version 1 below 2.
+[Change listing contract](../verify.md#checks).
+
+The final B tree passed cold Germany in 50.3 s with 7.4 s of listing
+construction (`1795999906-248-42f5f07ba0721d81`). Its 49 listings matched
+A1 byte for byte. Warm Denmark passed in 305 ms with 62 ms of listing
+construction (`1795999965-210-7aa94ba2df204926`). The positional-join
+fixture passed, and `brokkr check` passed tier1 with 18,465 tests.
+
 ## Streamed drop and unsort decodes (bygg, 2026-11-30, against `186c13c4`)
 
 A is `186c13c4`. B adds the streamed merge to that revision's working tree.

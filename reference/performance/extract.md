@@ -340,10 +340,99 @@ bbox and registered polygons.
 | `brokkr run --with pbfhogg pbfhogg-verify -- extract --dataset denmark --variant indexed` | `1795929096-214-d87af6538fa2a0ab` |
 | `brokkr run --with pbfhogg pbfhogg-verify -- multi-extract --dataset denmark --variant indexed` | `1795929126-90-0af2e27529b2b5da` |
 
-Simple's fused paths perform selection and frame output together. Its
-two-pass variants and the unsorted routes use other node schedules. Those
-paths need their own measurements with the same rings and the relevant
-route activated.
+The [simple and unsorted trials below](#polygon-columns-in-simple-and-unsorted-extract-bygg-2026-11-30-against-7f56139b)
+use the same municipal rings.
+
+### Polygon columns in simple and unsorted extract (bygg, 2026-11-30, against `7f56139b`)
+
+The single-region cells use `--polygon copenhagen-admin`. The multi-region
+cells use `--mode multi --regions 1 --polygon copenhagen-admin --polygon
+aarhus-admin --polygon aalborg-admin`. The one strip is the configured
+Copenhagen bbox. All cells use `brokkr bench --iterations 1 region-extract
+--dataset denmark` and the following inputs and strategies.
+
+| Route | Bench args |
+|---|---|
+| Sorted fused simple, single and multi | `--variant indexed --strategy simple` |
+| Sorted two-pass simple, single and multi | `--variant raw --strategy simple` |
+| Unsorted, single | `--snapshot unsorted --variant indexed --strategy all` |
+
+Denmark raw declares sorted order and has no indexdata, so the simple
+fused planner declines it. The indexed `unsorted` snapshot lacks the
+sort declaration. Its indexdata lets the dependency strategies run with
+normal admission. Unsorted multi-extract delegates to these single-region
+sweeps per destination.
+
+Before changing the classifiers, temporary `--hotpath` timers measured
+the existing node selection loops, including coordinate decoding, membership
+tests and recording hits. An initial build and launch probe lost freshness
+after a source edit, before timing (`283c0589`). The completed profiles used
+fixed source throughout their build and run.
+
+| Route | Child wall (ms) | Fused node, node classify, or pass 1 span (ms) | Node loop (summed worker-s) | Profile |
+|---|---:|---:|---:|---|
+| Single fused simple | 303 | 157 | 2.05 | `312562c8` |
+| Multi fused simple | 493 | 283 | 2.75 | `9958edf2` |
+| Single two-pass simple | 771 | 145 | 2.00 | `d54562e2` |
+| Multi two-pass simple | 831 | 168 | 2.60 | `3d3b1f2f` |
+| Unsorted simple | 3525 | 3194 | 0.932 | `0659234b` |
+| Unsorted complete-ways | 3526 | 3241 | 0.984 | `0659234b` |
+| Unsorted smart | 3540 | 3184 | 0.928 | `0659234b` |
+
+The sorted loops account for substantial parallel work. The unsorted
+loops run on the caller and account for 26-28% of the child wall.
+The two-pass profiles each spent 8.95 summed worker-seconds in
+decompression across all kinds and both passes. The multi fused profile
+spent 3.99 worker-seconds in retained output visits beside 2.75 in node
+selection.
+
+The variant decodes checked dense ID, latitude and longitude columns into
+reused scratch and separately visits plain nodes. It applies the same
+integer polygon predicates. Single fused selection tallies every
+occurrence for its exact indexdata claim. Multi fused uses the existing
+dense and plain occurrence streams with the same region admissions,
+raw-copy checks and component unions. The selection walks build
+membership and the existing write walks emit source occurrences.
+
+The timers were removed for the following cells. Each route ran in
+`A B A B` order with `--iterations 1`. A adds `--commit HEAD` before the
+bench name and B measures the working tree on that commit. Times are
+CLI child wall and paired marker spans in milliseconds.
+
+| Route | Pair | A wall | B wall | A span | B span | A run | B run |
+|---|---:|---:|---:|---:|---:|---|---|
+| Single fused simple | 1 | 284.4 | 242.7 | 158 | 116 | `dd1dd2e7` | `b3eeebbb` |
+| Single fused simple | 2 | 282.1 | 235.4 | 157 | 112 | `db455e3f` | `7e588bde` |
+| Multi fused simple | 1 | 484.8 | 425.8 | 283 | 237 | `7d61294a` | `f970a2e2` |
+| Multi fused simple | 2 | 482.7 | 444.5 | 281 | 235 | `338b2027` | `75495976` |
+| Single two-pass simple | 1 | 670.0 | 607.3 | 163 | 108 | `50fa33e8` | `1fe37593` |
+| Single two-pass simple | 2 | 658.1 | 632.3 | 154 | 104 | `c8c49f11` | `46f93190` |
+| Multi two-pass simple | 1 | 834.4 | 783.4 | 177 | 131 | `1ebc675f` | `56d6fee6` |
+| Multi two-pass simple | 2 | 825.9 | 785.1 | 178 | 131 | `45b13b2c` | `f9d5b825` |
+| Unsorted simple | 1 | 3539.4 | 2977.8 | 3216 | 2661 | `6f8a907a` | `e7185a37` |
+| Unsorted simple | 2 | 3509.5 | 2971.4 | 3186 | 2658 | `6ccb8929` | `d0394c5a` |
+| Unsorted complete-ways | 1 | 3471.4 | 2960.2 | 3192 | 2669 | `6f8a907a` | `e7185a37` |
+| Unsorted complete-ways | 2 | 3482.1 | 2953.1 | 3177 | 2675 | `6ccb8929` | `d0394c5a` |
+| Unsorted smart | 1 | 3529.0 | 2969.7 | 3175 | 2613 | `6f8a907a` | `e7185a37` |
+| Unsorted smart | 2 | 3533.3 | 3018.8 | 3181 | 2667 | `6ccb8929` | `d0394c5a` |
+
+Keep the columns on all measured routes. Fused node spans fell by
+42-46 ms and two-pass node classify spans by 46-55 ms. In the second
+single two-pass pair, publication grew from 9 to 38 ms and absorbed part
+of the classification gain. Unsorted pass 1 saved 0.50-0.56 s in every
+pair. The benchmark counts and per-destination byte sizes matched in
+every pair. Replaying the same workloads through `brokkr run` and
+comparing the complete PBF files matched all 13 outputs byte for byte.
+
+Tier 1 `brokkr check` passed with 18,477 test executions. The extended
+plain-node regression passed on sorted indexed, sorted
+unindexed and unsorted fixtures, for single extracts and mixed configs.
+Both indexed Denmark verifiers passed on the bbox and registered polygons.
+
+| Verifier | Run |
+|---|---|
+| `extract` against osmium | `1796003788-294-db1b32d63f41cfeb` |
+| `multi-extract` against sequential extracts | `1796003801-209-5c52b397b1216ed7` |
 
 ### Complete-ways and smart read only blobs that may hold a needed ID (bygg, 2026-11-26, variant uncommitted against `4edb8193`)
 

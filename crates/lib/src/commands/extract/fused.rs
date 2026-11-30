@@ -36,6 +36,7 @@ use crate::block_builder::{BlockBuilder, MemberData};
 use crate::cat::CleanAttrs;
 use crate::idset::IdSet;
 use crate::read::block::{BlockBuffer, ClassificationBlock, SelectionBlock};
+use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
 use crate::writer::PbfWriter;
 use crate::{Element, ElementKind};
@@ -47,7 +48,7 @@ use super::super::{
 };
 use super::common::{
     BboxInt, BlobDesc, Passthrough, dense_coords, dense_only_payload, merge_extract_stats,
-    plain_coords, relation_has_matched_member, warn_passthrough_demotions,
+    plain_coords, relation_has_matched_member, visit_node_coordinates, warn_passthrough_demotions,
 };
 use super::{ExtractStats, Region};
 use crate::owned::{dense_node_metadata, element_metadata};
@@ -149,6 +150,7 @@ impl Select<'_> {
     fn matching_ids(
         &self,
         block: &ClassificationBlock<'_>,
+        columns: &mut DenseNodeColumns,
         tally: &mut IdTally,
     ) -> crate::Result<Vec<i64>> {
         let mut ids = Vec::new();
@@ -160,14 +162,10 @@ impl Select<'_> {
         };
         match self {
             Self::Nodes { region, exact } => {
-                for element in block.nodes() {
-                    let (id, lat, lon) = match element {
-                        Element::DenseNode(n) => (n.id(), n.decimicro_lat()?, n.decimicro_lon()?),
-                        Element::Node(n) => (n.id(), n.decimicro_lat()?, n.decimicro_lon()?),
-                        _ => continue,
-                    };
+                let columns = matches!(region, Region::Polygon(_)).then_some(columns);
+                visit_node_coordinates(block, columns, |id, lat, lon| {
                     record(id, region.contains_decimicro(exact, lat, lon));
-                }
+                })?;
             }
             Self::Ways { nodes, .. } => {
                 for way in block.ways() {
@@ -209,6 +207,7 @@ struct Local {
     pool: std::sync::Arc<crate::blob::DecompressPool>,
     st_scratch: Vec<(u32, u32)>,
     gr_scratch: Vec<(u32, u32)>,
+    columns: DenseNodeColumns,
     tuples: Vec<crate::scan::node::NodeTuple>,
     group_starts: Vec<(usize, usize)>,
     validate: ValidateScratch,
@@ -275,6 +274,7 @@ pub(super) fn fused_pass(
             pool: crate::blob::DecompressPool::new(&host.invocation),
             st_scratch: Vec::new(),
             gr_scratch: Vec::new(),
+            columns: DenseNodeColumns::new(),
             tuples: Vec::new(),
             group_starts: Vec::new(),
             validate: Default::default(),
@@ -491,7 +491,7 @@ fn prepare(
     .for_selection()?;
     let classified = block.classify()?;
     let mut tally = IdTally::default();
-    let ids = select.matching_ids(&classified, &mut tally)?;
+    let ids = select.matching_ids(&classified, &mut local.columns, &mut tally)?;
     tally.refuse_inexact(&claim)?;
     Ok(Prepared::Block {
         block,

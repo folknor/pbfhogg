@@ -17,7 +17,7 @@ use super::common::{
     BboxInt, BlobDesc, Extent, MayHold, Passthrough, WriteSlot, WriteSpan, add_dense_node,
     add_plain_node, any_may_hold, pread_write_pass, pread_write_pass_with_schedule,
     relation_has_matched_member, select_by_extent, select_write_schedule, spatial_blob_filter,
-    widen,
+    visit_node_coordinates, widen,
 };
 use super::node_frames::{self, RetainedFrames};
 use super::{ExtractStats, Region};
@@ -247,6 +247,8 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         drop(blob_reader);
         let (mut st_scratch, mut gr_scratch) = (Vec::new(), Vec::new());
         let (mut extras_ways, mut extras_nodes) = (Vec::new(), Vec::new());
+        let mut columns =
+            matches!(region, Region::Polygon(_)).then(crate::read::columnar::DenseNodeColumns::new);
         // One sweep per element kind, for the same reason the simple
         // strategy's unsorted fallback does it: matching a way needs
         // `bbox_node_ids` already complete, and matching a relation needs
@@ -329,16 +331,12 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
                     }
                     continue;
                 }
-                for element in block.nodes() {
-                    let (id, lat, lon) = match element {
-                        Element::DenseNode(n) => (n.id(), n.decimicro_lat()?, n.decimicro_lon()?),
-                        Element::Node(n) => (n.id(), n.decimicro_lat()?, n.decimicro_lon()?),
-                        _ => continue,
-                    };
+                visit_node_coordinates(&block, columns.as_mut(), |id, lat, lon| {
                     if region.contains_decimicro(&exact_bbox, lat, lon) {
                         bbox_node_ids.insert(id);
                     }
-                }
+                })
+                .map_err(|err| blob.locate_error(source.as_ref(), err))?;
             }
         }
         add_parent_relations(&mut matched_relation_ids, parent_edges, host);

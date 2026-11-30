@@ -711,26 +711,6 @@ decode. Partially indexed single-region input still needs an isolation
 proof that covers indexed node blobs skipped by bbox. [Indexed
 multi-region measurements](../reference/performance/multi-extract.md#node-frame-reuse-in-five-indexed-bbox-extracts-bygg-2026-11-28-against-a7296cf0).
 
-## PERF-020 - Polygon coordinate projection in simple and unsorted extract
-
-Reported by: spatial.
-
-The sorted complete-ways and smart node classifiers now decode dense
-columns for polygons. Their measured win and the closed subdivision
-question are in [the municipal boundary record](../reference/performance/extract.md#municipal-boundary-subdivision-and-coordinate-projection-bygg-2026-11-29-against-f4deca0e).
-
-The sorted simple fused paths still use element iteration for polygon
-selection in `fused.rs` and `multi_fused.rs`. Start with the registered
-municipal polygons and `region-extract --strategy simple`, reading the node
-fused span separately from later kinds. Fused selection shares phase time
-with output and must keep occurrence order within each dense or plain stream
-and preserve the overlap and passthrough checks.
-
-The sorted simple two-pass fallbacks in `simple.rs` and `multi.rs` and
-the unsorted passes in `simple.rs` and `smart.rs` need separate activation
-and phase measurements before a change. Preserve exact membership near
-edges and holes, checked coordinates, and plain nodes on every trial.
-
 ## PERF-023 - Export should consume the ALTW join directly
 
 Reported by: spatial.

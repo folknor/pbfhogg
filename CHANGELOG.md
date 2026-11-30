@@ -727,11 +727,13 @@
   about 1.3 s instead of 10.3 s and used 2.09 GB of scratch.
   [Denmark measurements on bygg against `5a554654`](reference/performance/sort.md#wide-node-overlap-on-denmark-bygg-2026-11-29-against-5a554654).
 
-- **Polygon extracts with dependency completion classify dense nodes in
-  columns.** On sorted indexed Denmark, complete-ways took 12-15% less wall
-  time for the Copenhagen municipal boundary. The shared multi-extract
-  classifier also uses columns for mixed bbox and polygon regions.
-  [Denmark measurements on bygg against `f4deca0e`](reference/performance/extract.md#municipal-boundary-subdivision-and-coordinate-projection-bygg-2026-11-29-against-f4deca0e).
+- **Polygon extracts classify dense nodes in columns.** On sorted indexed
+  Denmark, the Copenhagen municipal boundary took 12-15% less wall time
+  with complete-ways and 15-17% less with simple. Simple multi-extract with
+  a bbox and three municipal polygons took 8-12% less wall time. Unsorted
+  Copenhagen extracts took about 15% less wall time across all strategies.
+  [Dependency extract measurements](reference/performance/extract.md#municipal-boundary-subdivision-and-coordinate-projection-bygg-2026-11-29-against-f4deca0e)
+  and [simple and unsorted measurements](reference/performance/extract.md#polygon-columns-in-simple-and-unsorted-extract-bygg-2026-11-30-against-7f56139b).
 
 - **`time-filter` takes about 16 % less time on a Germany snapshot.** Dense
   survivor runs copy packed columns and repair their deltas at gaps.

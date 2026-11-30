@@ -88,11 +88,7 @@ pub(super) struct FusedKind<'a> {
 /// What decides an occurrence of the pass's kind, per region.
 pub(super) enum MultiSelect<'a> {
     /// Nodes inside each region on their exact decimicrodegree coordinates.
-    /// Dense nodes can be tested on decoded columns when every region is a bbox.
-    Nodes {
-        classifier: &'a RegionClassifier<'a>,
-        columnar: bool,
-    },
+    Nodes(&'a RegionClassifier<'a>),
     /// Ways: the OR of their refs' node masks, written under `coords`.
     Ways {
         nodes: &'a Membership,
@@ -110,7 +106,7 @@ pub(super) enum MultiSelect<'a> {
 impl MultiSelect<'_> {
     fn kind(&self) -> ElementKind {
         match self {
-            MultiSelect::Nodes { .. } => ElementKind::Node,
+            MultiSelect::Nodes(_) => ElementKind::Node,
             MultiSelect::Ways { .. } => ElementKind::Way,
             MultiSelect::Relations { .. } => ElementKind::Relation,
         }
@@ -271,7 +267,7 @@ pub(super) fn multi_fused_pass(
         },
         &mut consumer,
     )?;
-    if matches!(select, MultiSelect::Nodes { .. }) {
+    if matches!(select, MultiSelect::Nodes(_)) {
         warn_passthrough_demotions(consumer.verified, consumer.demoted, host);
     }
     Ok(())
@@ -313,7 +309,7 @@ fn prepare(
     // the very bytes whose body was validated.
     let candidates = blob
         .candidates
-        .filter(|_| matches!(select, MultiSelect::Nodes { .. }));
+        .filter(|_| matches!(select, MultiSelect::Nodes(_)));
     let candidate = candidates.is_some();
     let mut frame: Option<Vec<u8>> = None;
     let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
@@ -355,53 +351,19 @@ fn prepare(
     local.dense_hits.clear();
     local.plain_hits.clear();
     match select {
-        MultiSelect::Nodes {
-            classifier,
-            columnar,
-        } => {
-            if *columnar {
-                classified.decode_dense_columns(&mut local.columns)?;
-                let columns = &local.columns;
-                for i in 0..columns.len() {
-                    let (lat, lon) = (columns.lats[i], columns.lons[i]);
-                    spatial_hits(classifier, lat, lon, i as u32, &mut local.dense_hits);
-                }
-                local
-                    .dense_ids
-                    .extend_from_slice(&columns.ids[..columns.len()]);
-                for node in classified.plain_nodes() {
-                    let (lat, lon) = plain_coords(&node)?;
-                    let occ = local.plain_ids.len() as u32;
-                    local.plain_ids.push(node.id());
-                    spatial_hits(classifier, lat, lon, occ, &mut local.plain_hits);
-                }
-            } else {
-                for element in classified.nodes() {
-                    let (id, lat, lon, dense) = match &element {
-                        Element::DenseNode(node) => (
-                            node.id(),
-                            node.decimicro_lat().ok(),
-                            node.decimicro_lon().ok(),
-                            true,
-                        ),
-                        Element::Node(node) => (
-                            node.id(),
-                            node.decimicro_lat().ok(),
-                            node.decimicro_lon().ok(),
-                            false,
-                        ),
-                        _ => continue,
-                    };
-                    let (lat, lon) = super::common::checked_coords(lat, lon)?;
-                    let (ids, hits) = if dense {
-                        (&mut local.dense_ids, &mut local.dense_hits)
-                    } else {
-                        (&mut local.plain_ids, &mut local.plain_hits)
-                    };
-                    let occ = ids.len() as u32;
-                    ids.push(id);
-                    spatial_hits(classifier, lat, lon, occ, hits);
-                }
+        MultiSelect::Nodes(classifier) => {
+            let len = classified.decode_dense_columns(&mut local.columns)?;
+            let columns = &local.columns;
+            for i in 0..len {
+                let (lat, lon) = (columns.lats[i], columns.lons[i]);
+                spatial_hits(classifier, lat, lon, i as u32, &mut local.dense_hits);
+            }
+            local.dense_ids.extend_from_slice(&columns.ids[..len]);
+            for node in classified.plain_nodes() {
+                let (lat, lon) = plain_coords(&node)?;
+                let occ = local.plain_ids.len() as u32;
+                local.plain_ids.push(node.id());
+                spatial_hits(classifier, lat, lon, occ, &mut local.plain_hits);
             }
         }
         MultiSelect::Ways { nodes, all, .. } => {
@@ -637,7 +599,7 @@ fn finish(
     let kind = select.kind();
     let coords = match select {
         MultiSelect::Ways { coords, .. } => *coords,
-        MultiSelect::Nodes { .. } | MultiSelect::Relations { .. } => crate::owned::WayCoords::Drop,
+        MultiSelect::Nodes(_) | MultiSelect::Relations { .. } => crate::owned::WayCoords::Drop,
     };
     let mut members_buf: Vec<MemberData<'_>> = Vec::new();
     let regions = |id| {

@@ -4,13 +4,14 @@
 
 use rayon::prelude::*;
 
+use crate::ElementKind;
 use crate::block_builder::{BlockBuilder, OwnedBlock};
 use crate::cat::CleanAttrs;
 use crate::read::block::{BlockBuffer, ClassificationBlock};
+use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;
 use crate::writer::PbfWriter;
-use crate::{Element, ElementKind};
 
 use super::super::{HeaderOverrides, Result, drain_batch_results, flush_local, writer_from_header};
 use crate::idset::IdSet;
@@ -19,7 +20,8 @@ use crate::retention::release_scratch;
 use super::common::{
     BboxInt, BlobDesc, ExtractPass2IdSets, Passthrough, build_blob_schedule_with_passthrough,
     dense_only_payload, extract_block_pass2, merge_extract_stats, pread_execute,
-    relation_has_matched_member, spatial_blob_filter, warn_passthrough_demotions,
+    relation_has_matched_member, spatial_blob_filter, visit_node_coordinates,
+    warn_passthrough_demotions,
 };
 use super::{ExtractStats, Region};
 
@@ -67,11 +69,13 @@ impl ClassifyPhase {
 /// relations, and a sweep skipping on the label lost those matches.
 /// A block of several kinds is walked under the same phase rule.
 #[hotpath::measure]
+#[allow(clippy::too_many_arguments)]
 fn classify_block_simple(
     block: &ClassificationBlock<'_>,
     phase: ClassifyPhase,
     region: &Region,
     exact_bbox: &BboxInt,
+    columns: Option<&mut DenseNodeColumns>,
     bbox_node_ids: &mut IdSet,
     matched_way_ids: &mut IdSet,
     matched_relation_ids: &mut IdSet,
@@ -83,16 +87,11 @@ fn classify_block_simple(
 
     match phase {
         ClassifyPhase::Nodes => {
-            for element in block.nodes() {
-                let (id, lat, lon) = match element {
-                    Element::DenseNode(n) => (n.id(), n.decimicro_lat()?, n.decimicro_lon()?),
-                    Element::Node(n) => (n.id(), n.decimicro_lat()?, n.decimicro_lon()?),
-                    _ => continue,
-                };
+            visit_node_coordinates(block, columns, |id, lat, lon| {
                 if region.contains_decimicro(exact_bbox, lat, lon) {
                     bbox_node_ids.insert(id);
                 }
-            }
+            })?;
         }
         ClassifyPhase::Ways => {
             for way in block.ways() {
@@ -193,6 +192,7 @@ fn extract_simple_two_pass(
     // loops"). The parse scratch is reused.
     let mut decompress_buf: Vec<u8> = Vec::new();
     let (mut st_scratch, mut gr_scratch) = (Vec::new(), Vec::new());
+    let mut columns = matches!(region, Region::Polygon(_)).then(DenseNodeColumns::new);
     for phase in [
         ClassifyPhase::Nodes,
         ClassifyPhase::Ways,
@@ -240,6 +240,7 @@ fn extract_simple_two_pass(
                     phase,
                     region,
                     &exact_bbox,
+                    columns.as_mut(),
                     &mut bbox_node_ids,
                     &mut matched_way_ids,
                     &mut matched_relation_ids,
@@ -598,23 +599,18 @@ fn simple_nodes_two_phase(
             &classify_input,
             &classify_schedule,
             None,
-            || (),
-            |position, buffer, ()| {
+            || matches!(region_ref, Region::Polygon(_)).then(DenseNodeColumns::new),
+            |position, buffer, columns| {
                 let buffer = buffer.for_selection()?;
                 let block = buffer.classify()?;
                 let mut matching = Vec::new();
                 let mut scanned = 0;
-                for element in block.nodes() {
-                    let (id, lat, lon) = match element {
-                        Element::DenseNode(n) => (n.id(), n.decimicro_lat()?, n.decimicro_lon()?),
-                        Element::Node(n) => (n.id(), n.decimicro_lat()?, n.decimicro_lon()?),
-                        _ => continue,
-                    };
+                visit_node_coordinates(&block, columns.as_mut(), |id, lat, lon| {
                     scanned += 1;
                     if region_ref.contains_decimicro(exact_bbox_ref, lat, lon) {
                         matching.push(id);
                     }
-                }
+                })?;
                 let verified = if node_schedule_ref[position].passthrough == Passthrough::Candidate
                     && matching.len() == scanned
                     && dense_only_payload(buffer.payload())?

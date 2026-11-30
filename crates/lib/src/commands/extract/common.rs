@@ -4,7 +4,8 @@ use std::path::Path;
 
 use crate::block_builder::{BlockBuilder, MemberData};
 use crate::cat::CleanAttrs;
-use crate::read::block::{BlockBuffer, SelectionBlock};
+use crate::read::block::{BlockBuffer, ClassificationBlock, SelectionBlock};
+use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
 use crate::read::wire::{Cursor, WIRE_LEN};
 use crate::writer::PbfWriter;
@@ -24,41 +25,50 @@ use super::node_frames::RetainedFrames;
 // Node coordinates
 // ---------------------------------------------------------------------------
 
-/// A node's decimicrodegree coordinates from its exact accessors
-/// (`decimicro_lat().ok()` / `decimicro_lon().ok()`), or the node scanner's
-/// refusal when either does not fit `i32`.
-///
-/// Every extract strategy converts node coordinates through this, the
-/// columnar decode or the node scanner, which all share one exact rule, so
-/// no strategy classifies or writes a node at a wrapped coordinate that
-/// another refuses. A wrapping conversion would put a node with a corrupt
-/// offset (lat_offset 429_496_729_600 on a raw 0 is 4_294_967_296
-/// decimicrodegrees) at 0 and select it into an extract around `(0, 0)`. The
-/// writers check too, not only the classifiers: complete-ways and smart
-/// write way-dependency nodes from blobs classification skipped on a
-/// disjoint bbox claim, and the write must not depend on that claim being
-/// true.
-#[inline]
-pub(super) fn checked_coords(
-    lat: Option<i32>,
-    lon: Option<i32>,
-) -> crate::error::Result<(i32, i32)> {
-    match (lat, lon) {
-        (Some(lat), Some(lon)) => Ok((lat, lon)),
-        _ => Err(crate::scan::node::unrepresentable_coordinate_err()),
-    }
-}
-
-/// [`checked_coords`] of a dense node.
+/// Checked coordinates, using the same scaling rule as the node scanner
+/// and dense column decoder. Emission also checks dependency nodes from
+/// blobs that classification skipped on a disjoint bbox claim.
 #[inline]
 pub(super) fn dense_coords(node: &crate::DenseNode<'_>) -> crate::error::Result<(i32, i32)> {
     Ok((node.decimicro_lat()?, node.decimicro_lon()?))
 }
 
-/// [`checked_coords`] of a plain node.
+/// Checked coordinates of a plain node.
 #[inline]
 pub(super) fn plain_coords(node: &crate::Node<'_>) -> crate::error::Result<(i32, i32)> {
     Ok((node.decimicro_lat()?, node.decimicro_lon()?))
+}
+
+/// Visit checked coordinates for ID membership and occurrence counts. With
+/// column scratch, dense occurrences precede plain ones. Emission still
+/// walks the original block in source order.
+pub(super) fn visit_node_coordinates(
+    block: &ClassificationBlock<'_>,
+    columns: Option<&mut DenseNodeColumns>,
+    mut visit: impl FnMut(i64, i32, i32),
+) -> crate::error::Result<()> {
+    if let Some(columns) = columns {
+        block.decode_dense_columns(columns)?;
+        for ((&id, &lat), &lon) in columns.ids.iter().zip(&columns.lats).zip(&columns.lons) {
+            visit(id, lat, lon);
+        }
+        for node in block.plain_nodes() {
+            let (lat, lon) = plain_coords(&node)?;
+            visit(node.id(), lat, lon);
+        }
+    } else {
+        for element in block.nodes() {
+            let (id, lat, lon) = match element {
+                Element::DenseNode(node) => {
+                    (node.id(), node.decimicro_lat()?, node.decimicro_lon()?)
+                }
+                Element::Node(node) => (node.id(), node.decimicro_lat()?, node.decimicro_lon()?),
+                _ => continue,
+            };
+            visit(id, lat, lon);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

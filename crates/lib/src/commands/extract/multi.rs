@@ -5,6 +5,7 @@
 
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::read::block::{BlockBuffer, ClassificationBlock, SelectionBlock};
+use crate::read::columnar::DenseNodeColumns;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind};
 
@@ -17,7 +18,7 @@ use crate::scan::classify::ScheduledBlob;
 
 use super::common::{
     BboxInt, MatchableMember, dense_only_payload, matchable_members, spatial_blob_filter,
-    warn_passthrough_demotions,
+    visit_node_coordinates, warn_passthrough_demotions,
 };
 use super::membership::{
     BatchBuilder, Membership, PageBatch, admits, full_mask, mask_words, regions_of, restrict,
@@ -284,10 +285,7 @@ pub(super) fn try_extract_multi_single_pass(
     }));
     if let Some(fused) = node_fused {
         host.invocation.marker("MULTI_NODE_FUSED_START");
-        let select = super::multi_fused::MultiSelect::Nodes {
-            classifier: &classifier,
-            columnar: all_bbox,
-        };
+        let select = super::multi_fused::MultiSelect::Nodes(&classifier);
         super::multi_fused::multi_fused_pass(
             &shared_file,
             &fused,
@@ -393,8 +391,14 @@ pub(super) fn try_extract_multi_single_pass(
                 &shared_file,
                 &node_schedule,
                 None,
-                || (BatchBuilder::new(n), vec![0usize; n]),
-                |position, buffer, (builder, hits): &mut (BatchBuilder, Vec<usize>)| {
+                || {
+                    (
+                        BatchBuilder::new(n),
+                        vec![0usize; n],
+                        DenseNodeColumns::new(),
+                    )
+                },
+                |position, buffer, (builder, hits, columns)| {
                     let buffer = buffer.for_selection()?;
                     let block = buffer.classify()?;
                     let candidates = node_blobs_ref[position].candidates.as_deref();
@@ -402,27 +406,13 @@ pub(super) fn try_extract_multi_single_pass(
                     hits.fill(0);
                     let mut observed = 0usize;
                     let admit = node_blobs_ref[position].admit.as_deref();
-                    for element in block.nodes() {
-                        let (id, lat, lon) = match &element {
-                            Element::DenseNode(node) => (
-                                node.id(),
-                                node.decimicro_lat().ok(),
-                                node.decimicro_lon().ok(),
-                            ),
-                            Element::Node(node) => (
-                                node.id(),
-                                node.decimicro_lat().ok(),
-                                node.decimicro_lon().ok(),
-                            ),
-                            _ => continue,
-                        };
-                        let (lat, lon) = super::common::checked_coords(lat, lon)?;
+                    visit_node_coordinates(&block, Some(columns), |id, lat, lon| {
                         observed += 1;
                         classifier.visit(lat, lon, admit, |region| {
                             builder.push(id, region);
                             hits[region] += 1;
                         });
-                    }
+                    })?;
                     let verified = candidates
                         .filter(|_| eligible)
                         .and_then(|c| verified_regions(c, |r| hits[r], observed));

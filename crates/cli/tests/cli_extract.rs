@@ -2575,24 +2575,29 @@ fn a_candidate_the_decoder_refuses_is_not_copied_raw() {
     );
 }
 
-/// A sorted input whose one data blob holds two plain (non-dense) Node
+/// One data blob holding two plain (non-dense) Node
 /// messages, (id, lat, lon) = (1, 10, 20) and (2, 30, 40) decimicrodegrees,
-/// default granularity, no indexdata.
-fn write_plain_node_pbf(input: &Path) {
+/// with default granularity.
+fn write_plain_node_pbf(input: &Path, sorted: bool, indexed: bool) {
     let mut writer = PbfWriter::new(
         std::fs::File::create(input).expect("create input"),
         Compression::default(),
     );
+    let header = HeaderBuilder::new();
+    let header = if sorted { header.sorted() } else { header };
     writer
-        .write_header(&HeaderBuilder::new().sorted().build().expect("header"))
+        .write_header(&header.build().expect("header"))
         .expect("write header");
     // Empty string-table entry, then the two plain Node messages.
     let block = [
         10, 2, 10, 0, 18, 16, 10, 6, 8, 2, 64, 20, 72, 40, 10, 6, 8, 4, 64, 60, 72, 80,
     ];
-    writer
-        .write_primitive_block(&block)
-        .expect("write plain nodes");
+    if indexed {
+        writer.write_primitive_block(&block)
+    } else {
+        writer.write_primitive_block_no_indexdata(&block)
+    }
+    .expect("write plain nodes");
     writer.flush().expect("flush");
 }
 
@@ -2605,7 +2610,7 @@ fn complete_and_smart_classify_plain_nodes_on_sorted_input() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     let dir = crate::common::test_scratch();
     let input = dir.path().join("plain.osm.pbf");
-    write_plain_node_pbf(&input);
+    write_plain_node_pbf(&input, true, true);
     for (name, strategy) in [
         ("complete", Strategy::CompleteWays),
         ("smart", Strategy::Smart),
@@ -2632,12 +2637,11 @@ fn complete_and_smart_classify_plain_nodes_on_sorted_input() {
 }
 
 #[test]
-fn complete_and_smart_classify_plain_nodes_in_polygon() {
+fn extract_classifies_plain_nodes_in_polygon() {
     let dir = crate::common::test_scratch();
     let input = dir.path().join("plain.osm.pbf");
     let polygon = dir.path().join("polygon.geojson");
     let config = dir.path().join("config.json");
-    write_plain_node_pbf(&input);
     write_geojson(
         &polygon,
         r#"{"type":"Polygon","coordinates":[[[0,0],[0.0000025,0],[0.0000025,0.0000025],[0,0.0000025],[0,0]]]}"#,
@@ -2651,14 +2655,19 @@ fn complete_and_smart_classify_plain_nodes_in_polygon() {
     let single = dir.path().join("single.osm.pbf");
     let multi_polygon = dir.path().join("polygon.osm.pbf");
     let multi_bbox = dir.path().join("bbox.osm.pbf");
-    for strategy in [Strategy::CompleteWays, Strategy::Smart] {
-        run_extract(&input, &single, &RegionArg::Polygon(&polygon), strategy);
-        run_extract_multi(&input, &config, strategy);
-        assert_eq!(node_ids(&read_all_elements(&single)), vec![1]);
-        assert_eq!(node_ids(&read_all_elements(&multi_polygon)), vec![1]);
-        assert_eq!(node_ids(&read_all_elements(&multi_bbox)), vec![1, 2]);
-        for output in [&single, &multi_polygon, &multi_bbox] {
-            std::fs::remove_file(output).expect("remove previous output");
+    // Sorted indexed simple fuses selection and emission. Removing indexdata
+    // forces two phases, and removing the sort claim forces file-order sweeps.
+    for (sorted, indexed) in [(true, true), (true, false), (false, true)] {
+        write_plain_node_pbf(&input, sorted, indexed);
+        for strategy in [Strategy::Simple, Strategy::CompleteWays, Strategy::Smart] {
+            run_extract(&input, &single, &RegionArg::Polygon(&polygon), strategy);
+            run_extract_multi(&input, &config, strategy);
+            assert_eq!(node_ids(&read_all_elements(&single)), vec![1]);
+            assert_eq!(node_ids(&read_all_elements(&multi_polygon)), vec![1]);
+            assert_eq!(node_ids(&read_all_elements(&multi_bbox)), vec![1, 2]);
+            for output in [&single, &multi_polygon, &multi_bbox] {
+                std::fs::remove_file(output).expect("remove previous output");
+            }
         }
     }
 }
@@ -2668,7 +2677,7 @@ fn multi_bbox_classifies_plain_nodes_with_and_without_passthrough_candidates() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     let dir = crate::common::test_scratch();
     let input = dir.path().join("plain.osm.pbf");
-    write_plain_node_pbf(&input);
+    write_plain_node_pbf(&input, true, true);
     let single = dir.path().join("single.osm.pbf");
     CliInvoker::new(&invocation_scratch)
         .args(["extract", "--simple", "--bbox=-1,-1,1,1"])

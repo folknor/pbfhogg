@@ -1,5 +1,39 @@
 # Sort
 
+## Pass-1 decode share on cold unsorted Germany (bygg, 2026-11-30, `318efea5`)
+
+```sh
+brokkr run pbfhogg -- degrade --unsort data/germany-20260224-seq4704-with-indexdata.osm.pbf -o data/germany-unsorted.osm.pbf
+brokkr run --with pbfhogg pbfhogg-datasets -- promote germany data/germany-unsorted.osm.pbf --producer degrade --as-snapshot unsorted
+python3 scripts/evict_page_cache.py <the promoted germany/unsorted file>
+brokkr bench --iterations 1 sort-pbf --dataset germany --snapshot unsorted
+```
+
+The input is 4.93 GB in 62,461 blobs with no sorted claim, so pass 1
+inflates and scans every payload. Pass 2 rewrote 6 frames in 3 overlap
+runs and copied the other 62,455 in 3 coalesced ranges, with no reframed
+passthrough.
+
+| State | Wall (ms) | Pass 1 (ms) | Pass 2 (ms) | Write loop (ms) | Writer drain (ms) | Run |
+|---|---:|---:|---:|---:|---:|---|
+| cold | 3,168.9 | 1,784 | 1,379 | 121 | 1,257 | `418cf928` |
+| cold | 3,103.6 | 1,784 | 1,310 | 118 | 1,192 | `49a0d681` |
+| warm | 2,264.7 | 923 | 1,335 | 119 | 1,215 | `5ecbd0fc` |
+
+Verdict: building sort's final range representation during pass 1 is not
+funded. The bar was duplicated work above about 10% of wall. A fused
+path removes only the second read, inflate and parse of rewritten frames.
+Here all six fall inside the write loop, which is under 4% of cold wall
+even if the whole loop is charged to them. The writer drain is the
+passthrough copy, which every design pays. It read from the page cache
+that pass 1 warmed, and the write loop sampled no disk reads. For
+rewrite-heavy input, the retention trial below saved 27-32 ms of warm
+preparation for 3,205 of 6,560 inflates on `sort-wide-overlap`. Scaled
+linearly to every rewritten frame, that is about 55-65 ms of a 1.33 s
+wall, or 4-5%. This is an extrapolation, not a ceiling: the retained
+frames were chosen by lookahead, and the elapsed span cannot price CPU
+time that preparation hid.
+
 ## Asynchronous io_uring range reads (bygg, 2026-11-30, against `e0ed11f5`)
 
 ```sh

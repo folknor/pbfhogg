@@ -343,9 +343,13 @@ shares (`crates/lib/src/commands/blob_merge.rs`).
    over an internally unsorted blob also holds one view per element, which
    at planet density outweighs the block. Both are charged against
    `SWEEP_PINNED_BYTES`; past it mostly consumed cursors are demoted to owned
-   tails, and bounding a dense overlap would take an external merge. What
-   the sweeps held is reported in the `overlap_run_*` counters
+   tails. What the sweeps held is reported in the `overlap_run_*` counters
    (`crates/lib/src/commands/blob_merge/sweep.rs`, "Resource counters").
+   A component of at least `SORT_RANGE_MIN_RECORDS` records skips the
+   sweep: its records are prepared in parallel, spilled to scratch beside
+   the staging file, and merged over disjoint key ranges in parallel
+   (`crates/lib/src/commands/blob_merge/sweep/ranges.rs`), which bounds a
+   dense overlap by scratch instead of memory.
 
 Under `--direct-io` both passes read `O_DIRECT`: pass 1 through
 `HeaderWalker::open_direct`, pass 2 through one direct descriptor per

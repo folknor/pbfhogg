@@ -164,8 +164,7 @@ The headers of `benches/degrade/perturb-pbf.lua` and
 an output-promotion API brokkr has not shipped. That ticket is closed and
 the path exists: `brokkr run pbfhogg -- ...` then `pbfhogg-datasets
 promote`. Benches deliberately do not promote, so the omission stands;
-the reason given is stale. `perturb-pbf` also exposes only `--unsort` of
-degrade's perturbations, not `--unsort-intra` or `--drop-ids`.
+the reason given is stale.
 
 ## TOOL-063 - The Denmark chained and twin snapshots carry no pin
 

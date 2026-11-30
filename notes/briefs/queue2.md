@@ -829,8 +829,8 @@ The [wide transfer](../stashed-perf-001-wide-direct-index-transfers.patch)
 and [concurrent direct read](../stashed-perf-001-concurrent-direct-reads.patch)
 patches still copy bodies. The [apply extents](../stashed-perf-003-apply-copy-extents.patch)
 and [apply credits](../stashed-perf-011-apply-credit.patch) trials already
-measured their respective post-parallel-writeback baselines. The
-[sort pass-1 retention](../stashed-perf-015-sort-pass1-reuse.patch),
+measured their respective post-parallel-writeback baselines. The sort pass-1 retention patch was removed (in git at `318efea5`)
+once a cold Germany measurement closed final-run-during-proof. The
 [paged spill](../stashed-perf-025-paged-spill-chunks.patch) and
 [geocode location join](../stashed-perf-056-geocode-location-join.patch)
 still have their measured resource or warm-wall penalties. The

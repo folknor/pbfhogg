@@ -330,7 +330,7 @@ current output dictionary. [Repack grow string costs](../reference/performance/r
 Maintainer recommendation (2026-11-30): fund it with repack grow as the
 one adopter; see PERF-007.
 
-## PERF-015 - Reuse sort's first-pass decode and parallelize blob-merge dedupe
+## PERF-015 - Blob-merge whole-blob frontier, wider dedupe ranges and sort output during proof
 
 Reported by: sort, merge, encoding, copy.
 
@@ -356,9 +356,7 @@ saved another 68.4-73.1% with byte-identical PBF output. The 730 MB way
 spill follows the node spill under the same 4 GiB per-component cap.
 [Node measurements](../reference/performance/cat.md#bounded-node-range-dedupe-same-host-and-baseline),
 [way measurements](../reference/performance/cat.md#bounded-way-range-dedupe-bygg-2026-11-30-against-361ff996).
-Pass 1 still scans and discards the payload
-decode when it has to establish order. The remaining sort work is to produce
-the run representation during that scan. The merge frontier should support
+The merge frontier should support
 whole-blob transfer when a blob's full range
 precedes every competing head and unopened range, so only blobs with actual
 insertion points are rebuilt, and the sweep emits source extents as well as
@@ -373,7 +371,7 @@ than semantic round trips (PERF-007). Already sorted indexed input keeps
 today's coalesced raw copy.
 
 Payoff: largest in the sort scope - removes single-core execution of the
-largest component, a redundant decompression pass, and gives unsorted planet
+largest component and gives unsorted planet
 input a defined memory bound.
 
 Risks: scratch amplification; skew; intermediate representation that expands
@@ -391,30 +389,24 @@ historical planet `8k` repack order remains unverified. [Denmark sort
 measurements](../reference/performance/sort.md#wide-node-overlap-on-denmark-bygg-2026-11-29-against-5a554654),
 [command defect ledger](bugs-commands.md#cmd-091---the-planet-8k-snapshot-had-relations-out-of-id-order-after-repack).
 
-Pass 1 reuse remains open for sort. On bygg at `7476cd59`, the indexed
-Denmark `chained` run `a10663f4` inflated each of its 12,487 frames twice.
-Pass 1 took 392 ms of 3.106 s. The same two files as separate indexed cat
-operands (`1304aa6c`) took 7 ms for the header and plan walk and inflated
-each contributor only during the sweep. [Sort profile](../reference/performance/sort.md#pass-1-decode-on-chained-denmark-bygg-2026-11-29-7476cd59),
-[cat baseline](../reference/performance/cat.md#connected-overlap-between-two-indexed-inputs-bygg-2026-11-29-7476cd59).
+Building sort's final range representation during pass 1 is closed as
+unfunded: pass 2 rereads and inflates only rewritten frames. Cold unsorted
+Germany rewrote 6 of 62,461 frames, inside a write loop under 4% of wall.
+On wide overlap, the retention trial extrapolates to about 4-5%. Both
+are below the 10% bar. [Germany
+cells](../reference/performance/sort.md#pass-1-decode-share-on-cold-unsorted-germany-bygg-2026-11-30-318efea5).
 
-The remaining decode reuse work needs a way to produce the final range
-representation during pass 1 without charging passthroughs for speculative
-block construction and without moving pass-2 failures ahead of pass 1.
+Still open and unmeasured: issuing sort's passthrough output during the
+proof rather than after it. This would overlap the writer drain (about 1.2
+s of Germany's 3.1 s cold wall) with the scan. At planet, where the input
+exceeds RAM, it would also avoid a cold copy source. It needs final order
+before the proof completes, or a provisional layout that it validates and
+recovers before publication. Staging would bring back the bytes it saves.
+
 The whole-blob merge frontier remains open. Dedupe coverage beyond this
 two-input node and way slice needs a workload dominated by a residual
 case such as relations, aliasing, signed or overlapping intra-source
 ranges, or wider fan-in.
-
-Maintainer recommendation (2026-11-30): measure pass-1 reuse at scale
-before any redesign. The maintainer notes that the 12% pass-1 share on
-Denmark `chained` scales with input size. Two caveats: a redesign removes
-only the second inflate (the retention trial got 0.2-0.7%), and at planet
-scale it trades the cold input reread for a spill write and read. Build an
-unsorted Germany with `perturb-pbf --unsort yes`, sort it cold and read the
-pass-1 decode share and the pass-2 reread and inflate time. Fund the
-final-run-during-proof redesign if the duplicated work is still more than
-about 10% of wall; otherwise close it with the numbers.
 
 ## PERF-019 - Node-frame reuse for wide and partially framed multi plans
 

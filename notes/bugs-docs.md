@@ -560,4 +560,6 @@ section S6 still describe the descriptor cache, or separating request file
 count from buffer memory, as unbuilt or open. Producer-private request
 extents replaced the cache and made that separation; `1ceebec3` corrected the
 same claims in `reference/performance/add-locations-to-ways.md`. Bring both
-notes in line or drop the stale passages.
+notes in line or drop the stale passages. The same file's N3 also does not
+record that its first slice landed in `9550e5f1` (reported by the stage 3
+to 4 readiness work, commit `318efea5`).

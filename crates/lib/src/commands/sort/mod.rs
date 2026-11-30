@@ -224,7 +224,13 @@ fn sort_to_with_ranges<'a>(
     // On bygg at 5bd0c9e4, speculative block retention avoided 3,205
     // inflates on Denmark wide overlap for 0.2-0.7% warm wall and about
     // 512 MiB more peak anon. Keep the decoded blocks local to pass 1.
-    // Building final ranges during proof would need a separate trial.
+    // Building final ranges during proof is also declined: pass 2
+    // rereads and inflates only rewritten frames. Cold unsorted Germany
+    // (bygg, 318efea5) rewrote 6 of 62,461 frames, and its whole write
+    // loop was under 4% of wall. Scaling the trial above to every
+    // rewritten frame on wide overlap gives about 4-5% warm wall. Both
+    // are below the 10% that would fund the redesign. The passthrough
+    // copy that follows pass 1 is needed output, not duplicated work.
     // Pass 1: Build blob index
     host.invocation.marker("SORT_PASS1_START");
     crate::host::diag!(

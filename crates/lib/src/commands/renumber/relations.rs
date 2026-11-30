@@ -2,9 +2,13 @@
 //!
 //! - **R1**: sequential relation scan to collect all relation IDs into
 //!   an `IdSet` + rank index, refusing any relation ID that does not come
-//!   canonically after the one before it in file order.
+//!   canonically after the one before it in file order. It runs on a thread
+//!   of its own beside stage 2d; [`R1Scan`] holds it until the caller admits
+//!   its result where the scan used to start.
 //! - **R2d**: parallel wire-format splice rewriter for relations on the
 //!   shared ordered pool. Resolves node/way/relation member refs inline.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use protohoggr::{Cursor, WIRE_LEN};
 
@@ -28,20 +32,30 @@ use crate::idset::IdSet;
 ///
 /// Each id is read with [`relation_id`], the same rule R2d's rewriter
 /// applies, so the set holds exactly the ids R2d will look up.
+///
+/// `stop` abandons the scan at the next blob boundary, for a caller that
+/// will not read the result (an earlier stage failed); the scan then
+/// returns an internal error nobody reports.
 #[hotpath::measure]
 pub(super) fn relation_r1_collect_ids(
     shared_file: &crate::read::input::InputFile,
     source: &std::sync::Arc<std::path::Path>,
     relation_schedule: &[BlobTask],
-    relation_id_set: &mut IdSet,
+    stop: &AtomicBool,
     cancel: &crate::host::Recorder,
-) -> Result<()> {
+) -> Result<IdSet> {
     let counters = StageCounters::new();
     let mut buffers = BlobBuffers::default();
+    let mut relation_id_set = IdSet::new();
     // Strict increase over the whole relation section, in file order.
     let mut prev: Option<i64> = None;
 
     for task in relation_schedule {
+        // Checked before the cancellation checkpoint, so an abandoned scan
+        // runs no further cancellation hook.
+        if stop.load(Relaxed) {
+            return Err(crate::Error::internal("renumber: relation scan abandoned"));
+        }
         // Once per relation blob, before it is read.
         cancel.check()?;
         let blob = (|| -> Result<()> {
@@ -97,7 +111,77 @@ pub(super) fn relation_r1_collect_ids(
     }
 
     counters.emit(Phase::R1, cancel);
-    Ok(())
+    Ok(relation_id_set)
+}
+
+/// The R1 scan running beside stage 2d, held until it is admitted.
+///
+/// R1 needs only the relation blobs, so it starts with stage 2d instead of
+/// after it, and its serial pread and inflate leave the critical path
+/// (reference/performance/renumber.md, "R1 beside stage 2d"). Its result is
+/// speculative until [`Self::admit`], called where the scan used to start:
+/// every earlier failure (stage 2d, the way count check) outranks anything
+/// the scan found, as in file order. Dropping an unadmitted scan, on an
+/// early return or an unwind, stops it at its next blob boundary and joins
+/// it, disposing of its result and any panic, before the enclosing
+/// `threads::scope` reaches its own join.
+pub(super) struct R1Scan<'w, 'scope, 'env> {
+    started: Option<std::io::Result<crate::threads::Handle<'w, 'scope, 'env, Result<IdSet>>>>,
+    stop: &'env AtomicBool,
+}
+
+impl<'w, 'scope, 'env> R1Scan<'w, 'scope, 'env> {
+    /// Start the scan on a thread of `scope`. An empty schedule starts no
+    /// thread. A refused spawn is held, like a scan error, until admission.
+    pub(super) fn start(
+        scope: &'w crate::threads::Scope<'w, 'scope, 'env>,
+        shared_file: &'env crate::read::input::InputFile,
+        source: &'env std::sync::Arc<std::path::Path>,
+        relation_schedule: &'env [BlobTask],
+        stop: &'env AtomicBool,
+        cancel: &'env crate::host::Recorder,
+    ) -> Self {
+        let started = (!relation_schedule.is_empty()).then(|| {
+            scope.spawn(move || {
+                cancel.marker("RENUMBER_EXT_R1_SCAN_START");
+                let ids =
+                    relation_r1_collect_ids(shared_file, source, relation_schedule, stop, cancel);
+                cancel.marker("RENUMBER_EXT_R1_SCAN_END");
+                ids
+            })
+        });
+        Self { started, stop }
+    }
+
+    /// Take the scan's result. For a non-empty schedule this is the
+    /// cancellation checkpoint the serial scan passed before its first blob:
+    /// a cancellation that arrived before this point wins over whatever the
+    /// scan found. After it, the scan's own result stands, as it would have
+    /// for work past that checkpoint.
+    pub(super) fn admit(mut self, cancel: &crate::host::Recorder) -> Result<IdSet> {
+        if self.started.is_none() {
+            return Ok(IdSet::new());
+        }
+        // The scan stays in `self` through the checkpoint, so a cancellation
+        // or an unwind out of it reaches `Drop`, which stops and joins it.
+        cancel.check()?;
+        match self.started.take() {
+            None => Ok(IdSet::new()),
+            Some(Err(e)) => Err(crate::Error::from(e).context("spawn the renumber relation scan")),
+            Some(Ok(handle)) => handle
+                .join()
+                .map_err(|payload| crate::error::panic_error("renumber relation scan", payload))?,
+        }
+    }
+}
+
+impl Drop for R1Scan<'_, '_, '_> {
+    fn drop(&mut self) {
+        if let Some(Ok(handle)) = self.started.take() {
+            self.stop.store(true, Relaxed);
+            crate::error::discard_join(handle.join());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -16,7 +16,8 @@
 //!   intermediate files. Old way IDs go into one shared, pre-allocated
 //!   `way_id_set`, as pass 1 does for nodes.
 //! - **R1**: sequential relation scan to collect all relation IDs into
-//!   a third `IdSet` + rank index.
+//!   a third `IdSet` + rank index. It runs on its own thread beside stage
+//!   2d and is admitted after it, so it is off the critical path.
 //! - **R2d**: parallel wire-format splice rewriter for relations.
 //!   Resolves node/way/relation member refs inline.
 //!
@@ -125,7 +126,7 @@ mod stage2;
 mod wire_rewrite;
 
 use pass1::pass1_parallel_scan;
-use relations::{relation_r1_collect_ids, relation_r2d_assembly};
+use relations::{R1Scan, relation_r2d_assembly};
 use schedule::{BlobTask, build_all_blob_schedules};
 use stage2::stage2d_parallel_way_assembly;
 use wire_rewrite::IdSpace;
@@ -374,7 +375,7 @@ fn effective_start(start: i64) -> i64 {
 ///
 /// Four phases: pass 1 rewrites nodes (parallel wire-format rewriter),
 /// stage 2d rewrites ways with resolved refs (parallel wire-format
-/// splice), R1 collects relation IDs into an IdSet, R2d rewrites
+/// splice), R1 collects relation IDs into an IdSet (beside stage 2d), R2d rewrites
 /// relations with resolved member refs (parallel wire-format splice).
 /// No temp files. Output uses the compression in `WriteOptions`.
 ///
@@ -603,51 +604,62 @@ pub(crate) fn renumber_external_to<'a>(
             way_id_set.pre_allocate(bound);
         }
     }
-    let stage2d = stage2d_parallel_way_assembly(
-        &shared_file,
-        &source,
-        &mut writer,
-        &way_id_set,
-        &way_schedule,
-        &nodes,
-        start_way_id,
-        stage2d_width,
-    )?;
-    host.invocation.check()?;
-    let mut way_overflow_ids: u64 = 0;
-    for ids in stage2d.overflow {
-        way_overflow_ids =
-            way_overflow_ids.saturating_add(u64::try_from(ids.len()).unwrap_or(u64::MAX));
-        for id in ids {
-            way_id_set.insert(id);
-        }
-    }
-    host.invocation
-        .counter("renumber_ext_way_overflow_ids", way_overflow_ids);
-    host.invocation.marker("RENUMBER_EXT_STAGE2D_END");
+    // ---- R1, started beside stage 2d ----
+    // R1 reads only relation blobs and shares no state with stage 2d, so
+    // its serial scan runs on a thread of its own from here and is admitted
+    // where it used to start, after the way count check (`R1Scan`). It
+    // starts with stage 2d rather than pass 1 so the relation section is
+    // read shortly before R2d rereads it. A parallel decode inside a still
+    // serial R1 was the earlier candidate; overlapping removes the whole
+    // span from the critical path instead of most of it
+    // (reference/performance/renumber.md, "R1 beside stage 2d").
+    let r1_stop = std::sync::atomic::AtomicBool::new(false);
+    let (stage2d, way_id_set, relation_id_set) =
+        crate::threads::scope(&host.invocation, |scope| -> Result<_> {
+            let r1 = R1Scan::start(
+                scope,
+                &shared_file,
+                &source,
+                &relation_schedule,
+                &r1_stop,
+                &host.invocation,
+            );
+            let mut stage2d = stage2d_parallel_way_assembly(
+                &shared_file,
+                &source,
+                &mut writer,
+                &way_id_set,
+                &way_schedule,
+                &nodes,
+                start_way_id,
+                stage2d_width,
+            )?;
+            host.invocation.check()?;
+            let mut way_overflow_ids: u64 = 0;
+            for ids in std::mem::take(&mut stage2d.overflow) {
+                way_overflow_ids =
+                    way_overflow_ids.saturating_add(u64::try_from(ids.len()).unwrap_or(u64::MAX));
+                for id in ids {
+                    way_id_set.insert(id);
+                }
+            }
+            host.invocation
+                .counter("renumber_ext_way_overflow_ids", way_overflow_ids);
+            host.invocation.marker("RENUMBER_EXT_STAGE2D_END");
 
-    // ---- R1: collect relation IDs into IdSet ----
-    // Parallel reads and inflation cut this span by about 200 ms on
-    // Germany. The warm pair ended within 1% of the serial run once the
-    // writer flushed. See the local rewrite budget in
-    // reference/performance/renumber.md.
-    host.invocation.marker("RENUMBER_EXT_R1_START");
-    let t_way_rank = Stopwatch::start();
-    let way_id_set = way_id_set.into_ranked();
-    host.invocation
-        .counter("renumber_ext_way_rank_ms", t_way_rank.elapsed_ms());
-    host.invocation
-        .counter("renumber_ext_way_map_entries", way_id_set.total_count());
-    set_matches_written("way", way_id_set.total_count(), stage2d.ways_written)?;
+            // ---- R1: admit the relation IDs ----
+            host.invocation.marker("RENUMBER_EXT_R1_START");
+            let t_way_rank = Stopwatch::start();
+            let way_id_set = way_id_set.into_ranked();
+            host.invocation
+                .counter("renumber_ext_way_rank_ms", t_way_rank.elapsed_ms());
+            host.invocation
+                .counter("renumber_ext_way_map_entries", way_id_set.total_count());
+            set_matches_written("way", way_id_set.total_count(), stage2d.ways_written)?;
 
-    let mut relation_id_set = crate::idset::IdSet::new();
-    relation_r1_collect_ids(
-        &shared_file,
-        &source,
-        &relation_schedule,
-        &mut relation_id_set,
-        &host.invocation,
-    )?;
+            let relation_id_set = r1.admit(&host.invocation)?;
+            Ok((stage2d, way_id_set, relation_id_set))
+        })?;
     let t_rel_rank = Stopwatch::start();
     let relation_id_set = relation_id_set.into_ranked();
     host.invocation

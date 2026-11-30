@@ -673,6 +673,13 @@
 
 ### Changed
 
+- **`renumber` collects relation IDs while it rewrites ways.** The serial
+  relation ID scan used to run between the way and relation rewrites. It
+  now runs on its own thread beside the way rewrite. On bygg against
+  `1d28186c`, Germany took about 8.5% less time warm and 7% less cold,
+  and cold planet about 3-5% less. Refusals are reported in the same
+  order as before.
+
 - **External `add-locations-to-ways` compresses output blocks before
   ordered delivery.** On planet, this reduced peak anonymous memory
   during stages 3 and 4 by about 1.8 GB (22%) on bygg against

@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use crate::common::adversarial::{
-    mutate_blob_header_indexdata, mutate_blob_payload, set_relation_memids_terminator_continuation,
+    locate_blobs, mutate_blob_header_indexdata, mutate_blob_payload,
+    set_relation_memids_terminator_continuation,
 };
 use crate::common::{
     TestMember, TestNode, TestRelation, TestWay, assert_sorted_file, generate_nodes,
@@ -1387,6 +1388,60 @@ fn a_duplicate_relation_is_refused() {
         1,
         "relation 100 appears twice",
     );
+}
+
+/// The relation scan runs beside the way stage. With many one-way blobs
+/// ahead of the way duplicate it usually finds its own duplicate first,
+/// though the schedule does not force it to; whichever finishes first, the
+/// way stage's refusal wins, as in file order, and nothing is published.
+#[test]
+fn a_way_order_error_outranks_a_relation_order_error_found_first() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("input.osm.pbf");
+    let output = dir.path().join("output.osm.pbf");
+    let mut ways: Vec<TestWay> = (1..=200).map(|id| plain_way(id, vec![1])).collect();
+    ways.push(plain_way(200, vec![1]));
+    write_multi_block_test_pbf(
+        &input,
+        &[plain_node(1)],
+        &ways,
+        &[plain_relation(100, 10), plain_relation(100, 10)],
+        1,
+    );
+
+    let error = run_renumber(&input, &output, &default_opts()).expect_err("two duplicates");
+    assert!(error.contains("way 200 appears twice"), "{error}");
+    assert!(!output.exists());
+}
+
+/// A relation order error outranks a decode error in a later relation blob.
+#[test]
+fn relation_order_error_precedes_a_later_blob_decode_error() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("input.osm.pbf");
+    let output = dir.path().join("output.osm.pbf");
+    write_multi_block_test_pbf(
+        &input,
+        &[plain_node(1)],
+        &[plain_way(10, vec![1])],
+        &[
+            plain_relation(100, 10),
+            plain_relation(100, 10),
+            plain_relation(200, 10),
+        ],
+        1,
+    );
+    let mut pbf = std::fs::read(&input).expect("read fixture");
+    let last = locate_blobs(&pbf)
+        .last()
+        .copied()
+        .expect("last relation blob");
+    pbf[last.blob_start..last.blob_end].fill(0xff);
+    std::fs::write(&input, pbf).expect("corrupt the last relation blob");
+
+    let error = run_renumber(&input, &output, &default_opts()).expect_err("two bad blobs");
+    assert!(error.contains("relation 100 appears twice"), "{error}");
+    assert!(!output.exists());
 }
 
 /// Passing counterpart: many small blobs with strictly increasing, gapped

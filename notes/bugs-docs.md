@@ -602,3 +602,33 @@ genuinely-unsorted path's "benchmark inputs are Denmark snapshots
 Germany `unsorted` snapshot. Reword the sentence so it does not enumerate
 the inputs (for example, point at the sections that name each input),
 rather than extending the list.
+
+## DOC-088 - Streamed inspect routes are documented as parallel_project_accumulate
+
+Reported by: spar accounting of the inspect tags shard work, from a scout
+lateral (2026-11-30); re-read by the filer at `1d28186c`.
+
+`reference/pipelined-reader-paths.md`, "Callers that use something else",
+says `inspect --nodes` and `inspect --tags` use
+`parallel_project_accumulate`. Both now call `stream_project_accumulate`
+(`inspect/node_stats.rs`, `tags_count/mod.rs::count_blobs`);
+`parallel_project_accumulate`'s only production caller is
+`extract/simple.rs`. In `scan/classify.rs`, the `UnorderedPoolMetrics` doc
+and `run_accumulate_decoded`'s doc ("The pool behind
+`parallel_project_accumulate`") name only the completed-schedule entry
+point, though the streamed one runs the same pool; the module doc lists
+both. Name the streamed entry point in all three places.
+
+## DOC-089 - inspect tags counts in 64 bits with no DEVIATIONS.md entry
+
+Reported by: spar accounting of the inspect tags shard work, from a scout
+lateral (2026-11-30); re-read by the filer at `1d28186c`.
+
+osmium `tags-count`, the parity reference for `inspect tags`, counts each
+row in `uint32_t` (`counter_type` in `command_tags_count.hpp`, also the type
+of its min and max count thresholds). pbfhogg counts in `u64`. A row seen
+more than 4,294,967,295 times would print a different count; whether
+pbfhogg's thresholds accept values osmium's cannot was not checked.
+DEVIATIONS.md's `inspect tags` section
+lists three deliberate differences and not this one. Record it there, or
+state why a difference unreachable on current planet data needs no entry.

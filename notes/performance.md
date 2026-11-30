@@ -579,29 +579,6 @@ run planet only once a candidate crosses the threshold for dropping a
 partition under the same available memory. Keep duplicate, disagreement,
 missing-ID and diagnostic order semantics.
 
-## PERF-050 - Renumber relation-ID decode tail
-
-Reported by: sort.
-
-On bygg at `d1ea5de8`, a six-worker ordered read and decode trial cut
-Germany's R1 from 257-271 ms to 62-64 ms. A cold baseline skewed the first
-pair. The warm pair took 3.430 s serial and 3.453 s parallel, with 211 ms
-more writer flush in the latter. The patch was shelved as
-`stashed-perf-050-renumber-r1-parallel-decode.patch`.
-[Measurements and verdict](../reference/performance/renumber.md#bounded-parallel-r1-decode-trial).
-
-Keep the serial scan until a whole-command comparison controls input
-cache and writer state on both arms. The trial retains ordered wire and
-ID checks. The remaining question is whether delivering R2d about 200 ms
-earlier improves end-to-end wall after the writer drains.
-
-Commits `7476cd59` and `69cd67db` changed writer completion after the R1 trial.
-
-Maintainer recommendation (2026-11-30): rerun the shelved patch in a
-controlled whole-command comparison at HEAD, with matched cache and writer
-state on both arms, and land it if the roughly 200 ms phase win reaches
-wall.
-
 ## PERF-053 - Geocode admin boundary lookup still scans whole rings
 
 Reported by: geocode.
@@ -868,3 +845,30 @@ divide the source counts pay it. Unmeasured: price it on forced unindexed
 Germany before changing anything. Candidate fixes are a kind-aware cursor
 that resumes at the split, or one walk per source that feeds every kind's
 slices.
+
+## PERF-091 - Two more forward cursors rebuild skipped dense rows
+
+Reported by: spar accounting of the indexed OSC row-built output, from a
+scout lateral (2026-11-30); re-read by the filer at `1d28186c`.
+
+`fec263ac` removed the indexed OSC output's second walk: a created or
+modified element is now built from the emitted comparison row, with dense
+metadata folded column by column (`DenseInfoFold`). Two other sites still
+reach a position with `BlockElementsIter::nth`, which builds every skipped
+row in full, all present DenseInfo columns included:
+
+- The time-filter snapshot encoder (`Records::encoder` in
+  `time_filter/project.rs`), the semantic path for winners the packed-run
+  path does not take. Its comment says the encoder needs cumulative
+  coordinates, metadata and tag offsets, so it advances across preceding
+  slots.
+- Unindexed diff verbose ranges (`RangeText` in `diff/mod.rs`): each
+  verbose modification calls `nth` on a second `KeyRange::elements` walk,
+  after `KeyRange::compare` already built every element of the range once.
+
+Both are unmeasured. The indexed OSC skip measured 9.99 worker-seconds over
+344 million rows on Germany against 0.29 s for returned rows
+([record](../reference/performance/diff.md)), so attribute skip cost apart
+from returned rows on a workload that reaches each site before building
+anything. The fold, or keeping the elements the first walk built, are the
+candidate shapes; refusal order and metadata presence must hold.

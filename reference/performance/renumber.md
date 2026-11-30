@@ -1,5 +1,62 @@
 # Renumber
 
+## R1 beside stage 2d (bygg, 2026-11-30, against `1d28186c`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD id-remap --dataset germany
+brokkr bench --iterations 1 id-remap --dataset germany
+python3 scripts/evict_page_cache.py <input>   # cold cells only, before each
+brokkr bench --iterations 1 --commit HEAD id-remap --dataset planet
+brokkr bench --iterations 1 id-remap --dataset planet
+```
+
+A is `1d28186c`. B runs the unchanged serial R1 scan on its own thread
+from the start of stage 2d and admits its result where R1 used to start,
+after the way count check. B's `RENUMBER_EXT_R1_SCAN` pair marks the scan;
+`RENUMBER_EXT_R1` keeps marking the main-thread span (way rank, admission,
+relation rank). Default buffered output.
+
+Germany, warm (first A cell `1543bb60`, 4.354 s, ran cold and is not
+paired):
+
+| Order | Arm | Run | Wall | Stage 2d | R1 scan | R1 | R2d |
+|---|---|---|---:|---:|---:|---:|---:|
+| 2 | B | `22289211` | 2.699 s | - | - | - | - |
+| 3 | A | `d9796252` | 2.949 s | - | - | - | - |
+| 4 | B | `a72c357a` | 2.709 s | - | - | - | - |
+| 5 | A | `5ee3506c` | 2.977 s | 1299 ms | - | 260 ms | 181 ms |
+| 6 | B | `780bd48c` | 2.718 s | 1304 ms | 520 ms | 8 ms | 178 ms |
+
+Germany, input evicted before each cell:
+
+| Order | Arm | Run | Wall | Stage 2d | R1 scan | R1 | R2d |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | A | `64a8ce92` | 4.346 s | - | - | - | - |
+| 2 | B | `94010f25` | 4.062 s | - | - | - | - |
+| 3 | B | `c0465790` | 4.093 s | 1453 ms | 666 ms | 7 ms | 180 ms |
+| 4 | A | `037e2187` | 4.389 s | 1439 ms | - | 273 ms | 174 ms |
+
+Planet, one `brokkr fstrim` at the head of the suite, input evicted
+before each cell:
+
+| Order | Arm | Run | Wall | Pass 1 | Stage 2d | R1 scan | R1 | R2d |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | A | `afd5ba50` | 74.76 s | 36.73 s | 24.94 s | - | 4.36 s | 1.37 s |
+| 2 | B | `183e5bfb` | 63.64 s | 32.66 s | 22.48 s | 8.81 s | 10 ms | 1.58 s |
+| 3 | B | `6b402ceb` | 62.28 s | 32.32 s | 21.76 s | 7.94 s | 12 ms | 1.49 s |
+| 4 | A | `209748bd` | 65.61 s | 32.36 s | 22.00 s | - | 2.66 s | 1.34 s |
+
+Stage 2d did not lengthen in any cell: the scan, slowed to two to three
+times its serial span by sharing the stage's cores and reads, finished
+well inside it. Germany saved 250-270 ms warm and about 280 ms cold,
+the whole serial R1 span. On planet, A1 ran first after the trim and lost
+time in pass 1 and stage 2d as well. Against A2, B saved 2.0-3.3 s
+(3.0-5.1%). R2d took 0.15-0.23 s longer, because the relation section
+was read about 14 s before R2d rereads it rather than just before it.
+Landed. The parallel R1 decode trial below would have left about 60 ms
+of serial tail and needed owned payloads across threads; overlapping
+removes the span and keeps the scan's borrowed payloads on one thread.
+
 ## Batched lookups and interleaved ranks re-judgment (bygg, 2026-11-29, against `39b35a2b`)
 
 The earlier planet trial combined the two changes in its interleaved arm.
@@ -213,6 +270,8 @@ that followed R2d took 211 ms longer in B2 and the whole run was 0.7%
 slower. The two pairs did not establish a repeatable wall gain beyond 3%,
 so the serial scan was restored. The local decode saving is established.
 A whole-command comparison needs matched warm inputs and writer state.
+Superseded by "R1 beside stage 2d" above, which takes the scan off the
+critical path instead of parallelising it; the trial patch was deleted.
 
 ## Worker framing on every rewrite stage (bygg, 2026-11-30, `5d4e90ef`)
 

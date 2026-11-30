@@ -442,7 +442,7 @@ fn prepare(
         .get(body_at..body_at + d.size)
         .ok_or_else(|| crate::error::Error::internal("extract: frame body range"))?;
     let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
-    crate::blob::decompress_blob_raw(body, &mut buf)?;
+    crate::blob::decompress_blob_raw_into(body, &mut buf)?;
 
     let mut demoted = false;
     if let (true, Select::Nodes { region, exact }) = (candidate, select) {

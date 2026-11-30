@@ -45,12 +45,12 @@ pub(super) fn relation_r1_collect_ids(
         // Once per relation blob, before it is read.
         cancel.check()?;
         let blob = (|| -> Result<()> {
-            buffers
+            let payload = buffers
                 .load(shared_file, task, &counters)
                 .map_err(|e| e.context("R1"))?;
 
             let t = crate::counters::Stopwatch::start();
-            let mut cursor = Cursor::new(&buffers.decompressed);
+            let mut cursor = Cursor::new(payload.as_bytes());
             while let Some((field, wire_type)) = cursor
                 .read_tag()
                 .map_err(|e| crate::Error::from(e).context("R1 block"))?
@@ -161,11 +161,11 @@ pub(super) fn relation_r2d_assembly(
             (|| {
                 // Deliberately load only payload bytes and emit no tagdata. Carrying
                 // header key lists would change output and add per-blob rewrite work.
-                w.buffers.load(shared_file, task, &counters)?;
+                let payload = w.buffers.load(shared_file, task, &counters)?;
 
                 let t = crate::counters::Stopwatch::start();
                 let outcome = reframe_relations_with_new_ids(
-                    &w.buffers.decompressed,
+                    payload.as_bytes(),
                     ids,
                     &mut w.reframe_buf,
                     &mut w.scratch,

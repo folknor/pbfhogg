@@ -2,7 +2,7 @@
 //!
 //! External join has a shared `BlobMeta` table, so this scan preads only
 //! relation blobs rather than walking every blob. It decompresses each
-//! selected blob via `decompress_blob_raw`.
+//! selected blob via `decompress_blob_raw_into`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -64,7 +64,7 @@ pub(super) fn collect_relation_member_ids_indexed(
         let raw = read_buf
             .read_exact_at(&*file, meta.data_offset, meta.data_size)
             .map_err(|e| locate(crate::Error::from(e).context("relation scan pread")))?;
-        crate::blob::decompress_blob_raw(raw, &mut decompress_buf)
+        crate::blob::decompress_blob_raw_into(raw, &mut decompress_buf)
             .map_err(|e| locate(e.context("relation scan decompress")))?;
         // Done with the compressed bytes; the read buffer follows its
         // retention limit (read/read_buf.rs).

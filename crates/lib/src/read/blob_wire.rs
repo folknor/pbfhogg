@@ -322,7 +322,7 @@ pub(crate) enum BlobData {
 /// three encodings of one payload, not three payloads. A blob carrying two of
 /// them has no defined content, and the crate's two Blob parsers used to
 /// disagree about which one won - `WireBlob::parse` was last-field-wins, while
-/// `decompress_blob_raw` returned on the first `raw` field it saw, so one
+/// `decompress_blob_raw_into` returned on the first `raw` field it saw, so one
 /// adversarial blob decoded to two different blocks depending on which read
 /// path reached it. Picking a winner would enshrine that ambiguity; rejecting
 /// removes it, and costs a conforming writer nothing.
@@ -705,7 +705,7 @@ impl WireBlob {
 
     /// Parse a Blob from `&[u8]`, copying the input internally.
     /// Test-only: production code decoding from a borrowed slice goes
-    /// through `decompress_blob_raw`, which parses the same envelope without
+    /// through `decompress_blob_raw_into`, which parses the same envelope without
     /// the copy; callers already holding `Bytes` use `parse`.
     #[cfg(test)]
     pub fn parse_slice(data: &[u8]) -> Result<Self> {

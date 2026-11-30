@@ -1200,7 +1200,7 @@ impl MultiLocal {
                 entry.data_size(),
             )?;
             let mut buf = crate::blob::pool_get(Some(&self.pool), 0);
-            crate::blob::decompress_blob_raw(raw, &mut buf)?;
+            crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
             BlockBuffer::new(
                 buf,
                 Some(&self.pool),

@@ -1180,7 +1180,7 @@ impl<S> DecodeLocal<S> {
         project: impl FnOnce(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R>,
     ) -> Result<R> {
         let mut buf = crate::blob::pool_get(Some(&self.pool), 0);
-        crate::blob::decompress_blob_raw(raw, &mut buf)?;
+        crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
         let buffer = entry.buffer(buf, &self.pool, &mut self.st_scratch, &mut self.gr_scratch);
         project(buffer, &mut self.state)
     }
@@ -1965,7 +1965,7 @@ fn project_entry<S, R>(
             entry.data_size(),
         )?;
         let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
-        crate::blob::decompress_blob_raw(raw, &mut buf)?;
+        crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
         let buffer = entry.buffer(
             buf,
             &local.pool,
@@ -2033,13 +2033,14 @@ pub(crate) fn parallel_scan_blobs_raw<S: Send, R: Send>(
             // outlier blob does not pin its size in the worker for the rest
             // of the phase (read/decompress.rs, "Retention policy"). A pool
             // would add nothing here: the caller only borrows the bytes.
-            let result = crate::blob::decompress_blob_raw(raw, decompress_buf).and_then(|()| {
-                let gate = KindGate {
-                    claim: schedule[position].claim(),
-                    brand: std::marker::PhantomData,
-                };
-                classify(position, decompress_buf, state, gate).map(|(_, r)| r)
-            });
+            let result =
+                crate::blob::decompress_blob_raw(raw, decompress_buf).and_then(|payload| {
+                    let gate = KindGate {
+                        claim: schedule[position].claim(),
+                        brand: std::marker::PhantomData,
+                    };
+                    classify(position, payload.as_bytes(), state, gate).map(|(_, r)| r)
+                });
             crate::blob::release_decode_outlier(decompress_buf, &host.invocation);
             result
         },
@@ -2352,7 +2353,7 @@ fn run_accumulate_decoded<S: Send, D: Send>(
                                 entry.data_size(),
                             )?;
                             let mut buf = crate::blob::pool_get(Some(&worker_pool), 0);
-                            crate::blob::decompress_blob_raw(raw, &mut buf)?;
+                            crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
                             let buffer =
                                 entry.buffer(buf, &worker_pool, &mut st_scratch, &mut gr_scratch);
                             work_ref(buffer, &mut state)

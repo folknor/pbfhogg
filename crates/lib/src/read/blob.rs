@@ -16,8 +16,8 @@ use std::sync::Arc;
 // `crate::blob::DecompressPool` keep resolving.
 use super::decompress::decompress_parsed_blob_into;
 pub(crate) use super::decompress::{
-    BlobDecodeKey, DecompressPool, decompress_blob, decompress_blob_raw, decompress_wire_blob_into,
-    pool_get, pool_wrap, raw_blob_payload, release_decode_outlier,
+    BlobDecodeKey, DecompressPool, decompress_blob, decompress_blob_raw, decompress_blob_raw_into,
+    decompress_wire_blob_into, pool_get, pool_wrap, raw_blob_payload, release_decode_outlier,
 };
 
 // Blob-level wire-format parsers live in the sibling `blob_wire` module.
@@ -1295,10 +1295,10 @@ pub(crate) fn decode_blob_to_primitiveblock(blob_bytes: &[u8]) -> Result<crate::
     // Decompress straight from the borrowed envelope into an owned Vec and
     // parse in place via `from_vec`: no copy of the compressed bytes into a
     // `Bytes`, and no second whole-buffer `to_vec()` as `PrimitiveBlock::new`
-    // pays. `decompress_blob_raw` keeps the same `> MAX_BLOB_MESSAGE_SIZE` Raw
+    // pays. `decompress_blob_raw_into` keeps the same `> MAX_BLOB_MESSAGE_SIZE` Raw
     // boundary as `decompress_blob`, so decode semantics are unchanged.
     let mut buf = Vec::new();
-    decompress_blob_raw(blob_bytes, &mut buf)?;
+    decompress_blob_raw_into(blob_bytes, &mut buf)?;
     crate::PrimitiveBlock::from_vec(buf)
 }
 

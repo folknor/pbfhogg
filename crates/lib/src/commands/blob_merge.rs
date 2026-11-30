@@ -833,29 +833,30 @@ fn scan_blob(
     cancel: &crate::host::Invocation,
     recorder: &crate::host::Recorder,
 ) -> Result<Outcome> {
-    let decompressed = match payload {
+    let outcome = match payload {
         Payload::At { file, offset, size } => {
             let read = scratch
                 .data_buf
                 .read_exact_at(&*file, offset, size)
                 .map_err(Error::from)
-                .and_then(|data| decompress_blob_raw(data, &mut scratch.decompress_buf));
+                .and_then(|data| decompress_blob_raw(data, &mut scratch.decompress_buf))
+                .and_then(|payload| decide(payload, claimed, carried_tags, rules, cancel));
             scratch.data_buf.release_outlier(recorder);
             read
         }
-        Payload::Read(read) => {
-            read.and_then(|data| decompress_blob_raw(&data, &mut scratch.decompress_buf))
-        }
+        Payload::Read(read) => read.and_then(|data| {
+            let payload = decompress_blob_raw(&data, &mut scratch.decompress_buf)?;
+            decide(payload, claimed, carried_tags, rules, cancel)
+        }),
     };
-    let outcome = decompressed.and_then(|()| decide(scratch, claimed, carried_tags, rules, cancel));
     crate::blob::release_decode_outlier(&mut scratch.decompress_buf, recorder);
     outcome
 }
 
-/// What the decompressed block in `scratch` makes of `job`'s blob: its
+/// What the decompressed payload makes of the blob: its
 /// entry and, for a passthrough, whether and how it is reframed.
 fn decide(
-    scratch: &mut Scratch,
+    payload: crate::read::decompress::DecodedPayload<'_, '_>,
     claimed: Option<BlobIndex>,
     carried_tags: Option<&[u8]>,
     rules: ScanRules,
@@ -864,13 +865,12 @@ fn decide(
     let distrust = rules.distrust;
     let with_tags = claimed.is_none() || distrust;
     let (index, tags) = if with_tags {
-        try_scan_block_ids_and_tags(&scratch.decompress_buf)?
+        try_scan_block_ids_and_tags(payload.as_bytes())?
     } else {
-        (try_scan_block_ids_checked(&scratch.decompress_buf)?, None)
+        (try_scan_block_ids_checked(payload.as_bytes())?, None)
     };
     let Some((index, order)) = index else {
-        return kind_indexes(std::mem::take(&mut scratch.decompress_buf), cancel)
-            .map(Outcome::Kinds);
+        return kind_indexes(payload.into_vec(), cancel).map(Outcome::Kinds);
     };
     // Sorted as a passthrough copies it: IDs monotone, and under
     // `order_versions` the versions of a repeated ID too, which the sweep
@@ -879,7 +879,7 @@ fn decide(
     let sorted = match order {
         IdOrder::Ascending => true,
         IdOrder::Descends => false,
-        IdOrder::Repeated => !rules.order_versions || versions_ascend(&scratch.decompress_buf),
+        IdOrder::Repeated => !rules.order_versions || versions_ascend(payload.as_bytes()),
     };
     let tagdata = tags.as_ref().and_then(serialize_tags);
     let tags_hold = !distrust || carried_tags_hold(carried_tags, tagdata.as_deref());
@@ -897,7 +897,7 @@ fn decide(
         }),
         Some(_) => Some(Reindex {
             index,
-            tagdata: scanned_tagdata(&scratch.decompress_buf)?,
+            tagdata: scanned_tagdata(payload.as_bytes())?,
             replaces_false_claim: true,
         }),
     };

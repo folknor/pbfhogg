@@ -791,7 +791,7 @@ fn handle_candidate(
         // The last parsed block took the buffer; fetch it back.
         *decompress_buf = crate::blob::pool_get(Some(decode_pool), 0);
     }
-    decompress_blob_raw(&read_buf.bytes()[body.clone()], decompress_buf)?;
+    let payload = decompress_blob_raw(&read_buf.bytes()[body.clone()], decompress_buf)?;
     t_decompress.record_ns(&counters.decompress_ns);
 
     // The blob's indexdata claim, `None` for an unindexed blob. Every
@@ -807,7 +807,7 @@ fn handle_candidate(
         let t_scan = crate::counters::Stopwatch::start();
         let mut walk = blob_walk(claim.as_ref());
         let detection = detect_stale_wire(
-            decompress_buf,
+            payload.as_bytes(),
             probe,
             node_groups_scratch,
             &mut refresh_scratch.hits,
@@ -835,7 +835,9 @@ fn handle_candidate(
     // instead (reference/indexdata-trust.md, "Range, count and order claims
     // refused at decode").
     let scanned = if desc.index.is_none() {
-        Some(crate::blob_meta::scan_block_ids_and_tags(decompress_buf)?)
+        Some(crate::blob_meta::scan_block_ids_and_tags(
+            payload.as_bytes(),
+        )?)
     } else {
         None
     };
@@ -872,7 +874,7 @@ fn handle_candidate(
         // order or by worker assignment.
         let mut out_of_domain: Option<(i64, i32, i32)> = None;
         let mut conflict: Option<Conflict> = None;
-        extract_node_coords(decompress_buf, node_groups_scratch, |id, lat, lon| {
+        extract_node_coords(payload.as_bytes(), node_groups_scratch, |id, lat, lon| {
             if !needed.contains(&id) {
                 return;
             }
@@ -910,7 +912,7 @@ fn handle_candidate(
         Some(_) => LocMode::on(loc_arc.as_deref()),
     };
     let t_parse = crate::counters::Stopwatch::start();
-    let raw = std::mem::take(decompress_buf);
+    let raw = payload.into_vec();
     let (_, validated) = BlockBuffer::new(
         raw,
         Some(decode_pool),

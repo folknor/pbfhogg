@@ -9,7 +9,7 @@ use super::{
     HeaderOverrides, ensure_node_capacity_local, ensure_relation_capacity_local,
     ensure_way_capacity_local, require_indexdata,
 };
-use crate::blob::{BlobKind, decode_blob_to_headerblock, decompress_blob_raw};
+use crate::blob::{BlobKind, decode_blob_to_headerblock, decompress_blob_raw_into};
 use crate::blob_meta::scan_block_ids_and_tags;
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::file_reader::FileReader;
@@ -711,7 +711,7 @@ fn reindex_frame(
         return Ok(Reindexed::Copied(frame));
     }
     let blob_bytes = frame.body();
-    decompress_blob_raw(blob_bytes, buf)?;
+    decompress_blob_raw_into(blob_bytes, buf)?;
     let (index, tagdata) = scan_block_ids_and_tags(buf)?;
     let Some(index) = index else {
         // No single index describes the block (no elements, a multi-field
@@ -1133,7 +1133,7 @@ fn write_type_passthrough(
             raw.frames.read_payload(&mut blob_bytes)?;
             decompress_buf.clear();
             let locate = |e: Error| raw.frames.locate(frame.id, e);
-            decompress_blob_raw(&blob_bytes, &mut decompress_buf).map_err(locate)?;
+            decompress_blob_raw_into(&blob_bytes, &mut decompress_buf).map_err(locate)?;
             // Give the block the decompressed Vec directly, without copying it.
             let block = PrimitiveBlock::from_vec_with_scratch(
                 std::mem::take(&mut decompress_buf),
@@ -1716,7 +1716,7 @@ mod tests {
         let header_len = u32::from_be_bytes(rejected[..4].try_into().unwrap());
         let body = &mut rejected[4 + header_len as usize..];
         body.fill(0xff);
-        let error = decompress_blob_raw(body, &mut Vec::new()).unwrap_err();
+        let error = decompress_blob_raw_into(body, &mut Vec::new()).unwrap_err();
         assert!(matches!(error.kind(), crate::ErrorKind::WireFormat { .. }));
         write_input(&input, &[data_frame(ElementKind::Way, 10), rejected]);
 

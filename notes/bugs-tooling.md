@@ -233,6 +233,9 @@ Reported by: lateral of the apply-changes selective node routing work
 `brokkr run --with pbfhogg pbfhogg-verify -- apply-changes --direct-io`
 exits 64: the pbfhogg binary the verifier is handed is built without the
 `linux-direct-io` feature, so the direct-I/O arm of the check never runs.
-Either the launcher builds the handed binary with the feature when the check
-asks for direct I/O, or the verifier refuses the flag up front as a verifier
-error naming the missing feature.
+The same holds for every verifier's `--direct-io` (cat, repack and
+add-locations-to-ways hit it too). Workaround: pass
+`--with-features pbfhogg/linux-direct-io,pbfhogg/linux-io-uring` to
+`brokkr run`. Either the launcher builds the handed binary with the feature
+when the check asks for direct I/O, or the verifier refuses the flag up front
+as a verifier error naming the missing feature.

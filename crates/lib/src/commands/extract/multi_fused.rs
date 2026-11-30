@@ -324,7 +324,7 @@ fn prepare(
         let body = raw
             .get(body_at..body_at + entry.data_size())
             .ok_or_else(|| crate::error::Error::internal("multi-extract: frame body range"))?;
-        crate::blob::decompress_blob_raw(body, &mut buf)?;
+        crate::blob::decompress_blob_raw_into(body, &mut buf)?;
         frame = Some(raw.to_vec());
     } else {
         let raw = local.read_buf.read_exact_at(
@@ -332,7 +332,7 @@ fn prepare(
             entry.data_offset(),
             entry.data_size(),
         )?;
-        crate::blob::decompress_blob_raw(raw, &mut buf)?;
+        crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
     }
     let buffer = crate::read::block::BlockBuffer::new(
         buf,

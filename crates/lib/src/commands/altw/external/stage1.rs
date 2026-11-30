@@ -461,7 +461,7 @@ fn stage1_pass_a(
                 counters_ref.pread_calls.fetch_add(1, Relaxed);
 
                 let t1 = crate::counters::Stopwatch::start();
-                crate::blob::decompress_blob_raw(raw, decompress_buf)
+                let payload = crate::blob::decompress_blob_raw(raw, decompress_buf)
                     .map_err(|e| in_input(e.context("pass A decompress")))?;
                 t1.record_ns(&counters_ref.decompress_ns);
 
@@ -483,7 +483,7 @@ fn stage1_pass_a(
                 );
                 let mut walk_error: Option<Error> = None;
                 let kinds = crate::scan::way::scan_way_refs(
-                    decompress_buf,
+                    payload.as_bytes(),
                     refs_buf,
                     group_starts,
                     |way_id, refs| {

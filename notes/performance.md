@@ -840,26 +840,14 @@ Kind: reuse join algorithms; generalize later.
 
 Commit `53c1f364` parallelized stage A streets. Price further producer/consumer changes with that path on both arms.
 
-## PERF-059 - Raw payload copies in pread and owned readers
+## PERF-059 - Raw payload copies in owned blocks
 
-Reported by: framing, pipeline.
+Reported by: pipeline.
 
-Inspect's full-decode projection now borrows raw payloads from the pipelined
-read buffer. On indexed uncompressed Denmark at `08dd2a13` on bygg, it
-avoided 1,252,363,090 bytes of copying and cut wall 5.2-11.5% in the two
-matched pairs. [Fixture, timings and attribution](../reference/performance/read-pipeline.md#borrowing-uncompressed-inspect-payloads-bygg-2026-11-29-08dd2a13).
-
-The raw arms of `decompress_blob_raw` and the owned block decoder still
-fill a mutable `Vec`. Revisit a pread or owned-block consumer whose raw
-copy share is material in its own profile. An owned block needs storage
-for its offset tables and must keep the payload alive after worker return.
-
-Maintainer recommendation (2026-11-30): port the pread raw arm
-(`decompress_blob_raw`) now, in the same shape as the landed inspect
-borrow. The raw arm is separate from compressed decode, so compressed input
-cannot regress and the small real gain is worth taking. Owned blocks come
-only inside PERF-001's lease work, which builds the payload lifetime they
-need; the maintainer notes that part is risky.
+Owned block decoders still copy raw input into a Vec that survives the
+worker's read buffer. Revisit with the direct input lease work. The block
+must keep its payload alive after worker return and retain its own offset
+tables.
 
 ## PERF-061 - Cold indexed diff payload reads
 

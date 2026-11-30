@@ -71,11 +71,11 @@ pub(super) fn pass1_parallel_scan(
             (|| {
                 // Deliberately load only payload bytes and emit no tagdata. Carrying
                 // header key lists would change output and add per-blob rewrite work.
-                w.buffers.load(shared_file, task, &counters)?;
+                let payload = w.buffers.load(shared_file, task, &counters)?;
 
                 let t = crate::counters::Stopwatch::start();
                 let outcome = reframe_dense_with_new_ids(
-                    &w.buffers.decompressed,
+                    payload.as_bytes(),
                     base,
                     node_id_set,
                     &mut w.overflow,

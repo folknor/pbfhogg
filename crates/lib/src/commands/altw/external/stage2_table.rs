@@ -212,7 +212,7 @@ fn replay_bad_coord<R>(
     let mut first = None;
     for span in spans.iter().filter(|s| s.lo <= key && key <= s.hi) {
         let blob = get_blob(job, span)?;
-        read_node_blob(
+        let payload = read_node_blob(
             job,
             c,
             pbf_file,
@@ -226,7 +226,7 @@ fn replay_bad_coord<R>(
         scan_nodes(
             job,
             blob,
-            &w.node_decompress_buf,
+            payload.as_bytes(),
             &mut w.node_group_starts,
             |seen, lat, lon| {
                 if seen != id || failure.is_err() {
@@ -301,7 +301,7 @@ impl NodeReads {
         w.table.reset(partition);
         for span in spans {
             let blob = get_blob(job, span)?;
-            read_node_blob(
+            let payload = read_node_blob(
                 job,
                 c,
                 pbf_file,
@@ -317,7 +317,7 @@ impl NodeReads {
             scan_nodes(
                 job,
                 blob,
-                &w.node_decompress_buf,
+                payload.as_bytes(),
                 &mut w.node_group_starts,
                 |id, lat, lon| {
                     let (node_family, key) = job.layout.family_key(id);

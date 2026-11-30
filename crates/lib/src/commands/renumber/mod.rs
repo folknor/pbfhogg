@@ -263,14 +263,13 @@ impl BlobBuffers {
     // Deliberately read only the payload, never the tagdata header or key lists.
     // Renumber is a terminal step whose output is not tag-filtered; adding header
     // reads or key parsing adds work to the measured per-blob rewrite hot path.
-    /// pread the blob `task` addresses and decompress it into
-    /// `self.decompressed`.
+    /// Pread the blob and return its decoded payload.
     fn load(
         &mut self,
         file: &crate::read::input::InputFile,
         task: &BlobTask,
         counters: &StageCounters,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<crate::read::decompress::DecodedPayload<'_, '_>> {
         let t = crate::counters::Stopwatch::start();
         let raw = self
             .raw
@@ -281,9 +280,9 @@ impl BlobBuffers {
         t.record_ns(&counters.pread_ns);
 
         let t = crate::counters::Stopwatch::start();
-        crate::blob::decompress_blob_raw(raw, &mut self.decompressed)?;
+        let payload = crate::blob::decompress_blob_raw(raw, &mut self.decompressed)?;
         t.record_ns(&counters.decompress_ns);
-        Ok(())
+        Ok(payload)
     }
 
     /// Apply the retention limits once a blob is done with both buffers: the

@@ -267,7 +267,7 @@ impl BoundaryDecoder {
             .read_buf
             .read_exact_at(&*file, data_offset, data_size)
             .map_err(|e| crate::Error::from(e).context("metadata scan pread"))?;
-        crate::blob::decompress_blob_raw(raw, &mut self.decompressed)
+        let payload = crate::blob::decompress_blob_raw(raw, &mut self.decompressed)
             .map_err(|e| e.context("metadata scan decompress"))?;
         let mut walk = crate::blob_meta::ClaimWalk::new(Some(claim), EXTERNAL_ORDER);
         let mut walk_error = None;
@@ -275,7 +275,7 @@ impl BoundaryDecoder {
         let mut neg: Option<FamilyPart> = None;
         let mut pos: Option<FamilyPart> = None;
         let kinds = crate::scan::node::extract_node_coords(
-            &self.decompressed,
+            payload.as_bytes(),
             &mut self.group_starts,
             |id, _, _| {
                 if walk_error.is_none()

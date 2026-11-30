@@ -620,42 +620,75 @@ fn decompress_parsed_blob_body(blob: &WireBlob, buf: &mut Vec<u8>) -> Result<()>
     }
 }
 
-/// Decompress raw blob bytes (from pread) into a caller-owned buffer.
-///
-/// Parses the blob wire format inline and decompresses the payload without
-/// constructing intermediate `WireBlob` or `Bytes` objects. Used by parallel
-/// pipelines where workers read blob data via pread and need all alloc/free
-/// to stay thread-local.
+/// A decoded payload backed by the input for raw blobs or by reusable
+/// worker scratch for compressed blobs.
+#[must_use]
+pub(crate) struct DecodedPayload<'raw, 'scratch> {
+    raw: Option<&'raw [u8]>,
+    scratch: &'scratch mut Vec<u8>,
+}
+
+impl<'scratch> DecodedPayload<'_, 'scratch> {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.raw.unwrap_or(self.scratch)
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        std::mem::take(self.into_scratch())
+    }
+
+    fn into_scratch(self) -> &'scratch mut Vec<u8> {
+        if let Some(bytes) = self.raw {
+            self.scratch.reserve_exact(bytes.len());
+            self.scratch.extend_from_slice(bytes);
+        }
+        self.scratch
+    }
+}
+
+/// Decode a serialized Blob without copying its raw payload or constructing
+/// an intermediate `WireBlob`. Compressed payloads inflate into scratch.
 #[hotpath::measure]
-pub(crate) fn decompress_blob_raw(raw_blob: &[u8], buf: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn decompress_blob_raw<'raw, 'scratch>(
+    raw_blob: &'raw [u8],
+    buf: &'scratch mut Vec<u8>,
+) -> Result<DecodedPayload<'raw, 'scratch>> {
     buf.clear();
     let BlobEnvelope { payload, raw_size } = BlobEnvelope::parse(raw_blob)?;
     let Some((kind, slice)) = payload else {
         return Err(new_blob_error(BlobError::Empty));
     };
     if kind == PayloadKind::Raw {
-        let size = slice.len() as u64;
-        if size > MAX_BLOB_MESSAGE_SIZE {
-            return Err(new_blob_error(BlobError::MessageTooBig { size }));
-        }
-        buf.reserve_exact(slice.len());
-        buf.extend_from_slice(slice);
-    } else {
-        if let Some(rs) = raw_size
-            && rs > 0
-        {
-            #[allow(clippy::cast_sign_loss)]
-            // `buf` was cleared at function entry; reserve the full clamped
-            // hint because `reserve` counts additional bytes from its length.
-            buf.reserve_exact(clamp_capacity_hint(rs as usize));
-        }
-        if kind == PayloadKind::Zlib {
-            zlib_decompress_into(slice, buf)?;
-        } else {
-            zstd_decompress_into(slice, buf)?;
-        }
+        check_raw_payload_limit(slice.len())?;
+        super::blob_wire::check_raw_size(raw_size, slice.len())?;
+        return Ok(DecodedPayload {
+            raw: Some(slice),
+            scratch: buf,
+        });
     }
-    crate::read::blob_wire::check_raw_size(raw_size, buf.len())
+
+    if let Some(rs) = raw_size
+        && rs > 0
+    {
+        #[allow(clippy::cast_sign_loss)]
+        buf.reserve_exact(clamp_capacity_hint(rs as usize));
+    }
+    if kind == PayloadKind::Zlib {
+        zlib_decompress_into(slice, buf)?;
+    } else {
+        zstd_decompress_into(slice, buf)?;
+    }
+    super::blob_wire::check_raw_size(raw_size, buf.len())?;
+    Ok(DecodedPayload {
+        raw: None,
+        scratch: buf,
+    })
+}
+
+/// Decode into owned storage for callers that hand the bytes to a block.
+pub(crate) fn decompress_blob_raw_into(raw_blob: &[u8], buf: &mut Vec<u8>) -> Result<()> {
+    decompress_blob_raw(raw_blob, buf)?.into_scratch();
+    Ok(())
 }
 
 /// The decode inputs of raw blob bytes (from pread), undecompressed, for a
@@ -1069,13 +1102,13 @@ mod tests {
     /// carrying two of them has no defined content. The two parsers used to
     /// disagree about it and neither rejected it: `WireBlob::parse` was
     /// last-field-wins, so `raw` + `zlib_data` decoded as the zlib content,
-    /// while `decompress_blob_raw` returned on the first `raw` field it saw
+    /// while `decompress_blob_raw_into` returned on the first `raw` field it saw
     /// and decoded the same bytes as the raw content. One adversarial blob,
     /// two different blocks, decided by which read path reached it.
     ///
     /// The fixture puts distinguishable content in each field precisely so a
     /// regression that picks a winner instead of rejecting shows up as the
-    /// wrong bytes rather than as a silent pass: `decompress_blob_raw` writes
+    /// wrong bytes rather than as a silent pass: `decompress_blob_raw_into` writes
     /// into `out`, so its content is asserted too.
     #[test]
     fn a_blob_with_two_payload_fields_is_rejected_by_both_parsers() {
@@ -1083,8 +1116,8 @@ mod tests {
         let blob = encode_blob(&[(1, b"from-raw"), (3, &zlib)]);
 
         let mut out = Vec::new();
-        let err = super::decompress_blob_raw(&blob, &mut out)
-            .expect_err("decompress_blob_raw must reject a two-payload blob");
+        let err = super::decompress_blob_raw_into(&blob, &mut out)
+            .expect_err("decompress_blob_raw_into must reject a two-payload blob");
         assert!(
             matches!(err.kind(), ErrorKind::WireFormat { .. }),
             "a multi-payload Blob must be a wire-format error"
@@ -1105,9 +1138,9 @@ mod tests {
         let reversed = encode_blob(&[(3, &zlib), (1, b"from-raw")]);
         let mut out = Vec::new();
         crate::test_support::assert_err_kind!(
-            super::decompress_blob_raw(&reversed, &mut out),
+            super::decompress_blob_raw_into(&reversed, &mut out),
             crate::ErrorKind::WireFormat { .. },
-            "decompress_blob_raw must reject either field order"
+            "decompress_blob_raw_into must reject either field order"
         );
         crate::test_support::assert_err_kind!(
             WireBlob::parse_slice(&reversed),
@@ -1119,8 +1152,11 @@ mod tests {
         // rejection costs a conforming blob nothing.
         let single = encode_blob(&[(1, b"from-raw")]);
         let mut out = Vec::new();
-        super::decompress_blob_raw(&single, &mut out).expect("a single-payload blob still decodes");
-        assert_eq!(out, b"from-raw");
+        let payload = super::decompress_blob_raw(&single, &mut out)
+            .expect("a single-payload blob still decodes");
+        assert_eq!(payload.as_bytes(), b"from-raw");
+        assert_eq!(payload.as_bytes().as_ptr(), single[2..].as_ptr());
+        assert!(out.is_empty());
     }
 
     /// Run a serialized Blob through every envelope route: direct
@@ -1130,7 +1166,7 @@ mod tests {
     /// accept what decode refuses, since it validates nothing past the parse.
     fn every_route(blob: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        let direct = super::decompress_blob_raw(blob, &mut out);
+        let direct = super::decompress_blob_raw_into(blob, &mut out);
         let compared = super::raw_blob_payload(blob);
         let owned = WireBlob::parse_slice(blob).and_then(|b| super::decompress_blob(&b, None));
         match (&direct, &owned) {
@@ -1159,7 +1195,7 @@ mod tests {
         // Field 1 as a varint is not a payload: the envelope is empty.
         let varint_raw = [0x08, 0x05];
         let mut out = Vec::new();
-        let err = super::decompress_blob_raw(&varint_raw, &mut out).expect_err("no payload");
+        let err = super::decompress_blob_raw_into(&varint_raw, &mut out).expect_err("no payload");
         assert!(
             matches!(err.kind(), ErrorKind::Blob(BlobError::Empty)),
             "{err:?}"
@@ -1189,7 +1225,7 @@ mod tests {
             // A lone unsupported codec is refused as a wire error, not Empty.
             let lone = encode_blob(&[(field, b"x")]);
             let mut out = Vec::new();
-            let err = super::decompress_blob_raw(&lone, &mut out).expect_err("unsupported");
+            let err = super::decompress_blob_raw_into(&lone, &mut out).expect_err("unsupported");
             assert!(
                 matches!(err.kind(), ErrorKind::WireFormat { .. }),
                 "{err:?}"
@@ -1207,7 +1243,8 @@ mod tests {
                 encode_blob(&[(field, b""), (1, b"from-raw")]),
             ] {
                 let mut out = Vec::new();
-                let err = super::decompress_blob_raw(&blob, &mut out).expect_err("two payloads");
+                let err =
+                    super::decompress_blob_raw_into(&blob, &mut out).expect_err("two payloads");
                 let ErrorKind::WireFormat { msg } = err.kind() else {
                     panic!("{err:?}");
                 };
@@ -1263,7 +1300,7 @@ mod tests {
                     );
                 }
                 let mut out = Vec::new();
-                let decoded = super::decompress_blob_raw(&encoded, &mut out);
+                let decoded = super::decompress_blob_raw_into(&encoded, &mut out);
                 if declared == honest {
                     decoded.unwrap();
                     assert_eq!(out, payload);
@@ -1299,14 +1336,14 @@ mod tests {
         let honest = u8::try_from(payload.len()).unwrap();
         let honest_blob = blob(Some(honest));
         let lying_blob = blob(Some(honest + 1));
-        assert!(super::decompress_blob_raw(&honest_blob, &mut Vec::new()).is_ok());
+        assert!(super::decompress_blob_raw_into(&honest_blob, &mut Vec::new()).is_ok());
         fn key(b: &[u8]) -> super::BlobDecodeKey<'_> {
             super::raw_blob_payload(b).unwrap().unwrap()
         }
         // A lying raw_size is refused by decode but accepted by the
         // comparison, which promises no validation ...
         crate::test_support::assert_err_kind!(
-            super::decompress_blob_raw(&lying_blob, &mut Vec::new()),
+            super::decompress_blob_raw_into(&lying_blob, &mut Vec::new()),
             crate::ErrorKind::WireFormat { .. }
         );
         assert_eq!(key(&lying_blob), key(&lying_blob));

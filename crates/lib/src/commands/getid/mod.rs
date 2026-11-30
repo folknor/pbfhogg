@@ -844,7 +844,7 @@ fn filter_by_id_walker(
                     .pread_data(meta.data_offset, meta.data_size, &mut data_buf)
                     .map_err(locate)?;
                 decompress_buf.clear();
-                let decoded = crate::blob::decompress_blob_raw(data, &mut decompress_buf);
+                let decoded = crate::blob::decompress_blob_raw_into(data, &mut decompress_buf);
                 // Done with the compressed bytes; the read buffer follows its
                 // retention limit (read/read_buf.rs).
                 data_buf.release_outlier(&host.invocation);
@@ -1049,7 +1049,8 @@ fn filter_by_id_streaming(
                 frames.read_payload(&mut payload)?;
                 let locate = |e: Error| frames.locate(id, e);
                 decompress_buf.clear();
-                crate::blob::decompress_blob_raw(&payload, &mut decompress_buf).map_err(locate)?;
+                crate::blob::decompress_blob_raw_into(&payload, &mut decompress_buf)
+                    .map_err(locate)?;
                 // Move the decompressed Vec into the block: no Bytes round-trip,
                 // no second whole-buffer copy (the `new_with_scratch(Bytes)` route
                 // paid a `to_vec`). `decompress_buf` is reallocated next blob.

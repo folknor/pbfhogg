@@ -1023,7 +1023,7 @@ fn write_pass(
             let result = (|| -> Result<RegionWrite> {
                 let raw = local.read_buf.read_exact_at(file, d.offset, d.size)?;
                 let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
-                crate::blob::decompress_blob_raw(raw, &mut buf)?;
+                crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
                 let block = BlockBuffer::new(
                     buf,
                     Some(&local.pool),

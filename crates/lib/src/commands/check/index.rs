@@ -85,7 +85,7 @@ use crate::blob::BlobKind;
 use crate::blob_meta::{BboxClaim, BlobBbox, BlobIndex};
 use crate::error::Result;
 use crate::file_reader::FileReader;
-use crate::read::decompress::decompress_blob_raw;
+use crate::read::decompress::decompress_blob_raw_into;
 use crate::read::frame::{Frames, LeasedFrame};
 use crate::read::input::InputSource;
 
@@ -531,7 +531,7 @@ fn verify_blob(ordinal: u64, frame: &LeasedFrame, block: &mut Vec<u8>) -> Result
     // Unconditional decode: the stored metadata is under test, so it must
     // not be allowed to decide which blobs get looked at.
     block.clear();
-    decompress_blob_raw(&frame.body, block)?;
+    decompress_blob_raw_into(&frame.body, block)?;
     // A malformed payload is an error even when no metadata was stored.
     // Valid unsupported shapes remain unindexable rather than malformed. One
     // walk yields both the index and, where readable tagdata wants comparing,

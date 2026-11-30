@@ -39,7 +39,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 
 use crate::ElementKind;
-use crate::blob::{BlobKind, DecompressPool, decompress_blob_raw};
+use crate::blob::{BlobKind, DecompressPool, decompress_blob_raw, decompress_blob_raw_into};
 use crate::blob_meta::BlobIndex;
 use crate::block_builder::{BlockBuilder, OwnedBlock};
 use crate::idset::IdSet;
@@ -340,22 +340,15 @@ fn node_task(
     // A rebuilt blob decompresses into a pooled buffer the block takes over
     // (its backing `Bytes` recycles it); the others into the worker's own.
     let t_dc = crate::counters::Stopwatch::start();
-    let mut pooled = if task == NodeTask::Rebuild {
-        let mut buf = crate::blob::pool_get(Some(&scratch.pool), 0);
-        decompress_blob_raw(body, &mut buf)?;
-        Some(buf)
-    } else {
-        decompress_blob_raw(body, &mut scratch.decompress_buf)?;
-        None
-    };
+    let mut pooled =
+        (task == NodeTask::Rebuild).then(|| crate::blob::pool_get(Some(&scratch.pool), 0));
+    let payload =
+        decompress_blob_raw(body, pooled.as_mut().unwrap_or(&mut scratch.decompress_buf))?;
     t_dc.record_ns(&counters.decompress_ns);
-    let decompressed: &[u8] = pooled
-        .as_deref()
-        .unwrap_or(scratch.decompress_buf.as_slice());
 
     scratch.tuples.clear();
     let kinds = crate::scan::node::extract_node_tuples(
-        decompressed,
+        payload.as_bytes(),
         &mut scratch.tuples,
         &mut scratch.group_starts,
     )?;
@@ -378,9 +371,7 @@ fn node_task(
             Ok(NodeOut::Raw(frame, stats))
         }
         NodeTask::Rebuild => {
-            let decompressed = pooled.take().ok_or_else(|| {
-                crate::error::Error::internal("rebuild task has no pooled buffer")
-            })?;
+            let decompressed = payload.into_vec();
             let t_nonway = crate::counters::Stopwatch::start();
             scratch.output.clear();
             let block = crate::block::PrimitiveBlock::from_vec_pooled_with_scratch(
@@ -439,16 +430,13 @@ fn validate_eager_way_blob(
 #[cold]
 fn eager_reframe_error(
     error: crate::Error,
-    scratch: &mut WorkerScratch,
+    bytes: &[u8],
+    refs: &mut Vec<i64>,
+    groups: &mut Vec<(usize, usize)>,
     kind: Option<ElementKind>,
 ) -> crate::Error {
-    let scan = crate::scan::way::scan_way_refs(
-        &scratch.decompress_buf,
-        &mut scratch.refs_buf,
-        &mut scratch.group_starts,
-        |_, _| {},
-    )
-    .and_then(|kinds| kinds.refuse_under(kind));
+    let scan = crate::scan::way::scan_way_refs(bytes, refs, groups, |_, _| {})
+        .and_then(|kinds| kinds.refuse_under(kind));
     scan.err().unwrap_or(error)
 }
 
@@ -484,11 +472,12 @@ fn decode_one(
 
     if desc.is_way_blob {
         let t_dc = crate::counters::Stopwatch::start();
-        decompress_blob_raw(scratch.read_buf.bytes(), &mut scratch.decompress_buf)?;
+        let payload = decompress_blob_raw(scratch.read_buf.bytes(), &mut scratch.decompress_buf)?;
+        let bytes = payload.as_bytes();
         t_dc.record_ns(&counters.decompress_ns);
         let t_reframe = crate::counters::Stopwatch::start();
         let reframe = reframe_way_blob_with_locations(
-            &scratch.decompress_buf,
+            bytes,
             node_index,
             &mut scratch.reframe_output,
             &mut scratch.way_scratch,
@@ -497,12 +486,16 @@ fn decode_one(
             inject_prepass,
         );
         let stats = if let NodeIndex::Eager(index) = node_index {
-            let stats = reframe.map_err(|err| eager_reframe_error(err, scratch, desc.kind))?;
-            validate_eager_way_blob(
-                &scratch.decompress_buf,
-                &scratch.way_scratch.group_ranges,
-                desc.kind,
-            )?;
+            let stats = reframe.map_err(|err| {
+                eager_reframe_error(
+                    err,
+                    bytes,
+                    &mut scratch.refs_buf,
+                    &mut scratch.group_starts,
+                    desc.kind,
+                )
+            })?;
+            validate_eager_way_blob(bytes, &scratch.way_scratch.group_ranges, desc.kind)?;
             index.check()?;
             stats
         } else {
@@ -559,10 +552,10 @@ fn decode_one(
     // whole-buffer copy that `parse_primitive_block_from_bytes_owned`'s
     // `Bytes -> to_vec` incurred. Also skips the `WireBlob::parse_slice` copy the
     // old route paid, going straight from the framed blob bytes via
-    // `decompress_blob_raw` - the same wire-level path the way branch above uses.
+    // `decompress_blob_raw_into` - the same wire-level path the way branch above uses.
     let t_dc = crate::counters::Stopwatch::start();
     let mut decompressed = crate::blob::pool_get(Some(&scratch.pool), 0);
-    decompress_blob_raw(scratch.read_buf.bytes(), &mut decompressed)?;
+    decompress_blob_raw_into(scratch.read_buf.bytes(), &mut decompressed)?;
     t_dc.record_ns(&counters.decompress_ns);
     let t_nonway = crate::counters::Stopwatch::start();
     let block = crate::block::PrimitiveBlock::from_vec_pooled_with_scratch(

@@ -706,7 +706,7 @@ fn join_bucket_sorted<C: ShardCodec>(
             bucket_straddlers += 1;
         }
 
-        read_node_blob(
+        let payload = read_node_blob(
             job,
             c,
             pbf_file,
@@ -730,7 +730,7 @@ fn join_bucket_sorted<C: ShardCodec>(
         let mut tally = crate::blob_meta::AscendingTally::default();
         let node_tuples = &mut w.node_tuples;
         let kinds = crate::scan::node::extract_node_coords(
-            &w.node_decompress_buf,
+            payload.as_bytes(),
             &mut w.node_group_starts,
             |id, lat, lon| {
                 tally.add(id);
@@ -830,14 +830,14 @@ fn join_bucket_sorted<C: ShardCodec>(
     flush_bucket(job, c, w)
 }
 
-fn read_node_blob(
+fn read_node_blob<'buf>(
     job: &Stage2Job<'_, '_>,
     c: &Stage2Counters,
     pbf_file: &std::fs::File,
     blob: &NodeBlobInfo,
-    read_buf: &mut crate::read::read_buf::ReadBuf,
-    decompress_buf: &mut Vec<u8>,
-) -> Result<()> {
+    read_buf: &'buf mut crate::read::read_buf::ReadBuf,
+    decompress_buf: &'buf mut Vec<u8>,
+) -> Result<crate::read::decompress::DecodedPayload<'buf, 'buf>> {
     use std::sync::atomic::Ordering::Relaxed;
     job.host.invocation.check()?;
     let in_input = |e: Error| job.input_pbf.locate_at(blob.data_offset, e);
@@ -849,10 +849,10 @@ fn read_node_blob(
     c.node_bytes_read.fetch_add(blob.data_size as u64, Relaxed);
 
     let t_dc = crate::counters::Stopwatch::start();
-    crate::blob::decompress_blob_raw(raw, decompress_buf)
+    let payload = crate::blob::decompress_blob_raw(raw, decompress_buf)
         .map_err(|e| in_input(e.context("stage2 node decompress")))?;
     t_dc.record_ns(&c.node_decompress_ns);
-    Ok(())
+    Ok(payload)
 }
 
 fn flush_bucket<R>(

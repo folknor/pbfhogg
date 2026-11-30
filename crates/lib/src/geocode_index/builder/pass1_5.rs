@@ -562,23 +562,21 @@ pub(super) fn run_pass1_5(
                                 entry.data_offset(),
                                 entry.data_size(),
                             )?;
-                            decompress_buf.clear();
-                            crate::blob::decompress_blob_raw(raw, &mut decompress_buf)?;
+                            let payload =
+                                crate::blob::decompress_blob_raw(raw, &mut decompress_buf)?;
+                            let bytes = payload.as_bytes();
                             // A blob claiming ways but holding other kinds is
                             // refused by the validator's claim check.
                             project_way_blob(
                                 validation,
-                                &decompress_buf,
+                                bytes,
                                 &mut st,
                                 &mut groups,
                                 entry.claim(),
                                 &mut w,
                             )?;
-                            let strings = BlobStrings {
-                                bytes: &decompress_buf,
-                                table: &st,
-                            };
-                            extract_blob_ways(&decompress_buf, &strings, &mut w, shared_ref)?;
+                            let strings = BlobStrings { bytes, table: &st };
+                            extract_blob_ways(bytes, &strings, &mut w, shared_ref)?;
                             if !w.segment.is_empty() {
                                 out.write_all(&w.segment)?;
                                 let len = w.segment.len() as u64;

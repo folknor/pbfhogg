@@ -673,7 +673,8 @@ pub(super) fn stage4_assembly(
                     c.pread_calls.fetch_add(1, Relaxed);
 
                     let t1 = crate::counters::Stopwatch::start();
-                    crate::blob::decompress_blob_raw(raw, decompress_buf).map_err(at_frame)?;
+                    let payload =
+                        crate::blob::decompress_blob_raw(raw, decompress_buf).map_err(at_frame)?;
                     t1.record_ns(&c.decompress_ns);
 
                     let t2 = crate::counters::Stopwatch::start();
@@ -698,7 +699,7 @@ pub(super) fn stage4_assembly(
                         // Wire-format reframe: splice locations without
                         // full PrimitiveBlock decode or BlockBuilder.
                         let (way_count, min_id, max_id) = reframe_way_blob_with_locations(
-                            decompress_buf,
+                            payload.as_bytes(),
                             coords,
                             per_way_rcs.blob_record(desc.way_blob_idx),
                             desc.way_blob_idx,
@@ -764,15 +765,11 @@ pub(super) fn stage4_assembly(
                     }
 
                     // Non-way blobs: full PrimitiveBlock decode + BlockBuilder.
-                    // `decompress_buf` is already an owned, unshared Vec, so
-                    // parse it in place; the old
-                    // `PrimitiveBlock::new(Bytes::from(vec))` wrapped it as
-                    // Bytes only to copy it straight back out via `to_vec()`.
-                    // The buffer moves into the block and is not pooled: the
+                    // Inflated scratch moves into the block and is not pooled: the
                     // next blob allocates afresh, a cost inside noise
                     // (read/decompress.rs, "Take loops").
                     let block = PrimitiveBlock::from_vec_with_scratch(
-                        std::mem::take(decompress_buf),
+                        payload.into_vec(),
                         st_scratch,
                         gr_scratch,
                     )

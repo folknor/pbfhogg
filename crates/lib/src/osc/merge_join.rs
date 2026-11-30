@@ -1247,7 +1247,7 @@ impl<'a> BlockPairSide<'a> {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn decode(&mut self, desc: BlobDesc) -> Result<BlockState> {
         let mut decompressed: Vec<u8> = Vec::new();
-        if let Err(e) = crate::blob::decompress_blob_raw(self.body(), &mut decompressed) {
+        if let Err(e) = crate::blob::decompress_blob_raw_into(self.body(), &mut decompressed) {
             return Err(self.locate(&desc, e));
         }
         // The planner placed this blob by its claimed kind, so an element of

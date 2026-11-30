@@ -1399,30 +1399,6 @@ during checks that do no cacheable work. Resolve how older manifests
 are priced and compare both datasets' misses before changing LRU. The
 policy addresses post-run retention. [Measurements and replay](../reference/performance/verifier.md#cross-dataset-reference-cache-retention-bygg-2026-11-28-2c5dfc74).
 
-## PERF-070 - Cold degrade still materializes OPL for drop and unsort
-
-Reported by: heavy-opus, heavy-codex, engine-codex. Narrowed 2026-11-22.
-
-Landed: every warm case, drop and unsort included, is decided from the
-output's stored summary against a stream predicted from the expected file
-(reference/verify.md "Decoding summaries"); warm denmark degrade 1m55s to
-1m13-1m17s (reference/performance/verifier.md). Since 2026-11-26 the
-warm drop case inflates once, `partition` reads once and reuses grouped
-input, the stripped expected file is built once per run, and the layout
-predictors walk the claims once (warm denmark degrade 56.4 s to 41 s,
-repack 32.5 s to 22.2 s).
-
-The cold whole-stream equality cases now stream nonempty outputs directly
-into the summary scan. This covered every Denmark repack output and
-degrade's `--strip-locations`. The shared input still materializes the reusable
-expected records. [Measurements](../reference/performance/verifier.md#streamed-one-use-equality-decodes-bygg-2026-11-30-against-eaedf60f).
-
-Cold drop and unsort still materialize OPL and merge with the expected
-records. Their judges require the removal or swap listing. A future
-single-output stream would need to stage the merged listing and verdict
-until settlement, then reproduce the file-backed diagnostics and evidence
-on failure.
-
 ## PERF-076 - the diff verifier prepares each input pair repeatedly
 
 Reported by: other-codex, other-opus, orchestration-codex, engine-codex.

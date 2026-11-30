@@ -899,9 +899,12 @@ pub(super) fn compare(
             .frames
             .get(crate::run::stamp(output).ok())
             .is_some();
-    let equality = matches!(&prediction, Prediction::Unchanged)
-        && expected.stamp.is_some()
-        && crate::run::stamp(&expected.path).ok() == expected.stamp;
+    let fold = match &prediction {
+        Prediction::Unchanged => (expected.stamp.is_some()
+            && crate::run::stamp(&expected.path).ok() == expected.stamp)
+            .then_some(opl_compare::SequenceFold::Equality(&expected.summary)),
+        Prediction::Swap(_) | Prediction::Survivors(_) => Some(opl_compare::SequenceFold::Merge),
+    };
     let merged = opl_compare::compare_sequence_with_opl(
         harness,
         &expected.path,
@@ -910,7 +913,7 @@ pub(super) fn compare(
         (output, Origin::Pbfhogg),
         &listing,
         Policy::FULL,
-        equality.then_some(&expected.summary),
+        fold,
         |staged| {
             let Some(basis) = &expected.basis else {
                 return Ok(None);
@@ -952,7 +955,7 @@ pub(super) fn compare(
 
 /// What stream a case predicts its output decodes to. A matching stored
 /// summary can decide every prediction. A fresh summary can also decide
-/// whole-stream equality. A difference goes to the merge.
+/// whole-stream equality. Changed outputs can stream into the merge.
 pub(super) enum Prediction<'a> {
     /// The expected file itself.
     Unchanged,

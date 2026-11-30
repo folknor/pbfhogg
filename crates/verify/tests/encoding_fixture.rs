@@ -73,6 +73,7 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
     judge_shared_reference(&mut h, exe, &dir, &undeclared);
     judge_partial_opl(&mut h, exe, &dir, &input);
     judge_missing_empty_opl(&mut h, exe, &dir, &input);
+    judge_streamed_merge_errors(&mut h, exe, &dir, &input);
     // Only the exact refusal with no published output is accepted.
     for (fault, accepted) in [
         ("refused", true),
@@ -152,11 +153,11 @@ fn judge_missing_empty_opl(h: &mut harness::Harness, exe: &Path, dir: &Path, inp
         (&pbf, Origin::Pbfhogg),
         &listing,
         opl_compare::Policy::FULL,
-        Some(&Summary {
+        Some(opl_compare::SequenceFold::Equality(&Summary {
             ordered: true,
             counts: [0; 3],
             digest: format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b"")),
-        }),
+        })),
         |_| Ok(None),
     );
     assert!(
@@ -164,6 +165,68 @@ fn judge_missing_empty_opl(h: &mut harness::Harness, exe: &Path, dir: &Path, inp
         "{result:?}"
     );
     assert!(!listing.exists());
+}
+
+fn judge_streamed_merge_errors(h: &mut harness::Harness, exe: &Path, dir: &Path, input: &Path) {
+    use crate::{error::Error, opl_compare, reference::Origin};
+
+    for fault in [
+        "partial-opl",
+        "empty-omitted",
+        "empty-declared",
+        "stdout-bad-alloc",
+    ] {
+        std::fs::write(dir.join("fault"), fault).unwrap();
+        h.run = run::Run::create(dir, exe, true).unwrap();
+        let pbf = h.run.dir.join("degrade-output.osm.pbf");
+        std::fs::copy(input, &pbf).unwrap();
+        let expected = h.run.dir.join("expected.opl");
+        std::fs::write(&expected, b"n1 v1 Ta=bc\nn2 v1\n").unwrap();
+        let listing = h.run.dir.join("diff.opl");
+        let result = opl_compare::compare_sequence_with_opl(
+            h,
+            &expected,
+            None,
+            (&pbf, Origin::Pbfhogg),
+            &listing,
+            opl_compare::Policy::FULL,
+            Some(opl_compare::SequenceFold::Merge),
+            |_| Ok(None),
+        );
+        assert!(!listing.with_extension("opl.streaming").exists());
+        match fault {
+            "partial-opl" => {
+                let opl = h.run.dir.join("decodings/1.opl");
+                let why = format!("OPL {} line 4: no terminating newline", opl.display());
+                assert!(
+                    matches!(result, Err(Error::Failed(ref e)) if e.contains(&why)),
+                    "{result:?}"
+                );
+                assert!(!std::fs::read(opl).unwrap().ends_with(b"\n"));
+            }
+            "empty-omitted" => {
+                assert!(
+                    matches!(result, Err(Error::Tool(ref e)) if e.contains("declared output")),
+                    "{result:?}"
+                );
+                assert!(!listing.exists());
+            }
+            "empty-declared" => {
+                let merged = result.unwrap();
+                assert_eq!(merged.first_only, 2);
+                assert_eq!(merged.second, [0; 3]);
+                assert_eq!(std::fs::read(listing).unwrap(), b"-n1 v1 Ta=bc\n-n2 v1\n");
+            }
+            _ => {
+                assert!(
+                    matches!(result, Err(Error::Environment(ref e)) if e.contains("could not allocate memory")),
+                    "{result:?}"
+                );
+                assert!(!listing.exists());
+                assert!(!h.run.dir.join("decodings").exists());
+            }
+        }
+    }
 }
 
 /// The coordinate requirement and witness on each input and fault.
@@ -379,6 +442,10 @@ pub fn tool(args: &[OsString]) -> i32 {
             if ours && fault == "empty-omitted" {
                 return 0;
             }
+            if ours && fault == "empty-declared" {
+                crate::fake_pbf::write_opl(&args, "");
+                return 0;
+            }
             // The way-tag fault gives the input's way a tag its plain
             // reference lacks, beside the coordinate: not a witness.
             // undeclared.pbf carries coordinates without declaring
@@ -403,6 +470,10 @@ pub fn tool(args: &[OsString]) -> i32 {
                 opl.pop();
             }
             crate::fake_pbf::write_opl(&args, &opl);
+            if fault == "stdout-bad-alloc" && args.windows(2).any(|w| w == ["-o", "-"]) {
+                eprintln!("Out of memory. Read the MEMORY USAGE section of the osmium(1) manpage.");
+                return 1;
+            }
         }
         "repack" | "degrade" => {
             assert!(args.contains(&"--staging-dir"));

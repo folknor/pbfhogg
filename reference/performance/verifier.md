@@ -1,5 +1,49 @@
 # pbfhogg-verify
 
+## Streamed drop and unsort decodes (bygg, 2026-11-30, against `186c13c4`)
+
+A is `186c13c4`. B adds the streamed merge to that revision's working tree.
+Both arms used the same live pbfhogg build through Brokkr's default peer
+launcher, which reported XXH3-128 `afb3c25990a12eacf52e0aa17c2b2ebb`.
+Every cell used indexed Denmark and passed. Cold bypassed the reference
+cache with `--fresh-reference`. Warm omitted that flag. The filesystem
+page cache was left in place.
+
+```sh
+brokkr run --commit 186c13c4 --with pbfhogg pbfhogg-verify -- degrade --dataset denmark --variant indexed --fresh-reference --verbose
+brokkr run --with pbfhogg pbfhogg-verify -- degrade --dataset denmark --variant indexed --fresh-reference --verbose
+```
+
+Check wall is from the verifier's PASS line. Decode and compare sums
+`osmium cat`, `osmium cat streamed` and `opl merge`. A1 ran from the
+live tree before editing. A2 and A3 used the pinned worktree. B1 and B2
+preceded the empty-pipe preflight, and B3 used the final implementation.
+
+| Cache | Order | A run | B run | Check wall A / B (s) | Decode and compare A / B (s) |
+|---|---|---|---|---:|---:|
+| Cold 1 | A, B | `1795997117-209-70389763072fa3a2` | `1795997352-248-f9c25a174deeb691` | ~60 / 50.3 | 41.3 / 30.4 |
+| Cold 2 | B, A | `1795997505-1627-5c5231f4a618004d` | `1795997415-209-d33cc0df0e0ca4e5` | ~80 / 50.5 | 60.2 / 30.5 |
+| Cold 3 | A, B | `1795997693-249-4aba059ef78c1486` | `1795997791-250-0ad84add5f6ef0d5` | ~60 / 47.4 | 41.0 / 28.6 |
+| Warm | B, A | `1795997936-247-a9a64e2e1ae86fa6` | `1795997896-209-9d543bd2595f30f8` | 31.0 / 31.5 | 4.5 / 4.6 |
+
+Keep the streamed merge. Cold median wall fell from about 60 s to
+50.3 s (16%). A2's four merges took 32.7 s, versus 13.7 s and 13.4 s in
+the other baselines, while its osmium and pbfhogg times stayed close to
+the other A cells. Even the two faster baselines took about 10 to 13 s
+longer than their paired B cells. The pre-command samples for pair 3
+found the indexed PBF fully resident and zero writeback, with 913 MiB
+dirty for A and 407 MiB for B. A3 queued after that sample.
+
+The four output streams avoided about 23.4 GB of temporary OPL writes
+and the subsequent reads. B still decoded the shared input to a file.
+The verbose comparison counts, removal breakdowns, seed repeatability,
+layout verdicts and swap positions agreed across all cold cells.
+Both warm runs used stored summaries for all five output comparisons.
+[Verifier process contract](../verify.md#processes).
+
+`brokkr check` passed tier1 on retry with 18,461 tests. The first run
+timed out in `musl-all`'s `descriptor_limit_scenarios` test.
+
 ## Streamed one-use equality decodes (bygg, 2026-11-30, against `eaedf60f`)
 
 A is `eaedf60f`. B streams each new nonempty whole-sequence equality output

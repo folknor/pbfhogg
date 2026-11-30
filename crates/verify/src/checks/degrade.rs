@@ -59,6 +59,8 @@ use std::path::{Path, PathBuf};
 use crate::argv::PbfArgv;
 use crate::error::Error;
 use crate::harness::{Harness, Verdict};
+use crate::opl_compare::{self, Policy};
+use crate::pbf_frames::Origin;
 use crate::verify_reencode::{
     self as reencode, Compared, DEFAULT_CAP, Expected, Input, KINDS, Listing, Prediction, Ran,
     References, continuous, split,
@@ -152,6 +154,32 @@ impl Run<'_> {
     fn fail(&mut self, label: &str, why: &str) {
         self.harness.msg(&format!("  {label}: {why} FAIL"));
         self.harness.fail(format!("{label}: {why}"));
+    }
+
+    /// A streamed merge leaves the listing but no raw OPL. If a judge
+    /// fails, keep the output decode too, reusing it if already materialized.
+    fn judge_changed<T>(
+        &mut self,
+        out: &Path,
+        judge: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let before = self.harness.failures().len();
+        let result = judge(self);
+        let failed = match &result {
+            Ok(_) => self.harness.failures().len() != before,
+            Err(Error::Failed(_) | Error::Tool(_)) => true,
+            Err(_) => false,
+        };
+        if failed {
+            match opl_compare::keep_decoding(self.harness, (out, Origin::Pbfhogg), Policy::FULL) {
+                Ok(()) => {}
+                Err(e @ (Error::Interrupted | Error::Unsettled(_))) => return Err(e),
+                Err(e) => self
+                    .harness
+                    .msg(&format!("  cannot keep {}'s OPL: {e}", out.display())),
+            }
+        }
+        result
     }
 }
 
@@ -333,17 +361,20 @@ fn drop_ids(run: &mut Run<'_>, reference: &Expected) -> Result<(), Error> {
         // output's blobs do not hold.
         let mut decoded = None;
         let compared = run.compare(stem, reference, out, Prediction::Survivors(&mut decoded))?;
-        let (per_kind, ok) = judge_drop(run, &label, &compared, n, total)?;
+        let (per_kind, ok) = run.judge_changed(out, |run| {
+            let removals = judge_drop(run, &label, &compared, n, total)?;
+            let blobs = run.common_with(&label, out, run.input.sorted_claim, decoded)?;
+            if run.input.indexed {
+                let mismatch = predict_drop(run.input, &compared.listing, &blobs)?;
+                reencode::record_layout(run.harness, &label, mismatch);
+            }
+            Ok(removals)
+        })?;
         if ok {
             passed[index] = Some(compared.listing.clone());
         }
         for (most, removed) in removed_per_kind.iter_mut().zip(per_kind) {
             *most = (*most).max(removed);
-        }
-        let blobs = run.common_with(&label, out, run.input.sorted_claim, decoded)?;
-        if run.input.indexed {
-            let mismatch = predict_drop(run.input, &compared.listing, &blobs)?;
-            reencode::record_layout(run.harness, &label, mismatch);
         }
         if index == 0 {
             // The repeat's layout is predicted from the first run's removals.
@@ -618,18 +649,31 @@ fn unsort(run: &mut Run<'_>, reference: &Expected, intra: bool) -> Result<(), Er
     let counts = run.input.info.counts;
     let swap = swaps(counts, intra);
     let fires = swap.map(|at| at.is_some());
-    let k = fires.iter().filter(|f| **f).count() as u64;
-    if k == 0 {
+    if !fires.contains(&true) {
         run.gaps.push(format!(
             "no kind holds enough objects for {flag} to move one"
         ));
     }
-    let total = run.input.total();
     let compared = run.compare(stem, reference, &out, Prediction::Swap(swap))?;
+    run.judge_changed(&out, |run| {
+        judge_unsort(run, &label, &out, &compared, fires, intra)
+    })
+}
+
+fn judge_unsort(
+    run: &mut Run<'_>,
+    label: &str,
+    out: &Path,
+    compared: &Compared,
+    fires: [bool; 3],
+    intra: bool,
+) -> Result<(), Error> {
+    let k = fires.iter().filter(|f| **f).count() as u64;
+    let total = run.input.total();
     let s = compared.merged;
     if !(s.first_only == k && s.second_only == k && s.differs == 0 && s.same + k == total) {
         run.fail(
-            &label,
+            label,
             &format!(
                 "the comparison finds {} and {} out of place, {} same and {} changed, where \
                  exactly {k} objects must be moved and nothing else changed",
@@ -646,7 +690,7 @@ fn unsort(run: &mut Run<'_>, reference: &Expected, intra: bool) -> Result<(), Er
         let both_equal = group.minus.is_some() && group.minus == group.plus;
         if !both_equal || moved[group.kind].is_some() || !fires[group.kind] {
             run.fail(
-                &label,
+                label,
                 &format!(
                     "{}{} is listed where one object per firing kind must move unchanged",
                     KINDS[group.kind], group.id
@@ -657,15 +701,15 @@ fn unsort(run: &mut Run<'_>, reference: &Expected, intra: bool) -> Result<(), Er
         moved[group.kind] = Some(group.id);
     }
     listing.finish(&s)?;
-    let blobs = run.common(&label, &out, false)?;
+    let blobs = run.common(label, out, false)?;
 
     if !intra {
         let mut layout = blobs.layout();
-        for (kind, &count) in counts.iter().enumerate() {
+        for (kind, &count) in run.input.info.counts.iter().enumerate() {
             let mut emit = |n| layout.expect(kind, n);
             continuous(DEFAULT_CAP, count, &mut emit)?;
         }
-        reencode::record_layout(run.harness, &label, layout.finish());
+        reencode::record_layout(run.harness, label, layout.finish());
     }
     for kind in 0..3 {
         let kb = &blobs.kinds[kind];
@@ -677,7 +721,7 @@ fn unsort(run: &mut Run<'_>, reference: &Expected, intra: bool) -> Result<(), Er
         };
         if !overlap_ok {
             run.fail(
-                &label,
+                label,
                 &format!(
                     "{} {}s blob pairs overlap where {} must",
                     kb.overlaps,
@@ -692,16 +736,16 @@ fn unsort(run: &mut Run<'_>, reference: &Expected, intra: bool) -> Result<(), Er
         }
         let Some(a) = moved[kind] else { continue };
         let placed = if intra {
-            place_intra(&out, &blobs, kind, a, run.input.info.min_ids[kind])?
+            place_intra(out, &blobs, kind, a, run.input.info.min_ids[kind])?
         } else {
-            place_cross(&out, &blobs, kind, a)?
+            place_cross(out, &blobs, kind, a)?
         };
         match placed {
             Ok(()) => run.harness.msg(&format!(
                 "  {label}: {}{a} moved to its documented place PASS",
                 KINDS[kind]
             )),
-            Err(why) => run.fail(&label, &format!("{}{a}: {why}", KINDS[kind])),
+            Err(why) => run.fail(label, &format!("{}{a}: {why}", KINDS[kind])),
         }
     }
     Ok(())

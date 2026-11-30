@@ -841,6 +841,15 @@ pub(crate) fn decoded<T>(
     })
 }
 
+/// Materialize or pin the raw decoding for a failed check's evidence.
+pub(crate) fn keep_decoding(
+    harness: &mut Harness,
+    pbf: Operand<'_>,
+    policy: Policy,
+) -> Result<(), Error> {
+    with_decodings(harness, &[(pbf, policy)], |_, _| Ok(((), true)))
+}
+
 /// Compare `first` with `second` under `policy`: both decoded to OPL beside
 /// `listing`, merged, every [`Group`] handed to `each` in object order and
 /// written to `listing`. The decodings are the run's ([`Decodings`]); on an
@@ -1591,13 +1600,20 @@ fn sequence_by_summary(
     Ok(Some(merged))
 }
 
+/// How to consume a single-use fresh decoding.
+#[derive(Clone, Copy)]
+pub(crate) enum SequenceFold<'a> {
+    Equality(&'a Summary),
+    Merge,
+}
+
 /// [`compare_sequence`] with the first side an OPL file already written
 /// (`expected`) and the second `pbf` decoded under `policy`; the decoding is
 /// the run's, kept on failure, and `expected` is kept. With `basis`, an
 /// output whose stored summary matches the stream `predict` names is
-/// decided without a decode ([`sequence_by_summary`]). For whole-stream
-/// equality, a single-use output streams a fresh summary before falling
-/// back to a materialized decode and merge for differences or diagnostics.
+/// decided without a decode ([`sequence_by_summary`]). A single-use output
+/// can stream into the requested fold before falling back to a materialized
+/// decode for diagnostics.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compare_sequence_with_opl(
     harness: &mut Harness,
@@ -1606,7 +1622,7 @@ pub(crate) fn compare_sequence_with_opl(
     pbf: Operand<'_>,
     listing: &Path,
     policy: Policy,
-    equality: Option<&Summary>,
+    fold: Option<SequenceFold<'_>>,
     predict: impl FnOnce(&Path) -> Result<Option<Predicted>, Error>,
 ) -> Result<Merged, Error> {
     if let Some(basis) = basis
@@ -1622,14 +1638,14 @@ pub(crate) fn compare_sequence_with_opl(
     {
         return Ok(merged);
     }
-    if let Some(want) = equality
-        && let Some(merged) = streamed_sequence(harness, expected, pbf, listing, policy, want)?
+    if let Some(fold) = fold
+        && let Some(merged) = streamed_sequence(harness, expected, pbf, listing, policy, fold)?
     {
         return Ok(merged);
     }
     with_decodings(harness, &[(pbf, policy)], |harness, paths| {
         let b = &paths[0];
-        if let Some(want) = equality
+        if let Some(SequenceFold::Equality(want)) = fold
             && File::open(expected).is_ok()
             && let Ok((_, _, summary)) = harness.timed("opl summary scan", || scan_order(b))
             && let Some(merged) = equal_sequence(want, &summary, listing)?
@@ -1648,25 +1664,25 @@ pub(crate) fn compare_sequence_with_opl(
         })?;
         publish_summary(harness, b, &summary)?;
         log_merge(harness, listing, &merged);
-        let keep = equality.is_some() && !merged.identical();
+        let keep = matches!(fold, Some(SequenceFold::Equality(_))) && !merged.identical();
         Ok((merged, keep))
     })
 }
 
-/// Reduce one new decoding to a provisional summary. A changed binding,
-/// ordinary tool refusal, parse error or mismatch goes back to the
-/// file-backed comparison, which owns the listing and any OPL evidence.
+/// Place the worker's staged listing only after the child group and worker
+/// settle and both input stamps and the summary binding are checked.
+/// A failed fold leaves diagnostics to the file-backed walk.
 fn streamed_sequence(
     harness: &mut Harness,
     expected: &Path,
     (pbf, origin): Operand<'_>,
     listing: &Path,
     policy: Policy,
-    want: &Summary,
+    fold: SequenceFold<'_>,
 ) -> Result<Option<Merged>, Error> {
     // A silent exit and a valid empty stream look alike on a pipe. Keep
     // the file-backed check for a declared empty OPL artifact.
-    if want.counts == [0; 3] {
+    if matches!(fold, SequenceFold::Equality(want) if want.counts == [0; 3]) {
         return Ok(None);
     }
     harness.run.watch(pbf)?;
@@ -1680,30 +1696,27 @@ fn streamed_sequence(
     {
         return Ok(None);
     }
-    let keys = [key_run(pbf, policy)];
-    let planned = harness.summary_keys(&keys, true)?;
-    let run = decode_run((pbf, origin), policy).args(&["-", "--overwrite"]);
-    let summary = match harness.reference_stdout(&run, |reader| {
-        summarize(Stream::from_reader(reader, pbf)).ok()
-    }) {
-        Ok(Some(summary)) => summary,
-        Ok(None) | Err(Error::Failed(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if &summary != want || File::open(expected).is_err() {
+    // The file-backed walk names an expected file it cannot open.
+    if harness.run.watch(expected).is_err() {
         return Ok(None);
     }
-    if planned.is_some() && harness.summary_keys(&keys, false)? != planned {
-        return Ok(None);
-    }
-    harness.run.revalidate()?;
-    harness.checkpoint()?;
-    // The materialized path keeps its OPL evidence if the listing fails.
-    let Ok(Some(merged)) = equal_sequence(want, &summary, listing) else {
-        return Ok(None);
+    let staged = listing.with_extension("opl.streaming");
+    let result = fold_output(harness, expected, (pbf, origin), &staged, policy, fold);
+    let (merged, summary, key) = match result {
+        Ok(Some(value)) if std::fs::rename(&staged, listing).is_ok() => value,
+        other => {
+            let removed = std::fs::remove_file(&staged);
+            other?;
+            match removed {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            return Ok(None);
+        }
     };
-    if let Some(key) = planned.as_ref().and_then(|keys| keys.first()) {
-        harness.publish_summary(key, &summary)?;
+    if let Some(key) = key {
+        harness.publish_summary(&key, &summary)?;
     }
     harness.run.decodings.record(
         source,
@@ -1712,13 +1725,63 @@ fn streamed_sequence(
             counts: summary.counts,
         },
     );
-    harness.msg(&format!(
-        "  OPL comparison {}: decided by the fresh streamed decoding summary (xxh3-128 {}), same={}",
-        listing.display(),
-        summary.digest,
-        summary.counts.iter().sum::<u64>()
-    ));
+    match fold {
+        SequenceFold::Equality(_) => harness.msg(&format!(
+            "  OPL comparison {}: decided by the fresh streamed decoding summary (xxh3-128 {}), same={}",
+            listing.display(),
+            summary.digest,
+            merged.same
+        )),
+        SequenceFold::Merge => log_merge(harness, listing, &merged),
+    }
     Ok(Some(merged))
+}
+
+fn fold_output(
+    harness: &mut Harness,
+    expected: &Path,
+    (pbf, origin): Operand<'_>,
+    staged: &Path,
+    policy: Policy,
+    fold: SequenceFold<'_>,
+) -> Result<Option<(Merged, Summary, Option<Key>)>, Error> {
+    let keys = [key_run(pbf, policy)];
+    let planned = harness.summary_keys(&keys, true)?;
+    let run = decode_run((pbf, origin), policy).args(&["-", "--overwrite"]);
+    let (merged, summary) = match harness.reference_stdout(&run, |reader| {
+        let second = Stream::from_reader(reader, pbf);
+        match fold {
+            SequenceFold::Equality(want) => {
+                let summary = summarize(second).ok()?;
+                File::open(expected).ok()?;
+                let merged = equal_sequence(want, &summary, staged).ok().flatten()?;
+                Some((merged, summary))
+            }
+            SequenceFold::Merge => {
+                // An empty pipe needs the declared-output check. Test it
+                // before a merge could list every expected record.
+                let mut second = second;
+                if second.reader.fill_buf().ok()?.is_empty() {
+                    return None;
+                }
+                let first = Stream::open(expected).ok()?;
+                let (merged, [_, summary]) =
+                    merge_streams(first, second, staged, false, |_| {}, |_| {}).ok()?;
+                Some((merged, summary))
+            }
+        }
+    }) {
+        Ok(Some(value)) => value,
+        Ok(None) | Err(Error::Failed(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if planned.is_some() && harness.summary_keys(&keys, false)? != planned {
+        return Ok(None);
+    }
+    harness.run.revalidate()?;
+    harness.checkpoint()?;
+    let key = planned.and_then(|keys| keys.into_iter().next());
+    Ok(Some((merged, summary, key)))
 }
 
 /// Only equality may bypass the merge. The merge owns all differences and

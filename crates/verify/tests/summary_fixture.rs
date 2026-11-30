@@ -170,6 +170,19 @@ fn encoding(h: &mut harness::Harness, exe: &Path, dir: &Path, input: &Path) {
         assert_eq!(judged.error, None);
         assert_eq!(judged.status == harness::CheckStatus::Passed, !wrong_swap);
 
+        let decodings = h.run.dir.join("decodings");
+        assert_eq!(
+            fs::read_dir(&decodings).unwrap().count(),
+            if wrong_swap { 2 } else { 1 },
+            "{phase}: only the input and a failing output need raw OPL files"
+        );
+        if wrong_swap {
+            h.run.decodings.discard();
+            assert_eq!(
+                fs::read(decodings.join("2.opl")).unwrap(),
+                b"n1 v1 dV\nn2 v1 dV\nn3 v1 dV\nn4 v1 dV\n"
+            );
+        }
         let out = h.run.dir.join("checks/degrade");
         let stems = [
             "strip-locations",
@@ -214,6 +227,7 @@ fn encoding(h: &mut harness::Harness, exe: &Path, dir: &Path, input: &Path) {
                 listing
             );
             assert!(!out.join(format!("{stem}.diff.opl.predicted")).exists());
+            assert!(!out.join(format!("{stem}.diff.opl.streaming")).exists());
         }
     }
 }

@@ -294,6 +294,14 @@ fn verifier_encoding_summary_predictions() {
     for stem in ["default-cap", "cap-3000", "cap-64000", "unindexed---force"] {
         assert!(predicted(repack, stem), "{stem}:\n{repack}");
     }
+    let cold = phase(&detail, "degrade cold");
+    assert!(
+        cold.contains("osmium cat streamed")
+            && cold.contains("/drop-a.diff.opl: same=3 first-only=1 second-only=0 differs=0")
+            && cold.contains("/unsort-intra.diff.opl: same=3 first-only=1 second-only=1 differs=0")
+            && !cold.contains("opl merge"),
+        "{cold}"
+    );
     let degrade = phase(&detail, "degrade predicted");
     for stem in [
         "strip-locations",
@@ -329,6 +337,7 @@ fn verifier_encoding_summary_predictions() {
             && fallback.contains("degrade: FAIL"),
         "{fallback}"
     );
+    assert!(fallback.contains("decoding kept:"), "{fallback}");
 }
 
 /// One apply fault in both location modes, in a child and a scratch of its

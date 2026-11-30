@@ -64,8 +64,9 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
   makes missing decodings together as one launch group (see Processes),
   one decode per distinct source and policy, with a pin per operand.
   Literal decodings supply the persistent summary keys. Repack and degrade
-  can stream a single-use output into a summary for whole-sequence equality.
-  A successful streamed comparison retains order and counts for the source.
+  can stream a single-use output into a whole-sequence summary. Drop and
+  unsort can stream the output into the sequence merge. A completed
+  streamed comparison retains order and counts for the source.
   Idle decodings are evicted least recently used down to
   `DECODING_BUDGET` (`crates/verify/src/tunables.rs`) after each use, one
   larger than the budget first, and before each group of new decodes down
@@ -364,14 +365,15 @@ each member's exit and again after the group settles.
 
 The verifier ordinarily opens outputs only after settlement. One uncached
 OPL decode at a time may drain its stdout pipe in a scoped worker while
-its group of one runs. The worker computes a private, provisional summary
-and creates no artifacts. The result can affect a listing, summary cache
-entry or verdict only after the same exit collection, descendant settlement
-and input revalidation as a file-backed launch, and after the worker joins.
-The supervisor still polls signals and drains stderr. An early consumer
-error discards the remaining stdout so the writer can finish and its exit
-can be judged. A group abort discards the summary and wakes the worker
-even if a writer still holds the pipe.
+its group of one runs. The worker computes a provisional summary and may
+write a staged listing. The supervisor collects the exit, settles
+descendants and joins the worker, then the verifier checks the exit,
+revalidates the inputs and checkpoints before placing the listing or
+publishing the summary. The supervisor still polls signals and drains
+stderr. An early consumer error discards the remaining stdout so the
+writer can finish and its exit can be judged. A group abort discards the
+provisional result and wakes the worker even if a writer still holds the
+pipe.
 
 For a group that requests shared fixtures, memo misses launch alongside
 unshared members. Repeated keys within the group reserve one launch. The
@@ -613,12 +615,17 @@ and its counts. The frame decoder only picks a drop's candidate; the
 verdict is still the equality with osmium's stored summary, so a wrong
 candidate can only fall back to the merge. Check detail reports when the
 predicted stream differs from the stored output summary and the verifier
-falls back to decoding. Cold or changed drop and unsort outputs still
-merge. Both the equality scan and the merge can publish the observed
-output summary under the decoding's sealed key. The case's judge
-reads the resulting counts and listing as it would a merge's. Degrade's
-comparison of the two drop seeds is decided from their removal listings
-when both passed their removals: each output is the expected sequence,
+falls back to decoding. Cold or changed drop and unsort outputs can feed
+osmium's stdout into the same sequence merge used for files, with the
+expected file on the first side. The merge produces the same counts
+and listing for the removal, swap and layout judges. Empty, unreadable
+or malformed output and ordinary decode refusals go through the file-backed
+path for its artifact check and diagnostics. If a drop or swap judge
+fails, the verifier keeps the raw output OPL, acquiring it through a
+settled file-backed decode when necessary. Both the equality scan and the
+merge can publish the observed output summary under the decoding's sealed
+key. Degrade's comparison of the two drop seeds is decided from their
+removal listings when both passed their removals: each output is the expected sequence,
 whose identities are unique, less the records its listing names in walk
 order, so the outputs are equal exactly when the listings are
 byte-equal; otherwise the two outputs are merged. Apply-changes' strict
@@ -643,12 +650,14 @@ cache and an oracle that reads the operand's bytes. It asserts sort's
 two-hit and one-hit decisions and mismatch fallback, renumber's canonical
 decisions from one or two hits and its mismatch fallback, repack's
 streamed equality decisions, and the warm repack and degrade predictions.
-It also checks the merge and diagnostic when a stored degrade output has
-the wrong sequence.
+It also checks cold removal and swap listings, the raw OPL kept when an
+unsort judge fails, and the merge diagnostic when the stored output
+summary disagrees with the predicted sequence.
 The separate encoding fixture runs fresh because its fake decodes by file
 name and a fault side file. It checks the listing and kept raw OPL on a
-stream mismatch, and the file-backed diagnostic and evidence for a
-truncated record. The diff fixture runs fresh because its cached reference
+stream mismatch, the file-backed diagnostics for empty and truncated
+streams, and the rejection of a streamed merge when osmium's exit reports
+allocation failure. The diff fixture runs fresh because its cached reference
 runs (derive-changes round trip, renumber) would replay one case's output
 into another. A summary
 hit alone does not skip a merge: a difference still falls through to it.
@@ -683,11 +692,12 @@ sum; in diff, the strips share the indexed diffs' group, so `pbfhogg
 degrade` shows that group's wall; in diff --format osc the strips are a
 group of their own and, when both succeed, the indexed and unindexed
 derives share the next), and the verifier's own reading of the OPL decodings: `opl merge`
-for every comparison walk (including the check's per-record work and the
-listing writes it does inside the walk), `opl order scan` for a standalone
+for file-backed comparison walks (including the check's per-record work
+and the listing writes it does inside the walk), `opl order scan` for a standalone
 order check, `opl derive model` for the derive-changes model, `opl expected projection`
-for apply-changes' validating pass over osmium's decoding. Decodes and
-removals are outside these spans.
+for apply-changes' validating pass over osmium's decoding. A stdout fold,
+including a merge with a streamed operand, is timed with its launch under
+`osmium cat streamed`.
 Detail is replayed only for a check that did not pass, or streamed with
 `--verbose`. A comparison failure recorded during a check is its verdict even
 if a later step ends it with an environment error. `all` runs every check in

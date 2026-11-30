@@ -995,7 +995,7 @@ fn walk_blob_slot_ways(
     Ok(())
 }
 
-/// Inverse of the private ResolvedEntry codec. An unwritten slot is an
+/// Inverse of the scratch coordinate slot encoding. An unwritten slot is an
 /// unpinned (0, 0), indistinguishable here from a match at Null Island.
 /// Stage 2 already made the presence decision from the node matches.
 pub(super) fn encode_slot_deltas(

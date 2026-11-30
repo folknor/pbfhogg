@@ -19,8 +19,9 @@ use super::super::Result;
 
 /// Scratch still to be written after stage 1, in bytes.
 ///
-/// Stage 2 writes one 12-byte resolved record per ref into the slot buckets
-/// while the ID shards are still live. Stage 3 writes payload files: two
+/// Stage 2 writes at most one 12-byte record per ref into the slot buckets
+/// while the ID shards are still live. Reply frames only replace runs when
+/// their headers and deltas fit inside that bound. Stage 3 writes payload files: two
 /// differences of i32 coordinates take at most ten varint bytes per ref, plus
 /// at most one pin-bitmap byte per ref. ID shards are removed between stage 2
 /// and stage 3, but that removal is best effort, so it is not credited. The

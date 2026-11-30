@@ -1,5 +1,57 @@
 # Add Locations To Ways
 
+### Compact external reply frames (bygg, 2026-11-30, against `1070c8d8`)
+
+Indexed Germany, `embed-locations --dataset germany --variant indexed
+--index-type external`, interleaved A (`--commit HEAD`, `1070c8d8`) and
+B (working tree) with `--iterations 1`. Stage times are START/END spans.
+Stages 3 and 4 share the streaming span. Total scratch writes include
+requests, replies, encoded coordinate files and both refcount sidecars.
+Peak anon is the maximum sampled over the child.
+
+| Cell | Run | Wall (s) | Metadata (s) | Stage 1 (s) | Stage 2 (s) | Stages 3/4 (s) | Reply bytes each way | Total scratch writes (bytes) | Peak anon (KiB) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A1 | `f3caeb46cee54962917cb66da23ffb06` | 15.244 | 1.262 | 0.991 | 7.171 | 5.700 | 7,006,927,512 | 12,423,222,034 | 2,671,372 |
+| B1 | `16ae8660239b4c048ea88441bb877e76` | 13.728 | 0.034 | 0.905 | 7.015 | 5.656 | 5,359,511,024 | 10,776,238,603 | 2,664,900 |
+| A2 | `100b2fbe28694a199570efabab31d14f` | 13.749 | 0.033 | 0.900 | 6.997 | 5.704 | 7,006,927,512 | 12,422,908,857 | 2,601,948 |
+| B2 | `1fe7950492184dbc8588ef84e114f3a2` | 13.976 | 0.035 | 0.902 | 7.294 | 5.634 | 5,359,510,310 | 10,775,782,275 | 2,734,840 |
+
+Kept for scratch. Both B cells saved 1.647 GB of replies in each
+direction (23.5%), close to the 24% reply-only shadow estimate.
+Total scratch writes fell 13.3% in both pairs. Summing requests,
+replies and sidecars bounds their stage 2 scratch overlap at
+10.448 GB in A and 8.800 GB in B. The free-space estimate stayed
+13,446,983,758 bytes in every cell because the reply format can always
+fall back within the fixed-record bound. Every cell produced
+5,485,790,670 output bytes and retained 58 whole-blob buckets.
+
+A1 read 2,195,324 KiB during the metadata scan. The other scans took
+33-35 ms. In the warm pair, B wall was 1.7% longer. Stage 2's checked
+finish took 241 ms longer, with 286 ms more in sync and 45 ms less in
+cache eviction. Its workers took 16 ms longer. Streaming saved 70 ms:
+the counters recorded 1.10 fewer worker-s reading reply files and
+0.39 more worker-s decoding and scattering. All four anon peaks
+occurred during stage 4 sends. Peak fell 6,472 KiB in the first pair
+and rose 132,892 KiB in the warm pair. The maximum stage 3 worker
+buffer counter rose from 37,542,972 to 38,113,216 bytes, including
+the duplicate-slot bitmap.
+
+Two candidate attempts ended before launching a benchmark child.
+`fb2c02d04c064aaa90b8b863494dd7cf` found a type inference error.
+`c57036d47dd146a49f4dec2cfc88cfb8` failed Brokkr's fresh-artifact probe
+after source edits during the build. The table uses the successful rerun.
+
+`brokkr check` passed the tier 1 profile across seven sweeps with
+18,501 tests passed. Indexed Denmark verification passed in
+`--mode all` (`1796008153-294-19623ab9ec3ac6d2`), including both
+osmium comparisons and sparse/external full-record parity.
+Separate full-file `cmp` runs against `1070c8d8` matched Denmark's
+523,430,109-byte default external output and 531,544,046-byte
+`--inject-prepass` output. The SHA-256 values were
+`f33d62f8145586865c08bc02179d64abc451d7adc360b2c1ce5eadc6bf332be9`
+and `587f92e1e2ec25ba6fd08cb1c8ac5265ae59c671379fa8e3352c14f81bb5351d`,
+respectively.
+
 ### Compact external request frames (bygg, 2026-11-30, against `68ebf4d8`)
 
 Indexed Germany, `embed-locations --dataset germany --variant indexed
@@ -1212,7 +1264,8 @@ scatter changes and a bounded mapping to the existing slot buckets.
 Dictionaries add a membership stream and a rank lookup for every
 destination. Simple framing accounts for most of the modeled byte
 savings. The later [compact request-only trial](#compact-external-request-frames-bygg-2026-11-30-against-68ebf4d8)
-measured the standalone request savings.
+measured the standalone request savings. The [compact reply trial](#compact-external-reply-frames-bygg-2026-11-30-against-1070c8d8)
+measured the standalone reply savings with explicit destinations.
 
 ### Sparse all-node store skips reference collection when it fits (bygg)
 

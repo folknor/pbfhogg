@@ -585,12 +585,22 @@ sorted + indexed input):
    and streams its requests, expanding back-references to the original
    keys and slots in occurrence order. With `--inject-prepass`, it sorts
    requests by node key for the pin-counting merge walk. Both paths emit
-   resolved coordinates into slot buckets. The manifest handed to stage 3
-   holds the committed count per slot bucket, and their sum must equal the
-   resolved count.
-3. Slot reorder → per bucket, read exactly the manifest's entries (a file
-   shorter or longer is refused; a zero-count bucket is not opened),
-   and scatter them by bucket-local slot. For wholly contained way blobs,
+   resolved coordinates into slot buckets. The compact table join uses
+   the high bit of the local slot to tag a frame when every bucket fits
+   in 31 bits. A frame has a first slot and coordinate pair, a count,
+   and up to 1,023 more pairs with one-byte positive slot deltas. A
+   frame stays within one bucket. A gap that does not fit or a buffer
+   drain cuts the run. Single replies use fixed records, as do wide-key joins,
+   pin-counting joins and layouts that need the full local-slot field.
+   The manifest records committed entries and bytes for each bucket.
+   The sum of entries must equal the resolved reference count.
+3. Slot reorder → per bucket, read exactly the manifest's bytes, check the
+   decoded reply count and scatter only distinct, in-range local slots.
+   A one-bit-per-slot bitmap detects repeats, including at (0, 0).
+   The reader uses a 1 MiB buffer per worker and carries any unfinished
+   reply into its next read. I/O and length errors take precedence over
+   decode and scatter errors. Zero-count buckets need no file reads.
+   For wholly contained way blobs,
    stage 3 can hand off slices of the scatter allocation. The allowance
    is 512 MiB across retained allocations, charged at capacity until the
    last slice is released. When the allocation exceeds the available
@@ -655,16 +665,19 @@ more than 2^32 way node refs (the `u32` bucket-local slot of each resolved
 record, refused after the way pass, when the exact ref count is known and
 before the node join). Slot buckets are `refs / 256` wide with the last
 absorbing the remainder, so the ref limit is about 2^40 in total. The same
-check refuses a slot bucket whose stage-3 buffers (8 bytes per slot for the
-scatter, 12 per resolved record) would not be a representable allocation
-on the target.
+check refuses a slot bucket whose scatter allocation (8 bytes per slot)
+or maximum reply length (12 bytes per slot) would not be representable on
+the target.
 
 Free space is checked once, between the way pass and the node join, on
 Linux: the way pass yields the exact ref count, and the join then refuses
-unless the scratch filesystem holds 23 bytes per ref (12-byte resolved
-records plus at most 11 payload bytes per ref) plus per-file slack, on
-top of the way pass's own request files already on disk. Smaller request
-files show up as more free space at the same precheck. Indexdata counts
+unless the scratch filesystem holds 23 bytes per ref (up to 12 reply
+bytes and up to 11 payload bytes) plus per-file slack, on top of the way
+pass's own request files already on disk. A reply frame fits within the
+fixed-record size of the same replies, including its header. The indexed
+Germany model at `678c53a7` priced a further dictionary and implicit-slot
+scheme at 5.6% fewer bytes beyond plain frames and about 20 ns more replay
+per occurrence. Replies retain explicit destinations. Indexdata counts
 elements, not refs, so no earlier figure is exact without an extra
 decode of every way blob; a full scratch filesystem during the way pass
 itself still fails as an ordinary write error within that pass. The

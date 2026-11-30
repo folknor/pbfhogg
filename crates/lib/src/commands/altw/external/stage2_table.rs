@@ -440,7 +440,10 @@ pub(super) fn join_bucket<C: ShardCodec>(
     t_resolve.record_ns(&c.table_join_ns);
     let worker_bytes = reads.buffer_peak
         + w.loader.data_buf.capacity()
-        + w.slot_bufs.iter().map(Vec::capacity).sum::<usize>();
+        + w.slot_bufs
+            .iter()
+            .map(|buf| buf.bytes.capacity())
+            .sum::<usize>();
     record_max(&c.max_worker_buf_bytes, worker_bytes as u64);
     flush_bucket(job, c, w)
 }
@@ -455,11 +458,13 @@ fn resolve_partition<C: ShardCodec>(
 ) -> Result<Option<u64>> {
     let table = &w.table;
     let mut out = WalkOut {
-        entry_buf: &mut w.entry_buf,
         slot_bufs: &mut w.slot_bufs,
-        slot_counts: &mut w.slot_counts,
         local_resolved: &mut w.local_resolved,
     };
+    // Keep an explicit reply for each resolved occurrence. The indexed
+    // Germany dictionary and implicit-slot model saved 5.6% beyond plain
+    // frames at another 20 ns per occurrence in replay. Reconsider only
+    // with a material marginal saving over the measured reply stream.
     let mut bad_key: Option<u64> = None;
     requests.visit(codec, &mut w.loader.data_buf, final_partition, |record| {
         let key = bucket_lo
@@ -484,9 +489,10 @@ fn resolve_partition<C: ShardCodec>(
 mod tests {
     use super::*;
     use crate::commands::altw::external::{
-        ID_WORD_SIZE, IdRecord, ShardFormat, UnframedCodec,
+        ID_WORD_SIZE, IdRecord, RESOLVED_ENTRY_SIZE, ShardFormat, UnframedCodec,
         keys::{FamilyPlan, KeyPlan, NodeKeyLayout, NodeSpans},
         radix::slot_bucket_path,
+        reply_frame,
         request_frame::FrameCodec,
         requests::{RequestFile, RequestWriter},
         stage1::PassACounters,
@@ -501,7 +507,7 @@ mod tests {
     use std::path::Path;
 
     type Node = (i64, i64, i64);
-    type SlotRecord = [u8; super::super::RESOLVED_ENTRY_SIZE];
+    type SlotRecord = [u8; RESOLVED_ENTRY_SIZE];
 
     fn node_blobs(
         path: &Path,
@@ -601,7 +607,9 @@ mod tests {
         let host = Host::for_tests();
         let host = host.entered();
         let scratch = RunScratch::create(temp.path(), &host)?;
-        let writers = SharedSlotBuckets::create(&scratch, 2)?;
+        let format = ShardFormat::for_layout(&layout, 1, budget.is_none())?;
+        let reply_format = reply_frame::Format::for_layout(format, refs.len() as u64, 2);
+        let writers = SharedSlotBuckets::create(&scratch, 2, reply_format)?;
         let job = Stage2Job {
             requests: &[],
             id_bucket_counts: &[refs.len() as u64],
@@ -617,7 +625,6 @@ mod tests {
             host: &host,
         };
         let counters = Stage2Counters::new();
-        let format = ShardFormat::for_layout(&layout, 1, budget.is_none())?;
         let files = write_requests(format, &job, &scratch, family, refs)?;
         let readers: Vec<_> = files.iter().map(RequestFile::open).collect::<Result<_>>()?;
         let job = Stage2Job {
@@ -639,17 +646,17 @@ mod tests {
             let path = slot_bucket_path(&scratch, bucket)?;
             let mut bytes = Vec::new();
             crate::scratch::open(&path)?.read_to_end(&mut bytes)?;
-            let (records, rem) = bytes.as_chunks::<{ size_of::<SlotRecord>() }>();
-            assert!(rem.is_empty());
             // Restore absolute positions so one record list covers both slot buckets.
             let (base, _) = super::super::slot_bucket_bounds(refs.len() as u64, 2, bucket);
-            for record in records {
-                let mut record = *record;
-                let local = u32::from_le_bytes(record[..4].try_into().unwrap());
+            let tail = reply_format.visit_prefix(&bytes, |local, coords| {
+                let mut record = [0; size_of::<SlotRecord>()];
                 let slot = u32::try_from(base).unwrap() + local;
                 record[..4].copy_from_slice(&slot.to_le_bytes());
+                record[4..].copy_from_slice(coords);
                 out.push(record);
-            }
+                Ok(())
+            })?;
+            assert!(tail.is_empty());
         }
         Ok(out)
     }

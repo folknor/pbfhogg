@@ -3,8 +3,8 @@
 //! Ordinary joins populate a bounded coordinate table from the node scanner
 //! and stream the request shards in their written order. With inject-prepass
 //! the sorted occurrence walk counts non-closure occurrences before assigning
-//! pins. Both paths leave absent refs unemitted and give stage 3 the same
-//! slot records.
+//! pins. Both paths leave absent refs unemitted. Compact table joins can
+//! frame their replies by destination slot.
 
 #[path = "stage2_table.rs"]
 mod table;
@@ -14,12 +14,10 @@ use std::sync::Arc;
 
 use super::super::Result;
 use super::keys::{Family, NodeKeyLayout, NodeSpans};
+use super::reply_frame;
 use super::request_frame::FrameCodec;
 use super::requests::{ReadStats, RequestFile, RequestReader};
-use super::{
-    NodeBlobInfo, RESOLVED_ENTRY_SIZE, ResolvedEntry, ShardCodec, ShardFormat, ShardRecord,
-    slot_bucket_bounds,
-};
+use super::{NodeBlobInfo, ShardCodec, ShardFormat, ShardRecord, slot_bucket, slot_bucket_bounds};
 use crate::counters::record_max;
 use crate::error::Error;
 use crate::scan::node::NodeTuple;
@@ -215,16 +213,25 @@ fn prepare_bucket<C: ShardCodec>(
 /// Shared slot bucket writers protected by per-bucket mutexes.
 /// `slot_bucket_count` files total regardless of worker count.
 pub(super) struct SharedSlotBuckets {
-    writers: Vec<std::sync::Mutex<std::io::BufWriter<crate::scratch::ScratchFile>>>,
-    entry_counts: Vec<std::sync::atomic::AtomicU64>,
+    format: reply_frame::Format,
+    writers: Vec<std::sync::Mutex<SlotBucketWriter>>,
     /// Each bucket's file, for naming it in a failed write.
     paths: Vec<crate::scratch::ScratchPath>,
 }
 
+struct SlotBucketWriter {
+    file: std::io::BufWriter<crate::scratch::ScratchFile>,
+    entries: u64,
+    bytes: u64,
+}
+
 impl SharedSlotBuckets {
-    pub(super) fn create(scratch: &RunScratch, slot_bucket_count: usize) -> Result<Self> {
+    pub(super) fn create(
+        scratch: &RunScratch,
+        slot_bucket_count: usize,
+        format: reply_frame::Format,
+    ) -> Result<Self> {
         let mut writers = Vec::with_capacity(slot_bucket_count);
-        let mut entry_counts = Vec::with_capacity(slot_bucket_count);
         let mut paths = Vec::with_capacity(slot_bucket_count);
 
         for i in 0..slot_bucket_count {
@@ -232,17 +239,17 @@ impl SharedSlotBuckets {
             let file = crate::scratch::create(&path).map_err(|e| {
                 Error::from(e).context(format!("failed to create slot bucket {}", path.display()))
             })?;
-            writers.push(std::sync::Mutex::new(std::io::BufWriter::with_capacity(
-                BUCKET_BUF_SIZE,
-                file,
-            )));
-            entry_counts.push(std::sync::atomic::AtomicU64::new(0));
+            writers.push(std::sync::Mutex::new(SlotBucketWriter {
+                file: std::io::BufWriter::with_capacity(BUCKET_BUF_SIZE, file),
+                entries: 0,
+                bytes: 0,
+            }));
             paths.push(path);
         }
 
         Ok(Self {
+            format,
             writers,
-            entry_counts,
             paths,
         })
     }
@@ -260,27 +267,29 @@ impl SharedSlotBuckets {
     /// Close the writers and hand stage 3 the manifest. Only after
     /// [`Self::finish`] succeeded, so every counted record has reached its file.
     ///
-    /// The manifest's counts are the ones [`flush_slot_buffer`] advanced
-    /// after each successful `write_all`, so they are what stage 2 committed
-    /// to each file. Stage 3 trusts them, never a filesystem observation: a
+    /// The manifest's entry and byte counts advance in [`flush_slot_buffer`]
+    /// after each successful `write_all`. Stage 3 uses them as expectations
+    /// for its reads: a
     /// bucket's file length used to be read back by `stat`, and a failed
     /// `stat` became "empty", which published every vertex of that bucket at
     /// (0, 0) with no missing location reported.
     fn into_manifest(self) -> SlotBucketManifest {
-        let Self {
-            writers,
-            entry_counts,
-            paths,
-        } = self;
-        drop(writers);
         SlotBucketManifest {
-            buckets: paths
+            format: self.format,
+            buckets: self
+                .paths
                 .into_iter()
-                .zip(
-                    entry_counts
-                        .into_iter()
-                        .map(std::sync::atomic::AtomicU64::into_inner),
-                )
+                .zip(self.writers)
+                .map(|(path, writer)| {
+                    let writer = writer
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    SlotBucket {
+                        path,
+                        entries: writer.entries,
+                        bytes: writer.bytes,
+                    }
+                })
                 .collect(),
         }
     }
@@ -303,7 +312,7 @@ impl SharedSlotBuckets {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let t_flush = crate::counters::Stopwatch::start();
-            w.flush().map_err(|e| self.write_error(bucket, e))?;
+            w.file.flush().map_err(|e| self.write_error(bucket, e))?;
             t_flush.record_ns(&counters.slot_finish_flush_ns);
             #[cfg(all(target_os = "linux", pbfhogg_test_hooks))]
             if skip_writeback {
@@ -328,18 +337,16 @@ impl SharedSlotBuckets {
                     reason = "scratch pages are written back so the fadvise below can drop them; \
                               this is not an output sync"
                 )]
-                w.get_ref()
+                w.file
+                    .get_ref()
                     .sync_data()
                     .map_err(|e| self.sync_error(bucket, e))?;
                 t_sync.record_ns(&counters.slot_finish_sync_ns);
                 let t_evict = crate::counters::Stopwatch::start();
-                if crate::fadvise::evict_scratch(w.get_ref(), invocation) {
+                if crate::fadvise::evict_scratch(w.file.get_ref(), invocation) {
                     use std::sync::atomic::Ordering::Relaxed;
                     counters.slot_fadvise_calls.fetch_add(1, Relaxed);
-                    let entries = self.entry_counts.get(bucket).map_or(0, |n| n.load(Relaxed));
-                    counters
-                        .slot_fadvise_bytes
-                        .fetch_add(entries * RESOLVED_ENTRY_SIZE as u64, Relaxed);
+                    counters.slot_fadvise_bytes.fetch_add(w.bytes, Relaxed);
                 }
                 t_evict.record_ns(&counters.slot_finish_evict_ns);
             }
@@ -359,11 +366,17 @@ impl SharedSlotBuckets {
     }
 }
 
-/// Stage 2's slot bucket files as committed: each bucket's path and the
-/// number of `ResolvedEntry` records stage 2 wrote to it. The only source
-/// of stage 3's per-bucket counts.
+/// Stage 2's slot bucket files as committed, with independent logical and
+/// physical sizes.
 pub(super) struct SlotBucketManifest {
-    pub(super) buckets: Vec<(crate::scratch::ScratchPath, u64)>,
+    pub(super) format: reply_frame::Format,
+    pub(super) buckets: Vec<SlotBucket>,
+}
+
+pub(super) struct SlotBucket {
+    pub(super) path: crate::scratch::ScratchPath,
+    pub(super) entries: u64,
+    pub(super) bytes: u64,
 }
 
 /// Parallel stage 2: workers claim id buckets and emit matching coordinates
@@ -438,7 +451,7 @@ pub(super) fn stage2_node_join(
     let written = manifest
         .buckets
         .iter()
-        .try_fold(0u64, |acc, (_, n)| acc.checked_add(*n));
+        .try_fold(0u64, |acc, bucket| acc.checked_add(bucket.entries));
     if written != Some(resolved_count) || resolved_count > total_slots {
         return Err(Error::internal(format!(
             "stage 2 wrote {written:?} slot bucket entries for {resolved_count} resolved \
@@ -472,12 +485,10 @@ struct WorkerBufs<R> {
     node_tuples: Vec<NodeTuple>,
     table: table::NodeTable,
     node_group_starts: Vec<(usize, usize)>,
-    entry_buf: [u8; RESOLVED_ENTRY_SIZE],
     local_resolved: u64,
     /// Per-slot-bucket local buffers. Flushed when any buffer exceeds
     /// STAGE2_FLUSH_THRESHOLD, and at the end of each id bucket.
-    slot_bufs: Vec<Vec<u8>>,
-    slot_counts: Vec<u64>,
+    slot_bufs: Vec<reply_frame::Buffer>,
 }
 
 impl<R> WorkerBufs<R> {
@@ -489,10 +500,10 @@ impl<R> WorkerBufs<R> {
             node_tuples: Vec::new(),
             table: table::NodeTable::default(),
             node_group_starts: Vec::new(),
-            entry_buf: [0u8; RESOLVED_ENTRY_SIZE],
             local_resolved: 0,
-            slot_bufs: (0..slot_bucket_count).map(|_| Vec::new()).collect(),
-            slot_counts: vec![0; slot_bucket_count],
+            slot_bufs: (0..slot_bucket_count)
+                .map(|_| reply_frame::Buffer::default())
+                .collect(),
         }
     }
 }
@@ -747,9 +758,7 @@ fn join_bucket_sorted<C: ShardCodec>(
         };
         let t_walk = crate::counters::Stopwatch::start();
         let mut out = WalkOut {
-            entry_buf: &mut w.entry_buf,
             slot_bufs: &mut w.slot_bufs,
-            slot_counts: &mut w.slot_counts,
             local_resolved: &mut w.local_resolved,
         };
         match family {
@@ -810,7 +819,7 @@ fn join_bucket_sorted<C: ShardCodec>(
             + node_decompress_peak as u64
             + (w.node_tuples.capacity() * std::mem::size_of::<NodeTuple>()) as u64
             + (w.node_group_starts.capacity() * std::mem::size_of::<(usize, usize)>()) as u64
-            + w.slot_bufs.iter().map(|b| b.capacity() as u64).sum::<u64>();
+            + w.slot_bufs.iter().map(|b| b.bytes.capacity() as u64).sum::<u64>();
         record_max(&c.max_worker_buf_bytes, worker_bytes);
     }
 
@@ -850,10 +859,10 @@ fn flush_bucket<R>(
     w: &mut WorkerBufs<R>,
 ) -> Result<()> {
     let mut nonempty_count: u64 = 0;
-    for (sb, (buf, count)) in w.slot_bufs.iter_mut().zip(&mut w.slot_counts).enumerate() {
-        if !buf.is_empty() {
+    for (sb, buf) in w.slot_bufs.iter_mut().enumerate() {
+        if !buf.bytes.is_empty() {
             nonempty_count += 1;
-            flush_slot_buffer(job, c, sb, buf, count)?;
+            flush_slot_buffer(job, c, sb, buf)?;
         }
     }
     c.nonempty_slot_buckets_total
@@ -867,10 +876,10 @@ fn flush_slot_buffer(
     job: &Stage2Job<'_, '_>,
     c: &Stage2Counters,
     bucket: usize,
-    buf: &mut Vec<u8>,
-    count: &mut u64,
+    buf: &mut reply_frame::Buffer,
 ) -> crate::Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
+    buf.seal();
     let t_lock = crate::counters::Stopwatch::start();
     let mut writer = crate::counters::lock_recording_wait(
         &job.slot_buckets.writers[bucket],
@@ -878,25 +887,25 @@ fn flush_slot_buffer(
     );
     t_lock.record_ns(&c.slot_flush_lock_ns);
     let t_wr = crate::counters::Stopwatch::start();
-    let flush_bytes = buf.len() as u64;
+    let flush_bytes = buf.bytes.len() as u64;
     writer
-        .write_all(buf)
+        .file
+        .write_all(&buf.bytes)
         .map_err(|e| job.slot_buckets.write_error(bucket, e))?;
+    writer.entries += buf.entries;
+    writer.bytes += flush_bytes;
     drop(writer);
     t_wr.record_ns(&c.slot_flush_write_ns);
     c.slot_bytes_written.fetch_add(flush_bytes, Relaxed);
     c.slot_flush_calls.fetch_add(1, Relaxed);
-    job.slot_buckets.entry_counts[bucket].fetch_add(*count, Relaxed);
-    buf.clear();
-    *count = 0;
+    buf.bytes.clear();
+    buf.entries = 0;
     Ok(())
 }
 
 /// A worker's outputs a blob walk writes into.
 struct WalkOut<'o> {
-    entry_buf: &'o mut [u8; RESOLVED_ENTRY_SIZE],
-    slot_bufs: &'o mut [Vec<u8>],
-    slot_counts: &'o mut [u64],
+    slot_bufs: &'o mut [reply_frame::Buffer],
     local_resolved: &'o mut u64,
 }
 
@@ -943,7 +952,7 @@ fn check_duplicate(family: Family, resolved: Resolved, tuple: &NodeTuple) -> cra
 ///
 /// Records that find no matching tuple (true orphans - id absent from PBF)
 /// emit nothing; stage 4 fills zero coords for any slot_pos not covered by a
-/// ResolvedEntry, matching the existing missing-ref behaviour.
+/// reply, matching the existing missing-ref behaviour.
 ///
 /// Duplicate node IDs: every record of a resolved node is compared with the
 /// one that resolved it (`check_duplicate`). In canonical order a node's
@@ -1040,7 +1049,7 @@ fn walk_blob<R: ShardRecord>(
             } else {
                 false
             };
-            // Private scratch codec documented on ResolvedEntry: domain
+            // Private scratch codec documented on COORD_SLOT_SIZE: domain
             // validation above makes the shift lossless; the run-wide flag
             // also governs payload decoding.
             let lat = if job.inject_prepass {
@@ -1075,23 +1084,18 @@ fn emit_resolved<R: ShardRecord>(
             ))
         })?;
     let linear_slot_pos = blob_start + u64::from(record.blob_local_slot());
-    let entry = ResolvedEntry {
-        slot_pos: linear_slot_pos,
-        lat,
-        lon,
-    };
-    let bucket = entry.slot_bucket(job.total_slots, job.slot_bucket_count);
+    let bucket = slot_bucket(linear_slot_pos, job.total_slots, job.slot_bucket_count);
     let (bucket_start, _) = slot_bucket_bounds(job.total_slots, job.slot_bucket_count, bucket);
-    entry.write_to(bucket_start, out.entry_buf);
+    // validate_slot_layout checked the widest bucket before the join.
+    #[allow(clippy::cast_possible_truncation)]
+    let local_slot = (linear_slot_pos - bucket_start) as u32;
     let buf = &mut out.slot_bufs[bucket];
-    let count = &mut out.slot_counts[bucket];
-    buf.extend_from_slice(out.entry_buf);
-    *count += 1;
+    buf.push(job.slot_buckets.format, local_slot, lat, lon);
     // A real node at (0, 0) counts as resolved, too.
     *out.local_resolved += 1;
-    if buf.len() >= STAGE2_FLUSH_THRESHOLD {
-        record_max(&c.max_slot_buffer_bytes, buf.len() as u64);
-        flush_slot_buffer(job, c, bucket, buf, count)?;
+    if buf.bytes.len() >= STAGE2_FLUSH_THRESHOLD {
+        record_max(&c.max_slot_buffer_bytes, buf.bytes.len() as u64);
+        flush_slot_buffer(job, c, bucket, buf)?;
     }
     Ok(())
 }

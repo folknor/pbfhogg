@@ -9,9 +9,9 @@ use super::coord_payloads::{
     AbortOnDrop, ConcurrentBlobLocationRouter, PerWayRcs, StraddlerSide,
     encode_blob_payload_from_record, validate_blob_slots,
 };
-use super::{COORD_SLOT_SIZE, RE_OFF_LAT, RE_OFF_LOCAL_SLOT_POS, RE_OFF_LON, RESOLVED_ENTRY_SIZE};
-
-use super::stage2::SlotBucketManifest;
+use super::reply_frame::Format;
+use super::stage2::{SlotBucket, SlotBucketManifest};
+use super::{COORD_SLOT_SIZE, RESOLVED_ENTRY_SIZE};
 
 /// Inputs needed for the integrated dual-emit path. In the streaming
 /// design (Commit B of #2), stage 3 publishes directly to the
@@ -53,8 +53,7 @@ crate::counters::counter_set! {
     }
 }
 
-const SLOT_READ_BYTES: usize =
-    crate::tunables::ALTW_STAGE3_SLOT_READ_BYTES / RESOLVED_ENTRY_SIZE * RESOLVED_ENTRY_SIZE;
+const SLOT_READ_BYTES: usize = crate::tunables::ALTW_STAGE3_SLOT_READ_BYTES;
 const _: () = assert!(SLOT_READ_BYTES >= RESOLVED_ENTRY_SIZE);
 
 struct ScatterStats {
@@ -62,20 +61,22 @@ struct ScatterStats {
     scatter_ns: u64,
 }
 
-/// Read the number of bytes committed by stage 2, scattering each complete
-/// chunk before reading the next. The whole file is still held to the
-/// manifest. A one-byte probe catches trailing data without allocating
-/// from the file length. As before, scratch contents are trusted
-/// (ADR-0018), and I/O and length errors precede invalid slot positions.
+/// Read the byte count committed by stage 2. Decode complete replies in
+/// each chunk and carry only the unfinished suffix. A one-byte probe detects
+/// trailing data. I/O and length errors precede decode and scatter errors.
 fn read_and_scatter_slot_bucket(
     file: &crate::scratch::ScratchFile,
-    path: &crate::scratch::ScratchPath,
+    bucket: &SlotBucket,
     bucket_idx: usize,
-    expected_len: usize,
+    format: Format,
     read_buf: &mut Vec<u8>,
     scatter_buf: &mut [u8],
+    seen: &mut Vec<u64>,
 ) -> Result<ScatterStats> {
     use std::io::Read;
+    let path = &bucket.path;
+    let expected_len = usize::try_from(bucket.bytes)
+        .map_err(|_| Error::internal("slot bucket byte count exceeds usize"))?;
     let mut reader = file;
     let mut read = |destination: &mut [u8]| {
         // loop-ends: retry only an interrupted read; every other result returns
@@ -101,83 +102,90 @@ fn read_and_scatter_slot_bucket(
     let chunk_bytes = expected_len.min(SLOT_READ_BYTES);
     read_buf.reserve_exact(chunk_bytes.saturating_sub(read_buf.len()));
     read_buf.resize(chunk_bytes, 0);
+    let (slots, _) = scatter_buf.as_chunks_mut::<COORD_SLOT_SIZE>();
+    seen.clear();
+    seen.resize(slots.len().div_ceil(u64::BITS as usize), 0);
     let mut read_len = 0;
     let mut scatter_ns = 0;
-    let mut stores: Result<u64> = Ok(0);
+    let mut stores = 0;
+    let mut pending: Result<usize> = Ok(0);
     // loop-ends: a complete chunk advances read_len; early EOF or an I/O error returns
     while read_len < expected_len {
-        let chunk_len = chunk_bytes.min(expected_len - read_len);
-        let chunk = &mut read_buf[..chunk_len];
-        let mut filled = 0;
+        let carried = pending.as_ref().copied().unwrap_or(0);
+        let chunk_len = chunk_bytes.min(expected_len - read_len + carried);
+        let mut filled = carried;
         // loop-ends: each read advances filled or returns on EOF or error
         while filled < chunk_len {
-            let n = read(&mut chunk[filled..])?;
+            let n = read(&mut read_buf[filled..chunk_len])?;
             if n == 0 {
-                return Err(wrong_length(read_len + filled, ""));
+                return Err(wrong_length(read_len + filled - carried, ""));
             }
             filled += n;
         }
-        read_len += chunk_len;
+        read_len += chunk_len - carried;
 
-        // Keep reading after an out-of-range position so the manifest guard
-        // still decides first. No payload is published until both succeed.
-        stores = stores.and_then(|prior| {
+        pending = pending.and_then(|_| {
             let timer = crate::counters::Stopwatch::start();
-            let next = scatter_bucket_entries(chunk, bucket_idx, scatter_buf)?;
+            let (tail, count) =
+                scatter_bucket_entries(&read_buf[..chunk_len], bucket_idx, format, slots, seen)?;
+            stores += count;
+            if tail != 0 {
+                read_buf.copy_within(chunk_len - tail..chunk_len, 0);
+            }
             scatter_ns += timer.elapsed_ns();
-            Ok(prior + next)
+            Ok(tail)
         });
     }
     if read(&mut [0])? != 0 {
         return Err(wrong_length(read_len, " or more"));
     }
-    Ok(ScatterStats {
-        stores: stores?,
-        scatter_ns,
-    })
+    if pending? != 0 {
+        return Err(Error::internal(format!(
+            "slot bucket {} ends inside a reply",
+            path.display(),
+        )));
+    }
+    if stores != bucket.entries {
+        return Err(Error::internal(format!(
+            "slot bucket {} has {stores} replies, but stage 2 wrote {}",
+            path.display(),
+            bucket.entries,
+        )));
+    }
+    Ok(ScatterStats { stores, scatter_ns })
 }
 
 #[hotpath::measure]
 fn scatter_bucket_entries(
-    data_buf: &[u8],
+    bytes: &[u8],
     bucket_idx: usize,
-    scatter_buf: &mut [u8],
-) -> crate::Result<u64> {
-    if !data_buf.len().is_multiple_of(RESOLVED_ENTRY_SIZE) {
-        return Err(Error::internal(format!(
-            "slot bucket {bucket_idx} has {} trailing bytes (entry size {})",
-            data_buf.len() % RESOLVED_ENTRY_SIZE,
-            RESOLVED_ENTRY_SIZE,
-        )));
-    }
-
-    let bucket_slots = scatter_buf.len() / COORD_SLOT_SIZE;
-    let mut stores: u64 = 0;
-    let (chunks, _rem) = data_buf.as_chunks::<RESOLVED_ENTRY_SIZE>();
-    for chunk in chunks {
-        let local_slot_pos = u32::from_le_bytes([
-            chunk[RE_OFF_LOCAL_SLOT_POS],
-            chunk[RE_OFF_LOCAL_SLOT_POS + 1],
-            chunk[RE_OFF_LOCAL_SLOT_POS + 2],
-            chunk[RE_OFF_LOCAL_SLOT_POS + 3],
-        ]) as usize;
-        if local_slot_pos >= bucket_slots {
+    format: Format,
+    slots: &mut [[u8; COORD_SLOT_SIZE]],
+    seen: &mut [u64],
+) -> Result<(usize, u64)> {
+    let bucket_slots = slots.len();
+    let mut stores = 0;
+    let tail = format.visit_prefix(bytes, |slot, coords| {
+        let slot = slot as usize;
+        let dest = slots.get_mut(slot).ok_or_else(|| {
+            Error::internal(format!(
+                "slot bucket {bucket_idx} local_pos {slot} outside bucket slot span {bucket_slots}"
+            ))
+        })?;
+        // Presence is independent of coordinates, including a real (0, 0).
+        let word = &mut seen[slot / u64::BITS as usize];
+        let bit = 1u64 << (slot % u64::BITS as usize);
+        if *word & bit != 0 {
             return Err(Error::internal(format!(
-                "slot bucket {bucket_idx} local_pos {local_slot_pos} outside bucket slot span {bucket_slots}"
+                "slot bucket {bucket_idx} repeats local_pos {slot}"
             )));
         }
-        let offset = local_slot_pos * COORD_SLOT_SIZE;
-        // Preserve the private ResolvedEntry latitude/pin encoding verbatim.
-        // Zero-filled unwritten slots deliberately yield unpinned (0, 0)
-        // orphan vertices. Presence/missing counts come from the stage-2
-        // join, not a test of these bytes, so Null Island remains resolved.
-        scatter_buf[offset..offset + 4].copy_from_slice(&chunk[RE_OFF_LAT..RE_OFF_LON]);
-        scatter_buf[offset + 4..offset + 8]
-            .copy_from_slice(&chunk[RE_OFF_LON..RESOLVED_ENTRY_SIZE]);
+        *word |= bit;
+        *dest = *coords;
         stores += 1;
-    }
-
-    Ok(stores)
+        Ok(())
+    })?;
+    Ok((tail.len(), stores))
 }
 
 /// Scatters each slot bucket into a zero-filled buffer and emits the way
@@ -197,8 +205,9 @@ pub(super) fn stage3_slot_reorder(
     // the LAST, which extends to `total_slots` and may be wider. This
     // keeps the smallest-bucket-width = range_size, which the caller
     // sized so that range_size >= max_blob_slots - preserving the
-    // 2-piece straddler invariant for small inputs. (See
-    // `ResolvedEntry::slot_bucket` for the matching routing logic.)
+    // 2-piece straddler invariant for small inputs. See `super::slot_bucket`
+    // for stage 2's matching routing logic.
+    let format = slot_buckets.format;
     let buckets = slot_buckets.buckets.as_slice();
     let slot_bucket_count = buckets.len();
     let range_size = total_slots / slot_bucket_count as u64;
@@ -263,6 +272,7 @@ pub(super) fn stage3_slot_reorder(
 
                 let mut read_buf: Vec<u8> = Vec::new();
                 let mut scatter_buf: Vec<u8> = Vec::new();
+                let mut seen = Vec::new();
                 let mut payloads = PayloadWriter {
                     worker_id,
                     file: router.worker_file(worker_id),
@@ -341,23 +351,29 @@ pub(super) fn stage3_slot_reorder(
                     // and the local-slot offsets cannot wrap.
                     let bucket_slots = bucket_end - bucket_start;
 
-                    let (bucket_path, bucket_entries) = &buckets[bucket_idx];
+                    let bucket = &buckets[bucket_idx];
+                    let bucket_path = &bucket.path;
                     let result: crate::Result<()> = (|| {
                         let bucket_bytes = bucket_slots as usize * COORD_SLOT_SIZE;
-                        if *bucket_entries != 0 {
+                        if bucket.entries > bucket_slots {
+                            return Err(Error::internal(format!(
+                                "slot bucket {bucket_idx} manifest count {} exceeds its {bucket_slots} slots",
+                                bucket.entries,
+                            )));
+                        }
+                        let fixed_bytes = bucket.entries * RESOLVED_ENTRY_SIZE as u64;
+                        if bucket.bytes > fixed_bytes
+                            || (format == Format::Fixed && bucket.bytes != fixed_bytes)
+                            || (bucket.entries != 0 && bucket.bytes == 0)
+                        {
+                            return Err(Error::internal(format!(
+                                "slot bucket {bucket_idx} manifest has {} bytes for {} replies",
+                                bucket.bytes, bucket.entries,
+                            )));
+                        }
+                        if bucket.entries != 0 {
                             scatter_buf.clear();
                             scatter_buf.resize(bucket_bytes, 0);
-                            // At most one entry per slot, so a count above the
-                            // span is a stage 2 bug; within it, the byte length
-                            // is representable (`validate_slot_layout`).
-                            let expected_len = (*bucket_entries <= bucket_slots)
-                                .then(|| bucket_entries.checked_mul(RESOLVED_ENTRY_SIZE as u64))
-                                .flatten()
-                                .and_then(|n| usize::try_from(n).ok())
-                                .ok_or_else(|| Error::internal(format!(
-                                    "slot bucket {bucket_idx} manifest count {bucket_entries} \
-                                     exceeds its {bucket_slots} slots"
-                                )))?;
                             let t_open = crate::counters::Stopwatch::start();
                             let bucket_file =
                                 crate::scratch::open(bucket_path).map_err(|e| {
@@ -377,19 +393,20 @@ pub(super) fn stage3_slot_reorder(
 
                             let t_read = crate::counters::Stopwatch::start();
                             let scatter = read_and_scatter_slot_bucket(
-                                &bucket_file, bucket_path, bucket_idx, expected_len,
-                                &mut read_buf, &mut scatter_buf,
+                                &bucket_file, bucket, bucket_idx, format,
+                                &mut read_buf, &mut scatter_buf, &mut seen,
                             )?;
                             if crate::fadvise::evict_scratch(&bucket_file, cancel) {
                                 c.fadvise_calls.fetch_add(1, Relaxed);
-                                c.fadvise_bytes.fetch_add(expected_len as u64, Relaxed);
+                                c.fadvise_bytes.fetch_add(bucket.bytes, Relaxed);
                             }
                             let read_ns = t_read.elapsed_ns().saturating_sub(scatter.scatter_ns);
                             c.read_ns.fetch_add(read_ns, Relaxed);
                             c.scatter_ns.fetch_add(scatter.scatter_ns, Relaxed);
-                            c.bytes_read.fetch_add(expected_len as u64, Relaxed);
+                            c.bytes_read.fetch_add(bucket.bytes, Relaxed);
                             c.scatter_stores.fetch_add(scatter.stores, Relaxed);
-                            let worker_bytes = (read_buf.capacity() + scatter_buf.capacity()) as u64;
+                            let worker_bytes = (read_buf.capacity() + scatter_buf.capacity()
+                                + seen.capacity() * size_of::<u64>()) as u64;
                             crate::counters::record_max(&c.max_worker_buf_bytes, worker_bytes);
 
                             c.buckets_loaded.fetch_add(1, Relaxed);
@@ -401,7 +418,7 @@ pub(super) fn stage3_slot_reorder(
                             bucket_start, bucket_end,
                             ctx.way_slot_starts, total_slots,
                         ).map_err(|e| e.context(format!("classify bucket {bucket_idx}")))?;
-                        if *bucket_entries == 0 {
+                        if bucket.entries == 0 {
                             // An empty bucket has unwritten (zero) slots and
                             // no file to open, but may still contain way blobs.
                             scatter_buf.clear();
@@ -658,13 +675,26 @@ fn emit_integrated_intersections(
 
 #[cfg(test)]
 mod tests {
+    use super::{Format, SlotBucket, SlotBucketManifest};
     use super::{IntegratedInputs, stage3_slot_reorder};
     use crate::commands::altw::external::coord_payloads::{
         ConcurrentBlobLocationRouter, LoadedCoords, PayloadFile,
         parse_per_way_refcount_sidecar_bytes,
     };
-    use crate::commands::altw::external::stage2::SlotBucketManifest;
     use std::sync::Arc;
+
+    fn empty_manifest(scratch: &crate::scratch::RunScratch) -> SlotBucketManifest {
+        SlotBucketManifest {
+            format: Format::Fixed,
+            buckets: (0..2)
+                .map(|i| SlotBucket {
+                    path: scratch.file(&format!("slots-{i}")).expect("name"),
+                    entries: 0,
+                    bytes: 0,
+                })
+                .collect(),
+        }
+    }
 
     #[test]
     fn whole_blobs_share_one_bucket_charge_and_fall_back_when_full() {
@@ -693,12 +723,7 @@ mod tests {
             router: &router,
             inject_prepass: false,
         };
-        let slot_buckets = SlotBucketManifest {
-            buckets: vec![
-                (scratch.file("slots-0").expect("name"), 0),
-                (scratch.file("slots-1").expect("name"), 0),
-            ],
-        };
+        let slot_buckets = empty_manifest(&scratch);
         stage3_slot_reorder(&slot_buckets, 12, &integrated, 1, &call).expect("produce");
         router.mark_producer_done();
         assert_eq!(router.peak_slot_bytes(), 48);
@@ -765,12 +790,7 @@ mod tests {
             inject_prepass: false,
         };
         // Named but never created: a zero-count bucket must not be opened.
-        let slot_buckets = SlotBucketManifest {
-            buckets: vec![
-                (scratch.file("slots-0").expect("name"), 0),
-                (scratch.file("slots-1").expect("name"), 0),
-            ],
-        };
+        let slot_buckets = empty_manifest(&scratch);
 
         let err = stage3_slot_reorder(
             &slot_buckets,
@@ -802,15 +822,21 @@ mod tests {
         let path = scratch.file("slots-0").expect("name");
         // Invalid local slot positions must not outrank a wrong file length.
         std::fs::write(path.as_path(), [7u8; 24]).expect("write bucket");
-        let read = |expected: usize| {
+        let read = |expected: u64| {
             let file = crate::scratch::open(&path).expect("open bucket");
+            let bucket = SlotBucket {
+                path: path.clone(),
+                entries: expected / 12,
+                bytes: expected,
+            };
             super::read_and_scatter_slot_bucket(
                 &file,
-                &path,
+                &bucket,
                 0,
-                expected,
+                Format::Fixed,
                 &mut Vec::new(),
                 &mut [0; 16],
+                &mut Vec::new(),
             )
             .map(|stats| stats.stores)
         };
@@ -843,38 +869,96 @@ mod tests {
         )
         .expect("run scratch");
         let path = scratch.file("slots-0").expect("name");
-        let count = SLOT_READ_BYTES / RESOLVED_ENTRY_SIZE + 3;
-        let mut entries = Vec::with_capacity(count * RESOLVED_ENTRY_SIZE);
-        let coordinates = |slot: u32| {
-            let mut bytes = [0; COORD_SLOT_SIZE];
-            bytes[..4].copy_from_slice(&slot.to_le_bytes());
-            bytes[4..].copy_from_slice(&(!slot).to_le_bytes());
-            bytes
-        };
+        use super::super::reply_frame::Buffer;
+
+        let count = SLOT_READ_BYTES / 9 + 3;
         let count_u32 = u32::try_from(count).expect("fixture fits in u32");
-        for slot in (0..count_u32).rev() {
-            entries.extend_from_slice(&slot.to_le_bytes());
-            entries.extend_from_slice(&coordinates(slot));
+        for format in [Format::Fixed, Format::Delta] {
+            let mut replies = Buffer::default();
+            for slot in 0..count_u32 {
+                let lat = i32::try_from(slot).expect("latitude");
+                replies.push(format, slot, lat, !lat);
+            }
+            replies.seal();
+            assert!(replies.bytes.len() > SLOT_READ_BYTES);
+            assert!(replies.bytes.len() <= count * RESOLVED_ENTRY_SIZE);
+            std::fs::write(path.as_path(), &replies.bytes).expect("write bucket");
+            let file = crate::scratch::open(&path).expect("open bucket");
+            let bucket = SlotBucket {
+                path: path.clone(),
+                entries: replies.entries,
+                bytes: replies.bytes.len() as u64,
+            };
+            let mut read = Vec::new();
+            let mut scatter = vec![0; count * COORD_SLOT_SIZE];
+            let stats = super::read_and_scatter_slot_bucket(
+                &file,
+                &bucket,
+                0,
+                format,
+                &mut read,
+                &mut scatter,
+                &mut Vec::new(),
+            )
+            .expect("scatter bucket");
+            assert_eq!(stats.stores, count as u64);
+            assert_eq!(read.capacity(), SLOT_READ_BYTES);
+            let (slots, trailing) = scatter.as_chunks::<COORD_SLOT_SIZE>();
+            assert!(trailing.is_empty());
+            for (slot, coords) in (0..count_u32).zip(slots) {
+                assert_eq!(
+                    coords,
+                    [slot.to_le_bytes(), (!slot).to_le_bytes()].as_flattened()
+                );
+            }
         }
-        std::fs::write(path.as_path(), &entries).expect("write bucket");
-        let file = crate::scratch::open(&path).expect("open bucket");
-        let mut read = Vec::new();
-        let mut scatter = vec![0; count * COORD_SLOT_SIZE];
-        let stats = super::read_and_scatter_slot_bucket(
-            &file,
-            &path,
-            0,
-            entries.len(),
-            &mut read,
-            &mut scatter,
+    }
+
+    #[test]
+    fn framed_slot_bucket_checks_duplicates_and_logical_count() {
+        use super::super::reply_frame::Buffer;
+
+        let temp = crate::path_guard::tests::scratch();
+        let scratch = crate::scratch::RunScratch::create(
+            temp.path(),
+            &crate::host::Host::for_tests().entered(),
         )
-        .expect("scatter bucket");
-        assert_eq!(stats.stores, count as u64);
-        assert_eq!(read.capacity(), SLOT_READ_BYTES);
-        let (slots, trailing) = scatter.as_chunks::<COORD_SLOT_SIZE>();
-        assert!(trailing.is_empty());
-        for (slot, coordinates_out) in (0..count_u32).zip(slots) {
-            assert_eq!(*coordinates_out, coordinates(slot));
-        }
+        .expect("run scratch");
+        let path = scratch.file("slots-0").expect("name");
+        let mut replies = Buffer::default();
+        replies.push(Format::Delta, 0, 0, 0);
+        replies.push(Format::Delta, 1, -1, 2);
+        replies.seal();
+        let read = |entries, bytes: &[u8]| {
+            std::fs::write(path.as_path(), bytes).expect("write bucket");
+            let bucket = SlotBucket {
+                path: path.clone(),
+                entries,
+                bytes: bytes.len() as u64,
+            };
+            let file = crate::scratch::open(&path).expect("open bucket");
+            let mut scatter = [0; 24];
+            super::read_and_scatter_slot_bucket(
+                &file,
+                &bucket,
+                0,
+                Format::Delta,
+                &mut Vec::new(),
+                &mut scatter,
+                &mut Vec::new(),
+            )
+            .map(|stats| stats.stores)
+        };
+        assert_eq!(read(2, replies.bytes.as_slice()).expect("two replies"), 2);
+        let err = read(3, replies.bytes.as_slice()).expect_err("wrong count");
+        assert!(
+            err.to_string()
+                .contains("has 2 replies, but stage 2 wrote 3")
+        );
+        let err = read(2, &replies.bytes[..replies.bytes.len() - 1]).expect_err("partial frame");
+        assert!(err.to_string().contains("ends inside a reply"));
+        replies.push(Format::Delta, 0, 7, 8);
+        let err = read(3, replies.bytes.as_slice()).expect_err("duplicate Null Island slot");
+        assert!(err.to_string().contains("repeats local_pos 0"));
     }
 }

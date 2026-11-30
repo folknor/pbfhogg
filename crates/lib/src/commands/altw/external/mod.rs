@@ -32,6 +32,7 @@ mod coord_payloads;
 mod keys;
 mod radix;
 mod relation_scan;
+mod reply_frame;
 mod request_frame;
 mod requests;
 mod space;
@@ -192,21 +193,14 @@ mod admission_tests {
         }
     }
 }
-// Field widths and offsets of a resolved entry
-// `(local_slot_pos: u32, lat: i32, lon: i32)`. Stage 3 decodes these
-// records by the same offsets.
-const RE_W_LOCAL_SLOT_POS: usize = size_of::<u32>();
-const RE_W_LAT: usize = size_of::<i32>();
-const RE_W_LON: usize = size_of::<i32>();
-pub(super) const RE_OFF_LOCAL_SLOT_POS: usize = 0;
-pub(super) const RE_OFF_LAT: usize = RE_OFF_LOCAL_SLOT_POS + RE_W_LOCAL_SLOT_POS;
-pub(super) const RE_OFF_LON: usize = RE_OFF_LAT + RE_W_LAT;
-
-/// Size of a resolved entry.
-pub(super) const RESOLVED_ENTRY_SIZE: usize = RE_OFF_LON + RE_W_LON;
-const _: () = assert!(RESOLVED_ENTRY_SIZE == 12);
+/// Size of a fixed reply and the upper bound per entry in a framed stream.
+pub(super) const RESOLVED_ENTRY_SIZE: usize = size_of::<u32>() + COORD_SLOT_SIZE;
 
 /// Size of a coordinate slot: `(lat: i32, lon: i32)` = 8 bytes.
+/// With inject_prepass, lat carries `(geographic_lat << 1) | pin` after
+/// validation against +/-900_000_000. Otherwise lat is the raw coordinate.
+/// Stage 3 scatters these bytes unchanged. Unwritten slots yield unpinned
+/// (0, 0), so stage 2 counts resolved replies independently of coordinates.
 pub(super) const COORD_SLOT_SIZE: usize = 8;
 
 /// Stage 1 → stage 2 hand-off describing one node blob: where it lives in
@@ -827,65 +821,16 @@ mod id_record_tests {
         );
     }
 }
-/// A resolved coordinate ready to be scattered into a slot bucket for
-/// stage 3's coord_payloads emission.
-// Scratch wire records are 12 bytes (u32 bucket-local slot, i32 lat, i32
-// lon), regardless of this Rust struct's padding. With inject_prepass, lat
-// carries (geographic_lat << 1) | pin; otherwise it is geographic_lat.
-// Stage 2 validates +/-900_000_000 before shifting, so both extremes fit
-// i32. Stage 3 scatters these bytes unchanged; coord_payloads decodes them
-// using the same run-wide inject_prepass option before stage 4 consumes
-// coordinate varints and a separate pin bitmap. These files are private to
-// one invocation, not a persistent format that can outlive that option.
-// Keep the 12-byte scratch record: a separate field would grow each encoded
-// entry by 1/3 at 16 bytes, and the slot's high bit is not spare (bucket
-// widths can use the full u32 range; `validate_slot_layout` refuses a
-// layout whose widest bucket a u32 local slot cannot cover, once per run,
-// so `write_to`'s narrowing cast cannot wrap). coord_pack's presence bit serves rank
-// stores, where absence must remain distinct from Null Island. This scratch
-// stream intentionally maps unwritten orphan slots to (0, 0) placeholders
-// and counts absence in stage 2 independently of coordinate values. The
-// command rejects missing locations unless `--ignore-missing-nodes` accepts
-// those placeholders. With injection, coord_pack also leaves no bit for the
-// pin; preserving it would need a side bitmap or a wider scratch record.
-#[derive(Clone, Copy)]
-pub(super) struct ResolvedEntry {
-    slot_pos: u64,
-    lat: i32,
-    lon: i32,
-}
-
-impl ResolvedEntry {
-    fn write_to(&self, bucket_start: u64, buf: &mut [u8; RESOLVED_ENTRY_SIZE]) {
-        // Lossless: `validate_slot_layout` refused any layout whose widest
-        // bucket holds more than 2^32 slots before stage 2 began.
-        #[allow(clippy::cast_possible_truncation)]
-        let local_slot_pos = (self.slot_pos - bucket_start) as u32;
-        buf[RE_OFF_LOCAL_SLOT_POS..][..RE_W_LOCAL_SLOT_POS]
-            .copy_from_slice(&local_slot_pos.to_le_bytes());
-        buf[RE_OFF_LAT..][..RE_W_LAT].copy_from_slice(&self.lat.to_le_bytes());
-        buf[RE_OFF_LON..][..RE_W_LON].copy_from_slice(&self.lon.to_le_bytes());
+/// Route slots using floor division, with the last bucket absorbing the
+/// remainder. This keeps the smallest bucket at least as wide as the
+/// largest way blob, so a way blob can span at most two adjacent buckets.
+#[allow(clippy::cast_possible_truncation)]
+fn slot_bucket(slot: u64, total_slots: u64, slot_bucket_count: usize) -> usize {
+    let range_size = total_slots / slot_bucket_count as u64;
+    if range_size == 0 {
+        return 0;
     }
-
-    /// Bucket index for slot-pos partitioning.
-    ///
-    /// Uses floor division for `range_size` so the last bucket *absorbs*
-    /// the remainder (and is wider than the others) instead of being
-    /// truncated. This keeps every bucket's width ≥ `range_size`, which
-    /// (together with the `slot_bucket_count = total_slots / max_blob_slots`
-    /// floor in `external_join_in`) preserves the 2-piece straddler
-    /// invariant for all input sizes. Out-of-range high slot_pos values
-    /// (that would land past the nominal last bucket because the last
-    /// is wider) get clamped to `slot_bucket_count - 1`.
-    #[allow(clippy::cast_possible_truncation)]
-    fn slot_bucket(&self, total_slots: u64, slot_bucket_count: usize) -> usize {
-        let range_size = total_slots / slot_bucket_count as u64;
-        if range_size == 0 {
-            return 0;
-        }
-        let bucket = self.slot_pos / range_size;
-        (bucket as usize).min(slot_bucket_count - 1)
-    }
+    (slot / range_size).min(slot_bucket_count as u64 - 1) as usize
 }
 
 pub(super) fn slot_bucket_bounds(
@@ -908,7 +853,7 @@ pub(super) fn slot_bucket_bounds(
 /// buckets. Empty blobs publish no straddler half, including at total_slots.
 ///
 /// The widest bucket (the last, which absorbs the remainder) must also be
-/// encodable: [`ResolvedEntry::write_to`] stores a bucket-local slot as
+/// encodable: stage 2 stores a bucket-local slot as
 /// `u32`, so a bucket of more than 2^32 slots would wrap a local slot into
 /// another way's position with no later check able to tell. With 256
 /// buckets that is about 2^40 way node refs in total, some 88 times planet.
@@ -1338,7 +1283,9 @@ pub(crate) fn external_join_in(
     crate::debug::emit_mallinfo2(&host.invocation, "s2_start_mallinfo");
     host.invocation.marker("EXTJOIN_STAGE2_START");
     let s2_faults_before = crate::debug::read_page_faults(&host.invocation);
-    let slot_buckets = SlotBuckets::create(scratch, slot_bucket_count)?;
+    let reply_format =
+        reply_frame::Format::for_layout(stage1_out_format, total_slots, slot_bucket_count);
+    let slot_buckets = SlotBuckets::create(scratch, slot_bucket_count, reply_format)?;
     // Plain, never RANDOM: each stage-2 worker preads its bucket's run of
     // node blobs in file order, which kernel readahead pipelines; RANDOM
     // tripled the summed pread time on europe (see
@@ -1417,7 +1364,12 @@ pub(crate) fn external_join_in(
     // Slot-bucket balance twin of the id-bucket counters above; min is
     // over nonempty buckets.
     {
-        let counts = || slot_bucket_manifest.buckets.iter().map(|&(_, n)| n);
+        let counts = || {
+            slot_bucket_manifest
+                .buckets
+                .iter()
+                .map(|bucket| bucket.entries)
+        };
         let max_entries: u64 = counts().max().unwrap_or(0);
         let min_entries: u64 = counts().filter(|&c| c > 0).min().unwrap_or(0);
         let nonempty = counts().filter(|&c| c > 0).count();

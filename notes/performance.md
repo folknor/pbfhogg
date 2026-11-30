@@ -741,23 +741,6 @@ measurement here.
 
 Kind: architectural direction.
 
-## PERF-025 - Sparse-ID insertion owners
-
-Reported by: indexdata, altw-sparse, tags, check.
-
-The 39 MB signed, scattered fixture on bygg against `1129fda0` spilled
-12,582,912 refs and promoted 65 chunks per injected-prepass set. Dense
-serial union occupied 98-100 ms of 256-260 ms wall. Lazy pages cut the
-two sets' capacity about 74% and raised wall 17.5-26.7%.
-[Measurements](../reference/performance/add-locations-to-ways.md#scattered-signed-ids-in-sparse-pass-0-bygg-2026-11-29-against-1129fda0).
-
-Price a bounded worker handoff for uncovered refs by signed chunk.
-One owner per chunk must reconcile first and repeated visits across
-all admitted blobs. Preserve the covered worker atomics, move disjoint
-chunks into the final two sets, and count live queue bytes and owner
-wait as well as the set footprint. Test against the scattered fixture
-before broadening admission.
-
 ## PERF-028 - Compare ALTW memory charges near the route boundary
 
 Reported by: altw-sparse.
@@ -908,9 +891,9 @@ dependencies.
 
 Risks: duplicate-node winners, missing-node accounting, geographic checks,
 (0,0) versus absent; the current path rejects malformed coordinates on
-unreferenced nodes, so skipping them changes refusals; `RankedIdSet` stores
-nonnegative IDs only; reverse-index construction cost and size, scattered
-changes still touch many blobs; Bloom summaries per blob can admit most blobs.
+unreferenced nodes, so skipping them changes refusals; reverse-index
+construction cost and size, scattered changes still touch many blobs;
+Bloom summaries per blob can admit most blobs.
 
 Kind: high conviction (requested join); larger storage redesign (reverse index).
 
@@ -918,11 +901,11 @@ The historical selective decode and ordinal prototype is in
 `notes/stashed-perf-034-apply-requested-node-join.patch` (made against
 `c0ec89ca`; it touches `apply_changes/` and `crates/lib/tests/fault_apply_changes.rs`)
 and, on bygg only, in the git stash named "PERF-034 apply-changes -l
-requested-node join, neutral on planet daily OSC". It carries a fix worth
-keeping in mind for any retry: requests sort zero, then negatives by
-magnitude, then positives, while blob index ranges are numeric, so a naive
-range intersection admits negative requests outside the blob. Preserve
-the signed-range fix in the prototype during any revival.
+requested-node join, neutral on planet daily OSC". `RankedIdSet` has
+supported the full signed ID range since `69b6eafb`. The prototype's
+request order is zero, then negatives by magnitude, then positives.
+Blob index ranges use signed numeric order. Preserve the prototype's
+signed-range fix so a range intersection admits only IDs inside the blob.
 See the [apply-changes performance record](../reference/performance/apply-changes.md).
 
 Reverse dependency first slice measured at `29ff24a1` on bygg. Germany

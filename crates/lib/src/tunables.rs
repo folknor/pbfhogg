@@ -839,7 +839,7 @@ pub(crate) const ALTW_WHOLE_BLOB_BYTES: usize = 512 * 1024 * 1024;
 /// cover with atomic insertion, up to the node blobs' claimed maximum.
 /// Each touched chunk costs 4 MiB even if a serial array chunk could hold
 /// its members. Eight IDs per byte caps the atomic bitmap at the input's
-/// size plus chunk rounding. Uncovered refs still take the serial union.
+/// size plus chunk rounding. Uncovered refs go to signed-chunk owners.
 pub(crate) const ALTW_PASS0_PREALLOC_IDS_PER_BYTE: u64 = 8;
 
 /// IDs per input byte for each of the two sparse sets with injected prepass.
@@ -849,6 +849,15 @@ pub(crate) const ALTW_PASS0_PREALLOC_IDS_PER_BYTE: u64 = 8;
 /// See the pass 0 reservation measurement in
 /// `reference/performance/add-locations-to-ways.md`.
 pub(crate) const ALTW_PASS0_PREPASS_IDS_PER_BYTE: u64 = 6;
+
+/// Maximum number of sparse pass 0 spill owners. Smaller hosts use fewer
+/// owners. Covered references stay with the classify workers.
+pub(crate) const ALTW_PASS0_SPILL_OWNERS: usize = 8;
+
+/// References per handoff batch and batches queued per spill owner. Each
+/// producer holds at most one in-progress batch per owner.
+pub(crate) const ALTW_PASS0_SPILL_BATCH_REFS: usize = 4096;
+pub(crate) const ALTW_PASS0_SPILL_QUEUE_DEPTH: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Renumber

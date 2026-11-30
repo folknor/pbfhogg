@@ -167,6 +167,11 @@ usually small.
   `*_send_ms` and `r1_scan_ms` gone, `*_window_wait_ns` and `*_reframe_ns`
   added): denmark cells before it (`6a8e9463`) do not compare with later
   ones on those counters.
+- **Sparse add-locations-to-ways `altw_pass0_union_ms` retired (2026-11-30).**
+  The counter timed the caller's serial spill union. The signed-chunk
+  owners sum their elapsed insert times under `altw_pass0_spill_owner_insert_ms`.
+  Use the `ALTW_PASS0` START/END span to compare elapsed time across the
+  change. [Matched runs](add-locations-to-ways.md#signed-chunk-owners-for-sparse-pass-0-bygg-2026-11-30-against-fa7845ed).
 - **External add-locations-to-ways per-event timers (2026-11-29).** The
   counters below retire their per-event millisecond totals. Stored rows
   under the old names sum the truncated samples. The replacements sum

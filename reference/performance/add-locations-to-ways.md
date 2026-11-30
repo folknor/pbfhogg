@@ -1,5 +1,65 @@
 # Add Locations To Ways
 
+### Signed-chunk owners for sparse pass 0 (bygg, 2026-11-30, against `fa7845ed`)
+
+Two interleaved A (`--commit HEAD`, `fa7845ed`) / B (working tree)
+pairs per dataset, with `--iterations 1 embed-locations --variant indexed
+--index-type sparse --inject-prepass yes`. Denmark uses `--snapshot
+scattered-refs`. Wall is child time and pass 0 is its START/END span.
+Times are in milliseconds. Owner insertion and waits sum elapsed time
+across the threads involved. Queue bytes are the peak aggregate capacity of
+reference vectors in the queues, excluding producer and consumer buffers
+and queue metadata. Peak anon is the maximum sampled child value in KiB.
+
+| Dataset | Cell | Run | Wall | Pass 0 | Serial union | Owner insert | Queue bytes | Queue send wait | Peak anon |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Scattered refs | A1 | `c781a1d1c5994037ad3ace38fd257a0c` | 265.4 | 122.9 | 93 | - | - | - | 604,616 |
+| Scattered refs | B1 | `2a282e358dde46fe94b688b2c66eddc8` | 185.7 | 60.7 | - | 171 | 1,179,648 | 667.7 | 578,584 |
+| Scattered refs | A2 | `28360d9adf99492680e5237734ca8b4d` | 255.7 | 115.7 | 93 | - | - | - | 617,416 |
+| Scattered refs | B2 | `fde35d2aa7ba4ecc94c18c6f7e048deb` | 196.6 | 56.9 | - | 156 | 1,212,416 | 620.2 | 605,412 |
+| Japan | A1 | `cdb47852764843be8cf4caf8510dfac7` | 5,217.7 | 1,141.9 | 0 | - | - | - | 4,055,548 |
+| Japan | B1 | `2032867a2aec49bc9eb2d2f0cc5e6f89` | 4,572.5 | 450.1 | - | 0 | 0 | 0 | 4,069,132 |
+| Japan | A2 | `d50d9bf7413740e1a9e82b62019731a4` | 4,533.0 | 442.1 | 0 | - | - | - | 4,056,116 |
+| Japan | B2 | `b2adf994a31a475389aaf09a489391a0` | 4,591.4 | 466.8 | - | 0 | 0 | 0 | 4,088,844 |
+
+Kept. The scattered fixture spills 12,582,912 out of 16,777,216 refs.
+Both pairs halve pass 0 and cut child wall by 30.0% and 23.1% (26.6%
+at the medians). Eight owners receive admitted refs in at most eight
+queued batches of up to 4,096 IDs each per owner, a 2 MiB payload cap.
+Only the owner of a signed chunk counts repeated refs in that chunk.
+After the owners settle, the final sets take the disjoint chunk
+allocations whole. Both sets still have 65 dense chunks each, or 260 MiB
+of bitmap capacity per set before directories. Both B cells match A's
+83,200 shared IDs and 57,209,043 output bytes. The owner insertion
+timers together exceed the serial time, but overlap one another and
+the decode. Full queues cost about 11 producer threads' worth of wait
+averaged over pass 0. With two samples per B cell and three per A cell,
+the anon peaks give only a coarse comparison.
+
+Japan kept all 322,807,555 refs on the atomic path. Its first baseline
+read about 1.42 GiB during the 699 ms schedule walk. The other walks took
+21-22 ms, so use the warm pair for the control. In that pair pass 0 took
+25 ms longer and wall was 1.3% longer, within whole-command noise. Both
+arms wrote 2,650,286,154 bytes and found 19,408,570 shared IDs.
+
+`brokkr check` passed tier 1 across seven sweeps (18,511 tests passed).
+The targeted owner test passed with cross-producer repeats at both signed
+extremes and numeric ranks spanning negative IDs, zero and positive IDs.
+The sparse verifier passed against osmium on primary Denmark
+(`1796010505-335-3cb3a0ef10ae4388`) and `scattered-refs`
+(`1796010512-211-72c71baa3ca63291`). Both passed inline coordinate
+agreement at 1e-7 degrees with injection off.
+
+Separate `brokkr run pbfhogg` pairs with `--index-type sparse
+--inject-prepass` matched `fa7845ed` byte for byte and reported zero
+missing locations on all three inputs.
+
+| Input | Output bytes | SHA-256 |
+|---|---:|---|
+| Denmark `scattered-refs` | 57,209,043 | `76f957e5e3ceeb8e1fb717de652822be660e90737fcd7640c9dc1eafe972777c` |
+| Primary Denmark | 531,544,046 | `587f92e1e2ec25ba6fd08cb1c8ac5265ae59c671379fa8e3352c14f81bb5351d` |
+| Japan | 2,650,286,154 | `ad410b228c3f880427f7e7621f426b9d10cef79cf71cca2019269d6e332c09de` |
+
 ### Compact external reply frames (bygg, 2026-11-30, against `1070c8d8`)
 
 Indexed Germany, `embed-locations --dataset germany --variant indexed
@@ -221,13 +281,11 @@ in both arms. The short runs provided only three or four RSS samples.
 Both pairs show the regression in pass 0 even though the rest of the
 pipeline varied.
 
-Keep dense promotion for the serial spill union. The tested paged
+Dense promotion stayed in the serial spill union. The tested paged
 path saved about 74% of set capacity and increased whole-command wall
 17.5% and 26.7%. The serial union on A is 38-39% of total wall on this
-fixture. A future ownership trial can route uncovered refs by signed
-chunk, leave covered writes with their current atomic workers, and
-account for queue bytes along with both sets. Measure the handoff and
-both insertion rates before changing any dense default.
+fixture. The later [signed-chunk owner trial](#signed-chunk-owners-for-sparse-pass-0-bygg-2026-11-30-against-fa7845ed)
+kept dense promotion and parallelized the spill union.
 
 The fixture passed full signed ID, reference, and indexdata checks.
 `brokkr check` passed on the paged trial, including signed membership

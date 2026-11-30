@@ -5,6 +5,7 @@ pub mod external;
 mod passthrough;
 mod reframe;
 mod sparse;
+mod spill;
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -1386,7 +1387,7 @@ fn reserve_pass0_sets(
 
 /// Insert one admitted blob's (closed-ring-trimmed) refs into the reserved
 /// sets, returning the refs the reservation does not cover, in order, for
-/// the serial union. With no reservation every ref spills, so the buffer
+/// the spill owners. With no reservation every ref spills, so the buffer
 /// itself is handed over rather than a copy held beside it.
 fn insert_admitted_refs(
     refs: &mut Vec<i64>,
@@ -1430,8 +1431,8 @@ fn insert_admitted_refs(
 /// (no StringTable parse, no `(u32, u32)` group_ranges allocation) - and,
 /// once the blob is admitted, inserts its refs into the shared sets
 /// word-batched and atomically, as far as the claim-sized reservation
-/// covers them. Uncovered refs come back per blob and the main thread
-/// unions them serially. Store size and peak memory depend on the input; see
+/// covers them. Uncovered refs go to exclusive signed-chunk owners.
+/// Store size and peak memory depend on the input; see
 /// `reference/performance/add-locations-to-ways.md` for measurements.
 ///
 /// `direct_io` is intentionally dropped on this path: the blob bodies are
@@ -1451,7 +1452,7 @@ fn collect_way_referenced_node_ids(
     )?;
     // The node blobs' claimed highest ID sizes the sets the workers write
     // atomically; an unindexed file (or one without node blobs) has no
-    // claim, reserves nothing, and every ref takes the serial union below.
+    // claim, reserves nothing, and sends every ref to the spill owners.
     let (schedule, node_claim) = match schedules {
         crate::scan::classify::KindSchedules::Indexed { nodes, ways, .. } => {
             (ways, (!nodes.is_empty()).then_some(max_ids[0]))
@@ -1466,7 +1467,7 @@ fn collect_way_referenced_node_ids(
     // allocates a second IdSet over the same node-ID range; its populated
     // chunks can approach referenced's footprint, roughly doubling pass-0
     // set memory in the worst case. The default path allocates no second set
-    // and keeps its cheaper set-only union loop below. Retain this explicit
+    // and uses a cheaper set-only spill loop. Retain this explicit
     // opt-in cost rather than replacing measured default-path membership
     // with a multi-state encoding or a per-worker duplicate set.
     let mut shared = inject_prepass.then(IdSet::new);
@@ -1474,113 +1475,63 @@ fn collect_way_referenced_node_ids(
     if let Some(claim) = node_claim {
         reserve_pass0_sets(&shared_file, claim, &mut referenced, shared.as_mut())?;
     }
-    // Refs the reservation does not cover (negative, above the bound, or
-    // every ref of an unindexed file) are unioned serially into these, by
-    // the loop the parallel path replaced; coverage depends only on the ID,
-    // so each ID's occurrences all land on one side and the two halves
-    // merge disjointly after the scan.
-    let mut spill_referenced = IdSet::new();
-    let mut spill_shared = inject_prepass.then(IdSet::new);
-    // Union-side attribution: `altw_pass0_union_ms` is the serial union of
-    // spilled refs on the calling thread, `altw_pass0_worker_insert_ms`
-    // the worker-side pass over each admitted blob's refs - atomic inserts
-    // plus routing uncovered refs to the spill - summed over workers (it
-    // can exceed the phase wall).
-    let mut union_ns: u64 = 0;
-    let mut union_refs_total: u64 = 0;
-    let mut spilled_refs_total: u64 = 0;
+    let mut refs_total = 0;
+    let mut spilled_refs_total = 0;
     let worker_insert_ns = std::sync::atomic::AtomicU64::new(0);
     let (referenced_ref, shared_ref) = (&referenced, shared.as_ref());
-    crate::scan::classify::parallel_scan_blobs_raw(
-        &shared_file,
-        &schedule,
-        None,
-        || {
-            (
-                Vec::<i64>::new(),
-                Vec::<(usize, usize)>::new(),
-                Vec::<i64>::new(),
-            )
-        },
-        |_position, decompressed, (refs_buf, group_starts, blob_refs), gate| {
-            blob_refs.clear();
-            let kinds = crate::scan::way::scan_way_refs(
-                decompressed,
-                refs_buf,
-                group_starts,
-                |_way_id, refs| {
-                    let refs = if refs.len() >= 4 && refs.first() == refs.last() {
-                        &refs[..refs.len() - 1]
-                    } else {
-                        refs
-                    };
-                    // Every ref, either sign: the set is signed, and the
-                    // store ranks negatives like any other ID.
-                    blob_refs.extend_from_slice(refs);
-                },
-            )?;
-            // The walker reads only ways, so nodes or relations under a way
-            // claim would be copied through the reframe unindexed and
-            // unscanned. The way claim's range and count are checked where
-            // the reframe counts them (`passthrough::decode_one`).
-            let admitted = gate.admit(kinds)?;
-            // Shared writes only after admission: the refs were buffered
-            // above so that a blob whose kinds contradict its claim writes
-            // nothing.
-            let blob_ref_count = blob_refs.len() as u64;
-            let t_insert = crate::counters::Stopwatch::start();
-            let spill = insert_admitted_refs(blob_refs, reserved, referenced_ref, shared_ref);
-            worker_insert_ns.fetch_add(t_insert.elapsed_ns(), std::sync::atomic::Ordering::Relaxed);
-            Ok((admitted, (blob_ref_count, spill)))
-        },
-        |_seq, (blob_ref_count, refs_vec)| {
-            let t_union = crate::counters::Stopwatch::start();
-            union_refs_total += blob_ref_count;
-            spilled_refs_total += refs_vec.len() as u64;
-            // Keep dense promotion in this serial union. On the
-            // scattered signed fixture, promoting to lazy 64 KiB pages
-            // saved 74% of set capacity and raised union time from
-            // 98-100 ms to 159-167 ms over 12.58 million spilled refs.
-            // See reference/performance/add-locations-to-ways.md,
-            // "Scattered signed IDs in sparse pass 0".
-            // Split on `shared` rather than branching per ref: the plain
-            // path must not pay the shared-detection `get`, which only
-            // exists to feed prepass injection. Branching inside the loop
-            // was measured at ~2.3 ns/ref on every ref regardless of the
-            // flag (union 6.6 ns/ref vs 4.3), since `get` is a real probe of
-            // a large set and the branch predictor cannot elide it.
-            match &mut spill_shared {
-                Some(spill_shared) => {
-                    for &node_id in &refs_vec {
-                        if spill_referenced.get(node_id) {
-                            spill_shared.insert(node_id);
+    let spills = spill::Owners::collect(inject_prepass, host, |owners| {
+        crate::scan::classify::parallel_scan_blobs_raw(
+            &shared_file,
+            &schedule,
+            None,
+            || (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            |_position, decompressed, (refs_buf, group_starts, blob_refs, batches), gate| {
+                blob_refs.clear();
+                let kinds = crate::scan::way::scan_way_refs(
+                    decompressed,
+                    refs_buf,
+                    group_starts,
+                    |_way_id, refs| {
+                        let refs = if refs.len() >= 4 && refs.first() == refs.last() {
+                            &refs[..refs.len() - 1]
                         } else {
-                            spill_referenced.insert(node_id);
-                        }
-                    }
-                }
-                None => {
-                    for &node_id in &refs_vec {
-                        spill_referenced.insert(node_id);
-                    }
-                }
-            }
-            union_ns += t_union.elapsed_ns();
-        },
-        host,
-    )?;
-    referenced.merge(spill_referenced);
-    if let (Some(shared), Some(spill_shared)) = (&mut shared, spill_shared) {
-        shared.merge(spill_shared);
+                            refs
+                        };
+                        blob_refs.extend_from_slice(refs);
+                    },
+                )?;
+                // The way claim's range and count are checked where the
+                // reframe counts them (`passthrough::decode_one`). A kind
+                // contradiction must be refused before any shared writes.
+                let admitted = gate.admit(kinds)?;
+                let blob_ref_count = blob_refs.len() as u64;
+                let insert = crate::counters::Stopwatch::start();
+                let spill = insert_admitted_refs(blob_refs, reserved, referenced_ref, shared_ref);
+                worker_insert_ns
+                    .fetch_add(insert.elapsed_ns(), std::sync::atomic::Ordering::Relaxed);
+                owners.route(&spill, batches)?;
+                Ok((admitted, (blob_ref_count, spill.len() as u64)))
+            },
+            |_seq, (blob_ref_count, spilled_refs)| {
+                refs_total += blob_ref_count;
+                spilled_refs_total += spilled_refs;
+            },
+            host,
+        )
+    })?;
+    // Coverage and owner routing are both determined by the chunk. Sets
+    // are disjoint, so merge moves populated chunk buffers whole.
+    for (spill_referenced, spill_shared) in spills {
+        referenced.merge(spill_referenced);
+        if let (Some(shared), Some(spill_shared)) = (&mut shared, spill_shared) {
+            shared.merge(spill_shared);
+        }
     }
-    host.invocation
-        .counter("altw_pass0_union_ms", union_ns / 1_000_000);
     host.invocation.counter(
         "altw_pass0_worker_insert_ms",
         worker_insert_ns.into_inner() / 1_000_000,
     );
-    host.invocation
-        .counter("altw_pass0_refs_total", union_refs_total);
+    host.invocation.counter("altw_pass0_refs_total", refs_total);
     host.invocation
         .counter("altw_pass0_spilled_refs", spilled_refs_total);
     if let Some(shared_set) = &shared {

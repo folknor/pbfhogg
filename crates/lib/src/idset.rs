@@ -1502,6 +1502,12 @@ impl IdSet {
         }
     }
 
+    /// A signed key for the bitmap chunk holding `id`. The arithmetic shift
+    /// gives negative-family chunks distinct keys from non-negative ones.
+    pub(crate) const fn signed_chunk(id: i64) -> i64 {
+        id >> ID_SHIFT
+    }
+
     /// Use lazy bitmap pages for renumber's non-negative atomic reservation.
     pub(crate) const fn new_paged_atomic() -> Self {
         let mut set = Self::new();

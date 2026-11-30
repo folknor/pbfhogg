@@ -387,7 +387,10 @@ pub(super) struct SlotBucket {
 /// planet pairs. An independent encoder would need its own admission and
 /// evidence that work on nodes bounds stage 4. Europe and planet each
 /// used 256 scans for 256 populated request buckets, with no excess read
-/// bytes. Keep one scan per populated bucket. See
+/// bytes. Keep one scan per populated bucket. Starting before stage 1
+/// ends gains nothing per whole bucket: on Germany every bucket took
+/// requests from the last 0.3% of way blobs. A bounded table prebuild or
+/// partial join of committed extents was left unpriced. See
 /// reference/performance/add-locations-to-ways.md.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage2_node_join(

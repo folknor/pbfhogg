@@ -72,3 +72,45 @@ silently. Add a cell with a regression in input 1 and a malformed element in
 input 2, expecting the input error.
 
 Kind: coverage gap.
+
+## VER-168 - No test pins degrade's truncation-over-missing-indexdata precedence
+
+Reported by: the spar accounting of the io_uring range-read item, from a
+scout lateral (2026-11-30); read from source, tests and the stashed patch.
+
+`degrade_passthrough` (`crates/lib/src/commands/degrade/mod.rs`) refuses a
+blob whose header lacks indexdata only after `next_raw` has read the whole
+frame, so a truncated body is reported ahead of the missing indexdata.
+That order holds structurally and nothing tests it. The regression that
+pinned it, `degrade_reports_truncated_payload_before_missing_index_to_corrupt`,
+exists only in `notes/stashed-perf-003-degrade-read-into-frame.patch`,
+although the trial's record in `reference/performance/repack-degrade.md`
+mentions a CLI regression for exactly this case passing.
+`crates/cli/tests/cli_truncation_sweep.rs` does not cover degrade. Any
+rework of the passthrough walk (a header-first read, a header-plus-range
+sink) could invert the precedence silently. Land the CLI cell: a data
+frame truncated mid-body whose header also lacks indexdata, expecting
+"frame truncated: its BlobHeader declares" and no output.
+
+Kind: coverage gap.
+
+## VER-169 - No test drives the oversize cut on ALTW's decode-all fallback
+
+Reported by: the spar accounting of the worker-framing item, from a scout
+lateral (2026-11-30); read from source and tests.
+
+`docs/cli/commands.md` promises that add-locations-to-ways cuts a way blob
+grown past the payload limit "under every index strategy and the `--force`
+fallback alike". The decode-all fallback (`write_output_decode_all` in
+`crates/lib/src/commands/altw/mod.rs`) runs `fit_output` inside the read
+pipeline's fused transform, a different site from sparse and external.
+`a_way_blob_grown_past_the_limit_is_cut_with_its_member_bits`
+(`crates/cli/tests/cli_inject_prepass.rs`) covers the indexed backends;
+no test by name runs the fallback on an input without indexdata whose
+blob grows past the limit, and `crates/lib/tests/oversize_location.rs`
+covers tags-filter only. The only decode-all test,
+`sparse_decode_all_reads_only_the_pinned_input`, pins transport. Add a cell
+with `--force` on an unindexed fixture whose located way blob must be cut,
+checking the cut output and a single uncuttable way's refusal.
+
+Kind: coverage gap.

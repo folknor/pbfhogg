@@ -546,42 +546,6 @@ coordinate files are off the critical path: router readiness park was zero.
 
 The Germany trial against `68ebf4d8` on bygg wrote about 3.371 GB requests, 7.007 GB replies and 1.976 GB coordinate payloads. Commit `e07f1b30` then removed 1.647 GB of reply traffic in each direction. The precheck still charges the full fallback after requests are on disk.
 
-## PERF-032 - External ALTW producer-private scratch extents
-
-Reported by: altw-external, pipeline.
-
-First slice kept after the writeback and memory follow-up. Pass A puts
-its extent buffers in one anonymous mapping per producer and releases
-it at handoff. Stage 2 removes the request files when its workers exit,
-before checked slot-bucket writeback. Both join paths read committed
-extents in producer and drain order and validate the logical counts.
-
-On indexed Germany on bygg against `96932b56`, the revised slice
-retained all 30 workers with 30 request files in place of 7,680.
-Configured Pass A buffer capacity halved to 960 MiB. Both capped
-pairs were warm, and wall fell 3.8% and 5.0%. Whole-run peak anon
-rose 2.1% and fell 0.1% in those pairs. The default pairs had
-warmer candidate inputs and lower candidate peak anon.
-[Diagnostics, measurements and verification](../reference/performance/add-locations-to-ways.md#external-request-extent-memory-and-writeback-follow-up-bygg-2026-11-29-against-96932b56).
-
-Remaining: price the per-output-group handoff. The stage barrier still
-holds until all producers have finished. Measure how many committed
-extents could be retired by early groups and how many would be reread
-when a group depends on nearly every ID partition. A trial needs a
-bounded directory and admission, checked write completion before range
-publication, and cache eviction after each range's last consumer.
-Keep the measured slot-manifest and ordered-output contracts. See the
-[technical implementation specification](../reference/technical-implementation-spec.md)
-for the plan contract.
-
-Commit `02734efa` reduced request traffic after the private-extent trial. Use current framed request bytes to price overlap.
-
-Maintainer recommendation (2026-11-30): census only. Count per-output-group
-key-partition dependencies and last-use extents on Germany, and design
-early publication only if groups prove separable. The goal is wall time
-through stage 1 and 2 overlap, with peak scratch secondary. Dense
-dependencies close the item with the census as its ruling.
-
 ## PERF-033 - Independently admitted external ALTW node encoding
 
 Reported by: altw-external.

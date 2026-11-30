@@ -532,3 +532,20 @@ each under its input action, and CORRECTNESS.md says the same (only
 `merge-changes --simplify` regroups). Since the streamed tags-filter landed,
 output is not grouped. Reword the row to "input order" after confirming the
 verifier's check claims no grouping.
+
+## DOC-084 - write_raw_copy's doc says every range copy is a kernel copy
+
+Reported by: the spar accounting of the io_uring range-read item, from a
+scout lateral (2026-11-30); re-read at HEAD by the filer.
+
+`PbfWriter::write_raw_copy` (`crates/lib/src/write/writer.rs`) opens with
+"Write a passthrough blob via kernel-space copy (`copy_file_range`)" and
+"Instead of copying blob bytes through userspace, this tells the kernel to
+copy directly between file descriptors". The same doc goes on to say that
+the io_uring sink reads range data asynchronously on its ring into its
+registered buffers, and a direct input or a kernel refusal also copies in
+userspace. Only the buffered and parallel sinks on a non-direct input
+reach `copy_file_range`. This is the same misdescription as the
+`supports_copy_range` doc in `write/options.rs`, at a third site. Reword
+the opening so it says the range is executed by the backend, naming
+`copy_file_range` as the buffered and parallel route only.

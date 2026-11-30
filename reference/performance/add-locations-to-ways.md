@@ -1,5 +1,52 @@
 # Add Locations To Ways
 
+### External id-bucket completion census, closed (bygg, 2026-11-30, `140fc785` plus a diagnostic)
+
+The question was whether external stage 2 could join an id bucket
+before Pass A finishes, overlapping stages 1 and 2. A throwaway
+diagnostic recorded each bucket's last referencing way-blob ordinal,
+and how many distinct buckets each way blob's refs reach. It ran on
+indexed Germany, run `ac447ccb`, stopped at `EXTJOIN_S1_PASS_A_END`.
+
+| Way-schedule prefix | Buckets with no later reference | Records in them |
+|---|---:|---:|
+| 10 to 99 % | 0 | 0 |
+| 99.9 % | 1 | 19,483 |
+| 100 % | 256 | 583,910,626 |
+
+The earliest bucket's last reference is at 99.7 % of the schedule. Per
+way blob, the refs reach 164 buckets at minimum, 252 at the median
+and 256 at most. Any two groups of whole way blobs share at least 72
+buckets.
+
+Verdict: closed under the maintainer's rule that dense dependencies
+end the item. Publishing whole buckets early buys nothing in the
+current way order. The same density defeats a stage 2 to 3/4 reading,
+where an output group is a run of way blobs: every way blob depends on
+most partitions.
+
+What the census does not settle:
+
+- **Bounded table prebuild during Pass A.** `e07cac34` spent 11.7
+  worker-s of node-side table build across 256 partitions, about 46
+  worker-ms each. Six resident tables (the stage 2 worker cap) cover
+  about 2.3 % of that work. The ideal is about 46 ms of wall, under
+  0.4 % of the run. In practice it competes with a saturated Pass A for
+  cores.
+- **Partial joins of committed extents.** Six fixed tables could also
+  join committed request prefixes, which is about 146 ms of ideal wall
+  for one batch. Rotating tables with per-producer cursors cover more
+  partitions, but they rebuild or spill the node side for each tail,
+  and nearly every partition has a tail. Neither was priced.
+- **Retiring extents at last use.** Extents and bytes that could be
+  retired by last use were not counted. That would bear on peak
+  scratch, the secondary goal.
+- **Request partitions keyed by way range.** These would close early
+  by construction, but each would revisit most of the node input.
+
+Planet's Pass A ran 25 to 44 s, against 0.67 s on Germany, so any
+bounded partial join has more room there.
+
 ### Uncompressed blocks carried as body segments (bygg, 2026-11-30, against `84e0160a`)
 
 Uncompressed Germany output with `--direct-io` (default index type) ran
@@ -956,7 +1003,8 @@ from `--stat anon`.
 costing 1.068 and 1.074 summed worker-ms. First opens created 7,628 and
 7,627 files and spent 4.863 and 3.968 summed worker-seconds. File creation
 is the larger cost here, and stage 2 also visited about ten times as many
-shards. Keep the cache for descriptor-constrained process probes. The
+shards. The cache was kept, then superseded by producer-private request
+extents (one file per producer, no reopens), recorded above. The
 12.2% and 12.0% whole-command wins came from pass A despite the larger
 shard fleet. Peak anonymous RSS rose by 73-102 MiB. The shard buffer
 capacity bound rises from 192 MiB to 1,920 MiB when going from 3 to 30
@@ -2101,7 +2149,8 @@ stage 1 stays uncapped on the CPU side.
 This does not show that 30 workers are free when the drive is slow, only
 that capping did not pay. The later [private descriptor cache trial](#external-stage-1-private-descriptor-cache-bygg-2026-11-29-against-9d24d963)
 decoupled open descriptors from worker count under a process limit.
-Decoupling file count and buffer RAM is still open.
+Producer-private request extents later decoupled file count and buffer
+RAM from the bucket count.
 
 ### Eager passthrough under `--keep-untagged-nodes` (bygg, 2026-11-09, at `b58e8ef3`)
 

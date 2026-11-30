@@ -358,7 +358,11 @@ struct PassAOutput {
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 // A cap of eight shared appenders on bygg at 49a03ebb lost about a
 // quarter of fast-drive Pass A. Keep producer-private request extents
-// and judge writeback at the checked handoff to the join.
+// and judge writeback at the checked handoff to the join. Publishing
+// finished id buckets before the pool ends was censused on Germany at
+// 140fc785: no bucket saw its last request before 99.7% of the way
+// schedule, and a way blob reached a median 252 of 256 buckets, so the
+// directory is handed off whole.
 fn stage1_pass_a(
     input: &crate::read::input::PinnedInput,
     schedule: &[WayBlobTask],

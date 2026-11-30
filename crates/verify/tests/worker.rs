@@ -249,31 +249,6 @@ fn driver(role: &str, dir: &Path) {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    if role == "peer-snapshot" {
-        let launcher = dir.join("fixture.peer");
-        std::fs::copy(&exe, &launcher).unwrap();
-        let plan = dir.join("fixture.peer.brokkr-plan");
-        std::fs::write(&plan, b"original plan").unwrap();
-        let run = run::Run::create(dir, &launcher, true).unwrap();
-        std::fs::write(&plan, b"changed plan").unwrap();
-        std::fs::write(&launcher, b"rebuilt launcher").unwrap();
-        let result = lifecycle.run(&process::Launch {
-            program: &run.pbfhogg,
-            args: vec!["peer-plan".into()],
-            env: vec![],
-            cwd: dir,
-            sink: &dir.join("stdout"),
-        });
-        let ended = result.unwrap();
-        assert!(
-            ended.status.success(),
-            "{}: {}",
-            ended.status,
-            String::from_utf8_lossy(&ended.stderr)
-        );
-        no_children();
-        return;
-    }
     if let Some(check) = role.strip_prefix("summaries=") {
         summary_fixture::driver(lifecycle, &exe, dir, check);
         no_children();
@@ -293,9 +268,10 @@ fn driver(role: &str, dir: &Path) {
         change_fixture::driver(lifecycle, &exe, dir);
         return;
     }
-    // The check fixtures: each owns its scratch root and ends childless.
+    // Each fixture owns its scratch root and ends childless.
     type Fixture = fn(process::Lifecycle, &Path, &Path);
-    let fixtures: [(&str, Fixture); 9] = [
+    let fixtures: [(&str, Fixture); 10] = [
+        ("peer-snapshot", peer_snapshot_driver),
         ("getparents", getparents_fixture::driver),
         ("inspect-tags", inspect_tags_fixture::driver),
         ("encoding", encoding_fixture::driver),
@@ -365,6 +341,30 @@ fn driver(role: &str, dir: &Path) {
         _ => panic!("unknown driver role"),
     }
     no_children();
+}
+
+fn peer_snapshot_driver(mut lifecycle: process::Lifecycle, exe: &Path, dir: &Path) {
+    let launcher = dir.join("fixture.peer");
+    std::fs::copy(exe, &launcher).unwrap();
+    let plan = dir.join("fixture.peer.brokkr-plan");
+    std::fs::write(&plan, b"original plan").unwrap();
+    let run = run::Run::create(dir, &launcher, true).unwrap();
+    std::fs::write(&plan, b"changed plan").unwrap();
+    std::fs::write(&launcher, b"rebuilt launcher").unwrap();
+    let result = lifecycle.run(&process::Launch {
+        program: &run.pbfhogg,
+        args: vec!["peer-plan".into()],
+        env: vec![],
+        cwd: dir,
+        sink: &dir.join("stdout"),
+    });
+    let ended = result.unwrap();
+    assert!(
+        ended.status.success(),
+        "{}: {}",
+        ended.status,
+        String::from_utf8_lossy(&ended.stderr)
+    );
 }
 
 fn stream_driver(life: &mut process::Lifecycle, exe: &Path, dir: &Path, role: &str) {

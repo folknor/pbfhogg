@@ -1,11 +1,13 @@
-//! Parallel blob classification: pread-from-workers schedule + decode loop.
+//! Parallel blob classification over completed schedules or streamed discovery.
 //!
-//! Schedules a list of blob offsets across worker threads. Each worker
-//! `pread`s a compressed blob, decompresses, and runs a caller-supplied
-//! closure on the decoded `PrimitiveBlock`. The consumer thread merges
-//! per-blob results.
+//! Workers read blob payloads with positional I/O, decompress them as needed,
+//! and call a caller-supplied closure. The consumer merges per-blob results
+//! or worker accumulators.
 //!
-//! Four modes:
+//! # Completed schedules
+//!
+//! Build the schedules before dispatching workers with
+//! [`build_classify_schedule`] or [`build_classify_schedules_split`].
 //!
 //! - [`parallel_classify_phase_abortable`]: per-blob result `R` is sent to the
 //!   consumer for each blob (worker holds only persistent scratch state
@@ -31,8 +33,15 @@
 //!   needs a small wire-format subset (a couple of fields per element)
 //!   and parsing the full block is wasted work.
 //!
-//! Schedule construction lives in [`build_classify_schedule`] and
-//! [`build_classify_schedules_split`].
+//! # Streamed discovery
+//!
+//! The header walk feeds workers descriptors as it discovers blobs.
+//! [`stream_project_phase_ordered`] merges projections in file order,
+//! [`stream_project_phase_unordered`] merges them in completion order, and
+//! [`stream_project_accumulate`] folds projections into per-worker state.
+//! [`stream_node_phase`] feeds node descriptors to the first phase of an
+//! indexed kind-phased pass and keeps way and relation descriptors for
+//! later phases.
 
 use crate::error::{Error, Result};
 use crate::read::header_walker::HeaderWalker;
@@ -2100,9 +2109,6 @@ impl Drop for StopOnUnwind<'_> {
 
 /// Per-worker accumulation classify: workers accumulate into `S` across
 /// all blobs, send `S` once at completion.
-///
-/// # When to use
-///
 #[cfg(test)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn parallel_classify_accumulate<S: Send>(
@@ -2128,7 +2134,7 @@ pub(crate) fn parallel_classify_accumulate<S: Send>(
 /// Project each decompressed blob with its enforced kind claim. Fold each
 /// successful projection into its worker's accumulator.
 ///
-////// The per-worker `S` is held for the duration of the whole scan and only
+/// The per-worker `S` is held for the duration of the whole scan and only
 /// merged at the end. The safe usage envelope is determined by the upper
 /// bound on per-worker `S` memory at the largest scale you support,
 /// multiplied by the number of decode threads.

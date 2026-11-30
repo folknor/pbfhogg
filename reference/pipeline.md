@@ -230,7 +230,8 @@ Special: raw passthrough for unmodified blobs via `write_raw()` / `write_raw_chu
 
 64 × 256 KB page-aligned registered buffers. Accumulates data, submits `WriteFixed` SQEs when a buffer fills, reaps CQEs to recycle buffers. Supports `CopyRange` for passthrough blobs: a range's output bytes are reserved in order and read asynchronously on the same ring (up to `URING_RANGE_READS` reads in flight across consecutive ranges; a direct input through aligned staging buffers from the same pool), and a buffer is written once full and every read into it has landed, at the file offset it was opened with. While reads are in flight the delivery loop polls (`URING_IDLE_POLL`) instead of sleeping on the inbox. The mechanism, its failure precedence and its teardown rule are documented at "Range reads" in that file.
 
-Used by `sort`, `cat --dedupe`, `apply-changes`.
+See the [I/O capability matrix](../docs/cli/commands.md#io-capability-matrix)
+for the command paths that support `--io-uring`.
 
 ### Block Builder
 
@@ -284,10 +285,10 @@ by element kind and re-encoded.
 
 ### cat --clean
 
-One pass per input. With every kind selected, the header walk feeds the
-ordered pread pool as it discovers blobs. A kind filter still builds a
-complete schedule and uses indexdata to skip unselected blobs. Both routes
-accept partial indexdata and decode every scheduled blob once. Workers keep
+One pass per input. The header walk feeds the ordered pread pool as it
+discovers blobs, with or without `--type`. The walk uses indexdata to skip
+blobs whose claimed kind is unselected. Both routes accept partial
+indexdata and decode every scheduled blob once. Workers keep
 selected elements by their actual kind, clean and re-encode them through
 `BlockBuilder`, and frame the output. The ordered merge writes in file order
 with a 64-result admission window. `CAT_FILTERED_*` covers the ordered pass,
@@ -1210,7 +1211,7 @@ Upstream PBFs (Geofabrik/AWS) are zlib-compressed; the reader also decodes
 zstd and uncompressed blobs. Every compressed read decompresses.
 
 **3-stage pipeline** - `crates/lib/src/read/pipeline.rs`
-1. **I/O thread**: reads raw compressed blobs (~32KB each) sequentially, sends via channel (READ_AHEAD=16 slots)
+1. **I/O thread**: reads raw blobs sequentially, sends via channel (READ_AHEAD=16 slots)
 2. **Rayon decode pool**: parallel decompress + parse. A dedicated per-read rayon pool, not the host's `Executor`. Thread count = `host::sized_workers` over the reader's resources, reserving threads for the I/O reader and the consumer. The reader's resources are, in order: those set by `ElementReader::resources`, the host's for a reader opened with a host, else the machine probe. An explicit `ElementReader::decode_threads` count overrides all three here and in `par_map_reduce`, and then no resources are consulted. The setter is lazy and touches nothing but worker sizing. Built as a `joined_pool::JoinedPool` on the dispatcher thread, which joins every worker (thread-local destructors included, so the per-thread decompressor and scratch below are freed) before the read returns
    - `Blob::decompress_pooled` - zlib through a thread-local `flate2::Decompress` reset per blob, zstd one-shot on a thread-local decompression context
    - `DecompressPool` - returns `Vec<u8>` to pool on drop instead of freeing

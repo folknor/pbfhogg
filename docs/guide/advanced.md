@@ -61,11 +61,12 @@ also covers sequential and pipelined element iteration. Public readers opened
 without a host keep pages unless eviction is explicitly enabled. Advice is
 best effort, not a guarantee that pages leave memory.
 
-The other input walkers deliberately retain cached pages under either policy:
+The other input walkers deliberately retain cached pages when they read
+through the page cache, under either policy:
 
 | Walker | Users and reason to retain pages |
 |--------|---------------------------------|
-| Raw sequential `Frames<FileReader>` walks, including `map_frames_ordered` | `cat` passthrough and type filtering, cat reindex, degrade, `check --index`, and getid's sequential raw-frame path. Keep buffered readahead and avoid adding eviction calls to these copy/scan paths without evidence that the trade pays. |
+| Raw sequential `Frames<FileReader>` walks, including `map_frames_ordered` | `cat` passthrough and type filtering, cat reindex, degrade, `check --index`, and getid's sequential raw-frame path. Buffered walks keep the kernel's read-ahead. With `--direct-io`, `check --index` and plain `cat` passthrough on regular files use leased direct extents with read-ahead. See the [I/O capability matrix](../cli/commands.md#io-capability-matrix) for the other direct paths. |
 | Input-front probes | Header and indexdata probes read bytes the following pass can reuse. Evicting after a probe would discard that reuse. |
 | `HeaderWalker`, including its inline `pread_data` reads | Header/schedule scans for getid, getparents, inspect, checks, extract, tags-filter, sort/merge, apply-changes, renumber, add-locations-to-ways and geocode index building. Headers and selected bodies may be reused by later passes; a schedule producer advancing past a blob does not mean its consumers have read it. |
 | Positional body/frame reads through `InputFile`, shared file descriptors and `ReadBuf`, including classify pools and range-copy/splice routes | Scheduled consumers in the commands above, including cat's cleaning path, can read out of order, overlap, or revisit input in later passes. They have no single consumed prefix that is safe to evict on behalf of all consumers. |

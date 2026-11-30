@@ -300,7 +300,7 @@ writer.flush()?;
 
 ### to_path_uring - io_uring writes
 
-Uses io_uring `WriteFixed` with pre-registered page-aligned buffers. 20% faster than buffered writes above ~4 GB input size. Requires the `linux-io-uring` feature and Linux 5.1+ with sufficient `RLIMIT_MEMLOCK`.
+Uses io_uring `WriteFixed` with pre-registered page-aligned buffers. Requires the `linux-io-uring` feature and Linux 5.1+ with sufficient `RLIMIT_MEMLOCK`.
 
 ```rust
 use pbfhogg::write::writer::{PbfWriter, Compression};

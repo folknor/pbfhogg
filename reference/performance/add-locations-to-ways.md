@@ -1,5 +1,13 @@
 # Add Locations To Ways
 
+### Uncompressed blocks carried as body segments (bygg, 2026-11-30, against `84e0160a`)
+
+Uncompressed Germany output with `--direct-io` (default index type) ran
+3,908 and 3,855 ms against the base's 4,167 and 4,354 ms, interleaved.
+The writer's framing jobs no longer copy each block into a contiguous
+frame (framing 2,235 ms to 28 ms summed). Cells and attribution are in
+the [write-pipeline record](write-pipeline.md#uncompressed-bodies-carried-to-the-backend-bygg-2026-11-30-against-84e0160a).
+
 ### Signed-chunk owners for sparse pass 0 (bygg, 2026-11-30, against `fa7845ed`)
 
 Two interleaved A (`--commit HEAD`, `fa7845ed`) / B (working tree)

@@ -1519,8 +1519,8 @@ enum Command {
         #[command(flatten)]
         io: DirectIoArg,
         /// Use io_uring for output I/O (requires linux-io-uring feature).
-        /// Only with --dedupe: plain cat has no io_uring writer
-        #[arg(long, value_parser = io_uring_switch(), requires = "dedupe")]
+        /// Supported by plain passthrough and --dedupe.
+        #[arg(long, value_parser = io_uring_switch(), conflicts_with_all = ["clean", "type_filter", "repair", "reindex"])]
         io_uring: bool,
         /// Proceed on input without blob-level indexdata, which --type and
         /// --dedupe would otherwise refuse, through the slower fallback path.

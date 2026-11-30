@@ -81,7 +81,7 @@ impl FileWriter {
     /// Write a group at the buffered file's current cursor. The flush
     /// preserves the order with pending singles and cursor-based splices.
     /// Direct I/O keeps its page-aligned buffer path.
-    pub(super) fn write_buffered_group(&mut self, chunks: &[Vec<u8>]) -> io::Result<bool> {
+    pub(super) fn write_buffered_group(&mut self, chunks: &[impl AsRef<[u8]>]) -> io::Result<bool> {
         match &mut self.inner {
             Inner::Buffered(writer) => {
                 writer.flush()?;
@@ -135,7 +135,7 @@ impl FileWriter {
 /// Write borrowed buffers in bounded iovec batches. Consume partial
 /// writes across slice boundaries and retry interrupted writes in place.
 pub(super) fn write_group_all(
-    chunks: &[Vec<u8>],
+    chunks: &[impl AsRef<[u8]>],
     mut write: impl FnMut(&[IoSlice<'_>]) -> io::Result<usize>,
 ) -> io::Result<()> {
     use crate::tunables::WRITE_GROUP_MAX_CHUNKS;
@@ -143,7 +143,11 @@ pub(super) fn write_group_all(
     for batch in chunks.chunks(WRITE_GROUP_MAX_CHUNKS) {
         let mut slices = [IoSlice::new(&[]); WRITE_GROUP_MAX_CHUNKS];
         let mut len = 0;
-        for chunk in batch.iter().filter(|chunk| !chunk.is_empty()) {
+        for chunk in batch
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|chunk| !chunk.is_empty())
+        {
             slices[len] = IoSlice::new(chunk);
             len += 1;
         }

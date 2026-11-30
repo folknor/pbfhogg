@@ -9,7 +9,8 @@
 //! `FileReader` (`Frames::next_raw`), the front probes' header-then-skip
 //! over the same reader, and the pread `HeaderWalker`. Every one of them
 //! also runs over `O_DIRECT` (`FileReader::Direct`, whose reads and skips
-//! are `DirectReader`'s, and `HeaderWalker::open_direct`). They used to be
+//! are `DirectReader`'s, `HeaderWalker::open_direct`, and the leasing
+//! `DirectExtents` under `Frames::next_leased`). They used to be
 //! separate decoders that disagreed about where an error was located,
 //! whether it named the blob and how a truncation was worded; this table is
 //! what keeps a source-specific path from bringing a disagreement back. A
@@ -71,6 +72,10 @@ enum Source {
     /// cases reach.
     #[cfg(feature = "linux-direct-io")]
     DirectHeaderThenSkip,
+    /// `Frames::next_leased` over `DirectExtents`: payloads leased out of
+    /// aligned extents, the long cases crossing extent transfers.
+    #[cfg(feature = "linux-direct-io")]
+    DirectLeased,
 }
 
 /// Every source, less the direct ones where this filesystem refuses
@@ -95,6 +100,7 @@ fn sources(dir: &Path) -> Vec<Source> {
                 Source::DirectRead,
                 Source::DirectRaw,
                 Source::DirectHeaderThenSkip,
+                Source::DirectLeased,
             ]);
         }
         all
@@ -196,6 +202,36 @@ fn run(source: Source, path: &Path) -> Outcome {
         Source::DirectRaw => run_raw(file_frames(path, true), path),
         #[cfg(feature = "linux-direct-io")]
         Source::DirectHeaderThenSkip => run_header_then_skip(file_frames(path, true), path),
+        #[cfg(feature = "linux-direct-io")]
+        Source::DirectLeased => run_leased(path),
+    }
+}
+
+/// The leased walk, each payload checked against the raw walk's bytes for
+/// the same frame, so a lease over the wrong range fails here too.
+#[cfg(feature = "linux-direct-io")]
+fn run_leased(path: &Path) -> Outcome {
+    let host_owner = crate::host::Host::for_tests();
+    let host = host_owner.entered();
+    let source = FileReader::open_direct_extents(path.into(), &host.invocation).unwrap();
+    let mut walk = Frames::of_input(source, path, &host);
+    walk.accept_partial_index();
+    let mut raw = file_frames(path, false);
+    let mut frames = 0;
+    loop {
+        match walk.next_leased() {
+            Ok(Some(frame)) => {
+                let twin = raw.next_raw().unwrap().unwrap();
+                assert_eq!(
+                    &frame.body[..],
+                    twin.blob_bytes(),
+                    "payload of frame {frames}"
+                );
+                frames += 1;
+            }
+            Ok(None) => return ended(frames),
+            Err(e) => return refused(frames, &e, path),
+        }
     }
 }
 

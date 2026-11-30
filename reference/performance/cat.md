@@ -707,6 +707,41 @@ re-measured without a change to the walk's read path.
 The zero-free append that followed (next section) is such a change and was
 measured there.
 
+### Leased direct passthrough (bygg, 2026-11-30)
+
+Indexed Germany, one iteration per cell of
+`brokkr bench copy-pbf --dataset germany --direct-io yes`. Baseline
+`8687f7ad` is the leased-source snapshot `d236550f` (based on
+`84e0160a`) with the same CLI io_uring option enabled and the original
+whole-frame reader. Candidate is leased passthrough over `84e0160a-dirty`. Within each cache state the
+first pair ran baseline then candidate, the second in reverse order.
+`fincore` showed zero resident input pages before eviction-prepared
+cells and all 1,159,361 pages before warm-prepared cells. The body reads
+use O_DIRECT in both cases.
+
+| Preparation | Baseline wall (run) | Leased wall (run) | Delta |
+|---|---:|---:|---:|
+| Evicted, A/B | 2293.2 ms (`18eda196`) | 2228.1 ms (`411c679e`) | -2.8% |
+| Evicted, B/A | 2028.6 ms (`a6469f7d`) | 2111.3 ms (`540f41b5`) | +4.1% |
+| Warm, A/B | 2269.5 ms (`4d2101d1`) | 2272.7 ms (`3da4a1e2`) | +0.1% |
+| Warm, B/A | 2256.9 ms (`65e13601`) | 2232.5 ms (`8500eab7`) | -1.1% |
+
+The cold deltas reverse sign and the warm deltas are within 1.1%. The
+phase comparison puts each difference in `CAT_SCAN`; the cold baseline
+varies by 265 ms while its candidate pair varies by 117 ms. The scans
+used about 0.1 mean cores in the candidate and 0.2-0.3 in the baseline.
+Every candidate leased 4,745,928,916 body bytes, copied zero body bytes,
+moved 30,836,482 bytes at extent switches, and reported a 16 MiB pool
+high water. Peak RSS across scan samples was 25,096 KiB candidate and
+11,912 KiB baseline. All completed runs wrote 4,748,739,686 bytes and
+reported 62,461 blobs passed through.
+
+The eviction-prepared io_uring output arms (`--io-uring yes` with
+direct input; baseline `afc2f092`, candidate `5036e315`) both exited 3:
+`platform feature io-uring unavailable: io_uring creation failed: Operation not permitted (os error 1)`.
+The session memlock limit was unlimited. No io_uring wall comparison
+was available.
+
 ## History
 
 ### Cat passthrough (planet 497s → 86.5s arc)

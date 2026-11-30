@@ -110,6 +110,16 @@ impl<R: Read> FrameSource for R {
     }
 }
 
+/// A source that can hand a payload out as shared bytes it already owns,
+/// instead of appending a copy ([`Frames::next_leased`]).
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+pub(crate) trait LeaseSource: FrameSource {
+    /// Up to `n` bytes from the current position as one `Bytes`, stopping
+    /// short only where the input ends, as [`FrameSource::append`] does.
+    /// The second value is the capacity of the entire backing allocation.
+    fn lease(&mut self, n: usize) -> std::io::Result<(bytes::Bytes, usize)>;
+}
+
 /// A source that can pass over a payload without delivering it.
 pub(crate) trait FrameSkip: FrameSource {
     /// Move `n` bytes forward. `Ok(false)` when the input ends first.
@@ -680,7 +690,16 @@ impl<S: FrameSource> Frames<S> {
     /// Append the pending payload to `out`.
     pub(crate) fn read_payload(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let pending = self.take_pending()?;
-        let got = match (self.append)(&mut self.src, pending.data_size, out) {
+        let got = (self.append)(&mut self.src, pending.data_size, out);
+        self.complete_payload(pending, got)
+    }
+
+    /// Judge a payload read that delivered `got` bytes of the pending
+    /// frame's declared size: a shortfall is the payload truncation, any
+    /// other failure is located at the frame, and a whole payload finishes
+    /// the frame. Shared by every payload read so they refuse alike.
+    fn complete_payload(&mut self, pending: Pending, got: std::io::Result<usize>) -> Result<()> {
+        let got = match got {
             Ok(got) => got,
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
             Err(e) => return Err(self.fail(pending.id, e.into())),
@@ -692,11 +711,19 @@ impl<S: FrameSource> Frames<S> {
         self.finish(pending)
     }
 
+    fn append_envelope(&self, header: &FrameHeader, bytes: &mut Vec<u8>) {
+        // The length was parsed from a u32 prefix and checked against the
+        // header size limit before the buffer was filled.
+        #[allow(clippy::cast_possible_truncation)]
+        let prefix = (header.header_len as u32).to_be_bytes();
+        bytes.extend_from_slice(&prefix);
+        bytes.extend_from_slice(&self.header_buf);
+    }
+
     /// The next frame whole, as raw bytes for passthrough or selective
     /// decode: the prefix, the exact header bytes and the payload in one
     /// buffer sized to the frame.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn next_raw(&mut self) -> Result<Option<RawBlobFrame>> {
         let Some(header) = self.next_header()? else {
             return Ok(None);
@@ -705,10 +732,11 @@ impl<S: FrameSource> Frames<S> {
         // In Germany direct index integrity on bygg, this allocation and
         // the prefix/header copies took about 17 ms out of 1.67 s.
         // The direct reads and copies out of aligned scratch dominate the
-        // walk. See reference/performance/read-pipeline.md.
+        // walk. See reference/performance/read-pipeline.md. A direct walk
+        // that needs only payload and claims leases them instead
+        // (`Self::next_leased`).
         let mut frame_bytes = Vec::with_capacity(blob_offset + header.data_size);
-        frame_bytes.extend_from_slice(&(header.header_len as u32).to_be_bytes());
-        frame_bytes.extend_from_slice(&self.header_buf);
+        self.append_envelope(&header, &mut frame_bytes);
         self.read_payload(&mut frame_bytes)?;
         let WireBlobHeader {
             blob_type,
@@ -728,6 +756,54 @@ impl<S: FrameSource> Frames<S> {
             tagdata_present,
             id: header.id,
         }))
+    }
+}
+
+impl<S: LeaseSource> Frames<S> {
+    /// The next frame with its payload as a lease from the source
+    /// ([`LeaseSource::lease`]) instead of a copy: the walk of
+    /// [`Self::next_raw`], with the same header, truncation, location and
+    /// partial-index judgements, delivering [`LeasedFrame`].
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+    pub(crate) fn next_leased(&mut self) -> Result<Option<LeasedFrame>> {
+        self.read_leased(false)
+    }
+
+    #[cfg(all(feature = "commands", feature = "linux-direct-io"))]
+    pub(crate) fn next_leased_with_envelope(&mut self) -> Result<Option<LeasedFrame>> {
+        self.read_leased(true)
+    }
+
+    fn read_leased(&mut self, keep_envelope: bool) -> Result<Option<LeasedFrame>> {
+        let Some(header) = self.next_header()? else {
+            return Ok(None);
+        };
+        let pending = self.take_pending()?;
+        let mut body = bytes::Bytes::new();
+        let mut backing_capacity = 0;
+        let got = self.src.lease(pending.data_size).map(|(lease, capacity)| {
+            backing_capacity = capacity;
+            let len = lease.len();
+            body = lease;
+            len
+        });
+        self.complete_payload(pending, got)?;
+        let envelope = if keep_envelope && header.header.indexdata.is_some() {
+            let mut bytes = Vec::with_capacity(header.payload_offset());
+            self.append_envelope(&header, &mut bytes);
+            backing_capacity += bytes.capacity();
+            bytes.into()
+        } else {
+            bytes::Bytes::new()
+        };
+        Ok(Some(LeasedFrame::new(
+            header.header,
+            header.id,
+            body,
+            envelope,
+            backing_capacity,
+        )))
     }
 }
 
@@ -921,12 +997,94 @@ impl RawBlobFrame {
     pub(crate) fn header_bytes(&self) -> &[u8] {
         &self.frame_bytes[4..self.blob_offset]
     }
+}
 
-    /// Byte offset of this frame in its input (a raw-frame walk always
-    /// starts at offset 0 and so always knows it).
+/// A frame whose Blob payload is shared bytes rather than part of an owned
+/// frame buffer: what [`Frames::next_leased`] delivers. It carries the
+/// header claims a [`RawBlobFrame`] carries and can retain the original
+/// envelope for indexed passthrough.
+pub(crate) struct LeasedFrame {
+    #[cfg_attr(
+        not(all(feature = "commands", feature = "linux-direct-io")),
+        allow(dead_code)
+    )]
+    pub(crate) envelope: bytes::Bytes,
+    #[cfg_attr(
+        not(all(feature = "commands", feature = "linux-direct-io")),
+        allow(dead_code)
+    )]
+    pub(crate) backing_capacity: usize,
+    /// The raw Blob protobuf message bytes.
+    pub(crate) body: bytes::Bytes,
+    pub(crate) blob_type: BlobKind,
+    /// As [`RawBlobFrame::index`].
+    pub(crate) index: Option<BlobIndex>,
+    /// As [`RawBlobFrame::index_present`].
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
+    pub(crate) index_present: bool,
+    /// As [`RawBlobFrame::tagdata`].
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
+    pub(crate) tagdata: Option<Box<[u8]>>,
+    /// As [`RawBlobFrame::tagdata_present`].
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
+    pub(crate) tagdata_present: bool,
+    pub(crate) id: FrameId,
+}
+
+impl LeasedFrame {
+    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+    fn new(
+        header: WireBlobHeader,
+        id: FrameId,
+        body: bytes::Bytes,
+        envelope: bytes::Bytes,
+        backing_capacity: usize,
+    ) -> Self {
+        let WireBlobHeader {
+            blob_type,
+            indexdata,
+            indexdata_present,
+            tagdata,
+            tagdata_present,
+            ..
+        } = header;
+        Self {
+            envelope,
+            backing_capacity,
+            body,
+            blob_type,
+            index: indexdata.and_then(|data| BlobIndex::deserialize(&data)),
+            index_present: indexdata_present,
+            tagdata,
+            tagdata_present,
+            id,
+        }
+    }
+
+    /// Byte offset of this frame in its input (a walk from the input's
+    /// start always knows it).
     #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn file_offset(&self) -> u64 {
         self.id.start.unwrap_or(0)
+    }
+}
+
+/// A raw frame's payload and claims, without a copy: the frame buffer
+/// becomes the shared bytes and the body is its suffix. Lets a consumer of
+/// payload and claims take frames from either walk.
+impl From<RawBlobFrame> for LeasedFrame {
+    fn from(frame: RawBlobFrame) -> Self {
+        Self {
+            envelope: bytes::Bytes::new(),
+            backing_capacity: frame.frame_bytes.capacity(),
+            body: bytes::Bytes::from(frame.frame_bytes).slice(frame.blob_offset..),
+            blob_type: frame.blob_type,
+            index: frame.index,
+            index_present: frame.index_present,
+            tagdata: frame.tagdata,
+            tagdata_present: frame.tagdata_present,
+            id: frame.id,
+        }
     }
 }
 

@@ -113,7 +113,10 @@ const REFUSALS: &[(&[&str], &str)] = &[
     ),
     // Without the linux-io-uring feature the switch is refused for that
     // instead; both refusals name it.
-    (&["cat", "IN", "-o", "OUT", "--io-uring"], "--io-uring"),
+    (
+        &["cat", "IN", "-o", "OUT", "--io-uring", "--type", "node"],
+        "--io-uring",
+    ),
     (
         &["cat", "IN", "-o", "OUT", "--dedupe", "--type", "node"],
         "cannot be used with",

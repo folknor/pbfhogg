@@ -228,6 +228,51 @@ The two-form partial-node candidate did no work on this run. The builder
 fixtures cover sparse metadata and both forms chosen by the size rule.
 Defer changing the rule until a real input takes that branch often enough.
 
+## Uncompressed bodies carried to the backend (bygg, 2026-11-30, against `84e0160a`)
+
+Under `Compression::None` the payload is the encoded block itself, so the
+writer's framing jobs and repack's workers now send the block as the
+frame's body segment behind a small envelope, and each backend gathers
+the two into its own slabs (direct aligned buffer, io_uring registered
+slab, `pwritev` for the pool and buffered files). Compressed output
+keeps the contiguous frame. Single-iteration cells, interleaved, on the
+uncompressed Germany indexed input; the base is `84e0160a` built by
+`--commit`, the candidate the working tree (the leased direct
+input and segmented output work; repack and add-locations-to-ways read no
+leased input, so only this change reaches them).
+
+```sh
+brokkr bench --iterations 1 [--commit 84e0160a] reencode-pbf --dataset germany --variant indexed --compression none --direct-io yes
+brokkr bench --iterations 1 [--commit 84e0160a] reencode-pbf --dataset germany --variant indexed --compression none --io-uring yes
+brokkr bench --iterations 1 [--commit 84e0160a] embed-locations --dataset germany --compression none --direct-io yes
+```
+
+| Command and output | Base | Candidate |
+|---|---|---|
+| repack, direct | `7ea4bfa5` 3,148 ms, `a0bbb03b` 3,154 ms | `abd85688` 3,148 ms, `b070db28` 3,162 ms |
+| repack, io_uring | `8c9f7538` 3,172 ms, `6e12de12` 3,103 ms | `c947cb24` 3,109 ms, `3df6e3bc` 3,089 ms |
+| add-locations-to-ways, direct | `7182942b` 4,167 ms, `3b171f2e` 4,354 ms | `d0d1fe7a` 3,908 ms, `a547dba6` 3,855 ms |
+
+Repack's summed framing time fell from 605 ms (`4fdffc1e`) to 18 ms
+(`abd85688`), and add-locations-to-ways' from 2,235 ms (`3b171f2e`) to
+28 ms (`a547dba6`). Add-locations-to-ways also cut its direct writer
+handoff from 2.74 s to 2.39 s and its framing permit wait from 1.58 s to
+0.87 s, so its wall fell 6 to 11 %. Repack is neutral on both outputs:
+under direct the writer is the bound (handoff 2.89 s either way), and
+under io_uring the writer already waits about 2 s for input while the
+workers' framing copy was 0.6 of roughly 85 core-seconds. A later pair
+(`3aa9e161` 4,251 ms, `33ab8b5d` 7,469 ms) lost most worker cores in
+both arms to host contention and is excluded.
+
+io_uring writer thread, measured with the new `writer_uring_pack_ns` and
+`writer_uring_range_read_ns`: uncompressed repack packed 11.0 GB into
+registered slabs in 345 ms (`3df6e3bc`) and waited 685 ms on
+completions; a range-heavy Germany apply-diff (`1ace29dd`, 7,375 copy
+ranges, 3.16 GB) spent 61 ms packing and 537 ms in range reads,
+completion waits included, while the writer waited 1.58 s of its 2.49 s
+wall for input. Neither packing nor range reads leave headroom for
+scheduling them away from the writer thread.
+
 ## Uncompressed repack assembly and packing (bygg, 2026-11-29, `accfa1bb`)
 
 ```sh

@@ -183,9 +183,10 @@ params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print t
 [bench.copy-pbf]
 script_file = "../benches/cat/copy-pbf.lua"
 description = "Copy a dataset or snapshot with optional type filtering, version cleaning or self-deduplication"
-version = 1
-date = 2026-11-09
+version = 2
+date = 2026-11-30
 changelog = [
+  { version = 2, date = 2026-11-30, note = "Allow io_uring for plain passthrough" },
   { date = 2026-11-09, note = "Use shared compression, stop, profiling helpers; workload unchanged" },
   { version = 1, date = 2026-11-09, note = "Ported typed cat workloads, I/O modes, compression, snapshots and profiling with marker stops; snapshot promotion awaits a persistent-output API" },
 ]
@@ -200,7 +201,7 @@ params.type = { choices = ["all", "way", "relation"], default = "all", help = "a
 params.clean = { choices = ["yes", "no"], default = "no", help = "yes: decode and re-encode kept blobs, stripping version" }
 params.dedupe = { choices = ["yes", "no"], default = "no", help = "yes: merge the input with itself without cache preparation; conflicts with type filtering and cleaning" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: use O_DIRECT" }
-params.io-uring = { choices = ["yes", "no"], default = "no", help = "yes: use io_uring output; requires dedupe yes" }
+params.io-uring = { choices = ["yes", "no"], default = "no", help = "yes: use io_uring output for plain passthrough or dedupe" }
 params.compression = { validated = true, help = "none, zlib[:0-9] or zstd[:signed 32-bit level]; omitted keeps the CLI default" }
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END; also works with profiling" }
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }

@@ -28,8 +28,8 @@ function validate(params)
     if params.dedupe == "yes" and (params.type ~= "all" or params.clean == "yes") then
         fail("--dedupe yes takes neither --type nor --clean yes")
     end
-    if params["io-uring"] == "yes" and params.dedupe ~= "yes" then
-        fail("--io-uring yes requires --dedupe yes")
+    if params["io-uring"] == "yes" and (params.type ~= "all" or params.clean == "yes") then
+        fail("--io-uring yes conflicts with type filtering and cleaning")
     end
     compression.parse(params.compression)
     stops.resolve(params.stop)

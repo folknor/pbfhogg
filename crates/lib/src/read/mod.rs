@@ -6,6 +6,8 @@ pub(crate) mod columnar;
 pub(crate) mod decompress;
 pub mod dense;
 #[cfg(feature = "linux-direct-io")]
+pub(crate) mod direct_extents;
+#[cfg(feature = "linux-direct-io")]
 pub mod direct_reader;
 pub mod elements;
 pub mod file_reader;

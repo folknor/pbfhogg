@@ -16,6 +16,7 @@ use crate::tunables::{
     DECOMPRESS_POOL_MAX_RETAINED_CAPACITY, REPACK_DECODE_WINDOW, REPACK_GROW_BATCH_BLOCKS,
     REPACK_RETAINED_SOURCE_BYTES,
 };
+use crate::writer::EncodedFrame;
 use crate::{ElementKind, Error, PrimitiveBlock, Result};
 
 use super::encode::{self, Config, Decoded, WorkerScratch};
@@ -91,7 +92,7 @@ impl Partition {
         kind: ElementKind,
         worker: &mut WorkerScratch,
         config: &Config<'_, '_>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<EncodedFrame> {
         let mut prefix = self.prefix;
         let worker = if let Some(encoded) = prefix.as_deref_mut() {
             encoded
@@ -116,7 +117,7 @@ fn add_slices(
     kind: ElementKind,
     slices: Vec<SourceSlice>,
     config: &Config<'_, '_>,
-    frames: &mut crate::commands::FramedBlocks<'_>,
+    frames: &mut super::encode::RepackFrames<'_>,
 ) -> Result<()> {
     for SourceSlice { source, range } in slices {
         config.host.invocation.check()?;

@@ -1,0 +1,734 @@
+diff --git a/crates/lib/src/direct_io.rs b/crates/lib/src/direct_io.rs
+index 88a584dc..5b0fbcea 100644
+--- a/crates/lib/src/direct_io.rs
++++ b/crates/lib/src/direct_io.rs
+@@ -71,6 +71,9 @@ crate::counters::counter_set! {
+         pub(crate) extent_tail_move_bytes => "direct_extent_tail_move_bytes",
+         /// Most extent storage one source held at once, leased or cached.
+         pub(crate) extent_bytes_high_water => "direct_extent_bytes_high_water",
++        /// Time waiting for the next positional read to retire, including
++        /// reads drained when switching extents or recovering from a short.
++        pub(crate) extent_read_wait_ns => "direct_extent_read_wait_ns",
+     }
+ }
+ 
+diff --git a/crates/lib/src/read/direct_extents.rs b/crates/lib/src/read/direct_extents.rs
+index 069bd56a..3ec4c7ae 100644
+--- a/crates/lib/src/read/direct_extents.rs
++++ b/crates/lib/src/read/direct_extents.rs
+@@ -31,8 +31,9 @@
+ //! larger of the pool's extent size and the need, and copies the unread
+ //! bytes `[cursor, valid_end)` over. It never switches again while
+ //! gathering that need, so a body never straddles two extents. The unread
+-//! tail is shorter than one transfer: reads happen only while short of a
+-//! need, and each adds at most one transfer.
++//! tail includes any reads retired at the switch. Retirement commits only
++//! contiguous bytes. A failed request is reported when a consuming read
++//! reaches its offset, even across an extent switch.
+ //!
+ //! # Short transfers
+ //!
+@@ -52,20 +53,23 @@
+ //! a byte cap. A switch whose extent the cap refuses never waits for a
+ //! lease to be released (the walk runs on the thread that folds results,
+ //! and a result may own a lease, so waiting there could deadlock); the
+-//! unread bytes move into the source's bounce buffer instead, which then
+-//! serves reads as `DirectReader`'s buffer does and frame bodies are copied
+-//! out of it. The next body tries admission again.
++//! old extent stays as a read-only window until its unread bytes have been
++//! copied to consumers. The bounce buffer then serves new reads. The next
++//! body tries admission again.
+ //!
+ //! Cancellation is not checked here: the frame walk checks it before every
+ //! header, so a frame whose header was read is finished, as on every source.
+ 
+ use std::alloc::{self, Layout};
++use std::collections::VecDeque;
+ use std::fs::File;
+ use std::io;
+ use std::path::Path;
+ use std::ptr::NonNull;
+ use std::sync::atomic::Ordering::Relaxed;
++use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+ use std::sync::{Arc, Mutex, PoisonError, Weak};
++use std::thread::{self, JoinHandle};
+ 
+ use bytes::Bytes;
+ 
+@@ -101,8 +105,7 @@ const fn span(from: u64, to: u64) -> usize {
+ ///
+ /// No method hands out a reference to the whole allocation. Leases read
+ /// exactly their own range; the source writes exactly a read's destination
+-/// range, through the private [`Self::dest`], which only this module can
+-/// call.
++/// range through an owned [`WriteReservation`].
+ struct Extent {
+     ptr: NonNull<u8>,
+     layout: Layout,
+@@ -110,11 +113,9 @@ struct Extent {
+ }
+ 
+ // Safety: an `Extent` is an owned allocation. Shared access is to disjoint
+-// ranges only: every shared slice (`bytes`) covers bytes already read and
+-// never written again, and the one mutable slice (`dest`, called only by the
+-// `DirectExtents` that holds the extent as its current window, on its own
+-// thread) covers bytes at or past that source's `valid_end`, which no shared
+-// slice reaches. Freeing on another thread is allowed by the allocator.
++// ranges only: shared slices cover published bytes, and reservations cover
++// nonoverlapping ranges at or beyond the contiguous frontier. Freeing on
++// another thread is allowed by the allocator.
+ unsafe impl Send for Extent {}
+ // Safety: as for `Send`; `&Extent` exposes reads of published ranges only
+ // outside this module.
+@@ -139,22 +140,37 @@ impl Extent {
+         // and no mutable slice overlaps it (see the type's safety comment).
+         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(start), len) }
+     }
++}
++
++/// Exclusive write access to a range, with a reference that keeps the
++/// allocation alive until the write is retired.
++struct WriteReservation {
++    extent: Arc<Extent>,
++    start: usize,
++    len: usize,
++}
+ 
+-    /// The destination of one read: `[start, start + len)`, which must lie
+-    /// at or past the owning source's `valid_end` so no lease overlaps it.
+-    #[allow(clippy::mut_from_ref)]
+-    fn dest(&self, start: usize, len: usize) -> &mut [u8] {
++impl WriteReservation {
++    /// Safety: the range must be unpublished and exclusively reserved for
++    /// this token until it drops.
++    unsafe fn new(extent: &Arc<Extent>, start: usize, len: usize) -> Self {
+         assert!(
+             start
+                 .checked_add(len)
+-                .is_some_and(|end| end <= self.capacity()),
+-            "extent write out of bounds"
++                .is_some_and(|end| end <= extent.capacity())
+         );
+-        // Safety: in bounds (checked) and initialised; only the source whose
+-        // current window this is calls it, for a range past every delivered
+-        // byte, and it holds the slice only for the duration of one read or
+-        // copy, so no other slice of the range exists meanwhile.
+-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(start), len) }
++        Self {
++            extent: Arc::clone(extent),
++            start,
++            len,
++        }
++    }
++
++    fn dest(&mut self) -> &mut [u8] {
++        // Safety: bounds and exclusivity are established at construction.
++        unsafe {
++            std::slice::from_raw_parts_mut(self.extent.ptr.as_ptr().add(self.start), self.len)
++        }
+     }
+ }
+ 
+@@ -340,6 +356,129 @@ impl Drop for Bounce {
+     }
+ }
+ 
++type Pread = fn(&File, &mut [u8], u64) -> io::Result<usize>;
++
++struct ReadWorker {
++    request: Option<Sender<(u64, WriteReservation)>>,
++    completion: Receiver<io::Result<usize>>,
++    thread: Option<JoinHandle<()>>,
++}
++
++impl ReadWorker {
++    fn spawn(file: &Arc<File>, pread: Pread) -> io::Result<Self> {
++        let (request, requests) = mpsc::channel::<(u64, WriteReservation)>();
++        let (completions, completion) = mpsc::channel();
++        let file = Arc::clone(file);
++        #[allow(
++            clippy::disallowed_methods,
++            reason = "a source session owns each read worker and joins it in teardown"
++        )]
++        let thread = thread::Builder::new()
++            .name("direct-extent-read".into())
++            .spawn(move || {
++                for (at, mut reservation) in requests {
++                    let result = loop {
++                        match pread(&file, reservation.dest(), at) {
++                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++                            result => break result,
++                        }
++                    };
++                    drop(reservation);
++                    if completions.send(result).is_err() {
++                        break;
++                    }
++                }
++            })?;
++        Ok(Self {
++            request: Some(request),
++            completion,
++            thread: Some(thread),
++        })
++    }
++
++    fn wait(&self, wait_ns: &mut u64) -> io::Result<usize> {
++        let result = match self.completion.try_recv() {
++            Err(TryRecvError::Empty) => {
++                let clock = crate::counters::Stopwatch::start();
++                let result = self
++                    .completion
++                    .recv()
++                    .map_err(|_| TryRecvError::Disconnected);
++                *wait_ns += clock.elapsed_ns();
++                result
++            }
++            result => result,
++        };
++        result.map_err(|_| {
++            io::Error::new(
++                io::ErrorKind::BrokenPipe,
++                "direct extent read worker disconnected",
++            )
++        })?
++    }
++}
++
++impl Drop for ReadWorker {
++    fn drop(&mut self) {
++        drop(self.request.take());
++        // Each worker has at most one outstanding request and can publish
++        // it without the source draining completions. Joining proves the
++        // positional read has returned and its reservation is gone.
++        if let Some(thread) = self.thread.take()
++            && let Err(panic) = thread.join()
++        {
++            crate::error::discard_panic(panic);
++        }
++    }
++}
++
++struct PendingRead {
++    worker: usize,
++    at: u64,
++    len: usize,
++}
++
++struct ReadAhead {
++    workers: Vec<ReadWorker>,
++    pending: VecDeque<PendingRead>,
++    next_worker: usize,
++}
++
++impl ReadAhead {
++    fn new(file: &Arc<File>, pread: Pread) -> io::Result<Self> {
++        let workers = (0..crate::tunables::DIRECT_EXTENT_READ_DEPTH)
++            .map(|_| ReadWorker::spawn(file, pread))
++            .collect::<io::Result<Vec<_>>>()?;
++        let pending = VecDeque::with_capacity(workers.len());
++        Ok(Self {
++            workers,
++            pending,
++            next_worker: 0,
++        })
++    }
++
++    fn issue(&mut self, at: u64, reservation: WriteReservation) {
++        let worker = self.next_worker;
++        self.next_worker = (worker + 1) % self.workers.len();
++        self.pending.push_back(PendingRead {
++            worker,
++            at,
++            len: reservation.len,
++        });
++        if let Some(request) = &self.workers[worker].request {
++            // A disconnected worker is reported through its completion
++            // receiver, in file order with the other reads.
++            drop(request.send((at, reservation)));
++        }
++    }
++
++    fn retire(&mut self, wait_ns: &mut u64) -> Option<(PendingRead, io::Result<usize>)> {
++        let request = self.pending.pop_front()?;
++        let result = self.workers[request.worker].wait(wait_ns);
++        Some((request, result))
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // DirectExtents
+ // ---------------------------------------------------------------------------
+@@ -348,6 +487,8 @@ impl Drop for Bounce {
+ enum Window {
+     /// A leasable extent.
+     Extent(Arc<Extent>),
++    /// A refused switch retains the old extent until its tail is delivered.
++    Retiring(Arc<Extent>),
+     /// The bounce buffer, while the pool refuses an extent.
+     Bounce,
+ }
+@@ -358,17 +499,19 @@ enum Window {
+ pub(crate) struct ExtentStats {
+     /// Body bytes handed out as leases over an extent, uncopied.
+     pub(crate) leased: u64,
+-    /// Body bytes copied out of the bounce buffer while the pool refused an
+-    /// extent.
++    /// Body bytes copied from a retiring extent or the bounce buffer while
++    /// the pool refused an extent.
+     pub(crate) copied: u64,
+     /// Read-but-undelivered bytes copied into a new window at a switch.
+     pub(crate) tail_moved: u64,
++    read_wait_ns: u64,
+ }
+ 
+ /// A front-to-back `O_DIRECT` reader that leases frame bodies out of its
+ /// extents. See the module docs.
+ pub(crate) struct DirectExtents {
+-    file: File,
++    reads: Option<ReadAhead>,
++    file: Arc<File>,
+     align: usize,
+     /// The refill cutoff, as `DirectReader`'s: the length at open for a
+     /// regular file, unbounded otherwise.
+@@ -380,6 +523,9 @@ pub(crate) struct DirectExtents {
+     base: u64,
+     cursor: u64,
+     valid_end: u64,
++    issued_end: u64,
++    failure: Option<(u64, io::Error)>,
++    recovering: bool,
+     stats: ExtentStats,
+ }
+ 
+@@ -387,12 +533,16 @@ impl DirectExtents {
+     /// A source over `file`, already opened `O_DIRECT` by `crate::direct_io`
+     /// with the alignment `align` it reported; `path` names it in a failure.
+     pub(crate) fn from_opened(file: File, align: usize, path: &Path) -> Result<Self> {
+-        Self::with_pool(
++        let mut source = Self::with_pool(
+             file,
+             align,
+             path,
+             ExtentPool::new(DIRECT_EXTENT_BYTES, DIRECT_EXTENT_CAP_BYTES, align),
+-        )
++        )?;
++        // Thread creation is optional. If it fails, preserve the synchronous
++        // path and its input error ordering.
++        source.reads = ReadAhead::new(&source.file, pread_file).ok(); // ok-deliberate: synchronous fallback
++        Ok(source)
+     }
+ 
+     fn with_pool(file: File, align: usize, path: &Path, pool: Arc<ExtentPool>) -> Result<Self> {
+@@ -404,11 +554,10 @@ impl DirectExtents {
+         } else {
+             u64::MAX
+         };
+-        // Two transfers: a moved tail (under one transfer) plus the aligned
+-        // lead below it fits whenever the pool refuses an extent.
+-        let bounce = Bounce::new(2 * IO_BUF_BYTES, align)?;
++        let bounce = Bounce::new(IO_BUF_BYTES, align)?;
+         Ok(Self {
+-            file,
++            reads: None,
++            file: Arc::new(file),
+             align,
+             read_limit,
+             eof: false,
+@@ -418,6 +567,9 @@ impl DirectExtents {
+             base: 0,
+             cursor: 0,
+             valid_end: 0,
++            issued_end: 0,
++            failure: None,
++            recovering: false,
+             stats: ExtentStats::default(),
+         })
+     }
+@@ -443,6 +595,9 @@ impl DirectExtents {
+         metrics
+             .extent_tail_move_bytes
+             .fetch_add(self.stats.tail_moved, Relaxed);
++        metrics
++            .extent_read_wait_ns
++            .fetch_add(self.stats.read_wait_ns, Relaxed);
+         crate::counters::record_max(
+             &metrics.extent_bytes_high_water,
+             self.pool.high_water() as u64,
+@@ -457,31 +612,36 @@ impl DirectExtents {
+     fn window_bytes(&self, at: u64, len: usize) -> &[u8] {
+         let off = span(self.base, at);
+         match &self.window {
+-            Window::Extent(extent) => extent.bytes(off, len),
++            Window::Extent(extent) | Window::Retiring(extent) => extent.bytes(off, len),
+             Window::Bounce => &self.bounce.bytes()[off..off + len],
+         }
+     }
+ 
+     /// Make room for `[cursor, cursor + need)` in one window. In an extent
+     /// that holds it, nothing moves; otherwise the pool is asked for a new
+-    /// extent and the unread bytes move into it, or, refused, into the
+-    /// bounce buffer. Returns the extent when the window is now one.
++    /// extent and the unread bytes move into it. On refusal, keep the
++    /// retiring extent until its tail is delivered.
+     fn reserve(&mut self, need: usize) -> io::Result<Option<Arc<Extent>>> {
+         if let Window::Extent(extent) = &self.window
+             && self.cursor + need as u64 <= self.base + extent.capacity() as u64
+         {
+             return Ok(Some(Arc::clone(extent)));
+         }
++        self.retire_window();
+         let new_base = floor_align(self.cursor, self.align);
+         let lead = span(new_base, self.cursor);
+-        let wanted =
+-            crate::direct_io::round_up(lead + need, self.align).max(self.pool.extent_bytes);
++        let unread = self.unread();
++        let wanted = crate::direct_io::round_up(lead + need.max(unread), self.align)
++            .max(self.pool.extent_bytes);
+         match self.pool.admit(wanted)? {
+             Some(extent) => {
+-                let unread = self.unread();
+                 if unread > 0 {
+                     let from = self.window_bytes(self.cursor, unread);
+-                    extent.dest(lead, unread).copy_from_slice(from);
++                    // Safety: this newly admitted extent has no readers or
++                    // reservations yet.
++                    unsafe { WriteReservation::new(&extent, lead, unread) }
++                        .dest()
++                        .copy_from_slice(from);
+                     self.stats.tail_moved += unread as u64;
+                 }
+                 self.window = Window::Extent(Arc::clone(&extent));
+@@ -490,44 +650,105 @@ impl DirectExtents {
+             }
+             None => {
+                 if let Window::Extent(extent) = &self.window {
+-                    let unread = self.unread();
+-                    assert!(
+-                        lead + unread <= self.bounce.capacity(),
+-                        "a moved tail is under one transfer"
+-                    );
+-                    let from = extent.bytes(span(self.base, self.cursor), unread);
+-                    self.bounce.bytes_mut()[lead..lead + unread].copy_from_slice(from);
+-                    self.stats.tail_moved += unread as u64;
+-                    self.window = Window::Bounce;
+-                    self.base = new_base;
++                    self.window = Window::Retiring(Arc::clone(extent));
+                 }
+                 Ok(None)
+             }
+         }
+     }
+ 
++    fn issue_reads(&mut self, extent: &Arc<Extent>) {
++        let Some(reads) = &mut self.reads else {
++            return;
++        };
++        let end = self.base + extent.capacity() as u64;
++        while reads.pending.len() < reads.workers.len()
++            && self.issued_end < end.min(self.read_limit)
++        {
++            let at = self.issued_end;
++            let len = span(at, end).min(IO_BUF_BYTES);
++            // Safety: the issue frontier starts at valid_end and advances
++            // past each reservation; no published or in-flight range is
++            // touched. A discarded suffix is reused only after retirement.
++            let reservation = unsafe { WriteReservation::new(extent, span(self.base, at), len) };
++            self.issued_end += len as u64;
++            reads.issue(at, reservation);
++        }
++    }
++
++    fn retire_head(&mut self) -> Option<usize> {
++        let reads = self.reads.as_mut()?;
++        let (request, result) = reads.retire(&mut self.stats.read_wait_ns)?;
++        assert_eq!(self.valid_end, request.at, "read retired out of order");
++        let got = match result {
++            Ok(got) => got.min(request.len),
++            Err(error) => {
++                self.failure = Some((request.at, error));
++                0
++            }
++        };
++        self.valid_end += got as u64;
++        if got < request.len {
++            self.eof = got == 0 && self.failure.is_none();
++            self.recovering = true;
++            while reads.retire(&mut self.stats.read_wait_ns).is_some() {}
++            self.issued_end = self.valid_end;
++        }
++        Some(got)
++    }
++
++    fn retire_window(&mut self) {
++        while self.retire_head().is_some() {}
++        self.issued_end = self.valid_end;
++    }
++
++    fn refill_allowed(&mut self) -> io::Result<bool> {
++        if let Some((at, error)) = self.failure.take() {
++            assert_eq!(at, self.valid_end, "read failure off the frontier");
++            return Err(error);
++        }
++        self.eof |= self.valid_end >= self.read_limit;
++        Ok(!self.eof)
++    }
++
+     /// One read into `extent`, the current window, past `valid_end`,
+     /// retrying `Interrupted`. Returns the bytes it added; 0 latches the end
+     /// of the input. The caller has reserved room: `valid_end` is below the
+     /// extent's end.
+-    fn refill_extent<P>(&mut self, extent: &Extent, pread: &mut P) -> io::Result<usize>
++    fn refill_extent<P>(&mut self, extent: &Arc<Extent>, pread: &mut P) -> io::Result<usize>
+     where
+         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,
+     {
+-        loop {
+-            if self.eof {
+-                return Ok(0);
++        if !self.refill_allowed()? {
++            return Ok(0);
++        }
++        if !self.recovering && self.valid_end == floor_align(self.valid_end, self.align) {
++            if self
++                .reads
++                .as_ref()
++                .is_none_or(|reads| reads.pending.is_empty())
++            {
++                self.issued_end = self.valid_end;
+             }
+-            if self.valid_end >= self.read_limit {
+-                self.eof = true;
+-                return Ok(0);
++            self.issue_reads(extent);
++            if let Some(got) = self.retire_head() {
++                if !self.recovering {
++                    self.issue_reads(extent);
++                }
++                self.refill_allowed()?;
++                return Ok(got);
+             }
++        }
++        loop {
+             let at = floor_align(self.valid_end, self.align);
+             let lead = span(at, self.valid_end);
+             let dest_off = span(self.base, at);
+             let len = (extent.capacity() - dest_off).min(IO_BUF_BYTES);
+             let result = if lead == 0 {
+-                pread(&self.file, extent.dest(dest_off, len), at)
++                // Safety: no reads are in flight on the synchronous path,
++                // and this range starts at the contiguous frontier.
++                let mut reservation = unsafe { WriteReservation::new(extent, dest_off, len) };
++                pread(&self.file, reservation.dest(), at)
+             } else {
+                 pread(&self.file, &mut self.bounce.bytes_mut()[..len], at)
+             };
+@@ -543,11 +764,14 @@ impl DirectExtents {
+             if lead > 0 {
+                 // Only the bytes past the frontier: those below it keep the
+                 // values first read.
+-                extent
+-                    .dest(dest_off + lead, got - lead)
++                // Safety: the range starts at valid_end and no reads are
++                // in flight on the synchronous path.
++                unsafe { WriteReservation::new(extent, dest_off + lead, got - lead) }
++                    .dest()
+                     .copy_from_slice(&self.bounce.bytes()[lead..got]);
+             }
+             self.valid_end = at + got as u64;
++            self.recovering = got < len;
+             return Ok(got - lead);
+         }
+     }
+@@ -563,14 +787,10 @@ impl DirectExtents {
+             self.cursor, self.valid_end,
+             "bounce refill with undelivered bytes"
+         );
++        if !self.refill_allowed()? {
++            return Ok(0);
++        }
+         loop {
+-            if self.eof {
+-                return Ok(0);
+-            }
+-            if self.valid_end >= self.read_limit {
+-                self.eof = true;
+-                return Ok(0);
+-            }
+             let at = floor_align(self.valid_end, self.align);
+             let lead = span(at, self.valid_end);
+             let got = match pread(&self.file, &mut self.bounce.bytes_mut()[..IO_BUF_BYTES], at) {
+@@ -584,13 +804,14 @@ impl DirectExtents {
+             }
+             self.base = at;
+             self.valid_end = at + got as u64;
++            self.recovering = got < IO_BUF_BYTES;
+             return Ok(got - lead);
+         }
+     }
+ 
+     /// Read until `need` bytes past `cursor` are in the extent window or
+     /// the input ends; returns how many are (at most `need`).
+-    fn gather<P>(&mut self, extent: &Extent, need: usize, pread: &mut P) -> io::Result<usize>
++    fn gather<P>(&mut self, extent: &Arc<Extent>, need: usize, pread: &mut P) -> io::Result<usize>
+     where
+         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,
+     {
+@@ -619,19 +840,42 @@ impl DirectExtents {
+             self.cursor += got as u64;
+             return Ok(got);
+         }
++        self.deliver_copy(n, pread, sink)
++    }
++
++    fn deliver_copy<P>(
++        &mut self,
++        n: usize,
++        pread: &mut P,
++        mut sink: impl FnMut(&[u8]),
++    ) -> io::Result<usize>
++    where
++        P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,
++    {
+         let mut delivered = 0;
+         while delivered < n {
+-            if self.unread() == 0 && self.refill_bounce(pread)? == 0 {
+-                break;
++            if self.unread() == 0 {
++                self.release_retiring_extent();
++                if self.refill_bounce(pread)? == 0 {
++                    break;
++                }
+             }
+             let take = (n - delivered).min(self.unread());
+             sink(self.window_bytes(self.cursor, take));
+             self.cursor += take as u64;
+             delivered += take;
+         }
++        self.release_retiring_extent();
+         Ok(delivered)
+     }
+ 
++    fn release_retiring_extent(&mut self) {
++        if self.cursor == self.valid_end && matches!(self.window, Window::Retiring(_)) {
++            self.window = Window::Bounce;
++            self.base = self.cursor;
++        }
++    }
++
+     fn fill_with<P>(&mut self, buf: &mut [u8], pread: &mut P) -> io::Result<usize>
+     where
+         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,
+@@ -669,7 +913,7 @@ impl DirectExtents {
+             return Ok(Bytes::from_owner(lease));
+         }
+         let mut body = Vec::with_capacity(n);
+-        let got = self.append_with(n, &mut body, pread)?;
++        let got = self.deliver_copy(n, pread, |bytes| body.extend_from_slice(bytes))?;
+         self.stats.copied += got as u64;
+         Ok(Bytes::from(body))
+     }
+@@ -869,6 +1113,79 @@ mod tests {
+         assert_eq!(h.source.stats().leased, 300_000);
+     }
+ 
++    #[test]
++    fn refused_switch_delivers_a_tail_larger_than_the_bounce_buffer() {
++        let extent = 6 * IO_BUF_BYTES;
++        let mut h = Harness::new(3 * extent, &[usize::MAX], extent, extent);
++        h.source.reads = Some(ReadAhead::new(&h.source.file, pread_file).unwrap());
++        let first = h.lease(19);
++        let body = h.lease(extent);
++        assert_eq!(&first[..], h.expected(0, 19));
++        assert_eq!(&body[..], h.expected(19, extent));
++        assert_eq!(
++            h.fake.calls, 2,
++            "four pending reads were retired into the tail"
++        );
++        assert_eq!(h.source.stats().copied, extent as u64);
++        assert_eq!(h.source.stats().tail_moved, 0);
++        drop(first);
++        let next = h.lease(IO_BUF_BYTES);
++        assert_eq!(&next[..], h.expected(19 + extent, IO_BUF_BYTES));
++        assert_eq!(h.source.stats().leased, (19 + IO_BUF_BYTES) as u64);
++        // Drop with outstanding completions and a surviving lease.
++        assert!(!h.source.reads.as_ref().unwrap().pending.is_empty());
++        drop(h);
++        assert_eq!(next.len(), IO_BUF_BYTES);
++    }
++
++    fn fail_at_third_transfer(file: &File, dst: &mut [u8], at: u64) -> io::Result<usize> {
++        if at == (2 * IO_BUF_BYTES) as u64 {
++            return Err(io::Error::new(
++                io::ErrorKind::PermissionDenied,
++                "third transfer failed",
++            ));
++        }
++        pread_file(file, dst, at)
++    }
++
++    #[test]
++    fn failed_read_retires_across_switch_and_waits_for_a_consumer() {
++        for cap in [6 * IO_BUF_BYTES, 24 * IO_BUF_BYTES] {
++            let extent = 6 * IO_BUF_BYTES;
++            let mut h = Harness::new(3 * extent, &[usize::MAX], extent, cap);
++            h.source.reads = Some(ReadAhead::new(&h.source.file, fail_at_third_transfer).unwrap());
++            let first = h.lease(19);
++            assert_eq!(&first[..], h.expected(0, 19));
++            assert_eq!(h.source.reserve(extent).unwrap().is_some(), cap > extent);
++            let tail = h.lease(2 * IO_BUF_BYTES - 19);
++            assert_eq!(&tail[..], h.expected(19, 2 * IO_BUF_BYTES - 19));
++            let error = h.source.lease_with(1, &mut pread_file).unwrap_err();
++            assert_eq!(error.to_string(), "third transfer failed");
++        }
++    }
++
++    fn short_then_poison(file: &File, dst: &mut [u8], at: u64) -> io::Result<usize> {
++        if at == 0 {
++            return pread_file(file, &mut dst[..ALIGN + 512], at);
++        }
++        if at.is_multiple_of(IO_BUF_BYTES as u64) {
++            dst.fill(255);
++            return Ok(dst.len());
++        }
++        pread_file(file, dst, at)
++    }
++
++    #[test]
++    fn a_positive_short_discards_speculative_bytes_before_synchronous_recovery() {
++        let extent = 8 * IO_BUF_BYTES;
++        let mut h = Harness::new(2 * extent, &[usize::MAX], extent, 2 * extent);
++        h.source.reads = Some(ReadAhead::new(&h.source.file, short_then_poison).unwrap());
++        let len = 2 * IO_BUF_BYTES + 123;
++        let body = h.lease(len);
++        assert_eq!(&body[..], h.expected(0, len));
++        assert_eq!(h.fake.calls, 1, "recovery used the aligned bounce read");
++    }
++
+     #[test]
+     fn a_body_past_the_end_is_short_and_the_end_is_sticky() {
+         let mut h = Harness::new(10_000, &[usize::MAX], IO_BUF_BYTES, 64 << 20);
+diff --git a/crates/lib/src/tunables.rs b/crates/lib/src/tunables.rs
+index f7077e5e..1af10342 100644
+--- a/crates/lib/src/tunables.rs
++++ b/crates/lib/src/tunables.rs
+@@ -428,14 +428,17 @@ const _: () = assert!(IO_BUF_BYTES.is_multiple_of(crate::direct_io::DIO_ALIGN_FL
+ /// Size of one leased direct-input extent (`read::direct_extents`): the
+ /// aligned allocation that frame bodies are leased from. A frame that does
+ /// not fit the rest of the current extent starts a new one, copying only
+-/// the read-ahead tail (under one `IO_BUF_BYTES` transfer), so this bounds
+-/// that copy's share of the input to about `IO_BUF_BYTES / this`. Extents
++/// the unread tail, including the retired read-ahead transfers. Extents
+ /// of this size are cached and reused; a larger one is sized to its frame
+ /// and freed. A multiple of `IO_BUF_BYTES`, so of every alignment a direct
+ /// open accepts.
+ pub(crate) const DIRECT_EXTENT_BYTES: usize = 8 << 20;
+ const _: () = assert!(DIRECT_EXTENT_BYTES.is_multiple_of(IO_BUF_BYTES));
+ 
++/// Maximum outstanding positional reads within the current direct extent.
++#[cfg(feature = "linux-direct-io")]
++pub(crate) const DIRECT_EXTENT_READ_DEPTH: usize = 4;
++
+ /// Cap on the extent storage one leased direct source allocates, held by
+ /// leases or cached. The frames in flight pin extents (a frame pool issues
+ /// `workers + FRAME_POOL_WINDOW_SLACK` frames ahead of its fold); past the

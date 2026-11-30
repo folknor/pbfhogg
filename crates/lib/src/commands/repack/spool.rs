@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::file_writer::FileWriter;
 use crate::host::Entered;
 use crate::scratch::{RunScratch, ScratchFile};
-use crate::writer::PbfWriter;
+use crate::writer::{EncodedFrame, PbfWriter};
 use crate::{ElementKind, Error, Result};
 
 struct Spool {
@@ -15,11 +15,13 @@ struct Spool {
 }
 
 impl Spool {
-    fn write(&mut self, frame: &[u8]) -> Result<()> {
+    fn write(&mut self, frame: &EncodedFrame) -> Result<()> {
         let len = u32::try_from(frame.len())
             .map_err(|_| Error::internal("repack spool frame length exceeds u32"))?;
         self.file.write_all(&len.to_le_bytes())?;
-        self.file.write_all(frame)?;
+        for part in frame.parts() {
+            self.file.write_all(part)?;
+        }
         self.frames += 1;
         Ok(())
     }
@@ -76,10 +78,10 @@ impl<'w, 'a, 'h> FrameOutput<'w, 'a, 'h> {
         }
     }
 
-    pub fn write(&mut self, kind: ElementKind, frame: Vec<u8>) -> Result<()> {
+    pub fn write(&mut self, kind: ElementKind, frame: EncodedFrame) -> Result<()> {
         self.host.invocation.check()?;
         let Some(parent) = self.parent.filter(|_| kind != ElementKind::Node) else {
-            return self.writer.write_raw_owned(frame);
+            return self.writer.write_encoded_frame(frame);
         };
         let (index, name) = spool_slot(kind)?;
         let slot = &mut self.spools[index];

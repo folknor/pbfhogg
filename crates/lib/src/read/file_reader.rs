@@ -118,14 +118,53 @@ impl FileReader {
         source: InputSource<'_>,
         invocation: Option<&crate::host::Recorder>,
     ) -> Result<Self> {
-        let path = source.path();
-        // A platform refusal already names the path inside its source, so
-        // it stays the outermost text, and a replaced pinned input is its
-        // own refusal; any other failure gets the context.
-        let opened = source
-            .open_direct(invocation)
-            .and_then(|(file, align)| DirectReader::from_opened(file, align, path));
-        Ok(Self::Direct(opened.map_err(|e| {
+        open_direct_with(source, invocation, DirectReader::from_opened).map(Self::Direct)
+    }
+
+    /// Open `source` under `invocation` as a leasing `O_DIRECT` frame source
+    /// (`read::direct_extents`), with the open, pinning, accounting and
+    /// errors of [`Self::open_in`]'s direct branch.
+    #[cfg(feature = "linux-direct-io")]
+    pub(crate) fn open_direct_extents(
+        source: InputSource<'_>,
+        invocation: &crate::host::Invocation,
+    ) -> Result<crate::read::direct_extents::DirectExtents> {
+        let call = invocation.call()?;
+        open_direct_with(
+            source,
+            Some(&call),
+            crate::read::direct_extents::DirectExtents::from_opened,
+        )
+    }
+
+    #[cfg(all(feature = "commands", feature = "linux-direct-io"))]
+    pub(crate) fn open_direct_extents_in_pool(
+        source: InputSource<'_>,
+        invocation: &crate::host::Invocation,
+        pool: std::sync::Arc<crate::read::direct_extents::ExtentPool>,
+    ) -> Result<crate::read::direct_extents::DirectExtents> {
+        let call = invocation.call()?;
+        open_direct_with(source, Some(&call), |file, align, path| {
+            crate::read::direct_extents::DirectExtents::with_pool(file, align, path, pool)
+        })
+    }
+}
+
+/// Open `source` with `O_DIRECT` and build a reader over it with `build`.
+/// A platform refusal already names the path inside its source, so it stays
+/// the outermost text, and a replaced pinned input is its own refusal; any
+/// other failure gets the context.
+#[cfg(feature = "linux-direct-io")]
+fn open_direct_with<T>(
+    source: InputSource<'_>,
+    invocation: Option<&crate::host::Recorder>,
+    build: impl FnOnce(std::fs::File, usize, &Path) -> Result<T>,
+) -> Result<T> {
+    let path = source.path();
+    source
+        .open_direct(invocation)
+        .and_then(|(file, align)| build(file, align, path))
+        .map_err(|e| {
             if matches!(
                 e.kind(),
                 crate::ErrorKind::PlatformUnsupported { .. } | crate::ErrorKind::InputReplaced
@@ -134,9 +173,10 @@ impl FileReader {
             } else {
                 open_error(path, e)
             }
-        })?))
-    }
+        })
+}
 
+impl FileReader {
     /// Open an input under `invocation`, selecting buffered or O_DIRECT based
     /// on the `direct` flag. A path (`&Path`, `&PathBuf`) is opened as
     /// given; a [`PinnedInput`](crate::read::input::PinnedInput) is opened as

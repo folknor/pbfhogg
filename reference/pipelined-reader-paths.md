@@ -49,7 +49,10 @@ Alternative primitives used elsewhere in the codebase:
   [pipeline.md](pipeline.md) "Ordered pread pool").
 - Raw `Frames::next_raw` / `HeaderWalker` (`crates/lib/src/read/frame.rs`,
   `crates/lib/src/read/header_walker.rs`) - sequential or pread-based,
-  bypass the decode pool entirely.
+  bypass the decode pool entirely. `Frames::next_leased` over
+  `read::direct_extents::DirectExtents` is the sequential walk whose
+  payloads are leases over aligned direct-read extents (direct
+  `check --index`).
 
 ## Invariants
 

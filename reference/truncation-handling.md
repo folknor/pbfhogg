@@ -147,8 +147,10 @@ there is no per-command relaxation. The contract sites are:
   reader holds one over its own byte source: `BlobReader`
   (streaming, for its iterator and for `next_header_skip_blob`),
   `HeaderWalker` (pread), the raw-frame walks of the passthrough and
-  full-scan commands (`Frames::next_raw` over a `FileReader`), and
-  the input-front probes (`has_indexdata`, `InputFront`), which read
+  full-scan commands (`Frames::next_raw` over a `FileReader`), the
+  leasing walk of direct `check --index` (`Frames::next_leased` over
+  `read::direct_extents::DirectExtents`, judged through the same
+  payload completion as `next_raw`), and the input-front probes (`has_indexdata`, `InputFront`), which read
   headers and skip payloads over a `FileReader`. A probe stops early,
   at the first data frame, but only after skipping that frame's payload
   too: the frame it answers from is a complete one, so a first data
@@ -164,7 +166,8 @@ past the end succeeds and only a read can tell; a `FileReader` skips
 through `FileReader::skip` (the same for buffered input,
 `DirectReader::skip` for O_DIRECT, which validates its target
 itself, an aligned one against the file's length at that moment);
-and the pread walker compares the payload extent against the file
+`DirectExtents` counts the bytes a lease covers against the declared
+`datasize`, as a stream does; and the pread walker compares the payload extent against the file
 size it captured at `open()`.
 
 On an input that does not change during the walk (see the Stance),

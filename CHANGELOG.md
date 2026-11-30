@@ -584,6 +584,11 @@
 
 ### Added
 
+- **`cat --io-uring` works for plain passthrough.** It was accepted only
+  with `--dedupe`; it now also writes plain concatenation through the
+  io_uring writer. It still conflicts with `--clean`, `--type`,
+  `--repair` and `--reindex`.
+
 - **Export ways directly from a sorted indexed PBF.** Use
   `export --type way --resolve-way-locations -o FILE` to resolve coordinates
   with the sparse join and write GeoJSON without a located PBF. Missing
@@ -667,6 +672,21 @@
   groups.
 
 ### Changed
+
+- **Uncompressed `add-locations-to-ways` output is faster.** With
+  `--compression none`, each encoded block now travels to the writer as
+  the frame body instead of being copied into a contiguous frame first.
+  On uncompressed indexed Germany with `--direct-io` on bygg against
+  `84e0160a`, wall fell 6-11%. The same change is neutral for
+  uncompressed `repack`, which is bound by its writer. Compressed output
+  is unchanged.
+  [Measurements](reference/performance/write-pipeline.md#uncompressed-bodies-carried-to-the-backend-bygg-2026-11-30-against-84e0160a).
+
+- **`check --index --direct-io` no longer copies blob bodies.** Direct
+  input is read into reusable aligned extents whose bytes the checkers
+  borrow, cutting indexed Germany cold and warm walls by about 6% on bygg
+  against `84e0160a`. Plain `cat --direct-io` passes bodies through the
+  same way, wall-neutral.
 
 - **`apply-changes --locations-on-ways` opens only the node blobs it
   needs.** A base node blob is decompressed when its ID range holds a node

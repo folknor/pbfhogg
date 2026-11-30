@@ -81,8 +81,7 @@ brokkr bench --iterations 1 diff-pair --dataset planet --from base --to 20260411
 printing with a high minimum count, matching the former typed workload.
 `copy-pbf` defaults to indexdata-generation passthrough; `--clean yes` strips
 version while re-encoding, `--type way|relation` filters, and `--dedupe yes`
-merges the input with itself. Dedupe conflicts with cleaning and type filtering;
-io_uring requires dedupe. `merge-diffs --osc` accepts sequences, lists and ranges.
+merges the input with itself. Dedupe and io_uring each conflict with cleaning and type filtering. `merge-diffs --osc` accepts sequences, lists and ranges.
 `apply-backlog --osc` requires at least two consecutive sequences in order
 after the selected base's replication sequence. Optional `--prepare-osc`
 advances the base first and counts as a separate child in the iteration

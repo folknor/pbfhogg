@@ -38,7 +38,9 @@ crate::counters::counter_set! {
         /// Peak owned output-buffer capacity held in those occupied slots,
         /// in bytes, sampled at the same point (so fully ordered output reads
         /// one item's buffers). Capacity, not length: a `Raw` buffer's
-        /// capacity, a `RawChunks`'s buffers plus its outer vector; a
+        /// capacity, a `RawChunks`'s buffers plus its outer vector, or a
+        /// segmented frame's envelope and full body backing capacity. Each
+        /// slot charges the full extent even when other slots share it. A
         /// `CopyRange` and a framing error count zero. Not counted: the
         /// input file a `CopyRange` keeps open, an error's own allocation,
         /// the buffer's slot storage, allocator overhead, items still in the
@@ -171,6 +173,13 @@ crate::counters::counter_set! {
         pub uring_submit_ns => "writer_uring_submit_ns",
         pub uring_submit_and_wait_calls => "writer_uring_submit_and_wait_calls",
         pub uring_submit_and_wait_ns => "writer_uring_submit_and_wait_ns",
+        /// Time the io_uring writer thread spent copying framed bytes (whole
+        /// frames or gathered segments) into registered slabs, the copy alone.
+        pub uring_pack_ns => "writer_uring_pack_ns",
+        /// Time the io_uring writer thread spent in `CopyRange` reads into
+        /// registered slabs, including the slab submits and completion waits
+        /// those reads trigger (also counted in the submit counters above).
+        pub uring_range_read_ns => "writer_uring_range_read_ns",
         /// Buffers in the pool each io_uring writer registered, summed over
         /// the invocation's writers and recorded once per writer at setup.
         /// Every writer registers the full fixed pool or refuses, so this is

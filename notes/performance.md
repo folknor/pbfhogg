@@ -50,67 +50,35 @@ apply-locations, merge (merge-changes, blob merge and diff), sort (sort and
 renumber), copy (copy-shaped commands and ID lookups), tags (tag selection),
 spatial (extract and export), geocode.
 
-## PERF-001 - Single outstanding direct read and owned input extents
+## PERF-001 - Single outstanding direct read
 
 Reported by: framing.
 
-Measured on bygg at `884f0680`, Germany direct index integrity spent
-1.28 s in synchronous 256 KiB reads and 291 ms copying from aligned scratch
-out of 1.667 s wall (`1ddbb6ee`). The clean run averaged 12.6 busy cores
-and result wait was 4.9 ms. The remaining case is a reader with several
-aligned extents in flight that can lend payload bytes to decode.
-[Read measurements](../reference/performance/read-pipeline.md#direct-frame-allocation-and-header-copy-bygg-2026-11-29-884f0680).
+Direct input still issues one synchronous 256 KiB read at a time. Leased
+direct extents landed (`read::direct_extents`, reached through
+`Frames::next_leased`): `check --index` and plain `cat` lend every body
+byte from the extent instead of copying it, and uncompressed output carries
+its body to the writer as a segment. Read-ahead remains open.
 
-Redesign: read contiguous extents into a bounded pool of aligned owned buffers
-with several in flight independently of decode; walk frame boundaries over
-completed extents and hand out descriptors with leased payload ranges;
-decompression borrows the lease and releases compressed storage right after
-inflation; recycle an extent when its last user releases it. Decompression
-must accept immutable payload storage plus metadata (`WireBlob::parse` already
-slices without copying; `pool_wrap` already returns storage via
-`Bytes::from_owner`). The scheduler must admit by retained extent bytes, not
-blob count. Prefer owned extents over universal mmap: `PinnedInput` preserves
-identity not immutability, truncation can fault a mapping, and mmap moves I/O
-into decoder page faults.
+Two trials of threaded synchronous direct reads lost on indexed Germany
+index integrity on bygg. Four outstanding reads at `69cd67db`, still
+copying bodies, saved 2.1-2.5% cold but lost 12.9-19.7% warm
+([record](../reference/performance/read-pipeline.md#four-outstanding-direct-reads-bygg-2026-11-30-against-69cd67db)).
+Four positional-read workers with owned reservations into leased extents
+lost about 30% cold and 15% warm against the single-read leased source,
+waiting about 1.7 s per run in in-order read retirement
+([record](../reference/performance/check.md#four-outstanding-reads-into-leased-extents-bygg-2026-11-30)).
+That trial is kept as `notes/stashed-perf-001-leased-readahead.patch`
+(against snapshot `d236550f`); its tests and the requirements it met
+(owned write reservations, retiring reads at switches without waiting on
+leases, deferred failures at their offsets, joining outstanding reads on
+drop) carry over to the next mechanism.
 
-Payoff: removes most compressed-byte copies and allocator traffic, lets direct
-reads use storage concurrency; applies to every full-file command and pass;
-largest where ingestion cannot keep decoders fed.
-
-Risks: blobs crossing extents, oversized frames, short reads, cancellation with
-outstanding I/O, premature reuse; raw uncompressed blocks whose lease outlives
-decode.
-
-Kind: high-conviction architectural rewrite.
-
-Indexed Germany at `29ff24a1` on bygg (`5459fc65`) still spent 1.61 s
-of 1.667 s in the frame reader. Workers waited about 28.91 thread-seconds
-for input and the job lock. The direct path copies 4,745,928,916 blob
-body bytes plus 2,810,764 prefix and header bytes into owned frames.
-[HEAD measurement](../reference/performance/check.md#direct-index-check-transfer-size-bygg-2026-11-29-29ff24a1).
-
-The compressed-byte copies remain open. Price a leased route under index
-integrity with regular files before adopting a queue depth. Keep each
-extent leased until the last frame or raw block releases it. Copy a frame
-that straddles extents until segmented ownership is supported. Keep read
-errors at the logical frontier and join outstanding I/O before releasing
-its buffers. Test split frames, partial and interrupted transfers, late
-truncation and raw-block leases. Measure both cold and warm indexed
-Germany, tracking issue wait, copied bytes and peak retained extent bytes.
-Run `brokkr check` and compare direct and buffered index reports on
-indexed Denmark. The leased route touches the reader, frame walker and
-worker admission together. See the
-[technical implementation specification](../reference/technical-implementation-spec.md).
-
-Maintainer recommendation (2026-11-30): fund it, one adopter first (index
-integrity or a dense streamed projection), likely as a chain. Measure cold
-and warm Germany plus an io_uring arm: copied bytes, issue wait and peak
-retained extent bytes. Warm is the acceptance test, because the body copy is
-what the losing four-reader trial kept. Spread to other commands only if
-the first adopter pays. Indexed diff's cold body reads (PERF-061) are the
-natural second adopter. Owned-block payload leases (PERF-059) and carrying
-encoded write allocations through framing (PERF-012) are folded into this
-work rather than built separately.
+Next to try: io_uring read issuing on the extent source, measured cold and
+warm Germany against the single-read source, recording issue wait, moved
+bytes and extent high water. For io_uring, follow the writer's teardown
+proof: closing the ring is not proof the kernel is done with the memory.
+PERF-061's cold diff body reads depend on the same question.
 
 ## PERF-003 - Compose replacement headers and source ranges through output
 
@@ -403,43 +371,6 @@ needs; one zlib stream is not internally parallel; a slow head can still idle a
 bounded stream.
 
 Kind: high conviction that the bounds describe the wrong resources.
-
-## PERF-012 - Segmented frame ownership and aligned destination extents
-
-Reported by: output.
-
-Uncompressed Germany repack on bygg at `accfa1bb` (`87e29028`) spent
-600 ms across framing workers allocating and filling contiguous frames.
-The direct writer spent 282 ms packing aligned buffers and 2.69 s in
-aligned writes out of 3.376 s wall. The uncompressed input already
-borrows the reusable encoder buffer. Keep local framing and packing
-until an output representation can carry the allocation through I/O.
-[Repack measurements](../reference/performance/write-pipeline.md#uncompressed-repack-assembly-and-packing-bygg-2026-11-29-accfa1bb).
-
-Redesign: give compression or encoding an allocation whose ownership
-travels to I/O with reserved prefix space or separately owned headers.
-Schedule aligned destination extents once offsets are known, gathering
-segments and owning each boundary fragment once. Pad only the tail.
-Measure registered-buffer packing and range reads separately for
-io_uring. Shared ready work sized by destination bytes can also split
-giant ranges (PERF-003).
-
-First slice for the remaining segment design: retain one encoded body
-allocation through framing and positional output for ordinary repack.
-Price removed copies and output fragments on the uncompressed Germany
-arm before adding a shared recipe type. For io_uring, separately time
-source-range reads and registered-buffer packing on a range-heavy input
-before scheduling either away from the writer.
-
-Risks: buffer lifetime through async completion, short writes, non-overlapping
-direct extents, never publishing holes; keep an explicit proof every extent
-completed.
-
-Maintainer recommendation (2026-11-30): fold into PERF-001's ownership
-work rather than build alone. It stands out only on uncompressed output and
-is the write-side mirror of the read leases. Include an io_uring arm, since
-io_uring is the maintainer's production output and its registered-buffer
-packing copy is part of this.
 
 ## PERF-013 - Direct assembly for ordinary elements and the partial-node shadow
 

@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use crate::block_builder::{BlockBuilder, MemberData};
 use crate::commands::{
-    FramedBlocks, ensure_node_capacity_local, ensure_relation_capacity_local,
+    BlockSink, FramedBlocks, ensure_node_capacity_local, ensure_relation_capacity_local,
     ensure_way_capacity_local, flush_local,
 };
 use crate::owned::{dense_node_metadata, element_metadata};
 use crate::write::metrics::WriterMetrics;
-use crate::writer::Compression;
+use crate::writer::{Compression, EncodedFrame, frame_owned_block_pipelined};
 use crate::{Element, ElementKind, Error, PrimitiveBlock, Result};
 
 pub(super) struct Config<'a, 'h> {
@@ -25,9 +25,12 @@ pub(super) struct Config<'a, 'h> {
 }
 
 impl Config<'_, '_> {
-    pub fn frames(&self) -> FramedBlocks<'_> {
+    pub fn frames(&self) -> RepackFrames<'_> {
         let metrics: &WriterMetrics = &self.host.invocation.metrics().writer;
-        FramedBlocks::new(self.compression, metrics)
+        RepackFrames {
+            lent: FramedBlocks::new(self.compression, metrics),
+            frames: Vec::new(),
+        }
     }
 
     pub fn worker(&self) -> WorkerScratch {
@@ -43,7 +46,45 @@ impl Config<'_, '_> {
     }
 }
 
-type Frames = Vec<(ElementKind, Vec<u8>)>;
+pub(super) type Frames = Vec<(ElementKind, EncodedFrame)>;
+
+/// Repack's worker block sink. A compressed block is framed straight from
+/// the builder's reusable encode buffer ([`FramedBlocks`]). An uncompressed
+/// block is the frame's payload unchanged, so the builder's buffer is moved
+/// out instead (`BlockBuilder::take_owned`) and travels to the writer as
+/// the frame's body segment, which the backend gathers into its slabs: the
+/// framing workers no longer copy every body into a contiguous frame
+/// (reference/performance/write-pipeline.md).
+pub(super) struct RepackFrames<'a> {
+    lent: FramedBlocks<'a>,
+    /// The frames so far, each with its block's kind, in flush order.
+    pub frames: Frames,
+}
+
+impl BlockSink for RepackFrames<'_> {
+    fn flush(&mut self, bb: &mut BlockBuilder) -> Result<()> {
+        if self.lent.compression != Compression::None {
+            self.lent.flush(bb)?;
+            let lent = self.lent.frames.drain(..);
+            self.frames
+                .extend(lent.map(|(kind, frame)| (kind, EncodedFrame::Whole(frame))));
+            return Ok(());
+        }
+        let Some(block) = bb.take_owned()? else {
+            return Ok(());
+        };
+        let indexdata = block.index.serialize();
+        let frame = frame_owned_block_pipelined(
+            block.bytes,
+            &self.lent.compression,
+            Some(&indexdata),
+            block.tagdata.as_deref(),
+            self.lent.metrics,
+        )?;
+        self.frames.push((block.index.kind, frame));
+        Ok(())
+    }
+}
 
 pub(super) struct Decoded {
     pub source: Option<PrimitiveBlock>,
@@ -123,7 +164,7 @@ impl WorkerScratch {
         Ok(())
     }
 
-    pub fn finish(&mut self, frames: &mut FramedBlocks<'_>) -> Result<()> {
+    pub fn finish(&mut self, frames: &mut RepackFrames<'_>) -> Result<()> {
         flush_local(&mut self.builder, frames)?;
         self.release_scratch();
         Ok(())
@@ -140,7 +181,7 @@ impl WorkerScratch {
         kind: ElementKind,
         range: Range<usize>,
         preserve_locations: bool,
-        frames: &mut FramedBlocks<'_>,
+        frames: &mut RepackFrames<'_>,
     ) -> Result<()> {
         let bb = &mut self.builder;
         let mut members_buf: Vec<MemberData<'_>> = Vec::new();

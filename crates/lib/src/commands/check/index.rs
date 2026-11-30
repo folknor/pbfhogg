@@ -86,7 +86,7 @@ use crate::blob_meta::{BboxClaim, BlobBbox, BlobIndex};
 use crate::error::Result;
 use crate::file_reader::FileReader;
 use crate::read::decompress::decompress_blob_raw;
-use crate::read::frame::{Frames, RawBlobFrame};
+use crate::read::frame::{Frames, LeasedFrame};
 use crate::read::input::InputSource;
 
 /// Options for [`check_index`].
@@ -527,11 +527,11 @@ struct BlobVerdict {
 
 /// Decompress one OSMData blob into `block` (worker scratch) and diff its
 /// payload against its header's claims.
-fn verify_blob(ordinal: u64, frame: &RawBlobFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> {
+fn verify_blob(ordinal: u64, frame: &LeasedFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> {
     // Unconditional decode: the stored metadata is under test, so it must
     // not be allowed to decide which blobs get looked at.
     block.clear();
-    decompress_blob_raw(frame.blob_bytes(), block)?;
+    decompress_blob_raw(&frame.body, block)?;
     // A malformed payload is an error even when no metadata was stored.
     // Valid unsupported shapes remain unindexable rather than malformed. One
     // walk yields both the index and, where readable tagdata wants comparing,
@@ -597,14 +597,38 @@ fn check_index_inner(
     host: &crate::host::Entered<'_>,
 ) -> Result<IndexReport> {
     let path = input.path();
+    // Direct input leases each body out of the aligned extents it was read
+    // into, so no body is copied; buffered input keeps the owned frame
+    // (no buffered saving was measured). Germany index trials on bygg
+    // favoured 256 KiB transfers over 1 MiB ones, and one read in flight
+    // over four warm (see the direct reader).
+    #[cfg(feature = "linux-direct-io")]
+    if opts.direct_io {
+        let source = FileReader::open_direct_extents(input, &host.invocation)?;
+        let mut frames = Frames::of_input(source, path, host);
+        let report = index_walk(&mut frames, path, opts, host, Frames::next_leased);
+        frames.src.record(&host.invocation);
+        return report;
+    }
     let mut frames = Frames::of_file_input(
-        // Germany index trials on bygg favored the default refill over
-        // wider transfers and warm read concurrency. The remaining cost
-        // worth targeting here is the body copy (see the direct reader).
         FileReader::open_in(input, opts.direct_io, &host.invocation)?,
         path,
         host,
     );
+    index_walk(&mut frames, path, opts, host, |frames| {
+        Ok(frames.next_raw()?.map(LeasedFrame::from))
+    })
+}
+
+/// The index check over one walk, whose `next` delivers each frame's payload
+/// and claims.
+fn index_walk<S>(
+    frames: &mut Frames<S>,
+    path: &std::path::Path,
+    opts: &CheckIndexOptions,
+    host: &crate::host::Entered<'_>,
+    mut next: impl FnMut(&mut Frames<S>) -> Result<Option<LeasedFrame>>,
+) -> Result<IndexReport> {
     // The verifier is exempt from the command-input refusal of a partially
     // indexed file: reporting it, as a violation, is part of its job.
     frames.accept_partial_index();
@@ -618,9 +642,9 @@ fn check_index_inner(
     // header-less file gets the one missing-header error, not a clean report
     // over data blobs it cannot place. It is decoded only to refuse a file
     // whose required features say its payloads cannot be read.
-    match frames.next_raw()? {
+    match next(frames)? {
         Some(frame) if matches!(frame.blob_type, BlobKind::OsmHeader) => {
-            crate::blob::decode_blob_to_headerblock(frame.blob_bytes())
+            crate::blob::decode_blob_to_headerblock(&frame.body)
                 .map_err(|e| frames.locate(frame.id, e))?;
         }
         _ => return Err(crate::error::new_missing_header(path)),
@@ -631,8 +655,10 @@ fn check_index_inner(
     // and the verdicts are folded here in file order, so the report is the
     // one a sequential loop builds.
     let mut data_ordinal = 0_u64;
-    crate::read::frame_pool::map_frames_ordered(
-        &mut frames,
+    crate::read::frame_pool::map_walk_ordered(
+        frames,
+        next,
+        |frame: &LeasedFrame| frame.id,
         host,
         |frame| {
             if !matches!(frame.blob_type, BlobKind::OsmData) {
@@ -643,7 +669,7 @@ fn check_index_inner(
             Some((ordinal, frame))
         },
         Vec::new,
-        |block: &mut Vec<u8>, (ordinal, frame): (u64, RawBlobFrame)| {
+        |block: &mut Vec<u8>, (ordinal, frame): (u64, LeasedFrame)| {
             verify_blob(ordinal, &frame, block)
         },
         |verdict: BlobVerdict| {

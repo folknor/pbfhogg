@@ -64,7 +64,7 @@ pub(super) const REACH: &[Reach] = &[
         direct: RW,
         reads: "Front reads, passthrough and dedupe direct; clean classify preads buffered",
         writes: "All PBF writes direct",
-        uring: "Dedupe only",
+        uring: "Plain passthrough and dedupe",
     },
     Reach {
         path: &["sort"],

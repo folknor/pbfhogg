@@ -179,6 +179,101 @@ atomic OR per run of IDs sharing a word. Planet `ref-integrity`,
 `7f0363ce`; `6808a7c1` 26.6 s `a54f2b63`, 26.6 s `a5221b5d`. About 3 %, at
 the noise floor: the replay was not what bounds the check.
 
+## Direct index check leases bodies out of aligned extents (bygg, 2026-11-30, against `84e0160a`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD index-integrity --dataset germany --variant indexed --direct-io yes
+brokkr bench --iterations 1 index-integrity --dataset germany --variant indexed --direct-io yes
+```
+
+A is `84e0160a`. B is the uncommitted tree on it: direct `check --index`
+reads through `read::direct_extents`, whose frame bodies are `Bytes`
+leases over the 8 MiB aligned extents the 256 KiB `pread`s land in, so
+no body is copied. Still one read in flight. Cold cells followed
+`scripts/evict_page_cache.py` on the input; warm cells followed
+`scripts/warm_page_cache.py` (a whole buffered read). An extra A cell
+(`ac04ad29`, 1,640.0 ms) ran unwarmed after a direct B cell and is not in
+the pairs.
+
+| Order | Cache | Arm | Run | Wall |
+|---:|---|---|---|---:|
+| 1 | Cold | A | `0ac27a6e` | 1,663.4 ms |
+| 2 | Cold | B | `aa1faae2` | 1,553.1 ms |
+| 3 | Warm | A | `a39cb53a` | 1,640.3 ms |
+| 4 | Warm | B | `3bc5272f` | 1,545.8 ms |
+| 5 | Warm | B | `fc0c3271` | 1,540.4 ms |
+| 6 | Warm | A | `48330e8a` | 1,638.3 ms |
+| 7 | Cold | B | `9e18b07f` | 1,537.2 ms |
+| 8 | Cold | A | `f5113fe2` | 1,640.6 ms |
+
+Cold saved 6.6% and 6.3%, warm 5.8% and 6.0%. Warm and cold walls agree
+for both arms on this run, unlike the 2026-11-29 four-reader record whose
+warm baselines were faster. In pair 7-8 the `CHECK_INDEX` span went from
+1,638 to 1,534 ms and busy cores from 12.9 to 13.7; sampled peak anon rose
+from 37,824 to 57,824 KiB. B's counters: 4,745,928,916 body bytes leased
+(the whole census above), none copied, 30,836,482 read-ahead bytes moved at
+extent switches (0.65% of the input), and a high water of 40 MiB of extent
+storage.
+
+Keep it. The transfers are what remain: the walk still waits on one
+synchronous read at a time.
+
+Indexed Denmark direct and buffered JSON reports (`--max-errors 0`) were
+identical: 7,396 data blobs, all indexed, no violation.
+
+## Four outstanding reads into leased extents (bygg, 2026-11-30)
+
+A is the single-read leased source, snapshot `d236550f` based on `84e0160a`.
+B is the read-ahead trial before the final lint fixes, on that uncommitted tree at
+`84e0160a` (artifact `06d78efb04754aa3fd43b5c20a4a68a6`). Four owned
+threads each `pread` up to 256 KiB directly into the active extent.
+The source retires reads in file order. Both arms lease bodies to the
+index check workers.
+
+Each cell ran `brokkr bench --iterations 1 index-integrity --dataset
+germany --variant indexed --direct-io yes`, adding `--commit d236550f`
+before the bench name for A. Preparation used
+`scripts/evict_page_cache.py` or `scripts/warm_page_cache.py`.
+`fincore --bytes` showed zero or full residency, respectively, before
+invoking Brokkr. After Brokkr, every cell was fully resident, so the
+evicted label describes preparation before the runner. The sidecar still
+showed about 4.0-4.5 GiB of physical reads across cells. Each child exited 0.
+
+| Order | Cache prep | Arm | Run | Child wall (ms) | Read retirement wait (ms) |
+|---:|---|---|---|---:|---:|
+| 0 | Evicted, first build | A | `d871ba39` | 1,554.033 | - |
+| 1 | Evicted | A | `377d336f` | 1,400.986 | - |
+| 2 | Evicted | B | `1d9de900` | 1,842.651 | 1,768.142 |
+| 3 | Warm | A | `a087b0c6` | 1,553.472 | - |
+| 4 | Warm | B | `117107db` | 1,785.512 | 1,704.907 |
+| 5 | Warm | B | `a3a9d981` | 1,808.314 | 1,732.909 |
+| 6 | Warm | A | `e3f7d2ba` | 1,551.270 | - |
+| 7 | Evicted | B | `acb10fea` | 1,822.147 | 1,745.814 |
+| 8 | Evicted | A | `98383558` | 1,402.597 | - |
+
+Cell 0 built A for the first time and is outside the matched pairs.
+The B wait counter measures time the source blocked on an in-order
+retirement, including switch drains. A has no corresponding timer.
+Both arms leased 4,745,928,916 body bytes and copied zero. A moved
+30,836,482 bytes between extents and B moved 45,610,754. Extent high water
+was 32-40 MiB for A and 32 MiB for B.
+
+B was 31.5% and 29.9% slower after eviction and 14.9% and 16.6% slower
+warm. The elapsed difference was in `CHECK_INDEX` in all four phase
+comparisons. In the reverse evicted pair, physical reads were 4,528 vs
+4,484 MiB, peak device requests in flight were 2 vs 8, and busy cores
+were 14.9 vs 11.4 for A and B. Peak sampled anonymous memory was 59,972
+vs 103,640 KiB. Peak sampled dirty memory was identical (808 KiB), and
+neither child overlapped device writes in that pair. The reverse warm
+pair likewise showed negligible device writes. The data establishes a
+regression for this threaded implementation even when all bodies are
+leased. It does not isolate the cause of the additional wait.
+
+Declined: the single-read leased source stays. Threaded synchronous
+read-ahead has now lost twice (here, and the copying four-reader trial at
+`69cd67db`); read-ahead stays open for a different issuing mechanism,
+io_uring reads being the next to try.
+
 ## Direct index check transfer size (bygg, 2026-11-29, `29ff24a1`)
 
 ```sh

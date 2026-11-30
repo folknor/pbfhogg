@@ -214,10 +214,12 @@ impl UringState {
             // Copy chunk into the current registered buffer.
             // Safety: buf_idx is valid (acquired from pool), offset is within
             // the buffer allocation, and the buffer is not in-flight.
+            let t_pack = crate::counters::Stopwatch::start();
             unsafe {
                 let dst = self.pool.buf_ptr(buf_idx).add(self.current_len);
                 std::ptr::copy_nonoverlapping(data.as_ptr().add(offset), dst, chunk);
             }
+            t_pack.record_ns(&self.metrics().uring_pack_ns);
             self.accept_buffered(chunk);
             offset += chunk;
 
@@ -912,6 +914,18 @@ impl OutputSink for UringSink<'_> {
         self.state.write(&bytes)
     }
 
+    /// Gather the envelope and body straight into the registered slabs:
+    /// `write` fills one slab at a time, carries the partial slab into the
+    /// next item, submits only full slabs mid-stream and releases a slot only
+    /// on its write's completion, so the segments drop here, once copied.
+    fn write_segments(&mut self, segments: super::pipeline::RawSegments) -> Result<()> {
+        self.fault_point();
+        segments
+            .bytes
+            .iter()
+            .try_for_each(|bytes| self.state.write(bytes))
+    }
+
     fn copy_range(
         &mut self,
         in_file: crate::read::input::InputFile,
@@ -919,14 +933,17 @@ impl OutputSink for UringSink<'_> {
         len: u64,
     ) -> Result<()> {
         self.fault_point();
-        super::copy_range::read_range(
+        let t_range = crate::counters::Stopwatch::start();
+        let result = super::copy_range::read_range(
             &in_file,
             offset,
             len,
             self.cancel,
             self.state,
             &mut self.direct,
-        )?;
+        );
+        t_range.record_ns(&self.state.metrics().uring_range_read_ns);
+        result?;
         // The Arc keeps the input open across the read loop.
         drop(in_file);
         Ok(())

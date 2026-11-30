@@ -56,11 +56,21 @@ crate::counters::counter_set! {
     /// half the tests' refusal predicates lack. It is not proof that every
     /// transfer used that descriptor, nor that the page cache was bypassed
     /// (a filesystem may fall back to buffered I/O, see the module docs).
-    /// One add per open, never per transfer. Emitted at the end of the
-    /// invocation by `crate::read::emit_read_counters`.
+    /// One add per open, never per transfer; the extent counters add once
+    /// per leased direct source, when its walk ends. Emitted at the end of
+    /// the invocation by `crate::read::emit_read_counters`.
     pub(crate) struct DirectIoMetrics {
         pub(crate) read_opens => "direct_io_read_opens",
         pub(crate) write_opens => "direct_io_write_opens",
+        /// Frame body bytes leased out of direct extents, uncopied
+        /// (`read::direct_extents`).
+        pub(crate) extent_leased_bytes => "direct_extent_leased_bytes",
+        /// Frame body bytes copied because the extent cap refused a lease.
+        pub(crate) extent_copied_body_bytes => "direct_extent_copied_body_bytes",
+        /// Read-ahead bytes copied into a new window at an extent switch.
+        pub(crate) extent_tail_move_bytes => "direct_extent_tail_move_bytes",
+        /// Most extent storage one source held at once, leased or cached.
+        pub(crate) extent_bytes_high_water => "direct_extent_bytes_high_water",
     }
 }
 

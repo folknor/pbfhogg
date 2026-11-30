@@ -29,11 +29,12 @@ use std::sync::atomic::Ordering::Relaxed;
 pub use crate::write::compression::{Compression, CompressionError, ZlibLevel, ZstdLevel};
 
 // Blob framing / encoding helpers live in the sibling `framing` module.
-use super::framing::{FrameScratch, PIPELINE_SCRATCH, frame_blob_into, frame_in_scratch};
 pub(crate) use super::framing::{
-    frame_blob, frame_blob_pipelined, frame_blob_pipelined_pieces, reframe_raw_with_index,
-    strip_blob_header_fields, strip_header_block_fields,
+    EncodedFrame, frame_blob, frame_blob_pipelined, frame_blob_pipelined_pieces,
+    frame_owned_block_pipelined, reframe_raw_with_index, strip_blob_header_fields,
+    strip_header_block_fields,
 };
+use super::framing::{FrameScratch, PIPELINE_SCRATCH, frame_in_scratch, frame_owned_blob};
 
 // Pipeline plumbing (ordered channel items, sink trait, permit pool, writer
 // thread) lives in the sibling `pipeline` module.
@@ -175,6 +176,7 @@ fn reserve(pipeline: &mut WritePipeline) -> Result<(PermitGuard, Slot)> {
 /// An already-framed item the producer sends itself, as the caller handed
 /// it over: nothing is copied or measured until [`send_raw`] holds a slot.
 enum RawPayload<'a> {
+    Segments(super::pipeline::RawSegments),
     Borrowed(&'a [u8]),
     Owned(Vec<u8>),
     Chunks(Vec<Vec<u8>>),
@@ -192,6 +194,9 @@ impl RawPayload<'_> {
         match self {
             Self::Borrowed(b) => (&m.payload_raw_items, &m.payload_raw_bytes, b.len() as u64),
             Self::Owned(b) => (&m.payload_raw_items, &m.payload_raw_bytes, b.len() as u64),
+            Self::Segments(segments) => {
+                (&m.payload_raw_items, &m.payload_raw_bytes, segments.len())
+            }
             Self::Chunks(chunks) => (
                 &m.payload_raw_chunk_items,
                 &m.payload_raw_chunk_bytes,
@@ -218,6 +223,7 @@ impl RawPayload<'_> {
         match self {
             Self::Borrowed(b) => OutputChunk::Raw(b.to_vec()),
             Self::Owned(b) => OutputChunk::Raw(b),
+            Self::Segments(segments) => OutputChunk::Segments(segments),
             Self::Chunks(chunks) => OutputChunk::RawChunks(chunks),
             Self::CopyRange {
                 in_file,
@@ -356,9 +362,9 @@ impl FramingJob {
         let metrics = &invocation.metrics().writer;
         // A scan runs here, on the framing worker, outside the scratch
         // borrow; its failure is this slot's ordered result.
-        let result = meta.with_fields(&uncompressed, |indexdata, tagdata, way_members| {
+        let framed = meta.with_fields(&uncompressed, |indexdata, tagdata, way_members| {
             PIPELINE_SCRATCH.with_borrow_mut(|scratch| {
-                frame_blob_into(
+                frame_owned_blob(
                     "OSMData",
                     &uncompressed,
                     &compression,
@@ -370,11 +376,13 @@ impl FramingJob {
                 )
             })
         });
+        // An uncompressed payload is the block itself: it travels on as the
+        // frame's body segment for the backend to gather, never copied into
+        // a contiguous frame here.
+        let result = framed.map(|framed| framed.with_block(uncompressed));
         if let Ok(ref frame) = result {
             metrics.payload_framed_items.fetch_add(1, Relaxed);
-            metrics
-                .payload_framed_bytes
-                .fetch_add(frame.len() as u64, Relaxed);
+            metrics.payload_framed_bytes.fetch_add(frame.len(), Relaxed);
             // Where the framing above actually ran, checked here on the
             // thread that ran it: a worker of the writer's own executor or
             // not. It must stay beside the framing call; moved to a wrapper
@@ -392,10 +400,9 @@ impl FramingJob {
         // closure has no `Result` to return it in. Record it so the
         // producer's next call can join and surface the real cause instead
         // of grinding on to `flush()`. See `WriterGone`.
-        // The frame travels as one whole buffer, assembled here on the
-        // framing thread; it was counted as a framed payload above, not as a
-        // raw one, because this slot was reserved by `write_osm_data`.
-        if slot.send(result.map(OutputChunk::Raw)).is_err() {
+        // Counted as a framed payload above, not as a raw one, because this
+        // slot was reserved by `write_osm_data`.
+        if slot.send(result.map(OutputChunk::from)).is_err() {
             writer_gone.record();
         }
         record_send_wait(t_send, metrics);
@@ -1195,6 +1202,10 @@ impl<W: Write> PbfWriter<W> {
         let result = metrics.time_handoff(|| match payload {
             RawPayload::Borrowed(bytes) => write_accepted(w, bytes, metrics),
             RawPayload::Owned(bytes) => write_accepted(w, &bytes, metrics),
+            RawPayload::Segments(segments) => segments
+                .bytes
+                .iter()
+                .try_for_each(|bytes| write_accepted(&mut *w, bytes, metrics)),
             RawPayload::Chunks(chunks) => chunks
                 .iter()
                 .try_for_each(|chunk| write_accepted(&mut *w, chunk, metrics)),
@@ -1233,6 +1244,35 @@ impl<W: Write> PbfWriter<W> {
         } else {
             self.write_raw_sync(RawPayload::Owned(raw_framed_bytes))
         }
+    }
+
+    /// Write a frame a worker framed itself (see
+    /// [`frame_owned_block_pipelined`]), whole or as envelope and body.
+    pub(crate) fn write_encoded_frame(&mut self, frame: EncodedFrame) -> Result<()> {
+        match frame {
+            EncodedFrame::Whole(frame) => self.write_raw_owned(frame),
+            EncodedFrame::Segments(segments) => self.write_raw_segments(segments),
+        }
+    }
+
+    /// Write one pre-framed frame as its envelope and body segments, which
+    /// the backend gathers in order without assembling the frame.
+    pub(crate) fn write_raw_segments(
+        &mut self,
+        segments: super::pipeline::RawSegments,
+    ) -> Result<()> {
+        let _call = self.cancel.call();
+        let result = self.check_cancel().and_then(|()| {
+            let payload = RawPayload::Segments(segments);
+            if let Some(ref mut pipeline) = self.pipeline {
+                send_raw(pipeline, payload)?;
+                self.mark_pending();
+                Ok(())
+            } else {
+                self.write_raw_sync(payload)
+            }
+        });
+        self.poison_on_error(result)
     }
 
     /// Write multiple pre-framed raw blob chunks without concatenating them.

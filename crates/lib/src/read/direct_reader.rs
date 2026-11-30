@@ -249,8 +249,11 @@ impl DirectReader {
     /// On bygg at 29ff24a1, 1 MiB transfers took 59-61% longer for
     /// Germany index integrity. Four 256 KiB reads in flight at 69cd67db
     /// saved 2.1-2.5% cold but lost 12.9-19.7% warm. Header copy and frame
-    /// allocation together cost about 17 ms at 884f0680. Revisit refill
-    /// concurrency when leased extents also eliminate the body copy.
+    /// allocation together cost about 17 ms at 884f0680. Direct `check
+    /// --index` no longer reads through here: it leases bodies out of
+    /// `read::direct_extents`, which removed the body copy (see
+    /// reference/performance/check.md), and refill concurrency belongs
+    /// on that source.
     fn fill_with<P>(&mut self, pread: &mut P) -> io::Result<usize>
     where
         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,

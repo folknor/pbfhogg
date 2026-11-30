@@ -1664,6 +1664,46 @@ mod backends {
     use super::*;
 
     #[test]
+    fn cat_direct_leases_preserve_frames_across_inputs_and_the_pool() {
+        let dir = crate::common::test_scratch();
+        let first = dir.path().join("first.pbf");
+        let second = dir.path().join("second.pbf");
+        let expected = dir.path().join("buffered.pbf");
+        let actual = dir.path().join("direct.pbf");
+        let blocks: Vec<_> = [true, false, true, true]
+            .into_iter()
+            .zip(partial_index_blocks())
+            .collect();
+        write_raw_block_pbf(&first, true, &[], &blocks);
+        write_raw_block_pbf(&second, true, &[], &blocks);
+        let mut bytes = std::fs::read(&first).unwrap();
+        let frames = crate::common::adversarial::locate_blobs(&bytes);
+        // Preserve an unknown varint field in both the inline indexed
+        // prefix and an indexed frame returned by the frame pool.
+        for frame in [&frames[3], &frames[1]] {
+            let header_len = u32::try_from(frame.header_end - frame.header_start).unwrap();
+            bytes[frame.frame_start..frame.header_start]
+                .copy_from_slice(&(header_len + 2).to_be_bytes());
+            bytes.splice(frame.header_end..frame.header_end, [0x38, 0x2a]);
+        }
+        std::fs::write(&first, bytes).unwrap();
+        let inputs = [first.as_path(), second.as_path()];
+
+        let buffered = run_cat(&inputs, &expected, None, &[], false);
+        assert!(buffered.status.success(), "{}", buffered.stderr_str());
+        let direct = run_cat(&inputs, &actual, None, &[], true);
+        if direct.is_o_direct_unsupported() {
+            crate::common::skip("O_DIRECT not supported on this filesystem");
+            return;
+        }
+        assert!(direct.status.success(), "{}", direct.stderr_str());
+        assert_eq!(
+            std::fs::read(actual).unwrap(),
+            std::fs::read(expected).unwrap()
+        );
+    }
+
+    #[test]
     fn cat_passthrough_direct_io() {
         let dir = crate::common::test_scratch();
         let input = dir.path().join("input.osm.pbf");

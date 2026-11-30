@@ -503,68 +503,144 @@ fn write_passthrough(
     host: &crate::host::Entered<'_>,
     writer: &mut PbfWriter<FileWriter>,
 ) -> Result<PassthroughTally> {
-    let compression = write.compression;
-    let metrics = &host.invocation.metrics().writer;
     let mut tally = PassthroughTally::default();
-    let mut decompress_buf: Vec<u8> = Vec::new();
-
+    let mut decompress_buf = Vec::new();
+    #[cfg(feature = "linux-direct-io")]
+    let pool = write
+        .direct_reads
+        .then(crate::read::direct_extents::ExtentPool::for_walk);
     for input in files {
+        #[cfg(feature = "linux-direct-io")]
+        if let Some(pool) = &pool {
+            let source = FileReader::open_direct_extents_in_pool(
+                input.into(),
+                &host.invocation,
+                std::sync::Arc::clone(pool),
+            )?;
+            let mut frames = Frames::of_input(source, input.path(), host);
+            let result = walk_passthrough(
+                &mut frames,
+                |frames| Ok(frames.next_leased_with_envelope()?.map(CatFrame::Leased)),
+                write.compression,
+                declared,
+                host,
+                writer,
+                &mut tally,
+                &mut decompress_buf,
+            );
+            frames.src.record(&host.invocation);
+            result?;
+            continue;
+        }
         let mut frames = Frames::of_file_input(
             FileReader::open_in(input, write.direct_reads, &host.invocation)?,
             input.path(),
             host,
         );
-        // Plain cat indexes the blobs that lack indexdata.
-        frames.accept_partial_index();
-
-        // The indexed prefix is copied on the walk itself, with no decode and
-        // no pool hop: an indexed input never leaves this loop. The first
-        // blob without indexdata is processed here, and the rest of the walk
-        // goes to a frame pool, since each such blob is decompressed and
-        // scanned (a serial walk ran at one core). Whichever comes after it
-        // - indexed or not - takes the pool, so a partially indexed file is
-        // handled either way, with the blobs written in input order.
-        // On plain buffered cat these reads overlap the writer's writes.
-        // Submitting ranges serialized both on the buffered writer, even
-        // with bounded ranges. Revisit on a backend that runs ranges in
-        // parallel. See reference/performance/cat.md.
-        let mut first_unindexed = None;
-        while let Some(frame) = frames.next_raw()? {
-            if !matches!(frame.blob_type, BlobKind::OsmData) {
-                continue;
-            }
-            if frame.index.is_some() {
-                writer.write_raw_owned(frame.frame_bytes)?;
-                tally.blobs += 1;
-            } else {
-                first_unindexed = Some(frame);
-                break;
-            }
-        }
-        let Some(first) = first_unindexed else {
-            continue;
-        };
-        let id = first.id;
-        let done = reindex_frame(first, &mut decompress_buf, declared, compression, metrics)
-            .map_err(|e| frames.locate(id, e))?;
-        tally.fold(done, writer)?;
-        crate::read::frame_pool::map_frames_ordered(
+        walk_passthrough(
             &mut frames,
+            |frames| Ok(frames.next_raw()?.map(CatFrame::Raw)),
+            write.compression,
+            declared,
             host,
-            |frame| matches!(frame.blob_type, BlobKind::OsmData).then_some(frame),
-            Vec::new,
-            |buf, frame| reindex_frame(frame, buf, declared, compression, metrics),
-            |done| tally.fold(done, writer),
+            writer,
+            &mut tally,
+            &mut decompress_buf,
         )?;
     }
 
     Ok(tally)
 }
 
+/// Copy the indexed prefix on the walk. Once reindexing starts, the ordered
+/// frame pool scans missing indexes in parallel and forwards indexed frames.
+#[allow(clippy::too_many_arguments)]
+fn walk_passthrough<S>(
+    frames: &mut Frames<S>,
+    mut next: impl FnMut(&mut Frames<S>) -> Result<Option<CatFrame>>,
+    compression: Compression,
+    declared: Declared,
+    host: &crate::host::Entered<'_>,
+    writer: &mut PbfWriter<FileWriter>,
+    tally: &mut PassthroughTally,
+    decompress_buf: &mut Vec<u8>,
+) -> Result<()> {
+    let metrics = &host.invocation.metrics().writer;
+    frames.accept_partial_index();
+    while let Some(frame) = next(frames)? {
+        let (is_data, indexed, id) = frame.claims();
+        if !is_data {
+            continue;
+        }
+        if indexed {
+            frame.write(writer)?;
+            tally.blobs += 1;
+            continue;
+        }
+        let done = reindex_frame(frame, decompress_buf, declared, compression, metrics)
+            .map_err(|e| frames.locate(id, e))?;
+        tally.fold(done, writer)?;
+        return crate::read::frame_pool::map_walk_ordered(
+            frames,
+            next,
+            |frame| frame.claims().2,
+            host,
+            |frame| frame.claims().0.then_some(frame),
+            Vec::new,
+            |buf, frame| reindex_frame(frame, buf, declared, compression, metrics),
+            |done| tally.fold(done, writer),
+        );
+    }
+    Ok(())
+}
+
+enum CatFrame {
+    Raw(crate::read::frame::RawBlobFrame),
+    #[cfg(feature = "linux-direct-io")]
+    Leased(crate::read::frame::LeasedFrame),
+}
+
+impl CatFrame {
+    fn claims(&self) -> (bool, bool, crate::read::frame::FrameId) {
+        match self {
+            Self::Raw(frame) => (
+                frame.blob_type == BlobKind::OsmData,
+                frame.index.is_some(),
+                frame.id,
+            ),
+            #[cfg(feature = "linux-direct-io")]
+            Self::Leased(frame) => (
+                frame.blob_type == BlobKind::OsmData,
+                frame.index.is_some(),
+                frame.id,
+            ),
+        }
+    }
+
+    fn write<W: std::io::Write>(self, writer: &mut PbfWriter<W>) -> Result<()> {
+        match self {
+            Self::Raw(frame) => writer.write_raw_owned(frame.frame_bytes),
+            #[cfg(feature = "linux-direct-io")]
+            Self::Leased(frame) => writer.write_raw_segments(crate::write::RawSegments {
+                bytes: [frame.envelope, frame.body],
+                backing_capacity: frame.backing_capacity,
+            }),
+        }
+    }
+
+    fn body(&self) -> &[u8] {
+        match self {
+            Self::Raw(frame) => frame.blob_bytes(),
+            #[cfg(feature = "linux-direct-io")]
+            Self::Leased(frame) => &frame.body,
+        }
+    }
+}
+
 /// What plain cat did with one data blob.
 enum Reindexed {
     /// Already indexed: the frame, whole.
-    Copied(Vec<u8>),
+    Copied(CatFrame),
     /// Unindexed: its payload under a rebuilt blob header carrying indexdata.
     Reframed(Vec<u8>),
     /// Unindexed, and no single index describes its block: re-encoded into
@@ -597,7 +673,7 @@ impl PassthroughTally {
     ) -> Result<()> {
         match done {
             Reindexed::Copied(frame) => {
-                writer.write_raw_owned(frame)?;
+                frame.write(writer)?;
                 self.blobs += 1;
             }
             Reindexed::Reframed(frame) => {
@@ -625,16 +701,16 @@ impl PassthroughTally {
 /// built, or re-encoded when no single index describes its block. Errors are
 /// unlocated; the caller places them at the frame.
 fn reindex_frame(
-    frame: crate::read::frame::RawBlobFrame,
+    frame: CatFrame,
     buf: &mut Vec<u8>,
     declared: Declared,
     compression: Compression,
     metrics: &crate::write::metrics::WriterMetrics,
 ) -> Result<Reindexed> {
-    if frame.index.is_some() {
-        return Ok(Reindexed::Copied(frame.frame_bytes));
+    if frame.claims().1 {
+        return Ok(Reindexed::Copied(frame));
     }
-    let blob_bytes = frame.blob_bytes();
+    let blob_bytes = frame.body();
     decompress_blob_raw(blob_bytes, buf)?;
     let (index, tagdata) = scan_block_ids_and_tags(buf)?;
     let Some(index) = index else {

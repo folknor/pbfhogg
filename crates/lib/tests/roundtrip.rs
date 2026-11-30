@@ -787,6 +787,106 @@ fn roundtrip_pipelined_direct_io() {
     }
 }
 
+/// Uncompressed blocks whose frames straddle the 256 KiB write slabs at
+/// unaligned offsets. Pipelined framing hands each one to the backend as an
+/// envelope plus the block itself, which every backend gathers in order; the
+/// output must be byte-identical to the synchronous writer's whole frames.
+fn uncompressed_slab_blocks() -> Vec<Vec<u8>> {
+    let value = "v".repeat(997);
+    (0..12_i64)
+        .map(|i| {
+            let mut bb = BlockBuilder::new();
+            let count = 90 + i * 37;
+            for j in 0..count {
+                let id = i * 1_000 + j + 1;
+                // Distinct per node, so the string table cannot share it.
+                let value = format!("{id}{value}");
+                bb.add_node(id, 1, 2, [("k", value.as_str())], None);
+            }
+            bb.take().unwrap().unwrap().to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn uncompressed_segments_match_sync_frames_on_every_backend() {
+    let dir = crate::common::test_scratch();
+    let header = block_builder::HeaderBuilder::new().build().unwrap();
+    let blocks = uncompressed_slab_blocks();
+
+    let mut expected = Vec::new();
+    let mut sync = PbfWriter::new(&mut expected, Compression::None);
+    sync.write_header(&header).unwrap();
+    for block in &blocks {
+        sync.write_primitive_block(block).unwrap();
+    }
+    sync.flush().unwrap();
+    drop(sync);
+    assert!(expected.len() > 3 * 256 * 1024, "frames must cross slabs");
+
+    let check = |name: &str, path: &std::path::Path, opened| {
+        let mut writer: PbfWriter<_> = match opened {
+            Ok(writer) => writer,
+            Err(e) => {
+                let e: pbfhogg::Error = e;
+                #[cfg(feature = "linux-direct-io")]
+                if name == "direct" && crate::common::direct_io_unavailable(&e) {
+                    crate::common::skip(format!("O_DIRECT not supported: {e}"));
+                    return;
+                }
+                #[cfg(feature = "linux-io-uring")]
+                if name == "uring" && crate::common::is_uring_unavailable(&e) {
+                    crate::common::skip(format!("io_uring not available: {e}"));
+                    return;
+                }
+                panic!("{name}: open failed: {e}");
+            }
+        };
+        for block in &blocks {
+            writer.write_primitive_block(block).unwrap();
+        }
+        writer.flush().unwrap();
+        assert!(
+            std::fs::read(path).unwrap() == expected,
+            "{name}: segmented output differs from the sync writer's frames"
+        );
+    };
+    let path = |name: &str| dir.path().join(format!("segments-{name}.osm.pbf"));
+    let executor = crate::common::test_executor;
+
+    let p = path("buffered");
+    check(
+        "buffered",
+        &p,
+        PbfWriter::to_path(&p, Compression::None, &header, executor()),
+    );
+    let p = path("parallel");
+    check(
+        "parallel",
+        &p,
+        PbfWriter::to_path_parallel(&p, Compression::None, &header, executor()),
+    );
+    #[cfg(feature = "linux-direct-io")]
+    {
+        let p = path("direct");
+        check(
+            "direct",
+            &p,
+            PbfWriter::to_path_direct(&p, Compression::None, &header, executor()),
+        );
+    }
+    #[cfg(feature = "linux-io-uring")]
+    {
+        let _lease = pbfhogg_test_scratch::locked_memory_lease();
+        let p = path("uring");
+        check(
+            "uring",
+            &p,
+            PbfWriter::to_path_uring(&p, Compression::None, &header, executor()),
+        );
+    }
+}
+
 /// Write a tiny PBF (single node) via io_uring, read back, verify content.
 /// The file will be well under one PAGE_SIZE, so this exercises the
 /// `flush_final` padding + `set_len` truncation code path.

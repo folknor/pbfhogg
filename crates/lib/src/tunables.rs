@@ -425,6 +425,26 @@ pub(crate) const NOFILE_PROBE_FAILED_ASSUMED_SOFT: u64 = 1024;
 pub(crate) const IO_BUF_BYTES: usize = 256 * 1024;
 const _: () = assert!(IO_BUF_BYTES.is_multiple_of(crate::direct_io::DIO_ALIGN_FLOOR));
 
+/// Size of one leased direct-input extent (`read::direct_extents`): the
+/// aligned allocation that frame bodies are leased from. A frame that does
+/// not fit the rest of the current extent starts a new one, copying only
+/// the read-ahead tail (under one `IO_BUF_BYTES` transfer), so this bounds
+/// that copy's share of the input to about `IO_BUF_BYTES / this`. Extents
+/// of this size are cached and reused; a larger one is sized to its frame
+/// and freed. A multiple of `IO_BUF_BYTES`, so of every alignment a direct
+/// open accepts.
+pub(crate) const DIRECT_EXTENT_BYTES: usize = 8 << 20;
+const _: () = assert!(DIRECT_EXTENT_BYTES.is_multiple_of(IO_BUF_BYTES));
+
+/// Cap on the extent storage one leased direct source allocates, held by
+/// leases or cached. The frames in flight pin extents (a frame pool issues
+/// `workers + FRAME_POOL_WINDOW_SLACK` frames ahead of its fold); past the
+/// cap the source copies bodies out of its own buffer instead of waiting.
+/// Above the largest frame the format allows, so no frame size alone is
+/// refused.
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+pub(crate) const DIRECT_EXTENT_CAP_BYTES: usize = 256 << 20;
+
 /// Default per-block element cap used by `BlockBuilder::new`.
 ///
 /// Matches the common PBF packing convention used by osmium. Non-zero by

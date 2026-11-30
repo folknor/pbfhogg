@@ -65,6 +65,11 @@ use super::range_writeback::{self, RangeWriteback};
 enum WriteOp {
     /// Plain `pwrite` at `offset`.
     Write { offset: u64, bytes: Vec<u8> },
+    /// `pwritev` one frame's envelope and body at `offset`.
+    WriteSegments {
+        offset: u64,
+        segments: super::pipeline::RawSegments,
+    },
     /// `pwritev` a group of buffers starting at `offset`.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     WriteGroup { offset: u64, chunks: Vec<Vec<u8>> },
@@ -86,6 +91,7 @@ enum WriteOp {
 impl WriteOp {
     fn end(&self) -> u64 {
         match self {
+            Self::WriteSegments { offset, segments } => offset + segments.len(),
             Self::Write { offset, bytes } => offset + bytes.len() as u64,
             #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
             Self::WriteGroup { offset, chunks } => {
@@ -382,6 +388,12 @@ impl OutputSink for PoolDispatch<'_> {
         self.send(WriteOp::Write { offset, bytes }, len)
     }
 
+    fn write_segments(&mut self, segments: super::pipeline::RawSegments) -> Result<()> {
+        let len = segments.len();
+        let offset = self.offset;
+        self.send(WriteOp::WriteSegments { offset, segments }, len)
+    }
+
     // Keep FileExt's scalar path on other targets, including 32-bit Linux
     // where off_t can be too narrow for large PBF output offsets.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -500,6 +512,20 @@ fn worker_loop(
         let end = completed.map(|_| op.end());
         let t = crate::counters::Stopwatch::start();
         let result = match op {
+            WriteOp::WriteSegments { offset, segments } => {
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                let result = write_group_at(file, offset, &segments.bytes);
+                #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+                let result = {
+                    let mut offset = offset;
+                    segments.bytes.iter().try_for_each(|bytes| {
+                        file.write_all_at(bytes, offset)?;
+                        offset += bytes.len() as u64;
+                        Ok(())
+                    })
+                };
+                result.map_err(Error::from)
+            }
             WriteOp::Write { offset, bytes } => {
                 file.write_all_at(&bytes, offset).map_err(Error::from)
             }
@@ -547,7 +573,11 @@ fn worker_loop(
 const IOV_BATCH: usize = 1024;
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn write_group_at(file: &File, mut offset: u64, chunks: &[Vec<u8>]) -> std::io::Result<()> {
+fn write_group_at(
+    file: &File,
+    mut offset: u64,
+    chunks: &[impl AsRef<[u8]>],
+) -> std::io::Result<()> {
     use std::io;
     use std::os::fd::AsRawFd;
 

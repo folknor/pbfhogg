@@ -533,3 +533,22 @@ each under its input action, and CORRECTNESS.md says the same (only
 output is not grouped. Reword the row to "input order" after confirming the
 verifier's check claims no grouping.
 
+## DOC-078 - The classify module doc omits the streamed entry points and has malformed doc comments
+
+Reported by: the spar accounting of the streamed-discovery item, from a
+scout lateral (2026-11-30); read from source.
+
+`crates/lib/src/scan/classify.rs` opens with "Four modes:" and then lists
+five bullets (the two classify phases, the projection accumulator, the raw
+scan and its projection twins), none of which is a streamed-schedule entry
+point: the module's `stream_project_phase_ordered`,
+`stream_project_phase_unordered`, `stream_project_accumulate` and the newer
+`stream_node_phase`, which run workers while the header walk is still
+producing descriptors, are not mentioned. Further down, the doc of the
+test-only `parallel_classify_accumulate` ends in an empty "# When to use"
+heading, and the doc of the following projection accumulator has a line
+that begins with six slashes ("////// The per-worker `S` is held..."),
+which renders as a stray "//" in rustdoc. Reword the module overview to
+describe the completed-schedule and streamed families without a count,
+and repair the two doc comments.
+

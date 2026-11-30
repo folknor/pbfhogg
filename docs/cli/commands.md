@@ -1479,7 +1479,7 @@ pbfhogg cat [OPTIONS] --output <OUTPUT> <FILES>...
 | `--repair` | Validate every data blob and rewrite one refused for a repeated `Info` or `DenseInfo` into the merged message. With `--type` it needs `--clean`; not valid with `--dedupe` or `--reindex`. See above |
 | `--compression` | Blob compression [default: zlib] |
 | `--direct-io` | Use O_DIRECT on the paths listed in the [I/O capability matrix](#io-capability-matrix) |
-| `--io-uring` | Use io_uring for output I/O. Only valid with `--dedupe` - the plain `cat` path has no io_uring writer, and passing it there is an error. |
+| `--io-uring` | Use io_uring for output I/O. Supported for plain passthrough and `--dedupe`. Combine with `--direct-io` to use direct input reads. |
 | `--force` | Proceed on unindexed input with the slower fallback. Requires `--type` or `--dedupe`: plain `cat` adds the indexdata and `--clean` without `--type` decodes every blob once either way, so neither refuses and `--force` with only those is an error. `--type node,way,relation --clean` is the clean pass, which does not refuse; `--force` there is accepted and does nothing. |
 | `--generator` | Override writing program name |
 | `--output-header <K=V>` | Set output header fields (repeatable) |
@@ -2861,7 +2861,7 @@ Where commands use `--direct-io` (O_DIRECT bypass of page cache) and `--io-uring
 | inspect | Index scan buffered; header probes, --show and full-decode fallback direct; --nodes front probe direct with buffered classify preads | - | - |
 | inspect tags | Kind-restricting type/expression probe direct; unfiltered counting, schedule and classify preads buffered | - | - |
 | check | ID front read and index check direct; refs, locations and ID body preads buffered | - | - |
-| cat | Front reads, passthrough and dedupe direct; clean classify preads buffered | All PBF writes direct | Dedupe only |
+| cat | Front reads, passthrough and dedupe direct; clean classify preads buffered | All PBF writes direct | Plain passthrough and dedupe |
 | sort | All reads direct, including copied ranges | All PBF writes direct | Yes |
 | repack | Front read direct; classify preads buffered | All PBF writes direct | Yes |
 | degrade | Front read and raw frames direct; decode classify preads buffered | All PBF writes direct | Yes |

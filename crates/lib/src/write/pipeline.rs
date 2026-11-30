@@ -15,6 +15,25 @@ use std::io::Write;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
+/// A frame as two owned segments in wire order, its envelope and its body,
+/// sharing one output sequence. Whoever owns the bytes (an input lease, an
+/// encoder's block allocation) keeps them until the backend has gathered
+/// them: the direct and io_uring backends copy each segment straight into
+/// their aligned or registered slabs, the positional pool and buffered
+/// files `pwritev` them, so no contiguous frame is ever assembled.
+pub(crate) struct RawSegments {
+    pub(crate) bytes: [bytes::Bytes; 2],
+    /// Full backing allocation capacity charged to this slot. Slots sharing
+    /// an extent each charge its full capacity; the source pool counts it once.
+    pub(crate) backing_capacity: usize,
+}
+
+impl RawSegments {
+    pub(super) fn len(&self) -> u64 {
+        self.bytes.iter().map(|bytes| bytes.len() as u64).sum()
+    }
+}
+
 /// One unit of output the writer thread can consume, independent of backend.
 ///
 /// `Raw` is the common case: one whole frame, either assembled by a framing
@@ -23,6 +42,9 @@ use std::thread::JoinHandle;
 /// (passthrough or rewrites). `CopyRange` asks the backend to splice bytes from another
 /// fd via `copy_file_range`.
 pub(crate) enum OutputChunk {
+    /// One frame as an envelope and a body in separate owned buffers
+    /// (cat's leased passthrough, uncompressed `OSMData` framing).
+    Segments(RawSegments),
     /// One whole frame's bytes.
     Raw(Vec<u8>),
     /// Multiple framed blob chunks in output order, kept in their own buffers.
@@ -48,6 +70,15 @@ pub(crate) enum OutputChunk {
     },
 }
 
+impl From<super::framing::EncodedFrame> for OutputChunk {
+    fn from(frame: super::framing::EncodedFrame) -> Self {
+        match frame {
+            super::framing::EncodedFrame::Whole(frame) => Self::Raw(frame),
+            super::framing::EncodedFrame::Segments(segments) => Self::Segments(segments),
+        }
+    }
+}
+
 impl OutputChunk {
     /// Owned output-buffer capacity this chunk holds, in bytes: what
     /// `writer_reorder_bytes_high_water` counts per occupied slot. Capacity,
@@ -56,6 +87,7 @@ impl OutputChunk {
     /// of buffer descriptors. A `CopyRange` holds no output buffer.
     fn buffer_capacity(&self) -> u64 {
         match self {
+            Self::Segments(segments) => segments.backing_capacity as u64,
             Self::Raw(bytes) => bytes.capacity() as u64,
             Self::RawChunks(chunks) => {
                 let outer = (chunks.capacity() as u64) * (size_of::<Vec<u8>>() as u64);
@@ -206,6 +238,10 @@ pub(crate) trait OutputSink {
         accept_chunks(self, chunks, metrics)
     }
 
+    /// Accept one frame's segments as the next output, gathered by the
+    /// backend in order. The segments may drop once their bytes are copied.
+    fn write_segments(&mut self, segments: RawSegments) -> Result<()>;
+
     /// Accept `len` bytes of `in_file` from `offset` as the next output.
     fn copy_range(
         &mut self,
@@ -254,6 +290,12 @@ fn hand_off<S: OutputSink>(
     metrics: &WriterMetrics,
 ) -> Result<()> {
     match chunk {
+        OutputChunk::Segments(segments) => {
+            let len = segments.len();
+            sink.write_segments(segments)?;
+            metrics.record_accepted(len);
+            Ok(())
+        }
         OutputChunk::Raw(bytes) => accept_owned(sink, bytes, metrics),
         OutputChunk::RawChunks(chunks) => sink.write_chunks(chunks, metrics),
         OutputChunk::CopyRange {
@@ -316,6 +358,16 @@ impl OutputSink for FileOutputSink<'_> {
     fn write_owned(&mut self, bytes: Vec<u8>) -> Result<()> {
         self.writer.write_all(&bytes)?;
         self.offset += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn write_segments(&mut self, segments: RawSegments) -> Result<()> {
+        if !self.writer.write_buffered_group(&segments.bytes)? {
+            for bytes in &segments.bytes {
+                self.writer.write_all(bytes)?;
+            }
+        }
+        self.offset += segments.len();
         Ok(())
     }
 
@@ -1051,6 +1103,10 @@ mod tests {
     }
 
     impl OutputSink for RecordingSink {
+        fn write_segments(&mut self, _: super::RawSegments) -> Result<()> {
+            panic!("test fixture only sends Raw chunks")
+        }
+
         const BACKEND: &'static str = "recording sink";
 
         fn write_owned(&mut self, bytes: Vec<u8>) -> Result<()> {

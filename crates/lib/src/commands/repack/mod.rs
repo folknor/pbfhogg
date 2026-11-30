@@ -772,7 +772,9 @@ mod byte_tests {
 
     #[test]
     fn indexed_grow_preserves_legacy_bytes_across_mixed_sizes_and_shrink_runs() -> Result<()> {
-        byte_comparison(true, true, Compression::Zlib(ZlibLevel::FAST))
+        byte_comparison(true, true, Compression::Zlib(ZlibLevel::FAST))?;
+        // Uncompressed frames travel as envelope plus owned block.
+        byte_comparison(true, true, Compression::None)
     }
 
     #[test]

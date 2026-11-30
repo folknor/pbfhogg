@@ -35,7 +35,7 @@ use std::convert::Infallible;
 
 use crate::error::{Location, Result};
 use crate::ordered_pool::{Emitter, StreamConfig, StreamConsumer, run_ordered_streams_from};
-use crate::read::frame::{FrameSource, Frames, RawBlobFrame};
+use crate::read::frame::{FrameId, FrameSource, Frames, RawBlobFrame};
 use crate::tunables::{
     DECODE_WORKERS_FALLBACK, DECODE_WORKERS_MIN, DECODE_WORKERS_RESERVED, FRAME_POOL_WINDOW_SLACK,
 };
@@ -54,13 +54,44 @@ use crate::tunables::{
 pub(crate) fn map_frames_ordered<S, P, L, E>(
     frames: &mut Frames<S>,
     host: &crate::host::Entered<'_>,
-    mut admit: impl FnMut(RawBlobFrame) -> Option<P>,
+    admit: impl FnMut(RawBlobFrame) -> Option<P>,
     local: impl Fn() -> L + Sync,
     work: impl Fn(&mut L, P) -> Result<E> + Sync,
     fold: impl FnMut(E) -> Result<()>,
 ) -> Result<()>
 where
     S: FrameSource,
+    P: Send,
+    E: Send,
+{
+    map_walk_ordered(
+        frames,
+        Frames::next_raw,
+        |frame: &RawBlobFrame| frame.id,
+        host,
+        admit,
+        local,
+        work,
+        fold,
+    )
+}
+
+/// [`map_frames_ordered`] over any frame type the walk delivers: `next`
+/// reads one frame from `frames` (`Frames::next_raw`, or
+/// `Frames::next_leased` for a leasing source) and `id` names it, so every
+/// walk shares one pool, one window and one refusal order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_walk_ordered<S, F, P, L, E>(
+    frames: &mut Frames<S>,
+    mut next: impl FnMut(&mut Frames<S>) -> Result<Option<F>>,
+    id: impl Fn(&F) -> FrameId,
+    host: &crate::host::Entered<'_>,
+    mut admit: impl FnMut(F) -> Option<P>,
+    local: impl Fn() -> L + Sync,
+    work: impl Fn(&mut L, P) -> Result<E> + Sync,
+    fold: impl FnMut(E) -> Result<()>,
+) -> Result<()>
+where
     P: Send,
     E: Send,
 {
@@ -80,8 +111,8 @@ where
         cancel: &host.invocation,
     };
     let mut source = || -> Result<Option<(P, Location)>> {
-        while let Some(frame) = frames.next_raw()? {
-            let location = frames.location(frame.id);
+        while let Some(frame) = next(frames)? {
+            let location = frames.location(id(&frame));
             if let Some(payload) = admit(frame) {
                 return Ok(Some((payload, location)));
             }

@@ -219,7 +219,7 @@ for _, case in ipairs({
     { "id-select", { "--add-referenced", "yes", "--invert", "yes" }, "mutually exclusive" },
     { "id-select", { "--ids-dataset", "ids" }, "--ids-dataset requires --id-osm-file" },
     { "copy-pbf", { "--dedupe", "yes", "--clean", "yes" }, "takes neither" },
-    { "copy-pbf", { "--io-uring", "yes" }, "requires --dedupe" },
+    { "copy-pbf", { "--io-uring", "yes", "--type", "way" }, "conflicts with type" },
     { "tag-select", { "--omit-referenced", "yes", "--jobs", "2" }, "--omit-referenced refuses" },
     { "tag-select", { "--input-kind", "osc", "--input", "9", "--remove-tags", "yes" }, "OSC input refuses" },
     { "file-info", { "--mode", "metadata", "--jobs", "2" }, "--jobs requires" },

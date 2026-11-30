@@ -239,12 +239,10 @@ fn split_into_pieces(parts: &[&[u8]], total: usize, piece: usize, out: &mut Vec<
 /// was three allocations and two copies of the body per frame, against one
 /// and one now.
 ///
-/// Uncompressed repack lends the builder's reusable encode buffer. Moving
-/// that allocation to I/O needs replacement builder storage plus space for
-/// the envelope or a sink that accepts separate parts. On bygg, workers
-/// spent 600 ms summed across calls assembling Germany's frames while the
-/// direct writer spent 2.69 s in aligned writes. See
-/// reference/performance/write-pipeline.md.
+/// A caller that owns its uncompressed block takes [`frame_owned_blob`]
+/// instead, which hands the block on as the frame's body segment rather
+/// than copying it here: the writer's own framing jobs and repack's
+/// workers do. See reference/performance/write-pipeline.md.
 ///
 /// NOTE: a buffer recycling pool was attempted to eliminate the per-call
 /// allocation via `Arc<Mutex<Vec<Vec<u8>>>>` shared between rayon workers and
@@ -292,6 +290,133 @@ pub(super) fn frame_blob_into(
     Ok(frame)
 }
 
+/// What [`frame_owned_blob`] produced: a whole frame, or only the frame's
+/// envelope when the payload is the caller's block itself.
+pub(super) enum FramedBlob {
+    /// `[prefix][BlobHeader][Blob]`, as [`frame_blob_into`] returns it.
+    Whole(Vec<u8>),
+    /// `[prefix][BlobHeader][Blob head]`; the block's bytes follow it
+    /// unchanged (`Compression::None`).
+    Envelope(Vec<u8>),
+}
+
+impl FramedBlob {
+    /// The frame ready for the writer, `block` (the bytes this was framed
+    /// from) becoming the body segment of an envelope.
+    pub(super) fn with_block(self, block: Vec<u8>) -> EncodedFrame {
+        match self {
+            Self::Whole(frame) => EncodedFrame::Whole(frame),
+            Self::Envelope(envelope) => {
+                let backing_capacity = envelope.capacity() + block.capacity();
+                EncodedFrame::Segments(super::pipeline::RawSegments {
+                    bytes: [envelope.into(), block.into()],
+                    backing_capacity,
+                })
+            }
+        }
+    }
+}
+
+/// A framed `OSMData` blob for `PbfWriter::write_encoded_frame`: one whole
+/// frame, or an envelope with the block as its body.
+pub(crate) enum EncodedFrame {
+    Whole(Vec<u8>),
+    Segments(super::pipeline::RawSegments),
+}
+
+impl EncodedFrame {
+    /// The frame's length in bytes.
+    pub(crate) fn len(&self) -> u64 {
+        match self {
+            Self::Whole(frame) => frame.len() as u64,
+            Self::Segments(segments) => segments.len(),
+        }
+    }
+
+    /// The frame's bytes, in wire order.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        let (first, rest): (&[u8], &[bytes::Bytes]) = match self {
+            Self::Whole(frame) => (frame, &[]),
+            Self::Segments(segments) => (&[], &segments.bytes),
+        };
+        std::iter::once(first).chain(rest.iter().map(|bytes| &bytes[..]))
+    }
+}
+
+/// [`frame_blob_pipelined`] for a worker that owns the encoded block: under
+/// `Compression::None` the block becomes the frame's body segment instead
+/// of being copied into a contiguous frame (see [`frame_owned_blob`]).
+pub(crate) fn frame_owned_block_pipelined(
+    block: Vec<u8>,
+    compression: &Compression,
+    indexdata: Option<&[u8]>,
+    tagdata: Option<&[u8]>,
+    metrics: &WriterMetrics,
+) -> Result<EncodedFrame> {
+    let framed = PIPELINE_SCRATCH.with_borrow_mut(|scratch| {
+        frame_owned_blob(
+            "OSMData",
+            &block,
+            compression,
+            indexdata,
+            tagdata,
+            None,
+            scratch,
+            metrics,
+        )
+    })?;
+    Ok(framed.with_block(block))
+}
+
+/// [`frame_blob_into`] for a caller that owns the block and can hand it to
+/// the writer as the frame's body. Under `Compression::None` the payload is
+/// the block, so only the envelope (a few dozen bytes) is copied out and the
+/// block travels on as the body segment, which on uncompressed Germany repack removed the per-frame body copy the
+/// framing workers made (reference/performance/write-pipeline.md). A
+/// compressed payload lives in the per-thread compression scratch, which is
+/// kept for reuse, so it is copied into one whole frame as before.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn frame_owned_blob(
+    blob_type: &str,
+    uncompressed: &[u8],
+    compression: &Compression,
+    indexdata: Option<&[u8]>,
+    tagdata: Option<&[u8]>,
+    way_members: Option<&[u8]>,
+    scratch: &mut FrameScratch,
+    metrics: &WriterMetrics,
+) -> Result<FramedBlob> {
+    let framed = frame_in_scratch(
+        blob_type,
+        uncompressed,
+        compression,
+        indexdata,
+        tagdata,
+        way_members,
+        scratch,
+        metrics,
+    )?;
+    let t_assemble = crate::counters::Stopwatch::start();
+    let parts = framed.parts();
+    let out = if framed.payload_is_input {
+        let envelope = &parts[..3];
+        let mut bytes = Vec::with_capacity(envelope.iter().map(|part| part.len()).sum());
+        for part in envelope {
+            bytes.extend_from_slice(part);
+        }
+        FramedBlob::Envelope(bytes)
+    } else {
+        let mut frame = Vec::with_capacity(framed.len());
+        for part in parts {
+            frame.extend_from_slice(part);
+        }
+        FramedBlob::Whole(frame)
+    };
+    t_assemble.record_ns(&metrics.frame_ns);
+    scratch.trim_oversize_retained_buffers(metrics);
+    Ok(out)
+}
+
 /// A blob framed in place: the frame's wire parts in order, borrowed from
 /// the [`FrameScratch`] that produced them and, under `Compression::None`,
 /// from the block bytes themselves.
@@ -310,6 +435,8 @@ pub(super) struct ScratchFrame<'a> {
     pub(super) header: &'a [u8],
     pub(super) body_head: &'a [u8],
     pub(super) payload: &'a [u8],
+    /// The payload is the caller's block itself, not the compressor's output.
+    pub(super) payload_is_input: bool,
 }
 
 impl<'a> ScratchFrame<'a> {
@@ -411,6 +538,7 @@ pub(super) fn frame_in_scratch<'a>(
             PayloadSource::Input => uncompressed,
             PayloadSource::Compressed => &scratch.compress_buf,
         },
+        payload_is_input: source == PayloadSource::Input,
     };
     t_frame.record_ns(&metrics.frame_ns);
     metrics.bytes_framed.fetch_add(frame.len() as u64, Relaxed);

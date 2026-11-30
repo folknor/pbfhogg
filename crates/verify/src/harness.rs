@@ -749,13 +749,14 @@ impl Harness {
     /// `policy` ([`opl_compare`]), the differing records in `listing`. Pass
     /// only when every object is on both sides with identical records. Both
     /// sides must be in strict kind and ID order, else the comparison could
-    /// not be made (an error).
+    /// not be made (an error). `uses` says which operands a later reader in
+    /// the run still needs ([`opl_compare::Use`]).
     pub(crate) fn same_elements(
         &mut self,
         a: Operand<'_>,
         b: Operand<'_>,
         listing: &Path,
-        policy: Policy,
+        policy: (Policy, [opl_compare::Use; 2]),
     ) -> Result<Verdict, Error> {
         let merged = opl_compare::compare(self, a, b, listing, policy, |_| {})?;
         let verdict = Verdict::from_pass(merged.identical());
@@ -842,7 +843,7 @@ impl Harness {
         a: (Operand<'_>, Role<'_>),
         b: (Operand<'_>, Role<'_>),
         listing: &Path,
-        policy: Policy,
+        policy: (Policy, [opl_compare::Use; 2]),
     ) -> Result<(Verdict, [crate::counts::Counts; 2]), Error> {
         let walked = opl_compare::compare_judged(self, a.0, b.0, listing, policy, |_| {})?;
         let (merged, counts) = self.judge_walk([(a.0.0, a.1), (b.0.0, b.1)], walked)?;

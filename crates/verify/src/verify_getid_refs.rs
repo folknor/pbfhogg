@@ -60,7 +60,7 @@ use super::verify_opl::{self as opl, OplObject, OplRelation};
 use crate::argv::PbfArgv;
 use crate::error::Error;
 use crate::harness::{Harness, Role, Verdict};
-use crate::opl_compare::{self, Policy, Stream};
+use crate::opl_compare::{self, Policy, Stream, Use};
 use crate::osc::OscKind;
 use crate::reference::{Origin, ToolRun};
 
@@ -114,7 +114,7 @@ pub(crate) fn run(harness: &mut Harness, input: &RefsInput<'_>) -> Result<Vec<St
         input.order,
         "getid --add-referenced",
         "osmium getid -r",
-        &ours,
+        (&ours, Use::Last),
         &theirs,
     )?;
     let label = "getid --add-referenced --remove-tags";

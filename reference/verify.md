@@ -65,8 +65,10 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
   one decode per distinct source and policy, with a pin per operand.
   Literal decodings supply the persistent summary keys. Repack and degrade
   can stream a single-use output into a whole-sequence summary. Drop and
-  unsort can stream the output into the sequence merge. A completed
-  streamed comparison retains order and counts for the source.
+  unsort can stream the output into the sequence merge. A strict
+  comparison with one summary stored can stream a last-use side into its
+  summary ("Decoding summaries" under Reference cache). A completed or deciding streamed
+  comparison retains order and counts for the source.
   Idle decodings are evicted least recently used down to
   `DECODING_BUDGET` (`crates/verify/src/tunables.rs`) after each use, one
   larger than the budget first, and before each group of new decodes down
@@ -567,9 +569,25 @@ up under one tool binding, are strictly ordered with equal counts and
 equal digests: neither side is decoded or merged, the listing is written
 empty and the result counts every object as the same. With one side's
 summary stored, only the other side is decoded and scanned; its summary
-must carry the key looked up. Any other outcome (a miss, a difference, a
-disorder, a read or parse error) falls back to the full merge, which alone
-reports differences and errors. Equality decided this way is equality of
+must carry the key looked up. Each caller declares, per side, whether a
+later reader in the run still needs that operand's records. A side
+declared last-use, with nothing retained for its source and policy and
+not held for a later multi-extract pass, against a stored summary that
+counts at least one object, decodes with `osmium cat -o -` and is
+summarized from the pipe. Only a complete, nonempty stream that is strictly
+ordered and equal to the stored side, with its key observed again
+unchanged after settlement, decides; it is then published and recorded.
+Any other streamed outcome is forgotten, and that side is decoded to a
+file and scanned as above, so its scan, summary and evidence are the
+file-backed ones. A refused streamed decode is raised as the file-backed
+decode raises it. Callers that normally pass with differences
+(`verify_element_diff`, diff) and operands a later comparison or
+projection reads (osmium's output, the suite input, add-locations
+outputs before engine parity, derive roundtrip operands, multi-extract's
+sequential side and its first pass on unsorted input) stay file-backed.
+Any other outcome (a miss, a difference, a disorder, a read or parse
+error) falls back to the full merge, which alone reports differences and
+errors. Equality decided this way is equality of
 two 128-bit fingerprints, not a byte comparison: a collision between two
 streams with the same keys could pass. That is accepted under the same
 assumption the reference cache already makes when an input digest selects
@@ -700,7 +718,8 @@ for the exact four-file roundtrip equality attempt, `opl order scan` for a
 standalone order check, `opl derive model` for the derive-changes model,
 and `opl expected projection` for apply-changes' validating pass over
 osmium's decoding. A stdout fold,
-including a merge with a streamed operand, is timed with its launch under
+including a merge with a streamed operand and a strict comparison's
+streamed one-hit summary, is timed with its launch under
 `osmium cat streamed`.
 
 `osc listing` includes the strict XML scan, its positional join with the OPL,

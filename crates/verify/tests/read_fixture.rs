@@ -285,7 +285,7 @@ fn repeat_fault(args: &[&str], fault: &str) -> Option<i32> {
 
 /// Under the sign faults, osmium's default-mode tags-filter outputs also
 /// hold a fold witness, after the record opl_cat wrote to `out`.
-fn add_fold_witness(args: &[&str], fault: &str, out: &Path) {
+fn add_fold_witness(args: &[&str], fault: &str, opl: &mut String) {
     let name = Path::new(args[1])
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -298,9 +298,7 @@ fn add_fold_witness(args: &[&str], fault: &str, out: &Path) {
         "negative-id" => "w-3 T N\n",
         _ => return,
     };
-    let mut opl = std::fs::read_to_string(out).unwrap();
     opl.push_str(witness);
-    std::fs::write(out, opl).unwrap();
 }
 
 /// An input declaring LocationsOnWays whose first data blob is indexed
@@ -364,12 +362,13 @@ fn fault_output(fault: &str, input: &Path, output: &Path) {
 
 /// Give the cat fixture one record of each kind and select only the kind
 /// named in the output's bytes. Keep the selection through a fake sort.
-fn cat_decoding(args: &[&str], output: &Path) {
+/// Any other input decodes as [`fake_pbf::opl_cat_text`].
+fn cat_decoding(args: &[&str]) -> String {
+    let opl = fake_pbf::opl_cat_text(args);
     let features = fake_pbf::features(Path::new(args[1]));
     if !features.iter().any(|feature| feature == CAT_FIXTURE) {
-        return;
+        return opl;
     }
-    let opl = std::fs::read_to_string(output).unwrap();
     let mut lines = opl.lines();
     let node = lines.next().unwrap();
     let stem = node
@@ -386,14 +385,13 @@ fn cat_decoding(args: &[&str], output: &Path) {
     let kind = features
         .iter()
         .find_map(|feature| feature.strip_prefix("FixtureType."));
-    let text = match kind {
+    match kind {
         Some("node") => format!("{node}\n"),
         Some("way") => format!("{way}\n"),
         Some("relation") => format!("{relation}\n"),
         None => format!("{node}\n{way}\n{relation}\n"),
         Some(kind) => panic!("unexpected fixture kind {kind}"),
-    };
-    std::fs::write(output, text).unwrap();
+    }
 }
 
 fn mark_cat_output(args: &[&str], output: &Path) {
@@ -472,9 +470,9 @@ pub fn tool(args: &[OsString]) -> i32 {
         }))
     };
     if fake_pbf::is_opl_cat(&args) {
-        fake_pbf::opl_cat(&args);
-        cat_decoding(&args, output());
-        add_fold_witness(&args, &fault, output());
+        let mut opl = cat_decoding(&args);
+        add_fold_witness(&args, &fault, &mut opl);
+        fake_pbf::write_opl(&args, &opl);
         return 0;
     }
     if let Some(code) = repeat_fault(&args, &fault) {

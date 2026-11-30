@@ -32,7 +32,7 @@ use crate::argv::PbfArgv;
 use crate::checks::sort;
 use crate::error::Error;
 use crate::harness::{Harness, Role, Verdict};
-use crate::opl_compare::{Operand, Policy};
+use crate::opl_compare::{Operand, Policy, Use};
 use crate::pbf_frames::{self, Header, Origin, SORT_TYPE_THEN_ID};
 
 /// The input's header features, read by the verifier itself.
@@ -130,13 +130,16 @@ pub(crate) fn reference_policy(theirs: &Path) -> Policy {
 /// no repeated ID; then the element comparison of osmium's decodings
 /// (`crate::opl_compare`: every record, metadata included, inline
 /// coordinates when both outputs declare them), and on sorted input the
-/// sort feature comparison.
+/// sort feature comparison. `ours` carries whether a later reader in the
+/// run needs its records ([`Use`]); osmium's output is always
+/// [`Use::Shared`], since a check can read it again (getid's tag projection
+/// reads the plain closure's decoding).
 pub(crate) fn compare_outputs(
     harness: &mut Harness,
     order: &InputOrder,
     label: &str,
     osmium_label: &str,
-    ours: &Path,
+    (ours, ours_use): (&Path, Use),
     theirs: &Path,
 ) -> Result<(), Error> {
     // The reference's order is a precondition settled before anything of
@@ -167,7 +170,12 @@ pub(crate) fn compare_outputs(
     compare_outputs_after_order(harness, order, label, ours, theirs, |h, a, listing| {
         let b = (theirs, Origin::Other);
         let policy = Policy::between(a.0, b)?;
-        let (verdict, _) = h.same_elements_judged(a, (b, Role::Required), listing, policy)?;
+        let (verdict, _) = h.same_elements_judged(
+            a,
+            (b, Role::Required),
+            listing,
+            (policy, [ours_use, Use::Shared]),
+        )?;
         Ok(verdict)
     })
 }

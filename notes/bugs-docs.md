@@ -549,3 +549,15 @@ reach `copy_file_range`. This is the same misdescription as the
 `supports_copy_range` doc in `write/options.rs`, at a third site. Reword
 the opening so it says the range is executed by the backend, naming
 `copy_file_range` as the buffered and parallel route only.
+
+## DOC-085 - Two notes still call external ALTW's request-extent split unbuilt
+
+Reported by: lateral of the external ALTW request-extent census
+(2026-11-30, commit `1ceebec3`); not re-read by the filer.
+
+`notes/todo.md` (near its external ALTW section) and `notes/altw-external.md`
+section S6 still describe the descriptor cache, or separating request file
+count from buffer memory, as unbuilt or open. Producer-private request
+extents replaced the cache and made that separation; `1ceebec3` corrected the
+same claims in `reference/performance/add-locations-to-ways.md`. Bring both
+notes in line or drop the stale passages.

@@ -511,7 +511,7 @@ fn judge_merge(
         (&out, Origin::Pbfhogg),
         (pbf, Origin::Other),
         &listing_beside(&out),
-        policy,
+        (policy, [opl_compare::Use::Last, opl_compare::Use::Shared]),
     )?;
     harness.msg(&format!(
         "  {name}: {}",

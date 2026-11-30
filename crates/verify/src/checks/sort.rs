@@ -147,7 +147,8 @@ pub(crate) fn run(h: &mut Harness, pbf: &Path, direct_io: bool) -> Result<Option
         ),
         ((&theirs, Origin::Other), crate::harness::Role::Required),
         &listing_beside(&ours),
-        policy,
+        // The expected side can be the suite's input itself.
+        (policy, [opl_compare::Use::Last, opl_compare::Use::Shared]),
     )?;
     h.msg(if diff == crate::harness::Verdict::Pass {
         "  diff: PASS (identical)"

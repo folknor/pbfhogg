@@ -784,40 +784,31 @@ diff, derive-changes, tags-filter, inspect-tags).
 
 Reported by: all eight (orchestration, engine, heavy and other, both models).
 
-Landed: a run-owned decoding store (`opl_compare::Decodings`, owned by
-`run::Run`, files in `RUN/decodings/`) keyed by the file's identity stamp
-(dev, ino, size, mtime) plus its name from the first dot, and the policy.
-File-backed comparisons, order scans, counts calls, reencode references and
-apply-changes model reads share it. Order and counts are recorded per source
-once a decoding of it was read whole for its keys.
-Idle decodings are bounded by `DECODING_BUDGET` with LRU eviction; failed
-calls keep theirs. reference/verify.md "Decoding reuse" is the contract.
-Measured once on plantasjen, denmark `verify cat-dedupe` PASS: 11 osmium cat
-runs (the hunt counted 13-16 at e3782a4f), wall 3m5s; no matched baseline
-on this host.
+The run-owned decoding store, streamed repack, degrade and drop/unsort
+outputs, and streamed one-hit strict summaries have landed
+(reference/verify.md "Decoding reuse" and "Decoding summaries"). A
+one-hit Denmark census on bygg against `1ceebec3` found no single-use
+equality judge left decoding to a file except the ones listed below.
+[Census](../reference/performance/verifier.md#streamed-one-hit-strict-summaries-bygg-2026-11-30-against-1ceebec3).
 
 What remains:
 
-- The nonempty whole-sequence equality outputs of repack and degrade now stream
-  through a singleton launch into a private summary. The supervisor settles
-  the process tree before the verifier can use that summary. A mismatch or
-  an unusable fold re-decodes into the existing file-backed comparison.
-  Degrade also streams four drop and unsort outputs. Shared inputs still
-  materialize. Grouped launches and one- and two-hit summaries already
-  cover other callers. Streaming a merge of several
-  missing decodes would need a group design that isolates provisional
-  computation and preserves the barrier for results, diagnostics and
-  cache publication.
+- The largest remaining single-use judge is renumber's canonical scan of
+  its changed output, a 4.6 s decode and a 3.3 s scan on one-hit Denmark.
+  Shared inputs still materialize. Streaming a merge of several missing
+  decodes stays out of scope until a single adopter pays. It would need
+  a group design that isolates provisional computation and preserves the
+  barrier for results, diagnostics and cache publication.
+- One-hit sides that a later reader needs stay file-backed. These are
+  add-locations outputs before engine parity, derive roundtrip operands,
+  multi-extract's sequential side, and the element-diff and diff
+  comparisons, which normally pass with differences. A port there needs
+  the later reader to take a summary instead of records.
 - Across runs, the cache retains decoding summaries. Reusing record bytes
   across invocations would require a separate storage policy.
-- The four ordinary derive roundtrip comparisons share one exact cold read
-  when their CONTENT decodings fit the budget and are identical and ordered.
-  The independent pair walks handle discrepancies and diagnostics.
-  [Measurements](../reference/performance/verifier.md#shared-cold-derive-roundtrip-read-bygg-2026-11-30-against-e07f1b30).
-- The field-policies verifier reuses its retained FULL decoding for
-  NO_LOCATIONS and CONTENT, proven byte-exact against literal osmium.
-  Keep the literal group for other consumers until a redundant decode
-  costs wall time there.
+- Projection from an accepted FULL decoding is proven in field-policies
+  only. Another adopter needs a redundant literal decode that costs wall
+  time and a literal control.
 - The budget bounds retained idle bytes, not scratch headroom for the decode
   in flight or for producers. On indexed Germany, multi-extract now removes
   completed sequential decodings at last use. On bygg against `b866c948`
@@ -835,15 +826,10 @@ under an independent budget and hash-checked replay without rebuilding a
 second raw artifact. Keep filename sensitivity and immutable publication.
 [Measurements](../reference/performance/verifier.md#cold-single-use-decode-and-persistent-opl-budget-bygg-2026-11-29-29ff24a1).
 
-Commit `1129fda0` proved projection from accepted FULL in field-policies. Further adopters need a paid decode and a literal control.
-
-Maintainer recommendation (2026-11-30): stream one more single-use judge.
-Count single-use decode bytes per judge and port the largest if material;
-grouped streaming of several missing decodes stays out of scope until a
-single adopter pays. Decline replacing OPL transport, whether by linked
-libosmium records or by broader summary hashing: OPL from the osmium binary
-is what keeps the verifier an independent oracle, and a linked adapter
-weakens that and adds a C++ build dependency.
+Declined: replacing OPL transport, whether by linked libosmium records or
+by broader summary hashing. OPL from the osmium binary is what keeps the
+verifier an independent oracle. A linked adapter would weaken that and
+add a C++ build dependency.
 
 ## PERF-067 - Cost-aware retention across verifier datasets
 

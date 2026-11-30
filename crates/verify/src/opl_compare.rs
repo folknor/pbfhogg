@@ -354,14 +354,11 @@ pub(super) fn with_sequential_decodings<T>(
     }
 }
 
-/// `osmium cat` of `pbf` to OPL under `policy`, as a pinned store entry:
-/// the run's retained decoding of the same source and policy when there is
-/// one, else a fresh decode. A reuse is still an observation of `pbf`: it
-/// is watched, every watched input revalidated and the lifecycle
-/// checkpointed, as a launch would.
-/// The pinned retained decoding of `pbf` under `policy`, if any. The input
-/// is validated before the pin is taken, so a failed validation leaves no
-/// pin behind.
+/// The pinned retained decoding of `pbf` under `policy`, if any. A reuse is
+/// still an observation of `pbf`: it is watched, every watched input
+/// revalidated and the lifecycle checkpointed, as a launch would, and all
+/// of that happens before the pin is taken, so a failed validation leaves
+/// no pin behind.
 fn acquire_hit(
     harness: &mut Harness,
     pbf: &Path,
@@ -489,13 +486,96 @@ fn scanned(
     })
 }
 
+/// Whether anything later in the run reads a comparison operand's OPL
+/// records. Only the caller knows: a [`Use::Last`] operand may be decided
+/// from a streamed decode that leaves no file behind, a [`Use::Shared`] one
+/// keeps the file-backed decode a later merge, projection or evidence
+/// read can reuse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Use {
+    /// No later reader needs this operand's records once the comparison
+    /// passes; its order and counts stay recorded for the run.
+    Last,
+    /// A later comparison, projection or aliasing operand may read the
+    /// decoding, or the comparison normally passes with differences.
+    Shared,
+}
+
+/// The summary of the missing side of a one-hit strict comparison whose
+/// stored side is `other`: streamed first when the side is [`Use::Last`],
+/// else (and whenever the stream does not decide) [`scanned`].
+fn one_hit(
+    harness: &mut Harness,
+    side: Operand<'_>,
+    policy: Policy,
+    key: &Key,
+    (other, usage): (&Summary, Use),
+) -> Result<Option<Summary>, Error> {
+    if usage == Use::Last
+        && let Some(summary) = streamed_match(harness, side, policy, key, other)?
+    {
+        return Ok(Some(summary));
+    }
+    scanned(harness, side, policy, key)
+}
+
+/// Decode `pbf` under `policy` to osmium's stdout and summarize the pipe,
+/// returning the summary only when it decides the comparison: complete,
+/// nonempty, strictly ordered and equal to `other`, with `key`, the key the
+/// caller looked `other` up beside, observed again once the child settled.
+/// Only then is it published under `key`. Any other outcome is forgotten,
+/// with nothing published or recorded, so [`scanned`] makes and owns the
+/// file-backed reading, its evidence and the run's scan exactly as without
+/// the stream. A settled refusal is raised as the file-backed decode would
+/// raise it. A side with a decoding in the store, or a source multi-extract
+/// retains, never streams; an empty `other` would make a silent exit look
+/// like a valid empty stream, so it never streams either.
+fn streamed_match(
+    harness: &mut Harness,
+    (pbf, origin): Operand<'_>,
+    policy: Policy,
+    key: &Key,
+    other: &Summary,
+) -> Result<Option<Summary>, Error> {
+    if other.counts == [0; 3] {
+        return Ok(None);
+    }
+    harness.run.watch(pbf)?;
+    let source = Source::of(pbf)?;
+    let store = &harness.run.decodings;
+    if store.retained.contains(&source)
+        || store
+            .entries
+            .iter()
+            .any(|e| e.source == source && e.policy == policy)
+    {
+        return Ok(None);
+    }
+    let Some(summary) = stream_decode(harness, (pbf, origin), policy, Some(key), |second| {
+        let mut second = second;
+        if second.reader.fill_buf().ok()?.is_empty() {
+            return None;
+        }
+        summarize(second).ok()
+    })?
+    else {
+        return Ok(None);
+    };
+    if !(summary.ordered && summary == *other) {
+        return Ok(None);
+    }
+    harness.publish_summary(key, &summary)?;
+    Ok(Some(summary))
+}
+
 /// A strict comparison of `first` and `second` under `policy` decided from
 /// their decodings' stored summaries, without a merge: both summaries under
 /// one tool binding, both strictly ordered, with equal counts and equal
 /// whole-stream digests. With one summary stored, the other side alone is
-/// decoded and scanned. In the Denmark one-hit trial the saved decode
-/// and paired read outweighed the fresh scan. Any other outcome is `None`
-/// and the merge reports differences, disorder or decoding errors.
+/// decoded ([`one_hit`]): streamed when `uses` says nothing later reads its
+/// records, else to a file and scanned. In the Denmark one-hit trial the
+/// saved decode and paired read outweighed the fresh scan. Any other outcome
+/// is `None` and the merge reports differences, disorder or decoding errors.
 /// A pass writes an empty `listing`.
 fn by_summaries(
     harness: &mut Harness,
@@ -503,6 +583,7 @@ fn by_summaries(
     second_side: Operand<'_>,
     listing: &Path,
     policy: Policy,
+    uses: [Use; 2],
 ) -> Result<Option<Merged>, Error> {
     let (first, second) = (first_side.0, second_side.0);
     harness.run.watch(first)?;
@@ -513,14 +594,18 @@ fn by_summaries(
     };
     let (a, b) = match (harness.summary(&keys[0]), harness.summary(&keys[1])) {
         (Some(a), Some(b)) => (a, b),
-        (Some(a), None) if a.ordered => match scanned(harness, second_side, policy, &keys[1])? {
-            Some(b) => (a, b),
-            None => return Ok(None),
-        },
-        (None, Some(b)) if b.ordered => match scanned(harness, first_side, policy, &keys[0])? {
-            Some(a) => (a, b),
-            None => return Ok(None),
-        },
+        (Some(a), None) if a.ordered => {
+            match one_hit(harness, second_side, policy, &keys[1], (&a, uses[1]))? {
+                Some(b) => (a, b),
+                None => return Ok(None),
+            }
+        }
+        (None, Some(b)) if b.ordered => {
+            match one_hit(harness, first_side, policy, &keys[0], (&b, uses[0]))? {
+                Some(a) => (a, b),
+                None => return Ok(None),
+            }
+        }
         _ => return Ok(None),
     };
     if !(a.ordered && b.ordered && a == b) {
@@ -856,16 +941,17 @@ pub(crate) fn keep_decoding(
 /// written to `listing`. The decodings are the run's ([`Decodings`]); on an
 /// error both are kept in the run's store for diagnosis. A stream out of strict order, an ID that is not a
 /// signed 64-bit decimal or a line that is not an object is an error naming
-/// the file.
+/// the file. `uses` says which operands a later reader still needs
+/// ([`Use`]).
 pub(crate) fn compare(
     harness: &mut Harness,
     first: Operand<'_>,
     second: Operand<'_>,
     listing: &Path,
-    policy: Policy,
+    (policy, uses): (Policy, [Use; 2]),
     each: impl FnMut(Group),
 ) -> Result<Merged, Error> {
-    if let Some(merged) = by_summaries(harness, first, second, listing, policy)? {
+    if let Some(merged) = by_summaries(harness, first, second, listing, policy, uses)? {
         return Ok(merged);
     }
     walk(harness, first, second, listing, policy, true, each, |_| {})
@@ -1012,10 +1098,10 @@ pub(crate) fn compare_judged(
     first: Operand<'_>,
     second: Operand<'_>,
     listing: &Path,
-    policy: Policy,
+    (policy, uses): (Policy, [Use; 2]),
     each: impl FnMut(Group),
 ) -> Result<Walked, Error> {
-    if let Some(merged) = by_summaries(harness, first, second, listing, policy)? {
+    if let Some(merged) = by_summaries(harness, first, second, listing, policy, uses)? {
         return Ok(ordered_walk(merged));
     }
     let sides = [(first, policy), (second, policy)];
@@ -1747,11 +1833,12 @@ fn fold_output(
     policy: Policy,
     fold: SequenceFold<'_>,
 ) -> Result<Option<(Merged, Summary, Option<Key>)>, Error> {
-    let keys = [key_run(pbf, policy)];
-    let planned = harness.summary_keys(&keys, true)?;
-    let run = decode_run((pbf, origin), policy).args(&["-", "--overwrite"]);
-    let (merged, summary) = match harness.reference_stdout(&run, |reader| {
-        let second = Stream::from_reader(reader, pbf);
+    let planned = harness
+        .summary_keys(&[key_run(pbf, policy)], true)?
+        .and_then(|keys| keys.into_iter().next());
+    // The sequence contract gives a refused decode to the file-backed path,
+    // which decodes again and owns the verdict.
+    let folded = stream_decode(harness, (pbf, origin), policy, planned.as_ref(), |second| {
         match fold {
             SequenceFold::Equality(want) => {
                 let summary = summarize(second).ok()?;
@@ -1772,18 +1859,44 @@ fn fold_output(
                 Some((merged, summary))
             }
         }
-    }) {
-        Ok(Some(value)) => value,
-        Ok(None) | Err(Error::Failed(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if planned.is_some() && harness.summary_keys(&keys, false)? != planned {
+    });
+    match folded {
+        Ok(Some((merged, summary))) => Ok(Some((merged, summary, planned))),
+        Ok(None) | Err(Error::Failed(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// One uncached `osmium cat` of `pbf` under `policy` to stdout, drained by
+/// `consume` in the launch's worker while its group of one runs. The value
+/// is used only after the child and worker settle, the exit is accepted,
+/// `planned` (when the caller has a summary key) is observed again unchanged
+/// without a reprobe, every watched input revalidates and the lifecycle
+/// checkpoints. `None` when `consume` gives up or the key moved; a settled
+/// refusal is the error the harness classifies, for the caller to raise or
+/// give to its file-backed path.
+fn stream_decode<T: Send>(
+    harness: &mut Harness,
+    (pbf, origin): Operand<'_>,
+    policy: Policy,
+    planned: Option<&Key>,
+    consume: impl FnOnce(Stream<&mut dyn std::io::Read>) -> Option<T> + Send,
+) -> Result<Option<T>, Error> {
+    let run = decode_run((pbf, origin), policy).args(&["-", "--overwrite"]);
+    let Some(value) =
+        harness.reference_stdout(&run, |reader| consume(Stream::from_reader(reader, pbf)))?
+    else {
         return Ok(None);
+    };
+    if let Some(planned) = planned {
+        let again = harness.summary_keys(&[key_run(pbf, policy)], false)?;
+        if again.as_deref() != Some(std::slice::from_ref(planned)) {
+            return Ok(None);
+        }
     }
     harness.run.revalidate()?;
     harness.checkpoint()?;
-    let key = planned.and_then(|keys| keys.into_iter().next());
-    Ok(Some((merged, summary, key)))
+    Ok(Some(value))
 }
 
 /// Only equality may bypass the merge. The merge owns all differences and

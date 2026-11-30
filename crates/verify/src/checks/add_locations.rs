@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::argv::PbfArgv;
 use crate::error::Error;
 use crate::harness::{Harness, Verdict};
-use crate::opl_compare::Policy;
+use crate::opl_compare::{Policy, Use};
 use crate::reference::{Origin, ToolRun};
 use crate::verify_input_order::{self, InputOrder, Refusal, compare_outputs};
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -204,7 +204,7 @@ pub fn run(
             (a_out, Origin::Pbfhogg),
             (b_out, Origin::Pbfhogg),
             &listing,
-            Policy::FULL,
+            (Policy::FULL, [Use::Last; 2]),
         )?;
         harness.record(
             &format!("{} vs {} osmium-decoded records", a.name(), b.name()),
@@ -304,12 +304,15 @@ fn check_output(
         &format!("{name} output declares LocationsOnWays"),
         Verdict::from_pass(declares),
     );
+    // Engine parity reads this output again, possibly under FULL where this
+    // comparison used a narrower policy (an output missing its declaration),
+    // so its decoding stays file-backed here.
     compare_outputs(
         harness,
         order,
         &format!("add-locations-to-ways --index-type {name}"),
         "osmium add-locations-to-ways",
-        out_path,
+        (out_path, Use::Shared),
         osmium_out,
     )?;
     let (verdict, _) = harness.check_locations(&format!("pbfhogg ({name})"), out_path, true)?;

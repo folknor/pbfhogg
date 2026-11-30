@@ -1,5 +1,61 @@
 # pbfhogg-verify
 
+## Streamed one-hit strict summaries (bygg, 2026-11-30, against `1ceebec3`)
+
+Census first. A one-hit comparison is one where the reference side's
+decoding summary is stored but pbfhogg's changed output has none. This
+is the usual state after a pbfhogg change that alters output bytes. To
+produce it, every cell below built pbfhogg with the library's default
+`writingprogram` given a fresh suffix, so every pbfhogg-written header
+was new while the reference cache stayed warm. The suffix was never
+committed.
+
+Steady state, at `1ceebec3` with unchanged outputs
+(`1796060191-3056058-1cc28f22d2765ef2`, all 25 passed), no single-use
+equality judge decoded anything. The remaining OPL decodes were the
+shared input (repack, degrade -l), apply-changes' model inputs, and
+diff's old and new record merge. In the one-hit state at `1ceebec3`
+(`1796060546-3086998-1985ac925c4a9574`, all passed), the strict
+comparisons' one-hit side decoded each changed output to a file and
+scanned it whole:
+
+| Check | osmium cat to file | opl summary scan |
+|---|---:|---:|
+| cat --dedupe | 18.4 s (4) | 6.7 s (4) |
+| getid-removeid | 9.1 s (7) | 3.3 s (4) |
+| tags-filter | 4.7 s (6) | 1.7 s (6) |
+| sort | 4.6 s (1) | 1.6 s (1) |
+| extract | 4.0 s (25) | 0.9 s (15) |
+| add-locations-to-ways | 1.1 s (1) | 0.6 s (1) |
+
+These decodes all go through one path. The next largest single-use
+judge was renumber's canonical scan, with a 4.6 s decode and a 3.3 s
+scan. B streams the one-hit side of a strict comparison into its summary
+when the caller declares that nothing later in the run reads that
+operand's records. A stream that does not decide is forgotten, and the
+file-backed scan runs as before. Extract and diff stay file-backed,
+because they normally pass with differences.
+
+Matched cells on cat --dedupe. Each cell got its own suffix, and every
+arm ran the same explicitly passed pbfhogg build (`--pbfhogg`). A used
+`brokkr run --commit 1ceebec3`, B the working tree. All passed.
+
+| Order | Arm | Run | Wall | Decode | Scan |
+|---|---|---|---:|---:|---:|
+| 1 | A | `1796061912-10251-d7c355186c8b1efb` | 55.3 s | osmium cat 18.2 s (4) | 6.6 s (4) |
+| 2 | B | `1796062136-29211-3972b01f7454949d` | 48.5 s | osmium cat streamed 18.4 s (4) | 0 |
+| 3 | B | `1796062296-34197-3315d7017209e5db` | 48.7 s | osmium cat streamed 18.4 s (4) | 0 |
+| 4 | A | `1796062533-53907-5cfa0cb8cfb11a12` | 55.5 s | osmium cat 18.1 s (4) | 6.7 s (4) |
+
+Keep. The wall fell 12.3% in both pairs. The streamed decode costs what the
+file decode did, so the scan pass and four whole-Denmark OPL writes
+and reads (about 23 GB) are what went away. A one-hit `verify all` on the
+final tree passed all 25 checks (`1796062702-55008-e4cec716eabeaad1`).
+Against the unpaired HEAD census run: sort 6.4 to 4.7 s, tags-filter
+9.4 to 7.5 s and getid-removeid 13.6 to 10.1 s. Add-locations stayed
+at 6.4 s, because engine parity reads its outputs again and they stay
+file-backed.
+
 ## Shared cold derive roundtrip read (bygg, 2026-11-30, against `e07f1b30`)
 
 A is `e07f1b30`. B checks exact equality of the four settled CONTENT

@@ -201,9 +201,12 @@ fn verifier_strict_summary_decisions() {
     let mismatch = phase(&detail, "sort mismatch");
     let equal = ": decided by equal decoding summaries";
     // Even the first sort has one summary by comparison time: it scans
-    // the input to prove it can use it directly as the reference.
+    // the input to prove it can use it directly as the reference, so its
+    // output is already a streamed one-hit side.
     assert!(
-        cold.contains("opl order scan") && cold.contains("opl summary scan"),
+        cold.contains("opl order scan")
+            && cold.contains("osmium cat streamed")
+            && !cold.contains("opl summary scan"),
         "{cold}"
     );
     for pass in [cold, two, one] {
@@ -216,15 +219,35 @@ fn verifier_strict_summary_decisions() {
         !two.contains("osmium cat") && !two.contains("opl summary scan"),
         "{two}"
     );
-    assert!(one.contains("opl summary scan"), "{one}");
-    let cat = one
-        .lines()
-        .find(|line| line.starts_with("sort: PASS ("))
-        .and_then(|result| result.split(", ").find(|step| step.contains("osmium cat")))
-        .unwrap_or_else(|| panic!("the changed output was not decoded:\n{one}"));
-    assert!(!cat.contains("runs)"), "{one}");
+    // The changed output is read once, as a stream, and leaves no OPL file:
+    // nothing later in the check reads its records.
     assert!(
-        mismatch.contains("opl summary scan")
+        !one.contains("opl summary scan") && !one.contains("reusing the run's OPL decoding"),
+        "{one}"
+    );
+    let steps: Vec<&str> = one
+        .lines()
+        .find_map(|line| line.strip_prefix("sort: PASS ("))
+        .unwrap_or_else(|| panic!("no result line:\n{one}"))
+        .split([';', ','])
+        .map(str::trim)
+        .collect();
+    let streamed = steps
+        .iter()
+        .find(|step| step.starts_with("osmium cat streamed "))
+        .unwrap_or_else(|| panic!("the changed output was not streamed:\n{one}"));
+    assert!(!streamed.contains("runs)"), "{one}");
+    assert!(
+        !steps.iter().any(|step| step.starts_with("osmium cat ")
+            && !step.starts_with("osmium cat streamed ")
+            && !step.starts_with("osmium cat cached ")),
+        "the changed output was also decoded to a file:\n{one}"
+    );
+    // A streamed summary that does not decide is forgotten: the file-backed
+    // scan and merge decode again and own the verdict and listing.
+    assert!(
+        mismatch.contains("osmium cat streamed")
+            && mismatch.contains("opl summary scan")
             && mismatch.contains("OPL merge ")
             && mismatch.contains("same=3 first-only=0 second-only=0 differs=1")
             && mismatch.contains("diff: FAIL (differences found)")

@@ -22,6 +22,7 @@ use std::path::Path;
 use crate::argv::PbfArgv;
 use crate::error::Error;
 use crate::harness::Harness;
+use crate::opl_compare::Use;
 use crate::pbf_frames::{self, Framing};
 use crate::reference::{Origin, ToolRun};
 use crate::verify_input_order::{self, CLAIM_UNSORTED, InputOrder, compare_outputs};
@@ -255,7 +256,7 @@ fn run_case(
         order,
         &label,
         &osmium_label,
-        &pbfhogg_out,
+        (&pbfhogg_out, Use::Last),
         &osmium_out,
     )
 }

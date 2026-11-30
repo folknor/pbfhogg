@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 use crate::argv::PbfArgv;
 use crate::error::Error;
 use crate::harness::Harness;
+use crate::opl_compare::Use;
 use crate::osc::OscKind;
 use crate::reference::{Origin, ToolRun};
 use crate::verify_fileinfo::fileinfo;
@@ -446,7 +447,7 @@ pub fn run(harness: &mut Harness, pbf: &Path, direct_io: bool) -> Result<Option<
             &order,
             &mode.label,
             &mode.osmium_label,
-            &mode.ours,
+            (&mode.ours, Use::Last),
             &mode.theirs,
         )?;
     }

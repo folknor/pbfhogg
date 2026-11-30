@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::argv::PbfArgv;
 use crate::error::Error;
 use crate::harness::{Harness, Role, Verdict, WayLocations};
-use crate::opl_compare::{self, Basis, Policy};
+use crate::opl_compare::{self, Basis, Policy, Use};
 use crate::reference::{Origin, ToolRun};
 use crate::verify_input_order::{
     CLAIM_UNSORTED, InputOrder, compare_outputs, compare_outputs_after_order,
@@ -142,7 +142,7 @@ impl Expected {
             // diagnostic for a disordered reference (including repeats).
             let theirs =
                 reference_cat(h, &order.reference_input, outdir, elem_type, self.declares)?;
-            return compare_outputs(h, order, &label, "osmium cat", ours, &theirs);
+            return compare_outputs(h, order, &label, "osmium cat", (ours, Use::Last), &theirs);
         };
         let header = &self.header;
         let [nodes, ways, relations] = views.observed.kinds[kind].summary.counts;

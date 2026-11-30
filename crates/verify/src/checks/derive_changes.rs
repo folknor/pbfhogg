@@ -266,8 +266,15 @@ pub fn run(
             let (merged, _) = harness.judge_walk([(a.0, role_a), (b.0, role_b)], walked)?;
             Verdict::from_pass(merged.identical())
         } else {
+            // The pairs share operands (`new` is in three), and the omission
+            // model can read `new` and osmium's roundtrip after them.
             harness
-                .same_elements_judged((a, role_a), (b, role_b), &listing, Policy::CONTENT)?
+                .same_elements_judged(
+                    (a, role_a),
+                    (b, role_b),
+                    &listing,
+                    (Policy::CONTENT, [opl_compare::Use::Shared; 2]),
+                )?
                 .0
         };
         if diff.is_pass() {

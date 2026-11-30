@@ -335,6 +335,15 @@ impl StrategyRun<'_> {
                     Origin::Other
                 };
                 let policy = Policy::between((&compared, origin), (&seq.compared, origin))?;
+                // The sequential side is read again by the mixed pass. On
+                // unsorted input the passes' sorted copies share one name and
+                // can be one cached inode, so before the last pass the multi
+                // side may be read again too.
+                let multi_use = if input_sorted || last_pass {
+                    opl_compare::Use::Last
+                } else {
+                    opl_compare::Use::Shared
+                };
                 let (same, [counts, _]) = harness.same_elements_judged(
                     (
                         (&compared, origin),
@@ -345,7 +354,7 @@ impl StrategyRun<'_> {
                     ),
                     ((&seq.compared, origin), Role::Required),
                     &crate::harness::listing_beside(&compared),
-                    policy,
+                    (policy, [multi_use, opl_compare::Use::Shared]),
                 )?;
                 harness.record(
                     &format!("{label} element content differs from the sequential extract"),

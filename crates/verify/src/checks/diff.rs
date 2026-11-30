@@ -373,13 +373,14 @@ fn against_osmium(
     // not change the verdict: a pair differing only in them merges as
     // listed but has equal content (`Object::same_content` compares refs,
     // not coordinates), so it counts as common either way, and FULL would
-    // judge the same as NO_LOCATIONS.
+    // judge the same as NO_LOCATIONS. Old and new always differ, so the
+    // merge needs both decodings: neither side streams.
     let merged = opl_compare::compare(
         harness,
         (pbf, Origin::Other),
         (new_pbf, Origin::Pbfhogg),
         &osmium_listing,
-        Policy::NO_LOCATIONS,
+        (Policy::NO_LOCATIONS, [opl_compare::Use::Shared; 2]),
         |_| {},
     )?;
 

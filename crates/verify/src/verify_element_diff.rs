@@ -114,8 +114,18 @@ pub(crate) fn scan_element_diff_judged(
     policy: Policy,
     each: impl FnMut(OscAction, OscKind, i64),
 ) -> Result<[Counts; 2], Error> {
-    let walked =
-        opl_compare::compare_judged(harness, old.0, new.0, listing, policy, classify(each))?;
+    // An element diff normally passes with differences (extract's simple
+    // strategy keeps relations osmium omits), so a one-hit side that
+    // mismatches is ordinary here: it stays file-backed for the merge that
+    // follows rather than streaming and decoding again.
+    let walked = opl_compare::compare_judged(
+        harness,
+        old.0,
+        new.0,
+        listing,
+        (policy, [opl_compare::Use::Shared; 2]),
+        classify(each),
+    )?;
     Ok(harness
         .judge_walk([(old.0.0, old.1), (new.0.0, new.1)], walked)?
         .1)

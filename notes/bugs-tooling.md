@@ -207,9 +207,9 @@ say in a config comment that they are inert.
 
 # From the 2026-11-21 verifier performance hunt
 
-Defects the performance hunters found while reading the code at `e8377a78`
-(see the PERF-064 section of `notes/performance.md` for the hunt). None was
-reproduced.
+Defects the performance hunters found while reading the code at `e8377a78`.
+The raw hunt reports are in git at `ba61b2b8` and the filed findings at
+`e3782a4f`. None was reproduced.
 
 ## TOOL-046 - A moved input turns a verifier error into ENVIRONMENT
 

@@ -28,6 +28,7 @@ use crate::argv::PbfArgv;
 use crate::counts::{Counts, osmium_counts};
 use crate::error::Error;
 use crate::harness::{Harness, Verdict, WayLocations};
+use crate::opl_compare::Use;
 use crate::pbf_frames::{self, IndexSummary};
 use crate::reference::{Origin, ToolRun};
 use crate::verify_input_order::{CLAIM_UNSORTED, InputOrder, compare_outputs};
@@ -168,7 +169,7 @@ pub fn run(harness: &mut Harness, pbf: &Path, direct_io: bool) -> Result<Option<
         &order,
         "getid",
         "osmium getid",
-        &pbfhogg_getid,
+        (&pbfhogg_getid, Use::Last),
         &osmium_getid,
     )?;
 
@@ -333,7 +334,8 @@ impl Invert<'_> {
             self.order,
             label.trim_start_matches("pbfhogg "),
             "osmium removeid",
-            &ours,
+            // The complement reads only the scan this comparison records.
+            (&ours, Use::Last),
             &theirs,
         )?;
         Ok(ours)

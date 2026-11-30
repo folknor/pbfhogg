@@ -239,6 +239,12 @@ pub fn is_opl_cat(args: &[&str]) -> bool {
 /// version, then the way its fields name, [`project`]ed by the requested
 /// format.
 pub fn opl_cat(args: &[&str]) {
+    write_opl(args, &opl_cat_text(args));
+}
+
+/// The OPL [`opl_cat`] writes, for a fixture that alters it before writing
+/// it to the file or the stdout the arguments name.
+pub fn opl_cat_text(args: &[&str]) -> String {
     let input = Path::new(args[1]);
     let content: String = marker(input)
         .chars()
@@ -249,7 +255,7 @@ pub fn opl_cat(args: &[&str]) {
     if let Some(x) = way {
         writeln!(opl, "w1 v{version} dV c1 t i1 u T Nn1x{x}y1").unwrap();
     }
-    write_opl(args, &project(args, &opl));
+    project(args, &opl)
 }
 
 pub fn write_opl(args: &[&str], opl: &str) {

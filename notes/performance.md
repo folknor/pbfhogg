@@ -517,27 +517,20 @@ peak. It does not establish a payoff for a common executor.
 
 ## PERF-011 - Task-count backpressure instead of memory-aware admission
 
-Reported by: pipeline, apply-core.
+Reported by: pipeline.
 
 Mechanism: the read pipeline admits at most 32 tasks regardless of workers or
 result size and holds permits through ordered consumption; the ordered pool
 uses `max(32, workers * 8)`; a multi-extract result can hold a blob's output for
 every region. Writer constants prescribe 16 write workers, eight queued
 operations per worker, 64 framing permits and a 512-item window
-(`tunables.rs`), counting unlike things. In apply-changes the sequence window
-charges a cheap passthrough descriptor and an enormous rewritten result the same
-token, returned only after ordered drain.
+(`tunables.rs`), counting unlike things.
 
 On bygg at `2f6a6b79`, the Germany 32-strip complete extract write pool
 had zero admission and send waits. Its completed frames peaked at 23 MB
 against about 0.9 GiB anonymous memory. Keep the local gate until a
-larger or skewed fan-out has measured pressure. Germany daily apply
-filled the sequence window and parked the scanner for 129-133 ms.
-At the probe's reorder count peak 488 of 508 entries were metadata-only,
-and the byte peak occurred separately. Separate planning credit from
-payload and completed-result credit before widening this window.
-[Extract measurements](../reference/performance/extract.md#admission-in-32-berlin-strips-bygg-2026-11-29-2f6a6b79),
-[Apply measurements](../reference/performance/apply-changes.md#daily-germany-sequence-and-byte-peaks-bygg-2026-11-29-2f6a6b79).
+larger or skewed fan-out has measured pressure.
+[Extract measurements](../reference/performance/extract.md#admission-in-32-berlin-strips-bygg-2026-11-29-2f6a6b79).
 
 Redesign: account CPU work and retained bytes separately; completed frames
 release decode storage but keep output credit until committed; compact
@@ -545,8 +538,7 @@ summaries run further ahead than expanded output; admission suspends or leaves
 tasks unissued rather than parking workers; prioritize the earliest unfinished
 output and its dependencies; split large groups into child tasks; reserved
 progress capacity and an oversized-item rule. The unordered reader's byte
-budget (`reader.rs`) is a local precedent. Separate the bounded metadata plan
-from bounded payload storage in apply-changes.
+budget (`reader.rs`) is a local precedent.
 
 Payoff: strongest on many-core hosts, skewed blobs and expanding transforms.
 

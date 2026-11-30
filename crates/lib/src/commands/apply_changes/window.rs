@@ -93,6 +93,10 @@ impl WindowAdmit {
     /// Reserve one seq. Blocks while the window is exhausted; fails once
     /// the drain has returned (its sender is gone), like a failed send.
     pub(super) fn admit(&mut self) -> Result<()> {
+        // Keep one pool for both routes. A separate copy-descriptor pool
+        // removed 123-142 ms of scanner park on Germany OSC 4705, with
+        // mixed wall results in warm pairs. See "Separate metadata and
+        // payload credit" in reference/performance/apply-changes.md.
         match self.tokens.try_recv() {
             Ok(()) => {}
             Err(TryRecvError::Disconnected) => return Err(window_closed()),

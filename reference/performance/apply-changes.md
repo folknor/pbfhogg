@@ -1586,6 +1586,51 @@ oversized rewrites need the bounded stream path. A writer window
 increase would target less than 1 ms of measured wait. All probes
 were removed.
 
+#### Separate metadata and payload credit (bygg, 2026-11-30, against `02734efa`)
+
+The trial gave scanner splices a 4,096-entry metadata window and kept 512
+payload credits for all worker jobs. A worker kept its reservation even when
+its result was a copy descriptor. The drain returned each credit after
+processing its original sequence in order. The per-rewrite retention cap,
+bounded frame streams and writer admission still bounded the framed payload.
+The extra sequence capacity held source ranges and placement metadata.
+
+The slow-head test held the first rewrite while the scanner walked 640
+blob headers and checked the sorted position of a create between copies.
+`brokkr check` passed 18,485 tests. The indexed Denmark apply verifier
+passed in run `1796002566-294-ce3bfeb8654c8a44`.
+
+Germany OSC 4705, interleaved single-iteration `apply-diff` cells. A used
+`--commit HEAD` at `02734efa` and B used the uncommitted split. Both used
+`--dataset germany --osc 4705`. The locations pair also used
+`--variant altw-keep-untagged --locations-on-ways yes`.
+
+| Variant and pair | A run | B run | Wall A / B (s) | Scanner credit park A / B (ms) | Peak anon A / B (MiB) |
+|---|---|---|---:|---:|---:|
+| indexed 1 | `1bea5e76` | `baf61161` | 3.220 / 3.171 | 122.8 / 0 | 508 / 572 |
+| indexed 2 | `b8035943` | `ba61aa32` | 3.219 / 2.610 | 124.8 / 0 | 515 / 581 |
+| indexed 3 | `c489d777` | `5f553e66` | 2.639 / 2.630 | 137.8 / 0 | 474 / 595 |
+| indexed 4 | `18af2528` | `e4a6d86b` | 2.622 / 2.648 | 130.4 / 0 | 570 / 512 |
+| indexed 5 | `905ffb78` | `eb243768` | 2.620 / 2.660 | 128.0 / 0 | 583 / 435 |
+| indexed 6 | `ba83e918` | `d9af26e7` | 2.668 / 2.623 | 142.0 / 0 | 496 / 574 |
+| locations-on-ways | `24a04d0d` | `2dcbed7d` | 6.424 / 6.217 | 0 / 0 | 548 / 550 |
+
+The split eliminated scanner credit park in all indexed cells. Metadata
+peaked at 759-1,772 outstanding entries and payload at 185-239. Estimated
+reorder storage peaked at 46-60 MB on A and 54-65 MB on B. Sampled anon peaks
+varied in both directions. All indexed cells wrote 4,816,422,673 bytes and
+both locations cells wrote 7,564,466,747 bytes.
+
+The first indexed pair read about 4.0 GiB from disk on each arm and B was
+49 ms faster. In pair 2, B was cached while A read about 4.0 GiB. Both arms
+were cached in pairs 3-6. Their median walls were 2.631 s on A and 2.639 s
+on B, with two wins and two losses for B. The locations pair had no credit
+park on either arm and sampled disk reads fell from 6.68 to 3.84 GiB.
+
+Keep the shared window. The extra lookahead moved discovery ahead of the
+drain without a repeatable end-to-end gain. Writer window wait stayed under
+1.5 ms in every cell.
+
 ### Apply-changes overlay: superseded records (bygg, 2026-10-31)
 
 Measured at `3f8d9f35` with temporary per-record length counters in the

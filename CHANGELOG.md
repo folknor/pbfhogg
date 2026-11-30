@@ -673,6 +673,16 @@
 
 ### Changed
 
+- **Complete-ways and smart multi-extracts reuse node frames for polygon
+  plans and unindexed input.** Plans of up to 64 regions now reuse frames
+  whatever mix of boxes and polygons they hold, and on sorted input
+  without indexdata (`--force`), such as a Geofabrik download. On
+  Germany on bygg against `07b987e3`, five strips plus a Berlin polygon
+  took 9.3% less time, and five strips on the raw file 9.7% less for
+  complete-ways and 9.0% for smart. A Denmark strip-plus-polygons plan
+  is unchanged. Output is byte-identical.
+  [Measurements](reference/performance/multi-extract.md#node-frame-reuse-for-polygon-mixed-and-unindexed-plans-bygg-2026-11-30-against-07b987e3).
+
 - **`--io-uring` output reads copied ranges asynchronously.**
   `apply-changes`, `sort` and `cat --dedupe` copy unchanged blobs through
   the output as ranges of the input. The io_uring writer now reads up to 32

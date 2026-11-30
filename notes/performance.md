@@ -443,35 +443,27 @@ pass-1 decode share and the pass-2 reread and inflate time. Fund the
 final-run-during-proof redesign if the duplicated work is still more than
 about 10% of wall; otherwise close it with the numbers.
 
-## PERF-019 - Node-frame reuse for remaining extract plans
+## PERF-019 - Node-frame reuse for wide and partially framed multi plans
 
 Reported by: spatial, framing.
 
-Sorted single-region smart and complete-ways retain frames on indexed
-and fully unindexed input. The latter observes every node extent and
-retains only isolated node-only blobs clear of completion IDs. [Unindexed
-single-region measurements](../reference/performance/extract.md#retained-node-frames-on-sorted-unindexed-input-bygg-2026-11-29-against-d75a6087).
+Complete-ways and smart reuse speculative node frames on single-region
+and multi-region plans of up to 64 regions, boxes and polygons alike, on
+indexed and unindexed sorted input. A multi blob is reused only when
+every destination's whole output for it was framed and none can need a
+completion ID in its extent. [Widened multi
+measurements](../reference/performance/multi-extract.md#node-frame-reuse-for-polygon-mixed-and-unindexed-plans-bygg-2026-11-30-against-07b987e3).
 
-Indexed multi-region plans of up to 64 bboxes admit the blob's whole
-output under shared work and byte budgets and require its isolated
-extent to be clear of possible completion IDs across all regions.
-Unindexed, polygon and over-64-region plans are still open, along with
-reusing a destination's frame when another destination still requires a
-decode. Partially indexed single-region input still needs an isolation
-proof that covers indexed node blobs skipped by bbox. [Indexed
-multi-region measurements](../reference/performance/multi-extract.md#node-frame-reuse-in-five-indexed-bbox-extracts-bygg-2026-11-28-against-a7296cf0).
+Still open:
 
-Commits `4da96e8f` and `361ff996` changed frame retention and polygon classification. Multi speculation still requires fully indexed input, all bbox regions and at most 64 regions.
-
-Maintainer recommendation (2026-11-30): widen multi speculation in two
-steps. Polygon first, with mixed bbox and polygon plans alongside, since
-polygon is the common real-world shape: census eligible isolated node
-frames and retained bytes on the existing municipal polygons, then widen
-the gate if it pays. Then fully unindexed sorted multi input, which is what
-users have straight from Geofabrik: census isolated node-only frames on raw
-Germany and extend the single-region extent proof to every destination's
-completion IDs, mixed-kind frames still excluded. Over 64 regions waits for
-a fan-out witness.
+- Plans over 64 regions. Speculation keeps a blob's active regions and
+  each ID's regions in one word, and gives each classify worker one
+  builder per region. Widening needs a fan-out witness that prices those
+  masks and builders.
+- Reusing one destination's frame when another destination still needs
+  a decode of the same blob. On Denmark, 1,772 of 4,103 encoded blobs in
+  a strip-plus-three-polygons plan were vetoed whole, and the framing
+  cost equalled the saved reread there.
 
 ## PERF-028 - Compare ALTW memory charges near the route boundary
 

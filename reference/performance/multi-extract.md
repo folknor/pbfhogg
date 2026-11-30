@@ -16,6 +16,35 @@ the 256 KiB per-output buffer, the shared region membership (they used one
 `IdSet` per region and kind) and the fused pass. 5 disjoint longitude strips
 per configured bench.
 
+### Node frame reuse for polygon, mixed and unindexed plans (bygg, 2026-11-30, against `07b987e3`)
+
+Speculation was widened from fully indexed all-bbox plans to any plan of
+at most 64 regions: polygons and mixed plans, and unindexed sorted input
+(node-only blobs eligible, every blob's observed node extent in the
+isolation check). Baseline cells ran HEAD `07b987e3` through
+`--commit HEAD`; variant cells ran the working tree. Interleaved warm
+`--iterations 1` cells, complete-ways unless noted, page cache warm
+after the first cell of each block.
+
+| Workload | HEAD (ms) | Variant (ms) | Delta | Framed / reused / node blobs |
+|---|---|---|---|---|
+| Denmark indexed, 1 strip + 3 municipal polygons | `87800fc3` 513, `0ae67a28` 499 | `63816a11` 505, `67f28873` 510 | neutral | 4,103 / 2,331 / 6,562 |
+| Germany indexed, 5 strips + `berlin-concave` | `550d46fc` 3,530, `d244f579` 3,501, `30000d13` 3,479 | `4971f10e` 3,163, `00cf987e` 3,198 | -9.3% | 37,194 / 26,773 / 53,654 |
+| Germany raw forced, 5 strips | `df760e33` 4,911, `9e0390cb` 4,889, `ec2671ab` 4,877 | `1a80f755` 4,392, `7770b7da` 4,435 | -9.7% | 47,131 / 36,939 / 62,461 |
+| Germany raw forced, 5 strips, smart | `0e645aec` 5,216, `5815162c` 5,240 | `6e7d9e65` 4,749, `6b7f03a6` 4,764 | -9.0% | - |
+
+The first variant cell of the Germany blocks (`0f4eb787` 4,442 ms indexed,
+`f8e94d89` 5,602 ms raw) ran on a cold cache and is excluded. On Denmark
+the node classify span grew 62 ms (`67f28873`: 158 ms against 96 ms in
+`0ae67a28`) and the write span shrank 54 ms (228 against 282 ms): with
+43% of encoded frames vetoed by isolation or completion, framing cost
+equals the reread it saves at that size. On Germany the reused share is
+72-78% and the write saving dominates. No io_uring arm: the dependency
+multi engine writes every output through a buffered sync writer whatever
+the configured backend. No cold pair was run. Plans over 64 regions stay
+off until a fan-out measurement prices wider per-ID masks and per-worker
+builders.
+
 ### Destination queues and tail packing (bygg, 2026-11-29, against `1d2bed18`)
 
 The port preserved the retained node frames in the dependency writer.

@@ -670,6 +670,17 @@ mod tests {
         strategy: ExtractStrategy,
         route: Route,
     ) -> (Vec<u8>, [u64; 6], [i64; 3]) {
+        let region = Region::Bbox(parse_bbox(bbox).expect("bbox"));
+        run_region(input, output, &region, strategy, route)
+    }
+
+    fn run_region(
+        input: &Path,
+        output: &Path,
+        region: &Region,
+        strategy: ExtractStrategy,
+        route: Route,
+    ) -> (Vec<u8>, [u64; 6], [i64; 3]) {
         let counters = Arc::new(Counters::default());
         let owner = Host {
             invocation: Invocation::with_sink(Arc::clone(&counters) as _),
@@ -677,7 +688,6 @@ mod tests {
         };
         let output_slot =
             Output::new(output, Overwrite::Refuse, &owner.diagnostics).expect("stage output");
-        let region = Region::Bbox(parse_bbox(bbox).expect("bbox"));
         let clean = CleanAttrs {
             uid: true,
             user: true,
@@ -692,7 +702,7 @@ mod tests {
             Route::Public => extract(
                 input,
                 output_slot,
-                &region,
+                region,
                 strategy,
                 true,
                 &clean,
@@ -710,8 +720,7 @@ mod tests {
                     _ => None,
                 };
                 let stats = extract_admitted(
-                    &pin, &bound, &region, strategy, true, &clean, &write, &overrides, limits,
-                    &host,
+                    &pin, &bound, region, strategy, true, &clean, &write, &overrides, limits, &host,
                 )
                 .expect("extract");
                 bound.publish().expect("publish");
@@ -928,63 +937,170 @@ mod tests {
         parity(&input, SMALL, Route::Public, [[1, 1, 1]; 2]);
     }
 
-    #[test]
-    fn multi_extract_reuses_all_destinations_only_without_completion() {
+    fn polygon_square(lon0: f64, lat0: f64, size: f64) -> Region {
+        use super::super::polygon::{Polygon, PolygonRings};
+        let exterior = vec![
+            (lon0, lat0),
+            (lon0 + size, lat0),
+            (lon0 + size, lat0 + size),
+            (lon0, lat0 + size),
+            (lon0, lat0),
+        ];
+        Region::Polygon(
+            Polygon::new(&[vec![PolygonRings {
+                exterior,
+                holes: Vec::new(),
+            }]])
+            .expect("polygon"),
+        )
+    }
+
+    /// Run a multi-extract with frames, check every output against its
+    /// frames-disabled single extract, and return the stats and the
+    /// encoded and reused blob counts.
+    fn multi_parity(
+        input: &Path,
+        regions: &[Region],
+        strategy: ExtractStrategy,
+    ) -> (Vec<super::super::ExtractStats>, (i64, i64)) {
         let dir = crate::path_guard::tests::scratch();
-        let input = dir.path().join("input.pbf");
-        fixture(
-            &input,
-            &[
-                &[(1, 0), (2, OUTSIDE)],
-                &[(20_000, OUTSIDE)],
-                &[(30_000, 0)],
-            ],
-            &[&[1, 20_000]],
-            &[],
-            true,
-        );
-        let bboxes = [SMALL, LARGE];
-        let regions = bboxes.map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
         let clean = CleanAttrs {
             uid: true,
             user: true,
             ..CleanAttrs::default()
         };
-        for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
-            let counters = Arc::new(Counters::default());
-            let owner = Host {
-                invocation: Invocation::with_sink(Arc::clone(&counters) as _),
-                ..Host::for_tests()
-            };
-            let paths = [0, 1].map(|i| dir.path().join(format!("multi-{strategy:?}-{i}.pbf")));
-            let outputs = OutputSet::files(&paths, Overwrite::Refuse, &owner.diagnostics)
-                .expect("stage outputs");
-            let stats = extract_multi(
-                input.as_path(),
-                &regions,
-                outputs,
+        let counters = Arc::new(Counters::default());
+        let owner = Host {
+            invocation: Invocation::with_sink(Arc::clone(&counters) as _),
+            ..Host::for_tests()
+        };
+        let paths: Vec<_> = (0..regions.len())
+            .map(|i| dir.path().join(format!("multi-{i}.pbf")))
+            .collect();
+        let outputs =
+            OutputSet::files(&paths, Overwrite::Refuse, &owner.diagnostics).expect("stage outputs");
+        let write = WriteOptions {
+            force: true,
+            ..WriteOptions::default()
+        };
+        let stats = extract_multi(
+            input,
+            regions,
+            outputs,
+            strategy,
+            true,
+            &clean,
+            &write,
+            &HeaderOverrides::default(),
+            &owner,
+        )
+        .expect("multi-extract");
+        let [.., encoded, reused] = *counters.0.lock().expect("counter lock");
+        for (i, (path, region)) in paths.iter().zip(regions).enumerate() {
+            let (baseline, _, _) = run_region(
+                input,
+                &dir.path().join(format!("single-{i}.pbf")),
+                region,
                 strategy,
-                true,
-                &clean,
-                &WriteOptions::default(),
-                &HeaderOverrides::default(),
-                &owner,
-            )
-            .expect("multi-extract");
-            let [.., encoded, reused] = *counters.0.lock().expect("counter lock");
-            assert_eq!((encoded, reused), (3, 2));
-            assert_eq!(stats[0].nodes_from_ways, 1);
-            assert_eq!(stats[1].nodes_from_ways, 0);
-            for (i, (path, bbox)) in paths.iter().zip(bboxes).enumerate() {
-                let (baseline, _, _) = run(
-                    &input,
-                    &dir.path().join(format!("single-{strategy:?}-{i}.pbf")),
-                    bbox,
-                    strategy,
-                    Route::NoFrames,
-                );
-                assert!(std::fs::read(path).expect("multi output") == baseline);
+                Route::NoFrames,
+            );
+            assert!(
+                std::fs::read(path).expect("multi output") == baseline,
+                "{strategy:?} region {i} output bytes differ"
+            );
+        }
+        (stats, (encoded, reused))
+    }
+
+    #[test]
+    fn multi_extract_reuses_all_destinations_only_without_completion() {
+        let dir = crate::path_guard::tests::scratch();
+        // Bbox pairs, a polygon beside a bbox, on indexed and unindexed input.
+        let bboxes = [SMALL, LARGE].map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
+        let mixed = [
+            polygon_square(-1.0, -1.0, 2.0),
+            Region::Bbox(parse_bbox(LARGE).expect("bbox")),
+        ];
+        for indexed in [true, false] {
+            let input = dir.path().join(format!("input-{indexed}.pbf"));
+            fixture(
+                &input,
+                &[
+                    &[(1, 0), (2, OUTSIDE)],
+                    &[(20_000, OUTSIDE)],
+                    &[(30_000, 0)],
+                ],
+                &[&[1, 20_000]],
+                &[],
+                indexed,
+            );
+            for regions in [&bboxes, &mixed] {
+                for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
+                    let (stats, frames) = multi_parity(&input, regions, strategy);
+                    assert_eq!(frames, (3, 2), "{strategy:?} indexed={indexed}");
+                    assert_eq!(stats[0].nodes_from_ways, 1);
+                    assert_eq!(stats[1].nodes_from_ways, 0);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn multi_extract_mixed_unindexed_blob_vetoes_frames_for_its_node_versions() {
+        use crate::read::wire_fixtures::{Group, block, dense, way};
+
+        // Node 7 has a version inside the first region in a node-only blob
+        // and another inside the second region in a blob that also holds a
+        // way. The mixed blob is never framed, yet its observed extent must
+        // still send the node-only blob back to the write pass, which emits
+        // both versions to both regions. Node 5 stays isolated and reused.
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        let mut writer = PbfWriter::new(
+            std::fs::File::create(&input).expect("create input"),
+            Compression::None,
+        );
+        writer
+            .write_header(
+                &HeaderBuilder::new()
+                    .sorted()
+                    .historical()
+                    .build()
+                    .expect("header"),
+            )
+            .expect("write header");
+        let strings = ["", "name", "mixed"];
+        let isolated = [Group {
+            dense: Some(dense(&[(5, 0, 0)], &[])),
+            ..Group::default()
+        }];
+        let first = [Group {
+            dense: Some(dense(&[(7, 0, 0)], &[])),
+            ..Group::default()
+        }];
+        let mixed = [
+            Group {
+                dense: Some(dense(&[(7, OUTSIDE.into(), 0)], &[])),
+                ..Group::default()
+            },
+            Group {
+                ways: vec![way(10, &[9], (1, 2))],
+                ..Group::default()
+            },
+        ];
+        for groups in [isolated.as_slice(), first.as_slice(), mixed.as_slice()] {
+            writer
+                .write_primitive_block_no_indexdata(&block(&strings, groups))
+                .expect("write unindexed block");
+        }
+        writer.flush().expect("flush fixture");
+        let regions =
+            [SMALL, "-1,1.5,1,2.5"].map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
+        for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
+            let (stats, frames) = multi_parity(&input, &regions, strategy);
+            assert_eq!(frames, (2, 1), "{strategy:?}");
+            assert_eq!(stats[0].nodes_in_bbox, 3, "{strategy:?}");
+            assert_eq!(stats[1].nodes_in_bbox, 2, "{strategy:?}");
         }
     }
 }

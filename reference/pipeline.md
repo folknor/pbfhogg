@@ -471,18 +471,26 @@ classify and write passes for a kind the planner refuses (`extract/multi.rs`), o
 relations after the parent closure, smart's extra ways and their nodes) and
 writes every region in one pass over the blobs that may hold an element some
 region needs, cut as the single-region write is. Unsorted input
-runs one extract per region. Node classification against N regions prunes candidates with a CSR grid
-(`RegionGrid`, `crates/lib/src/read/region_grid.rs`; 3600x1800 cells of 0.1 degree over
+runs one extract per region. Node classification against N regions
+(`RegionClassifier`, `commands/extract/polygon/subdivision.rs`) uses a
+shared subdivision of every region when one can be built; otherwise it
+prunes candidates with a CSR grid (`RegionGrid`,
+`crates/lib/src/read/region_grid.rs`; 3600x1800 cells of 0.1 degree over
 the region bboxes) once `N >= 16` and the grid fits a 256 MiB coverage
-budget; below either threshold it falls back to the linear per-region scan.
-Output is identical either way - the grid only narrows which regions get
-tested per node.
+budget, and below either threshold falls back to the linear per-region
+scan. Output is identical on every path - each only narrows which regions
+get tested per node.
 
-Fully indexed complete-ways and smart plans with up to 64 bounding boxes
-can retain a node blob's spatial output frames during classification.
-All destinations share one work and frame-byte budget. The writer reuses
-the frames in blob order when the observed ID extent is isolated and
-completion membership cannot contain an ID in that extent for any region.
+Complete-ways and smart plans with up to 64 regions, of any mix of boxes
+and polygons, can retain a node blob's spatial output frames during
+classification. All destinations share one work and frame-byte budget.
+An indexed node blob qualifies when its observed ID extent lies inside
+its claimed range; an unindexed blob qualifies only when it holds no ways
+or relations, while every unindexed blob's observed node extent still
+joins the isolation check. The writer reuses the frames in blob order
+when the observed ID extent is isolated and completion membership cannot
+contain an ID in that extent for any region. Single-region complete-ways
+and smart apply the same per-blob rule.
 
 ### tags-filter
 

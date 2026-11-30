@@ -375,8 +375,6 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
     let mut write_schedule: Vec<BlobDesc> = Vec::new();
     let mut write_slots: Vec<WriteSlot> = Vec::new();
     let mut node_positions = Vec::new();
-    let mut all_indexed = true;
-    let mut any_indexed = false;
     while let Some(meta) = walker.next_header()? {
         if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
             continue;
@@ -404,7 +402,6 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         // blob whose bbox understates its nodes is skipped by
         // `filter.wants_index` (reference/indexdata-trust.md).
         if let Some(idx) = idx {
-            any_indexed = true;
             if filter.wants_index(idx) {
                 match idx.kind {
                     crate::ElementKind::Node => {
@@ -423,7 +420,6 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
                 (before.1, relation_schedule.len()),
             )?);
         } else {
-            all_indexed = false;
             // Non-indexed blob (force-flag path). Without indexdata we cannot
             // determine the blob's kind or bbox up front, so replicate into
             // every per-kind schedule; classify closures below already
@@ -466,10 +462,12 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         &node_positions,
         region,
         &exact_bbox,
-        // Fully unindexed input observes every node extent. A mixed file
-        // can still skip indexed blobs by bbox, so leave it on the original
-        // write path.
-        node_frame_options.filter(|_| all_indexed || !any_indexed),
+        // Eligibility and isolation are decided per slot: an indexed node
+        // blob skipped by bbox contributes its claimed range, every other
+        // blob its observed extent. That also covers a partially indexed
+        // file, which the header walk refuses before this point
+        // (Frames::refuse_partial_index), so no input-wide gate is needed.
+        node_frame_options,
         &mut bbox_node_ids,
         host,
     )?;

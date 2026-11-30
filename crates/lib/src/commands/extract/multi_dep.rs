@@ -33,9 +33,9 @@
 //!    nonzero `extra_way` mask into `relation_nodes` with that mask.
 //! 6. One write pass over the blobs whose span may hold an element some
 //!    region needs (`common::WriteSpan`: observed extents for way and
-//!    relation blobs, claimed node ranges, every unindexed blob). Bounded
-//!    bbox plans can use frames encoded in classification for isolated
-//!    node blobs whose extents cannot hold completion IDs. A node goes to
+//!    relation blobs, claimed node ranges, every unindexed blob). Plans of
+//!    at most 64 regions can use frames encoded in classification for
+//!    isolated node blobs whose extents cannot hold completion IDs. A node goes to
 //!    `spatial | way_nodes | relation_nodes`, a way to
 //!    `matched_way | extra_way`, a relation to its closed mask. Each mask
 //!    holds only what an earlier one does not (the single-region sets are
@@ -192,7 +192,7 @@ pub(super) fn try_extract_multi_dependent(
     // (`multi::node_blob_regions`), pushed beside it: the classify pool
     // takes a bare schedule and hands back the position.
     let mut node_admit: Vec<Option<Box<[u64]>>> = Vec::new();
-    // Indexed classify positions map to output slots for extent admission.
+    // Each classify position's write slot, for extent admission.
     let mut node_positions = Vec::new();
     // Way blobs are never skipped by the spatial filter, so this one
     // schedule serves the way classify and smart's extra-way sweep.
@@ -257,6 +257,7 @@ pub(super) fn try_extract_multi_dependent(
             // on its own kind only.
             node_schedule.push(entry);
             node_admit.push(None);
+            node_positions.push(write_schedule.len() - 1);
             way_schedule.push(entry);
             relation_schedule.push(entry);
             write_slots.push(WriteSlot::Unindexed);
@@ -279,13 +280,15 @@ pub(super) fn try_extract_multi_dependent(
     let all_bbox = regions
         .iter()
         .all(|region| matches!(region, Region::Bbox(_)));
-    let frame_options =
-        (all_bbox && n <= u64::BITS as usize && write_schedule.iter().all(|d| d.index.is_some()))
-            .then_some(node_frames::Options {
-                limits: node_frames::Limits::DEFAULT,
-                clean,
-                compression,
-            });
+    // Speculation holds a blob's active regions in one word. Wider plans
+    // stay on the write pass until a fan-out measurement prices larger
+    // per-ID masks and per-worker builders. Region kind and indexdata do
+    // not gate it: eligibility is decided per slot below.
+    let frame_options = (n <= u64::BITS as usize).then_some(node_frames::Options {
+        limits: node_frames::Limits::DEFAULT,
+        clean,
+        compression,
+    });
     let frame_budget = frame_options
         .as_ref()
         .map(|options| std::sync::Mutex::new(node_frames::Budget::new(options.limits)));
@@ -302,114 +305,109 @@ pub(super) fn try_extract_multi_dependent(
     } else {
         Vec::new()
     };
-    if all_bbox {
-        let bboxes: Vec<_> = inside_bbox_ints
-            .iter()
-            .map(|b| (b.min_lat, b.max_lat, b.min_lon, b.max_lon))
-            .collect();
-        let node_admit = &node_admit;
-        crate::scan::classify::parallel_project_phase(
-            &shared_file,
-            &node_schedule,
-            None,
-            || {
-                (
-                    DenseNodeColumns::new(),
-                    vec![Vec::<i64>::new(); n],
-                    BatchBuilder::new(n),
-                    frame_options
-                        .as_ref()
-                        .map(|_| node_frames::MultiFrameLocal::new(n)),
-                )
-            },
-            |position, buffer, (columns, scratch, builder, frames)| {
-                let buffer = buffer.for_selection()?;
-                let block = buffer.classify()?;
-                block.decode_dense_columns(columns)?;
-                let mut extent = frames
+    let bboxes: Vec<_> = inside_bbox_ints
+        .iter()
+        .map(|b| (b.min_lat, b.max_lat, b.min_lon, b.max_lon))
+        .collect();
+    let node_admit = &node_admit;
+    crate::scan::classify::parallel_project_phase(
+        &shared_file,
+        &node_schedule,
+        None,
+        || {
+            (
+                DenseNodeColumns::new(),
+                vec![Vec::<i64>::new(); n],
+                BatchBuilder::new(n),
+                frame_options
                     .as_ref()
-                    .and_then(|_| node_frames::dense_extent(columns));
-                for v in scratch.iter_mut() {
-                    v.clear();
-                }
+                    .map(|_| node_frames::MultiFrameLocal::new(n)),
+            )
+        },
+        |position, buffer, (columns, scratch, builder, frames)| {
+            let buffer = buffer.for_selection()?;
+            let block = buffer.classify()?;
+            let admit = node_admit[position].as_deref();
+            block.decode_dense_columns(columns)?;
+            let mut extent = frames
+                .as_ref()
+                .and_then(|_| node_frames::dense_extent(columns));
+            for v in scratch.iter_mut() {
+                v.clear();
+            }
+            // Per-region occurrence hits: the same pairs the batch installs,
+            // and the selection a speculative frame is built from.
+            if all_bbox {
                 classifier.collect_bbox_columns(columns, &bboxes, scratch);
-                // Dense columns deliberately exclude plain Node messages.
-                for node in block.plain_nodes() {
-                    if frames.is_some() {
-                        widen(&mut extent, node.id());
-                    }
-                    let (lat, lon) = super::common::plain_coords(&node)?;
-                    classifier.visit(lat, lon, None, |region| scratch[region].push(node.id()));
-                }
-                let admit = node_admit[position].as_deref();
-                for (region, ids) in scratch.iter().enumerate() {
-                    if !admits(admit, region) {
-                        continue;
-                    }
-                    for &id in ids {
-                        builder.push(id, region);
-                    }
-                }
-                let retained = extent.and_then(|(lo, hi)| {
-                    let claim = write_schedule[node_positions[position]].index?;
-                    if lo < claim.min_id || hi > claim.max_id {
-                        return None;
-                    }
-                    node_frames::speculate_multi(
-                        &buffer,
-                        scratch,
-                        admit,
-                        frame_options.as_ref()?,
-                        frame_budget.as_ref()?,
-                        frames.as_mut()?,
-                        &host.invocation.metrics().writer,
-                    )
-                    .map(|frames| RetainedNodeFrames {
-                        extent: (lo, hi),
-                        frames,
-                    })
-                });
-                Ok((builder.finish(), extent, retained))
-            },
-            |seq, (batch, extent, frames)| {
-                spatial.install(batch);
-                if frame_options.is_some() {
-                    let pos = node_positions[seq];
-                    node_extents[pos] = extent;
-                    if let Some(frames) = frames {
-                        retained.insert(write_schedule[pos].frame_offset, frames);
-                    }
-                }
-            },
-            host,
-        )?;
-    } else {
-        let node_admit = &node_admit;
-        crate::scan::classify::parallel_project_phase(
-            &shared_file,
-            &node_schedule,
-            None,
-            || (DenseNodeColumns::new(), BatchBuilder::new(n)),
-            |position, buffer, (columns, builder)| {
-                let buffer = buffer.for_selection()?;
-                let block = buffer.classify()?;
-                let admit = node_admit[position].as_deref();
-                block.decode_dense_columns(columns)?;
+            } else {
                 for i in 0..columns.len() {
                     classifier.visit(columns.lats[i], columns.lons[i], admit, |region| {
-                        builder.push(columns.ids[i], region);
+                        scratch[region].push(columns.ids[i]);
                     });
                 }
-                for node in block.plain_nodes() {
-                    let (lat, lon) = super::common::plain_coords(&node)?;
-                    classifier.visit(lat, lon, admit, |region| builder.push(node.id(), region));
+            }
+            // Dense columns deliberately exclude plain Node messages.
+            for node in block.plain_nodes() {
+                if frames.is_some() {
+                    widen(&mut extent, node.id());
                 }
-                Ok(builder.finish())
-            },
-            |_seq, batch: PageBatch| spatial.install(batch),
-            host,
-        )?;
-    }
+                let (lat, lon) = super::common::plain_coords(&node)?;
+                classifier.visit(lat, lon, admit, |region| scratch[region].push(node.id()));
+            }
+            // The bbox column kernels take no admission mask.
+            for (region, ids) in scratch.iter().enumerate() {
+                if !admits(admit, region) {
+                    continue;
+                }
+                for &id in ids {
+                    builder.push(id, region);
+                }
+            }
+            let retained = extent.and_then(|(lo, hi)| {
+                let eligible = match write_schedule[node_positions[position]].index {
+                    // Indexed scheduling still uses the claimed range, so
+                    // a local hit must select this write slot.
+                    Some(claim) => lo >= claim.min_id && hi <= claim.max_id,
+                    // A retained frame replaces the whole write slot. Mixed
+                    // blobs still contribute their observed node extents.
+                    None => {
+                        !block.has_kind(ElementKind::Way) && !block.has_kind(ElementKind::Relation)
+                    }
+                };
+                if !eligible {
+                    return None;
+                }
+                node_frames::speculate_multi(
+                    &buffer,
+                    scratch,
+                    admit,
+                    frame_options.as_ref()?,
+                    frame_budget.as_ref()?,
+                    frames.as_mut()?,
+                    &host.invocation.metrics().writer,
+                )
+                .map(|frames| RetainedNodeFrames {
+                    extent: (lo, hi),
+                    frames,
+                })
+            });
+            Ok((builder.finish(), extent, retained))
+        },
+        |seq, (batch, extent, frames)| {
+            spatial.install(batch);
+            if frame_options.is_some() {
+                // Every classified blob's observed extent, eligible or not,
+                // vetoes overlapping frames: a mixed blob can hold another
+                // version of a framed ID.
+                let pos = node_positions[seq];
+                node_extents[pos] = extent;
+                if let Some(frames) = frames {
+                    retained.insert(write_schedule[pos].frame_offset, frames);
+                }
+            }
+        },
+        host,
+    )?;
     drop(classifier);
     spatial.freeze();
     host.invocation.marker("MULTI_DEP_NODE_CLASSIFY_END");

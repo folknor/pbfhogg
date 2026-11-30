@@ -265,3 +265,31 @@ and the CLI refuses the flag with exit 64 ("unexpected argument
 succeed, and a reader planning an io_uring arm for ALTW finds out only by
 running it. Drop the param, or keep it and have `validate()` refuse it
 with the reason, until the command gains an io_uring output.
+
+## TOOL-069 - No verifier arm runs forced unindexed complete-ways or smart
+
+Reported by: lateral of the multi-extract node-frame widening (2026-11-30,
+against `07b987e3`).
+
+`crates/verify/src/checks/extract.rs`, `checks/multi_extract.rs` and
+`extract_config.rs` never pass `--force`, so selecting a raw variant
+exercises the CLI's indexdata refusal. Single-region and multi-region
+complete-ways and smart both reuse speculative node frames on unindexed
+input under their own eligibility rule (node-only blobs, with every
+blob's observed extent in the isolation check); only library fixtures pin
+that route's output. Add a forced arm on the raw variant to both checks,
+comparing multi output to sequential forced single extracts as the
+indexed arm does.
+
+## TOOL-070 - region-extract cannot express a polygon-only multi plan
+
+Reported by: lateral of the multi-extract node-frame widening (2026-11-30,
+against `07b987e3`).
+
+`benches/extract/region-extract.lua` requires a bbox in multi mode and
+always emits at least one `--regions` strip, so every polygon multi cell
+is strips plus polygons. The verifier's polygon config is likewise strips
+plus polygons. A plan of municipal polygons alone, the common real-world
+shape, cannot be measured or verified through the registered tools. Allow
+a multi plan without strips when at least one `--polygon` or
+`--region-bbox` is given.

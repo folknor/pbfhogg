@@ -1270,7 +1270,8 @@ pub(crate) const EXTRACT_SIMPLE_BATCH_SIZE: usize = 64;
 pub(crate) const EXTRACT_FUSED_COMPONENT_MAX: usize = 8;
 
 /// Maximum local region hits in a node blob considered for speculative
-/// framing in single-region complete-ways and smart extract. Extra versions
+/// framing in complete-ways and smart extract, per region in multi-extract.
+/// Extra versions
 /// of those IDs count toward the same cap when written. At this size the
 /// ordinary node builder can hold the selected occurrences in one block.
 pub(crate) const EXTRACT_NODE_FRAME_HITS: usize = 1_024;

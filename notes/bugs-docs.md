@@ -562,4 +562,43 @@ extents replaced the cache and made that separation; `1ceebec3` corrected the
 same claims in `reference/performance/add-locations-to-ways.md`. Bring both
 notes in line or drop the stale passages. The same file's N3 also does not
 record that its first slice landed in `9550e5f1` (reported by the stage 3
-to 4 readiness work, commit `318efea5`).
+to 4 readiness work, commit `318efea5`). Its architecture list, item 4
+(stage 3 + stage 4 streaming), also still says stage 3 always "encodes
+per-way-blob delta-varint coord payloads into worker tmp files", though
+contained blobs of a bucket that fits the whole-blob budget are published
+from memory as slots since `9550e5f1`, and that stage 4 writes "through the
+generic parallel PbfWriter at zlib:6", though since `9aa0072c` the stage 4
+workers compress and frame their own output and the ordered consumer only
+writes the framed bytes (reported by the spar accounting of the stage 3 to
+4 readiness work, 2026-11-30).
+
+## DOC-086 - The sort docs do not say a range spill that runs out of scratch fails the run
+
+Reported by: spar accounting of the sort pass-1 reuse measurement,
+from a scout lateral (2026-11-30); re-read by the filer at `015c9201`.
+
+`docs/cli/commands.md` describes sort's parallel key-range spill (sort
+section and "Scratch files") and says its size "can exceed the size of the
+compressed input", but not what happens when scratch fills. The same
+section's `cat --dedupe` paragraph says that path falls back when its spill
+exceeds the budget or runs out of space. Sort does not:
+`Mode::accepts_scratch_error` in `commands/blob_merge/sweep/ranges.rs`
+lets only dedupe fall back to the serial sweep on `StorageFull` or
+`PermissionDenied`, so a sort range spill that runs out of scratch fails
+the command. Since the paragraph opens by saying overlap merging is "the
+same for `sort` and `cat --dedupe`", a reader can assume the fallback
+applies to both. State that sort fails there, and how much free space a
+qualifying component needs.
+
+## DOC-087 - The sort record names three Denmark snapshots as the unsorted-path inputs
+
+Reported by: spar accounting of the sort pass-1 reuse measurement,
+from a scout lateral (2026-11-30); re-read by the filer at `015c9201`.
+
+`reference/performance/sort.md`, History, "### Sort", says the
+genuinely-unsorted path's "benchmark inputs are Denmark snapshots
+(`unsorted`, `twin`, `chained`)". The same file records cells on Denmark
+`unsorted-intra` and `sort-wide-overlap`, and since `015c9201` on the
+Germany `unsorted` snapshot. Reword the sentence so it does not enumerate
+the inputs (for example, point at the sections that name each input),
+rather than extending the list.

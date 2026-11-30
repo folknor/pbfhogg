@@ -177,23 +177,26 @@ small.
 
 ## PERF-007 - Translate dictionaries and retained metadata together
 
-Look for a rewrite where source dictionary identity, retained wire fields
-and metadata can eliminate several reconstruction costs together. Snapshot
+Residue: a rewrite that removes several per-element reconstruction costs
+together, not one. Dictionary translation alone was priced and declined on
+repack grow at `015c9201`. Bypassing destination content lookup entirely
+saved about 3% of Denmark `1k` wall, and the safe SID-carrying shape
+needs generic metadata and member routing through every encoder
+([record](../reference/performance/repack-degrade.md#source-keyed-string-translation-in-grow-bygg-2026-11-30-against-015c9201)).
+Clean, shrink and the sweeps share that interner and that cost profile.
+The cat dedupe way sweep measured interning at 2.1% of command wall
+(cat.md). What remains is a structural transcode, for example a
+dense-column transcode for grow and shrink. It would carry dictionary
+identity, metadata columns and packed fields across without rebuilding
+each element, with loser validation, inline locations, first-use output
+SID order and existing wire refusals preserved. It is unpriced. Snapshot
 copies packed survivor runs and the overlap sweep reuses canonical packed
-way refs where eligible. The parallel two-input way merge in `1070c8d8`
-changed the critical path of the serial attribution workload.
-Price SID translation and metadata assembly on a current adopter, with
-loser validation, inline locations, destination SID order and existing wire
-refusals preserved. Price sparse payload packing across input-block boundaries.
+way refs where eligible.
 
-Maintainer recommendation (2026-11-30): carry source SIDs through one
-adopter, repack grow, where destination interning measured about 2.1 of
-7.53 worker-s on Denmark `1k` (see PERF-014). Price map reuse within each
-output dictionary and extend to clean, shrink and the sweeps only where
-material. Decline multi-extract output packing and equal-selection sharing:
-extracts are consumed right away, so time beats size, every packing design
-cost 10-100% wall, and the sharing census found about 0.3 worker-s. No
-opt-in packing flag.
+Declined: multi-extract output packing and equal-selection sharing.
+Extracts are consumed right away, so time beats size; every packing design
+cost 10-100% wall, and the sharing census found about 0.3 worker-s. There is
+no opt-in packing flag.
 
 ## PERF-008 - Size apply output by encoded bytes on packed sources
 
@@ -313,22 +316,9 @@ takes that path often enough to profile it.
 
 Maintainer recommendation (2026-11-30): decline direct way and relation
 wire assembly. Removing all ref work caps at 2-2.8% wall and the staging
-copies are a fraction of that; builder effort goes to SID translation
-(PERF-007, PERF-014). The plain shadow still waits for a workload.
-
-## PERF-014 - Repack grow string interning
-
-Reported by: copy, decode, encoding.
-
-Repack grow profiles on Denmark `1k` at `c9ff3a2d` on bygg isolate material
-destination interning (about 2.1 summed worker-seconds in 7.53 s of slice
-encoding). Source string lookup is near the timer floor. Defer a SID-based
-translation until tags, metadata users and relation roles can carry source
-SIDs to the builder. Scope each translation to the source dictionary and
-current output dictionary. [Repack grow string costs](../reference/performance/repack-degrade.md#repack-grow-string-costs-bygg-2026-11-28-c9ff3a2d).
-
-Maintainer recommendation (2026-11-30): fund it with repack grow as the
-one adopter; see PERF-007.
+copies are a fraction of that. SID translation, where that builder effort
+was routed, was then priced at about 3% of repack grow wall and declined
+(PERF-007). The plain shadow still waits for a workload.
 
 ## PERF-015 - Blob-merge whole-blob frontier, wider dedupe ranges and sort output during proof
 
@@ -366,8 +356,9 @@ and payload handle; assign bounded output key ranges to independent merge
 workers; compress independently; assemble in range order; partition between
 IDs of one kind (a giant single-ID group can split by version after
 normalizing). Both readings require decode-once sharing so ranges do not each
-decompress wide blobs. Rebuilt blobs should use dictionary translation rather
-than semantic round trips (PERF-007). Already sorted indexed input keeps
+decompress wide blobs. Dictionary translation instead of semantic round
+trips saved only about 3% when priced alone on repack grow (PERF-007).
+Price it here only as part of the transcode. Already sorted indexed input keeps
 today's coalesced raw copy.
 
 Payoff: largest in the sort scope - removes single-core execution of the
@@ -878,3 +869,21 @@ gate: at most about 1.6 s, and it would weaken an exact check.
 Revisit sharing when repeated scans are material on a large change listing.
 Keep per-expression decisions, action order and delete bodies.
 [Daily replay bound](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
+
+## PERF-090 - Repack slices re-walk their source from the start
+
+Reported by: the PERF-007 SID-translation pricing (2026-11-30).
+
+`WorkerScratch::add_slice` (`repack/encode.rs`) reaches a slice through
+`block.elements().filter(kind).skip(range.start)`. Every call walks the
+source from its first element, decoding positions and metadata of what it
+skips. A source can contribute up to two slices per kind (`Planner::grow`):
+the second replays the first's prefix. On forced mixed-kind input, each
+kind's walk also passes every element of the other kinds, and
+`kind_counts` has already made its own pass. Full single-kind
+1,000-element blocks on an 8,000 cap split nowhere, so the measured Denmark
+`1k` grow pays none of this. Unindexed mixed-kind input and caps that do not
+divide the source counts pay it. Unmeasured: price it on forced unindexed
+Germany before changing anything. Candidate fixes are a kind-aware cursor
+that resumes at the split, or one walk per source that feeds every kind's
+slices.

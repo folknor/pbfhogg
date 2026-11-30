@@ -169,6 +169,14 @@ impl WorkerScratch {
         crate::retention::release_scratch(&mut self.locations);
     }
 
+    /// Every tag, user and role is content-interned into the output
+    /// dictionary. A source-keyed translation cache was prototyped here and
+    /// declined at `015c9201` on bygg: bypassing destination content lookup
+    /// entirely saved about 3% of Denmark 1k grow wall. The safe SID-carrying
+    /// shape needs generic metadata and member routing through every
+    /// encoder. A verified address-keyed cache saved about 1% while adding
+    /// a branch to the shared interner. See "Source-keyed string
+    /// translation in grow" in reference/performance/repack-degrade.md.
     pub fn add_slice(
         &mut self,
         block: &PrimitiveBlock,

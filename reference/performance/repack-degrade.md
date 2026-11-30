@@ -1,5 +1,56 @@
 # Repack Degrade
 
+## Source-keyed string translation in grow (bygg, 2026-11-30, against `015c9201`)
+
+Question: does translating source strings to output slots through a
+per-source, per-output-dictionary cache, instead of content-interning
+every tag, user and role, pay on repack grow at current code?
+
+Workload: `brokkr bench --iterations 1 reencode-pbf --dataset denmark
+--snapshot 1k`, pure grow (1,000-element input blobs, default 8,000 cap,
+default zlib output), interleaved single-iteration cells against clean
+`015c9201` built with `--commit HEAD`. Output 59,152,282 elements, 7,396
+blobs.
+
+| Arm | Cells (ms) |
+|---|---|
+| `015c9201` | 992.7 `e0cf283e`, 1,003.0 `99f31941`, 1,016.4 `a65b359e`, 1,009.5 `49e5a6de`, 1,000.3 `4999d847` (and 1,002.5 best of 3, `d1cc1f98`) |
+| P1, unverified cache | 975.1 `6f27ed0f`, 969.2 `7078433c`, 990.4 `ff66e0dc` |
+| P2, verified cache | 987.2 `023ee45a`, 992.8 `67bc84e7`, 992.4 `fca93d63` |
+
+Both prototypes keyed a cache by the source string's address inside the
+source block's string-table region, stamped with a generation that moved
+on every output-table clear and every source binding. P1 returned the
+cached output slot on a stamp and length match. That removes the hash,
+the probe and the arena compare, so a hit is one load. P2 also compared
+the cached slot's arena bytes with the source text. Medians: HEAD
+1,003.0 ms, P1 975.1 ms (-2.8%), P2 992.4 ms (-1.1%). Sidecar core-seconds
+for the P1 pair `a65b359e` and `ff66e0dc`: node phase 13.1 to 12.6, way phase
+7.15 to 6.92. The node phase ran at about 21 of 32 cores, and compression
+dominates the command.
+
+Verdict: decline. P1 measures what bypassing destination content lookup
+saves: about 3% wall on the most favourable input. That is inside the band
+the project does not chase. A landing shape cannot key on addresses. That
+map scales with table bytes, not entries: one huge unused entry inflates
+it. A binding kept in the builder also escapes through `Clone` or
+`mem::take`, and once the source buffer is reused it returns a slot for
+other bytes. The safe shape carries source SIDs. Private generic
+counterparts of the metadata and member routing would carry them through
+every dense, plain, way and relation encoder, behind a source-bound
+view that checks each element's block. It would also change the flush
+boundary so a sink cannot rebind mid-view. P2's 1% does not justify a
+branch and side structure in the interner every writer shares. The
+prototypes were removed.
+
+P1 is not a hard ceiling for SID translation. These remain unpriced, with
+smaller expected gains:
+- resolving source text only on a miss (the 2026-11-28 probe put source
+  lookup near the timer floor);
+- reusing the mapped user across consecutive dense nodes with a zero user
+  delta, after each node's tags so first use stays in order;
+- a dense-column transcode that skips per-element reconstruction.
+
 ## Streaming the indexed node phase (bygg, 2026-11-30, against `79284838`)
 
 ```sh
@@ -390,7 +441,8 @@ path passes resolved strings through dense and plain encoding APIs. A
 source-keyed translation shared by those routes needs changes to how the
 reader and builder hand off tags, users and relation roles, with a reset
 when either source or output dictionary changes. The diagnostic probes
-were removed.
+were removed. Superseded: priced and declined at `015c9201`, see
+"Source-keyed string translation in grow".
 
 ## Tagless dense groups omit keys_vals (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 

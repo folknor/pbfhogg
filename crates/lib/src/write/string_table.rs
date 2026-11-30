@@ -98,6 +98,13 @@ impl StringTable {
     /// allocation. A miss appends the bytes and a slot, then enters the
     /// slot in the index (appended first, so a rehash on growth can resolve
     /// it).
+    ///
+    /// No per-source translation cache sits in front of this lookup. Keyed
+    /// by source address it is unsafe, and verified it is worth about 1% of
+    /// repack grow wall. A SID-keyed one needs source SIDs carried through
+    /// every encoder, and bypassing this lookup entirely measured about 3%
+    /// (reference/performance/repack-degrade.md, "Source-keyed string
+    /// translation in grow").
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn add(&mut self, s: &str) -> u32 {
         let key = s.as_bytes();

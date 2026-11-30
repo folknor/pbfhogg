@@ -498,6 +498,13 @@ fn charge_arm(
     host.invocation
         .faults()
         .arm_altw_stage34_peak(stage3_workers);
+    // Stage 3 can read the flushed slot files from cache. Serial writeback
+    // of 256 tiny files per arm can exhaust the suite's time bound under
+    // disk load, and has no bearing on which descriptors are open.
+    host.invocation
+        .faults()
+        .altw_stage2_skip_slot_writeback
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let output = dir.join(format!("fleet-{name}.osm.pbf"));
     let opts = pbfhogg::altw::AltwOptions {
         keep_untagged_nodes: false,

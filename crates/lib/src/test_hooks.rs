@@ -568,6 +568,12 @@ pub struct FaultPlan {
     /// (above it, or negative).
     pub check_overflow_ids: AtomicU64,
 
+    // --- altw external stage 2 ---
+    /// Keep flushed slot buckets cached for the descriptor-charge witness.
+    /// Every bucket still has a real file and writer; skip the per-file
+    /// writeback and eviction that do not affect the descriptor count.
+    pub altw_stage2_skip_slot_writeback: AtomicBool,
+
     // --- altw external stage 3 ---
     /// Slot bucket index at which the stage 3 worker claiming it panics.
     pub altw_stage3_panic_at_bucket: AtomicUsize,
@@ -907,6 +913,7 @@ impl FaultPlan {
             apply_changes_hook_timed_out: AtomicBool::new(false),
             apply_changes_worker_counters: Mutex::new(Vec::new()),
             check_overflow_ids: AtomicU64::new(0),
+            altw_stage2_skip_slot_writeback: AtomicBool::new(false),
             altw_stage3_panic_at_bucket: AtomicUsize::new(usize::MAX),
             altw_stage3_hold_bucket: AtomicUsize::new(usize::MAX),
             altw_stage3_bucket_held: Watched::<AtomicBool>::new(false),

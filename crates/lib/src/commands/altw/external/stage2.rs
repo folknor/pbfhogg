@@ -257,7 +257,7 @@ impl SharedSlotBuckets {
     }
 
     /// Close the writers and hand stage 3 the manifest. Only after
-    /// [`Self::finish`] succeeded, so every count is on disk.
+    /// [`Self::finish`] succeeded, so every counted record has reached its file.
     ///
     /// The manifest's counts are the ones [`flush_slot_buffer`] advanced
     /// after each successful `write_all`, so they are what stage 2 committed
@@ -292,6 +292,11 @@ impl SharedSlotBuckets {
     fn finish(&self, counters: &Stage2Counters, invocation: &crate::host::Recorder) -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         let _ = (counters, invocation);
+        #[cfg(all(target_os = "linux", pbfhogg_test_hooks))]
+        let skip_writeback = invocation
+            .faults()
+            .altw_stage2_skip_slot_writeback
+            .load(std::sync::atomic::Ordering::Relaxed);
         for (bucket, writer_mutex) in self.writers.iter().enumerate() {
             let mut w = writer_mutex
                 .lock()
@@ -299,6 +304,10 @@ impl SharedSlotBuckets {
             let t_flush = crate::counters::Stopwatch::start();
             w.flush().map_err(|e| self.write_error(bucket, e))?;
             t_flush.record_ns(&counters.slot_finish_flush_ns);
+            #[cfg(all(target_os = "linux", pbfhogg_test_hooks))]
+            if skip_writeback {
+                continue;
+            }
             // Stage 3 reads each bucket back once, so its pages are dropped
             // now rather than left to crowd out the stage-3 working set.
             // DONTNEED leaves dirty pages alone, so the bucket is written back

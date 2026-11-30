@@ -28,7 +28,7 @@ O_DIRECT requires a real filesystem (not tmpfs). The intended benefit is cache h
 
 ## io_uring writes
 
-The `linux-io-uring` feature replaces the synchronous writer thread with io_uring `WriteFixed` and pre-registered page-aligned buffers. Requires Linux 5.1+ and an `RLIMIT_MEMLOCK` that holds the fixed 16 MiB registered pool (64 buffers of 256 KiB); below that the run is refused with exit code 3 (see the configuration guide).
+The `linux-io-uring` feature replaces the synchronous writer thread with io_uring `WriteFixed` and pre-registered page-aligned buffers. Requires Linux 5.1+ and an `RLIMIT_MEMLOCK` that holds the fixed 16 MiB registered pool (64 buffers of 256 KiB); below that the run is refused with exit code 3 (see the configuration guide). Unchanged blobs that `apply-changes`, `sort` and `cat --dedupe` copy from the input are read asynchronously on the same ring, several at once, on Linux 5.6 and later; older kernels read them one at a time on the writer thread.
 
 ```sh
 pbfhogg apply-changes base.osm.pbf changes.osc.gz -o output.osm.pbf --io-uring

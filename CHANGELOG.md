@@ -673,6 +673,17 @@
 
 ### Changed
 
+- **`--io-uring` output reads copied ranges asynchronously.**
+  `apply-changes`, `sort` and `cat --dedupe` copy unchanged blobs through
+  the output as ranges of the input. The io_uring writer now reads up to 32
+  of them at once on its ring, where it used to read one at a time on its
+  own thread. Cold indexed Germany on bygg against `e0ed11f5`:
+  daily `apply-changes --direct-io --io-uring` fell 19% (4.4 to 3.6 s),
+  `sort --io-uring` 14-21%, and `sort --direct-io --io-uring` by 12% at
+  the median. Buffered-input `apply-changes --io-uring` is unchanged.
+  Output is byte-identical.
+  [Measurements](reference/performance/apply-changes.md#asynchronous-io_uring-range-reads-bygg-2026-11-30-against-e0ed11f5).
+
 - **`check --index --direct-io` and plain `cat --direct-io` read ahead.**
   Direct input on these walks is now read by two background threads, a
   whole 8 MiB extent per read, instead of one 256 KiB read at a time on the

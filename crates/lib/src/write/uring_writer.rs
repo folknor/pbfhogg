@@ -11,12 +11,16 @@
 //! `super::direct_writer::DirectWriter`, which only `linux-direct-io`
 //! builds). When a buffer fills, a `WriteFixed`
 //! SQE is submitted. CQEs are reaped to recycle buffer indices via a free-list.
+//!
+//! `CopyRange` items are read asynchronously on the same ring: see "Range
+//! reads" below.
 
 use super::IO_BUF_BYTES;
 
 use std::collections::VecDeque;
 
 use crate::error::{Error, Result};
+use crate::read::input::InputFile;
 use crate::tunables::NUM_BUFS;
 use crate::write::pipeline::{Inbox, OutputSink, SeqTotal, deliver_in_order};
 use io_uring::IoUring;
@@ -37,6 +41,10 @@ use crate::direct_io::{alloc_aligned_zeroed, round_up};
 
 /// Registered file descriptor index for the output file.
 const OUT_FD_IDX: u32 = 0;
+
+/// Set in the user_data of a range read; clear in a write's, whose upper
+/// bits hold a length of at most `IO_BUF_BYTES << 16`.
+const UD_READ: u64 = 1 << 63;
 
 /// Extract the buffer index from user_data (bits 0-15). The whole field is
 /// decoded, so an index outside the pool is seen as one rather than aliasing
@@ -65,6 +73,13 @@ const fn ud_expected_len(ud: u64) -> u32 {
 /// that alignment, so every buffer starts aligned too. Each buffer is
 /// addressed by index (0..count). A free-list tracks which indices are
 /// available for use.
+///
+/// Where `buf_size` is a power of two (always, outside the pool's own unit
+/// tests) the block is aligned to `buf_size` itself, so every buffer is
+/// aligned to any direct I/O alignment up to `IO_BUF_BYTES`, the ceiling
+/// `crate::direct_io` accepts for any file. That lets a buffer serve as the
+/// aligned staging of a direct input's range read, whose alignment is not
+/// known when the pool is allocated (`base_align`).
 struct AlignedBufferPool {
     base: NonNull<u8>,
     layout: Layout,
@@ -74,6 +89,9 @@ struct AlignedBufferPool {
     /// file: a power of two dividing `buf_size`. Every `WriteFixed` address,
     /// offset and length is a multiple of it.
     align: usize,
+    /// The alignment every buffer's start has: the block's alignment, a
+    /// power of two dividing `buf_size`, at least `align`.
+    base_align: usize,
     free: VecDeque<u16>,
 }
 
@@ -91,7 +109,12 @@ impl AlignedBufferPool {
             ));
         }
         let total = buf_size * count as usize;
-        let (base, layout) = alloc_aligned_zeroed(total, align)?;
+        let base_align = if buf_size.is_power_of_two() {
+            buf_size
+        } else {
+            align
+        };
+        let (base, layout) = alloc_aligned_zeroed(total, base_align)?;
         let mut free = VecDeque::with_capacity(count as usize);
         for i in 0..count {
             free.push_back(i);
@@ -102,6 +125,7 @@ impl AlignedBufferPool {
             count,
             buf_size,
             align,
+            base_align,
             free,
         })
     }
@@ -162,18 +186,62 @@ struct UringState {
     /// Freed only by `Drop`, and only once no request can still read it; see
     /// there. Never dropped implicitly.
     pool: ManuallyDrop<AlignedBufferPool>,
-    /// Index of the buffer currently being filled (`None` = need to acquire).
+    /// Index of the buffer currently being reserved into (`None` = need to
+    /// acquire).
     current_buf: Option<u16>,
-    /// Bytes filled in the current buffer.
+    /// Bytes reserved in the current buffer: copied already, or the target
+    /// of a range read still in flight.
     current_len: usize,
-    /// Physical write offset (always advances by multiples of the alignment).
-    write_offset: u64,
+    /// The output slab each unsubmitted output buffer is, by slot: its file
+    /// offset, fixed when the buffer was opened, and its range reads still
+    /// to land. `None` for a free slot, a staging slot or a submitted one.
+    slabs: Vec<Option<Slab>>,
+    /// File offset the next opened slab takes (advances by whole buffers;
+    /// only the last slab is partial).
+    next_offset: u64,
+    /// Output bytes reserved so far, header included: the stream position
+    /// of the next reservation. Equals `logical_size` once every range read
+    /// has landed.
+    reserved: u64,
     /// Bytes accepted into registered buffers, excluding alignment padding.
-    /// Updated only by `accept_buffered` after bytes have been copied/read.
-    /// Completion errors still abort before `flush_final` can truncate.
+    /// Credited only once bytes are in their buffer (`credit`): on copy, on a
+    /// range read's completion, or after a staged read's scatter, never at
+    /// reservation. Completion errors still abort before `flush_final` can
+    /// truncate.
     logical_size: u64,
-    /// The slots the kernel owns, one bit per buffer index: set when the
-    /// slot's `WriteFixed` SQE is pushed (published in the SQ, whether or not
+    /// The range reads in flight, by request index (`reads.len()` is
+    /// `URING_RANGE_READS`), and the free request indices.
+    reads: Vec<Option<RangeRead>>,
+    free_reads: Vec<usize>,
+    /// Requests in `reads` that the kernel owns: counted at push, as the
+    /// write slots are, and retired by their one terminal CQE.
+    live_reads: usize,
+    /// Pool slots currently lent to direct range reads as staging.
+    staging: u16,
+    /// Bytes the live range reads target (aligned spans for staged reads).
+    read_bytes_in_flight: u64,
+    /// The range read failure at the smallest stream position seen so far.
+    /// Once set, no slab is submitted and every entry point reports it, after
+    /// the reads already in flight have settled (`raise_read_failure`).
+    read_failure: Option<(u64, Error)>,
+    /// The stream is being abandoned (an error is propagating or teardown
+    /// runs): no slab is submitted and no read resubmitted.
+    halted: bool,
+    /// A settlement gave up with range reads still live; see
+    /// `settle_reads`.
+    unsettled: bool,
+    /// Teardown: completions only retire their requests (no repair, no
+    /// scatter), since a range read's input or destination may be gone.
+    tearing_down: bool,
+    /// The ring runs `Read`; without it every range is read synchronously.
+    async_reads: bool,
+    /// Aligned scratch for the synchronous range reads (a direct input whose
+    /// alignment exceeds the pool's, and repairs of short reads).
+    scratch: super::copy_range::DirectScratch,
+    /// Completions taken off the CQ before any is handled, reused.
+    cqes: Vec<(u64, i32)>,
+    /// The slots the kernel owns through a write, one bit per buffer index:
+    /// set when the slot's `WriteFixed` SQE is pushed (published in the SQ, whether or not
     /// a later `io_uring_enter` succeeds in submitting it), cleared by its
     /// one terminal CQE. Counting at push rather than at a successful submit
     /// is what keeps a request queued by a failed submit inside the drain.
@@ -196,50 +264,121 @@ impl UringState {
     fn write(&mut self, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         while offset < data.len() {
-            // Ensure we have a current buffer.
-            if self.current_buf.is_none() {
-                let idx = self.acquire_buffer()?;
-                self.current_buf = Some(idx);
-                self.current_len = 0;
-            }
-            // Safety: current_buf is Some - we just ensured it above.
-            let buf_idx = match self.current_buf {
-                Some(idx) => idx,
-                None => return Err(Error::internal("no current buffer")),
-            };
+            let (buf_idx, at, chunk) = self.reserve(data.len() - offset)?;
 
-            let remaining = self.pool.buf_size - self.current_len;
-            let chunk = remaining.min(data.len() - offset);
-
-            // Copy chunk into the current registered buffer.
-            // Safety: buf_idx is valid (acquired from pool), offset is within
-            // the buffer allocation, and the buffer is not in-flight.
+            // Copy chunk into its reservation.
+            // Safety: buf_idx is a slab this writer opened and has not
+            // submitted; `at + chunk <= buf_size` (`reserve`), and no range
+            // read targets these bytes (reservations are disjoint).
             let t_pack = crate::counters::Stopwatch::start();
             unsafe {
-                let dst = self.pool.buf_ptr(buf_idx).add(self.current_len);
+                let dst = self.pool.buf_ptr(buf_idx).add(at);
                 std::ptr::copy_nonoverlapping(data.as_ptr().add(offset), dst, chunk);
             }
             t_pack.record_ns(&self.metrics().uring_pack_ns);
-            self.accept_buffered(chunk);
+            self.credit(chunk);
             offset += chunk;
-
-            // If buffer is full, submit it.
-            if self.current_len == self.pool.buf_size {
-                self.submit_current()?;
-            }
+            self.seal_if_full()?;
         }
         Ok(())
     }
 
-    /// Account for initialized payload bytes in the current buffer.
-    /// Both framed writes and CopyRange reads use this accounting protocol.
+    /// Open a slab: a free buffer with the next file offset.
+    fn open_slab(&mut self) -> Result<u16> {
+        let idx = self.acquire_buffer()?;
+        let slot = self
+            .slabs
+            .get_mut(usize::from(idx))
+            .ok_or_else(|| Error::internal("io_uring slab index outside the pool"))?;
+        if slot.is_some() {
+            return Err(Error::internal("io_uring opened a slab twice"));
+        }
+        *slot = Some(Slab {
+            offset: self.next_offset,
+            pending: 0,
+        });
+        self.next_offset += self.pool.buf_size as u64;
+        Ok(idx)
+    }
+
+    /// Reserve up to `want` (nonzero) output bytes in the current slab,
+    /// opening one if needed: its slot, the offset in it, and the length
+    /// reserved (at least one byte). Credits nothing.
+    fn reserve(&mut self, want: usize) -> Result<(u16, usize, usize)> {
+        let idx = match self.current_buf {
+            Some(idx) => idx,
+            None => {
+                let idx = self.open_slab()?;
+                self.current_buf = Some(idx);
+                self.current_len = 0;
+                idx
+            }
+        };
+        let at = self.current_len;
+        let len = (self.pool.buf_size - at).min(want);
+        if len == 0 {
+            return Err(Error::internal("io_uring reserved in a full slab"));
+        }
+        self.current_len += len;
+        self.reserved += len as u64;
+        Ok((idx, at, len))
+    }
+
+    /// Account for payload bytes now initialized in their reservation.
     #[allow(clippy::cast_possible_truncation)] // bytes as u64: usize fits u64
-    fn accept_buffered(&mut self, bytes: usize) {
-        self.current_len += bytes;
+    fn credit(&mut self, bytes: usize) {
         self.logical_size += bytes as u64;
     }
 
-    /// Submit the current accumulation buffer as a `WriteFixed` SQE.
+    /// Retire the current slab once its reservations reach the buffer's
+    /// end: submit it now if nothing is still to land in it, else leave it
+    /// sealed for the last range read's completion to submit.
+    fn seal_if_full(&mut self) -> Result<()> {
+        if self.current_len < self.pool.buf_size {
+            return Ok(());
+        }
+        let Some(idx) = self.current_buf.take() else {
+            return Ok(());
+        };
+        self.current_len = 0;
+        if self.slab_pending(idx)? == 0 {
+            self.submit_slab(idx, self.pool.buf_size)?;
+        }
+        Ok(())
+    }
+
+    /// Range reads still to land in slab `idx`.
+    fn slab_pending(&self, idx: u16) -> Result<u32> {
+        self.slabs
+            .get(usize::from(idx))
+            .and_then(|s| s.as_ref())
+            .map(|s| s.pending)
+            .ok_or_else(|| Error::internal("io_uring slab is not open"))
+    }
+
+    /// One range read into slab `idx` landed (`bytes` of it initialized):
+    /// credit it and, when it was the last one into a sealed slab, submit
+    /// the slab.
+    fn landed(&mut self, idx: u16, bytes: usize) -> Result<()> {
+        let slab = self
+            .slabs
+            .get_mut(usize::from(idx))
+            .and_then(|s| s.as_mut())
+            .ok_or_else(|| Error::internal("io_uring range read landed in a closed slab"))?;
+        slab.pending = slab
+            .pending
+            .checked_sub(1)
+            .ok_or_else(|| Error::internal("io_uring slab had no read pending"))?;
+        let done = slab.pending == 0;
+        self.credit(bytes);
+        if done && self.current_buf != Some(idx) {
+            self.submit_slab(idx, self.pool.buf_size)?;
+        }
+        Ok(())
+    }
+
+    /// Submit the current, partial slab: the end of the stream, after every
+    /// range read has landed.
     fn submit_current(&mut self) -> Result<()> {
         let buf_idx = match self.current_buf.take() {
             Some(idx) => idx,
@@ -247,15 +386,38 @@ impl UringState {
         };
         let len = self.current_len;
         self.current_len = 0;
-        self.submit_buffer(buf_idx, len)
+        if self.slab_pending(buf_idx)? != 0 {
+            return Err(Error::internal(
+                "io_uring final slab submitted with a range read pending",
+            ));
+        }
+        self.submit_slab(buf_idx, len)
     }
 
-    /// Submit a registered buffer as a `WriteFixed` SQE.
+    /// Submit slab `idx` with `len` bytes at the offset it was opened
+    /// with, unless the stream is being abandoned (a halted stream's
+    /// slabs are never written).
+    fn submit_slab(&mut self, idx: u16, len: usize) -> Result<()> {
+        if self.halted || self.poisoned || self.read_failure.is_some() {
+            return Ok(());
+        }
+        let slab = self
+            .slabs
+            .get_mut(usize::from(idx))
+            .and_then(Option::take)
+            .ok_or_else(|| Error::internal("io_uring submitted a slab that is not open"))?;
+        self.submit_buffer(idx, len, slab.offset)
+    }
+
+    /// Submit a registered buffer as a `WriteFixed` SQE at file offset
+    /// `offset`.
     ///
     /// Handles O_DIRECT alignment padding. Pushing the SQE is the ownership
-    /// transfer: the slot becomes outstanding and `write_offset` advances
-    /// there, before the fallible submit, so a submit error leaves a request
-    /// the drain still waits for. Releases the buffer immediately if
+    /// transfer: the slot becomes outstanding there, before the fallible
+    /// submit, so a submit error leaves a request the drain still waits
+    /// for. Slabs may submit out of order (a slab waits for its range reads,
+    /// a later one may not), which is safe because each carries the offset
+    /// fixed when it was opened. Releases the buffer immediately if
     /// `data_len` is zero.
     /// Does **not** update `logical_size`: `accept_buffered` already counted
     /// payload bytes, and alignment padding must never contribute.
@@ -267,7 +429,7 @@ impl UringState {
     /// at most 0.4 % of wall, under the noise floor; and the same-disk
     /// pwrite pool is the faster backend at most measured points anyway.
     #[allow(clippy::cast_possible_truncation)] // aligned_len as u32/u64, buf_idx as u64: bounded by IO_BUF_BYTES/NUM_BUFS
-    fn submit_buffer(&mut self, buf_idx: u16, data_len: usize) -> Result<()> {
+    fn submit_buffer(&mut self, buf_idx: u16, data_len: usize, offset: u64) -> Result<()> {
         if data_len == 0 {
             self.pool.release(buf_idx);
             return Ok(());
@@ -287,7 +449,7 @@ impl UringState {
 
         let ptr = self.pool.buf_ptr(buf_idx).cast_const();
         let sqe = opcode::WriteFixed::new(Fixed(OUT_FD_IDX), ptr, aligned_len as u32, buf_idx)
-            .offset(self.write_offset)
+            .offset(offset)
             .build()
             // Pack buf_idx (low 16 bits) and expected length (upper 48 bits) into user_data
             // so reap_cqes can detect short writes.
@@ -298,7 +460,6 @@ impl UringState {
         // CQE is reaped (enforced by the free-list protocol).
         self.push_sqe(&sqe)?;
         self.outstanding |= 1 << buf_idx;
-        self.write_offset += aligned_len as u64;
 
         let t_submit = crate::counters::Stopwatch::start();
         self.enter(0)
@@ -347,17 +508,27 @@ impl UringState {
                 }
                 return Ok(idx);
             }
-            // All buffers outstanding: wait until one completes.
-            if self.outstanding == 0 {
+            // Every buffer is held: wait until a request completes. A held
+            // buffer is a write in flight, a staging slot or a sealed slab
+            // waiting on a range read, or the current slab. Every sealed
+            // slab's pending read is published, except during one staged
+            // read's admission, which holds its staging slot and its first,
+            // sealed slab while it opens the second. So with no request live
+            // at most three buffers are held, never the whole pool.
+            if self.outstanding == 0 && self.live_reads == 0 {
                 return Err(Error::internal("no free buffers and nothing in-flight"));
             }
             self.reap_cqes(true)?;
+            if let Some(e) = self.take_read_failure() {
+                return Err(e);
+            }
         }
     }
 
     /// Push a single SQE to the submission queue. The ring is built with
-    /// `2 * NUM_BUFS` entries and each slot has at most one SQE outstanding,
-    /// so a full SQ is a broken invariant, not a condition to wait out (the
+    /// `2 * NUM_BUFS` entries, each slot has at most one write outstanding
+    /// and at most `URING_RANGE_READS` (under `NUM_BUFS`) reads are live, so
+    /// a full SQ is a broken invariant, not a condition to wait out (the
     /// crate's `squeue_wait` only makes room on an SQPOLL ring, which this
     /// writer does not build).
     fn push_sqe(&mut self, sqe: &io_uring::squeue::Entry) -> Result<()> {
@@ -376,10 +547,21 @@ impl UringState {
     /// fails, and the whole visible batch is validated before the first
     /// error (enter, write or protocol) is returned, so a later bad CQE is
     /// never left for a drain that sees nothing outstanding.
+    ///
+    /// Range read completions are handled here too (`read_completed`); a
+    /// failed range read is recorded in `read_failure`, not returned, since
+    /// which failure the stream reports depends on reads still in flight.
+    ///
+    /// Without `wait`, SQEs still queued (an interrupted or partial submit
+    /// leaves them there, and this ring has no SQPOLL) are submitted first,
+    /// so the idle poll cannot strand a read that would never complete.
+    /// Once any error is seen the stream is halted before the rest of the
+    /// batch is handled: no completion after it submits a slab or
+    /// resubmits a read.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // ud as u16, result as u32: io_uring CQE fields
     fn reap_cqes(&mut self, wait: bool) -> Result<()> {
         let mut first: Option<Error> = None;
-        if wait && self.outstanding != 0 && !self.poisoned {
+        if wait && (self.outstanding != 0 || self.live_reads != 0) && !self.poisoned {
             let t_wait = crate::counters::Stopwatch::start();
             if let Err(e) = self.enter(1) {
                 first = Some(e.context("io_uring submit_and_wait failed"));
@@ -388,25 +570,55 @@ impl UringState {
             let metrics = self.metrics();
             metrics.uring_submit_and_wait_calls.fetch_add(1, Relaxed);
             metrics.uring_submit_and_wait_ns.fetch_add(elapsed, Relaxed);
+        } else if !wait
+            && !self.poisoned
+            && !self.tearing_down
+            && !self.ring.submission().is_empty()
+            && let Err(e) = self.enter(0)
+        {
+            first = Some(e.context("io_uring submit failed"));
         }
         let count = self.pool.count;
-        let mut completion = self.ring.completion();
-        completion.sync();
-        for cqe in &mut completion {
-            let ud = cqe.user_data();
+        // Taken off the CQ first: handling a read completion can submit a
+        // slab, which needs the ring.
+        let mut cqes = std::mem::take(&mut self.cqes);
+        cqes.clear();
+        {
+            let mut completion = self.ring.completion();
+            completion.sync();
+            cqes.extend((&mut completion).map(|cqe| (cqe.user_data(), cqe.result())));
+        }
+        for &(ud, result) in &cqes {
+            if first.is_some() {
+                self.halted = true;
+            }
+            if ud & UD_READ != 0 {
+                let was_poisoned = self.poisoned;
+                if let Err(e) = self.read_completed(ud & !UD_READ, result) {
+                    // A completion that poisons the ledger outranks earlier
+                    // errors in the batch, as below.
+                    if self.poisoned && !was_poisoned {
+                        first = Some(e);
+                    } else {
+                        first.get_or_insert(e);
+                    }
+                }
+                continue;
+            }
             let buf_idx = ud_buf_idx(ud);
             let expected_len = ud_expected_len(ud);
-            let result = cqe.result();
 
             if buf_idx >= count || self.outstanding & (1 << buf_idx) == 0 {
                 // A completion this writer cannot attribute to a live
-                // request: the outstanding set stops being a proof.
-                self.poisoned = true;
-                first.get_or_insert_with(|| {
-                    Error::internal(format!(
+                // request: the outstanding set stops being a proof. Reported
+                // ahead of any write failure in the batch, since it is the
+                // reason no later wait can settle anything.
+                if !self.poisoned {
+                    first = Some(Error::internal(format!(
                         "io_uring completion for buffer {buf_idx}, which was not outstanding"
-                    ))
-                });
+                    )));
+                }
+                self.poisoned = true;
                 continue;
             }
             // The one terminal CQE retires the slot, success or failure.
@@ -426,7 +638,10 @@ impl UringState {
                 });
             }
         }
-        drop(completion);
+        self.cqes = cqes;
+        if first.is_some() {
+            self.halted = true;
+        }
         first.map_or(Ok(()), Err)
     }
 
@@ -437,7 +652,7 @@ impl UringState {
 
     /// Drain all in-flight SQEs.
     fn drain(&mut self) -> Result<()> {
-        while self.outstanding != 0 {
+        while self.outstanding != 0 || self.live_reads != 0 {
             if self.poisoned {
                 return Err(Error::internal(
                     "io_uring completion accounting lost; cannot drain",
@@ -467,9 +682,18 @@ impl UringState {
     /// alive instead of freeing them; a timed return would not have
     /// established quiescence either, so the cap is safe only because of that
     /// ownership fallback.
+    ///
+    /// Range reads are retired the same way, their completions only
+    /// releasing what they held: nothing is repaired, scattered or
+    /// submitted on the way out.
     fn drain_best_effort(&mut self) {
+        self.halted = true;
+        self.tearing_down = true;
         let mut rounds = 0_u32;
-        while self.outstanding != 0 && !self.poisoned && rounds < u32::from(NUM_BUFS) * 4 {
+        while (self.outstanding != 0 || self.live_reads != 0)
+            && !self.poisoned
+            && rounds < u32::from(NUM_BUFS) * 4
+        {
             rounds += 1;
             if self.reap_cqes(true).is_err() {
                 // A failing CQE retires its slot; a failed enter may retire
@@ -487,6 +711,19 @@ impl UringState {
     /// truncate to logical size, and (when `finish` is durable) sync to disk.
     /// A deferred finish leaves the sync to the output's owner.
     fn flush_final(&mut self, file: &File, finish: super::Finish) -> Result<()> {
+        let ring_err = self.settle_reads()?;
+        if let Some(e) = self.take_read_failure() {
+            return Err(e);
+        }
+        if let Some(e) = ring_err {
+            return Err(e);
+        }
+        if self.logical_size != self.reserved {
+            return Err(Error::internal(format!(
+                "io_uring output credited {} of {} reserved bytes after every range read landed",
+                self.logical_size, self.reserved
+            )));
+        }
         self.submit_current()?;
         self.drain()?;
         file.set_len(self.logical_size)?;
@@ -509,9 +746,13 @@ impl UringState {
 /// the pool while a `WriteFixed` is still outstanding would let the allocator
 /// reissue memory the kernel then copies into the output file - another
 /// allocation's contents written to disk - so the pool is freed only on
-/// proof that nothing can read it.
+/// proof that nothing can read it. A range read still in flight writes into
+/// a pool buffer (a slab, or a staging slot for a direct input), which would
+/// corrupt whatever the allocator reissued there, so it blocks the proof
+/// exactly as a write does.
 ///
-/// The proof is all three of: the drain retired every outstanding slot, no
+/// The proof is all three of: the drain retired every outstanding slot and
+/// every live range read, no
 /// completion arrived for a slot that was not outstanding, and
 /// `unregister_buffers` succeeded. Then the pool is freed here, before the
 /// ring drops. Otherwise the allocation is deliberately leaked (at most
@@ -531,7 +772,7 @@ impl UringState {
 impl Drop for UringState {
     fn drop(&mut self) {
         self.drain_best_effort();
-        let quiet = self.outstanding == 0 && !self.poisoned;
+        let quiet = self.outstanding == 0 && self.live_reads == 0 && !self.poisoned;
         if quiet && self.ring.submitter().unregister_buffers().is_ok() {
             // Safety: no request references the pool (see above), the
             // registration is gone, and the pool is never touched again.
@@ -547,49 +788,672 @@ impl Drop for UringState {
 }
 
 // ---------------------------------------------------------------------------
-// CopyRange handling
+// Range reads
 // ---------------------------------------------------------------------------
+//
+// A `CopyRange` is split into reads of at most `IO_BUF_BYTES` that run
+// asynchronously on the writer's own ring, up to `URING_RANGE_READS` at once,
+// so a run of short ranges keeps several reads in flight where a synchronous
+// read on this thread held one. (Cold `--direct-io --io-uring` Germany daily
+// apply-changes, bygg 2026-11-30: 3.16 GB of ranges averaging about 430 KB
+// read at about 0.9 GB/s one at a time, 3.47 s of a 4.38 s wall; see
+// `reference/performance/apply-changes.md`.)
+//
+// Each read reserves its output bytes in order, in the slab being filled,
+// before it is published, and the writer moves on: later items reserve and
+// copy behind it while it is in flight. A slab is written only once its
+// reservations reach its end and every read into it has landed; slabs carry
+// the file offset they were opened with, so one that completes ahead of an
+// earlier slab can be written first. Mid-stream writes stay whole buffers:
+// an earlier design (linked `ReadFixed` -> `WriteFixed` chains, removed in
+// `fa8251d4`) wrote each range padded to the alignment and left zero-filled
+// gaps inside the file that `set_len` could not remove. `logical_size` is
+// credited only when bytes land, never at reservation (bz #12).
+//
+// A buffered input is read straight into the reservation. A direct input
+// cannot be read into an arbitrary buffer position: it is read in the aligned
+// chunks `copy_range::read_range` uses into a pool slot lent as staging, at
+// most `URING_RANGE_STAGING_SLOTS` at once, and copied into its reservation
+// (one slab or two) on completion. Staging comes from the registered pool so
+// that teardown's proof covers every buffer a read can write. An input whose
+// alignment exceeds the pool's buffer alignment is read synchronously
+// through `read_range` (the `ReadSink` below).
+//
+// Every resource a read needs - request entry, staging slot, every
+// destination - is taken before its SQE is published, so a writer that waits
+// always holds a published request that can release what it waits for.
+//
+// A read that delivered its whole payload lands. A short one (zero included:
+// the input ended) is redone synchronously through `read_range` over its
+// reservation, which keeps that function's short-read, EOF-location and
+// aligned-replay rules exactly. `EINTR` or `EAGAIN` is resubmitted up to
+// `URING_RANGE_READ_RESUBMITS` times, then redone the same way. Any other
+// error fails the read, located at its payload's first byte. A failed read is
+// held, not returned: the stream reports the failure at the smallest stream
+// position once every read in flight has settled, ahead of any error from a
+// later item (every admitted read precedes every item not yet handed off).
+// From the first failure no slab is written.
 
-/// A `CopyRange` payload is read by `copy_range::read_range` straight into
-/// the current registered buffer, and the normal accumulator submits full
-/// buffers via `submit_current` (always aligned, always safe).
-///
-/// The previous design used linked `ReadFixed` → `WriteFixed` SQE chains to
-/// keep the data path fully async, but that submitted a `WriteFixed` whose
-/// length was `copy_len` rounded up to the alignment on every CopyRange call.
-/// When `copy_len` was not a multiple of the alignment, the write padded out
-/// to the next aligned boundary on disk while `logical_size` tracked only the real
-/// data bytes. The result: mid-stream zero-filled gaps in the output that
-/// `set_len(logical_size)` could not remove (the gaps were inside the file,
-/// not at the end). Readers saw `OSMHeader` followed by nulls where the next
-/// `OSMData` blob header should have been.
-///
-/// This sink preserves the writer's core invariant: mid-stream `WriteFixed`
-/// SQEs are always `IO_BUF_BYTES` (a multiple of the alignment) because
-/// `filled` submits only when `current_len == IO_BUF_BYTES`; a partial
-/// buffer carries over to the next item, and only the final flush_final SQE
-/// is partial, its trailing zero-padding then truncated by `set_len`.
-///
-/// The read lands directly in the registered buffer at `current_len`, so
-/// there is no user-space bounce buffer and no extra copy beyond what the
-/// kernel's read path already performs. A short read is progress: a buffered
-/// input needs no O_DIRECT alignment on the destination, length or offset,
-/// and the alignment the O_DIRECT output needs is kept by submitting full
-/// buffers only. A direct input (pass 2 of `sort` / `cat --dedupe` under
-/// `--direct-io`) cannot be read into an arbitrary buffer position, so
-/// `read_range` reads it in aligned chunks into the sink's own scratch and
-/// copies each chunk into these reservations: one memcpy per byte more than
-/// the buffered route, and no page-cache fill.
-///
-/// `read_range` enforces the reservation protocol; `space` and `filled`
-/// still bounds-check against the buffer with checked arithmetic, because
-/// `current_len` feeds the pointer arithmetic below.
+/// An output slab not yet submitted: the file offset it was opened with and
+/// the range reads still to land in it.
+struct Slab {
+    offset: u64,
+    pending: u32,
+}
+
+/// One output interval a range read fills: slot, offset in it, length.
+#[derive(Clone, Copy)]
+struct Dest {
+    slot: u16,
+    at: usize,
+    len: usize,
+}
+
+/// Where a range read's bytes go.
+enum ReadTarget {
+    /// A buffered input: read straight into its one reservation.
+    Slab(Dest),
+    /// A direct input: an aligned read of `span` bytes at `aligned` into
+    /// pool slot `staging`, whose bytes `lead..lead + len` are then copied
+    /// to `dests` (the second only when the payload crosses a slab's end).
+    Staged {
+        staging: u16,
+        aligned: u64,
+        lead: usize,
+        span: usize,
+        dests: [Option<Dest>; 2],
+    },
+}
+
+impl ReadTarget {
+    /// The destinations, in output order.
+    fn dests(&self) -> impl Iterator<Item = Dest> + '_ {
+        let (first, second) = match self {
+            Self::Slab(d) => (Some(*d), None),
+            Self::Staged { dests, .. } => (dests[0], dests[1]),
+        };
+        first.into_iter().chain(second)
+    }
+
+    /// Bytes the kernel writes for it.
+    fn read_len(&self) -> usize {
+        match self {
+            Self::Slab(d) => d.len,
+            Self::Staged { span, .. } => *span,
+        }
+    }
+}
+
+/// A range read the ring owns (or is about to).
+struct RangeRead {
+    /// Held open until the read completes.
+    input: InputFile,
+    /// Output stream position of the payload's first byte: orders failures.
+    pos: u64,
+    /// Input offset and length of the payload.
+    src: u64,
+    len: usize,
+    resubmits: u8,
+    target: ReadTarget,
+}
+
+/// The reservations of one range read, filled synchronously by
+/// `copy_range::read_range` when an asynchronous read came back short.
+struct Repair {
+    regions: Vec<(*mut u8, usize)>,
+    next: usize,
+    used: usize,
+}
+
+impl Repair {
+    /// Pass over the first `n` bytes, already delivered.
+    fn skip(&mut self, mut n: usize) -> Result<()> {
+        while n > 0 {
+            let len = self
+                .regions
+                .get(self.next)
+                .map(|r| r.1)
+                .ok_or_else(|| Error::internal("range read delivered past its reservations"))?;
+            let step = (len - self.used).min(n);
+            self.used += step;
+            n -= step;
+            if self.used == len {
+                self.next += 1;
+                self.used = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl super::copy_range::ReadSink for Repair {
+    fn space(&mut self, want: usize) -> Result<&mut [u8]> {
+        let &(ptr, len) = self
+            .regions
+            .get(self.next)
+            .ok_or_else(|| Error::internal("range read repair ran past its reservations"))?;
+        let n = (len - self.used).min(want);
+        // Safety: each region is one reservation of this read in a pool
+        // buffer that no request is writing (the read it belonged to has
+        // completed) and no write is reading (its slab waits for this read).
+        // The pool is allocated zeroed and never freed while the writer
+        // runs, so the bytes are initialised and live.
+        Ok(unsafe { std::slice::from_raw_parts_mut(ptr.add(self.used), n) })
+    }
+
+    fn filled(&mut self, n: usize) -> Result<()> {
+        let len = self.regions.get(self.next).map_or(0, |r| r.1);
+        if n > len - self.used {
+            return Err(Error::internal(
+                "range read repair filled past a reservation",
+            ));
+        }
+        self.used += n;
+        if self.used == len {
+            self.next += 1;
+            self.used = 0;
+        }
+        Ok(())
+    }
+}
+
+impl UringState {
+    /// Queue `len` bytes of `input` at `offset` as the next output: reserve
+    /// them and publish their reads, waiting only for a free request,
+    /// staging slot or buffer. The reads land later (see "Range reads").
+    fn queue_range(
+        &mut self,
+        input: &InputFile,
+        mut offset: u64,
+        len: u64,
+        cancel: &crate::host::Recorder,
+    ) -> Result<()> {
+        if let Some(e) = self.take_read_failure() {
+            return Err(e);
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            super::copy_range::read_error(
+                io::Error::new(io::ErrorKind::InvalidInput, "copy range overflows"),
+                input,
+                offset,
+            )
+        })?;
+        let align = input.direct_align();
+        if !self.async_reads || align.is_some_and(|a| a > self.pool.base_align) {
+            let mut scratch = std::mem::take(&mut self.scratch);
+            let result =
+                super::copy_range::read_range(input, offset, len, cancel, self, &mut scratch);
+            self.scratch = scratch;
+            return result;
+        }
+        let buf_size = self.pool.buf_size as u64;
+        while offset < end {
+            cancel.check()?;
+            offset = match align {
+                None => {
+                    let want = (end - offset).min(buf_size);
+                    offset + self.queue_buffered(input, offset, want)? as u64
+                }
+                Some(a) => {
+                    // As `copy_range::read_range` chunks a direct input: each
+                    // chunk ends `IO_BUF_BYTES` past the aligned offset it
+                    // starts at, so its aligned span fits one staging slot.
+                    let aligned = offset & !(a as u64 - 1);
+                    let chunk_end = aligned.saturating_add(buf_size).min(end);
+                    self.queue_staged(input, a, offset, chunk_end)?;
+                    chunk_end
+                }
+            };
+            if let Some(e) = self.take_read_failure() {
+                return Err(e);
+            }
+        }
+        self.enter(0)
+            .map_err(|e| e.context("io_uring range read submit failed"))
+    }
+
+    /// Reserve and publish one buffered read of up to `want` bytes (at most
+    /// the current slab's rest); the bytes queued.
+    #[allow(clippy::cast_possible_truncation)] // want <= IO_BUF_BYTES
+    fn queue_buffered(&mut self, input: &InputFile, src: u64, want: u64) -> Result<usize> {
+        let req = self.acquire_request()?;
+        let pos = self.reserved;
+        let (slot, at, len) = self.reserve(want as usize)?;
+        self.add_pending(slot)?;
+        self.publish(
+            req,
+            RangeRead {
+                input: input.clone(),
+                pos,
+                src,
+                len,
+                resubmits: 0,
+                target: ReadTarget::Slab(Dest { slot, at, len }),
+            },
+        )?;
+        self.seal_if_full()?;
+        Ok(len)
+    }
+
+    /// Reserve and publish one aligned read of `offset..chunk_end` from a
+    /// direct input of alignment `align` (at most the pool's) into staging.
+    #[allow(clippy::cast_possible_truncation)] // chunk lengths <= IO_BUF_BYTES
+    fn queue_staged(
+        &mut self,
+        input: &InputFile,
+        align: usize,
+        offset: u64,
+        chunk_end: u64,
+    ) -> Result<()> {
+        let len = (chunk_end - offset) as usize;
+        let aligned = offset & !(align as u64 - 1);
+        let lead = (offset - aligned) as usize;
+        let span = round_up(lead + len, align);
+        if span > self.pool.buf_size || len == 0 {
+            return Err(Error::internal(
+                "io_uring direct range chunk does not fit one staging buffer",
+            ));
+        }
+        let req = self.acquire_request()?;
+        let staging = self.acquire_staging()?;
+        let pos = self.reserved;
+        let (slot, at, first) = self.reserve(len)?;
+        self.add_pending(slot)?;
+        let mut dests = [
+            Some(Dest {
+                slot,
+                at,
+                len: first,
+            }),
+            None,
+        ];
+        if first < len {
+            self.seal_if_full()?;
+            let (slot, at, second) = self.reserve(len - first)?;
+            if first + second != len {
+                return Err(Error::internal(
+                    "io_uring direct range chunk spans more than two slabs",
+                ));
+            }
+            self.add_pending(slot)?;
+            dests[1] = Some(Dest {
+                slot,
+                at,
+                len: second,
+            });
+        }
+        self.publish(
+            req,
+            RangeRead {
+                input: input.clone(),
+                pos,
+                src: offset,
+                len,
+                resubmits: 0,
+                target: ReadTarget::Staged {
+                    staging,
+                    aligned,
+                    lead,
+                    span,
+                    dests,
+                },
+            },
+        )?;
+        self.seal_if_full()
+    }
+
+    /// One more range read to land in open slab `slot`.
+    fn add_pending(&mut self, slot: u16) -> Result<()> {
+        let slab = self
+            .slabs
+            .get_mut(usize::from(slot))
+            .and_then(|s| s.as_mut())
+            .ok_or_else(|| Error::internal("io_uring range read reserved in a closed slab"))?;
+        slab.pending += 1;
+        Ok(())
+    }
+
+    /// A free request index, waiting for a live read to retire if none is.
+    fn acquire_request(&mut self) -> Result<usize> {
+        loop {
+            if let Some(idx) = self.free_reads.pop() {
+                return Ok(idx);
+            }
+            self.wait_for_read()?;
+        }
+    }
+
+    /// A pool slot lent as staging, at most `URING_RANGE_STAGING_SLOTS` at
+    /// once: past that, wait for a staged read to retire.
+    fn acquire_staging(&mut self) -> Result<u16> {
+        while self.staging >= crate::tunables::URING_RANGE_STAGING_SLOTS {
+            self.wait_for_read()?;
+        }
+        let idx = self.acquire_buffer()?;
+        self.staging += 1;
+        Ok(idx)
+    }
+
+    /// Return a staging slot to the pool.
+    fn release_staging(&mut self, idx: u16) {
+        self.staging = self.staging.saturating_sub(1);
+        self.pool.release(idx);
+    }
+
+    /// Wait for at least one completion while a range read is live, timed as
+    /// admission waiting; a read failure it reveals is returned.
+    fn wait_for_read(&mut self) -> Result<()> {
+        if self.live_reads == 0 {
+            return Err(Error::internal(
+                "io_uring range reads exhausted with none in flight",
+            ));
+        }
+        let t_wait = crate::counters::Stopwatch::start();
+        let reaped = self.reap_cqes(true);
+        t_wait.record_ns(&self.metrics().uring_range_admit_wait_ns);
+        reaped?;
+        match self.take_read_failure() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// The SQE for request `idx`.
+    #[allow(clippy::cast_possible_truncation)] // read lengths <= IO_BUF_BYTES
+    fn read_sqe(&self, idx: usize, read: &RangeRead) -> io_uring::squeue::Entry {
+        let fd = io_uring::types::Fd(read.input.file().as_raw_fd());
+        let (ptr, len, at) = match &read.target {
+            // Bounds: `reserve` keeps `at + len <= buf_size`.
+            ReadTarget::Slab(d) => (
+                self.pool.buf_ptr(d.slot).wrapping_add(d.at),
+                d.len,
+                read.src,
+            ),
+            ReadTarget::Staged {
+                staging,
+                aligned,
+                span,
+                ..
+            } => (self.pool.buf_ptr(*staging), *span, *aligned),
+        };
+        opcode::Read::new(fd, ptr, len as u32)
+            .offset(at)
+            .build()
+            .user_data(UD_READ | idx as u64)
+    }
+
+    /// Hand request `idx` to the ring: record it, push its SQE (submitted by
+    /// the next enter) and count it live from the push, as a write is.
+    fn publish(&mut self, idx: usize, read: RangeRead) -> Result<()> {
+        let sqe = self.read_sqe(idx, &read);
+        let bytes = read.target.read_len() as u64;
+        let slot = self
+            .reads
+            .get_mut(idx)
+            .ok_or_else(|| Error::internal("io_uring range read index outside its table"))?;
+        if slot.is_some() {
+            return Err(Error::internal("io_uring range read index already live"));
+        }
+        *slot = Some(read);
+        // Safety: the read's buffer is a pool buffer (the slab reservation or
+        // the staging slot), which outlives every live request (see `Drop`),
+        // and nothing else writes or submits those bytes until the read
+        // retires; its input file is held open by the recorded request.
+        unsafe { self.ring.submission().push(&sqe) }
+            .map_err(|_| Error::internal("io_uring SQ full with every read and write counted"))?;
+        self.live_reads += 1;
+        self.read_bytes_in_flight += bytes;
+        let metrics = self.metrics();
+        metrics.uring_range_reads.fetch_add(1, Relaxed);
+        crate::counters::record_max(
+            &metrics.uring_range_read_bytes_high_water,
+            self.read_bytes_in_flight,
+        );
+        Ok(())
+    }
+
+    /// The terminal CQE of range read `idx` with `result`.
+    #[allow(clippy::cast_possible_truncation)] // idx < URING_RANGE_READS
+    fn read_completed(&mut self, idx: u64, result: i32) -> Result<()> {
+        let read = usize::try_from(idx)
+            .ok()
+            .and_then(|i| self.reads.get_mut(i))
+            .and_then(Option::take);
+        let Some(read) = read else {
+            self.poisoned = true;
+            return Err(Error::internal(format!(
+                "io_uring completion for range read {idx}, which was not live"
+            )));
+        };
+        self.live_reads -= 1;
+        self.read_bytes_in_flight -= read.target.read_len() as u64;
+        self.free_reads.push(idx as usize);
+        if self.tearing_down {
+            if let ReadTarget::Staged { staging, .. } = read.target {
+                self.release_staging(staging);
+            }
+            return Ok(());
+        }
+        // A read behind a failure already held cannot change what the
+        // stream reports; it only gives back what it holds.
+        if self
+            .read_failure
+            .as_ref()
+            .is_some_and(|(pos, _)| read.pos > *pos)
+        {
+            if let ReadTarget::Staged { staging, .. } = read.target {
+                self.release_staging(staging);
+            }
+            return Ok(());
+        }
+        let delivered = usize::try_from(result).ok();
+        let covered = match &read.target {
+            ReadTarget::Slab(d) => delivered == Some(d.len),
+            ReadTarget::Staged { lead, .. } => delivered.is_some_and(|n| n >= lead + read.len),
+        };
+        if covered {
+            return self.land(&read);
+        }
+        let errno = -result;
+        let transient = result < 0 && (errno == libc::EINTR || errno == libc::EAGAIN);
+        if transient && !self.halted && read.resubmits < crate::tunables::URING_RANGE_READ_RESUBMITS
+        {
+            let read = RangeRead {
+                resubmits: read.resubmits + 1,
+                ..read
+            };
+            let idx = self
+                .free_reads
+                .pop()
+                .ok_or_else(|| Error::internal("io_uring range read index vanished"))?;
+            self.publish(idx, read)?;
+            return self
+                .enter(0)
+                .map_err(|e| e.context("io_uring range read resubmit failed"));
+        }
+        if (result < 0 && !transient) || result == 0 {
+            if let ReadTarget::Staged { staging, .. } = read.target {
+                self.release_staging(staging);
+            }
+            // Zero is end of file at the read's first byte, reported with
+            // the message `copy_range::read_range` gives that input kind.
+            let io_err = match (result, &read.target) {
+                (0, ReadTarget::Slab(_)) => io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "input ended inside the requested copy range",
+                ),
+                (0, ReadTarget::Staged { .. }) => io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "direct read ended short of the requested bytes",
+                ),
+                _ => io::Error::from_raw_os_error(errno),
+            };
+            let err = super::copy_range::read_error(io_err, &read.input, read.src);
+            self.record_read_failure(read.pos, err);
+            return Ok(());
+        }
+        // A buffered read resumes at its first missing byte, as
+        // `read_range`'s loop would have; a staged one (or one interrupted
+        // past its resubmits, which delivered nothing) is read again whole,
+        // as `read_range` reads one aligned chunk, so its failures are
+        // located at the chunk's first byte as before.
+        let delivered = match (&read.target, delivered) {
+            (ReadTarget::Slab(_), Some(n)) => n,
+            _ => 0,
+        };
+        self.repair(&read, delivered)
+    }
+
+    /// Copy a staged read's payload into its reservations (a buffered read
+    /// is already there) and credit them.
+    fn land(&mut self, read: &RangeRead) -> Result<()> {
+        if let ReadTarget::Staged { staging, lead, .. } = read.target {
+            let mut from = lead;
+            for d in read.target.dests() {
+                // Safety: the staging slot holds the completed read, at
+                // least `lead + read.len` bytes (checked by the caller); the
+                // destination is this read's reservation, written by no one
+                // else, inside its slab (`reserve`). Distinct slots, so the
+                // ranges cannot overlap.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.pool.buf_ptr(staging).add(from),
+                        self.pool.buf_ptr(d.slot).add(d.at),
+                        d.len,
+                    );
+                }
+                from += d.len;
+            }
+            self.release_staging(staging);
+        }
+        read.target
+            .dests()
+            .try_for_each(|d| self.landed(d.slot, d.len))
+    }
+
+    /// Finish a read that came back short (or interrupted past its
+    /// resubmits) synchronously over its reservations from payload byte
+    /// `delivered` on, with `read_range`'s rules. A read failure is held like
+    /// an asynchronous one; an error landing the bytes (a slab write's
+    /// submit) is returned.
+    fn repair(&mut self, read: &RangeRead, delivered: usize) -> Result<()> {
+        if let ReadTarget::Staged { staging, .. } = read.target {
+            self.release_staging(staging);
+        }
+        self.metrics()
+            .uring_range_read_repairs
+            .fetch_add(1, Relaxed);
+        let mut sink = Repair {
+            regions: read
+                .target
+                .dests()
+                .map(|d| (self.pool.buf_ptr(d.slot).wrapping_add(d.at), d.len))
+                .collect(),
+            next: 0,
+            used: 0,
+        };
+        sink.skip(delivered)?;
+        let read_result = super::copy_range::read_range(
+            &read.input,
+            read.src + delivered as u64,
+            (read.len - delivered) as u64,
+            &self.invocation,
+            &mut sink,
+            &mut self.scratch,
+        );
+        match read_result {
+            Ok(()) => read
+                .target
+                .dests()
+                .try_for_each(|d| self.landed(d.slot, d.len)),
+            Err(e) => {
+                self.record_read_failure(read.pos, e);
+                Ok(())
+            }
+        }
+    }
+
+    /// Hold `err` if it is the earliest range read failure in the stream.
+    fn record_read_failure(&mut self, pos: u64, err: Error) {
+        if self
+            .read_failure
+            .as_ref()
+            .is_none_or(|(held, _)| pos < *held)
+        {
+            self.read_failure = Some((pos, err));
+        }
+    }
+
+    /// Retire every live range read, so the held read failure (if any) is
+    /// the earliest in the stream. Attributable errors on the way (a failed
+    /// write's CQE) do not stop it; it gives up only when the ring itself
+    /// fails repeatedly or its accounting is lost. The outcome: `Ok(None)`
+    /// when every read retired and nothing else failed, `Ok(Some(e))` when
+    /// every read retired but another completion or enter failed with `e`,
+    /// and `Err(e)` when reads are still live, so no ordered answer exists
+    /// and the ring failure `e` is what the stream reports.
+    ///
+    /// The first failure is kept for the settled case. The unsettled case
+    /// reports the last one instead: the failure that kept recurring until
+    /// the cap (a failing enter), not an earlier attributable write error.
+    /// Once settlement has failed it is final (`unsettled`): a later call
+    /// returns at once, so no second pass can let a later read's failure
+    /// stand in for the earlier one this pass could not resolve.
+    fn settle_reads(&mut self) -> Result<Option<Error>> {
+        if self.unsettled {
+            return Err(Error::internal(
+                "io_uring range reads were already left unresolved",
+            ));
+        }
+        let mut first: Option<Error> = None;
+        let mut last: Option<Error> = None;
+        let mut failed_rounds = 0_u32;
+        while self.live_reads != 0 && !self.poisoned && failed_rounds < u32::from(NUM_BUFS) * 4 {
+            if let Err(e) = self.reap_cqes(true) {
+                failed_rounds += 1;
+                if first.is_none() {
+                    first = Some(e);
+                } else {
+                    last = Some(e);
+                }
+            }
+        }
+        if self.live_reads == 0 {
+            return Ok(first);
+        }
+        self.unsettled = true;
+        Err(last.or(first).unwrap_or_else(|| {
+            Error::internal("io_uring range reads left unresolved; completion accounting lost")
+        }))
+    }
+
+    /// The range read failure the stream reports, if one is held: halts the
+    /// stream, lets every read in flight settle (an earlier one may still
+    /// fail) and takes the earliest. If the reads cannot settle, the ring
+    /// failure that stopped them is reported instead.
+    fn take_read_failure(&mut self) -> Option<Error> {
+        self.read_failure.as_ref()?;
+        self.halted = true;
+        if let Err(ring) = self.settle_reads() {
+            self.read_failure = None;
+            return Some(ring);
+        }
+        self.read_failure.take().map(|(_, e)| e)
+    }
+}
+
+/// The synchronous range read, for a direct input whose alignment exceeds
+/// the pool's buffer alignment: `read_range` reads straight into the
+/// current slab (a buffered input) or through its aligned scratch into it.
+/// `space` hands out the current slab's free tail without reserving it, and
+/// `filled` reserves and credits exactly what was read, so the slab never
+/// holds a reservation no read fills.
 impl super::copy_range::ReadSink for UringState {
     fn space(&mut self, want: usize) -> Result<&mut [u8]> {
         let buf_idx = match self.current_buf {
             Some(idx) => idx,
             None => {
-                let idx = self.acquire_buffer()?;
+                let idx = self.open_slab()?;
                 self.current_buf = Some(idx);
                 self.current_len = 0;
                 idx
@@ -601,13 +1465,13 @@ impl super::copy_range::ReadSink for UringState {
             .checked_sub(self.current_len)
             .ok_or_else(|| Error::internal("io_uring buffer filled past its size"))?;
         let len = free.min(want);
-        // Safety: `buf_idx` was acquired from the pool and is not in flight
-        // (only submitted buffers are, and `current_buf` is taken on submit).
-        // The slice covers `current_len..current_len + len` of that one
-        // buffer, inside its allocation since `len <= buf_size - current_len`,
-        // and never another buffer an in-flight `WriteFixed` may be reading.
-        // The pool is allocated zeroed, so the bytes are initialised. The
-        // borrow of `self` ends before `filled` can submit the buffer.
+        // Safety: `buf_idx` is an open slab, not submitted (`current_buf` is
+        // taken when it is sealed). The slice covers `current_len..current_len
+        // + len` of that one buffer, inside its allocation since `len <=
+        // buf_size - current_len`, past every reservation, so no range read
+        // in flight targets it. The pool is allocated zeroed, so the bytes
+        // are initialised. The borrow of `self` ends before `filled` can
+        // submit the buffer.
         Ok(unsafe {
             std::slice::from_raw_parts_mut(self.pool.buf_ptr(buf_idx).add(self.current_len), len)
         })
@@ -619,16 +1483,14 @@ impl super::copy_range::ReadSink for UringState {
             .buf_size
             .checked_sub(self.current_len)
             .ok_or_else(|| Error::internal("io_uring buffer filled past its size"))?;
-        if self.current_buf.is_none() || n > free {
+        if self.current_buf.is_none() || n > free || n == 0 {
             return Err(Error::internal(
                 "io_uring CopyRange read reported more than its buffer space",
             ));
         }
-        self.accept_buffered(n);
-        if self.current_len == self.pool.buf_size {
-            self.submit_current()?;
-        }
-        Ok(())
+        self.reserve(n)?;
+        self.credit(n);
+        self.seal_if_full()
     }
 }
 
@@ -668,10 +1530,15 @@ pub(crate) fn uring_writer_thread(
 
 /// Refuse, as a typed platform refusal, a ring whose kernel cannot run
 /// `WriteFixed` or whose opcode probe fails for a reason other than age.
-fn require_write_fixed(ring: &IoUring) -> Result<()> {
+/// Otherwise whether the ring runs `Read` (Linux 5.6+, the release that
+/// added the probe), which asynchronous range reads need; without it they
+/// are read synchronously.
+fn require_write_fixed(ring: &IoUring) -> Result<bool> {
     let mut probe = io_uring::Probe::new();
     match ring.submitter().register_probe(&mut probe) {
-        Ok(()) if probe.is_supported(opcode::WriteFixed::CODE) => Ok(()),
+        Ok(()) if probe.is_supported(opcode::WriteFixed::CODE) => {
+            Ok(probe.is_supported(opcode::Read::CODE))
+        }
         Ok(()) => Err(Error::platform_unsupported(
             "io-uring",
             io::Error::new(
@@ -683,7 +1550,7 @@ fn require_write_fixed(ring: &IoUring) -> Result<()> {
         // existed since io_uring itself (5.1). With the ring already set up,
         // EINVAL here is a 5.1-5.5 kernel that supports WriteFixed and cannot
         // say so; refusing it would reject a working host.
-        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(false),
         Err(e) => Err(Error::platform_unsupported(
             "io-uring",
             setup_step(e, "io_uring opcode probe failed"),
@@ -779,7 +1646,6 @@ fn uring_init_and_run(
         &mut UringSink {
             state: &mut state,
             cancel,
-            direct: super::copy_range::DirectScratch::default(),
         },
         expected,
         metrics,
@@ -827,7 +1693,7 @@ fn open_ring(path: &std::path::Path, cancel: &crate::host::Recorder) -> Result<(
     })?;
 
     // Step 2b: Probe supported opcodes for clear error messages on old kernels.
-    require_write_fixed(&ring)?;
+    let async_reads = require_write_fixed(&ring)?;
 
     // Step 3: Open file with O_DIRECT, after the ring refusals above so they
     // precede file creation, then allocate the pool at the alignment the
@@ -873,8 +1739,24 @@ fn open_ring(path: &std::path::Path, cancel: &crate::host::Recorder) -> Result<(
         pool: ManuallyDrop::new(pool),
         current_buf: None,
         current_len: 0,
-        write_offset: 0,
+        slabs: (0..NUM_BUFS).map(|_| None).collect(),
+        next_offset: 0,
+        reserved: 0,
         logical_size: 0,
+        reads: (0..crate::tunables::URING_RANGE_READS)
+            .map(|_| None)
+            .collect(),
+        free_reads: (0..crate::tunables::URING_RANGE_READS).rev().collect(),
+        live_reads: 0,
+        staging: 0,
+        read_bytes_in_flight: 0,
+        read_failure: None,
+        halted: false,
+        unsettled: false,
+        tearing_down: false,
+        async_reads,
+        scratch: super::copy_range::DirectScratch::default(),
+        cqes: Vec::with_capacity(usize::from(NUM_BUFS) * 2),
         outstanding: 0,
         poisoned: false,
         invocation: cancel.permit(),
@@ -888,9 +1770,6 @@ fn open_ring(path: &std::path::Path, cancel: &crate::host::Recorder) -> Result<(
 struct UringSink<'a> {
     state: &'a mut UringState,
     cancel: &'a crate::host::Recorder,
-    /// The aligned scratch a `CopyRange` from a direct input reads through,
-    /// kept across copies on this thread.
-    direct: super::copy_range::DirectScratch,
 }
 
 impl UringSink<'_> {
@@ -911,6 +1790,7 @@ impl OutputSink for UringSink<'_> {
 
     fn write_owned(&mut self, bytes: Vec<u8>) -> Result<()> {
         self.fault_point();
+        self.raise_read_failure()?;
         self.state.write(&bytes)
     }
 
@@ -920,12 +1800,18 @@ impl OutputSink for UringSink<'_> {
     /// on its write's completion, so the segments drop here, once copied.
     fn write_segments(&mut self, segments: super::pipeline::RawSegments) -> Result<()> {
         self.fault_point();
+        self.raise_read_failure()?;
         segments
             .bytes
             .iter()
             .try_for_each(|bytes| self.state.write(bytes))
     }
 
+    /// Reserve the range and publish its reads (see "Range reads"); the
+    /// bytes land later, and the handoff is complete once every read is
+    /// published. `writer_uring_range_read_ns` times this admission: the
+    /// reservations, publishing, and any wait for a free request, staging
+    /// slot or buffer. Each read holds the input open until it completes.
     fn copy_range(
         &mut self,
         in_file: crate::read::input::InputFile,
@@ -934,26 +1820,51 @@ impl OutputSink for UringSink<'_> {
     ) -> Result<()> {
         self.fault_point();
         let t_range = crate::counters::Stopwatch::start();
-        let result = super::copy_range::read_range(
-            &in_file,
-            offset,
-            len,
-            self.cancel,
-            self.state,
-            &mut self.direct,
-        );
+        let result = self.state.queue_range(&in_file, offset, len, self.cancel);
         t_range.record_ns(&self.state.metrics().uring_range_read_ns);
-        result?;
-        // The Arc keeps the input open across the read loop.
-        drop(in_file);
-        Ok(())
+        result
     }
 
-    /// Opportunistically reap CQEs without blocking to recycle buffers.
-    /// Steady-state backend maintenance, deliberately outside the handoff
-    /// timer (see `writer_handoff_ns`).
+    /// Opportunistically reap CQEs without blocking to recycle buffers and
+    /// land range reads. Steady-state backend maintenance, deliberately
+    /// outside the handoff timer (see `writer_handoff_ns`).
     fn after_drain(&mut self) -> Result<()> {
-        self.state.reap_cqes(false)
+        self.state.reap_cqes(false)?;
+        self.raise_read_failure()
+    }
+
+    /// While range reads are in flight, their completions submit slabs, so
+    /// the loop wakes to reap them rather than sleeping on an empty inbox.
+    fn idle_poll(&self) -> Option<std::time::Duration> {
+        (self.state.live_reads != 0).then_some(crate::tunables::URING_IDLE_POLL)
+    }
+
+    /// An earlier range read's failure outranks `err` (every admitted read
+    /// precedes the item that failed); otherwise `err`, once the reads in
+    /// flight have settled.
+    /// If the reads cannot settle, the ring failure that stopped them is
+    /// reported, since no ordered answer exists.
+    fn settle(&mut self, err: Error) -> Error {
+        self.state.halted = true;
+        if self.state.unsettled {
+            // `err` is already the unresolved settlement's report.
+            return err;
+        }
+        match self.state.settle_reads() {
+            Err(ring) => ring,
+            Ok(_) => self
+                .state
+                .read_failure
+                .take()
+                .map_or(err, |(_, read_err)| read_err),
+        }
+    }
+}
+
+impl UringSink<'_> {
+    /// Report a held range read failure, after the reads in flight settle.
+    fn raise_read_failure(&mut self) -> Result<()> {
+        self.state.take_read_failure().map_or(Ok(()), Err)
     }
 }
 
@@ -1117,6 +2028,244 @@ mod tests {
                 bytes,
                 "len={len}"
             );
+        }
+    }
+
+    /// A patterned input file of `len` bytes in `dir`, opened buffered and,
+    /// where the build and the scratch filesystem allow it, `O_DIRECT`.
+    fn range_inputs(dir: &std::path::Path, len: usize) -> (Vec<u8>, Vec<InputFile>) {
+        let path = dir.join("range-input.bin");
+        let bytes: Vec<u8> = (0..len)
+            .map(|i| u8::try_from(i % 241 + 3).expect("pattern fits u8"))
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let buffered = InputFile::from_parts(
+            std::sync::Arc::new(File::open(&path).unwrap()),
+            std::sync::Arc::from(path.as_path()),
+        );
+        #[cfg(not(feature = "linux-direct-io"))]
+        let inputs = vec![buffered];
+        #[cfg(feature = "linux-direct-io")]
+        let inputs = {
+            let mut inputs = vec![buffered];
+            if crate::test_support::direct_reads_supported(dir, "the direct-input arm") {
+                inputs.push(InputFile::direct_for_tests(&path).unwrap());
+            }
+            inputs
+        };
+        (bytes, inputs)
+    }
+
+    /// Run `items` (in order, after a `header`) through the io_uring writer
+    /// into `path`; `None` after announcing a skip on a platform refusal.
+    fn run_items(
+        path: &std::path::Path,
+        header: &[u8],
+        items: Vec<Result<super::super::pipeline::OutputChunk>>,
+    ) -> Option<Result<()>> {
+        let invocation = crate::host::Invocation::new();
+        let call = invocation.call().expect("fresh invocation");
+        let (tx, rx) = std::sync::mpsc::sync_channel(items.len() + 1);
+        let total = items.len();
+        for (seq, data) in items.into_iter().enumerate() {
+            tx.send(super::super::pipeline::PipelineItem { seq, data })
+                .unwrap();
+        }
+        drop(tx);
+        let expected = SeqTotal::new();
+        expected.announce(total);
+        let (init_tx, _init_rx) = std::sync::mpsc::sync_channel(1);
+        let result = uring_init_and_run(
+            &Inbox::detached(rx),
+            path,
+            header,
+            &init_tx,
+            &expected,
+            super::super::Finish::Deferred,
+            &call,
+        );
+        if let Err(e) = &result
+            && crate::test_support::refused(
+                crate::test_support::Backend::IoUring,
+                e,
+                &["io-uring", "direct-io"],
+            )
+        {
+            crate::test_support::skip(format!("io_uring output: {e}"));
+            return None;
+        }
+        // The witness that the cell ran the backend, and that a kernel
+        // with `IORING_OP_READ` took the asynchronous range path.
+        let writer = &call.metrics().writer;
+        assert_eq!(
+            writer.uring_registered_buffers.load(Relaxed),
+            u64::from(NUM_BUFS)
+        );
+        if writer.uring_range_reads.load(Relaxed) == 0 {
+            crate::test_support::skip("io_uring range reads: kernel has no IORING_OP_READ");
+        }
+        Some(result)
+    }
+
+    /// Range reads land at their reserved positions among owned items that
+    /// are copied while the reads are in flight: short ranges, ranges that
+    /// cross slab ends, a run of tiny ranges (more than the read table and
+    /// the staging cap hold at once) and one range longer than the whole
+    /// pool, from a buffered and a direct input.
+    #[test]
+    fn range_reads_land_in_order_among_owned_items() {
+        use super::super::pipeline::OutputChunk;
+        let _bound = pbfhogg_test_scratch::HangBound::arm(
+            crate::tunables::TEST_HANG_BOUND,
+            crate::tunables::TEST_HANG_REPORT_GRACE,
+            "io_uring range reads",
+        );
+        let _lease = pbfhogg_test_scratch::locked_memory_lease();
+        let dir = crate::path_guard::tests::scratch();
+        let len = usize::from(NUM_BUFS) * IO_BUF_BYTES + 3 * IO_BUF_BYTES + 12_345;
+        let (bytes, inputs) = range_inputs(dir.path(), len);
+        for input in inputs {
+            let mut items = Vec::new();
+            let mut expected = b"header".to_vec();
+            let range = |items: &mut Vec<_>, expected: &mut Vec<u8>, at: usize, n: usize| {
+                items.push(Ok(OutputChunk::CopyRange {
+                    in_file: input.clone(),
+                    offset: at as u64,
+                    len: n as u64,
+                }));
+                expected.extend_from_slice(&bytes[at..at + n]);
+            };
+            let owned = |items: &mut Vec<_>, expected: &mut Vec<u8>, b: Vec<u8>| {
+                expected.extend_from_slice(&b);
+                items.push(Ok(OutputChunk::Raw(b)));
+            };
+            owned(&mut items, &mut expected, vec![1; 1_000]);
+            range(&mut items, &mut expected, 7, 5_000);
+            owned(&mut items, &mut expected, vec![2; 3]);
+            range(&mut items, &mut expected, 300_001, 2 * IO_BUF_BYTES + 777);
+            for k in 0..80 {
+                range(&mut items, &mut expected, k * 1_009 + 1, 333 + k);
+                owned(&mut items, &mut expected, vec![9; k % 3 + 1]);
+            }
+            range(
+                &mut items,
+                &mut expected,
+                IO_BUF_BYTES - 5,
+                IO_BUF_BYTES + 10,
+            );
+            range(&mut items, &mut expected, 0, len);
+            owned(&mut items, &mut expected, vec![4; 17]);
+            let path = dir.path().join("range-output.bin");
+            let Some(result) = run_items(&path, b"header", items) else {
+                return;
+            };
+            result.unwrap();
+            let got = std::fs::read(&path).unwrap();
+            assert_eq!(
+                got.len(),
+                expected.len(),
+                "direct={:?}",
+                input.direct_align()
+            );
+            assert!(got == expected, "direct={:?}", input.direct_align());
+        }
+    }
+
+    /// A range past the input's end fails located in the input, and that
+    /// failure outranks an error from a later item that reaches the writer
+    /// while the read is in flight.
+    #[test]
+    fn an_earlier_range_failure_outranks_a_later_item_error() {
+        use super::super::pipeline::OutputChunk;
+        let _bound = pbfhogg_test_scratch::HangBound::arm(
+            crate::tunables::TEST_HANG_BOUND,
+            crate::tunables::TEST_HANG_REPORT_GRACE,
+            "io_uring range failure precedence",
+        );
+        let _lease = pbfhogg_test_scratch::locked_memory_lease();
+        let dir = crate::path_guard::tests::scratch();
+        let len = 3 * IO_BUF_BYTES + 99;
+        let (_, inputs) = range_inputs(dir.path(), len);
+        for input in inputs {
+            let items = vec![
+                Ok(OutputChunk::Raw(vec![1; 10])),
+                Ok(OutputChunk::CopyRange {
+                    in_file: input.clone(),
+                    offset: (len - 50) as u64,
+                    len: 4_096,
+                }),
+                Ok(OutputChunk::Raw(vec![2; 10])),
+                Err(Error::internal("a later item failed")),
+            ];
+            let path = dir.path().join("range-failure.bin");
+            let Some(result) = run_items(&path, b"h", items) else {
+                return;
+            };
+            let report = result.expect_err("the range runs past the input").report();
+            // The message `copy_range::read_range` gives each kind of input.
+            let eof = if input.direct_align().is_some() {
+                "direct read ended short of the requested bytes"
+            } else {
+                "input ended inside the requested copy range"
+            };
+            assert!(
+                report.contains(eof) && !report.contains("a later item failed"),
+                "direct={:?}: {report}",
+                input.direct_align()
+            );
+            assert!(
+                report.contains("range-input.bin"),
+                "direct={:?}: {report}",
+                input.direct_align()
+            );
+        }
+    }
+
+    /// A range read pushed but never entered (every enter fails) stays live
+    /// through the capped teardown drain, so teardown keeps the pool, the
+    /// read's slab or staging buffer included, rather than free memory the
+    /// kernel may still write.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn teardown_keeps_the_pool_while_a_range_read_is_outstanding() {
+        let _bound = pbfhogg_test_scratch::HangBound::arm(
+            crate::tunables::TEST_HANG_BOUND,
+            crate::tunables::TEST_HANG_REPORT_GRACE,
+            "io_uring retained pool after a range read",
+        );
+        let _lease = pbfhogg_test_scratch::locked_memory_lease();
+        let dir = crate::path_guard::tests::scratch();
+        let (_, inputs) = range_inputs(dir.path(), 2 * IO_BUF_BYTES);
+        for input in inputs {
+            let invocation = crate::host::Invocation::new();
+            let call = invocation.call().expect("fresh invocation");
+            let Some((mut state, _file)) = hooked_ring(dir.path(), &call) else {
+                return;
+            };
+            if !state.async_reads {
+                return;
+            }
+            let budget = 1 + u64::from(NUM_BUFS) * 4;
+            call.faults().uring_enter_failures.store(budget, Relaxed);
+            let failed = state
+                .queue_range(&input, 5, 1_000, &call)
+                .expect_err("injected submit failure");
+            assert!(
+                failed.report().contains("injected io_uring_enter failure"),
+                "{}",
+                failed.report()
+            );
+            assert_eq!(state.live_reads, 1, "direct={:?}", input.direct_align());
+            // As in the write cell: nothing was entered, so unpin now.
+            state
+                .ring
+                .submitter()
+                .unregister_buffers()
+                .expect("unregister an idle ring");
+            drop(state);
+            assert_eq!(call.faults().uring_enter_failures.load(Relaxed), 0);
+            assert_eq!(call.faults().uring_pools_retained.load(Relaxed), 1);
+            assert_eq!(call.faults().uring_pools_freed.load(Relaxed), 0);
         }
     }
 

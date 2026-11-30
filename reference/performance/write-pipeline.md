@@ -271,7 +271,10 @@ completions; a range-heavy Germany apply-diff (`1ace29dd`, 7,375 copy
 ranges, 3.16 GB) spent 61 ms packing and 537 ms in range reads,
 completion waits included, while the writer waited 1.58 s of its 2.49 s
 wall for input. Neither packing nor range reads leave headroom for
-scheduling them away from the writer thread.
+scheduling them away from the writer thread. That verdict is a warm one:
+with the base evicted, and above all under `--direct-io`, the synchronous
+range reads bound the writer, and they now run asynchronously on its ring
+([apply-changes.md](apply-changes.md#asynchronous-io_uring-range-reads-bygg-2026-11-30-against-e0ed11f5)).
 
 ## Uncompressed repack assembly and packing (bygg, 2026-11-29, `accfa1bb`)
 

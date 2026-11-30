@@ -7,15 +7,21 @@
 //! with reflink support (btrfs, xfs), `copy_file_range` can be a metadata-only
 //! operation.
 //!
-//! Every backend that splices uses these two loops and nothing else:
+//! Every backend that splices uses these two loops, and only the io_uring
+//! writer reads ranges any other way (its ring's asynchronous reads, which
+//! keep this module's chunking and hand short reads back to it):
 //!
 //! - the buffered sink calls [`copy_range`] with [`CopyOut::Cursor`] (the
 //!   output fd's position, which the copy advances);
 //! - the `pwrite` pool calls it with [`CopyOut::At`] (an explicit offset; the
 //!   fd's position is never touched, so concurrent workers cannot race on
 //!   it);
-//! - the io_uring writer reads a range into its registered buffers through
-//!   [`read_range`] with itself as the [`ReadSink`], with no bounce buffer.
+//! - the io_uring writer reads a range asynchronously on its own ring (see
+//!   "Range reads" in `crate::write::uring_writer`), in the chunks
+//!   [`read_range`] would use, and falls back to [`read_range`] itself to
+//!   finish a read that came back short, and for every range where its ring
+//!   cannot read (a kernel without `IORING_OP_READ`, a direct input whose
+//!   alignment exceeds its buffers').
 //!
 //! When the kernel refuses the copy itself for this pair of files (see
 //! [`kernel_copy_refused`] for the errno set and why it is safe), the range
@@ -665,7 +671,7 @@ fn copy_range_fallback(
 
 /// A failed read of `input` at `offset` during a range copy.
 #[cold]
-fn read_error(err: io::Error, input: &InputFile, offset: u64) -> Error {
+pub(crate) fn read_error(err: io::Error, input: &InputFile, offset: u64) -> Error {
     Error::from(err).locate(Location::at_offset(input.path(), offset))
 }
 

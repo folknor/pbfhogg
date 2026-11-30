@@ -1611,7 +1611,9 @@ impl PbfWriter<FileWriter> {
     /// The buffered sink executes ranges serially on its writer thread.
     /// The parallel sink can execute independent ranges on separate offset
     /// workers. Each submitted range is still one job. The io_uring sink
-    /// reads range data on its writer thread before submitting writes.
+    /// splits a range into reads that run asynchronously on its ring, several
+    /// at once across consecutive ranges, into the registered buffers the
+    /// range's output bytes are reserved in.
     /// `offset` and `len` describe the framed blob's position in the input file.
     ///
     /// Callers must not use this when the output writer is O_DIRECT - use

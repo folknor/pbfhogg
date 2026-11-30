@@ -1,5 +1,41 @@
 # Sort
 
+## Asynchronous io_uring range reads (bygg, 2026-11-30, against `e0ed11f5`)
+
+```sh
+python3 scripts/evict_page_cache.py data/germany-20260224-seq4704-with-indexdata.osm.pbf
+brokkr bench --iterations 1 [--commit HEAD] sort-pbf --dataset germany --io-uring yes [--direct-io yes]
+```
+
+Sorted indexed Germany makes pass 2 a copy of the whole input through
+the io_uring writer's range path. A is clean `e0ed11f5`, which reads each
+range synchronously on the writer thread. B reads ranges asynchronously on
+its ring, up to 32 at once, and a direct input through at most 16 staging
+buffers. Cells are interleaved, each after evicting the base.
+
+| Input | Arm | Wall (ms) | Run |
+|---|---|---:|---|
+| buffered | A | 3,132.1 | `4d1cf6f9` |
+| buffered | B | 2,460.8 | `6f0f2833` |
+| buffered | A | 2,908.8 | `9316d788` |
+| buffered | B | 2,499.4 | `678b8793` |
+| `--direct-io` | A | 3,734.6 | `69c4c180` |
+| `--direct-io` | B | 3,180.2 | `5ba8fd5c` |
+| `--direct-io` | A | 3,743.1 | `537be7ca` |
+| `--direct-io` | B | 3,863.5 | `aa7f2b48` |
+| `--direct-io` | A | 4,401.1 | `6f8eda56` |
+| `--direct-io` | B | 3,277.4 | `b61ac6d7` |
+
+Verdict: landed with the apply-changes change it serves
+([apply-changes.md](apply-changes.md#asynchronous-io_uring-range-reads-bygg-2026-11-30-against-e0ed11f5)).
+Buffered input is 21% and 14% faster. Direct input's medians are
+3,743 to 3,277 ms (-12%), with one pair reversed (+3.2%). The two B
+cells that disagree read and submitted the same work: 18,116 reads, 4 MiB
+peak in flight, about 1.05 s of admission waits each. They differ only in
+device completion wait (`writer_uring_submit_and_wait_ns` 1.39 s against
+2.08 s), with the drive reading and writing 4.3 GB at once. Output is
+byte-identical to the parallel writer's on Denmark.
+
 ## Bounded pass-1 decoded-block reuse trial (bygg, 2026-11-29, against `5bd0c9e4`)
 
 The trial looked ahead up to 16,384 buffered header jobs on indexed input

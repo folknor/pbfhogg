@@ -228,7 +228,7 @@ Special: raw passthrough for unmodified blobs via `write_raw()` / `write_raw_chu
 
 `crates/lib/src/write/uring_writer.rs` - replaces the buffered writer thread when `--io-uring` is set.
 
-64 × 256 KB page-aligned registered buffers. Accumulates data, submits `WriteFixed` SQEs when a buffer fills, reaps CQEs to recycle buffers. Supports `CopyRange` for passthrough blobs.
+64 × 256 KB page-aligned registered buffers. Accumulates data, submits `WriteFixed` SQEs when a buffer fills, reaps CQEs to recycle buffers. Supports `CopyRange` for passthrough blobs: a range's output bytes are reserved in order and read asynchronously on the same ring (up to `URING_RANGE_READS` reads in flight across consecutive ranges; a direct input through aligned staging buffers from the same pool), and a buffer is written once full and every read into it has landed, at the file offset it was opened with. While reads are in flight the delivery loop polls (`URING_IDLE_POLL`) instead of sleeping on the inbox. The mechanism, its failure precedence and its teardown rule are documented at "Range reads" in that file.
 
 Used by `sort`, `cat --dedupe`, `apply-changes`.
 
@@ -351,10 +351,11 @@ Under `--direct-io` both passes read `O_DIRECT`: pass 1 through
 argument, each reading thread holding its own aligned scratch. That holds
 whatever the output: the transport rides on the opened input
 (`InputFile::direct_align`), and a frame the output copies through
-(`--io-uring`, whose copy is a positioned read into its registered
-buffers, or a library backend that supports copy-range) is read by
-`crates/lib/src/write/copy_range.rs` in aligned chunks of `IO_BUF_BYTES` and copied
-into the output, never handed to `copy_file_range`. So a splicing run
+(`--io-uring`, whose copy is an asynchronous read on its ring into a
+registered staging buffer, or a library backend that supports
+copy-range, read by `crates/lib/src/write/copy_range.rs`) is read in the
+aligned chunks of `IO_BUF_BYTES` that file defines and copied into the
+output, never handed to `copy_file_range`. So a splicing run
 holds no second descriptor and reads nothing buffered. A self-merge reads
 every frame twice, which a buffered pass 2 serves the second time from the
 page cache and a direct one reads again from the device.

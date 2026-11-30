@@ -711,7 +711,11 @@ fn degrade_passthrough(
     // Keep the raw-frame walk and copy. Reading directly into the rewritten
     // frame usually saved producer time on buffered Germany strip-indexdata.
     // More time went into writer submission, and flush variation left wall
-    // results mixed across twelve warm pairs.
+    // results mixed across twelve warm pairs. Sending each frame to the
+    // writer as its new header plus a range of the source, so the body never
+    // enters userspace, is declined for the same reason: the copy it removes
+    // measured 1-2% or noise here and in cat's reframe and ALTW's
+    // passthrough, and cat's large win came from writeback instead.
     // See reference/performance/repack-degrade.md.
 
     // One open, one sequential traversal: the header frame and then every

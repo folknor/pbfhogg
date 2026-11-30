@@ -259,18 +259,15 @@ are removed; git history keeps them. Detail stays in notes/.
   planet becomes a real workload).
 - **io_uring output rail on a real command** (formerly write-path plan
   items 5/5b; the plan note is retired to git history, everything else
-  in it answered or shelved). Two-step: (5) characterize `--io-uring`
-  on a europe real-file command that is not compression-bound; keep
-  gate >= 5 % europe wall, discard if flat on the first A/B.
-  (5b) batched SQE submission inside `uring_writer` - submit count
-  must drop >= 2x with wall unchanged; only matters once a command is
-  actually on the io_uring path. **Blocked on host config first**:
-  at the distribution default 8 MiB memlock limit `--io-uring` is
-  refused (the writer registers its 16 MiB pool or nothing); raising it
-  needs a limits.conf change + re-login, which also blocks the sort
-  `--io-uring` re-pin. For one session, `sudo prlimit --pid <claude pid>
-  --memlock=67108864:67108864` from another terminal raises it for every
-  command run after.
+  in it answered or shelved). Characterize `--io-uring` on a europe
+  real-file command that is not compression-bound; keep gate >= 5 %
+  europe wall, discard if flat on the first A/B. Batched SQE submission
+  was refused on 2026-11-26 (the reason is at
+  `UringState::submit_buffer`). The host needs a memlock allowance that
+  holds the writer's 16 MiB pool (`--io-uring` is refused below it); a
+  host at the distribution default 8 MiB needs a limits.conf change and
+  re-login, or for one session `sudo prlimit --pid <claude pid>
+  --memlock=67108864:67108864` from another terminal.
 - **libdeflate at planet apply-changes** (formerly write-path plan item
   2b). The sync-mode 1.92x compression win is measured and banked
   (`2cd6ed6`); the pipelined null result was Denmark-scale only, where

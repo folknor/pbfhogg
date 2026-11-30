@@ -71,30 +71,6 @@ blocks dispatch. Price a `DirectReader` route only where its reads are on
 the critical path: indexed diff's are not on Germany
 ([record](../reference/performance/diff.md#cold-indexed-diff-is-not-read-bound-bygg-2026-11-30-826fc69b)).
 
-## PERF-003 - Compose replacement headers and source ranges through output
-
-An ordered recipe could combine owned headers with pinned source ranges for
-unchanged frames and payloads. Start with seekable header-only degrade on
-a backend that executes mixed segments with overlapping reads and writes.
-Preserve frame order and late framing and truncation errors. Streams still
-need the sequential body read. Price transport separately from storage I/O.
-The io_uring range path still reads into userspace on its writer thread.
-
-Commit `69cd67db` changed buffered close. Any mixed-segment trial needs a
-current flush and submission split.
-
-Maintainer recommendation (2026-11-30): decline the mixed header and
-source-range sink for cat, reindex and degrade. Every measured copy is
-1-2% or noise (degrade direct fill 1.307 against 1.321 s, raw cat reframe
-about 1.2%, ALTW passthrough 2.3%), and the large cat win came from
-writeback. It may grow out of PERF-001's ownership machinery later.
-io_uring range scheduling is the exception: io_uring is the maintainer's
-production output. Build a range workload on production commands
-(apply-changes daily catch-up at least) and time source preads and
-registered-buffer packing separately on the writer thread before choosing
-a remedy. Do not start from the 32 MiB split shape, which gave opposite
-signs and 3.3-4.3x the write work.
-
 ## PERF-004 - Overlap discovery and reuse payload bytes on remaining routes
 
 Reported by: framing, pipeline, indexdata, apply-core, copy, altw-sparse.

@@ -605,6 +605,40 @@ const _: () = assert!(
     "NUM_BUFS exceeds the u64 outstanding-slot mask of the io_uring writer; widen it first"
 );
 
+/// Range reads the io_uring writer keeps in flight for `CopyRange` items,
+/// each at most `IO_BUF_BYTES`: 32 x 256 KiB = 8 MiB, above the 2 MiB of
+/// bytes in flight that direct reads need to run at drive speed
+/// (`crates/lib/examples/read_issue_probe.rs`; 1 MiB or less held reads at 2.1-4.0
+/// GB/s on bygg). Range bytes are usually short runs between rewritten
+/// blobs (Germany daily apply-changes averages about 430 KB), so depth has
+/// to come from reading several ranges at once, not from larger reads.
+#[cfg(feature = "linux-io-uring")]
+pub(crate) const URING_RANGE_READS: usize = 32;
+/// The ring's submission queue (`2 * NUM_BUFS` entries) holds one write per
+/// buffer plus every live range read.
+#[cfg(feature = "linux-io-uring")]
+const _: () = assert!(URING_RANGE_READS <= NUM_BUFS as usize);
+
+/// Registered slots a direct input's range reads may hold as aligned staging
+/// at once (4 MiB), out of `NUM_BUFS`. The rest stay for output slabs, so
+/// staging can never take every slot from the output it fills.
+#[cfg(feature = "linux-io-uring")]
+pub(crate) const URING_RANGE_STAGING_SLOTS: u16 = 16;
+#[cfg(feature = "linux-io-uring")]
+const _: () = assert!(URING_RANGE_STAGING_SLOTS < NUM_BUFS / 2);
+
+/// How long the io_uring writer waits for its next item while range reads
+/// are in flight before it reaps completions and submits the slabs they
+/// finished. Bounds how long a filled slab waits for its write when the
+/// producers are quiet; one non-blocking reap per expiry.
+#[cfg(feature = "linux-io-uring")]
+pub(crate) const URING_IDLE_POLL: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// Times an io_uring range read that completed with `EINTR` or `EAGAIN` is
+/// resubmitted before the writer reads that range synchronously instead.
+#[cfg(feature = "linux-io-uring")]
+pub(crate) const URING_RANGE_READ_RESUBMITS: u8 = 4;
+
 /// Retained per-thread scratch is kept at or below 4 MiB per buffer. Blocks
 /// built under the default 8000-element cap are normally below this (the
 /// frame scratch's header and compression buffers are sized by the block's

@@ -176,10 +176,32 @@ crate::counters::counter_set! {
         /// Time the io_uring writer thread spent copying framed bytes (whole
         /// frames or gathered segments) into registered slabs, the copy alone.
         pub uring_pack_ns => "writer_uring_pack_ns",
-        /// Time the io_uring writer thread spent in `CopyRange` reads into
-        /// registered slabs, including the slab submits and completion waits
-        /// those reads trigger (also counted in the submit counters above).
+        /// Time the io_uring writer thread spent handing off `CopyRange`
+        /// items: reserving their output bytes and publishing their reads,
+        /// including waits for a free read request, staging slot or buffer
+        /// (`writer_uring_range_admit_wait_ns` for the read waits) and the
+        /// slab submits that completions handled meanwhile trigger. The
+        /// reads themselves run asynchronously and are not in it, except
+        /// where an input is read synchronously (a direct input whose
+        /// alignment exceeds the pool's, a kernel without `IORING_OP_READ`).
         pub uring_range_read_ns => "writer_uring_range_read_ns",
+        /// Range reads the io_uring writer published, resubmits included.
+        pub uring_range_reads => "writer_uring_range_reads",
+        /// Range reads that came back short or kept being interrupted and
+        /// were redone synchronously on the writer thread.
+        pub uring_range_read_repairs => "writer_uring_range_read_repairs",
+        /// Peak bytes the io_uring writer's live range reads targeted
+        /// (aligned spans for direct inputs), the depth the drive saw.
+        pub uring_range_read_bytes_high_water => "writer_uring_range_read_bytes_high_water",
+        /// Time the io_uring writer waited, while handing off a range, for a
+        /// live range read to retire because every read request or staging
+        /// slot was taken.
+        pub uring_range_admit_wait_ns => "writer_uring_range_admit_wait_ns",
+        /// Times a pipelined writer's wait for its next item expired while
+        /// its backend had I/O in flight to tend (io_uring range reads), each
+        /// followed by one non-blocking maintenance pass. Many against few
+        /// items received means the producers, not the reads, were idle.
+        pub idle_polls => "writer_idle_polls",
         /// Buffers in the pool each io_uring writer registered, summed over
         /// the invocation's writers and recorded once per writer at setup.
         /// Every writer registers the full fixed pool or refuses, so this is

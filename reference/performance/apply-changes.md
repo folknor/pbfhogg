@@ -246,6 +246,57 @@ independent jobs, but the measurements do not locate the contention
 inside the kernel copy path. A shared source-segment design needs a sink
 that can cut bytes read or carry ownership through I/O on its own.
 
+## Asynchronous io_uring range reads (bygg, 2026-11-30, against `e0ed11f5`)
+
+```sh
+python3 scripts/evict_page_cache.py data/germany-20260224-seq4704-with-indexdata.osm.pbf
+brokkr bench --iterations 1 [--commit HEAD] apply-diff --dataset germany --osc 4705 --io-uring yes [--direct-io yes]
+```
+
+Every cell runs with the base evicted first (production is mostly cold).
+Germany daily routes 7,375 copy ranges, 3.16 GB, about 430 KB each.
+
+Before the change, on `e0ed11f5`, the io_uring writer read every range
+synchronously on its own thread. With buffered input that cost 1.41 s
+(`writer_uring_range_read_ns`) of a 3.11 s wall (`166684a8`); the writer
+still waited 1.32 s for input, and the default parallel writer ran 3.18 s
+(`b1de85bf`). Under `--direct-io` the same bytes took 3.47 s of a 4.38 s
+wall (`09cac63e`), about 0.9 GB/s, one 256 KiB read at a time, with
+producers blocked 1.41 s on the writer.
+
+Two cheaper shapes were tried first, one cell each, `--direct-io
+--io-uring`. Reading direct ranges in 8 MiB chunks: 4,032 ms, range
+reads 2.85 s (`0841939f`). Ranges average 430 KB, so latency per range
+dominates and chunk size barely helps. Routing apply-changes to its owned
+route under `--direct-io --io-uring`, so that workers read frames
+in parallel: 3,714 and 3,689 ms (`726bfc19`, `ca89bf7d`). The writer then
+idled 3.26 s, and sort and `cat --dedupe` were left as they were.
+
+Landed: a range's output bytes are reserved in order and read
+asynchronously on the writer's ring, up to 32 reads in flight across
+consecutive ranges. Direct inputs go through at most 16 staging buffers,
+4 MiB in flight. A is clean `e0ed11f5` (`--commit HEAD`), B the change,
+interleaved.
+
+| Input | Arm | Wall (ms) | Run |
+|---|---|---:|---|
+| `--direct-io` | A | 4,462.7 | `2c894670` |
+| `--direct-io` | B | 3,624.3 | `9a37493c` |
+| `--direct-io` | A | 4,403.4 | `4d4ef9cd` |
+| `--direct-io` | B | 3,577.2 | `c328b4ad` |
+| buffered | A | 3,107.4 | `d5111ede` |
+| buffered | B | 3,099.3 | `80b1f2b7` |
+| buffered | A | 3,099.0 | `0c5ad56c` |
+| buffered | B | 3,083.1 | `93d40be1` |
+
+Verdict: landed. `--direct-io --io-uring` is 18.8% faster in both pairs.
+Writer handoff fell from 2.95 s to 0.21 s, and the writer now waits 3.16 s
+for input (`65b00ee6`), so the bound has moved upstream to the direct
+scan and the workers. Buffered io_uring is neutral, as its writer was not
+the bound. Output bytes are identical to the parallel writer's on Denmark
+(buffered and direct) and Germany (direct). Sort, the other range user, is
+in [sort.md](sort.md#asynchronous-io_uring-range-reads-bygg-2026-11-30-against-e0ed11f5).
+
 ## Requested node-blob routing in location mode (bygg, 2026-11-30, against `0e9a434c`)
 
 Under `--locations-on-ways` the scanner now sends an indexed node blob to

@@ -259,6 +259,23 @@ pub(crate) trait OutputSink {
     fn after_drain(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// While the backend has I/O in flight that needs it to make progress
+    /// (io_uring's range reads, whose completions submit its slabs), how
+    /// long the loop may wait for the next item before calling
+    /// [`after_drain`](Self::after_drain) instead. `None` waits on the
+    /// inbox alone.
+    fn idle_poll(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// The error the stream reports, given the one that ended delivery: a
+    /// backend whose handoffs complete before their I/O does (io_uring's
+    /// range reads) lets that I/O settle and returns an earlier stream
+    /// position's failure in its place. Called once, on every error exit.
+    fn settle(&mut self, err: crate::error::Error) -> crate::error::Error {
+        err
+    }
 }
 
 fn accept_owned<S: OutputSink>(
@@ -933,6 +950,45 @@ pub(super) fn deliver_in_order<S: OutputSink>(
     expected: &SeqTotal,
     metrics: &WriterMetrics,
 ) -> Result<()> {
+    deliver_until_error(inbox, sink, expected, metrics).map_err(|err| sink.settle(err))
+}
+
+/// The next item, `None` once every sender is gone. While the sink asks for
+/// it ([`OutputSink::idle_poll`]) the wait is cut into polls, each expiry
+/// running the sink's maintenance; the whole wait counts as receive wait.
+fn next_item<S: OutputSink>(
+    inbox: &Inbox,
+    sink: &mut S,
+    metrics: &WriterMetrics,
+) -> Result<Option<PipelineItem>> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let t_recv = crate::counters::Stopwatch::start();
+    let item = loop {
+        let Some(poll) = sink.idle_poll() else {
+            break inbox.items.recv().ok();
+        };
+        // wait-deliberate: expiry is the sink's maintenance tick, not a deadline
+        match inbox.items.recv_timeout(poll) {
+            Ok(item) => break Some(item),
+            Err(RecvTimeoutError::Disconnected) => break None,
+            Err(RecvTimeoutError::Timeout) => {
+                metrics
+                    .idle_polls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                sink.after_drain()?;
+            }
+        }
+    };
+    metrics.record_recv_wait(t_recv);
+    Ok(item)
+}
+
+fn deliver_until_error<S: OutputSink>(
+    inbox: &Inbox,
+    sink: &mut S,
+    expected: &SeqTotal,
+    metrics: &WriterMetrics,
+) -> Result<()> {
     let mut pending: ReorderBuffer<Result<OutputChunk>> =
         ReorderBuffer::with_max_window(WRITE_AHEAD, PIPELINE_DELIVERY_WINDOW);
     // Sum of `slot_buffer_capacity` over the occupied slots: added on push,
@@ -941,12 +997,9 @@ pub(super) fn deliver_in_order<S: OutputSink>(
     let mut pending_bytes: u64 = 0;
 
     loop {
-        let t_recv = crate::counters::Stopwatch::start();
-        let item = match inbox.items.recv() {
-            Ok(item) => item,
-            Err(_) => break,
+        let Some(item) = next_item(inbox, sink, metrics)? else {
+            break;
         };
-        metrics.record_recv_wait(t_recv);
         let item_bytes = slot_buffer_capacity(&item.data);
         pending.push(item.seq, item.data);
         pending_bytes += item_bytes;

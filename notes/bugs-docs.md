@@ -552,3 +552,65 @@ which renders as a stray "//" in rustdoc. Reword the module overview to
 describe the completed-schedule and streamed families without a count,
 and repair the two doc comments.
 
+## DOC-079 - The advanced guide lists check --index among buffered file walks
+
+Reported by: lateral of the direct-read read-ahead work (2026-11-30,
+commit `e0ed11f5`); not re-read by the filer.
+
+`docs/guide/advanced.md` still lists `check --index` among the commands
+whose file walk is buffered. With `--direct-io` it now reads through the
+leased direct-extent reader with read-ahead. Reword the list so it states
+which walks honour `--direct-io` without a stale membership.
+
+## DOC-080 - pipeline.md says typed cat --clean builds a complete schedule
+
+Reported by: the spar accounting of the leased direct-extent chain, from a
+scout lateral (2026-11-30); re-read at HEAD by the filer.
+
+`reference/pipeline.md`, section "cat --clean", says "A kind filter still
+builds a complete schedule and uses indexdata to skip unselected blobs."
+Since the streamed-discovery work, the typed route streams too:
+`crates/lib/src/commands/cat/mod.rs` passes the kind filter as the blob
+filter of `classify::stream_project_phase_ordered`, and the same document's
+streaming section already lists `cat --clean` "with or without `--type`".
+Reword the section so both routes are described as streamed, the kind
+filter pruning in the walk.
+
+## DOC-081 - pipeline.md gives a typical raw blob size of about 32 KB
+
+Reported by: the spar accounting of the leased direct-extent chain, from a
+scout lateral (2026-11-30); re-read at HEAD by the filer.
+
+`reference/pipeline.md`, read-path internals, says the I/O thread "reads
+raw compressed blobs (~32KB each)". The measurement records give other
+figures: indexed Germany averages about 76 KB per data frame
+(`reference/performance/read-pipeline.md`) and planet frames are recorded
+at a 1.68 MB mean (`reference/performance/write-pipeline.md`). Blob size
+depends on the encoder that wrote the file. Drop the figure rather than
+replace it with another.
+
+## DOC-082 - pipeline.md lists only three io_uring writer commands
+
+Reported by: the spar accounting of the leased direct-extent chain, from a
+scout lateral (2026-11-30); re-read at HEAD by the filer.
+
+`reference/pipeline.md`, section "io_uring Writer", says it is "Used by
+`sort`, `cat --dedupe`, `apply-changes`." The I/O reach table in
+`crates/cli/src/io_reach.rs`, which generates the CLI capability matrix,
+also accepts `--io-uring` for `repack`, `degrade` and plain `cat`
+passthrough. Point the sentence at the generated matrix in
+`docs/cli/commands.md` instead of keeping a list.
+
+## DOC-083 - The writing guide claims io_uring is 20% faster with no record
+
+Reported by: the spar accounting of the leased direct-extent chain, from a
+scout lateral (2026-11-30); the claim re-read at HEAD by the filer, the
+record search is the scout's.
+
+`docs/guide/writing.md`, in its io_uring section, says io_uring is "20%
+faster than buffered writes above ~4 GB input size", with no host or
+commit. No section of `reference/performance/` backs that figure, and
+`reference/performance/write-pipeline.md` records planet `sort --io-uring`
+tied with buffered output. Either cite a measured record with host and
+commit or drop the speed claim.
+

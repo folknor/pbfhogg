@@ -693,9 +693,11 @@ degrade` shows that group's wall; in diff --format osc the strips are a
 group of their own and, when both succeed, the indexed and unindexed
 derives share the next), and the verifier's own reading of the OPL decodings: `opl merge`
 for file-backed comparison walks (including the check's per-record work
-and the listing writes it does inside the walk), `opl order scan` for a standalone
-order check, `opl derive model` for the derive-changes model, `opl expected projection`
-for apply-changes' validating pass over osmium's decoding. A stdout fold,
+and the listing writes it does inside the walk), `opl derive shared walk`
+for the exact four-file roundtrip equality attempt, `opl order scan` for a
+standalone order check, `opl derive model` for the derive-changes model,
+and `opl expected projection` for apply-changes' validating pass over
+osmium's decoding. A stdout fold,
 including a merge with a streamed operand, is timed with its launch under
 `osmium cat streamed`.
 
@@ -1367,12 +1369,25 @@ is reported as consistent with the omission (the snapshots cannot tell an
 omitted delete from an ignored one). Every other difference, the
 same-version content change osmium's derive misses included, still fails.
 The four ordinary PBF pairs can use decoding summaries for strict
-equality. When the osmium roundtrip differs from new and the model retains
-old records, its verifier-written expected OPL is checked by an
-independent merge. New and pbfhogg's roundtrip must be strictly ordered. The unindexed
+equality. With no stored summary hit, the verifier tries one shared pass
+if the distinct pinned CONTENT decodings fit the 16 GiB decoding budget
+by actual file size. A first-pair estimate over the budget goes straight
+to the pair walks. The verifier acquires the decodings in the ordinary
+groups and reads after they settle and the input and lifecycle checks pass.
+It compares the four streams byte for byte through EOF, parsing the common
+records once in strict object order. Exact equality makes the counts and
+order judgment valid for every pair. It then reports each pair in the
+usual order and writes the same empty listings. A mismatch, disorder,
+read fault or over-budget set uses the original pair walks and listings.
+A later acquisition error is reported at its pair boundary after earlier
+settled pairs are judged. Interruption or an unsettled group stops the
+check immediately.
+
+When the osmium roundtrip differs from new and the model retains old
+records, its verifier-written expected OPL is checked by an independent
+merge. New and pbfhogg's roundtrip must be strictly ordered. The unindexed
 pair must produce the indexed OSC's exact decompressed bytes, including
-metadata; gzip framing is excluded. The roundtrips do not establish
-metadata identity or inline coordinates.
+metadata.
 
 Renumber accepts `--start-id`, forwarded to both tools. Direct IO reaches
 only pbfhogg renumber. An input without the optional sort feature must

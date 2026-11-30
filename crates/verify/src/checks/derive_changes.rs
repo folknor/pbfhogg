@@ -6,7 +6,7 @@ use crate::argv::PbfArgv;
 use crate::diff_summary;
 use crate::error::Error;
 use crate::harness::{Harness, Role, Verdict};
-use crate::opl_compare::{self, Policy};
+use crate::opl_compare::{self, DeriveRoundtrips, Policy};
 use crate::osc;
 use crate::process::Ended;
 use crate::reference::{Origin, ToolRun};
@@ -218,37 +218,34 @@ pub fn run(
     // The first comparison, pbfhogg's roundtrip against new, also judges the
     // order of both from its decodings; a separate order decode after these
     // strict comparisons could only pass.
-    let mut verdicts = Vec::with_capacity(4);
-    for (index, (label, listing, a, b)) in [
-        (
-            "pbfhogg roundtrip vs new",
-            "pbfhogg-vs-new",
-            (rt_pbfhogg.as_path(), Origin::Pbfhogg),
-            (new_pbf.as_path(), Origin::Pbfhogg),
-        ),
+    let operands = [
+        (rt_pbfhogg.as_path(), Origin::Pbfhogg),
+        (new_pbf.as_path(), Origin::Pbfhogg),
+        (rt_cross.as_path(), Origin::Other),
+        (rt_osmium.as_path(), Origin::Other),
+    ];
+    let pairs = [
+        ("pbfhogg roundtrip vs new", "pbfhogg-vs-new", [0, 1]),
         (
             "pbfhogg OSC applied by osmium vs new",
             "pbfhogg-osc-by-osmium-vs-new",
-            (rt_cross.as_path(), Origin::Other),
-            (new_pbf.as_path(), Origin::Pbfhogg),
+            [2, 1],
         ),
-        (
-            "osmium roundtrip vs new",
-            "osmium-vs-new",
-            (rt_osmium.as_path(), Origin::Other),
-            (new_pbf.as_path(), Origin::Pbfhogg),
-        ),
+        ("osmium roundtrip vs new", "osmium-vs-new", [3, 1]),
         (
             "pbfhogg roundtrip vs osmium roundtrip",
             "pbfhogg-vs-osmium",
-            (rt_pbfhogg.as_path(), Origin::Pbfhogg),
-            (rt_osmium.as_path(), Origin::Other),
+            [0, 3],
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        harness.msg(&format!("=== diff: {label} ==="));
+    ];
+    // Keep the first comparison heading ahead of its decode diagnostics.
+    harness.msg(&format!("=== diff: {} ===", pairs[0].0));
+    let mut shared = DeriveRoundtrips::prepare(harness, operands)?;
+    let mut verdicts = Vec::with_capacity(pairs.len());
+    for (index, (label, listing, sides)) in pairs.into_iter().enumerate() {
+        if index != 0 {
+            harness.msg(&format!("=== diff: {label} ==="));
+        }
         let (role_a, role_b) = if index == 0 {
             (
                 Role::Judged {
@@ -263,12 +260,16 @@ pub fn run(
         } else {
             (Role::Required, Role::Required)
         };
-        let (diff, _) = harness.same_elements_judged(
-            (a, role_a),
-            (b, role_b),
-            &outdir.join(format!("roundtrip-{listing}.diff.txt")),
-            Policy::CONTENT,
-        )?;
+        let [a, b] = sides.map(|i| operands[i]);
+        let listing = outdir.join(format!("roundtrip-{listing}.diff.txt"));
+        let diff = if let Some(walked) = shared.comparison(harness, index, [a, b], &listing)? {
+            let (merged, _) = harness.judge_walk([(a.0, role_a), (b.0, role_b)], walked)?;
+            Verdict::from_pass(merged.identical())
+        } else {
+            harness
+                .same_elements_judged((a, role_a), (b, role_b), &listing, Policy::CONTENT)?
+                .0
+        };
         if diff.is_pass() {
             harness.msg("  PASS (identical)");
         } else {

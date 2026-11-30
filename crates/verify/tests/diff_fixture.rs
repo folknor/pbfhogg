@@ -135,6 +135,8 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
                 "roundtrip-metadata",
                 "roundtrip-strip",
                 "roundtrip-raw-exit",
+                "cross-decode-refusal",
+                "cross-decode-refusal-after-disorder",
                 "raw-osc",
                 "kind-change",
                 "kind-change-extra",
@@ -183,7 +185,11 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
                 "osc" => checks::derive_changes::run(h, &input, &osc, true),
                 _ => checks::renumber::run(h, &input, "fixture", Some("10"), true, true),
             });
-            assert_judged(check, fault, &judged);
+            if fault.starts_with("cross-decode-refusal") {
+                assert_derive_refusal(&mut h, fault, &judged);
+            } else {
+                assert_judged(check, fault, &judged);
+            }
         }
     }
 }
@@ -302,6 +308,44 @@ fn assert_judged(check: &str, fault: &str, judged: &super::Judged) {
     }
 }
 
+fn assert_derive_refusal(h: &mut harness::Harness, fault: &str, judged: &super::Judged) {
+    let check = h.run.dir.join("checks/derive-changes");
+    let decodings = h.run.dir.join("decodings");
+    h.run.decodings.discard();
+    assert!(decodings.join("2.opl").is_file(), "new OPL must be kept");
+    let first = std::fs::read_to_string(check.join("roundtrip-pbfhogg-vs-new.diff.txt")).unwrap();
+    assert!(
+        !check
+            .join("roundtrip-pbfhogg-osc-by-osmium-vs-new.diff.txt")
+            .exists()
+    );
+    if fault.ends_with("disorder") {
+        assert_eq!(judged.status, harness::CheckStatus::Failed);
+        assert_eq!(judged.failed, ["roundtrip-pbfhogg order"]);
+        assert!(
+            judged
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("line 2: an object at or below")
+        );
+        assert!(decodings.join("1.opl").is_file());
+        assert_eq!(first, "+n1 Tm=sorted x1 y1\n-n2 T x1 y1\n");
+    } else {
+        assert_eq!(judged.status, harness::CheckStatus::Environment);
+        assert!(judged.failed.is_empty(), "{judged:?}");
+        assert!(
+            judged
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("osmium could not allocate memory")
+        );
+        assert!(!decodings.join("1.opl").exists());
+        assert!(first.is_empty());
+    }
+}
+
 /// The roundtrip findings recorded, then the held unindexed-side error.
 fn assert_unindexed_failure_after_roundtrips(fault: &str, judged: &super::Judged) {
     assert_eq!(
@@ -337,6 +381,36 @@ fn strip_refused(subcommand: &str, fault: &str, output: &str) -> bool {
     refused
 }
 
+fn decode_opl(args: &[&str]) -> i32 {
+    // The reference cache keys the decode on content. Project each fixture
+    // with the requested policy so a wrong option can change the verdict.
+    let marker = fake_pbf::marker(Path::new(args[1]));
+    if marker == "cross-refused" {
+        eprintln!("Out of memory. Read the MEMORY USAGE section of the osmium(1) manpage.");
+        return 1;
+    }
+    let opl = if marker == "derive-disordered" {
+        Some("n2 T x1 y1\nn1 T x1 y1\n".to_owned())
+    } else if marker == "text-old" {
+        Some(text_opl(None))
+    } else if let Some(written_under) = marker.strip_prefix("text-new-") {
+        Some(text_opl(Some(written_under)))
+    } else if let Some(side) = marker.strip_prefix("derive-") {
+        Some(derive_opl(side))
+    } else if let Some(rest) = marker.strip_prefix("renumber-") {
+        let (side, written_under) = rest.split_once('-').unwrap();
+        Some(renumber_opl(written_under, side == "pbfhogg"))
+    } else {
+        None
+    };
+    if let Some(opl) = opl {
+        fake_pbf::write_opl(args, &fake_pbf::project(args, &opl));
+    } else {
+        fake_pbf::opl_cat(args);
+    }
+    0
+}
+
 pub fn tool(args: &[OsString]) -> i32 {
     let args: Vec<_> = args.iter().map(|s| s.to_str().unwrap()).collect();
     let root = args
@@ -351,28 +425,7 @@ pub fn tool(args: &[OsString]) -> i32 {
     let ours = args.contains(&"--staging-dir")
         || (args[0] == "diff" && !args.contains(&"--output-format"));
     if fake_pbf::is_opl_cat(&args) {
-        // Keyed on content, as the reference cache keys the decode.
-        let marker = fake_pbf::marker(Path::new(args[1]));
-        // Every decoding is projected by the requested options, so a check
-        // passing the comparison the wrong field policy decodes differently.
-        let opl = if marker == "text-old" {
-            Some(text_opl(None))
-        } else if let Some(written_under) = marker.strip_prefix("text-new-") {
-            Some(text_opl(Some(written_under)))
-        } else if let Some(side) = marker.strip_prefix("derive-") {
-            Some(derive_opl(side))
-        } else if let Some(rest) = marker.strip_prefix("renumber-") {
-            let (side, written_under) = rest.split_once('-').unwrap();
-            Some(renumber_opl(written_under, side == "pbfhogg"))
-        } else {
-            None
-        };
-        if let Some(opl) = opl {
-            std::fs::write(value("-o"), fake_pbf::project(&args, &opl)).unwrap();
-        } else {
-            fake_pbf::opl_cat(&args);
-        }
-        return 0;
+        return decode_opl(&args);
     }
     match args[0] {
         "fileinfo" => print!("{}", fake_pbf::fileinfo(1, 0, 10)),
@@ -431,6 +484,15 @@ pub fn tool(args: &[OsString]) -> i32 {
                     }
                     ("apply-changes", _) if fault.starts_with("kind-change") => {
                         "derive-new".to_owned()
+                    }
+                    ("apply-changes", false)
+                        if fault.starts_with("cross-decode-refusal")
+                            && output.ends_with("roundtrip-pbfhogg-osc-by-osmium.osm.pbf") =>
+                    {
+                        "cross-refused".to_owned()
+                    }
+                    ("apply-changes", true) if roundtrip && fault.ends_with("after-disorder") => {
+                        "derive-disordered".to_owned()
                     }
                     _ if broken => "wrong".to_owned(),
                     _ if versioned => "sorted @v2".to_owned(),

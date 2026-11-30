@@ -1201,6 +1201,10 @@ What remains:
   cache publication.
 - Across runs, the cache retains decoding summaries. Reusing record bytes
   across invocations would require a separate storage policy.
+- The four ordinary derive roundtrip comparisons share one exact cold read
+  when their CONTENT decodings fit the budget and are identical and ordered.
+  The independent pair walks handle discrepancies and diagnostics.
+  [Measurements](../reference/performance/verifier.md#shared-cold-derive-roundtrip-read-bygg-2026-11-30-against-e07f1b30).
 - The field-policies verifier reuses its retained FULL decoding for
   NO_LOCATIONS and CONTENT, proven byte-exact against literal osmium.
   Keep the literal group for other consumers until a redundant decode
@@ -1357,31 +1361,6 @@ Wall-clock decay was sensitive to the half-life and would age entries
 during checks that do no cacheable work. Resolve how older manifests
 are priced and compare both datasets' misses before changing LRU. The
 policy addresses post-run retention. [Measurements and replay](../reference/performance/verifier.md#cross-dataset-reference-cache-retention-bygg-2026-11-28-2c5dfc74).
-
-## PERF-076 - the diff verifier prepares each input pair repeatedly
-
-Reported by: other-codex, other-opus, orchestration-codex, engine-codex.
-
-The first derive pair checks order, the in-run
-store reuses decodes while its budget permits, and the four ordinary
-roundtrip pairs can be decided from equal strict summaries. The two
-derives run in a launch group. The recorded warm Denmark wall was
-dominated by the unindexed derive. See
-[verifier performance](../reference/performance/verifier.md#diff---format-osc-both-derives-in-one-launch-group).
-
-Validated range comparison now covers ways and relations. Against
-`9c85d526` on bygg, the raw Germany snapshot pair's plain OSC median
-fell from 30.587 s to 9.679 s and text from 25.002 s to 7.400 s.
-The repeated verifier pair preparation remains open.
-[Matched runs](../reference/performance/diff.md#validated-way-and-relation-ranges-for-unindexed-diff-and-derive-bygg-2026-11-29-against-9c85d526).
-
-The cold Denmark run on bygg at `6ad04cc0` spent 11.8 s in four
-roundtrip merges, reading 28.83 GB across 14.42 GB of unique OPL.
-Warm summaries settled all four pairs. Defer the four-way walk until it
-can admit all live files and preserve each pair's order verdict, cursor
-errors and listing. At larger scale, price whether idle eviction
-requires another decode before choosing that admission shape.
-[Cold and warm measurements](../reference/performance/verifier.md#cold-derive-and-text-comparison).
 
 ## PERF-079 - merge-changes and the OSC listing path sort pointers into text
 

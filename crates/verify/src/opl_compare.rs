@@ -36,6 +36,10 @@ use crate::reference_cache::{Key, Summary};
 // alone could coalesce distinct artifacts in name-sensitive fixtures.
 use crate::run::Source;
 
+#[path = "opl_compare/derive_roundtrips.rs"]
+mod derive_roundtrips;
+pub(crate) use derive_roundtrips::DeriveRoundtrips;
+
 /// A file osmium decodes and who wrote it, which decides how a failed
 /// decode is judged ([`crate::reference::RunArg::Input`]).
 pub(crate) type Operand<'a> = (&'a Path, Origin);
@@ -784,46 +788,43 @@ fn with_decoding_mode<T>(
     work: impl FnOnce(&mut Harness, &[PathBuf]) -> Result<(T, bool), Error>,
 ) -> Result<T, Error> {
     let mut slots: Vec<Option<PathBuf>> = vec![None; sides.len()];
-    let mut outcome = Ok(None);
-    for (((pbf, _), policy), slot) in sides.iter().zip(&mut slots) {
-        match acquire_hit(harness, pbf, *policy) {
-            Ok(path) => *slot = path,
-            Err(e) => {
-                outcome = Err(e);
-                break;
-            }
-        }
+    let acquired = acquire_pins(harness, sides, &mut slots, project);
+    let held: Vec<PathBuf> = slots.into_iter().flatten().collect();
+    let outcome = acquired.and_then(|()| work(harness, &held));
+    release_decodings(harness, &held, outcome)
+}
+
+fn acquire_pins(
+    harness: &mut Harness,
+    sides: &[(Operand<'_>, Policy)],
+    slots: &mut [Option<PathBuf>],
+    project: bool,
+) -> Result<(), Error> {
+    for (((path, _), policy), slot) in sides.iter().zip(slots.iter_mut()) {
+        *slot = acquire_hit(harness, path, *policy)?;
     }
-    if outcome.is_ok()
-        && let Err(e) = acquire_missing(harness, sides, &mut slots, project)
-    {
-        outcome = Err(e);
-    }
-    let held: Vec<PathBuf> = slots.iter().flatten().cloned().collect();
+    acquire_missing(harness, sides, slots, project)?;
     // A stop during placement or staging cleanup is seen before the walk.
-    if outcome.is_ok()
-        && let Err(e) = harness.checkpoint()
-    {
-        outcome = Err(e);
-    }
-    if outcome.is_ok() {
-        outcome = work(harness, &held).map(Some);
-    }
-    let keep = match &outcome {
-        Ok(Some((_, failed))) => *failed,
-        _ => true,
-    };
+    harness.checkpoint()
+}
+
+fn release_decodings<T>(
+    harness: &mut Harness,
+    held: &[PathBuf],
+    outcome: Result<(T, bool), Error>,
+) -> Result<T, Error> {
+    let keep = outcome.as_ref().map_or(true, |(_, failed)| *failed);
     if keep {
-        for path in &held {
+        for path in held {
             harness.msg(&format!("  decoding kept: {}", path.display()));
         }
     }
-    let released = harness.run.decodings.release(&held, keep);
-    if let (Err(cleanup), Err(_) | Ok(Some((_, true)))) = (&released, &outcome) {
+    let released = harness.run.decodings.release(held, keep);
+    if let (Err(cleanup), Err(_) | Ok((_, true))) = (&released, &outcome) {
         // The comparison's failure stays the one raised.
         harness.msg(&format!("  decoding cleanup failed: {cleanup}"));
     }
-    let (value, _) = outcome?.ok_or_else(|| Error::tool("decodings lost their outcome"))?;
+    let (value, _) = outcome?;
     released?;
     Ok(value)
 }

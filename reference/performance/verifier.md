@@ -1,5 +1,51 @@
 # pbfhogg-verify
 
+## Shared cold derive roundtrip read (bygg, 2026-11-30, against `e07f1b30`)
+
+A is `e07f1b30`. B checks exact equality of the four settled CONTENT
+decodings in one read, parsing their common records with a strict OPL
+cursor. The original pair loop handles summary hits, discrepancies and
+diagnostics. Both arms used pbfhogg artifact XXH3-128
+`afb3c25990a12eacf52e0aa17c2b2ebb` and the same indexed Denmark input and
+OSC. Cold bypassed the verifier reference cache. The kernel page cache was
+left in place. The first baseline ran before any edits. Later baselines
+passed `--commit e07f1b30` to Brokkr. The check wall excludes builds and
+Brokkr's outer launcher setup.
+
+```sh
+brokkr run --with pbfhogg pbfhogg-verify -- diff --dataset denmark --variant indexed --format osc --fresh-reference --verbose --keep
+brokkr run --with pbfhogg pbfhogg-verify -- diff --dataset denmark --variant indexed --format osc --verbose --keep
+```
+
+| Cell in execution order | Run ID | Check wall | Comparison | OPL decode |
+|---|---|---:|---:|---:|
+| A1 cold | `1796008431-210-59aad9758dac96c1` | 37.1 s | 12.2 s (4 walks) | 4.5 s (4) |
+| B1 cold, first trial | `1796008697-248-3bea2ee71f5d198c` | 26.8 s | 1.8 s (shared) | 4.6 s (4) |
+| A2 cold | `1796008797-1627-8142571a1277db69` | 36.9 s | 12.1 s (4 walks) | 4.5 s (4) |
+| B2 cold, ordered diagnostic replay | `1796008964-260-08fc3bda6e31624b` | 26.9 s | 2.0 s (shared) | 4.4 s (4) |
+| A3 cold | `1796009009-248-2199c4f0843744cc` | 36.9 s | 12.0 s (4 walks) | 4.5 s (4) |
+| B3 cold, final | `1796009153-258-fefbfffc37e010d6` | 27.1 s | 2.0 s (shared) | 4.6 s (4) |
+| A warm | `1796009195-247-d1f158017b49ce43` | 10.6 s | 4 summary hits | 0 |
+| B warm | `1796009241-209-39d74e171db5a5e4` | 10.4 s | 4 summary hits | 0 |
+
+Keep the shared read. Median cold wall fell from 36.9 s to 26.9 s (27.1%).
+The comparison fell from 12.0-12.2 s to 1.8-2.0 s. The four OPL files
+were 3,604,323,037 bytes each. The shared path reads 14,417,292,148
+logical bytes, half the 28,834,584,296 bytes from four pair walks. The
+sampled OPL peak was the same in A3, B2 and B3 at 14.42 GB. Logical file
+bytes under the run directory, counting each inode once, peaked at
+17.34 GB in all three. All cold cells agreed on the four empty listings,
+59,156,628 common objects per pair, the first pair's order verdicts and
+indexed/unindexed OSC parity. The omission model was idle.
+[Derive comparison contract](../verify.md#checks).
+
+The diff fixture checked that a later osmium decode refusal preserves
+the first pair's listing. An earlier disorder still takes precedence,
+records the first pair's order finding and retains both raw decodings
+and the prefix listing. The shared-reader test covers signed order,
+different bytes across a buffer boundary, malformed records and
+mismatched EOF. `brokkr check` passed tier1 with 18,505 tests.
+
 ## OSC listing scratch (bygg, 2026-11-30, against `f90e58a6`)
 
 A is `f90e58a6` with verifier step timers. B adds reusable scratch for
@@ -728,9 +774,8 @@ includes pair judgement as well as reads, so it is a ceiling on any
 merge-only saving. Warm, each ordinary pair passed from summaries.
 The expected-OPL omission model never ran in either OSC cell. Cold
 reference apply took 8.9 s and pbfhogg's derives took 7.8 s across their
-launch group. Defer a cold multi-way walk until its admission of four
-live OPLs and independent pair diagnostics are designed. Any larger
-case first needs its input-specific scratch impact accounted for.
+launch group. The later bounded exact read has its own matched cells.
+[Shared cold derive roundtrip read](#shared-cold-derive-roundtrip-read-bygg-2026-11-30-against-e07f1b30).
 
 The two cold text inputs generated 11.47 GB of OPL. The merge listing
 was 1,919,157 bytes and the pbfhogg verbose listing was 506,244 bytes.

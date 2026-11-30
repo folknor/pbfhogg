@@ -11,7 +11,7 @@ use std::cell::OnceCell;
 use crate::ElementKind;
 use crate::content::{Content, Equality, Relation, Token, content_equal};
 use crate::error::{Result, new_stringtable_index_out_of_bounds, new_wire_error};
-use crate::read::block::{diff_dense_info, diff_info_version};
+use crate::read::block::{RowElements, diff_dense_info, diff_info_version};
 use crate::read::elements::{MemberIdIter, WayRefIter};
 use crate::read::wire::{
     BlockFields, Cursor, PackedBoolIter, PackedInt32Iter, PackedUint32Iter, WireDenseInfo,
@@ -213,6 +213,18 @@ pub(crate) struct Row<'a> {
     tags: Tags<'a>,
     geometry: Geometry<'a>,
     meta: Meta<'a>,
+    record: Record<'a>,
+}
+
+/// The parsed wire record a plain row came from, kept whole so the row can
+/// become a full element without parsing it again (the comparison fields
+/// above omit some, such as way node pins). A dense row's element is built
+/// from its geometry, tag run and metadata position instead.
+enum Record<'a> {
+    Dense,
+    Node(WireNode<'a>),
+    Way(WireWay<'a>),
+    Relation(WireRelation<'a>),
 }
 
 impl<'a> Row<'a> {
@@ -227,6 +239,7 @@ impl<'a> Row<'a> {
                 fields,
             },
             meta: Meta::Plain(node.info_data),
+            record: Record::Node(node),
         }
     }
 
@@ -242,6 +255,7 @@ impl<'a> Row<'a> {
                 fields,
             },
             meta: Meta::Plain(way.info_data),
+            record: Record::Way(way),
         }
     }
 
@@ -256,6 +270,26 @@ impl<'a> Row<'a> {
                 types: rel.types_data,
             },
             meta: Meta::Plain(rel.info_data),
+            record: Record::Relation(rel),
+        }
+    }
+
+    /// This row as the element a [`crate::BlockElementsIter`] over the same
+    /// block yields at its position. `elements` must read the block this
+    /// row's view walks (or its inlined-table copy), and the rows it is
+    /// given must come in the view's order.
+    pub(crate) fn element(&self, elements: &mut RowElements<'a>) -> crate::Element<'a> {
+        match (&self.record, self.tags, self.geometry, self.meta) {
+            (Record::Node(node), ..) => elements.node(node.clone()),
+            (Record::Way(way), ..) => elements.way(way.clone()),
+            (Record::Relation(rel), ..) => elements.relation(rel.clone()),
+            (
+                Record::Dense,
+                Tags::Dense(tags),
+                Geometry::Node { lat, lon, .. },
+                Meta::Dense { group, slot, data },
+            ) => elements.dense((group, slot, data), (self.id, lat, lon), tags),
+            (Record::Dense, ..) => panic!("diff view built a dense row without its dense parts"),
         }
     }
 
@@ -329,6 +363,7 @@ impl<'a> DenseRows<'a> {
                 slot,
                 data: self.data,
             },
+            record: Record::Dense,
         })
     }
 }

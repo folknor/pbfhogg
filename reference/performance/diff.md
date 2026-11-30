@@ -156,6 +156,36 @@ former typed commands, `brokkr diff-snapshots` and `brokkr diff`.
 
 ## Current baselines
 
+### Indexed OSC elements built from the emitted row (bygg, 2026-11-30, against `f48ba9a6`)
+
+```sh
+brokkr bench --iterations 1 diff-pair --dataset germany --from base --to 20260420 --variant indexed --to-variant indexed --format osc
+```
+
+Attribution first. A temporary probe at `f48ba9a6` (run `0cd3b5f9`)
+split the full cursor's `nth(skip)` into its skip loop and the returned
+row. Node rows skipped: 344,155,153, taking 9.99 summed worker-seconds
+(about 29 ns per row). The 5,782,913 returned node rows took 0.29 s. So
+the replay, not the emitted row, was the cost, on a scan that runs at 28
+to 31 cores.
+
+The change removes the separate forward walk. A created or modified
+element is built from the comparison row being emitted: its decoded ID,
+coordinates and tag run, or its parsed plain record. Dense metadata is
+folded forward from the group start column by column, without building
+the rows in between. Skipped ways, relations and plain nodes now cost
+nothing beyond the comparison walk. Interleaved cells, page cache warm
+after the first:
+
+| Pair | `f48ba9a6` | Variant | Delta |
+|---|---:|---:|---:|
+| 1 | `1aa57bc2` 5,918 ms | `069d13df` 5,732 ms | -3.1% |
+| 2 | `2c67e1b1` 5,886 ms | `75dad048` 5,689 ms | -3.3% |
+| 3 | `5ec8583f` 5,841 ms | `3c3d4bef` 5,717 ms | -2.1% |
+
+Median 5,886 to 5,717 ms, -2.9%, every pair faster. Kept.
+`brokkr run --with pbfhogg pbfhogg-verify -- diff` passed on Denmark.
+
 ### Consumer-scoped validation for indexed text
 
 Measured on bygg on 2026-11-29 against `bc183a76`. A used `--commit HEAD`;

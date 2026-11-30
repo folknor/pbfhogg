@@ -435,10 +435,14 @@ planner can fill the rest of the same bounded window while they merge.
 Planner errors still follow every earlier unit in the output and error
 order. [Startup measurements](performance/diff.md#indexed-planner-and-ordered-head-waits-bygg-2026-11-29-d272fa86).
 
-For indexed OSC, the comparison and full output cursors share the
+For indexed OSC, the comparison walk and the full output share the
 validated new-side block. The reader appends offset tables from the
-existing validation. Each full cursor walks forward from the start of
-its block to restore dense deltas across skipped rows before emission.
+existing validation. A created or modified element is built from the
+comparison row being emitted: its decoded coordinates, tag run and
+parsed record. Dense metadata is folded forward from the start of the
+row's group, column by column, across the rows not emitted, including
+a clipped prefix. Verbose text builds its elements the same way without
+metadata.
 
 ### extract
 

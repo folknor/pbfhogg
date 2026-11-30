@@ -578,12 +578,6 @@ impl<'a> BlockRun<'a> {
         mut record: impl FnMut(ChangeElement<'a>) -> Result<()>,
     ) -> Result<()> {
         let mut cursor = self.cursor;
-        if matches!(detail, ElementDetail::Full) {
-            for slot in cursor.next..cursor.end {
-                record(ChangeElement::Full(cursor.output_at(slot, detail)?))?;
-            }
-            return Ok(());
-        }
         while let Some(row) = cursor.take()? {
             record(cursor.change(&row, detail)?)?;
         }
@@ -594,21 +588,21 @@ impl<'a> BlockRun<'a> {
 /// A resumable position in a decoded block's window part.
 ///
 /// The merge keeps one per side across its rounds, so a block that outlives
-/// several of the peer's blocks is walked once. The comparison walk has
-/// no full metadata. A separate forward walk supplies verbose content or
-/// full OSC elements. It preserves the dense deltas those outputs need,
-/// including the prefix before a clipped window. Neither walk restarts
-/// at a peer block boundary.
-/// In the Germany indexed OSC probe on bygg at `40b18036`, clipped
-/// prefixes accounted for 0.06 % of skipped node rows. Most replay was
-/// across gaps between full requests. See `reference/performance/diff.md`.
+/// several of the peer's blocks is walked once, never restarting at a peer
+/// block boundary. The comparison walk has no full metadata. Verbose
+/// content and full OSC elements are built from the row being emitted:
+/// its decoded geometry, tag run and parsed record, plus dense metadata
+/// folded forward column by column from the group start, including across
+/// the prefix before a clipped window. A separate forward walk building
+/// every skipped element cost 9.99 worker-seconds over 344 million skipped
+/// node rows on Germany indexed OSC (bygg, `f48ba9a6`), against 0.29 s for
+/// the rows it returned. See `reference/performance/diff.md`.
 struct ElementCursor<'a> {
     block: &'a BlockState,
     view: BlockView<'a>,
     rows: Rows<'a>,
     metadata: MetadataCursor<'a>,
-    full: Option<Box<crate::BlockElementsIter<'a>>>,
-    full_next: usize,
+    elements: Option<crate::read::block::RowElements<'a>>,
     /// Leading elements still to pass over before the first yield.
     skip: usize,
     next: usize,
@@ -624,8 +618,7 @@ impl<'a> ElementCursor<'a> {
             block,
             view,
             metadata: MetadataCursor::new(block.scoped.is_some()),
-            full: None,
-            full_next: 0,
+            elements: None,
             skip: block.skip,
             next: block.skip,
             end: block.end,
@@ -660,25 +653,20 @@ impl<'a> ElementCursor<'a> {
         Ok(row)
     }
 
-    fn output_at(&mut self, slot: usize, detail: ElementDetail) -> Result<Element<'a>> {
-        let skip = slot
-            .checked_sub(self.full_next)
-            .ok_or_else(|| crate::Error::internal("diff full-element cursor moved backwards"))?;
+    /// The element of `row`, the row this cursor last took.
+    fn output(&mut self, row: &Row<'a>, detail: ElementDetail) -> Result<Element<'a>> {
         let block = self.block;
-        let iter = match self.full {
-            Some(ref mut iter) => iter,
-            None => {
-                let elements = if matches!(detail, ElementDetail::Content) {
-                    block.content()?.elements()
+        let elements = match self.elements {
+            Some(ref mut elements) => elements,
+            None => self
+                .elements
+                .insert(if matches!(detail, ElementDetail::Content) {
+                    block.content()?.row_elements()
                 } else {
-                    block.full()?.elements()
-                };
-                self.full.insert(Box::new(elements))
-            }
+                    block.full()?.row_elements()
+                }),
         };
-        let element = iter.nth(skip).ok_or_else(short_comparison_block)?;
-        self.full_next = slot + 1;
-        Ok(element)
+        Ok(row.element(elements))
     }
 
     fn version(&mut self, row: &Row<'a>) -> Result<Option<i32>> {
@@ -691,12 +679,7 @@ impl<'a> ElementCursor<'a> {
             ElementDetail::Id => None,
             ElementDetail::Version => self.version(row)?,
             ElementDetail::Content | ElementDetail::Full => {
-                let element = self.output_at(self.next - 1, detail)?;
-                if element_id(&element) != row.id {
-                    return Err(crate::Error::internal(
-                        "diff cursor element ID disagrees with its row",
-                    ));
-                }
+                let element = self.output(row, detail)?;
                 return if matches!(detail, ElementDetail::Content) {
                     Ok(ChangeElement::Content {
                         element,
@@ -1920,6 +1903,78 @@ mod tests {
     use crate::osm_id::osm_id_key;
     use crate::read::wire_fixtures::field_bytes;
 
+    /// A run drained from a pending head crosses from a visibility-only
+    /// dense group into a complete one, and every emitted element is the
+    /// one the block's own iterator yields at that position.
+    #[test]
+    fn run_elements_match_the_block_iterator_across_dense_groups() {
+        use crate::block_builder::DenseMetadata;
+        use crate::read::dense::DenseColumns;
+        let mut builder = BlockBuilder::new();
+        let meta = |id: i32| Metadata {
+            version: 3,
+            timestamp: 1_600_000_000 + i64::from(id),
+            changeset: 100 + i64::from(id),
+            uid: 10 + id,
+            user: if id % 2 == 0 { "east" } else { "west" },
+            visible: id % 3 != 0,
+        };
+        for id in 1..=3 {
+            builder.add_node_dense(
+                i64::from(id),
+                id,
+                -id,
+                [("k", "v")],
+                Some(&DenseMetadata {
+                    meta: meta(id),
+                    columns: DenseColumns::from_presence([false, false, false, false, false, true]),
+                    explicit: DenseColumns::default(),
+                }),
+            );
+        }
+        for id in 4..=7 {
+            builder.add_node(i64::from(id), id, -id, [], Some(&meta(id)));
+        }
+        let block = builder.take_owned().unwrap().unwrap();
+        let mut body = Vec::new();
+        field_bytes(&mut body, 1, &block.bytes);
+        let frames = [Frame {
+            desc: BlobDesc {
+                blob_index: 0,
+                frame_offset: 0,
+                index: block.index,
+                prev_last: None,
+            },
+            body: Arc::new(body),
+        }];
+        let path = Arc::from(Path::new("new.pbf"));
+        let window = Window {
+            start: Some(osm_id_key(2)),
+            end: None,
+        };
+        let mut side = BlockPairSide::new(&frames, &path, window, BlockDecode::OscShared);
+        let state = side.next_decoded().unwrap().unwrap();
+        assert_eq!(state.full().unwrap().groups().count(), 2);
+        let expected: Vec<String> = state
+            .full()
+            .unwrap()
+            .elements()
+            .skip(1)
+            .map(|element| format!("{element:?}"))
+            .collect();
+        assert_eq!(expected.len(), 6);
+        let mut cursor = state.cursor();
+        assert_eq!(cursor.peek_id().unwrap(), Some(2));
+        let run = BlockRun { cursor, count: 6 };
+        let mut got = Vec::new();
+        run.try_for_each(ElementDetail::Full, |change| {
+            got.push(format!("{:?}", change.full()?));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, expected);
+    }
+
     #[test]
     fn shared_full_reader_replays_dense_deltas_across_a_clipped_window() {
         let mut builder = BlockBuilder::new();
@@ -1963,9 +2018,15 @@ mod tests {
         assert_eq!((state.skip, state.end), (2, 5));
         let mut cursor = state.cursor();
         assert_eq!(cursor.peek_id().unwrap(), Some(3));
-        for slot in [2, 4] {
-            let Element::DenseNode(node) = cursor.output_at(slot, ElementDetail::Full).unwrap()
-            else {
+        // Emit slots 2 and 4: the clipped prefix and the gap at slot 3 are
+        // folded into the metadata, never emitted.
+        for slot in [2_usize, 4] {
+            let mut row = cursor.take().unwrap().unwrap();
+            if slot == 4 {
+                assert_eq!(row.id, 4, "slot 3 is passed over");
+                row = cursor.take().unwrap().unwrap();
+            }
+            let Element::DenseNode(node) = cursor.output(&row, ElementDetail::Full).unwrap() else {
                 panic!("expected a dense node at slot {slot}");
             };
             let id = i32::try_from(slot + 1).unwrap();

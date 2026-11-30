@@ -2,6 +2,52 @@
 
 ## Current baselines
 
+### Pass-2 dense replay without metadata for discarded rows (bygg, 2026-11-30, against `f48ba9a6`)
+
+```sh
+brokkr bench --iterations 1 --commit f48ba9a6 tag-select --dataset germany
+brokkr bench --iterations 1 tag-select --dataset germany
+```
+
+The selective visitor replays a dense group through its last retained
+node. It used to decode every row's `DenseInfo` on the way. It now reads
+the rows without metadata and folds the group's metadata columns forward
+only to the rows it keeps, without building the discarded ones. The same
+visitor serves the extract write pass, getid and getparents.
+Two-pass indexed Germany, `w/highway=primary`, interleaved, page cache
+warm:
+
+| Pair | `f48ba9a6` | Variant | Delta |
+|---|---:|---:|---:|
+| 1 | `0d85f5f9` 1,933 ms | `1d6cd924` 1,891 ms | -2.2% |
+| 2 | `5ab94b85` 1,939 ms | `02ffcccb` 1,905 ms | -1.8% |
+| 3 | `60f1d9f1` 1,948 ms | `c3fe3f40` 1,903 ms | -2.3% |
+
+Median -1.9%, every pair faster. Kept. The tags-filter, extract,
+multi-extract, getid-removeid and getparents verifiers passed on Denmark.
+
+### Single-pass rejected dense rows keep their metadata (bygg, 2026-11-30, against `f48ba9a6`)
+
+On `w/highway=primary`, single-pass filtering never iterates a dense node:
+the dense loop runs only for node-admitting expressions or `-i`. On
+`n/amenity`, a variant read dense rows without metadata and folded it
+into kept rows only.
+
+```sh
+brokkr bench --iterations 1 tag-select --dataset germany --omit-referenced yes --filter n/amenity
+```
+
+| Pair | `f48ba9a6` | Variant | Delta |
+|---|---:|---:|---:|
+| 1 | `e710b0c6` 1,994 ms | `d25f90c8` 1,981 ms | -0.6% |
+| 2 | `39e2086a` 1,974 ms | `785b202c` 1,873 ms | -5.1% |
+| 3 | `deed23c2` 1,926 ms | `0dacccb1` 1,932 ms | +0.3% |
+
+The pairs disagree in sign. The scan span averaged 17.1 cores in A and
+16.4 in B, reading 4.25 GB: less CPU, no repeatable wall gain. Not kept.
+Unpriced: the tag predicate needs neither coordinate, and the variant still
+advanced latitude and longitude across rejected rows.
+
 ### Shorter dense-node search with `--remove-tags` (bygg, 2026-11-29, against `286336a8`)
 
 Indexed Germany (`a5499f39`), `--iterations 1`. Each pair ran A then B.

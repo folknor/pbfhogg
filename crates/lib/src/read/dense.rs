@@ -27,6 +27,36 @@ pub struct DenseNode<'a> {
 }
 
 impl<'a> DenseNode<'a> {
+    /// A dense node a caller located by walking the group's ID, coordinate
+    /// and `keys_vals` columns itself: `id`, `lat` and `lon` are the
+    /// cumulative wrapping delta sums [`DenseNodeIter`] would hold at this
+    /// slot, and `tag_bytes` is the slot's complete key and value pairs
+    /// without the delimiter. `block` must be the validated block the
+    /// columns came from, or a copy of it with the same string table.
+    pub(super) fn located(
+        block: &'a WireBlock<'static>,
+        (id, lat, lon): (i64, i64, i64),
+        tag_bytes: &'a [u8],
+        info: Option<DenseNodeInfo<'a>>,
+    ) -> Self {
+        DenseNode {
+            block,
+            id,
+            lat,
+            lon,
+            tag_bytes,
+            info,
+            granularity: i64::from(block.granularity),
+            lat_offset: block.lat_offset,
+            lon_offset: block.lon_offset,
+        }
+    }
+
+    /// This node, read without metadata, with the metadata its slot holds.
+    pub(super) fn with_info(self, info: Option<DenseNodeInfo<'a>>) -> Self {
+        Self { info, ..self }
+    }
+
     /// Returns the node id.
     #[inline]
     pub fn id(&self) -> i64 {
@@ -743,6 +773,161 @@ impl<'a> DenseNodeInfoIter<'a> {
             visible: PackedBoolIter::new(info.visible_data),
             date_granularity: i64::from(block.date_granularity),
         }
+    }
+}
+
+impl DenseNodeInfoIter<'_> {
+    /// Pass over `n` rows without building them, column by column: the
+    /// state afterwards is what `n` calls to `next` leave. The caller
+    /// guarantees `n` rows remain before the group's ID count, which
+    /// validation made every present column's length, so the columns cannot
+    /// fall out of step. Past that bound `next` keeps yielding defaults for
+    /// a group whose present columns are all absent-tolerant (a
+    /// visibility-only group), which is why the bound is the caller's.
+    ///
+    /// Version and visibility are absolute, so their skipped values are
+    /// only read to find their boundaries; the four delta columns are
+    /// summed with the same wrapping arithmetic as `next`. An absent
+    /// column holds no bytes and is left alone.
+    fn advance_exact(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let columns = self.columns;
+        skip_present(&mut self.versions, n, columns.version());
+        self.ctimestamp = sum_present(
+            &mut self.dtimestamps,
+            n,
+            columns.timestamp(),
+            self.ctimestamp,
+            i64::wrapping_add,
+        );
+        self.cchangeset = sum_present(
+            &mut self.dchangesets,
+            n,
+            columns.changeset(),
+            self.cchangeset,
+            i64::wrapping_add,
+        );
+        self.cuid = sum_present(
+            &mut self.duids,
+            n,
+            columns.uid(),
+            self.cuid,
+            i32::wrapping_add,
+        );
+        self.cuser_sid = sum_present(
+            &mut self.duser_sids,
+            n,
+            columns.user(),
+            self.cuser_sid,
+            i32::wrapping_add,
+        );
+        skip_present(&mut self.visible, n, columns.visible());
+    }
+}
+
+/// Consume `n` values of a column, which must hold them when `present`.
+#[inline]
+fn skip_present<I: Iterator>(column: &mut I, n: usize, present: bool) {
+    if present {
+        super::block::arrays_end_together(column.nth(n - 1).is_some(), "dense info column");
+    }
+}
+
+/// Fold `n` deltas of a column into `acc`, which must hold them when
+/// `present`.
+#[inline]
+fn sum_present<T: Copy, I: Iterator<Item = T>>(
+    column: &mut I,
+    n: usize,
+    present: bool,
+    mut acc: T,
+    add: fn(T, T) -> T,
+) -> T {
+    if !present {
+        return acc;
+    }
+    for _ in 0..n {
+        match column.next() {
+            Some(delta) => acc = add(acc, delta),
+            None => super::block::arrays_end_together(false, "dense info column"),
+        }
+    }
+    acc
+}
+
+/// The metadata of one dense group's rows, for a caller that walks the rows
+/// itself and needs metadata for only some of them: a row's `DenseInfo` is
+/// a set of delta sums, so reaching a slot means folding every earlier slot
+/// of the group. Rows passed over are folded column by column without being
+/// built. Slots must ascend.
+///
+/// The group's `DenseInfo` must have passed validation, as for
+/// [`DenseNodeIter::new`].
+pub(crate) struct DenseInfoFold<'a> {
+    info: Option<DenseNodeInfoIter<'a>>,
+    next: usize,
+}
+
+impl<'a> DenseInfoFold<'a> {
+    pub(super) fn new(block: &'a WireBlock<'static>, dense: WireDenseNodes<'a>) -> Self {
+        Self {
+            info: DenseNodeIter::new(block, dense).info_iter,
+            next: 0,
+        }
+    }
+
+    /// The metadata of row `slot`, which must be below the group's ID
+    /// count. `None` when the group carries no `DenseInfo` or one with no
+    /// column, as [`DenseNodeIter`] yields it.
+    pub(super) fn at(&mut self, slot: usize) -> Option<DenseNodeInfo<'a>> {
+        let info = self.info.as_mut()?;
+        let Some(gap) = slot.checked_sub(self.next) else {
+            panic!("dense metadata fold moved backwards");
+        };
+        info.advance_exact(gap);
+        self.next = slot + 1;
+        let row = info.next();
+        super::block::arrays_end_together(row.is_some(), "dense info column");
+        row
+    }
+}
+
+/// A [`DenseInfoFold`] over whichever group of one block the caller is in,
+/// started again at each new group.
+pub(crate) struct DenseInfoCursor<'a> {
+    group: Option<usize>,
+    fold: DenseInfoFold<'a>,
+}
+
+impl<'a> DenseInfoCursor<'a> {
+    pub(crate) fn new() -> Self {
+        Self {
+            group: None,
+            fold: DenseInfoFold {
+                info: None,
+                next: 0,
+            },
+        }
+    }
+
+    /// The metadata of row `slot` of group `group`, whose `DenseNodes`
+    /// message bytes are `dense` and hold more than `slot` IDs, as
+    /// [`DenseInfoFold::at`]. Within one group, slots must ascend.
+    pub(super) fn at(
+        &mut self,
+        block: &'a WireBlock<'static>,
+        group: usize,
+        dense: &'a [u8],
+        slot: usize,
+    ) -> Option<DenseNodeInfo<'a>> {
+        if self.group != Some(group) {
+            self.group = Some(group);
+            let dense = validated(WireDenseNodes::parse(dense), "dense node group");
+            self.fold = DenseInfoFold::new(block, dense);
+        }
+        self.fold.at(slot)
     }
 }
 

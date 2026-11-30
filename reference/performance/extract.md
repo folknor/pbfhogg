@@ -21,6 +21,36 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Complete-ways write-pass work and group-table reuse (bygg, 2026-11-30, against `f48ba9a6`)
+
+```sh
+brokkr bench --iterations 1 region-extract --dataset germany --strategy complete
+```
+
+Indexed Germany, default bbox `13.0,52.3,13.8,52.7`. A temporary probe
+(run `604e0f88`) timed each write-pass worker over 13,605 blobs and
+5.17 GB inflated:
+
+| Work | Summed worker time |
+|---|---:|
+| Inflate | 8.28 s |
+| `BlockBuffer::for_selection` (offset scan, inline tables, UTF-8 check) | 0.63 s |
+| Selection visit and encoding | 8.22 s |
+
+`PREAD_WRITE_EXECUTE` took 651 ms at 30 cores, in a 3.67 s command. Reusing
+the classification pass's group framing can remove at most the 0.63
+worker-seconds, about 3 % of pass-2 work and about 0.6 % of command wall,
+and only on blobs that classification framed and the write pass rereads.
+Carrying tables between passes would pin their bytes through the schedule
+cut. Deferred: below what a wall measurement can resolve. Keeping inflated
+payloads instead (5.17 GB) is not a candidate.
+
+Replaying retained dense rows without metadata for the discarded ones
+(see the tags-filter record of the same date) moved the pass-2 execute
+span from 654 to 649 ms and from 653 to 645 ms in two warm pairs
+(`9df30014` / `3bc30d63`, `febcd137` / `b4c22f61`). Command walls,
+2,438 / 2,458 and 2,469 / 2,414 ms, are within noise.
+
 ### Retained node frames on sorted unindexed input (bygg, 2026-11-29, against `d75a6087`)
 
 The existing Germany raw input reaches smart's forced fallback. The

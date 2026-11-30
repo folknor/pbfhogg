@@ -448,6 +448,12 @@ fn filter_block_parallel(
     let [nodes, ways, relations] = [Node, Way, Relation].map(|kind| predicates.admits(kind));
     // Match the block iterator's order, including mixed primitive groups.
     for group in block.groups() {
+        // Rejected dense rows still decode their metadata here. Folding
+        // metadata only into kept rows was tried on single-pass indexed
+        // Germany `n/amenity` (bygg, 2026-11-30, against f48ba9a6): about
+        // 0.7 fewer busy cores at an average of 17, with no repeatable
+        // wall gain. A `w/` filter never enters this loop. See
+        // reference/performance/tags-filter.md.
         for dn in (nodes || invert)
             .then(|| group.dense_nodes())
             .into_iter()

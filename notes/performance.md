@@ -151,29 +151,29 @@ to PERF-001. A persistent exact-file directory still needs a repeated cold
 workload that can pay for it. See the
 [technical implementation specification](../reference/technical-implementation-spec.md).
 
-## PERF-006 - Reuse checked framing and fuse remaining consumer-specific replay
+## PERF-006 - Fuse the selective visitor's dense ID walks
 
-Explore retaining extract group framing from classification for its write
-pass. Selection validates consumed fields and re-encoding checks retained
-fields. Raw passthrough requires full validation. Where checked-span replay
-is still material, fold values into bounded provisional batches during
-validation and publish after block acceptance. Duplicate-set insertion
-still follows acceptance. Indexed text checks metadata when printing a
-version. Indexed OSC full output and unindexed ranges retain full validation.
-Keep dense-first order and refusal precedence. Also price checked replay
-for retained tags or metadata on a workload where it matters. A numeric
-visitor should validate cardinality and cumulative values in bounded batches
-without reconstructing unused columns.
+Residue after the selective visitor stopped decoding metadata for
+discarded dense rows (two-pass Germany tags-filter -1.9%,
+[record](../reference/performance/tags-filter.md)). `visit_selected_dense`
+still walks a dense group's IDs up to three times: the initial selection
+search, `validate_retained_dense_tags` alongside the tag runs, and the
+replay, which calls `select` again per row. A group-local batch of
+retained slots and checked tag spans would remove the repeats while
+keeping refusal precedence and dense-first order. Its share of the
+8.22 worker-seconds the Germany complete-ways write pass spends in the
+visit is unmeasured; attribute before building.
 
-Maintainer recommendation (2026-11-30): pursue two slices. First, profile
-rejected dense-row advancement in single-pass tags-filter after blob
-pruning on the primary-highway control, and build a selective node
-predicate if material. Keep strict accumulator replay and retained-row
-validation. The skip kernel may be shared with PERF-041. Second, reuse
-extract group framing from classify in the write pass: profile group-table
-work on a remaining complete-ways case, pricing table reuse and its pinned
-bytes apart from second inflates, and land it if the gain is real, however
-small.
+Priced and set aside on 2026-11-30 (bygg, against `f48ba9a6`):
+
+- Extract classify-to-write framing reuse. All of `for_selection` was 0.63
+  of 17 write-pass worker-seconds on Germany complete-ways, at most about
+  0.6% of command wall before carrying tables between passes
+  ([record](../reference/performance/extract.md)). Worth reopening only on
+  a workload where the write pass rereads many more framed blobs.
+- Single-pass tags-filter rejected rows. `w/` filters never enter the
+  dense loop; on `n/amenity`, folding metadata into kept rows only gave
+  no repeatable wall gain. A coordinate-free tag walk is unpriced.
 
 ## PERF-007 - Translate dictionaries and retained metadata together
 
@@ -526,24 +526,6 @@ precedence and decoded claim checks. Price scratch contention from earlier
 output against the measured prefix. [Measurements](../reference/performance/add-locations-to-ways.md#external-node-output-budget-bygg-2026-11-29-6c6bfacc).
 
 Commits `9550e5f1`, `5bd0c9e4` and `02734efa` changed overlap and join scratch load. Reprice independently admitted node output on that layout.
-
-## PERF-041 - Indexed OSC output replays dense rows across gaps between emissions
-
-Reported by: decode, osc, merge.
-
-The comparison and output readers now share the accepted new-side OSC
-payload. In the Germany indexed probe on bygg at `40b18036`, the full node
-cursor skipped 344 million rows, only 206,000 before window starts.
-Calls with a nonzero skip took 10.29 worker-seconds including their
-returned rows. That is a ceiling on the work available to a faster skip.
-The remaining opportunity is advancing densely encoded coordinates,
-tag runs and metadata across gaps while preserving the accumulators
-and checks that the next emitted row relies on. [Germany measurements](../reference/performance/diff.md#full-element-reads-for-indexed-osc-bygg-2026-11-28-against-40b18036).
-
-Maintainer recommendation (2026-11-30): attribute first. Time skip-only
-cost apart from the returned rows, then write the dense skip kernel if
-material, keeping the emitted row, metadata presence and refusal order.
-The kernel may also serve tags-filter's rejected rows (PERF-006).
 
 ## PERF-042 - Tags-count merges accepted rows through shared shards
 

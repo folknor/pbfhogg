@@ -1278,6 +1278,49 @@ anonymous memory. The first B cell's estimate walk ran warm, which is why
 its wall was lower. Not landed: no wall gain, and the decode pool would
 take on compression.
 
+### Stage 3 to 4 readiness at planet (bygg, 2026-11-30, `9aa0072c`)
+
+```sh
+brokkr bench --iterations 1 embed-locations --dataset planet --index-type external
+```
+
+Do planet's stage 4 workers park on stage 3 bucket publication? The
+gated `s4_readiness_wait_ns` (worker-seconds parked past the first
+Condvar wait, both `wait_ready` calls per way blob) answers it. The
+`_ms`/`_blobs` trio is ungated and counts every way blob, 17,529 on
+planet, whether it parked or not.
+
+| Run | Code | Wall | Stage 3/4 span | `s4_readiness_wait_ns` | Longest timed readiness call, ms-truncated |
+|---|---|---:|---:|---:|---:|
+| `862b4abd` | `5d4e90ef`, writer framing | 290.9 s | 123.3 s | 638.5 s | 913 ms |
+| `3c97283b` | `5d4e90ef`, writer framing | 295.4 s | 118.1 s | 222.4 s | 964 ms |
+| `68c62011` | worker framing | 278.2 s | 128.9 s | 0 | 0 |
+| `67af8102` | worker framing | 279.7 s | 127.5 s | 0 | 0 |
+| `259910e6` | `9aa0072c` + in-thread stage markers | 294.1 s | 130.1 s | 0 | 0 |
+
+The last cell was a single untrimmed cell, so its wall is not
+comparable to the suite above. Its `EXTJOIN_STAGE3_END` marker was at
+272.909 s and `EXTJOIN_STAGE4_END` at 293.827 s, so stage 3 finished
+20.9 s before stage 4 (spans 109.1 s and 130.0 s). That gap includes
+stage 4's tail and final flush, so it is not a lower bound on how far
+stage 3 led at any earlier publication. Every earlier writer-framing
+planet external cell in the surveyed runs parked, from 26.8 to 1,737.9
+worker-seconds (`bce05b91` through `5d4e90ef`), and the
+two writer-framing cells at one commit differed threefold. Their
+whole-blob admission differed too, 71 against 25 of 256 buckets, but
+admission is timing-dependent, so that correlation does not say which
+caused which.
+
+Verdict: under writer-side framing, stage 4 ran ahead of stage 3's
+publications. With the workers compressing their own output, none of
+the three planet cells recorded a Condvar park waiting for publication.
+That does not make the coordinate
+files free. Stage 4 still reads encoded fallback payloads synchronously
+before assembly, and their wall cost is not measured here. A change that
+makes stage 4's workers faster can bring the park back, so read
+`s4_readiness_wait_ns` on planet after one. Germany parks for zero time
+under either framing, so it cannot answer this.
+
 ### Filtered node encoding in sparse mode (bygg, 2026-11-29, `7bc83bbd`)
 
 ```sh

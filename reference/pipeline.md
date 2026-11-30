@@ -634,7 +634,9 @@ sorted + indexed input):
 4. Assembly → pread workers reframe way blobs. For retained slices they
    build the packed coordinates and pin bits directly. For encoded
    payloads they de-interleave the varints. Both routes use the same way
-   reframe, block fitting and ordered writer, including compression.
+   reframe and block fitting, and the workers compress and frame their
+   own output blobs; the ordered consumer writes those framed bytes in
+   order, between the passthrough blobs it copies itself.
 
 Each active way-pass producer appends to its own file, with a 128 KiB
 buffer per node-key bucket. The buffers share one producer-owned

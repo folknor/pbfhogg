@@ -501,9 +501,15 @@ pub(super) fn stage4_assembly(
     // Pre-streaming baseline had no cap (ran 22 threads on a 24-core
     // host); the initial Commit B run capped at .min(4) and measured a
     // +11.5% Europe regression because stage 4 decode throughput fell
-    // off a cliff. The streaming overlap's readiness wait is
-    // effectively zero-cost (s4_readiness_wait_max_ms=0 on Europe), so
-    // stage 4 is still CPU/writer-bound. Keep uncapped.
+    // off a cliff. Keep uncapped. Whether these workers park on stage 3
+    // depends on how fast they drain: with writer-side framing planet
+    // parked hundreds of worker-seconds in readiness, and with the workers
+    // compressing their own output both planet cells parked none (bygg,
+    // 2026-11-30; reference/performance/add-locations-to-ways.md, "Stage 4
+    // worker framing"). A change that speeds these workers up can bring
+    // the park back; read s4_readiness_wait_ns on planet after one. A zero
+    // park does not price the synchronous reads of encoded fallback
+    // payloads these workers still make.
     host.invocation
         .counter("s4_decode_thread_count", decode_threads);
 
@@ -573,15 +579,14 @@ pub(super) fn stage4_assembly(
     // per bucket and aborts the router. A worker panic (task body or local
     // init) aborts the router through the worker's own guard.
     //
-    // The workers hand blocks to the writer, whose framing jobs compress
-    // them on its own pool. Framing on these workers instead was tried
-    // twice. April 2026 (b641095a, reverted) lost 30 s of planet stage 4.
-    // On bygg at 5d4e90ef it wrote identical bytes; Germany wall was level
-    // with 0.2-0.4 GB less peak anon, but planet's stage 3/4 span grew
-    // 4.5-8% (118.1/123.3 s against 127.5/128.9 s) for 1.8 GB (22%) less
-    // peak anon. The writer's pool compresses while workers wait on reads
-    // and stage 3; folded in, compression queues behind those waits. The
-    // memory-for-time trade is open with the maintainer; see
+    // Framing on these workers rather than on the writer's pool is a
+    // memory-for-time trade the maintainer took. April 2026 (b641095a,
+    // reverted) lost 30 s of planet stage 4. On bygg at 5d4e90ef it wrote
+    // identical bytes; Germany wall was level with 0.2-0.4 GB less peak
+    // anon, and planet's stage 3/4 span grew 4.5-8% (118.1/123.3 s against
+    // 127.5/128.9 s) for 1.8 GB (22%) less peak anon, about 2-3% of
+    // command wall. The writer-framing planet cells parked on stage 3
+    // readiness; the worker-framing cells did not. See
     // reference/performance/add-locations-to-ways.md, "Stage 4 worker
     // framing".
     let mut workers = vec![(); decode_threads];

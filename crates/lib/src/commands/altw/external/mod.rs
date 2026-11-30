@@ -1402,9 +1402,17 @@ pub(crate) fn external_join_in(
     // while waiting.
     host.invocation.check()?;
     crate::debug::emit_mallinfo2(&host.invocation, "s34_start_mallinfo");
+    // EXTJOIN_STREAMING spans both stages and ends after both join and the
+    // slot buckets are removed; it is the stop point for the joined
+    // boundary. EXTJOIN_STAGE3 and EXTJOIN_STAGE4 are emitted inside their
+    // own threads and time each stage body, so a planet run can show how far
+    // stage 3 finished ahead of stage 4. Their END markers fire only when
+    // the stage finished its own work, so a failed stage leaves its span
+    // open. Stage 3 also requires the router not aborted, because it can
+    // return Ok after a peer's abort stops its bucket loop; stage 4 does
+    // not, since a peer abort landing after its flush would otherwise
+    // decide the marker by timing.
     host.invocation.marker("EXTJOIN_STREAMING_START");
-    host.invocation.marker("EXTJOIN_STAGE3_START");
-    host.invocation.marker("EXTJOIN_STAGE4_START");
     let s3_faults_before = crate::debug::read_page_faults(&host.invocation);
 
     let router_ref = &router;
@@ -1434,6 +1442,7 @@ pub(crate) fn external_join_in(
         // Without one of the three a stage 4 readiness wait never ends.
         let s3_spawned = scope.spawn(move || -> crate::Result<()> {
             let guard = coord_payloads::AbortOnDrop::new(router_ref, "stage 3");
+            host.invocation.marker("EXTJOIN_STAGE3_START");
             let integrated = IntegratedInputs {
                 way_slot_starts: way_slot_starts_ref,
                 per_way_rcs: per_way_rcs_ref,
@@ -1454,6 +1463,9 @@ pub(crate) fn external_join_in(
             }
             router_ref.mark_producer_done();
             guard.disarm();
+            if result.is_ok() && !router_ref.is_aborted() {
+                host.invocation.marker("EXTJOIN_STAGE3_END");
+            }
             result
         });
         let s3_handle = match s3_spawned {
@@ -1470,6 +1482,7 @@ pub(crate) fn external_join_in(
         // error.
         let s4_spawned = scope.spawn(move || -> crate::Result<Stats> {
             let guard = coord_payloads::AbortOnDrop::new(router_ref, "stage 4");
+            host.invocation.marker("EXTJOIN_STAGE4_START");
             let result = stage4_assembly(
                 input,
                 output,
@@ -1496,6 +1509,9 @@ pub(crate) fn external_join_in(
                 router_ref.abort(error.clone());
             }
             guard.disarm();
+            if result.is_ok() {
+                host.invocation.marker("EXTJOIN_STAGE4_END");
+            }
             result
         });
 
@@ -1544,8 +1560,6 @@ pub(crate) fn external_join_in(
         s3_faults_before,
         s3_faults_after,
     );
-    host.invocation.marker("EXTJOIN_STAGE4_END");
-    host.invocation.marker("EXTJOIN_STAGE3_END");
     host.invocation.marker("EXTJOIN_STREAMING_END");
 
     // Emit router statistics for the streaming stage 3 path.

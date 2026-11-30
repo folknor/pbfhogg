@@ -509,6 +509,18 @@ External mode exists to fit planet on a 30 GB-class host, and trading
 resident memory for scratch bytes works against that. The remaining
 coordinate files are off the critical path: router readiness park was zero.
 
+The recommendation's "off the critical path" rested on a zero park from
+Germany. A park measures waiting on bucket publication, not whether the
+coordinate files cost wall time. Planet
+now shows the same zero park for the landed code. With stage 4 workers
+framing their own output, three planet cells parked for zero
+worker-seconds: the two stage 4 worker-framing B cells and `259910e6`,
+which is `9aa0072c` plus in-thread stage markers. Under the earlier
+writer-side framing, planet parked 222-638 worker-seconds. A faster
+stage 4 can bring the park back. The wall cost of stage 4's synchronous
+reads of encoded fallback payloads is still open. See
+[readiness at planet](../reference/performance/add-locations-to-ways.md#stage-3-to-4-readiness-at-planet-bygg-2026-11-30-9aa0072c).
+
 The Germany trial against `68ebf4d8` on bygg wrote about 3.371 GB requests, 7.007 GB replies and 1.976 GB coordinate payloads. Commit `e07f1b30` then removed 1.647 GB of reply traffic in each direction. The precheck still charges the full fallback after requests are on disk.
 
 ## PERF-033 - Independently admitted external ALTW node encoding
@@ -531,26 +543,6 @@ precedence and decoded claim checks. Price scratch contention from earlier
 output against the measured prefix. [Measurements](../reference/performance/add-locations-to-ways.md#external-node-output-budget-bygg-2026-11-29-6c6bfacc).
 
 Commits `9550e5f1`, `5bd0c9e4` and `02734efa` changed overlap and join scratch load. Reprice independently admitted node output on that layout.
-
-## PERF-089 - External ALTW stage 4 parks on stage 3 readiness at planet
-
-Reported by: the spar accounting of the external ALTW request-extent
-census, from a scout lateral (2026-11-30); counters re-read by the filer.
-
-The maintainer recommendation on the stage 3 to 4 scratch entry declines
-further in-memory assembly partly because "the remaining coordinate files
-are off the critical path: router readiness park was zero". That reading
-rests on Germany cells. At planet the park is not zero: bench run
-`862b4abd` (bygg, `5d4e90ef`, 290.9 s wall) recorded
-`s4_readiness_wait_ns` of 638.5 worker-seconds over 17,529 blobs, with a
-913 ms worst single wait, and its `WAIT_S4_ROUTER` spans total 26.1 s;
-run `3c97283b` shows 9.25 s of router waits. On planet, stage 4 does wait
-for stage 3 to publish buckets, so the coordinate stream between them is
-on the critical path there. Attribute that wait on a planet stage-span
-reading (is stage 3 bound by its scratch writes, its slot reads, or its
-own CPU?) before the in-memory assembly question is decided on the
-Germany figure, and keep the memory constraint that external mode must
-fit planet on a 30 GB-class host.
 
 ## PERF-041 - Indexed OSC output replays dense rows across gaps between emissions
 

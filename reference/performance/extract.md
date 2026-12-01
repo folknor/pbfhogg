@@ -21,6 +21,43 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Unsorted extract on the sorted route's phases (bygg, 2026-12-01, variant uncommitted against `258c9dae`)
+
+```sh
+python3 scripts/evict_page_cache.py <input>   # before each cell
+brokkr bench --iterations 1 --commit HEAD region-extract --dataset germany --snapshot unsorted --strategy S
+brokkr bench --iterations 1 region-extract --dataset germany --snapshot unsorted --strategy S
+```
+
+A is `258c9dae`: on a header without `Sort.Type_then_ID`, pass 1 of every
+strategy swept the whole file once per kind on the calling thread (0.9
+cores, 14.4 GB read for a 4.93 GB file on `f7da4cb4`). B sends unsorted
+input through the route sorted input already took: one header walk routes
+blobs to per-kind schedules by claim, the node, way and relation phases run
+on the worker pool in that order, and the later passes read only the blobs
+the observed extents and node claims allow. Unsorted simple classifies the
+same way and writes in file order through the pread write pool. Germany
+`unsorted` snapshot (indexed, kind-ordered apart from three overlap swaps),
+dataset bbox, input evicted before each cell.
+
+| Order | Strategy | Arm | Run | Wall |
+|---|---|---|---|---:|
+| 1 | smart | A | `e3a40f0f` | 37.4 s |
+| 2 | smart | B | `fcf1a931` | 4.03 s |
+| 3 | smart | B | `9ef18211` | 4.1 s |
+| 4 | smart | A | `47ff74eb` | 37.4 s |
+| 5 | simple | A | `b637c416` | 37.2 s |
+| 6 | simple | B | `b71967d2` | 4.5 s |
+| 7 | complete-ways | B | `02b79a8d` | 3.8 s |
+| 8 | complete-ways | A | `2b11ec78` | 37.3 s |
+
+About 9x in every pair. Each pair's output summary and byte count are
+identical (smart 188,239,125 bytes, simple 185,528,408). B's smart split on
+`fcf1a931`: schedule walk 1,443 ms, node classify 889 ms, way classify
+714 ms, relation classify 45 ms, pass 2 73 ms, pass 3 839 ms, level with
+the sorted Germany file's 3.9-4.0 s (`e0261f9e`, `133ce870`). Unsorted
+multi-extract still runs one such extract per region.
+
 ### Unsorted smart pass 2 on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `7635933d`)
 
 ```sh
@@ -46,7 +83,9 @@ Pass 2 is 15% shorter in both pairs (about 300 ms). The walk is still the
 pass's critical path: it runs cold (1.42 s in A) although pass 1 read the
 whole file, and under B it stretches to 1.64 s while the workers finish
 16 ms after it. The wall differences are pass 1's variance (33.9-35.6 s),
-which the change does not touch. Landed as a small real gain.
+which the change does not touch. Landed as a small real gain; superseded
+by the section above, where unsorted pass 2 reads the pass 1 schedule cut
+by extent.
 
 ### Complete-ways write-pass work and group-table reuse (bygg, 2026-11-30, against `f48ba9a6`)
 
@@ -673,13 +712,11 @@ is untouched.
 
 Per-span numbers are the `be7dd1e2` and `1b6ffa5d` pair.
 
-Complete-ways and smart pass 1 (`collect_pass1_generic`) uses three-phase
-parallel pread classification (nodes → ways → relations) via a reusable
-`parallel_classify_phase` helper. Smart pass 2 (way dependency resolution)
-also uses `parallel_classify_phase`, replacing the old sequential BlobReader
-scan. Workers pread + decompress + classify in parallel, sending compact
-results back to the consumer. Write passes use pread-from-workers with full
-PrimitiveBlock lifecycle per worker.
+At the time of these cells, complete-ways and smart pass 1
+(`collect_pass1_generic`) ran three-phase parallel pread classification
+(nodes, then ways, then relations) on sorted input only; unsorted input kept
+three sequential `BlobReader` sweeps until the change recorded in "Unsorted
+extract on the sorted route's phases" above.
 
 ### Coordinates converted exactly on every route (bygg, 2026-11-19, variant uncommitted against `364e45e6`)
 

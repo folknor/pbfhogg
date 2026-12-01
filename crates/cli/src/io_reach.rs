@@ -97,7 +97,7 @@ pub(super) const REACH: &[Reach] = &[
     Reach {
         path: &["extract"],
         direct: RW,
-        reads: "Front reads direct; pread passes buffered; fallback streams direct",
+        reads: "Front reads direct; pread passes buffered",
         writes: "Single output direct; config single-pass outputs buffered",
         uring: "-",
     },

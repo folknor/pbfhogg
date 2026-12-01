@@ -649,25 +649,25 @@ applied as a starting point. Decide whether pass-1 worker framing is worth
 a planet peak and stage-span pair on the streamed pool; either way drop or
 replace the stash.
 
-## PERF-098 - Unsorted smart extract pass 1 decodes on one thread
+## PERF-099 - Unsorted multi-extract runs one full extract per region
 
-Reported by: the PERF-004 residue pass (2026-12-01), from its Germany
-cells.
+Reported by: the unsorted extract pass 1 item (2026-12-01), from reading
+the code after it landed.
 
-On a header without `Sort.Type_then_ID`, smart's pass 1 (`extract/smart.rs`,
-the `!is_sorted` branch) runs three sequential `BlobReader` sweeps, one per
-kind, each decompressing and classifying on the calling thread. On the
-Germany `unsorted` snapshot (indexed) with the dataset bbox, pass 1 took
-33.9-35.6 s of a 37.5-39.4 s wall on bygg against `7635933d`, where passes
-2 and 3 together take about 3.5 s
-([cells](../reference/performance/extract.md#unsorted-smart-pass-2-on-the-header-walks-stream-bygg-2026-12-01-variant-uncommitted-against-7635933d)).
-The sweeps must stay kind-ordered (ways need the complete node set,
-relations the complete way set), but within a sweep each blob's work is
-independent apart from set inserts. The sorted branch already runs the same
-three phases on the parallel pools. The cost and the merge shape for the
-relation sweep's parent edges and member extras are unmeasured; price a
-per-kind parallel phase on indexed unsorted input (blobs routed by claim)
-and on unindexed input (every blob decoded per sweep) before building.
+On a header without `Sort.Type_then_ID`, `extract_multi_to`
+(`extract/mod.rs`) declines its single pass (`probe_sorted_header`) and
+runs one extract per region, so N regions read and classify the file N
+times. Single-region complete-ways and smart now take the same route on
+sorted and unsorted input (one header walk, kind-ordered phases on the
+pool; Germany unsorted 37 s to 4 s), which removes the reason the
+dependency engine (`multi_dep.rs`) declined unsorted input for the
+classification itself. What remains to check before admitting unsorted
+input there: the `Membership` page merge (`membership.rs` says only a page
+two blobs share is merged on honestly sorted input, so unsorted input may
+merge far more pages; price it), and simple's fused multi pass, whose
+planner relies on disjoint ID ranges in file order and would need its
+classify-then-write form on unsorted input. Unmeasured: no unsorted
+multi-extract cell exists on any dataset.
 
 # pbfhogg-verify (2026-11-21 hunt)
 

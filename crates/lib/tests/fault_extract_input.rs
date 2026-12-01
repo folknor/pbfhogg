@@ -18,15 +18,12 @@
 //!   descriptor (these fixtures carry indexdata ID ranges the fused planner
 //!   admits; a kind it refuses takes a classify and a write descriptor
 //!   instead).
-//! - simple, unsorted: the probe, one reader per kind's classify sweep, the
-//!   write pass's reader.
-//! - complete and smart: the indexdata front read, pass 1's sortedness
-//!   probe, then sorted: pass 1's schedule walk (its descriptor shared by
-//!   the three classify phases), smart's pass 2 descriptor (a schedule walk
-//!   of its own when pass 1 found no way blob), the header read and the
-//!   write pass; unsorted: one reader per kind, smart's pass 2 schedule
-//!   walk, the header read, the write pass's schedule walk and the write
-//!   pass.
+//! - simple, unsorted: the probe, the schedule walk, the classify phases'
+//!   shared descriptor, the header read and the write pass.
+//! - complete and smart, sorted or not: the indexdata front read, pass 1's
+//!   header read, pass 1's schedule walk (its descriptor shared by the
+//!   three classify phases), smart's pass 2 descriptor, the header read and
+//!   the write pass.
 //! - multi-extract, simple (cleaned or not) on a sorted input: the probe
 //!   and the schedule walk, whose descriptor serves every phase.
 //!   Complete and smart on a sorted input: the indexdata front read, the
@@ -71,10 +68,9 @@ impl Strategy {
         match (self, sorted) {
             (Self::Simple, true) => 6,
             (Self::Simple, false) => 5,
-            (Self::Complete, true) => 5,
-            (Self::Complete, false) => 8,
-            (Self::Smart, true) => 6,
-            (Self::Smart, false) => 9,
+            // Complete and smart take one route whatever the sort flag.
+            (Self::Complete, _) => 5,
+            (Self::Smart, _) => 6,
         }
     }
 }
@@ -115,23 +111,20 @@ impl Route {
     /// The transport of each open on every route run direct
     /// (`pinned_cell::check`), following the extract row of
     /// `io_reach.rs`: the front reads (the indexdata front read, the
-    /// probes, the header read) and the unsorted fallback's streaming
-    /// readers direct; the schedule walks and the classify and write-pass
-    /// preads buffered. A declined multi-extract probe is followed by each
-    /// region's single extract without its front read.
+    /// probes, the header read) direct; the schedule walks and the classify
+    /// and write-pass preads buffered. A declined multi-extract probe is
+    /// followed by each region's single extract without its front read.
     fn transports(self) -> &'static str {
         match (self.multi, self.strategy, self.sorted) {
             (false, Strategy::Simple, true) => "DBDBBB",
-            (false, Strategy::Complete, true) => "DDBDB",
-            (false, Strategy::Simple, false) => "DDDDD",
-            (false, Strategy::Complete, false) => "DDDDDDBB",
-            (false, Strategy::Smart, true) => "DDBBDB",
+            (false, Strategy::Simple, false) => "DBBDB",
+            (false, Strategy::Complete, _) => "DDBDB",
+            (false, Strategy::Smart, _) => "DDBBDB",
             (true, Strategy::Simple, true) => "DB",
-            (true, Strategy::Simple, false) => "DDDDDDDDDDD",
-            (false, Strategy::Smart, false) => "DDDDDBDBB",
+            (true, Strategy::Simple, false) => "DDBBDBDBBDB",
             (true, Strategy::Complete | Strategy::Smart, true) => "DDBB",
-            (true, Strategy::Complete, false) => "DDDDDDDBBDDDDDBB",
-            (true, Strategy::Smart, false) => "DDDDDDBDBBDDDDBDBB",
+            (true, Strategy::Complete, false) => "DDDBDBDBDB",
+            (true, Strategy::Smart, false) => "DDDBBDBDBBDB",
         }
     }
 
@@ -364,8 +357,8 @@ fn smart_reads_only_the_pinned_input() {
     for sorted in [true, false] {
         check_route(Route::single(Strategy::Smart, sorted));
     }
-    // No way blob: pass 1 hands smart's pass 2 no way schedule, so pass 2
-    // walks the input itself instead of opening a plain descriptor.
+    // No way blob: pass 1 hands smart's pass 2 an empty way schedule, and
+    // pass 2 still opens its descriptor, so the count is the usual one.
     check_route(Route {
         ways: false,
         ..Route::single(Strategy::Smart, true)

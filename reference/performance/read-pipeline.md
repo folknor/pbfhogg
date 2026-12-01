@@ -679,9 +679,9 @@ way path; geocode pass 1.5; apply-changes' refresh-scan buffer) now takes
 the decode pool's per-buffer limit once per blob through
 `release_decode_outlier`, counted in
 `pipeline_decompress_pool_oversize_drops`. The sequential take loops
-(altw external stage 4's non-way blobs, the unsorted extract sweeps) keep
-handing their buffer to the block unpooled and now reuse their parse
-scratch.
+(altw external stage 4's non-way blobs, and the unsorted extract sweeps
+until they moved onto the worker pools) keep handing their buffer to the
+block unpooled and now reuse their parse scratch.
 
 On planet the limit never fires: zero oversize drops in both variant cells
 below, as for the pooled paths. Variant cells are unstored `--force` cells

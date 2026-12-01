@@ -2,7 +2,7 @@
 
 use crate::block_builder::{BlockBuilder, MemberData};
 use crate::cat::CleanAttrs;
-use crate::read::block::{BlockBuffer, ClassificationRelation, SelectionBlock};
+use crate::read::block::{ClassificationRelation, SelectionBlock};
 use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;
 use crate::{Element, MemberId};
@@ -15,9 +15,8 @@ use crate::idset::IdSet;
 
 use super::common::{
     BboxInt, BlobDesc, Extent, MayHold, Passthrough, WriteSlot, WriteSpan, add_dense_node,
-    add_plain_node, any_may_hold, pread_write_pass, pread_write_pass_with_schedule,
-    relation_has_matched_member, select_by_extent, select_write_schedule, spatial_blob_filter,
-    visit_node_coordinates, widen,
+    add_plain_node, any_may_hold, pread_write_pass_with_schedule, relation_has_matched_member,
+    select_by_extent, select_write_schedule, spatial_blob_filter, widen,
 };
 use super::node_frames::{self, RetainedFrames};
 use super::{ExtractStats, Region};
@@ -38,9 +37,8 @@ pub(super) struct Pass1Result {
     /// planet for a Europe-sized box) alive from the way classify to the end.
     pub(super) outside_way_node_ids: IdSet,
     pub(super) matched_relation_ids: IdSet,
-    /// The schedules pass 1's header walk built, `None` on the unsorted
-    /// fallback (whose later passes build their own, unpruned).
-    pub(super) schedules: Option<Pass1Schedules>,
+    /// The schedules pass 1's header walk built.
+    pub(super) schedules: Pass1Schedules,
 }
 
 /// Schedules from pass 1's one header walk, reused by the later passes so
@@ -183,28 +181,17 @@ pub(super) fn completion_members<'a>(
     }))
 }
 
-/// Which element kind the unsorted fallback's current file sweep resolves.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UnsortedPhase {
-    Nodes,
-    Ways,
-    Relations,
-}
-
-impl UnsortedPhase {
-    fn kind(self) -> crate::ElementKind {
-        match self {
-            Self::Nodes => crate::ElementKind::Node,
-            Self::Ways => crate::ElementKind::Way,
-            Self::Relations => crate::ElementKind::Relation,
-        }
-    }
-}
-
 /// Collect pass 1 ID sets with strategy-specific relation handling.
 ///
-/// On a sorted file, three parallel classify phases; on an unsorted one,
-/// three sequential `BlobReader` sweeps. Collects:
+/// One header walk routes every blob to its claimed kind's schedule (an
+/// unindexed blob to all three), then three parallel classify phases run in
+/// kind order: matching a way needs `bbox_node_ids` complete, and matching a
+/// relation needs `matched_way_ids` complete, which the phase order supplies
+/// whatever order the file stores its blobs in. So the same route serves
+/// sorted and unsorted input; nothing below reads the header's sort flag.
+/// It replaced three sequential whole-file `BlobReader` sweeps on unsorted
+/// input that decoded on the calling thread (Germany, 34 s of a 37.5 s
+/// smart extract; reference/performance/extract.md). Collects:
 /// - `bbox_node_ids`: nodes within the bounding box
 /// - `matched_way_ids`: ways referencing at least one bbox node
 /// - `outside_way_node_ids`: node refs of matched ways outside the region
@@ -235,126 +222,17 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
     // conservative one, for blob selection only.
     let exact_bbox = BboxInt::inside_bbox(region.bbox());
 
-    // Read only for the header's sort flag, which picks the branch below.
+    // The leading header is decoded and parsed before the walk, so a
+    // malformed one is refused ahead of any classify work; the walk below
+    // only frames it. Its sort flag picks nothing: see the doc above.
     let mut blob_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-    blob_reader.set_parse_indexdata(true);
-    let header_blob = blob_reader.leading_header()?;
-    let is_sorted = header_blob.to_headerblock()?.is_sorted();
-    let filter = spatial_blob_filter(&BboxInt::from_bbox(region.bbox()));
-    let mut decompress_buf: Vec<u8> = Vec::new();
-
-    if !is_sorted {
-        drop(blob_reader);
-        let (mut st_scratch, mut gr_scratch) = (Vec::new(), Vec::new());
-        let (mut extras_ways, mut extras_nodes) = (Vec::new(), Vec::new());
-        let mut columns =
-            matches!(region, Region::Polygon(_)).then(crate::read::columnar::DenseNodeColumns::new);
-        // One sweep per element kind, for the same reason the simple
-        // strategy's unsorted fallback does it: matching a way needs
-        // `bbox_node_ids` already complete, and matching a relation needs
-        // `matched_way_ids` already complete. A single file-order sweep only
-        // supplies that ordering on a sorted file, and this branch is the one
-        // taken when the file is not sorted - so any way stored before its
-        // nodes, or relation stored before its members, was silently dropped
-        // from the extract.
-        for phase in [
-            UnsortedPhase::Nodes,
-            UnsortedPhase::Ways,
-            UnsortedPhase::Relations,
-        ] {
-            let mut blob_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-            blob_reader.set_parse_indexdata(true);
-            blob_reader.leading_header()?;
-            let source = blob_reader.source().cloned();
-            for blob_result in &mut blob_reader {
-                let blob = blob_result?;
-                if !matches!(blob.get_type(), crate::blob::BlobType::OsmData) {
-                    continue;
-                }
-                // A blob claiming another kind holds nothing this sweep
-                // reads (its own sweep decodes it and refuses a false
-                // claim), as in the simple strategy's unsorted fallback.
-                if let Some(idx) = blob.index()
-                    && (idx.kind != phase.kind() || !filter.wants_index(&idx))
-                {
-                    continue;
-                }
-                let mut project = || -> Result<_> {
-                    blob.decompress_into(&mut decompress_buf)?;
-                    BlockBuffer::new(
-                        std::mem::take(&mut decompress_buf),
-                        None,
-                        &mut st_scratch,
-                        &mut gr_scratch,
-                        blob.index().map(|idx| idx.kind),
-                    )
-                    .for_selection()
-                };
-                let buffer = project().map_err(|err| blob.locate_error(source.as_ref(), err))?;
-                crate::retention::release_scratch(&mut st_scratch);
-                crate::retention::release_scratch(&mut gr_scratch);
-                let block = buffer
-                    .classify()
-                    .map_err(|err| blob.locate_error(source.as_ref(), err))?;
-                if phase == UnsortedPhase::Relations {
-                    let known = Pass1Known {
-                        bbox_node_ids: &bbox_node_ids,
-                        outside_way_node_ids: &outside_way_node_ids,
-                        matched_way_ids: &matched_way_ids,
-                    };
-                    for r in block.relations() {
-                        push_parent_edges(&r, &mut parent_edges);
-                        if relation_has_matched_member(
-                            r.members(),
-                            &bbox_node_ids,
-                            &matched_way_ids,
-                        ) {
-                            matched_relation_ids.insert(r.id());
-                            if H::COLLECT_MEMBER_IDS {
-                                known
-                                    .push_new_members(&r, &mut extras_ways, &mut extras_nodes)
-                                    .map_err(|err| blob.locate_error(source.as_ref(), err))?;
-                                handler.merge_extras(&mut extras_ways, &mut extras_nodes);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if phase == UnsortedPhase::Ways {
-                    for way in block.ways() {
-                        if way.refs().any(|id| bbox_node_ids.get(id)) {
-                            matched_way_ids.insert(way.id());
-                            for id in way.refs().filter(|&id| !bbox_node_ids.get(id)) {
-                                outside_way_node_ids.insert(id);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                visit_node_coordinates(&block, columns.as_mut(), |id, lat, lon| {
-                    if region.contains_decimicro(&exact_bbox, lat, lon) {
-                        bbox_node_ids.insert(id);
-                    }
-                })
-                .map_err(|err| blob.locate_error(source.as_ref(), err))?;
-            }
-        }
-        add_parent_relations(&mut matched_relation_ids, parent_edges, host);
-        return Ok(Pass1Result {
-            bbox_node_ids,
-            matched_way_ids,
-            outside_way_node_ids,
-            matched_relation_ids,
-            schedules: None,
-        });
-    }
-
-    // Sorted path: parallel three-phase classification via pread-from-workers.
-    // Phase 1: nodes (bbox check) → bbox_node_ids
-    // Phase 2: ways (ref check against bbox_node_ids) → matched_way_ids + outside_way_node_ids
-    // Phase 3: relations (member check) → matched_relation_ids + handler extras
+    blob_reader.leading_header()?.to_headerblock()?;
     drop(blob_reader);
-    drop(decompress_buf);
+    let filter = spatial_blob_filter(&BboxInt::from_bbox(region.bbox()));
+
+    // Phase 1: nodes (bbox check) -> bbox_node_ids
+    // Phase 2: ways (ref check against bbox_node_ids) -> matched_way_ids + outside_way_node_ids
+    // Phase 3: relations (member check) -> matched_relation_ids + handler extras
 
     // Build per-type schedules from header-only scan via pread-only HeaderWalker.
     host.invocation.marker("SMART_PASS1_SCHEDULE_SCAN_START");
@@ -586,13 +464,13 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         matched_way_ids,
         outside_way_node_ids,
         matched_relation_ids,
-        schedules: Some(Pass1Schedules {
+        schedules: Pass1Schedules {
             way_schedule,
             way_extents,
             write_schedule,
             write_spans,
             retained_nodes,
-        }),
+        },
     })
 }
 
@@ -670,7 +548,7 @@ pub(super) fn extract_smart(
         clean,
         compression,
     });
-    let mut result = collect_pass1_generic(
+    let result = collect_pass1_generic(
         input,
         region,
         direct_io,
@@ -687,13 +565,9 @@ pub(super) fn extract_smart(
     // --- Pass 2: Resolve extra way node deps (parallel pread) ---
     host.invocation.marker("SMART_PASS2_START");
     // For each way in extra_way_ids (none of them matched), collect the node
-    // refs pass 1 does not include into extra_node_ids. On sorted input the
-    // pass reads only the way blobs whose observed extent may hold an extra
-    // way (none when there are none); the unsorted fallback builds a full
-    // way schedule, reading way blobs as the header walk discovers them.
-    // Every input is complete after pass 1 and the merge is a set union, so
-    // nothing waits for the walk; a walk refusal still outranks the pass,
-    // and nothing it inserts is used before both succeed.
+    // refs pass 1 does not include into extra_node_ids. The pass reads only
+    // the way blobs whose observed extent may hold an extra way (none when
+    // there are none).
     {
         let extra_way_ids_ref = &handler.extra_way_ids;
         let bbox_node_ids_ref = &result.bbox_node_ids;
@@ -728,36 +602,24 @@ pub(super) fn extract_smart(
                 extra_node_ids.insert(id);
             }
         };
-        if let Some(schedules) = &result.schedules {
-            host.invocation.marker("SMART_PASS2_SCHEDULE_START");
-            let way_schedule = select_by_extent(
-                &schedules.way_schedule,
-                &schedules.way_extents,
-                &[&handler.extra_way_ids],
-            )?;
-            let shared_file = crate::read::input::InputFile::open(input)?;
-            host.invocation.marker("SMART_PASS2_SCHEDULE_END");
-            host.invocation.marker("SMART_PASS2_CLASSIFY_START");
-            crate::scan::classify::parallel_project_phase(
-                &shared_file,
-                &way_schedule,
-                None,
-                Vec::<i64>::new,
-                |_, buffer, scratch| project(buffer, scratch),
-                |_seq, refs| merge(refs),
-                host,
-            )?;
-        } else {
-            host.invocation.marker("SMART_PASS2_CLASSIFY_START");
-            crate::scan::classify::stream_project_phase_unordered(
-                input.into(),
-                crate::scan::classify::StreamFilter::kind(Some(crate::ElementKind::Way)),
-                Vec::<i64>::new,
-                project,
-                merge,
-                host,
-            )?;
-        }
+        host.invocation.marker("SMART_PASS2_SCHEDULE_START");
+        let way_schedule = select_by_extent(
+            &result.schedules.way_schedule,
+            &result.schedules.way_extents,
+            &[&handler.extra_way_ids],
+        )?;
+        let shared_file = crate::read::input::InputFile::open(input)?;
+        host.invocation.marker("SMART_PASS2_SCHEDULE_END");
+        host.invocation.marker("SMART_PASS2_CLASSIFY_START");
+        crate::scan::classify::parallel_project_phase(
+            &shared_file,
+            &way_schedule,
+            None,
+            Vec::<i64>::new,
+            |_, buffer, scratch| project(buffer, scratch),
+            |_seq, refs| merge(refs),
+            host,
+        )?;
         host.invocation.marker("SMART_PASS2_CLASSIFY_END");
         host.invocation.counter("smart_pass2_way_blobs", way_blobs);
     }
@@ -784,20 +646,17 @@ pub(super) fn extract_smart(
         host,
     )?;
 
-    let pass1_blob_schedule = match result.schedules.take() {
-        Some(schedules) => Some(write_schedule_for(
-            schedules,
-            &[
-                &result.bbox_node_ids,
-                &result.outside_way_node_ids,
-                &extra_node_ids,
-            ],
-            &[&result.matched_way_ids, &handler.extra_way_ids],
-            &[&result.matched_relation_ids],
-            host,
-        )?),
-        None => None,
-    };
+    let (pass1_blob_schedule, retained_nodes) = write_schedule_for(
+        result.schedules,
+        &[
+            &result.bbox_node_ids,
+            &result.outside_way_node_ids,
+            &extra_node_ids,
+        ],
+        &[&result.matched_way_ids, &handler.extra_way_ids],
+        &[&result.matched_relation_ids],
+        host,
+    )?;
 
     let ids = ExtractPass3IdSets {
         bbox_node_ids: &result.bbox_node_ids,
@@ -810,31 +669,17 @@ pub(super) fn extract_smart(
 
     host.invocation.marker("SMART_PASS3_SETUP_END");
     host.invocation.marker("SMART_PASS3_WRITE_START");
-    // The pass 1 schedule, cut by span, on sorted input; the unsorted
-    // fallback builds a full one.
-    if let Some((pass1_blob_schedule, retained_nodes)) = pass1_blob_schedule {
-        pread_write_pass_with_schedule(
-            input,
-            &pass1_blob_schedule,
-            retained_nodes,
-            &mut writer,
-            &mut stats,
-            |block, bb, output_blocks| {
-                extract_block_pass3(block, &ids, clean, coords, bb, output_blocks)
-            },
-            host,
-        )?;
-    } else {
-        pread_write_pass(
-            input,
-            &mut writer,
-            &mut stats,
-            |block, bb, output_blocks| {
-                extract_block_pass3(block, &ids, clean, coords, bb, output_blocks)
-            },
-            host,
-        )?;
-    }
+    pread_write_pass_with_schedule(
+        input,
+        &pass1_blob_schedule,
+        retained_nodes,
+        &mut writer,
+        &mut stats,
+        |block, bb, output_blocks| {
+            extract_block_pass3(block, &ids, clean, coords, bb, output_blocks)
+        },
+        host,
+    )?;
     host.invocation.marker("SMART_PASS3_WRITE_END");
 
     host.invocation.marker("SMART_PASS3_END");

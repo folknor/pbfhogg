@@ -702,6 +702,22 @@
 
 ### Changed
 
+- **`extract` on input not sorted by type runs about 9x faster.** Every
+  strategy used to read the whole file three times on one thread to
+  classify an unsorted input; it now takes the route sorted input takes,
+  one header walk and the node, way and relation phases on all workers,
+  with the same output. On bygg the Germany unsorted snapshot extracts in
+  about 4 s instead of 37 s with every strategy, level with the sorted
+  file. Complete-ways and `--smart` on unsorted input now believe each
+  node blob's claimed ID range when cutting the write pass, as they
+  already did on sorted input, so a range that understates drops selected
+  nodes; a corrupt blob the cut skips is no longer read. `--direct-io`
+  no longer reaches the unsorted classify and write passes, which now
+  read through the buffered pread pool like the sorted ones. A malformed
+  frame or partial index anywhere in an unsorted file now outranks a
+  damaged blob, as on sorted input. Unsorted
+  `--config` still runs one such extract per region.
+
 - **`check --ids` reads blobs while it is still reading the file's blob
   headers, and names the first damaged blob in file order.** Without
   `--full` the ID check used to walk every header, then read one kind at a

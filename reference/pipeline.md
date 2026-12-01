@@ -477,18 +477,21 @@ Geographic extraction with three strategies:
 - Default (complete-ways) - two passes: pass 1 collects way-referenced node IDs and matched relations, then closes the relation set over parent relations (every relation's relation-type members are recorded as member-to-parent edges during the relation classify phase, sorted, and walked from the matched set); pass 2 emits all
 - `--smart` - three passes: also completes multipolygon/boundary relation members
 
-On sorted input the passes after classification read only the blobs that may
+Complete-ways and smart take one route whatever the header's sort flag:
+pass 1 walks the headers once, routing each blob to its claimed kind's
+schedule (an unindexed blob to all three), and runs the node, way and
+relation classify phases on the worker pool in that order. The phase order,
+not file order, supplies the kind order matching needs, so a file whose
+blobs are not kind-ordered classifies the same way. The passes after
+classification read only the blobs that may
 hold an ID they need (`extract/common.rs` `WriteSpan`): the way and relation
 classify phases record each blob's observed ID extent, every occurrence
 included, so smart's extra-way pass reads only way blobs whose extent may hold
 an extra way, and the write pass only way and relation blobs whose extent may
 hold a selected one and node blobs whose claimed ID range may hold a selected
-node (every unindexed blob under `--force`). On unsorted input smart's
-extra-way pass has no extents to cut by and reads every way blob as a new
-header walk discovers it (`stream_project_phase_unordered`, pruning by kind
-in the walk); its dependency IDs are complete after pass 1 and it merges
-by set union, so the walk's refusal still outranks it and nothing waits for
-the walk's end. At a small region the node write
+node (every unindexed blob under `--force`). Unsorted simple classifies the
+same way over one header walk, then writes every admitted blob in file order
+through the pread write pool. At a small region the node write
 still reads most node blobs: OSM IDs are chronological, so a city's nodes
 reach nearly every node blob.
 

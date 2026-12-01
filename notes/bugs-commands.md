@@ -171,3 +171,21 @@ whether current `repack` still writes relations out of canonical order is
 unknown. Next: rerun `check --ids` on the 8k snapshot (or on a fresh repack
 at a small blob cap); if clean, record that and drop the side finding's
 "open" wording; if not, find where repack orders relation blobs.
+
+## CMD-093 - complete-ways and smart leave out the refs of an unmatched duplicate way
+
+Reported by: the codex spar of the unsorted extract pass 1 item
+(2026-12-01); static reading, not reproduced.
+
+When one way ID occurs twice (a history-shaped or repeated file) and only
+one occurrence references an in-region node, pass 1 selects the ID and the
+write pass emits every occurrence of it. The way classify collects refs
+into `outside_way_node_ids` only from the occurrence that matched, and a
+smart relation naming the way does not make it an extra way, since the ID
+is already matched. So a node referenced only by the unmatched occurrence
+can be missing from the output, leaving that emitted way incomplete.
+Independent of file order and of indexdata. If every emitted way
+occurrence must be complete, the way classify (or a pass after it) must
+collect refs from every occurrence of every finally selected way ID; check
+osmium's behaviour on repeated IDs first, since its extract assumes a
+sorted file with one version per ID.

@@ -6,9 +6,7 @@ use crate::write::WriteOptions;
 
 use super::super::{HeaderOverrides, Result, writer_from_header};
 
-use super::common::{
-    ExtractPass2IdSets, extract_block_pass2, pread_write_pass, pread_write_pass_with_schedule,
-};
+use super::common::{ExtractPass2IdSets, extract_block_pass2, pread_write_pass_with_schedule};
 use super::node_frames;
 use super::smart::{CompleteRelationHandler, collect_pass1_generic, write_schedule_for};
 use super::{ExtractStats, Region};
@@ -50,7 +48,7 @@ pub(super) fn extract_complete_ways(
         clean,
         compression,
     });
-    let mut result = collect_pass1_generic(
+    let result = collect_pass1_generic(
         input,
         region,
         direct_io,
@@ -80,16 +78,13 @@ pub(super) fn extract_complete_ways(
         host,
     )?;
 
-    let pass1_blob_schedule = match result.schedules.take() {
-        Some(schedules) => Some(write_schedule_for(
-            schedules,
-            &[&result.bbox_node_ids, &result.outside_way_node_ids],
-            &[&result.matched_way_ids],
-            &[&result.matched_relation_ids],
-            host,
-        )?),
-        None => None,
-    };
+    let (pass1_blob_schedule, retained_nodes) = write_schedule_for(
+        result.schedules,
+        &[&result.bbox_node_ids, &result.outside_way_node_ids],
+        &[&result.matched_way_ids],
+        &[&result.matched_relation_ids],
+        host,
+    )?;
 
     let ids = ExtractPass2IdSets {
         bbox_node_ids: &result.bbox_node_ids,
@@ -100,31 +95,17 @@ pub(super) fn extract_complete_ways(
 
     host.invocation.marker("COMPLETE_PASS2_SETUP_END");
     host.invocation.marker("COMPLETE_PASS2_WRITE_START");
-    // The pass 1 schedule, cut by span, on sorted input; the unsorted
-    // fallback builds a full one.
-    if let Some((pass1_blob_schedule, retained_nodes)) = pass1_blob_schedule {
-        pread_write_pass_with_schedule(
-            input,
-            &pass1_blob_schedule,
-            retained_nodes,
-            &mut writer,
-            &mut stats,
-            |block, bb, output_blocks| {
-                extract_block_pass2(block, &ids, clean, coords, None, bb, output_blocks)
-            },
-            host,
-        )?;
-    } else {
-        pread_write_pass(
-            input,
-            &mut writer,
-            &mut stats,
-            |block, bb, output_blocks| {
-                extract_block_pass2(block, &ids, clean, coords, None, bb, output_blocks)
-            },
-            host,
-        )?;
-    }
+    pread_write_pass_with_schedule(
+        input,
+        &pass1_blob_schedule,
+        retained_nodes,
+        &mut writer,
+        &mut stats,
+        |block, bb, output_blocks| {
+            extract_block_pass2(block, &ids, clean, coords, None, bb, output_blocks)
+        },
+        host,
+    )?;
     host.invocation.marker("COMPLETE_PASS2_WRITE_END");
 
     host.invocation.marker("COMPLETE_PASS2_END");

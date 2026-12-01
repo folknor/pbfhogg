@@ -394,15 +394,6 @@ pub(super) fn warn_passthrough_demotions(
     }
 }
 
-/// Build a blob schedule from a header-only scan.
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(super) fn build_blob_schedule(
-    input: &PinnedInput,
-    host: &crate::host::Entered<'_>,
-) -> Result<Vec<BlobDesc>> {
-    build_blob_schedule_with_passthrough(input, None, host)
-}
-
 /// Build a blob schedule, optionally tagging node blobs eligible for raw passthrough.
 /// A node blob is eligible if its bbox is fully contained in the extract bbox.
 ///
@@ -733,39 +724,12 @@ impl crate::ordered_pool::OrderedConsumer<(Vec<Vec<u8>>, ExtractStats)> for Prea
     }
 }
 
-/// Convenience: build schedule + execute + flush. Used by complete/smart write passes.
-/// Flushes the writer after execution (assumes single-use - don't call on a writer
-/// that will be reused for subsequent phases).
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(super) fn pread_write_pass<F>(
-    input: &PinnedInput,
-    writer: &mut PbfWriter<crate::file_writer::FileWriter>,
-    stats: &mut ExtractStats,
-    block_fn: F,
-    host: &crate::host::Entered<'_>,
-) -> Result<()>
-where
-    F: Fn(&SelectionBlock, &mut BlockBuilder, &mut FramedBlocks<'_>) -> crate::Result<ExtractStats>
-        + Send
-        + Sync,
-{
-    // Brokkr stores named counters generically and reports changes in sidecar
-    // comparisons; these samples are inert unless the invocation has a sink.
-    crate::debug::emit_mallinfo2(&host.invocation, "MI_PRE_BLOB_SCHEDULE");
-    host.invocation.marker("PREAD_WRITE_BLOB_SCHEDULE_START");
-    let schedule = build_blob_schedule(input, host)?;
-    host.invocation.marker("PREAD_WRITE_BLOB_SCHEDULE_END");
-    // Brokkr stores named counters generically and reports changes in sidecar
-    // comparisons; this sample is inert unless the invocation has a sink.
-    crate::debug::emit_mallinfo2(&host.invocation, "MI_POST_BLOB_SCHEDULE");
-    pread_write_pass_with_schedule(input, &schedule, None, writer, stats, block_fn, host)
-}
-
-/// Variant of [`pread_write_pass`] that takes a pre-built blob schedule
-/// instead of calling [`build_blob_schedule`]. Used by smart/complete extract
-/// to reuse the schedule built during PASS1's manual header scan, avoiding
-/// a third post-PASS1 file scan and its associated cold-arena-page residency
-/// cascade (commits `d4ea760`, `0b085b1`, 2026-04-10/11).
+/// The complete-ways and smart write pass over the schedule pass 1's header
+/// walk built and cut by span, so no pass after pass 1 walks the headers
+/// again (a post-pass-1 walk cost a cold-arena-page residency cascade,
+/// commits `d4ea760`, `0b085b1`, 2026-04-10/11). Flushes the writer after
+/// execution (assumes single-use - don't call on a writer that will be
+/// reused for subsequent phases).
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn pread_write_pass_with_schedule<F>(
     input: &PinnedInput,

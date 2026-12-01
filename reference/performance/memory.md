@@ -152,7 +152,9 @@ the executor's first job falls after a worker set ends:
   `--type`, no worker set before), `time-filter` history, `getid`,
   `getparents`, two-pass `tags-filter`, `add-locations-to-ways` (every
   index type's output pass), `renumber` (every stage frames every block
-  on it), unsorted simple extract (no worker set before its batches).
+  on it), unsorted simple extract (no worker set before its batches; it
+  has since moved onto classify pools and a pread write pool, as sorted
+  simple's classify-then-write form does).
   `merge-changes` and the OSC `tags-filter` run their whole body inside
   it. `sort`, `cat --clean` and `time-filter` snapshot hand it nothing.
 - Between worker sets, then idle: extract's pread write pools, which simple

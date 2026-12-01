@@ -1,115 +1,24 @@
 //! Simple extraction strategy: one phase per kind for sorted inputs (fused to
-//! one decode per blob where the ID ranges allow), two-pass fallback for
-//! unsorted.
-
-use rayon::prelude::*;
+//! one decode per blob where the ID ranges allow), classify-then-write
+//! fallback for unsorted.
 
 use crate::ElementKind;
-use crate::block_builder::{BlockBuilder, OwnedBlock};
 use crate::cat::CleanAttrs;
-use crate::read::block::{BlockBuffer, ClassificationBlock};
 use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;
 use crate::writer::PbfWriter;
 
-use super::super::{HeaderOverrides, Result, drain_batch_results, flush_local, writer_from_header};
+use super::super::{HeaderOverrides, Result, flush_local, writer_from_header};
 use crate::idset::IdSet;
-use crate::retention::release_scratch;
 
 use super::common::{
     BboxInt, BlobDesc, ExtractPass2IdSets, Passthrough, build_blob_schedule_with_passthrough,
-    dense_only_payload, extract_block_pass2, merge_extract_stats, pread_execute,
+    dense_only_payload, extract_block_pass2, pread_execute, pread_write_pass_with_schedule,
     relation_has_matched_member, spatial_blob_filter, visit_node_coordinates,
     warn_passthrough_demotions,
 };
 use super::{ExtractStats, Region};
-
-use crate::tunables::EXTRACT_SIMPLE_BATCH_SIZE;
-
-/// Which element kind a classification sweep is resolving.
-///
-/// Classification is inherently ordered - a way is matched by looking up its
-/// refs in `bbox_node_ids`, and a relation by looking up its members in
-/// `bbox_node_ids` and `matched_way_ids`. On a sorted file, file order
-/// already supplies that order. On an unsorted one it does not, which is why
-/// the unsorted fallback sweeps the file once per kind instead of deciding
-/// all three in a single file-order walk.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ClassifyPhase {
-    Nodes,
-    Ways,
-    Relations,
-}
-
-impl ClassifyPhase {
-    /// The element kind this sweep resolves.
-    fn kind(self) -> ElementKind {
-        match self {
-            ClassifyPhase::Nodes => ElementKind::Node,
-            ClassifyPhase::Ways => ElementKind::Way,
-            ClassifyPhase::Relations => ElementKind::Relation,
-        }
-    }
-}
-
-/// Classify elements in a single block for simple extract (populate ID sets).
-///
-/// `phase` selects which kind is resolved; elements of other kinds are
-/// ignored. Iterates elements without metadata (faster) and marks matching
-/// IDs:
-/// - Nodes: bbox containment → set `bbox_node_ids`
-/// - Ways: any ref in `bbox_node_ids` → set `matched_way_ids`
-/// - Relations: matched node/way member → set `matched_relation_ids`
-///
-/// Skips whole blocks that hold no element of the phase's kind, read from
-/// the exact kind set block validation recorded. The coarse block type label
-/// names a group by its first field, so an empty dense message in front of
-/// ways labels a way block as nodes and a ways-first group can carry
-/// relations, and a sweep skipping on the label lost those matches.
-/// A block of several kinds is walked under the same phase rule.
-#[hotpath::measure]
-#[allow(clippy::too_many_arguments)]
-fn classify_block_simple(
-    block: &ClassificationBlock<'_>,
-    phase: ClassifyPhase,
-    region: &Region,
-    exact_bbox: &BboxInt,
-    columns: Option<&mut DenseNodeColumns>,
-    bbox_node_ids: &mut IdSet,
-    matched_way_ids: &mut IdSet,
-    matched_relation_ids: &mut IdSet,
-) -> crate::error::Result<()> {
-    let phase_kind = phase.kind();
-    if !block.has_kind(phase_kind) {
-        return Ok(());
-    }
-
-    match phase {
-        ClassifyPhase::Nodes => {
-            visit_node_coordinates(block, columns, |id, lat, lon| {
-                if region.contains_decimicro(exact_bbox, lat, lon) {
-                    bbox_node_ids.insert(id);
-                }
-            })?;
-        }
-        ClassifyPhase::Ways => {
-            for way in block.ways() {
-                if way.refs().any(|id| bbox_node_ids.get(id)) {
-                    matched_way_ids.insert(way.id());
-                }
-            }
-        }
-        ClassifyPhase::Relations => {
-            for relation in block.relations() {
-                if relation_has_matched_member(relation.members(), bbox_node_ids, matched_way_ids) {
-                    matched_relation_ids.insert(relation.id());
-                }
-            }
-        }
-    }
-    Ok(())
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extract_simple(
@@ -141,7 +50,17 @@ pub(super) fn extract_simple(
     )
 }
 
-// Unsorted fallback: two passes (collect IDs, then write).
+// Unsorted fallback: classify every kind, then one write pass in file order.
+//
+// The sorted route writes kind by kind, so on a file whose blobs are not in
+// kind order it would reorder the output; this route classifies in kind
+// order and writes in the input's order. The classify phases run in kind
+// order over one header walk's schedules: matching a way needs
+// `bbox_node_ids` complete, and matching a relation needs `matched_way_ids`
+// complete, which the phase order supplies whatever order the blobs are
+// stored in. A single file-order sweep only supplies it on a sorted file;
+// under one, a way whose blob came before its bbox nodes' blob never
+// matched and was silently absent from the output.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn extract_simple_two_pass(
     input: &PinnedInput,
@@ -178,91 +97,137 @@ fn extract_simple_two_pass(
     let exact_bbox = BboxInt::inside_bbox(region.bbox());
     let spatial_filter = spatial_blob_filter(&bbox_int);
 
-    // One sweep per element kind. A single file-order sweep deciding all
-    // three kinds is only sound when nodes precede ways precede relations,
-    // i.e. when the file is sorted - and this is exactly the branch taken
-    // when it is not. Under the old single sweep, a way whose blob appeared
-    // before the blob holding its bbox nodes never matched and was simply
-    // absent from the output: no error, no warning, no count. Three sweeps
-    // cost two extra reads of an input that is already on the slow path, and
-    // they decide from what the sweep actually saw rather than from where
-    // the producer happened to put the blob.
-    // Each block takes the decode buffer and drops before the next blob; the
-    // buffer is not pooled, by the rule in read/decompress.rs ("Take
-    // loops"). The parse scratch is reused.
-    let mut decompress_buf: Vec<u8> = Vec::new();
-    let (mut st_scratch, mut gr_scratch) = (Vec::new(), Vec::new());
-    // Polygon columns use the same exact coordinate predicate as the
-    // scalar path and still visit plain nodes in mixed groups.
-    let mut columns = matches!(region, Region::Polygon(_)).then(DenseNodeColumns::new);
-    for phase in [
-        ClassifyPhase::Nodes,
-        ClassifyPhase::Ways,
-        ClassifyPhase::Relations,
-    ] {
-        let mut blob_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-        blob_reader.set_parse_indexdata(true);
-        blob_reader.leading_header()?;
-        let source = blob_reader.source().cloned();
+    let full_schedule = build_blob_schedule_with_passthrough(input, None, host)?;
+    // An indexed blob is classified only in its claimed kind's phase, where
+    // the projection checks that claim against the payload; a node blob is
+    // skipped on its indexdata bbox without a decode
+    // (reference/indexdata-trust.md). Every admitted indexed blob still
+    // reaches its own phase, so the claim is checked before the write pass
+    // relies on it. Unindexed blobs are classified in all three phases.
+    let admitted = |d: &BlobDesc, kind: ElementKind| match (d.kind, d.index) {
+        (None, _) => true,
+        (Some(claimed), Some(idx)) => claimed == kind && spatial_filter.wants_index(&idx),
+        (Some(claimed), None) => claimed == kind,
+    };
+    let schedule_of = |kind: ElementKind| {
+        let descs: Vec<&BlobDesc> = full_schedule.iter().filter(|d| admitted(d, kind)).collect();
+        scheduled(&descs)
+    };
+    let classify_input = crate::read::input::InputFile::open(input)?;
 
-        for blob_result in &mut blob_reader {
-            let blob = blob_result?;
-            if !matches!(blob.get_type(), crate::blob::BlobType::OsmData) {
-                continue;
+    // Each phase skips a block holding none of its kind by the exact kind
+    // set block validation recorded, after `classify` has checked the
+    // block's kind claim. The coarse block type label names a group by its
+    // first field, so an empty dense message in front of ways labels a way
+    // block as nodes and a ways-first group can carry relations, and a
+    // phase skipping on the label lost those matches.
+    host.invocation
+        .marker("SIMPLE_UNSORTED_NODE_CLASSIFY_START");
+    // Polygon columns use the same exact coordinate predicate as the scalar
+    // path and still visit plain nodes in mixed groups.
+    crate::scan::classify::parallel_project_phase(
+        &classify_input,
+        &schedule_of(ElementKind::Node)?,
+        None,
+        || matches!(region, Region::Polygon(_)).then(DenseNodeColumns::new),
+        |_, buffer, columns| {
+            let buffer = buffer.for_selection()?;
+            let block = buffer.classify()?;
+            let mut matching = Vec::new();
+            if block.has_kind(ElementKind::Node) {
+                visit_node_coordinates(&block, columns.as_mut(), |id, lat, lon| {
+                    if region.contains_decimicro(&exact_bbox, lat, lon) {
+                        matching.push(id);
+                    }
+                })?;
             }
-            // Even here, where elements are classified after decoding, a
-            // blob claimed as nodes is skipped on its indexdata bbox
-            // without a decode (reference/indexdata-trust.md).
-            // An indexed blob is decoded only in the sweep of its claimed
-            // kind, where the projection checks that claim
-            // against the payload; the other two sweeps would only drop
-            // it. Every admitted indexed blob still reaches its own sweep,
-            // so the claim is checked once before pass 2 relies on it.
-            // Unindexed blobs are decoded in all three sweeps.
-            if let Some(idx) = blob.index()
-                && (!spatial_filter.wants_index(&idx) || idx.kind != phase.kind())
-            {
-                continue;
+            Ok(matching)
+        },
+        |_, ids: Vec<i64>| {
+            for id in ids {
+                bbox_node_ids.insert(id);
             }
-            let mut classify = || -> Result<()> {
-                blob.decompress_into(&mut decompress_buf)?;
-                let buffer = BlockBuffer::new(
-                    std::mem::take(&mut decompress_buf),
-                    None,
-                    &mut st_scratch,
-                    &mut gr_scratch,
-                    blob.index().map(|idx| idx.kind),
-                )
-                .for_selection()?;
-                release_scratch(&mut st_scratch);
-                release_scratch(&mut gr_scratch);
+        },
+        host,
+    )?;
+    host.invocation.marker("SIMPLE_UNSORTED_NODE_CLASSIFY_END");
+
+    host.invocation.marker("SIMPLE_UNSORTED_WAY_CLASSIFY_START");
+    {
+        let nodes = &bbox_node_ids;
+        crate::scan::classify::parallel_project_phase(
+            &classify_input,
+            &schedule_of(ElementKind::Way)?,
+            None,
+            || (),
+            |_, buffer, ()| {
+                let buffer = buffer.for_selection()?;
                 let block = buffer.classify()?;
-                classify_block_simple(
-                    &block,
-                    phase,
-                    region,
-                    &exact_bbox,
-                    columns.as_mut(),
-                    &mut bbox_node_ids,
-                    &mut matched_way_ids,
-                    &mut matched_relation_ids,
-                )
-            };
-            classify().map_err(|e| blob.locate_error(source.as_ref(), e))?;
-        }
+                let mut matching = Vec::new();
+                if block.has_kind(ElementKind::Way) {
+                    for way in block.ways() {
+                        if way.refs().any(|id| nodes.get(id)) {
+                            matching.push(way.id());
+                        }
+                    }
+                }
+                Ok(matching)
+            },
+            |_, ids: Vec<i64>| {
+                for id in ids {
+                    matched_way_ids.insert(id);
+                }
+            },
+            host,
+        )?;
     }
+    host.invocation.marker("SIMPLE_UNSORTED_WAY_CLASSIFY_END");
+
+    host.invocation
+        .marker("SIMPLE_UNSORTED_RELATION_CLASSIFY_START");
+    {
+        let (nodes, ways) = (&bbox_node_ids, &matched_way_ids);
+        crate::scan::classify::parallel_project_phase(
+            &classify_input,
+            &schedule_of(ElementKind::Relation)?,
+            None,
+            || (),
+            |_, buffer, ()| {
+                let buffer = buffer.for_selection()?;
+                let block = buffer.classify()?;
+                let mut matching = Vec::new();
+                if block.has_kind(ElementKind::Relation) {
+                    for relation in block.relations() {
+                        if relation_has_matched_member(relation.members(), nodes, ways) {
+                            matching.push(relation.id());
+                        }
+                    }
+                }
+                Ok(matching)
+            },
+            |_, ids: Vec<i64>| {
+                for id in ids {
+                    matched_relation_ids.insert(id);
+                }
+            },
+            host,
+        )?;
+    }
+    host.invocation
+        .marker("SIMPLE_UNSORTED_RELATION_CLASSIFY_END");
+    drop(classify_input);
     host.invocation.marker("SIMPLE_UNSORTED_PASS1_END");
 
     host.invocation.marker("SIMPLE_UNSORTED_PASS2_START");
     let outside_way_node_ids = IdSet::new();
 
-    let mut blob_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
-    blob_reader.set_parse_indexdata(true);
-    let header_blob = blob_reader.leading_header()?;
-    let source = blob_reader.source().cloned();
+    let mut header_reader = crate::blob::BlobReader::open_in(input, direct_io, host)?;
+    let header_blob = header_reader.leading_header()?;
+    let source = header_reader.source().cloned();
     let header = header_blob
         .to_headerblock()
         .map_err(|e| header_blob.locate_error(source.as_ref(), e))?;
+    drop(header_reader);
     let coords = crate::owned::WayCoords::of_input(&header);
     let bbox = region.bbox();
     let mut writer = writer_from_header(
@@ -282,14 +247,12 @@ fn extract_simple_two_pass(
         matched_relation_ids: &matched_relation_ids,
     };
 
-    // The batch holds compressed blobs; the workers decompress and decode
-    // them, so decode runs in parallel instead of ahead of each batch on
-    // this thread. Two skips need no decode:
+    // Two skips need no decode:
     // - a node blob whose indexdata bbox misses the region, the same test
     //   pass 1 skipped it on, so nothing in it was selected (and, as on the
     //   sorted route, a duplicate ID's occurrence there is not written);
     // - an indexed blob whose claimed kind has an empty selection set. Pass
-    //   1 decoded every admitted indexed blob in its claimed kind's sweep
+    //   1 decoded every admitted indexed blob in its claimed kind's phase
     //   and refused a foreign kind there, so the claim is already checked.
     //   Node output reads only `bbox_node_ids` here, since
     //   `outside_way_node_ids` is empty on this route.
@@ -298,46 +261,25 @@ fn extract_simple_two_pass(
         ElementKind::Way => matched_way_ids.is_empty(),
         ElementKind::Relation => matched_relation_ids.is_empty(),
     };
-    let mut batch: Vec<crate::blob::Blob> = Vec::with_capacity(EXTRACT_SIMPLE_BATCH_SIZE);
-    for blob_result in &mut blob_reader {
-        let blob = blob_result?;
-        if !matches!(blob.get_type(), crate::blob::BlobType::OsmData) {
-            continue;
-        }
-        if let Some(idx) = blob.index()
-            && (!spatial_filter.wants_index(&idx) || empty_for(idx.kind))
-        {
-            continue;
-        }
-        batch.push(blob);
-        if batch.len() >= EXTRACT_SIMPLE_BATCH_SIZE {
-            process_extract_pass2_batch(
-                &batch,
-                source.as_ref(),
-                &ids,
-                clean,
-                coords,
-                &mut writer,
-                &mut stats,
-                host,
-            )?;
-            batch.clear();
-        }
-    }
-    if !batch.is_empty() {
-        process_extract_pass2_batch(
-            &batch,
-            source.as_ref(),
-            &ids,
-            clean,
-            coords,
-            &mut writer,
-            &mut stats,
-            host,
-        )?;
-    }
-
-    writer.flush()?;
+    let write_schedule: Vec<BlobDesc> = full_schedule
+        .iter()
+        .filter(|d| match d.kind {
+            None => true,
+            Some(kind) => admitted(d, kind) && !empty_for(kind),
+        })
+        .copied()
+        .collect();
+    pread_write_pass_with_schedule(
+        input,
+        &write_schedule,
+        None,
+        &mut writer,
+        &mut stats,
+        |block, bb, output_blocks| {
+            extract_block_pass2(block, &ids, clean, coords, None, bb, output_blocks)
+        },
+        host,
+    )?;
     host.invocation.marker("SIMPLE_UNSORTED_PASS2_END");
     Ok(stats)
 }
@@ -903,60 +845,4 @@ fn settle_passthrough_candidates(
         .collect();
     warn_passthrough_demotions(verified_blobs, demoted_blobs, host);
     descs
-}
-
-/// Decode and write a batch of compressed blobs in parallel for pass 2 of the
-/// unsorted simple extract. Each worker decompresses and decodes its blob;
-/// the block takes the decode buffer and drops when the blob is done
-/// (read/decompress.rs, "Take loops"), while the parse scratch is kept per
-/// worker. Results drain in batch order, so output stays in file order.
-#[allow(clippy::too_many_arguments)]
-fn process_extract_pass2_batch(
-    batch: &[crate::blob::Blob],
-    source: Option<&std::sync::Arc<std::path::Path>>,
-    ids: &ExtractPass2IdSets<'_>,
-    clean: &CleanAttrs,
-    coords: crate::owned::WayCoords,
-    writer: &mut PbfWriter<crate::file_writer::FileWriter>,
-    stats: &mut ExtractStats,
-    host: &crate::host::Entered<'_>,
-) -> Result<()> {
-    type BatchResult = crate::Result<(Vec<OwnedBlock>, ExtractStats)>;
-    let limits = crate::commands::split::Limits::new(writer.compression());
-    let results: Vec<BatchResult> = host.executor.install(|| {
-        batch
-            .par_iter()
-            .map_init(
-                || (BlockBuilder::new(), Vec::new(), Vec::new()),
-                |(bb, st_scratch, gr_scratch), blob| {
-                    let mut task = || -> BatchResult {
-                        let mut decompress_buf: Vec<u8> = Vec::new();
-                        blob.decompress_into(&mut decompress_buf)?;
-                        let block = BlockBuffer::new(
-                            decompress_buf,
-                            None,
-                            st_scratch,
-                            gr_scratch,
-                            blob.index().map(|idx| idx.kind),
-                        )
-                        .for_selection()?;
-                        release_scratch(st_scratch);
-                        release_scratch(gr_scratch);
-                        let mut output: Vec<OwnedBlock> = Vec::new();
-                        let block_stats =
-                            extract_block_pass2(&block, ids, clean, coords, None, bb, &mut output)?;
-                        flush_local(bb, &mut output)?;
-                        crate::commands::split::fit_blocks(&mut output, &limits)?;
-                        Ok((output, block_stats))
-                    };
-                    // Every failure of the work on one blob, the cut's
-                    // refusal of a block it cannot fit included, names it.
-                    task().map_err(|e| blob.locate_error(source, e))
-                },
-            )
-            .collect()
-    });
-
-    drain_batch_results(results, writer, |s| merge_extract_stats(stats, &s), host)?;
-    Ok(())
 }

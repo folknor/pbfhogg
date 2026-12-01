@@ -144,7 +144,7 @@ writer.flush()?;
 // A no-`commands` build drops the geocode builder and the check / export /
 // extract commands, and with them the only consumers of several internals
 // (`scan::way`'s geocode tag scanning, `read::columnar`, `read::region_grid`,
-// `commands::drain_batch_results`, ...). Those items having no caller in that
+// ...). Those items having no caller in that
 // configuration is the configuration working as intended, not dead code: the
 // `all` and `consumer` sweeps still build them with their consumers present
 // and still fail on genuinely unreachable code. Scoped to the library; the

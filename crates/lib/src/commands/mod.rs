@@ -65,28 +65,6 @@ pub(crate) fn flush_passthrough_buf(
     Ok(())
 }
 
-/// Drain parallel batch results: write blocks to the writer, merge stats via closure.
-///
-/// Each result is `(Vec<OwnedBlock>, S)` where `S` is a per-block stats type.
-/// Blocks are written sequentially in batch order. The `merge` closure
-/// accumulates stats from each result into the caller's aggregator.
-pub(crate) fn drain_batch_results<S>(
-    results: Vec<Result<(Vec<OwnedBlock>, S)>>,
-    writer: &mut PbfWriter<FileWriter>,
-    mut merge: impl FnMut(S),
-    host: &crate::host::Entered<'_>,
-) -> Result<()> {
-    let _ = host;
-    for result in results {
-        let (blocks, stats) = result?;
-        merge(stats);
-        for block in blocks {
-            writer.write_primitive_block_owned(block)?;
-        }
-    }
-    Ok(())
-}
-
 /// Where a worker's finished blocks go when its [`BlockBuilder`] flushes: the
 /// receiving end of [`flush_local`] and the `ensure_*_capacity_local`
 /// helpers, so one element walk can either keep owned blocks for the writer

@@ -318,8 +318,9 @@ old commit messages. By topic:
 - getid include-mode optimization (HeaderWalker + 1-pread probe shape
   landed at `d263d76`).
 - The scan optimization audit (Tier 1 items landed; dense node index
-  Pattern 2, O(1) `check_sorted_and_indexed`/`has_indexdata` probes, and
-  unsorted extract paths remain intentional non-goals).
+  Pattern 2 and O(1) `check_sorted_and_indexed`/`has_indexdata` probes were
+  out of its scope at retirement; unsorted extract, also deferred then, has
+  since moved onto the same header walk and worker phases as sorted input).
 - Pipelined-reader decode backpressure (admission gate landed `a0a2e3b`,
   validated same day; findings in "Pipelined-reader decode-admission
   bound" above; root cause + bound semantics live in `run_pipeline`'s

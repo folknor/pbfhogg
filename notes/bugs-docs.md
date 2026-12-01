@@ -495,18 +495,6 @@ its rows are not matched against anything current; the dated sections below
 it hold the current evidence. Move the table under History or label it as the
 2026-04 state.
 
-## DOC-076 - The performance README calls unsorted extract paths an intentional non-goal
-
-Reported by: the spar accounting of the complete-ways and smart extract item,
-from a scout lateral (2026-11-26); read from docs and git history.
-
-`reference/performance/README.md`, in the list of retired plans, says of the
-scan optimization audit that "unsorted extract paths remain intentional
-non-goals". Since then unsorted simple extract moved its passes onto workers
-with a per-kind blob skip (shipped in CHANGELOG), and the complete-ways and
-smart unsorted sweeps gained the same kind skip. Reword the bullet so it
-records the audit's scope at retirement without asserting a standing non-goal.
-
 ## DOC-077 - verify.md's check table says OSC tags-filter keeps grouped input order
 
 Reported by: the spar accounting of the OSC tags-filter rendering item, from

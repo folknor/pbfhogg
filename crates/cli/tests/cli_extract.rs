@@ -315,9 +315,10 @@ fn simple_includes_ways_with_nodes_in_bbox() {
     assert_eq!(way_ids(&c), vec![10, 12]);
 }
 
-/// The unsorted simple sweep skips a block by the kinds its elements are,
-/// not by its first-field label: an empty dense message in front of ways
-/// labels the block as nodes, and skipping it in the way sweep lost the way.
+/// Unsorted simple's classify phases skip a block by the kinds its elements
+/// are, not by its first-field label: an empty dense message in front of
+/// ways labels the block as nodes, and skipping it in the way phase lost the
+/// way.
 #[test]
 fn simple_unsorted_reads_ways_behind_an_empty_dense_message() {
     use crate::common::groups::{Field, block, write_unindexed_blocks};
@@ -907,13 +908,13 @@ fn complete_and_smart_include_parent_relations_recursively() {
     }
 }
 
-/// On sorted input, complete-ways and smart read after classification only
-/// the blobs whose ID extent may hold an element they write: smart's
-/// extra-way pass only way blobs that may hold a relation-pulled way, the
-/// write pass only blobs that may hold a selected node, way or relation.
-/// With one element per blob most blobs are skipped, and every output
-/// (elements, metadata, file order, summary) equals the unsorted fallback's,
-/// which reads every blob. Way 12 is repeated (history-shaped), relation
+/// Complete-ways and smart read after classification only the blobs whose
+/// ID extent may hold an element they write: smart's extra-way pass only
+/// way blobs that may hold a relation-pulled way, the write pass only blobs
+/// that may hold a selected node, way or relation. With one element per
+/// blob most blobs are skipped, and every output (elements, metadata, file
+/// order, summary) is the same whether or not the header claims the file
+/// sorted. Way 12 is repeated (history-shaped), relation
 /// 300 is included only as a parent, and a multipolygon pulls in way 11
 /// and its nodes from outside the box.
 #[test]
@@ -1092,8 +1093,7 @@ fn spatial_filter_skips_distant_blobs() {
 /// single-pass classifier: ways first, then the nodes those ways
 /// reference, then a relation whose only member is one of those ways.
 ///
-/// The header does not declare `Sort.Type_then_ID`, so extract takes its
-/// unsorted fallback. Node 1 is inside `BBOX_STR`; node 2 is far south of
+/// The header does not declare `Sort.Type_then_ID`. Node 1 is inside `BBOX_STR`; node 2 is far south of
 /// it. Way 100 therefore belongs in the extract, and relation 300 with it.
 fn write_ways_before_nodes_pbf(path: &Path) {
     let file = std::fs::File::create(path).expect("create file");
@@ -1149,14 +1149,13 @@ fn write_ways_before_nodes_pbf(path: &Path) {
 /// On an unsorted input, a way stored before its nodes must still be
 /// extracted - and so must a relation whose member way is.
 ///
-/// The unsorted fallback used to classify nodes, ways and relations in a
-/// single file-order sweep, which is only sound when nodes precede ways
-/// precede relations. That is the sorted layout, and this is the branch
-/// taken when the file is not sorted. Under the old sweep, way 100 was
-/// tested against an empty `bbox_node_ids` and relation 300 against an
-/// empty `matched_way_ids`: both were silently absent from the output,
-/// with no error, no warning and no count. Every strategy shares the
-/// fallback, so all three are exercised.
+/// Unsorted extract once classified nodes, ways and relations in a single
+/// file-order sweep, which is only sound when nodes precede ways precede
+/// relations. Under it, way 100 was tested against an empty
+/// `bbox_node_ids` and relation 300 against an empty `matched_way_ids`:
+/// both were silently absent from the output, with no error, no warning and
+/// no count. Every strategy must take its kinds in phase order whatever the
+/// file order, so all three are exercised.
 #[test]
 fn unsorted_way_before_its_nodes_is_still_extracted() {
     for strategy in [Strategy::Simple, Strategy::CompleteWays, Strategy::Smart] {

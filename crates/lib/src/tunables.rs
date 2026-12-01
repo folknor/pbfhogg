@@ -1265,10 +1265,6 @@ pub(crate) const CAT_EXTRA_FDS: u64 = 8;
 /// output backend starts holding more.
 pub(crate) const EXTRACT_MULTI_EXTRA_FDS: u64 = 8;
 
-/// Number of compressed blobs the unsorted simple extract's write pass
-/// collects before its workers decode and write them.
-pub(crate) const EXTRACT_SIMPLE_BATCH_SIZE: usize = 64;
-
 /// Largest overlap component (blobs whose claimed ID ranges overlap, in a
 /// contiguous schedule run) a sorted simple extract's fused kind pass reads
 /// as one task, holding every member's decoded block until the component's

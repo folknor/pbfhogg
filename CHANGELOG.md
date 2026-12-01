@@ -756,6 +756,23 @@
   report: every region is classified before any is written, and `--simple`
   writes every output header before it reads the input.
 
+- **`check --refs`, a bare `check`, `check --ids --full`, two-pass
+  `tags-filter` and sparse `add-locations-to-ways` read blobs while they
+  are still reading the file's blob headers.** The reference check and a
+  bare `check` read node blobs as the header walk finds them; `--full`
+  judges ID order in one pass as plain `--ids` does and reads its
+  duplicate candidates afterwards; `tags-filter`'s first pass and the
+  sparse reference pass read their blobs as they are found. Reports and
+  outputs are unchanged, except that `check --ids --full`, like plain
+  `--ids`, now names the earlier of two damaged blobs of different kinds,
+  on every run. A malformed frame or partial index anywhere in the file
+  still outranks any blob error. No check sizes its ID sets from the
+  file's indexdata any more, only from its size. On bygg against
+  `c605f280`, cold Germany: `check --refs` 12% faster, bare `check` 14%,
+  `--ids --full` 28%, `tags-filter w/highway=primary` 14%, sparse
+  `add-locations-to-ways --inject-prepass` 5%; warm within 3% except
+  `--full`, 6% faster.
+
 - **`check --ids` reads blobs while it is still reading the file's blob
   headers, and names the first damaged blob in file order.** Without
   `--full` the ID check used to walk every header, then read one kind at a

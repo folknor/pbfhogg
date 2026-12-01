@@ -622,6 +622,25 @@ impl<P: Positional> crate::frame::FrameSkip for PreadSource<P> {
     }
 }
 
+/// Report, once per invocation, that a blob without indexdata defeats the
+/// kind, spatial and ID-range filters, and count the report under `call`:
+/// what [`HeaderWalker::observe_filter_index`] reports, for a pass that
+/// meets such a filter after its walker is gone (tags-filter's phases cut
+/// from the catalog its streamed pass 1 kept).
+pub(crate) fn note_filter_without_indexdata(
+    diagnostics: &crate::host::Diagnostics,
+    call: &crate::host::Call,
+) {
+    crate::host::diag_once!(
+        diagnostics,
+        call,
+        Note,
+        "reader.filter_without_indexdata",
+        "Input contains blobs without indexdata; blob type, spatial and ID-range filters cannot skip those blobs"
+    );
+    call.counter("schedule_filter_without_indexdata", 1);
+}
+
 /// Walks blob headers via `pread`. Call [`Self::next_header`] repeatedly
 /// until it returns `None`. Use [`Self::pread_data`] to fetch a blob's
 /// data payload on demand.
@@ -806,14 +825,7 @@ impl<P: Positional> HeaderWalker<P> {
         let Ok(call) = self.frames.cancel_token().call() else {
             return;
         };
-        crate::host::diag_once!(
-            self.diagnostics,
-            &call,
-            Note,
-            "reader.filter_without_indexdata",
-            "Input contains blobs without indexdata; blob type, spatial and ID-range filters cannot skip those blobs"
-        );
-        call.counter("schedule_filter_without_indexdata", 1);
+        note_filter_without_indexdata(&self.diagnostics, &call);
     }
 
     /// The path this walker was opened from. Workers that decode blobs the

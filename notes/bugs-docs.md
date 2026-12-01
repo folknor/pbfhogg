@@ -356,21 +356,6 @@ rewritten in place, other fields copied as byte ranges, no full decode)
 without the drifting numbers, or cite a recorded cell in
 `reference/performance/renumber.md`.
 
-## DOC-065 - Allocation-from-claims text names only renumber's node set
-
-Reported by: the spar accounting of the renumber map construction item,
-from a scout lateral (2026-11-26); read from source.
-
-Since renumber's stage 2d writes one shared pre-allocated way set, the way
-set is reserved from its own claimed `max_id` bounded by the file size, the
-same way as the node set (`crates/lib/src/commands/renumber/mod.rs`). Three
-durable texts still describe only the node set: `reference/indexdata-trust.md`
-"Allocation from claims" ("pre-allocates its node set"), ADR-0013 consequence
-2 ("bounds its initial node bitmap by the file size") and the
-`RENUMBER_PREALLOC_IDS_PER_BYTE` doc in `crates/lib/src/tunables.rs`. None is
-false, but the trust page is the list of claim-sized allocations, so it
-should name both sets.
-
 ## DOC-066 - classify.md states an unmeasured verdict on sorted batch insertion
 
 Reported by: the spar accounting of the reference membership item, from a
@@ -507,3 +492,19 @@ each under its input action, and CORRECTNESS.md says the same (only
 `merge-changes --simplify` regroups). Since the streamed tags-filter landed,
 output is not grouped. Reword the row to "input order" after confirming the
 verifier's check claims no grouping.
+
+## DOC-099 - renumber's module doc and width comment say every stage shares one pool and window
+
+Reported by: the spar accounting of the renumber pass-1 worker framing item,
+from a scout lateral (2026-12-01); read from source.
+
+Since pass 1 moved onto the streamed pool (`run_rewrite_stream`, beside the
+schedule walk), two comments in `crates/lib/src/commands/renumber/mod.rs`
+are stale. The module doc says "The three parallel stages run on one ordered
+pool (`pool.rs`)"; pass 1 runs on `ordered_pool::run_ordered_streams_from`,
+stage 2d and R2d on the counted `run_ordered`. The host-width comment says
+pass 1's in-flight memory grows "through the ordered pool's task-count
+window, the same as for stage 2d"; pass 1 uses `single_terminal_window`
+(workers plus the result channel depth), stage 2d `default_window`, so the
+windows differ. `renumber/pool.rs`'s module doc was corrected for the same
+move; reword these two to match it.

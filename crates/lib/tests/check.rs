@@ -1061,10 +1061,11 @@ fn check_ids_stops_on_a_way_blob_claiming_another_kind() {
     assert_eq!(unseen.way_count, 0);
 }
 
-/// `check --ids` reads its blobs as the header walk discovers them, in one
-/// ordered pool, so of two lying blobs of different claimed kinds the one
-/// earlier in the file is named, every run: here a blob claiming relations
-/// before one claiming ways, which a scan phased by kind would reverse.
+/// `check --ids`, with or without `--full`, reads its blobs as the header
+/// walk discovers them, in one ordered pool, so of two lying blobs of
+/// different claimed kinds the one earlier in the file is named, every run:
+/// here a blob claiming relations before one claiming ways, which a scan
+/// phased by kind would reverse.
 #[test]
 fn check_ids_names_the_first_lying_blob_in_file_order() {
     let dir = crate::common::test_scratch();
@@ -1085,29 +1086,33 @@ fn check_ids_names_the_first_lying_blob_in_file_order() {
     });
     let path = dir.path().join("two-lies.osm.pbf");
     std::fs::write(&path, bytes).expect("write the forged file");
-    for run in 0..16 {
-        let pbfhogg::check::CheckOutcome::Stopped(stopped) = verify_ids_outcome(&path, false, None)
-        else {
-            panic!("run {run}: the check must stop at a contradicted claim");
-        };
-        assert_eq!(stopped.blob, Some(1), "run {run}");
-        assert_eq!(
-            stopped.contradiction(),
-            Some(pbfhogg::KindContradiction {
-                claimed: pbfhogg::ElementKind::Relation,
-                found: pbfhogg::ElementKind::Way,
-            }),
-            "run {run}"
-        );
+    for full in [false, true] {
+        for run in 0..16 {
+            let pbfhogg::check::CheckOutcome::Stopped(stopped) =
+                verify_ids_outcome(&path, full, None)
+            else {
+                panic!("full {full}, run {run}: the check must stop at a contradicted claim");
+            };
+            assert_eq!(stopped.blob, Some(1), "full {full}, run {run}");
+            assert_eq!(
+                stopped.contradiction(),
+                Some(pbfhogg::KindContradiction {
+                    claimed: pbfhogg::ElementKind::Relation,
+                    found: pbfhogg::ElementKind::Way,
+                }),
+                "full {full}, run {run}"
+            );
+        }
     }
 }
 
-/// `check --ids` starts its workers on the header walk's stream, before the
-/// walk reaches an unindexed blob past them. The walk's partial-index
-/// verdict still decides the check, at that blob, over valid blobs and over
-/// a payload the workers refused long before the walk reached the tail.
+/// `check --ids` (with or without `--full`), `check --refs` and the default
+/// pair start their workers on the header walk's stream, before the walk
+/// reaches an unindexed blob past them. The walk's partial-index verdict
+/// still decides every check, at that blob, over valid blobs and over a
+/// payload the workers refused long before the walk reached the tail.
 #[test]
-fn check_ids_stops_on_a_late_partial_index_after_workers_start() {
+fn checks_stop_on_a_late_partial_index_after_workers_start() {
     use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
     use pbfhogg::writer::{Compression, PbfWriter};
 
@@ -1134,16 +1139,72 @@ fn check_ids_stops_on_a_late_partial_index_after_workers_start() {
             .expect("unindexed way");
         std::fs::write(&path, writer.into_inner().expect("bytes")).expect("write fixture");
 
-        let pbfhogg::check::CheckOutcome::Stopped(stopped) = verify_ids_outcome(&path, false, None)
-        else {
-            panic!("{what}: a late partial index stops the check");
+        let host = crate::common::test_host();
+        let mut outcomes = Vec::new();
+        for full in [false, true] {
+            outcomes.push((
+                format!("ids, full {full}"),
+                verify_ids_outcome(&path, full, None),
+            ));
+        }
+        let mut refs_outcomes = Vec::new();
+        for check_relations in [false, true] {
+            refs_outcomes.push((
+                format!("refs, relations {check_relations}"),
+                check_refs_outcome(&path, check_relations, None).expect("refs runs"),
+            ));
+            for full in [false, true] {
+                let ids_opts = pbfhogg::check::verify_ids::VerifyIdsOptions {
+                    max_errors: 0,
+                    direct_io: false,
+                    full,
+                    type_filter: None,
+                };
+                let refs_opts = pbfhogg::check::refs::CheckRefsOptions {
+                    direct_io: false,
+                    check_relations,
+                    show_ids: None,
+                };
+                let pair =
+                    pbfhogg::check::pair::check_ids_and_refs(&path, &ids_opts, &refs_opts, &host)
+                        .expect("the pair runs");
+                let label = format!("pair, full {full}, relations {check_relations}");
+                outcomes.push((format!("{label}: ids"), pair.ids));
+                refs_outcomes.push((
+                    format!("{label}: refs"),
+                    pair.refs.expect("the pair's refs run"),
+                ));
+            }
+        }
+        let stopped_at = |stopped: Option<pbfhogg::check::StoppedCheck>, check: &str| {
+            let Some(stopped) = stopped else {
+                panic!("{what}, {check}: a late partial index stops the check");
+            };
+            assert!(
+                matches!(stopped.reason, pbfhogg::check::StopReason::PartiallyIndexed),
+                "{what}, {check}: {stopped:?}"
+            );
+            assert_eq!(stopped.blob, Some(2_049), "{what}, {check}");
+            assert_eq!(stopped.offset, Some(tail), "{what}, {check}");
         };
-        assert!(
-            matches!(stopped.reason, pbfhogg::check::StopReason::PartiallyIndexed),
-            "{what}: {stopped:?}"
-        );
-        assert_eq!(stopped.blob, Some(2_049), "{what}");
-        assert_eq!(stopped.offset, Some(tail), "{what}");
+        for (check, outcome) in outcomes {
+            stopped_at(
+                match outcome {
+                    pbfhogg::check::CheckOutcome::Stopped(s) => Some(s),
+                    pbfhogg::check::CheckOutcome::Complete(_) => None,
+                },
+                &check,
+            );
+        }
+        for (check, outcome) in refs_outcomes {
+            stopped_at(
+                match outcome {
+                    pbfhogg::check::CheckOutcome::Stopped(s) => Some(s),
+                    pbfhogg::check::CheckOutcome::Complete(_) => None,
+                },
+                &check,
+            );
+        }
     };
     stop(prefix.clone(), "valid nodes");
     stop(

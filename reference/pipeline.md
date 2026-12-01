@@ -143,10 +143,38 @@ The initial precondition reader uses its own description of the same pin.
 the walk's thread: it records each claimed blob's frame offset for type
 order, whether or not the blob is read, and publishes the blobs claiming a
 selected kind and every unindexed blob. Results merge in file order, so of
-two damaged blobs the earlier in the file is reported, on every run. The
-kind-phased `--full` and the bare check pair keep the completed walk: they
-size ID sets from its claimed maxima, and the pair arbitrates its front
-probe against the walk.
+two damaged blobs the earlier in the file is reported, on every run.
+`--full` runs that same pass as its proof pass, its route also recording
+every blob by kind (`KindRecorder`), and reads the replay its findings
+name once the walk has ended; so `--full` too reports the first damaged
+blob in file order.
+
+`check --refs` and the bare check pair read their node blobs on the
+walk's stream through `stream_node_phase`, on the unordered pool the
+completed phases use (`run_stream_unordered`), and run the way and
+relation phases over the recorded schedules once the walk has ended. No
+check sizes an ID set from a claimed maximum: the sets are reserved from
+the size the walker captured at open (`check::id_alloc_bound`), inside the
+stream, so a walk refusal outranks everything. The pair keeps its node
+phase's per-check outcome until the walk has ended cleanly; only a read
+failure that ends the pair (not a finding, while the ID check reads nodes)
+is returned at once, so a cancelled walk yields to it.
+
+Two-pass tags-filter runs pass 1 on the stream through `stream_catalog`:
+the route sees every data blob, the ones the tag index skips included,
+and keeps them all in the catalog the later phases are cut from, while
+the pool reads the selected ones as they are published. Its way-ref sets
+are reserved from the walker's size, as no node claim is complete before
+the walk ends. A clean walk reports its tag-index skips before a pass-1
+failure ends the run.
+
+Sparse add-locations-to-ways pass 0 runs on the stream too
+(`stream_scan_blobs_raw`, whose setup reserves the reference sets from the
+walker's size before any worker): it reads only way blobs, every blob of
+an unindexed file, so on sorted input its workers overlap the walk over
+the way and relation tail, a large share of a cold walk. Under
+`--index-type auto` with a known budget the route estimate has just
+walked the headers, so that walk is warm.
 
 Forced raw `repack` feeds its existing planner with a 64-blob result
 window and the same retained-source budget. It writes nodes to staged
@@ -168,7 +196,8 @@ header and the staged writer are all taken inside the node phase, so a
 framing refusal also outranks their failures. The streamed node phase
 issues no payload `WILLNEED`; the completed way and relation phases do.
 `--drop-ids` keeps the completed walk: its selection needs every blob and
-must finish before the writer opens. A forced unindexed input publishes nothing to the node phase and
+must finish before the writer opens, and as a fixture-making perturbation
+it has no cold workload that the overlap would pay for. A forced unindexed input publishes nothing to the node phase and
 runs all three phases over the completed schedule.
 
 The producer returns its framing outcome separately. On a consumer error,
@@ -547,13 +576,13 @@ and smart apply the same per-blob rule.
 
 Tag expression matching with dependency expansion. The default route
 (`tags_filter_two_pass`, `commands/tags_filter/mod.rs`):
-1. One header walk, the run's only one: it builds the pass-1 schedule
-   (blobs skipped by the tag-key `BlobFilter` against their indexdata and
-   tagdata) and records a catalog of every OsmData blob, from which every
-   later schedule is cut in memory.
-2. Pass 1 classifies the scheduled blobs on pread workers
-   (`parallel_project_phase`), collecting direct node, way and relation
-   matches and the node refs of matched ways.
+1. One header walk, the run's only one: it publishes the pass-1 blobs
+   (those not skipped by the tag-key `BlobFilter` against their indexdata
+   and tagdata) as it finds them and records a catalog of every OsmData
+   blob, from which every later schedule is cut in memory.
+2. Pass 1 classifies the published blobs on pread workers while the walk
+   runs (`stream_catalog`, `run_stream_unordered`), collecting direct node,
+   way and relation matches and the node refs of matched ways.
 3. When a relation matched, the relation closure
    (`commands/relation_closure.rs`): at most two fully validated reads
    of the relation blobs plus an in-memory worklist, whatever the nesting
@@ -912,8 +941,8 @@ anomaly selection; bounding retention requires a scan-time contract.
 
 ### check
 
-- `--ids`: per-kind parallel scan checking ID ordering, the blobs merged in file order; an unindexed file is read in one parallel pass judging every kind, its type order taken from the decoded group kinds. `--full` adds duplicate detection: a kind the scan finds in strict `osm_id_cmp` order holds no duplicate and is final; each kind found out of order is read again with an ID bitmap.
-- `--refs`: referential integrity via `IdSet` (custom chunked bitset, `crates/lib/src/idset.rs`), one parallel phase per kind. Optional `--check-relations`.
+- `--ids`: one ordered parallel pass on the header walk's stream checking ID ordering, the blobs merged in file order; an unindexed blob is judged for every kind, its type order taken from the decoded group kinds. `--full` adds duplicate detection: a kind the scan finds in strict `osm_id_cmp` order holds no duplicate and is final; each kind found out of order is read again with an ID bitmap, after the walk.
+- `--refs`: referential integrity via `IdSet` (custom chunked bitset, `crates/lib/src/idset.rs`), one parallel phase per kind, the node phase on the header walk's stream. Optional `--check-relations`.
 
 Both read each blob through a projection on the block validator (`crates/lib/src/read/project_ids.rs`), not a built block, so they refuse exactly the blobs block construction refuses.
 
@@ -931,7 +960,7 @@ Both read each blob through a projection on the block validator (`crates/lib/src
   `--agreement` or during the first partition's way pass otherwise. A
   validated way-claiming blob containing another kind stops the check.
 
-Pinning (see "One input, one file, across passes"): `verify_ids` pins (header and indexdata probe, then schedule walk) and takes its `--full` allocation size from the pin. `check_index` reads front to back through one open and `check_refs` opens once (its schedule walk, sizing its allocation from an fstat of that descriptor), so neither pins of its own; `check_index` alone still reads a FIFO, while `check_refs` reads by position and cannot. All three take an `InputSource`. The CLI pins once itself when two or more checks run, and hands the pin to every check. `--ids` with `--refs` (a bare `check`) is one call, `check::pair::check_ids_and_refs`, which pins, probes the front and walks the schedule once for both, then reads each kind's blobs once for every check that reads that kind; on an unindexed file one pass reads every blob once for both checks through one projection, after which the reference check re-reads only the blobs whose judgement it dropped.
+Pinning (see "One input, one file, across passes"): `verify_ids` pins (header and indexdata probe, then schedule walk) and takes its `--full` allocation size from the pin. `check_index` reads front to back through one open and `check_refs` opens once (its schedule walk, sizing its allocation from the size that walk captured at open), so neither pins of its own; `check_index` alone still reads a FIFO, while `check_refs` reads by position and cannot. All three take an `InputSource`. The CLI pins once itself when two or more checks run, and hands the pin to every check. `--ids` with `--refs` (a bare `check`) is one call, `check::pair::check_ids_and_refs`, which pins, probes the front and walks the schedule once for both, then reads each kind's blobs once for every check that reads that kind; on an unindexed file one pass reads every blob once for both checks through one projection, after which the reference check re-reads only the blobs whose judgement it dropped.
 
 ### build-geocode-index
 

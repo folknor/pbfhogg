@@ -1,5 +1,40 @@
 # Add Locations To Ways
 
+### Sparse pass 0 on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `c605f280`)
+
+```sh
+python3 scripts/evict_page_cache.py <input>   # cold cells only, before each
+brokkr bench --iterations 1 --commit HEAD embed-locations --dataset germany --index-type sparse --inject-prepass yes
+brokkr bench --iterations 1 embed-locations --dataset germany --index-type sparse --inject-prepass yes
+```
+
+A is `c605f280`: pass 0 completes the split walk, then reserves its sets
+from the node claim and reads the way blobs. B reads them as the walk
+publishes them (`stream_scan_blobs_raw`), its sets reserved from the
+file's size in the stream's setup. `--inject-prepass` because plain
+explicit sparse takes the eager all-node route on this host and has no
+pass 0, and injection skips both route estimates, so pass 0's walk is the
+run's first, cold. Indexed Germany.
+
+| Order | Arm | Cache | Run | Wall |
+|---|---|---|---|---:|
+| 1 | A | cold | `fcfcbfe9` | 10460.5 ms |
+| 2 | B | cold | `f7a53612` | 9910.7 ms |
+| 3 | B | cold | `993cd6be` | 9864.4 ms |
+| 4 | A | cold | `c40e6387` | 10323.4 ms |
+| 5 | A | warm | `26307b17` | 10201.7 ms |
+| 6 | B | warm | `b9cefbd8` | 10176.2 ms |
+| 7 | A | warm | `f81e70bb` | 10175.1 ms |
+| 8 | B | warm | `bfb85ac0` | 10228.2 ms |
+
+Cold, B is 5% faster: pass 0's counters land at 1.54 s instead of 2.01 s
+(`f7a53612` against `fcfcbfe9`), its way reads hidden behind the walk over
+the way and relation tail, though it reads no node blob. Warm, neutral.
+Both arms spill no ref and insert all 534,766,601; peak anonymous memory
+5.146 GB against 5.160 GB. Under `--index-type auto` with a known budget
+the route estimate walks the headers first, so pass 0's walk is warm
+there and the gain is the warm row's. Landed.
+
 ### External id-bucket completion census, closed (bygg, 2026-11-30, `140fc785` plus a diagnostic)
 
 The question was whether external stage 2 could join an id bucket

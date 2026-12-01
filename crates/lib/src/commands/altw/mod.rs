@@ -1383,54 +1383,37 @@ fn emit_stats_counters(stats: &Stats, invocation: &crate::host::Recorder) {
 /// is what lets one repeat batch write them. For ordinary dense IDs this
 /// reservation removed the serial union from the bulk of pass 0. Spill
 /// remains for IDs outside the bound, including under the split reservation.
-fn reserve_pass0_sets(
-    file: &crate::read::input::InputFile,
-    claim: i64,
-    referenced: &mut IdSet,
-    shared: Option<&mut IdSet>,
-) -> Result<()> {
-    let file_len = file
-        .file()
-        .metadata()
-        .map_err(|e| {
-            crate::Error::from(e).context(format!("failed to stat {}", file.path().display()))
-        })?
-        .len();
+/// Reserve pass 0's sets from the size the header walker captured
+/// (`file_len`) alone: the workers start before the walk has claimed any
+/// node maximum. `IdSet::lazy_file_bound` stays below the direct
+/// directory's edge, where a reservation is vacant cells and a chunk
+/// materialises on its first write, so the refs decide how many bit arrays
+/// the sets own; on an honest file the reservation covers beyond what the
+/// node claim covered only refs above the file's highest node (dangling
+/// refs), which now materialise their chunks densely instead of spilling.
+/// Refs above the reservation, and negative ones, spill to the owners.
+fn reserve_pass0_sets(file_len: u64, referenced: &mut IdSet, shared: Option<&mut IdSet>) {
     let per_byte = if shared.is_some() {
         crate::tunables::ALTW_PASS0_PREPASS_IDS_PER_BYTE
     } else {
         crate::tunables::ALTW_PASS0_PREALLOC_IDS_PER_BYTE
     };
-    // Below 2^43 a reservation is lazy (chunks materialise on first write);
-    // above it `pre_allocate` would allocate eagerly. This caps the atomic
-    // directory's ID range. The observed refs decide how many bit arrays
-    // it owns, and spilled IDs can allocate chunks outside the reservation.
-    let bound = IdSet::file_bounded_max_id(claim, file_len, per_byte).min((1i64 << 43) - 1);
+    let bound = IdSet::lazy_file_bound(file_len, per_byte);
     referenced.pre_allocate(bound);
     if let Some(shared) = shared {
         shared.pre_allocate(bound);
     }
-    Ok(())
 }
 
 /// Insert one admitted blob's (closed-ring-trimmed) refs into the reserved
 /// sets, returning the refs the reservation does not cover, in order, for
-/// the spill owners. With no reservation every ref spills, so the buffer
-/// itself is handed over rather than a copy held beside it.
-fn insert_admitted_refs(
-    refs: &mut Vec<i64>,
-    reserved: bool,
-    referenced: &IdSet,
-    shared: Option<&IdSet>,
-) -> Vec<i64> {
-    if !reserved {
-        return std::mem::take(refs);
-    }
+/// the spill owners.
+fn insert_admitted_refs(refs: &[i64], referenced: &IdSet, shared: Option<&IdSet>) -> Vec<i64> {
     let mut spill = Vec::new();
     match shared {
         Some(shared) => {
             let mut batch = crate::idset::AtomicRepeatBatch::new(referenced, shared);
-            for &node_id in refs.iter() {
+            for &node_id in refs {
                 if !batch.insert(node_id) {
                     spill.push(node_id);
                 }
@@ -1439,7 +1422,7 @@ fn insert_admitted_refs(
         }
         None => {
             let mut batch = crate::idset::AtomicWordBatch::new(referenced);
-            for &node_id in refs.iter() {
+            for &node_id in refs {
                 if !batch.insert(node_id) {
                     spill.push(node_id);
                 }
@@ -1451,14 +1434,13 @@ fn insert_admitted_refs(
 
 /// Collect all node IDs referenced by ways (pass 0).
 ///
-/// Uses `build_classify_schedules_split` to obtain the way blob schedule
-/// and the node blobs' claimed highest ID via the pread-only
-/// `HeaderWalker`, then fans work out to `parallel_scan_blobs_raw`
-/// workers. Each worker decompresses one blob and walks the wire format
+/// The pread-only `HeaderWalker` publishes the way blobs (every blob of an
+/// unindexed file) to `stream_scan_blobs_raw` workers. Each worker
+/// decompresses one blob and walks the wire format
 /// directly via `scan_way_refs` - skipping `PrimitiveBlock` construction
 /// (no StringTable parse, no `(u32, u32)` group_ranges allocation) - and,
 /// once the blob is admitted, inserts its refs into the shared sets
-/// word-batched and atomically, as far as the claim-sized reservation
+/// word-batched and atomically, as far as the size-based reservation
 /// covers them. Uncovered refs go to exclusive signed-chunk owners.
 /// Store size and peak memory depend on the input; see
 /// `reference/performance/add-locations-to-ways.md` for measurements.
@@ -1466,6 +1448,19 @@ fn insert_admitted_refs(
 /// This scan uses the buffered handle opened by the schedule's
 /// `HeaderWalker::open`, regardless of `direct_io`. The worker pool reads
 /// through `ReadBuf`, which handles alignment for direct inputs.
+///
+/// The workers read the way blobs as the header walk publishes them
+/// (`stream_scan_blobs_raw`), so they overlap the walk over the way and
+/// relation tail, which on a cold file is a large share of the walk (about
+/// a third of Germany's). Under `--index-type auto` with a known budget the
+/// route estimate has walked the headers just before, so this walk is warm
+/// and the overlap small; explicit sparse and an unknown budget walk cold.
+/// The sets are reserved from the file's size inside the stream, before
+/// the first worker, and keep that coverage for the whole pass: an ID stays
+/// on one side of it, which the repeat detection across the atomic sets and
+/// the spill owners depends on. A refusal from the walk outranks every
+/// worker error, and the sets stay private until the walk, the workers and
+/// the owners have all finished.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn collect_way_referenced_node_ids(
     input: &PinnedInput,
@@ -1473,21 +1468,6 @@ fn collect_way_referenced_node_ids(
     inject_prepass: bool,
     host: &crate::host::Entered<'_>,
 ) -> Result<(IdSet, Option<IdSet>)> {
-    let (schedules, shared_file, max_ids) = crate::scan::classify::build_classify_schedules_split(
-        input,
-        crate::scan::classify::KindClaims::Refuse,
-        host,
-    )?;
-    // The node blobs' claimed highest ID sizes the sets the workers write
-    // atomically; an unindexed file (or one without node blobs) has no
-    // claim, reserves nothing, and sends every ref to the spill owners.
-    let (schedule, node_claim) = match schedules {
-        crate::scan::classify::KindSchedules::Indexed { nodes, ways, .. } => {
-            (ways, (!nodes.is_empty()).then_some(max_ids[0]))
-        }
-        crate::scan::classify::KindSchedules::Unindexed(blobs) => (blobs, None),
-    };
-    let mut referenced = IdSet::new();
     // Prepass needs two independent facts: whether an ID has been seen at
     // all, and whether it was referenced again (a closed ring's repeated last
     // ref is stripped in the scan closure below and does not count).
@@ -1498,22 +1478,39 @@ fn collect_way_referenced_node_ids(
     // and uses a cheaper set-only spill loop. Retain this explicit
     // opt-in cost rather than replacing measured default-path membership
     // with a multi-state encoding or a per-worker duplicate set.
-    let mut shared = inject_prepass.then(IdSet::new);
-    let reserved = node_claim.is_some();
-    if let Some(claim) = node_claim {
-        reserve_pass0_sets(&shared_file, claim, &mut referenced, shared.as_mut())?;
-    }
+    //
+    // Reserved by the stream's setup, before any worker reads them.
+    let sets: std::sync::OnceLock<(IdSet, Option<IdSet>)> = std::sync::OnceLock::new();
     let mut refs_total = 0;
     let mut spilled_refs_total = 0;
     let worker_insert_ns = std::sync::atomic::AtomicU64::new(0);
-    let (referenced_ref, shared_ref) = (&referenced, shared.as_ref());
+    let sets_ref = &sets;
     let spills = spill::Owners::collect(inject_prepass, host, |owners| {
-        crate::scan::classify::parallel_scan_blobs_raw(
-            &shared_file,
-            &schedule,
-            None,
+        crate::scan::classify::stream_scan_blobs_raw(
+            input.into(),
+            crate::scan::classify::KindClaims::Refuse,
+            // Way blobs, or every blob of an unindexed file; the walk
+            // refuses a mixture.
+            |_, index| index.is_none_or(|index| index.kind == crate::ElementKind::Way),
+            |size| {
+                let mut referenced = IdSet::new();
+                let mut shared = inject_prepass.then(IdSet::new);
+                reserve_pass0_sets(size, &mut referenced, shared.as_mut());
+                sets_ref.set((referenced, shared)).map_err(|_| {
+                    crate::Error::internal("altw pass 0: the sets were reserved twice")
+                })
+            },
             || (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-            |_position, decompressed, (refs_buf, group_starts, blob_refs, batches), gate| {
+            |_position,
+             _entry,
+             decompressed,
+             (refs_buf, group_starts, blob_refs, batches),
+             gate| {
+                let Some((referenced_ref, shared_ref)) = sets_ref.get() else {
+                    return Err(crate::Error::internal(
+                        "altw pass 0: a worker ran before the sets were reserved",
+                    ));
+                };
                 blob_refs.clear();
                 let kinds = crate::scan::way::scan_way_refs(
                     decompressed,
@@ -1534,7 +1531,7 @@ fn collect_way_referenced_node_ids(
                 let admitted = gate.admit(kinds)?;
                 let blob_ref_count = blob_refs.len() as u64;
                 let insert = crate::counters::Stopwatch::start();
-                let spill = insert_admitted_refs(blob_refs, reserved, referenced_ref, shared_ref);
+                let spill = insert_admitted_refs(blob_refs, referenced_ref, shared_ref.as_ref());
                 worker_insert_ns
                     .fetch_add(insert.elapsed_ns(), std::sync::atomic::Ordering::Relaxed);
                 owners.route(&spill, batches)?;
@@ -1546,7 +1543,13 @@ fn collect_way_referenced_node_ids(
             },
             host,
         )
+        .map(drop)
     })?;
+    let Some((mut referenced, mut shared)) = sets.into_inner() else {
+        return Err(crate::Error::internal(
+            "altw pass 0: the stream ended without reserving its sets",
+        ));
+    };
     // Coverage and owner routing are both determined by the chunk. Sets
     // are disjoint, so merge moves populated chunk buffers whole.
     for (spill_referenced, spill_shared) in spills {
@@ -1995,23 +1998,16 @@ mod tests {
 
     #[test]
     fn pass0_prepass_reserves_both_sets_and_spills_outside_the_cap() {
-        let dir = crate::path_guard::tests::scratch();
-        let path = dir.path().join("reservation-size");
-        std::fs::File::create(&path)
-            .unwrap()
-            .set_len(6 << 20)
-            .unwrap();
-        let file = crate::read::input::InputFile::open(path.as_path()).unwrap();
         let mut referenced = crate::idset::IdSet::new();
         let mut shared = crate::idset::IdSet::new();
-        super::reserve_pass0_sets(&file, i64::MAX, &mut referenced, Some(&mut shared)).unwrap();
+        super::reserve_pass0_sets(6 << 20, &mut referenced, Some(&mut shared));
 
-        // Six IDs per byte covers the second chunk. Four only covered
-        // the first. An exaggerated claim still cannot reserve the third.
+        // Six IDs per byte of a 6 MiB file covers the second chunk. Four
+        // only covered the first. The file's size cannot reserve the third.
         let covered = 1 << 25;
         let outside = 1 << 26;
-        let mut refs = vec![covered, outside, -7, covered];
-        let spill = super::insert_admitted_refs(&mut refs, true, &referenced, Some(&shared));
+        let refs = vec![covered, outside, -7, covered];
+        let spill = super::insert_admitted_refs(&refs, &referenced, Some(&shared));
         assert_eq!(spill, [outside, -7]);
         assert!(referenced.get(covered));
         assert!(shared.get(covered));
@@ -2132,6 +2128,54 @@ mod tests {
                 std::fs::read(ranked).unwrap()
             );
         }
+    }
+
+    /// Pass 0's workers read way blobs as the header walk publishes them,
+    /// long before the walk reaches an unindexed blob past them; the walk's
+    /// partial-index refusal still decides the run, located at that blob.
+    #[test]
+    fn pass0_refuses_a_late_partial_index_after_workers_start() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("late-unindexed.pbf");
+        let mut writer = PbfWriter::to_path_sync(&input, Compression::None).unwrap();
+        writer
+            .write_header(&HeaderBuilder::new().sorted().build().unwrap())
+            .unwrap();
+        let mut builder = BlockBuilder::new();
+        builder.add_node(1, 100, 200, [], None);
+        writer
+            .write_primitive_block_owned(builder.take_owned().unwrap().unwrap())
+            .unwrap();
+        builder.add_way(10, [("highway", "residential")], &[1], None);
+        let way = builder.take().unwrap().unwrap();
+        // The tail lies beyond the scanner queue and the pool's channels.
+        for _ in 0..2_048 {
+            writer.write_primitive_block(way).unwrap();
+        }
+        writer.write_primitive_block_no_indexdata(way).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let (host, mode) = sparse_test_host(None);
+        let Err(err) = embed_fixture(
+            &host,
+            &input,
+            &dir.path().join("out.pbf"),
+            false,
+            false,
+            true,
+        ) else {
+            panic!("a late partial index refuses the run");
+        };
+        assert!(mode.collected_refs.load(Relaxed), "pass 0 ran");
+        assert!(
+            matches!(
+                err.kind(),
+                crate::error::ErrorKind::MissingIndexdata { partial: true, .. }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.blob_index(), Some(2_050));
     }
 
     #[test]

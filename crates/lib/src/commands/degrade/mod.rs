@@ -1260,6 +1260,16 @@ fn degrade_decode_path(
         // Selection needs every blob's candidates, and must finish before the
         // writer opens: an over-large N must not leave a header-only output
         // behind. So this route completes the walk first.
+        //
+        // That barrier does not itself force the completed walk: selection
+        // could read each blob's smallest-N candidates on the walk's stream
+        // and reduce them globally after it, the writer still opening only
+        // once the walk, the selection and the distinct-count check are
+        // done. It is not done because `--drop-ids` makes fixtures for
+        // benchmarks and tests, not a production cold workload, so the walk
+        // it would overlap (about 1.25 s cold on Germany) buys nothing a
+        // user waits on. A port would also have to keep the node, way,
+        // relation precedence among payload errors the phased selection has.
         let (schedules, file, _max_ids) = crate::scan::classify::build_classify_schedules_split(
             input,
             crate::scan::classify::KindClaims::Refuse,
@@ -1296,8 +1306,9 @@ fn degrade_decode_path(
         let ((file, bound, mut opened, streamed), rest) = crate::scan::classify::stream_node_phase(
             input.into(),
             crate::scan::classify::KindClaims::Refuse,
+            false,
             host,
-            |file, entries| {
+            |file, _, entries| {
                 let bound = prealloc_bound_of(file)?;
                 let mut opened = open_writer()?;
                 let stats = phase(

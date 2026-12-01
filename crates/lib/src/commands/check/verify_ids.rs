@@ -288,23 +288,26 @@ fn violation_to_json(v: &IdViolation) -> serde_json::Value {
 ///
 /// Two internal paths depending on `opts.full`:
 ///
-/// - **Streaming (default):** one parallel phase per kind via
-///   `parallel_project_phase`. Each blob's IDs are judged during validation,
-///   without building a block or populating an ID set. This checks ID
-///   monotonicity and offset-based type order.
-/// - **Full:** the streaming scan first, which proves a kind with no order
-///   violation duplicate-free (strictly increasing under `osm_id_cmp`), then
-///   for each kind it found out of order only, a second read with a shared
-///   `IdSet` populated via `try_insert_atomic_if_new` for cross-blob
-///   duplicate detection. A negative ID is judged like any other: its order
-///   by `osm_id_cmp`, its duplicates through the set's negative family,
-///   which no pre-allocation covers, so every negative goes through the
-///   phase's serial side set.
+/// - **Streaming (default):** one ordered pool over the blobs the header
+///   walk publishes as it runs (`streamed_scan`). Each blob's IDs are judged
+///   during validation, without building a block or populating an ID set.
+///   This checks ID monotonicity and type order, offset-based from the
+///   claims on an indexed file. A damaged file reports the first payload
+///   failure in file order.
+/// - **Full:** the same streamed scan first, which proves a kind with no
+///   order violation duplicate-free (strictly increasing under
+///   `osm_id_cmp`) and records every blob by kind, then for each kind it
+///   found out of order only, a second read of the blobs that may share an
+///   ID, with a shared `IdSet` populated via `try_insert_atomic_if_new` for
+///   cross-blob duplicate detection. A negative ID is judged like any other:
+///   its order by `osm_id_cmp`, its duplicates through the set's negative
+///   family, which no pre-allocation covers, so every negative goes through
+///   the phase's serial side set.
 ///
-/// No kind's judgement depends on another's, so an unindexed file, whose
-/// blobs' kinds the header walk cannot know, is read in one phase instead:
-/// each blob decoded once, its IDs judged per kind and its type order from
-/// the kinds the decode found (`scan_kinds`).
+/// No kind's judgement depends on another's, so an unindexed blob, whose
+/// kind the header walk cannot know, is read once and its IDs judged per
+/// kind, its type order from the kinds the decode found; the duplicate pass
+/// reads the union of the kinds' replays once (`scan_kinds`).
 ///
 /// Both modes use the same per-blob worker shape to keep the planet-scale
 /// memory floor bounded. Streaming mode previously walked
@@ -316,12 +319,14 @@ fn violation_to_json(v: &IdViolation) -> serde_json::Value {
 ///
 /// # Planet-scale memory
 ///
-/// Streaming mode: per-blob `BlobVerifyResult` plus the schedule vec; no ID
-/// set. `--full` on a file in order per kind costs the same.
+/// Streaming mode: a per-blob `BlobVerifyResult` for every blob of a
+/// selected kind; no ID set. `--full` on a file in order per kind costs
+/// that plus the walk's record of every blob by kind.
 ///
 /// `--full`'s duplicate pass: an `IdSet` per kind it reads, its bitset
-/// pre-allocated over the range `check::id_alloc_bound` chooses (at least the
-/// live-OSM range for the kind) for the workers' atomic setters; an ID above
+/// reserved over the range `check::id_alloc_bound` chooses from the file's
+/// size (at least the live-OSM range for the kind) for the workers' atomic
+/// setters; an ID above
 /// it goes into a side set from the phase's serial merge, moved into the
 /// kind's set after the phase. The planet node set alone is gigabytes, so an
 /// out-of-order file pays that peak and a second read of those kinds.
@@ -334,8 +339,8 @@ fn violation_to_json(v: &IdViolation) -> serde_json::Value {
 ///
 /// # Kind claims
 ///
-/// On an indexed file each kind's phase reads the blobs whose indexdata
-/// claims that kind, and type order is judged from those claims (an empty
+/// On an indexed file the scan reads the blobs whose indexdata claims a
+/// selected kind, and type order is judged from those claims (an empty
 /// blob claiming a kind counts as that kind), so a decoded element of another
 /// kind in a scheduled blob stops the check
 /// ([`CheckOutcome::Stopped`](super::CheckOutcome)), discarding the type
@@ -601,7 +606,7 @@ fn verify_ids_streaming_parallel(
         crate::commands::input_front::sorted_and_indexed(pin, opts.direct_io, host)?;
 
     let type_filter = TypeFilter::or_all(opts.type_filter);
-    let scanned = streamed_scan(pin, &type_filter, opts.max_errors, host)?;
+    let (scanned, _) = streamed_scan(pin, &type_filter, opts.max_errors, None, host)?;
 
     host.invocation.marker("VERIFYIDS_SCAN_END");
 
@@ -629,12 +634,19 @@ fn verify_ids_streaming_parallel(
 /// order, where the kind-phased scan reported the first in its node, way,
 /// relation phase order; on a file sorted by type the two agree across
 /// kinds.
+///
+/// `recorder`, for `--full`, records every data entry by kind on the walk's
+/// thread, so its duplicate pass can cut each kind's replay from the
+/// schedule positions this scan's results are indexed by: a kind's position
+/// among the blobs claiming it, or an unindexed blob's among all of them.
+/// Returns the walk's file beside the scan.
 fn streamed_scan(
     pin: &PinnedInput,
     type_filter: &TypeFilter,
     max_errors: usize,
+    mut recorder: Option<&mut crate::scan::classify::KindRecorder>,
     host: &crate::host::Entered<'_>,
-) -> Result<Scanned> {
+) -> Result<(Scanned, crate::read::input::InputFile)> {
     let limit = effective_error_limit(max_errors);
     let mut kinds = ElementKindSet::default();
     for kind in KINDS {
@@ -645,7 +657,7 @@ fn streamed_scan(
     let mut claimed: KindSpans<(u64, usize)> = [None; 3];
     let mut grouped: KindSpans<(u64, usize)> = [None; 3];
     let mut per_kind: PerKind = std::array::from_fn(|_| Vec::new());
-    crate::scan::classify::stream_project_phase_ordered_routed(
+    let (_, file) = crate::scan::classify::stream_project_phase_ordered_routed(
         pin.into(),
         crate::scan::classify::StreamFilter {
             note_unindexed: true,
@@ -656,13 +668,18 @@ fn streamed_scan(
         ),
         None,
         None,
-        |entry, _| match entry.claim() {
-            Some(kind) => {
-                let at = (entry.frame_start(), 0);
-                widen(&mut claimed[usize::from(kind.ordinal())], at, at);
-                selects(type_filter, kind)
+        |entry, index| {
+            if let Some(recorder) = recorder.as_deref_mut() {
+                recorder.record(*entry, index);
             }
-            None => true,
+            match entry.claim() {
+                Some(kind) => {
+                    let at = (entry.frame_start(), 0);
+                    widen(&mut claimed[usize::from(kind.ordinal())], at, at);
+                    selects(type_filter, kind)
+                }
+                None => true,
+            }
         },
         || (),
         |buffer, _: &mut ()| -> Result<([BlobVerifyResult; 3], KindSpans<usize>)> {
@@ -713,7 +730,7 @@ fn streamed_scan(
             scanned.kinds[usize::from(kind.ordinal())] = Some(merge_kind(per_blob, kind, limit)?);
         }
     }
-    Ok(scanned)
+    Ok((scanned, file))
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,10 +1236,8 @@ impl BlobVerifyResult {
     }
 }
 
-/// Full-mode entry: `scan_kinds` with an ID set per selected kind. No
-/// kind's judgement depends on another's (verify_ids only cares about
-/// per-kind monotonicity and per-kind duplicates), so on an indexed file
-/// phase ordering is purely for phase-wall attribution in the sidecar.
+/// Full-mode entry: the proof pass, then the duplicate pass over the kinds
+/// it found out of order.
 fn verify_ids_full_parallel(
     pin: &PinnedInput,
     opts: &VerifyIdsOptions,
@@ -1231,39 +1246,32 @@ fn verify_ids_full_parallel(
     host.invocation.marker("VERIFYIDS_SCAN_START");
 
     // Cheap: one front read of the header and the first data blob's header.
-    // parallel_classify_phase reads through its own descriptor, the
-    // shared_file from build_classify_schedules_split.
     let (header_sorted, indexed) =
         crate::commands::input_front::sorted_and_indexed(pin, opts.direct_io, host)?;
 
     let type_filter = TypeFilter::or_all(opts.type_filter);
 
-    let (schedules, shared_file, max_ids) = crate::scan::classify::build_classify_schedules_split(
+    // The proof pass: the default mode's scan, on the header walk's stream,
+    // its errors in the same file order. `osm_id_cmp` is a strict total
+    // order over every `i64` (its key is injective), so a kind with no order
+    // violation, within a blob or across blobs in file order, is strictly
+    // increasing and holds no duplicate: its findings are final and it
+    // never allocates an ID set. Nothing a header or indexdata claims is
+    // believed for this. The walk records every blob by kind meanwhile, for
+    // the duplicate pass's replay.
+    let mut recorder = crate::scan::classify::KindRecorder::new(true, false);
+    let (mut scanned, shared_file) = streamed_scan(
         pin,
-        crate::scan::classify::KindClaims::Refuse,
-        host,
-    )?;
-
-    // The proof pass: the streaming scan. `osm_id_cmp` is a strict total
-    // order over every `i64` (its key is injective), so a kind with no order violation, within a blob or across
-    // blobs in file order, is strictly increasing and holds no duplicate:
-    // its findings are final and it never allocates an ID set. Nothing a
-    // header or indexdata claims is believed for this. Type order is judged
-    // here, from the schedules' offsets on an indexed file (no extra I/O) and
-    // from the decoded kinds on an unindexed one (see `scan_kinds`).
-    let mut scanned = scan_kinds(
-        &shared_file,
-        &schedules,
         &type_filter,
-        [None, None, None],
         opts.max_errors,
+        Some(&mut recorder),
         host,
     )?;
+    let schedules = recorder.finish(&host.invocation)?.schedules;
     duplicate_pass(
         &mut scanned,
         &shared_file,
         &schedules,
-        max_ids,
         pin,
         opts.max_errors,
         host,
@@ -1288,7 +1296,6 @@ pub(super) fn duplicate_pass(
     scanned: &mut Scanned,
     shared_file: &crate::read::input::InputFile,
     schedules: &KindSchedules,
-    max_ids: [i64; 3],
     pin: &PinnedInput,
     max_errors: usize,
     host: &crate::host::Entered<'_>,
@@ -1313,10 +1320,11 @@ pub(super) fn duplicate_pass(
     }
     if dup_filter.nodes || dup_filter.ways || dup_filter.relations {
         host.invocation.marker("VERIFYIDS_DUPLICATES_START");
-        // Indexdata only sizes the bounded parallel allocation. Decoded IDs
-        // outside it are inserted serially from each phase's merge, so
-        // regional files with sparse global IDs need no moving ID ceiling.
-        // The size is the pinned file's, the one both opens read.
+        // The file's size alone sizes the bounded parallel reservation
+        // (`check::id_alloc_bound`). Decoded IDs outside it are inserted
+        // serially from each phase's merge, so regional files with sparse
+        // global IDs need no moving ID ceiling. The size is the pinned
+        // file's, the one both opens read.
         let file_len = pin.metadata()?.len();
         let floors = [
             crate::tunables::NODE_ID_FLOOR,
@@ -1326,7 +1334,7 @@ pub(super) fn duplicate_pass(
         let mut sets: [IdSet; 3] = std::array::from_fn(|_| IdSet::new());
         for (index, (set, floor)) in sets.iter_mut().zip(floors).enumerate() {
             if selects(&dup_filter, KINDS[index]) {
-                set.pre_allocate(super::id_alloc_bound(max_ids[index], floor, file_len));
+                set.pre_allocate(super::id_alloc_bound(floor, file_len));
             }
         }
         let replays = scanned

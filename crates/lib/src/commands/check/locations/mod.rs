@@ -951,6 +951,7 @@ fn prepass(
                 true
             }
         },
+        |_| Ok(()),
         KeyWorker::default,
         |_pos, entry, block, worker, gate| {
             let out = prepass_blob(entry, block, worker, shards, credit, cap)?;

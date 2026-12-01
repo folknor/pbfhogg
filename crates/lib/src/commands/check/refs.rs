@@ -11,7 +11,7 @@ use crate::read::project_ids::{
     IdScratch, KindIds, RelationSpan, RelationSpans, SpanSource, WaySpan, WaySpans,
 };
 use crate::scan::classify::{
-    KindSchedules, ScheduledBlob, build_classify_schedules_split, parallel_project_phase,
+    PhasedRest, ScheduledBlob, parallel_project_phase, run_stream_unordered,
 };
 use crate::tunables::{NODE_ID_FLOOR, RELATION_ID_FLOOR, WAY_ID_FLOOR};
 
@@ -185,8 +185,12 @@ fn append_capped_missing_refs(
 ///
 /// # Architecture
 ///
-/// One header walk sorts the blobs by kind (`build_classify_schedules_split`)
-/// and each phase dispatches through `parallel_project_phase`: workers pread
+/// One header walk sorts the blobs by kind. The node phase reads the node
+/// blobs as the walk publishes them (`stream_node_phase`, on the unordered
+/// pool `parallel_project_phase` runs), while the walk records the way and
+/// relation blobs; each later phase dispatches through
+/// `parallel_project_phase` once the walk has ended. A refusal from the
+/// walk outranks every phase error. Workers pread
 /// and decompress each blob and validate it through a projection on the block
 /// validator instead of building a block (`read::project_ids`: the node IDs,
 /// each way's ID and `refs` position, each relation's ID and member-array
@@ -229,9 +233,9 @@ fn append_capped_missing_refs(
 ///
 /// # Planet-scale memory usage
 ///
-/// Uses `IdSet` for all three ID sets, each pre-allocated as a bitset over
-/// the ID range `check::id_alloc_bound` chooses (at least the live-OSM range
-/// for the kind, whatever the file's size) and grown after each phase by the
+/// Uses `IdSet` for all three ID sets, each reserved as a bitset over the
+/// ID range `check::id_alloc_bound` chooses from the file's size (at least
+/// the live-OSM range for the kind) and grown after each phase by the
 /// IDs above it, which the phase's merge collects into a side set as results
 /// arrive. The node set is about 1.6 GB, ways about 175 MB and relations
 /// about 3 MB.
@@ -322,37 +326,26 @@ pub(super) struct Sets {
 }
 
 impl Sets {
-    /// The three sets, pre-allocated over the ranges `check::id_alloc_bound`
-    /// chooses from the walk's per-kind `max_ids` and the size of `file`
-    /// (the walk's own descriptor, the one every phase reads, so it
-    /// describes that file even when the input was a bare path a stat would
-    /// resolve again). The way and relation sets only under
+    /// The three sets, reserved over the ranges `check::id_alloc_bound`
+    /// chooses from `file_len`, the size the header walker captured when it
+    /// opened the file every phase reads (no claim, and no stat that could
+    /// fail or describe another file). The way and relation sets only under
     /// `check_relations`.
-    pub(super) fn allocate(file: &InputFile, max_ids: [i64; 3], judge: Judge) -> Result<Self> {
-        let file_len = file
-            .file()
-            .metadata()
-            .map_err(|e| {
-                crate::Error::from(e).context(format!("failed to stat {}", file.path().display()))
-            })?
-            .len();
+    pub(super) fn allocate(file_len: u64, judge: Judge) -> Self {
         let mut sets = Sets {
             nodes: IdSet::new(),
             ways: IdSet::new(),
             relations: IdSet::new(),
         };
         sets.nodes
-            .pre_allocate(super::id_alloc_bound(max_ids[0], NODE_ID_FLOOR, file_len));
+            .pre_allocate(super::id_alloc_bound(NODE_ID_FLOOR, file_len));
         if judge.check_relations {
             sets.ways
-                .pre_allocate(super::id_alloc_bound(max_ids[1], WAY_ID_FLOOR, file_len));
-            sets.relations.pre_allocate(super::id_alloc_bound(
-                max_ids[2],
-                RELATION_ID_FLOOR,
-                file_len,
-            ));
+                .pre_allocate(super::id_alloc_bound(WAY_ID_FLOOR, file_len));
+            sets.relations
+                .pre_allocate(super::id_alloc_bound(RELATION_ID_FLOOR, file_len));
         }
-        Ok(sets)
+        sets
     }
 }
 
@@ -595,25 +588,26 @@ impl Tally {
     }
 }
 
-/// Phase 1 of an indexed file: the node blobs into `node_ids`.
+/// Phase 1 of an indexed file: the node blobs into `node_ids`, read as the
+/// header walk publishes them.
 fn node_phase(
     file: &InputFile,
-    schedule: &[ScheduledBlob],
+    entries: &mut (dyn Iterator<Item = ScheduledBlob> + Send),
     sets: &Sets,
     tally: &mut Tally,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
-    parallel_project_phase(
+    run_stream_unordered(
         file,
-        schedule,
+        entries,
         None,
         IdScratch::default,
-        |_, buffer, scratch| -> Result<(u64, Vec<i64>)> {
+        |buffer, scratch| -> Result<(u64, Vec<i64>)> {
             let (KindIds { .. }, accepted) = buffer
                 .project_ids_and_refs(|_, _| KindIds::of(ElementKind::Node, &mut *scratch))?;
             replay_nodes(scratch, &accepted, &sets.nodes)
         },
-        |_seq, (count, overflow_ids)| tally.merge_nodes(count, overflow_ids, host),
+        |_, _, (count, overflow_ids)| tally.merge_nodes(count, overflow_ids, host),
         host,
     )
 }
@@ -849,41 +843,46 @@ pub(super) fn check_refs_inner(
 
     host.invocation.marker("CHECKREFS_SCAN_START");
 
-    // Single header-chain walk sorting every blob by kind at once. A cold
-    // walk over a large file costs seconds; one walk per kind would triple
-    // that cost.
-    let (schedules, shared_file, max_ids) =
-        build_classify_schedules_split(input, crate::scan::classify::KindClaims::Refuse, host)?;
-
-    // Bound indexdata-driven allocation, then insert observed IDs outside
-    // that allocation (above it, or negative) after each parallel phase
-    // joins. A regional
-    // extract retains global IDs; its file size is not a validity ceiling.
-    // The size is an fstat of the walk's own descriptor, the one every phase
-    // reads, so it describes that file even when `input` is a bare path a
-    // stat would resolve again.
-    let mut sets = Sets::allocate(&shared_file, max_ids, judge)?;
-
     let mut tally = Tally::default();
 
     // ------------------------------------------------------------------
-    // Phase 1 - the node blobs of an indexed file, or every blob of an
-    // unindexed one, judging what it can. Afterwards `node_ids` is complete.
+    // Phase 1 - the node blobs of an indexed file, read on the header
+    // walk's stream while the walk records the way and relation blobs for
+    // the phases after it; or, once the walk has found the file unindexed,
+    // every blob, judging what it can. Afterwards `node_ids` is complete.
+    //
+    // The sets are reserved from the file's size inside the stream, so a
+    // walk refusal outranks everything the phase did; observed IDs outside
+    // the reservation (above it, or negative) are inserted after each phase
+    // joins. A regional extract retains global IDs; its file size is not a
+    // validity ceiling.
     // ------------------------------------------------------------------
+    host.invocation.marker("CHECKREFS_NODES_START");
+    let ((shared_file, mut sets), rest) = crate::scan::classify::stream_node_phase(
+        input,
+        crate::scan::classify::KindClaims::Refuse,
+        false,
+        host,
+        |file, size, entries| {
+            let sets = Sets::allocate(size, judge);
+            node_phase(file, entries, &sets, &mut tally, host)?;
+            Ok((file.clone(), sets))
+        },
+    )?;
     let mut unindexed_blobs: u64 = 0;
-    let (node_blobs, way_schedule, rel_schedule) = match schedules {
-        KindSchedules::Indexed {
+    let (node_blobs, way_schedule, rel_schedule) = match rest {
+        PhasedRest::Indexed {
             nodes,
             ways,
             relations,
+            ..
         } => {
-            host.invocation.marker("CHECKREFS_NODES_START");
-            node_phase(&shared_file, &nodes, &sets, &mut tally, host)?;
             sets.nodes.merge(std::mem::take(&mut tally.node_overflow));
             host.invocation.marker("CHECKREFS_NODES_END");
-            (nodes.len() as u64, ways, relations)
+            (nodes as u64, ways, relations)
         }
-        KindSchedules::Unindexed(blobs) => {
+        PhasedRest::Unindexed(blobs) => {
+            host.invocation.marker("CHECKREFS_NODES_END");
             unindexed_blobs = blobs.len() as u64;
             host.invocation.marker("CHECKREFS_UNINDEXED_START");
             let (ways, relations) =

@@ -61,51 +61,28 @@ payload again into another buffer. The completed `schedule_walk` and
 costs about 1.25 s on bygg, 30 ms warm.
 [Snapshot schedule](../reference/performance/time-filter.md#snapshot-schedule-with-warm-and-cold-headers-bygg-2026-11-29-655663ea).
 
-Streamed at 2026-11-30 (`with_schedule_stream` in `scan/classify.rs`, which
-takes kind and tag blob filters, and `stream_node_phase` for kind-phased
-passes): time-filter snapshot, `cat --clean` with or without `--type`, PBF
-ID lists, `inspect tags` with any filter, `inspect --nodes` on either input,
-forced raw repack, and indexed repack's node phase; then (2026-12-01)
-check --locations' node pass (landed with a way-validation change, so its
-gain is not the port's alone) and degrade's node phase without `--drop-ids`
-(cold Germany -6.6%); then renumber's pass 1, on its own walker through
-the shared `stream_discovery` (cold Germany -8%, planet -4 to -9%, warm
-neutral, planet peak +0.3 to 0.6 GB); then `check --ids` without `--full`
-(one ordered pool over every kind, errors in file order; cold Germany
--27%, warm -3%) and smart extract's unsorted pass 2 (pass 2 -15%, about
-300 ms of a wall dominated by pass 1). The other ports gained 7-34% cold on
-Germany except relation-only selections, whose blobs end the file
-(neutral). Measurements are in `reference/performance/` per command.
-
-Remaining completed-walk routes, surveyed and sparred (codex sessions
-`01a22bc9`, `01a2300c`, `01a23116`) but not ported, with what could start
-before the walk ends:
-
-- tags-filter two-pass, sparse ALTW pass 0, `check --refs`: the claimed
-  maxima only size the atomic fast paths, and spill paths already accept
-  uncovered IDs, so collection could run during discovery into growable
-  sets. Reference checks still need complete node membership before
-  judging ways. The allocation change needs its own measurement against
-  the overlap.
-- `check --ids --full` sizes its ID sets from the claimed maxima, like the
-  three above. The bare check pair needs `stop_on_finding` and the front
-  probe's finding arbitrated separately; ported, it would also take the
-  plain `--ids` rule that the first damaged blob in file order is reported,
-  where today it reports by kind phase.
-- degrade `--drop-ids`: global selection and the writer stay behind the
-  walk, but each blob's smallest-N candidates could be computed during
-  discovery, keeping node, way, relation order among payload errors.
+Every surveyed dense or reference-collecting route now reads on the walk's
+stream; `reference/pipeline.md` names them, and each command's file under
+`reference/performance/` holds its cells (cold Germany gains 5-34%, warm
+neutral to a few percent). A pass that reads only way blobs still gains
+cold: the walk over the way and relation tail is about a third of a cold
+Germany walk (tags-filter `w/` -14%, sparse ALTW pass 0 -5%). Relation-only
+selections, whose blobs end the file, measured neutral.
 
 Not ported, with the reason at the code: geocode build's indexed Pass 1
 (on sorted input its relation blobs are the file's tail; unsorted indexed
-input, which geocode accepts, could place them earlier and is unmeasured)
-and external ALTW (stage 1 needs the completed walk; the relation-member
-scan ended inside pass A on the recorded planet cells).
-Other completed walks were never surveyed for this: sparse ALTW pass 1 and
-its relation-member scan, the ALTW route estimate and passthrough walks,
-`getid --add-referenced`, extract and multi-extract schedules, smart pass 1,
-the inspect scan, the apply-changes scanner and `blob_merge`. Several are
-selective consumers.
+input, which geocode accepts, could place them earlier and is unmeasured),
+external ALTW (stage 1 needs the completed walk; the relation-member scan
+ended inside pass A on the recorded planet cells) and degrade
+`--drop-ids` (a fixture-making perturbation with no cold workload; its
+selection could take each blob's smallest-N candidates on the stream).
+Other completed walks were never surveyed for this: sparse ALTW pass 1's
+relation-member scan, the ALTW route estimate and passthrough walks,
+`getid --add-referenced`, getparents' walker arm, extract and
+multi-extract schedules, smart pass 1, the inspect scan, the apply-changes
+scanner and `blob_merge`. Several are selective consumers; the way-tail
+result above says a selective consumer whose blobs follow the node region
+can still gain cold.
 
 Streamed phases issue no payload `WILLNEED`; the omission measured neutral
 on relation tag counts, and is unmeasured on its own elsewhere.

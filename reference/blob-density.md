@@ -102,21 +102,22 @@ phase (shape-2 throughput). The serial walk is invisible at 50 k blobs
 check-refs cell below), so these **regress on high blob count** via the
 walk term even though their payload phase is shape-2. The completed
 walks in `crates/lib/src/scan/classify.rs` (`build_classify_schedules_split`
-and its siblings, behind `check --refs`, `check --ids --full`, the bare
-check pair and `degrade --drop-ids`, among others) have this shape. The
-streamed routes (`with_schedule_stream` and `stream_discovery`, behind
-plain `check --ids`, `cat --clean`, `repack`'s node phase, `degrade`'s
-node phase and others; `reference/pipeline.md` names them) walk the same
-serial chain, but their workers start on the first published batch, so the
-walk term overlaps the payload phase instead of preceding it.
+and its siblings, behind `degrade --drop-ids` among others) have this
+shape. The streamed routes (`with_schedule_stream` and
+`stream_discovery`, behind `check --ids` with or without `--full`,
+`check --refs` and the bare check pair's node phase, two-pass
+tags-filter's pass 1, sparse add-locations-to-ways pass 0, `cat --clean`,
+`repack`'s node phase, `degrade`'s node phase and others;
+`reference/pipeline.md` names them) walk the same serial chain, but their
+workers start on the first published batch, so the walk term overlaps the
+payload phase instead of preceding it.
 
 The serial walk cannot be trivially parallelized: PBF has no top-level
 blob index, so blob N+1's offset is only known after reading blob N's
 header. On a cold file of small blobs the walk reads ahead in windows
 (see "The walk term" below), which shortens the walk term without
 parallelising it; a header-warm walk and a walk of the planet dump's
-large blobs keep the per-blob probe. tags-filter escapes this because
-its own scan is not the serial `build_classify_schedules_split` walk.
+large blobs keep the per-blob probe.
 
 The rest of this note's asymmetry evidence is about shape 1 and the
 shape-3 walk term. Shapes 2/3 are covered by the tags-filter and

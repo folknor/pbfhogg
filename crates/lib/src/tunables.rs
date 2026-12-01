@@ -922,7 +922,7 @@ pub(crate) const ALTW_STAGE3_SLOT_READ_BYTES: usize = 1024 * 1024;
 pub(crate) const ALTW_WHOLE_BLOB_BYTES: usize = 512 * 1024 * 1024;
 
 /// Node IDs per input byte that the plain sparse pass 0 reference set may
-/// cover with atomic insertion, up to the node blobs' claimed maximum.
+/// cover with atomic insertion, from the input's size alone.
 /// Each touched chunk costs 4 MiB even if a serial array chunk could hold
 /// its members. Eight IDs per byte caps the atomic bitmap at the input's
 /// size plus chunk rounding. Uncovered refs go to signed-chunk owners.
@@ -954,7 +954,8 @@ pub(crate) const ALTW_PASS0_SPILL_QUEUE_DEPTH: usize = 8;
 pub(crate) const RENUMBER_RELATIONS_WORKERS_CAP: usize = 6;
 
 /// IDs the pass 1 node pre-allocation may cover per input byte, passed to
-/// `IdSet::file_bounded_max_id` with the schedule's claimed highest node ID.
+/// `IdSet::lazy_file_bound` with the file's size: no claimed highest ID
+/// sizes it, since pass 1 starts before the walk that would claim one ends.
 ///
 /// Unlike `check`'s `id_alloc_bound` there is no live-OSM floor, because
 /// nothing depends on the bound covering every ID: pass 1 hands an ID
@@ -1407,8 +1408,8 @@ pub(crate) const WAY_ID_FLOOR: i64 = 2_000_000_000;
 /// Minimum relation ID-space allocation used by check commands.
 pub(crate) const RELATION_ID_FLOOR: i64 = 25_000_000;
 
-/// IDs of range per input byte that `id_alloc_bound` allows above the floor:
-/// at one bit per ID, a bitset no larger than the input file.
+/// IDs of range per input byte that `id_alloc_bound` reserves above the
+/// floor: at one bit per ID, a bitset no larger than the input file.
 pub(crate) const CHECK_IDS_PER_BYTE: u64 = 8;
 
 /// `check --locations`: share, in percent, of the host's available memory

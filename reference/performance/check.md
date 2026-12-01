@@ -1,5 +1,64 @@
 # Check
 
+## check --refs, the default pair and --ids --full read on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `c605f280`)
+
+```sh
+python3 scripts/evict_page_cache.py <input>   # cold cells only, before each
+brokkr bench --iterations 1 --commit HEAD ref-integrity --dataset germany
+brokkr bench --iterations 1 ref-integrity --dataset germany
+brokkr bench --iterations 1 --commit HEAD default-integrity --dataset germany
+brokkr bench --iterations 1 default-integrity --dataset germany
+brokkr bench --iterations 1 --commit HEAD id-order --dataset germany --full yes
+brokkr bench --iterations 1 id-order --dataset germany --full yes
+```
+
+A is `c605f280`: each of the three completes the split walk before any
+worker starts, and sizes its ID sets from the walk's claimed maxima. B
+reads `check --refs`' and the pair's node blobs as the walk publishes
+them (`stream_node_phase` on the unordered pool), and runs `--full`'s
+proof pass as plain `--ids` does, the walk recording every blob by kind
+for the duplicate pass; every check set is reserved from the file's size
+alone. Indexed Germany, sorted, so `--full` finds no kind out of order
+and reads nothing again.
+
+| Command | Order | Arm | Cache | Run | Wall |
+|---|---|---|---|---|---:|
+| `--refs` | 1 | A | cold | `4c564e53` | 2236.4 ms |
+| `--refs` | 2 | B | cold | `b24a108f` | 1941.8 ms |
+| `--refs` | 3 | B | cold | `8ed0ccd6` | 1979.8 ms |
+| `--refs` | 4 | A | cold | `7b0cc569` | 2243.9 ms |
+| `--refs` | 5 | A | warm | `a6bfdc61` | 1015.1 ms |
+| `--refs` | 6 | B | warm | `6b5a7aa0` | 987.8 ms |
+| `--refs` | 7 | A | warm | `fa204731` | 1008.5 ms |
+| `--refs` | 8 | B | warm | `43d3aaac` | 990.3 ms |
+| pair | 1 | A | cold | `e5ec0d61` | 2323.6 ms |
+| pair | 2 | B | cold | `d163e49f` | 1996.5 ms |
+| pair | 3 | B | cold | `98d0de74` | 1978.9 ms |
+| pair | 4 | A | cold | `8af89e6e` | 2324.2 ms |
+| pair | 5 | A | warm | `77afb976` | 1076.8 ms |
+| pair | 6 | B | warm | `0cd8ed69` | 1066.6 ms |
+| pair | 7 | A | warm | `4aa6a682` | 1081.8 ms |
+| pair | 8 | B | warm | `94aa4336` | 1057.9 ms |
+| `--ids --full` | 1 | A | cold | `753385a3` | 2059.0 ms |
+| `--ids --full` | 2 | B | cold | `371a29af` | 1483.6 ms |
+| `--ids --full` | 3 | B | cold | `52035465` | 1485.4 ms |
+| `--ids --full` | 4 | A | cold | `33bbd411` | 2060.3 ms |
+| `--ids --full` | 5 | A | warm | `c0137474` | 827.9 ms |
+| `--ids --full` | 6 | B | warm | `b1fc4f4b` | 776.5 ms |
+| `--ids --full` | 7 | A | warm | `964580cb` | 818.4 ms |
+| `--ids --full` | 8 | B | warm | `313cbb66` | 776.4 ms |
+
+Cold, B is 12% faster on `--refs`, 14% on the pair and 28% on
+`--full`: the node phase (or the whole proof pass) no longer waits for
+the cold walk. `--full` gains as much as plain `--ids` did, the same pass;
+the reference checks less, as their way phase still follows the walk's
+end. Warm, `--refs` and the pair are within 3% (B ahead), `--full` 6%
+faster, one phase's pool instead of three. The `--refs` sidecars
+(`fa204731`, `43d3aaac`) show the same peak memory per phase. Landed.
+Planet not run: Germany resolves the effect, the walk term preceding the
+workers. An out-of-order `--full` (duplicate pass) was not measured; its
+reread is unchanged apart from the reservation.
+
 ## check --ids reads its blobs on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `7635933d`)
 
 ```sh

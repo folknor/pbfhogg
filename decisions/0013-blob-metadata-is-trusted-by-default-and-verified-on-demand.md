@@ -41,15 +41,14 @@ Four consequences follow, and are binding on new code (the fourth added on
    a flag for it would be a no-op that implied a choice existed.
 
 2. **Anything sized from unverified metadata must survive that metadata being
-   wrong.** `check`'s `id_alloc_bound` sizes the ID bitset from the claimed
-   `max_id` bounded by the input file's own length and floored at the
-   live-OSM ID range, so a claim can neither request an unbounded allocation
-   nor shrink it below that range; `verify_ids --full` and `check_refs`
+   wrong.** `check`'s `id_alloc_bound` sizes the ID bitset from the input
+   file's own length alone, floored at the live-OSM ID range, so no claim
+   enters the allocation at all; `verify_ids --full` and `check_refs`
    insert decoded IDs the allocation does not cover (above it, or
    negative) after the parallel pass; `repack`
    bounds its `BlockBuilder` pre-allocation by the file size.
    A new consumer that allocates from `indexdata` inherits this obligation.
-   `renumber` bounds its initial node bitmap by the file size and inserts
+   `renumber` bounds its node and way bitmaps by the file size and inserts
    decoded IDs beyond that allocation after the parallel pass, preserving
    legitimately sparse IDs without trusting the sizing claim. The geocode-index
    builder caps its node-set pre-allocation by the same file-size bound; it

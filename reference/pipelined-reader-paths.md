@@ -218,9 +218,12 @@ should stay that way:
 - `inspect --indexed` alone - the first-data-blob probe (`Frames` over a
   `FileReader`, stopping after the first data frame)
   (pread-only header walk)
-- `check --ids` (streaming and `--full`) and `check --refs` -
-  `parallel_project_phase` (pread workers, a projection on the block
-  validator)
+- `check --ids` (with or without `--full`) - one ordered pool on the
+  streamed schedule (`stream_project_phase_ordered_routed`), `--full`'s
+  duplicate reread on `parallel_project_phase`; `check --refs` and the bare
+  pair - the node phase on the streamed schedule (`run_stream_unordered`),
+  the later phases on `parallel_project_phase` (pread workers, a
+  projection on the block validator throughout)
 - `getid --add-referenced` pass 1 and `getid -I` -
   `parallel_project_phase`; `--add-referenced` pass 2 -
   `parallel_project_phase_ordered` over the blobs whose claimed ID range
@@ -228,7 +231,7 @@ should stay that way:
   pipelined caller until the range selection: a pass that reads a
   handful of blobs has nothing to gain from a reader that frames every
   one
-- `tags-filter` two-pass - pread workers
+- `tags-filter` two-pass - pread workers, pass 1 on the streamed schedule
 - `cat --type` / `cat --clean` re-encoding - pread classification
   and writer-side reframe paths
 - `extract` (simple / complete / smart / multi) - pread workers

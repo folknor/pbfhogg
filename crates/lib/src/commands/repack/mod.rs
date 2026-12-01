@@ -249,8 +249,9 @@ fn run_streamed_phases(
     let (file, rest) = crate::scan::classify::stream_node_phase(
         input,
         KindClaims::Refuse,
+        false,
         config.host,
-        |file, entries| {
+        |file, _, entries| {
             plan.scan_entries(file, entries)?;
             Ok(file.clone())
         },
@@ -260,6 +261,7 @@ fn run_streamed_phases(
             nodes,
             ways,
             relations,
+            ..
         } => (nodes, ways, relations),
         PhasedRest::Unindexed(schedule) => {
             drop(plan);

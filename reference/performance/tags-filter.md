@@ -2,6 +2,36 @@
 
 ## Current baselines
 
+### Two-pass pass 1 on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `c605f280`)
+
+```sh
+python3 scripts/evict_page_cache.py <input>   # cold cells only, before each
+brokkr bench --iterations 1 --commit HEAD tag-select --dataset germany
+brokkr bench --iterations 1 tag-select --dataset germany
+```
+
+A is `c605f280`: the run's one header walk completes, building the
+catalog and pass 1's schedule, before pass 1 reads anything. B reads pass
+1's blobs as the walk publishes them (`stream_catalog`), the catalog kept
+on the walk's thread and the way-ref sets reserved from the file's size.
+Indexed Germany, `w/highway=primary`: pass 1 reads only the 8,696 way
+blobs (`tagsfilter_single_pass_schedule_blobs`), all after the node blobs.
+
+| Order | Arm | Cache | Run | Wall |
+|---|---|---|---|---:|
+| 1 | A | cold | `d509bd7f` | 3169.1 ms |
+| 2 | B | cold | `10db52f1` | 2745.2 ms |
+| 3 | B | cold | `e4c90b1e` | 2727.7 ms |
+| 4 | A | cold | `ba7a0ffd` | 3172.0 ms |
+| 5 | A | warm | `1fa117b8` | 1929.8 ms |
+| 6 | B | warm | `7c5566f8` | 1891.2 ms |
+| 7 | A | warm | `529506a4` | 1900.3 ms |
+| 8 | B | warm | `c4b40303` | 1891.8 ms |
+
+Cold, B is 14% faster, although pass 1 reads no node blob: on a cold
+file the walk over the way and relation tail is about a third of the
+walk, and pass 1 fits behind it. Warm, within 2% (B ahead). Landed.
+
 ### Pass-2 dense replay without metadata for discarded rows (bygg, 2026-11-30, against `f48ba9a6`)
 
 ```sh

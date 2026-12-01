@@ -818,9 +818,9 @@ fn tags_filter_two_pass(
     // pass-2 schedules are cut in memory. Separate walks were each cold at
     // planet (pass 1's payload reads evict the headers, about 500 MB and
     // 4.6 s per walk on bygg), so each later walk cost a full cold read.
-    // The walker is kept, unread, only so each filtered phase can still
-    // report unindexed blobs through it; its file serves every pool.
-    let (walker, input_file, catalog, reservation) = {
+    // Pass 1 reads the blobs the walk selects as it publishes them, so the
+    // walk overlaps the reads; the walk's file serves every pool after it.
+    let (mut noted_unindexed, input_file, catalog, reservation) = {
         // Refuse a file without a readable header before pass 1. (The output
         // header, and its warning about undeclared enrichment, is built
         // before pass 2.)
@@ -844,60 +844,95 @@ fn tags_filter_two_pass(
         }
         drop(header_reader);
 
-        // Build schedule from header-only scan via the pread-only HeaderWalker.
-        // Avoids pulling blob bodies into the page cache for blobs we'll decide
-        // to skip on the tag-index filter anyway. The walk refuses a
-        // partially indexed file (see `tags_filter_to`).
+        // Pass 1 on the header walk's stream: the walk keeps every data
+        // blob in the catalog and publishes the ones the tag index does not
+        // rule out, which the pool reads as they come; header-only, so it
+        // pulls no body of a blob the tag index skips into the page cache.
+        // The walk refuses a partially indexed file (see `tags_filter_to`),
+        // and its refusals outrank every pass-1 error. The way-ref set is
+        // reserved from the file's size (`way_ref_reservation`) inside the
+        // stream, before the first worker, since no node claim is complete
+        // until the walk ends.
         host.invocation
             .marker("TAGSFILTER_SINGLE_PASS_SCHEDULE_SCAN_START");
-        let mut walker = crate::read::header_walker::HeaderWalker::open(input, host)?;
-        let _ = walker
-            .next_header()?
-            .ok_or_else(|| crate::error::new_missing_header(input.path()))?;
-
         let expr_filter = trusted_blob_filter(expressions, invert, distrust_metadata);
-
-        let mut schedule: Vec<crate::scan::classify::ScheduledBlob> = Vec::new();
         let mut catalog: Vec<CatalogEntry> = Vec::new();
-        let mut blobs_skipped_by_tag: u64 = 0;
-        let mut node_max = None::<i64>;
-        while let Some(meta) = walker.next_header()? {
-            if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
-                continue;
-            }
-            let entry = crate::scan::classify::ScheduledBlob::from_meta(
-                &meta,
-                kind_claims(distrust_metadata),
-            )?;
-            if let Some(index) = meta
-                .index
-                .as_ref()
-                .filter(|i| i.kind == crate::ElementKind::Node)
-            {
-                node_max = Some(node_max.map_or(index.max_id, |max| max.max(index.max_id)));
-            }
-            catalog.push(CatalogEntry {
-                blob: entry,
-                kind: meta.index.as_ref().map(|i| i.kind),
-            });
-            // Same predicate as the schedule walk's (`visit_schedule`): only
-            // a kind or bbox filter loses pruning on an unindexed blob.
-            if expr_filter.as_ref().is_some_and(BlobFilter::uses_index) {
-                walker.observe_filter_index(meta.index.as_ref());
-            }
-            let (skip, tag_skip) = crate::scan::classify::blob_filter_check(
-                meta.index.as_ref(),
-                meta.tagdata.as_deref(),
-                expr_filter.as_ref(),
-            );
-            if skip {
-                if tag_skip {
-                    blobs_skipped_by_tag += 1;
-                }
-                continue;
-            }
-            schedule.push(entry);
-        }
+        let mut scheduled: u64 = 0;
+        let mut consumer_busy_ns = 0_u64;
+        // The shared pool already measures blocking sends. Read its cumulative
+        // counter on either side of this phase to attribute pass 1 in a CLI
+        // invocation. Concurrent users of the same invocation share it.
+        let send_wait_before = classify_result_send_wait_ns(host);
+        let predicates = TagPredicates::new(expressions);
+        let way_dep_node_ids = &mut way_dep_node_ids;
+        let streamed = crate::scan::classify::stream_catalog(
+            input.into(),
+            crate::scan::classify::StreamFilter {
+                blob: expr_filter.as_ref(),
+                ..crate::scan::classify::StreamFilter::ALL
+            },
+            crate::scan::classify::StreamIndex::RefusePartial(kind_claims(distrust_metadata)),
+            |entry, index, selected| {
+                catalog.push(CatalogEntry {
+                    blob: *entry,
+                    kind: index.map(|i| i.kind),
+                });
+                scheduled += u64::from(selected);
+                true
+            },
+            |file, size, entries| {
+                let reservation = way_ref_reservation(size);
+                reserve_way_refs(way_dep_node_ids, reservation);
+                // Workers insert the reserved range directly in word
+                // batches. The consumer unions just the uncovered refs.
+                let reserved = &*way_dep_node_ids;
+                let mut spill = IdSet::new();
+                crate::scan::classify::run_stream_unordered(
+                    file,
+                    entries,
+                    jobs,
+                    classify::ClassifyScratch::default,
+                    |buffer, scratch| {
+                        let mut result = scratch.classify(buffer, &predicates, invert)?;
+                        result.spilled_refs =
+                            publish_way_refs(reserved, reservation, &scratch.refs);
+                        Ok(result)
+                    },
+                    |_, _, cr| {
+                        let watch = crate::counters::Stopwatch::start();
+                        // Every set is signed: a negative ID is selected
+                        // exactly, never folded onto its magnitude twin as
+                        // osmium does.
+                        matched_records[0] += cr.matched_nodes.len() as u64;
+                        matched_records[1] += cr.matched_ways.len() as u64;
+                        matched_records[2] += cr.matched_relations.len() as u64;
+                        for id in cr.matched_nodes {
+                            matched_node_ids.insert(id);
+                        }
+                        for way_id in cr.matched_ways {
+                            direct_way_ids.insert(way_id);
+                            has_included_way = true;
+                        }
+                        for id in cr.spilled_refs {
+                            spill.insert(id);
+                        }
+                        for id in cr.matched_relations {
+                            direct_relation_ids.insert(id);
+                            if included_relation_ids.insert_if_new(id) {
+                                has_included_relation = true;
+                            }
+                        }
+                        consumer_busy_ns = consumer_busy_ns.saturating_add(watch.elapsed_ns());
+                    },
+                    host,
+                )?;
+                Ok((file.clone(), reservation, spill))
+            },
+            host,
+        )?;
+        // A clean walk reports what it skipped before a pass-1 failure ends
+        // the run, as when the walk completed before the pass.
+        let blobs_skipped_by_tag = streamed.tag_skipped;
         if blobs_skipped_by_tag > 0 {
             crate::host::diag!(
                 host.diagnostics,
@@ -908,65 +943,14 @@ fn tags_filter_two_pass(
         }
         host.invocation
             .marker("TAGSFILTER_SINGLE_PASS_SCHEDULE_SCAN_END");
-
         host.invocation
-            .counter("tagsfilter_single_pass_schedule_blobs", schedule.len());
+            .counter("tagsfilter_single_pass_schedule_blobs", scheduled);
         host.invocation.counter(
             "tagsfilter_single_pass_tagidx_skipped_blobs",
             blobs_skipped_by_tag,
         );
+        let (shared_file, reservation, spill) = streamed.work?;
 
-        let shared_file = walker.input();
-        let reservation = way_ref_reservation(&shared_file, node_max)?;
-        reserve_way_refs(&mut way_dep_node_ids, reservation);
-        // Workers already insert the common dense-ID range directly in
-        // word batches. The consumer unions just the uncovered refs.
-        let reserved = &way_dep_node_ids;
-        let mut spill = IdSet::new();
-        let mut consumer_busy_ns = 0_u64;
-        // The shared pool already measures blocking sends. Read its cumulative
-        // counter on either side of this phase to attribute pass 1 in a CLI
-        // invocation. Concurrent users of the same invocation share it.
-        let send_wait_before = classify_result_send_wait_ns(host);
-
-        let predicates = TagPredicates::new(expressions);
-        crate::scan::classify::parallel_project_phase(
-            &shared_file,
-            &schedule,
-            jobs,
-            classify::ClassifyScratch::default,
-            |_, buffer, scratch| {
-                let mut result = scratch.classify(buffer, &predicates, invert)?;
-                result.spilled_refs = publish_way_refs(reserved, reservation, &mut scratch.refs);
-                Ok(result)
-            },
-            |_seq, cr| {
-                let watch = crate::counters::Stopwatch::start();
-                // Every set is signed: a negative ID is selected exactly,
-                // never folded onto its magnitude twin as osmium does.
-                matched_records[0] += cr.matched_nodes.len() as u64;
-                matched_records[1] += cr.matched_ways.len() as u64;
-                matched_records[2] += cr.matched_relations.len() as u64;
-                for id in cr.matched_nodes {
-                    matched_node_ids.insert(id);
-                }
-                for way_id in cr.matched_ways {
-                    direct_way_ids.insert(way_id);
-                    has_included_way = true;
-                }
-                for id in cr.spilled_refs {
-                    spill.insert(id);
-                }
-                for id in cr.matched_relations {
-                    direct_relation_ids.insert(id);
-                    if included_relation_ids.insert_if_new(id) {
-                        has_included_relation = true;
-                    }
-                }
-                consumer_busy_ns = consumer_busy_ns.saturating_add(watch.elapsed_ns());
-            },
-            host,
-        )?;
         let watch = crate::counters::Stopwatch::start();
         way_dep_node_ids.merge(spill);
         host.invocation.counter(
@@ -977,9 +961,13 @@ fn tags_filter_two_pass(
             "tagsfilter_pass1_result_send_wait_ns",
             classify_result_send_wait_ns(host).saturating_sub(send_wait_before),
         );
-        (walker, shared_file, catalog, reservation)
+        // The walk noted a blob without indexdata where the expression
+        // filter is index-backed; a later phase's kind pruning notes it
+        // otherwise, once (`note_unindexed`).
+        let noted = expr_filter.as_ref().is_some_and(BlobFilter::uses_index)
+            && catalog.iter().any(|e| e.kind.is_none());
+        (noted, shared_file, catalog, reservation)
     };
-    let mut walker = walker;
     // The file is wholly indexed or wholly unindexed (the walk refused a
     // partial one), so one unindexed entry means kind pruning cannot skip.
     let has_unindexed = catalog.iter().any(|e| e.kind.is_none());
@@ -992,7 +980,7 @@ fn tags_filter_two_pass(
     host.invocation.marker("TAGSFILTER_CLOSURE_START");
     if has_included_relation {
         if !distrust_metadata && has_unindexed {
-            walker.observe_filter_index(None);
+            note_unindexed(&mut noted_unindexed, host);
         }
         collect_relation_member_closure(
             &input_file,
@@ -1018,7 +1006,7 @@ fn tags_filter_two_pass(
     host.invocation.marker("TAGSFILTER_WAYDEPS_START");
     if !member_way_ids.is_empty() {
         if !distrust_metadata && has_unindexed {
-            walker.observe_filter_index(None);
+            note_unindexed(&mut noted_unindexed, host);
         }
         collect_way_node_dependencies(
             &input_file,
@@ -1105,7 +1093,7 @@ fn tags_filter_two_pass(
         // only when its ID is in the set for its actual kind, so a blob of a
         // kind the filter would have skipped contributes nothing.
         if entry.kind.is_none() && blob_filter.as_ref().is_some_and(BlobFilter::uses_index) {
-            walker.observe_filter_index(None);
+            note_unindexed(&mut noted_unindexed, host);
         }
         if let Some(ref filter) = blob_filter
             && let Some(kind) = entry.kind
@@ -1117,7 +1105,6 @@ fn tags_filter_two_pass(
 
         schedule.push(entry.blob);
     }
-    drop(walker);
     drop(catalog);
     host.invocation.marker("TAGSFILTER_PASS2_SCHEDULE_SCAN_END");
 
@@ -1477,39 +1464,44 @@ fn classify_result_send_wait_ns(host: &crate::host::Entered<'_>) -> u64 {
     wait
 }
 
-fn way_ref_reservation(
-    file: &crate::read::input::InputFile,
-    node_max: Option<i64>,
-) -> Result<Option<i64>> {
-    let Some(max) = node_max.filter(|&max| max >= 0) else {
-        return Ok(None);
-    };
-    let file_len = file.file().metadata()?.len();
-    // Stay in the lazy direct directory, as in sparse ALTW.
-    let bound = IdSet::file_bounded_max_id(
-        max,
-        file_len,
-        crate::tunables::TAGS_FILTER_PREALLOC_IDS_PER_BYTE,
-    )
-    .min((1_i64 << 43) - 1);
-    Ok(Some(bound))
+/// The way-ref sets' reservation, from the size the header walker captured
+/// (`file_len`) alone: pass 1's workers start before the walk has claimed
+/// any node maximum. Below the direct directory's edge a reservation is
+/// vacant cells, and a 4 MiB chunk materialises when a ref first lands in
+/// it, so on an honest file the only refs this covers beyond what the node
+/// claim covered are those above the file's highest node (dangling refs),
+/// each materialising its chunk densely instead of spilling. Per set the
+/// bitmaps stay within `TAGS_FILTER_PREALLOC_IDS_PER_BYTE / 8` times the
+/// input's size, plus a chunk of rounding; the way-dependency scan's set is
+/// a second such set. An unindexed file is reserved the same way, so its
+/// refs no longer all go through the consumer's serial union.
+fn way_ref_reservation(file_len: u64) -> i64 {
+    IdSet::lazy_file_bound(file_len, crate::tunables::TAGS_FILTER_PREALLOC_IDS_PER_BYTE)
 }
 
-fn reserve_way_refs(set: &mut IdSet, reservation: Option<i64>) {
-    if let Some(max) = reservation {
-        set.pre_allocate(max);
+/// Report, once across the run's phases, that a blob without indexdata
+/// keeps kind pruning from skipping it: the walk already did when the
+/// expression filter is index-backed (`noted`).
+fn note_unindexed(noted: &mut bool, host: &crate::host::Entered<'_>) {
+    if !*noted {
+        *noted = true;
+        crate::read::header_walker::note_filter_without_indexdata(
+            &host.diagnostics,
+            &host.invocation,
+        );
     }
+}
+
+fn reserve_way_refs(set: &mut IdSet, reservation: i64) {
+    set.pre_allocate(reservation);
 }
 
 /// Publish only after the validated blob has been classified. The worker
 /// keeps its ref buffer while the consumer receives only uncovered IDs.
-fn publish_way_refs(set: &IdSet, reservation: Option<i64>, refs: &mut Vec<i64>) -> Vec<i64> {
-    let Some(max) = reservation else {
-        return std::mem::take(refs);
-    };
+fn publish_way_refs(set: &IdSet, max: i64, refs: &[i64]) -> Vec<i64> {
     let mut spill = Vec::new();
     let mut batch = crate::idset::AtomicWordBatch::new(set);
-    for &id in refs.iter() {
+    for &id in refs {
         if id < 0 || id > max || !batch.insert(id) {
             spill.push(id);
         }
@@ -1530,7 +1522,7 @@ fn collect_way_node_dependencies(
     schedule: &[crate::scan::classify::ScheduledBlob],
     member_way_ids: &IdSet,
     relation_dep_node_ids: &mut IdSet,
-    reservation: Option<i64>,
+    reservation: i64,
     jobs: Option<usize>,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
@@ -1927,6 +1919,52 @@ mod tests {
         }
     }
 
+    /// Two-pass pass 1 reads the blobs the walk publishes before the walk
+    /// reaches an unindexed blob far past them; the walk's partial-index
+    /// refusal still decides the run, located at that blob.
+    #[test]
+    fn two_pass_refuses_a_late_partial_index_after_workers_start() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = dir.path().join("late-unindexed.pbf");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = PbfWriter::new(std::io::BufWriter::new(file), Compression::None);
+        writer
+            .write_header(
+                &crate::block_builder::HeaderBuilder::new()
+                    .sorted()
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut nodes = BlockBuilder::new();
+        nodes.add_node(1, 0, 0, [("amenity", "bench")], None);
+        let node = nodes.take().unwrap().unwrap();
+        // The tail lies beyond the scanner queue and the pool's channels.
+        for _ in 0..2_048 {
+            writer.write_primitive_block(node).unwrap();
+        }
+        let mut ways = BlockBuilder::new();
+        ways.add_way(10, [("highway", "primary")], &[1], None);
+        writer
+            .write_primitive_block_no_indexdata(ways.take().unwrap().unwrap())
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        for expression in ["amenity", "w/highway=primary"] {
+            let err = run_filter(&path, expression, "two-pass", false)
+                .expect_err("a late partial index refuses the run");
+            assert!(
+                matches!(
+                    err.kind(),
+                    crate::error::ErrorKind::MissingIndexdata { partial: true, .. }
+                ),
+                "{expression}: {err:?}"
+            );
+            assert_eq!(err.blob_index(), Some(2_049), "{expression}");
+        }
+    }
+
     /// A mixed-sign graph whose every negative element has an untagged
     /// positive magnitude twin, so a fold onto `|id|` shows as an extra twin
     /// and a drop as a missing negative:
@@ -2046,11 +2084,11 @@ mod tests {
     }
 
     #[test]
-    fn way_refs_spill_past_the_claim_and_keep_their_sign() {
+    fn way_refs_spill_past_the_reservation_and_keep_their_sign() {
         let mut set = IdSet::new();
-        reserve_way_refs(&mut set, Some(5));
-        let mut refs = vec![3, 5, 6, -3, i64::MAX, 3];
-        let uncovered = publish_way_refs(&set, Some(5), &mut refs);
+        reserve_way_refs(&mut set, 5);
+        let refs = vec![3, 5, 6, -3, i64::MAX, 3];
+        let uncovered = publish_way_refs(&set, 5, &refs);
         assert_eq!(uncovered, [6, -3, i64::MAX]);
         assert!(set.get(3));
         assert!(set.get(5));

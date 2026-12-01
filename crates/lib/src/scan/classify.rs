@@ -569,8 +569,9 @@ fn schedule_walk<'a>(
         kind_filter,
         blob_filter,
         false,
+        false,
         claims,
-        |entry, index| {
+        |entry, index, _| {
             schedule.push(entry);
             if let Some(indexes) = indexes.as_deref_mut() {
                 indexes.push(index);
@@ -604,13 +605,19 @@ fn open_schedule_walker(
     Ok(walker)
 }
 
+/// Walk `walker` to its end, handing `visit` each data entry the kind and
+/// blob filters select (`true`), and under `visit_skipped` also each one
+/// they skip (`false`), in file order. The filters, the unindexed note and
+/// the tag-skip count are the same either way.
+#[allow(clippy::too_many_arguments)]
 fn visit_schedule(
     mut walker: HeaderWalker,
     kind_filter: Option<crate::ElementKind>,
     blob_filter: Option<&crate::blob_meta::BlobFilter>,
     note_unindexed: bool,
+    visit_skipped: bool,
     claims: KindClaims,
-    mut visit: impl FnMut(ScheduledBlob, Option<crate::blob_meta::BlobIndex>),
+    mut visit: impl FnMut(ScheduledBlob, Option<crate::blob_meta::BlobIndex>, bool),
     host: &crate::host::Entered<'_>,
 ) -> Result<(InputFile, u64)> {
     host.invocation.marker("SCHEDULE_SCAN_LOOP_START");
@@ -629,17 +636,22 @@ fn visit_schedule(
         {
             walker.observe_filter_index(meta.index.as_ref());
         }
-        if let Some(filter_kind) = kind_filter
+        let skip = if let Some(filter_kind) = kind_filter
             && let Some(idx) = &meta.index
             && idx.kind != filter_kind
         {
-            continue;
-        }
-        let (skip, tag_skip) =
-            blob_filter_check(meta.index.as_ref(), meta.tagdata.as_deref(), blob_filter);
-        if skip {
-            if tag_skip {
+            true
+        } else {
+            let (skip, tag_skip) =
+                blob_filter_check(meta.index.as_ref(), meta.tagdata.as_deref(), blob_filter);
+            if skip && tag_skip {
                 blobs_skipped_by_tag += 1;
+            }
+            skip
+        };
+        if skip {
+            if visit_skipped {
+                visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index, false);
             }
             continue;
         }
@@ -647,7 +659,7 @@ fn visit_schedule(
         // body running past EOF, located at this blob's frame (see
         // `reference/truncation-handling.md`, shape 4). Every walker-built
         // schedule inherits that, so no builder repeats it.
-        visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index);
+        visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index, true);
         scheduled += 1;
     }
     host.invocation.marker("SCHEDULE_SCAN_LOOP_END");
@@ -759,7 +771,7 @@ pub(crate) fn build_classify_schedules_split_with_claims<'a>(
 fn split_walk<'a>(
     input: impl Into<InputSource<'a>>,
     claims: KindClaims,
-    mut indexes: Option<&mut KindIndexes>,
+    indexes: Option<&mut KindIndexes>,
     host: &crate::host::Entered<'_>,
 ) -> Result<(KindSchedules, InputFile, [i64; 3])> {
     let source = input.into();
@@ -770,42 +782,16 @@ fn split_walk<'a>(
     host.invocation.marker("SCHEDULE_SCANNER_OPEN_END");
 
     host.invocation.marker("SCHEDULE_SCAN_LOOP_START");
-    let mut nodes: Vec<ScheduledBlob> = Vec::new();
-    let mut ways: Vec<ScheduledBlob> = Vec::new();
-    let mut rels: Vec<ScheduledBlob> = Vec::new();
-    let mut unindexed: Vec<ScheduledBlob> = Vec::new();
-    let mut max_ids: [i64; 3] = [0; 3];
+    let mut recorder = KindRecorder::new(true, indexes.is_some());
     while let Some(meta) = walker.next_header()? {
         if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
             continue;
         }
-        let reported_max = meta.index.as_ref().map_or(0, |i| i.max_id);
+        if meta.index.is_none() {
+            walker.observe_filter_index(None);
+        }
         let entry = ScheduledBlob::from_meta(&meta, claims)?;
-        if let (Some(indexes), Some(index)) = (indexes.as_deref_mut(), meta.index) {
-            match index.kind {
-                crate::ElementKind::Node => indexes.nodes.push(index),
-                crate::ElementKind::Way => indexes.ways.push(index),
-                crate::ElementKind::Relation => indexes.relations.push(index),
-            }
-        }
-        match meta.index.as_ref().map(|i| i.kind) {
-            Some(crate::ElementKind::Node) => {
-                max_ids[0] = max_ids[0].max(reported_max);
-                nodes.push(entry);
-            }
-            Some(crate::ElementKind::Way) => {
-                max_ids[1] = max_ids[1].max(reported_max);
-                ways.push(entry);
-            }
-            Some(crate::ElementKind::Relation) => {
-                max_ids[2] = max_ids[2].max(reported_max);
-                rels.push(entry);
-            }
-            None => {
-                walker.observe_filter_index(None);
-                unindexed.push(entry);
-            }
-        }
+        recorder.record(entry, meta.index.as_ref());
     }
     host.invocation.marker("SCHEDULE_SCAN_LOOP_END");
 
@@ -814,26 +800,120 @@ fn split_walk<'a>(
     drop(walker);
     host.invocation.marker("SCHEDULE_SCANNER_DROP_END");
 
-    host.invocation.counter("schedule_node_blobs", nodes.len());
-    host.invocation.counter("schedule_way_blobs", ways.len());
-    host.invocation
-        .counter("schedule_relation_blobs", rels.len());
-    host.invocation
-        .counter("schedule_unindexed_blobs", unindexed.len());
-    let schedules = if unindexed.is_empty() {
-        KindSchedules::Indexed {
-            nodes,
-            ways,
-            relations: rels,
+    let recorded = recorder.finish(&host.invocation)?;
+    if let (Some(indexes), Some(recorded_indexes)) = (indexes, recorded.indexes) {
+        *indexes = recorded_indexes;
+    }
+    Ok((recorded.schedules, shared_file, recorded.max_ids))
+}
+
+/// What a header walk records about the data blobs it visits, by the kind
+/// each one's indexdata names: the one rule the completed split walk and
+/// the streamed routes that keep a view of the whole file
+/// ([`stream_node_phase`], `check --ids --full`) record by.
+///
+/// Routing reads the raw indexdata kind, not the entry's enforced claim
+/// (under [`KindClaims::Unchecked`] an entry claims nothing even when its
+/// header carries indexdata).
+pub(crate) struct KindRecorder {
+    /// Whether node entries are kept, or only counted: a route whose node
+    /// phase consumes them as they stream has no use for a second copy.
+    keep_nodes: bool,
+    nodes: Vec<ScheduledBlob>,
+    node_count: usize,
+    ways: Vec<ScheduledBlob>,
+    relations: Vec<ScheduledBlob>,
+    unindexed: Vec<ScheduledBlob>,
+    max_ids: [i64; 3],
+    indexes: Option<KindIndexes>,
+}
+
+/// A [`KindRecorder`]'s record once the walk has ended cleanly.
+pub(crate) struct Recorded {
+    /// The schedules; under `keep_nodes == false` the node schedule is empty
+    /// and `node_count` says how many there were.
+    pub(crate) schedules: KindSchedules,
+    pub(crate) node_count: usize,
+    /// The highest `max_id` indexdata reports per kind, `[node, way,
+    /// relation]`, 0 for a kind without indexed blobs: a sizing hint only
+    /// (see [`build_classify_schedules_split`]).
+    pub(crate) max_ids: [i64; 3],
+    pub(crate) indexes: Option<KindIndexes>,
+}
+
+impl KindRecorder {
+    pub(crate) fn new(keep_nodes: bool, keep_indexes: bool) -> Self {
+        Self {
+            keep_nodes,
+            nodes: Vec::new(),
+            node_count: 0,
+            ways: Vec::new(),
+            relations: Vec::new(),
+            unindexed: Vec::new(),
+            max_ids: [0; 3],
+            indexes: keep_indexes.then(KindIndexes::default),
         }
-    } else if nodes.is_empty() && ways.is_empty() && rels.is_empty() {
-        KindSchedules::Unindexed(unindexed)
-    } else {
-        return Err(Error::internal(
-            "schedule walk: a partially indexed file passed the walk's refusal",
-        ));
-    };
-    Ok((schedules, shared_file, max_ids))
+    }
+
+    /// Record one data entry, in file order, with its raw indexdata.
+    pub(crate) fn record(
+        &mut self,
+        entry: ScheduledBlob,
+        index: Option<&crate::blob_meta::BlobIndex>,
+    ) {
+        let Some(index) = index else {
+            self.unindexed.push(entry);
+            return;
+        };
+        let slot = usize::from(index.kind.ordinal());
+        self.max_ids[slot] = self.max_ids[slot].max(index.max_id);
+        if let Some(indexes) = self.indexes.as_mut() {
+            match index.kind {
+                crate::ElementKind::Node => indexes.nodes.push(*index),
+                crate::ElementKind::Way => indexes.ways.push(*index),
+                crate::ElementKind::Relation => indexes.relations.push(*index),
+            }
+        }
+        match index.kind {
+            crate::ElementKind::Node => {
+                self.node_count += 1;
+                if self.keep_nodes {
+                    self.nodes.push(entry);
+                }
+            }
+            crate::ElementKind::Way => self.ways.push(entry),
+            crate::ElementKind::Relation => self.relations.push(entry),
+        }
+    }
+
+    /// The record, with the per-kind `schedule_*_blobs` counters. The walk
+    /// refuses a partially indexed file, so a record holding both indexed
+    /// and unindexed entries is an internal error.
+    pub(crate) fn finish(self, invocation: &crate::host::Recorder) -> Result<Recorded> {
+        invocation.counter("schedule_node_blobs", self.node_count);
+        invocation.counter("schedule_way_blobs", self.ways.len());
+        invocation.counter("schedule_relation_blobs", self.relations.len());
+        invocation.counter("schedule_unindexed_blobs", self.unindexed.len());
+        let schedules = if self.unindexed.is_empty() {
+            KindSchedules::Indexed {
+                nodes: self.nodes,
+                ways: self.ways,
+                relations: self.relations,
+            }
+        } else if self.node_count == 0 && self.ways.is_empty() && self.relations.is_empty() {
+            KindSchedules::Unindexed(self.unindexed)
+        } else {
+            return Err(Error::internal(
+                "schedule walk: a partially indexed file passed the walk's refusal",
+            ));
+        };
+        Ok(Recorded {
+            schedules,
+            node_count: self.node_count,
+            max_ids: self.max_ids,
+            indexes: self.indexes,
+        })
+    }
 }
 
 /// Run a parallel classification phase: pread workers decompress and classify
@@ -936,8 +1016,8 @@ pub(crate) fn stream_project_phase_unordered<S: Send, R: Send>(
         filter,
         StreamIndex::RefusePartial(KindClaims::Refuse),
         host,
-        publish_all,
-        |input, rx| {
+        publish_selected,
+        |input, _, rx| {
             let Ok(first) = rx.recv() else {
                 return Ok(());
             };
@@ -1661,13 +1741,15 @@ pub(crate) fn stream_project_phase_ordered<S, R: Send>(
         merge,
         host,
     )
+    .map(|(skipped, _)| skipped)
 }
 
 /// [`stream_project_phase_ordered`] with a `route` that sees every entry
 /// the filter selects, in file order on the walk's thread, with its
 /// indexdata claim, and says whether to publish it: for a pass that keeps
 /// a fact about every blob (`check --ids`' type order covers kinds it does
-/// not read) while reading only some.
+/// not read) while reading only some. Returns the tag-skip count and the
+/// walk's file, for a pass after it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_project_phase_ordered_routed<S, R: Send>(
     source: InputSource<'_>,
@@ -1675,13 +1757,16 @@ pub(crate) fn stream_project_phase_ordered_routed<S, R: Send>(
     index: StreamIndex,
     threads: Option<usize>,
     window: Option<std::num::NonZeroUsize>,
-    route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>) -> bool + Send,
+    mut route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>) -> bool + Send,
     worker_init: impl Fn() -> S + Sync,
     project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Sync,
     merge: impl FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>,
     host: &crate::host::Entered<'_>,
-) -> Result<u64> {
-    let streamed = with_schedule_stream(source, filter, index, host, route, |input, rx| {
+) -> Result<(u64, InputFile)> {
+    let route = move |entry: &ScheduledBlob, index: Option<&crate::blob_meta::BlobIndex>, _| {
+        route(entry, index)
+    };
+    let streamed = with_schedule_stream(source, filter, index, host, route, |input, _, rx| {
         run_stream_ordered(
             input,
             &mut rx.into_iter().flatten(),
@@ -1692,9 +1777,10 @@ pub(crate) fn stream_project_phase_ordered_routed<S, R: Send>(
             merge,
             host,
         )
+        .map(|()| input.clone())
     })?;
-    streamed.work?;
-    Ok(streamed.tag_skipped)
+    let file = streamed.work?;
+    Ok((streamed.tag_skipped, file))
 }
 
 /// The ordered pool over a stream of entries, merging each result in the
@@ -1746,6 +1832,10 @@ pub(crate) struct StreamFilter<'f> {
     /// the walk does for a kind or index-backed blob filter: for a caller
     /// that prunes by kind in its own `route` instead.
     pub(crate) note_unindexed: bool,
+    /// Hand the route each entry the filters skip too, flagged unselected:
+    /// for a caller that keeps a catalog of every data blob while reading
+    /// only the selected ones (tags-filter's later phases are cut from it).
+    pub(crate) route_skipped: bool,
 }
 
 impl StreamFilter<'_> {
@@ -1753,6 +1843,7 @@ impl StreamFilter<'_> {
         kind: None,
         blob: None,
         note_unindexed: false,
+        route_skipped: false,
     };
 
     pub(crate) fn kind(kind: Option<crate::ElementKind>) -> Self {
@@ -1775,14 +1866,21 @@ pub(crate) struct Streamed<T> {
 /// `route` sees every selected entry in file order, with its indexdata
 /// claim, before it is published, and says whether to publish it; a caller
 /// that keeps a view of the whole schedule (a later phase's entries) records
-/// it there, and reads it back once this returns.
+/// it there, and reads it back once this returns. Under
+/// [`StreamFilter::route_skipped`] it also sees each entry the filters
+/// skip, flagged `false`, which is never published whatever it returns.
+///
+/// `consume` receives the walk's file and the size the walker captured at
+/// open, the size every published entry's payload extent was checked
+/// against: a pass that sizes from the file needs no fallible stat of its
+/// own.
 fn with_schedule_stream<T>(
     source: InputSource<'_>,
     filter: StreamFilter<'_>,
     index: StreamIndex,
     host: &crate::host::Entered<'_>,
-    mut route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>) -> bool + Send,
-    consume: impl FnOnce(&InputFile, std::sync::mpsc::Receiver<Vec<ScheduledBlob>>) -> Result<T>,
+    mut route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>, bool) -> bool + Send,
+    consume: impl FnOnce(&InputFile, u64, std::sync::mpsc::Receiver<Vec<ScheduledBlob>>) -> Result<T>,
 ) -> Result<Streamed<T>> {
     let (accept_partial, claims) = match index {
         StreamIndex::RefusePartial(claims) => (false, claims),
@@ -1797,6 +1895,7 @@ fn with_schedule_stream<T>(
         walker = walker.skipping_tagdata();
     }
     let input = walker.input();
+    let size = walker.file_size();
     let (tag_skipped, work) = stream_discovery(
         &host.invocation,
         move |publisher: &mut Publisher<ScheduledBlob>| {
@@ -1805,9 +1904,10 @@ fn with_schedule_stream<T>(
                 filter.kind,
                 filter.blob,
                 filter.note_unindexed,
+                filter.route_skipped,
                 claims,
-                |entry, index| {
-                    if route(&entry, index.as_ref()) {
+                |entry, index, selected| {
+                    if route(&entry, index.as_ref(), selected) && selected {
                         publisher.push(entry);
                     }
                 },
@@ -1815,7 +1915,7 @@ fn with_schedule_stream<T>(
             )?;
             Ok(skipped)
         },
-        |rx| consume(&input, rx),
+        |rx| consume(&input, size, rx),
     )?;
     Ok(Streamed { work, tag_skipped })
 }
@@ -1906,6 +2006,91 @@ fn publish_all(_: &ScheduledBlob, _: Option<&crate::blob_meta::BlobIndex>) -> bo
     true
 }
 
+/// [`publish_all`] in [`with_schedule_stream`]'s route shape.
+fn publish_selected(_: &ScheduledBlob, _: Option<&crate::blob_meta::BlobIndex>, _: bool) -> bool {
+    true
+}
+
+/// A streamed pass whose route sees every data entry, the ones the filter
+/// skips included (flagged `false`), and whose consumer receives the
+/// selected ones it publishes on the unordered per-blob pool. Returns the
+/// walk's summary with the pool's verdict beside it, still to be applied:
+/// a caller that reports what a clean walk found (tags-filter's tag-skip
+/// note) does so before a pool failure ends it. A walk refusal outranks
+/// everything, and `merge` must stage its effects, as on every streamed
+/// route.
+///
+/// `consume` runs on the calling thread with the walk's file and size, and
+/// is handed the published entries to drive through
+/// [`run_stream_unordered`] after any setup of its own, so that setup
+/// stays behind a walk refusal.
+pub(crate) fn stream_catalog<T>(
+    source: InputSource<'_>,
+    filter: StreamFilter<'_>,
+    index: StreamIndex,
+    route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>, bool) -> bool + Send,
+    consume: impl FnOnce(&InputFile, u64, &mut (dyn Iterator<Item = ScheduledBlob> + Send)) -> Result<T>,
+    host: &crate::host::Entered<'_>,
+) -> Result<Streamed<T>> {
+    with_schedule_stream(
+        source,
+        StreamFilter {
+            route_skipped: true,
+            ..filter
+        },
+        index,
+        host,
+        route,
+        |input, size, rx| consume(input, size, &mut rx.into_iter().flatten()),
+    )
+}
+
+/// The unordered per-blob pool over a stream of entries: each published
+/// entry preread, decompressed and projected by `project`, and merged in
+/// completion order with its position in the stream and its descriptor.
+/// The pool [`parallel_project_phase`] runs over a completed schedule, so a
+/// port from it keeps its result channel, its stall counters and its error
+/// rule (the first failure a worker reports). An empty stream spawns
+/// nothing. Streamed passes issue no payload `WILLNEED` (see
+/// `reference/pipeline.md`).
+pub(crate) fn run_stream_unordered<S, R: Send>(
+    input: &InputFile,
+    entries: &mut (dyn Iterator<Item = ScheduledBlob> + Send),
+    threads: Option<usize>,
+    worker_init: impl Fn() -> S + Send + Sync,
+    project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Send + Sync,
+    mut merge: impl FnMut(usize, &ScheduledBlob, R),
+    host: &crate::host::Entered<'_>,
+) -> Result<()> {
+    // Checked on both sides of the first wait, so a stream that publishes
+    // nothing still passes a checkpoint.
+    host.invocation.check()?;
+    let mut entries = entries.peekable();
+    let empty = entries.peek().is_none();
+    host.invocation.check()?;
+    if empty {
+        return Ok(());
+    }
+    run_unordered_per_blob_from(
+        input,
+        entries.enumerate(),
+        |job| job,
+        threads,
+        || DecodeLocal::new(&worker_init, &host.invocation),
+        |local, _, entry, raw| {
+            local
+                .project(entry, raw, &project)
+                .map(|result| (*entry, result))
+        },
+        |position, (entry, result)| {
+            merge(position, &entry, result);
+            std::ops::ControlFlow::Continue(())
+        },
+        host,
+        &host.invocation.metrics().unordered,
+    )
+}
+
 /// The schedule of a pass that runs kinds in phases, node then way then
 /// relation, of which the node phase ran on the stream while the walk
 /// discovered the rest. Built by [`stream_node_phase`].
@@ -1916,6 +2101,9 @@ pub(crate) enum PhasedRest {
     /// file order, and the number of node blobs the phase received.
     Indexed {
         nodes: usize,
+        /// The node entries in file order when the caller asked to keep
+        /// them, else empty.
+        node_entries: Vec<ScheduledBlob>,
         ways: Vec<ScheduledBlob>,
         relations: Vec<ScheduledBlob>,
     },
@@ -1931,54 +2119,61 @@ pub(crate) enum PhasedRest {
 /// refuses a partially indexed file, so the first data entry decides the
 /// route; a file whose first data blob is unindexed publishes nothing.
 ///
-/// `node_phase` receives the node entries in file order and must stage its
+/// `node_phase` receives the node entries in file order, with the walk's
+/// file and the size the walker captured at open, and must stage its
 /// effects: a framing refusal from the full walk outranks its errors, as it
-/// does on every streamed route.
+/// does on every streamed route. The walk notes unindexed data blobs as
+/// the completed split walk does. Under `keep_nodes` the walk also keeps
+/// the node entries it publishes, for a caller that needs the node schedule
+/// whole whatever its node phase consumed.
 pub(crate) fn stream_node_phase<T>(
     source: InputSource<'_>,
     claims: KindClaims,
+    keep_nodes: bool,
     host: &crate::host::Entered<'_>,
-    node_phase: impl FnOnce(&InputFile, &mut dyn Iterator<Item = ScheduledBlob>) -> Result<T>,
+    node_phase: impl FnOnce(
+        &InputFile,
+        u64,
+        &mut (dyn Iterator<Item = ScheduledBlob> + Send),
+    ) -> Result<T>,
 ) -> Result<(T, PhasedRest)> {
-    let mut nodes = 0_usize;
-    let mut ways = Vec::new();
-    let mut relations = Vec::new();
-    let mut unindexed = Vec::new();
+    let mut recorder = KindRecorder::new(keep_nodes, false);
     let streamed = with_schedule_stream(
         source,
-        StreamFilter::ALL,
+        StreamFilter {
+            note_unindexed: true,
+            ..StreamFilter::ALL
+        },
         StreamIndex::RefusePartial(claims),
         host,
-        |entry, index| match index.map(|index| index.kind) {
-            Some(crate::ElementKind::Node) => {
-                nodes += 1;
-                true
-            }
-            Some(crate::ElementKind::Way) => {
-                ways.push(*entry);
-                false
-            }
-            Some(crate::ElementKind::Relation) => {
-                relations.push(*entry);
-                false
-            }
-            None => {
-                unindexed.push(*entry);
-                false
-            }
+        |entry, index, _| {
+            let node = index.is_some_and(|index| index.kind == crate::ElementKind::Node);
+            recorder.record(*entry, index);
+            node
         },
-        |input, rx| node_phase(input, &mut rx.into_iter().flatten()),
+        |input, size, rx| node_phase(input, size, &mut rx.into_iter().flatten()),
     )?;
     let done = streamed.work?;
-    // The walk refuses a mixture, so at most one of the two is non-empty.
-    let rest = if unindexed.is_empty() {
-        PhasedRest::Indexed {
-            nodes,
+    let rest = match recorder.finish(&host.invocation)? {
+        Recorded {
+            schedules:
+                KindSchedules::Indexed {
+                    nodes,
+                    ways,
+                    relations,
+                },
+            node_count,
+            ..
+        } => PhasedRest::Indexed {
+            nodes: node_count,
+            node_entries: nodes,
             ways,
             relations,
-        }
-    } else {
-        PhasedRest::Unindexed(unindexed)
+        },
+        Recorded {
+            schedules: KindSchedules::Unindexed(blobs),
+            ..
+        } => PhasedRest::Unindexed(blobs),
     };
     Ok((done, rest))
 }
@@ -2152,12 +2347,16 @@ pub(crate) fn parallel_scan_blobs_raw<S: Send, R: Send>(
 /// The walk refuses a partially indexed file. Its framing and partial-index
 /// refusals outrank every worker error, as when the walk completed first, so
 /// `merge` must keep its effects private until this returns successfully.
-/// Returns the input file the stream read, for the passes after it.
+/// `setup` runs on the calling thread before any worker starts, with the
+/// size the walker captured at open, for state the workers share (an ID
+/// set reserved from the file's size); a walk refusal outranks its failure
+/// too. Returns the input file the stream read, for the passes after it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_scan_blobs_raw<S: Send, R: Send>(
     source: InputSource<'_>,
     claims: KindClaims,
-    route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>) -> bool + Send,
+    mut route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>) -> bool + Send,
+    setup: impl FnOnce(u64) -> Result<()>,
     worker_init: impl Fn() -> S + Send + Sync,
     classify: impl for<'b> Fn(
         usize,
@@ -2176,8 +2375,11 @@ pub(crate) fn stream_scan_blobs_raw<S: Send, R: Send>(
         StreamFilter::ALL,
         StreamIndex::RefusePartial(claims),
         host,
-        route,
-        |input, rx| {
+        move |entry: &ScheduledBlob, index: Option<&crate::blob_meta::BlobIndex>, _| {
+            route(entry, index)
+        },
+        |input, size, rx| {
+            setup(size)?;
             // Checked on both sides of the first wait, so a stream that
             // publishes nothing still passes a checkpoint.
             host.invocation.check()?;
@@ -2421,8 +2623,8 @@ pub(crate) fn stream_project_accumulate<S: Send>(
         filter,
         StreamIndex::RefusePartial(KindClaims::Refuse),
         host,
-        publish_all,
-        |input, rx| {
+        publish_selected,
+        |input, _, rx| {
             let Ok(first) = rx.recv() else {
                 return Ok(());
             };

@@ -223,3 +223,19 @@ becomes ENVIRONMENT and `all` continues. Decide which wins; the contract
 reads as if the verifier error should, so `Tool` probably belongs in the
 pass-through arm beside `Interrupted` and `Unsettled`. Left for the user
 because it changes which outcomes stop a suite.
+
+## TOOL-071 - The check, tags-filter and ALTW benches cannot prepare a cold cache
+
+Reported by: the scout of the discovery-overlap residue (2026-12-01),
+confirmed while measuring its ports.
+
+brokkr's `binary_with` cache preparation (`cold`/`warm`) is offered by the
+dedupe, diff, sort-cold and vs-osmium benches, but not by `ref-integrity`,
+`default-integrity`, `id-order`, `tag-select`, `embed-locations` or
+`perturb-pbf`. Every cold cell recorded for the streamed-walk ports in
+`reference/performance/check.md`, `tags-filter.md`,
+`add-locations-to-ways.md` and `repack-degrade.md` ran
+`python3 scripts/evict_page_cache.py <input>` by hand before the cell, so
+the cache state is not part of the stored run and a cell run without the
+step reads as cold-labelled warm. Give these benches the cold option and
+record it as a bound param.

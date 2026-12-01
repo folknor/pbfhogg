@@ -11,6 +11,18 @@
 //! and for the reference check under `check_relations`. Both checks use
 //! the same validation scope as their standalone scans (`read::project_ids`).
 //!
+//! The node phase reads the node blobs as the walk publishes them, while
+//! the walk records the rest, as the reference check alone does. Its
+//! outcome is applied to the two checks once the walk has ended cleanly; a
+//! walk refusal outranks it, except that a read failure ending the pair
+//! (one that is not a finding, while the ID check reads nodes) is returned
+//! as it was before the walk streamed, even when the walk was cancelled.
+//! Within a kind's phase, which of several failing blobs is met first is a
+//! draw of the unordered pool, as for the reference check alone; the ID
+//! check alone now reports the first in file order, so on a file with
+//! competing failures the two calls and the pair can name different
+//! blobs.
+//!
 //! # Each check decides alone
 //!
 //! The scan is shared; the verdicts are not. A failure of the read itself
@@ -86,7 +98,9 @@ use crate::read::input::{InputSource, PinnedInput};
 use crate::read::project_ids::{
     IdScratch, KindIds, RelationSpan, RelationSpans, WaySpan, WaySpans,
 };
-use crate::scan::classify::{KindSchedules, ScheduledBlob, parallel_project_phase};
+use crate::scan::classify::{
+    KindSchedules, PhasedRest, ScheduledBlob, parallel_project_phase, run_stream_unordered,
+};
 
 /// The outcomes of [`check_ids_and_refs`]: each check's own, as the two
 /// separate calls would have returned them. The ID check's error ends the
@@ -136,6 +150,15 @@ enum RefsState {
 impl RefsState {
     fn is_live(&self) -> bool {
         matches!(self, Self::Live { .. })
+    }
+
+    /// The sets the workers judge against and the tally the merge writes,
+    /// when the check is live and `reads` the phase.
+    fn reading(&mut self, reads: bool) -> (Option<&Sets>, Option<&mut Tally>) {
+        match self {
+            Self::Live { sets, tally } if reads => (Some(&*sets), Some(tally)),
+            _ => (None, None),
+        }
     }
 }
 
@@ -191,17 +214,84 @@ fn pair_inner(
         CheckOutcome::Stopped(stopped) => ids_stopped = Some(stopped),
     }
 
-    // One walk, which both checks would have made identically: a finding
-    // stops both, an error is the ID check's where it is live.
-    let walked =
-        CheckOutcome::stop_on_finding(crate::scan::classify::build_classify_schedules_split(
-            &pin,
-            crate::scan::classify::KindClaims::Refuse,
-            host,
-        ));
-    let (schedules, file, max_ids) = match walked {
+    let type_filter = TypeFilter::or_all(ids_opts.type_filter);
+    let limit = verify_ids::effective_error_limit(ids_opts.max_errors);
+
+    // One walk, which both checks would have made identically, with the
+    // shared node phase on its stream while it records the rest: a walk
+    // finding stops both, a walk error is the ID check's where it is live.
+    // The node phase hands back as an error only what ends the pair (a read
+    // failure that is not a finding while the ID check reads nodes), so a
+    // cancelled walk yields to it, as the call returned it before the walk
+    // was streamed; every other node-phase outcome is applied once the walk
+    // has ended cleanly. The reference sets are reserved from the walk's
+    // size inside the stream, so nothing about them can fail.
+    host.invocation.marker("CHECKPAIR_NODES_START");
+    let ids_reads_nodes =
+        ids_stopped.is_none() && verify_ids::selects(&type_filter, ElementKind::Node);
+    let walked = CheckOutcome::stop_on_finding(crate::scan::classify::stream_node_phase(
+        (&pin).into(),
+        crate::scan::classify::KindClaims::Refuse,
+        true,
+        host,
+        |file, size, entries| {
+            let mut refs = RefsState::Live {
+                sets: Sets::allocate(size, judge),
+                tally: Tally::default(),
+            };
+            let mut run = PhaseRun::new(ElementKind::Node, ids_reads_nodes, true);
+            run.phase = {
+                let (sets, mut tally) = refs.reading(true);
+                let refs_dead = &run.refs_dead;
+                let (per_blob, refs_failed) = (&mut run.per_blob, &mut run.refs_failed);
+                run_stream_unordered(
+                    file,
+                    entries,
+                    None,
+                    PairScratch::default,
+                    |buffer, scratch| {
+                        let sets = sets.filter(|_| !refs_dead.load(Ordering::Relaxed));
+                        judge_blob(
+                            ElementKind::Node,
+                            buffer,
+                            scratch,
+                            ids_reads_nodes.then_some(limit),
+                            sets,
+                            judge,
+                        )
+                    },
+                    |seq, entry, blob| {
+                        merge_blob(
+                            file,
+                            entry,
+                            seq,
+                            blob,
+                            per_blob,
+                            tally.as_deref_mut(),
+                            refs_failed,
+                            refs_dead,
+                            judge,
+                            host,
+                        );
+                    },
+                    host,
+                )
+            };
+            match run.phase {
+                Err(error) if ids_reads_nodes && StoppedCheck::from_error(&error).is_none() => {
+                    Err(error)
+                }
+                phase => {
+                    run.phase = phase;
+                    Ok((file.clone(), refs, run))
+                }
+            }
+        },
+    ));
+    let ((file, mut refs, node_run), rest) = match walked {
         Ok(CheckOutcome::Complete(walk)) => walk,
         Ok(CheckOutcome::Stopped(stopped)) => {
+            host.invocation.marker("CHECKPAIR_NODES_END");
             host.invocation.marker("CHECKPAIR_SCAN_END");
             return Ok(PairOutcome {
                 ids: CheckOutcome::Stopped(ids_stopped.unwrap_or_else(|| stopped.clone())),
@@ -209,6 +299,7 @@ fn pair_inner(
             });
         }
         Err(error) => {
+            host.invocation.marker("CHECKPAIR_NODES_END");
             if let Some(stopped) = ids_stopped {
                 host.invocation.marker("CHECKPAIR_SCAN_END");
                 return Ok(PairOutcome {
@@ -219,42 +310,35 @@ fn pair_inner(
             return Err(error);
         }
     };
+    host.invocation.marker("CHECKPAIR_NODES_END");
 
-    if let KindSchedules::Unindexed(blobs) = &schedules {
-        let (scanned, refs) = unindexed_pass(
-            &file,
-            blobs,
-            max_ids,
-            &mut ids_stopped,
-            ids_opts,
-            judge,
-            host,
-        )?;
-        let ids = ids_outcome(
-            ids_stopped,
-            front,
-            scanned,
-            &file,
-            &schedules,
-            max_ids,
-            &pin,
-            ids_opts,
-            host,
-        )?;
-        host.invocation.marker("CHECKPAIR_SCAN_END");
-        return Ok(PairOutcome { ids, refs });
-    }
-    let KindSchedules::Indexed {
-        nodes,
-        ways,
-        relations,
-    } = &schedules
-    else {
-        return Err(crate::Error::internal("check pair: schedules changed kind"));
+    let (nodes, ways, relations) = match rest {
+        PhasedRest::Unindexed(blobs) => {
+            // The node phase read nothing: the walk found no indexdata.
+            let (scanned, refs) =
+                unindexed_pass(&file, &blobs, refs, &mut ids_stopped, ids_opts, judge, host)?;
+            let schedules = KindSchedules::Unindexed(blobs);
+            let ids = ids_outcome(
+                ids_stopped,
+                front,
+                scanned,
+                &file,
+                &schedules,
+                &pin,
+                ids_opts,
+                host,
+            )?;
+            host.invocation.marker("CHECKPAIR_SCAN_END");
+            return Ok(PairOutcome { ids, refs });
+        }
+        PhasedRest::Indexed {
+            node_entries,
+            ways,
+            relations,
+            ..
+        } => (node_entries, ways, relations),
     };
 
-    let type_filter = TypeFilter::or_all(ids_opts.type_filter);
-    let limit = verify_ids::effective_error_limit(ids_opts.max_errors);
     let mut scanned = Scanned {
         type_order: Vec::new(),
         type_order_total: 0,
@@ -262,28 +346,14 @@ fn pair_inner(
     };
     verify_ids::check_type_order(
         &[
-            verify_ids::schedule_span(nodes),
-            verify_ids::schedule_span(ways),
-            verify_ids::schedule_span(relations),
+            verify_ids::schedule_span(&nodes),
+            verify_ids::schedule_span(&ways),
+            verify_ids::schedule_span(&relations),
         ],
         &mut scanned.type_order,
         &mut scanned.type_order_total,
         limit,
     );
-
-    let mut refs = match Sets::allocate(&file, max_ids, judge) {
-        Ok(sets) => RefsState::Live {
-            sets,
-            tally: Tally::default(),
-        },
-        Err(error) => RefsState::Done(Err(error)),
-    };
-    let refs_last = if judge.check_relations {
-        ElementKind::Relation
-    } else {
-        ElementKind::Way
-    };
-    let mut physical_blobs: u64 = 0;
     let refs_blobs = PhaseBlobs {
         node: nodes.len() as u64,
         unindexed: 0,
@@ -294,29 +364,36 @@ fn pair_inner(
             0
         },
     };
+    let mut settle = Settle {
+        refs: &mut refs,
+        ids_stopped: &mut ids_stopped,
+        scanned: &mut scanned,
+        limit,
+        judge,
+        refs_blobs: &refs_blobs,
+        host,
+    };
+    let mut physical_blobs = nodes.len() as u64;
+    settle.apply(node_run, nodes.len())?;
 
-    for (kind, schedule) in KINDS.into_iter().zip([nodes, ways, relations]) {
-        let ids_reads = ids_stopped.is_none() && verify_ids::selects(&type_filter, kind);
-        let refs_reads = refs.is_live() && (kind != ElementKind::Relation || judge.check_relations);
+    for (kind, schedule) in [
+        (ElementKind::Way, &ways),
+        (ElementKind::Relation, &relations),
+    ] {
+        let ids_reads = settle.ids_stopped.is_none() && verify_ids::selects(&type_filter, kind);
+        let refs_reads =
+            settle.refs.is_live() && (kind != ElementKind::Relation || judge.check_relations);
         if !ids_reads && !refs_reads {
             continue;
         }
         let (start, end) = PHASE_MARKERS[usize::from(kind.ordinal())];
         host.invocation.marker(start);
         physical_blobs += schedule.len() as u64;
-        let mut per_blob: Vec<Option<BlobVerifyResult>> = if ids_reads {
-            (0..schedule.len()).map(|_| None).collect()
-        } else {
-            Vec::new()
-        };
-        let mut refs_failed: Option<crate::Error> = None;
-        let refs_dead = AtomicBool::new(false);
-        let phase = {
-            let (sets, mut tally) = match &mut refs {
-                RefsState::Live { sets, tally } if refs_reads => (Some(&*sets), Some(tally)),
-                _ => (None, None),
-            };
-            let refs_dead = &refs_dead;
+        let mut run = PhaseRun::new(kind, ids_reads, refs_reads);
+        run.phase = {
+            let (sets, mut tally) = settle.refs.reading(refs_reads);
+            let refs_dead = &run.refs_dead;
+            let (per_blob, refs_failed) = (&mut run.per_blob, &mut run.refs_failed);
             parallel_project_phase(
                 &file,
                 schedule,
@@ -334,93 +411,32 @@ fn pair_inner(
                     )
                 },
                 |seq, blob| {
-                    if let Some(r) = blob.ids {
-                        per_blob[seq] = Some(r);
-                    }
-                    let (Some(tally), Some(result)) = (tally.as_deref_mut(), blob.refs) else {
-                        return;
-                    };
-                    if refs_failed.is_some() {
-                        return;
-                    }
-                    match result {
-                        Ok(RefsBlob::Nodes(count, overflow)) => {
-                            tally.merge_nodes(count, overflow, host);
-                        }
-                        Ok(RefsBlob::Ways(r)) => tally.merge_ways(r, judge, host),
-                        Ok(RefsBlob::Relations(r)) => tally.merge_relations(r, judge, host),
-                        Err(error) => {
-                            refs_dead.store(true, Ordering::Relaxed);
-                            refs_failed = Some(file.locate_blob(&schedule[seq], error));
-                        }
-                    }
+                    merge_blob(
+                        &file,
+                        &schedule[seq],
+                        seq,
+                        blob,
+                        per_blob,
+                        tally.as_deref_mut(),
+                        refs_failed,
+                        refs_dead,
+                        judge,
+                        host,
+                    );
                 },
                 host,
             )
         };
         host.invocation.marker(end);
-
-        // The reference check's own failure came first, whatever ended
-        // the phase after it.
-        if let Some(error) = refs_failed {
-            refs = RefsState::Done(Err(error));
-        }
-        if let Err(error) = phase {
-            match StoppedCheck::from_error(&error) {
-                Some(stopped) => {
-                    if refs_reads && refs.is_live() {
-                        refs = RefsState::Done(Ok(CheckOutcome::Stopped(stopped.clone())));
-                    }
-                    if ids_reads {
-                        ids_stopped = Some(stopped);
-                    }
-                }
-                None if ids_reads => return Err(error),
-                None => {
-                    if refs.is_live() {
-                        refs = RefsState::Done(Err(error));
-                    }
-                }
-            }
-            continue;
-        }
-        if ids_reads {
-            scanned.kinds[usize::from(kind.ordinal())] =
-                Some(verify_ids::merge_kind(per_blob, kind, limit)?);
-        }
-        if refs_reads && let RefsState::Live { sets, tally } = &mut refs {
-            match kind {
-                ElementKind::Node => sets.nodes.merge(std::mem::take(&mut tally.node_overflow)),
-                ElementKind::Way => sets.ways.merge(std::mem::take(&mut tally.way_overflow)),
-                ElementKind::Relation => sets
-                    .relations
-                    .merge(std::mem::take(&mut tally.relation_overflow)),
-            }
-            if kind == refs_last {
-                // Finished here, so its sets are gone before any later
-                // phase and before the duplicate pass allocates.
-                let RefsState::Live { sets, tally } = std::mem::replace(
-                    &mut refs,
-                    RefsState::Done(Err(crate::Error::internal(
-                        "check pair: the reference check was not finished",
-                    ))),
-                ) else {
-                    return Err(crate::Error::internal(
-                        "check pair: reference state changed",
-                    ));
-                };
-                refs = RefsState::Done(Ok(CheckOutcome::Complete(refs::finish(
-                    tally,
-                    &sets,
-                    judge,
-                    &refs_blobs,
-                    host,
-                ))));
-            }
-        }
+        settle.apply(run, schedule.len())?;
     }
     host.invocation
         .counter("checkpair_physical_blobs", physical_blobs);
+    let schedules = KindSchedules::Indexed {
+        nodes,
+        ways,
+        relations,
+    };
 
     let refs = match refs {
         RefsState::Done(outcome) => outcome,
@@ -437,13 +453,172 @@ fn pair_inner(
         scanned,
         &file,
         &schedules,
-        max_ids,
         &pin,
         ids_opts,
         host,
     )?;
     host.invocation.marker("CHECKPAIR_SCAN_END");
     Ok(PairOutcome { ids, refs })
+}
+
+/// One shared phase's outcome, before it is applied to the two checks:
+/// which checks read it, the ID check's per-blob judgements by position,
+/// the reference check's own failure, and the read's verdict.
+struct PhaseRun {
+    kind: ElementKind,
+    ids_reads: bool,
+    refs_reads: bool,
+    per_blob: Vec<Option<BlobVerifyResult>>,
+    refs_failed: Option<crate::Error>,
+    /// Set once the reference check has failed, so workers stop judging
+    /// for it.
+    refs_dead: AtomicBool,
+    phase: Result<()>,
+}
+
+impl PhaseRun {
+    fn new(kind: ElementKind, ids_reads: bool, refs_reads: bool) -> Self {
+        Self {
+            kind,
+            ids_reads,
+            refs_reads,
+            per_blob: Vec::new(),
+            refs_failed: None,
+            refs_dead: AtomicBool::new(false),
+            phase: Ok(()),
+        }
+    }
+}
+
+/// Merge one blob's judgement into its phase: the ID check's at its
+/// position, the reference check's into `tally` until the check fails.
+#[allow(clippy::too_many_arguments)]
+fn merge_blob(
+    file: &crate::read::input::InputFile,
+    entry: &ScheduledBlob,
+    seq: usize,
+    blob: PairBlob,
+    per_blob: &mut Vec<Option<BlobVerifyResult>>,
+    tally: Option<&mut Tally>,
+    refs_failed: &mut Option<crate::Error>,
+    refs_dead: &AtomicBool,
+    judge: Judge,
+    host: &crate::host::Entered<'_>,
+) {
+    if let Some(r) = blob.ids {
+        if per_blob.len() <= seq {
+            per_blob.resize_with(seq + 1, || None);
+        }
+        per_blob[seq] = Some(r);
+    }
+    let (Some(tally), Some(result)) = (tally, blob.refs) else {
+        return;
+    };
+    if refs_failed.is_some() {
+        return;
+    }
+    match result {
+        Ok(RefsBlob::Nodes(count, overflow)) => tally.merge_nodes(count, overflow, host),
+        Ok(RefsBlob::Ways(r)) => tally.merge_ways(r, judge, host),
+        Ok(RefsBlob::Relations(r)) => tally.merge_relations(r, judge, host),
+        Err(error) => {
+            refs_dead.store(true, Ordering::Relaxed);
+            *refs_failed = Some(file.locate_blob(entry, error));
+        }
+    }
+}
+
+/// What applying a phase's outcome to the two checks updates.
+struct Settle<'s, 'h> {
+    refs: &'s mut RefsState,
+    ids_stopped: &'s mut Option<StoppedCheck>,
+    scanned: &'s mut Scanned,
+    limit: Option<usize>,
+    judge: Judge,
+    refs_blobs: &'s PhaseBlobs,
+    host: &'s crate::host::Entered<'h>,
+}
+
+impl Settle<'_, '_> {
+    /// Apply `run`, a phase over `len` blobs, to each check reading it. An
+    /// error is one that ends the pair: a read failure that is not a
+    /// finding while the ID check reads the phase.
+    fn apply(&mut self, run: PhaseRun, len: usize) -> Result<()> {
+        let PhaseRun {
+            kind,
+            ids_reads,
+            refs_reads,
+            mut per_blob,
+            refs_failed,
+            phase,
+            ..
+        } = run;
+        // The reference check's own failure came first, whatever ended
+        // the phase after it.
+        if let Some(error) = refs_failed {
+            *self.refs = RefsState::Done(Err(error));
+        }
+        if let Err(error) = phase {
+            match StoppedCheck::from_error(&error) {
+                Some(stopped) => {
+                    if refs_reads && self.refs.is_live() {
+                        *self.refs = RefsState::Done(Ok(CheckOutcome::Stopped(stopped.clone())));
+                    }
+                    if ids_reads {
+                        *self.ids_stopped = Some(stopped);
+                    }
+                }
+                None if ids_reads => return Err(error),
+                None => {
+                    if self.refs.is_live() {
+                        *self.refs = RefsState::Done(Err(error));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if ids_reads {
+            per_blob.resize_with(len, || None);
+            self.scanned.kinds[usize::from(kind.ordinal())] =
+                Some(verify_ids::merge_kind(per_blob, kind, self.limit)?);
+        }
+        let refs_last = if self.judge.check_relations {
+            ElementKind::Relation
+        } else {
+            ElementKind::Way
+        };
+        if refs_reads && let RefsState::Live { sets, tally } = &mut *self.refs {
+            match kind {
+                ElementKind::Node => sets.nodes.merge(std::mem::take(&mut tally.node_overflow)),
+                ElementKind::Way => sets.ways.merge(std::mem::take(&mut tally.way_overflow)),
+                ElementKind::Relation => sets
+                    .relations
+                    .merge(std::mem::take(&mut tally.relation_overflow)),
+            }
+            if kind == refs_last {
+                // Finished here, so its sets are gone before any later
+                // phase and before the duplicate pass allocates.
+                let RefsState::Live { sets, tally } = std::mem::replace(
+                    self.refs,
+                    RefsState::Done(Err(crate::Error::internal(
+                        "check pair: the reference check was not finished",
+                    ))),
+                ) else {
+                    return Err(crate::Error::internal(
+                        "check pair: reference state changed",
+                    ));
+                };
+                *self.refs = RefsState::Done(Ok(CheckOutcome::Complete(refs::finish(
+                    tally,
+                    &sets,
+                    self.judge,
+                    self.refs_blobs,
+                    self.host,
+                ))));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The ID check's outcome once its scan is merged into `scanned` and the
@@ -456,7 +631,6 @@ fn ids_outcome(
     mut scanned: Scanned,
     file: &crate::read::input::InputFile,
     schedules: &KindSchedules,
-    max_ids: [i64; 3],
     pin: &PinnedInput,
     ids_opts: &VerifyIdsOptions,
     host: &crate::host::Entered<'_>,
@@ -472,7 +646,6 @@ fn ids_outcome(
                     &mut scanned,
                     file,
                     schedules,
-                    max_ids,
                     pin,
                     ids_opts.max_errors,
                     host,
@@ -586,11 +759,12 @@ struct UnindexedPairBlob {
 /// the judgements it dropped and its report. Returns the ID check's merged
 /// scan (empty where it is stopped, which `ids_stopped` then says) and the
 /// reference check's outcome; an error is the ID check's, ending the call.
+/// `refs` is the reference check's state as the walk left it.
 #[allow(clippy::too_many_lines)]
 fn unindexed_pass(
     file: &crate::read::input::InputFile,
     blobs: &[ScheduledBlob],
-    max_ids: [i64; 3],
+    mut refs: RefsState,
     ids_stopped: &mut Option<StoppedCheck>,
     ids_opts: &VerifyIdsOptions,
     judge: Judge,
@@ -602,13 +776,6 @@ fn unindexed_pass(
         type_order: Vec::new(),
         type_order_total: 0,
         kinds: [None, None, None],
-    };
-    let mut refs = match Sets::allocate(file, max_ids, judge) {
-        Ok(sets) => RefsState::Live {
-            sets,
-            tally: Tally::default(),
-        },
-        Err(error) => RefsState::Done(Err(error)),
     };
     let ids_reads = ids_stopped.is_none();
     let refs_reads = refs.is_live();

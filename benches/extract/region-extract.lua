@@ -13,7 +13,7 @@
 --
 --   brokkr bench --dry-run region-extract --bbox '-2,50,0,52' --strategy smart
 --   brokkr bench --alloc region-extract --mode multi --regions 5 --strategy all
---   brokkr bench region-extract --mode multi --polygon city --polygon coast
+--   brokkr bench region-extract --mode multi --regions 0 --polygon city --polygon coast
 
 local compression = require("compression")
 local stops = require("stop")
@@ -29,6 +29,10 @@ local function bbox(params)
     return bboxes.parse(value), value
 end
 
+local function strip_count(params)
+    return tonumber(params.regions or "5")
+end
+
 local function strategy(params)
     return params.strategy or (params.mode == "multi" and "simple" or "all")
 end
@@ -40,10 +44,13 @@ function validate(params)
         if #(params["region-bbox"] or {}) > 0 then fail("--region-bbox requires --mode multi") end
         if #polygons > 1 then fail("single mode takes at most one polygon") end
         if #polygons > 0 and params.bbox then fail("choose --bbox or --polygon in single mode") end
-    end
-    if params.mode == "multi" or #polygons == 0 then
-        -- --regions is a positive u64 by its typed domain in the registry.
+        if #polygons == 0 then bbox(params) end
+    elseif strip_count(params) > 0 then
         bbox(params)
+    elseif #polygons == 0 and #(params["region-bbox"] or {}) == 0 then
+        fail("--regions 0 requires --polygon or --region-bbox")
+    elseif params.bbox then
+        fail("--bbox requires at least one strip in multi mode; use --region-bbox for an explicit region")
     end
     if params["force-extract"] == "yes" and strategy(params) == "simple" then
         fail("--force-extract yes requires --strategy complete, smart or all")
@@ -61,18 +68,20 @@ function bench(params)
         local args = { "extract", params.variant.file }
         local outputs = {}
         if params.mode == "multi" then
-            local coords = bbox(params)
-            local count = tonumber(params.regions or "5")
-            local width = (coords[3] - coords[1]) / count
             local extracts = {}
-            for i = 0, count - 1 do
-                local out = output(current .. "-strip-" .. i .. ".osm.pbf")
-                table.insert(outputs, out)
-                table.insert(extracts, {
-                    output = out.path,
-                    bbox = { coords[1] + width * i, coords[2],
-                        i + 1 == count and coords[3] or coords[1] + width * (i + 1), coords[4] },
-                })
+            local count = strip_count(params)
+            if count > 0 then
+                local coords = bbox(params)
+                local width = (coords[3] - coords[1]) / count
+                for i = 0, count - 1 do
+                    local out = output(current .. "-strip-" .. i .. ".osm.pbf")
+                    table.insert(outputs, out)
+                    table.insert(extracts, {
+                        output = out.path,
+                        bbox = { coords[1] + width * i, coords[2],
+                            i + 1 == count and coords[3] or coords[1] + width * (i + 1), coords[4] },
+                    })
+                end
             end
             for i, value in ipairs(params["region-bbox"] or {}) do
                 local out = output(current .. "-bbox-" .. i .. ".osm.pbf")

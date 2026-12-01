@@ -147,6 +147,7 @@ struct ExtractArgs {
 struct MultiExtractArgs {
     #[command(flatten)]
     extract: ExtractArgs,
+    /// Number of longitude strips. Use 0 to run with dataset polygons alone.
     #[arg(long, default_value_t = tunables::MULTI_EXTRACT_REGIONS)]
     regions: usize,
 }
@@ -420,7 +421,8 @@ fn execute(args: &Args, mut life: process::Lifecycle) -> Result<ExitCode, Error>
         args.fresh_reference,
     )?;
     let mut h = Harness::new(life, run, b.tools.clone(), args.verbose, cache);
-    let ending = dispatch(&b, &mut h, &args.check);
+    let ending =
+        require_direct_io(&mut h, &args.check).and_then(|()| dispatch(&b, &mut h, &args.check));
     let passed = matches!(
         ending,
         Ok(Ending::Single(CheckStatus::Passed))
@@ -446,6 +448,50 @@ fn execute(args: &Args, mut life: process::Lifecycle) -> Result<ExitCode, Error>
         Ending::Counts(c) if c.environment > 0 => ExitCode::from(ENVIRONMENT_EXIT_CODE),
         Ending::Counts(_) => ExitCode::SUCCESS,
     })
+}
+
+fn require_direct_io(h: &mut Harness, check: &Check) -> Result<(), Error> {
+    let requested = match check {
+        Check::Sort(pbf)
+        | Check::Cat(pbf)
+        | Check::CatDedupe(pbf)
+        | Check::Ids(pbf)
+        | Check::Repack(pbf)
+        | Check::InspectTags(pbf)
+        | Check::Geocode(pbf)
+        | Check::Getparents(pbf)
+        | Check::GetidRemoveid(pbf) => pbf.direct_io,
+        Check::Diff(args) => args.pbf.direct_io,
+        Check::Renumber(args) => args.pbf.direct_io,
+        Check::ApplyChanges(args) => args.pbf.direct_io,
+        Check::Degrade(args) => args.pbf.direct_io,
+        Check::TagsFilter(args) => args.input_kind == "pbf" && args.pbf.direct_io,
+        Check::GeocodeSeam(args) => args.direct_io,
+        Check::Extract(args) => args.pbf.direct_io,
+        Check::MultiExtract(args) => args.extract.pbf.direct_io,
+        Check::AddLocationsToWays(args) => args.pbf.direct_io,
+        Check::All(args) => args.pbf.direct_io,
+        Check::FieldPolicies(_)
+        | Check::MergeChanges(_)
+        | Check::Refs(_)
+        | Check::CleanReferences => false,
+    };
+    if requested {
+        // The CLI checks the compiled feature while parsing the switch. Leave
+        // cat's required inputs absent so the probe cannot open any files.
+        let probe = h.pbfhogg_discard(argv::PbfArgv::new("cat").arg("--direct-io"))?;
+        if probe.code() == Some(64)
+            && probe
+                .stderr_text()
+                .contains("--direct-io requires the linux-direct-io feature")
+        {
+            return Err(Error::tool(
+                "the pbfhogg binary under test lacks linux-direct-io; rebuild it or pass \
+                 --with-features pbfhogg/linux-direct-io to brokkr run",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[expect(
@@ -516,12 +562,20 @@ fn dispatch(b: &Boundary, h: &mut Harness, check: &Check) -> Result<Ending, Erro
             let input = resolve_input(b, &pbf.source)?;
             h.run.watch(&input)?;
             let (bbox, polygons) = extract_regions(b, h, &pbf.source, args.extract.bbox.as_ref())?;
-            let bbox = bbox.ok_or_else(|| Error::tool("multi-extract needs a bbox"))?;
-            if args.regions == 0 {
-                return Err(Error::tool("multi-extract requires at least 1 region"));
+            if args.regions == 0 && args.extract.bbox.is_some() {
+                return Err(Error::tool(
+                    "--bbox requires at least one strip in multi-extract",
+                ));
             }
             Ok(Ending::Single(h.run_check("multi-extract", |h| {
-                checks::multi_extract::run(h, &input, &bbox, &polygons, args.regions, pbf.direct_io)
+                checks::multi_extract::run(
+                    h,
+                    &input,
+                    bbox.as_ref(),
+                    &polygons,
+                    args.regions,
+                    pbf.direct_io,
+                )
             })?))
         }
         Check::FieldPolicies(source) => {

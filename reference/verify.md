@@ -9,8 +9,10 @@ brokkr run --with pbfhogg pbfhogg-verify -- sort --dataset denmark
 brokkr run --with pbfhogg --with-commit REF pbfhogg-verify -- all --dataset germany
 ```
 
-`--with-features LIST` builds the CLI under test with features (for
-`--direct-io`). The verifier never calls brokkr and links no pbfhogg, so no
+Use `--with-features pbfhogg/linux-direct-io` before the verifier target
+when requesting `--direct-io`. The verifier reports a missing
+`linux-direct-io` build feature as a verifier error before running checks.
+The verifier never calls brokkr and links no pbfhogg, so no
 verdict rests on pbfhogg code compiled into the verifier; verifier-owned
 readers and models over the inputs and reference-tool output are the
 independent evidence. Nor does a verdict rest
@@ -303,7 +305,8 @@ lines counted separately from passes. The shared-fixture sequence is
 `diff --format osc`. Text diff can build a missing strip alongside its
 indexed diffs. The two locations entries follow this sequence. `extract`
 and `multi-extract` are adjacent earlier in the suite. Extract skips without
-either a bbox or polygons; multi-extract skips without a bbox. The six
+either a bbox or polygons. Multi-extract skips when neither is configured;
+with only polygons it runs a polygon-only config. The six
 OSC-consuming entries skip only when no OSC is configured. The two locations
 entries, `degrade -l` and `apply-changes -l`, also skip for a fixture PBF or an
 absent selected-generation `altw-keep-untagged` base; `degrade -l` needs
@@ -1084,8 +1087,11 @@ sort feature, osmium extracts a sorted copy; pbfhogg output must have no sort cl
 is compared through a strictly ordered sorted copy. PASS names the regions
 and membership differences, including the simple relation deviation.
 
-Multi-extract needs a bbox and accepts `--regions` (default five, positive)
-for adjacent longitude strips. The bbox and every strip must be a box
+Multi-extract accepts `--regions` (default five) for adjacent longitude
+strips across the bbox. Use `--regions 0` for a config of dataset polygons
+alone. Each check uses `--force` for complete-ways and smart when its
+selected input is unindexed, including when selecting `--variant raw`.
+Multi-extract passes it to both config and sequential runs. The bbox and every strip must be a box
 pbfhogg extract takes, as for extract; a strip that rounding closes is
 refused as a verifier error before any run. It runs every strategy
 (simple, complete-ways, smart): per strategy, one sequential extract per

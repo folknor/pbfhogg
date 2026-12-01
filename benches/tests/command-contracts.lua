@@ -2,6 +2,7 @@
 local DATA = project_root .. "/data/"
 local HOST = { datasets = { fixture = {
     pbf = { indexed = { file = "base.pbf" } },
+    polygon = { city = { file = "city.geojson" } },
     osc = { ["9"] = { file = "9.osc.gz" }, ["10"] = { file = "10.osc.gz" } },
 }, ids = { pbf = { indexed = { file = "ids.pbf" } } } } }
 local function invoke(name, args, calls, keys_counted, preflight_calls)
@@ -15,6 +16,7 @@ local function invoke(name, args, calls, keys_counted, preflight_calls)
     end
     if name ~= "merge-diffs" and not osc_input then files[DATA .. "base.pbf"] = "base" end
     for i, arg in ipairs(params) do
+        if arg == "--polygon" then files[DATA .. "city.geojson"] = "{}" end
         if arg == "--id-osm-file" then files[DATA .. "ids.pbf"] = "ids" end
         if arg == "--osc" or (arg == "--input" and osc_input) then
             for seq in params[i + 1]:gmatch("%d+") do
@@ -92,9 +94,9 @@ local cases = {
         flags = { { "--locations-on-ways" }, { "--jobs", "2" }, { "--io-uring" } } },
     { name = "embed-locations", command = "add-locations-to-ways", out = "locations.osm.pbf",
         args = { "--index-type", "external", "--force-altw", "yes", "--inject-prepass", "yes",
-            "--keep-untagged-nodes", "yes", "--ignore-missing-nodes", "yes", "--io-uring", "yes" },
+            "--keep-untagged-nodes", "yes", "--ignore-missing-nodes", "yes", "--direct-io", "yes" },
         flags = { { "--index-type", "external" }, { "--force" }, { "--inject-prepass" },
-            { "--keep-untagged-nodes" }, { "--ignore-missing-nodes" }, { "--io-uring" }, { "--tmp-dir" } } },
+            { "--keep-untagged-nodes" }, { "--ignore-missing-nodes" }, { "--direct-io" }, { "--tmp-dir" } } },
     { name = "tag-select", command = "tags-filter",
         args = { "--filter", "w/highway=primary,secondary", "--invert-match", "yes", "--remove-tags", "yes", "--jobs", "2" },
         flags = { { "--invert-match" }, { "--remove-tags" }, { "--jobs", "2" } } },
@@ -196,9 +198,19 @@ test("region-extract appends explicit bboxes in flag order", function()
     assert(#sizes == 3 and sizes[1] == 1 and sizes[2] == 2 and sizes[3] == 3)
 end)
 
+test("region-extract writes a polygon-only config without a dataset bbox", function()
+    local r = invoke("region-extract", { "--mode", "multi", "--regions", "0", "--polygon", "city" },
+        { { outputs = { ["simple-polygon-1.osm.pbf"] = "pbf" } } })
+    assert(r.outcome == "completed", r.reason)
+    assert(#r.calls == 1 and #r.calls[1].writes == 1)
+    assert(#r.calls[1].reads == 2)
+    assert(#r.record.strategies[1].output_bytes == 1)
+end)
+
 -- Params a bench does not declare are refused by brokkr's binding, before
 -- any child: the benches carry no refusal-only params of their own.
 for _, case in ipairs({
+    { "embed-locations", { "--io-uring", "yes" } },
     { "geocode-build", { "--io-uring", "yes" } },
     { "geocode-build", { "--compression", "none" } },
     { "merge-diffs", { "--osc", "9", "--compression", "none" } },
@@ -224,6 +236,7 @@ for _, case in ipairs({
     { "tag-select", { "--input-kind", "osc", "--input", "9", "--remove-tags", "yes" }, "OSC input refuses" },
     { "file-info", { "--mode", "metadata", "--jobs", "2" }, "--jobs requires" },
     { "file-info", { "--mode", "tags", "--force-nodes", "yes" }, "--force-nodes yes requires" },
+    { "region-extract", { "--mode", "multi", "--regions", "0" }, "--regions 0 requires" },
     { "region-extract", { "--bbox", "0,0,1,1", "--strategy", "simple", "--force-extract", "yes" },
         "--force-extract yes requires" },
     { "region-extract", { "--bbox", "0,0,1,1", "--region-bbox", "0,0,2,2" },

@@ -28,6 +28,10 @@ for _, format in ipairs({ "default", "osc" }) do
             for _, arg in ipairs({ "--format", format, "--jobs", "2" }) do
                 args[#args + 1] = arg
             end
+            if exit == 1 then
+                args[#args + 1] = "--direct-io"
+                args[#args + 1] = "yes"
+            end
             local out = format == "osc" and "diff.osc" or "diff.txt"
             local r = invoke("diff-pair", args, { { exit = exit, outputs = { [out] = "abc" } } })
             assert(r.outcome == "completed", r.reason)
@@ -38,6 +42,7 @@ for _, format in ipairs({ "default", "osc" }) do
             assert(c.measured and c.argv[1] == "diff")
             assert(c.argv[2] == DATA .. "base.pbf" and c.argv[3] == DATA .. "later.pbf")
             assert(has(c.argv, "--jobs", "2"))
+            assert(has(c.argv, "--direct-io") == (exit == 1))
             assert(has(c.argv, "--suppress-common") == (format == "default"))
             assert(has(c.argv, "--tmp-dir") == (format == "osc"))
             assert(has(c.argv, "--format", "osc") == (format == "osc"))

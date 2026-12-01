@@ -36,6 +36,9 @@ impl ExtractStrategy {
             Self::Smart => Some("--smart"),
         }
     }
+    pub fn needs_force(self, unindexed: bool) -> bool {
+        unindexed && self != Self::Simple
+    }
     pub fn osmium_name(self) -> &'static str {
         match self {
             Self::Simple => "simple",
@@ -45,7 +48,10 @@ impl ExtractStrategy {
     }
 }
 pub(crate) enum PbfhoggCommand {
-    Extract { strategy: ExtractStrategy },
+    Extract {
+        strategy: ExtractStrategy,
+        unindexed: bool,
+    },
 }
 impl PbfhoggCommand {
     pub fn extract_args_for(
@@ -54,8 +60,13 @@ impl PbfhoggCommand {
         region: &Region,
         output: &Path,
     ) -> Result<PbfArgv, Error> {
-        let Self::Extract { strategy } = self;
-        let mut argv = PbfArgv::new("extract").input(pbf);
+        let Self::Extract {
+            strategy,
+            unindexed,
+        } = self;
+        let mut argv = PbfArgv::new("extract")
+            .input(pbf)
+            .arg_if(strategy.needs_force(*unindexed), "--force");
         if let Some(flag) = strategy.flag() {
             argv = argv.arg(flag);
         }

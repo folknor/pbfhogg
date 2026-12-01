@@ -125,6 +125,7 @@ struct RegionPass<'a> {
     pbf: &'a Path,
     osmium_input: &'a Path,
     input_sorted: bool,
+    unindexed: bool,
     direct_io: bool,
 }
 
@@ -171,6 +172,8 @@ pub fn run(
     // --- Input order: the header claim pbfhogg branches on ---
     // The report goes to the check's directory, never beside the input.
     let input_sorted = verify_input_order::input_header(harness, pbf, &outdir)?.optional_sorted();
+    let unindexed =
+        crate::pbf_frames::framing(pbf, Origin::Other)? == crate::pbf_frames::Framing::Unindexed;
     let osmium_input = if input_sorted {
         pbf.to_path_buf()
     } else {
@@ -205,6 +208,10 @@ pub fn run(
     let claim = if input_sorted { CLAIM } else { CLAIM_UNSORTED };
     let mut claim = format!("{claim}{}", coverage_clause(bbox, polygons));
 
+    if unindexed {
+        claim.push_str("; complete-ways and smart run with --force on unindexed input");
+    }
+
     let mut passes = Vec::new();
     if let Some(bbox) = bbox {
         passes.push(RegionPass {
@@ -214,6 +221,7 @@ pub fn run(
             pbf,
             osmium_input: &osmium_input,
             input_sorted,
+            unindexed,
             direct_io,
         });
     }
@@ -229,6 +237,7 @@ pub fn run(
             pbf,
             osmium_input: &osmium_input,
             input_sorted,
+            unindexed,
             direct_io,
         });
     }
@@ -251,6 +260,7 @@ fn run_region(harness: &mut Harness, pass: &RegionPass<'_>) -> Result<Option<Str
         pbf,
         osmium_input,
         input_sorted,
+        unindexed,
         direct_io,
     } = pass;
     let (input_sorted, direct_io) = (*input_sorted, *direct_io);
@@ -266,6 +276,7 @@ fn run_region(harness: &mut Harness, pass: &RegionPass<'_>) -> Result<Option<Str
         let pbfhogg_out = outdir.join(format!("pbfhogg-{strategy_name}.osm.pbf"));
         let command = PbfhoggCommand::Extract {
             strategy: *strategy,
+            unindexed: *unindexed,
         };
         let pbfhogg_args = command
             .extract_args_for(pbf, region, &pbfhogg_out)?

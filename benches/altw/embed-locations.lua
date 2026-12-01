@@ -50,7 +50,6 @@ function bench(params)
         ["keep-untagged-nodes"] = params["keep-untagged-nodes"] == "yes",
         ["ignore-missing-nodes"] = params["ignore-missing-nodes"] == "yes",
         ["tmp-dir"] = scratch("altw"),
-        ["io-uring"] = params["io-uring"] == "yes",
         ["direct-io"] = params["direct-io"] == "yes",
         compression = compression.parse(params.compression),
     }):ok()

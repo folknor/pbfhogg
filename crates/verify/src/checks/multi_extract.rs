@@ -24,7 +24,7 @@
 //! pbfhogg's single pass takes another route once any region is a polygon (an
 //! all-bbox config may copy node blobs raw), so the mixed config re-checks the
 //! strips too. Both compare against the same sequential extracts, one per
-//! region.
+//! region. With zero strips, the only config contains the dataset polygons.
 //!
 //! Input order. pbfhogg's single pass needs `Sort.Type_then_ID` among the
 //! input header's optional features. With it, each multi output must be in
@@ -66,8 +66,11 @@ use crate::run::Source;
 use pbfhogg_devkit::Bbox;
 
 /// The claim a passing multi-extract check's summary line carries.
-fn claim(input_sorted: bool, polygons: &[PolygonInput]) -> String {
-    let configs = if polygons.is_empty() {
+fn claim(input_sorted: bool, strips: usize, polygons: &[PolygonInput]) -> String {
+    let configs = if strips == 0 {
+        let names: Vec<&str> = polygons.iter().map(|p| p.name.as_str()).collect();
+        format!("for a polygon-only config of {}", names.join(", "))
+    } else if polygons.is_empty() {
         "for an all-strip config; no dataset polygon is configured, so no mixed strip and polygon \
          config is run"
             .to_owned()
@@ -109,12 +112,22 @@ struct Sequential {
 pub fn run(
     harness: &mut Harness,
     pbf: &Path,
-    bbox: &Bbox,
+    bbox: Option<&Bbox>,
     polygons: &[PolygonInput],
     regions: usize,
     direct_io: bool,
 ) -> Result<Option<String>, Error> {
-    let strips = crate::extract_config::strips(bbox, regions)?;
+    let strips = if regions == 0 {
+        if polygons.is_empty() {
+            return Err(Error::tool("--regions 0 requires a dataset polygon"));
+        }
+        Vec::new()
+    } else {
+        let bbox = bbox.ok_or_else(|| {
+            Error::tool("multi-extract needs a bbox for strips; use --regions 0 for polygons alone")
+        })?;
+        crate::extract_config::strips(bbox, regions)?
+    };
     let all = crate::extract_config::multi_extract_regions(&strips, polygons);
     let outdir = harness.subdir("multi-extract")?;
 
@@ -133,7 +146,12 @@ pub fn run(
              osmium-sorted copies"
         ));
     }
-    let claim = claim(input_sorted, polygons);
+    let unindexed =
+        crate::pbf_frames::framing(pbf, Origin::Other)? == crate::pbf_frames::Framing::Unindexed;
+    let mut claim = claim(input_sorted, strips.len(), polygons);
+    if unindexed {
+        claim.push_str("; complete-ways and smart run with --force on unindexed input");
+    }
 
     for strategy in ExtractStrategy::all() {
         let dir = outdir.join(strategy.name());
@@ -145,6 +163,7 @@ pub fn run(
             polygons: !polygons.is_empty(),
             strategy: *strategy,
             input_sorted,
+            unindexed,
             direct_io,
             outdir: &dir,
         };
@@ -164,6 +183,7 @@ struct StrategyRun<'a> {
     polygons: bool,
     strategy: ExtractStrategy,
     input_sorted: bool,
+    unindexed: bool,
     direct_io: bool,
     outdir: &'a Path,
 }
@@ -194,7 +214,10 @@ impl StrategyRun<'_> {
         let mut sequential: HashMap<String, Sequential> = HashMap::new();
         for (index, named) in self.all.iter().enumerate() {
             let seq_out = seq_dir.join(named.output_name());
-            let command = PbfhoggCommand::Extract { strategy };
+            let command = PbfhoggCommand::Extract {
+                strategy,
+                unindexed: self.unindexed,
+            };
             let seq_args = command.extract_args_for(pbf, &named.region, &seq_out)?;
             let captured = harness.pbfhogg_discard(seq_args)?;
             harness.require_success(
@@ -240,15 +263,20 @@ impl StrategyRun<'_> {
         }
 
         // --- Each config: single pass, then every region against its sequential ---
-        let mut passes: Vec<(&str, &[NamedRegion])> = vec![("multi", &self.all[..self.strips])];
-        if self.polygons {
+        let mut passes: Vec<(&str, &[NamedRegion])> = Vec::new();
+        if self.strips == 0 {
+            passes.push(("polygons", self.all));
+        } else {
+            passes.push(("multi", &self.all[..self.strips]));
+        }
+        if self.strips > 0 && self.polygons {
             passes.push(("mixed", self.all));
         }
         for (pass, pass_regions) in passes {
             let label_prefix = if pass == "multi" {
                 format!("multi-extract {name}")
             } else {
-                format!("multi-extract {name} mixed")
+                format!("multi-extract {name} {pass}")
             };
             let multi_dir = outdir.join(pass);
             std::fs::create_dir_all(&multi_dir)?;
@@ -263,7 +291,8 @@ impl StrategyRun<'_> {
             harness.msg(&format!("  running single-pass {label_prefix}..."));
             let mut multi_args = PbfArgv::new("extract")
                 .input(pbf)
-                .extract_config(&config_path, config);
+                .extract_config(&config_path, config)
+                .arg_if(strategy.needs_force(self.unindexed), "--force");
             if let Some(flag) = strategy.flag() {
                 multi_args = multi_args.arg(flag);
             }
@@ -495,14 +524,14 @@ mod tests {
 
     #[test]
     fn the_claim_names_the_configs_and_what_unsorted_input_leaves_out() {
-        let sorted = claim(true, &[]);
+        let sorted = claim(true, 2, &[]);
         assert!(sorted.contains("no mixed strip and polygon config is run"));
         assert!(sorted.starts_with("for each of the simple, complete-ways and smart strategies"));
         let polygon = PolygonInput {
             name: "city".into(),
             path: PathBuf::from("/d/city.geojson"),
         };
-        let mixed = claim(false, &[polygon]);
+        let mixed = claim(false, 2, &[polygon]);
         assert!(mixed.contains("strips and polygons city"));
         assert!(mixed.contains("no single-pass route is exercised"));
     }

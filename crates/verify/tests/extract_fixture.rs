@@ -45,11 +45,8 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
         (true, "route", harness::CheckStatus::Failed),
     ] {
         std::fs::write(dir.join("sorted"), if sorted { "yes" } else { "no" }).unwrap();
-        if sorted {
-            fake_pbf::write(&input, &[SORTED], "sorted");
-        } else {
-            fake_pbf::write(&input, &[], "unsorted");
-        }
+        let unindexed = sorted && fault.is_empty();
+        write_input(&input, sorted, unindexed);
         std::fs::write(dir.join("fault"), fault).unwrap();
         for multi in [false, true] {
             h.run = run::Run::create(&dir, exe, true).unwrap();
@@ -57,7 +54,12 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
             h.run.watch(&polygon).unwrap();
             let judged = super::judge(&mut h, "fixture", |h| {
                 if multi {
-                    checks::multi_extract::run(h, &input, &bbox, &polygons, 2, true)
+                    let (bbox, strips) = if unindexed {
+                        (None, 0)
+                    } else {
+                        (Some(&bbox), 2)
+                    };
+                    checks::multi_extract::run(h, &input, bbox, &polygons, strips, true)
                 } else {
                     checks::extract::run(h, &input, Some(&bbox), &polygons, true)
                 }
@@ -112,6 +114,21 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
     std::fs::write(&polygon, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
     let error = checks::extract::run(&mut h, &input, None, &polygons, false).unwrap_err();
     assert!(error.to_string().contains("cannot be compared with osmium"));
+}
+
+fn write_input(input: &Path, sorted: bool, unindexed: bool) {
+    if unindexed {
+        fake_pbf::write_blobs(
+            input,
+            &[SORTED],
+            "unindexed",
+            &[fake_pbf::Data::of(0, &[1], false)],
+        );
+    } else if sorted {
+        fake_pbf::write(input, &[SORTED], "sorted");
+    } else {
+        fake_pbf::write(input, &[], "unsorted");
+    }
 }
 
 /// An exponent edge libosmium would truncate before scaling reaches osmium
@@ -205,6 +222,16 @@ fn assert_bbox_spelling(args: &[&str], root: &Path, output: &Path) {
     }
 }
 
+fn assert_polygon_only_if_unindexed(regions: &[serde_json::Value], unindexed: bool) {
+    if unindexed {
+        let [region] = regions else {
+            panic!("expected one polygon region")
+        };
+        assert!(region["polygon_file"].is_string());
+        assert!(region["bbox"].is_null());
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn tool(args: &[OsString]) -> i32 {
     let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
@@ -256,12 +283,23 @@ pub fn tool(args: &[OsString]) -> i32 {
         ),
         "fileinfo" => print!("{}", fake_pbf::fileinfo(1, 0, 0)),
         "extract" => {
+            let our_extract = args.contains(&"--config") || args.contains(&"--output");
+            let unindexed =
+                crate::pbf_frames::framing(Path::new(args[1]), crate::pbf_frames::Origin::Other)
+                    .unwrap()
+                    == crate::pbf_frames::Framing::Unindexed;
+            assert_eq!(
+                args.contains(&"--force"),
+                our_extract && unindexed && !args.contains(&"--simple"),
+            );
             if args.contains(&"--config") {
                 assert!(args.contains(&"--staging-dir"));
                 assert!(args.contains(&"--direct-io"));
                 assert!(!args.contains(&"--tmp-dir"));
                 let doc: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(value("--config")).unwrap()).unwrap();
+                let regions = doc["extracts"].as_array().unwrap();
+                assert_polygon_only_if_unindexed(regions, unindexed);
                 // The route line pbfhogg prints: the one the input's sort
                 // claim selects, or under the route fault the fallback on a
                 // sorted input, as a probe that declines it would.
@@ -274,14 +312,17 @@ pub fn tool(args: &[OsString]) -> i32 {
                     } else {
                         "complete_ways"
                     };
-                    eprintln!("[multi-extract] single-pass: 2 regions, {strategy} strategy");
+                    eprintln!(
+                        "[multi-extract] single-pass: {} regions, {strategy} strategy",
+                        regions.len()
+                    );
                 } else {
                     eprintln!(
                         "Note: Multi-extract single-pass probe declined the input; using one \
                          full pass per region"
                     );
                 }
-                for region in doc["extracts"].as_array().unwrap() {
+                for region in regions {
                     let output = Path::new(doc["directory"].as_str().unwrap())
                         .join(region["output"].as_str().unwrap());
                     if fault == "content" {

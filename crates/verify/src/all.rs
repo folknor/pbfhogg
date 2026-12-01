@@ -72,19 +72,19 @@ pub(crate) fn run(
     } else {
         counts.skip("extract", "no bbox or dataset polygon configured");
     }
-    if let Some(bbox) = bbox {
+    if bbox.is_some() || !polygons.is_empty() {
         counts.add(h.run_check("multi-extract", |h| {
             checks::multi_extract::run(
                 h,
                 pbf,
                 bbox,
                 polygons,
-                crate::tunables::MULTI_EXTRACT_REGIONS,
+                bbox.map_or(0, |_| crate::tunables::MULTI_EXTRACT_REGIONS),
                 direct_io,
             )
         })?);
     } else {
-        counts.skip("multi-extract", "no bbox configured");
+        counts.skip("multi-extract", "no bbox or dataset polygon configured");
     }
     counts.add(h.run_check("tags-filter", |h| {
         checks::tags_filter::run(h, pbf, direct_io)

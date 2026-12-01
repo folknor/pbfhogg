@@ -171,20 +171,3 @@ whether current `repack` still writes relations out of canonical order is
 unknown. Next: rerun `check --ids` on the 8k snapshot (or on a fresh repack
 at a small blob cap); if clean, record that and drop the side finding's
 "open" wording; if not, find where repack orders relation blobs.
-
-## CMD-092 - check --locations encodes store chunks on rayon's global pool
-
-Reported by: the spar implementation of the location projections
-(2026-12-01), read from source; not reproduced.
-
-`RunCtx::build_chunks` (`commands/check/locations/mod.rs`) runs
-`words.par_chunks(chunk_slots)...collect_into_vec` with no
-`host.executor.install`, so chunk encoding runs on rayon's ambient global
-pool rather than the executor the caller's `Host` supplies (ADR-0016: per-call
-resources come through `Host`). Every other parallel step of the check runs
-on the scan pools or, for the projection join added beside it, inside
-`host.executor.install`. A library caller that sizes or isolates its
-executor gets this step on whatever pool the process happens to have. Next:
-wrap it in `host.executor.install`; it is on a measured path (about 3.2 s of
-a planet run), so check that the executor's width matches what the global
-pool gave it before landing.

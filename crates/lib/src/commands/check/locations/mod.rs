@@ -1288,13 +1288,15 @@ impl RunCtx<'_> {
 
         host.invocation.marker("CHECKLOC_COMPRESS_START");
         let mut chunks = Vec::new();
-        words
-            .par_chunks(chunk_slots)
-            .map(|words| {
-                host.invocation.check()?;
-                Ok(Chunk::encode(words, self.agreement))
-            })
-            .collect_into_vec(&mut chunks);
+        host.executor.install(|| {
+            words
+                .par_chunks(chunk_slots)
+                .map(|words| {
+                    host.invocation.check()?;
+                    Ok(Chunk::encode(words, self.agreement))
+                })
+                .collect_into_vec(&mut chunks);
+        });
         host.invocation.marker("CHECKLOC_COMPRESS_END");
         chunks.into_iter().collect()
     }

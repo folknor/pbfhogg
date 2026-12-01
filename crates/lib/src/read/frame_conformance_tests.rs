@@ -8,9 +8,9 @@
 //! (`next_header_skip_blob`), the raw-frame walk over a buffered
 //! `FileReader` (`Frames::next_raw`), the front probes' header-then-skip
 //! over the same reader, and the pread `HeaderWalker`. Every one of them
-//! also runs over `O_DIRECT` (`FileReader::Direct`, whose reads and skips
-//! are `DirectReader`'s, `HeaderWalker::open_direct`, and the leasing
-//! `DirectExtents` under `Frames::next_leased`). They used to be
+//! also runs over `O_DIRECT` (a direct `FileReader`, whose reads and skips
+//! are a copying `DirectExtents` stream's, `HeaderWalker::open_direct`, and
+//! the leasing `DirectExtents` under `Frames::next_leased`). They used to be
 //! separate decoders that disagreed about where an error was located,
 //! whether it named the blob and how a truncation was worded; this table is
 //! what keeps a source-specific path from bringing a disagreement back. A
@@ -60,16 +60,16 @@ enum Source {
     /// probe an aligned read of the blocks covering it.
     #[cfg(feature = "linux-direct-io")]
     DirectWalk,
-    /// `BlobReader::from_path_direct`, iterated: `Read` over
-    /// `FileReader::Direct`.
+    /// `BlobReader::from_path_direct`, iterated: `Read` over a direct
+    /// `FileReader`.
     #[cfg(feature = "linux-direct-io")]
     DirectRead,
-    /// `Raw` over `FileReader::Direct`: payloads appended by `DirectReader`.
+    /// `Raw` over a direct `FileReader`: payloads copied out of its stream.
     #[cfg(feature = "linux-direct-io")]
     DirectRaw,
-    /// `HeaderThenSkip` over `FileReader::Direct`: every payload passed by
-    /// `DirectReader::skip`, whose aligned and unaligned branches the long
-    /// cases reach.
+    /// `HeaderThenSkip` over a direct `FileReader`: every payload passed by
+    /// its discarding skip, which the long cases carry past the point where
+    /// the stream starts reading ahead.
     #[cfg(feature = "linux-direct-io")]
     DirectHeaderThenSkip,
     /// `Frames::next_leased` over `DirectExtents`: payloads leased out of
@@ -265,11 +265,7 @@ fn file_frames(path: &Path, direct: bool) -> Frames<FileReader> {
     let host_owner = crate::host::Host::for_tests();
     let host = host_owner.entered();
     let reader = FileReader::open_in(path, direct, &host.invocation).unwrap();
-    assert_eq!(
-        !matches!(reader, FileReader::Buffered(_)),
-        direct,
-        "the reader's transport"
-    );
+    assert_eq!(!reader.is_buffered(), direct, "the reader's transport");
     let mut frames = Frames::of_file_input(reader, path, &host);
     frames.accept_partial_index();
     frames
@@ -783,17 +779,17 @@ fn long_last_frame(fx: &Fixture, end: usize) -> (Vec<u8>, usize) {
     (bytes, p)
 }
 
-/// Payloads wider than the `O_DIRECT` reader's buffer (`IO_BUF_BYTES`),
-/// so passing one leaves the buffer: every small case fits one fill and
-/// skips inside it. Each source holds the same expectation; the direct
-/// header-then-skip walk is what each row is shaped for. Twice the buffer
+/// Payloads wider than one `O_DIRECT` transfer (`IO_BUF_BYTES`), so
+/// passing one leaves the first transfer and starts the direct stream's
+/// read-ahead (`DIRECT_STREAM_READ_AHEAD_AFTER`): every small case fits
+/// one transfer. Each source holds the same expectation. Twice a transfer
 /// is a multiple of every direct alignment the buffers accept (a power of
-/// two up to `IO_BUF_BYTES`), and 100 past it is a multiple of none. A
-/// successful skip is followed by a copy of data frame 1, so where the
-/// skip landed is checked by reading a whole frame there. The aligned
-/// skip's length check is against the file's length now; a truncation
-/// after open is pinned by `DirectReader`'s own tests, since every file
-/// here is cut before it is opened.
+/// two up to `IO_BUF_BYTES`), and 100 past it is a multiple of none, so a
+/// payload ends at an aligned and at an unaligned offset. A successful skip
+/// is followed by a copy of data frame 1, so where the skip landed is
+/// checked by reading a whole frame there. Every file here is cut before it
+/// is opened; a cut after open is outside the contract (see
+/// reference/truncation-handling.md).
 fn long_payload_cases(fx: &Fixture) -> Vec<Case> {
     let twice = 2 * crate::write::IO_BUF_BYTES;
     let frame1 = frames_of(&fx.intact)[1];
@@ -806,13 +802,13 @@ fn long_payload_cases(fx: &Fixture) -> Vec<Case> {
     let (aligned, p) = long_last_frame(fx, twice);
     let (unaligned, _) = long_last_frame(fx, twice + 100);
     vec![
-        // An aligned target past the buffer: checked against the length.
+        // A payload ending at an aligned offset past the first transfer.
         case(
             "long payload ending at an aligned offset, then a frame",
             then_frame1(aligned.clone()),
             Seen::End { frames: 4 },
         ),
-        // The same target one byte past the end: refused by that check.
+        // The same payload one byte past the end: refused.
         Case {
             text: truncation("its BlobHeader", "Blob", twice - p, p),
             ..case(
@@ -821,7 +817,7 @@ fn long_payload_cases(fx: &Fixture) -> Vec<Case> {
                 fx.refusal(Kind::Eof),
             )
         },
-        // An unaligned target past the buffer: refilled from below it.
+        // A payload ending unaligned past the first transfer.
         case(
             "long payload ending unaligned, then a frame",
             then_frame1(unaligned),

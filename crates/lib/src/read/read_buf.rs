@@ -62,7 +62,7 @@ pub(crate) struct ReadBuf {
     /// The aligned scratch direct inputs are read through, made on the first
     /// direct read (and remade when an input's alignment differs).
     #[cfg(feature = "linux-direct-io")]
-    scratch: Option<crate::read::direct_reader::AlignedScratch>,
+    scratch: Option<crate::read::direct_positional::AlignedScratch>,
     /// Where the last read's bytes are: `None` in `buf`, `Some(range)` in
     /// `scratch`. Reset at the start of every read, so a failed read, a
     /// switch of transport or a `take` never leaves stale bytes visible.
@@ -112,7 +112,7 @@ impl ReadBuf {
         offset: u64,
         len: usize,
     ) -> std::io::Result<&[u8]> {
-        use crate::read::direct_reader::{AlignedScratch, read_aligned_in};
+        use crate::read::direct_positional::{AlignedScratch, read_aligned_in};
         use std::os::unix::fs::FileExt as _;
         self.direct = None;
         // The plain buffer holds no current bytes from here on.
@@ -164,7 +164,7 @@ impl ReadBuf {
                 + self
                     .scratch
                     .as_ref()
-                    .map_or(0, crate::read::direct_reader::AlignedScratch::held)
+                    .map_or(0, crate::read::direct_positional::AlignedScratch::held)
         }
         #[cfg(not(feature = "linux-direct-io"))]
         {

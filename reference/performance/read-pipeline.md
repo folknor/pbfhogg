@@ -1,5 +1,28 @@
 # Read Pipeline
 
+## Direct streams read ahead in whole extents (bygg, 2026-12-01, against `4a3df15d`)
+
+Every direct `FileReader` (the `BlobReader` and `ElementReader` streams,
+the raw-frame walks and the front probes) moved from one synchronous
+256 KiB read at a time to a copying `read::direct_extents` stream: one
+256 KiB transfer at a time until its position passes the first transfer,
+then two threads filling whole 8 MiB extents, four queued, in file order,
+with the bytes copied out as before. A is `4a3df15d` (`--commit HEAD`), B
+the working tree, interleaved `--iterations 1` cells (Denmark probe:
+`--iterations 3`, fastest). Direct input bypasses the kernel page cache,
+so the cells were not cache-prepared.
+
+| Workload | A runs (ms) | B runs (ms) | Peak RSS A / B |
+|---|---|---|---|
+| `file-info --dataset germany --mode extended --direct-io yes` | `9a3b6c3e` 1,764.1, `18ebaab3` 1,755.0 | `cbfad70b` 1,404.1, `3f22ce71` 1,420.9 | 47 / 156 MB |
+| `file-info --dataset denmark --direct-io yes` (header probe) | `4170b51b` 4 | `82fb185d` 3 | |
+
+Extended inspect fell 20%. Denmark's header probe ends inside its first
+transfer and starts no worker. Type-filtered cat and direct diff are in cat.md and
+diff.md (-36 to -42% and -32%). The two declined trials below held 1 MiB
+in flight; this holds up to 32 MiB, past the 2 MiB the drive needs
+(check.md probe).
+
 ## Four outstanding direct reads (bygg, 2026-11-30, against `69cd67db`)
 
 A used `--commit HEAD`. B was the uncommitted trial. On sequential regular

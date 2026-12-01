@@ -1,15 +1,32 @@
-//! Leased `O_DIRECT` input extents: frame bodies handed to workers straight
-//! out of the aligned storage the kernel read them into.
+//! The sequential `O_DIRECT` input: extents read ahead of the consumer, and
+//! frame bodies handed to workers straight out of the aligned storage the
+//! kernel read them into.
 //!
-//! [`DirectExtents`] is a frame source for a front-to-back walk
-//! ([`Frames::next_leased`](crate::read::frame::Frames::next_leased)). It
-//! reads the input with aligned positional reads into extents: aligned
-//! allocations owned by an [`ExtentPool`] and shared by reference count. A
-//! frame body that lies whole in one extent is returned as a `Bytes` lease
-//! over exactly its bytes, so it is never copied; the extent goes back to
-//! the pool when the source has moved on and the last lease is dropped.
-//! Prefix and header bytes are still copied out (into the walk's header
-//! buffer), as `DirectReader` delivers them.
+//! [`DirectExtents`] is the one front-to-back direct reader. It reads the
+//! input with aligned positional reads into extents: aligned allocations
+//! owned by an [`ExtentPool`] and shared by reference count. It comes in two
+//! kinds:
+//!
+//! - A leasing source, for a front-to-back walk
+//!   ([`Frames::next_leased`](crate::read::frame::Frames::next_leased)). A
+//!   frame body that lies whole in one extent is returned as a `Bytes` lease
+//!   over exactly its bytes, so it is never copied; the extent goes back to
+//!   the pool when the source has moved on and the last lease is dropped.
+//!   Prefix and header bytes are copied out (into the walk's header buffer).
+//!   It reads ahead from its first byte.
+//! - A copying stream ([`DirectExtents::stream`]), the direct
+//!   `FileReader` under every other direct read: `BlobReader`,
+//!   `ElementReader` and the raw-frame walks. Every byte is copied out, a
+//!   skip reads and discards, and nothing is leased. It starts on the demand
+//!   reader below, in its bounce buffer only, one transfer at a time, and
+//!   starts reading ahead once its position passes
+//!   `DIRECT_STREAM_READ_AHEAD_AFTER` at an aligned offset with nothing read
+//!   and undelivered, so a header probe that ends in its first transfer
+//!   starts no thread and reads only that transfer. Transfers that keep
+//!   stopping unaligned never reach such an offset, and the demand reader
+//!   serves the whole input. The demand reader keeps its drained bounce
+//!   window for a later handoff. A start that cannot spawn a thread is not
+//!   retried.
 //!
 //! # Read-ahead
 //!
@@ -42,7 +59,12 @@
 //!
 //! The rest of this documentation describes the demand reader: one
 //! transfer at a time, issued only while a request is short of bytes. It is
-//! the whole source on a non-regular input.
+//! the whole source on a non-regular input. It delivers piece by piece, at
+//! most one transfer per piece, so a failed transfer returns before any of
+//! its bytes are delivered and the source's position is always the end of
+//! what it delivered. A copying stream's demand reader never takes an
+//! extent; the ranges, switches and admission below concern a leasing
+//! source's.
 //!
 //! # Ranges
 //!
@@ -76,8 +98,9 @@
 //! buffer at the aligned offset below it and only the bytes past
 //! `valid_end` are copied into the extent: the bytes already read keep the
 //! values first observed. A transfer adding nothing past `valid_end` is the
-//! end of the input, as for `DirectReader`, as is the refill cutoff at the
-//! length a regular file had at open.
+//! end of the input (a file that shrank after open reads as one ending
+//! there), as is the refill cutoff at the length a regular file had at
+//! open.
 //!
 //! # Admission
 //!
@@ -88,8 +111,9 @@
 //! lease to be released (the walk runs on the thread that folds results,
 //! and a result may own a lease, so waiting there could deadlock); the
 //! unread bytes move into the source's bounce buffer instead, which then
-//! serves reads as `DirectReader`'s buffer does and frame bodies are copied
-//! out of it. The next body tries admission again.
+//! serves reads one transfer at a time, as a copying stream's demand reader
+//! always does, and frame bodies are copied out of it. The next body tries
+//! admission again.
 //!
 //! Cancellation is not checked here: the frame walk checks it before every
 //! header, so a frame whose header was read is finished, as on every source.
@@ -110,7 +134,7 @@ use bytes::Bytes;
 use crate::error::Result;
 use crate::tunables::{
     DIRECT_EXTENT_BYTES, DIRECT_EXTENT_CAP_BYTES, DIRECT_READ_AHEAD_JOBS,
-    DIRECT_READ_AHEAD_WORKERS, IO_BUF_BYTES,
+    DIRECT_READ_AHEAD_WORKERS, DIRECT_STREAM_READ_AHEAD_AFTER, IO_BUF_BYTES,
 };
 
 /// `x` rounded down to `align`, a power of two.
@@ -429,10 +453,15 @@ impl ExtentStats {
 struct Demand {
     file: Arc<File>,
     align: usize,
-    /// The refill cutoff, as `DirectReader`'s: the length at open for a
-    /// regular file, unbounded otherwise.
+    /// The refill cutoff: the length at open for a regular file, unbounded
+    /// otherwise. A transfer starting below it may still return bytes past
+    /// it, should the file have grown.
     read_limit: u64,
     eof: bool,
+    /// Whether this reader reads into leasable extents. A copying source's
+    /// never does: it serves every byte from its bounce buffer, one
+    /// `IO_BUF_BYTES` transfer at a time.
+    leases: bool,
     pool: Arc<ExtentPool>,
     bounce: Bounce,
     window: Window,
@@ -443,7 +472,13 @@ struct Demand {
 }
 
 impl Demand {
-    fn new(file: Arc<File>, align: usize, read_limit: u64, pool: Arc<ExtentPool>) -> Result<Self> {
+    fn new(
+        file: Arc<File>,
+        align: usize,
+        read_limit: u64,
+        pool: Arc<ExtentPool>,
+        leases: bool,
+    ) -> Result<Self> {
         // Two transfers: a moved tail (under one transfer) plus the aligned
         // lead below it fits whenever the pool refuses an extent.
         let bounce = Bounce::new(2 * IO_BUF_BYTES, align)?;
@@ -452,6 +487,7 @@ impl Demand {
             align,
             read_limit,
             eof: false,
+            leases,
             pool,
             bounce,
             window: Window::Bounce,
@@ -465,17 +501,19 @@ impl Demand {
     #[cfg(test)]
     fn with_pool(file: File, align: usize, pool: Arc<ExtentPool>) -> Result<Self> {
         let read_limit = file.metadata()?.len();
-        Self::new(Arc::new(file), align, read_limit, pool)
+        Self::new(Arc::new(file), align, read_limit, pool, true)
     }
 
-    /// Start an unused reader at `at`, the first byte read-ahead did not
-    /// deliver. Bytes below it are never read again into anything this
-    /// reader delivers: the first transfer below an unaligned `at` keeps
-    /// only the bytes past it, as every rebased transfer does.
-    fn start_at(&mut self, at: u64) {
+    /// Continue at `at`, the first byte read-ahead did not deliver, from a
+    /// drained bounce window: an unused reader, or a copying one whose
+    /// stream read-ahead took over at its position. Bytes below `at` are
+    /// never read again into anything this reader delivers: the first
+    /// transfer below an unaligned `at` keeps only the bytes past it, as
+    /// every rebased transfer does.
+    fn restart_at(&mut self, at: u64) {
         assert!(
-            self.valid_end == 0 && matches!(self.window, Window::Bounce),
-            "a demand reader starts once, unused"
+            self.unread() == 0 && !self.eof && matches!(self.window, Window::Bounce),
+            "a demand reader restarts only drained, before its end, in its bounce window"
         );
         self.base = at;
         self.cursor = at;
@@ -591,16 +629,17 @@ impl Demand {
         }
     }
 
-    /// Refill the bounce window once every byte in it is delivered, as
-    /// `DirectReader::fill_with` does. Returns the bytes added; 0 latches the
-    /// end of the input.
+    /// Refill the bounce window once every byte in it is delivered: one
+    /// `IO_BUF_BYTES` transfer from the aligned offset at or below the
+    /// position, re-reading at most one partial block. Returns the bytes
+    /// added; 0 latches the end of the input.
     fn refill_bounce<P>(&mut self, pread: &mut P) -> io::Result<usize>
     where
         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,
     {
-        assert_eq!(
-            self.cursor, self.valid_end,
-            "bounce refill with undelivered bytes"
+        assert!(
+            self.cursor == self.valid_end && matches!(self.window, Window::Bounce),
+            "bounce refill with undelivered bytes or outside the bounce window"
         );
         loop {
             if self.eof {
@@ -641,67 +680,73 @@ impl Demand {
         Ok(self.unread().min(need))
     }
 
-    /// Deliver up to `n` bytes through `sink`, as reads that stop short only
-    /// at the end of the input; returns the bytes delivered.
-    fn deliver<P>(
-        &mut self,
-        n: usize,
-        pread: &mut P,
-        mut sink: impl FnMut(&[u8]),
-    ) -> io::Result<usize>
+    /// Deliver at most `max` (nonzero) bytes through `sink`, issuing at most
+    /// one refill: the unread bytes when there are any, else what one refill
+    /// adds. Returns the bytes delivered, 0 only at the end of the input. A
+    /// failed refill returns before anything reaches `sink`, so a caller
+    /// counting delivered bytes never runs behind this reader's position.
+    fn piece<P>(&mut self, max: usize, pread: &mut P, sink: impl FnOnce(&[u8])) -> io::Result<usize>
     where
         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,
     {
-        if let Some(extent) = self.reserve(n)? {
-            let got = self.gather(&extent, n, pread)?;
-            sink(self.window_bytes(self.cursor, got));
-            self.cursor += got as u64;
-            return Ok(got);
-        }
-        let mut delivered = 0;
-        while delivered < n {
-            if self.unread() == 0 && self.refill_bounce(pread)? == 0 {
-                break;
+        if self.unread() == 0 {
+            let extent = if self.leases {
+                self.reserve(max.min(IO_BUF_BYTES))?
+            } else {
+                None
+            };
+            let added = match extent {
+                Some(extent) => self.refill_extent(&extent, pread)?,
+                None => self.refill_bounce(pread)?,
+            };
+            if added == 0 {
+                return Ok(0);
             }
-            let take = (n - delivered).min(self.unread());
-            sink(self.window_bytes(self.cursor, take));
-            self.cursor += take as u64;
-            delivered += take;
         }
-        Ok(delivered)
+        let take = max.min(self.unread());
+        sink(self.window_bytes(self.cursor, take));
+        self.cursor += take as u64;
+        Ok(take)
     }
 
+    #[cfg(test)]
     fn append_with<P>(&mut self, n: usize, out: &mut Vec<u8>, pread: &mut P) -> io::Result<usize>
     where
         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,
     {
         out.reserve(n);
-        self.deliver(n, pread, |bytes| out.extend_from_slice(bytes))
+        let mut done = 0;
+        while done < n {
+            let got = self.piece(n - done, pread, |bytes| out.extend_from_slice(bytes))?;
+            if got == 0 {
+                break;
+            }
+            done += got;
+        }
+        Ok(done)
     }
 
-    /// Up to `n` bytes as one `Bytes`, short only at the end of the input:
-    /// a lease over the extent when the pool admits one, else a copy.
-    fn lease_with<P>(&mut self, n: usize, pread: &mut P) -> io::Result<(Bytes, usize)>
+    /// Up to `n` bytes as one lease over an extent, short only at the end of
+    /// the input, or `None`, having consumed nothing, when the pool refuses
+    /// the extent (the caller copies the body instead, piece by piece).
+    fn try_lease<P>(&mut self, n: usize, pread: &mut P) -> io::Result<Option<(Bytes, usize)>>
     where
         P: FnMut(&File, &mut [u8], u64) -> io::Result<usize>,
     {
-        if let Some(extent) = self.reserve(n)? {
-            let got = self.gather(&extent, n, pread)?;
-            let capacity = extent.capacity();
-            let lease = Lease {
-                extent,
-                start: span(self.base, self.cursor),
-                len: got,
-            };
-            self.cursor += got as u64;
-            self.stats.leased += got as u64;
-            return Ok((Bytes::from_owner(lease), capacity));
-        }
-        let mut body = Vec::with_capacity(n);
-        let got = self.append_with(n, &mut body, pread)?;
-        self.stats.copied += got as u64;
-        let capacity = body.capacity();
-        Ok((Bytes::from(body), capacity))
+        assert!(self.leases, "a copying source never leases");
+        let Some(extent) = self.reserve(n)? else {
+            return Ok(None);
+        };
+        let got = self.gather(&extent, n, pread)?;
+        let capacity = extent.capacity();
+        let lease = Lease {
+            extent,
+            start: span(self.base, self.cursor),
+            len: got,
+        };
+        self.cursor += got as u64;
+        self.stats.leased += got as u64;
+        Ok(Some((Bytes::from_owner(lease), capacity)))
     }
 }
 
@@ -873,19 +918,21 @@ struct ReadAhead {
 }
 
 impl ReadAhead {
-    /// Start `count` workers, or `None` when not even one can be spawned.
+    /// Start `count` workers whose first job reads from `from` (aligned), or
+    /// `None` when not even one can be spawned.
     fn start(
         count: usize,
         reader: &Arc<dyn ReadAt>,
         align: usize,
         read_limit: u64,
+        from: u64,
     ) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut ahead = Self {
             workers: Vec::with_capacity(count),
             stop,
             pending: VecDeque::new(),
-            issue_at: 0,
+            issue_at: from,
             next_worker: 0,
         };
         for _ in 0..count {
@@ -982,15 +1029,33 @@ impl Chunk {
 // DirectExtents
 // ---------------------------------------------------------------------------
 
-/// A front-to-back `O_DIRECT` reader that leases frame bodies out of its
-/// extents. See the module docs.
+/// When a source starts reading ahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Startup {
+    /// At open: a leasing walk, which reads the whole input.
+    Eager,
+    /// Once a copying stream passes `DIRECT_STREAM_READ_AHEAD_AFTER`, so a
+    /// probe that stops inside its first transfer starts no worker.
+    Lazy,
+}
+
+/// A front-to-back `O_DIRECT` reader. A leasing source (`Frames::next_leased`)
+/// hands frame bodies out of its extents; a copying one (every direct
+/// `FileReader`) copies out of them. See the module docs.
 pub(crate) struct DirectExtents {
+    file: Arc<File>,
     reader: Arc<dyn ReadAt>,
     align: usize,
     read_limit: u64,
     pool: Arc<ExtentPool>,
     /// Read-ahead, while it lasts.
     ahead: Option<ReadAhead>,
+    /// Read-ahead threads to start; 0 where it never runs.
+    workers: usize,
+    /// A lazy source that has not yet tried to start read-ahead. Cleared
+    /// by the one attempt, so a source that started it and handed over, or
+    /// failed to start it, stays on the demand reader.
+    pending_start: bool,
     depth: usize,
     /// Published chunks, contiguous from `cursor` to `frontier`.
     held: VecDeque<Chunk>,
@@ -1011,11 +1076,29 @@ impl DirectExtents {
         Self::with_pool(file, align, path, ExtentPool::for_walk())
     }
 
+    /// A leasing source over `file` drawing its extents from `pool`.
     pub(crate) fn with_pool(
         file: File,
         align: usize,
         path: &Path,
         pool: Arc<ExtentPool>,
+    ) -> Result<Self> {
+        Self::opened(file, align, path, pool, Startup::Eager)
+    }
+
+    /// A copying stream over `file`, as [`Self::from_opened`] opens it: the
+    /// direct `FileReader`. It reads on demand, one transfer at a time,
+    /// until it passes `DIRECT_STREAM_READ_AHEAD_AFTER`, and never leases.
+    pub(crate) fn stream(file: File, align: usize, path: &Path) -> Result<Self> {
+        Self::opened(file, align, path, ExtentPool::for_walk(), Startup::Lazy)
+    }
+
+    fn opened(
+        file: File,
+        align: usize,
+        path: &Path,
+        pool: Arc<ExtentPool>,
+        startup: Startup,
     ) -> Result<Self> {
         let metadata = file.metadata().map_err(|e| {
             crate::Error::from(e).context(format!("failed to stat {}", path.display()))
@@ -1035,12 +1118,14 @@ impl DirectExtents {
             pool,
             workers,
             DIRECT_READ_AHEAD_JOBS,
+            startup,
         )
     }
 
     /// The source with `workers` read-ahead threads keeping `depth` jobs
-    /// issued. With none (a non-regular input, an empty file, or no thread
-    /// to be had) it reads on demand from the start.
+    /// issued, started as `startup` says. With none (a non-regular input,
+    /// an empty file, or no thread to be had) it reads on demand throughout.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         file: Arc<File>,
         reader: Arc<dyn ReadAt>,
@@ -1049,17 +1134,33 @@ impl DirectExtents {
         pool: Arc<ExtentPool>,
         workers: usize,
         depth: usize,
+        startup: Startup,
     ) -> Result<Self> {
-        let demand = Demand::new(file, align, read_limit, Arc::clone(&pool))?;
-        let ahead = (workers > 0 && read_limit > 0 && read_limit != u64::MAX)
-            .then(|| ReadAhead::start(workers, &reader, align, read_limit))
+        let leases = startup == Startup::Eager;
+        let demand = Demand::new(
+            Arc::clone(&file),
+            align,
+            read_limit,
+            Arc::clone(&pool),
+            leases,
+        )?;
+        let workers = if read_limit > 0 && read_limit != u64::MAX {
+            workers
+        } else {
+            0
+        };
+        let ahead = (workers > 0 && startup == Startup::Eager)
+            .then(|| ReadAhead::start(workers, &reader, align, read_limit, 0))
             .flatten();
         let mut source = Self {
+            file,
             reader,
             align,
             read_limit,
             pool,
             ahead,
+            workers,
+            pending_start: workers > 0 && startup == Startup::Lazy,
             depth,
             held: VecDeque::new(),
             cursor: 0,
@@ -1070,6 +1171,38 @@ impl DirectExtents {
         };
         source.top_up();
         Ok(source)
+    }
+
+    /// The opened file, for its metadata and descriptor. Every read is
+    /// positional, so its file offset is never used or moved.
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Start read-ahead on a lazy source at its position, once: when the
+    /// demand reader is drained (so no read byte is left behind it), before
+    /// its end, past `DIRECT_STREAM_READ_AHEAD_AFTER`, and at an aligned
+    /// offset, where a job can start. The demand reader stays as it is,
+    /// drained in its bounce window, for a handoff to restart.
+    fn start_read_ahead(&mut self) {
+        if !self.pending_start || self.demand.unread() > 0 || self.demand.eof {
+            return;
+        }
+        let at = self.cursor;
+        assert_eq!(
+            at, self.demand.cursor,
+            "a lazy source reads on demand until it starts"
+        );
+        if at < DIRECT_STREAM_READ_AHEAD_AFTER as u64
+            || at >= self.read_limit
+            || floor_align(at, self.align) != at
+        {
+            return;
+        }
+        self.pending_start = false;
+        self.ahead = ReadAhead::start(self.workers, &self.reader, self.align, self.read_limit, at);
+        self.frontier = at;
+        self.top_up();
     }
 
     /// What this source has delivered so far.
@@ -1114,7 +1247,7 @@ impl DirectExtents {
     /// `frontier` on. Dropping it joins the workers.
     fn hand_over(&mut self) {
         self.ahead = None;
-        self.demand.start_at(self.frontier);
+        self.demand.restart_at(self.frontier);
         self.stats.handoffs += 1;
     }
 
@@ -1161,36 +1294,90 @@ impl DirectExtents {
     }
 
     /// Deliver up to `n` bytes through `sink`, short only at the end of the
-    /// input. A demand-reader error is returned even after bytes went to
-    /// `sink`, so the walk reads it as the failure it is.
-    fn deliver(&mut self, n: usize, mut sink: impl FnMut(&[u8])) -> io::Result<usize> {
+    /// input; with `once`, return after the first bytes delivered (one span
+    /// of a chunk, or one demand piece). The position advances by exactly
+    /// what reached `sink`, so a demand-reader error, returned even after
+    /// bytes went to `sink`, leaves the source where those bytes end.
+    fn deliver_with(
+        &mut self,
+        n: usize,
+        once: bool,
+        mut sink: impl FnMut(&[u8]),
+    ) -> io::Result<usize> {
         let mut done = 0;
         while done < n {
-            if let Some(chunk) = self.held.front() {
+            let got = if let Some(chunk) = self.held.front() {
                 let take = (n - done).min(span(self.cursor, chunk.hi));
                 sink(chunk.bytes(self.cursor, take));
                 self.cursor += take as u64;
-                done += take;
                 if self.cursor == chunk.hi {
                     self.held.pop_front();
                 }
+                take
             } else if self.ended {
                 break;
             } else if self.ahead.is_some() {
                 self.advance();
+                continue;
             } else {
+                self.start_read_ahead();
+                if self.ahead.is_some() {
+                    continue;
+                }
                 let reader = &self.reader;
-                let got = self.demand.deliver(
+                let got = self.demand.piece(
                     n - done,
                     &mut |_: &File, buf: &mut [u8], at| reader.read_at(buf, at),
                     &mut sink,
                 )?;
+                if got == 0 {
+                    break;
+                }
                 self.cursor += got as u64;
-                done += got;
+                got
+            };
+            done += got;
+            if once {
                 break;
             }
         }
         Ok(done)
+    }
+
+    fn deliver(&mut self, n: usize, sink: impl FnMut(&[u8])) -> io::Result<usize> {
+        self.deliver_with(n, false, sink)
+    }
+
+    /// `Read::read`: the next bytes, up to `buf`'s length, from one span;
+    /// 0 for an empty `buf` or at the end of the input. A failure has
+    /// consumed nothing.
+    pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut at = 0;
+        self.deliver_with(buf.len(), true, |bytes| {
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        })
+    }
+
+    /// Pass over `n` bytes, reading them: `UnexpectedEof` when the input
+    /// ends first. Whether the skipped bytes exist is judged by delivering
+    /// them, as a stream's bounded read is; the read-ahead was going to
+    /// read them anyway, and on a demand reader the payloads it passes are
+    /// usually within a transfer of the next header.
+    pub(crate) fn skip(&mut self, n: u64) -> io::Result<()> {
+        let mut rest = n;
+        while rest > 0 {
+            let step = usize::try_from(rest).unwrap_or(usize::MAX);
+            let got = self.deliver(step, |_| {})?;
+            if got < step {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "skip past end of file",
+                ));
+            }
+            rest -= got as u64;
+        }
+        Ok(())
     }
 
     /// Up to `n` bytes as one `Bytes`, short only at the end of the input:
@@ -1218,13 +1405,16 @@ impl DirectExtents {
             let reader = &self.reader;
             let leased = self
                 .demand
-                .lease_with(n, &mut |_: &File, buf: &mut [u8], at| {
+                .try_lease(n, &mut |_: &File, buf: &mut [u8], at| {
                     reader.read_at(buf, at)
                 })?;
-            self.cursor += leased.0.len() as u64;
-            return Ok(leased);
+            if let Some(leased) = leased {
+                self.cursor += leased.0.len() as u64;
+                return Ok(leased);
+            }
         }
-        // Spanning chunks, or chunks and the demand reader: copied.
+        // Spanning chunks, chunks and the demand reader, or an extent the
+        // pool refused: copied.
         let mut body = Vec::with_capacity(n);
         let got = self.deliver(n, |bytes| body.extend_from_slice(bytes))?;
         self.stats.copied += got as u64;
@@ -1317,12 +1507,20 @@ mod tests {
             }
         }
 
+        /// A lease, or a copy where the pool refuses the extent, as
+        /// `DirectExtents::lease_bytes` falls back.
         fn lease(&mut self, n: usize) -> Bytes {
             let fake = &mut self.fake;
-            self.source
-                .lease_with(n, &mut |_: &File, dst: &mut [u8], at| fake.pread(dst, at))
-                .unwrap()
-                .0
+            let leased = self
+                .source
+                .try_lease(n, &mut |_: &File, dst: &mut [u8], at| fake.pread(dst, at))
+                .unwrap();
+            if let Some((body, _)) = leased {
+                return body;
+            }
+            let body = self.append(n);
+            self.source.stats.copied += body.len() as u64;
+            Bytes::from(body)
         }
 
         fn append(&mut self, n: usize) -> Vec<u8> {
@@ -1459,7 +1657,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A file of bytes `i % 251` for the read-ahead source. Each transfer
-    /// returns at most `max` bytes. A transfer covering `fault` fails while
+    /// returns at most `max` bytes. A transfer that would return `fault` fails while
     /// `faults` is above zero (`usize::MAX`: always), and one covering
     /// `panic_at` panics once.
     struct Scripted {
@@ -1494,7 +1692,12 @@ mod tests {
             if covers(self.panic_at) && !self.panicked.swap(true, SeqCst) {
                 panic!("scripted worker loss");
             }
-            if covers(self.fault)
+            // A fault is in the bytes the transfer would return, so a short
+            // transfer below it succeeds and a later one fails.
+            let avail = usize::try_from(at).map_or(0, |a| self.data.len().saturating_sub(a));
+            let returns = dst.len().min(self.max).min(avail);
+            if at <= self.fault
+                && self.fault < at + returns as u64
                 && self
                     .faults
                     .try_update(SeqCst, SeqCst, |left| match left {
@@ -1527,6 +1730,15 @@ mod tests {
 
     impl Ahead {
         fn new(script: Scripted, cap: usize) -> Self {
+            Self::with_startup(script, cap, Startup::Eager)
+        }
+
+        /// A copying stream, as `DirectExtents::stream` builds one.
+        fn stream(script: Scripted) -> Self {
+            Self::with_startup(script, 64 << 20, Startup::Lazy)
+        }
+
+        fn with_startup(script: Scripted, cap: usize, startup: Startup) -> Self {
             let dir = crate::path_guard::tests::scratch();
             let path = dir.path().join("ahead.bin");
             std::fs::write(&path, b"").unwrap();
@@ -1541,6 +1753,7 @@ mod tests {
                 ExtentPool::new(AHEAD_EXTENT, cap),
                 2,
                 4,
+                startup,
             )
             .unwrap();
             Self {
@@ -1694,6 +1907,146 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(h.source.append(4, &mut out).unwrap(), 0);
         assert_eq!(h.source.stats().handoffs, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Copying streams
+    // -----------------------------------------------------------------------
+
+    impl Ahead {
+        fn append(&mut self, n: usize) -> io::Result<Vec<u8>> {
+            let mut out = Vec::new();
+            crate::read::frame::FrameSource::append(&mut self.source, n, &mut out)?;
+            Ok(out)
+        }
+
+        /// The source's position, which must agree with its demand
+        /// reader's while that reader serves it.
+        fn at(&self) -> u64 {
+            self.source.cursor
+        }
+    }
+
+    #[test]
+    fn a_probe_inside_the_first_transfer_starts_no_worker() {
+        let len = 4 * IO_BUF_BYTES;
+        let mut h = Ahead::stream(Scripted::new(len, usize::MAX));
+        assert_eq!(h.append(7).unwrap(), h.data[..7]);
+        h.source.skip(60_000).unwrap();
+        assert_eq!(h.append(1000).unwrap(), h.data[60_007..61_007]);
+        assert!(h.source.ahead.is_none() && h.source.pending_start);
+    }
+
+    #[test]
+    fn a_stream_starts_reading_ahead_inside_one_request_and_loses_nothing() {
+        // One request crosses the first transfer: its first piece drains
+        // the demand reader, then read-ahead serves the rest.
+        let len = 2_000_000;
+        let mut h = Ahead::stream(Scripted::new(len, usize::MAX));
+        assert_eq!(h.append(100).unwrap(), h.data[..100]);
+        assert_eq!(h.append(500_000).unwrap(), h.data[100..500_100]);
+        assert!(!h.source.pending_start);
+        // Skips, one-span reads and appends to the end, every byte checked.
+        h.source.skip(300_000).unwrap();
+        let mut at = 800_100;
+        let mut buf = vec![0_u8; 100_000];
+        let n = h.source.read(&mut buf).unwrap();
+        assert!(n > 0 && n <= buf.len());
+        assert_eq!(buf[..n], h.data[at..at + n]);
+        at += n;
+        let rest = h.append(len).unwrap();
+        assert_eq!(rest, h.data[at..]);
+        assert_eq!(h.source.read(&mut buf).unwrap(), 0);
+        assert_eq!(h.source.read(&mut []).unwrap(), 0);
+        let stats = h.source.stats();
+        assert_eq!((stats.handoffs, stats.leased), (0, 0), "{stats:?}");
+    }
+
+    #[test]
+    fn stream_reads_and_skips_match_the_file_under_short_transfers() {
+        // Aligned shorts reach an aligned position and start read-ahead;
+        // unaligned ones never leave the demand reader at one, so it serves
+        // the whole input.
+        for (max, reads_ahead) in [(usize::MAX, true), (3 * ALIGN, true), (ALIGN + 100, false)] {
+            let len = 1_500_000;
+            let mut h = Ahead::stream(Scripted::new(len, max));
+            let mut at = 0;
+            for (skip, read) in [
+                (0, 10),
+                (15, 100),
+                (IO_BUF_BYTES + 448, 2 * ALIGN),
+                (300_000, 1),
+            ] {
+                h.source.skip(skip as u64).unwrap();
+                at += skip;
+                assert_eq!(
+                    h.append(read).unwrap(),
+                    h.data[at..at + read],
+                    "max {max} at {at}"
+                );
+                at += read;
+            }
+            assert_eq!(
+                h.source.ahead.is_some() || h.source.ended,
+                reads_ahead,
+                "max {max}"
+            );
+            // To the end exactly, then past it.
+            h.source.skip((len - at) as u64).unwrap();
+            assert!(h.append(4).unwrap().is_empty(), "max {max}");
+            let err = h.source.skip(1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "max {max}");
+        }
+    }
+
+    #[test]
+    fn a_skip_past_the_end_is_unexpected_eof_before_and_after_read_ahead() {
+        let len = 2 * IO_BUF_BYTES + 300;
+        for first in [10, IO_BUF_BYTES + 10] {
+            let mut h = Ahead::stream(Scripted::new(len, usize::MAX));
+            assert_eq!(h.append(first).unwrap(), h.data[..first]);
+            let err = h.source.skip((len + 5000 - first) as u64).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "after {first}");
+        }
+    }
+
+    #[test]
+    fn a_failed_demand_transfer_keeps_what_was_delivered_and_the_position() {
+        // A positive short transfer, then a failing one inside the same
+        // request: the bytes of the first are delivered, the source stands
+        // at their end, and a retry continues from there.
+        let len = 200_000;
+        let mut script = Scripted::new(len, 3 * ALIGN);
+        script.fault = 20_000;
+        script.faults = std::sync::atomic::AtomicUsize::new(1);
+        let mut h = Ahead::stream(script);
+        let mut out = Vec::new();
+        let err =
+            crate::read::frame::FrameSource::append(&mut h.source, 30_000, &mut out).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert_eq!(out, h.data[..3 * ALIGN]);
+        assert_eq!(h.at(), 3 * ALIGN as u64);
+        assert_eq!(h.source.demand.cursor, h.at());
+        assert_eq!(
+            h.append(30_000).unwrap(),
+            h.data[3 * ALIGN..3 * ALIGN + 30_000]
+        );
+    }
+
+    #[test]
+    fn a_stream_hands_over_after_a_partial_first_job() {
+        // Read-ahead starts at the first aligned position past one
+        // transfer; its first job stops part way on a failed transfer, and
+        // the demand reader continues from the end of what it published.
+        let len = 1_200_000;
+        let mut script = Scripted::new(len, 3 * ALIGN);
+        script.fault = IO_BUF_BYTES as u64 + 40_000;
+        script.faults = std::sync::atomic::AtomicUsize::new(1);
+        let mut h = Ahead::stream(script);
+        let all = h.append(len + 10).unwrap();
+        assert!(all == h.data, "bytes differ");
+        let stats = h.source.stats();
+        assert_eq!(stats.handoffs, 1, "{stats:?}");
     }
 
     #[test]

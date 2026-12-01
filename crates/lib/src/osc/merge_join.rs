@@ -961,9 +961,12 @@ pub(crate) fn missing_index_error() -> crate::Error {
 /// Germany, body reads dominated the planner's active time, yet the cold
 /// wall matched the warm one (4.32 s against 4.28-4.29 s on bygg at
 /// `826fc69b`) with the comparison workers holding nearly every core: the
-/// planner's reads overlap that work and are not what sets the wall, so
-/// concurrent readers here were declined. See
-/// `reference/performance/diff.md` for the separate waits and that record.
+/// planner's buffered reads overlap that work and are not what sets the
+/// wall, so concurrent readers here were declined. Under `--direct-io`
+/// they were: one synchronous 256 KiB read at a time ran Germany at 6.6 s,
+/// and the direct stream's whole-extent read-ahead brought it to 4.5 s,
+/// level with buffered. See `reference/performance/diff.md` for the
+/// separate waits and both records.
 ///
 /// Every check is made as each header arrives, in file order: every data
 /// header, of a selected kind or not, is observed once by

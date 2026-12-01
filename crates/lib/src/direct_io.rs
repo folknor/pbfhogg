@@ -7,7 +7,7 @@
 //! `statx(STATX_DIOALIGN)`. An `O_DIRECT` open succeeds whatever the
 //! requirement is; a transfer that misses it fails later with a bare `EINVAL`.
 //! So the requirement is discovered here, once per open, and every direct
-//! backend (`DirectWriter`, the `io_uring` writer, `DirectReader`,
+//! backend (`DirectWriter`, the `io_uring` writer, `DirectExtents`,
 //! `DirectPositional`) carries the value it was handed instead of assuming
 //! one.
 //!
@@ -28,8 +28,8 @@
 //! unavailable query is not an explicit zero report.
 //!
 //! A reported requirement this design cannot keep - not a power of two, or
-//! larger than the [`IO_BUF_BYTES`] transfer buffer every backend reads and
-//! writes whole - is refused at open as a `direct-io` platform refusal
+//! larger than [`IO_BUF_BYTES`], the transfer unit the backends' fixed
+//! buffers are whole multiples of - is refused at open as a `direct-io` platform refusal
 //! (exit 3), rather than failing mid-run with `EINVAL`. A writer has already
 //! created (and truncated) its file by then; an `Output` stages that file,
 //! a public path constructor's caller sees it truncated.
@@ -202,13 +202,14 @@ mod imp {
     /// its reads must keep. The open `crate::read::input` has no flag for. A
     /// platform refusal names the path inside its source, as
     /// [`crate::error::direct_io_open_error_at`] renders it; any other
-    /// failure is an ordinary I/O error the caller names.
-    #[cfg(feature = "linux-direct-io")]
+    /// failure is an ordinary I/O error the caller names. Tests only:
+    /// production reads open through `crate::read::input`'s pinned opens.
+    #[cfg(all(test, feature = "linux-direct-io"))]
     pub(crate) fn open_for_read(path: &Path) -> Result<(File, usize)> {
         open_for_read_verified(path, path, 0, |_| Ok(()), |_| Ok(()), None)
     }
 
-    /// [`open_for_read`] of `open_path` with `extra_flags` added to
+    /// `open_for_read` of `open_path` with `extra_flags` added to
     /// `O_DIRECT`, for an input known to the user as `display`: `verify`
     /// runs on the opened file before its alignment is queried, so a file
     /// that is not the one expected is refused as that, never as the
@@ -403,8 +404,8 @@ mod imp {
 
     /// Allocate `size` zeroed bytes aligned to `align`. Returns the pointer
     /// and the layout needed to deallocate it. The direct buffers
-    /// (`DirectWriter`'s, the `io_uring` pool, `DirectReader`'s and the
-    /// positional reader's scratch) come from here. A zero `size` is
+    /// (`DirectWriter`'s, the `io_uring` pool, the direct extents and
+    /// bounce buffers, and the positional reader's scratch) come from here. A zero `size` is
     /// refused: a zero-sized allocation is not one the allocator may make.
     pub(crate) fn alloc_aligned_zeroed(
         size: usize,
@@ -444,7 +445,7 @@ mod tests {
     /// The contract the direct types and the open counters rest on: what
     /// these functions return carries `O_DIRECT` in its status flags, and a
     /// host-bound open counts once in its direction. A test that constructs
-    /// a direct type (`DirectReader::open`, `DirectWriter`) needs no counter
+    /// a direct type (`FileReader::direct`, `DirectWriter`) needs no counter
     /// of its own: the construction is one of these opens.
     #[cfg(feature = "linux-direct-io")]
     #[test]

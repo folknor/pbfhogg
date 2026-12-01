@@ -718,7 +718,7 @@ impl BlobReader<FileReader> {
         {
             // A callback preserves the generic Read API without caching an fd
             // or imposing a file-specific trait bound on every BlobReader.
-            self.evict_prefix = if enabled && matches!(&self.frames.src, FileReader::Buffered(_)) {
+            self.evict_prefix = if enabled && self.frames.src.is_buffered() {
                 Some(FileReader::evict_consumed_prefix)
             } else {
                 None
@@ -899,8 +899,9 @@ impl<R: Read + Send> BlobReader<R> {
         // commands"). Recycling frames would have to follow the frame's last
         // `Bytes` slice, which a raw payload carries past decompression.
         // Extended inspect with direct I/O on Germany (bygg) spent 17 ms
-        // making these allocations and 1.37 s in synchronous reads.
-        // See reference/performance/read-pipeline.md.
+        // making these allocations, when one synchronous 256 KiB direct
+        // read at a time took 1.37 s; reads now come from read-ahead. See
+        // reference/performance/read-pipeline.md.
         let frame_len = header.payload_offset() + header.data_size;
         let mut blob_data = Vec::with_capacity(header.data_size);
         self.frames.read_payload(&mut blob_data)?;

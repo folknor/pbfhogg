@@ -28,7 +28,7 @@
 //! a seekable stream (a plain `Seek::seek` discards the buffer, see
 //! `reference/performance/read-pipeline.md` "`seek_raw` BufReader-discard fix"),
 //! `FileReader::skip` for the command readers (the same for buffered input,
-//! `DirectReader::skip` for O_DIRECT), and an extent check against the size
+//! a discarding read for O_DIRECT), and an extent check against the size
 //! captured at open for the pread walker.
 //!
 //! # EOF policy
@@ -143,7 +143,8 @@ impl<R: BlobReaderSource> FrameSkip for R {
 }
 
 /// `FileReader::skip`: the seek-and-sentinel above for buffered input,
-/// `DirectReader::skip` (which validates its target itself) for O_DIRECT.
+/// for O_DIRECT a read of the skipped bytes that discards them, short at
+/// the end of the input.
 impl FrameSkip for FileReader {
     fn skip_bytes(&mut self, n: u64) -> std::io::Result<bool> {
         match self.skip(n) {

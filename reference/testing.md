@@ -105,8 +105,8 @@ Tests go where they couple least.
   also hold a direct cell whose route owes no direct open to recording
   none); the CLI cells through
   `invoker::assert_direct_opened` on the marker stream. Cells that
-  construct a direct type themselves (`DirectReader::open`,
-  `direct_io::open_for_read`) need none: the unit test
+  open a direct file themselves (`direct_io::open_for_read`, a
+  test-only wrapper) need none: the unit test
   `opens_carry_o_direct_and_count_once` in `direct_io.rs` holds that
   those opens carry `O_DIRECT`. The test announces a typed refusal of
   the write open. Nor do cells whose direct leg is a value only a

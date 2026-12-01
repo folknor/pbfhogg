@@ -172,7 +172,7 @@ pub(crate) struct BlobHeaderMeta {
 /// [`DirectPositional`] (`O_DIRECT`, aligned reads that bypass it).
 ///
 /// [`File`]: std::fs::File
-/// [`DirectPositional`]: crate::read::direct_reader::DirectPositional
+/// [`DirectPositional`]: crate::read::direct_positional::DirectPositional
 pub(crate) trait Positional {
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
 
@@ -269,7 +269,7 @@ impl Positional for std::fs::File {
 }
 
 #[cfg(feature = "linux-direct-io")]
-impl Positional for crate::read::direct_reader::DirectPositional {
+impl Positional for crate::read::direct_positional::DirectPositional {
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         self.read_exact_at(buf, offset)
     }
@@ -688,10 +688,10 @@ impl HeaderWalker {
 }
 
 #[cfg(feature = "linux-direct-io")]
-impl HeaderWalker<crate::read::direct_reader::DirectPositional> {
+impl HeaderWalker<crate::read::direct_positional::DirectPositional> {
     /// Open `source` with `O_DIRECT`: every header probe and payload read
     /// is an aligned read of the enclosing aligned span
-    /// (`direct_reader::read_aligned`), so the walk does not fill the page
+    /// (`direct_positional::read_aligned`), so the walk does not fill the page
     /// cache, nor find in it what an earlier walk read. A probe is one read
     /// of the aligned blocks covering its window, which a buffered probe
     /// could instead find already cached. The usual caveat holds: a
@@ -729,7 +729,7 @@ impl HeaderWalker<crate::read::direct_reader::DirectPositional> {
                       thread that opened it; the walker generic over Arc<P> keeps one \
                       shape for the buffered walker, whose Arc does cross threads"
         )]
-        let file = Arc::new(crate::read::direct_reader::DirectPositional::new(
+        let file = Arc::new(crate::read::direct_positional::DirectPositional::new(
             file,
             align,
             &host.invocation,

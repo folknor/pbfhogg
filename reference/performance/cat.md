@@ -1,5 +1,27 @@
 # Cat
 
+## Direct type-filtered cat reads ahead (bygg, 2026-12-01, against `4a3df15d`)
+
+`cat --type way --direct-io` walks raw frames over a direct `FileReader`
+and skips every rejected body. A is `4a3df15d` (`--commit HEAD`), one
+synchronous 256 KiB read at a time; B the working tree, where the direct
+`FileReader` is a copying stream that reads ahead in whole 8 MiB extents
+on two threads once past its first 256 KiB, and a skip reads and discards.
+Interleaved `brokkr bench --iterations 1 copy-pbf --dataset germany --type
+way --direct-io yes`:
+
+| Arm | Run | Wall (ms) | Peak RSS |
+|---|---|---:|---:|
+| A | `ac99c107` | 1,895.1 | |
+| B | `970727bb` | 1,090.7 | |
+| A | `4167a9ee` | 1,671.2 | 10 MB |
+| B | `3f467108` | 1,069.9 | 82 MB |
+
+-36 to -42%. The cells do not separate the discarding skip from the
+read-ahead. The old skip refilled 256 KiB from below every unaligned
+target, so with Germany's blob sizes it also read most skipped bytes; the
+bytes it fetched were not counted.
+
 ## Direct passthrough with whole-extent read-ahead (bygg, 2026-11-30, against `826fc69b`)
 
 Plain `cat --direct-io` reads through the leased direct source, which

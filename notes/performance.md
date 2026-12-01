@@ -50,27 +50,6 @@ apply-locations, merge (merge-changes, blob merge and diff), sort (sort and
 renumber), copy (copy-shaped commands and ID lookups), tags (tag selection),
 spatial (extract and export), geocode.
 
-## PERF-001 - Single outstanding direct read outside the leased walk
-
-Reported by: framing.
-
-The leased direct source (`read::direct_extents`, direct `check --index`
-and plain `cat`) now reads ahead in whole 8 MiB extents on two threads
-(-43% and -22 to -35% on Germany,
-[record](../reference/performance/check.md#whole-extent-read-ahead-on-the-leased-direct-source-bygg-2026-11-30-against-826fc69b)).
-Every other direct input still goes through `DirectReader`, one
-synchronous 256 KiB read at a time: `BlobReader` and `FileReader` streams
-under `--direct-io`, indexed diff's two planner inputs among them.
-
-What the leased work established, for whoever picks this up: on bygg's
-drive the rate doubles once 2 MiB or more are in flight, whatever issues
-the reads, and 1 MiB in flight (four 256 KiB reads, or one 1 MiB read) is
-no faster than one 256 KiB read, which is why the two earlier threaded
-trials lost. A wide read on the consuming thread does not help either; it
-blocks dispatch. Price a `DirectReader` route only where its reads are on
-the critical path: indexed diff's are not on Germany
-([record](../reference/performance/diff.md#cold-indexed-diff-is-not-read-bound-bygg-2026-11-30-826fc69b)).
-
 ## PERF-004 - Overlap discovery and reuse payload bytes on remaining routes
 
 Reported by: framing, pipeline, indexdata, apply-core, copy, altw-sparse.
@@ -161,8 +140,8 @@ windows behind slow consumers.
 Kind: high-conviction architecture (dense scans); conditional for sparse; lower
 conviction for the persisted directory on one-off runs.
 
-Repeated payload reads remain open; leased probe-resident payloads belong
-to PERF-001. A persistent exact-file directory still needs a repeated cold
+Repeated payload reads remain open, among them handing out the payload
+bytes a probe window already read instead of reading them again. A persistent exact-file directory still needs a repeated cold
 workload that can pay for it. See the
 [technical implementation specification](../reference/technical-implementation-spec.md).
 
@@ -806,3 +785,17 @@ gate: at most about 1.6 s, and it would weaken an exact check.
 Revisit sharing when repeated scans are material on a large change listing.
 Keep per-expression decisions, action order and delete bodies.
 [Daily replay bound](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
+
+## PERF-095 - Direct streams report no read-ahead counters
+
+Reported by: the 2026-12-01 direct stream read-ahead landing.
+
+Every direct `FileReader` is now a copying `read::direct_extents` stream
+that reads ahead, but only the leased walks (`check --index`, plain cat)
+call `DirectExtents::record`, so `extent_read_wait_ns`,
+`extent_demand_handoffs` and `extent_bytes_high_water` stay zero for
+`BlobReader`, `ElementReader` and raw-frame streams. A `FileReader` holds
+no invocation to record into when it drops. Without the wait counter a
+stream's read-bound share has to be inferred from walls and core counts,
+as the diff record did. Wire the open's recorder through (the direct open
+already has it) and record on drop or at the walk's end.

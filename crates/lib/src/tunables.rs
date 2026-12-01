@@ -418,8 +418,9 @@ pub(crate) const NOFILE_PROBE_FAILED_ASSUMED_SOFT: u64 = 1024;
 // Write path
 // ---------------------------------------------------------------------------
 
-/// Shared buffered and aligned I/O transfer size. Every direct backend reads
-/// and writes in whole buffers of this size, so it bounds the direct I/O
+/// Shared buffered and aligned I/O transfer size. The direct backends'
+/// fixed transfer buffers are whole multiples of it (direct read-ahead
+/// transfers whole extents of several), so it bounds the direct I/O
 /// alignment a file may require (a larger one is refused at open; see
 /// `crate::direct_io`).
 pub(crate) const IO_BUF_BYTES: usize = 256 * 1024;
@@ -447,7 +448,7 @@ const _: () = assert!(DIRECT_EXTENT_BYTES.is_multiple_of(IO_BUF_BYTES));
 #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
 pub(crate) const DIRECT_EXTENT_CAP_BYTES: usize = 256 << 20;
 
-/// Read-ahead threads per leased direct source, each filling one whole
+/// Read-ahead threads per direct source, each filling one whole
 /// `DIRECT_EXTENT_BYTES` extent per transfer. On bygg's NVMe drive a cold
 /// sequential direct read ran at 3.1-4.0 GB/s with up to 1 MiB in flight
 /// (one 256 KiB read, or four 256 KiB reads on threads or io_uring) and at
@@ -462,6 +463,16 @@ pub(crate) const DIRECT_READ_AHEAD_WORKERS: usize = 2;
 /// the walk consumes a reply. Each is charged to the extent cap.
 #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
 pub(crate) const DIRECT_READ_AHEAD_JOBS: usize = 4;
+
+/// Where a copying direct stream (every `O_DIRECT` `FileReader`) starts
+/// reading ahead: it reads one `IO_BUF_BYTES` transfer at a time until its
+/// position passes this, then hands the rest to the read-ahead workers. A
+/// probe that reads the OSMHeader and the first data header usually ends
+/// inside the first transfer, so it starts no worker and reads one
+/// transfer; a stream pays one synchronous transfer before the workers
+/// start.
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+pub(crate) const DIRECT_STREAM_READ_AHEAD_AFTER: usize = IO_BUF_BYTES;
 
 /// Default per-block element cap used by `BlockBuilder::new`.
 ///

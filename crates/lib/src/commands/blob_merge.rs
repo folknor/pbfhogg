@@ -385,7 +385,7 @@ impl PayloadRead for std::fs::File {
 }
 
 #[cfg(feature = "linux-direct-io")]
-impl PayloadRead for crate::read::direct_reader::DirectPositional {
+impl PayloadRead for crate::read::direct_positional::DirectPositional {
     fn worker_file(_walker: &HeaderWalker<Self>) -> Option<Arc<std::fs::File>> {
         None
     }

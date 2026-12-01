@@ -8,7 +8,7 @@ pub mod dense;
 #[cfg(feature = "linux-direct-io")]
 pub(crate) mod direct_extents;
 #[cfg(feature = "linux-direct-io")]
-pub mod direct_reader;
+pub(crate) mod direct_positional;
 pub mod elements;
 pub mod file_reader;
 pub(crate) mod frame;

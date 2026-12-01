@@ -137,9 +137,10 @@ and measured comparisons between the strategies are in
 
 ### O_DIRECT for planet-scale I/O
 
-Planet-scale operations read and write 80 GB+, polluting the entire page cache. The `--direct-io` flag bypasses the page cache entirely. Wall time is typically unchanged at country scale (CPU-bound) - the benefit is cache hygiene at planet scale and avoiding eviction of useful data from co-resident processes.
+Planet-scale operations read and write 80 GB+, polluting the entire page cache. The `--direct-io` flag bypasses the page cache on the paths the [I/O capability matrix](../cli/commands.md#io-capability-matrix) lists. The benefit is cache hygiene at planet scale and avoiding eviction of useful data from co-resident processes.
 
-O_DIRECT wins for concurrent read/write patterns (merge). For sequential single-file passthrough (`cat`), buffered I/O is actually faster because the page cache prefetch helps.
+Without the page cache there is no kernel read-ahead, so sequential direct input of a regular file reads ahead itself, on two threads per input, in whole 8 MiB extents, once it is past its first 256 KiB. Whether `--direct-io` is faster or slower than buffered I/O depends on the command and the host; see the commit- and host-pinned measurements in
+[reference/performance/README.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/README.md).
 
 ### io_uring for large writes
 

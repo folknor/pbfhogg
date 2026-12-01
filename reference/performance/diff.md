@@ -1,5 +1,29 @@
 # Diff
 
+## Direct indexed diff reads ahead (bygg, 2026-12-01, against `4a3df15d`)
+
+`brokkr bench --iterations 1 diff-pair --dataset germany --from base --to
+20260420 --direct-io yes`, interleaved A (`--commit HEAD`, `4a3df15d`) and
+B (the working tree, every direct `FileReader` a copying stream that reads
+ahead in whole 8 MiB extents on two threads once past its first 256 KiB).
+Direct input bypasses the kernel page cache, so the cells were not
+cache-prepared.
+
+| Arm | Run | Wall (ms) | Peak RSS |
+|---|---|---:|---:|
+| A | `2e60f81a` | 6,569.3 | |
+| B | `8fa2c454` | 4,471.7 | |
+| A | `3b8d2878` | 6,619.6 | 0.87 GB |
+| B | `9f72c9cc` | 4,519.9 | 1.50 GB |
+
+-32% in both pairs. The record below was measured buffered, before the
+bench had a direct-I/O parameter: with one synchronous 256 KiB read at a
+time per input the planner's reads did set the wall (the node phase ran
+13 cores in A against 31 in B), and with read-ahead direct diff is level
+with buffered (4.28-4.32 s there). The peak rises because the planner now
+fills its 512 MiB range window, as buffered diff does (1.46 GB at
+`e3e36cfc`); A never filled it.
+
 ## Cold indexed diff is not read-bound (bygg, 2026-11-30, `826fc69b`)
 
 Question: would concurrent payload readers make the cold indexed planner

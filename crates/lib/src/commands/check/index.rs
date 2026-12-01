@@ -599,9 +599,10 @@ fn check_index_inner(
     let path = input.path();
     // Direct input leases each body out of the aligned extents it was read
     // into, so no body is copied; buffered input keeps the owned frame
-    // (no buffered saving was measured). Germany index trials on bygg
-    // favoured 256 KiB transfers over 1 MiB ones, and one read in flight
-    // over four warm (see the direct reader).
+    // (no buffered saving was measured). The extents are read ahead in
+    // whole 8 MiB transfers on two threads: on bygg the drive's rate
+    // doubles only once 2 MiB or more are in flight (see
+    // reference/performance/check.md).
     #[cfg(feature = "linux-direct-io")]
     if opts.direct_io {
         let source = FileReader::open_direct_extents(input, &host.invocation)?;

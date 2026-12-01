@@ -39,10 +39,11 @@ included. The pread walker is the plain case: it validates a payload
 skip against the size it captured at `open()`, so with the last
 frame's header read and its payload truncated afterwards, the skip
 reaches the captured end and the walk finishes through the clean-tail
-branch without another read. `DirectReader::skip` does check an
-aligned target against the file's current length, and its other skips
-read, so the cut in that example is refused there; that narrows the
-window but is no snapshot either.
+branch without another read. A direct `FileReader` skips by reading
+and discarding, so the cut in that example is refused there when the
+skipped bytes are read after it, and passed when they were read before
+it (by its read-ahead, or in a transfer it already holds); that is no
+snapshot either.
 
 ## Header position and declared size
 
@@ -163,9 +164,9 @@ delivered against the declared `datasize`; a seekable stream skips
 the payload with `BlobReaderSource::skip_relative` (which keeps a
 `BufReader`'s buffer) and reads one sentinel byte, because a seek
 past the end succeeds and only a read can tell; a `FileReader` skips
-through `FileReader::skip` (the same for buffered input,
-`DirectReader::skip` for O_DIRECT, which validates its target
-itself, an aligned one against the file's length at that moment);
+through `FileReader::skip` (the same for buffered input; for O_DIRECT
+a read of the skipped bytes that discards them, counted against the
+skip as a stream's bounded read is);
 `DirectExtents` counts the bytes a lease covers against the declared
 `datasize`, as a stream does; and the pread walker compares the payload extent against the file
 size it captured at `open()`.
@@ -231,9 +232,9 @@ sentinel byte. That sentinel read is paid on every nonzero skip, not
 only when the skip would pass EOF, because a seek past EOF succeeds
 and only the read can tell. A zero-byte skip returns without
 reading. `FileReader::skip` over an O_DIRECT file does not use a
-sentinel: `DirectReader::skip` validates the target against EOF
-itself, by reading for an unaligned target and by an `fstat` for an
-aligned one.
+sentinel: it reads every skipped byte and discards it, and a skip the
+input ends before is `UnexpectedEof`. Its read-ahead reads those bytes
+anyway; a seek past them would save nothing on a whole-file stream.
 
 Commands that consume `BlobReader` / `ElementReader` inherit the contract
 automatically: an `Err` from
@@ -634,11 +635,12 @@ the filesystem accepts `O_DIRECT`, the read path, the raw-frame walk,
 the header-then-skip walk and `HeaderWalker` over direct reads), each
 case held to one outcome, error kind, file, blob index and byte offset
 for all of them, and the error text compared across sources. Payloads
-wider than the direct reader's buffer take `DirectReader::skip` through
-its aligned and unaligned branches; its check of an aligned target
-against a file truncated after open is pinned by `DirectReader`'s own
-tests, since every matrix file is complete before it is opened. The
-envelope difference has its own test beside it.
+wider than one direct transfer end at an aligned and at an unaligned
+offset past the point where the direct stream starts reading ahead.
+Every matrix file is complete before it is opened; the direct stream's
+own handoffs, short transfers and failed transfers are pinned by the
+unit tests in `read::direct_extents`. The envelope difference has its
+own test beside it.
 
 **Reader layer** (`crates/lib/tests/read_paths.rs`): unit tests on
 `BlobReader::next` directly, independent of any command's policy

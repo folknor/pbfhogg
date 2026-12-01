@@ -4,6 +4,22 @@
 
 ### Breaking
 
+- **Direct reads stream ahead, and `DirectReader` is gone.** Every
+  `--direct-io` read that went one 256 KiB read at a time (the blob and
+  element streams, raw-frame walks and type-filtered `cat`, both `diff`
+  inputs) now reads ahead in whole 8 MiB extents on two threads per input
+  once it is past its first 256 KiB, as `check --index` and plain `cat`
+  already did. On Germany: `inspect --extended` 20% faster,
+  `cat --type way` 36-42%, `diff` 32%, level with buffered. Each direct
+  input holds up to about 40 MB of read-ahead extents (process peaks rose
+  70-110 MB on the commands measured), and `diff --direct-io` now fills its
+  range window as buffered `diff` does (1.5 GB peak on Germany). A probe
+  that ends inside the first 256 KiB starts no thread. Library: `pbfhogg::read::direct_reader` and its public
+  `DirectReader` are removed; open direct input with `FileReader::direct`
+  or `FileReader::open_in`. `FileReader` is now an opaque struct, not an
+  enum with public `Buffered` and `Direct` variants. A direct skip reads
+  the skipped bytes and discards them.
+
 - **`check --locations` keeps node records it already decoded, and
   `CheckLocationsOptions` gains `projection_budget_bytes`.** The up-front
   pass keeps a compact copy of each node blob's records, about 9 bytes per

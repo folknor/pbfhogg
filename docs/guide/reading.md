@@ -24,6 +24,8 @@ let reader = ElementReader::open("input.osm.pbf", true)?;
 # Ok::<(), std::io::Error>(())
 ```
 
+An O_DIRECT reader of a regular file reads ahead on two threads of its own once it is past its first 256 KiB, holding up to about 40 MB of aligned buffers, and joins them when it is dropped. Those reads can be in flight between your calls, so do not `fork` while a direct reader is alive: Linux documents that a fork overlapping O_DIRECT reads into private memory can corrupt the data read (`open(2)`, NOTES).
+
 From any `Read + Send` implementation:
 
 ```rust

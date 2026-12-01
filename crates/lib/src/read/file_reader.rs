@@ -1,10 +1,11 @@
 //! Unified file reader that selects between buffered and O_DIRECT I/O.
 //!
 //! [`FileReader`] wraps either a standard `BufReader<File>` or (when the
-//! `linux-direct-io` feature is enabled) a `DirectReader` that bypasses the
-//! kernel page cache. All read-path code uses `FileReader` as the concrete
-//! reader type, so the O_DIRECT path is zero-cost when the feature is off
-//! (single-variant enum optimizes away).
+//! `linux-direct-io` feature is enabled) a copying stream over
+//! `read::direct_extents`, which bypasses the kernel page cache and reads
+//! ahead in whole extents once it is past its first transfer. All read-path
+//! code uses `FileReader` as the concrete reader type, so the O_DIRECT path
+//! is zero-cost when the feature is off (single-variant enum optimizes away).
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
@@ -14,16 +15,17 @@ use crate::error::{Error, Result};
 use crate::read::input::InputSource;
 
 #[cfg(feature = "linux-direct-io")]
-use super::direct_reader::DirectReader;
+use super::direct_extents::DirectExtents;
 
 /// A file reader that selects between buffered and O_DIRECT I/O at runtime.
-// Not #[non_exhaustive] - variants are construction-controlled (users don't match on this).
-pub enum FileReader {
+pub struct FileReader(Inner);
+
+enum Inner {
     /// Standard buffered reader (256 KB buffer).
     Buffered(BufReader<File>),
-    /// O_DIRECT reader with aligned buffering (Linux only).
+    /// O_DIRECT copying stream with read-ahead (Linux only).
     #[cfg(feature = "linux-direct-io")]
-    Direct(DirectReader),
+    Direct(Box<DirectExtents>),
 }
 
 /// Name the file an open failed on, keeping the original error (and so its
@@ -64,15 +66,26 @@ impl FileReader {
         offset: u64,
         invocation: &crate::host::Invocation,
     ) -> bool {
-        match self {
+        match &self.0 {
             // An empty prefix is not advised: length zero would mean the
             // whole file.
-            Self::Buffered(reader) => {
+            Inner::Buffered(reader) => {
                 offset != 0 && crate::fadvise::evict_input(reader.get_ref(), 0, offset, invocation)
             }
             #[cfg(feature = "linux-direct-io")]
-            Self::Direct(_) => false,
+            Inner::Direct(_) => false,
         }
+    }
+
+    /// Whether this reads through the page cache (not `O_DIRECT`).
+    pub(crate) fn is_buffered(&self) -> bool {
+        matches!(self.0, Inner::Buffered(_))
+    }
+
+    /// A buffered reader over an already opened file, with no advice.
+    #[cfg(test)]
+    pub(crate) fn over_buffered(reader: BufReader<File>) -> Self {
+        Self(Inner::Buffered(reader))
     }
 
     /// Open a file for buffered reading (256 KB `BufReader`) under
@@ -100,14 +113,15 @@ impl FileReader {
     ) -> Result<Self> {
         let f = source.open()?;
         crate::fadvise::advise(&f, 0, 0, crate::fadvise::Hint::Sequential, invocation);
-        Ok(Self::Buffered(BufReader::with_capacity(
+        Ok(Self(Inner::Buffered(BufReader::with_capacity(
             crate::write::IO_BUF_BYTES,
             f,
-        )))
+        ))))
     }
 
     /// Open a file for O_DIRECT reading with buffers aligned to the file's
-    /// direct I/O alignment.
+    /// direct I/O alignment. Past its first transfer the reader reads ahead
+    /// on two threads of its own, in whole extents, joined when it drops.
     #[cfg(feature = "linux-direct-io")]
     pub fn direct(path: &Path) -> Result<Self> {
         Self::direct_from(InputSource::Path(path), None)
@@ -118,7 +132,8 @@ impl FileReader {
         source: InputSource<'_>,
         invocation: Option<&crate::host::Recorder>,
     ) -> Result<Self> {
-        open_direct_with(source, invocation, DirectReader::from_opened).map(Self::Direct)
+        open_direct_with(source, invocation, DirectExtents::stream)
+            .map(|direct| Self(Inner::Direct(Box::new(direct))))
     }
 
     /// Open `source` under `invocation` as a leasing `O_DIRECT` frame source
@@ -211,10 +226,10 @@ impl FileReader {
     /// descriptor), so a size read here describes the bytes this reader
     /// serves, whatever the input's path names by now.
     pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
-        match self {
-            Self::Buffered(r) => r.get_ref().metadata(),
+        match &self.0 {
+            Inner::Buffered(r) => r.get_ref().metadata(),
             #[cfg(feature = "linux-direct-io")]
-            Self::Direct(r) => r.metadata(),
+            Inner::Direct(r) => r.file().metadata(),
         }
     }
 
@@ -232,9 +247,9 @@ impl FileReader {
     /// a payload that doesn't deliver the declared `data_size` must
     /// hard-error here, not be deferred.
     ///
-    /// For `DirectReader`: consumes buffered bytes, then moves its read
-    /// position. `DirectReader::skip` already validates EOF and errors on
-    /// past-end, so no extra check is needed.
+    /// For O_DIRECT: the skipped bytes are read and discarded (the
+    /// read-ahead reads them anyway), and a short delivery is
+    /// `UnexpectedEof`, as for a stream's bounded read.
     ///
     /// Forward only, and it must stay so: [`Self::append_to`] reads past a
     /// drained `BufReader` straight from the `File`, which leaves the
@@ -244,8 +259,8 @@ impl FileReader {
         if n == 0 {
             return Ok(());
         }
-        match self {
-            Self::Buffered(r) => {
+        match &mut self.0 {
+            Inner::Buffered(r) => {
                 #[allow(clippy::cast_possible_wrap)]
                 let signed = (n - 1) as i64;
                 r.seek_relative(signed)?;
@@ -253,7 +268,7 @@ impl FileReader {
                 r.read_exact(&mut sentinel)
             }
             #[cfg(feature = "linux-direct-io")]
-            Self::Direct(r) => r.skip(n),
+            Inner::Direct(r) => r.skip(n),
         }
     }
 }
@@ -270,14 +285,14 @@ impl FileReader {
     /// copied out of the `BufReader`, a remainder of at least its capacity
     /// is read by a bounded `read_to_end` on the `File` itself (whose native
     /// `read_buf` reads into uninitialised capacity), and a smaller one is
-    /// refilled through the buffer. O_DIRECT copies from its aligned buffer
-    /// ([`DirectReader::append_to`]).
+    /// refilled through the buffer. O_DIRECT copies out of the aligned
+    /// storage it read into.
     pub(crate) fn append_to(&mut self, n: usize, out: &mut Vec<u8>) -> io::Result<usize> {
         out.reserve(n);
-        match self {
-            Self::Buffered(r) => append_buffered(r, n, out),
+        match &mut self.0 {
+            Inner::Buffered(r) => append_buffered(r, n, out),
             #[cfg(feature = "linux-direct-io")]
-            Self::Direct(r) => r.append_to(n, out),
+            Inner::Direct(r) => crate::read::frame::FrameSource::append(&mut **r, n, out),
         }
     }
 }
@@ -321,19 +336,19 @@ impl FileReader {
     /// position tracking.
     pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
         use std::os::unix::io::AsRawFd;
-        match self {
-            Self::Buffered(r) => r.get_ref().as_raw_fd(),
-            Self::Direct(r) => r.raw_fd(),
+        match &self.0 {
+            Inner::Buffered(r) => r.get_ref().as_raw_fd(),
+            Inner::Direct(r) => r.file().as_raw_fd(),
         }
     }
 }
 
 impl Read for FileReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Buffered(r) => r.read(buf),
+        match &mut self.0 {
+            Inner::Buffered(r) => r.read(buf),
             #[cfg(feature = "linux-direct-io")]
-            Self::Direct(r) => r.read(buf),
+            Inner::Direct(r) => r.read(buf),
         }
     }
 }
@@ -359,7 +374,7 @@ mod tests {
         let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let reader = super::FileReader::Buffered(BufReader::with_capacity(16, file));
+        let reader = super::FileReader::over_buffered(BufReader::with_capacity(16, file));
         (reader, bytes, dir)
     }
 

@@ -106,7 +106,7 @@ use std::os::unix::io::{AsRawFd as _, RawFd};
 
 use crate::error::{Error, Location, Result};
 #[cfg(feature = "linux-direct-io")]
-use crate::read::direct_reader::{AlignedScratch, read_aligned_in};
+use crate::read::direct_positional::{AlignedScratch, read_aligned_in};
 use crate::read::input::InputFile;
 
 /// The aligned scratch a direct input's range reads go through (see the
@@ -346,8 +346,8 @@ fn copy_error(err: io::Error, input: &InputFile, start: u64, end: u64) -> Error 
 /// (see the module docs).
 ///
 /// Uses an explicit input offset (does not change the input's file
-/// position), safe when the input is also read through a `BufReader` or
-/// `DirectReader`. The output is written as [`CopyOut`] says. A cancelled
+/// position), safe when the input is also read through a `BufReader` or a
+/// direct `FileReader`. The output is written as [`CopyOut`] says. A cancelled
 /// run stops between kernel calls with `ErrorKind::Cancelled`.
 ///
 /// Off Linux there is no kernel copy: the range is copied in userspace when

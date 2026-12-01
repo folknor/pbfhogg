@@ -1,4 +1,4 @@
-use crate::read::block::{GroupProjection, PrimitiveGroup};
+use crate::read::block::GroupProjection;
 use crate::read::wire::{
     PackedBoolIter, PackedInt32Iter, PackedSint64Iter, WireDenseInfo, WireDenseNodes, WireInfo,
     WireNode, WireRelation, WireWay,
@@ -57,10 +57,11 @@ impl Records {
         });
     }
 
-    /// Resolves ascending winner positions. Entire losing groups can be
-    /// skipped. Within a dense group, the existing encoder needs cumulative
-    /// coordinates, metadata and tag offsets, so its iterator must advance
-    /// across preceding slots to reconstruct a winner.
+    /// Resolves ascending winner positions. Entire losing groups are
+    /// skipped unread. Within a group, a winner's dense row still depends on
+    /// every earlier slot's cumulative coordinates, metadata and tag offset,
+    /// so the cursor folds the slots between winners column by column and
+    /// passes plain records by their framing, building only the winners.
     pub(super) fn encoder<'a>(
         &'a self,
         block: &'a PrimitiveBlock,
@@ -75,7 +76,7 @@ impl Records {
                 next = group_end;
                 group_end += count;
                 if position < group_end {
-                    active = Some(group_elements(group));
+                    active = Some(group.elements());
                 }
             }
             let skip = position.checked_sub(next).ok_or_else(position_error)?;
@@ -138,19 +139,6 @@ impl GroupProjection for Records {
             .push(self.records.len() - self.group_start);
         self.group_start = self.records.len();
     }
-}
-
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "the chained iterators borrow the group for the returned lifetime"
-)]
-fn group_elements(group: PrimitiveGroup<'_>) -> impl Iterator<Item = Element<'_>> {
-    group
-        .dense_nodes()
-        .map(Element::DenseNode)
-        .chain(group.nodes().map(Element::Node))
-        .chain(group.ways().map(Element::Way))
-        .chain(group.relations().map(Element::Relation))
 }
 
 fn position_error() -> crate::Error {

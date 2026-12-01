@@ -156,6 +156,47 @@ former typed commands, `brokkr diff-snapshots` and `brokkr diff`.
 
 ## Current baselines
 
+### Unindexed verbose rows named by the range worker (bygg, 2026-12-01, against `b8f628a6`)
+
+```sh
+brokkr bench --iterations 1 diff-text --dataset germany --old_variant raw \
+  --new 20260420 --new_variant raw --common no --verbose yes
+brokkr bench --iterations 1 diff-unindexed --dataset germany --new 20260420
+```
+
+Verbose text on unindexed input used to rebuild each modified pair on the
+calling thread by walking the unit's ranges again with `nth`, every
+skipped row built in full, all serial behind parallel range workers. The
+range worker now names each modified row where it met it and the caller
+rebuilds only those rows. A used `--commit HEAD`, B the working tree:
+
+| Cell | `b8f628a6` | Variant | Delta |
+|---|---:|---:|---:|
+| verbose, pair 1 | `50168d0f` 29,315 ms | `dc5185c7` 11,208 ms | -62% |
+| verbose, pair 2 | `5d380c0f` 29,320 ms | `7f7eb3f4` 11,240 ms | -62% |
+| verbose, final code | | `f5eab566` 11,450 ms | |
+| plain `-c`, pair 1 | `c61cb4b5` 7,541 ms | `9072608c` 7,717 ms | +2.3% |
+| plain `-c`, pair 2 | `56fc5865` 7,530 ms | `92a10fca` 7,719 ms | +2.5% |
+
+The verbose pairs ran on an earlier shape of the variant, the final cell
+on the landed one. The non-verbose cost lands under the 2 to 3 percent
+rule for its verbose benefit; the cells with the walk-free read changes
+alone (`9db78df5`, 7,650 ms) place it in the read layer, not the range
+merge.
+
+Three shapes were measured and dropped on the way, each against HEAD's
+7.5 to 7.6 s on the plain cell: (1) a verbose action carrying both
+versions made `RangeTextAction` 32 bytes instead of 24, because a second
+variant as wide as `Modified` loses the niche layout, and since the
+planner charges that size per row on every text run, node units went
+from 15,426 to 21,532 (`f7c34729`, 8,242 ms); a const assertion now pins
+the size. (2) One located walk for every path, origins carried by every
+head, cost 7.9 to 8.1 s (`5ffa457c`, `536adf13`); the plain path keeps
+the original walk. (3) A second, const-generic instantiation of the
+block iterator's step for the record capture cost about 0.4 s on top
+(`73649e8a` 8,124 ms against `8c1539fc` 7,589 ms with that instantiation
+dead); the iterator stores the plain record on its one step instead.
+
 ### Indexed OSC elements built from the emitted row (bygg, 2026-11-30, against `f48ba9a6`)
 
 ```sh

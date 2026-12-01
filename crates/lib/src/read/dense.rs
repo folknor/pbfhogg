@@ -52,6 +52,12 @@ impl<'a> DenseNode<'a> {
         }
     }
 
+    /// The cumulative raw `id`, `lat` and `lon` sums and the tag run that
+    /// [`located`](Self::located) takes back.
+    pub(super) fn located_parts(&self) -> ((i64, i64, i64), &'a [u8]) {
+        ((self.id, self.lat, self.lon), self.tag_bytes)
+    }
+
     /// This node, read without metadata, with the metadata its slot holds.
     pub(super) fn with_info(self, info: Option<DenseNodeInfo<'a>>) -> Self {
         Self { info, ..self }
@@ -200,6 +206,89 @@ impl<'a> DenseNodeIter<'a> {
     }
 }
 
+impl<'a> DenseNodeIter<'a> {
+    /// The next row's tag run, stepping `kv_pos` past it and its delimiter.
+    #[inline(always)]
+    fn tag_run(&mut self) -> &'a [u8] {
+        // Scan through packed int32 varints to find the 0 delimiter
+        // that separates this node's tags from the next node's.
+        //
+        // PBF dense node tag encoding:
+        //   The `keys_vals` array stores tags for ALL dense nodes in a block
+        //   as a flat interleaved sequence of varints:
+        //     [k1, v1, k2, v2, ..., 0, k1, v1, 0, 0, ...]
+        //   Each node's tags are a run of (key_index, val_index) pairs,
+        //   terminated by a single 0 varint delimiter.
+        let tag_start = self.kv_pos;
+        // `tag_end` trails `kv_pos`: it advances only over complete
+        // (key, val) pairs, so it never includes the 0 delimiter.
+        // Deriving it by
+        // subtracting one byte from `kv_pos` instead - on the
+        // assumption that the run always ended at a delimiter - chopped
+        // the last byte of the final value varint whenever `keys_vals`
+        // ran out without a trailing delimiter.
+        let mut tag_end = self.kv_pos;
+        let mut cursor = Cursor::new(&self.kv_data[self.kv_pos..]);
+
+        // Scan forward, decoding varints until we hit a 0 key.
+        // `validate_dense_keys_vals` walked these same varints at block
+        // construction and refused a malformed one and a key with no
+        // value, so neither read can fail here; a failure is a broken
+        // invariant and panics (see `validated`) rather than ending
+        // the node's tags early.
+        while !cursor.is_empty() {
+            let before = cursor.remaining();
+            let key = validated(cursor.read_varint(), "DenseNodes keys_vals key");
+            if key == 0 {
+                // 0 delimiter found. Step kv_pos past the delimiter;
+                // tag_end stays before it.
+                self.kv_pos += before - cursor.remaining();
+                break;
+            }
+            // Skip the corresponding value varint.
+            validated(cursor.read_varint(), "DenseNodes keys_vals value");
+            self.kv_pos += before - cursor.remaining();
+            tag_end = self.kv_pos;
+        }
+
+        &self.kv_data[tag_start..tag_end]
+    }
+
+    /// Pass over up to `n` rows without building them, column by column,
+    /// and return how many there were: the state afterwards is what that
+    /// many calls to `next` leave. IDs bound the walk; the coordinate
+    /// columns, tag runs and present `DenseInfo` columns follow for the
+    /// rows the IDs held, under the same end-together checks as `next`.
+    pub(crate) fn advance_rows(&mut self, n: usize) -> usize {
+        let mut skipped = 0;
+        while skipped < n {
+            let Some(did) = self.dids.next() else { break };
+            self.cid = self.cid.wrapping_add(did);
+            skipped += 1;
+        }
+        for _ in 0..skipped {
+            match (self.dlats.next(), self.dlons.next()) {
+                (Some(dlat), Some(dlon)) => {
+                    self.clat = self.clat.wrapping_add(dlat);
+                    self.clon = self.clon.wrapping_add(dlon);
+                }
+                _ => super::block::arrays_end_together(false, "dense id/lat/lon"),
+            }
+            self.tag_run();
+        }
+        if skipped < n {
+            super::block::arrays_end_together(
+                self.dlats.next().is_none() && self.dlons.next().is_none(),
+                "dense id/lat/lon",
+            );
+        }
+        if let Some(info) = self.info_iter.as_mut() {
+            info.advance_exact(skipped);
+        }
+        skipped
+    }
+}
+
 impl<'a> Iterator for DenseNodeIter<'a> {
     type Item = DenseNode<'a>;
 
@@ -218,48 +307,7 @@ impl<'a> Iterator for DenseNodeIter<'a> {
                 self.clat = self.clat.wrapping_add(dlat);
                 self.clon = self.clon.wrapping_add(dlon);
 
-                // Scan through packed int32 varints to find the 0 delimiter
-                // that separates this node's tags from the next node's.
-                //
-                // PBF dense node tag encoding:
-                //   The `keys_vals` array stores tags for ALL dense nodes in a block
-                //   as a flat interleaved sequence of varints:
-                //     [k1, v1, k2, v2, ..., 0, k1, v1, 0, 0, ...]
-                //   Each node's tags are a run of (key_index, val_index) pairs,
-                //   terminated by a single 0 varint delimiter.
-                let tag_start = self.kv_pos;
-                // `tag_end` trails `kv_pos`: it advances only over complete
-                // (key, val) pairs, so it never includes the 0 delimiter.
-                // Deriving it by
-                // subtracting one byte from `kv_pos` instead - on the
-                // assumption that the run always ended at a delimiter - chopped
-                // the last byte of the final value varint whenever `keys_vals`
-                // ran out without a trailing delimiter.
-                let mut tag_end = self.kv_pos;
-                let mut cursor = Cursor::new(&self.kv_data[self.kv_pos..]);
-
-                // Scan forward, decoding varints until we hit a 0 key.
-                // `validate_dense_keys_vals` walked these same varints at block
-                // construction and refused a malformed one and a key with no
-                // value, so neither read can fail here; a failure is a broken
-                // invariant and panics (see `validated`) rather than ending
-                // the node's tags early.
-                while !cursor.is_empty() {
-                    let before = cursor.remaining();
-                    let key = validated(cursor.read_varint(), "DenseNodes keys_vals key");
-                    if key == 0 {
-                        // 0 delimiter found. Step kv_pos past the delimiter;
-                        // tag_end stays before it.
-                        self.kv_pos += before - cursor.remaining();
-                        break;
-                    }
-                    // Skip the corresponding value varint.
-                    validated(cursor.read_varint(), "DenseNodes keys_vals value");
-                    self.kv_pos += before - cursor.remaining();
-                    tag_end = self.kv_pos;
-                }
-
-                let tag_bytes = &self.kv_data[tag_start..tag_end];
+                let tag_bytes = self.tag_run();
 
                 Some(DenseNode {
                     block: self.block,
@@ -284,6 +332,15 @@ impl<'a> Iterator for DenseNodeIter<'a> {
                 None
             }
         }
+    }
+
+    /// Passes over the rows before the target without building them,
+    /// column by column.
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if self.advance_rows(n) < n {
+            return None;
+        }
+        self.next()
     }
 
     /// `info_iter` is left out: it is optional, has no hint of its own, and

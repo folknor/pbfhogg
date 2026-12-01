@@ -1355,7 +1355,7 @@ fn derive_ranges<'feed>(
             let mut writers =
                 ChangeWriters::new(creates, modifies, deletes, increment_version, timestamp);
             let mut first = true;
-            let result = range.compare(writers.equality(), false, |action| {
+            let result = range.compare(writers.equality(), false, false, |action, _| {
                 if std::mem::take(&mut first) {
                     out.send(RangeXml::FirstAction)?;
                 }

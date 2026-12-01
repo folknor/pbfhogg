@@ -963,18 +963,34 @@ fn diff_element_stream<W: Write>(
 /// Keep the caller's Write operations on the caller thread, in the same
 /// order and with the same arguments as the serial merge. Common rows
 /// without output only add to the counts. Verbose modifications refer
-/// back to offsets in the unit's accepted blocks.
+/// back to rows of the unit's accepted blocks, named where the worker met
+/// them, so the caller rebuilds only those rows; their claimed versions
+/// travel beside, since a rebuilt row carries no metadata.
 enum RangeTextAction {
     Equal(i64, Option<i32>),
     OldOnly(i64, Option<i32>),
     NewOnly(i64, Option<i32>),
     Modified(i64, Option<i32>, Option<i32>),
-    VerboseModified([usize; 2]),
+    /// An index into [`RangeText::verbose`]. Kept to one word: the
+    /// planner charges every text row this enum's size, and a second
+    /// variant as wide as `Modified` would cost it its niche layout.
+    VerboseModified(usize),
+}
+
+const _: () = assert!(size_of::<RangeTextAction>() <= 24);
+
+/// A verbose modification's two rows, old then new, with the versions the
+/// worker read from them.
+#[derive(Clone, Copy)]
+struct VerbosePair {
+    rows: [ranges::RangeRow; 2],
+    versions: [Option<i32>; 2],
 }
 
 struct RangeText {
     range: ranges::KeyRange,
     actions: Vec<RangeTextAction>,
+    verbose: Vec<VerbosePair>,
     counts: DiffStats,
     result: Result<()>,
 }
@@ -985,8 +1001,6 @@ impl<W: Write> crate::ordered_pool::StreamConsumer<(), RangeText> for DiffSink<'
     }
 
     fn finish_task(&mut self, _: usize, unit: RangeText) -> Result<()> {
-        let mut rows = [unit.range.elements(0), unit.range.elements(1)];
-        let mut next = [0; 2];
         let compact = |id, version| ChangeElement::Compact { id, version };
         for action in unit.actions {
             let action = match action {
@@ -1003,17 +1017,23 @@ impl<W: Write> crate::ordered_pool::StreamConsumer<(), RangeText> for DiffSink<'
                     old: compact(id, old),
                     new: compact(id, new),
                 },
-                RangeTextAction::VerboseModified(at) => {
-                    let [old, new] = rows.each_mut();
-                    let old = old.nth(at[0] - next[0]);
-                    let new = new.nth(at[1] - next[1]);
-                    next = at.map(|slot| slot + 1);
-                    let (Some(old), Some(new)) = (old, new) else {
-                        return Err(crate::Error::internal("diff action outside its range"));
-                    };
+                RangeTextAction::VerboseModified(index) => {
+                    let VerbosePair {
+                        rows: [old_row, new_row],
+                        versions: [old, new],
+                    } = *unit
+                        .verbose
+                        .get(index)
+                        .ok_or_else(|| crate::Error::internal("diff action outside its range"))?;
                     BlockMergeAction::ElementModified {
-                        old: ChangeElement::Full(old),
-                        new: ChangeElement::Full(new),
+                        old: ChangeElement::Content {
+                            element: unit.range.attach(0, old_row)?,
+                            version: old,
+                        },
+                        new: ChangeElement::Content {
+                            element: unit.range.attach(1, new_row)?,
+                            version: new,
+                        },
                     }
                 }
             };
@@ -1040,23 +1060,29 @@ fn diff_ranges<'feed, W: Write>(
         [old, new],
         kind,
         workers,
+        // At most one verbose pair per two accepted rows, so a pair per row
+        // leaves room for the vector's doubling.
         if text {
             2 * size_of::<RangeTextAction>()
+                + if options.verbose {
+                    size_of::<VerbosePair>()
+                } else {
+                    0
+                }
         } else {
             0
         },
         invocation,
         |range, _| {
             let mut actions = Vec::new();
+            let mut verbose = Vec::new();
             let mut state = DiffState::new(options);
-            let mut positions = [0; 2];
-            let result = range.compare(equality, details.common_version, |action| {
+            let on_action = |action: BlockMergeAction<'_>, rows: Option<[ranges::RangeRow; 2]>| {
                 if !text {
                     return state.record(None::<&mut std::io::Sink>, kind, action);
                 }
                 let action = match action {
                     BlockMergeAction::ElementEqual { id, version } => {
-                        positions = positions.map(|i| i + 1);
                         if options.suppress_common {
                             state.stats.common += 1;
                             return Ok(());
@@ -1064,18 +1090,21 @@ fn diff_ranges<'feed, W: Write>(
                         RangeTextAction::Equal(id, version)
                     }
                     BlockMergeAction::ElementOldOnly(o) => {
-                        positions[0] += 1;
                         RangeTextAction::OldOnly(o.id(), o.version())
                     }
                     BlockMergeAction::ElementNewOnly(n) => {
-                        positions[1] += 1;
                         RangeTextAction::NewOnly(n.id(), n.version())
                     }
                     BlockMergeAction::ElementModified { old, new } => {
-                        let at = positions;
-                        positions = positions.map(|i| i + 1);
                         if options.verbose {
-                            RangeTextAction::VerboseModified(at)
+                            let rows = rows.ok_or_else(|| {
+                                crate::Error::internal("diff modification without both rows")
+                            })?;
+                            verbose.push(VerbosePair {
+                                rows,
+                                versions: [old.version(), new.version()],
+                            });
+                            RangeTextAction::VerboseModified(verbose.len() - 1)
                         } else {
                             RangeTextAction::Modified(old.id(), old.version(), new.version())
                         }
@@ -1086,12 +1115,16 @@ fn diff_ranges<'feed, W: Write>(
                 };
                 actions.push(action);
                 Ok(())
-            });
+            };
+            // Only verbose text rebuilds rows, so only it names them.
+            let locate = text && options.verbose;
+            let result = range.compare(equality, details.common_version, locate, on_action);
             // Writes before an equality error still reach the output, and
             // a failure in that prefix takes precedence over the error.
             Ok(RangeText {
                 range,
                 actions,
+                verbose,
                 counts: state.stats,
                 result,
             })

@@ -19,6 +19,7 @@ use crate::osc::merge_join::{
     BlockMergeAction, ChangeElement, PlannedBlock, StreamingBlocks, compare_elements, element_id,
 };
 use crate::osm_id::osm_id_ordinal;
+use crate::read::block::DetachedRow;
 use crate::read::pipeline::pair::LocatedBlock;
 use crate::tunables::{
     DIFF_OUTPUT_CHUNK_DEPTH, DIFF_RANGE_CAP_BYTES, DIFF_RANGE_TARGET_BYTES,
@@ -39,8 +40,156 @@ pub(super) struct KeyRange {
     end: Option<u64>,
 }
 
+/// Where an element of a range lies: its side-local block and, for a plain
+/// record, the message the block iterator parsed. Captured with the row, so
+/// merge lookahead cannot move it.
+#[derive(Clone, Copy)]
+struct Origin<'a> {
+    block: usize,
+    record: &'a [u8],
+}
+
+/// A range row held apart from the unit's borrow, rebuilt by
+/// [`KeyRange::attach`] on the same side.
+#[derive(Clone, Copy)]
+pub(super) struct RangeRow {
+    block: usize,
+    row: DetachedRow,
+}
+
+/// One side of a range in element order: each block's rows from the range
+/// start (a shared first block can hold rows below it) to its end.
+struct RangeWalk<'a> {
+    range: &'a KeyRange,
+    side: usize,
+    /// The block `rows` walks, and the next one to open.
+    block: usize,
+    rows: Option<crate::read::block::BlockElementsIter<'a>>,
+    end: Option<u64>,
+}
+
+impl<'a> RangeWalk<'a> {
+    fn new(range: &'a KeyRange, side: usize) -> Self {
+        Self {
+            range,
+            side,
+            block: 0,
+            rows: None,
+            end: None,
+        }
+    }
+
+    /// The next row, with the plain record it was parsed from (empty for
+    /// a dense node).
+    #[inline]
+    fn next(&mut self) -> Option<(Element<'a>, &'a [u8])> {
+        loop {
+            if let Some(rows) = self.rows.as_mut() {
+                match rows.next_with_record() {
+                    Some(row) if self.end.is_none_or(|end| key(&row.0) < end) => {
+                        return Some(row);
+                    }
+                    _ => {
+                        self.rows = None;
+                        self.block += 1;
+                    }
+                }
+            }
+            let b = self.range.blocks[self.side].get(self.block)?;
+            let (first, last) = bounds(b);
+            self.end = self.range.end.filter(|&end| last >= end);
+            let mut rows = b.block.elements();
+            if let Some(start) = self.range.start.filter(|&start| first < start) {
+                // Rows below the start belong to the previous unit.
+                loop {
+                    match rows.next_with_record() {
+                        Some((element, _)) if key(&element) < start => {}
+                        Some(row) => {
+                            self.rows = Some(rows);
+                            if self.end.is_none_or(|end| key(&row.0) < end) {
+                                return Some(row);
+                            }
+                            self.rows = None;
+                            self.block += 1;
+                            break;
+                        }
+                        None => {
+                            self.block += 1;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                self.rows = Some(rows);
+            }
+        }
+    }
+
+    /// The next row with its [`Origin`].
+    #[inline]
+    fn next_located(&mut self) -> Option<(Element<'a>, Origin<'a>)> {
+        let (element, record) = self.next()?;
+        let block = self.block;
+        Some((element, Origin { block, record }))
+    }
+}
+
 impl KeyRange {
-    pub(super) fn elements(&self, side: usize) -> impl Iterator<Item = Element<'_>> + '_ {
+    /// Name a row this range's comparison emitted, from its element and
+    /// origin on `side`, so the ordered consumer can rebuild it without
+    /// walking the rows before it.
+    fn detach(&self, side: usize, element: &Element<'_>, at: Origin<'_>) -> RangeRow {
+        RangeRow {
+            block: at.block,
+            row: self.blocks[side][at.block].block.detach(element, at.record),
+        }
+    }
+
+    /// The content, without metadata, of a row [`detach`](Self::detach)
+    /// named on `side`.
+    pub(super) fn attach(&self, side: usize, row: RangeRow) -> Result<Element<'_>> {
+        self.blocks[side]
+            .get(row.block)
+            .ok_or_else(|| crate::Error::internal("diff row outside its range"))?
+            .block
+            .attach(row.row)
+    }
+
+    /// Merge the two sides, handing `record` each action. With `locate`, a
+    /// modification also gets its two rows named for
+    /// [`attach`](Self::attach), from the origins its heads carry;
+    /// otherwise every action gets `None` and the plain element walk
+    /// carries nothing per row.
+    pub(super) fn compare(
+        &self,
+        equality: Equality,
+        common_version: bool,
+        locate: bool,
+        mut record: impl FnMut(BlockMergeAction<'_>, Option<[RangeRow; 2]>) -> Result<()>,
+    ) -> Result<()> {
+        if !locate {
+            let [old, new] = [0, 1].map(|side| self.elements(side).map(|e| (e, ())));
+            return merge(old, new, equality, common_version, |action, _| {
+                record(action, None)
+            });
+        }
+        let mut walks = [RangeWalk::new(self, 0), RangeWalk::new(self, 1)];
+        let [old, new] = walks
+            .each_mut()
+            .map(|walk| std::iter::from_fn(|| walk.next_located()));
+        merge(old, new, equality, common_version, |action, at| {
+            let rows = match (&action, at) {
+                (BlockMergeAction::ElementModified { old, new }, [Some(o), Some(n)]) => Some([
+                    self.detach(0, old.content()?, o),
+                    self.detach(1, new.content()?, n),
+                ]),
+                _ => None,
+            };
+            record(action, rows)
+        })
+    }
+
+    fn elements(&self, side: usize) -> impl Iterator<Item = Element<'_>> + '_ {
         self.blocks[side].iter().flat_map(move |b| {
             let (first, last) = bounds(b);
             let start = self.start.filter(|&start| first < start);
@@ -51,40 +200,47 @@ impl KeyRange {
                 .take_while(move |el| end.is_none_or(|end| key(el) < end))
         })
     }
+}
 
-    pub(super) fn compare(
-        &self,
-        equality: Equality,
-        common_version: bool,
-        mut record: impl FnMut(BlockMergeAction<'_>) -> Result<()>,
-    ) -> Result<()> {
-        let mut old = self.elements(0);
-        let mut new = self.elements(1);
-        let mut old_head = old.next();
-        let mut new_head = new.next();
-        loop {
-            let action = match (old_head.take(), new_head.take()) {
-                (None, None) => return Ok(()),
-                (Some(o), n) if n.as_ref().is_none_or(|n| key(&o) < key(n)) => {
-                    old_head = old.next();
-                    new_head = n;
-                    BlockMergeAction::ElementOldOnly(ChangeElement::Full(o))
-                }
-                (o, Some(n)) if o.as_ref().is_none_or(|o| key(o) > key(&n)) => {
-                    old_head = o;
-                    new_head = new.next();
-                    BlockMergeAction::ElementNewOnly(ChangeElement::Full(n))
-                }
-                (Some(o), Some(n)) => {
-                    let action = compare_elements(o, n, equality, common_version)?;
-                    old_head = old.next();
-                    new_head = new.next();
-                    action
-                }
-                _ => return Err(crate::Error::internal("key range lost its merge head")),
-            };
-            record(action)?;
-        }
+/// The merge of two element walks whose rows each carry `A` (an origin, or
+/// nothing), handed with each action for the rows it carries, old then new.
+fn merge<'a, A: Copy>(
+    mut old: impl Iterator<Item = (Element<'a>, A)>,
+    mut new: impl Iterator<Item = (Element<'a>, A)>,
+    equality: Equality,
+    common_version: bool,
+    mut record: impl FnMut(BlockMergeAction<'a>, [Option<A>; 2]) -> Result<()>,
+) -> Result<()> {
+    let mut old_head = old.next();
+    let mut new_head = new.next();
+    loop {
+        let (action, at) = match (old_head.take(), new_head.take()) {
+            (None, None) => return Ok(()),
+            (Some((o, at)), n) if n.as_ref().is_none_or(|(n, _)| key(&o) < key(n)) => {
+                old_head = old.next();
+                new_head = n;
+                (
+                    BlockMergeAction::ElementOldOnly(ChangeElement::Full(o)),
+                    [Some(at), None],
+                )
+            }
+            (o, Some((n, at))) if o.as_ref().is_none_or(|(o, _)| key(o) > key(&n)) => {
+                old_head = o;
+                new_head = new.next();
+                (
+                    BlockMergeAction::ElementNewOnly(ChangeElement::Full(n)),
+                    [None, Some(at)],
+                )
+            }
+            (Some((o, old_at)), Some((n, new_at))) => {
+                let action = compare_elements(o, n, equality, common_version)?;
+                old_head = old.next();
+                new_head = new.next();
+                (action, [Some(old_at), Some(new_at)])
+            }
+            _ => return Err(crate::Error::internal("key range lost its merge head")),
+        };
+        record(action, at)?;
     }
 }
 

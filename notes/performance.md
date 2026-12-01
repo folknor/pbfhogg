@@ -810,33 +810,6 @@ Germany before changing anything. Candidate fixes are a kind-aware cursor
 that resumes at the split, or one walk per source that feeds every kind's
 slices.
 
-## PERF-091 - Two more forward cursors rebuild skipped dense rows
-
-Reported by: spar accounting of the indexed OSC row-built output, from a
-scout lateral (2026-11-30); re-read by the filer at `1d28186c`.
-
-`fec263ac` removed the indexed OSC output's second walk: a created or
-modified element is now built from the emitted comparison row, with dense
-metadata folded column by column (`DenseInfoFold`). Two other sites still
-reach a position with `BlockElementsIter::nth`, which builds every skipped
-row in full, all present DenseInfo columns included:
-
-- The time-filter snapshot encoder (`Records::encoder` in
-  `time_filter/project.rs`), the semantic path for winners the packed-run
-  path does not take. Its comment says the encoder needs cumulative
-  coordinates, metadata and tag offsets, so it advances across preceding
-  slots.
-- Unindexed diff verbose ranges (`RangeText` in `diff/mod.rs`): each
-  verbose modification calls `nth` on a second `KeyRange::elements` walk,
-  after `KeyRange::compare` already built every element of the range once.
-
-Both are unmeasured. The indexed OSC skip measured 9.99 worker-seconds over
-344 million rows on Germany against 0.29 s for returned rows
-([record](../reference/performance/diff.md)), so attribute skip cost apart
-from returned rows on a workload that reaches each site before building
-anything. The fold, or keeping the elements the first walk built, are the
-candidate shapes; refusal order and metadata presence must hold.
-
 ## PERF-092 - check --locations completes its header walk before the prepass
 
 Reported by: spar accounting of the location-check codec study, from a

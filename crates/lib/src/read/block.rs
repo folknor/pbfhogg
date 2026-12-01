@@ -726,6 +726,58 @@ impl PrimitiveBlock {
         RowElements::new(&self.data.wire, true)
     }
 
+    /// Name a row of this block that [`elements`](Self::elements) yielded,
+    /// so its content can be rebuilt later by [`attach`](Self::attach)
+    /// without walking the rows before it. `record` is the plain message
+    /// the iterator parsed ([`BlockElementsIter::next_with_record`]), unused for a
+    /// dense node, whose sums and tag run the element already holds.
+    pub(crate) fn detach(&self, element: &Element<'_>, record: &[u8]) -> DetachedRow {
+        use super::project_ids::Span;
+        match element {
+            Element::DenseNode(node) => {
+                let (sums, tags) = node.located_parts();
+                DetachedRow::Dense {
+                    sums,
+                    tags: Span::of(tags),
+                }
+            }
+            Element::Node(_) => DetachedRow::Node(Span::of(record)),
+            Element::Way(_) => DetachedRow::Way(Span::of(record)),
+            Element::Relation(_) => DetachedRow::Relation(Span::of(record)),
+        }
+    }
+
+    /// The content of a row [`detach`](Self::detach) named on this same
+    /// block, as [`elements`](Self::elements) yields it but without
+    /// metadata: a dense node carries no `DenseInfo` and a plain record
+    /// loses its `Info`. A caller needing the version carries it beside.
+    pub(crate) fn attach(&self, row: DetachedRow) -> Result<Element<'_>> {
+        let block = &self.data.wire;
+        let payload = self.payload();
+        let reparsed = || crate::error::Error::internal("detached row no longer parses");
+        Ok(match row {
+            DetachedRow::Dense { sums, tags } => Element::DenseNode(
+                super::dense::DenseNode::located(block, sums, tags.in_blob(payload)?, None),
+            ),
+            DetachedRow::Node(span) => {
+                let mut node = WireNode::parse(span.in_blob(payload)?).map_err(|_| reparsed())?;
+                node.info_data = None;
+                Element::Node(Node::new(block, node))
+            }
+            DetachedRow::Way(span) => {
+                let mut way = WireWay::parse(span.in_blob(payload)?).map_err(|_| reparsed())?;
+                way.info_data = None;
+                Element::Way(Way::new(block, way))
+            }
+            DetachedRow::Relation(span) => {
+                let mut relation =
+                    WireRelation::parse(span.in_blob(payload)?).map_err(|_| reparsed())?;
+                relation.info_data = None;
+                Element::Relation(Relation::new(block, relation))
+            }
+        })
+    }
+
     /// Original protobuf bytes before the appended reader tables.
     pub(crate) fn payload(&self) -> &[u8] {
         &self.data.bytes[..self.data.wire.proto_len as usize]
@@ -2322,6 +2374,20 @@ impl<'a> RowElements<'a> {
     }
 }
 
+/// A row of an accepted block named by where its bytes lie, held apart from
+/// the block's borrow by [`PrimitiveBlock::detach`] and rebuilt by
+/// [`PrimitiveBlock::attach`] on the same block.
+#[derive(Clone, Copy)]
+pub(crate) enum DetachedRow {
+    Dense {
+        sums: (i64, i64, i64),
+        tags: super::project_ids::Span,
+    },
+    Node(super::project_ids::Span),
+    Way(super::project_ids::Span),
+    Relation(super::project_ids::Span),
+}
+
 /// Check DenseInfo before reading a version, including column lengths
 /// against the IDs so a short column cannot look like an absent version.
 pub(crate) fn diff_dense_info(data: &[u8]) -> Result<Option<WireDenseInfo<'_>>> {
@@ -3377,6 +3443,117 @@ impl<'a> PrimitiveGroup<'a> {
             iter: self.group.relations(),
         }
     }
+
+    /// This group's elements in [`BlockElementsIter`] order, with metadata,
+    /// for a caller that reaches rows by position.
+    pub(crate) fn elements(&self) -> GroupElements<'a> {
+        GroupElements {
+            block: self.block,
+            stage: GroupStage::Dense,
+            dense: self.dense_nodes(),
+            nodes: self.group.nodes(),
+            ways: self.group.ways(),
+            relations: self.group.relations(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GroupStage {
+    Dense,
+    Node,
+    Way,
+    Relation,
+    Done,
+}
+
+/// One group's elements, dense nodes then plain nodes, ways and
+/// relations. [`nth`](Iterator::nth) passes over the rows before its target
+/// without building them: dense rows column by column
+/// ([`DenseNodeIter::advance_rows`]) and plain records by their framing
+/// alone, which block construction already parsed.
+pub(crate) struct GroupElements<'a> {
+    block: &'a WireBlock<'static>,
+    stage: GroupStage,
+    dense: DenseNodeIter<'a>,
+    nodes: WireMessageIter<'a>,
+    ways: WireMessageIter<'a>,
+    relations: WireMessageIter<'a>,
+}
+
+impl<'a> Iterator for GroupElements<'a> {
+    type Item = Element<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.nth(0)
+    }
+
+    /// # Panics
+    ///
+    /// Only on a broken internal invariant; see [`PrimitiveGroup::dense_nodes`].
+    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
+        // Each stage passes over up to `n` rows; a stage that holds more
+        // yields its next row, one that runs out hands the rest on.
+        loop {
+            let (skipped, element) = match self.stage {
+                GroupStage::Dense => {
+                    let skipped = self.dense.advance_rows(n);
+                    let next = (skipped == n).then(|| self.dense.next()).flatten();
+                    (skipped, next.map(Element::DenseNode))
+                }
+                GroupStage::Node => {
+                    let skipped = self.nodes.by_ref().take(n).count();
+                    let next = (skipped == n).then(|| self.nodes.next()).flatten();
+                    let block = self.block;
+                    (
+                        skipped,
+                        next.map(|data| {
+                            Element::Node(Node::new(
+                                block,
+                                validated(WireNode::parse(data), "Node"),
+                            ))
+                        }),
+                    )
+                }
+                GroupStage::Way => {
+                    let skipped = self.ways.by_ref().take(n).count();
+                    let next = (skipped == n).then(|| self.ways.next()).flatten();
+                    let block = self.block;
+                    (
+                        skipped,
+                        next.map(|data| {
+                            Element::Way(Way::new(block, validated(WireWay::parse(data), "Way")))
+                        }),
+                    )
+                }
+                GroupStage::Relation => {
+                    let skipped = self.relations.by_ref().take(n).count();
+                    let next = (skipped == n).then(|| self.relations.next()).flatten();
+                    let block = self.block;
+                    (
+                        skipped,
+                        next.map(|data| {
+                            Element::Relation(Relation::new(
+                                block,
+                                validated(WireRelation::parse(data), "Relation"),
+                            ))
+                        }),
+                    )
+                }
+                GroupStage::Done => return None,
+            };
+            if element.is_some() {
+                return element;
+            }
+            n -= skipped.min(n);
+            self.stage = match self.stage {
+                GroupStage::Dense => GroupStage::Node,
+                GroupStage::Node => GroupStage::Way,
+                GroupStage::Way => GroupStage::Relation,
+                GroupStage::Relation | GroupStage::Done => GroupStage::Done,
+            };
+        }
+    }
 }
 
 /// An iterator over the elements in a [`PrimitiveGroup`].
@@ -3392,6 +3569,9 @@ pub struct BlockElementsIter<'a> {
     /// Whether dense nodes decode their `DenseInfo`; plain records always
     /// keep their `Info` bytes, which are parsed only on demand.
     dense_metadata: bool,
+    /// The message of the plain record last stepped to, for
+    /// [`next_with_record`](Self::next_with_record).
+    record: &'a [u8],
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -3423,7 +3603,20 @@ impl<'a> BlockElementsIter<'a> {
             ways: WireMessageIter::empty(),
             relations: WireMessageIter::empty(),
             dense_metadata,
+            record: &[],
         }
+    }
+
+    /// The next element with, for a plain record, the message it was
+    /// parsed from, for [`PrimitiveBlock::detach`]; empty for a dense node.
+    #[inline]
+    pub(crate) fn next_with_record(&mut self) -> Option<(Element<'a>, &'a [u8])> {
+        let element = self.next()?;
+        let record = match element {
+            Element::DenseNode(_) => &[][..],
+            _ => self.record,
+        };
+        Some((element, record))
     }
 
     /// Performs an internal iteration step. Returns [`None`] until there is a value for the iterator to
@@ -3459,6 +3652,7 @@ impl<'a> BlockElementsIter<'a> {
             },
             ElementsIterState::Node => match self.nodes.next() {
                 Some(data) => {
+                    self.record = data;
                     let wire_node = validated(WireNode::parse(data), "Node");
                     Some(Some(Element::Node(Node::new(self.block, wire_node))))
                 }
@@ -3469,6 +3663,7 @@ impl<'a> BlockElementsIter<'a> {
             },
             ElementsIterState::Way => match self.ways.next() {
                 Some(data) => {
+                    self.record = data;
                     let wire_way = validated(WireWay::parse(data), "Way");
                     Some(Some(Element::Way(Way::new(self.block, wire_way))))
                 }
@@ -3479,6 +3674,7 @@ impl<'a> BlockElementsIter<'a> {
             },
             ElementsIterState::Relation => match self.relations.next() {
                 Some(data) => {
+                    self.record = data;
                     let wire_rel = validated(WireRelation::parse(data), "Relation");
                     Some(Some(Element::Relation(Relation::new(self.block, wire_rel))))
                 }
@@ -5466,6 +5662,112 @@ mod strict_validation_tests {
                 seen += 1;
             }
             assert_eq!(seen, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod positional_row_tests {
+    use super::PrimitiveBlock;
+    use crate::read::elements::Element;
+    use crate::read::wire_fixtures::projection_fixtures;
+
+    /// Every stride through every group of every fixture, plain and dense
+    /// nodes sharing a group and partial metadata columns among them,
+    /// lands on the row the group's own iterators yield there, metadata
+    /// included, and a skip past the end leaves the cursor exhausted.
+    #[test]
+    fn group_nth_lands_where_the_element_walk_does() {
+        for (name, bytes) in projection_fixtures() {
+            let block = PrimitiveBlock::from_vec(bytes).unwrap();
+            for group in block.groups() {
+                let walk: Vec<String> = group
+                    .dense_nodes()
+                    .map(Element::DenseNode)
+                    .chain(group.nodes().map(Element::Node))
+                    .chain(group.ways().map(Element::Way))
+                    .chain(group.relations().map(Element::Relation))
+                    .map(|e| format!("{e:?}"))
+                    .collect();
+                for stride in 1..=walk.len() + 1 {
+                    let mut cursor = group.elements();
+                    let landed: Vec<String> =
+                        std::iter::from_fn(|| cursor.nth(stride - 1).map(|e| format!("{e:?}")))
+                            .collect();
+                    let expected: Vec<String> = walk
+                        .iter()
+                        .skip(stride - 1)
+                        .step_by(stride)
+                        .cloned()
+                        .collect();
+                    assert_eq!(landed, expected, "{name}: stride {stride}");
+                    assert!(cursor.next().is_none(), "{name}: stride {stride}");
+                }
+                let mut cursor = group.elements();
+                assert!(cursor.nth(usize::MAX).is_none(), "{name}");
+                assert!(cursor.next().is_none(), "{name}");
+                let mut dense = group.dense_nodes();
+                assert!(dense.nth(usize::MAX).is_none(), "{name}");
+                assert!(dense.next().is_none(), "{name}");
+            }
+        }
+    }
+
+    /// The payload a detached row rebuilds to: what verbose diff details
+    /// read, without metadata.
+    fn payload(element: &Element<'_>) -> String {
+        match element {
+            Element::DenseNode(n) => format!(
+                "d {} {} {} {:?}",
+                n.id(),
+                n.nano_lat_exact(),
+                n.nano_lon_exact(),
+                n.raw_tags().collect::<Vec<_>>()
+            ),
+            Element::Node(n) => format!(
+                "n {} {} {} {:?}",
+                n.id(),
+                n.nano_lat_exact(),
+                n.nano_lon_exact(),
+                n.raw_tags().collect::<Vec<_>>()
+            ),
+            Element::Way(w) => format!(
+                "w {} {:?} {:?} {:?}",
+                w.id(),
+                w.refs().collect::<Vec<_>>(),
+                w.raw_tags().collect::<Vec<_>>(),
+                w.shared_node_pins()
+            ),
+            Element::Relation(r) => format!(
+                "r {} {:?} {:?}",
+                r.id(),
+                r.members().map(|m| format!("{m:?}")).collect::<Vec<_>>(),
+                r.raw_tags().collect::<Vec<_>>()
+            ),
+        }
+    }
+
+    #[test]
+    fn a_detached_row_rebuilds_its_payload_without_metadata() {
+        for (name, bytes) in projection_fixtures() {
+            let block = PrimitiveBlock::from_vec(bytes).unwrap();
+            let mut rows = block.elements();
+            let mut detached = Vec::new();
+            while let Some((element, record)) = rows.next_with_record() {
+                detached.push((payload(&element), block.detach(&element, record)));
+            }
+            for (expected, row) in detached {
+                let element = block.attach(row).unwrap();
+                assert_eq!(payload(&element), expected, "{name}");
+                let metadata = match &element {
+                    Element::DenseNode(n) => n.info().is_some(),
+                    Element::Node(n) => n.info().version().is_some(),
+                    Element::Way(w) => w.info().version().is_some(),
+                    Element::Relation(r) => r.info().version().is_some(),
+                };
+                assert!(!metadata, "{name}: {expected}");
+            }
         }
     }
 }

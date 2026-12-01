@@ -1,5 +1,28 @@
 # time-filter
 
+## Winner positions reached without building skipped rows (bygg, 2026-12-01, against `b8f628a6`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD time-snapshot --dataset germany
+brokkr bench --iterations 1 time-snapshot --dataset germany
+```
+
+The encoder that the semantic snapshot path and the history path share
+used to reach each winner with `nth` on a chain of the group's
+iterators, building every row before it. It now folds the dense rows
+between winners column by column and passes plain records by their
+framing. On the snapshot path every way and relation block takes that
+encoder:
+
+| Pair | `b8f628a6` | Variant |
+|---|---:|---:|
+| 1 | `74a7abf6` 4,583 ms | `1a5bdbcf` 4,694 ms |
+| 2 | `9353f753` 4,569 ms | `838a7421` 4,548 ms |
+
+Neutral within the cells' spread. The history path, where every winner
+reaches this encoder, was not measured: its bench is the planet
+`history2` snapshot.
+
 ## Streaming snapshot schedule (bygg, 2026-11-29, against `5592cd50`)
 
 ```sh

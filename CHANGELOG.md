@@ -673,6 +673,13 @@
 
 ### Changed
 
+- **`diff -v` on unindexed input no longer rereads each range to print
+  modifications.** The parallel comparison now records where each modified
+  element lies, and the writer rebuilds only those elements, instead of
+  walking every row of the range again on one thread. Output is unchanged.
+  On bygg against `b8f628a6`, an unindexed Germany `diff -v -c` took 11.2 s
+  instead of 29.3 s; without `-v` it is about 2.5% slower.
+
 - **`renumber` collects relation IDs while it rewrites ways.** The serial
   relation ID scan used to run between the way and relation rewrites. It
   now runs on its own thread beside the way rewrite. On bygg against

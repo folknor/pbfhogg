@@ -543,42 +543,6 @@ Rows enter only after their blob is accepted, and a failed scan discards
 them. Measure first how often rows recur within a bounded per-worker window.
 A low hit rate adds a lookup to every update.
 
-## PERF-046 - Location checking still rereads ways across coordinate partitions
-
-Reported by: check.
-
-The compressed coordinate store is implemented. On bygg, planet
-`altw-keep-untagged` went from 6 partitions at HEAD `c0ec89ca` to 4 in the
-working tree on `c0ec89ca`, with about 16.1 GB of encoded store per
-partition and about 15 % lower wall time.
-See the [check performance record](../reference/performance/check.md).
-
-Every partition still decompresses every way blob and scans every ref.
-Later partitions skip coordinate decoding for ways they do not own.
-
-The partition budget is not fixed: `store_budget` gives one partition's
-store a share (`CHECK_LOCATIONS_STORE_BUDGET_PCT`) of the memory available
-before the run, less a headroom and the key set. The figures below are what
-bygg had free in one run (another got 16.31 GB); on a smaller host planet
-needs more partitions, and every byte saved still removes way passes.
-At the recorded 16.09 GB planet budget, dropping from four partitions to
-three requires about 20.5% fewer encoded bytes. Getting to one needs about
-73.5% fewer, or 12.32 bits per key. Block descriptors and mismatch bits
-together account for about 10.8% of storage, so a candidate must shrink
-the coordinate payload. Germany at `2b52b8dd` on bygg already fits in
-one partition. Preserve duplicate precedence, exact first-coordinate or
-disagreement state for absent IDs under `--agreement`, violation order
-and accurate partition and blob-decode counts. See the [partition size
-and node-backed replay](../reference/performance/check.md#partition-size-and-node-backed-replay-bygg-2026-11-28-2b52b8dd).
-
-Kind: scaling payoff (check).
-
-Maintainer recommendation (2026-11-30): fund a size-only codec study.
-Encode the stored payload with candidate schemes offline and measure bytes;
-run planet only once a candidate crosses the threshold for dropping a
-partition under the same available memory. Keep duplicate, disagreement,
-missing-ID and diagnostic order semantics.
-
 ## PERF-053 - Geocode admin boundary lookup still scans whole rings
 
 Reported by: geocode.

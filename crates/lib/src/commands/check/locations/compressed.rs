@@ -5,6 +5,17 @@
 //! represented by a mask and take no space in either coordinate payload.
 //! In agreement mode only, absent ranks also have a dense array of exact
 //! atomic slots for the first inline coordinate or the disagreement sentinel.
+//!
+//! The layout keeps a lookup to one field extraction. Denser exact layouts
+//! were priced offline with `crates/lib/examples/location_codec_study.rs`. On planet,
+//! only layouts that sum differences from the previous rank shrink the
+//! store enough to drop a way pass, and only by a margin under 1% of the
+//! budget. The best timed variant, with a checkpoint that caps the walk at
+//! about a third of a 128-rank block, cost about eight times this layout's
+//! lookup on Germany's way references. That is more than the way pass it
+//! would save. An anchored layout that bounds the walk at 31 differences
+//! has almost no budget margin. The figures and the conditions for
+//! reopening are in `reference/performance/check.md`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 

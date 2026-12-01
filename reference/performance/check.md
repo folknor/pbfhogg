@@ -1,5 +1,80 @@
 # Check
 
+## check --locations coordinate codecs priced offline (bygg, 2026-12-01, `5743da12`)
+
+The question was whether a denser exact payload for the `check --locations`
+store could drop a planet way pass. The instrument is
+`crates/lib/examples/location_codec_study.rs`. It reads the node records
+of a sorted file in ID order, which is the store's rank order, and prices
+each candidate layout over the store's 32,768-rank chunks. Its `--lookup`
+mode encodes a country in the shipped layout and in the candidate layouts,
+checks that every rank decodes exactly, and replays the file's way
+references in file order, one rayon task per way blob, as the way workers do.
+
+```sh
+brokkr run location_codec_study -- data/planet-20260223-reindexed.osm.pbf
+brokkr run location_codec_study -- --lookup data/germany-20260224-seq4704-with-indexdata.osm.pbf
+```
+
+The shipped layout's priced total reproduces the recorded
+`checkloc_partition_store_bytes` sums exactly: Germany 2,358,253,744 bytes
+(`0487cc07`) and planet 60,702,942,664 (`bd1dae0c`), 46.481 bits per key over
+10,447,738,627 keys. That validates the model on input with no absent ranks.
+Totals below include the stated descriptor and the shipped store's exact
+mismatch-word and directory charge (1.051 bits per key). At the 16.09 GB
+partition budget of `bd1dae0c`, three partitions hold at most 36.96 bits
+per key.
+
+Planet totals in bits per key. B is the block size in ranks. Every scheme
+uses per-axis widths. "pfor" patches values above a chosen width as
+exceptions. "bitmap" marks exception positions with a bitmap where that is
+smaller than a position list:
+
+| Layout | B=32 | 64 | 128 | 256 | Lookup decodes |
+|---|---:|---:|---:|---:|---|
+| offsets from block minima (shipped at 32) | 46.48 | 48.27 | 51.29 | 54.45 | one field |
+| min offsets, pfor | 45.17 | 46.34 | 49.24 | 52.55 | one field plus patch |
+| previous-rank zigzag deltas | 46.44 | 49.05 | 52.28 | 55.64 | up to B-1 |
+| previous-rank deltas, Rice | 41.98 | 42.16 | 43.12 | 44.44 | up to B-1 |
+| previous-rank deltas, pfor | 38.56 | 37.04 | 36.73 | 36.99 | up to B-1 |
+| previous-rank deltas, pfor, bitmap | 38.16 | 36.57 | **36.21** | 36.41 | up to B-1 |
+| the same plus an absolute pair at rank 2B/3 | 40.16 | 37.57 | **36.71** | 36.66 | up to about B/3 |
+| deltas, absolute anchor every 32 ranks | 39.43 | 37.46 | 36.95 | 37.11 | up to 31 |
+| binary-parent deltas (rank i from i & (i-1)), best variant | 39.91 | 38.34 | 38.00 | 38.27 | up to log2 B |
+
+Germany: shipped 43.95, previous-rank pfor at 128 34.64. Denmark: shipped
+41.82, best 36.01. Only layouts that sum differences sequentially within a
+block cross the planet threshold. The checkpoint layout leaves 0.67% of
+the three-partition capacity. That is about 324 MB of store, or about
+180 MB less memory available before the run at the 60% budget share.
+The anchored layout leaves 0.04%.
+
+Germany lookup cost, 429.2 M keys and 583.9 M references, three alternating
+rounds. The figure is wall time times the 32-thread pool size per reference,
+a throughput figure. Every layout gave the same checksum.
+
+| Layout | ns per reference |
+|---|---:|
+| unencoded array | 8.4-8.8 |
+| shipped, minima at 32 | 16.2-16.5 |
+| previous-rank pfor bitmap 128, scalar decoder | 267.5-268.5 |
+| the same with the rank-85 checkpoint | 133.8-134.3 |
+
+On planet, a removed way pass is worth about 20 s, which at 12.4e9
+references and about 30 busy cores allows about 47 ns more per reference.
+The checkpoint layout adds about 118 ns, about 46 s on planet. Its decoder
+would have to run about 2.1 times faster to break even, and only while
+bygg's available memory stays within about 180 MB of the recorded run and
+the planet key set grows by less than 0.67%. On a host with k partitions,
+the 21% saving removes about 0.21 k passes while the lookup cost is paid
+once, so at this decoder speed the change pays only from about 11
+partitions.
+
+Declined: the store keeps its per-block-minimum layout. Reopen only with an
+exact, fully priced layout that clears a representative budget by a margin
+that survives planet growth, and a trace-driven lookup probe showing its
+incremental cost below the replay it removes.
+
 ## Whole-extent read-ahead on the leased direct source (bygg, 2026-11-30, against `826fc69b`)
 
 Question: what limits direct `check --index`, and which read-ahead shape

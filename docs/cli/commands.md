@@ -1332,8 +1332,14 @@ the file, which limits how much whole-blob skipping could save. See the
 [partition measurements](https://github.com/folknor/pbfhogg/blob/main/reference/performance/check.md)
 for the measured mask trial and estimated spill traffic.
 
-**Memory.** The store costs 8 bytes per slot and two bits for the record and
-mismatch flags. Its budget is 60 % of the memory the host reported available
+**Memory.** The store packs the coordinates of each block of 32 slots as
+offsets from the block's per-axis minima, at the widths the block needs.
+It adds a 16-byte block header and one mismatch bit per slot. A block
+holding a conflicting or unusable node keeps exact 8-byte words. Absent
+slots take no coordinate space, but under `--agreement` each one takes an
+8-byte slot. Partitions are cut by encoded bytes, so how many a file needs
+depends on how closely neighbouring IDs' coordinates pack. Node records are
+replayed into the store in bounded windows of slots. The budget is 60 % of the memory the host reported available
 before the run read any blob, less 2 GiB of headroom and an upper bound on
 the key set and its rank index (`IdSet::ranked_bytes_upper_bound`: 4 MiB
 and its block prefixes per allocated chunk, plus the chunk directory and its
@@ -1346,15 +1352,16 @@ once the file has streamed through; for the same reason `check` runs
 unchanged). More than 16 planned partitions draw a
 warning naming the count and the budget. The budget bounds the store only:
 the key set (about 1.7 GB over a planet's node ID range) follows the number
-of distinct IDs; each worker holds its decompressed blob, a copy for
-validation and a fixed ID batch; and retained violation details: with a
+of distinct IDs; each worker holds its decompressed blob, validated where
+it lies, and a fixed ID batch; and retained violation details: with a
 non-zero `--max-errors`, at most that many per finished blob and in the
 report, and up to twice that (at least 64) in a list still collecting
 before it trims back; unbounded with `--max-errors 0`. No scratch disk is used. A planet that keeps every node has
-about 10 billion slots, about 85 GB of store: on a host with 28 GB free that
-is several partitions, so the way blobs are read several times and, the
-planet being sorted, each node blob about twice (in an unsorted file a node
-blob whose IDs are spread out can meet every partition). A default `add-locations-to-ways` planet keeps a few
+about 10 billion slots, tens of GB of store even packed: on a host with
+28 GB free that is several partitions, so the way blobs are read several
+times. In a sorted planet each node blob is replayed once, or twice where
+it straddles a replay window's boundary. In an unsorted file, a node blob
+whose IDs are spread out can meet every window. A default `add-locations-to-ways` planet keeps a few
 percent of its nodes and fits one partition; with `--agreement` it needs as
 many as a complete one. The `partitions` and `blob_decodes` fields of the
 JSON report are these cost figures; they follow the host, not the file.

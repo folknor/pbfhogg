@@ -250,7 +250,9 @@ should stay that way:
 - `getparents` walker arm - `HeaderWalker` (pread-only). The FullScan
   arm IS a fused pipelined caller (see Callers above); ADR-0006 picks
   the arm by blob count.
-- `time-filter` snapshot path - `parallel_classify_phase_ordered`
+- `time-filter` snapshot path - `stream_project_phase_ordered` (the header
+  walk feeds pread workers, and the ordered pool delivers their projected
+  results in file order)
 
 ## Adding a new pipelined caller
 

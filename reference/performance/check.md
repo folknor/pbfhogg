@@ -257,15 +257,16 @@ Both single pairs show modest reductions in the same direction as the
 Tier 1 passed, `pbfhogg-verify all` passed 25 of 25 checks on denmark,
 and `check-refs` passed on germany.
 
-## check --locations packs coordinates (bygg, working tree on `c0ec89ca`)
+## check --locations packs coordinates (bygg, 2026-11-27, working tree on `c0ec89ca`)
 
 The store packs latitude and longitude deltas from per-axis minima in
 32-slot blocks. It uses exact escape words for special states and blocks
 without packing savings. Partitions are sized by encoded bytes.
 
 On bygg, A is HEAD `c0ec89ca` and B is the working tree on `c0ec89ca`
-for the variant under test. Cells are interleaved, each with `--iterations 1`,
-with one fstrim at the head of the planet suite.
+with the packed store. The packed store landed in `31d469b5`, whose parent
+is the intervening cat-only commit `53886266`. Cells are interleaved, each
+with `--iterations 1`, with one fstrim at the head of the planet suite.
 
 `location-integrity --dataset planet` on `altw-keep-untagged`:
 

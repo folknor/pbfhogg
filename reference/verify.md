@@ -230,9 +230,16 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
   coordinates when the reference header declares them, so the element
   merge can reuse it under the same policy. In the input-order family that
   policy comes from the reference header before any pbfhogg output is read.
-  `osmium fileinfo -e` cannot serve here, since it refuses a file whose ways
-  lack their nodes, as every way-only or filtered output does; it still
-  reads whole inputs for check-ids, repack and degrade. apply-changes and
+  `osmium fileinfo -e` does not serve here: it is a second whole-file read
+  beside the decoding the comparison makes anyway, and it judges order on
+  its own decoding, not the one compared. It reads whole inputs for the
+  extract route test, check-ids, getparents, tags-filter, repack and
+  degrade, through its human-readable report (`verify_fileinfo`): the `-j`
+  writer reads the corners of the decoded node bounding box
+  unconditionally and refuses (exit 1, "Invalid location") any file
+  holding no node with a valid location, such as a way-only or
+  relation-only file, while the text writer prints that box as undefined
+  and the same counts, ID ranges and order flags. apply-changes and
   derive-changes do not run it: their strict comparisons already judge
   order and count.
 - **Header claims** (`Sort.Type_then_ID` and `LocationsOnWays` among the
@@ -313,6 +320,23 @@ absent selected-generation `altw-keep-untagged` base; `degrade -l` needs
 no OSC. Configured invalid inputs fail resolution, even
 when another missing prerequisite would have skipped the check. Snapshot
 fallback never substitutes the primary keep-untagged base.
+
+An input whose header requires `HistoricalInformation` runs the
+history-only suite: `extract` and `multi-extract`, the two checks with a
+route for input repeating IDs, and every other entry `SKIPPED` as excluded
+from it, whether or not it would judge such input. Several refuse a
+history header or a repeated ID, and the ground the suite starts from is
+not built for it: field-policies' slice takes every record of its first
+IDs and its strict walk refuses a repeat, and the order gates other checks
+share cannot tell an input's repeat from a reference that misorders. A
+history suite therefore claims what the two checks claim run alone.
+Without a bbox or polygon it is refused before any check, since both would
+skip and a suite that ran nothing would pass. A verifier error in either
+still stops it, as in any suite (extract refuses history input osmium
+reads out of order, which multi-extract compares when its header claims no
+sort). Input that
+repeats IDs without declaring history runs the ordinary suite, and stops
+at the first check that refuses the repeat.
 
 Selection distinguishes absent configuration from invalid configuration. A named snapshot with no OSC entries uses the
 primary OSC table, narrated on stderr; a configured invalid entry or a
@@ -1087,13 +1111,26 @@ sort feature, osmium extracts a sorted copy; pbfhogg output must have no sort cl
 is compared through a strictly ordered sorted copy. PASS names the regions
 and membership differences, including the simple relation deviation.
 
-Input that repeats an ID - a header requiring `HistoricalInformation`, or a
-sort-claiming input osmium fileinfo reads an ID repeated in - takes the
-history route instead, since osmium's non-history strategies refuse it. The
-input must be ordered as osmium fileinfo reads it (osmium's history
-complete_ways unions a way's records only over a run of adjacent records),
-else the check is a verifier error, as is a negative ID, way ref or relation
-member in it. Simple is not run: osmium has no history simple. Complete-ways
+Before any run the check reads the input once with `osmium fileinfo -e`,
+whatever its header claims (`extract_history::probe`, shared with
+multi-extract). A header claiming the sort feature over content osmium reads
+out of order is a verifier error: pbfhogg branches on the claim, and
+osmium's extract stops at its own order check. This is an exception to the
+input-order rule that such a header takes the ordinary path. osmium judges
+repeats only on an ordered file, so on input it reads out of order that
+declares no history, one osmium-sorted copy is made and read instead (an
+input repeat is adjacent there); the standard route then extracts from that
+same copy.
+
+Input that repeats an ID - a header requiring `HistoricalInformation`, or an
+input osmium fileinfo reads an ID repeated in (in the input itself, or in
+its sorted copy as above), whatever its sort claim - takes the history route
+instead, since osmium's non-history strategies refuse it. The input itself
+must be ordered as osmium fileinfo reads it (osmium's history complete_ways
+unions a way's records only over a run of adjacent records, and a sorted
+copy is no stand-in: osmium's sort orders one ID's records by version and
+timestamp, not as pbfhogg writes them), else the check is a verifier error,
+as is a negative ID, way ref or relation member in it. Simple is not run: osmium has no history simple. Complete-ways
 is compared with `osmium extract -H -s complete_ways` record for record
 (metadata included, an unordered sequence comparison, so versions,
 visibility and their order count). Smart, which osmium refuses on history, is
@@ -1150,10 +1187,17 @@ output may claim sorted, each multi output must hold the same bytes as its
 sequential extract (the only check of its file order), and comparisons
 also use sorted copies with strict order checks.
 
+A header claiming the sort feature over content osmium reads out of order
+is refused before any run, as by extract; the comparisons above take the
+claim as true.
+
 On input that repeats IDs, chosen as extract's history route chooses it
 (a declared `HistoricalInformation`, or `osmium fileinfo` reading repeated
-IDs in a sort-claiming input), every record of a selected ID is written, so
-no output is held to strict order and no sorted copy is made. Per region
+IDs in the input or, on input it reads out of order, in its osmium-sorted
+copy), every record of a selected ID is written, so no output is held to
+strict order and no output's sorted copy is made. Input in any order
+without a false sort claim is compared this way: both sides are pbfhogg's
+and keep the input's order. Per region
 the multi output is compared with its sequential extract as written,
 record for record and in sequence, metadata included
 (`opl_compare::compare_sequence_paired`); that comparison judges file
@@ -1169,14 +1213,16 @@ are watched like PBF inputs.
 `check-ids` runs `pbfhogg check --ids` and `check --ids --full`, both
 `--json` with the report written to the check's directory. osmium has no ID
 check, so the expectation comes from two readings of each file: `osmium
-fileinfo -e -j --no-crc` (`verify_fileinfo`), whose `objects_ordered` and
-`multiple_versions` say whether the decoded objects strictly ascend by kind
+fileinfo -e --no-crc` (`verify_fileinfo`, its human-readable report), whose
+objects-ordered and multiple-versions lines say whether the decoded objects strictly ascend by kind
 and then ID in canonical order (libosmium's `id_order` is pbfhogg's), and
 the verifier's header-only reading of the framing (`pbf_frames::framing`), since on
 an indexed file pbfhogg judges type order from the kind every data blob
 claims, an empty blob's included. A file passes when osmium reads it in
 strict order and, if indexed, its claims never step back a kind. An ordered
-report without `multiple_versions` is an error, never read as false. The two
+report without a yes or no multiple-versions line, an unordered one without
+osmium's "unknown" there, and a field missing or repeated after the last
+`Data:` line are errors, never read as false. The two
 modes share this independent reading, and each mode must exit as its report
 says (0 with a pass and no violation, 1 with a
 failure and at least one), answer as expected, count each kind as osmium

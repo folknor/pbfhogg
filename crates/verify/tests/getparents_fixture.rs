@@ -276,23 +276,13 @@ fn fileinfo(objects: &str) -> String {
         max[kind] = max[kind].max(id);
         counts[kind] += 1;
     }
-    let kinds = |v: [String; 3]| {
-        format!(
-            r#"{{"nodes":{},"ways":{},"relations":{}}}"#,
-            v[0], v[1], v[2]
-        )
-    };
-    let versions = if ordered {
-        format!(r#","multiple_versions":{repeated}"#)
-    } else {
-        String::new()
-    };
-    format!(
-        r#"{{"data":{{"objects_ordered":{ordered}{versions},"count":{},"minid":{},"maxid":{}}}}}"#,
-        kinds(counts.map(|c| c.to_string())),
-        kinds(min.map(|c| c.to_string())),
-        kinds(max.map(|c| c.to_string())),
-    )
+    crate::verify_fileinfo::render(&crate::verify_fileinfo::FileInfo {
+        ordered,
+        multiple_versions: ordered.then_some(repeated),
+        counts,
+        min_ids: min,
+        max_ids: max,
+    })
 }
 
 pub fn tool(args: &[OsString]) -> i32 {
@@ -318,7 +308,7 @@ pub fn tool(args: &[OsString]) -> i32 {
     let declares_sorted = fake_pbf::features(input).iter().any(|f| f == SORTED);
     match args[0] {
         "fileinfo" => {
-            assert_eq!(args[1..4], ["-e", "-j", "--no-crc"], "{args:?}");
+            assert_eq!(args[1..3], ["-e", "--no-crc"], "{args:?}");
             print!("{}", fileinfo(&objects));
         }
         "cat" => {

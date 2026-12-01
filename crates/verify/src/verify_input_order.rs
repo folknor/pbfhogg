@@ -24,7 +24,9 @@
 //!   once did, silently dropping creates.
 //!
 //! A header that claims the flag over disordered content takes the ordinary
-//! path in every check, where a refusal of it is an error.
+//! path in every check, where a refusal of it is an error, except extract and
+//! multi-extract: they read the input's order with osmium before any run
+//! anyway (`checks::extract_history::probe`) and refuse such a header there.
 
 use std::path::{Path, PathBuf};
 

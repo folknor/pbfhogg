@@ -21,6 +21,8 @@ pub(crate) mod reference_cache;
 #[path = "../src/run.rs"]
 pub(crate) mod run;
 
+#[path = "../src/all.rs"]
+pub(crate) mod all;
 #[path = "../src/argv.rs"]
 pub(crate) mod argv;
 #[path = "../src/checks/mod.rs"]
@@ -39,6 +41,8 @@ mod getid_fixture;
 mod getparents_fixture;
 #[path = "../src/harness.rs"]
 pub(crate) mod harness;
+#[path = "history_fixture.rs"]
+mod history_fixture;
 #[path = "inspect_tags_fixture.rs"]
 mod inspect_tags_fixture;
 #[path = "../src/opl_compare.rs"]
@@ -215,9 +219,10 @@ fn main() {
 /// under, for the fixtures keyed by root alone.
 fn rooted_tool(args: &[std::ffi::OsString]) -> Option<fn(&[std::ffi::OsString]) -> i32> {
     type Tool = fn(&[std::ffi::OsString]) -> i32;
-    let tools: [(&str, Tool); 4] = [
+    let tools: [(&str, Tool); 5] = [
         ("getid-fixture", getid_fixture::tool),
         ("getparents-fixture", getparents_fixture::tool),
+        ("history-fixture", history_fixture::tool),
         ("inspect-tags-fixture", inspect_tags_fixture::tool),
         ("summary-fixture", summary_fixture::tool),
     ];
@@ -270,9 +275,10 @@ fn driver(role: &str, dir: &Path) {
     }
     // Each fixture owns its scratch root and ends childless.
     type Fixture = fn(process::Lifecycle, &Path, &Path);
-    let fixtures: [(&str, Fixture); 10] = [
+    let fixtures: [(&str, Fixture); 11] = [
         ("peer-snapshot", peer_snapshot_driver),
         ("getparents", getparents_fixture::driver),
+        ("history", history_fixture::driver),
         ("inspect-tags", inspect_tags_fixture::driver),
         ("encoding", encoding_fixture::driver),
         ("extract", extract_fixture::driver),

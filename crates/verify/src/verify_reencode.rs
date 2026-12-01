@@ -151,7 +151,7 @@ fn read_input_facts(harness: &mut Harness, outdir: &Path, pbf: &Path) -> Result<
     let info = fileinfo(
         harness,
         (pbf, Origin::Other),
-        &outdir.join("input.fileinfo.json"),
+        &outdir.join("input.fileinfo.txt"),
     )?;
     // Every refusal here is of the input, so a verifier error: the comparison
     // cannot be made on it, which says nothing about pbfhogg.

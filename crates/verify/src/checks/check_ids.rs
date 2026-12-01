@@ -76,7 +76,7 @@ impl Case {
         let info = fileinfo(
             harness,
             (path, origin),
-            &outdir.join(format!("{stem}.fileinfo.json")),
+            &outdir.join(format!("{stem}.fileinfo.txt")),
         )?;
         Self::with_info(label, (path, origin), info)
     }
@@ -631,13 +631,13 @@ mod tests {
         input.info.counts = [2, 0, 0];
         input.info.min_ids = [1, 0, 0];
         input.info.max_ids = [2, 0, 0];
-        let expected = crate::verify_fileinfo::parse(
-            &br#"{"data":{"objects_ordered":true,"multiple_versions":false,
-                "count":{"nodes":2,"ways":0,"relations":0},
-                "minid":{"nodes":1,"ways":0,"relations":0},
-                "maxid":{"nodes":2,"ways":0,"relations":0}}}"#[..],
-        )
-        .unwrap();
+        let expected = crate::verify_fileinfo::FileInfo {
+            ordered: true,
+            multiple_versions: Some(false),
+            counts: [2, 0, 0],
+            min_ids: [1, 0, 0],
+            max_ids: [2, 0, 0],
+        };
         assert_eq!(stripped_info(&input, &stripped).unwrap(), Some(expected));
         let copy = Case::with_info("stripped", (&stripped, Origin::Pbfhogg), expected).unwrap();
         assert!(derived(&input, copy, false, false).unwrap().expected_pass());

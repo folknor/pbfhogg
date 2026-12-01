@@ -259,18 +259,13 @@ fn pbfhogg_default_tags_filter(args: &[&str]) -> bool {
 /// the repeats and lone-refusal faults: the exit code when `args` is one.
 fn repeat_fault(args: &[&str], fault: &str) -> Option<i32> {
     if args[0] == "fileinfo" {
-        let report = fake_pbf::fileinfo(3, 2, 1);
-        if fault == "repeats" {
-            print!(
-                "{}",
-                report.replace(
-                    r#""multiple_versions":false"#,
-                    r#""multiple_versions":true"#
-                )
-            );
-        } else {
-            print!("{report}");
-        }
+        print!(
+            "{}",
+            crate::verify_fileinfo::render(&crate::verify_fileinfo::FileInfo {
+                multiple_versions: Some(fault == "repeats"),
+                ..fake_pbf::fileinfo_of(3, 2, 1)
+            })
+        );
         return Some(0);
     }
     if matches!(fault, "repeats" | "lone-refusal") && pbfhogg_default_tags_filter(args) {

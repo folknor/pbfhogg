@@ -307,7 +307,7 @@ pub fn run(harness: &mut Harness, pbf: &Path, direct_io: bool) -> Result<Option<
     let info = fileinfo(
         harness,
         (order.reference_input.as_path(), Origin::Other),
-        &outdir.join("reference.fileinfo.json"),
+        &outdir.join("reference.fileinfo.txt"),
     )?;
     // Both refusals hold the input to the comparison's domain, so are
     // verifier errors, never a pbfhogg verdict.

@@ -73,24 +73,23 @@ input 2, expecting the input error.
 
 Kind: coverage gap.
 
-## VER-175 - The repeated-ID route test misses two input shapes
+## VER-178 - verify all on input that repeats IDs without declaring history stops at the first refusal
 
-Reported by: the implementer of the multi-extract history route
-(2026-12-01), with its spar partner; read from source, not run.
+Reported by: the implementer of the repeated-ID route test, with its spar
+partner (2026-12-01); read from source, not run.
 
-`extract_history::repeats` picks the repeated-ID route for both `extract`
-and `multi-extract`. Two shapes escape it:
+`verify all` runs a history-only suite (extract and multi-extract) on input
+whose header declares `HistoricalInformation`, and the ordinary suite on
+everything else. Input that repeats IDs without the declaration, such as
+Denmark's `sort-wide-overlap` snapshot, therefore meets every check, and the
+first that refuses a repeat stops the suite as a verifier error:
+field-policies when its slice of the first IDs holds one, else `sort`.
+extract and multi-extract both judge such input individually (multi-extract
+by record sequence, extract refusing it only where osmium reads it out of
+order), but the suite never reaches them. The header-only gate cannot see
+these repeats; extending the history-only suite to them needs a whole-input
+repeat reading before the first check (osmium fileinfo, plus a sorted copy
+on unordered input), at one more full read per suite run.
 
-- It runs `osmium fileinfo -e` on every sort-claiming input. That refuses
-  a file whose ways lack their nodes with an invalid-location error (the
-  `opl_compare::order` doc says so), so a sort-claiming way-only or
-  filtered input now ends both checks as a verifier error before any
-  comparison. A decoded-key scan of the input would answer the same
-  question without the geometry dependency, at the cost of an input
-  decode.
-- An input that repeats IDs but declares neither history nor the sort
-  flag is not probed, so it takes the unsorted route, whose osmium-sorted
-  copies are held to strict order: a repeat that survives into a region
-  is recorded as the output repeating an ID, a FAIL charged to pbfhogg.
+Kind: tooling gap.
 
-Kind: wrong verdict.

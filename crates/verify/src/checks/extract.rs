@@ -50,9 +50,14 @@
 //! whose strict order proves it repeats no ID. Which order pbfhogg keeps an
 //! unsorted input's elements in is not promised and not checked.
 //!
+//! A header claiming `Sort.Type_then_ID` over content osmium reads out of
+//! order is refused before any run ([`super::extract_history::probe`]).
+//!
 //! Repeated IDs. An input whose header declares `HistoricalInformation`, or
-//! a sort-claiming one osmium reads an ID repeated in, is judged by
-//! [`super::extract_history`] instead: osmium's strategies here refuse it.
+//! one osmium reads an ID repeated in (in the input when osmium reads it as
+//! ordered, else in its sorted copy, whatever the header claims), is judged
+//! by [`super::extract_history`] instead: osmium's strategies here refuse
+//! it.
 
 use std::path::{Path, PathBuf};
 
@@ -181,12 +186,12 @@ pub fn run(
         crate::pbf_frames::framing(pbf, Origin::Other)? == crate::pbf_frames::Framing::Unindexed;
 
     // --- Repeated IDs: osmium's strategies here refuse them ---
-    if let Some((info, declared)) = super::extract_history::repeats(harness, pbf, &header, &outdir)?
-    {
+    let probe = super::extract_history::probe(harness, pbf, &header, &outdir)?;
+    if probe.repeats {
         let input = super::extract_history::Input {
             pbf,
-            info,
-            declared,
+            info: probe.original,
+            declared: probe.declared,
             bbox,
             polygons,
             unindexed,
@@ -202,7 +207,10 @@ pub fn run(
             "  input header does not declare {SORT_TYPE_THEN_ID} as an optional feature: osmium \
              extracts an osmium-sorted copy, pbfhogg the input as it is"
         ));
-        verify_input_order::osmium_sorted_copy(harness, pbf, &outdir)?
+        match probe.copy {
+            Some(copy) => copy,
+            None => super::extract_history::sorted_copy(harness, pbf, &outdir)?.0,
+        }
     };
 
     // --- Sign domain: osmium's extract folds IDs onto their magnitude ---
@@ -211,17 +219,12 @@ pub fn run(
     // (pbfhogg's DEVIATIONS.md, "extract is exact"), so on an input holding
     // `r-7` and `r7` the two outputs differ with pbfhogg right. That is a
     // comparison that cannot be made, never a pbfhogg failure. Read from
-    // the input osmium reads: the osmium-sorted copy keeps every sign.
-    let info = crate::verify_fileinfo::fileinfo(
-        harness,
-        (osmium_input.as_path(), Origin::Other),
-        &outdir.join("input.fileinfo.json"),
-    )?;
-    if let Some((kind, id)) = info.negative_id() {
+    // osmium's reading of the input itself: sorting keeps every ID.
+    if let Some((kind, id)) = probe.original.negative_id() {
         return Err(Error::Tool(format!(
             "{} holds {} ID {id}; osmium extract matches an ID by its absolute value and pbfhogg \
              does not, so extract cannot be compared on it",
-            osmium_input.display(),
+            pbf.display(),
             ["node", "way", "relation"][kind]
         )));
     }

@@ -269,7 +269,7 @@ fn refuse_repeats(harness: &mut Harness, order: &InputOrder, outdir: &Path) -> R
     let info = crate::verify_fileinfo::fileinfo(
         harness,
         (order.reference_input.as_path(), Origin::Other),
-        &outdir.join("input.fileinfo.json"),
+        &outdir.join("input.fileinfo.txt"),
     )?;
     if info.multiple_versions == Some(true) {
         return Err(Error::Tool(format!(

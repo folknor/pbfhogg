@@ -280,7 +280,21 @@ pub fn tool(args: &[OsString]) -> i32 {
     match args[0] {
         "fileinfo" if fault == "negative-id" => print!(
             "{}",
-            fake_pbf::fileinfo(1, 0, 2).replace(r#""relations":1}"#, r#""relations":-7}"#)
+            crate::verify_fileinfo::render(&crate::verify_fileinfo::FileInfo {
+                min_ids: [1, 1, -7],
+                ..fake_pbf::fileinfo_of(1, 0, 2)
+            })
+        ),
+        // The unsorted input reads out of order, so the route test takes
+        // its sorted copy, which the extract check must reuse: a second
+        // copy to the same destination is refused.
+        "fileinfo" if fake_pbf::marker(path) == "unsorted" => print!(
+            "{}",
+            crate::verify_fileinfo::render(&crate::verify_fileinfo::FileInfo {
+                ordered: false,
+                multiple_versions: None,
+                ..fake_pbf::fileinfo_of(1, 0, 0)
+            })
         ),
         "fileinfo" => print!("{}", fake_pbf::fileinfo(1, 0, 0)),
         "extract" => {

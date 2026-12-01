@@ -161,6 +161,17 @@ fn verifier_extract_checks() {
 }
 
 #[test]
+fn verifier_repeated_id_extract_routes() {
+    let _bound = pbfhogg_test_scratch::HangBound::arm(
+        tunables::TEST_HANG_BOUND,
+        tunables::TEST_REPORT_GRACE,
+        "repeated-ID extract verifier behaviour",
+    );
+    let scratch = pbfhogg_test_scratch::scratch();
+    run_worker("history", scratch.path());
+}
+
+#[test]
 fn verifier_encoding_checks() {
     let _bound = pbfhogg_test_scratch::HangBound::arm(
         tunables::TEST_HANG_BOUND,

@@ -1263,9 +1263,11 @@ fn walk_keyed(
 /// keys (under any policy, since every policy writes the key alike), else a
 /// key scan of a retained decoding under any policy, else of a new one with
 /// no metadata and no inline coordinates; on failure that decoding is kept.
-/// `osmium fileinfo -e` cannot stand in: it refuses a file whose ways lack
-/// their nodes (an invalid-location geometry error), which every way-only or
-/// filtered output is.
+/// `osmium fileinfo -e` does not stand in: it would be a second whole-file
+/// read beside the decoding the caller compares, judging order on its own
+/// decoding rather than that one. (Its `-j` report also refuses any file
+/// holding no located node; `crate::verify_fileinfo` reads the text report,
+/// which does not.)
 pub(crate) fn order(harness: &mut Harness, pbf: Operand<'_>) -> Result<(bool, [u64; 3]), Error> {
     order_as(harness, pbf, Policy::CONTENT)
 }

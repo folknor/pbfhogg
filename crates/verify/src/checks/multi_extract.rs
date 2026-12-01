@@ -36,9 +36,14 @@
 //! sorted comparison can), and each is also compared through an
 //! osmium-sorted copy whose strict order proves it repeats no ID.
 //!
+//! A header claiming `Sort.Type_then_ID` over content osmium reads out of
+//! order is refused before any run, as by the extract check
+//! (`extract_history::probe`): the comparisons below take the claim as true.
+//!
 //! Input repeating IDs. An input that declares `HistoricalInformation`, or
-//! a sort-claiming one osmium reads repeated IDs in (the extract check's
-//! history-route test, `extract_history::repeats`), has every record of a
+//! one osmium reads repeated IDs in (the extract check's history-route test,
+//! `extract_history::probe`: the input itself when osmium reads it as
+//! ordered, else its osmium-sorted copy), has every record of a
 //! selected ID written, so no output is held to strict order. Each multi
 //! output is instead compared with its sequential extract as written, record
 //! for record and in sequence (metadata included), and file order follows
@@ -159,8 +164,8 @@ pub fn run(
     let input_sorted = header.optional_sorted();
     // Input repeating IDs, chosen as the extract check's history route
     // chooses it: declared history, or repeats osmium reads.
-    let history = super::extract_history::repeats(harness, pbf, &header, &outdir)?
-        .map(|(_, declared)| declared);
+    let probe = super::extract_history::probe(harness, pbf, &header, &outdir)?;
+    let history = probe.repeats.then_some(probe.declared);
     if history.is_some() {
         harness.msg(
             "  input repeats IDs: outputs are compared with their sequential extracts record for \

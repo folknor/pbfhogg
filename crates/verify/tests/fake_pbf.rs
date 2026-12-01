@@ -219,11 +219,22 @@ pub fn rewrite(src: &Path, dst: &Path, marker: &str) {
     write(dst, &refs, marker);
 }
 
-/// osmium fileinfo's report of an ordered file with these counts.
+/// osmium fileinfo's report of an ordered file with these counts, IDs
+/// running from 1, no ID repeated.
 pub fn fileinfo(nodes: u64, ways: u64, relations: u64) -> String {
-    format!(
-        r#"{{"data":{{"objects_ordered":true,"multiple_versions":false,"count":{{"nodes":{nodes},"ways":{ways},"relations":{relations}}},"minid":{{"nodes":1,"ways":1,"relations":1}},"maxid":{{"nodes":{nodes},"ways":{ways},"relations":{relations}}}}}}}"#
-    )
+    crate::verify_fileinfo::render(&fileinfo_of(nodes, ways, relations))
+}
+
+/// What [`fileinfo`] reports, for a fake that alters it before rendering.
+pub fn fileinfo_of(nodes: u64, ways: u64, relations: u64) -> crate::verify_fileinfo::FileInfo {
+    let counts = [nodes, ways, relations];
+    crate::verify_fileinfo::FileInfo {
+        ordered: true,
+        multiple_versions: Some(false),
+        counts,
+        min_ids: [1; 3],
+        max_ids: counts.map(|n| i64::try_from(n).unwrap()),
+    }
 }
 
 /// Whether `args` is the comparator's `osmium cat ... -f opl...`.

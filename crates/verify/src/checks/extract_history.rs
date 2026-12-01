@@ -1,5 +1,7 @@
 //! Verify: extract on input that repeats object IDs - a history file, or
-//! any ordered file holding more than one record of an ID.
+//! any file holding more than one record of an ID ([`probe`] decides, for
+//! both extract checks). Only input osmium reads in type-then-ID order is
+//! compared here; repeating input in any other order is refused.
 //!
 //! osmium's non-history strategies refuse a repeated ID, and pbfhogg's
 //! contract on such input (its DEVIATIONS.md, "extract: per-strategy
@@ -66,6 +68,7 @@ const CLAIM: &str = "on input repeating IDs: complete_ways record for record as 
 /// What the extract check hands this route.
 pub(crate) struct Input<'a> {
     pub pbf: &'a Path,
+    /// osmium's reading of the input itself.
     pub info: FileInfo,
     pub declared: bool,
     pub bbox: Option<&'a Bbox>,
@@ -75,39 +78,111 @@ pub(crate) struct Input<'a> {
     pub outdir: PathBuf,
 }
 
-/// Whether the input takes this route: its header declares history, or
-/// osmium reads an ID repeated in it.
+/// What the extract and multi-extract checks know about their input before
+/// any run: its header's two claims, osmium's reading of the input itself,
+/// and, where that reading cannot say whether IDs repeat, an osmium-sorted
+/// copy that can.
+pub(crate) struct InputReading {
+    /// The header requires `HistoricalInformation`.
+    pub declared: bool,
+    /// osmium fileinfo of the input as it is; ordered wherever the header
+    /// claims `Sort.Type_then_ID` (a false claim is refused by [`probe`]).
+    pub original: FileInfo,
+    /// The osmium-sorted copy of the input, when [`probe`] needed one. A
+    /// check that reads the copy takes this one: making it again would
+    /// publish a second reference to the same destination.
+    pub copy: Option<PathBuf>,
+    /// Whether the input takes the repeated-ID route.
+    pub repeats: bool,
+}
+
+/// Whether the input takes the repeated-ID route: its header declares
+/// history, or osmium reads an ID repeated in it (in the input itself when
+/// that is ordered, else in its sorted copy).
 pub(crate) fn applies(declared: bool, info: &FileInfo) -> bool {
     declared || info.multiple_versions == Some(true)
 }
 
-/// osmium's reading of the input and whether its header declares history,
-/// when the input takes this route. osmium says whether IDs repeat only on
-/// an ordered file, so an input claiming neither history nor sorting is
-/// not read here: repeats in it end at the standard route's sorted-copy
-/// order check, an error, never a verdict.
-pub(crate) fn repeats(
+/// Read the input once for both extract checks.
+///
+/// - osmium fileinfo of the input itself, whatever its header claims. Its
+///   ID ranges also serve the sign domain: sorting keeps every ID.
+/// - A header claiming `Sort.Type_then_ID` over content osmium reads out of
+///   order is refused before any run. pbfhogg branches on the claim, so its
+///   outputs keep the input's disorder where the comparisons assume order:
+///   osmium's extract stops at its own order check, and a multi-extract
+///   order verdict would charge pbfhogg with the input's disorder. Neither
+///   check can judge such input.
+/// - osmium says whether IDs repeat only on an ordered file. On input it
+///   reads out of order that declares no history, one osmium-sorted copy is
+///   made and read instead; a repeat in the input is adjacent there. A copy
+///   osmium does not read as ordered is the verifier's error.
+pub(crate) fn probe(
     harness: &mut Harness,
     pbf: &Path,
     header: &crate::pbf_frames::Header,
     outdir: &Path,
-) -> Result<Option<(FileInfo, bool)>, Error> {
+) -> Result<InputReading, Error> {
     let declared = header.required.iter().any(|f| f == HISTORY);
-    if !declared && !header.optional_sorted() {
-        return Ok(None);
-    }
-    // Its own report: the standard route writes `input.fileinfo.json` of
-    // the input osmium extracts, the same run, which the cache then serves.
-    let info = crate::verify_fileinfo::fileinfo(
+    let sorted_claim = header.optional_sorted();
+    let original = crate::verify_fileinfo::fileinfo(
         harness,
         (pbf, Origin::Other),
-        &outdir.join("input-repeats.fileinfo.json"),
+        &outdir.join("input.fileinfo.txt"),
     )?;
-    Ok(applies(declared, &info).then_some((info, declared)))
+    if sorted_claim && !original.ordered {
+        return Err(Error::Tool(format!(
+            "{} claims {} but osmium reads its objects out of type-then-ID order; pbfhogg \
+             branches on the claim, so extract cannot be compared on it",
+            pbf.display(),
+            crate::pbf_frames::SORT_TYPE_THEN_ID
+        )));
+    }
+    let mut copy = None;
+    let repeats = if declared || original.ordered {
+        applies(declared, &original)
+    } else {
+        let (sorted, info) = sorted_copy(harness, pbf, outdir)?;
+        copy = Some(sorted);
+        applies(false, &info)
+    };
+    Ok(InputReading {
+        declared,
+        original,
+        copy,
+        repeats,
+    })
+}
+
+/// The osmium-sorted copy of `pbf` the extract checks read, with osmium's
+/// reading of it. Made once per check: [`probe`] makes it where it must
+/// read repeats there, and extract's standard route where it was not made
+/// yet. A copy osmium does not read as ordered is the verifier's error.
+pub(crate) fn sorted_copy(
+    harness: &mut Harness,
+    pbf: &Path,
+    outdir: &Path,
+) -> Result<(PathBuf, FileInfo), Error> {
+    let sorted = crate::verify_input_order::osmium_sorted_copy(harness, pbf, outdir)?;
+    let info = crate::verify_fileinfo::fileinfo(
+        harness,
+        (sorted.as_path(), Origin::Other),
+        &outdir.join("input-sorted.fileinfo.txt"),
+    )?;
+    if !info.ordered {
+        return Err(Error::Tool(format!(
+            "osmium sort wrote {}, which osmium fileinfo reads out of order",
+            sorted.display()
+        )));
+    }
+    Ok((sorted, info))
 }
 
 /// The history comparison on every region and the probe.
 pub(crate) fn run(harness: &mut Harness, input: &Input<'_>) -> Result<Option<String>, Error> {
+    // pbfhogg keeps such input's record order and osmium's history extract
+    // needs it sorted; a sorted copy is no stand-in, since osmium's sort
+    // orders the records of one ID by version and timestamp, not as stored.
     if !input.info.ordered {
         return Err(Error::Tool(format!(
             "{} repeats IDs but osmium does not read its objects in type-then-ID order; \

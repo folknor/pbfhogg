@@ -360,9 +360,13 @@ configured pins checked. A fixture PBF skips the suite's keep-untagged base.
 `--pbfhogg PATH`, else `BROKKR_WITH_ARTIFACT`, the raw CLI snapshot brokkr
 hands its peer. The run copies it into its own directory, hashes the copy
 (printed on stderr) and runs only the copy, so a rebuild during the run
-cannot mix executables and the printed digest identifies the CLI build. The
-verifier targets the current CLI contract and does not probe flags: an
-executable that refuses an argument fails the check that passed it.
+cannot mix executables and the printed digest identifies the CLI build. When
+direct I/O is requested for a PBF check, the verifier probes the build before
+dispatch with `cat --direct-io`, omitting the required file arguments. Exit
+code 64 together with the diagnostic that `--direct-io` requires the
+`linux-direct-io` feature is a verifier error. This is the only CLI flag
+probe. Otherwise, an executable that refuses an argument fails the check
+that passed it.
 
 The verifier never runs brokkr's `BROKKR_WITH_EXE` launcher. That launcher
 replays the peer's cargo-recorded environment and cannot remove a variable

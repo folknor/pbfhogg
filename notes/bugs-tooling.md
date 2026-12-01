@@ -239,15 +239,6 @@ the cache state is not part of the stored run and a cell run without the
 step reads as cold-labelled warm. Give these benches the cold option and
 record it as a bound param.
 
-## TOOL-073 - reference/verify.md says the verifier does not probe flags
-
-Reported by: the spar on bz 82 and 89 (2026-12-01).
-
-"The executable under test" says the verifier "does not probe flags", but
-the boundary now probes the handed CLI with `cat --direct-io` to report a
-build missing `linux-direct-io` before any check runs, as the usage section
-of the same document says. Reword the probe rule to name that one probe.
-
 ## TOOL-075 - A legacy [program] host's registered files go unprotected
 
 Reported by: the spar on bz 90 and 91 (2026-12-02).

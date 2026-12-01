@@ -73,19 +73,20 @@ input 2, expecting the input error.
 
 Kind: coverage gap.
 
-## VER-173 - Extract on repeated way IDs has no real-data check
+## VER-174 - The multi-extract verifier fails pbfhogg on history input
 
-Reported by: the spar accounting of the repeated-way completion item, from a
-scout lateral (2026-12-01); read from reference/verify.md and brokkr results.
+Reported by: the implementer of the extract history route (2026-12-01);
+reproduced on bygg.
 
-Complete-ways and smart now select the nodes of every record of a repeated
-matched way ID (`select_repeat_risky` in `extract/common.rs`), and the only
-coverage is the synthetic fixture in `cli_extract.rs`. The extract verifier
-compares against osmium's non-history strategies in strict order, and osmium
-refuses repeated way IDs there, so the Denmark `history-cuts` snapshot cannot
-feed `verify extract` as it stands. A check that runs complete-ways and smart
-on `history-cuts` and asserts that every ref of every written way is present
-in the output (and against `osmium extract -H -s complete_ways` where its
-adjacent-run rule applies) would cover it.
+`verify multi-extract --dataset denmark --snapshot history-cuts` ends FAIL,
+not ERROR: "multi-extract simple strip-0: NOT in strict order (osmium OPL) -
+header declares Sort.Type_then_ID but element order disagrees". The output
+repeats IDs because the input does (every version of a selected ID is
+written), which the strict per-ID comparison in `checks/multi_extract.rs`
+reads as disorder and charges to pbfhogg. Either refuse an input repeating
+IDs up front as a verifier error, as `sort` and `getid-removeid` do, or
+compare the config outputs with the sequential extracts by
+`opl_compare::compare_sequence` on such input, as the extract check's
+history route (`checks/extract_history.rs`) does for its own arms.
 
-Kind: coverage gap.
+Kind: wrong verdict.

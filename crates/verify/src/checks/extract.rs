@@ -49,6 +49,10 @@
 //! the input claims it), and it is compared through an osmium-sorted copy,
 //! whose strict order proves it repeats no ID. Which order pbfhogg keeps an
 //! unsorted input's elements in is not promised and not checked.
+//!
+//! Repeated IDs. An input whose header declares `HistoricalInformation`, or
+//! a sort-claiming one osmium reads an ID repeated in, is judged by
+//! [`super::extract_history`] instead: osmium's strategies here refuse it.
 
 use std::path::{Path, PathBuf};
 
@@ -171,9 +175,26 @@ pub fn run(
 
     // --- Input order: the header claim pbfhogg branches on ---
     // The report goes to the check's directory, never beside the input.
-    let input_sorted = verify_input_order::input_header(harness, pbf, &outdir)?.optional_sorted();
+    let header = verify_input_order::input_header(harness, pbf, &outdir)?;
+    let input_sorted = header.optional_sorted();
     let unindexed =
         crate::pbf_frames::framing(pbf, Origin::Other)? == crate::pbf_frames::Framing::Unindexed;
+
+    // --- Repeated IDs: osmium's strategies here refuse them ---
+    if let Some((info, declared)) = super::extract_history::repeats(harness, pbf, &header, &outdir)?
+    {
+        let input = super::extract_history::Input {
+            pbf,
+            info,
+            declared,
+            bbox,
+            polygons,
+            unindexed,
+            direct_io,
+            outdir,
+        };
+        return super::extract_history::run(harness, &input);
+    }
     let osmium_input = if input_sorted {
         pbf.to_path_buf()
     } else {

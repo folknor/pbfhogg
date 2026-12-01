@@ -130,6 +130,26 @@ pub(crate) struct OplObject {
 /// carry exactly one node field and a relation exactly one member field,
 /// other kinds neither; at most one tag field.
 pub(crate) fn scan_objects(path: &Path, mut each: impl FnMut(&OplObject)) -> Result<u64, Error> {
+    scan_records(path, Order::Strict, |object, _| each(object))
+}
+
+/// How a record walk holds the objects' order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// Kind, then ID, strictly ascending: no object repeats.
+    Strict,
+    /// Kind, then ID, never descending: the records of one object (the
+    /// versions of a history file) are adjacent, in the file's order.
+    Repeating,
+}
+
+/// [`scan_objects`] under `order`, also handing each record's line (without
+/// its newline), for the fields the object does not carry.
+pub(crate) fn scan_records(
+    path: &Path,
+    order: Order,
+    mut each: impl FnMut(&OplObject, &[u8]),
+) -> Result<u64, Error> {
     let file = File::open(path)
         .map_err(|e| Error::Failed(format!("cannot open OPL {}: {e}", path.display())))?;
     let mut reader = BufReader::new(file);
@@ -157,7 +177,8 @@ pub(crate) fn scan_objects(path: &Path, mut each: impl FnMut(&OplObject)) -> Res
         let object = parse_object(body).map_err(at)?;
         let position = (object.kind.index(), object.id);
         if let Some(previous) = last
-            && rank(position) <= rank(previous)
+            && (rank(position) < rank(previous)
+                || (order == Order::Strict && rank(position) == rank(previous)))
         {
             return Err(at(format!(
                 "{} {} does not follow {} {} in type-then-ID order",
@@ -169,8 +190,22 @@ pub(crate) fn scan_objects(path: &Path, mut each: impl FnMut(&OplObject)) -> Res
         }
         last = Some(position);
         records += 1;
-        each(&object);
+        each(&object, body);
     }
+}
+
+/// The value of the first tag keyed `key` on the OPL record `line`, as
+/// written: escaped as osmium escapes it, so a caller comparing it with a
+/// value holding none of OPL's delimiters compares it exactly. `None` when
+/// the record has no tag field or no such tag.
+pub(crate) fn first_tag<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let tags = line
+        .split(|&b| b == b' ')
+        .find_map(|f| f.strip_prefix(b"T"))?;
+    tags.split(|&b| b == b',').find_map(|tag| {
+        tag.strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix(b"="))
+    })
 }
 
 const KIND_NAMES: [&str; 3] = ["node", "way", "relation"];
@@ -524,6 +559,43 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_repeating_walk_takes_adjacent_records_of_one_id_only() {
+        let scratch_dir = pbfhogg_test_scratch::scratch();
+        let dir = scratch_dir.path().join("fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.opl");
+        std::fs::write(
+            &path,
+            "n1 T\nn1 T\nw2 Nn1\nw2 Nn1,n1\nr3 Ttype=boundary M\n",
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        let count = scan_records(&path, Order::Repeating, |o, line| {
+            seen.push((o.kind, o.id, line.len()));
+        })
+        .unwrap();
+        assert_eq!(count, 5);
+        assert_eq!(seen[3], (OscKind::Way, 2, 9));
+        let err = scan_objects(&path, |_| {}).unwrap_err().to_string();
+        assert!(err.contains("does not follow"), "{err}");
+        std::fs::write(&path, "n2 T\nn1 T\n").unwrap();
+        let err = scan_records(&path, Order::Repeating, |_, _| {})
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not follow"), "{err}");
+    }
+
+    #[test]
+    fn the_first_tag_of_a_key_is_read_as_written() {
+        let line = b"r5 v1 dV Tname=a%2c%b,type=multipolygon,type=route Mw1@";
+        assert_eq!(first_tag(line, b"type"), Some(&b"multipolygon"[..]));
+        assert_eq!(first_tag(line, b"name"), Some(&b"a%2c%b"[..]));
+        assert_eq!(first_tag(line, b"typ"), None);
+        assert_eq!(first_tag(b"r5 T Mw1@", b"type"), None);
+        assert_eq!(first_tag(b"r5 Mw1@", b"type"), None);
     }
 
     #[test]

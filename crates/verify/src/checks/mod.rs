@@ -24,6 +24,7 @@ pub(crate) type ReadCheck = fn(
 pub(crate) mod getid_removeid;
 
 pub(crate) mod extract;
+pub(crate) mod extract_history;
 
 pub(crate) mod multi_extract;
 

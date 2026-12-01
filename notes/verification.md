@@ -72,25 +72,3 @@ silently. Add a cell with a regression in input 1 and a malformed element in
 input 2, expecting the input error.
 
 Kind: coverage gap.
-
-## VER-172 - No check --locations test builds several store windows inside one partition
-
-Reported by: the spar accounting of the check --locations node-replay item,
-from a scout lateral (2026-12-01); read from source and tests.
-
-`RunCtx::run` in `crates/lib/src/commands/check/locations/mod.rs` builds the
-store in windows of `build_window_slots` ranks and pushes each window's
-chunks into the current partition until `Store::fits` fails, so a partition
-normally gathers several windows, and projections are dropped after the last
-window their node range meets. `build_window_slots` never goes below one
-chunk, and the fixtures in `crates/lib/tests/check_locations.rs` hold a few
-keys, so at the budgets the tests use (`None`, 1, 9, 17, 25, 50) a run has
-either one window in total or one window per partition. No test reaches a
-partition assembled from more than one window, which is the planet shape
-(seven windows in one Germany partition, 156 windows over four planet
-partitions), nor a projection outliving a window boundary inside a
-partition. Add a cell, reachable through a test-only window size or a
-fixture with more keys than one chunk, that compares such a run with the
-unsplit and the replay-only (`projection_budget_bytes: Some(0)`) answers.
-
-Kind: coverage gap.

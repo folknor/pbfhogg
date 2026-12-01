@@ -360,11 +360,14 @@ brokkr results c1ca609f
 brokkr sidecar c1ca609f --human
 ```
 
-Germany `0487cc07` at `2b52b8dd` took 7.761 s. It used one 2.358 GB
-partition for 429.2 million keys. The node prepass took 0.876 s, the
-agreement reference scan 1.431 s, node replay 3.079 s, chunk encoding
-0.115 s and the way comparison 2.034 s. The profile summed 40.20
-worker-s in 124,817 inflates and 11.58 worker-s validating blocks.
+The Germany hotpath profile `0487cc07` at `2b52b8dd` used one 2.358 GB
+partition for 429.2 million keys. It summed 40.20 worker-s in 124,817
+inflates and 11.58 worker-s validating blocks. Its 7.761 s wall and phase
+spans include profiling instrumentation. The seven replay spans totalled
+3.083 s in the profile. On the same input with agreement enabled, the
+warm bench cells at `95688da8` (`e81a127a`) and its modified working tree
+(`a445ad0c`) replayed seven windows in 0.598 s and 0.612 s respectively.
+The cause of the gap was not measured.
 
 Planet `bd1dae0c`, from the working tree on `c0ec89ca` with agreement
 off, took 134.384 s. Four way passes took 80.258 s. Node replay and

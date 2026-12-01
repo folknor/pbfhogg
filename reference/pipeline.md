@@ -874,6 +874,20 @@ anomaly selection; bounding retention requires a scan-time contract.
 
 Both read each blob through a projection on the block validator (`crates/lib/src/read/project_ids.rs`), not a built block, so they refuse exactly the blobs block construction refuses.
 
+- `--locations`: on the pinned input's header walk, `stream_scan_blobs_raw`
+  streams every blob except those claiming ways into the node prepass. The
+  prepass validates those blobs, collects node IDs and retains node
+  projections within its memory budget. The walk's framing and partial-index
+  refusals take precedence over errors from that pass. Later passes use the
+  walk's file handle and route the prepass blobs by decoded kinds and node ID
+  ranges. With `--agreement`, a way reference pass adds referenced IDs to
+  the key set. The store build joins projected or reread nodes in rank
+  windows and packs them into chunks. Each store partition gets one way
+  comparison pass, with partition-independent checks in the first. Blobs
+  claiming ways are validated on first read, during the reference pass with
+  `--agreement` or during the first partition's way pass otherwise. A
+  validated way-claiming blob containing another kind stops the check.
+
 Pinning (see "One input, one file, across passes"): `verify_ids` pins (header and indexdata probe, then schedule walk) and takes its `--full` allocation size from the pin. `check_index` reads front to back through one open and `check_refs` opens once (its schedule walk, sizing its allocation from an fstat of that descriptor), so neither pins of its own; `check_index` alone still reads a FIFO, while `check_refs` reads by position and cannot. All three take an `InputSource`. The CLI pins once itself when two or more checks run, and hands the pin to every check. `--ids` with `--refs` (a bare `check`) is one call, `check::pair::check_ids_and_refs`, which pins, probes the front and walks the schedule once for both, then reads each kind's blobs once for every check that reads that kind; on an unindexed file one pass reads every blob once for both checks through one projection, after which the reference check re-reads only the blobs whose judgement it dropped.
 
 ### build-geocode-index

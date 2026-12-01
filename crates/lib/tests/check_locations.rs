@@ -317,6 +317,38 @@ fn a_projected_and_a_replayed_record_join_the_same_slot() {
 }
 
 #[test]
+fn one_partition_keeps_a_node_projection_across_build_windows() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("two-windows.osm.pbf");
+    // A 1 KiB budget stages 128 eight-byte words per window. Equal
+    // coordinates pack tightly enough for both windows in one partition.
+    // The single node blob spans the boundary, and the way checks both sides.
+    Fixture::new(
+        vec![(1..=129).map(|id| (id, 10, 20)).collect()],
+        vec![vec![(1, vec![128, 129], Some(vec![(10, 20), (11, 20)]))]],
+    )
+    .write(&path);
+
+    let projected = run_with(&path, false, Some(1024), Some(4096));
+    let replayed = run_with(&path, false, Some(1024), Some(0));
+    let whole = run_with(&path, false, Some(64 * 1024), Some(0));
+
+    assert_eq!(projected.partitions, 1);
+    assert_eq!(replayed.partitions, 1);
+    assert_eq!(whole.partitions, 1);
+    // One node prepass and one way comparison in every run. Without the
+    // projection, each build window adds a decode of the same node blob.
+    assert_eq!(projected.blob_decodes, 2);
+    assert_eq!(replayed.blob_decodes, 4);
+    assert_eq!(whole.blob_decodes, 3);
+    assert_eq!(projected.refs_verified, 1);
+    assert_eq!(projected.refs_mismatched, 1);
+    let expected = format!("{:?}", comparable(projected));
+    assert_eq!(format!("{:?}", comparable(replayed)), expected);
+    assert_eq!(format!("{:?}", comparable(whole)), expected);
+}
+
+#[test]
 fn the_number_of_partitions_never_changes_the_answer() {
     let dir = crate::common::test_scratch();
     let path = dir.path().join("mixed.osm.pbf");

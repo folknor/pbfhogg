@@ -1315,11 +1315,13 @@ each keep one builder as worker-local state for the run
 (`commands::WorkerBuilder`) and frame every block as it fills, straight from
 the builder's buffer (`commands::FramedBlocks`, a `BlockSink`), so no
 builder is preallocated per blob and no encode buffer changes hands.
-Producers that hand blocks to the writer keep `Vec<OwnedBlock>` (the other
-`BlockSink`): repack's and degrade's merge-thread builders, for the elements
-that coalesce across input blobs, hand each completed block to
-`PbfWriter::write_primitive_block_owned`, which frames it on the writer's
-executor in sequence order with the raw frames around it.
+Repack's grow workers encode partitions into frames. Repack emits those
+frames in order through `FrameOutput`, which sends them to the writer or
+spools ways and relations for ordered replay when required.
+Degrade's merge-thread builder uses `Vec<OwnedBlock>` (the other `BlockSink`)
+for elements that coalesce across input blobs. It hands each completed
+block to `PbfWriter::write_primitive_block_owned`, which frames it on the
+writer's executor in sequence order with the raw frames around it.
 
 **PbfWriter** - `crates/lib/src/write/writer.rs`:
 - `FrameScratch` - `body_head` (the Blob body's few bytes ahead of its payload), `header_buf`, `compress_buf` (the compressed payload), lazy-init `Compress`/`zstd::Compressor`

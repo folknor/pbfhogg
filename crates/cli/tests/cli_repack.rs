@@ -63,20 +63,10 @@ fn elements_per_blob(path: &Path) -> Vec<(usize, usize, usize)> {
 /// packed at 20 elements/blob. Yields 3 node blobs + 1 way blob + 1
 /// relation blob = 5 OsmData blobs in the input.
 ///
-/// Sizes chosen so the multi-blob kind (nodes) has an input blob size
-/// (20) that is an exact multiple of the shrink-test cap (10). Exact
-/// division means each input blob's `M % cap` tail is zero, so the
-/// merge-thread ordering guard (drain-before-direct-write) never fires
-/// and never splits a tail into its own under-cap block. That is what
-/// keeps the per-kind output blob count equal to `ceil(elements / cap)`
-/// for this fixture (see `repack_blob_count_matches_prediction`). The
-/// ceil identity is NOT general: on a shrink where the cap does not
-/// divide the per-input-blob element count, the guard flushes each input
-/// blob's tail as its own possibly-under-cap block, so the output blob
-/// count depends on the input-blob boundaries and can exceed
-/// `ceil(elements / cap)`. Ways (12) and relations (3) each occupy a
-/// single input blob, so even their non-dividing tails cannot cross an
-/// input-blob boundary and the ceil count still holds for them here.
+/// Each 20-node input blob divides evenly at cap 10. Ways and relations
+/// each occupy one input blob, so the fixture gives the per-kind
+/// `ceil(elements / cap)` counts checked by
+/// `repack_blob_count_matches_prediction`.
 fn write_repack_fixture(
     path: &Path,
 ) -> (
@@ -99,7 +89,7 @@ fn write_repack_fixture(
 // ---------------------------------------------------------------------------
 
 /// Round-trip preserves element count, IDs, and tag multiset across a
-/// shrink (cap=10 vs input 25/blob).
+/// shrink (cap=10 vs input node blobs of 20).
 #[test]
 fn repack_round_trip_preserves_elements_on_shrink() {
     let dir = crate::common::test_scratch();
@@ -141,24 +131,10 @@ fn repack_respects_element_cap() {
     }
 }
 
-/// Output blob count tracks the cap-prediction for each kind on shrinks.
-/// 60 nodes / cap 10 = 6 node blobs. 12 ways / cap 10 = 2 blobs (1 full +
-/// 1 partial of 2). 3 relations / cap 10 = 1 partial.
-///
-/// This test still passes under the merge-thread ordering guard only
-/// because the fixture divides evenly: the multi-blob kind (nodes) has
-/// input blobs of 20 and cap 10 divides 20, so every input blob's tail is
-/// empty and the guard never fires - there is no per-input-blob
-/// fragmentation to inflate the count. Ways and relations each fit in a
-/// single input blob, so their (non-dividing) tails also cannot cross an
-/// input-blob boundary. The `ceil(elements / cap)` identity therefore
-/// holds here but is NOT general: whenever the cap fails to divide the
-/// per-input-blob element count on a multi-blob shrink, the guard emits
-/// each input blob's tail as its own under-cap block and the output blob
-/// count grows with the number of input blobs (accepted trade: the
-/// ordering guard that keeps output monotonic across coalesced blob
-/// boundaries flushes the central builder before each input blob's
-/// direct full blocks, which is what fragments non-dividing tails).
+/// At cap 10 the fixture yields six node blobs, two way blobs (10 and 2),
+/// and one relation blob (3). Each shrink input emits its own remainder
+/// when its count fails to divide evenly, so multiple shrink inputs can
+/// produce more than `ceil(elements / cap)` blocks for their kind.
 #[test]
 fn repack_blob_count_matches_prediction() {
     let dir = crate::common::test_scratch();
@@ -220,12 +196,8 @@ fn repack_rejects_zero_cap() {
         .assert_usage("must be > 0");
 }
 
-/// When the cap exceeds every kind's total element count, the central
-/// builder never flushes mid-stream and each kind emits exactly one
-/// output blob (genuine identity, not a per-input-blob silent
-/// passthrough). The CLI emits the "never fired" warning so users running
-/// `--elements-per-blob 64000` against a small input know the cap had no
-/// effect.
+/// When the cap exceeds every kind's total, each kind fits in one grow
+/// partition. The CLI warns that the cap never fired.
 #[test]
 fn repack_grow_collapses_to_one_blob_per_kind() {
     let dir = crate::common::test_scratch();
@@ -233,8 +205,7 @@ fn repack_grow_collapses_to_one_blob_per_kind() {
     let output = dir.path().join("out.osm.pbf");
 
     write_repack_fixture(&input);
-    // Cap >> per-kind totals (60 nodes, 12 ways, 3 rels): no mid-stream
-    // flush, one output blob per kind.
+    // All three kinds fit in one output blob each at cap 8000.
     let out = run_repack(&input, &output, 8000);
     out.assert_stderr_contains("element cap of 8000 per blob never fired");
 
@@ -262,11 +233,10 @@ fn repack_grow_collapses_to_one_blob_per_kind() {
     );
 }
 
-/// Round-trip preserves element multiset on a grow that also fires the
-/// cap mid-stream: cap=30 vs input 20/blob means the central node
-/// builder spans across input-blob boundaries (input blob 1's 20 nodes
-/// plus 10 of input blob 2 = first output blob; remaining 10 of blob 2
-/// plus all 20 of blob 3 = second output blob).
+/// Round-trip preserves the element multiset when a source blob is split
+/// between grow partitions. At cap 30 the first output blob takes 20 nodes
+/// from the first source and 10 from the second. The second output blob takes
+/// the remaining 10 from the second source and all 20 from the third.
 #[test]
 fn repack_round_trip_preserves_elements_on_grow() {
     let dir = crate::common::test_scratch();
@@ -308,10 +278,8 @@ fn repack_grow_blob_count_matches_prediction() {
     assert_eq!(rel_blobs, 1, "expected 1 relation blob (3 < cap 30)");
 }
 
-/// On a grow that fires the cap mid-stream (cap=30 vs input 20/blob,
-/// 60 total nodes) the no-op-cap warning must NOT appear: at least one
-/// kind's central builder flushes mid-stream, which suppresses the
-/// global warning.
+/// The no-op-cap warning stays quiet when 60 nodes from three input blobs
+/// of 20 fill two grow partitions at cap 30.
 #[test]
 fn repack_grow_no_warning_when_cap_fires() {
     let dir = crate::common::test_scratch();
@@ -393,9 +361,7 @@ fn repack_output_is_monotonic_across_coalesced_blob_boundaries() {
     let input = dir.path().join("in.osm.pbf");
     let output = dir.path().join("out.osm.pbf");
 
-    // A few nodes/ways keep the fixture a well-formed multi-kind PBF; the
-    // 40 relations across two 20-element input blobs are what force the
-    // cross-boundary coalescing with interleaved full blocks.
+    // Two 20-relation input blobs exercise the ordering of shrink remainders.
     let nodes = generate_nodes(5, 1);
     let ways = generate_ways(5, 1, 3, 1);
     let rels = generate_relations(40, 1, 2, 1);
@@ -403,7 +369,7 @@ fn repack_output_is_monotonic_across_coalesced_blob_boundaries() {
     assert!(read_header(&input).is_sorted(), "fixture must be sorted");
 
     // Cap 12 < input relation blob size 20: every relation input blob
-    // splits into a direct full block plus a coalescing tail.
+    // yields one full block and its own remainder block.
     run_repack(&input, &output, 12);
 
     // Header still claims Sort.Type_then_ID; the body must not lie about it.
@@ -525,7 +491,7 @@ fn repack_output_is_monotonic_for_nodes_and_ways() {
 /// ways each occupy a single blob. `write_multi_block_test_pbf` applies one
 /// uniform block size to every kind and so cannot place several small
 /// all-tail relation blobs ahead of a larger full-block-bearing one - the
-/// layout the pending-prepopulated guard test needs. Sync-writer blobs
+/// layout the grow-before-shrink ordering test needs. Sync-writer blobs
 /// carry indexdata (`write_primitive_block` scans block IDs), so repack's
 /// indexdata requirement is satisfied. Allowlist-only (block_builder +
 /// writer).
@@ -593,23 +559,11 @@ fn write_pbf_with_relation_blob_sizes(
     writer.flush().expect("flush");
 }
 
-/// Pins the ordering guard when the merge thread's builder has already
-/// completed a block before a shrink blob arrives: every block it holds or
-/// has completed carries lower IDs than the shrink blob's frames, so all of
-/// them must reach the writer first.
-///
-/// Layout: relation input blobs of sizes 5, 5, 5, 15 (30 relations, IDs
-/// 1..=30), cap 12. The three 5-element blobs are grow blobs (5 < 12), so
-/// they feed the central builder. Their cumulative 15 relations overflow
-/// the cap once: the builder completes a block (IDs 1..=12) and retains
-/// IDs 13..=15. The fourth blob (15 relations, IDs 16..=30) is a shrink
-/// blob its worker frames whole (16..=27 and the remainder 28..=30), so the
-/// guard must write 1..=12 and then flush and write 13..=15 before those
-/// frames to stay ordered.
-///
-/// Before the fix the frame 16..=27 was written first and the buffered
-/// low-ID blocks were flushed only at phase end, so ID 16 preceded ID 1 in
-/// the output - non-monotonic.
+/// Checks that grow partitions and the following shrink frames preserve
+/// relation ID order. At cap 12 the first three input blobs (5 relations
+/// each) produce a full grow partition (IDs 1..=12) and a partial one
+/// (13..=15), with the third source split between them. Both partitions
+/// must precede the fourth input blob's shrink frames (16..=27 and 28..=30).
 #[test]
 fn repack_output_is_monotonic_with_pending_prepopulated_at_guard() {
     let dir = crate::common::test_scratch();
@@ -619,8 +573,7 @@ fn repack_output_is_monotonic_with_pending_prepopulated_at_guard() {
     let nodes = generate_nodes(5, 1);
     let ways = generate_ways(5, 1, 3, 1);
     let rels = generate_relations(30, 1, 2, 1);
-    // Three small all-tail relation blobs (5 each) accumulate a completed
-    // block into `pending`, then a 15-element blob fires the guard.
+    // Three grow inputs fill one partition and start another before shrink.
     write_pbf_with_relation_blob_sizes(&input, &nodes, &ways, &rels, &[5, 5, 5, 15]);
     assert!(read_header(&input).is_sorted(), "fixture must be sorted");
 
@@ -772,12 +725,9 @@ fn way_locations_in_output(path: &Path) -> Vec<(i64, Vec<(i32, i32)>)> {
     out
 }
 
-/// When the input header declares `LocationsOnWays`, repack must re-advertise
-/// the feature AND round-trip every way-ref coordinate exactly, on both of
-/// its encode paths. Against 5 ways in one input blob, cap 2 makes it a
-/// shrink blob, which the worker encodes whole (`add_way_with_locations` on
-/// the worker's builder); cap 8 makes it a grow blob, whose ways travel
-/// owned to the merge thread's builder.
+/// Repack preserves the `LocationsOnWays` header feature and every way-ref
+/// coordinate. With five ways in one source blob, cap 2 exercises shrink
+/// encoding and cap 8 exercises grow partition encoding.
 #[test]
 fn repack_preserves_locations_on_ways() {
     for cap in [2, 8] {
@@ -898,9 +848,7 @@ fn repack_strips_coords_when_input_flag_absent() {
         "fixture must not declare LocationsOnWays"
     );
 
-    // Cap 2 < 5 ways/blob: exercises both the worker full-block path and the
-    // trailing Owned-way merge path, same split as
-    // `repack_preserves_locations_on_ways`.
+    // At cap 2 the shrink worker encodes two full blocks and a remainder.
     run_repack(&input, &output, 2);
 
     assert!(

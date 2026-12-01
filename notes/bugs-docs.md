@@ -519,34 +519,3 @@ each under its input action, and CORRECTNESS.md says the same (only
 `merge-changes --simplify` regroups). Since the streamed tags-filter landed,
 output is not grouped. Reword the row to "input order" after confirming the
 verifier's check claims no grouping.
-
-## DOC-094 - cli_repack.rs test comments describe repack's retired merge thread
-
-Reported by: the spar accounting of the repack slice-walk item, from a scout
-lateral (2026-12-01); read from the source.
-
-Doc comments in `crates/cli/tests/cli_repack.rs` still describe repack as it
-was before parallel grow partitions: "the merge-thread ordering guard
-(drain-before-direct-write)", "the merge thread's builder", ways that travel
-"owned to the merge thread's builder", and "the trailing Owned-way merge
-path". Repack now plans grow slices into partitions that workers encode;
-there is no merge thread or central builder. The shrink round-trip test's
-comment also says "cap=10 vs input 25/blob" while its fixture packs 20
-elements per blob. The assertions still hold. Reword the comments to what
-each test pins under the planner (ordering across partitions, split sources)
-and correct the blob size.
-
-## DOC-095 - pipeline.md says repack hands merge-thread blocks to the writer
-
-Reported by: the spar accounting of the repack slice-walk item, from a scout
-lateral (2026-12-01); read from the source.
-
-The BlockBuilder section of `reference/pipeline.md` says producers keeping
-`Vec<OwnedBlock>` include "repack's and degrade's merge-thread builders, for
-the elements that coalesce across input blobs", which hand each block to
-`PbfWriter::write_primitive_block_owned`. Repack's production path no longer
-does: grow partitions are encoded by workers into framed output and written
-through repack's frame output, and `write_primitive_block_owned` remains in
-repack only in its byte-oracle tests. Degrade still matches the sentence.
-Drop repack from it, and say where repack's grow frames go if the section
-needs it.

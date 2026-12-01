@@ -1,7 +1,8 @@
 //! The ordered rewrite stage every parallel renumber stage runs as.
 //!
 //! Pass 1, stage 2d and R2d share one shape: workers rewrite blobs on the
-//! crate's ordered pool (`crate::ordered_pool`), and the calling thread
+//! crate's ordered pool (`crate::ordered_pool`; pass 1 on its streamed entry
+//! point, beside the schedule walk), and the calling thread
 //! checks cross-blob ID order and writes the results strictly in schedule
 //! order. The pool supplies the bounded window, the ordered failures and the
 //! prompt exit this pool was first written to have (three hand-rolled copies
@@ -106,7 +107,9 @@ impl StrictOrder {
 // while workers wait on reads; folded into the workers, compression
 // queues behind those reads. Cutting on the worker as well would also
 // let each window task hold every piece of an oversize block, each with
-// its own string table. See reference/performance/renumber.md.
+// its own string table. That trial ran pass 1 on this counted pool; pass 1
+// now streams beside the schedule walk, and its own ruling is at
+// run_rewrite_stream. See reference/performance/renumber.md.
 pub(super) fn run_rewrite_stage<S, W>(
     kind: &'static str,
     stage: Phase,
@@ -164,6 +167,16 @@ where
 /// `ordered_pool_*` counters, so this stage leaves its two `*_wait_ns`
 /// stage counters at zero.
 #[allow(clippy::too_many_arguments)]
+// Blocks go to the writer's framing jobs here too, although every result
+// of this pool waits in its own task channel until the consumer takes it.
+// Framing each fitting block on these workers (the framing result carried
+// inside the task's result so the order check still outranks it) measured
+// on bygg planet at 0c629b3f: command peak anon 0.55-0.83 GB lower, but
+// the command 3-12% slower in all three matched pairs, the whole loss in
+// pass 1 (1.5-6.6 s longer, about a quarter fewer busy cores). The walk
+// overlap does not hide it: compression on a worker still delays that
+// worker's next read. The run_rewrite_stage comment covers the counted
+// stages; see reference/performance/renumber.md.
 pub(super) fn run_rewrite_stream<P, L, I, W>(
     kind: &'static str,
     stage: Phase,

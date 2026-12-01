@@ -426,7 +426,7 @@ credits with head progress and an oversized-task rule.
 
 ### PERF-009 / PERF-010 / PERF-011, operation-wide executor and byte scheduling
 
-- **STASH, renumber node worker framing.** Indexed Denmark at `29ff24a1` on bygg (`e7f40107`) showed 88 ms of node submission. The trial shortened the node pass by 21-25 ms, but writer flush drove opposite wall changes and peak anonymous memory rose. The candidate passed `brokkr check` and Denmark renumber verification and was restored. [Profile and pairs](../../reference/performance/renumber.md#node-worker-framing-bygg-2026-11-29-against-29ff24a1), [saved patch](../stashed-perf-009-renumber-pass1-worker-framing.patch).
+- **REFUSED, renumber pass-1 worker framing.** Re-measured on the streamed pass 1 at `0c629b3f` on bygg planet: 0.55-0.83 GB lower peak, 3-12% slower wall in every pair; the stash is deleted. [Planet pairs](../../reference/performance/renumber.md#pass-1-worker-framing-on-the-streamed-pool-bygg-2026-12-01-against-0c629b3f).
 - **DEFER, unified CPU workers, byte admission and output coordinator.** PERF-010 outlines starting with one paid ready-work handoff. PERF-011 retains the measured apply planning and payload split, including head progress and oversized-item rules. Keep blocking I/O and callbacks independent of CPU admission. [Read pipeline](../../reference/performance/read-pipeline.md), [writer windows](../../reference/performance/write-pipeline.md).
 
 ### PERF-064 / PERF-070, verifier decoded stream architecture

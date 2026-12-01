@@ -1,5 +1,46 @@
 # Renumber
 
+## Pass 1 worker framing on the streamed pool (bygg, 2026-12-01, against `0c629b3f`)
+
+```sh
+brokkr fstrim                                 # once, at the head of the suite
+python3 scripts/evict_page_cache.py <input>   # before each cell
+brokkr bench --iterations 1 --commit HEAD id-remap --dataset planet
+brokkr bench --iterations 1 id-remap --dataset planet
+```
+
+A is `0c629b3f`: pass 1 streams beside the schedule walk and hands
+uncompressed node blocks to the writer's framing jobs, so each of the
+window's finished results holds a whole raw block until the consumer
+takes it. B frames each block within the sure bound on the pass-1 worker
+that rewrote it (`frame_owned_block_pipelined`, no tagdata), carrying the
+framing result inside the task's result so the cross-blob order check
+still outranks a framing failure; larger blocks still cross whole for the
+consumer's cut. Default output (buffered, renumber's default
+compression). Planet, interleaved:
+
+| Order | Arm | Run | Wall | Pass-1 segment | Cores there | Segment peak | Command peak |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | A | `575b8e71` | 58.36 s | 34.9 s | 26.9 | 4.37 GB | 4.71 GB |
+| 2 | B | `bf3ef3f3` | 60.29 s | 36.4 s | 21.9 | 2.66 GB | 3.88 GB |
+| 3 | A | `0d46fcd1` | 61.72 s | 36.5 s | 25.2 | 3.79 GB | 4.36 GB |
+| 4 | B | `de62c09e` | 67.33 s | 41.4 s | 18.0 | 2.65 GB | 3.81 GB |
+| 5 | A | `60c9aeff` | 60.59 s | 35.7 s | 25.8 | 3.95 GB | 4.48 GB |
+| 6 | B | `ac99c46f` | 67.74 s | 42.3 s | 17.6 | 2.59 GB | 3.86 GB |
+
+The pass-1 segment is the `RENUMBER_EXT_SCHEDULE_START` row of
+`brokkr sidecar --compare`, which runs to the walk's end; peaks are peak
+anonymous memory. B was slower in every pair (+3.3, +9.1, +11.8%), the
+whole loss in that segment; every later phase was within noise. B cut the
+command peak by 0.55 to 0.83 GB and the pass-1 peak by 1.1 to 1.7 GB.
+Not landed: a 3 to 12% planet wall regression does not buy the memory.
+Pass 1 ending with the walk did not hide the codec work. Busy cores in
+the segment fell by about a quarter: compression on a worker still holds
+back that worker's next read, and the walk stretched with pass 1. This
+closes inline worker framing on the streamed pass 1; framing on the
+writer's pool before ordered delivery is a different mechanism and
+remains unmeasured.
+
 ## Pass 1 on the schedule walk's stream (bygg, 2026-12-01, against `50758125`)
 
 ```sh

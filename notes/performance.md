@@ -218,6 +218,15 @@ the reorder window. Bound uncompressed bytes from assembly through
 framing and reserve credit for the head task so later tasks cannot
 exhaust the budget and block ordered progress.
 
+Renumber pass 1 is a second site for the same shape. Its streamed window
+holds whole uncompressed node blocks; framing them inline on the pass-1
+workers cut the planet command peak by 0.55-0.83 GB but cost 3-12% wall,
+because compression delayed the workers' reads
+(`reference/performance/renumber.md`, "Pass 1 worker framing on the
+streamed pool"). Framing on the writer's pool before delivery might keep
+the memory without the read delay; its own peak (raw blocks in flight to
+the pool, executor scratch) is unknown.
+
 ## PERF-010 - Several independently sized CPU pools instead of one scheduler
 
 Reported by: pipeline, output.
@@ -624,30 +633,6 @@ requires sorted indexed input.
 Kind: reuse join algorithms; generalize later.
 
 Commit `53c1f364` parallelized stage A streets. Price further producer/consumer changes with that path on both arms.
-
-## PERF-097 - Renumber pass-1 worker framing was ruled on the pool pass 1 left
-
-Reported by: the spar accounting of the streamed-window item, from a scout
-lateral (2026-12-01); read from source, not measured.
-
-Renumber keeps writer-side framing for its rewrite stages (the comment above
-`run_rewrite_stage`, `renumber/pool.rs`; the node trial in
-[renumber.md](../reference/performance/renumber.md#node-worker-framing-bygg-2026-11-29-against-29ff24a1)),
-with reopening tied to a change in worker waits or pool scheduling. Both
-measurements ran pass 1 on the counted pool. Since `5fb8ac7f` pass 1 runs on
-the streamed pool (`run_rewrite_stream`, `single_terminal_window`), where
-every finished task holds its whole rewritten node block until the writer
-takes it, and the pass-1 planet peak sits 0.3 to 0.6 GB above the counted
-pool. Framed results are smaller (time-filter snapshot's compressed-frame
-results did not move its peak when the window shrank), so worker framing
-on pass 1 now trades differently from what was ruled.
-
-`notes/stashed-perf-009-renumber-pass1-worker-framing.patch` (linked from
-`notes/briefs/queue.md`) patches the `Phase::Pass1` branch of
-`run_rewrite_stage`, which no longer handles pass 1, so it cannot be
-applied as a starting point. Decide whether pass-1 worker framing is worth
-a planet peak and stage-span pair on the streamed pool; either way drop or
-replace the stash.
 
 ## PERF-099 - Multi-extract's membership merge is unpriced on ID-shuffled input
 

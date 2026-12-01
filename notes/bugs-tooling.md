@@ -247,3 +247,23 @@ Reported by: the spar on bz 82 and 89 (2026-12-01).
 the boundary now probes the handed CLI with `cat --direct-io` to report a
 build missing `linux-direct-io` before any check runs, as the usage section
 of the same document says. Reword the probe rule to name that one probe.
+
+## TOOL-075 - A legacy [program] host's registered files go unprotected
+
+Reported by: the spar on bz 90 and 91 (2026-12-02).
+
+Devkit reserves the top-level `program` key outright (a deliberate
+divergence in `reference/datasets.md` Host selection), so `hosts::names`
+never lists a legacy top-level `[program]` section (an explicit
+`[host.program]` is inventoried). brokkr reads a `[program]` table that loads as a host config
+as a legacy host, so a brokkr-valid `[program]` host can register a file such
+as `.brokkr.toml.registry.lock`, and the registry writer, working on another
+host, would create its lock there without seeing the registration
+(`Registry::refuse_protected` in `crates/devkit/src/lock.rs` only walks the
+inventoried hosts). The selection refusal fires only when host `program` is
+asked for. Cheap mitigation: have the registry also scan
+`program.datasets.*` for string `file` registrations under `program`'s data
+root and protect those paths, without judging whether the table is a host.
+pbfhogg's own `[program.datasets]` program entry holds no such registrations,
+so this protects nothing extra in practice. Refusing registry writes when
+`program.datasets` exists is wrong: it would refuse pbfhogg's own config.

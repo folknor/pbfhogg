@@ -1,9 +1,11 @@
-//! Host selection and the registry lock.
+//! Host selection, composition and the registry lock.
 //!
-//! The conformance tests run brokkr's own host-selection and data-path
-//! fixtures, vendored verbatim with their README under
+//! The conformance tests run brokkr's own host-selection, data-path and
+//! composition fixtures, vendored verbatim with their README under
 //! `crates/devkit/fixtures/brokkr-host/` from the host fixtures directory of
-//! brokkr's source tree; refresh the copy when brokkr changes them. Each case's `config` is written
+//! brokkr's source tree; refresh the whole folder when brokkr changes it.
+//! The same folder's `top-level-keys.toml` is read by production code
+//! (`keys.rs`), not only by tests. Each selection case's `config` is written
 //! to a fresh project directory and its `hostname` handed to the resolver.
 //! This crate has no `output` path, so that column is not checked.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -144,6 +146,170 @@ fn brokkr_data_paths_conformance() {
             }
         }
     }
+}
+
+/// brokkr's composition fixture: each case's files are written under a fresh
+/// directory, the optional user layer beside them (outside the
+/// composition), and the composed table compared by value. Refusal wording
+/// is not part of the fixture, so each refusal tag maps to this crate's own.
+#[test]
+fn brokkr_composition_conformance() {
+    for case in cases(include_str!("../fixtures/brokkr-host/composition.toml")) {
+        let name = string(&case, "name");
+        let scratch = pbfhogg_test_scratch::scratch();
+        let dir = std::fs::canonicalize(scratch.path()).unwrap();
+        let tree = dir.join("tree");
+        for (rel, text) in case["files"].as_table().unwrap() {
+            let path = tree.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text.as_str().unwrap()).unwrap();
+        }
+        let user = case.get("user").map(|text| {
+            let path = dir.join("user.toml");
+            std::fs::write(&path, text.as_str().unwrap()).unwrap();
+            path
+        });
+        let root = tree.join(
+            case.get("root")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("brokkr.toml"),
+        );
+        let loaded = Config::load(&root, user.as_deref());
+        let expected = case["expected"].as_table().unwrap();
+        match string(expected, "outcome") {
+            "composed" => {
+                let want: toml::Table = toml::from_str(string(expected, "composed")).unwrap();
+                assert_eq!(loaded.unwrap().composed(), &want, "{name}");
+            }
+            "refused" => {
+                let needle = match string(expected, "refusal") {
+                    "cycle" => "include cycle",
+                    "included_twice" => "included more than once",
+                    "project_in_include" => "'project' belongs in the project's own",
+                    "missing" => "No such file or directory",
+                    "include_shape" => "'include'",
+                    "results_server_in_project" => "'results_server' belongs to the user config",
+                    "user_key" => "is not allowed in the user-wide config",
+                    other => panic!("{name}: unknown refusal {other}"),
+                };
+                let err = loaded.unwrap_err().to_string();
+                assert!(err.contains(needle), "{name}: {err}");
+            }
+            other => panic!("{name}: unknown outcome {other}"),
+        }
+    }
+}
+
+/// The vendored claim table loads, and a refreshed copy that would let the
+/// user layer reach host or dataset tables, or that claims something this
+/// crate cannot read, refuses instead of loading wrong.
+#[test]
+fn the_vendored_key_claims_load_and_guard_the_user_layer() {
+    crate::keys::parse(include_str!("../fixtures/brokkr-host/top-level-keys.toml")).unwrap();
+    for (text, needle) in [
+        (
+            "user_keys = ['host']\n[[key]]\nname = 'host'\nclaim = 'always'\n",
+            "user key 'host'",
+        ),
+        (
+            "user_keys = ['x']\n[[key]]\nname = 'x'\nclaim = 'value'\n",
+            "user key 'x'",
+        ),
+        ("user_keys = ['x']\n", "no [[key]] entries"),
+        (
+            "user_keys = ['stray']\n[[key]]\nname = 'x'\nclaim = 'always'\n",
+            "user key 'stray'",
+        ),
+        (
+            "user_keys = []\n[[key]]\nname = 'x'\nclaim = 'new'\n",
+            "unknown claim 'new'",
+        ),
+        (
+            "user_keys = []\n[[key]]\nname = 'x'\nclaim = 'always'\n[[key]]\nname = 'x'\nclaim = 'value'\n",
+            "claimed twice",
+        ),
+        (
+            "user_keys = []\n[[key]]\nname = 'program'\nclaim = 'host_shaped'\n\
+             [[key]]\nname = 'x'\nclaim = 'host_shaped'\n\
+             [[key]]\nname = 'results_server'\nclaim = 'user_only'\n",
+            "the HostShaped keys are [\"program\", \"x\"]",
+        ),
+        (
+            "user_keys = []\n[[key]]\nname = 'program'\nclaim = 'host_shaped'\n",
+            "the UserOnly keys are []",
+        ),
+    ] {
+        let err = crate::keys::parse(text).unwrap_err();
+        assert!(err.contains(needle), "{err}");
+    }
+}
+
+/// As brokkr does, a read user layer prunes an empty `[textlint_preset]`
+/// even when it defines no preset itself; without a user layer it stays.
+#[test]
+fn an_empty_preset_table_goes_only_under_a_user_layer() {
+    let (_s, root) = project("[textlint_preset]\n");
+    std::fs::write(
+        root.join("user.toml"),
+        "results_server = 'https://r.example'\n",
+    )
+    .unwrap();
+    let with = Config::load(&root.join("brokkr.toml"), Some(&root.join("user.toml"))).unwrap();
+    assert!(!with.composed().contains_key("textlint_preset"));
+    assert!(load(&root).composed().contains_key("textlint_preset"));
+}
+
+/// A `[results_server]` table is a hostname section (only a non-table value
+/// is the user setting): it is in the inventory, owns its datasets in the
+/// file that declares them, and its registrations are protected while the
+/// registry works on another host.
+#[test]
+fn a_results_server_table_is_a_host_the_registry_sees() {
+    let (_s, root) = project("include = ['site.toml']\n[h]\ndata = 'data'\n");
+    std::fs::write(
+        root.join("site.toml"),
+        "[results_server]\ndata = '.'\n[results_server.datasets.d]\norigin = 'x'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("user.toml"),
+        "results_server = 'https://r.example'\n",
+    )
+    .unwrap();
+    let user = root.join("user.toml");
+    let load_user = || Config::load(&root.join("brokkr.toml"), Some(&user)).unwrap();
+    assert_eq!(
+        load_user().data_dir("results_server").unwrap(),
+        root.join(".")
+    );
+    let registry = load_user().lock_registry().unwrap();
+    let mut edit = registry.edit_dataset("results_server", "d").unwrap();
+    edit.set_pbf("raw", &entry()).unwrap();
+    edit.commit().unwrap();
+    drop(registry);
+    assert!(
+        std::fs::read_to_string(root.join("site.toml"))
+            .unwrap()
+            .contains(ENTRY)
+    );
+
+    std::fs::write(
+        root.join("site.toml"),
+        "[results_server]\ndata = '.'\n[results_server.datasets.d.pbf.raw]\n\
+         file = '.brokkr.toml.registry.lock'\n",
+    )
+    .unwrap();
+    pbfhogg_test_scratch::refused(
+        load_user().lock_registry(),
+        "registered by 'd' of host 'results_server'",
+    );
+
+    // A non-string user value refuses; a project-layer value refuses.
+    std::fs::write(&user, "[results_server]\ndata = 'd'\n").unwrap();
+    pbfhogg_test_scratch::refused(
+        Config::load(&root.join("brokkr.toml"), Some(&user)),
+        "'results_server' must be a string",
+    );
 }
 
 /// `program` is reserved here (brokkr decides it by deserializing a host

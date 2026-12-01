@@ -285,12 +285,18 @@ does, acquires its diffs itself.
 
 ## Host selection
 
-Devkit selects a host by brokkr's rules, held to them by brokkr's own
-host-selection and data-path conformance fixtures, vendored under
-`crates/devkit/fixtures/brokkr-host/` and run by devkit's unit tests. A
-host is an explicit `[host.NAME]` table or a top-level table that is not a
-section brokkr reserves; a top-level key brokkr claims only as a value
-(`strip_rustflags` and its kin) is a host when it holds a table. The
+Devkit composes a config and selects a host by brokkr's rules, held to them
+by brokkr's own host-selection, data-path and composition conformance
+fixtures, vendored verbatim under `crates/devkit/fixtures/brokkr-host/` and
+run by devkit's unit tests. Which top-level keys brokkr claims is not a hand
+copy: devkit reads the vendored `top-level-keys.toml` itself, so refreshing
+that folder from brokkr's is the whole update, and a refreshed copy that
+would let the user-wide config supply a host or dataset table refuses to
+load. A host is an explicit `[host.NAME]` table or a top-level table that is
+not a key brokkr claims outright; a top-level key brokkr claims only as a
+value (`strip_rustflags` and its kin, and `results_server`, whose non-table
+value is the user-wide config's and refuses in a project file) is a host
+when it holds a table. The
 inventory is checked whole, as brokkr checks it: a host spelled both ways,
 an empty host table, an empty or malformed `[host]` and an unclaimed
 top-level scalar refuse, whichever host was asked for. Host field types are
@@ -306,12 +312,17 @@ still refuse such a host, as above.
 Deliberate divergences from brokkr, each refusing rather than reading
 ambiguously:
 
-- `program` is always reserved. brokkr reads a top-level `program` table
-  as a legacy host when it deserializes as a host config, otherwise as its
-  named-program registry; deciding that needs brokkr's whole typed host
-  schema. A host named `program` is selected as `[host.program]`, and
-  asking for host `program` beside a top-level `program` table refuses
-  instead of defaulting.
+- `program` (the fixture's one `host_shaped` key) is always reserved.
+  brokkr reads a top-level `program` table as a legacy host when it
+  deserializes as a host config, otherwise as its named-program registry;
+  deciding that needs brokkr's whole typed host schema. A host named
+  `program` is selected as `[host.program]`, and asking for host `program`
+  when no `[host.program]` exists but a top-level `program` table does
+  refuses instead of defaulting. A refreshed fixture that claims another
+  key `host_shaped` refuses to load until devkit decides how to read it.
+- The user-wide config's `results_server` must be a string, and devkit
+  discards it; brokkr also validates it as a URL, which devkit does not
+  repeat. Under `brokkr run`, brokkr has already validated the same file.
 - An `osc` key must be a canonical decimal sequence (above). brokkr accepts
   any key; devkit identifies a diff by its number, so `011` beside `11`
   would name one sequence twice.

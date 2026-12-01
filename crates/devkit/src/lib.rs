@@ -5,6 +5,7 @@
 mod compose;
 mod datasets;
 mod hosts;
+mod keys;
 mod lock;
 mod paths;
 mod registry;

@@ -1,0 +1,169 @@
+# Every top-level key brokkr claims, with its claim rule. Any other
+# top-level table is a hostname section. See README.md.
+
+# The only top-level keys the user-wide config may carry.
+user_keys = ["textlint", "textlint_preset", "script_check", "results_server"]
+
+[[key]]
+name = "project"
+claim = "always"
+
+[[key]]
+name = "include"
+claim = "always"
+
+[[key]]
+name = "host"
+claim = "always"
+
+[[key]]
+name = "dependency_rule"
+claim = "always"
+
+[[key]]
+name = "check"
+claim = "always"
+
+[[key]]
+name = "test"
+claim = "always"
+
+[[key]]
+name = "quarantine"
+claim = "always"
+
+[[key]]
+name = "capture_env"
+claim = "always"
+
+[[key]]
+name = "gremlins"
+claim = "always"
+
+[[key]]
+name = "header"
+claim = "always"
+
+[[key]]
+name = "textlint"
+claim = "always"
+
+[[key]]
+name = "textlint_preset"
+claim = "always"
+
+[[key]]
+name = "script_check"
+claim = "always"
+
+[[key]]
+name = "manifest"
+claim = "always"
+
+[[key]]
+name = "rustdoc"
+claim = "always"
+
+[[key]]
+name = "deps"
+claim = "always"
+
+[[key]]
+name = "clippy"
+claim = "always"
+
+[[key]]
+name = "lints"
+claim = "always"
+
+[[key]]
+name = "bin"
+claim = "always"
+
+[[key]]
+name = "member_check"
+claim = "always"
+
+[[key]]
+name = "fixture_lint"
+claim = "always"
+
+[[key]]
+name = "disable_toolchain"
+claim = "always"
+
+[[key]]
+name = "cargo_env"
+claim = "always"
+
+[[key]]
+name = "bench"
+claim = "always"
+
+[[key]]
+name = "bench_params"
+claim = "always"
+
+[[key]]
+name = "data"
+claim = "always"
+
+[[key]]
+name = "litehtml"
+claim = "always"
+
+[[key]]
+name = "sluggrs"
+claim = "always"
+
+[[key]]
+name = "ratatoskr"
+claim = "always"
+
+[[key]]
+name = "piners"
+claim = "always"
+
+[[key]]
+name = "dellingr"
+claim = "always"
+
+[[key]]
+name = "mogwai"
+claim = "always"
+
+[[key]]
+name = "strip_rustflags"
+claim = "value"
+
+[[key]]
+name = "lint_sweep"
+claim = "value"
+
+[[key]]
+name = "install"
+claim = "value"
+
+[[key]]
+name = "bench_lib"
+claim = "value"
+
+[[key]]
+name = "bench_scripts"
+claim = "value"
+
+[[key]]
+name = "bench_scripts_exempt"
+claim = "value"
+
+[[key]]
+name = "bench_tests"
+claim = "value"
+
+[[key]]
+name = "program"
+claim = "host_shaped"
+
+[[key]]
+name = "results_server"
+claim = "user_only"

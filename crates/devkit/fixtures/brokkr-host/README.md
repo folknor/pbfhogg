@@ -36,3 +36,38 @@ that filesystem lookup of each returned path reaches its `physical` path
 under the project root. In the symlink case, folding `..` before looking up
 `alias` would reach the decoy directories directly under the root. Eagerly
 canonicalizing the returned path would change its spelling.
+
+## Top-level keys
+
+`top-level-keys.toml` lists every top-level key Brokkr claims, so a consumer
+can compare its own copy against it instead of hand-copying Brokkr's
+constants. Brokkr's own test fails when the file and its key sets differ.
+Each `[[key]]` has one of these claims.
+
+- `always`: never a hostname section, whatever its value.
+- `value`: claimed only when its value is not a table. A table under the name
+  is a hostname section. An array of tables is not a table.
+- `host_shaped`: a table under the name that loads as a host config is a
+  hostname section. Any other value is claimed.
+- `user_only`: a non-table value belongs to the user-wide config, which
+  takes it out before composition. A project layer that sets it is refused
+  (see `composition.toml`). A table under the name is a hostname section.
+
+`user_keys` lists the only top-level keys the user-wide config may carry.
+
+## Composition
+
+`composition.toml` covers `include`, the merge rules and the user layer.
+For each `[[case]]`, write every entry of `files` under a fresh directory,
+keyed by its relative path. The project config is `root`, `brokkr.toml`
+when absent. When the case has `user`, write it to a file outside the
+composition and read it as the user-wide config. Compose, then compare
+with `expected`.
+
+- `composed`: the composed table, as TOML text. Compare tables by value: key
+  order does not matter, array order does. `include` is consumed and the
+  user layer's `results_server` is taken out, so neither appears.
+- `refused`: composition fails. `refusal` names why: `cycle`,
+  `included_twice`, `project_in_include`, `missing`, `include_shape`,
+  `results_server_in_project` or `user_key`. Message wording is Brokkr's own
+  and not part of the fixture.

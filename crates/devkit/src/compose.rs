@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
+use crate::keys::{self, Claim};
 
 /// Select brokkr's user config from already-read environment values.
 /// An empty override disables it. Relative XDG paths are ignored.
@@ -116,27 +117,39 @@ impl Config {
             opening,
             ..Walk::default()
         };
+        // `Some` once a user layer is read: brokkr prunes only then.
+        let mut user_presets: Option<Vec<String>> = None;
         if let Some(path) = user_file {
             match read(path, opening) {
                 Ok(text) => {
                     let mut user = parse(path, &text)?;
+                    let allowed = keys::user_keys();
                     for key in user.keys() {
-                        if ![
-                            "textlint",
-                            "textlint_preset",
-                            "script_check",
-                            "results_server",
-                        ]
-                        .contains(&key.as_str())
-                        {
+                        if !allowed.iter().any(|k| k == key) {
                             return Err(Error::message(format!(
                                 "{}: '{key}' is not allowed in the user-wide config",
                                 path.display()
                             )));
                         }
                     }
-                    // This private user setting never enters project composition.
-                    user.remove("results_server");
+                    // User-only settings (`results_server`) never enter
+                    // project composition. brokkr requires a URL string and
+                    // validates it; this crate never uses the value, so it
+                    // checks the type only and discards it. Under `brokkr
+                    // run` brokkr has already validated the same file; a
+                    // caller handing `load` a user path itself gets the type
+                    // check alone.
+                    for key in keys::claimed(Claim::UserOnly) {
+                        if let Some(value) = user.remove(key)
+                            && !value.is_str()
+                        {
+                            return Err(Error::message(format!(
+                                "{}: '{key}' must be a string",
+                                path.display()
+                            )));
+                        }
+                    }
+                    user_presets = Some(table_names(&user));
                     walk.seen.insert(
                         std::fs::canonicalize(path).map_err(|e| Error::message(e.to_string()))?,
                     );
@@ -147,6 +160,9 @@ impl Config {
             }
         }
         walk.visit(project_file, false, &mut table)?;
+        if let Some(user_presets) = &user_presets {
+            drop_orphaned_user_presets(&mut table, user_presets, &walk.sources);
+        }
         Ok(Self {
             root,
             table,
@@ -252,8 +268,13 @@ impl Walk {
                 "'project' belongs in the project's own brokkr.toml".into()
             ));
         }
-        if table.contains_key("results_server") {
-            return Err(at("'results_server' belongs to the user config".into()));
+        // Checked file by file, before merging, so a higher layer's table of
+        // the same name cannot hide a lower layer's refused value. A table
+        // under the name is a hostname section, not the setting.
+        for key in keys::claimed(Claim::UserOnly) {
+            if table.get(key).is_some_and(|v| !v.is_table()) {
+                return Err(at(format!("'{key}' belongs to the user config")));
+            }
         }
         let includes = match table.remove("include") {
             None => Vec::new(),
@@ -318,6 +339,67 @@ fn merge(base: &mut toml::Table, overlay: toml::Table, path: &mut Vec<String>) {
             }
         }
         path.pop();
+    }
+}
+
+/// The `[textlint_preset.NAME]` tables a layer defines.
+fn table_names(layer: &toml::Table) -> Vec<String> {
+    layer
+        .get("textlint_preset")
+        .and_then(toml::Value::as_table)
+        .map(|presets| {
+            presets
+                .iter()
+                .filter(|(_, v)| v.is_table())
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// brokkr's `drop_orphaned_user_presets`: remove each `[textlint_preset.*]`
+/// table that only the user layer defines as a table (`user`) and that no
+/// composed `[[textlint]]` rule references, by a string or an array
+/// `preset`. The user file is shared by every project, so brokkr drops what
+/// a project cannot fix rather than refusing it as dead config. A preset any
+/// project file defines as a table stays, as does a non-table value, which
+/// brokkr's parser judges later. Run whenever a user layer was read, even
+/// one defining no preset: an emptied or empty `[textlint_preset]` goes too.
+fn drop_orphaned_user_presets(merged: &mut toml::Table, user: &[String], sources: &[Source]) {
+    let mut referenced: HashSet<&str> = HashSet::new();
+    if let Some(toml::Value::Array(rules)) = merged.get("textlint") {
+        for rule in rules {
+            match rule.get("preset") {
+                Some(toml::Value::String(name)) => {
+                    referenced.insert(name);
+                }
+                Some(toml::Value::Array(names)) => {
+                    referenced.extend(names.iter().filter_map(toml::Value::as_str));
+                }
+                _ => {}
+            }
+        }
+    }
+    let orphans: Vec<String> = user
+        .iter()
+        .filter(|name| !referenced.contains(name.as_str()))
+        .filter(|name| {
+            !sources
+                .iter()
+                .any(|source| table_names(&source.table).contains(name))
+        })
+        .cloned()
+        .collect();
+    let Some(toml::Value::Table(presets)) = merged.get_mut("textlint_preset") else {
+        return;
+    };
+    for name in orphans {
+        if presets.get(&name).is_some_and(toml::Value::is_table) {
+            presets.remove(&name);
+        }
+    }
+    if presets.is_empty() {
+        merged.remove("textlint_preset");
     }
 }
 

@@ -1,0 +1,355 @@
+# Config composition: includes, the merge rules and the user layer.
+# See README.md for how to run a case.
+
+[[case]]
+name = "tables_merge_and_the_including_file_wins"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml"]
+[h]
+port = 2
+'''
+"a.toml" = '''
+[h]
+port = 1
+data = "d"
+[h.datasets.x]
+origin = "o"
+'''
+[case.expected]
+outcome = "composed"
+composed = '''
+project = "p"
+[h]
+port = 2
+data = "d"
+[h.datasets.x]
+origin = "o"
+'''
+
+[[case]]
+name = "includes_resolve_against_their_own_file_and_later_ones_win"
+root = "proj/brokkr.toml"
+[case.files]
+"proj/brokkr.toml" = '''
+project = "p"
+include = ["../shared/a.toml", "../shared/b.toml"]
+'''
+"shared/a.toml" = '''
+include = ["deep/c.toml"]
+[h]
+port = 1
+'''
+"shared/b.toml" = '''
+[h]
+port = 2
+'''
+"shared/deep/c.toml" = '''
+[h]
+port = 0
+data = "c"
+'''
+[case.expected]
+outcome = "composed"
+composed = '''
+project = "p"
+[h]
+port = 2
+data = "c"
+'''
+
+[[case]]
+name = "table_arrays_join_and_shadow_by_name"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml"]
+[[check]]
+name = "b"
+features = ["local"]
+[[check]]
+name = "c"
+'''
+"a.toml" = '''
+[[check]]
+name = "a"
+[[check]]
+features = ["unnamed"]
+[[check]]
+name = "b"
+features = ["shared"]
+'''
+[case.expected]
+outcome = "composed"
+composed = '''
+project = "p"
+[[check]]
+name = "a"
+[[check]]
+features = ["unnamed"]
+[[check]]
+name = "b"
+features = ["local"]
+[[check]]
+name = "c"
+'''
+
+[[case]]
+name = "plain_and_empty_arrays_replace"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml"]
+capture_env = ["B*"]
+check = []
+'''
+"a.toml" = '''
+capture_env = ["A*"]
+[[check]]
+name = "a"
+'''
+[case.expected]
+outcome = "composed"
+composed = '''
+project = "p"
+capture_env = ["B*"]
+check = []
+'''
+
+[[case]]
+name = "a_cargo_env_entry_is_replaced_whole"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml"]
+[cargo_env]
+ID = { command = "new" }
+'''
+"a.toml" = '''
+[cargo_env]
+ID = { command = "old", if_exists = "old.py" }
+OTHER = "o"
+'''
+[case.expected]
+outcome = "composed"
+composed = '''
+project = "p"
+[cargo_env]
+ID = { command = "new" }
+OTHER = "o"
+'''
+
+[[case]]
+name = "a_bench_script_replaces_either_alternative"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml"]
+[bench.x]
+script = "return 1"
+'''
+"a.toml" = '''
+[bench.x]
+script_file = "x.lua"
+description = "kept"
+'''
+[case.expected]
+outcome = "composed"
+composed = '''
+project = "p"
+[bench.x]
+script = "return 1"
+description = "kept"
+'''
+
+[[case]]
+name = "a_bench_changelog_is_replaced_whole"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml"]
+[[bench.x.changelog]]
+note = "b"
+'''
+"a.toml" = '''
+[[bench.x.changelog]]
+note = "a"
+'''
+[case.expected]
+outcome = "composed"
+composed = '''
+project = "p"
+[[bench.x.changelog]]
+note = "b"
+'''
+
+[[case]]
+name = "a_results_server_table_is_a_hostname_section"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+[results_server]
+data = "d"
+'''
+[case.expected]
+outcome = "composed"
+composed = '''
+project = "p"
+[results_server]
+data = "d"
+'''
+
+[[case]]
+name = "the_user_layer_is_lowest_and_loses_shadowed_entries"
+user = '''
+results_server = "https://results.example"
+[[textlint]]
+name = "u"
+preset = "used"
+[[textlint]]
+name = "shared"
+pattern = "user"
+[textlint_preset.used]
+pattern = "x"
+[textlint_preset.unused]
+pattern = "y"
+[[script_check]]
+name = "s"
+run = "user"
+'''
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+[[textlint]]
+name = "shared"
+pattern = "project"
+[textlint_preset.mine]
+pattern = "z"
+[[script_check]]
+name = "s"
+run = "project"
+'''
+[case.expected]
+outcome = "composed"
+composed = '''
+project = "p"
+[[textlint]]
+name = "u"
+preset = "used"
+[[textlint]]
+name = "shared"
+pattern = "project"
+[textlint_preset.used]
+pattern = "x"
+[textlint_preset.mine]
+pattern = "z"
+[[script_check]]
+name = "s"
+run = "project"
+'''
+
+[[case]]
+name = "an_include_cycle_is_refused"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml"]
+'''
+"a.toml" = '''
+include = ["brokkr.toml"]
+'''
+[case.expected]
+outcome = "refused"
+refusal = "cycle"
+
+[[case]]
+name = "a_file_reached_twice_is_refused"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml", "b.toml"]
+'''
+"a.toml" = ""
+"b.toml" = '''
+include = ["a.toml"]
+'''
+[case.expected]
+outcome = "refused"
+refusal = "included_twice"
+
+[[case]]
+name = "project_in_an_include_is_refused"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml"]
+'''
+"a.toml" = '''
+project = "q"
+'''
+[case.expected]
+outcome = "refused"
+refusal = "project_in_include"
+
+[[case]]
+name = "a_missing_include_is_refused"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["absent.toml"]
+'''
+[case.expected]
+outcome = "refused"
+refusal = "missing"
+
+[[case]]
+name = "include_must_be_an_array_of_paths"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = "a.toml"
+'''
+"a.toml" = ""
+[case.expected]
+outcome = "refused"
+refusal = "include_shape"
+
+[[case]]
+name = "an_empty_include_entry_is_refused"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = [" "]
+'''
+[case.expected]
+outcome = "refused"
+refusal = "include_shape"
+
+[[case]]
+name = "results_server_in_a_project_layer_is_refused"
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+include = ["a.toml"]
+'''
+"a.toml" = '''
+results_server = "https://results.example"
+'''
+[case.expected]
+outcome = "refused"
+refusal = "results_server_in_project"
+
+[[case]]
+name = "a_project_key_in_the_user_layer_is_refused"
+user = '''
+[h]
+data = "d"
+'''
+[case.files]
+"brokkr.toml" = '''
+project = "p"
+'''
+[case.expected]
+outcome = "refused"
+refusal = "user_key"

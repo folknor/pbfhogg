@@ -2,80 +2,37 @@
 //!
 //! brokkr's own host-selection and data-path conformance fixtures are
 //! vendored under `crates/devkit/fixtures/brokkr-host/` and run by the unit
-//! tests (`host_tests.rs`), so
-//! the two resolvers cannot drift silently. What this module checks is the
+//! tests (`host_tests.rs`), so the two resolvers cannot drift silently, and
+//! which top-level keys are hosts is read from brokkr's `top-level-keys.toml`
+//! in the same folder (`keys.rs`). What this module checks is the
 //! inventory's shape and spelling: the `[host]` namespace, which top-level
 //! tables are hosts, duplicate spellings and empty host tables. It does not
 //! type-check host fields the way brokkr's `HostConfig` deserializer does; a
 //! wrongly typed field this crate reads (`data`, `scratch`, `datasets`) is
 //! refused where it is read.
 //!
-//! One deliberate divergence: brokkr reads a top-level `program` table as a
-//! legacy host when it deserializes as a host config, and otherwise as its
-//! named-program registry. Deciding that exactly needs brokkr's whole typed
-//! host schema, so here `program` is always reserved, and a host named
-//! `program` is selected only as `[host.program]`. Asking for host `program`
-//! when only a top-level `program` table exists refuses rather than
-//! defaulting, so the divergence is never silent.
+//! One deliberate divergence: brokkr reads a top-level `host_shaped` key
+//! (today `program`) as a legacy host when it deserializes as a host config,
+//! and otherwise as its named-program registry. Deciding that exactly needs
+//! brokkr's whole typed host schema, so here such a key is always reserved,
+//! and a host of that name is selected only as `[host.program]`. Asking for
+//! host `program` when no `[host.program]` but a top-level `program` table
+//! exists refuses
+//! rather than defaulting, so the divergence is never silent.
 
 use crate::Error;
-
-/// Top-level keys brokkr owns: its `SECTIONS`, its project-owned sections
-/// (`project_config::PROJECT_SECTIONS`), and `program`. A table under one of
-/// these names is never a legacy `[<hostname>]` table; such a host is spelled
-/// `[host.<name>]`.
-const RESERVED: &[&str] = &[
-    "project",
-    "include",
-    "host",
-    "dependency_rule",
-    "check",
-    "test",
-    "quarantine",
-    "capture_env",
-    "gremlins",
-    "header",
-    "textlint",
-    "textlint_preset",
-    "script_check",
-    "manifest",
-    "rustdoc",
-    "deps",
-    "clippy",
-    "lints",
-    "bin",
-    "member_check",
-    "fixture_lint",
-    "disable_toolchain",
-    "cargo_env",
-    "bench",
-    "bench_params",
-    "data",
-    "litehtml",
-    "sluggrs",
-    "ratatoskr",
-    "piners",
-    "dellingr",
-    "mogwai",
-    "program",
-];
-
-/// Top-level keys brokkr claims only when their value is not a table
-/// (brokkr's `VALUE_KEYS`); a table under one of these names is a host.
-const VALUE_KEYS: &[&str] = &[
-    "strip_rustflags",
-    "lint_sweep",
-    "install",
-    "bench_lib",
-    "bench_scripts",
-    "bench_scripts_exempt",
-    "bench_tests",
-];
+use crate::keys::{self, Claim};
 
 /// Whether top-level `key`, holding `value`, is a legacy host section (or,
-/// not being a table, a misplaced one that refuses).
+/// not being a table, a misplaced one that refuses), by brokkr's claims as
+/// its vendored `top-level-keys.toml` states them (`keys.rs`). An array of
+/// tables is not a table.
 fn is_host_key(key: &str, value: &toml::Value) -> bool {
-    !RESERVED.contains(&key) && (value.is_table() || !VALUE_KEYS.contains(&key))
+    match keys::claim(key) {
+        None => true,
+        Some(Claim::Always | Claim::HostShaped) => false,
+        Some(Claim::Value | Claim::UserOnly) => value.is_table(),
+    }
 }
 
 /// How a hostname selected a host table, in brokkr's terms.
@@ -175,11 +132,11 @@ pub(crate) fn select<'a>(table: &'a toml::Table, host: &str) -> Result<HostSelec
             table: h.table,
         });
     }
-    if host == "program" && table.contains_key("program") {
-        return Err(Error::message(
-            "this tool reserves the top-level [program] table; select a host named \
-             'program' as [host.program]",
-        ));
+    if keys::claim(host) == Some(Claim::HostShaped) && table.contains_key(host) {
+        return Err(Error::message(format!(
+            "this tool reserves the top-level [{host}] table; select a host named \
+             '{host}' as [host.{host}]"
+        )));
     }
     if hosts.is_empty() {
         return Ok(HostSelection::NoSections);

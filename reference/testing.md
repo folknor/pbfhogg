@@ -277,8 +277,9 @@ NAME` list each harness in turn to find one test.
   fixtures exercise process cleanup and protocol judgment independently of
   pbfhogg types. Driver unit tests cover strict documents, publications,
   identity and certification; devkit unit tests cover composition, pinned
-  dataset resolution, the registry lock and host selection, the last held
-  to brokkr by brokkr's conformance fixtures, checked in verbatim under
+  dataset resolution, the registry lock and host selection, composition
+  and host selection held to brokkr by brokkr's conformance fixtures,
+  checked in verbatim under
   `crates/devkit/fixtures/brokkr-host/` (TOML case tables, not data inputs).
   The all/musl sweeps cover these feature-independent
   packages. See [the protocol](library-protocol.md).

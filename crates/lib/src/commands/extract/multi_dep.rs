@@ -74,7 +74,7 @@ use crate::scan::classify::ScheduledBlob;
 
 use super::common::{
     BboxInt, BlobDesc, Extent, MatchableMember, MayHold, Passthrough, WayOrder, WriteSlot,
-    matchable_members, select_by_extent, select_repeat_risky, select_write_schedule,
+    WriteSpan, any_may_hold, matchable_members, select_by_extent, select_repeat_risky,
     spatial_blob_filter, widen,
 };
 use super::membership::{
@@ -692,8 +692,16 @@ pub(super) fn try_extract_multi_dependent(
         host.invocation
             .counter("multi_extract_node_frames_encoded_blobs", retained.len());
         node_frames::retain_isolated(&node_extents, &write_schedule, &mut retained);
-        // The page-occupancy test is a superset across every destination.
-        // A single possible completion keeps the whole blob on the write pass.
+        // The completion test is the union over every destination. A single
+        // possible completion keeps the whole blob on the write pass.
+        //
+        // Isolation here tests other node blobs' observed extents where a
+        // single extract tests their claims, so this may keep a frame whose
+        // blob a destination's single rereads. The outcome is the same: a
+        // frame exists only for a blob each destination's single classify
+        // decoded (local spatial hit inside its bbox admission), so a
+        // damaged body fails both runs there, and the frame holds the
+        // occurrences that single's write would select.
         retained.retain(|_, f| {
             let (lo, hi) = f.extent;
             !way_nodes.may_hold(lo, hi) && !relation_nodes.may_hold(lo, hi)
@@ -731,19 +739,19 @@ pub(super) fn try_extract_multi_dependent(
         .iter()
         .map(|slot| slot.span(&way_extents, &relation_extents))
         .collect::<Result<Vec<_>>>()?;
-    let node_sets: [&dyn MayHold; 3] = [&spatial, &way_nodes, &relation_nodes];
     let way_sets: [&dyn MayHold; 2] = [&matched_way, &extra_way];
-    let write_schedule = select_write_schedule(
+    let (write_schedule, slot_admit) = cut_write_schedule(
         &write_schedule,
         &write_spans,
-        &node_sets,
+        [&spatial, &way_nodes, &relation_nodes],
         &way_sets,
-        &[&relation_members],
+        &relation_members,
+        mw,
     )?;
     write_pass(
         input,
         &write_schedule,
-        None,
+        Some(&slot_admit),
         &sets,
         &framing,
         &mut writers,
@@ -789,6 +797,60 @@ pub(super) fn try_extract_multi_dependent(
     );
     host.invocation.marker("MULTI_DEP_EXTRACT_END");
     Ok(stats)
+}
+
+/// The write schedule entries (frame order kept) a region's single extract
+/// reads, each with the regions whose single extract reads it (`None` for
+/// every region): what `common::select_write_schedule` keeps for one region, per
+/// region. An indexed node blob is read for the regions holding a selected
+/// node ID in its claimed range, by an exact range query, and only those
+/// regions take any occurrence from it, of whatever kind (the write pass
+/// applies the mask to every decoded element), so a range that understates,
+/// or a blob whose body is not the kind it claims, reaches a region only as
+/// that region's single extract would read it. Way and relation extents are
+/// observed over every occurrence, so a region selecting an occurrence there
+/// has its own reason to read the blob and the union test suffices; an
+/// unindexed blob is read by every single.
+/// The regions one write slot may write to; `None` for every region.
+type SlotAdmit = Option<Box<[u64]>>;
+
+fn cut_write_schedule(
+    schedule: &[BlobDesc],
+    spans: &[WriteSpan],
+    nodes: [&Membership; 3],
+    ways: &[&dyn MayHold],
+    relations: &Membership,
+    mw: usize,
+) -> Result<(Vec<BlobDesc>, Vec<SlotAdmit>)> {
+    if spans.len() != schedule.len() {
+        return Err(crate::error::Error::internal(
+            "extract: write spans do not match the write schedule entry for entry",
+        ));
+    }
+    let mut kept = Vec::new();
+    let mut admit = Vec::new();
+    for (d, span) in schedule.iter().zip(spans) {
+        let slot = match *span {
+            WriteSpan::Nodes(None) => continue,
+            WriteSpan::Nodes(Some((lo, hi))) => {
+                let mut mask = vec![0u64; mw];
+                let mut any = false;
+                for set in nodes {
+                    any |= set.or_regions_in(lo, hi, &mut mask);
+                }
+                if !any {
+                    continue;
+                }
+                Some(mask.into_boxed_slice())
+            }
+            WriteSpan::Ways(e) if !any_may_hold(ways, e) => continue,
+            WriteSpan::Relations(e) if !any_may_hold(&[relations], e) => continue,
+            WriteSpan::Ways(_) | WriteSpan::Relations(_) | WriteSpan::Unindexed => None,
+        };
+        kept.push(*d);
+        admit.push(slot);
+    }
+    Ok((kept, admit))
 }
 
 /// One relation blob's classify output: directly matched relation IDs,
@@ -1017,12 +1079,12 @@ impl crate::ordered_pool::OrderedConsumer<RegionWrite> for WriteConsumer<'_> {
 /// selection mask. Pool workers frame the rebuilt blocks.
 ///
 /// `node_admit`, when given, holds one entry per schedule position: the
-/// regions a node occurrence in that blob may be written to (`None` for
-/// every region), so a region never writes an occurrence from a node blob
-/// its single extract does not read. The test runs in the selector, so an
-/// occurrence no admitted region takes is not validated either. The
-/// dependency strategies pass `None`: their single extracts select a node
-/// blob by ID range, not by bbox.
+/// regions an occurrence of any kind in that blob may be written to (`None`
+/// for every region), so a region never writes an occurrence from a blob
+/// its single extract does not read. Simple admits a node blob by bbox
+/// (`node_blob_regions`); the dependency strategies by claimed ID range
+/// (`cut_write_schedule`). The test runs in the selector, so an occurrence
+/// no admitted region takes is not validated either.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_pass(
     input: &PinnedInput,
@@ -1189,9 +1251,11 @@ fn write_block(
                 for ((u, &m), &x) in union.iter_mut().zip(first.iter()).zip(second.iter()) {
                     *u = m | x;
                 }
-                matched || extra
+                (matched || extra) && restrict(union, node_admit)
             }
-            ElementKind::Relation => sets.relations.mask_into(id, union),
+            ElementKind::Relation => {
+                sets.relations.mask_into(id, union) && restrict(union, node_admit)
+            }
         }
     };
     block.visit_retained(selected, |element| {

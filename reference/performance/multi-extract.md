@@ -16,6 +16,28 @@ the 256 KiB per-output buffer, the shared region membership (they used one
 `IdSet` per region and kind) and the fused pass. 5 disjoint longitude strips
 per configured bench.
 
+### Exact range tests and per-region node blob admission (bygg, 2026-12-01, variant uncommitted against `1fd53389`)
+
+The dependency engine's `Membership` range test went from 4,096-ID page
+occupancy to exact (edge pages looked into, whole chunks summarised at
+freeze), and each indexed node write slot carries the regions whose own
+selected nodes its claimed range holds. Germany indexed, 5 strips, smart,
+interleaved `--iterations 1`; baseline through `--commit HEAD`.
+
+| Arm | Cells (ms) | Write / extra-way sweep / reused frame blobs |
+|---|---|---|
+| HEAD `1fd53389` | `3e72a203` 3,178, `9dcd3b6b` 3,206 | 57,842 / 1,794 / 32,150 |
+| Variant | `43dab72e` 3,224, `0a8a370d` 3,252, `ede6e914` 3,215 | 57,566 / 1,735 / 32,516 |
+
+Medians 3,192 against 3,224 ms, +1.0%, every variant cell above both
+baseline cells: inside the noise band, landed for the parity fix. The
+phase split of the last pair (`brokkr sidecar --compare`) moves no phase
+by more than 17 ms. The first baseline cell `c6ce1abb` (3,709 ms) ran
+cold and is excluded. The exact test drops 276 write-pass blobs and 59 extra-way sweep
+blobs no single extract reads, and the exact completion veto keeps 366
+more node frames. No planet cell: the query cost is a few page probes per
+blob and the change only removes reads.
+
 ### Node frame reuse for polygon, mixed and unindexed plans (bygg, 2026-11-30, against `07b987e3`)
 
 Speculation was widened from fully indexed all-bbox plans to any plan of

@@ -1435,6 +1435,16 @@
 
 ### Fixed
 
+- **`extract --config` complete-ways and smart read only the blobs their
+  single extracts read.** The multi-region run picked blobs by 4,096-ID
+  pages of the selected IDs, so it could read a blob holding no selected
+  ID that no single extract reads, and fail on a damaged one there. With a
+  node blob whose indexdata ID range understates, it could also write an
+  occurrence from that blob to a region whose single extract never reads
+  it. Each range test is now exact, and a node blob's elements go only to
+  the regions whose own selected nodes its claimed range holds, so every
+  region matches its single extract on such input too.
+
 - **`extract` complete-ways and smart select the nodes of every record of
   a repeated way.** Where a way ID occurs more than once (a history file or
   an undeclared repeat) and only one record references a node in the

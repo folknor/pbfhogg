@@ -518,7 +518,11 @@ per kind in shared `Membership` tables (spatial nodes, matched ways,
 way-completion nodes, relations after the parent closure, smart's extra
 ways and their nodes) and writes every region in one pass in file order
 over the blobs that may hold an element some region needs, cut as the
-single-region write is. Node classification against N regions
+single-region write is: every range test against a `Membership` is exact,
+and a node blob's occurrences, of any kind, go only to the regions whose own
+selected nodes its claimed range holds, so the run reads the union of the
+single extracts' write schedules and each region takes from a blob only what
+its single extract would. Node classification against N regions
 (`RegionClassifier`, `commands/extract/polygon/subdivision.rs`) uses a
 shared subdivision of every region when one can be built; otherwise it
 prunes candidates with a CSR grid (`RegionGrid`,

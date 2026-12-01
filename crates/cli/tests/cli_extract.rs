@@ -3457,6 +3457,71 @@ fn multi_extract_believes_an_understated_node_bbox_per_region() {
     }
 }
 
+/// Complete-ways and smart read a node blob for a region only when its
+/// claimed ID range holds a node ID that region selected, exactly, through
+/// `--config` as in a single extract. Node 2 lies in no region but shares
+/// its 4,096-ID page with selected nodes 1 and 3: its blob's body is
+/// damaged, and no run reads it. And a blob claiming only node 3 (region
+/// `SOUTH`) that also holds a repeat of node 1 (region `BBOX_STR`) is read
+/// for `SOUTH` alone, so the repeat reaches no `BBOX_STR` output.
+#[test]
+fn multi_extract_reads_a_node_blob_only_for_the_regions_its_claim_serves() {
+    let dir = crate::common::test_scratch();
+    let outside = TestNode {
+        id: 2,
+        lat: 500_000_000,
+        lon: 100_000_000,
+        tags: vec![],
+        meta: None,
+    };
+
+    let honest = dir.path().join("damaged-honest.osm.pbf");
+    let damaged = dir.path().join("damaged.osm.pbf");
+    let nodes = vec![node_at(1, true), outside.clone(), node_at(3, false)];
+    crate::common::write_test_pbf_impl(&honest, &nodes, &[], &[], true, Some(1));
+    // Frame 2 holds node 2 alone.
+    let pbf = std::fs::read(&honest).unwrap();
+    let pbf = crate::common::adversarial::mutate_blob_payload(&pbf, 2, |p| {
+        p.clear();
+        p.extend_from_slice(&[0xff; 8]);
+    });
+    std::fs::write(&damaged, pbf).unwrap();
+
+    let honest = dir.path().join("repeat-honest.osm.pbf");
+    let understated = dir.path().join("repeat.osm.pbf");
+    let nodes = vec![
+        node_at(1, true),
+        outside,
+        node_at(3, false),
+        node_at(1, true),
+    ];
+    crate::common::write_test_pbf_impl(&honest, &nodes, &[], &[], true, Some(2));
+    // Frame 2 holds node 3 and the repeat of node 1; claim node 3 alone.
+    let pbf = std::fs::read(&honest).unwrap();
+    let pbf = crate::common::adversarial::forge_indexdata_range(&pbf, 2, 3, 3, None);
+    std::fs::write(&understated, pbf).unwrap();
+
+    for strategy in [Strategy::CompleteWays, Strategy::Smart] {
+        let outputs = assert_multi_matches_singles(
+            dir.path(),
+            &understated,
+            "repeat",
+            &[BBOX_STR, SOUTH],
+            strategy,
+            &[],
+        );
+        assert_eq!(node_ids(&read_all_elements(&outputs[0])), vec![1]);
+        assert_multi_matches_singles(
+            dir.path(),
+            &damaged,
+            "damaged",
+            &[BBOX_STR, SOUTH],
+            strategy,
+            &[],
+        );
+    }
+}
+
 /// The same parity on an input without indexdata (`--force`): its blobs
 /// join every classify schedule and the write pass reads each once.
 #[test]

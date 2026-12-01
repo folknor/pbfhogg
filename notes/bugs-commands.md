@@ -171,25 +171,3 @@ whether current `repack` still writes relations out of canonical order is
 unknown. Next: rerun `check --ids` on the 8k snapshot (or on a fresh repack
 at a small blob cap); if clean, record that and drop the side finding's
 "open" wording; if not, find where repack orders relation blobs.
-
-## CMD-094 - Multi-extract's write cut reads node blobs its single extracts skip
-
-Reported by: the codex spar of the unsorted multi-extract item
-(2026-12-01), from reading the code; not reproduced.
-
-The single-region complete-ways and smart write pass admits an indexed
-node blob when its claimed ID range holds a selected node, by the exact
-`IdSet` range test (`extract/common.rs`, the `MayHold` impl for `IdSet`).
-The dependency multi engine (`extract/multi_dep.rs`, through
-`select_write_schedule`) asks `Membership::may_hold`, which answers by
-4,096-ID page occupancy. A node blob whose claimed range holds no selected
-ID but shares a page with one is read by the `--config` run and by none of
-the single extracts. With a truthful claim the output is the same (nothing
-in it is selected), but a damaged body there fails the `--config` run and
-no single extract; with a claim that understates, a repeated ID's
-occurrence there can reach a region's output that its single extract
-leaves out. Sorted and unsorted input alike; it predates the unsorted
-shared run. Next: confirm an admitted indexed node slot with an exact
-range query on the membership (page occupancy as the prefilter), and a
-fixture with a truthful-range blob holding one unselected ID beside a
-selected one on its page.

@@ -1422,13 +1422,15 @@ fn run_filtered_pass(
     // changes hands. A failed blob ends the pool, located with its input and
     // ordinal.
     //
-    // The window is a bound for a slow head, not what this pass holds at
-    // planet: the consumer only writes raw frames and waits on the workers
-    // most of the run (planet on bygg, 30 workers: no window or send wait,
-    // consumer idle for 89 % of the wall), so results in flight stay near
-    // one per worker, and the peak is the workers' own working sets
-    // (`reference/performance/cat.md`, "cat --clean's peak against the README
-    // row").
+    // On the streamed pool a finished worker never blocks, so the window is
+    // also how many finished results can wait for a busy writer; at 64 it is
+    // about workers plus the counted pool's result channel at width 30
+    // (`ordered_pool::single_terminal_window`). The consumer only writes raw
+    // frames and, on the counted pool this pass ran on before, waited on the
+    // workers most of the run (planet on bygg, 30 workers: no window or send
+    // wait, consumer idle for 89 % of the wall; `reference/performance/cat.md`,
+    // "cat --clean's peak against the README row"). That evidence predates
+    // the streamed pool; no planet peak has been read since.
     let window = std::num::NonZeroUsize::new(crate::tunables::POOL_REORDER_CAPACITY_WIDE);
     let worker_init = || {
         (

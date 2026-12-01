@@ -781,24 +781,3 @@ gate: at most about 1.6 s, and it would weaken an exact check.
 Revisit sharing when repeated scans are material on a large change listing.
 Keep per-expression decisions, action order and delete bodies.
 [Daily replay bound](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
-
-## PERF-096 - Streamed ordered routes buffer their whole window
-
-Found porting renumber's pass 1 onto the streamed walk. The dispatching
-streamed pool (`ordered_pool::run_ordered_streams_from`) gives every issued
-task its own channel, so a finished worker never blocks and, whenever the
-consumer is behind, the whole window of results waits buffered. The
-counted pool's ordinary run-ahead is its 32-slot result channel plus one
-result per worker, the full window only behind a slow head. With
-`default_window` (8 per worker, 240 at width 30) renumber's planet pass 1
-peaked 1.7 GB above the counted pool; `single_terminal_window` (width plus
-32) cut that to 0.3-0.6 GB
-([record](../reference/performance/renumber.md)).
-
-`classify::run_stream_ordered` still passes `default_window` (or a caller
-window) on time-filter snapshot, `cat --clean`, forced raw `repack` (whose
-planner sets 64) and the indexed `repack` and `degrade` node phases.
-Whether each holds a window of large results behind a busy writer, and
-what its peak costs at planet, is unmeasured. Read each route's planet
-peak anon against its counted predecessor before changing a window: a
-smaller one leaves fewer later tasks free behind a slow head.

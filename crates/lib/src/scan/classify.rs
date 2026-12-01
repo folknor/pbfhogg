@@ -1680,6 +1680,12 @@ pub(crate) fn stream_project_phase_ordered<S, R: Send>(
 
 /// The ordered pool over a stream of entries, merging each result in the
 /// stream's order.
+///
+/// Every task here ends in one result and emits no items, so the streamed
+/// pool's window is also its bound on finished results waiting for `merge`.
+/// Without a caller window it is therefore
+/// [`crate::ordered_pool::single_terminal_window`], the counted pool's
+/// ordinary run-ahead, not the deeper `default_window`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_stream_ordered<S, R: Send>(
     input: &InputFile,
@@ -1697,7 +1703,7 @@ pub(crate) fn run_stream_ordered<S, R: Send>(
         &mut || Ok(entries.next()),
         workers,
         crate::ordered_pool::StreamConfig {
-            window: window.unwrap_or_else(|| crate::ordered_pool::default_window(workers)),
+            window: window.unwrap_or_else(|| crate::ordered_pool::single_terminal_window(workers)),
             depth: 1,
             start_workers_after_first: true,
             cancel: &host.invocation,
@@ -2592,7 +2598,7 @@ mod tests {
         // Larger than the producer queue and issued window together. The
         // walker cannot reach the mixed tail before the first merge runs.
         let indexed = (SCHEDULE_STREAM_QUEUE_BATCHES + 2) * SCHEDULE_STREAM_BATCH_BLOBS
-            + crate::ordered_pool::default_window(1).get();
+            + crate::ordered_pool::single_terminal_window(1).get();
         let path = write_many_blob_pbf(dir.path(), indexed);
         let tail_offset = std::fs::metadata(&path).unwrap().len();
         let file = std::fs::OpenOptions::new()

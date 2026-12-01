@@ -1,5 +1,27 @@
 # time-filter
 
+## Streamed snapshot window (bygg, 2026-12-01, against `5fb8ac7f`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD time-snapshot --dataset planet
+brokkr bench --iterations 1 time-snapshot --dataset planet
+```
+
+A is `5fb8ac7f`, whose snapshot pass issued `default_window` (240 tasks
+at width 30) on the streamed pool. B issues `single_terminal_window`
+(workers plus 32, 62). Planet, after the degrade suite in
+`repack-degrade.md` ("Streamed node phase window") that followed one trim:
+
+| Order | Arm | Run | Wall | Peak anon |
+|---|---|---|---:|---:|
+| 1 | B | `cf0df7f2` | 121.3 s | 1,225 MB |
+| 2 | A | `6449ed66` | 122.5 s | 1,223 MB |
+| 3 | A | `7bf353bb` | 120.2 s | 1,218 MB |
+| 4 | B | `d84fee36` | 121.5 s | 1,215 MB |
+
+Neutral on both. A snapshot task's result is its already-compressed
+frames, so a full window of them is small beside the pass's working set.
+
 ## Winner positions reached without building skipped rows (bygg, 2026-12-01, against `b8f628a6`)
 
 ```sh

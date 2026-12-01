@@ -223,7 +223,8 @@ pub(crate) fn default_window(workers: usize) -> NonZeroUsize {
 }
 
 /// A task budget for a streamed run ([`run_ordered_streams_from`]) whose
-/// tasks emit no items and end in one large terminal (renumber's pass 1).
+/// tasks emit no items and end in one large terminal (renumber's pass 1, and
+/// `scan::classify::run_stream_ordered` when its caller sets no window).
 /// There every issued task has its own channel, so a finished worker never
 /// blocks and the whole window fills with results whenever the consumer is
 /// behind: with [`default_window`] that held 240 rewritten planet node

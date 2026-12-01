@@ -67,7 +67,7 @@ Materialized schedules use `ordered_pool::run_ordered`: classify's ordered phase
 (`parallel_classify_phase_ordered`: geocode pass 2, indexed repack's way and
 relation phases, degrade's way and relation phases and every phase under
 `--drop-ids` or forced unindexed input, getparents, tags-filter pass 2,
-multi-extract's region writer), renumber's rewrite stages, extract's
+multi-extract's region writer), renumber's rewrite stages after pass 1, extract's
 `pread_execute`, multi-extract's node pass, and altw's sparse passthrough,
 external stage 1 pass A and external stage 4. Workers claim tasks from an
 atomic counter; a task may only be worked once it is inside a window of
@@ -130,6 +130,12 @@ kind blob filter prunes in the walk) and forced raw `repack` use
 check, a scoped `HeaderWalker` publishes batches of 256 descriptors. Two
 batches fit in the queue. The pool issues individual blob jobs within its
 result window, using the walker's file description for positional reads.
+Each job ends in one result and the dispatching pool never blocks a
+finished worker, so the window is also how many finished results can wait
+for a busy merge. Without a caller window it is therefore workers plus
+`POOL_RESULT_CHANNEL_DEPTH` (`single_terminal_window`), the counted pool's
+ordinary run-ahead, not the eight-per-worker default; `cat --clean` and
+`repack` set their own 64.
 The initial precondition reader uses its own description of the same pin.
 
 Forced raw `repack` feeds its existing planner with a 64-blob result

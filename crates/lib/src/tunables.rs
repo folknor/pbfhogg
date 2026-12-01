@@ -195,8 +195,11 @@ pub(crate) const SCHEDULE_STREAM_BATCH_BLOBS: usize = 256;
 pub(crate) const SCHEDULE_STREAM_QUEUE_BATCHES: usize = 2;
 
 /// Depth of the result channel a decode pool's workers send to: the
-/// unordered classify pools, extract's hand-built ones, and every ordered
-/// pool (`crate::ordered_pool`, capped there at the run's window). Altw stage
+/// unordered classify pools, extract's hand-built ones, and the counted
+/// ordered pool (`crate::ordered_pool::run_ordered`, capped there at the
+/// run's window). The streamed ordered pool has a channel per task instead
+/// and uses this depth only as the slack of
+/// `ordered_pool::single_terminal_window`. Altw stage
 /// 4's 256-depth A/B probe, from when it was a hand-built pool, showed the
 /// `s4_send_ms` pressure was steady-state consumer/compression saturation,
 /// not burst absorption: a deeper channel just moved the wait into the

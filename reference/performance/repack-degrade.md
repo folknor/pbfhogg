@@ -1,5 +1,34 @@
 # Repack Degrade
 
+## Streamed node phase window (bygg, 2026-12-01, against `5fb8ac7f`)
+
+```sh
+brokkr fstrim                                 # once, at the head of the suite
+brokkr bench --iterations 1 --commit HEAD perturb-pbf --dataset planet --strip-locations yes
+brokkr bench --iterations 1 perturb-pbf --dataset planet --strip-locations yes
+```
+
+A is `5fb8ac7f`, whose streamed node phase (`run_stream_ordered` with no
+caller window) issued `default_window`, 240 tasks at width 30. B gives
+that phase `single_terminal_window`, workers plus the 32-deep result
+channel (62). Each task ends in one classified node blob and a finished
+worker never blocks on the streamed pool, so the window is also how many
+results can wait for the merge. Peaks are from the child sidecar
+(`--stat anon`, whole run and `--phase DEGRADE_NODES`). Planet, one trim
+at the head of this suite and the time-filter suite after it:
+
+| Order | Arm | Run | Wall | Node phase peak anon | p95 | Run peak anon |
+|---|---|---|---:|---:|---:|---:|
+| 1 | A | `c991d7fe` | 141.3 s | 852 MB | 552 MB | 852 MB |
+| 2 | B | `f22292b1` | 140.7 s | 556 MB | 547 MB | 721 MB |
+| 3 | B | `86a2eeb5` | 142.9 s | 561 MB | 555 MB | 752 MB |
+| 4 | A | `074f7b9a` | 141.5 s | 850 MB | 546 MB | 850 MB |
+
+Wall is noise. The node phase's peak falls by about 290 MB while its p95
+holds, so the deep window showed up as a transient pile-up behind the
+writer, not steady occupancy. The command's peak moves to the way phase
+and falls by 100 to 130 MB.
+
 ## Streaming degrade's node phase (bygg, 2026-12-01, against `1ae77265`)
 
 ```sh

@@ -519,3 +519,21 @@ each under its input action, and CORRECTNESS.md says the same (only
 `merge-changes --simplify` regroups). Since the streamed tags-filter landed,
 output is not grouped. Reword the row to "input order" after confirming the
 verifier's check claims no grouping.
+
+## DOC-096 - Sparse ALTW says worker preads cannot read an O_DIRECT input
+
+Reported by: the spar accounting of the second PERF-004 residue pass, from a
+scout lateral (2026-12-01); read from source, not measured.
+
+The doc comments on sparse ALTW pass 0 (`collect_way_referenced_node_ids`,
+`altw/mod.rs`), pass 1 (`build_node_index_sparse`, `altw/sparse.rs`) and
+`collect_relation_member_ids` (`altw/mod.rs`) say `direct_io` is dropped
+because blob bodies are pread from the shared file handle on worker threads,
+"which is incompatible with `O_DIRECT`'s alignment requirements". The raw and
+decoding scan pools in `scan/classify.rs` read each blob through a
+`ReadBuf`, and `read/read_buf.rs` documents that a direct input is read in
+aligned spans; renumber, apply-changes and blob_merge rely on exactly that
+to read `O_DIRECT` descriptions on workers. The stated reason looks stale.
+Either reword the three comments to the real reason the flag is dropped (if
+one remains, such as a measured buffered preference), or route the flag
+through and measure it.

@@ -70,16 +70,30 @@ Host. Curl is resolved from PATH to an absolute executable at the boundary;
 
 ## OSC continuity and snapshots
 
+A raw's base sequence is its configured `seq`, which always wins.
+Otherwise header-only CLI inspection may learn it from the raw, but only
+when the replication URL matches the selected source's OSC stream (a
+trailing slash is accepted) and the sequence parses. Inspection uses
+`--get header.replication.sequence` and `--get header.replication.url`;
+plain `--json` would scan the entire file. Planet downloads day diffs while
+its PBF header describes minutely replication, so planet never learns: it
+requires an explicitly configured day sequence, and `--osc-seq` without one
+refuses before any transfer.
+
+A sequence belongs to a capture, and the raw is the evidence for it. Every
+raw this run produces (primary, refresh or new snapshot, with or without
+`--osc-seq`) is registered with its base sequence, and so is an indexed
+file generated in the same run, from that raw or from a registered raw
+with a configured `seq`. A registered raw without `seq` is read only when
+`--osc-seq` needs its base, which is then registered on it; without
+`--osc-seq`, rerunning a primary leaves registered entries untouched. A
+registered indexed entry never takes a sequence from its raw, because its
+bytes were not read. Every entry this leaves without `seq` is named in a
+NOTE that gives the reason.
+
 `--osc-seq N` fills every missing sequence from the selected raw's base
-sequence plus one through N, including holes. A configured raw `seq` wins.
-Otherwise header-only CLI inspection may learn it, but only when the
-replication URL matches the selected source's OSC stream (a trailing slash
-is accepted). Inspection uses `--get header.replication.sequence` and
-`--get header.replication.url`; plain `--json` would scan the entire file.
-A learned seq is
-registered on raw and indexed entries lacking one. Planet downloads day
-diffs while its PBF header describes minutely replication, so planet requires
-an explicitly configured day sequence.
+sequence plus one through N, including holes. Without a base it refuses
+before generating indexed output.
 
 `--as-snapshot KEY` requires an existing dataset and a new key matching
 `[A-Za-z0-9_-]+`, excluding reserved `base`. It acquires independent

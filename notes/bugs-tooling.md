@@ -77,32 +77,6 @@ Reported by: verify (flagged as a coverage limitation).
 `checks/sort.rs` never passes `--force`, so selecting an unindexed raw input
 exercises the CLI's indexdata refusal rather than sort's supported fallback.
 
-## TOOL-018 - Planet acquisition prints instructions that register the wrong sequence
-
-Reported by: datasets-devkit [P2].
-
-The post-download note (`download.rs`) tells every source to read
-`header.replication.sequence` and copy it into the registered PBF entries.
-The planet contract in `reference/datasets.md` says that header sequence is
-minutely, while this tool downloads daily diffs. Following the instructions
-configures the wrong sequence namespace, which `base_seq` then trusts. The
-documentation and refusal policy are correct. The operational guidance is
-what is wrong.
-
-## TOOL-074 - A Geofabrik download without --osc-seq leaves seq to be copied by hand
-
-Reported by: spar implementer for bz pbfhogg#75 [P3].
-
-`brokkr run datasets download australia-oceania/fiji` registered the raw
-and indexed entries without `seq` and printed the NOTE asking for
-`header.replication.sequence` to be added by hand (`download.rs`, the
-`osc.learned.is_none()` branch). For a Geofabrik source the header
-sequence is in the namespace of the region's own `-updates` feed, and the
-tool has just run `pbfhogg cat` over the file, so it could read and
-register the sequence itself; the entries were completed by hand (4917).
-Planet differs (TOOL-018): its header sequence is minutely, so the same
-automation must not apply there.
-
 ## TOOL-028 - diff-text accepts raw inputs that bypass its advertised engine
 
 Reported by: bench.
@@ -258,3 +232,15 @@ root and protect those paths, without judging whether the table is a host.
 pbfhogg's own `[program.datasets]` program entry holds no such registrations,
 so this protects nothing extra in practice. Refusing registry writes when
 `program.datasets` exists is wrong: it would refuse pbfhogg's own config.
+
+## TOOL-076 - A learned raw seq cannot be written on an inline-table entry
+
+Reported by: the TOOL-074 spar (2026-12-02), from source.
+
+`download --osc-seq` (primary or `--snapshot`) on a registered raw without
+`seq` learns its base from the header and writes it with the devkit
+`set_seq` (`crates/devkit/src/registry.rs`), which takes the entry only as
+a standard table. A raw registered as an inline table (`raw = { file =
+"..." }`), which the reader accepts, makes it fail with "does not exist"
+after the OSC transfers, and the transaction aborts. Either support inline
+entries in `set_seq` or refuse the layout before any transfer.

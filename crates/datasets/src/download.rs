@@ -218,28 +218,76 @@ fn generate_indexed(
 
 #[derive(Default)]
 struct Osc {
-    learned: Option<u64>,
     files: Vec<(u64, Produced)>,
 }
 
-/// Configured raw seq wins. Headers only establish continuity for the exact
-/// regional stream; planet's PBF header uses minutes, while we fetch days.
-fn base_seq(
+/// A raw's base `(seq, learned)`, or why none is known.
+type Base = Result<(u64, bool), String>;
+
+/// Why planet never learns its sequence from a header.
+const PLANET_SEQ: &str = "planet's PBF header carries the minutely replication sequence while \
+     this tool fetches day diffs; configure the daily-feed base seq by hand";
+
+/// A raw's replication base: `(seq, learned)`. A configured seq wins;
+/// otherwise the raw's own header is read. `Err` says why none is known.
+///
+/// A sequence is a property of a capture, and the raw is the only evidence
+/// for its capture this tool reads: a learned seq goes on that raw and on an
+/// indexed file generated from it in the same invocation (`cat` carries the
+/// header), never on an indexed entry registered earlier, whose bytes were
+/// not inspected and may come from another capture.
+fn raw_base(
+    req: &Request<'_>,
     source: &Source,
     configured: Option<u64>,
-    header: Option<(&str, &str)>,
+    raw: &Path,
+    lock: &DatasetLock,
 ) -> Result<(u64, bool), String> {
     if let Some(seq) = configured {
         return Ok((seq, false));
     }
-    if !matches!(source, Source::Planet)
-        && let Some((seq, url)) = header
-        && url.trim_end_matches('/') == source.stream_url()
-        && let Ok(seq) = seq.parse::<u64>()
-    {
-        return Ok((seq, true));
+    if matches!(source, Source::Planet) {
+        return Err(PLANET_SEQ.into());
     }
-    Err("OSC acquisition needs seq on pbf.raw; no matching replication stream sequence in its header".into())
+    if !req.tools.has_cli() {
+        return Err(crate::process::NO_CLI.into());
+    }
+    let seq = req
+        .tools
+        .inspect_get(raw, "header.replication.sequence", lock)?;
+    let url = req.tools.inspect_get(raw, "header.replication.url", lock)?;
+    header_seq(source, &seq, &url).map(|seq| (seq, true))
+}
+
+/// A header sequence is trusted only for the exact regional stream this tool
+/// fetches diffs from; planet's header uses minutes, while we fetch days.
+fn header_seq(source: &Source, seq: &str, url: &str) -> Result<u64, String> {
+    if matches!(source, Source::Planet) {
+        return Err(PLANET_SEQ.into());
+    }
+    if url.trim_end_matches('/') != source.stream_url() {
+        return Err(format!(
+            "the header's replication url {url:?} is not this source's stream {}",
+            source.stream_url()
+        ));
+    }
+    seq.parse::<u64>()
+        .map_err(|_| format!("the header's replication sequence {seq:?} is not a sequence"))
+}
+
+/// `--osc-seq` cannot proceed without a base.
+fn required_base(base: Result<(u64, bool), String>) -> Result<(u64, bool), String> {
+    base.map_err(|e| format!("OSC acquisition needs seq on pbf.raw: {e}"))
+}
+
+/// Report the entries this run leaves without a sequence, and why.
+fn unsequenced(entries: &[String], why: &str) {
+    if !entries.is_empty() {
+        note(&format!(
+            "  NOTE: no seq registered on {}: {why}",
+            entries.join(" and ")
+        ));
+    }
 }
 
 fn missing_seqs(generation: &Generation, base: u64, target: u64) -> impl Iterator<Item = u64> + '_ {
@@ -259,37 +307,17 @@ fn acquire_osc(
     dir: &Path,
     lock: &DatasetLock,
     journal: &mut Journal<'_>,
+    base: u64,
     target: u64,
     generation: &Generation,
 ) -> Result<Osc, String> {
-    let configured = generation.pbf.get("raw").and_then(|e| e.seq);
-    let header = if configured.is_none() && !matches!(resolved.source, Source::Planet) {
-        Some((
-            req.tools
-                .inspect_get(raw, "header.replication.sequence", lock)
-                .map_err(|e| format!("OSC acquisition needs seq on pbf.raw: {e}"))?,
-            req.tools
-                .inspect_get(raw, "header.replication.url", lock)
-                .map_err(|e| format!("OSC acquisition needs seq on pbf.raw: {e}"))?,
-        ))
-    } else {
-        None
-    };
-    let (base, learned) = base_seq(
-        &resolved.source,
-        configured,
-        header.as_ref().map(|(s, u)| (s.as_str(), u.as_str())),
-    )?;
     // Every configured diff in the requested chain must still satisfy its pin.
     for (seq, entry) in generation.osc.range(..=target) {
         if *seq > base {
             registered(dir, entry, &format!("osc.{seq}"))?;
         }
     }
-    let mut osc = Osc {
-        learned: learned.then_some(base),
-        files: Vec::new(),
-    };
+    let mut osc = Osc::default();
     for seq in missing_seqs(generation, base, target) {
         if let Some(view) = &resolved.dataset {
             let mut shared: Option<(String, PathBuf, String)> = None;
@@ -330,24 +358,67 @@ fn acquire_osc(
     Ok(osc)
 }
 
-/// Refuse before any transfer when `--osc-seq` will have to learn the raw's
-/// sequence from its header and no CLI was handed to read it.
+/// Refuse before any transfer when `--osc-seq` has no configured raw seq and
+/// cannot learn one: planet never learns, and a region needs the CLI.
 fn preflight_seq_learning(
     req: &Request<'_>,
     source: &Source,
     configured: Option<u64>,
 ) -> Result<(), String> {
-    if req.osc_seq.is_some()
-        && configured.is_none()
-        && !matches!(source, Source::Planet)
-        && !req.tools.has_cli()
-    {
+    if req.osc_seq.is_none() || configured.is_some() {
+        return Ok(());
+    }
+    if matches!(source, Source::Planet) {
+        return Err(format!(
+            "OSC acquisition needs seq on pbf.raw: {PLANET_SEQ}"
+        ));
+    }
+    if !req.tools.has_cli() {
         return Err(format!(
             "--osc-seq must learn the raw header sequence: {}",
             crate::process::NO_CLI
         ));
     }
     Ok(())
+}
+
+/// Everything a fresh generation derives from its newly acquired raw: the
+/// raw's base (fatal only under `--osc-seq`, and resolved before `cat`), the
+/// indexed variant unless `--no-indexed`, and the OSC chain. The generation
+/// is new, so it has no registered diffs.
+fn derive_from_new_raw(
+    req: &Request<'_>,
+    resolved: &crate::source::Resolved,
+    raw: &Path,
+    dir: &Path,
+    lock: &DatasetLock,
+    journal: &mut Journal<'_>,
+) -> Result<(Base, New, Osc), String> {
+    let base = raw_base(req, &resolved.source, None, raw, lock);
+    let base = match req.osc_seq {
+        Some(_) => Ok(required_base(base)?),
+        None => base,
+    };
+    let indexed = if req.indexed {
+        Some(generate_indexed(req, resolved, raw, dir, lock, journal)?)
+    } else {
+        None
+    };
+    let osc = match (req.osc_seq, &base) {
+        (Some(target), Ok((seq, _))) => acquire_osc(
+            req,
+            resolved,
+            raw,
+            dir,
+            lock,
+            journal,
+            *seq,
+            target,
+            &Generation::default(),
+        )?,
+        _ => Osc::default(),
+    };
+    Ok((base, indexed, osc))
 }
 
 fn refresh_archive(primary: &Generation, raw: &Path) -> Result<(CivilDate, i64), String> {
@@ -412,33 +483,10 @@ fn run_refresh(
     preflight_names(req, dir, &destinations)?;
     let mut journal = Journal::load(req.config, req.host, dir, &resolved.key)?;
     let raw_out = acquire_raw(req, resolved, dir, lock, &mut journal, &suffix)?;
-    let raw = raw_out.1.clone();
-    let indexed = if req.indexed {
-        Some(generate_indexed(
-            req,
-            resolved,
-            &raw,
-            dir,
-            lock,
-            &mut journal,
-        )?)
-    } else {
-        None
-    };
-    let osc = if let Some(target) = req.osc_seq {
-        acquire_osc(
-            req,
-            resolved,
-            &raw,
-            dir,
-            lock,
-            &mut journal,
-            target,
-            &Generation::default(),
-        )?
-    } else {
-        Osc::default()
-    };
+    // Continuity comes from the new raw only, never the archived sequence.
+    let (base, indexed, osc) =
+        derive_from_new_raw(req, resolved, &raw_out.1, dir, lock, &mut journal)?;
+    let seq = base.as_ref().ok().map(|(seq, _)| *seq);
     let entries: Vec<_> = std::iter::once(("raw", raw_out))
         .chain(indexed.map(|produced| ("indexed", produced)))
         .map(|(variant, (file, _, digest))| {
@@ -447,11 +495,12 @@ fn run_refresh(
                 FileEntry {
                     file,
                     xxhash: Some(digest),
-                    seq: osc.learned,
+                    seq,
                 },
             )
         })
         .collect();
+    let produced: Vec<_> = entries.iter().map(|(variant, _)| *variant).collect();
     let mut edit = req
         .config
         .edit_dataset(req.host, &resolved.key)
@@ -473,7 +522,15 @@ fn run_refresh(
         .map_err(|e| e.to_string())?;
     }
     narrate(&edit.commit().map_err(|e| e.to_string())?);
+    if let Err(why) = &base {
+        unsequenced(&entry_labels(&produced), why);
+    }
     Ok(())
+}
+
+/// `pbf.VARIANT` labels for a NOTE.
+fn entry_labels(variants: &[&str]) -> Vec<String> {
+    variants.iter().map(|v| format!("pbf.{v}")).collect()
 }
 
 pub(crate) fn run(req: &Request<'_>) -> Result<(), String> {
@@ -530,6 +587,25 @@ pub(crate) fn run(req: &Request<'_>) -> Result<(), String> {
         new_raw = Some(produced);
         Some(dest)
     };
+    // A registered raw is only read for its base when `--osc-seq` needs
+    // one; otherwise a rerun stays a no-op for registered entries.
+    let base = match (&raw_path, raw_entry.and_then(|e| e.seq)) {
+        (None, _) => Err("no pbf.raw to read a sequence from".to_string()),
+        (Some(_), Some(seq)) => Ok((seq, false)),
+        (Some(raw), None) if new_raw.is_some() || req.osc_seq.is_some() => {
+            raw_base(req, &resolved.source, None, raw, &lock)
+        }
+        (Some(_), None) => Err("the registered pbf.raw has no seq to carry".to_string()),
+    };
+    let base = match req.osc_seq {
+        Some(_) => {
+            raw_path
+                .as_deref()
+                .ok_or("OSC acquisition requires pbf.raw with a base seq")?;
+            Ok(required_base(base)?)
+        }
+        None => base,
+    };
     let new_indexed: New = match (indexed_entry, &raw_path) {
         (None, Some(raw)) if req.indexed => Some(generate_indexed(
             req,
@@ -541,24 +617,21 @@ pub(crate) fn run(req: &Request<'_>) -> Result<(), String> {
         )?),
         _ => None,
     };
-    let osc = if let Some(target) = req.osc_seq {
-        let raw = raw_path
-            .as_deref()
-            .ok_or("OSC acquisition requires pbf.raw with a base seq")?;
-        acquire_osc(
+    let osc = match (req.osc_seq, &raw_path, &base) {
+        (Some(target), Some(raw), Ok((seq, _))) => acquire_osc(
             req,
             &resolved,
             raw,
             &data_dir,
             &lock,
             &mut journal,
+            *seq,
             target,
             primary.unwrap_or(&Generation::default()),
-        )?
-    } else {
-        Osc::default()
+        )?,
+        _ => Osc::default(),
     };
-    register(req, &resolved, primary, &new_raw, &new_indexed, &osc)
+    register(req, &resolved, primary, &new_raw, &new_indexed, &base, &osc)
 }
 
 /// Extend only the selected generation; never fetch or derive a PBF here.
@@ -584,6 +657,8 @@ fn extend_snapshot(
         registered(dir, entry, "snapshot pbf")?;
     }
     let mut journal = Journal::load(req.config, req.host, dir, &resolved.key)?;
+    let (base, learned) =
+        required_base(raw_base(req, &resolved.source, raw_entry.seq, &raw, lock))?;
     let osc = acquire_osc(
         req,
         resolved,
@@ -591,6 +666,7 @@ fn extend_snapshot(
         dir,
         lock,
         &mut journal,
+        base,
         target,
         generation,
     )?;
@@ -598,13 +674,10 @@ fn extend_snapshot(
         .config
         .edit_dataset(req.host, &resolved.key)
         .map_err(|e| e.to_string())?;
-    if let Some(seq) = osc.learned {
-        for (variant, entry) in &generation.pbf {
-            if entry.seq.is_none() && matches!(variant.as_str(), "raw" | "indexed") {
-                edit.set_snapshot_pbf_seq(snap, variant, seq)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+    // The learned base goes on the raw it was read from only (see `raw_base`).
+    if learned {
+        edit.set_snapshot_pbf_seq(snap, "raw", base)
+            .map_err(|e| e.to_string())?;
     }
     for (seq, (file, _, digest)) in osc.files {
         edit.set_snapshot_osc(
@@ -619,6 +692,17 @@ fn extend_snapshot(
         .map_err(|e| e.to_string())?;
     }
     narrate(&edit.commit().map_err(|e| e.to_string())?);
+    if generation
+        .pbf
+        .get("indexed")
+        .is_some_and(|e| e.seq.is_none())
+    {
+        unsequenced(
+            &entry_labels(&["indexed"]),
+            "OSC continuity was established for pbf.raw only; the registered indexed \
+             file was not read",
+        );
+    }
     Ok(())
 }
 
@@ -650,7 +734,6 @@ fn run_snapshot(
     lock: &DatasetLock,
     snap: &str,
 ) -> Result<(), String> {
-    let generation = Generation::default();
     preflight_seq_learning(req, &resolved.source, None)?;
     // Check every known output name before any producer runs.
     let mut outputs = vec![raw_pbf_filename(&resolved.key, snap)];
@@ -660,32 +743,14 @@ fn run_snapshot(
     preflight_names(req, dir, &outputs)?;
     let mut journal = Journal::load(req.config, req.host, dir, &resolved.key)?;
     let raw_out = acquire_raw(req, resolved, dir, lock, &mut journal, snap)?;
-    let raw = raw_out.1.clone();
-    let indexed = if req.indexed {
-        Some(generate_indexed(
-            req,
-            resolved,
-            &raw,
-            dir,
-            lock,
-            &mut journal,
-        )?)
-    } else {
-        None
-    };
-    let osc = match req.osc_seq {
-        Some(target) => acquire_osc(
-            req,
-            resolved,
-            &raw,
-            dir,
-            lock,
-            &mut journal,
-            target,
-            &generation,
-        )?,
-        None => Osc::default(),
-    };
+    // Snapshot continuity comes from that snapshot alone.
+    let (base, indexed, osc) =
+        derive_from_new_raw(req, resolved, &raw_out.1, dir, lock, &mut journal)?;
+    let seq = base.as_ref().ok().map(|(seq, _)| *seq);
+    let mut produced_variants = vec!["raw"];
+    if indexed.is_some() {
+        produced_variants.push("indexed");
+    }
     let mut edit = req
         .config
         .edit_dataset(req.host, &resolved.key)
@@ -699,7 +764,7 @@ fn run_snapshot(
         let entry = FileEntry {
             file: name,
             xxhash: Some(digest),
-            seq: osc.learned,
+            seq,
         };
         edit.set_snapshot_pbf(snap, variant, &entry)
             .map_err(|e| e.to_string())?;
@@ -714,6 +779,9 @@ fn run_snapshot(
             .map_err(|e| e.to_string())?;
     }
     narrate(&edit.commit().map_err(|e| e.to_string())?);
+    if let Err(why) = &base {
+        unsequenced(&entry_labels(&produced_variants), why);
+    }
     Ok(())
 }
 
@@ -723,6 +791,7 @@ fn register(
     primary: Option<&pbfhogg_devkit::Generation>,
     new_raw: &New,
     new_indexed: &New,
+    base: &Base,
     osc: &Osc,
 ) -> Result<(), String> {
     let key = resolved.key.as_str();
@@ -735,25 +804,26 @@ fn register(
         edit.set_origin(&resolved.source.origin())
             .map_err(|e| e.to_string())?;
     }
+    let seq = base.as_ref().ok().map(|(seq, _)| *seq);
+    // Files produced now are the raw's capture and carry its seq.
     for (variant, new) in [("raw", new_raw), ("indexed", new_indexed)] {
         if let Some((name, _, digest)) = new {
             let entry = FileEntry {
                 file: name.clone(),
                 xxhash: Some(digest.clone()),
-                seq: None,
+                seq,
             };
             edit.set_pbf(variant, &entry).map_err(|e| e.to_string())?;
         }
     }
-    // A learned seq goes on each variant the resulting generation holds,
-    // registered before or produced now, that lacks one.
-    if let Some(seq) = osc.learned {
-        for (variant, new) in [("raw", new_raw), ("indexed", new_indexed)] {
-            let existing = primary.and_then(|g| g.pbf.get(variant));
-            if (existing.is_some() || new.is_some()) && existing.and_then(|e| e.seq).is_none() {
-                edit.set_pbf_seq(variant, seq).map_err(|e| e.to_string())?;
-            }
-        }
+    // A registered raw learns only the base `--osc-seq` just read from it; a
+    // registered indexed is never filled from the raw (see `raw_base`).
+    let existing_raw = primary.and_then(|g| g.pbf.get("raw"));
+    if let Ok((seq, true)) = base
+        && new_raw.is_none()
+        && existing_raw.is_some_and(|e| e.seq.is_none())
+    {
+        edit.set_pbf_seq("raw", *seq).map_err(|e| e.to_string())?;
     }
     for (seq, (name, _, digest)) in &osc.files {
         let entry = FileEntry {
@@ -768,17 +838,20 @@ fn register(
             .map_err(|e| e.to_string())?;
     }
     narrate(&edit.commit().map_err(|e| e.to_string())?);
-    if new_raw.is_some() && osc.learned.is_none() {
-        let entries =
-            if new_indexed.is_some() || primary.is_some_and(|g| g.pbf.contains_key("indexed")) {
-                "the pbf.raw and pbf.indexed entries"
-            } else {
-                "the pbf.raw entry"
-            };
-        note(&format!(
-            "  NOTE: run 'pbfhogg inspect <file> --get header.replication.sequence' and add \
-             seq = <N> to {entries}"
-        ));
+    if let Err(why) = base {
+        let produced: Vec<&str> = [("raw", new_raw), ("indexed", new_indexed)]
+            .into_iter()
+            .filter_map(|(variant, new)| new.is_some().then_some(variant))
+            .collect();
+        unsequenced(&entry_labels(&produced), why);
+    }
+    let existing_indexed = primary.and_then(|g| g.pbf.get("indexed"));
+    if req.osc_seq.is_some() && existing_indexed.is_some_and(|e| e.seq.is_none()) {
+        unsequenced(
+            &entry_labels(&["indexed"]),
+            "OSC continuity was established for pbf.raw only; the registered indexed \
+             file was not read",
+        );
     }
     Ok(())
 }
@@ -1270,42 +1343,34 @@ mod tests {
     #[test]
     fn continuity_and_holes() {
         let regional = Source::Geofabrik("europe/denmark".into());
-        for (source, configured, header, expected) in [
-            (&regional, Some(10), None, Some((10, false))),
+        for (source, seq, url, expected) in [
             (
                 &regional,
+                "10",
+                "https://download.geofabrik.de/europe/denmark-updates/",
                 Some(10),
-                Some(("99", "wrong")),
-                Some((10, false)),
             ),
             (
                 &regional,
-                None,
-                Some((
-                    "10",
-                    "https://download.geofabrik.de/europe/denmark-updates/",
-                )),
-                Some((10, true)),
+                "10",
+                "https://download.geofabrik.de/europe/denmark-updates",
+                Some(10),
             ),
-            (&regional, None, Some(("10", "wrong")), None),
+            (&regional, "10", "wrong", None),
             (
                 &regional,
-                None,
-                Some((
-                    "bad",
-                    "https://download.geofabrik.de/europe/denmark-updates",
-                )),
+                "bad",
+                "https://download.geofabrik.de/europe/denmark-updates",
                 None,
             ),
             (
                 &Source::Planet,
-                None,
-                Some(("10", "https://planet.openstreetmap.org/replication/day")),
+                "10",
+                "https://planet.openstreetmap.org/replication/day",
                 None,
             ),
-            (&Source::Planet, Some(10), None, Some((10, false))),
         ] {
-            assert_eq!(base_seq(source, configured, header).ok(), expected);
+            assert_eq!(header_seq(source, seq, url).ok(), expected);
         }
         let mut g = Generation::default();
         g.osc.insert(
@@ -1446,6 +1511,115 @@ mod tests {
         );
     }
 
+    /// Every transfer and `cat` succeeds; the header names `url`.
+    struct FreshPrograms {
+        url: &'static str,
+        inspects: std::cell::Cell<usize>,
+        fetches: std::cell::Cell<usize>,
+    }
+    impl FreshPrograms {
+        fn new(url: &'static str) -> Self {
+            Self {
+                url,
+                inspects: std::cell::Cell::new(0),
+                fetches: std::cell::Cell::new(0),
+            }
+        }
+    }
+    impl Programs for FreshPrograms {
+        fn head(&self, _: &str, _: &DatasetLock) -> Result<Option<i64>, String> {
+            Err("unexpected HEAD".into())
+        }
+        fn inspect_get(&self, _: &Path, key: &str, _: &DatasetLock) -> Result<String, String> {
+            self.inspects.set(self.inspects.get() + 1);
+            match key {
+                "header.replication.sequence" => Ok("4917".into()),
+                "header.replication.url" => Ok(self.url.into()),
+                _ => Err(format!("unexpected lookup: {key}")),
+            }
+        }
+        fn fetch(&self, _: &str, staged: &Path, _: &DatasetLock) -> Result<(), String> {
+            self.fetches.set(self.fetches.get() + 1);
+            std::fs::write(staged, b"raw").map_err(|e| e.to_string())
+        }
+        fn cat(&self, _: &Path, staged: &Path, _: &DatasetLock) -> Result<(), String> {
+            std::fs::write(staged, b"indexed").map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn a_download_without_osc_seq_registers_its_own_header_sequence() {
+        let scratch = pbfhogg_test_scratch::scratch();
+        let dir = std::fs::canonicalize(scratch.path()).unwrap();
+        let path = dir.join("brokkr.toml");
+        std::fs::write(
+            &path,
+            format!("[h]\ndata = {:?}\n[h.datasets]\n", dir.to_str().unwrap()),
+        )
+        .unwrap();
+        let seqs = |key: &str| {
+            let config = reread(&path);
+            let view = config.dataset("h", key).unwrap().unwrap();
+            ["raw", "indexed"].map(|v| view.primary.pbf[v].seq)
+        };
+        let fiji =
+            FreshPrograms::new("https://download.geofabrik.de/australia-oceania/fiji-updates");
+        let fiji_run = |config: &Registry| {
+            run(&Request {
+                region: "australia-oceania/fiji",
+                today: CivilDate::parse_yyyymmdd("20261201").unwrap(),
+                ..request(config, &fiji)
+            })
+        };
+        let config = registry(&path);
+        fiji_run(&config).unwrap();
+        drop(config);
+        assert_eq!(seqs("fiji"), [Some(4917), Some(4917)]);
+        assert_eq!(fiji.inspects.get(), 2);
+        // A rerun is a no-op for registered entries: nothing is read again.
+        let config = registry(&path);
+        let before = std::fs::read_to_string(&path).unwrap();
+        fiji_run(&config).unwrap();
+        drop(config);
+        assert_eq!(fiji.inspects.get(), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // Another stream's header is not this source's sequence.
+        let other = FreshPrograms::new("https://download.geofabrik.de/europe/denmark-updates");
+        let config = registry(&path);
+        run(&Request {
+            region: "europe/malta",
+            ..request(&config, &other)
+        })
+        .unwrap();
+        drop(config);
+        assert_eq!(seqs("malta"), [None, None]);
+
+        // Planet's header is minutely: never read, never registered, and
+        // `--osc-seq` without a configured day seq refuses before transfer.
+        let planet = FreshPrograms::new("https://planet.openstreetmap.org/replication/minute");
+        let config = registry(&path);
+        let before = std::fs::read_to_string(&path).unwrap();
+        pbfhogg_test_scratch::refused(
+            run(&Request {
+                region: "planet",
+                osc_seq: Some(5),
+                ..request(&config, &planet)
+            }),
+            "minutely",
+        );
+        assert_eq!(planet.fetches.get(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        run(&Request {
+            region: "planet",
+            ..request(&config, &planet)
+        })
+        .unwrap();
+        drop(config);
+        assert_eq!(seqs("planet"), [None, None]);
+        assert_eq!(planet.inspects.get(), 0);
+    }
+
     #[test]
     fn no_indexed_refuses_an_indexed_only_primary() {
         let scratch = pbfhogg_test_scratch::scratch();
@@ -1549,7 +1723,8 @@ mod tests {
         let g = config.dataset("h", "denmark").unwrap().unwrap().primary;
         assert_eq!(g.osc.keys().copied().collect::<Vec<_>>(), [11, 12, 13]);
         assert_eq!(g.pbf["raw"].seq, Some(10));
-        assert_eq!(g.pbf["indexed"].seq, Some(10));
+        // The registered indexed file was never read, so it learns nothing.
+        assert_eq!(g.pbf["indexed"].seq, None);
         assert!(g.osc[&11].xxhash.is_some());
         let again = Request {
             osc_seq: Some(13),
@@ -1849,9 +2024,10 @@ mod tests {
         .unwrap();
         let config = reread(&path);
         let view = config.dataset("h", "denmark").unwrap().unwrap();
-        for variant in ["raw", "indexed"] {
-            assert_eq!(view.snapshots["s"].pbf[variant].seq, Some(10));
-        }
+        assert_eq!(view.snapshots["s"].pbf["raw"].seq, Some(10));
+        // The registered indexed entry is another file whose header was
+        // never read: the raw's base is not carried onto it.
+        assert_eq!(view.snapshots["s"].pbf["indexed"].seq, None);
         assert_eq!(view.primary.pbf["raw"].seq, Some(999));
         assert_eq!(tools.0.fetches.get(), 1);
     }

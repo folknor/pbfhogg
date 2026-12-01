@@ -421,8 +421,8 @@ cells land. This section tracks the remaining axes and dataset gaps.
 - [ ] **Fiji is registered on bygg only.** Real seam data is judged by
   `brokkr run verify geocode --dataset fiji` (eligible, seam-required),
   but dm6 and plantasjen have no fiji entry; on each host run
-  `brokkr run datasets download australia-oceania/fiji` and add `seq`
-  from the header (TOOL-074).
+  `brokkr run datasets download australia-oceania/fiji` (it registers
+  `seq` from the header itself).
 
 ### Un-benched permutations (low priority)
 

@@ -86,8 +86,9 @@
 //! larger of the pool's extent size and the need, and copies the unread
 //! bytes `[cursor, valid_end)` over. It never switches again while
 //! gathering that need, so a body never straddles two extents. The unread
-//! tail is shorter than one transfer: reads happen only while short of a
-//! need, and each adds at most one transfer.
+//! tail after a successful request is shorter than one transfer: reads
+//! happen only while short of a need, and each adds at most one transfer.
+//! A failed lease can leave several transfers unread.
 //!
 //! # Short transfers
 //!
@@ -113,7 +114,9 @@
 //! unread bytes move into the source's bounce buffer instead, which then
 //! serves reads one transfer at a time, as a copying stream's demand reader
 //! always does, and frame bodies are copied out of it. The next body tries
-//! admission again.
+//! admission again. If an earlier failed lease left more unread bytes
+//! than fit in the bounce window, a refused switch returns an I/O error
+//! without moving the cursor or discarding those bytes.
 //!
 //! Cancellation is not checked here: the frame walk checks it before every
 //! header, so a frame whose header was read is finished, as on every source.
@@ -542,7 +545,8 @@ impl Demand {
     /// Make room for `[cursor, cursor + need)` in one window. In an extent
     /// that holds it, nothing moves; otherwise the pool is asked for a new
     /// extent and the unread bytes move into it, or, refused, into the
-    /// bounce buffer. Returns the extent when the window is now one.
+    /// bounce buffer if they fit. Returns the extent when the window is
+    /// now one, or an error if the unread bytes cannot move.
     fn reserve(&mut self, need: usize) -> io::Result<Option<Arc<Extent>>> {
         if let Window::Extent(extent) = &self.window
             && self.cursor + need as u64 <= self.base + extent.capacity() as u64
@@ -568,10 +572,12 @@ impl Demand {
             None => {
                 if let Window::Extent(extent) = &self.window {
                     let unread = self.unread();
-                    assert!(
-                        lead + unread <= self.bounce.capacity(),
-                        "a moved tail is under one transfer"
-                    );
+                    if lead + unread > self.bounce.capacity() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            "direct read extent pool cannot grow the window and the unread bytes exceed the bounce buffer",
+                        ));
+                    }
                     let from = extent.bytes(span(self.base, self.cursor), unread);
                     self.bounce.bytes_mut()[lead..lead + unread].copy_from_slice(from);
                     self.stats.tail_moved += unread as u64;
@@ -1610,6 +1616,37 @@ mod tests {
         let stats = h.source.stats();
         assert_eq!(stats.leased, 0);
         assert_eq!(stats.copied, sizes.iter().sum::<usize>() as u64);
+    }
+
+    #[test]
+    fn a_failed_lease_then_refused_growth_preserves_the_unread_bytes() {
+        let extent = 4 * IO_BUF_BYTES;
+        let mut h = Harness::new(2 * extent, &[usize::MAX], extent, extent);
+        let fake = &mut h.fake;
+        let err = h
+            .source
+            .try_lease(extent, &mut |_: &File, dst: &mut [u8], at| {
+                if at == (3 * IO_BUF_BYTES) as u64 {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                fake.pread(dst, at)
+            })
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+
+        let err = h
+            .source
+            .try_lease(extent + ALIGN, &mut |_: &File, _: &mut [u8], _| {
+                panic!("a refused extent switch issues no read")
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert!(err.to_string().contains("unread bytes exceed"));
+        assert_eq!(h.source.cursor, 0);
+        assert_eq!(h.source.unread(), 3 * IO_BUF_BYTES);
+
+        let body = h.lease(extent);
+        assert_eq!(&body[..], h.expected(0, extent));
     }
 
     #[test]

@@ -657,6 +657,7 @@ message = "io::ErrorKind::Other discards what failed; pick the real io kind, or 
 require_live_paths = true
 name = "no-io-error-restringing"
 pattern = '\bio::Error::new\(\s*\w+\.kind\(\)\s*,\s*(?:\w+\.to_string\(\)|format!)'
+multiline = true
 paths = ["crates/lib/src/**/*.rs"]
 exclude = ["crates/lib/src/error.rs"]
 region = "code"
@@ -666,7 +667,8 @@ message = "Rebuilding an io::Error from its own kind and text loses its OS error
 [[textlint]]
 require_live_paths = true
 name = "no-map-err-to-string"
-pattern = '\.map_err\(\|\w+\|\s*\w+\.to_string\(\)\)'
+pattern = '\.map_err\(\s*\|\w+\|\s*\w+\.to_string\(\)\s*,?\s*\)'
+multiline = true
 paths = ["crates/lib/src/**/*.rs"]
 exclude = ["crates/lib/src/error.rs"]
 region = "code"
@@ -676,7 +678,8 @@ message = "map_err to a String flattens the error's kind and cause; propagate th
 [[textlint]]
 require_live_paths = true
 name = "no-string-error-result"
-pattern = '\bResult<(?:[^;{<>,]|<(?:[^<>]|<[^<>]*>)*>)*,\s*String>'
+pattern = '\bResult<(?:[^;{<>,]|<(?:[^<>]|<[^<>]*>)*>)*,\s*String\s*,?\s*>'
+multiline = true
 paths = ["crates/lib/src/**/*.rs"]
 exclude = ["crates/lib/src/error.rs"]
 region = "code"
@@ -686,7 +689,8 @@ message = "A String error carries no kind and no cause; return pbfhogg::Result"
 [[textlint]]
 require_live_paths = true
 name = "no-box-dyn-error"
-pattern = 'Box<dyn (?:std::error::)?Error'
+pattern = '\bBox<\s*dyn\s+(?:std::error::)?Error\b'
+multiline = true
 paths = ["crates/lib/src/**/*.rs"]
 exclude = ["crates/lib/src/error.rs"]
 region = "code"
@@ -700,6 +704,7 @@ message = "Box<dyn Error> erases the error's kind; return pbfhogg::Result"
 require_live_paths = true
 name = "no-error-kind-construction"
 pattern = '\bnew_error\(\s*(?:crate::error::)?ErrorKind::'
+multiline = true
 paths = ["crates/lib/src/**/*.rs"]
 exclude = ["crates/lib/src/error.rs"]
 region = "code"
@@ -709,13 +714,13 @@ message = "Build errors with the constructors in error.rs, not new_error(ErrorKi
 # A rough check: an error constructor whose text interpolates another error
 # flattens the cause into the message. Pass the cause as the typed source
 # (`invalid_data_with`, `internal_with`) or add context to the typed error.
-# Catches the single-line shape only. The interpolation sits inside a string
-# literal, which `region = "code"` blanks out, so this rule scans the whole
-# file (no region).
+# The interpolation sits inside a string literal, which `region = "code"`
+# blanks out, so this rule scans without a region filter.
 [[textlint]]
 require_live_paths = true
 name = "no-error-interpolated-into-message"
-pattern = '\b(?:invalid_argument|invalid_data|internal)\(\s*format!\(.*\{(?:e|err|error|source)(?::[^}]*)?\}'
+pattern = '\b(?:invalid_argument|invalid_data|internal)\(\s*format!\(\s*.*\{(?:e|err|error|source)(?::[^}]*)?\}'
+multiline = true
 paths = ["crates/lib/src/**/*.rs"]
 exclude = ["crates/lib/src/error.rs"]
 must_scan = ["crates/lib/src/read/blob.rs"]

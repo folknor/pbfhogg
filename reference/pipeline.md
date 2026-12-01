@@ -1441,8 +1441,8 @@ first-failure slot or a cross-thread channel carries the error itself.
   `no-io-error-new-other`, `no-io-error-restringing`, `no-map-err-to-string`,
   `no-string-error-result`, `no-box-dyn-error`, `no-error-kind-construction`
   and `no-error-interpolated-into-message` are guardrails over `crates/lib/src/` against
-  the common flattening shapes (the interpolation rule sees single-line
-  constructors only); they cannot catch every flattening. `crates/lib/src/error.rs` is the
+  common flattening shapes, including calls and types that wrap across lines.
+  `crates/lib/src/error.rs` is the
   one file exempt, because it owns the constructors and the `io::Error`
   carrier.
 - Decisions that depend on an OS error (both `copy_file_range` loops falling

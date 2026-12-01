@@ -363,9 +363,20 @@ Remaining open findings from the closed hunt.
 
 Per-command plans and open follow-ups. Details drift as work lands.
 
-- [ ] **[reference/blob-density.md](../reference/blob-density.md)** - Geofabrik-style PBFs (small blobs, many of them) scale very differently from `planet.openstreetmap.org`-style PBFs (large blobs, few of them). The `HeaderWalker`-touching commands split into three shapes: selective header-walk (`getid`, `getparents`), resolved by ADR-0006's blob-count dispatch; pure parallel-classify (`tags-filter`), which gains on density; and the shape-3 hybrid (`check --refs`, `check --ids`, `degrade --drop-ids` and forced unindexed `degrade`, `extract --smart`, all via `build_classify_schedules_split`; `cat --clean`, `repack` and `degrade`'s indexed node phase have since moved to the streamed walk), whose serial schedule walk regresses on high blob count with near-zero production bite. Per-phase walk durations cannot be summed (ALTW sparse P4, notes/altw.md): a walk costs only where the preceding phase evicted the headers. Do NOT chase the shape-3 callers unless a high-blob-count *planet* becomes a real workload.
+- [ ] **[Blob density](../reference/blob-density.md)** - Small blobs make the
+  serial header walk more expensive. See the reference for completed and
+  streamed routes. Defer work on the completed walks until a high-blob-count
+  planet becomes a real workload. Per-phase walk durations cannot be summed
+  (ALTW sparse P4, notes/altw.md) because the preceding phase can change
+  whether the headers are still cached.
 
-  - [ ] **Shape-3 serial schedule walk (`build_classify_schedules_split`).** The single-threaded `HeaderWalker` loop in `crates/lib/src/scan/classify.rs` does one QD=1 pread per blob. Measured 2026-07-12, before the cold-walk read-ahead of `6fdde3f4`: ~70 us/blob, invisible at production planet's blob count but a fixed ~97-109 s at 1.45 M blobs. **Full six-caller 8k sweep done 2026-07-12** (table in `reference/blob-density.md` "Full shape-3 sweep"): the walk fraction splits the family, which **narrows the payoff** from the earlier "helps six commands" framing. Read-only callers are ~2/3 walk - `check --refs` 66 % (`1851f73a`), `check --ids` 67 % (dirty) - so flattening it roughly halves their 8k wall (~2.7x -> ~1.3x). Re-encoding callers are only 18-29 % walk - `extract --smart` 29 % (`4b82686f`), `cat --clean` 19 % (`3f4c222c`), `repack` 18 % (`8f275ebf`), `degrade` 18 % (`6f8a3e94`) - their 8k regression is dominated by framing + writing 1.45 M tiny blobs, which the walk fix does not touch. So: **if the primitive is ever built, it is a win for the read-only pair only** (and those two are the same commands whose getid/getparents selective-scan cousins already got ADR-0006 dispatch). The io_uring batched-header-walker this entry used to name cannot work (each header's offset comes from the one before, so there is never a second probe to batch); cold walks of small-blob files now read ahead in windows instead, which the 8k sweep predates - see `reference/blob-density.md` "The walk term". Unmeasured at 8k since. Still deferred: near-zero production bite.
+  - [ ] **Shape-3 serial schedule walk.** See the July 12, 2026 "Full shape-3
+    sweep" in the reference for the historical costs. The walk accounted for
+    66-67% of wall time for the two measured read-only routes and 18-29% for
+    the four re-encoding routes. The sweep predates the cold-walk read-ahead
+    in `6fdde3f4` and later moves to streamed walks. If the workload
+    materializes, measure the current completed walks again before choosing
+    which routes to optimize.
 
 - [ ] **degrade** - v2 ideas, pick up when a consumer surfaces: `--recompress C` (forces decode even for passthrough-eligible flags); richer `--unsort` chaos modes (rotate/shuffle/reverse - only when sort measurement needs more than one overlap per kind); a registered planet `unsorted` snapshot for `sort` benching; `--unsort` throughput (denmark 7.7 -> 27.3 s from the Owned round-trip through the merge thread; three sketches in the retired notes/degrade.md's git history, worker-fires-the-swap being the cleanest - acceptable today because `--unsort` is one-time generation work). Flag semantics in docs/cli/commands.md.
 

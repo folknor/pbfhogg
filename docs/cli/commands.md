@@ -1827,18 +1827,29 @@ options. See
 `--set-bounds` writes the region's envelope with each edge at the
 decimicrodegree it selects.
 
-Node blobs whose indexdata bbox misses the region are skipped unread, and the
-schedules split blobs on their indexdata kind, on sorted and unsorted input
-alike; both claims are
-believed. Through `--config` a node blob is read when its bbox meets any
-region, and its nodes are selected for, and written to, only the regions
-its bbox meets, so a node ID repeated in several blobs (history-shaped input)
-reaches each region from the blobs its single-region extract reads.
-Complete-ways and `--smart` write from only the node blobs
-whose indexdata ID range may hold a selected node (that claim is believed
-too), and from only the way and relation blobs that the classification
-found to hold an ID in range of a selected way or relation; smart reads a
-relation-pulled way's nodes from only the way blobs that may hold it. A node blob copied raw is first decoded to prove every node lies in
+Spatial classification skips node blobs whose indexdata bbox misses the
+region. The schedules split blobs by their indexdata kind on sorted and
+unsorted input. Both claims are trusted.
+
+For repeated node IDs, such as in history-shaped input, node selection is
+by ID and each strategy applies its own blob filter when writing:
+
+- `--simple` writes records of selected node IDs only from blobs admitted
+  by the region's bbox test. A record outside the region can be written
+  if its blob passes that test and another record of its ID is inside.
+- Complete-ways and `--smart` write records of selected node IDs from every
+  node blob whose claimed ID range contains a selected ID, including blobs
+  skipped during spatial classification. With accurate indexdata, this
+  includes every record of a selected node ID, wherever it lies.
+
+These filters apply when indexdata is available. With `--config`, each
+region applies its own filter even if another region needs the same blob.
+Complete-ways and `--smart` restrict way and relation writes to blobs whose
+observed ID ranges contain a selected ID of the corresponding kind.
+Smart reads a relation-pulled way's nodes only from way blobs whose
+observed range can hold that way.
+
+A node blob copied raw is first decoded to prove every node lies in
 the region, but keeps its input `BlobHeader`. `--simple` on sorted input,
 single region or through `--config`, decodes each blob of a kind once when
 every blob of the kind carries indexdata, and then refuses a blob whose ID

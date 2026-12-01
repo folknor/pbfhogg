@@ -810,42 +810,22 @@ Germany before changing anything. Candidate fixes are a kind-aware cursor
 that resumes at the split, or one walk per source that feeds every kind's
 slices.
 
-## PERF-092 - check --locations completes its header walk before the prepass
+## PERF-094 - check --locations decodes every node blob again to build each store window
 
-Reported by: spar accounting of the location-check codec study, from a
-scout lateral (2026-12-01); re-read by the filer at `8f538399`.
+Reported by: the spar review of the streamed location prepass (2026-12-01).
 
-`walk` in `check/locations/mod.rs` runs a whole `HeaderWalker` walk,
-splitting data blobs into the prepass schedule and the claimed-way
-schedule, before the node prepass starts. The overlap-discovery entry's
-list of remaining completed-walk routes covers `check --refs`, `check
---ids` and the bare check, but not this one, and no record says it was
-left out on purpose. A cold Germany walk costs about 1.25 s on bygg
-against a 7.76 s Germany run (`0487cc07`, agreement on); next to a planet
-run of over two minutes it is small. Unmeasured: whether the prepass can
-consume a streamed schedule (`with_schedule_stream`) while way blobs are
-set aside for the way passes, and what a cold Germany cell gains. Kind
-claims are `Unchecked` here, so the stream's claim routing must keep the
-check's own way-claim test and its partial-index stop.
-
-## PERF-093 - check --locations validates each block, then scans it again
-
-Reported by: spar accounting of the location-check codec study, from a
-scout lateral (2026-12-01); the raw check hunt report (section 3,
-"validates the block, then runs its separate raw scanners over it")
-raised it on 2026-11-17 and it was never filed. Re-read by the filer at
-`8f538399`.
-
-Each blob goes through `scan::validate_block` (the reader's full
-validator on the borrowed buffer) and then through the raw node or way
-scanners, which walk the same groups again. The `validate_block` doc's
-"no speed left to find in this call" addresses the payload copy that
-`7feb4370` removed, not the second traversal. Germany `0487cc07` summed
-11.58 worker-s validating blocks against 40.20 worker-s inflating
-(`reference/performance/check.md`, "Partition size and node-backed
-replay"). `check --ids` fused ID judging into validation and kept a
-repeatable gain with a scoped validator (same record file, "check --ids
-judges IDs during validation"). Unmeasured for `--locations`: price the
-scanners' own walk time on Germany before proposing a fused visitor;
-refusal precedence (validator verdict before any claim or coordinate
-judgement) must hold.
+The up-front pass decodes and validates every node blob, then drops the
+coordinates it decoded, keeping only the IDs in the key set. Each store
+window's replay (`RunCtx::node_phase`) then reads, inflates and decodes
+the node blobs whose range meets the window again. Warm Germany at
+`95688da8` spent about 600 ms of 3.7 s in seven replay windows, all inside
+one partition. For a file whose node records fit a charged staging budget,
+the up-front pass could keep a compact `(id, coordinate or invalid marker)`
+projection while the bytes are hot and build the store from it, falling
+back to positional replay when the budget is exceeded. This is not the
+closed node-backed lookup (way-blob-driven node reads, reference/performance/check.md,
+"Partition size and node-backed replay"): it changes only the store build.
+Duplicates must keep the store's join order (`empty < coordinate <
+conflicting < out of domain`), and exact invalid-coordinate details still
+come from the up-front pass. Unmeasured: the staging bytes per record and
+the wall the replay costs once a run needs more than one partition.

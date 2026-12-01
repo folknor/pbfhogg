@@ -673,6 +673,14 @@
 
 ### Changed
 
+- **`check --locations` starts its first pass during the header walk and
+  validates way blobs as it scans them.** The node pass now reads each blob
+  as the walk finds it instead of after the whole file's headers, and a
+  blob claiming ways is validated in the same walk that reads its ways.
+  Verdicts are unchanged apart from the `--agreement` fix under Fixed. On
+  bygg against `95688da8`, Germany took 11.8%
+  less time cold and 3.7% less warm; planet is unchanged.
+
 - **`diff -v` on unindexed input no longer rereads each range to print
   modifications.** The parallel comparison now records where each modified
   element lies, and the writer rebuilds only those elements, instead of
@@ -1334,6 +1342,14 @@
   tag counts and saying details were omitted.
 
 ### Fixed
+
+- **`check --locations --agreement` refuses a malformed blob that lies
+  about holding ways, as the check without `--agreement` does.** A blob
+  whose indexdata claims ways, which holds another kind and which the
+  reader refuses (for example, unpaired way tag keys), used to stop the
+  check as a kind contradiction (exit 1) under `--agreement`, because that
+  mode's reference pass judged the claim before the blob was validated. It
+  is now refused (exit 2) in both modes.
 
 - **`geocode-query` answers a street segment of exactly half a turn the
   same whichever order its nodes run.** Both half-world paths are now

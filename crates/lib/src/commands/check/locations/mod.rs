@@ -43,19 +43,22 @@
 //! # Passes
 //!
 //! 1. Every blob not claiming ways (node, relation and unindexed blobs) is
-//!    decoded once: validated as the reader validates a block, its node
+//!    decoded once, as the header walk discovers it: validated as the reader
+//!    validates a block, its node
 //!    records counted and their IDs collected into the key set (the node IDs
 //!    that get a slot), and the element kinds and node-ID range it actually
 //!    holds recorded. Later passes route these blobs on what this pass saw,
 //!    not on their indexdata.
-//! 2. With `agreement`, every way blob's references join the key set too.
+//! 2. With `agreement`, every way blob's references join the key set too,
+//!    and this pass validates the blobs claiming ways as it scans them.
 //! 3. Replay node records in bounded windows of ranks. Join duplicates
 //!    before packing each window into chunks. Accumulate chunks until the
 //!    next one would exceed the partition's store budget, then check every
 //!    way reference the partition owns. The first partition also makes the
-//!    checks independent of the partition and validates every blob claiming
-//!    ways; one whose groups hold another kind is refused, since its nodes
-//!    were not collected.
+//!    checks independent of the partition and, without `agreement`,
+//!    validates every blob claiming ways as it scans it. A blob claiming
+//!    ways whose groups hold another kind stops the check once the reader
+//!    has accepted it, since its nodes were not collected.
 //!
 //! # Memory
 //!
@@ -84,7 +87,7 @@ use crate::ElementKind;
 use crate::error::{Error, Result};
 use crate::idset::{IdSet, RankedIdSet};
 use crate::read::input::{InputFile, InputSource, PinnedInput};
-use crate::scan::classify::{ScheduledBlob, parallel_scan_blobs_raw};
+use crate::scan::classify::{ScheduledBlob, parallel_scan_blobs_raw, stream_scan_blobs_raw};
 use crate::tunables::{
     CHECK_LOCATIONS_BUILD_WINDOW_SLOTS, CHECK_LOCATIONS_FALLBACK_BUDGET_BYTES,
     CHECK_LOCATIONS_HEADROOM_BYTES, CHECK_LOCATIONS_KEY_BATCH, CHECK_LOCATIONS_KEY_SHARDS,
@@ -95,6 +98,7 @@ use crate::tunables::{
 use self::compressed::{Chunk, Store};
 use self::scan::{
     Coord, Groups, Kinds, ValidateScratch, WayEvent, scan_nodes, scan_ways, validate_block,
+    validate_scan_ways,
 };
 use self::store::{SlotState, in_partition, join_node, lowest_id_with_rank_at_least, range_meets};
 
@@ -639,45 +643,18 @@ struct Walk {
     claimed_ways: Schedule,
 }
 
-fn walk(input: &PinnedInput, host: &crate::host::Entered<'_>) -> Result<Walk> {
-    let mut walker = crate::read::header_walker::HeaderWalker::open(input, host)?;
-    let first = walker
-        .next_header()?
-        .ok_or_else(|| crate::error::new_missing_header(input.path()))?;
-    if first.blob_type != crate::blob::BlobKind::OsmHeader {
-        return Err(crate::error::new_missing_header(input.path()));
-    }
-    let mut out = Walk {
-        file: walker.input(),
-        prepass: Schedule::default(),
-        claimed_ways: Schedule::default(),
-    };
-    while let Some(meta) = walker.next_header()? {
-        if meta.blob_type != crate::blob::BlobKind::OsmData {
-            continue;
-        }
-        // Indexdata the reader cannot use (a reversed range among others)
-        // reads as `None` here, as on every walk: in a file whose other data
-        // blobs are indexed the walk ends at it as partially indexed (the
-        // check stops: `CheckOutcome::stop_on_finding`), and in
-        // a wholly unindexed file it is an ordinary unindexed blob.
-        let facts = BlobFacts {
-            blob: meta.blob_index,
-            claim: meta.index.as_ref().map(|i| i.kind),
-            kinds: Kinds::default(),
-            min_node: i64::MAX,
-            max_node: i64::MIN,
-        };
-        // Unchecked: this check routes on what its raw scanners decode and
-        // makes its own claim test (`scan::scan_ways`).
-        let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Unchecked)?;
-        if facts.claim == Some(ElementKind::Way) {
-            out.claimed_ways.push(entry, facts);
-        } else {
-            out.prepass.push(entry, facts);
-        }
-    }
-    Ok(out)
+/// The facts the walk knows about a blob before any pass reads it.
+fn walked_facts(entry: &ScheduledBlob, claim: Option<ElementKind>) -> Result<BlobFacts> {
+    let blob = entry
+        .blob_index()
+        .ok_or_else(|| Error::internal("a walked schedule entry has no blob ordinal"))?;
+    Ok(BlobFacts {
+        blob,
+        claim,
+        kinds: Kinds::default(),
+        min_node: i64::MAX,
+        max_node: i64::MIN,
+    })
 }
 
 /// The node and way schedules, from what the up-front pass saw.
@@ -795,7 +772,6 @@ fn check_locations_inner(
     // that charges page cache to the process (a cgroup v2 limit) reports far
     // less available than the run can use.
     let available = host.resources.memory_available();
-    let mut walk = walk(&pin, host)?;
     let cap = opts.max_errors;
     let mut details = Details::new(cap);
     let mut report = LocationsReport {
@@ -805,7 +781,7 @@ fn check_locations_inner(
 
     let shards = KeyShards::new();
     host.invocation.marker("CHECKLOC_NODES_START");
-    prepass(&mut walk, &shards, cap, &mut report, &mut details, host)?;
+    let walk = prepass(&pin, &shards, cap, &mut report, &mut details, host)?;
     host.invocation.marker("CHECKLOC_NODES_END");
     let (nodes, ways) = route(&walk);
 
@@ -867,27 +843,53 @@ fn record_partition_costs(
     }
 }
 
-/// The up-front pass over every blob not claiming ways: validate it, count
-/// its node records, key their IDs and record what it holds.
+/// The header walk, and the up-front pass over every blob not claiming ways
+/// as the walk finds it: validate the blob, count its node records, key
+/// their IDs and record what it holds. Blobs claiming ways are kept for the
+/// way passes.
+///
+/// The pass runs on the walk's stream rather than after a completed walk:
+/// on a cold Germany file (bygg, `95688da8`) the walk alone took 1.29 s of a
+/// 5.06 s run, ahead of a 0.85 s pass. The walk's framing and partial-index
+/// refusals still outrank the pass's errors, and nothing here leaves the
+/// pass before both have succeeded.
 fn prepass(
-    walk: &mut Walk,
+    input: &PinnedInput,
     shards: &KeyShards,
     cap: usize,
     report: &mut LocationsReport,
     details: &mut Details,
     host: &crate::host::Entered<'_>,
-) -> Result<()> {
-    let facts = &walk.prepass.facts;
-    let mut seen: Vec<(Kinds, i64, i64)> =
-        vec![(Kinds::default(), i64::MAX, i64::MIN); facts.len()];
-    parallel_scan_blobs_raw(
-        &walk.file,
-        &walk.prepass.blobs,
-        None,
+) -> Result<Walk> {
+    // Each blob with its indexdata claim, in file order: the published ones
+    // in the positions the pool numbers them by.
+    let mut published = Vec::new();
+    let mut claimed_ways = Vec::new();
+    let mut seen: Vec<(Kinds, i64, i64)> = Vec::new();
+    let file = stream_scan_blobs_raw(
+        InputSource::Pinned(input),
+        // Unchecked: this check routes on what its raw scanners decode and
+        // makes its own claim test (`scan::scan_ways`).
+        crate::scan::classify::KindClaims::Unchecked,
+        // Indexdata the reader cannot use (a reversed range among others)
+        // reads as `None` here, as on every walk: in a file whose other data
+        // blobs are indexed the walk ends at it as partially indexed (the
+        // check stops: `CheckOutcome::stop_on_finding`), and in a wholly
+        // unindexed file it is an ordinary unindexed blob.
+        |entry, index| {
+            let claim = index.map(|i| i.kind);
+            if claim == Some(ElementKind::Way) {
+                claimed_ways.push((*entry, claim));
+                false
+            } else {
+                published.push((*entry, claim));
+                true
+            }
+        },
         KeyWorker::default,
-        |pos, block, worker, gate| {
+        |_pos, entry, block, worker, gate| {
             validate_block(block, &mut worker.validate)?;
-            let blob = facts[pos].blob;
+            let blob = walked_facts(entry, None)?.blob;
             let mut local = Details::new(cap);
             let mut out = PrepassBlob {
                 nodes: 0,
@@ -927,21 +929,48 @@ fn prepass(
         |pos, blob| {
             report.nodes += blob.nodes;
             report.invalid_node_records += blob.invalid;
+            // Results arrive in completion order; every position is filled
+            // once the pass succeeds.
+            if seen.len() <= pos {
+                seen.resize(pos + 1, (Kinds::default(), i64::MAX, i64::MIN));
+            }
             seen[pos] = (blob.kinds, blob.min_node, blob.max_node);
             details.absorb(blob.details);
         },
         host,
     )?;
-    for (facts, (kinds, min_node, max_node)) in walk.prepass.facts.iter_mut().zip(seen) {
-        facts.kinds = kinds;
-        facts.min_node = min_node;
-        facts.max_node = max_node;
+    if seen.len() != published.len() {
+        return Err(Error::internal(
+            "the location check's up-front pass merged a different number of blobs than the \
+             walk published",
+        ));
+    }
+    let mut walk = Walk {
+        file,
+        prepass: Schedule::default(),
+        claimed_ways: Schedule::default(),
+    };
+    for ((entry, claim), (kinds, min_node, max_node)) in published.into_iter().zip(seen) {
+        let facts = BlobFacts {
+            kinds,
+            min_node,
+            max_node,
+            ..walked_facts(&entry, claim)?
+        };
+        walk.prepass.push(entry, facts);
+    }
+    for (entry, claim) in claimed_ways {
+        walk.claimed_ways.push(entry, walked_facts(&entry, claim)?);
     }
     report.blob_decodes += walk.prepass.len();
-    Ok(())
+    Ok(walk)
 }
 
-/// Agreement mode: key every way reference too.
+/// Agreement mode: key every way reference too. This is the first pass that
+/// reads a blob claiming ways, so it validates the blob as it scans it
+/// ([`validate_scan_ways`]), and the reader's verdict, then the kind claim,
+/// decide such a blob's fate here as they do in the first partition without
+/// agreement. The other way blobs were validated by the up-front pass.
 fn key_refs(
     file: &InputFile,
     ways: &Schedule,
@@ -955,13 +984,23 @@ fn key_refs(
         None,
         KeyWorker::default,
         |pos, block, worker, gate| {
-            let KeyWorker { groups, batch, .. } = worker;
-            let kinds = scan_ways(block, facts[pos].claim, None, groups, |event| {
+            let KeyWorker {
+                groups,
+                batch,
+                validate,
+            } = worker;
+            let claim = facts[pos].claim;
+            let sink = |event: &WayEvent| {
                 if let WayEvent::Ref { node_id, .. } = *event {
                     shards.add(batch, node_id);
                 }
                 Ok(())
-            })?;
+            };
+            let kinds = if claim == Some(ElementKind::Way) {
+                validate_scan_ways(block, validate, claim, sink)?
+            } else {
+                scan_ways(block, claim, None, groups, sink)?
+            };
             shards.flush(batch);
             Ok((gate.admit(kinds)?, ()))
         },
@@ -1212,47 +1251,57 @@ impl RunCtx<'_> {
                     agreement: self.agreement,
                     facts: facts[pos],
                 };
-                // A blob claiming ways was not read by the up-front pass, so
-                // the designated partition validates it.
-                if ctx.designated && ctx.facts.claim == Some(ElementKind::Way) {
-                    validate_block(block, &mut worker.validate)?;
-                }
                 let mut out = WayBlob::default();
                 let mut local = Details::new(cap);
                 let mut way = (0_u64, 0_i64);
-                // The designated partition sees every way; any other only
-                // the ways holding a reference it owns, the designated
-                // partition having made every structural check.
+                let sink = |event: &WayEvent| {
+                    match *event {
+                        WayEvent::Way {
+                            ordinal,
+                            id,
+                            has_refs,
+                            has_coords,
+                        } => {
+                            way = (ordinal, id);
+                            if ctx.designated {
+                                ctx.way_start(way, has_refs, has_coords, &mut out, &mut local);
+                            }
+                        }
+                        WayEvent::Ref {
+                            position, node_id, ..
+                        } => {
+                            // Scaled once in the designated partition, which
+                            // judges every coordinate; elsewhere only for an
+                            // owned reference.
+                            let coord = ctx.designated.then(|| {
+                                let coord = event.coord();
+                                ctx.structural_ref(
+                                    way, position, node_id, coord, &mut out, &mut local,
+                                );
+                                coord
+                            });
+                            ctx.compare(way, position, node_id, event, coord, &mut out, &mut local);
+                        }
+                    }
+                    Ok(())
+                };
+                // A blob claiming ways was not read by the up-front pass, so
+                // the designated partition validates it as it scans it,
+                // unless the agreement pass already did. The designated
+                // partition sees every way; any other only the ways holding
+                // a reference it owns, the designated partition having made
+                // every structural check.
                 let owns = |id: i64| in_partition(id, range);
                 let owned: Option<&dyn Fn(i64) -> bool> =
                     if ctx.designated { None } else { Some(&owns) };
-                let kinds =
-                    scan_ways(block, ctx.facts.claim, owned, &mut worker.groups, |event| {
-                        match *event {
-                            WayEvent::Way {
-                                ordinal,
-                                id,
-                                has_refs,
-                                has_coords,
-                            } => {
-                                way = (ordinal, id);
-                                if ctx.designated {
-                                    ctx.way_start(way, has_refs, has_coords, &mut out, &mut local);
-                                }
-                            }
-                            WayEvent::Ref {
-                                position, node_id, ..
-                            } => {
-                                if ctx.designated {
-                                    ctx.structural_ref(
-                                        way, position, node_id, event, &mut out, &mut local,
-                                    );
-                                }
-                                ctx.compare(way, position, node_id, event, &mut out, &mut local);
-                            }
-                        }
-                        Ok(())
-                    })?;
+                let kinds = if ctx.designated
+                    && !ctx.agreement
+                    && ctx.facts.claim == Some(ElementKind::Way)
+                {
+                    validate_scan_ways(block, &mut worker.validate, ctx.facts.claim, sink)?
+                } else {
+                    scan_ways(block, ctx.facts.claim, owned, &mut worker.groups, sink)?
+                };
                 out.details = local.finish();
                 Ok((gate.admit(kinds)?, out))
             },
@@ -1384,12 +1433,12 @@ impl WayCtx<'_> {
         (ordinal, way_id): (u64, i64),
         position: u64,
         node_id: i64,
-        event: &WayEvent,
+        coord: Option<Coord>,
         out: &mut WayBlob,
         local: &mut Details,
     ) {
         out.refs += 1;
-        if let Some(Coord::Invalid { lat_nano, lon_nano }) = event.coord() {
+        if let Some(Coord::Invalid { lat_nano, lon_nano }) = coord {
             out.invalid_inline += 1;
             local.push(
                 Some(self.facts.blob),
@@ -1405,13 +1454,16 @@ impl WayCtx<'_> {
         }
     }
 
-    /// Check one reference, if this partition owns it.
+    /// Check one reference, if this partition owns it. `scaled` is its
+    /// inline coordinate when the caller already scaled it.
+    #[allow(clippy::too_many_arguments)]
     fn compare(
         &self,
         (ordinal, way_id): (u64, i64),
         position: u64,
         node_id: i64,
         event: &WayEvent,
+        scaled: Option<Option<Coord>>,
         out: &mut WayBlob,
         local: &mut Details,
     ) {
@@ -1419,7 +1471,7 @@ impl WayCtx<'_> {
             return;
         }
         // Scaled only for an owned reference.
-        let coord = event.coord();
+        let coord = scaled.unwrap_or_else(|| event.coord());
         let slot = self
             .keys
             .numeric_rank_if_set(node_id)

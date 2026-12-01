@@ -1292,7 +1292,9 @@ role or user string-table index past the end of the table passes). A blob whose
 indexdata claims ways while it holds elements of another kind is not a
 refusal: the check reads such a blob only in its way passes, so it stops
 there and fails the file (exit 1), as described under
-[`check`](#check) above. A partially indexed file stops it the same way (a
+[`check`](#check) above. The reader's verdict on such a blob comes first, with
+or without `--agreement`: one the reader also refuses is refused (exit 2). A
+partially indexed file stops it the same way (a
 blob whose indexdata cannot be read, a reversed range included, counts as
 unindexed, so among indexed blobs it makes the file partially indexed).
 
@@ -1305,7 +1307,8 @@ decimicrodegree are equal, which only blocks with a granularity below 100 or
 an offset that is not a multiple of 100 can distinguish further.
 
 **Mechanism and scale.** An up-front pass decodes every blob that does not
-claim ways (node, relation and unindexed blobs) once: it validates it, counts
+claim ways (node, relation and unindexed blobs) once, while the header walk
+is still discovering the file's blobs: it validates it, counts
 node records and invalid ones, inserts their IDs into the key set (the node
 IDs that get a slot; with `--agreement`, a further pass over the way blobs
 adds every referenced ID), and records which element kinds and which node-ID
@@ -1321,10 +1324,13 @@ blobs holding nodes in the interval are decoded and their records joined into
 the store (a join over `empty < coordinate < conflicting < out of domain`, so
 the result is independent of worker order), then every blob holding ways is
 decoded and each reference the partition owns is compared, streaming one
-reference at a time and scaling a coordinate only for an owned reference.
+reference at a time; later partitions scale a coordinate only for an owned
+reference, while the first scales every one for its structural checks.
 The first partition also makes the partition-independent checks (missing
-arrays, out-of-domain inline values) and validates the
-blobs claiming ways, which the up-front pass did not read. Counts come from
+arrays, out-of-domain inline values) and validates the blobs claiming ways,
+which the up-front pass did not read, in the same walk that scans their ways
+(with `--agreement`, the reference pass validates them instead, being the
+first to read them). Counts come from
 a scan of the final slot states, never from which worker won a race, and the
 retained details are the smallest by file position or node ID, so neither
 depends on timing or on the number of partitions. The check streams

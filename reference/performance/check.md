@@ -1,5 +1,60 @@
 # Check
 
+## check --locations streams its walk and validates way blobs as it scans them (bygg, 2026-12-01, against `95688da8`)
+
+Two changes, measured together. The up-front pass runs on the header walk's
+stream instead of after a completed walk. The first pass to read a blob
+claiming ways (the first partition, or the agreement reference pass) scans
+its ways from the validator's own parse instead of validating and then
+walking the block again. Node blobs keep validation then `scan_nodes`.
+
+Pricing at `95688da8` on Germany `altw-keep-untagged`, before the change.
+The walk, under temporary markers, took 1,288 ms of a 5,060 ms cold run
+(`547dcad9`, file evicted with `scripts/evict_page_cache.py`) and ran ahead
+of an 845 ms prepass; warm it took 30 ms. A hotpath cell (`5d3c9014`)
+summed `validate_block` at 11.68 worker-s, 2.06 of them on the 53,765 node
+blobs (`fb6aaa7c`, stopped at `CHECKLOC_NODES_END`) and about 9.6 on the
+8,696 way blobs. Probes, warm, three iterations each, medians against
+3,760 ms (`5f13e9a1`): deleting way-blob validation altogether (unsound)
+3,430 ms (`07d86e45`); a second framing-and-refs `scan_ways` per designated
+way blob 3,915 ms (`0181603b`), more than fusion can remove, since it also
+decodes the refs that fusion still decodes once; a second whole
+`scan_nodes` per prepass blob 3,803 ms (`ba0934da`), prepass 845 to 891 ms.
+Fusing the node side is declined on that last figure: about 1% warm for a
+whole second scan, most of which (the column decode) fusion would keep, in
+a phase that keeps about half the cores busy and, cold, now overlaps the
+walk.
+
+A is `95688da8` (`--commit HEAD`), B the working tree. Germany, interleaved
+`brokkr bench --iterations 1 location-integrity --dataset germany` cells:
+
+| Cells | Order | A wall and run | B wall and run |
+|---|---|---|---|
+| cold | A, B | 5,088 ms `1215caf7` | 4,487 ms `ebc706fa` |
+| cold | B, A | 5,061 ms `20be2cb7` | 4,467 ms `b5ac6087` |
+| cold | A, B | 5,150 ms `8103d016` | 4,521 ms `6b0b078b` |
+| warm | A, B | 3,760 ms `09c158e2` | 3,628 ms `4913b903` |
+| warm | B, A | 3,771 ms `3b409def` | 3,636 ms `ba1dc71c` |
+| warm | A, B | 3,769 ms `2bff1d24` | 3,621 ms `92e860c9` |
+
+Cold medians 5,088 to 4,487 ms (-11.8%), warm 3,769 to 3,628 ms (-3.7%),
+B ahead in every pair. In the first cold B cell the walk and the pass
+together took 1,656 ms against 1,288 + 845 ms in the marked pricing cell,
+and the way partition 1,966 ms against 2,082. With `--agreement yes`, warm: A 5.2 s
+(`e81a127a`, `d8022f8e`), B 5.0 s (`a445ad0c`, `1658113c`).
+
+Planet, one trim at the head of the suite, A B B A:
+
+| Arm | Wall | Run | Walk and up-front pass |
+|---|---:|---|---:|
+| A | 139.45 s | `a3e73b8d` | 7.03 + 16.53 s |
+| B | 138.46 s | `caa3387f` | 21.16 s |
+| B | 137.39 s | `14f3ce65` | 19.62 s |
+| A | 135.38 s | `aff52e50` | 3.44 + 16.57 s |
+
+Neutral at planet: the four way passes take about 82 s in both arms and
+only the first of them validates. Landed on the Germany result.
+
 ## check --locations coordinate codecs priced offline (bygg, 2026-12-01, `5743da12`)
 
 The question was whether a denser exact payload for the `check --locations`

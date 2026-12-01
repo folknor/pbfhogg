@@ -994,6 +994,150 @@ fn a_way_claim_over_two_foreign_kinds_names_the_same_witness_in_any_order() {
     }
 }
 
+/// A blob claiming ways is validated by the first pass that reads it, before
+/// its kind claim is judged and before any raw scan of it, with or without
+/// agreement. The fixture holds a node beside a way with an unpaired tag key
+/// and two refs but one coordinate: a raw scan would refuse the coordinates,
+/// and judging the claim first would stop the check. Both modes give the
+/// reader's own verdict, the tag error it meets first. The agreement pass
+/// once judged the claim on its raw scan.
+#[test]
+fn a_lying_way_blob_the_reader_refuses_is_refused_in_both_modes() {
+    let dir = crate::common::test_scratch();
+    let honest = dir.path().join("honest.osm.pbf");
+    write_raw(
+        &honest,
+        &[
+            block_with(&[b""], &plain_node_group(false)),
+            block_with(&[b"", b"k"], &way_group(false)),
+        ],
+    );
+    let bytes = std::fs::read(&honest).unwrap();
+    for agreement in [false, true] {
+        assert!(run(&honest, agreement, None).passed());
+    }
+    // Frame 2 is the way blob; its indexdata still claims ways.
+    let mut way = Vec::new();
+    pb_int(1, 5, &mut way);
+    pb_len(2, &[1], &mut way);
+    pb_packed_deltas(8, &[1, 2], &mut way);
+    pb_packed_deltas(9, &[0], &mut way);
+    pb_packed_deltas(10, &[0], &mut way);
+    let mut way_group = Vec::new();
+    pb_len(3, &way, &mut way_group);
+    let lying = crate::common::adversarial::mutate_blob_payload(&bytes, 2, |block| {
+        *block = block_with(&[b"", b"k"], &way_group);
+        pb_len(2, &plain_node_group(false), block);
+    });
+    let path = dir.path().join("lying.osm.pbf");
+    std::fs::write(&path, lying).unwrap();
+    for agreement in [false, true] {
+        let err = check_locations(&path, &opts(agreement, None), &crate::common::test_host())
+            .expect_err("the reader's refusal comes before the claim");
+        assert!(
+            matches!(err.kind(), pbfhogg::ErrorKind::WireFormat { .. })
+                && err.to_string().contains("keys/vals"),
+            "agreement {agreement}: {err}"
+        );
+        assert_eq!(err.blob_index(), Some(2), "agreement {agreement}");
+    }
+}
+
+/// The up-front pass runs while the header walk is still discovering blobs:
+/// with the change of indexdata status beyond the stream's and the pool's
+/// queues, the pass's pool has started before the walk meets it, and the
+/// walk's partial-index stop, naming the first unindexed blob, still decides
+/// the outcome over the malformed blob early in the file, in either order of
+/// the two statuses. Without the change of status the malformed blob is the
+/// refusal. The test does not hold the tail back until the pool has
+/// received the malformed blob's error.
+#[test]
+fn a_late_partial_index_stops_the_check_after_the_pass_refused_a_blob() {
+    use pbfhogg::check::{CheckOutcome, StopReason};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct PoolRan(AtomicBool);
+    impl pbfhogg::debug::InstrumentSink for PoolRan {
+        fn marker(&self, _: &str) {}
+
+        fn counter(&self, name: &str, _: i64) {
+            if name == "classify_unordered_result_recv_wait_ns" {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // The status change lies beyond the stream's and the pool's queues.
+    const NODE_BLOBS: u64 = 2_048;
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("late-partial.osm.pbf");
+    let mut builder = BlockBuilder::new();
+    builder.add_node(1, 0, 0, std::iter::empty(), None);
+    let block = builder.take().unwrap().unwrap();
+    let run = |bytes: &[u8]| {
+        std::fs::write(&input, bytes).unwrap();
+        let ran = Arc::new(PoolRan::default());
+        let host = pbfhogg::host::Host {
+            invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
+            ..crate::common::test_host()
+        };
+        let outcome = check_locations(&input, &opts(false, None), &host);
+        assert!(ran.0.load(Ordering::Relaxed), "the pass's pool ran");
+        outcome
+    };
+
+    let header = HeaderBuilder::new()
+        .sorted()
+        .optional_feature("LocationsOnWays")
+        .build()
+        .unwrap();
+    let header_only = || {
+        let mut writer = PbfWriter::new(Vec::new(), Compression::None);
+        writer.write_header(&header).unwrap();
+        writer.into_inner().unwrap()
+    };
+    let first_blob = header_only().len() as u64;
+    for head_indexed in [true, false] {
+        let mut writer = PbfWriter::new(header_only(), Compression::None);
+        for _ in 0..NODE_BLOBS {
+            if head_indexed {
+                writer.write_primitive_block(block).unwrap();
+            } else {
+                writer.write_primitive_block_no_indexdata(block).unwrap();
+            }
+        }
+        let bytes = writer.into_inner().unwrap();
+        let broken = crate::common::adversarial::mutate_blob_payload(&bytes, 2, |payload| {
+            *payload = vec![0xff];
+        });
+        let refused = run(&broken).expect_err("the malformed blob is refused");
+        assert_eq!(refused.blob_index(), Some(2), "head indexed {head_indexed}");
+
+        let tail = broken.len() as u64;
+        let mut writer = PbfWriter::new(broken, Compression::None);
+        if head_indexed {
+            writer.write_primitive_block_no_indexdata(block).unwrap();
+        } else {
+            writer.write_primitive_block(block).unwrap();
+        }
+        let mixed = writer.into_inner().unwrap();
+        let Ok(CheckOutcome::Stopped(stopped)) = run(&mixed) else {
+            panic!("a partially indexed file stops the check (head indexed {head_indexed})");
+        };
+        assert!(matches!(stopped.reason, StopReason::PartiallyIndexed));
+        assert_eq!(stopped.path.as_deref(), Some(input.as_path()));
+        let (blob, offset) = if head_indexed {
+            (NODE_BLOBS + 1, tail)
+        } else {
+            (1, first_blob)
+        };
+        assert_eq!(stopped.blob, Some(blob), "head indexed {head_indexed}");
+        assert_eq!(stopped.offset, Some(offset), "head indexed {head_indexed}");
+    }
+}
+
 /// Like [`write_raw`], without indexdata: the index scanner is not what is
 /// under test, and it need not accept a block the reader refuses.
 fn write_raw_unindexed(path: &Path, blocks: &[Vec<u8>]) {

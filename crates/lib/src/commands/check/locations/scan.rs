@@ -3,9 +3,11 @@
 //! Both scanners walk a decompressed `PrimitiveBlock` without building a
 //! [`PrimitiveBlock`](crate::PrimitiveBlock): the check decodes every way
 //! blob once per partition, so the parse is on its hot path. Each blob is
-//! also validated once, the way the reader validates it, by
-//! [`validate_block`]; the scanners themselves read only what the check
-//! compares. They differ from the crate's other raw scanners
+//! also validated once, the way the reader validates it: by
+//! [`validate_block`] before [`scan_nodes`] reads it, or, for a blob claiming
+//! ways, by [`validate_scan_ways`], which scans the ways from the validator's
+//! own parse. The scanners themselves read only what the check compares.
+//! They differ from the crate's other raw scanners
 //! (`crate::scan::node`, `crate::scan::way`) in ways the check needs:
 //!
 //! - **Exact coordinates.** A coordinate is `offset + granularity * raw`
@@ -89,16 +91,18 @@ pub(super) type ValidateScratch = (Vec<(u32, u32)>, Vec<(u32, u32)>);
 /// Validate a block exactly as the reader does when it builds a
 /// [`PrimitiveBlock`](crate::PrimitiveBlock): group and element framing,
 /// tag, Info and DenseInfo arrays, dense `keys_vals`, way geometry and
-/// relation member arrays, string table UTF-8. The check calls it once per
-/// blob, so a file the reader refuses is refused here too. It runs the
+/// relation member arrays, string table UTF-8. The up-front pass calls it
+/// once per blob it reads ([`validate_scan_ways`] covers the blobs claiming
+/// ways), so a file the reader refuses is refused here too. It runs the
 /// reader's own check on the worker's buffer where it lies, building no
-/// block: the check needs only the verdict, and the scanners read the same
-/// buffer afterwards. No claim is enforced here; the way scanner judges the
+/// block: the check needs only the verdict, and the node scanner reads the
+/// same buffer afterwards. No claim is enforced here; the way scan judges the
 /// one claim the check acts on. This replaced a copy of the payload into a
 /// built-and-dropped block; at planet the copy measured within noise of
 /// nothing (reference/performance/check.md, "Payloads validated where they
 /// lie"), so the borrowed check is kept because it does less, not because it
-/// is faster. There is no speed left to find in this call.
+/// is faster. Fusing it with [`scan_nodes`] was priced and declined at
+/// [`validate_scan_ways`].
 pub(super) fn validate_block(block: &[u8], scratch: &mut ValidateScratch) -> Result<()> {
     let (st, gr) = scratch;
     crate::read::block::validate_in_place(block, st, gr, None, |_, _| {
@@ -345,6 +349,10 @@ fn refs_any(refs_data: &[u8], owned: &dyn Fn(i64) -> bool) -> Result<bool> {
 /// the error returns; every caller abandons the run on it. A blob claiming
 /// ways that holds an element of another kind is a kind contradiction,
 /// raised once the whole block is walked. Returns the block's kinds.
+///
+/// A blob claiming ways that no earlier pass validated goes through
+/// [`validate_scan_ways`] instead, which scans the same ways from the
+/// validator's own parse.
 pub(super) fn scan_ways(
     block: &[u8],
     claim: Option<ElementKind>,
@@ -361,64 +369,140 @@ pub(super) fn scan_ways(
             let (ElementKind::Way, Some(data)) = (kind, way) else {
                 return Ok(());
             };
-            let way = WireWay::parse(data)?;
-            if let Some(owned) = owned
-                && !refs_any(way.refs_data, owned)?
-            {
-                ordinal += 1;
-                return Ok(());
-            }
-            let has_coords = !way.lat_data.is_empty() || !way.lon_data.is_empty();
-            sink(&WayEvent::Way {
-                ordinal,
-                id: way.id,
-                has_refs: !way.refs_data.is_empty(),
-                has_coords,
-            })?;
-            let mut refs = Cursor::new(way.refs_data);
-            let mut lats = Cursor::new(way.lat_data);
-            let mut lons = Cursor::new(way.lon_data);
-            let (mut node_id, mut lat, mut lon) = (0_i64, 0_i64, 0_i64);
-            let mut position: u64 = 0;
-            while !refs.is_empty() {
-                let node = next_delta(&mut refs, &mut node_id, refs_err)?;
-                let raw = if has_coords {
-                    Some((
-                        next_delta(&mut lats, &mut lat, way_coords_err)?,
-                        next_delta(&mut lons, &mut lon, way_coords_err)?,
-                    ))
-                } else {
-                    None
-                };
-                sink(&WayEvent::Ref {
-                    position,
-                    node_id: node,
-                    raw,
-                    framing,
-                })?;
-                position += 1;
-            }
-            if !lats.is_empty() || !lons.is_empty() {
-                return Err(way_coords_err());
-            }
+            scan_way(&WireWay::parse(data)?, ordinal, framing, owned, &mut sink)?;
             ordinal += 1;
             Ok(())
         })?;
         block_kinds = block_kinds.union(kinds);
     }
-    // The location check reads a blob claiming ways only in its way passes,
-    // so another kind in it is one it never reads. Judged on the whole
-    // block's kinds, so the witness follows the fixed kind priority rather
-    // than group order, as every decoding check names it.
+    judge_way_claim(claim, block_kinds)?;
+    Ok(block_kinds)
+}
+
+/// The location check reads a blob claiming ways only in its way passes, so
+/// another kind in it is one it never reads. Judged on the whole block's
+/// kinds, so the witness follows the fixed kind priority rather than group
+/// order, as every decoding check names it.
+fn judge_way_claim(claim: Option<ElementKind>, kinds: Kinds) -> Result<()> {
     if claim == Some(ElementKind::Way)
-        && let Some(found) = block_kinds.foreign_to(ElementKind::Way)
+        && let Some(found) = kinds.foreign_to(ElementKind::Way)
     {
         return Err(crate::error::new_kind_contradiction(
             ElementKind::Way,
             found,
         ));
     }
-    Ok(block_kinds)
+    Ok(())
+}
+
+/// One way of [`scan_ways`]: its `Way` event and one `Ref` per reference,
+/// or nothing when `owned` matches none of its references.
+fn scan_way(
+    way: &WireWay<'_>,
+    ordinal: u64,
+    framing: Framing,
+    owned: Option<&dyn Fn(i64) -> bool>,
+    sink: &mut impl FnMut(&WayEvent) -> Result<()>,
+) -> Result<()> {
+    if let Some(owned) = owned
+        && !refs_any(way.refs_data, owned)?
+    {
+        return Ok(());
+    }
+    let has_coords = !way.lat_data.is_empty() || !way.lon_data.is_empty();
+    sink(&WayEvent::Way {
+        ordinal,
+        id: way.id,
+        has_refs: !way.refs_data.is_empty(),
+        has_coords,
+    })?;
+    let mut refs = Cursor::new(way.refs_data);
+    let mut lats = Cursor::new(way.lat_data);
+    let mut lons = Cursor::new(way.lon_data);
+    let (mut node_id, mut lat, mut lon) = (0_i64, 0_i64, 0_i64);
+    let mut position: u64 = 0;
+    while !refs.is_empty() {
+        let node = next_delta(&mut refs, &mut node_id, refs_err)?;
+        let raw = if has_coords {
+            Some((
+                next_delta(&mut lats, &mut lat, way_coords_err)?,
+                next_delta(&mut lons, &mut lon, way_coords_err)?,
+            ))
+        } else {
+            None
+        };
+        sink(&WayEvent::Ref {
+            position,
+            node_id: node,
+            raw,
+            framing,
+        })?;
+        position += 1;
+    }
+    if !lats.is_empty() || !lons.is_empty() {
+        return Err(way_coords_err());
+    }
+    Ok(())
+}
+
+/// [`validate_block`] and [`scan_ways`] in one walk, for the first pass that
+/// reads a blob claiming ways: the validator's way hook hands each way it
+/// has checked to the same per-way scan, with the block's framing as the
+/// validator read it. Every way is scanned (no ownership filter), in the
+/// validator's order, which is the scanner's. A scan error is held until
+/// validation ends, so the reader's verdict on the whole block comes first,
+/// then the held error, then the kind claim; the sink may have seen events
+/// of a block that is then refused, which ends the run.
+///
+/// The separate shape walked the block's groups and parsed every way twice.
+/// On Germany (bygg, `95688da8`) a second framing-and-refs walk of each
+/// designated way blob cost 155 ms of a 3.76 s warm run. The node blobs keep
+/// [`validate_block`] then [`scan_nodes`]: a whole second `scan_nodes` per
+/// prepass blob cost about 45 ms there, the prepass does not fill the cores,
+/// and cold it overlaps the header walk.
+pub(super) fn validate_scan_ways(
+    block: &[u8],
+    scratch: &mut ValidateScratch,
+    claim: Option<ElementKind>,
+    sink: impl FnMut(&WayEvent) -> Result<()>,
+) -> Result<Kinds> {
+    let (st, gr) = scratch;
+    let (ways, scan) =
+        crate::read::block::validate_in_place(block, st, gr, None, |fields, _| ValidatedWays {
+            framing: Framing {
+                granularity: i128::from(fields.granularity),
+                lat_offset: i128::from(fields.lat_offset),
+                lon_offset: i128::from(fields.lon_offset),
+            },
+            ordinal: 0,
+            sink,
+            held: None,
+        })?;
+    if let Some(error) = ways.held {
+        return Err(error);
+    }
+    judge_way_claim(claim, scan.kinds)?;
+    Ok(scan.kinds)
+}
+
+/// The projection behind [`validate_scan_ways`].
+struct ValidatedWays<F> {
+    framing: Framing,
+    ordinal: u64,
+    sink: F,
+    /// The first scan error; no way is scanned after it.
+    held: Option<Error>,
+}
+
+impl<F: FnMut(&WayEvent) -> Result<()>> crate::read::block::GroupProjection for ValidatedWays<F> {
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&crate::read::wire::WireInfo>) {
+        if self.held.is_none()
+            && let Err(error) = scan_way(way, self.ordinal, self.framing, None, &mut self.sink)
+        {
+            self.held = Some(error);
+        }
+        self.ordinal += 1;
+    }
 }
 
 #[cfg(test)]

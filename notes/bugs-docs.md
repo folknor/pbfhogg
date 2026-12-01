@@ -532,3 +532,17 @@ type-filtered cat are faster") measures against `c0ec89ca`, while the
 landing commit `31d469b5` has `53886266` as its parent (a cat-only commit
 between them). Date the heading, and say that the cells ran on a working
 tree over `c0ec89ca`, not on the landing commit's parent.
+
+## DOC-091 - pipelined-reader-paths.md names the wrong driver for time-filter snapshot
+
+Reported by: spar accounting of the time-filter and verbose diff forward
+cursor item, from a scout lateral (2026-12-01); re-read by the filer at
+`95688da8`.
+
+`reference/pipelined-reader-paths.md`'s list of non-pipelined-reader paths
+ends with "`time-filter` snapshot path - `parallel_classify_phase_ordered`",
+but `time_filter_snapshot` (`commands/time_filter/mod.rs`) drives the scan
+through `stream_project_phase_ordered`. The earlier fix to the streamed
+inspect routes in the same document did not cover this line. Name the
+streamed projection driver, and check whether the line still belongs in a
+list of paths outside the pipelined reader.

@@ -2037,22 +2037,13 @@ pub(crate) fn parallel_scan_blobs_raw<S: Send, R: Send>(
         threads,
         || (Vec::<u8>::new(), worker_init()),
         |local: &mut (Vec<u8>, S), position, raw: &[u8]| {
-            let (decompress_buf, state) = local;
-            // The worker's plain decode buffer follows the decode pool's
-            // retention limit, checked once the blob is done with it, so an
-            // outlier blob does not pin its size in the worker for the rest
-            // of the phase (read/decompress.rs, "Retention policy"). A pool
-            // would add nothing here: the caller only borrows the bytes.
-            let result =
-                crate::blob::decompress_blob_raw(raw, decompress_buf).and_then(|payload| {
-                    let gate = KindGate {
-                        claim: schedule[position].claim(),
-                        brand: std::marker::PhantomData,
-                    };
-                    classify(position, payload.as_bytes(), state, gate).map(|(_, r)| r)
-                });
-            crate::blob::release_decode_outlier(decompress_buf, &host.invocation);
-            result
+            scan_raw_blob(
+                local,
+                &schedule[position],
+                raw,
+                |bytes, state, gate| classify(position, bytes, state, gate),
+                host,
+            )
         },
         |seq, r| {
             merge(seq, r);
@@ -2061,6 +2052,107 @@ pub(crate) fn parallel_scan_blobs_raw<S: Send, R: Send>(
         host,
         &host.invocation.metrics().unordered,
     )
+}
+
+/// [`parallel_scan_blobs_raw`] over the header walk's stream: each data blob
+/// `route` publishes is scanned as the walk discovers it, `position` being
+/// its place among the published entries, and the worker gets the entry
+/// itself (a published entry's place in the file is its
+/// [`ScheduledBlob::blob_index`]). `route` sees every data entry in file
+/// order with its indexdata, on the walk's thread, before publication; a
+/// caller records there what it needs of the whole schedule, entries it keeps
+/// for a later pass among them, and reads it back once this returns.
+///
+/// The walk refuses a partially indexed file. Its framing and partial-index
+/// refusals outrank every worker error, as when the walk completed first, so
+/// `merge` must keep its effects private until this returns successfully.
+/// Returns the input file the stream read, for the passes after it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_scan_blobs_raw<S: Send, R: Send>(
+    source: InputSource<'_>,
+    claims: KindClaims,
+    route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>) -> bool + Send,
+    worker_init: impl Fn() -> S + Send + Sync,
+    classify: impl for<'b> Fn(
+        usize,
+        &ScheduledBlob,
+        &[u8],
+        &mut S,
+        KindGate<'b>,
+    ) -> crate::error::Result<(Admitted<'b>, R)>
+    + Send
+    + Sync,
+    mut merge: impl FnMut(usize, R),
+    host: &crate::host::Entered<'_>,
+) -> Result<InputFile> {
+    with_schedule_stream(
+        source,
+        StreamFilter::ALL,
+        StreamIndex::RefusePartial(claims),
+        host,
+        route,
+        |input, rx| {
+            // Checked on both sides of the first wait, so a stream that
+            // publishes nothing still passes a checkpoint.
+            host.invocation.check()?;
+            let first = rx.recv();
+            host.invocation.check()?;
+            if let Ok(first) = first {
+                run_unordered_per_blob_from(
+                    input,
+                    first
+                        .into_iter()
+                        .chain(rx.into_iter().flatten())
+                        .enumerate(),
+                    |job| job,
+                    None,
+                    || (Vec::<u8>::new(), worker_init()),
+                    |local, position, entry, raw| {
+                        scan_raw_blob(
+                            local,
+                            entry,
+                            raw,
+                            |bytes, state, gate| classify(position, entry, bytes, state, gate),
+                            host,
+                        )
+                    },
+                    |seq, r| {
+                        merge(seq, r);
+                        std::ops::ControlFlow::Continue(())
+                    },
+                    host,
+                    &host.invocation.metrics().unordered,
+                )?;
+            }
+            Ok(input.clone())
+        },
+    )?
+    .work
+}
+
+/// One blob of the raw scan pools: decompress it into the worker's buffer
+/// and hand the bytes to `classify` with the entry's kind gate.
+fn scan_raw_blob<S, R>(
+    (decompress_buf, state): &mut (Vec<u8>, S),
+    entry: &ScheduledBlob,
+    raw: &[u8],
+    classify: impl for<'b> FnOnce(&[u8], &mut S, KindGate<'b>) -> Result<(Admitted<'b>, R)>,
+    host: &crate::host::Entered<'_>,
+) -> Result<R> {
+    // The worker's plain decode buffer follows the decode pool's retention
+    // limit, checked once the blob is done with it, so an outlier blob does
+    // not pin its size in the worker for the rest of the phase
+    // (read/decompress.rs, "Retention policy"). A pool would add nothing
+    // here: the caller only borrows the bytes.
+    let result = crate::blob::decompress_blob_raw(raw, decompress_buf).and_then(|payload| {
+        let gate = KindGate {
+            claim: entry.claim(),
+            brand: std::marker::PhantomData,
+        };
+        classify(payload.as_bytes(), state, gate).map(|(_, r)| r)
+    });
+    crate::blob::release_decode_outlier(decompress_buf, &host.invocation);
+    result
 }
 
 /// Invariant brand tying a [`KindGate`] to the [`Admitted`] it issues, so a

@@ -41,6 +41,13 @@
 //! in `i128`), and an extreme outside the `i32` decimicrodegree range means
 //! no bbox, never a refusal.
 //!
+//! The bbox walk also reads each node's visibility, the one metadata field
+//! it reads (a dense `visible` column by classification's rule, a plain
+//! `Info` by the decoder's parse), because a claim leaves deleted records
+//! out wherever that narrows it ([`super::BlobBbox`]'s coverage). Visibility
+//! it cannot read counts as visible: it never refuses, it only keeps a box
+//! wider.
+//!
 //! Both scanners run the same walk, so they agree on what is an `Err`.
 //! What the walk validates is the index-relevant structure, not full decoder
 //! acceptance. Not checked here, and accepted where the decoder
@@ -54,10 +61,11 @@
 //! decoder checks them: a key or value index past the string table is an
 //! `Err`, so a blob whose tags no decode reads in full gets no index.
 
-use protohoggr::Cursor;
+use protohoggr::{Cursor, PackedBoolIter};
 
-use super::{BlobBbox, BlobIndex, ElementKind, TagIndex};
+use super::{BlobBbox, BlobIndex, ElementKind, Extent, ObservedBoxes, TagIndex};
 use crate::error::{Result, new_stringtable_index_out_of_bounds, new_wire_error};
+use crate::read::block::packed_varint_count;
 use crate::read::wire::{
     WIRE_LEN, WIRE_VARINT, WireDenseInfo, WireDenseNodes, WireInfo, WireNode, WireRelation,
     WireWay, read_int32,
@@ -85,8 +93,9 @@ pub(crate) enum IdOrder {
 /// re-encode, and a [`IdOrder::Repeated`] one too when
 /// [`versions_ascend`] fails on it; `cat --dedupe` routes only the first.
 ///
-/// See the module docs for what `Err` and `Ok(None)` mean.
-#[hotpath::measure]
+/// See the module docs for what `Err` and `Ok(None)` mean. Production
+/// callers take [`try_scan_block_claims`], which adds the observed extents.
+#[cfg(test)]
 pub(crate) fn try_scan_block_ids_checked(raw: &[u8]) -> Result<Option<(BlobIndex, IdOrder)>> {
     Ok(Walk::<true, true>::run(raw, false)?.index())
 }
@@ -200,9 +209,31 @@ fn versions_walk(raw: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+/// One walk's index, ID order and observed extents.
+pub(crate) type ScannedClaims = (BlobIndex, IdOrder, ObservedBoxes);
+
+/// The block's [`BlobIndex`] and [`IdOrder`], with `with_tags` its tag key
+/// set too (as [`try_scan_block_ids_and_tags`]), and the extents a stored
+/// bbox claim is judged against ([`BlobIndex::bbox_claim`]): for the merge
+/// engine, which keeps a claim exactly when it holds. See the module docs for
+/// what `Err` and `Ok(None)` mean.
+#[hotpath::measure]
+pub(crate) fn try_scan_block_claims(
+    raw: &[u8],
+    with_tags: bool,
+) -> Result<(Option<ScannedClaims>, Option<TagIndex>)> {
+    let walk = Walk::<true, true>::run(raw, with_tags)?;
+    let tags = if with_tags { walk.tags() } else { None };
+    Ok((
+        walk.index()
+            .map(|(index, order)| (index, order, walk.observed_boxes())),
+        tags,
+    ))
+}
+
 /// Both scans from one walk: the [`BlobIndex`] with its sortedness flag, and
-/// the tag key set. Equal to calling [`try_scan_block_ids_checked`] and
-/// [`try_scan_block_tags`] separately (the walk is the same, so the two agree
+/// the tag key set. Equal to calling [`try_scan_block_claims`] without tags
+/// and [`try_scan_block_tags`] separately (the walk is the same, so the two agree
 /// on what is an `Err`), at the cost of one walk instead of two. Callers that
 /// need both, the indexdata-generating passthrough paths, use this.
 #[hotpath::measure]
@@ -211,9 +242,11 @@ pub(crate) fn try_scan_block_ids_and_tags(raw: &[u8]) -> Result<BlockScan> {
     Ok((walk.index(), walk.tags()))
 }
 
-/// The index fields and optional tag key set needed to verify stored claims.
+/// The index fields, the extents a stored bbox is judged against (`None`
+/// unless asked for), and the optional tag key set: what verifying stored
+/// claims needs.
 #[cfg(feature = "commands")]
-pub(crate) type IndexClaims = (Option<BlobIndex>, Option<TagIndex>);
+pub(crate) type IndexClaims = (Option<(BlobIndex, Option<ObservedBoxes>)>, Option<TagIndex>);
 
 /// Scan the payload for claims that the stored metadata can make.
 #[cfg(feature = "commands")]
@@ -226,7 +259,8 @@ pub(crate) fn scan_index_claims(
     fn claims<const BBOX: bool>(raw: &[u8], compare_tags: bool) -> Result<IndexClaims> {
         let walk = Walk::<false, BBOX>::run(raw, compare_tags)?;
         Ok((
-            walk.blob_index(),
+            walk.blob_index()
+                .map(|index| (index, BBOX.then(|| walk.observed_boxes()))),
             if compare_tags { walk.tags() } else { None },
         ))
     }
@@ -281,8 +315,10 @@ struct Walk<'a, const ORDER: bool, const BBOX: bool> {
     prev_id: Option<i64>,
     order: IdOrder,
 
-    /// `None` until the first node.
+    /// Every node not marked deleted; `None` until the first.
     extent: Option<RawExtent>,
+    /// Every node marked deleted (`visible` false); `None` until the first.
+    hidden: Option<RawExtent>,
 
     /// One flag per string-table entry, set when the entry is used as a key.
     /// Sized once the string table is read; empty unless `collect_keys`. A
@@ -313,6 +349,7 @@ impl<'a, const ORDER: bool, const BBOX: bool> Walk<'a, ORDER, BBOX> {
             prev_id: None,
             order: IdOrder::Ascending,
             extent: None,
+            hidden: None,
             key_seen: Vec::new(),
             max_tag_sid: None,
         };
@@ -391,7 +428,15 @@ impl<'a, const ORDER: bool, const BBOX: bool> Walk<'a, ORDER, BBOX> {
                     let node = WireNode::parse(cur.read_len_delimited()?)?;
                     self.packed_keys(node.keys_data, node.vals_data)?;
                     if BBOX {
-                        self.coordinate(node.lat, node.lon);
+                        // Deleted when its `Info` parses as the decoder
+                        // parses it and says so; an `Info` that does not
+                        // parse counts as visible, which only widens the
+                        // box (classification's lighter `WireInfo::invisible`
+                        // reads some of those as deleted).
+                        let deleted = node.info_data.is_some_and(|info| {
+                            WireInfo::parse(info).is_ok_and(|i| i.visible == Some(false))
+                        });
+                        self.coordinate(node.lat, node.lon, deleted);
                     }
                     self.element(ElementKind::Node, node.id);
                 }
@@ -465,9 +510,15 @@ impl<'a, const ORDER: bool, const BBOX: bool> Walk<'a, ORDER, BBOX> {
         self.prev_id = Some(id);
     }
 
-    /// Fold one node's raw coordinate into the extent.
-    fn coordinate(&mut self, lat: i64, lon: i64) {
-        self.extent = Some(match self.extent {
+    /// Fold one node's raw coordinate into the extent of its visibility.
+    #[inline]
+    fn coordinate(&mut self, lat: i64, lon: i64, deleted: bool) {
+        let extent = if deleted {
+            &mut self.hidden
+        } else {
+            &mut self.extent
+        };
+        *extent = Some(match *extent {
             None => RawExtent {
                 min_lat: lat,
                 max_lat: lat,
@@ -571,6 +622,11 @@ impl<'a, const ORDER: bool, const BBOX: bool> Walk<'a, ORDER, BBOX> {
         let mut lat: i64 = 0;
         let mut lon: i64 = 0;
         let mut nodes: u64 = 0;
+        let mut shown = if BBOX {
+            deletion_column(dense).map(PackedBoolIter::new)
+        } else {
+            None
+        };
         while !ids.is_empty() {
             let did = ids.read_sint64()?;
             if lats.is_empty() || lons.is_empty() {
@@ -584,7 +640,8 @@ impl<'a, const ORDER: bool, const BBOX: bool> Walk<'a, ORDER, BBOX> {
             if BBOX {
                 lat = lat.wrapping_add(dlat);
                 lon = lon.wrapping_add(dlon);
-                self.coordinate(lat, lon);
+                let deleted = shown.as_mut().and_then(Iterator::next) == Some(false);
+                self.coordinate(lat, lon, deleted);
             }
             self.element(ElementKind::Node, id);
             nodes += 1;
@@ -639,25 +696,61 @@ impl<'a, const ORDER: bool, const BBOX: bool> Walk<'a, ORDER, BBOX> {
         Ok(())
     }
 
-    /// The blob's bbox in decimicrodegrees, or `None` when it has none (not
-    /// a node blob) or a coordinate lies outside the `i32` decimicrodegree
-    /// range ([`transform_range`]).
+    /// The blob's bbox claim in decimicrodegrees ([`ObservedBoxes::claim`]),
+    /// or `None` when it has none: not a node blob, or the extent it would
+    /// claim holds a coordinate outside the `i32` decimicrodegree range
+    /// ([`transform_range`]).
     fn bbox(&self, kind: ElementKind) -> Option<BlobBbox> {
         if kind != ElementKind::Node {
             return None;
         }
-        let e = self.extent?;
-        let (min_lat, max_lat) =
-            transform_range(e.min_lat, e.max_lat, self.lat_offset, self.granularity)?;
-        let (min_lon, max_lon) =
-            transform_range(e.min_lon, e.max_lon, self.lon_offset, self.granularity)?;
-        Some(BlobBbox {
-            min_lat,
-            max_lat,
-            min_lon,
-            max_lon,
-        })
+        self.observed_boxes().claim()
     }
+
+    /// The visible-records and all-records extents, scaled.
+    fn observed_boxes(&self) -> ObservedBoxes {
+        let all = match (self.extent, self.hidden) {
+            (Some(v), Some(h)) => Some(RawExtent {
+                min_lat: v.min_lat.min(h.min_lat),
+                max_lat: v.max_lat.max(h.max_lat),
+                min_lon: v.min_lon.min(h.min_lon),
+                max_lon: v.max_lon.max(h.max_lon),
+            }),
+            (v, h) => v.or(h),
+        };
+        ObservedBoxes {
+            visible: self.scaled(self.extent),
+            all: self.scaled(all),
+        }
+    }
+
+    fn scaled(&self, extent: Option<RawExtent>) -> Extent {
+        let Some(e) = extent else {
+            return Extent::Empty;
+        };
+        let boxed = || {
+            let (min_lat, max_lat) =
+                transform_range(e.min_lat, e.max_lat, self.lat_offset, self.granularity)?;
+            let (min_lon, max_lon) =
+                transform_range(e.min_lon, e.max_lon, self.lon_offset, self.granularity)?;
+            Some(BlobBbox::new(min_lat, max_lat, min_lon, max_lon))
+        };
+        boxed().map_or(Extent::Unbounded, Extent::Bounded)
+    }
+}
+
+/// The `visible` column of a dense group, when it can mark rows deleted:
+/// present, well-formed (classification's rule, `WireDenseInfo::visible_column`)
+/// and one value per ID. Anything else marks no row deleted, so its rows
+/// count as visible, which only widens a bbox claim; classification refuses
+/// such a group, and the scan does not refuse what it does not need.
+/// Counting the IDs is a second pass over their column, paid only by a
+/// group that carries a visibility column, which is history input.
+fn deletion_column<'b>(dense: &WireDenseNodes<'b>) -> Option<&'b [u8]> {
+    let visible = WireDenseInfo::visible_column(dense.info_data?).ok()?; // ok-deliberate: no deletions, see doc
+    let count = packed_varint_count(visible).ok()?; // ok-deliberate: no deletions, see doc
+    let ids = packed_varint_count(dense.id_data).ok()?; // ok-deliberate: the walk reports it
+    (count != 0 && count == ids).then_some(visible)
 }
 
 fn dense_length_mismatch() -> crate::error::Error {
@@ -1009,6 +1102,79 @@ mod tests {
             write_len_delimited(3, &way_with_version(id, v), &mut g);
         }
         block_from_groups(&[&g])
+    }
+
+    /// A dense group at `coords` (IDs 1, 2, ...) whose `DenseInfo` carries
+    /// exactly the `visible` column given.
+    fn dense_visibility_block(coords: &[(i64, i64)], visible: &[u64]) -> Vec<u8> {
+        let ids: Vec<i64> = (1..=coords.len() as i64).collect();
+        let mut dense = dense_msg(&ids, coords, &[]);
+        let mut info = Vec::new();
+        write_len_delimited(6, &packed_uint(visible), &mut info);
+        write_len_delimited(5, &info, &mut dense);
+        let mut g = Vec::new();
+        write_len_delimited(2, &dense, &mut g);
+        block_from_groups(&[&g])
+    }
+
+    /// The bbox claim leaves out a row the `visible` column marks deleted,
+    /// as a visible-records (v4) claim, only when that narrows it; a column
+    /// that is not one value per ID marks nothing deleted. Plain nodes read
+    /// `Info.visible`.
+    #[test]
+    fn deleted_rows_narrow_the_bbox_claim_to_the_visible_records() {
+        let claim = |block: &[u8]| {
+            let (scanned, _) = try_scan_block_claims(block, false).unwrap();
+            let (index, _, boxes) = scanned.unwrap();
+            (index.bbox, boxes)
+        };
+        // At the default granularity a raw coordinate is decimicrodegrees,
+        // and libosmium's undefined location is i32::MAX on both axes.
+        let far = i64::from(i32::MAX);
+        let (bbox, boxes) = claim(&dense_visibility_block(&[(10, 20), (far, far)], &[1, 0]));
+        assert_eq!(
+            bbox,
+            Some(BlobBbox::new(10, 10, 20, 20).of_visible_records())
+        );
+        assert_eq!(
+            boxes.visible,
+            Extent::Bounded(BlobBbox::new(10, 10, 20, 20))
+        );
+        assert_eq!(
+            boxes.all,
+            Extent::Bounded(BlobBbox::new(10, i32::MAX, 20, i32::MAX))
+        );
+
+        // A deleted row inside the visible box changes nothing: v3, as ever.
+        let (bbox, _) = claim(&dense_visibility_block(
+            &[(10, 20), (30, 40), (20, 30)],
+            &[1, 1, 0],
+        ));
+        assert_eq!(bbox, Some(BlobBbox::new(10, 30, 20, 40)));
+
+        // Every row deleted: the all-records box, v3.
+        let (bbox, boxes) = claim(&dense_visibility_block(&[(10, 20), (30, 40)], &[0, 0]));
+        assert_eq!(bbox, Some(BlobBbox::new(10, 30, 20, 40)));
+        assert_eq!(boxes.visible, Extent::Empty);
+
+        // A column one value short marks nothing deleted.
+        let (bbox, _) = claim(&dense_visibility_block(&[(10, 20), (30, 40)], &[0]));
+        assert_eq!(bbox, Some(BlobBbox::new(10, 30, 20, 40)));
+
+        // Plain nodes: `Info { visible: false }` on the second.
+        let mut g = Vec::new();
+        write_len_delimited(1, &node_msg(1, 10, 20), &mut g);
+        let mut deleted = node_msg(2, 30, 40);
+        let mut info = Vec::new();
+        write_tag(6, 0, &mut info);
+        encode_varint(0, &mut info);
+        write_len_delimited(4, &info, &mut deleted);
+        write_len_delimited(1, &deleted, &mut g);
+        let (bbox, _) = claim(&block_from_groups(&[&g]));
+        assert_eq!(
+            bbox,
+            Some(BlobBbox::new(10, 10, 20, 20).of_visible_records())
+        );
     }
 
     /// A dense group whose `DenseInfo` carries exactly `versions` (packed,

@@ -477,11 +477,11 @@ enum IndexVerdict {
 
 /// The indexdata layout (`crates/lib/src/blob_meta`): version, kind ordinal, min ID,
 /// max ID and count, little-endian, then a bbox in the 42-byte versions.
-/// Version 1 is 26 bytes, versions 2 and 3 are 42.
+/// Version 1 is 26 bytes, versions 2 to 4 are 42.
 fn decode_indexdata(bytes: &[u8]) -> Option<(u8, i64, i64, u64)> {
     let declared = match *bytes.first()? {
         1 => 26,
-        2 | 3 => 42,
+        2..=4 => 42,
         _ => return None,
     };
     if bytes.len() != declared {

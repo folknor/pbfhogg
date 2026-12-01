@@ -16,7 +16,7 @@ use protohoggr::{encode_bytes_field, encode_bytes_field_always, encode_tag, enco
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ElementKind;
-use crate::blob_meta::{BlobBbox, BlobIndex, encode_tag_index};
+use crate::blob_meta::{BlobIndex, NodeExtents, encode_tag_index};
 use crate::block_builder::BlockBuilder;
 use crate::commands::split::{Limits, varint_len};
 use crate::error::Error;
@@ -468,7 +468,9 @@ struct WireOutput<'a, 'b> {
     count: usize,
     min_id: i64,
     max_id: i64,
-    bbox: Option<BlobBbox>,
+    /// Node frames: the copied runs' extents by visibility, and the edit
+    /// blocks' claims, from which the frame's claim is chosen.
+    bbox: NodeExtents,
     original_table_bytes: usize,
     previous_batch_bytes: usize,
     batch_bytes: usize,
@@ -503,7 +505,7 @@ impl<'a, 'b> WireOutput<'a, 'b> {
             count: 0,
             min_id: i64::MAX,
             max_id: i64::MIN,
-            bbox: None,
+            bbox: NodeExtents::default(),
             original_table_bytes,
             previous_batch_bytes: 0,
             batch_bytes: 2 * FIELD_OVERHEAD + 2,
@@ -690,7 +692,7 @@ impl<'a, 'b> WireOutput<'a, 'b> {
             .lend_encoded(|encoded| {
                 write_edits(encoded.bytes, kind, fields, slots, &mut splice, out)?;
                 if let Some(next) = encoded.index.bbox {
-                    dense::extend_bbox(bbox, next);
+                    bbox.add_claim(next);
                 }
                 splice.finish(out)
             })?
@@ -712,7 +714,7 @@ impl<'a, 'b> WireOutput<'a, 'b> {
             min_id: self.min_id,
             max_id: self.max_id,
             count: self.count as u64,
-            bbox: self.bbox.take(),
+            bbox: std::mem::take(&mut self.bbox).claim(),
         };
         self.assemble_payload();
         let tagdata = self.slots.tagdata();

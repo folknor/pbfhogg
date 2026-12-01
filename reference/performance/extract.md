@@ -21,6 +21,38 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Node bbox claims that leave deleted records out (bygg, 2026-12-01, variant uncommitted against `9199dba8`)
+
+The variant indexes a node blob under the box of its visible records (v4)
+where a deleted record lies outside it; every other blob keeps its v3 box.
+
+Population. Denmark `pbf.raw` plus OSC 4705 through `osmium apply-changes
+-H` keeps each delete at the OSC's last position: no node blob's box leaves
+the WGS84 domain. The same file passed once more through `osmium cat` (so
+libosmium reads the deleted nodes without a location and writes its
+undefined location) and indexed by plain `cat`: at `9199dba8`, 127 of 6,563
+node blobs claim a box reaching 214.7 degrees; with the variant those 127
+are v4, none leaves the domain, and `repack` writes the same 127.
+`check --index` passes on the v3-indexed and the v4-indexed file and on the
+repack. The files are not registered datasets; the recipe is above.
+
+Benefit. Simple extract of the dataset bbox from the two indexings, warm,
+`brokkr run`: 350 ms on the v3 file, 343 ms on the v4 file, outputs byte
+identical. 127 blobs are 2% of the node blobs, inside run-to-run spread on
+Denmark; the gain is for full-history input, where most node blobs hold a
+deleted record. Not measured there (no such dataset on bygg).
+
+Cost on normal input, Germany, warm, alternating `--iterations 1` cells,
+A `9199dba8`, B the variant:
+
+| Workload | A | B |
+|---|---|---|
+| `copy-pbf --variant raw` (scanner indexes every blob) | `fd8cba48` 1,190 ms, `b5fa9bbf` 1,194 ms | `eeed27ec` 1,183 ms, `0d92d2ba` 1,196 ms |
+| `copy-pbf --clean yes` (`BlockBuilder` re-encodes) | `4ae4253a` 10,219 ms, `1f06e018` 10,076 ms, `06fb8c4e` 10,101 ms | `96023b8d` 10,075 ms, `2c6f5972` 10,079 ms, `979f5ddd` 10,105 ms |
+
+The first raw A cell (`09a348fb`, 2,250 ms) was cold and is not counted.
+Verdict: no cost on input without deleted records.
+
 ### Deleted records at the undefined location; bbox simple on columns (bygg, 2026-12-01, variant uncommitted against `096d7e13`)
 
 ```sh

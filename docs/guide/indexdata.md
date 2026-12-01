@@ -14,7 +14,7 @@ A 42-byte fixed-size blob per BlobHeader containing:
 - **ID range** - minimum and maximum element ID in the blob
 - **Spatial bounding box** - min/max latitude and longitude in decimicrodegrees (`i32` coordinates)
 
-The leading byte is a format version. Three are read: v1 (`0x01`, 26 bytes, no
+The leading byte is a format version. All of these are read: v1 (`0x01`, 26 bytes, no
 bbox), v2 (`0x02`, 42 bytes, "no bbox" spelled as four zero words) and v3
 (`0x03`, 42 bytes, current). v3 differs from v2 only in how an absent bbox is
 encoded - as an inverted, unconstructible box rather than as zeros, which are
@@ -23,6 +23,17 @@ v1 and v2 files keep working unchanged. The reverse direction degrades
 gracefully: a pbfhogg release older than the v3 bump does not recognise `0x03`
 and treats a v3 file as unindexed - output stays correct, but on the slower
 full-decode paths (or with `--force` where indexdata is required).
+
+A fourth, v4 (`0x04`, 42 bytes), has the v3 layout and is written only for a
+node blob of a history file whose bbox leaves out a deleted node's position.
+A deleted node (`visible` false) has no location; osmium stores it at its
+undefined location, 214.7 degrees on both axes, and a box stretched over that
+would meet almost every region. A v4 box covers the blob's visible nodes, a v3
+box every node, so files without deleted nodes are indexed exactly as before.
+A pbfhogg release older than v4 cannot read such a blob's index. It treats a
+file mixing v3 and v4 blobs as partially indexed, which its commands that rely
+on indexdata refuse, `--force` or not, and a file whose data blobs are all v4
+as unindexed.
 
 This enables O(1) blob classification. For example, `apply-changes` determines which blobs are affected by a changeset by comparing ID ranges, passing through unaffected blobs as raw bytes without decompression.
 

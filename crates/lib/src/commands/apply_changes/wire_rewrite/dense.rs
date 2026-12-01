@@ -5,10 +5,11 @@
 //! interior of a non-string column.
 
 use protohoggr::{
-    encode_bytes_field, encode_tag, encode_varint, zigzag_encode_32, zigzag_encode_64,
+    PackedBoolIter, encode_bytes_field, encode_tag, encode_varint, zigzag_encode_32,
+    zigzag_encode_64,
 };
 
-use crate::blob_meta::BlobBbox;
+use crate::blob_meta::{BlobBbox, NodeExtents};
 use crate::read::wire::{Cursor, WIRE_LEN, WireDenseInfo, WireDenseNodes};
 
 use super::{
@@ -252,7 +253,7 @@ impl<'a> Dense<'a> {
         map: &mut impl FnMut(u32, bool) -> Result<u32>,
         buffers: &mut Buffers,
         output: &mut Vec<u8>,
-        bbox: &mut Option<BlobBbox>,
+        bbox: &mut NodeExtents,
     ) -> Result<usize> {
         let Buffers {
             group,
@@ -268,11 +269,16 @@ impl<'a> Dense<'a> {
             zigzag_encode_64(run.first),
             &self.ids[run.after_first_id..run.end_id],
         );
-        let refs = self.write_info(run, map, info, strings)?;
+        let (refs, visible) = self.write_info(run, map, info, strings)?;
         encode_bytes_field(dense, 5, info);
-        let (min_lat, max_lat) = copy_coords(&mut self.lat, run.count, 8, dense)?;
-        let (min_lon, max_lon) = copy_coords(&mut self.lon, run.count, 9, dense)?;
-        extend_bbox(bbox, BlobBbox::new(min_lat, max_lat, min_lon, max_lon));
+        let lats = copy_coords(&mut self.lat, run.count, 8, dense, visible)?;
+        let lons = copy_coords(&mut self.lon, run.count, 9, dense, visible)?;
+        // [visible, deleted], each empty on both axes or on neither.
+        for (deleted, (lat, lon)) in [false, true].into_iter().zip(lats.into_iter().zip(lons)) {
+            if lat.0 <= lat.1 {
+                bbox.add(BlobBbox::new(lat.0, lat.1, lon.0, lon.1), deleted);
+            }
+        }
         let tags = self.write_tags(run.count, map, strings)?;
         encode_bytes_field(dense, 10, tags.0);
         group.clear();
@@ -281,6 +287,8 @@ impl<'a> Dense<'a> {
         Ok(refs + tags.1)
     }
 
+    /// Write the run's DenseInfo; returns the string references written and
+    /// the run's `visible` column as copied (empty: every row visible).
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn write_info(
         &mut self,
@@ -288,7 +296,7 @@ impl<'a> Dense<'a> {
         map: &mut impl FnMut(u32, bool) -> Result<u32>,
         info: &mut Vec<u8>,
         strings: &mut Vec<u8>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, &'a [u8])> {
         let count = run.count;
         let versions = &self.versions[run.start_version..run.end_version];
         encode_bytes_field(info, 1, versions);
@@ -339,7 +347,7 @@ impl<'a> Dense<'a> {
         } else {
             encode_bytes_field(info, 6, visible);
         }
-        Ok(refs)
+        Ok((refs, visible))
     }
 
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -392,34 +400,34 @@ impl<'a> Dense<'a> {
 // Interior wire deltas are copied, but their values still have to be read
 // for checked e7 coordinates and the exact output indexdata bbox. Default
 // zlib outweighed this scan in the planet locations profile.
+//
+// The ranges are `[visible, deleted]` by the run's copied `visible` column
+// (one value per row, or empty when every row is visible), so the frame's
+// claim leaves deleted records out as a rescan's would.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn copy_coords(
     column: &mut Column<'_>,
     count: usize,
     field: u32,
     out: &mut Vec<u8>,
-) -> Result<(i32, i32)> {
-    let (mut min, mut max) = (i32::MAX, i32::MIN);
+    visible: &[u8],
+) -> Result<[(i32, i32); 2]> {
+    let mut ranges = [(i32::MAX, i32::MIN); 2];
+    let mut shown = (!visible.is_empty()).then(|| PackedBoolIter::new(visible));
     column.copy::<false>(
         count,
         |coord| {
             let coord = i32::try_from(coord).map_err(|_| use_builder())?;
-            min = min.min(coord);
-            max = max.max(coord);
+            let deleted = shown.as_mut().and_then(Iterator::next) == Some(false);
+            let range = &mut ranges[usize::from(deleted)];
+            range.0 = range.0.min(coord);
+            range.1 = range.1.max(coord);
             Ok(())
         },
         field,
         out,
     )?;
-    Ok((min, max))
-}
-
-pub(super) fn extend_bbox(bbox: &mut Option<BlobBbox>, next: BlobBbox) {
-    let current = bbox.get_or_insert(next);
-    current.min_lat = current.min_lat.min(next.min_lat);
-    current.max_lat = current.max_lat.max(next.max_lat);
-    current.min_lon = current.min_lon.min(next.min_lon);
-    current.max_lon = current.max_lon.max(next.max_lon);
+    Ok(ranges)
 }
 
 fn take_column<'a>(cursor: &mut Cursor<'_>, data: &'a [u8], count: usize) -> Result<&'a [u8]> {
@@ -457,7 +465,8 @@ pub(super) fn write_edits(
     let mut run = Run::default();
     let mut id = 0i64;
     let mut anchor = None;
-    let mut bbox = None;
+    // The caller takes these blocks' claim from the builder that encoded them.
+    let mut bbox = NodeExtents::default();
     while !ids.is_empty() {
         let after = splice.next()?;
         if anchor != Some(after) {
@@ -491,7 +500,23 @@ mod tests {
         let mut column = Column::new(&[12, 4, 0x83, 0]);
         assert_eq!(column.next::<false>().unwrap(), 6);
         let mut out = Vec::new();
-        assert_eq!(copy_coords(&mut column, 2, 8, &mut out).unwrap(), (6, 8));
+        assert_eq!(
+            copy_coords(&mut column, 2, 8, &mut out, &[]).unwrap(),
+            [(6, 8), (i32::MAX, i32::MIN)]
+        );
         assert_eq!(out, [0x42, 3, 16, 0x83, 0]);
+    }
+
+    /// A row the copied `visible` column marks deleted lands in the second
+    /// range, so the frame's claim can leave it out as a rescan would.
+    #[test]
+    fn copied_coordinates_split_by_the_visible_column() {
+        let mut column = Column::new(&[12, 4, 0x83, 0]);
+        column.next::<false>().unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            copy_coords(&mut column, 2, 8, &mut out, &[1, 0]).unwrap(),
+            [(8, 8), (6, 6)]
+        );
     }
 }

@@ -69,8 +69,11 @@
 //!   demonstrated.) The coordinates a box claims to contain are the exact
 //!   `offset + granularity * raw` nanodegrees; one outside the `i32`
 //!   decimicrodegree range, where the scan has no box, is outside every
-//!   stored box, and is reported as such. The `sort` / `cat --dedupe` merge
-//!   engine keeps indexdata by the same rule (`BlobIndex::bbox_claim`).
+//!   stored box, and is reported as such. A v4 box claims the visible records
+//!   only, so it is held to the box of the records not marked deleted, and
+//!   holds whatever it is when every record is deleted (`BlobBbox`'s
+//!   coverage). The `sort` / `cat --dedupe` merge engine keeps indexdata by
+//!   the same rule (`BlobIndex::bbox_claim`).
 //! * **tag keys** - a stored key set that *omits* a key the blob carries makes
 //!   `tags-filter` skip a blob that does contain matches, which is a wrong
 //!   answer. A stored key set that lists a key the blob does not carry only
@@ -82,7 +85,7 @@
 //! treats them as exact, so anything but equality is a lie with a consumer.
 
 use crate::blob::BlobKind;
-use crate::blob_meta::{BboxClaim, BlobBbox, BlobIndex};
+use crate::blob_meta::{BboxClaim, BlobBbox, BlobIndex, ObservedBoxes};
 use crate::error::Result;
 use crate::file_reader::FileReader;
 use crate::read::decompress::decompress_blob_raw;
@@ -366,10 +369,14 @@ fn bbox_array(b: &BlobBbox) -> [i32; 4] {
 ///
 /// Split out from the read loop so the comparison is unit-testable against
 /// hand-built `(stored, observed)` pairs without going through a file.
+///
+/// `boxes` are the extents the scan observed, present whenever `stored`
+/// carries a bbox (`verify_blob` asks the scan for them exactly then).
 fn diff_blob(
     stored: Option<&BlobIndex>,
     stored_present: bool,
     observed: Option<&BlobIndex>,
+    boxes: Option<&ObservedBoxes>,
     out: &mut Vec<IndexViolationKind>,
 ) {
     let Some(stored) = stored else {
@@ -425,7 +432,16 @@ fn diff_blob(
     // box cannot cause a wrong answer. Only a box that is *present* and *too
     // small* can, because that is the one shape a spatial filter acts on; a
     // node coordinate outside the decimicrodegree range is outside every box.
-    match stored.bbox_claim(observed) {
+    // A v4 box claims the visible records only; see `BlobBbox`'s coverage.
+    if stored.bbox.is_none() {
+        return;
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "verify_blob scans the extents exactly when the stored index has a box"
+    )]
+    let boxes = boxes.expect("a stored bbox is compared against scanned extents");
+    match stored.bbox_claim(observed, boxes) {
         BboxClaim::Absent | BboxClaim::NotNodes | BboxClaim::Holds => {}
         BboxClaim::TooSmall { claimed, observed } => {
             out.push(IndexViolationKind::BboxTooSmall {
@@ -552,11 +568,16 @@ fn verify_blob(ordinal: u64, frame: &LeasedFrame, block: &mut Vec<u8>) -> Result
     )
     .map_err(malformed)?;
 
+    let (observed, boxes) = match observed {
+        Some((index, boxes)) => (Some(index), boxes),
+        None => (None, None),
+    };
     let mut found = Vec::new();
     diff_blob(
         frame.index.as_ref(),
         frame.index_present,
         observed.as_ref(),
+        boxes.as_ref(),
         &mut found,
     );
     if frame.tagdata_present && frame.tagdata.is_none() {
@@ -735,6 +756,71 @@ mod tests {
         }
     }
 
+    /// [`super::diff_blob`] against an `observed` index scanned from a blob
+    /// with no deleted record: its box is both extents, and a node index
+    /// without one had a coordinate out of range.
+    fn diff_blob(
+        stored: Option<&BlobIndex>,
+        stored_present: bool,
+        observed: Option<&BlobIndex>,
+        out: &mut Vec<IndexViolationKind>,
+    ) {
+        let boxes = observed.map(|o| {
+            let extent = o.bbox.map_or(crate::blob_meta::Extent::Unbounded, |b| {
+                crate::blob_meta::Extent::Bounded(b)
+            });
+            ObservedBoxes {
+                visible: extent,
+                all: extent,
+            }
+        });
+        super::diff_blob(stored, stored_present, observed, boxes.as_ref(), out);
+    }
+
+    /// A v4 claim is held to the visible records' box and an empty visible
+    /// set satisfies it; a v3 claim is held to every record's box.
+    #[test]
+    fn a_claim_is_held_to_the_extent_its_coverage_names() {
+        use crate::blob_meta::Extent;
+        let observed = idx(ElementKind::Node, 1, 3, 3);
+        let visible = BlobBbox::new(0, 10, 0, 10);
+        let all = BlobBbox::new(0, 2_147_483_647, 0, 2_147_483_647);
+        let boxes = ObservedBoxes {
+            visible: Extent::Bounded(visible),
+            all: Extent::Bounded(all),
+        };
+        let check = |claim: BlobBbox, boxes: &ObservedBoxes| {
+            let mut stored = observed;
+            stored.bbox = Some(claim);
+            let mut out = Vec::new();
+            super::diff_blob(Some(&stored), true, Some(&observed), Some(boxes), &mut out);
+            out
+        };
+        assert!(check(visible.of_visible_records(), &boxes).is_empty());
+        assert!(check(all, &boxes).is_empty());
+        // The same words claimed for every record do not hold.
+        assert_eq!(
+            check(visible, &boxes),
+            vec![IndexViolationKind::BboxTooSmall {
+                claimed: [0, 10, 0, 10],
+                observed: [0, 2_147_483_647, 0, 2_147_483_647],
+            }]
+        );
+        // Every record deleted: any visible-records box holds, an
+        // all-records one is still held to the stored coordinates.
+        let deleted = ObservedBoxes {
+            visible: Extent::Empty,
+            all: Extent::Unbounded,
+        };
+        assert!(check(visible.of_visible_records(), &deleted).is_empty());
+        assert_eq!(
+            check(visible, &deleted),
+            vec![IndexViolationKind::BboxOutOfRange {
+                claimed: [0, 10, 0, 10],
+            }]
+        );
+    }
+
     #[test]
     fn observed_bbox_is_collected_only_for_a_stored_claim() {
         use crate::read::wire_fixtures::{Group, block, dense};
@@ -747,18 +833,21 @@ mod tests {
             }],
         );
         let (observed, _) = crate::blob_meta::scan_index_claims(&raw, false, false).unwrap();
-        let observed = observed.unwrap();
+        let (observed, boxes) = observed.unwrap();
         assert_eq!(
             (observed.min_id, observed.max_id, observed.count),
             (1, 2, 2)
         );
         assert!(observed.bbox.is_none());
+        assert!(boxes.is_none());
 
         let (observed, _) = crate::blob_meta::scan_index_claims(&raw, false, true).unwrap();
+        let (observed, boxes) = observed.unwrap();
         assert_eq!(
-            observed.unwrap().bbox.as_ref().map(bbox_array),
+            observed.bbox.as_ref().map(bbox_array),
             Some([-3, 10, 5, 20])
         );
+        assert!(boxes.is_some());
     }
 
     #[test]

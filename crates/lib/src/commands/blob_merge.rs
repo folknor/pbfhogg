@@ -34,8 +34,8 @@ use crate::blob::{
     BlobKind, decode_blob_to_headerblock, decode_blob_to_primitiveblock, decompress_blob_raw,
 };
 use crate::blob_meta::{
-    BboxClaim, BlobIndex, IdOrder, TagIndex, try_scan_block_ids_and_tags,
-    try_scan_block_ids_checked, try_scan_block_tags, versions_ascend,
+    BboxClaim, BlobIndex, IdOrder, ObservedBoxes, TagIndex, try_scan_block_claims,
+    try_scan_block_tags, versions_ascend,
 };
 use crate::error::{Error, Result};
 use crate::file_writer::FileWriter;
@@ -864,12 +864,8 @@ fn decide(
 ) -> Result<Outcome> {
     let distrust = rules.distrust;
     let with_tags = claimed.is_none() || distrust;
-    let (index, tags) = if with_tags {
-        try_scan_block_ids_and_tags(payload.as_bytes())?
-    } else {
-        (try_scan_block_ids_checked(payload.as_bytes())?, None)
-    };
-    let Some((index, order)) = index else {
+    let (index, tags) = try_scan_block_claims(payload.as_bytes(), with_tags)?;
+    let Some((index, order, boxes)) = index else {
         return kind_indexes(payload.into_vec(), cancel).map(Outcome::Kinds);
     };
     // Sorted as a passthrough copies it: IDs monotone, and under
@@ -889,7 +885,7 @@ fn decide(
             tagdata,
             replaces_false_claim: false,
         }),
-        Some(claim) if claim_holds(&claim, &index) && tags_hold => None,
+        Some(claim) if claim_holds(&claim, &index, &boxes) && tags_hold => None,
         Some(_) if distrust => Some(Reindex {
             index,
             tagdata,
@@ -1019,14 +1015,15 @@ impl crate::ordered_pool::StreamConsumer<Infallible, Done> for Fold<'_, '_> {
 /// payload, by `check --index`'s rule: kind, count and ID range exact, and
 /// the bbox judged by [`BlobIndex::bbox_claim`] (an absent one no claim, a
 /// present one containing the scanned box; a node coordinate outside the
-/// decimicrodegree range makes any box false).
-fn claim_holds(claim: &BlobIndex, scanned: &BlobIndex) -> bool {
+/// decimicrodegree range makes any box false), against the extent its
+/// coverage names, whichever coverage a fresh scan would have chosen.
+fn claim_holds(claim: &BlobIndex, scanned: &BlobIndex, boxes: &ObservedBoxes) -> bool {
     claim.kind == scanned.kind
         && claim.count == scanned.count
         && claim.min_id == scanned.min_id
         && claim.max_id == scanned.max_id
         && matches!(
-            claim.bbox_claim(scanned),
+            claim.bbox_claim(scanned, boxes),
             BboxClaim::Absent | BboxClaim::Holds
         )
 }
@@ -2273,10 +2270,18 @@ mod tests {
             bbox: Some(crate::blob_meta::BlobBbox::new(10, 20, 10, 20)),
             ..entry(ElementKind::Node, 1, 10).index
         };
+        use crate::blob_meta::Extent;
+        let plain = |b: Option<crate::blob_meta::BlobBbox>| {
+            let extent = b.map_or(Extent::Unbounded, Extent::Bounded);
+            ObservedBoxes {
+                visible: extent,
+                all: extent,
+            }
+        };
         let claim = |f: fn(&mut BlobIndex)| {
             let mut c = scanned;
             f(&mut c);
-            claim_holds(&c, &scanned)
+            claim_holds(&c, &scanned, &plain(scanned.bbox))
         };
         assert!(claim(|_| {}));
         assert!(claim(|c| c.bbox = None), "no bbox is no spatial claim");
@@ -2295,10 +2300,25 @@ mod tests {
             ..scanned
         };
         assert!(
-            !claim_holds(&scanned, &boxless),
+            !claim_holds(&scanned, &boxless, &plain(None)),
             "a node blob the scan gives no box has a coordinate out of range, \
              which no claimed box contains"
         );
+        // Deleted records outside the visible box: a v3 claim over the
+        // visible box alone is false, the same words as a v4 claim hold
+        // (whichever version a fresh scan would write).
+        let deleted = ObservedBoxes {
+            visible: Extent::Bounded(crate::blob_meta::BlobBbox::new(10, 20, 10, 20)),
+            all: Extent::Bounded(crate::blob_meta::BlobBbox::new(10, 900, 10, 900)),
+        };
+        assert!(!claim_holds(&scanned, &scanned, &deleted));
+        let visible = BlobIndex {
+            bbox: scanned
+                .bbox
+                .map(crate::blob_meta::BlobBbox::of_visible_records),
+            ..scanned
+        };
+        assert!(claim_holds(&visible, &scanned, &deleted));
     }
 
     /// A passthrough blob's count is a claim when it came from indexdata and

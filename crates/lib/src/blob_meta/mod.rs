@@ -10,11 +10,17 @@
 //!   outside an extraction bbox. Spells "no bbox" as four zero words, which is
 //!   also the exact bbox of a blob at (0, 0) - see [`BBOX_ABSENT`].
 //! - v3 (42 bytes, current): identical layout, absence spelled as an inverted
-//!   box instead of zeros, so every real bbox is representable.
+//!   box instead of zeros, so every real bbox is representable. The box
+//!   contains the stored coordinates of every node record in the blob.
+//! - v4 (42 bytes, current): the v3 layout, written only for a node blob whose
+//!   box covers its visible records alone - see [`BlobBbox`]'s coverage.
 //!
-//! All three versions are read. New indexdata is written as v3.
+//! All four versions are read. New indexdata is written as v3, or v4 for a
+//! node blob whose claim leaves a deleted record's coordinates out. A reader
+//! that predates v4 treats such a blob as unindexed rather than believe a box
+//! narrower than the one it understands.
 //!
-//! A version byte fixes the field's length: v1 is exactly 26 bytes, v2 and v3
+//! A version byte fixes the field's length: v1 is exactly 26 bytes, v2 to v4
 //! exactly 42. A field whose length disagrees with its version byte is not an
 //! index of either shape and is refused - see [`classify_wire_indexdata`].
 
@@ -26,8 +32,10 @@ mod tally;
 
 #[cfg(feature = "commands")]
 pub(crate) use scan::scan_index_claims;
+#[cfg(test)]
+pub(crate) use scan::try_scan_block_ids_checked;
 pub(crate) use scan::{
-    IdOrder, try_scan_block_ids_and_tags, try_scan_block_ids_checked, try_scan_block_tags,
+    IdOrder, try_scan_block_claims, try_scan_block_ids_and_tags, try_scan_block_tags,
     versions_ascend,
 };
 pub(crate) use tag_index::{TagIndex, encode_tag_index};
@@ -84,12 +92,28 @@ pub(crate) fn scan_block_ids_and_tags(
 /// Stored in the v2 indexdata format for node blobs. Enables spatial blob
 /// filtering: the pipeline can skip decompression of node blobs whose bbox
 /// does not intersect the extraction region.
+///
+/// # Coverage
+///
+/// A box read from indexdata, or computed for it, claims to contain either
+/// the stored coordinates of every node record in its blob (v2, v3) or those
+/// of its visible records only (v4). A deleted record (`visible` false) has
+/// no location: libosmium reads none for it and writes its undefined location,
+/// and extract never places one inside a region. Its stored coordinates are
+/// therefore left out of a claim wherever that narrows it, so one deleted
+/// record at the undefined location (214.7 degrees on both axes) does not
+/// widen its blob's box over nearly every region. Both coverages contain
+/// every visible record, so a spatial filter treats them alike; they differ
+/// only in what `check --index` verifies and in the version byte written.
+/// A box built with [`BlobBbox::new`] has the all-records coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlobBbox {
     pub(crate) min_lat: i32,
     pub(crate) max_lat: i32,
     pub(crate) min_lon: i32,
     pub(crate) max_lon: i32,
+    /// The box claims to contain the visible records only (v4).
+    pub(crate) visible_only: bool,
 }
 
 impl BlobBbox {
@@ -100,6 +124,43 @@ impl BlobBbox {
             max_lat,
             min_lon,
             max_lon,
+            visible_only: false,
+        }
+    }
+
+    /// This box as a claim covering the visible records only.
+    pub(crate) const fn of_visible_records(self) -> Self {
+        Self {
+            visible_only: true,
+            ..self
+        }
+    }
+
+    /// The smallest box containing this one and the point (`lat`, `lon`),
+    /// or just the point for `None`. The coverage is all records: a caller
+    /// folding coordinates decides coverage when it makes the claim.
+    pub(crate) fn fold(this: Option<Self>, lat: i32, lon: i32) -> Self {
+        match this {
+            None => Self::new(lat, lat, lon, lon),
+            Some(b) => Self::new(
+                b.min_lat.min(lat),
+                b.max_lat.max(lat),
+                b.min_lon.min(lon),
+                b.max_lon.max(lon),
+            ),
+        }
+    }
+
+    /// The smallest box containing both, visible-only when either is: a
+    /// box over parts one of which leaves deleted records out still contains
+    /// every visible record, and need not contain every record.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            min_lat: self.min_lat.min(other.min_lat),
+            max_lat: self.max_lat.max(other.max_lat),
+            min_lon: self.min_lon.min(other.min_lon),
+            max_lon: self.max_lon.max(other.max_lon),
+            visible_only: self.visible_only || other.visible_only,
         }
     }
 
@@ -122,7 +183,7 @@ impl BlobBbox {
 
 /// Blob-level index: element type, ID range, element count, and optional spatial bbox.
 ///
-/// Produced by [`try_scan_block_ids_checked`] from decompressed PrimitiveBlock bytes,
+/// Produced by [`try_scan_block_claims`] and its siblings from decompressed PrimitiveBlock bytes,
 /// or deserialized from BlobHeader `indexdata`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlobIndex {
@@ -135,13 +196,112 @@ pub(crate) struct BlobIndex {
     pub bbox: Option<BlobBbox>,
 }
 
+/// The coordinates of one set of node records, as a box: none, a box in the
+/// `i32` decimicrodegree range, or a coordinate outside it, which no box can
+/// contain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Extent {
+    Empty,
+    Bounded(BlobBbox),
+    Unbounded,
+}
+
+/// The two extents of a node blob's records that a bbox claim is judged
+/// against, and from which a writer computes one ([`Self::claim`]):
+/// `visible` over every record not marked deleted, `all` over every record.
+/// A writer that cannot tell (a malformed visibility field) counts the record
+/// as visible, which only widens `visible`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ObservedBoxes {
+    pub visible: Extent,
+    pub all: Extent,
+}
+
+impl ObservedBoxes {
+    /// The claim a writer computing it from these extents stores: the
+    /// all-records box (v3) when it is also the visible box, or when no
+    /// record is visible (any box holds for an empty visible set, and the
+    /// all-records one, an osmium-written blob of deleted records at the
+    /// undefined location, misses every region); otherwise the
+    /// visible-records box (v4); no box when the one it would claim is
+    /// unbounded. So a blob without a deleted record outside its visible box
+    /// gets exactly the box and the version it always got.
+    pub(crate) fn claim(&self) -> Option<BlobBbox> {
+        match (self.visible, self.all) {
+            (Extent::Empty, Extent::Bounded(all)) => Some(all),
+            (Extent::Bounded(visible), Extent::Bounded(all)) if visible == all => Some(all),
+            (Extent::Bounded(visible), _) => Some(visible.of_visible_records()),
+            _ => None,
+        }
+    }
+}
+
+/// The two extents of a node blob a writer assembles from parts, records or
+/// boxes, before choosing its claim ([`Self::claim`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NodeExtents {
+    visible: Option<BlobBbox>,
+    deleted: Option<BlobBbox>,
+    /// A visible-records claim was added, whose deleted records are not in
+    /// either extent, so the claim cannot be all-records.
+    visible_claim: bool,
+}
+
+impl NodeExtents {
+    /// Add the box of some records, all visible or all deleted.
+    pub(crate) fn add(&mut self, b: BlobBbox, deleted: bool) {
+        let extent = if deleted {
+            &mut self.deleted
+        } else {
+            &mut self.visible
+        };
+        *extent = Some(extent.map_or(b, |e| e.union(b)));
+    }
+
+    /// Add another writer's claim over some records. Its box contains their
+    /// visible records, and every record unless visible-only, so counting it
+    /// as visible only widens: the claim stays sound, though it is the one a
+    /// scan writes only when that part holds no deleted record. A
+    /// visible-only claim leaves deleted records out of both extents, so the
+    /// whole claim stays visible-only.
+    pub(crate) fn add_claim(&mut self, claim: BlobBbox) {
+        self.visible_claim |= claim.visible_only;
+        self.add(
+            BlobBbox::new(claim.min_lat, claim.max_lat, claim.min_lon, claim.max_lon),
+            false,
+        );
+    }
+
+    /// The claim [`ObservedBoxes::claim`] chooses from these extents,
+    /// visible-only after a visible-only claim was added.
+    pub(crate) fn claim(&self) -> Option<BlobBbox> {
+        let all = match (self.visible, self.deleted) {
+            (Some(v), Some(d)) => Some(v.union(d)),
+            (v, d) => v.or(d),
+        };
+        let extent = |b: Option<BlobBbox>| b.map_or(Extent::Empty, Extent::Bounded);
+        let claim = ObservedBoxes {
+            visible: extent(self.visible),
+            all: extent(all),
+        }
+        .claim();
+        if self.visible_claim {
+            claim.map(BlobBbox::of_visible_records)
+        } else {
+            claim
+        }
+    }
+}
+
 /// What a stored bbox claim amounts to against the blob's payload: the one
 /// rule `check --index` reports on and the `sort` / `cat --dedupe` merge
 /// engine keeps or replaces indexdata by.
 ///
 /// A bbox claims to contain the blob's exact coordinates, `offset +
 /// granularity * raw` nanodegrees, which is what the scan's outward-rounded
-/// box contains.
+/// box contains: every record's for an all-records claim (v2, v3), the
+/// visible records' for a visible-records one (v4), which an empty visible
+/// set satisfies whatever the box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BboxClaim {
     /// The stored index carries no bbox: no spatial claim (every v1 index,
@@ -165,23 +325,27 @@ pub(crate) enum BboxClaim {
 }
 
 impl BlobIndex {
-    /// Compare this stored index's bbox claim with `scanned`.
-    ///
-    /// `scanned` must be the scan's index of this blob's payload
-    /// (`try_scan_block_ids_checked` and its siblings), not another stored
-    /// index: only from the scan does a node index without a box mean a
-    /// coordinate out of range rather than an index that never had one.
-    pub(crate) fn bbox_claim(&self, scanned: &BlobIndex) -> BboxClaim {
+    /// Compare this stored index's bbox claim with the scan of its payload:
+    /// `scanned`, the scan's index, and `observed`, the extents the same
+    /// walk saw (`try_scan_block_claims`, `scan_index_claims`). The claim's
+    /// coverage picks the extent it must contain.
+    pub(crate) fn bbox_claim(&self, scanned: &BlobIndex, observed: &ObservedBoxes) -> BboxClaim {
         let Some(claimed) = self.bbox else {
             return BboxClaim::Absent;
         };
         if scanned.kind != ElementKind::Node {
             return BboxClaim::NotNodes;
         }
-        match scanned.bbox {
-            Some(observed) if claimed.contains(&observed) => BboxClaim::Holds,
-            Some(observed) => BboxClaim::TooSmall { claimed, observed },
-            None => BboxClaim::OutOfRange { claimed },
+        let extent = if claimed.visible_only {
+            observed.visible
+        } else {
+            observed.all
+        };
+        match extent {
+            Extent::Empty => BboxClaim::Holds,
+            Extent::Bounded(observed) if claimed.contains(&observed) => BboxClaim::Holds,
+            Extent::Bounded(observed) => BboxClaim::TooSmall { claimed, observed },
+            Extent::Unbounded => BboxClaim::OutOfRange { claimed },
         }
     }
 }
@@ -193,6 +357,11 @@ const INDEX_VERSION_V2: u8 = 0x02;
 /// Current version. Same 42-byte layout as v2; the only change is how an
 /// absent bbox is spelled - see [`BBOX_ABSENT`].
 const INDEX_VERSION: u8 = 0x03;
+/// v3 with a node bbox covering the visible records only (see
+/// [`BlobBbox`]'s coverage). A new version rather than a reinterpretation of
+/// v3, because a v3 box claims every record, and a reader that knows only
+/// that claim would trust the narrower box with a deleted record's position.
+const INDEX_VERSION_VISIBLE: u8 = 0x04;
 
 /// The bbox an index writes when it has none: an inverted (empty) box.
 ///
@@ -227,7 +396,7 @@ pub const INDEX_SIZE: usize = 42;
 const fn version_size(version: u8) -> Option<usize> {
     match version {
         INDEX_VERSION_V1 => Some(INDEX_SIZE_V1),
-        INDEX_VERSION_V2 | INDEX_VERSION => Some(INDEX_SIZE),
+        INDEX_VERSION_V2 | INDEX_VERSION | INDEX_VERSION_VISIBLE => Some(INDEX_SIZE),
         _ => None,
     }
 }
@@ -280,13 +449,18 @@ pub(crate) fn classify_wire_indexdata(bytes: &[u8]) -> WireIndexdata {
 }
 
 impl BlobIndex {
-    /// Serialize to the 42-byte v3 indexdata format.
+    /// Serialize to the 42-byte v3 indexdata format, or v4 for a bbox
+    /// covering the visible records only.
     ///
     /// Node blobs include their spatial bbox. Way/relation blobs, and node
     /// blobs whose coordinates could not be scanned, write [`BBOX_ABSENT`].
     pub fn serialize(&self) -> [u8; INDEX_SIZE] {
         let mut buf = [0u8; INDEX_SIZE];
-        buf[0] = INDEX_VERSION;
+        buf[0] = if self.bbox.is_some_and(|b| b.visible_only) {
+            INDEX_VERSION_VISIBLE
+        } else {
+            INDEX_VERSION
+        };
         buf[1] = self.kind.ordinal();
         buf[2..10].copy_from_slice(&self.min_id.to_le_bytes());
         buf[10..18].copy_from_slice(&self.max_id.to_le_bytes());
@@ -304,8 +478,8 @@ impl BlobIndex {
         buf
     }
 
-    /// Deserialize from indexdata bytes. Accepts v1 (26 bytes), v2 and v3
-    /// (42 bytes).
+    /// Deserialize from indexdata bytes. Accepts v1 (26 bytes), v2, v3 and
+    /// v4 (42 bytes).
     ///
     /// `data` is either a field of exactly the length its version declares, or
     /// the 42-byte reader carrier built by [`classify_wire_indexdata`]. The
@@ -361,6 +535,7 @@ impl BlobIndex {
                     max_lat,
                     min_lon,
                     max_lon,
+                    visible_only: version == INDEX_VERSION_VISIBLE,
                 })
             }
         } else {
@@ -449,8 +624,15 @@ impl BlobFilter {
     /// Add a spatial bbox filter for node blobs. Node blobs whose coordinate
     /// bbox does not intersect the given bbox are skipped (no decompression).
     ///
-    /// The spatial filter uses node bounds from v2 or v3 indexdata.
+    /// The spatial filter uses node bounds from v2, v3 or v4 indexdata.
     /// Blobs without spatial bounds pass the spatial check.
+    ///
+    /// A stored box contains the coordinates of a blob's visible node
+    /// records; it may, but need not, contain those of its deleted records
+    /// (`visible` false), which have no location. A blob is admitted on its
+    /// box, and everything in it rides along, so whether a deleted record
+    /// whose stored coordinates lie inside `bbox` is read depends on the box
+    /// its blob was indexed with.
     ///
     /// The kind and bbox are the blob's own indexdata claims and are not
     /// checked: a blob whose bbox understates its nodes, or that is
@@ -622,6 +804,50 @@ mod tests {
         assert!(recovered.bbox.is_none());
     }
 
+    /// A part's visible-only claim keeps the assembled claim visible-only,
+    /// even where the assembled extents would make an all-records one.
+    #[test]
+    fn an_added_visible_only_claim_stays_visible_only() {
+        let mut extents = NodeExtents::default();
+        extents.add_claim(BlobBbox::new(10, 10, 10, 10).of_visible_records());
+        assert_eq!(
+            extents.claim(),
+            Some(BlobBbox::new(10, 10, 10, 10).of_visible_records())
+        );
+        let mut extents = NodeExtents::default();
+        extents.add_claim(BlobBbox::new(10, 10, 10, 10));
+        extents.add(BlobBbox::new(30, 30, 30, 30), true);
+        assert_eq!(
+            extents.claim(),
+            Some(BlobBbox::new(10, 10, 10, 10).of_visible_records())
+        );
+        extents.add(BlobBbox::new(0, 40, 0, 40), false);
+        assert_eq!(extents.claim(), Some(BlobBbox::new(0, 40, 0, 40)));
+    }
+
+    /// A visible-records box is written as v4 and read back with its
+    /// coverage; the same words with the all-records coverage stay v3.
+    #[test]
+    fn a_visible_records_bbox_round_trips_as_v4() {
+        let b = BlobBbox::new(1, 2, 3, 4);
+        for (bbox, version) in [(b, 3), (b.of_visible_records(), 4)] {
+            let index = BlobIndex {
+                kind: ElementKind::Node,
+                min_id: 1,
+                max_id: 2,
+                count: 2,
+                bbox: Some(bbox),
+            };
+            let bytes = index.serialize();
+            assert_eq!(bytes[0], version);
+            assert_eq!(BlobIndex::deserialize(&bytes), Some(index));
+            assert!(matches!(
+                classify_wire_indexdata(&bytes),
+                WireIndexdata::Carrier(_)
+            ));
+        }
+    }
+
     #[test]
     fn roundtrip_v2_node_with_bbox() {
         let index = BlobIndex {
@@ -629,12 +855,12 @@ mod tests {
             min_id: 1,
             max_id: 8000,
             count: 8000,
-            bbox: Some(BlobBbox {
-                min_lat: 510_000_000,
-                max_lat: 520_000_000,
-                min_lon: -1_000_000,
-                max_lon: 10_000_000,
-            }),
+            bbox: Some(BlobBbox::new(
+                510_000_000,
+                520_000_000,
+                -1_000_000,
+                10_000_000,
+            )),
         };
         let bytes = index.serialize();
         let recovered = BlobIndex::deserialize(&bytes).expect("deserialize should succeed");

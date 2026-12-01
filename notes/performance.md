@@ -670,33 +670,27 @@ only the kinds keyed by a blob's own IDs. Next: one Germany cell on a
 snapshot whose node blobs each hold IDs scattered over the whole ID range,
 many regions, with the node classify span read against the sorted file's.
 
-## PERF-100 - A deleted node record's stored coordinates widen its blob's bbox claim
+## PERF-101 - No dataset holds deleted node records, so history-input extract is unmeasured
 
-Reported by: the spar accounting of the deleted-node extract item, from a
-scout lateral (2026-12-01); read from source, not measured.
+Reported by: the implementer of the visible-records bbox claim
+(2026-12-01), from the datasets it could find.
 
-`BlockBuilder::add_node_columns` calls `track_coords` for every node it
-adds, visible or not, so a node blob's indexdata bbox covers the
-coordinates its deleted records store. osmium writes a deleted node at
-libosmium's undefined location, `2147483647` on each axis (214.7483647
-degrees), so a history file osmium wrote and pbfhogg then indexes (`cat`,
-`repack`) claims, for every node blob holding a deleted record, a box from
-its real nodes up to 214.7 degrees on both axes. Extract now classifies a
-deleted record at that location, outside every region, so the claim is
-sound containment, but such a box meets any region lying north-east of
-the blob's southwest corner: the spatial blob filter (`spatial_blob_filter`
-in `extract/common.rs`) can rarely skip the blob, and fused simple can
-never copy it raw. On real full-history input most node blobs hold a
-deleted record, so bbox skipping would largely stop working. Options:
-leave invisible records out of the tracked box (the claim would then
-cover visible records only, a change to the bbox row of
-`reference/indexdata-trust.md` and to every reader trusting it), or leave
-out only the undefined location. Next: measure how many node blobs of an
-osmium-written history file (the bygg planet `history2` snapshot, or a
-Denmark history extract) claim such a box, then one extract cell against
-a sorted snapshot of the same region.
+Node blobs that hold a deleted record outside their visible records' box
+are now indexed under that narrower box (indexdata v4,
+`reference/performance/extract.md` "Node bbox claims that leave deleted
+records out"). The only file it was measured on was built by hand and is
+not registered: Denmark `pbf.raw` plus OSC 4705 through `osmium
+apply-changes -H`, then `osmium cat`, then `pbfhogg cat`; 127 of 6,563
+node blobs, too few to move a Denmark extract. No registered dataset holds
+a deleted node record: `history-cuts` merges two current states, and the
+planet `history2` snapshot is an `osmium merge` of two current planets. So
+the skip and raw-copy gain on real full-history input, where most node
+blobs hold a deleted record, has never been measured, and neither has the
+scanner's per-row visibility read on such input. Next: register a history
+snapshot with deletions (the recipe above, or a downloaded full-history
+extract) and run one extract cell on it, simple and smart.
 
-Kind: missed skip on history input.
+Kind: unmeasured gain on history input.
 
 # pbfhogg-verify (2026-11-21 hunt)
 

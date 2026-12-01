@@ -26,7 +26,7 @@
 //! from them.
 //!
 //! The indexdata decoder follows pbfhogg's wire format (its `blob_meta`
-//! module): a version byte (1 with exactly 26 bytes, 2 or 3 with exactly 42),
+//! module): a version byte (1 with exactly 26 bytes, 2 to 4 with exactly 42),
 //! the element kind ordinal (node 0, way 1, relation 2), the minimum and
 //! maximum ID as little-endian `i64` at offsets 2 and 10, and the element
 //! count as little-endian `u64` at 18. It refuses every claim pbfhogg cannot
@@ -1266,7 +1266,7 @@ fn decode_index(bytes: &[u8]) -> Result<BlobIndex, String> {
     let version = bytes.first().copied().ok_or("empty indexdata")?;
     let declared = match version {
         1 => 26,
-        2 | 3 => 42,
+        2..=4 => 42,
         other => return Err(format!("indexdata version {other} is not one brokkr reads")),
     };
     if bytes.len() != declared {
@@ -1998,8 +1998,8 @@ mod tests {
         let cases: Vec<(Vec<Vec<u8>>, &str)> = vec![
             (vec![], "data blob has no indexdata"),
             (
-                vec![index(4, 0, 1, 2, 2)],
-                "indexdata version 4 is not one brokkr reads",
+                vec![index(5, 0, 1, 2, 2)],
+                "indexdata version 5 is not one brokkr reads",
             ),
             (
                 vec![index(1, 0, 1, 2, 2)[..20].to_vec()],

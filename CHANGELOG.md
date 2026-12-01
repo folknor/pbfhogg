@@ -4,6 +4,26 @@
 
 ### Breaking
 
+- **A node blob's indexdata bbox leaves deleted nodes out, as indexdata
+  v4.** A deleted node (`visible` false) has no location, and osmium writes
+  one it read from a PBF at its undefined location, 214.7 degrees on both
+  axes, so the box over a history blob holding one met almost every region
+  and spatial extract could not skip it: 127 of 6,563 node blobs in a
+  Denmark history file with one day of deletions. Where a deleted node lies
+  outside the box of the blob's other nodes, every pbfhogg writer (`cat`
+  indexing, `cat --reindex`, `repack`, `sort`, `apply-changes` and the rest)
+  now writes the box of the visible nodes, under indexdata version 4.
+  Every other blob keeps its v3 box byte for byte, so files without deleted
+  nodes are unchanged. `check --index` and `sort` hold a v4 box to the
+  visible nodes and a v3 box to every node, so existing files stay valid.
+  pbfhogg 0.6.0 and older cannot read a v4 index: they treat a file mixing
+  v3 and v4 blobs as partially indexed and refuse it where they rely on
+  indexdata. `extract --simple` on history input writes a
+  deleted record only from a blob its region's test admits, and that test
+  now ignores deleted positions, so it can write fewer deleted records than
+  before. On normal input `cat` indexing and `cat --clean` on Germany
+  measured unchanged.
+
 - **Direct reads stream ahead, and `DirectReader` is gone.** Every
   `--direct-io` read that went one 256 KiB read at a time (the blob and
   element streams, raw-frame walks and type-filtered `cat`, both `diff`

@@ -1191,8 +1191,9 @@ names `check --index --ids` alongside `sort --distrust-metadata`: diagnosing
 order requires `--ids`. These checks report defects; they do not repair them.
 
 `check --index` is the other side of that boundary. It decompresses every
-OSMData blob, re-derives the metadata from the payload with `try_scan_block_ids_checked`
-(and, where the blob carries tagdata, the key set from the same walk), and
+OSMData blob, re-derives the metadata from the payload with the scanner
+`cat` indexes with (and, where the blob carries tagdata, the key set from
+the same walk), and
 reports each disagreement with the blob's ordinal and byte offset.
 
 The input is read front to back through one open, so with `--index` alone
@@ -1237,7 +1238,7 @@ Two checks are containment rather than equality:
 | Field | Test | Why |
 |-------|------|-----|
 | kind, count, min_id, max_id | exact equality | every consumer treats them as exact |
-| bbox | stored must **contain** the blob's coordinates | the scan rounds outward through `granularity`/`lat_offset`/`lon_offset`, so a stored box narrower than the scan is the only shape that can make a spatial filter skip a blob it should have read. A wider box is sound; an absent box is no claim. A node coordinate outside the `i32` decimicrodegree range lies outside every box, so a stored box over it is reported |
+| bbox | stored must **contain** the blob's coordinates | the scan rounds outward through `granularity`/`lat_offset`/`lon_offset`, so a stored box narrower than the scan is the only shape that can make a spatial filter skip a blob it should have read. A wider box is sound; an absent box is no claim. A node coordinate outside the `i32` decimicrodegree range lies outside every box, so a stored box that must contain it is reported. A v4 box claims the coordinates of the nodes not marked deleted only, and is checked against those alone, so a deleted node's coordinate, in range or not, does not count against it; over a blob whose nodes are all deleted it holds whatever it is |
 | tag key set | stored must contain every key the blob carries | an omitted key makes `tags-filter` skip a blob holding matches. A key listed but not present is sound - it only costs a decode - and is reported as a separate, distinct violation |
 
 Exit `1` means mismatches were found, exit `2` that the check could not run.
@@ -1841,6 +1842,11 @@ by ID and each strategy applies its own blob filter when writing:
 - `--simple` writes records of selected node IDs only from blobs admitted
   by the region's bbox test. A record outside the region can be written
   if its blob passes that test and another record of its ID is inside.
+  The test runs on the blob's stored bbox, which pbfhogg writes over the
+  visible records alone when a deleted record lies outside their box (a
+  blob of deleted records only keeps the box of all of them), so whether
+  a deleted record is written depends on its blob's box, and the same
+  payload indexed with a wider box can write more records.
 - Complete-ways and `--smart` write records of selected node IDs from every
   node blob whose claimed ID range contains a selected ID, including blobs
   skipped during spatial classification. With accurate indexdata, this

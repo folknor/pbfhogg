@@ -1485,6 +1485,92 @@ mod tests {
         }
     }
 
+    /// Simple writes records of a selected node ID only from node blobs its
+    /// region's bbox test admits, and that test runs on the blob's stored
+    /// box. A box claiming the visible records only (v4) leaves out a deleted
+    /// record's position, so a blob whose visible records all miss the region
+    /// is not read and its deleted version of a selected ID is not written;
+    /// an all-records box (v3) over the same payload admits it. Complete-ways
+    /// and smart admit node blobs by ID range and write it either way.
+    #[test]
+    fn simple_admits_node_blobs_on_their_stored_box() {
+        use crate::blob_meta::BlobBbox;
+        use crate::block_builder::{HeaderBuilder, OwnedBlock};
+        use crate::read::wire_fixtures::{Group, block, dense, field_bytes, packed};
+        use crate::write::compression::Compression;
+        use crate::writer::PbfWriter;
+
+        // Blob X: node 42 v1, visible, inside. Blob Y: node 42 v2, deleted at
+        // its last position inside, then node 43 v1, visible, outside.
+        let node_block = |rows: &[(i64, i64, i64)], versions: [u64; 2], visible: [u64; 2]| {
+            let n = rows.len();
+            let mut d = dense(rows, &[]);
+            let mut info = Vec::new();
+            field_bytes(&mut info, 1, &packed(versions[..n].iter().copied()));
+            field_bytes(&mut info, 6, &packed(visible[..n].iter().copied()));
+            field_bytes(&mut d, 5, &info);
+            block(
+                &[""],
+                &[Group {
+                    dense: Some(d),
+                    ..Group::default()
+                }],
+            )
+        };
+        let x = node_block(&[(42, 1_000_000, 1_000_000)], [1, 0], [1, 0]);
+        let y = node_block(&[(42, 0, 0), (43, 49_000_000, 49_000_000)], [2, 1], [0, 1]);
+
+        let scratch = pbfhogg_test_scratch::scratch();
+        let region = Region::Bbox(parse_bbox("-1,-1,1,1").unwrap());
+        for visible_only in [true, false] {
+            let input = scratch.path().join(format!("admission-{visible_only}.pbf"));
+            let mut writer =
+                PbfWriter::new(std::fs::File::create(&input).unwrap(), Compression::None);
+            writer
+                .write_header(&HeaderBuilder::new().sorted().build().unwrap())
+                .unwrap();
+            for bytes in [&x, &y] {
+                let mut index = crate::blob_meta::scan_block_ids(bytes).unwrap();
+                if !visible_only {
+                    // The same payload under an all-records claim.
+                    index.bbox = index
+                        .bbox
+                        .map(|b| BlobBbox::new(0, b.max_lat, 0, b.max_lon));
+                }
+                writer
+                    .write_primitive_block_owned(OwnedBlock {
+                        bytes: bytes.clone(),
+                        index,
+                        tagdata: None,
+                        way_members: None,
+                    })
+                    .unwrap();
+            }
+            writer.flush().unwrap();
+            for strategy in STRATEGIES {
+                let output = scratch
+                    .path()
+                    .join(format!("admission-{visible_only}-{strategy:?}.pbf"));
+                scoped_extract(&input, &output, &region, strategy, false).unwrap();
+                let mut ids = Vec::new();
+                crate::ElementReader::open_with(&output, false, &crate::host::Host::for_tests())
+                    .unwrap()
+                    .for_each(|element| {
+                        if let crate::Element::DenseNode(n) = element {
+                            ids.push(n.id());
+                        }
+                    })
+                    .unwrap();
+                let expected: &[i64] = if visible_only && strategy == ExtractStrategy::Simple {
+                    &[42]
+                } else {
+                    &[42, 42]
+                };
+                assert_eq!(ids, expected, "visible-only {visible_only} {strategy:?}");
+            }
+        }
+    }
+
     /// A library caller can build a `Bbox` past `Bbox::try_new`; extract
     /// refuses one outside the WGS84 domain, which is what keeps the
     /// undefined location (`i32::MAX` decimicrodegrees) outside every region.

@@ -647,11 +647,15 @@ pub struct BlockBuilder {
     min_id: i64,
     max_id: i64,
 
-    // Coordinate range tracking for BlobIndex v2 spatial bbox (node blobs only).
+    // Coordinate range tracking for the BlobIndex spatial bbox (node blobs
+    // only): the scalars over every node the wire does not mark deleted,
+    // `deleted_box` over those it does. The claim is chosen from both by
+    // `ObservedBoxes::claim`, the scanner's rule.
     min_lat: i32,
     max_lat: i32,
     min_lon: i32,
     max_lon: i32,
+    deleted_box: Option<crate::blob_meta::BlobBbox>,
 
     // Tag key string table indices (for pre-computed tagdata, avoids scan_block_tags rescan).
     tag_key_indices: KeySet,
@@ -788,6 +792,7 @@ impl BlockBuilder {
             max_lat: i32::MIN,
             min_lon: i32::MAX,
             max_lon: i32::MIN,
+            deleted_box: None,
 
             tag_key_indices: KeySet::default(),
             tag_key_scratch: Vec::new(),
@@ -897,9 +902,17 @@ impl BlockBuilder {
         }
     }
 
-    /// Track node coordinates for BlobIndex v2 spatial bbox.
+    /// Track a node's coordinates for the BlobIndex spatial bbox. `deleted`
+    /// must be what the bytes written for it say, `visible` false, in
+    /// whichever form the node is finally encoded: a node counted deleted
+    /// that reads back visible would leave a visible coordinate out of the
+    /// claim (the other direction only widens it).
     #[inline]
-    fn track_coords(&mut self, decimicro_lat: i32, decimicro_lon: i32) {
+    fn track_coords(&mut self, decimicro_lat: i32, decimicro_lon: i32, deleted: bool) {
+        if deleted {
+            self.track_deleted_coords(decimicro_lat, decimicro_lon);
+            return;
+        }
         if decimicro_lat < self.min_lat {
             self.min_lat = decimicro_lat;
         }
@@ -912,6 +925,32 @@ impl BlockBuilder {
         if decimicro_lon > self.max_lon {
             self.max_lon = decimicro_lon;
         }
+    }
+
+    /// The node block's bbox claim, by the scanner's rule
+    /// ([`ObservedBoxes::claim`](crate::blob_meta::ObservedBoxes::claim)), so
+    /// that a rescan of the block finds the claim it would write.
+    fn bbox_claim(&self) -> Option<crate::blob_meta::BlobBbox> {
+        use crate::blob_meta::{BlobBbox, NodeExtents};
+        let mut extents = NodeExtents::default();
+        if self.min_lat <= self.max_lat {
+            let visible = BlobBbox::new(self.min_lat, self.max_lat, self.min_lon, self.max_lon);
+            extents.add(visible, false);
+        }
+        if let Some(deleted) = self.deleted_box {
+            extents.add(deleted, true);
+        }
+        extents.claim()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn track_deleted_coords(&mut self, decimicro_lat: i32, decimicro_lon: i32) {
+        self.deleted_box = Some(crate::blob_meta::BlobBbox::fold(
+            self.deleted_box,
+            decimicro_lat,
+            decimicro_lon,
+        ));
     }
 
     /// Returns `true` if the string table has been pre-seeded from an input block.
@@ -984,6 +1023,14 @@ impl BlockBuilder {
         let bbox = index.bbox.ok_or_else(|| {
             crate::error::Error::internal("packed dense nodes have no bounding box")
         })?;
+        // The staged box becomes the visible extent, which is the
+        // all-records claim when no deleted coordinate is tracked beside it;
+        // a visible-records box cannot be staged as one.
+        if bbox.visible_only {
+            return Err(crate::error::Error::internal(
+                "packed dense nodes carry a visible-records bounding box",
+            ));
+        }
         append_dense_group(&mut self.node_groups, dense)?;
         self.block_type = Some(BlockType::DenseNodes);
         self.count = count;
@@ -1173,7 +1220,9 @@ impl BlockBuilder {
 
         let preceding = self.dense.count;
         self.dense.push_position(id, decimicro_lat, decimicro_lon);
-        self.track_coords(decimicro_lat, decimicro_lon);
+        // The run writes the visible column exactly when its columns hold it.
+        let deleted = metadata.is_some_and(|m| !m.visible) && self.dense_columns.visible();
+        self.track_coords(decimicro_lat, decimicro_lon, deleted);
 
         // Tags: interleaved [key_sid, val_sid, ...] terminated by 0
         for (key, val) in tags {
@@ -1348,7 +1397,10 @@ impl BlockBuilder {
             );
         }
         encode_bytes_field(&mut self.shadow_plain, 1, &self.elem_scratch);
-        self.track_coords(decimicro_lat, decimicro_lon);
+        // Both forms the run may seal to write a present `visible` as it is:
+        // the plain `Info` field, and the dense column, which
+        // `partial_columns` includes exactly when `visible` is present.
+        self.track_coords(decimicro_lat, decimicro_lon, meta.visible == Some(false));
         self.track_id(id);
         self.count += 1;
     }
@@ -1395,7 +1447,8 @@ impl BlockBuilder {
             );
         }
         encode_bytes_field(&mut self.plain_group, 1, &self.elem_scratch);
-        self.track_coords(decimicro_lat, decimicro_lon);
+        let deleted = metadata.is_some_and(|m| m.visible == Some(false));
+        self.track_coords(decimicro_lat, decimicro_lon, deleted);
         self.track_id(id);
         self.count += 1;
     }
@@ -2155,7 +2208,8 @@ impl BlockBuilder {
 
         let preceding = self.dense.count;
         self.dense.push_position(id, decimicro_lat, decimicro_lon);
-        self.track_coords(decimicro_lat, decimicro_lon);
+        let deleted = metadata.is_some_and(|m| !m.visible) && self.dense_columns.visible();
+        self.track_coords(decimicro_lat, decimicro_lon, deleted);
 
         for (key_sid, val_sid) in raw_tags {
             if !index_in(key_sid, seeded) {
@@ -2406,7 +2460,8 @@ impl BlockBuilder {
             );
         }
         encode_bytes_field(&mut self.plain_group, 1, &self.elem_scratch);
-        self.track_coords(decimicro_lat, decimicro_lon);
+        let deleted = meta.is_some_and(|m| m.visible == Some(false));
+        self.track_coords(decimicro_lat, decimicro_lon, deleted);
         self.track_id(id);
         self.count += 1;
     }
@@ -2702,13 +2757,8 @@ impl BlockBuilder {
             BlockType::Ways => ElementKind::Way,
             BlockType::Relations => ElementKind::Relation,
         };
-        let bbox = if kind == ElementKind::Node && self.min_lat <= self.max_lat {
-            Some(crate::blob_meta::BlobBbox::new(
-                self.min_lat,
-                self.max_lat,
-                self.min_lon,
-                self.max_lon,
-            ))
+        let bbox = if kind == ElementKind::Node {
+            self.bbox_claim()
         } else {
             None
         };
@@ -2888,6 +2938,7 @@ impl BlockBuilder {
         self.max_lat = i32::MIN;
         self.min_lon = i32::MAX;
         self.max_lon = i32::MIN;
+        self.deleted_box = None;
         self.tag_key_indices.clear();
         self.seeded = None;
 
@@ -3921,6 +3972,105 @@ mod tests {
         Ok(())
     }
 
+    /// Every node path leaves a node its bytes mark deleted out of the bbox
+    /// claim, and only such a node, so the claim is the one a rescan of the
+    /// block writes: the visible box as v4 beside a deleted node outside it,
+    /// the all-records box (v3) when every node is deleted.
+    #[test]
+    fn every_node_path_claims_the_bbox_a_rescan_of_its_block_claims() -> crate::error::Result<()> {
+        use crate::blob_meta::BlobBbox;
+        const FAR: i32 = i32::MAX;
+        let full = |visible| Metadata {
+            version: 1,
+            timestamp: 1,
+            changeset: 1,
+            uid: 1,
+            user: "u",
+            visible,
+        };
+        let raw_full = |visible| RawMetadata {
+            version: 1,
+            timestamp: 1,
+            changeset: 1,
+            uid: 1,
+            user_sid: 1,
+            visible,
+            columns: crate::DenseColumns::ALL,
+            zero_timestamp_claim: false,
+        };
+        // Path, then whether the first node is deleted too.
+        for path in 0..6 {
+            for all_deleted in [false, true] {
+                let mut bb = BlockBuilder::new();
+                bb.pre_seed_string_table(&source_table(&["", "u"]))?;
+                for (id, lat, deleted) in [(1, 10, all_deleted), (2, FAR, true)] {
+                    let visible = !deleted;
+                    let partial = |uid: Option<i32>| PartialMetadata {
+                        version: uid.is_none().then_some(1),
+                        uid,
+                        visible: Some(visible),
+                        ..PartialMetadata::default()
+                    };
+                    let raw_partial = RawPartialMetadata {
+                        uid: Some(0),
+                        visible: Some(visible),
+                        ..RawPartialMetadata::default()
+                    };
+                    match path {
+                        0 => bb.add_node(id, lat, lat, [], Some(&full(visible))),
+                        // An optional dense run, written dense or plain.
+                        1 => bb.add_node_partial(id, lat, lat, [], Some(&partial(None))),
+                        // Plain: a versionless uid 0 cannot go dense.
+                        2 => bb.add_node_partial(id, lat, lat, [], Some(&partial(Some(0)))),
+                        3 => bb.add_node_raw(
+                            id,
+                            lat,
+                            lat,
+                            std::iter::empty(),
+                            Some(&raw_full(visible)),
+                        )?,
+                        4 => bb.add_node_raw_partial(
+                            id,
+                            lat,
+                            lat,
+                            std::iter::empty(),
+                            Some(&RawPartialMetadata {
+                                version: Some(1),
+                                uid: None,
+                                ..raw_partial
+                            }),
+                        )?,
+                        _ => bb.add_node_raw_partial(
+                            id,
+                            lat,
+                            lat,
+                            std::iter::empty(),
+                            Some(&raw_partial),
+                        )?,
+                    }
+                }
+                let owned = bb.take_owned()?.expect("block");
+                let (scanned, _) = crate::blob_meta::try_scan_block_claims(&owned.bytes, false)?;
+                let (scanned, _, _) = scanned.expect("one node index");
+                assert_eq!(
+                    owned.index, scanned,
+                    "path {path}, all deleted {all_deleted}"
+                );
+                let expected = if all_deleted {
+                    BlobBbox::new(10, FAR, 10, FAR)
+                } else {
+                    BlobBbox::new(10, 10, 10, 10).of_visible_records()
+                };
+                assert_eq!(
+                    owned.index.bbox,
+                    Some(expected),
+                    "path {path}, all deleted {all_deleted}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn raw_rewrites_preserve_duplicate_and_empty_source_strings() {
         let mut strings = Vec::new();
@@ -4409,12 +4559,7 @@ mod tests {
             assert_eq!(owned.index.count, 2, "subset {subset}");
             assert_eq!(
                 owned.index.bbox,
-                Some(crate::blob_meta::BlobBbox {
-                    min_lat: -20,
-                    max_lat: 40,
-                    min_lon: -10,
-                    max_lon: 30,
-                }),
+                Some(crate::blob_meta::BlobBbox::new(-20, 40, -10, 30)),
                 "subset {subset}"
             );
             let tagdata = owned.tagdata.as_deref().expect("tagged block has tagdata");

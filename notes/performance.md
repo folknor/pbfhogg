@@ -624,15 +624,6 @@ Kind: reuse join algorithms; generalize later.
 
 Commit `53c1f364` parallelized stage A streets. Price further producer/consumer changes with that path on both arms.
 
-## PERF-059 - Raw payload copies in owned blocks
-
-Reported by: pipeline.
-
-Owned block decoders still copy raw input into a Vec that survives the
-worker's read buffer. Revisit with the direct input lease work. The block
-must keep its payload alive after worker return and retain its own offset
-tables.
-
 # pbfhogg-verify (2026-11-21 hunt)
 
 Findings from the 2026-11-21 verifier performance hunt, prompted by `verify

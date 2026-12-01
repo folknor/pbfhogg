@@ -9,7 +9,9 @@ use super::{
     HeaderOverrides, ensure_node_capacity_local, ensure_relation_capacity_local,
     ensure_way_capacity_local, require_indexdata,
 };
-use crate::blob::{BlobKind, decode_blob_to_headerblock, decompress_blob_raw_into};
+use crate::blob::{
+    BlobKind, decode_blob_to_headerblock, decompress_blob_raw, decompress_blob_raw_into,
+};
 use crate::blob_meta::scan_block_ids_and_tags;
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::file_reader::FileReader;
@@ -711,15 +713,16 @@ fn reindex_frame(
         return Ok(Reindexed::Copied(frame));
     }
     let blob_bytes = frame.body();
-    decompress_blob_raw_into(blob_bytes, buf)?;
-    let (index, tagdata) = scan_block_ids_and_tags(buf)?;
+    // Scanned where it lies when raw; owned only for a re-encode.
+    let decoded = decompress_blob_raw(blob_bytes, buf)?;
+    let (index, tagdata) = scan_block_ids_and_tags(decoded.as_bytes())?;
     let Some(index) = index else {
         // No single index describes the block (no elements, a multi-field
         // group, kinds mixed across groups). Copying it would leave the
         // output unindexed, and the indexing recipe this command is would
         // loop: re-encode it into single-kind indexed blocks instead.
         let (blocks, elements) =
-            reencode_unclassifiable(std::mem::take(buf), declared, compression)?;
+            reencode_unclassifiable(decoded.into_vec(), declared, compression)?;
         return Ok(Reindexed::Rebuilt { blocks, elements });
     };
     if declared.way_members && index.kind == crate::ElementKind::Way {

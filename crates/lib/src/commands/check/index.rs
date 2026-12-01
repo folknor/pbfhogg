@@ -85,7 +85,7 @@ use crate::blob::BlobKind;
 use crate::blob_meta::{BboxClaim, BlobBbox, BlobIndex};
 use crate::error::Result;
 use crate::file_reader::FileReader;
-use crate::read::decompress::decompress_blob_raw_into;
+use crate::read::decompress::decompress_blob_raw;
 use crate::read::frame::{Frames, LeasedFrame};
 use crate::read::input::InputSource;
 
@@ -525,13 +525,15 @@ struct BlobVerdict {
     found: Vec<IndexViolationKind>,
 }
 
-/// Decompress one OSMData blob into `block` (worker scratch) and diff its
-/// payload against its header's claims.
+/// Decode one OSMData blob (a compressed one into `block`, worker scratch)
+/// and diff its payload against its header's claims.
 fn verify_blob(ordinal: u64, frame: &LeasedFrame, block: &mut Vec<u8>) -> Result<BlobVerdict> {
     // Unconditional decode: the stored metadata is under test, so it must
     // not be allowed to decide which blobs get looked at.
-    block.clear();
-    decompress_blob_raw_into(&frame.body, block)?;
+    // A raw payload is scanned where it lies (a lease on direct input), a
+    // compressed one in the worker's scratch.
+    let decoded = decompress_blob_raw(&frame.body, block)?;
+    let payload = decoded.as_bytes();
     // A malformed payload is an error even when no metadata was stored.
     // Valid unsupported shapes remain unindexable rather than malformed. One
     // walk yields both the index and, where readable tagdata wants comparing,
@@ -541,7 +543,7 @@ fn verify_blob(ordinal: u64, frame: &LeasedFrame, block: &mut Vec<u8>) -> Result
     let malformed =
         |e: crate::Error| e.context(format!("OsmData blob {ordinal}: malformed payload"));
     let (observed, observed_tags) = crate::blob_meta::scan_index_claims(
-        block,
+        payload,
         frame.tagdata.is_some(),
         frame
             .index

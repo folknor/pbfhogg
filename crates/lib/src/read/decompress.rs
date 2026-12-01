@@ -593,6 +593,9 @@ fn decompress_parsed_blob_body(blob: &WireBlob, buf: &mut Vec<u8>) -> Result<()>
     buf.clear();
     match &blob.data {
         Some(BlobData::Raw(bytes)) => {
+            // Copied because the pooled block appends its tables to this
+            // buffer; `DecodedPayload::into_scratch` records why keeping the
+            // body instead was declined.
             check_raw_payload_limit(bytes.len())?;
             buf.reserve_exact(bytes.len());
             buf.extend_from_slice(bytes);
@@ -628,7 +631,7 @@ pub(crate) struct DecodedPayload<'raw, 'scratch> {
     scratch: &'scratch mut Vec<u8>,
 }
 
-impl<'scratch> DecodedPayload<'_, 'scratch> {
+impl<'raw, 'scratch> DecodedPayload<'raw, 'scratch> {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.raw.unwrap_or(self.scratch)
     }
@@ -637,6 +640,34 @@ impl<'scratch> DecodedPayload<'_, 'scratch> {
         std::mem::take(self.into_scratch())
     }
 
+    /// The payload, still borrowed from the input when it was raw; a
+    /// compressed payload's decoded `Vec` is taken out of the scratch. For a
+    /// caller that may need to own the bytes later, but not on every branch.
+    pub(crate) fn into_cow(self) -> std::borrow::Cow<'raw, [u8]> {
+        match self.raw {
+            Some(bytes) => std::borrow::Cow::Borrowed(bytes),
+            None => std::borrow::Cow::Owned(std::mem::take(self.scratch)),
+        }
+    }
+
+    /// Copy a raw payload into the scratch, for a caller that builds an
+    /// owned block from it.
+    ///
+    /// # Why an owned block still copies a raw payload
+    ///
+    /// A block appends its offset tables to its payload buffer
+    /// (`WireBlock::inline_tables`), so keeping the raw input instead would
+    /// need the tables in a second per-block allocation and the input body
+    /// (or a leased direct extent) pinned for the block's life. That was
+    /// priced and declined: on uncompressed Denmark (bygg, `caed31f5`), a
+    /// variant copying every raw payload twice ran level with HEAD on both
+    /// owned-block shapes, the worker-local block of `cat --clean
+    /// --compression none` (medians 491 vs 506 ms) and the cross-thread
+    /// pooled block of `ElementReader::for_each_pipelined` (921-925 vs
+    /// 921-927 ms), because the copy runs on decode workers off the critical
+    /// path. A caller that only scans or validates the payload borrows it
+    /// (`as_bytes`) instead; reference/pipeline.md "PrimitiveBlock
+    /// ownership" states that rule.
     fn into_scratch(self) -> &'scratch mut Vec<u8> {
         if let Some(bytes) = self.raw {
             self.scratch.reserve_exact(bytes.len());

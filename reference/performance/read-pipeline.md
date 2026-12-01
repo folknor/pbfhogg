@@ -1,5 +1,44 @@
 # Read Pipeline
 
+## Raw payload copies into owned blocks priced (bygg, 2026-12-01, against `caed31f5`)
+
+Question: does an owned `PrimitiveBlock` built from an uncompressed
+(`Blob.raw`) payload pay for copying that payload into its own buffer,
+which it needs because `WireBlock::inline_tables` appends the offset
+tables there? Keeping the input body instead would need the tables in a
+second per-block allocation and the body (or a leased direct extent)
+pinned for the block's life.
+
+Method: a variant that copies every raw payload twice (copy, clear, copy
+again, each behind `black_box`) against clean `caed31f5` built by
+`--commit`, interleaved `--iterations 1` cells on the Denmark
+`uncompressed` snapshot (1.26 GB, 7,396 raw blobs). An extra copy costing
+nothing at the wall says removing the existing one gains nothing there; it
+does not price the allocation or residency a different layout would
+change.
+
+| Workload | Block shape | Extra copy (ms) | HEAD (ms) |
+|---|---|---|---|
+| `copy-pbf --clean yes --compression none` | built and dropped on the worker | 525 / 456 / 491 | 512 / 462 / 506 |
+| `library-scenario --scenario decode-pipelined` | pooled, crosses threads through the reorder buffer | 925 / 921 / 923 | 927 / 921 / 924 |
+| `index-integrity` (copy then scan, no block) | none | 141 / 133 / 136 | 130 / 139 / 122 |
+
+The pipelined drain's wall is the consumer walking elements; the copy runs
+on decode workers off the critical path. A hotpath cell of `cat --clean`
+(`e4729354`) puts block validation at 855 ms of core time over the 7,396
+blocks, which the copy feeds. Verdict: owned blocks keep copying raw
+payloads; the reasoning sits at `DecodedPayload::into_scratch`.
+
+The scan-only sites were the ones the copy did cost: `check --index`,
+plain `cat`'s unindexed reframe, `cat --reindex` and `cat --repair` now
+scan and validate a raw payload where it lies, owning it only to
+re-encode an unclassifiable block. `index-integrity` on the same snapshot,
+borrowing vs `caed31f5`: 106 / 111 / 110 ms vs 129 / 122 / 123 / 127 ms,
+medians 110 vs 125 (-12%), every pair the same sign. A first borrow cell
+of 370 ms ran straight after the rebuild with a cold page cache and is
+excluded; the fourth pair replaced it. Compressed input is unchanged: its
+payload is inflated into the same worker scratch as before.
+
 ## Direct streams read ahead in whole extents (bygg, 2026-12-01, against `4a3df15d`)
 
 Every direct `FileReader` (the `BlobReader` and `ElementReader` streams,

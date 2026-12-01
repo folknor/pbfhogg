@@ -51,8 +51,9 @@ Alternative primitives used elsewhere in the codebase:
   `crates/lib/src/read/header_walker.rs`) - sequential or pread-based,
   bypass the decode pool entirely. `Frames::next_leased` over
   `read::direct_extents::DirectExtents` is the sequential walk whose
-  payloads are leases over aligned direct-read extents (direct
-  `check --index`).
+  payloads are leases over aligned direct-read extents (its callers are
+  the ones naming `next_leased`; direct `check --index` and plain `cat`
+  passthrough among them).
 
 ## Invariants
 

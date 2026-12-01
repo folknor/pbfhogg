@@ -31,7 +31,9 @@
 //! for; plain `cat`, `--clean` and `--type` without `--repair` run exactly
 //! as before.
 
-use crate::blob::decompress_blob_raw_into;
+use std::borrow::Cow;
+
+use crate::blob::decompress_blob_raw;
 use crate::block_builder::OwnedBlock;
 use crate::error::{Error, Result};
 use crate::read::block::{NoProjection, validate_in_place};
@@ -359,10 +361,11 @@ pub(super) fn repair_frame(
     compression: Compression,
     metrics: &crate::write::metrics::WriterMetrics,
 ) -> Result<Repaired> {
-    scratch.payload.clear();
-    decompress_blob_raw_into(frame.blob_bytes(), &mut scratch.payload)?;
+    // A raw payload is validated and scanned where it lies in the frame; a
+    // compressed one is decoded into the worker's scratch, as before.
+    let decoded = decompress_blob_raw(frame.blob_bytes(), &mut scratch.payload)?;
     let refused = validate_in_place(
-        &scratch.payload,
+        decoded.as_bytes(),
         &mut scratch.st,
         &mut scratch.groups,
         None,
@@ -377,7 +380,7 @@ pub(super) fn repair_frame(
                 merged: None,
             });
         }
-        let payload = std::mem::take(&mut scratch.payload);
+        let payload = decoded.into_cow();
         return unindexed(
             &frame,
             payload,
@@ -385,10 +388,10 @@ pub(super) fn repair_frame(
             declared,
             compression,
             metrics,
-            scratch,
+            &mut scratch.header_buf,
         );
     };
-    let Some((payload, merged)) = rescue(&err, &scratch.payload)? else {
+    let Some((payload, merged)) = rescue(&err, decoded.as_bytes())? else {
         return Err(err);
     };
     validate_in_place(
@@ -401,12 +404,12 @@ pub(super) fn repair_frame(
     .map_err(|e| e.context(MERGED_CONTEXT))?;
     unindexed(
         &frame,
-        payload,
+        Cow::Owned(payload),
         Some(merged),
         declared,
         compression,
         metrics,
-        scratch,
+        &mut scratch.header_buf,
     )
 }
 
@@ -418,16 +421,17 @@ pub(super) fn repair_frame(
 /// header carries no field 5 to keep.
 fn unindexed(
     frame: &RawBlobFrame,
-    payload: Vec<u8>,
+    payload: Cow<'_, [u8]>,
     merged: Option<Merged>,
     declared: Declared,
     compression: Compression,
     metrics: &crate::write::metrics::WriterMetrics,
-    scratch: &mut RepairScratch,
+    header_buf: &mut Vec<u8>,
 ) -> Result<Repaired> {
     let (index, tagdata) = crate::blob_meta::scan_block_ids_and_tags(&payload)?;
     let Some(index) = index else {
-        let (blocks, elements) = super::reencode_unclassifiable(payload, declared, compression)?;
+        let (blocks, elements) =
+            super::reencode_unclassifiable(payload.into_owned(), declared, compression)?;
         let count = blocks.len();
         return Ok(Repaired {
             frames: frame_blocks(blocks, compression, metrics)?,
@@ -460,7 +464,7 @@ fn unindexed(
             blob,
             &index.serialize(),
             tagdata.as_deref(),
-            &mut scratch.header_buf,
+            header_buf,
         )?
         .0
     } else {

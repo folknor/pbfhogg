@@ -493,7 +493,10 @@ impl<'a> WireBlock<'a> {
     /// that holds borrowed bytes and copies them into a `Vec` only to build
     /// a block pays a full payload copy before this point; that copy is the
     /// caller's to remove (validate in place, or hand over an owned buffer),
-    /// not a reason to move the tables.
+    /// not a reason to move the tables. An owned block over an uncompressed
+    /// payload is the exception that keeps its copy: moving its tables out
+    /// so it could keep the input bytes was priced and declined
+    /// (`DecodedPayload::into_scratch` in `read/decompress.rs`).
     ///
     /// The `u32` casts are lossless because `buf`, `st_entries` and
     /// `group_entries` come from a [`scan_block_fields`] that accepted `buf`,

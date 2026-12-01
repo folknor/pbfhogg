@@ -18,7 +18,7 @@
 //! it no indexdata would leave a partially indexed file every command
 //! refuses, and re-encoding it, as plain `cat` does, is not lossless.
 
-use crate::blob::{BlobKind, decompress_blob_raw_into};
+use crate::blob::{BlobKind, decompress_blob_raw, decompress_blob_raw_into};
 use crate::error::{Error, Result};
 use crate::file_reader::FileReader;
 use crate::read::frame::{Frames, RawBlobFrame};
@@ -175,9 +175,8 @@ struct Changed {
 
 /// The reframed bytes of one OSMData frame and what the rewrite changed.
 fn reindex_frame(frame: &RawBlobFrame, scratch: &mut ReindexScratch) -> Result<(Vec<u8>, Changed)> {
-    scratch.payload.clear();
-    decompress_blob_raw_into(frame.blob_bytes(), &mut scratch.payload)?;
-    let (index, tags) = crate::blob_meta::scan_block_ids_and_tags(&scratch.payload)?;
+    let decoded = decompress_blob_raw(frame.blob_bytes(), &mut scratch.payload)?;
+    let (index, tags) = crate::blob_meta::scan_block_ids_and_tags(decoded.as_bytes())?;
     let Some(index) = index else {
         return Err(Error::invalid_data(
             "the blob's block cannot be described by one index (no elements, a group \

@@ -78,7 +78,7 @@ impl GroupProjection for TagRuns<'_> {
         self.plain(ElementKind::Node, node.keys_data, node.vals_data);
     }
 
-    fn way(&mut self, way: &WireWay<'_>, _info: Option<&WireInfo>) {
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&WireInfo>, _: usize) {
         self.plain(ElementKind::Way, way.keys_data, way.vals_data);
     }
 

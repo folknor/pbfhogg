@@ -495,7 +495,7 @@ struct ValidatedWays<F> {
 }
 
 impl<F: FnMut(&WayEvent) -> Result<()>> crate::read::block::GroupProjection for ValidatedWays<F> {
-    fn way(&mut self, way: &WireWay<'_>, _info: Option<&crate::read::wire::WireInfo>) {
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&crate::read::wire::WireInfo>, _: usize) {
         if self.held.is_none()
             && let Err(error) = scan_way(way, self.ordinal, self.framing, None, &mut self.sink)
         {

@@ -633,6 +633,16 @@
 
 ### Added
 
+- **Per-way projection during block construction.**
+  `Blob::to_primitiveblock_projecting` and
+  `PrimitiveBlock::from_vec_projecting` call a `WayProjection` on each way
+  as construction validates it, with a `ValidatedWay` view: ID, the
+  validator's own ref count, refs, inline node locations and the raw
+  field-20 pin bitmap. A reader that counted refs or decoded way geometry
+  in a second walk over the built block can do it in the validating pass.
+  Calls are provisional: they may cover a prefix of a block that is then
+  refused, and the projection comes back only with an accepted block.
+
 - **`cat --io-uring` works for plain passthrough.** It was accepted only
   with `--dedupe`; it now also writes plain concatenation through the
   io_uring writer. It still conflicts with `--clean`, `--type`,

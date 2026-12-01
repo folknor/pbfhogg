@@ -64,7 +64,7 @@ impl GroupProjection for Runs<'_> {
         );
     }
 
-    fn way(&mut self, way: &WireWay<'_>, _info: Option<&WireInfo>) {
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&WireInfo>, _: usize) {
         self.plain(
             ElementKind::Way,
             way.id,

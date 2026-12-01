@@ -267,6 +267,22 @@ impl Blob {
         PrimitiveBlock::from_vec(buf)
     }
 
+    /// [`to_primitiveblock`](Self::to_primitiveblock) with `projection`
+    /// called on each way as block construction validates it, through
+    /// [`PrimitiveBlock::from_vec_projecting`]: one walk of the block's ways
+    /// serves both validation and the projection. The projection comes back
+    /// only with an accepted block; see
+    /// [`WayProjection`](crate::block::WayProjection) for its provisional
+    /// contract.
+    pub fn to_primitiveblock_projecting<P: crate::block::WayProjection>(
+        &self,
+        projection: P,
+    ) -> Result<(P, PrimitiveBlock)> {
+        let mut buf = Vec::new();
+        self.decompress_into(&mut buf)?;
+        PrimitiveBlock::from_vec_projecting(buf, projection)
+    }
+
     /// Decompress into a caller-owned buffer, avoiding the Bytes→Vec copy.
     ///
     /// The buffer is cleared and refilled. Callers typically pass ownership

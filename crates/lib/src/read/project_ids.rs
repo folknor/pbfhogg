@@ -106,7 +106,7 @@ impl<'s> WaySpans<'s> {
 }
 
 impl GroupProjection for WaySpans<'_> {
-    fn way(&mut self, way: &WireWay<'_>, _info: Option<&WireInfo>) {
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&WireInfo>, _: usize) {
         if self.only.is_none_or(|only| only.get(way.id)) {
             self.ways.push(WaySpan {
                 id: way.id,
@@ -239,7 +239,7 @@ impl GroupProjection for KindIds<'_> {
         }
     }
 
-    fn way(&mut self, way: &WireWay<'_>, _info: Option<&WireInfo>) {
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&WireInfo>, _: usize) {
         if self.kinds.has(ElementKind::Way) {
             self.copy(ElementKind::Way, way.id);
         }

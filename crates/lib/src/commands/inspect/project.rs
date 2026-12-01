@@ -334,7 +334,7 @@ impl GroupProjection for InspectProjection {
         self.census_info(info);
     }
 
-    fn way(&mut self, way: &WireWay<'_>, info: Option<&WireInfo>) {
+    fn way(&mut self, way: &WireWay<'_>, info: Option<&WireInfo>, _: usize) {
         self.state.way_count += 1;
         self.observe_negative_id(way.id);
         if let Some(ids) = self.state.way_ids.as_mut() {

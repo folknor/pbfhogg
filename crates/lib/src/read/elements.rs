@@ -332,15 +332,13 @@ impl<'a> Way<'a> {
     /// nothing about the referenced node itself: not that it exists, nor that
     /// its own coordinates agree, nor that the value is geographically valid.
     pub fn node_locations(&self) -> WayNodeLocationsIter<'a> {
-        WayNodeLocationsIter {
-            dlats: PackedSint64Iter::new(self.way.lat_data),
-            dlons: PackedSint64Iter::new(self.way.lon_data),
-            clat: 0,
-            clon: 0,
-            granularity: self.granularity,
-            lat_offset: self.lat_offset,
-            lon_offset: self.lon_offset,
-        }
+        WayNodeLocationsIter::framed(
+            self.way.lat_data,
+            self.way.lon_data,
+            self.granularity,
+            self.lat_offset,
+            self.lon_offset,
+        )
     }
 
     /// Raw field-20 shared-node pin bitmap, if present.
@@ -621,6 +619,28 @@ pub struct WayNodeLocationsIter<'a> {
     granularity: i64,
     lat_offset: i64,
     lon_offset: i64,
+}
+
+impl<'a> WayNodeLocationsIter<'a> {
+    /// A way's packed `lat` and `lon` delta arrays, scaled by its block's
+    /// framing.
+    pub(crate) fn framed(
+        lat_data: &'a [u8],
+        lon_data: &'a [u8],
+        granularity: i64,
+        lat_offset: i64,
+        lon_offset: i64,
+    ) -> Self {
+        WayNodeLocationsIter {
+            dlats: PackedSint64Iter::new(lat_data),
+            dlons: PackedSint64Iter::new(lon_data),
+            clat: 0,
+            clon: 0,
+            granularity,
+            lat_offset,
+            lon_offset,
+        }
+    }
 }
 
 impl Iterator for WayNodeLocationsIter<'_> {

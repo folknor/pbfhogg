@@ -169,6 +169,7 @@ impl crate::read::block::GroupProjection for WayTagSpans<'_> {
         &mut self,
         way: &crate::read::wire::WireWay<'_>,
         _info: Option<&crate::read::wire::WireInfo>,
+        _: usize,
     ) {
         self.ways.push(WayTags {
             id: way.id,

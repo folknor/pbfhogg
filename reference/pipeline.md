@@ -1122,6 +1122,11 @@ The two downstream consumers are:
   on `BlobReader` when the header declares `pbfhogg.WayMembers-v1` and
   consumes `Blob::way_members()` / `Way::shared_node_pins()` (their
   Bricks 4/5).
+- `Blob::to_primitiveblock_projecting` with a `WayProjection` is the route
+  for that loop to take its way count and each way's validated ref count
+  (the field-20 length check) in the validating pass instead of a second
+  walk over the built block. Its selective geometry decode runs after
+  acceptance and is not part of that pass.
 - API surface: `node.id()`, `.decimicro_lat()`, `.decimicro_lon()`, `.tags()`, `way.id()`, `.refs()`, `.node_locations()`, `.tags()`, `rel.id()`, `.tags()`, `.members()`
 - `Way::node_locations()` yields `WayNodeLocation` (lat/lon) from enriched PBFs - eliminates the node coordinate store entirely (~44 GB at planet; peak RSS ~65-75 GB → ~15-20 GB)
 - Also uses `protohoggr` directly for MVT/PMTiles protobuf encoding (unrelated to PBF I/O)

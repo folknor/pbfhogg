@@ -11,7 +11,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-pbfhogg = "0.5"
+pbfhogg = "0.6"
 ```
 
 ## Example: Count ways
@@ -254,7 +254,7 @@ pub use read::blob::{
 };
 pub use read::block::{
     BlockElementsIter, BlockType, GroupIter, GroupNodeIter, GroupRelationIter, GroupWayIter,
-    HeaderBBox, HeaderBlock, PrimitiveBlock, PrimitiveGroup,
+    HeaderBBox, HeaderBlock, PrimitiveBlock, PrimitiveGroup, ValidatedWay, WayProjection,
 };
 pub use read::dense::{
     DenseColumns, DenseNode, DenseNodeInfo, DenseNodeInfoIter, DenseNodeIter, DenseRawTagIter,

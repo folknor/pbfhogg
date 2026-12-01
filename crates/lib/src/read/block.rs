@@ -617,6 +617,32 @@ impl PrimitiveBlock {
         BlockBuffer::new(buffer, None, &mut st, &mut gr, None).block()
     }
 
+    /// [`from_vec`](Self::from_vec) with `projection` called on each way as
+    /// construction validates it (see [`WayProjection`] for the order and
+    /// the provisional contract). Accepts and refuses exactly the buffers
+    /// `from_vec` does, with the same errors; returns the projection with
+    /// the block only when the block is accepted.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_vec`](Self::from_vec).
+    pub fn from_vec_projecting<P: WayProjection>(
+        buffer: Vec<u8>,
+        projection: P,
+    ) -> Result<(P, PrimitiveBlock)> {
+        let (mut st, mut gr) = (Vec::new(), Vec::new());
+        let (adapter, validated) =
+            BlockBuffer::new(buffer, None, &mut st, &mut gr, None).project(|fields, _| {
+                WayProjectionAdapter {
+                    inner: projection,
+                    granularity: i64::from(fields.granularity),
+                    lat_offset: fields.lat_offset,
+                    lon_offset: fields.lon_offset,
+                }
+            })?;
+        Ok((adapter.inner, validated.into_block()))
+    }
+
     /// Like [`from_vec`] but reuses caller-provided scratch buffers.
     /// Sequential loops call this to avoid per-block scratch allocation.
     #[hotpath::measure]
@@ -2521,7 +2547,15 @@ pub(crate) trait GroupProjection {
     }
     /// A plain node and its parsed `Info`, if it carries one.
     fn node(&mut self, _node: &WireNode<'_>, _info: Option<&super::wire::WireInfo>) {}
-    fn way(&mut self, _way: &WireWay<'_>, _info: Option<&super::wire::WireInfo>) {}
+    /// A way, its parsed `Info`, and its `refs` count as the validator
+    /// counted it (equal to its coordinate counts when it carries any).
+    fn way(
+        &mut self,
+        _way: &WireWay<'_>,
+        _info: Option<&super::wire::WireInfo>,
+        _ref_count: usize,
+    ) {
+    }
     fn relation(&mut self, _relation: &WireRelation<'_>, _info: Option<&super::wire::WireInfo>) {}
     /// A dense message that passed the scan's checks, holding `ids` nodes, and
     /// its `denseinfo` when that carries any column (each present one at
@@ -2548,6 +2582,122 @@ pub(crate) struct NoProjection;
 
 impl GroupProjection for NoProjection {}
 
+/// A per-way hook that runs inside block construction, for
+/// [`PrimitiveBlock::from_vec_projecting`] and
+/// [`Blob::to_primitiveblock_projecting`](crate::blob::Blob::to_primitiveblock_projecting).
+///
+/// Construction validates each way's arrays and then calls [`way`](Self::way)
+/// with a [`ValidatedWay`] view, so a consumer can count, judge or decode a
+/// way in the pass that validates it rather than walking the built block a
+/// second time. The calls come one per way message, zero-reference ways and
+/// repeated IDs included, in the order
+/// `block.groups().flat_map(|g| g.ways())` yields them.
+///
+/// Calls are provisional. Each one follows that way's own checks, but a
+/// later element, group or the string table can still refuse the block, so
+/// the hook may run on a prefix of a block that construction then refuses.
+/// The projection is handed back only with an accepted block; on a refusal
+/// it is dropped. What it publishes outside itself before that (a borrowed
+/// sink, a channel, its `Drop`) is the caller's to treat as provisional.
+pub trait WayProjection {
+    /// One validated way. The view borrows the block's bytes for this call
+    /// only.
+    fn way(&mut self, way: &ValidatedWay<'_>);
+}
+
+/// A way as block construction has validated it, handed to a
+/// [`WayProjection`].
+///
+/// The accessors read the same bytes, with the same framing, as the
+/// accepted block's [`Way`] for the same message.
+#[derive(Clone, Copy, Debug)]
+pub struct ValidatedWay<'a> {
+    id: i64,
+    ref_count: usize,
+    refs_data: &'a [u8],
+    lat_data: &'a [u8],
+    lon_data: &'a [u8],
+    pins_data: Option<&'a [u8]>,
+    granularity: i64,
+    lat_offset: i64,
+    lon_offset: i64,
+}
+
+impl<'a> ValidatedWay<'a> {
+    /// The way ID.
+    #[inline]
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    /// The number of node references, as validation counted them: what
+    /// `refs().count()` returns, without decoding them. When the way carries
+    /// inline locations, their count is the same.
+    #[inline]
+    pub fn ref_count(&self) -> usize {
+        self.ref_count
+    }
+
+    /// The node references, as [`Way::refs`](crate::elements::Way::refs).
+    pub fn refs(&self) -> super::elements::WayRefIter<'a> {
+        super::elements::WayRefIter::delta_decoded(self.refs_data)
+    }
+
+    /// Whether the way stores inline `LocationsOnWays` coordinates: one per
+    /// reference when true, none when false.
+    #[inline]
+    pub fn has_node_locations(&self) -> bool {
+        !self.lat_data.is_empty()
+    }
+
+    /// The inline node locations, as
+    /// [`Way::node_locations`](crate::elements::Way::node_locations).
+    pub fn node_locations(&self) -> super::elements::WayNodeLocationsIter<'a> {
+        super::elements::WayNodeLocationsIter::framed(
+            self.lat_data,
+            self.lon_data,
+            self.granularity,
+            self.lat_offset,
+            self.lon_offset,
+        )
+    }
+
+    /// The raw field-20 shared-node pin bitmap, as
+    /// [`Way::shared_node_pins`](crate::elements::Way::shared_node_pins).
+    /// Construction does not check it: whether the bytes mean anything, and
+    /// whether their length is `ref_count().div_ceil(8)`, is for a reader of
+    /// a file whose header declares `pbfhogg.SharedNodePins-v1` to judge.
+    #[inline]
+    pub fn shared_node_pins(&self) -> Option<&'a [u8]> {
+        self.pins_data
+    }
+}
+
+/// The internal projection carrying a public [`WayProjection`], with the
+/// block's coordinate framing.
+struct WayProjectionAdapter<P> {
+    inner: P,
+    granularity: i64,
+    lat_offset: i64,
+    lon_offset: i64,
+}
+
+impl<P: WayProjection> GroupProjection for WayProjectionAdapter<P> {
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&super::wire::WireInfo>, ref_count: usize) {
+        self.inner.way(&ValidatedWay {
+            id: way.id,
+            ref_count,
+            refs_data: way.refs_data,
+            lat_data: way.lat_data,
+            lon_data: way.lon_data,
+            pins_data: way.pins_data,
+            granularity: self.granularity,
+            lat_offset: self.lat_offset,
+            lon_offset: self.lon_offset,
+        });
+    }
+}
+
 /// Two projections riding on one validation pass, each handed every piece in
 /// validation order, the first before the second.
 impl<A: GroupProjection, B: GroupProjection> GroupProjection for (A, B) {
@@ -2559,9 +2709,9 @@ impl<A: GroupProjection, B: GroupProjection> GroupProjection for (A, B) {
         self.0.node(node, info);
         self.1.node(node, info);
     }
-    fn way(&mut self, way: &WireWay<'_>, info: Option<&super::wire::WireInfo>) {
-        self.0.way(way, info);
-        self.1.way(way, info);
+    fn way(&mut self, way: &WireWay<'_>, info: Option<&super::wire::WireInfo>, ref_count: usize) {
+        self.0.way(way, info, ref_count);
+        self.1.way(way, info, ref_count);
     }
     fn relation(&mut self, relation: &WireRelation<'_>, info: Option<&super::wire::WireInfo>) {
         self.0.relation(relation, info);
@@ -2594,9 +2744,9 @@ impl<P: GroupProjection> GroupProjection for Option<P> {
             p.node(node, info);
         }
     }
-    fn way(&mut self, way: &WireWay<'_>, info: Option<&super::wire::WireInfo>) {
+    fn way(&mut self, way: &WireWay<'_>, info: Option<&super::wire::WireInfo>, ref_count: usize) {
         if let Some(p) = self {
-            p.way(way, info);
+            p.way(way, info, ref_count);
         }
     }
     fn relation(&mut self, relation: &WireRelation<'_>, info: Option<&super::wire::WireInfo>) {
@@ -2694,7 +2844,7 @@ where
         }
     }
 
-    fn way(&mut self, way: &WireWay<'_>, _info: Option<&super::wire::WireInfo>) {
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&super::wire::WireInfo>, _: usize) {
         if self.kinds.has(crate::ElementKind::Way) {
             (self.sink)(crate::ElementKind::Way, way.id);
         }
@@ -2785,8 +2935,8 @@ fn validate_groups<'a, const FULL: bool, P: GroupProjection>(
                 strings,
                 "way has mismatched keys/vals tag array lengths",
             )?;
-            validate_way_geometry_arrays(&way)?;
-            projection.way(&way, info.as_ref());
+            let ref_count = validate_way_geometry_arrays(&way)?;
+            projection.way(&way, info.as_ref(), ref_count);
         }
         for element in group.relations() {
             group_kinds.add(ElementKind::Relation);
@@ -3320,15 +3470,17 @@ fn validate_dense_info_arrays<'a>(
 /// both must be, and both must run parallel to `refs` - libosmium and this
 /// crate's own writer emit one coordinate per node reference in a single loop,
 /// so a partial coordinate run is not a shape any writer produces.
+///
+/// Returns the `refs` count, which projections receive with the way.
 #[inline]
-fn validate_way_geometry_arrays(way: &WireWay<'_>) -> Result<()> {
+fn validate_way_geometry_arrays(way: &WireWay<'_>) -> Result<usize> {
     let refs = packed_varint_count(way.refs_data)?;
     let lats = packed_varint_count(way.lat_data)?;
     let lons = packed_varint_count(way.lon_data)?;
 
     if lats == 0 && lons == 0 {
         // No LocationsOnWays payload: refs alone, already length-checked.
-        return Ok(());
+        return Ok(refs);
     }
     if lats != lons {
         return Err(new_wire_error(
@@ -3340,7 +3492,7 @@ fn validate_way_geometry_arrays(way: &WireWay<'_>) -> Result<()> {
             "way has a node-location count that disagrees with its node-reference count",
         ));
     }
-    Ok(())
+    Ok(refs)
 }
 
 /// Validate a relation's three parallel member arrays.

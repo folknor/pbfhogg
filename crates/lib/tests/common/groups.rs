@@ -217,6 +217,52 @@ pub fn plain_geocode_block() -> Vec<u8> {
     out
 }
 
+/// One way of a [`located_ways_block`]: ID, absolute refs, inline
+/// `(lat, lon)` raw values (empty for none), and the field-20 pin bytes.
+pub type LocatedWay<'a> = (i64, &'a [i64], &'a [(i64, i64)], Option<&'a [u8]>);
+
+/// A serialized `PrimitiveBlock` holding `groups` of ways, each group led by
+/// a one-node dense message so ways do not open the group, under granularity
+/// 1000 and lat/lon offsets 7 and -3. A way with no refs carries no field 8;
+/// with no locations, neither field 9 nor 10. With `bad_utf8`, the string
+/// table holds an invalid UTF-8 entry, which construction refuses only after
+/// every group.
+pub fn located_ways_block(groups: &[&[LocatedWay<'_>]], bad_utf8: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut table = Vec::new();
+    bytes_field(&mut table, 1, b"");
+    if bad_utf8 {
+        bytes_field(&mut table, 1, &[0xff]);
+    }
+    bytes_field(&mut out, 1, &table);
+    for ways in groups {
+        let mut group = Vec::new();
+        encode_field(&mut group, Field::Dense(&[1]));
+        for &(id, refs, locations, pins) in *ways {
+            let mut way = Vec::new();
+            varint_field(&mut way, 1, id.cast_unsigned());
+            if !refs.is_empty() {
+                packed_sint(&mut way, 8, refs, true);
+            }
+            if !locations.is_empty() {
+                let lats: Vec<i64> = locations.iter().map(|l| l.0).collect();
+                let lons: Vec<i64> = locations.iter().map(|l| l.1).collect();
+                packed_sint(&mut way, 9, &lats, true);
+                packed_sint(&mut way, 10, &lons, true);
+            }
+            if let Some(pins) = pins {
+                bytes_field(&mut way, 20, pins);
+            }
+            bytes_field(&mut group, 3, &way);
+        }
+        bytes_field(&mut out, 2, &group);
+    }
+    varint_field(&mut out, 17, 1000);
+    varint_field(&mut out, 19, 7);
+    varint_field(&mut out, 20, (-3i64).cast_unsigned());
+    out
+}
+
 /// A block holding one node, ID `id`, as a plain `Node` message when `plain`
 /// or a one-node dense group otherwise, at raw latitude `raw_lat` and raw
 /// longitude 0, under the block framing `granularity` (field 17, omitted

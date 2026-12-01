@@ -775,6 +775,151 @@ fn element_kinds_is_exact_where_block_type_is_a_label() {
     }
 }
 
+/// What a test [`pbfhogg::WayProjection`] records of one way.
+#[derive(Debug, PartialEq)]
+struct SeenWay {
+    id: i64,
+    ref_count: usize,
+    refs: Vec<i64>,
+    has_locations: bool,
+    locations: Vec<(i128, i128)>,
+    pins: Option<Vec<u8>>,
+}
+
+impl SeenWay {
+    fn of_projected(way: &pbfhogg::ValidatedWay<'_>) -> Self {
+        SeenWay {
+            id: way.id(),
+            ref_count: way.ref_count(),
+            refs: way.refs().collect(),
+            has_locations: way.has_node_locations(),
+            locations: way
+                .node_locations()
+                .map(|l| (l.nano_lat_exact(), l.nano_lon_exact()))
+                .collect(),
+            pins: way.shared_node_pins().map(<[u8]>::to_vec),
+        }
+    }
+
+    fn of_built(way: &pbfhogg::Way<'_>) -> Self {
+        let refs: Vec<i64> = way.refs().collect();
+        let locations: Vec<(i128, i128)> = way
+            .node_locations()
+            .map(|l| (l.nano_lat_exact(), l.nano_lon_exact()))
+            .collect();
+        SeenWay {
+            id: way.id(),
+            ref_count: refs.len(),
+            has_locations: !locations.is_empty(),
+            refs,
+            locations,
+            pins: way.shared_node_pins().map(<[u8]>::to_vec),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Recorder(Vec<SeenWay>);
+
+impl pbfhogg::WayProjection for Recorder {
+    fn way(&mut self, way: &pbfhogg::ValidatedWay<'_>) {
+        self.0.push(SeenWay::of_projected(way));
+    }
+}
+
+/// A sink outside the projection, to observe calls on a refused block.
+struct Sink<'a>(&'a mut Vec<i64>);
+
+impl pbfhogg::WayProjection for Sink<'_> {
+    fn way(&mut self, way: &pbfhogg::ValidatedWay<'_>) {
+        self.0.push(way.id());
+    }
+}
+
+/// The way projection sees every way the built block's way walk yields, in
+/// that order, with the same refs, framed locations and pin bytes, and a
+/// `ref_count` equal to the decoded count, located or not.
+#[test]
+fn way_projection_matches_the_built_blocks_way_walk() {
+    use crate::common::groups::located_ways_block;
+
+    let payload = located_ways_block(
+        &[
+            &[
+                (
+                    10,
+                    &[5, 3, 900],
+                    &[(1, 2), (-4, 8), (100, -100)],
+                    Some(&[0b101]),
+                ),
+                (11, &[], &[], None),
+                (10, &[7; 9], &[], Some(&[])),
+            ],
+            &[],
+            &[(12, &[1, 2], &[(0, 0), (3, 3)], None)],
+        ],
+        false,
+    );
+    let (recorder, block) =
+        pbfhogg::PrimitiveBlock::from_vec_projecting(payload.clone(), Recorder::default()).unwrap();
+    let walked: Vec<SeenWay> = block
+        .groups()
+        .flat_map(|g| g.ways())
+        .map(|w| SeenWay::of_built(&w))
+        .collect();
+    assert_eq!(recorder.0, walked);
+    assert_eq!(
+        recorder.0.iter().map(|w| w.ref_count).collect::<Vec<_>>(),
+        [3, 0, 9, 2]
+    );
+    assert_eq!(recorder.0[0].locations[0], (7 + 1000, -3 + 2000));
+    assert_eq!(recorder.0[2].pins.as_deref(), Some(&[][..]));
+    assert!(!recorder.0[2].has_locations);
+
+    let plain = pbfhogg::PrimitiveBlock::from_vec(payload).unwrap();
+    assert_eq!(plain.element_kinds(), block.element_kinds());
+}
+
+/// A block refused after some ways were projected returns the error
+/// `from_vec` returns and no projection, though the hook already ran on the
+/// ways before the refusal: a malformed way, and the string table's UTF-8,
+/// judged after every group.
+#[test]
+fn way_projection_runs_on_a_prefix_of_a_refused_block() {
+    use crate::common::groups::located_ways_block;
+
+    let cases: [(&str, Vec<u8>, &[i64]); 2] = [
+        (
+            "location count disagrees with refs",
+            located_ways_block(
+                &[&[
+                    (20, &[1], &[(0, 0)], None),
+                    (21, &[1, 2], &[(0, 0)], None),
+                    (22, &[1], &[], None),
+                ]],
+                false,
+            ),
+            &[20],
+        ),
+        (
+            "invalid string table",
+            located_ways_block(&[&[(30, &[1], &[], None)], &[(31, &[2], &[], None)]], true),
+            &[30, 31],
+        ),
+    ];
+    for (what, payload, seen) in cases {
+        let expected = pbfhogg::PrimitiveBlock::from_vec(payload.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{what}: from_vec accepted"));
+        let mut ids = Vec::new();
+        let err = pbfhogg::PrimitiveBlock::from_vec_projecting(payload, Sink(&mut ids))
+            .err()
+            .unwrap_or_else(|| panic!("{what}: projecting accepted"));
+        assert_eq!(err.to_string(), expected.to_string(), "{what}");
+        assert_eq!(ids, seen, "{what}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // par_map_reduce tests
 // ---------------------------------------------------------------------------

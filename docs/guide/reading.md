@@ -338,6 +338,48 @@ for blob in &mut reader {
 
 `BlobReader::open(path, true)` opens with O_DIRECT, same as `ElementReader::open`.
 
+### Projecting ways during block construction
+
+Block construction validates every way's ref and inline-location arrays,
+counting each. `Blob::to_primitiveblock_projecting` (and
+`PrimitiveBlock::from_vec_projecting` for an already decompressed buffer)
+hands each way to a `WayProjection` right after that check, so a reader
+that needs per-way counts or geometry does not walk the built block again:
+
+```rust
+use pbfhogg::{BlobReader, BlobType, ValidatedWay, WayProjection};
+
+#[derive(Default)]
+struct RefTotal(usize);
+
+impl WayProjection for RefTotal {
+    fn way(&mut self, way: &ValidatedWay<'_>) {
+        self.0 += way.ref_count(); // the validator's count, no decode
+    }
+}
+
+let mut reader = BlobReader::from_path("crates/lib/tests/test.osm.pbf")?;
+for blob in &mut reader {
+    let blob = blob?;
+    if blob.get_type() == BlobType::OsmData {
+        let (total, _block) = blob.to_primitiveblock_projecting(RefTotal::default())?;
+        println!("{} refs", total.0);
+    }
+}
+# Ok::<(), std::io::Error>(())
+```
+
+`ValidatedWay` offers `id()`, `ref_count()`, `refs()`, `has_node_locations()`,
+`node_locations()` and `shared_node_pins()`, reading the same bytes with the
+same framing as the built block's `Way`. The calls come one per way message
+in `block.groups().flat_map(|g| g.ways())` order. They are provisional: a
+later element or the string table can still refuse the block, so the hook
+may have run on a prefix of a refused block. The projection is returned
+only with an accepted block; anything it published elsewhere before a
+refusal is the caller's to discard. The pin bitmap is unchecked, as on
+`Way`: judging its length against `ref_count()` belongs to a reader of a
+file that declares `pbfhogg.SharedNodePins-v1`.
+
 ### WayMembers-v1 / SharedNodePins-v1 (opt-in)
 
 `add-locations-to-ways --inject-prepass` writes two private wire extensions

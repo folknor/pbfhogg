@@ -1,5 +1,19 @@
 # Read Pipeline
 
+## Way hook carries the validator's ref count (bygg, 2026-12-01, `24a1b3c6` against `87606898`)
+
+`24a1b3c6` makes `validate_way_geometry_arrays` return the `refs` count it
+already computed and passes it through every `GroupProjection::way` hook,
+so the public `WayProjection` can hand it out; block construction's
+`NoProjection` ignores it. Matched planet A/B after one suite-head trim,
+`brokkr bench --rounds 4 --commit 87606898 --commit 24a1b3c6
+library-scenario --scenario decode-pipelined --dataset planet --inputs
+indexed`, invocation `a461986c`: medians 183,243 ms against 184,140 ms,
+the variant slower in all four rounds, median paired difference +858 ms
+(+0.5 %). The sidecar shows one phase, about 3 cores and 87.7 GB read on
+both arms; the wall is the pipelined drain, with validation on the decode
+workers. Below the 2-5 % threshold: not chased, the change stands.
+
 ## Raw payload copies into owned blocks priced (bygg, 2026-12-01, against `caed31f5`)
 
 Question: does an owned `PrimitiveBlock` built from an uncompressed

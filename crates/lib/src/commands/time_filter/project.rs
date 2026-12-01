@@ -95,7 +95,7 @@ impl GroupProjection for Records {
         self.plain(ElementKind::Node, node.id, info);
     }
 
-    fn way(&mut self, way: &WireWay<'_>, info: Option<&WireInfo>) {
+    fn way(&mut self, way: &WireWay<'_>, info: Option<&WireInfo>, _: usize) {
         self.plain(ElementKind::Way, way.id, info);
     }
 

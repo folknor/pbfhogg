@@ -45,10 +45,13 @@ usually small.
 
 - **Use matched, interleaved cells for verdicts.**
   `brokkr bench NAME --dataset D` defaults to three iterations and stores
-  the best. For A/B comparisons, alternate `brokkr bench --iterations 1
-  [--commit REF] NAME --dataset D` cells and compare medians and sign
-  consistency across pairs. Planet is often run with one iteration on
-  cost, so a single-shot delta of a few percent
+  the best. For A/B comparisons, run one `brokkr bench --rounds N`
+  invocation (`--commit BASE --commit VARIANT` for a code change, the
+  variant committed locally; `--versus PARAM` for a param) and read
+  medians and per-round signs with `brokkr results --invocation ID`.
+  Cells recorded before `--rounds` alternated `--iterations 1` cells by
+  hand, often with the variant on the live tree. Planet is often run with
+  one iteration on cost, so a single-shot delta of a few percent
   at sub-150-s walls, and a larger fraction at sub-10-s walls, sits inside
   observed bench-to-bench variance (this file flags such rows "within
   noise"). A spec claiming a win states the expected bound up front and the

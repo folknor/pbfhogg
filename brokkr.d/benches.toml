@@ -55,6 +55,7 @@ description = "Embed node coordinates in ways using sparse, external or automati
 version = 2
 date = 2026-11-09
 changelog = [
+  { date = 2026-12-01, note = "Optional --fstrim yes trims scratch before every iteration, outside the wall; trimmed runs pair only with trimmed runs" },
   { date = 2026-12-01, note = "Remove the unsupported io_uring output flag; supported workloads unchanged" },
   { date = 2026-11-29, note = "Optional --nofile pins the inherited hard descriptor cap for external joins" },
   { version = 2, date = 2026-11-09, note = "Normalize -FOO_END without doubling the suffix; refuse -_END consistently" },
@@ -73,6 +74,7 @@ params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO o
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }
 params.index-type = { choices = ["sparse", "external", "auto"], help = "node index type; omitted keeps the built revision's default" }
 params.nofile = { integer = "u64", min = 1, help = "require this inherited hard RLIMIT_NOFILE; external only (launch brokkr via prlimit)" }
+params.fstrim = { choices = ["yes", "no"], default = "no", help = "yes: trim the scratch filesystem before every iteration, outside the wall" }
 params.force-altw = { choices = ["yes", "no"], default = "no", help = "yes: forward --force for input without indexdata; pbfhogg judges combinations" }
 params.inject-prepass = { choices = ["yes", "no"], default = "no", help = "yes: emit WayMembers-v1 and SharedNodePins-v1 extensions" }
 params.keep-untagged-nodes = { choices = ["yes", "no"], default = "no", help = "yes: retain untagged nodes" }
@@ -787,9 +789,10 @@ params.inputs = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", many = tr
 [bench.merge-workload]
 script_file = "../benches/merge/merge-workload.lua"
 description = "Apply an OSC with the synthetic merge workload across codecs and output backends"
-version = 3
-date = 2026-11-24
+version = 4
+date = 2026-12-01
 changelog = [
+  { version = 4, date = 2026-12-01, note = "--uring yes|no becomes --io buffered|uring, one measured child per iteration; compare backends as --rounds competitors with --versus io" },
   { version = 3, date = 2026-11-24, note = "Reads the timing line from stdout. Older instruments report timing on stderr and are incompatible" },
   { version = 2, date = 2026-11-14, note = "Runs the pbfhogg-bench merge instrument instead of the CLI's bench-merge, same output keys and timer boundary; the refusal-only direct-io, io-uring and compression params are gone. Revisions before pbfhogg-bench fail at the build" },
   { version = 1, date = 2026-11-09, note = "Ported typed merge: synthetic workload matrix, I/O refusals, marker stops and profiling" },
@@ -804,7 +807,7 @@ params.variant = { from = "datasets.{dataset}.pbf", default = "indexed", help = 
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END" }
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print each child's captured output" }
 params.compressions = { validated = true, default = "zlib,none", help = "codec matrix: none, zlib[:0-9], zstd[:level]; each value is a separate arm" }
-params.uring = { choices = ["yes", "no"], default = "no", help = "yes: run buffered and uring children on the same io_uring-enabled build" }
+params.io = { choices = ["buffered", "uring"], default = "buffered", help = "output backend; a comma list is one arm per backend, --versus io under --rounds" }
 params.osc-seq = { from = "datasets.{dataset}.osc", many = true, default = "all", help = "one OSC sequence; omitted selects the sole entry, refusing zero or multiple entries" }
 # -- merge-changes
 

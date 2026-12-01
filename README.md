@@ -194,7 +194,7 @@ See [docs/cli/commands.md](docs/cli/commands.md) for detailed command documentat
 
 Read-throughput figures against osmpbf, Planetiler and osmium are in the [performance guide](docs/guide/performance.md).
 
-CLI commands vs osmium 1.19.1 - Denmark (487 MB indexed), bygg, both tools starting with their inputs evicted from the page cache, median of three alternating single runs (brokkr script bench `vs-osmium`, run by `scripts/vs-osmium.sh 3`; the full table and method are in the [performance guide](docs/guide/performance.md)):
+CLI commands vs osmium 1.19.1 - Denmark (487 MB indexed), bygg, both tools starting with their inputs evicted from the page cache, median of three alternating single runs (brokkr script bench `vs-osmium`; the full table, method and rerun invocations are in the [performance guide](docs/guide/performance.md)):
 
 | Command | pbfhogg | osmium | speedup | Commit |
 |---------|---------|--------|---------|--------|

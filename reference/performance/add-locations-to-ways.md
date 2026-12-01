@@ -2001,6 +2001,48 @@ slightly faster on the change. The whole-command walls cannot resolve a
 cost below the position effect; the phase split shows none. Next section
 for the position effect.
 
+### altw external run history with the stored host trace (bygg, 2026-12-01, at `6c86e50c`)
+
+Re-measures the two sections below with brokkr's per-iteration host
+trace (`brokkr results UUID`: start Dirty and Writeback, their peaks,
+the scratch device's writes and mean write wait). Both runs are
+`brokkr bench --iterations 4 embed-locations --dataset planet
+--index-type external` on one build (artifact `8d442313`), iterations
+back to back. Untrimmed: one `brokkr fstrim` before the run, none
+between iterations (`ea41f46b`). Trimmed: `--fstrim yes`, the bench's
+hook trimming scratch before every iteration, outside the wall
+(`cb27b6ef`, run straight after the untrimmed one, no suite-head trim).
+
+| Iteration | Untrimmed wall | Pass A | Stage 2 | Write wait | Trimmed wall | Pass A | Stage 2 | Write wait |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 272.1 s | 18.5 s | 112.2 s | 7.7 ms | 286.4 s | 18.2 s | 126.8 s | 8.0 ms |
+| 2 | 311.7 s | 36.9 s | 128.6 s | 23.0 ms | 272.3 s | 27.6 s | 112.3 s | 10.3 ms |
+| 3 | 329.8 s | 48.0 s | 135.6 s | 25.6 ms | 273.9 s | 28.5 s | 112.0 s | 11.4 ms |
+| 4 | 333.8 s | 50.1 s | 140.4 s | 23.7 ms | 274.3 s | 28.8 s | 111.8 s | 11.4 ms |
+
+Every iteration of both runs started with Dirty at 0-11 MB and Writeback
+at about zero, and wrote 313-317 GB to the scratch device. So a large
+inherited kernel writeback backlog is ruled out as the cause of the
+swing, and the work is the same in every cell; what moves is the
+device's mean write wait, which roughly triples in the untrimmed chain
+and stays at 8-11 ms when each iteration is trimmed. Untrimmed, the wall
+drifts 62 s over four cells and saturates by the third; trimmed, the last
+three iterations sit within 2 s of each other. The first trimmed
+iteration (after a trim that freed 567 GB, the untrimmed run's leftover)
+ran 14 s slower, in stage 2, and its pass A was the fastest; one cell
+does not say why. Host counters still cannot separate trim debt, drive
+cache exhaustion and controller GC, and the hook also syncs and adds
+the trim's 33-71 s of elapsed time, so recovery is attributed to the
+trim step as observed, not to discard as a mechanism.
+
+Measurement consequence: a planet altw external A/B runs with
+`--fstrim yes` on every competitor, which also works inside one
+`brokkr bench --rounds` invocation, where a `brokkr fstrim` between
+cells cannot reach. The stored trace's predecessor line read "no earlier
+cell recorded on this host" for every iteration here, contrary to
+brokkr's documentation, so predecessor balancing is still read from run
+order, not from the trace.
+
 ### altw external pass A swings with run history (bygg, 2026-10-31)
 
 `brokkr add-locations-to-ways --dataset planet --index-type external
@@ -2126,7 +2168,8 @@ mount policy. Reducing scratch bytes does reduce the exposure (the
 packed records above). Sharing the shard files instead of keeping them
 per worker was tried and refused (next section). Measurement consequence:
 trim before every altw external cell of a matched A/B on this host, not
-only before the suite.
+only before the suite; the bench's `--fstrim yes` now does it (the
+2026-12-01 section above).
 
 ### altw external from `098c89cb` to `53360af4`, matched (bygg, 2026-11-09)
 

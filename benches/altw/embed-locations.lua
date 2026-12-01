@@ -10,8 +10,15 @@
 -- Profiling and marker stops combine; stopped output is not a complete PBF.
 -- FOO, -FOO and -FOO_END resolve to FOO_END; FOO_END stays verbatim.
 -- Build overrides, commits and iteration counts belong to the bench runner.
+-- --fstrim yes trims the scratch filesystem before every iteration, outside
+-- the wall (brokkr's fstrim hook). A planet external join writes about
+-- 315 GB of scratch per iteration and the next iteration's wall follows the
+-- drive state that leaves; reference/performance/add-locations-to-ways.md
+-- has the measured chain. Every competitor of a --rounds workload must
+-- answer alike, so the param is explicit, never derived from --index-type.
 --
 --   brokkr bench --dry-run embed-locations --index-type sparse,external,auto
+--   brokkr bench --iterations 1 embed-locations --dataset planet --index-type external --fstrim yes
 --   brokkr bench --alloc embed-locations --index-type external --stop -ALTW_EXT
 --   prlimit --nofile=1024:1024 -- brokkr bench embed-locations --index-type external --nofile 1024
 
@@ -25,6 +32,10 @@ function validate(params)
     if params.nofile and params["index-type"] ~= "external" then
         fail("--nofile requires --index-type external")
     end
+end
+
+function fstrim(params)
+    return params.fstrim == "yes"
 end
 
 function preflight(params)

@@ -54,10 +54,29 @@ timings do not establish that the two tools' outputs are equivalent: a
 successful exit proves the command ran. Whether the outputs agree is
 checked by the verifier, `brokkr run verify
 CHECK`, whose checks run the same commands against osmium
-(reference/verify.md lists what each establishes). To rerun the table, `scripts/vs-osmium.sh PAIRS DATASET OSC` runs every
-row as `PAIRS` alternating single-iteration pairs (the inspect row,
-pbfhogg only), with `OSC` an explicit key in the dataset's OSC table for
-the apply-changes row; all three arguments are required.
+(reference/verify.md lists what each establishes).
+
+To rerun the table, run three invocations, `DATASET` the dataset and
+`OSC` an explicit key in its OSC table:
+
+```sh
+brokkr bench --rounds 4 --versus tool vs-osmium --dataset DATASET --variant indexed \
+  --row sort,tags-filter-highway,tags-filter-restaurant,cat-way,inspect-tags,inspect-tags-way,getid,altw-sparse,altw-external \
+  --tool pbfhogg,osmium
+brokkr bench --rounds 4 --versus tool vs-osmium --dataset DATASET --variant indexed \
+  --row apply-changes --osc OSC --tool pbfhogg,osmium
+brokkr bench --iterations 3 vs-osmium --dataset DATASET --variant indexed --row inspect --tool pbfhogg
+```
+
+The first two interleave the tools as single-iteration cells, the order
+reversed every other round; read each row's medians with `brokkr results
+--invocation ID`, and publish only when every planned cell succeeded.
+`--osc` belongs to the apply-changes row alone, so that row runs on its
+own. The inspect row has no osmium side: take the median of its three
+iteration walls from `brokkr results UUID`, not the stored best. The
+bench also has an `extract` row, outside this table, which needs a
+dataset with a configured `bbox`; add it to the first invocation's rows
+only on such a dataset.
 
 | Command | pbfhogg | osmium | speedup |
 |---------|---------|--------|---------|

@@ -82,11 +82,12 @@ Specifications are saved to the ./notes folder.
    Complete-but-unorderable is a failed spec. Benchmark discipline holds
    at every landing: commit first, then measure, then record numbers
    against the commit hash (never benchmark uncommitted code). For a
-   before/after comparison, land the change, bench HEAD for the after
-   number, and bench the baseline with `brokkr bench --commit <ref> NAME`,
-   which builds and benches a prior commit in its own worktree and stores the
-   row tagged to it - so a baseline is available at any time from your own
-   branch.
+   before/after comparison, commit the change and run both commits as
+   competitors of one invocation, `brokkr bench --rounds N --commit <base>
+   --commit <change> NAME`: each arm builds in its own worktree with the
+   same layout and seeded `Cargo.lock`, the cells interleave, and every
+   row is stored tagged to its commit. Never pair a live-tree arm with a
+   `--commit` arm.
 7. **The target as concrete artifacts.** "The ideal structure" is pinned to
    exact types, signatures, ownership, and data flow - buildable, not merely
    directional.

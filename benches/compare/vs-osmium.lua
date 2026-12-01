@@ -4,13 +4,16 @@
 -- Each row's two command lines are written side by side below, so a reader
 -- can check they ask for the same thing. `--tool` takes pbfhogg, osmium or
 -- both. Every iteration starts with its inputs out of the page cache (see
--- inputs below), so the iterations of one invocation are alike. The published figures come from alternating
--- single-iteration runs, the starting tool reversed from pair to pair
--- (scripts/vs-osmium.sh), medians compared:
+-- inputs below), so the iterations of one invocation are alike. The
+-- published figures interleave the two tools as brokkr --rounds
+-- competitors, medians compared; docs/guide/performance.md gives the
+-- table's invocations. --versus tool needs --tool pbfhogg,osmium spelled
+-- out. --osc belongs to the apply-changes row only, so that row runs on
+-- its own; inspect has no osmium side and runs plain:
 --
---   brokkr bench --iterations 1 vs-osmium --row sort --tool pbfhogg
---   brokkr bench --iterations 1 vs-osmium --row sort --tool osmium
---   brokkr bench --iterations 1 vs-osmium --row apply-changes --osc 4705 --tool osmium
+--   brokkr bench --rounds 4 --versus tool vs-osmium --row sort,getid --tool pbfhogg,osmium
+--   brokkr bench --rounds 4 --versus tool vs-osmium --row apply-changes --osc 4705 --tool pbfhogg,osmium
+--   brokkr bench --iterations 3 vs-osmium --row inspect --tool pbfhogg
 --
 -- Both tools read the same file (the indexed variant by default; osmium
 -- ignores the indexdata, and making that file is not timed). Explicit

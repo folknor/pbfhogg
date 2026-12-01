@@ -444,19 +444,17 @@ Conditional measurement work; run only when the stated question arises:
 ## Performance
 
 - [ ] **altw external pass A's exposure to sustained-write state
-  (2026-11-09).** A short trim before a cell
-  restores pass A (about 23 s against 36-41 s without one) and launch-time
-  Dirty/Writeback is negligible (reference/performance/sort.md, "altw external
-  pass A after a trim or after another cell", `098c89cb`); exposure scales
-  with scratch bytes ("Packed id-shard records"). Left: an idle-only rest
-  cell and no-trim gaps matched to the trim's duration (the harness
-  refused `sleep`, so neither ran), so trim is not isolated from elapsed
-  time; in-pass dirty throttling and device-side state need per-cell
-  device stats (brokkr#74). Shared per-bucket shard files were built and
-  refused (pass A +27 % trimmed, +55 % untrimmed, all in append-lock
-  waits; "Shared per-bucket id shards, refused"). Producer-private request
-  extents decoupled the file count from the buffer budget. The sustained-write
-  question remains open.
+  (2026-11-09).** The stored host trace (reference/performance/add-locations-to-ways.md,
+  "altw external run history with the stored host trace", `6c86e50c`)
+  shows the swing is device-side: start Dirty/Writeback negligible, mean
+  write wait 8 ms to 23-26 ms untrimmed, held at 8-11 ms by the bench's
+  per-iteration `--fstrim yes`, which A/Bs now use. Left: trim is not
+  isolated from elapsed time (an idle-only rest cell, a
+  `binary_with({program = "sleep"})` call, has not run), and host
+  counters cannot separate trim debt, drive cache and GC. Exposure
+  scales with scratch bytes ("Packed id-shard records"); shared
+  per-bucket shard files were refused ("Shared per-bucket id shards,
+  refused").
 - [ ] **Byte-budgeted fused task engine (2026-11-08).** One execution model for decode, transform, encode
   and frame under one byte budget, replacing the unordered classify pool,
   `run_ordered`, the writer's separate rayon framing dispatch and

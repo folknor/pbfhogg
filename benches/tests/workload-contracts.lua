@@ -79,15 +79,27 @@ for _, case in ipairs(cases) do
     end)
 end
 
-test("merge-workload records both backends but measures buffered only", function()
-    local r = invoke("merge-workload", { "--osc-seq", "9", "--compressions", "none", "--uring", "yes" }, {
-        { stdout = "elapsed_ms=17\n", outputs = { ["buffered.osm.pbf"] = "abc" } },
+test("merge-workload runs uring as the sole measured child", function()
+    local r = invoke("merge-workload", { "--osc-seq", "9", "--compressions", "none", "--io", "uring" }, {
         { stdout = "elapsed_ms=23\n", outputs = { ["uring.osm.pbf"] = "abcd" } },
     })
     assert(r.outcome == "completed", r.reason)
-    assert(#r.calls == 2 and r.calls[1].measured and not r.calls[2].measured)
-    assert(has(r.calls[1].argv, "--io-mode", "buffered") and has(r.calls[2].argv, "--io-mode", "uring"))
-    assert(#r.record.cells == 2)
-    assert(r.record.cells[1].io == "buffered" and r.record.cells[1].elapsed_ms == 17 and r.record.cells[1].output_bytes == 3)
-    assert(r.record.cells[2].io == "uring" and r.record.cells[2].elapsed_ms == 23 and r.record.cells[2].output_bytes == 4)
+    assert(#r.calls == 1 and r.calls[1].measured)
+    assert(has(r.calls[1].argv, "--io-mode", "uring") and not has(r.calls[1].argv, "--io-mode", "buffered"))
+    assert(#r.record.cells == 1)
+    assert(r.record.cells[1].io == "uring" and r.record.cells[1].elapsed_ms == 23 and r.record.cells[1].output_bytes == 4)
+end)
+
+test("merge-workload stops a uring child without reading its output", function()
+    local r = invoke("merge-workload", { "--osc-seq", "9", "--compressions", "none", "--io", "uring", "--stop", "=WORK_POINT" },
+        { { stopped_at = "WORK_POINT" } })
+    assert(r.outcome == "completed", r.reason)
+    assert(r.verdict == "stopped" and #r.calls == 1 and r.calls[1].measured)
+    local cell = r.record.cells[1]
+    assert(#r.record.cells == 1 and cell.io == "uring" and cell.stopped_at == "WORK_POINT" and cell.output_bytes == nil)
+end)
+
+test("merge-workload refuses the retired --uring switch", function()
+    local r = invoke("merge-workload", { "--osc-seq", "9", "--compressions", "none", "--uring", "yes" }, {})
+    assert(r.outcome == "refused" and #r.calls == 0, r.outcome)
 end)

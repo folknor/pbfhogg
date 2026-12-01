@@ -890,16 +890,6 @@ message = "emit_read_counters is the once-per-invocation exit hook; only the CLI
 # all) are the unit tests of crates/source-policy, run once per check in the
 # all sweep over one tokenized corpus, not script checks.
 
-# scripts/vs-osmium.sh against a recording brokkr stub; brokkr's bench
-# contract tests are Lua, so the shell driver's test lives here. Background:
-# its stub only prints, so it writes nothing clippy or the build reads.
-[[script_check]]
-name = "vs-osmium-driver-fixtures"
-command = "python3 -B scripts/test_vs_osmium_driver.py"
-expect = "vs-osmium driver fixtures ok"
-match = "last-line"
-stage = "background"
-
 # Counter tests assert fixed totals or synchronize on observed slow paths.
 # The identifier tripwire also catches importing sleep under an alias; it
 # intentionally covers the complete two modules, which have no sleep use.

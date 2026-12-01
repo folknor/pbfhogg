@@ -2,7 +2,7 @@
 
 Triage of the 52 entries at `d5dd14b0`. Rankings weigh wall time or memory saved against effort and confidence. File paths are repo-relative. Measurements are distinguished from estimates. Use the implementation specification contract when taking up an item. [Backlog](../performance.md), [measurement records](../../reference/performance/README.md), [bench registry](../../brokkr.d/benches.toml), [bygg inputs](../../brokkr.d/hosts/bygg.toml), [specification contract](../../reference/technical-implementation-spec.md).
 
-Run one cell at a time. Start with the smallest listed workload that reaches the path. Use matched, interleaved `--iterations 1` cells for a keep decision, with equal predecessor work on scratch-heavy suites. Read span pairs, stalls and peaks as appropriate. Treat changes of 2-3% as noise. Use `brokkr check` and the command-specific gates below for DO items. Record the host, revision, run IDs, phase evidence and verdict in the owning performance record. Before retrying a rejected design, identify the changed premise and get the maintainer's go-ahead.
+Run one cell at a time. Start with the smallest listed workload that reaches the path. Use one `brokkr bench --rounds N --commit BASE --commit VARIANT` invocation for a keep decision, with equal predecessor work on scratch-heavy suites. Read span pairs, stalls and peaks as appropriate. Treat changes of 2-3% as noise. Use `brokkr check` and the command-specific gates below for DO items. Record the host, revision, run IDs, phase evidence and verdict in the owning performance record. Before retrying a rejected design, identify the changed premise and get the maintainer's go-ahead.
 
 ## DO, in dispatch order
 

@@ -91,7 +91,7 @@ pub(super) fn decode(
     worker: &mut WorkerScratch,
     config: &Config<'_, '_>,
 ) -> Result<Decoded> {
-    let counts = kind_counts(&block)?;
+    let counts = block.kind_counts()?;
     let mut shrink = std::array::from_fn(|_| Vec::new());
     let mut grow = false;
     for (kind, count) in super::KINDS.into_iter().zip(counts) {
@@ -116,30 +116,6 @@ pub(super) fn decode(
         counts,
         shrink,
     })
-}
-
-/// A single-kind count is already available from validation. Mixed blocks
-/// occur only on the unindexed schedule and need a count for each kind.
-fn kind_counts(block: &PrimitiveBlock) -> Result<[usize; 3]> {
-    let kinds = block.element_kinds();
-    let mut counts = [0; 3];
-    if let Some(kind) = kinds.single() {
-        counts[usize::from(kind.ordinal())] = usize::try_from(block.element_count())
-            .map_err(|_| Error::internal("repack element count exceeds usize"))?;
-    } else if !kinds.is_empty() {
-        for element in block.elements_skip_metadata() {
-            counts[usize::from(element_kind(&element).ordinal())] += 1;
-        }
-    }
-    Ok(counts)
-}
-
-fn element_kind(element: &Element<'_>) -> ElementKind {
-    match element {
-        Element::DenseNode(_) | Element::Node(_) => ElementKind::Node,
-        Element::Way(_) => ElementKind::Way,
-        Element::Relation(_) => ElementKind::Relation,
-    }
 }
 
 pub(super) struct WorkerScratch {
@@ -188,11 +164,13 @@ impl WorkerScratch {
         let bb = &mut self.builder;
         let mut members_buf: Vec<MemberData<'_>> = Vec::new();
         let len = range.len();
-        let elements = block
-            .elements()
-            .filter(|element| element_kind(element) == kind);
+        // The kind cursor passes the slice's prefix without building it
+        // (dense rows column by column, plain records by framing) and never
+        // builds other kinds, so a source split across two partitions, or a
+        // mixed-kind source walked once per kind, pays only framing for
+        // what it does not encode.
         let mut seen = 0;
-        for element in elements.skip(range.start).take(len) {
+        for element in block.kind_elements(kind).skip(range.start).take(len) {
             match element {
                 Element::DenseNode(dn) => {
                     ensure_node_capacity_local(bb, frames)?;

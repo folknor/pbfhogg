@@ -858,6 +858,46 @@ impl PrimitiveBlock {
         GroupIter::new(&self.data.wire)
     }
 
+    /// One kind's elements, with metadata, in [`elements`](Self::elements)
+    /// order, for a caller that reaches a position within the kind: the rows
+    /// before it are passed without being built, and other kinds are never
+    /// built at all.
+    pub(crate) fn kind_elements(&self, kind: crate::ElementKind) -> KindElements<'_> {
+        KindElements {
+            groups: self.groups(),
+            kind,
+            current: None,
+        }
+    }
+
+    /// Element counts by kind (node, way, relation), from the block's
+    /// validated element count when it holds one kind and from framing
+    /// otherwise; no element is built.
+    pub(crate) fn kind_counts(&self) -> Result<[usize; 3]> {
+        let mut counts = [0; 3];
+        let kinds = self.element_kinds();
+        if let Some(kind) = kinds.single() {
+            counts[usize::from(kind.ordinal())] = usize::try_from(self.element_count())
+                .map_err(|_| crate::error::Error::internal("block element count exceeds usize"))?;
+        } else if !kinds.is_empty() {
+            for group in self.groups() {
+                for kind in [
+                    crate::ElementKind::Node,
+                    crate::ElementKind::Way,
+                    crate::ElementKind::Relation,
+                ] {
+                    counts[usize::from(kind.ordinal())] +=
+                        group.kind_count(kind).map_err(|_| {
+                            crate::error::Error::internal(
+                                "validated dense ID column failed to count",
+                            )
+                        })?;
+                }
+            }
+        }
+        Ok(counts)
+    }
+
     /// Calls the given closure on each element, in the same order as
     /// [`elements`](Self::elements): groups in turn, and within a group its
     /// dense nodes, plain nodes, ways, then relations, whatever the group's
@@ -3447,10 +3487,48 @@ impl<'a> PrimitiveGroup<'a> {
     /// This group's elements in [`BlockElementsIter`] order, with metadata,
     /// for a caller that reaches rows by position.
     pub(crate) fn elements(&self) -> GroupElements<'a> {
+        self.window(GroupStage::Dense, GroupStage::Relation)
+    }
+
+    /// This group's elements of one kind, in [`BlockElementsIter`] order:
+    /// dense then plain nodes, or ways, or relations. The other kinds'
+    /// fields are passed by framing and never built; a way or relation
+    /// cursor never parses the dense message.
+    pub(crate) fn kind_elements(&self, kind: crate::ElementKind) -> GroupElements<'a> {
+        match kind {
+            crate::ElementKind::Node => self.window(GroupStage::Dense, GroupStage::Node),
+            crate::ElementKind::Way => self.window(GroupStage::Way, GroupStage::Way),
+            crate::ElementKind::Relation => self.window(GroupStage::Relation, GroupStage::Relation),
+        }
+    }
+
+    /// How many elements of `kind` this group holds, from framing alone:
+    /// the dense ID column's varint count plus the plain records.
+    pub(crate) fn kind_count(&self, kind: crate::ElementKind) -> Result<usize> {
+        Ok(match kind {
+            crate::ElementKind::Node => {
+                let dense = match validated_dense(&self.group) {
+                    Some(dense) => packed_varint_count(dense.id_data)?,
+                    None => 0,
+                };
+                dense + self.group.nodes().count()
+            }
+            crate::ElementKind::Way => self.group.ways().count(),
+            crate::ElementKind::Relation => self.group.relations().count(),
+        })
+    }
+
+    fn window(&self, first: GroupStage, last: GroupStage) -> GroupElements<'a> {
+        let dense = if matches!(first, GroupStage::Dense) {
+            self.dense_nodes()
+        } else {
+            DenseNodeIter::empty(self.block)
+        };
         GroupElements {
             block: self.block,
-            stage: GroupStage::Dense,
-            dense: self.dense_nodes(),
+            stage: first,
+            last,
+            dense,
             nodes: self.group.nodes(),
             ways: self.group.ways(),
             relations: self.group.relations(),
@@ -3458,7 +3536,7 @@ impl<'a> PrimitiveGroup<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum GroupStage {
     Dense,
     Node,
@@ -3475,84 +3553,145 @@ enum GroupStage {
 pub(crate) struct GroupElements<'a> {
     block: &'a WireBlock<'static>,
     stage: GroupStage,
+    /// The window's final stage; past it the cursor is done.
+    last: GroupStage,
     dense: DenseNodeIter<'a>,
     nodes: WireMessageIter<'a>,
     ways: WireMessageIter<'a>,
     relations: WireMessageIter<'a>,
 }
 
+impl GroupElements<'_> {
+    fn advance_stage(&mut self) {
+        self.stage = if self.stage == self.last {
+            GroupStage::Done
+        } else {
+            match self.stage {
+                GroupStage::Dense => GroupStage::Node,
+                GroupStage::Node => GroupStage::Way,
+                GroupStage::Way => GroupStage::Relation,
+                GroupStage::Relation | GroupStage::Done => GroupStage::Done,
+            }
+        };
+    }
+
+    /// Passes over up to `n` rows without building them and returns how
+    /// many it passed; fewer than `n` means the window is exhausted.
+    pub(crate) fn skip_rows(&mut self, n: usize) -> usize {
+        let mut done = 0;
+        while done < n {
+            let want = n - done;
+            let skipped = match self.stage {
+                GroupStage::Dense => self.dense.advance_rows(want),
+                GroupStage::Node => self.nodes.by_ref().take(want).count(),
+                GroupStage::Way => self.ways.by_ref().take(want).count(),
+                GroupStage::Relation => self.relations.by_ref().take(want).count(),
+                GroupStage::Done => return done,
+            };
+            done += skipped;
+            if skipped < want {
+                self.advance_stage();
+            }
+        }
+        done
+    }
+}
+
 impl<'a> Iterator for GroupElements<'a> {
     type Item = Element<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.nth(0)
-    }
 
     /// # Panics
     ///
     /// Only on a broken internal invariant; see [`PrimitiveGroup::dense_nodes`].
-    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
-        // Each stage passes over up to `n` rows; a stage that holds more
-        // yields its next row, one that runs out hands the rest on.
+    fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let (skipped, element) = match self.stage {
-                GroupStage::Dense => {
-                    let skipped = self.dense.advance_rows(n);
-                    let next = (skipped == n).then(|| self.dense.next()).flatten();
-                    (skipped, next.map(Element::DenseNode))
-                }
-                GroupStage::Node => {
-                    let skipped = self.nodes.by_ref().take(n).count();
-                    let next = (skipped == n).then(|| self.nodes.next()).flatten();
-                    let block = self.block;
-                    (
-                        skipped,
-                        next.map(|data| {
-                            Element::Node(Node::new(
-                                block,
-                                validated(WireNode::parse(data), "Node"),
-                            ))
-                        }),
-                    )
-                }
-                GroupStage::Way => {
-                    let skipped = self.ways.by_ref().take(n).count();
-                    let next = (skipped == n).then(|| self.ways.next()).flatten();
-                    let block = self.block;
-                    (
-                        skipped,
-                        next.map(|data| {
-                            Element::Way(Way::new(block, validated(WireWay::parse(data), "Way")))
-                        }),
-                    )
-                }
-                GroupStage::Relation => {
-                    let skipped = self.relations.by_ref().take(n).count();
-                    let next = (skipped == n).then(|| self.relations.next()).flatten();
-                    let block = self.block;
-                    (
-                        skipped,
-                        next.map(|data| {
-                            Element::Relation(Relation::new(
-                                block,
-                                validated(WireRelation::parse(data), "Relation"),
-                            ))
-                        }),
-                    )
-                }
+            let block = self.block;
+            let element = match self.stage {
+                GroupStage::Dense => self.dense.next().map(Element::DenseNode),
+                GroupStage::Node => self.nodes.next().map(|data| {
+                    Element::Node(Node::new(block, validated(WireNode::parse(data), "Node")))
+                }),
+                GroupStage::Way => self.ways.next().map(|data| {
+                    Element::Way(Way::new(block, validated(WireWay::parse(data), "Way")))
+                }),
+                GroupStage::Relation => self.relations.next().map(|data| {
+                    Element::Relation(Relation::new(
+                        block,
+                        validated(WireRelation::parse(data), "Relation"),
+                    ))
+                }),
                 GroupStage::Done => return None,
             };
             if element.is_some() {
                 return element;
             }
-            n -= skipped.min(n);
-            self.stage = match self.stage {
-                GroupStage::Dense => GroupStage::Node,
-                GroupStage::Node => GroupStage::Way,
-                GroupStage::Way => GroupStage::Relation,
-                GroupStage::Relation | GroupStage::Done => GroupStage::Done,
-            };
+            self.advance_stage();
         }
+    }
+
+    /// Passes over the rows before its target without building them: dense
+    /// rows column by column and plain records by framing.
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if self.skip_rows(n) < n {
+            return None;
+        }
+        self.next()
+    }
+}
+
+/// One kind's elements across a block's groups, in [`BlockElementsIter`]
+/// order. [`nth`](Iterator::nth) passes over rows the way
+/// [`GroupElements`] does, and other kinds are never built.
+pub(crate) struct KindElements<'a> {
+    groups: GroupIter<'a>,
+    kind: crate::ElementKind,
+    current: Option<GroupElements<'a>>,
+}
+
+impl<'a> KindElements<'a> {
+    fn group(&mut self) -> Option<&mut GroupElements<'a>> {
+        if self.current.is_none() {
+            let kind = self.kind;
+            self.current = Some(self.groups.next()?.kind_elements(kind));
+        }
+        self.current.as_mut()
+    }
+
+    /// Passes over up to `n` rows and returns how many it passed.
+    pub(crate) fn skip_rows(&mut self, n: usize) -> usize {
+        let mut done = 0;
+        while done < n {
+            let Some(group) = self.group() else {
+                return done;
+            };
+            let want = n - done;
+            let skipped = group.skip_rows(want);
+            done += skipped;
+            if skipped < want {
+                self.current = None;
+            }
+        }
+        done
+    }
+}
+
+impl<'a> Iterator for KindElements<'a> {
+    type Item = Element<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(element) = self.group()?.next() {
+                return Some(element);
+            }
+            self.current = None;
+        }
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if self.skip_rows(n) < n {
+            return None;
+        }
+        self.next()
     }
 }
 
@@ -5710,6 +5849,42 @@ mod positional_row_tests {
                 let mut dense = group.dense_nodes();
                 assert!(dense.nth(usize::MAX).is_none(), "{name}");
                 assert!(dense.next().is_none(), "{name}");
+            }
+        }
+    }
+
+    /// A kind cursor resumed at every position of its kind yields what
+    /// filtering the whole-block walk by kind yields from there, metadata
+    /// included, across groups, and the framing counts match the walk.
+    #[test]
+    fn kind_cursor_resumes_where_the_filtered_walk_does() {
+        use crate::ElementKind;
+        fn kind_of(element: &Element<'_>) -> ElementKind {
+            match element {
+                Element::DenseNode(_) | Element::Node(_) => ElementKind::Node,
+                Element::Way(_) => ElementKind::Way,
+                Element::Relation(_) => ElementKind::Relation,
+            }
+        }
+        for (name, bytes) in projection_fixtures() {
+            let block = PrimitiveBlock::from_vec(bytes).unwrap();
+            let counts = block.kind_counts().unwrap();
+            for kind in [ElementKind::Node, ElementKind::Way, ElementKind::Relation] {
+                let walk: Vec<String> = block
+                    .elements()
+                    .filter(|e| kind_of(e) == kind)
+                    .map(|e| format!("{e:?}"))
+                    .collect();
+                assert_eq!(counts[usize::from(kind.ordinal())], walk.len(), "{name}");
+                for start in 0..=walk.len() + 1 {
+                    let resumed: Vec<String> = block
+                        .kind_elements(kind)
+                        .skip(start)
+                        .map(|e| format!("{e:?}"))
+                        .collect();
+                    let expected: Vec<String> = walk.iter().skip(start).cloned().collect();
+                    assert_eq!(resumed, expected, "{name}: {kind:?} from {start}");
+                }
             }
         }
     }

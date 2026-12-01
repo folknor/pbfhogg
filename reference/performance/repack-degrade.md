@@ -1,5 +1,39 @@
 # Repack Degrade
 
+## Slice cursor that passes the prefix without building it (bygg, 2026-12-01, against `3ba9b049`)
+
+Grow slices used to reach their start with `elements().filter(kind).skip(start)`,
+building every skipped row in full and, on a mixed-kind source, every row of
+the other kinds. They now go through a per-kind cursor that passes the
+prefix column by column (dense) or by framing (plain records) and never
+builds other kinds; mixed-block kind counts come from framing too. Output
+bytes are unchanged.
+
+Denmark `--snapshot 1k`, default zlib, warm, `--iterations 1` cells
+alternated, baseline built with `--commit HEAD`:
+
+| Cap | Pair | HEAD | Cursor | Delta |
+|---|---|---:|---:|---:|
+| 1500 | 1 | 1,089.9 (`9298b780`) | 1,064.1 (`e88e79db`) | -2.4% |
+| 1500 | 2 | 1,091.4 (`02a2b201`) | 1,070.6 (`65d6dc3a`) | -1.9% |
+| 1500 | 3 | 1,087.6 (`00b56935`) | 1,086.3 (`6315cefd`) | -0.1% |
+
+Cap-1500 cells ran in the order of the table, each cursor cell between two
+HEAD cells, ending with HEAD `b91ff2fc` (1,118.1 ms). Paired with the HEAD
+cell after it instead, each cursor cell is -2.5%, -1.6% and -2.8%.
+| 8000 (default) | 1 | 1,013.5 (`94e10ea0`) | 1,005.1 (`fb7c6908`) | -0.8% |
+| 8000 (default) | 2 | 1,011.6 (`cea069ca`) | 985.4 (`530dccef`) | -2.6% |
+
+The first cap-1500 pair after each build (`86e58215` 1,149.8, `a97e502b`
+1,146.3 ms) is excluded as cold. Cap 1500 on 1,000-element sources splits
+every other source, so about a quarter of the elements were once built
+twice; the gain is about 2% because compression dominates. A cap that
+splits no source still runs no slower. Forced unindexed Germany, the workload
+first proposed for pricing, pays nothing either way: its osmium-written
+input is single-kind 8,000-element blocks, so at the default cap every blob
+takes the shrink path from position zero. Real mixed-kind input was not
+found among the configured datasets; the fixture byte tests cover it.
+
 ## Source-keyed string translation in grow (bygg, 2026-11-30, against `015c9201`)
 
 Question: does translating source strings to output slots through a

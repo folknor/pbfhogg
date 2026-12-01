@@ -791,21 +791,3 @@ gate: at most about 1.6 s, and it would weaken an exact check.
 Revisit sharing when repeated scans are material on a large change listing.
 Keep per-expression decisions, action order and delete bodies.
 [Daily replay bound](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
-
-## PERF-090 - Repack slices re-walk their source from the start
-
-Reported by: the PERF-007 SID-translation pricing (2026-11-30).
-
-`WorkerScratch::add_slice` (`repack/encode.rs`) reaches a slice through
-`block.elements().filter(kind).skip(range.start)`. Every call walks the
-source from its first element, decoding positions and metadata of what it
-skips. A source can contribute up to two slices per kind (`Planner::grow`):
-the second replays the first's prefix. On forced mixed-kind input, each
-kind's walk also passes every element of the other kinds, and
-`kind_counts` has already made its own pass. Full single-kind
-1,000-element blocks on an 8,000 cap split nowhere, so the measured Denmark
-`1k` grow pays none of this. Unindexed mixed-kind input and caps that do not
-divide the source counts pay it. Unmeasured: price it on forced unindexed
-Germany before changing anything. Candidate fixes are a kind-aware cursor
-that resumes at the split, or one walk per source that feeds every kind's
-slices.

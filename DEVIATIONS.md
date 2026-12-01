@@ -756,7 +756,7 @@ whatever its sign or size. Recovering the old id needs the input's ids of
 that kind. Relation members of an unknown type (anything but node, way or
 relation once the type is read as int32) keep their id unchanged.
 
-**Cross-validation:** `brokkr run --with pbfhogg pbfhogg-verify -- renumber`
+**Cross-validation:** `brokkr run verify renumber`
 proves every difference from osmium's output, record by record, to be an
 orphan name and nothing else: both sides put every object at its renumbered
 ID, every orphan ref lies outside its kind's live range on both sides, and

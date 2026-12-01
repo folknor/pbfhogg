@@ -217,7 +217,7 @@ The same-corpus control exists: `snapshot.8k` on the planet dataset
 It contains 98.4 GB and **1,453,433 blobs** (nodes
 1,305,968 / ways 145,699 / relations 1,766), 28.6x the primary's
 50,816. To create such a snapshot today, run `brokkr run pbfhogg -- repack INPUT -o OUTPUT --elements-per-blob 8000`,
-then `brokkr run --with pbfhogg pbfhogg-datasets -- promote planet OUTPUT --producer repack --as-snapshot 8k`
+then `brokkr run datasets promote planet OUTPUT --producer repack --as-snapshot 8k`
 (see [promotion](dataset-promotion.md)). Denmark-scale controls in the other direction:
 `snapshot.1k` / `snapshot.64k` / `snapshot.320k`.
 
@@ -441,7 +441,7 @@ stand. Open as a repack work item.
 ### Correctness across the encoding axis
 
 Historical legacy-verifier run (denmark, 2026-07-10; current invocation:
-`brokkr run --with pbfhogg pbfhogg-verify -- all --snapshot KEY`, KEY one of
+`brokkr run verify all --snapshot KEY`, KEY one of
 1k, 64k, 320k): every
 element-shaped command (sort, cat, extract, tags-filter, getid, altw
 all three backends, check-refs, renumber) passes identically on all

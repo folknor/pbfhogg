@@ -509,7 +509,7 @@ fn ways_reference(
 /// No `--direct-io`: pbfhogg refuses it under `check --refs` without `--ids`
 /// or `--index` (exit 64, since pbfhogg 930ddfc9), since the ref check reads
 /// through buffered parallel unaligned preads. Only revisions from fb8dd3c0
-/// until 053def6a read it, through a sequential reader; brokkr run --with pbfhogg pbfhogg-verify -- runs the current
+/// until 053def6a read it, through a sequential reader; brokkr run verify runs the current
 /// operation set whatever revision `--commit` builds, so O_DIRECT coverage of
 /// those revisions' ref check is given up rather than reached by probing the
 /// binary or retrying a refusal.

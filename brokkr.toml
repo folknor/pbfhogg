@@ -32,3 +32,27 @@ targets = ["lib", "bins"]
 [bin]
 default = "pbfhogg"
 install = ["pbfhogg-cli"]
+
+# Named programs: `brokkr run NAME ARGS`. Each tool reads the raw peer
+# snapshot, BROKKR_WITH_ARTIFACT, and launches it in an environment of its
+# own. A subcommand table matches only when the subcommand is the first
+# argument, so write `brokkr run datasets download ...`, options after it.
+[program.verify]
+bin = "pbfhogg-verify"
+with = ["pbfhogg"]
+
+# Returns before resolving any CLI.
+[program.verify.command.clean-references]
+with = []
+
+# `promote` never runs the CLI; `download` needs it for indexed output and
+# header lookups.
+[program.datasets]
+bin = "pbfhogg-datasets"
+
+[program.datasets.command.download]
+with = ["pbfhogg"]
+
+[program.library]
+bin = "pbfhogg-library"
+with = ["pbfhogg-harness"]

@@ -218,20 +218,20 @@ On Japan (2.4 GB indexed), `extract` of the dataset's Tokyo bbox with complete w
 Library scenarios call the API through the `pbfhogg-harness` worker. List and verify them with the independent driver:
 
 ```sh
-brokkr run --with pbfhogg-harness pbfhogg-library -- list
-brokkr run --with pbfhogg-harness pbfhogg-library -- verify repeat-cat --dataset denmark
-brokkr run --with pbfhogg-harness pbfhogg-library -- verify --all --dataset denmark
+brokkr run library list
+brokkr run library verify repeat-cat --dataset denmark
+brokkr run library verify --all --dataset denmark
 brokkr bench --iterations 1 library-scenario --scenario repeat-cat --dataset denmark
 ```
 
 The bench measures whole-worker wall time. Verification and certification belong to the driver. See [the library protocol](reference/library-protocol.md) and [historical per-call measurements](reference/performance/library-capabilities.md).
 
 Development datasets are acquired with
-`brokkr run --with pbfhogg pbfhogg-datasets -- download REGION`.
+`brokkr run datasets download REGION`.
 See [dataset contracts](reference/datasets.md) and
 [completed-output promotion](reference/dataset-promotion.md).
 
-All CLI commands are cross-validated against osmium on Denmark (`brokkr run --with pbfhogg pbfhogg-verify --`); `apply-changes --locations-on-ways` runs on a base that keeps its untagged nodes, with pbfhogg's output held to `check --locations`. See [reference/osmium-parity.md](reference/osmium-parity.md) for the full comparison matrix, [DEVIATIONS.md](DEVIATIONS.md) for intentional behavioral differences, and [CORRECTNESS.md](CORRECTNESS.md) for parser/encoder edge cases. Detailed per-command benchmarks and phase breakdowns are in [reference/performance/README.md](reference/performance/README.md).
+All CLI commands are cross-validated against osmium on Denmark (`brokkr run verify`); `apply-changes --locations-on-ways` runs on a base that keeps its untagged nodes, with pbfhogg's output held to `check --locations`. See [reference/osmium-parity.md](reference/osmium-parity.md) for the full comparison matrix, [DEVIATIONS.md](DEVIATIONS.md) for intentional behavioral differences, and [CORRECTNESS.md](CORRECTNESS.md) for parser/encoder edge cases. Detailed per-command benchmarks and phase breakdowns are in [reference/performance/README.md](reference/performance/README.md).
 
 Run a workload with `brokkr bench --iterations 1 copy-pbf --dataset denmark`; bare `brokkr bench` lists every registered bench, and `brokkr bench NAME --help` gives its params. Runner options such as `--hotpath`, `--alloc`, `--commit REF` and `--dry-run` go before NAME.
 

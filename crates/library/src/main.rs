@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
     about = "List and verify library harness scenarios"
 )]
 struct Args {
-    /// Harness executable (otherwise BROKKR_WITH_EXE). Never builds a harness.
+    /// Harness executable (otherwise BROKKR_WITH_ARTIFACT). Never builds a harness.
     #[arg(long, global = true)]
     harness: Option<PathBuf>,
     #[arg(long, global = true, default_value = "brokkr.toml")]
@@ -68,7 +68,10 @@ fn boundary(args: &Args) -> Result<Boundary, String> {
     let override_path = std::env::var_os("BROKKR_USER_CONFIG");
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME");
-    let harness_env = std::env::var_os("BROKKR_WITH_EXE");
+    // The raw harness snapshot, not brokkr's launcher: every worker gets an
+    // explicitly built environment the launcher's recorded one would
+    // partly override.
+    let harness_env = std::env::var_os("BROKKR_WITH_ARTIFACT");
     let user = user_config_path(override_path.as_deref(), xdg.as_deref(), home.as_deref());
     let config = Config::load(&args.config, user.as_deref()).map_err(|e| e.to_string())?;
     let host = match &args.host {
@@ -79,7 +82,7 @@ fn boundary(args: &Args) -> Result<Boundary, String> {
         .harness
         .clone()
         .or_else(|| harness_env.map(PathBuf::from))
-        .ok_or("supply --harness PATH or BROKKR_WITH_EXE (brokkr run --with pbfhogg-harness)")?;
+        .ok_or("supply --harness PATH or BROKKR_WITH_ARTIFACT (brokkr run library)")?;
     let harness = executable(&harness)?;
     Ok(Boundary {
         config,

@@ -6,7 +6,7 @@ promote its output, both through `brokkr run`:
 
 ```sh
 brokkr run pbfhogg -- cat INPUT.osm.pbf -o OUTPUT.osm.pbf
-brokkr run --with pbfhogg pbfhogg-datasets -- promote denmark OUTPUT.osm.pbf --producer cat --as-snapshot copied
+brokkr run datasets promote denmark OUTPUT.osm.pbf --producer cat --as-snapshot copied
 ```
 
 See [dataset acquisition and registry contracts](datasets.md).
@@ -31,7 +31,7 @@ An existing snapshot refuses unless `--replace-snapshot` is given:
 
 ```sh
 brokkr run pbfhogg -- degrade INPUT.osm.pbf --strip-indexdata -o stripped.osm.pbf
-brokkr run --with pbfhogg pbfhogg-datasets -- promote denmark stripped.osm.pbf --producer degrade --strip-indexdata --as-snapshot copied --replace-snapshot
+brokkr run datasets promote denmark stripped.osm.pbf --producer degrade --strip-indexdata --as-snapshot copied --replace-snapshot
 ```
 
 Replacement removes the entire old snapshot tree, including OSCs and

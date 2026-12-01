@@ -239,3 +239,27 @@ dedupe, diff, sort-cold and vs-osmium benches, but not by `ref-integrity`,
 the cache state is not part of the stored run and a cell run without the
 step reads as cold-labelled warm. Give these benches the cold option and
 record it as a bound param.
+
+## TOOL-072 - devkit and brokkr disagree on a host named `program`
+
+Reported by: the spar on bz 82 and 89 (2026-12-01).
+
+brokkr reads a top-level `program` table as a legacy host only when it parses
+as a host table, and otherwise as the `[program.NAME]` named-program
+namespace that `brokkr.toml` now uses. devkit's `reserved_host` list in
+`crates/devkit/src/datasets.rs` does not name `program`, so `--host program`
+in verify, datasets or library selects the named-program table as a host,
+and a config holding both `[host.program]` and `[program.*]` refuses as a
+duplicate spelling (`selected_host`, and the registry's `dataset_owner`).
+No host is named `program` today. Fix: follow brokkr's shape rule, or
+reserve `program` and say a legacy `[program]` host must move to
+`[host.program]`.
+
+## TOOL-073 - reference/verify.md says the verifier does not probe flags
+
+Reported by: the spar on bz 82 and 89 (2026-12-01).
+
+"The executable under test" says the verifier "does not probe flags", but
+the boundary now probes the handed CLI with `cat --direct-io` to report a
+build missing `linux-direct-io` before any check runs, as the usage section
+of the same document says. Reword the probe rule to name that one probe.

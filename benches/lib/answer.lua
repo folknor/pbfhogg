@@ -9,7 +9,7 @@
 -- A bench records the measurement and nothing else: which answer the
 -- child gave is not judged, returned or recorded here (brokkr stores every
 -- child's ending with the run). Whether an answer is right is the
--- verifier's question, `brokkr run --with pbfhogg pbfhogg-verify --`.
+-- verifier's question, `brokkr run verify`.
 
 local M = {}
 

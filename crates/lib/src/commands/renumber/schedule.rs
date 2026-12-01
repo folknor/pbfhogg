@@ -70,7 +70,7 @@ pub(super) struct NodeTask {
 /// `BlobIndex.count`, which is required to precompute each blob's
 /// `base_new_id` without a full decode pass. If a matching blob is missing
 /// indexdata, we error out. Use an indexed dataset from
-/// `brokkr run --with pbfhogg pbfhogg-datasets -- download REGION`;
+/// `brokkr run datasets download REGION`;
 /// `brokkr bench copy-pbf` measures indexing into iteration scratch and does
 /// not retain a reusable indexed file.
 ///

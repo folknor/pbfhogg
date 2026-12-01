@@ -28,7 +28,7 @@
 -- computes a census (timestamps, bbox, metadata coverage) pbfhogg does not.
 -- A run certifies execution only: the bench times, it does not compare
 -- the two tools' outputs. That the rows ask both tools for the same result
--- is held by `brokkr run --with pbfhogg pbfhogg-verify --`, whose checks
+-- is held by `brokkr run verify`, whose checks
 -- run the same commands against osmium (add-locations-to-ways including
 -- every inline way coordinate, inspect-tags the tags-count report rows).
 -- The CLI exposes no affirmative complete-ways or keep-member-nodes switch,

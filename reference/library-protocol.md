@@ -9,14 +9,19 @@ process control, external judgment and the certification requirement table.
 ## Operator surfaces
 
 ```sh
-brokkr run --with pbfhogg-harness pbfhogg-library -- list
-brokkr run --with pbfhogg-harness pbfhogg-library -- verify repeat-cat --dataset denmark
-brokkr run --with pbfhogg-harness pbfhogg-library -- verify --all --dataset denmark
+brokkr run library list
+brokkr run library verify repeat-cat --dataset denmark
+brokkr run library verify --all --dataset denmark
 brokkr bench --iterations 1 library-scenario --scenario repeat-cat --dataset denmark
 ```
 
 The driver takes `--config PATH` (default `brokkr.toml`), `--host NAME`
-(default kernel hostname) and `--harness PATH` (overrides `BROKKR_WITH_EXE`).
+(default kernel hostname) and `--harness PATH` (overrides
+`BROKKR_WITH_ARTIFACT`). `library` is the `[program.library]` entry in
+`brokkr.toml`, which builds `pbfhogg-harness` as its peer. The driver reads
+the raw harness snapshot, never brokkr's `BROKKR_WITH_EXE` launcher, because
+every worker starts in an environment the driver builds and the launcher's
+recorded environment would partly override it.
 The harness must be an executable regular file; the driver never builds it.
 Verification requires an explicit dataset; `--snapshot KEY` selects a named
 snapshot, otherwise the primary (`base`). Each dataset role declares its

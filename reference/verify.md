@@ -5,11 +5,14 @@ osmium, the one reference tool. It replaces pbfhogg's part of
 `brokkr verify`, with the complete suite available here.
 
 ```sh
-brokkr run --with pbfhogg pbfhogg-verify -- sort --dataset denmark
-brokkr run --with pbfhogg --with-commit REF pbfhogg-verify -- all --dataset germany
+brokkr run verify sort --dataset denmark
+brokkr run --with-commit REF verify all --dataset germany
 ```
 
-Use `--with-features pbfhogg/linux-direct-io` before the verifier target
+`verify` is the `[program.verify]` entry in `brokkr.toml`, which always
+builds pbfhogg as the peer (except for `clean-references`, which needs
+none and must then be the first argument). Use
+`--with-features pbfhogg/linux-direct-io` before `verify`
 when requesting `--direct-io`. The verifier reports a missing
 `linux-direct-io` build feature as a verifier error before running checks.
 The verifier never calls brokkr and links no pbfhogg, so no
@@ -348,19 +351,17 @@ configured pins checked. A fixture PBF skips the suite's keep-untagged base.
 
 ## The executable under test
 
-`--pbfhogg PATH`, else `BROKKR_WITH_EXE`. The run copies it into its own
-directory, hashes the copy (printed on stderr) and runs only the copy, so a
-rebuild during the run cannot mix executables. The verifier targets the
-current CLI contract and does not probe flags: an executable that refuses an
-argument fails the check that passed it.
+`--pbfhogg PATH`, else `BROKKR_WITH_ARTIFACT`, the raw CLI snapshot brokkr
+hands its peer. The run copies it into its own directory, hashes the copy
+(printed on stderr) and runs only the copy, so a rebuild during the run
+cannot mix executables and the printed digest identifies the CLI build. The
+verifier targets the current CLI contract and does not probe flags: an
+executable that refuses an argument fails the check that passed it.
 
-For a Brokkr peer launcher, the verifier also copies its
-`NAME.brokkr-plan` companion to `pbfhogg.brokkr-plan` beside the private
-launcher. The launcher finds the copied plan through `/proc/self/exe`.
-The plan preserves Brokkr's launch environment and points to the CLI
-artifact Brokkr snapshotted for the invocation. Commit `11b5052d` added
-companion staging, replacing the historical manual `--pbfhogg` workaround
-for a copied launcher with a missing plan.
+The verifier never runs brokkr's `BROKKR_WITH_EXE` launcher. That launcher
+replays the peer's cargo-recorded environment and cannot remove a variable
+only that record holds, so the private environment below would no longer be
+exhaustive; and a copied launcher identifies no build.
 
 Each pbfhogg launch writing an output gets a private `--staging-dir`; a
 launch whose invocation shape writes run scratch gets a private `--tmp-dir`.

@@ -235,7 +235,7 @@ Tests go where they couple least.
   like every other library test (plus a few unit tests beside the
   code they fault, such as `write::parallel_gzip`'s). Coupled to the
   `pbfhogg::test_hooks` surface by design.
-- **External cross-validation** in `brokkr run --with pbfhogg pbfhogg-verify --`
+- **External cross-validation** in `brokkr run verify`
   (`crates/verify/src/checks/`) - compares pbfhogg
   output against osmium.
 
@@ -483,7 +483,7 @@ same promise; every child `crates/harness/tests/exe.rs` starts runs under the
 same guard, mounted from `crates/cli/tests/guard.rs`. The independent
 `pbfhogg-library` verifier uses its own subreaper/pidfd cleanup; the harness
 has no supervisor. Verification is
-`brokkr run --with pbfhogg-harness pbfhogg-library -- ...`, and measurement
+`brokkr run library ...`, and measurement
 is `brokkr bench library-scenario` (see `reference/library-protocol.md`).
 On any other architecture the filter is compiled out: children run
 unguarded and the control test skips through `skip::backend_unavailable`
@@ -508,7 +508,7 @@ mechanism, not the tiering model.
 | 2. Command slice | tens of seconds | While working on that command | `brokkr check --profile <cmd>` |
 | 3. Full in-project | minutes | Once, at the end of a campaign | `brokkr check --gate` |
 | 4. Scale/perf | hours | Performance work, release evidence | `brokkr bench`, `brokkr suite` |
-| 5. External cross-validation | depends | Release gate | `brokkr run --with pbfhogg pbfhogg-verify --` |
+| 5. External cross-validation | depends | Release gate | `brokkr run verify` |
 
 Tiers 1-3 use `brokkr check`. Tiers 4-5 are separate brokkr commands.
 `brokkr check --gate` runs the unfiltered feature and target sweeps,
@@ -694,7 +694,7 @@ checked.
 
 **No test reads a downloaded dataset.** Every test builds its own
 input in scratch. Real-data coverage (Denmark, planet, replication
-diffs) is `brokkr run --with pbfhogg pbfhogg-verify --` and `brokkr bench`, which resolve datasets
+diffs) is `brokkr run verify` and `brokkr bench`, which resolve datasets
 per host from `brokkr.toml`; the test suite must pass on a checkout
 with an empty `data/`.
 
@@ -880,7 +880,7 @@ test binary reading the gate its parent wrote into the child's
 environment. A **protocol** read is a production CLI, harness or tool-boundary input
 (`BROKKR_*`, `HOTPATH_OUTPUT_PATH`, the `PBFHOGG_TEST_*` hooks), which a
 CLI test sets through a named `CliInvoker` setter. The independent driver
-reads `BROKKR_WITH_EXE` and explicit config/host selection inputs, passes
+reads `BROKKR_WITH_ARTIFACT` (the raw harness, not brokkr's launcher) and explicit config/host selection inputs, passes
 values into devkit and clears worker environments, including `HOTPATH_*`.
 The worker reads its artefact directory from argv; only the marker FIFO
 remains a `BROKKR_*` worker input. The library reads
@@ -965,7 +965,7 @@ are different feature sets over the same packages, not one package each.
 ## External cross-validation
 
 Lives in the independent `crates/verify` binary, run through
-`brokkr run --with pbfhogg pbfhogg-verify -- CHECK`, outside the test suite.
+`brokkr run verify CHECK`, outside the test suite.
 [verify.md](verify.md) defines the binding comparison, selection, lifecycle,
 cache and exit contracts. New checks live in `crates/verify/src/checks/`
 and use its `Harness` and single lifecycle owner. Reference tools are an
@@ -983,24 +983,24 @@ launch policy and explicit protocol environment, independently of CLI replay.
 **In-tree osmium checks are migration candidates.** Each is
 `#[ignore = "external"]`, skips where osmium is absent, and exists
 because its handcrafted fixture reaches a path a dataset run does not,
-or asserts what `brokkr run --with pbfhogg pbfhogg-verify --` does not. Migrating one means carrying
+or asserts what `brokkr run verify` does not. Migrating one means carrying
 over its fixture coverage and its assertions; verify accepting its
 inputs is not enough:
 
 - `crates/cli/tests/cli_sort.rs::sort_cross_validate_osmium` - overlapping-blob
-  fixture; `brokkr run --with pbfhogg pbfhogg-verify -- sort` on a configured dataset runs against
+  fixture; `brokkr run verify sort` on a configured dataset runs against
   real data only and doesn't exercise the streaming sweep merge's
-  overlap-run path. `brokkr run --with pbfhogg pbfhogg-verify -- <command> --input <path>` already
+  overlap-run path. `brokkr run verify <command> --input <path>` already
   accepts a handcrafted PBF; the missing piece is an overlapping-fixture
   builder under `crates/lib/examples/`, after which the comparison moves to
-  `brokkr run --with pbfhogg pbfhogg-verify -- sort --input`.
+  `brokkr run verify sort --input`.
 - `crates/cli/tests/cli_digest.rs::osmium_reencodings_digest_equal` - pins the
   encodings a real dataset run does not vary.
 - `crates/cli/tests/cli_apply_changes_osmium.rs` - `apply-changes
   --locations-on-ways` against osmium on a base and change file built so
   that both tools' documented semantics coincide (osmium's location
   index has ordering defects that decide its output otherwise; the
-  module doc lists the fixture rules). `brokkr run --with pbfhogg pbfhogg-verify -- apply-changes --input
+  module doc lists the fixture rules). `brokkr run verify apply-changes --input
   <base> --osc <change> --locations-on-ways` can run this fixture, and
   the verifier's `all` runs `apply-changes -l` on a dataset's
   `altw-keep-untagged` base. Both hold pbfhogg's output to

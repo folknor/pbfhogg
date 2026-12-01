@@ -1,8 +1,8 @@
 //! Cross-validate the pbfhogg CLI against reference tools.
 //!
-//! Run as `brokkr run --with pbfhogg pbfhogg-verify -- CHECK --dataset D`:
-//! brokkr builds the CLI, holds the machine lock for the whole run, and
-//! hands the executable in `BROKKR_WITH_EXE`. This program never calls
+//! Run as `brokkr run verify CHECK --dataset D` (the `[program.verify]`
+//! entry): brokkr builds the CLI, holds the machine lock for the whole run,
+//! and hands the raw executable in `BROKKR_WITH_ARTIFACT`. This program never calls
 //! brokkr, links no pbfhogg, and runs a private copy of the executable it
 //! was handed. `reference/verify.md` is the contract.
 mod all;
@@ -58,7 +58,7 @@ use crate::harness::{CheckStatus, ENVIRONMENT_EXIT_CODE, Harness};
     about = "Cross-validate the pbfhogg CLI against osmium"
 )]
 struct Args {
-    /// pbfhogg CLI executable (otherwise BROKKR_WITH_EXE). Never builds one.
+    /// pbfhogg CLI executable (otherwise BROKKR_WITH_ARTIFACT). Never builds one.
     #[arg(long, global = true)]
     pbfhogg: Option<PathBuf>,
     #[arg(long, global = true, default_value = "brokkr.toml")]
@@ -271,7 +271,10 @@ fn load_config(args: &Args) -> Result<Config, Error> {
 
 fn boundary(args: &Args) -> Result<Boundary, Error> {
     let config = load_config(args)?;
-    let with_exe = std::env::var_os("BROKKR_WITH_EXE");
+    // The raw CLI snapshot, never brokkr's BROKKR_WITH_EXE launcher: the run
+    // copies and digests this file and launches it in its own exhaustive
+    // environment, which a launcher's recorded environment would override.
+    let with_exe = std::env::var_os("BROKKR_WITH_ARTIFACT");
     let path = std::env::var_os("PATH");
     let host = match &args.host {
         Some(host) => host.clone(),
@@ -282,7 +285,7 @@ fn boundary(args: &Args) -> Result<Boundary, Error> {
         .clone()
         .or_else(|| with_exe.map(PathBuf::from))
         .ok_or_else(|| {
-            Error::tool("supply --pbfhogg PATH or BROKKR_WITH_EXE (brokkr run --with pbfhogg)")
+            Error::tool("supply --pbfhogg PATH or BROKKR_WITH_ARTIFACT (brokkr run verify)")
         })?;
     let pbfhogg = executable(&pbfhogg)?;
     let osmium = path

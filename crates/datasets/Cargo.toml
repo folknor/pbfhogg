@@ -13,7 +13,7 @@ autobins = false
 autoexamples = false
 autobenches = false
 
-# Run as `brokkr run --with pbfhogg pbfhogg-datasets -- download REGION`.
+# Run as `brokkr run datasets download REGION`.
 # Links no pbfhogg: the indexed variant is made by the handed CLI binary.
 [[bin]]
 name = "pbfhogg-datasets"

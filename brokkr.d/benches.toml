@@ -30,7 +30,7 @@
 # did not complete (an answer exit such as check's or diff's 1 completes,
 # benches/lib/answer.lua), a measurement block that does not describe the
 # requested work. Checking results is pbfhogg-verify's, run through
-# `brokkr run --with pbfhogg pbfhogg-verify --` (reference/verify.md).
+# `brokkr run verify` (reference/verify.md).
 #
 # Param convention: declare integer/bbox domains here, not hand-parsed Lua
 # replacements. A source lint cannot reliably distinguish those replacements
@@ -375,7 +375,7 @@ profile = "release"
 params.dataset = { from = "datasets", default = "denmark", help = "denmark or germany" }
 params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
-params.pbfhogg = { free = true, required = true, help = "absolute pbfhogg artifact path from brokkr build pbfhogg or brokkr run --with pbfhogg" }
+params.pbfhogg = { free = true, required = true, help = "absolute pbfhogg artifact path from brokkr build pbfhogg or BROKKR_WITH_ARTIFACT, never the BROKKR_WITH_EXE launcher" }
 params.verifier = { free = true, required = true, help = "absolute verifier artifact path from brokkr build pbfhogg-verify" }
 
 [bench.vs-osmium]

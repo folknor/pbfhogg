@@ -124,24 +124,6 @@ impl Run {
         std::fs::copy(executable, &pbfhogg)
             .map_err(|e| Error::tool(format!("copy {} into the run: {e}", executable.display())))?;
         std::fs::set_permissions(&pbfhogg, std::fs::Permissions::from_mode(0o500))?;
-        // Brokkr's peer launcher appends this suffix to /proc/self/exe.
-        // Its plan already targets the CLI snapshot owned by brokkr.
-        const PLAN_SUFFIX: &str = ".brokkr-plan";
-        let mut source_plan = executable.as_os_str().to_os_string();
-        source_plan.push(PLAN_SUFFIX);
-        let source_plan = PathBuf::from(source_plan);
-        let mut run_plan = pbfhogg.as_os_str().to_os_string();
-        run_plan.push(PLAN_SUFFIX);
-        match std::fs::symlink_metadata(&source_plan) {
-            Ok(_) => {
-                std::fs::copy(&source_plan, &run_plan).map_err(|e| {
-                    Error::tool(format!("copy {} into the run: {e}", source_plan.display()))
-                })?;
-                std::fs::set_permissions(&run_plan, std::fs::Permissions::from_mode(0o400))?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::tool(format!("{}: {e}", source_plan.display()))),
-        }
         let pbfhogg_digest = digest(&pbfhogg)?;
         Ok(Self {
             dir,

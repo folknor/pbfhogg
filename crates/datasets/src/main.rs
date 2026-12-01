@@ -1,9 +1,9 @@
 //! Acquire and register development datasets.
 //!
-//! Run as `brokkr run --with pbfhogg pbfhogg-datasets -- download REGION`:
-//! brokkr holds the machine lock for the whole run and hands the built
-//! pbfhogg CLI in `BROKKR_WITH_EXE`. This program never calls brokkr and
-//! links no pbfhogg.
+//! Run as `brokkr run datasets download REGION` (the `[program.datasets]`
+//! entry): brokkr holds the machine lock for the whole run and, for
+//! `download`, hands the raw built pbfhogg CLI in `BROKKR_WITH_ARTIFACT`.
+//! This program never calls brokkr and links no pbfhogg.
 mod date;
 mod download;
 mod journal;
@@ -28,7 +28,7 @@ use pbfhogg_devkit::{Config, user_config_path};
     about = "Acquire and register development datasets"
 )]
 struct Args {
-    /// pbfhogg CLI executable (otherwise BROKKR_WITH_EXE). Never builds one.
+    /// pbfhogg CLI executable (otherwise BROKKR_WITH_ARTIFACT). Never builds one.
     #[arg(long, global = true)]
     pbfhogg: Option<PathBuf>,
     #[arg(long, global = true, default_value = "brokkr.toml")]
@@ -110,7 +110,10 @@ fn boundary(args: &Args) -> Result<(Config, String, Option<process::Tools>), Str
     let override_path = std::env::var_os("BROKKR_USER_CONFIG");
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME");
-    let with_exe = std::env::var_os("BROKKR_WITH_EXE");
+    // The raw CLI snapshot, not brokkr's launcher: children start from an
+    // environment this program builds, which the launcher's recorded one
+    // would partly override.
+    let with_exe = std::env::var_os("BROKKR_WITH_ARTIFACT");
     let path = std::env::var_os("PATH");
     let curl_env = curl_env();
     let user = user_config_path(override_path.as_deref(), xdg.as_deref(), home.as_deref());

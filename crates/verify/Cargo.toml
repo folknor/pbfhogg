@@ -13,7 +13,7 @@ autobins = false
 autoexamples = false
 autobenches = false
 
-# Run as `brokkr run --with pbfhogg pbfhogg-verify -- CHECK --dataset D`.
+# Run as `brokkr run verify CHECK --dataset D`.
 # Links no pbfhogg: no verdict may rest on code compiled into the verifier.
 [[bin]]
 name = "pbfhogg-verify"

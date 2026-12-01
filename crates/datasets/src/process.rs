@@ -29,7 +29,7 @@ impl Tools {
 
 /// The refusal when a pbfhogg CLI is needed but none was handed.
 pub(crate) const NO_CLI: &str =
-    "supply --pbfhogg PATH or BROKKR_WITH_EXE (brokkr run --with pbfhogg)";
+    "supply --pbfhogg PATH or BROKKR_WITH_ARTIFACT (brokkr run datasets download)";
 
 fn command(program: &Path, lock: &DatasetLock, child_output: Stdio) -> Result<Command, String> {
     let mut cmd = Command::new(program);

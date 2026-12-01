@@ -5,16 +5,21 @@ registers them in the composed brokkr host config. It links devkit, never
 pbfhogg. Run it under brokkr's machine lock, with the built CLI handed in:
 
 ```sh
-brokkr run --with pbfhogg pbfhogg-datasets -- download denmark
-brokkr run --with pbfhogg pbfhogg-datasets -- --config brokkr.toml --host HOST download europe/france
-brokkr run --with pbfhogg pbfhogg-datasets -- download denmark --osc-seq 5000
-brokkr run --with pbfhogg pbfhogg-datasets -- download denmark --as-snapshot 20261113
-brokkr run --with pbfhogg pbfhogg-datasets -- download denmark --no-indexed
+brokkr run datasets download denmark
+brokkr run datasets download europe/france --config brokkr.toml --host HOST
+brokkr run datasets download denmark --osc-seq 5000
+brokkr run datasets download denmark --as-snapshot 20261113
+brokkr run datasets download denmark --no-indexed
 ```
 
 Global `--config PATH` defaults to `brokkr.toml`; `--host HOST` defaults
-to the kernel hostname. `--pbfhogg PATH` can explicitly supply the CLI
-instead of `BROKKR_WITH_EXE`. The tool never invokes brokkr itself.
+to the kernel hostname. `datasets` is a `[program.datasets]` entry in
+`brokkr.toml` that hands the CLI only to `download`, and only when
+`download` is the first argument, so global options go after it.
+The tool reads the raw CLI snapshot from `BROKKR_WITH_ARTIFACT`, never
+brokkr's `BROKKR_WITH_EXE` launcher, because it starts the CLI in an
+environment it builds itself. `--pbfhogg PATH` can explicitly supply the
+CLI instead. The tool never invokes brokkr itself.
 Downloading is acquisition, not a benchmark. For completed cat, repack or
 degrade output use [snapshot promotion](dataset-promotion.md).
 
@@ -85,7 +90,7 @@ Snapshot continuity comes from that snapshot alone.
 To extend an existing snapshot:
 
 ```sh
-brokkr run --with pbfhogg pbfhogg-datasets -- download denmark --snapshot 20261113 --osc-seq 5000
+brokkr run datasets download denmark --snapshot 20261113 --osc-seq 5000
 ```
 
 `--snapshot` requires `--osc-seq` and conflicts with `--as-snapshot`
@@ -103,8 +108,8 @@ registrations and learned seq values commit atomically.
 ## Refresh
 
 ```sh
-brokkr run --with pbfhogg pbfhogg-datasets -- download denmark --refresh
-brokkr run --with pbfhogg pbfhogg-datasets -- download denmark --refresh --force
+brokkr run datasets download denmark --refresh
+brokkr run datasets download denmark --refresh --force
 ```
 
 Refresh archives the entire old primary PBF/OSC generation under its date
@@ -199,7 +204,7 @@ for composition and input digest checking.
 pbfhogg's; nidhogg acquires its PBFs this way, from a pbfhogg checkout:
 
 ```sh
-brokkr run --with pbfhogg pbfhogg-datasets -- --config /abs/path/to/other/brokkr.toml download denmark --no-indexed
+brokkr run datasets download denmark --no-indexed --config /abs/path/to/other/brokkr.toml
 ```
 
 The tool promises this behaviour for such a config:
@@ -225,7 +230,7 @@ The tool promises this behaviour for such a config:
   one goes to the one file holding the host's datasets table, otherwise
   that project's root config.
 - The CLI used for indexed output and header lookups is the handed one
-  (pbfhogg's own build under `--with pbfhogg`) or `--pbfhogg`; `--config`
+  (pbfhogg's own build under `brokkr run datasets download`) or `--pbfhogg`; `--config`
   never selects or builds another.
 
 OSC names follow this tool's layout (`KEY-seqN.osc.gz`), recorded in the

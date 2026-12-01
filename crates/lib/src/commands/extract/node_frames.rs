@@ -562,6 +562,7 @@ mod tests {
     use crate::write::header_builder::HeaderBuilder;
     use crate::writer::PbfWriter;
 
+    use super::super::polygon::{Polygon, PolygonRings};
     use super::super::{ExtractStrategy, extract, extract_admitted, extract_multi, parse_bbox};
     use super::*;
 
@@ -663,17 +664,6 @@ mod tests {
         Limited(Limits),
     }
 
-    fn run(
-        input: &Path,
-        output: &Path,
-        bbox: &str,
-        strategy: ExtractStrategy,
-        route: Route,
-    ) -> (Vec<u8>, [u64; 6], [i64; 3]) {
-        let region = Region::Bbox(parse_bbox(bbox).expect("bbox"));
-        run_region(input, output, &region, strategy, route)
-    }
-
     fn run_region(
         input: &Path,
         output: &Path,
@@ -744,22 +734,27 @@ mod tests {
     }
 
     fn parity(input: &Path, bbox: &str, route: Route, expected: [[i64; 3]; 2]) {
+        let region = Region::Bbox(parse_bbox(bbox).expect("bbox"));
+        region_parity(input, &region, route, expected);
+    }
+
+    fn region_parity(input: &Path, region: &Region, route: Route, expected: [[i64; 3]; 2]) {
         let dir = crate::path_guard::tests::scratch();
         for (i, strategy) in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart]
             .into_iter()
             .enumerate()
         {
-            let (baseline, baseline_counts, _) = run(
+            let (baseline, baseline_counts, _) = run_region(
                 input,
                 &dir.path().join(format!("baseline-{i}.pbf")),
-                bbox,
+                region,
                 strategy,
                 Route::NoFrames,
             );
-            let (bytes, counts, frames) = run(
+            let (bytes, counts, frames) = run_region(
                 input,
                 &dir.path().join(format!("candidate-{i}.pbf")),
-                bbox,
+                region,
                 strategy,
                 route,
             );
@@ -938,7 +933,6 @@ mod tests {
     }
 
     fn polygon_square(lon0: f64, lat0: f64, size: f64) -> Region {
-        use super::super::polygon::{Polygon, PolygonRings};
         let exterior = vec![
             (lon0, lat0),
             (lon0 + size, lat0),
@@ -953,6 +947,32 @@ mod tests {
             }]])
             .expect("polygon"),
         )
+    }
+
+    #[test]
+    fn polygon_frames_keep_boundary_nodes_and_reread_for_way_completion() {
+        let dir = crate::path_guard::tests::scratch();
+        let region = Region::Polygon(
+            Polygon::new(&[vec![PolygonRings {
+                exterior: vec![(-1.0, 0.0), (1.0, 0.0), (1.0, 3.0), (-1.0, 0.0)],
+                holes: Vec::new(),
+            }]])
+            .expect("triangle"),
+        );
+        for indexed in [true, false] {
+            let input = dir.path().join(format!("polygon-{indexed}.pbf"));
+            // Node 1 is on the bottom edge of the polygon. Its way needs
+            // outside node 2, so only the second node blob can be reused.
+            // Dense node 3 is inside the bounding box and outside the triangle.
+            fixture(
+                &input,
+                &[&[(1, 0), (2, OUTSIDE)], &[(3, OUTSIDE), (4, 5_000_000)]],
+                &[&[1, 2]],
+                &[],
+                indexed,
+            );
+            region_parity(&input, &region, Route::Public, [[2, 2, 1]; 2]);
+        }
     }
 
     /// Run a multi-extract with frames, check every output against its

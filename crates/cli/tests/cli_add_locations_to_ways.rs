@@ -316,6 +316,86 @@ fn read_way_locations(path: &Path) -> Vec<(i64, Vec<(i32, i32)>)> {
     out
 }
 
+#[test]
+fn forced_unindexed_altw_cuts_oversize_ways_at_element_boundaries() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.child("unindexed.osm.pbf");
+    let output = dir.child("located.osm.pbf");
+    let refused_output = dir.child("refused.osm.pbf");
+    let coords = [(-800_000_000, -1_700_000_000), (800_000_000, 1_700_000_000)];
+    let nodes = [1, 2].map(|id| {
+        let (lat, lon) = coords[usize::try_from(id - 1).unwrap()];
+        TestNode {
+            id,
+            lat,
+            lon,
+            tags: vec![],
+            meta: None,
+        }
+    });
+    // A ref delta takes one byte, and each coordinate delta takes five.
+    // Use just enough refs to exceed the raw payload cap after embedding.
+    const PBF_PAYLOAD_LIMIT: usize = 32 * 1024 * 1024;
+    let half = PBF_PAYLOAD_LIMIT / 22 + 1;
+    let make_way = |id, count| TestWay {
+        id,
+        refs: [1, 2].into_iter().cycle().take(count).collect(),
+        tags: vec![],
+        meta: None,
+    };
+    let run = |output: &Path| {
+        CliInvoker::new(&invocation_scratch)
+            .arg("add-locations-to-ways")
+            .arg(&input)
+            .arg("-o")
+            .arg(output)
+            .args(["--force", "--index-type", "sparse", "--compression", "none"])
+    };
+
+    write_test_pbf_non_indexed(
+        &input,
+        &nodes,
+        &[make_way(10, half), make_way(11, half)],
+        &[],
+    );
+    assert_eq!(BlobReader::from_path(&input).unwrap().count(), 3);
+    run(&output).assert_success();
+    // The header and one frame per way. The two untagged nodes are dropped.
+    let mut blobs = BlobReader::from_path(&output).unwrap();
+    assert!(matches!(
+        blobs.next().unwrap().unwrap().decode().unwrap(),
+        BlobDecode::OsmHeader(_)
+    ));
+    for id in [10, 11] {
+        let BlobDecode::OsmData(block) = blobs.next().unwrap().unwrap().decode().unwrap() else {
+            panic!("expected a way frame");
+        };
+        let mut elements = block.elements();
+        let Some(Element::Way(way)) = elements.next() else {
+            panic!("expected way {id}");
+        };
+        assert_eq!(way.id(), id);
+        assert!(way.refs().eq([1, 2].into_iter().cycle().take(half)));
+        assert!(
+            way.node_locations()
+                .map(|coord| (
+                    coord.decimicro_lat().unwrap(),
+                    coord.decimicro_lon().unwrap(),
+                ))
+                .eq(coords.into_iter().cycle().take(half))
+        );
+        assert!(elements.next().is_none());
+    }
+    assert!(blobs.next().is_none());
+
+    write_test_pbf_non_indexed(&input, &nodes, &[make_way(10, 2 * half)], &[]);
+    run(&refused_output)
+        .assert_failed()
+        .assert_stderr_contains("uncompressed blob payload is");
+    assert!(!refused_output.exists());
+}
+
 fn read_node_ids(path: &Path) -> Vec<i64> {
     let reader = BlobReader::from_path(path).expect("open output");
     let mut ids = Vec::new();

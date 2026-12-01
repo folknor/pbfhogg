@@ -519,3 +519,16 @@ each under its input action, and CORRECTNESS.md says the same (only
 `merge-changes --simplify` regroups). Since the streamed tags-filter landed,
 output is not grouped. Reword the row to "input order" after confirming the
 verifier's check claims no grouping.
+
+## DOC-090 - The packed location store record has no date and names a non-parent base
+
+Reported by: spar accounting of the location-check codec study, from a
+scout lateral (2026-12-01); re-read by the filer at `8f538399`.
+
+`reference/performance/check.md`'s heading "check --locations packs
+coordinates (bygg, working tree on `c0ec89ca`)" carries no date, unlike
+every sibling heading. Its CHANGELOG entry ("Location checks and
+type-filtered cat are faster") measures against `c0ec89ca`, while the
+landing commit `31d469b5` has `53886266` as its parent (a cat-only commit
+between them). Date the heading, and say that the cells ran on a working
+tree over `c0ec89ca`, not on the landing commit's parent.

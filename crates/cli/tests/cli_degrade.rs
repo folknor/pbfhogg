@@ -17,7 +17,7 @@ use crate::common::{
     TestNode, TestRelation, TestWay, assert_has_tagdata, assert_indexed, assert_no_tagdata,
     assert_no_tagdata_all_blobs, assert_non_indexed, assert_sorted_file, count_tagdata_blobs,
     generate_nodes, generate_relations, generate_ways, read_header, read_normalized,
-    write_multi_block_test_pbf,
+    write_multi_block_test_pbf, write_test_pbf_non_indexed,
 };
 use crate::invoker::{CliInvoker, EXIT_FAILED, EXIT_USAGE};
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
@@ -2869,4 +2869,27 @@ fn degrade_corrupt_indexdata_refuses_a_blob_with_no_indexdata() {
             // error that never reached the refusal under test.
             .assert_refused("rewrite a readable indexdata, and this blob has none");
     }
+}
+
+#[test]
+fn degrade_reports_truncated_payload_before_missing_index_to_corrupt() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.child("truncated.osm.pbf");
+    let output = dir.child("out.osm.pbf");
+    write_test_pbf_non_indexed(&input, &generate_nodes(1, 1), &[], &[]);
+
+    let bytes = std::fs::read(&input).unwrap();
+    let data = crate::common::adversarial::locate_blobs(&bytes)[1];
+    std::fs::write(&input, &bytes[..data.blob_end - 1]).unwrap();
+
+    CliInvoker::new(&invocation_scratch)
+        .arg("degrade")
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .arg("--corrupt-indexdata")
+        .assert_failed()
+        .assert_stderr_contains("frame truncated: its BlobHeader declares");
+    assert!(!output.exists());
 }

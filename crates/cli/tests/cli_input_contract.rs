@@ -598,6 +598,14 @@ fn extract_smart(c: &Ctx, input: &Path) -> Invocation {
 }
 
 fn extract_config(c: &Ctx, input: &Path) -> Invocation {
+    extract_config_complete(c, input).words(&["--simple"])
+}
+
+fn extract_config_smart(c: &Ctx, input: &Path) -> Invocation {
+    extract_config_complete(c, input).words(&["--smart"])
+}
+
+fn extract_config_complete(c: &Ctx, input: &Path) -> Invocation {
     let config = c.fx.path("extract-config.json");
     std::fs::write(
         &config,
@@ -612,7 +620,6 @@ fn extract_config(c: &Ctx, input: &Path) -> Invocation {
         .arg(input)
         .arg("--config")
         .arg(&config)
-        .arg("--simple")
 }
 
 fn altw(c: &Ctx, input: &Path) -> Invocation {
@@ -1580,6 +1587,26 @@ const FIRST_BLOB_ONLY: &[MixedRow] = &[
     ),
     ("extract --simple", extract_simple, Mixed::RefusesPartial),
     ("extract --smart", extract_smart, Mixed::RefusesPartial),
+    (
+        "extract --config (complete)",
+        extract_config_complete,
+        Mixed::RefusesPartial,
+    ),
+    (
+        "extract --config --smart",
+        extract_config_smart,
+        Mixed::RefusesPartial,
+    ),
+    (
+        "extract --config --force (complete)",
+        |c, input| extract_config_complete(c, input).words(&["--force"]),
+        Mixed::RefusesPartial,
+    ),
+    (
+        "extract --config --smart --force",
+        |c, input| extract_config_smart(c, input).words(&["--force"]),
+        Mixed::RefusesPartial,
+    ),
     // time-filter reads no indexdata on either path, and refuses on both.
     ("time-filter", time_filter, Mixed::RefusesPartial),
     (
@@ -1776,6 +1803,18 @@ const FIRST_BLOB_UNINDEXED: &[ForcedMixedRow] = &[
         "time-filter (history)",
         time_filter_history,
         &[],
+        Mixed::RefusesPartial,
+    ),
+    (
+        "extract --config --force (complete)",
+        extract_config_complete,
+        &["--force"],
+        Mixed::RefusesPartial,
+    ),
+    (
+        "extract --config --smart --force",
+        extract_config_smart,
+        &["--force"],
         Mixed::RefusesPartial,
     ),
     ("export", export, &[], Mixed::RefusesPartial),

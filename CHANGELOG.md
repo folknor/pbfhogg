@@ -702,6 +702,15 @@
 
 ### Changed
 
+- **`renumber` rewrites nodes while it is still reading the file's blob
+  headers.** The node pass used to wait for a walk over every header in
+  the file; it now starts on the first node blob the walk finds. Output
+  and refusals are unchanged: a malformed frame anywhere in the file still
+  outranks a start ID whose range overflows, which still outranks a node
+  blob error. On bygg against `50758125`, Germany took 8% less time cold
+  (warm unchanged) and planet 4 to 9% less; planet peak memory rose 0.3
+  to 0.6 GB.
+
 - **`check --locations` starts its first pass during the header walk and
   validates way blobs as it scans them.** The node pass now reads each blob
   as the walk finds it instead of after the whole file's headers, and a

@@ -487,8 +487,8 @@ pub const INVENTORY: &[Entry] = &[
     // Renumber's direction.
     e(
         "crates/lib/src/commands/renumber/mod.rs",
-        "positional_bases",
-        "let up = start > 0",
+        "BaseCursor::new",
+        "up: start > 0",
         1,
         RENUMBER,
     ),

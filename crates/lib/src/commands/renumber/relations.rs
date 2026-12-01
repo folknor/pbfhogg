@@ -280,6 +280,7 @@ pub(super) fn relation_r2d_assembly(
                     span: outcome.span,
                     count: outcome.count,
                     orphans: outcome.orphans,
+                    overflow: Vec::new(),
                 })
             })()
             .map_err(|e| task.locate(source, e))

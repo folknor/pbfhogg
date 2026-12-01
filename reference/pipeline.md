@@ -150,9 +150,9 @@ walk instead, so a framing refusal still precedes that failure.
 way. The input size (an fstat of the walk's file description), the output
 header and the staged writer are all taken inside the node phase, so a
 framing refusal also outranks their failures. The streamed node phase
-issues no payload `WILLNEED`; the completed way and relation phases do. `--drop-ids` keeps the completed
-walk: its selection needs every blob and must finish before the writer
-opens. A forced unindexed input publishes nothing to the node phase and
+issues no payload `WILLNEED`; the completed way and relation phases do.
+`--drop-ids` keeps the completed walk: its selection needs every blob and
+must finish before the writer opens. A forced unindexed input publishes nothing to the node phase and
 runs all three phases over the completed schedule.
 
 The producer returns its framing outcome separately. On a consumer error,
@@ -840,8 +840,8 @@ Limits of the rule, both accepted with auto as the default:
 ### renumber
 
 Multi-stage parallel rewrite using rank-indexed `IdSet` bitsets (not hashmaps) for old→new ID mapping (`crates/lib/src/commands/renumber/`):
-1. **Pass 1** (`pass1.rs`) - parallel wire-format node rewriter across work-stealing workers, sized from the host, uncapped; every worker records seen node IDs in one shared, pre-allocated `IdSet` through atomic inserts, and IDs outside the pre-allocation are inserted after the pass.
-2. **Stage 2** (`stage2.rs`, `wire_rewrite.rs`) - parallel way assembly at host width; records way IDs in a second shared, pre-allocated `IdSet` the same way, and remaps node refs via rank-indexed lookup. The set's storage does not grow with the worker count.
+1. **Pass 1** (`pass1.rs`) - parallel wire-format node rewriter, sized from the host, uncapped, running on the schedule walk's stream (`scan::classify::stream_discovery` with renumber's own walker, `O_DIRECT` under direct reads, opened on the producer thread): each node blob is issued with its base new ID as the walk finds it, on the dispatching ordered pool (`run_ordered_streams_from`). The walk runs to the end of the file whatever pass 1 does; a framing refusal outranks the node range refusal, which outranks pass 1's errors in blob order, and the node output is staged until the run publishes. The partial descriptor batch is flushed at the first way or relation, but pass 1's task source ends only with the walk, so the last node tasks can wait for the walk's tail. Every worker records seen node IDs in one shared `IdSet` pre-allocated from the file size, through atomic inserts; IDs outside the pre-allocation travel with their blob's result and are inserted after the pass.
+2. **Stage 2** (`stage2.rs`, `wire_rewrite.rs`) - parallel way assembly at host width on the counted ordered pool, over the way schedule the completed walk returned; records way IDs in a second shared, pre-allocated `IdSet` the same way, and remaps node refs via rank-indexed lookup. The set's storage does not grow with the worker count.
 3. **Relations** (`relations.rs`) - sequential collect of relation IDs on its own thread beside the way rewrite (step 2), admitted after it so every earlier refusal outranks the scan's, then parallel rewrite remapping member refs across all three kinds.
 
 Renumber has one external variant; there is no separate mode-specific flag

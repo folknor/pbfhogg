@@ -1,25 +1,26 @@
-//! Pass 1: parallel node rewrite on the shared ordered pool.
+//! Pass 1: parallel node rewrite on the streamed ordered pool, fed by the
+//! schedule walk while it is still discovering.
 //!
 //! Workers rewrite node blobs in any order; each blob's base new id comes
-//! from a prefix sum over the schedule's element counts, so no worker waits
-//! on another. Old node IDs go into one shared, pre-allocated `IdSet` via
-//! `try_insert_atomic`; an ID outside the pre-allocation is collected per
-//! worker and returned for the caller to insert after the pass.
+//! with its task, a prefix sum over the claimed element counts the walk has
+//! taken so far, so no worker waits on another. Old node IDs go into one
+//! shared, pre-allocated `IdSet` via `try_insert_atomic`; an ID outside the
+//! pre-allocation travels with its blob's result and is returned for the
+//! caller to insert after the pass.
 
 use super::super::Result;
-use super::pool::{Rewritten, run_rewrite_stage};
-use super::schedule::BlobTask;
+use super::pool::{Rewritten, StageTotals, run_rewrite_stream};
+use super::schedule::NodeTask;
 use super::wire_rewrite::{Scratch, reframe_dense_with_new_ids};
-use super::{BlobBuffers, Phase, StageCounters, blob_index, positional_bases};
+use super::{BlobBuffers, Phase, StageCounters, blob_index};
 use crate::idset::IdSet;
 
-/// Per-worker state: I/O and rewrite buffers plus the IDs this worker could
-/// not record in the shared set.
+/// Per-worker state: I/O and rewrite buffers.
+#[derive(Default)]
 struct Pass1Worker {
     buffers: BlobBuffers,
     scratch: Scratch,
     reframe_buf: Vec<u8>,
-    overflow: Vec<i64>,
 }
 
 impl super::RewriteWorker for Pass1Worker {
@@ -28,57 +29,41 @@ impl super::RewriteWorker for Pass1Worker {
     }
 }
 
-/// What pass 1 produced besides the output blobs.
-pub(super) struct Pass1Result {
-    pub(super) nodes_written: u64,
-    /// Node IDs `node_id_set` had no pre-allocated chunk for. The caller
-    /// must `insert` them before building the rank index.
-    pub(super) overflow: Vec<Vec<i64>>,
-}
-
+/// Rewrite every node blob `tasks` hands out, in its order. The totals'
+/// overflow holds the node IDs `node_id_set` had no pre-allocated chunk for,
+/// which the caller must `insert` before building the rank index.
 #[hotpath::measure]
 pub(super) fn pass1_parallel_scan(
-    schedule: &[BlobTask],
-    start_node_id: i64,
+    tasks: &mut dyn Iterator<Item = NodeTask>,
     shared_file: &crate::read::input::InputFile,
     source: &std::sync::Arc<std::path::Path>,
     node_id_set: &IdSet,
     writer: &mut crate::writer::PbfWriter<crate::write::file_writer::FileWriter>,
     width: usize,
-) -> Result<Pass1Result> {
-    let bases = positional_bases(start_node_id, schedule, "node")?;
+) -> Result<StageTotals> {
     let counters = StageCounters::new();
-    let mut workers: Vec<Pass1Worker> = (0..width)
-        .map(|_| Pass1Worker {
-            buffers: BlobBuffers::default(),
-            scratch: Scratch::default(),
-            reframe_buf: Vec::new(),
-            overflow: Vec::new(),
-        })
-        .collect();
-
-    let totals = run_rewrite_stage(
+    run_rewrite_stream(
         "node",
         Phase::Pass1,
         source,
-        schedule.len(),
-        &mut workers,
+        &mut || Ok(tasks.next()),
+        width,
         &counters,
         writer,
-        |w: &mut Pass1Worker, idx| {
-            let task = &schedule[idx];
-            let base = bases[idx];
+        Pass1Worker::default,
+        |w: &mut Pass1Worker, NodeTask { task, base }| {
             (|| {
                 // Deliberately load only payload bytes and emit no tagdata. Carrying
                 // header key lists would change output and add per-blob rewrite work.
-                let payload = w.buffers.load(shared_file, task, &counters)?;
+                let payload = w.buffers.load(shared_file, &task, &counters)?;
 
                 let t = crate::counters::Stopwatch::start();
+                let mut overflow = Vec::new();
                 let outcome = reframe_dense_with_new_ids(
                     payload.as_bytes(),
                     base,
                     node_id_set,
-                    &mut w.overflow,
+                    &mut overflow,
                     &mut w.reframe_buf,
                     &mut w.scratch,
                 )?;
@@ -111,14 +96,10 @@ pub(super) fn pass1_parallel_scan(
                     span: outcome.span,
                     count: outcome.count,
                     orphans: 0,
+                    overflow,
                 })
             })()
             .map_err(|e| task.locate(source, e))
         },
-    )?;
-
-    Ok(Pass1Result {
-        nodes_written: totals.written,
-        overflow: workers.into_iter().map(|w| w.overflow).collect(),
-    })
+    )
 }

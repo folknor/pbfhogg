@@ -222,6 +222,21 @@ pub(crate) fn default_window(workers: usize) -> NonZeroUsize {
     NonZeroUsize::new(window).unwrap_or(NonZeroUsize::MIN)
 }
 
+/// A task budget for a streamed run ([`run_ordered_streams_from`]) whose
+/// tasks emit no items and end in one large terminal (renumber's pass 1).
+/// There every issued task has its own channel, so a finished worker never
+/// blocks and the whole window fills with results whenever the consumer is
+/// behind: with [`default_window`] that held 240 rewritten planet node
+/// blocks, 1.7 GB more than the counted pool, whose ordinary run-ahead
+/// behind a busy consumer is its result channel (`POOL_RESULT_CHANNEL_DEPTH`)
+/// plus one blocked result per worker. This budget is that run-ahead: one
+/// slot per worker and the channel's depth as slack. Behind a slow head it
+/// leaves fewer later tasks free to run than the counted pool's full window.
+pub(crate) fn single_terminal_window(workers: usize) -> NonZeroUsize {
+    NonZeroUsize::new(workers.saturating_add(POOL_RESULT_CHANNEL_DEPTH))
+        .unwrap_or(NonZeroUsize::MIN)
+}
+
 /// The admission gate: how many results the consumer has finished with, and
 /// whether claiming has stopped or the run is closed.
 ///

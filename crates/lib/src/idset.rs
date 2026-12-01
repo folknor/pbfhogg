@@ -54,6 +54,10 @@ const OFFSET_MASK: u64 = (1 << ID_SHIFT) - 1;
 /// force is therefore bounded by a few MiB instead of growing with the key.
 const DIRECT_CHUNKS: u64 = 1 << 18;
 
+/// The last non-negative ID a direct-directory chunk holds.
+const LAST_DIRECT_ID: i64 = (1_i64 << (DIRECT_CHUNKS.trailing_zeros() + ID_SHIFT)) - 1;
+const _: () = assert!(DIRECT_CHUNKS.is_power_of_two());
+
 /// Largest member count of an array chunk. The insertion of member
 /// `SPARSE_MAX + 1` promotes the chunk to a bit array. Inserting in random
 /// order can move up to roughly `SPARSE_MAX^2` bytes per chunk before
@@ -1593,8 +1597,8 @@ impl IdSet {
     /// - Corrupted or mismatched indexdata: a blob header reports a smaller
     ///   `max_id` than the element IDs that actually appear once the blob is
     ///   decoded. Callers that size from indexdata must route IDs above
-    ///   their bound elsewhere; renumber collects them per worker and
-    ///   inserts them with `insert` after its parallel pass.
+    ///   their bound elsewhere; renumber collects them with each blob's
+    ///   result and inserts them with `insert` after its parallel pass.
     /// - Future planet growth past a hard-coded cap.
     ///
     /// The defensive option is to verify `max_id` during the schedule scan
@@ -1624,6 +1628,19 @@ impl IdSet {
     pub(crate) fn file_bounded_max_id(claimed_max: i64, file_len: u64, ids_per_byte: u64) -> i64 {
         let by_size = i64::try_from(file_len.saturating_mul(ids_per_byte)).unwrap_or(i64::MAX);
         claimed_max.min(by_size)
+    }
+
+    /// The `pre_allocate` argument for a caller that has no claimed maximum
+    /// yet (renumber sizes its sets before the walk that would supply one
+    /// has finished): `file_len * ids_per_byte`, capped at the last ID the
+    /// direct chunk directory covers. Below that cap `pre_allocate` only
+    /// reserves vacant directory cells, and a chunk or page materialises when
+    /// an ID first lands in it, so a reservation above the IDs the file holds
+    /// costs the cells, not bitmaps; above the cap it would allocate every
+    /// overflow-map chunk eagerly. IDs above the result go through the
+    /// caller's spill path, as for [`Self::file_bounded_max_id`].
+    pub(crate) fn lazy_file_bound(file_len: u64, ids_per_byte: u64) -> i64 {
+        Self::file_bounded_max_id(LAST_DIRECT_ID, file_len, ids_per_byte)
     }
 
     /// Atomically insert `id`. Requires `pre_allocate()` to have covered

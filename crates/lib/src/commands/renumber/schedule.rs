@@ -22,9 +22,6 @@ pub(super) struct BlobTask {
     pub(super) data_offset: u64,
     pub(super) data_size: usize,
     pub(super) element_count: u64,
-    /// Source blob's max element ID from indexdata - a claim, used only as
-    /// one input to the node pre-allocation bound.
-    pub(super) max_id: i64,
     /// Source blob's spatial bbox (node blobs only).
     pub(super) bbox: Option<crate::blob_meta::BlobBbox>,
 }
@@ -45,28 +42,63 @@ impl BlobTask {
     }
 }
 
-/// Header-only scan building a per-kind schedule with element counts.
-/// Requires indexed PBFs: the per-blob
-/// element count is read from `BlobIndex.count`, which is required to
-/// precompute each blob's `base_new_id` without a full decode pass. If a
-/// matching blob is missing indexdata, we error out. Use an indexed dataset
-/// from `brokkr run --with pbfhogg pbfhogg-datasets -- download REGION`;
-/// `brokkr bench copy-pbf` measures indexing into
-/// iteration scratch and does not retain a reusable indexed file.
-/// Scan all blob headers once and build per-kind schedules.
-/// Returns `(node_schedule, way_schedule, relation_schedule)`.
+/// What the walk found once it reached the end of the file: the way and
+/// relation schedules, the node blobs it published and their claimed
+/// element total, and the node range verdict, which the caller applies
+/// after a clean walk and before pass 1's own result.
+pub(super) struct Discovered {
+    pub(super) ways: Vec<BlobTask>,
+    pub(super) relations: Vec<BlobTask>,
+    pub(super) node_total: u64,
+    /// `Err` once a node blob's last new ID would run past the 64-bit
+    /// range; node blobs from that one on were not published.
+    pub(super) node_range: Result<()>,
+}
+
+/// One node blob for pass 1, with its base new ID.
+pub(super) struct NodeTask {
+    pub(super) task: BlobTask,
+    pub(super) base: i64,
+}
+
+/// Header-only scan of every blob, run as a discovery producer
+/// (`scan::classify::stream_discovery`): each node blob is published to
+/// pass 1 with its base new ID as soon as it is found, and the way and
+/// relation schedules are kept for the stages after it.
+///
+/// Requires indexed PBFs: the per-blob element count is read from
+/// `BlobIndex.count`, which is required to precompute each blob's
+/// `base_new_id` without a full decode pass. If a matching blob is missing
+/// indexdata, we error out. Use an indexed dataset from
+/// `brokkr run --with pbfhogg pbfhogg-datasets -- download REGION`;
+/// `brokkr bench copy-pbf` measures indexing into iteration scratch and does
+/// not retain a reusable indexed file.
+///
+/// The walk runs to the end of the file whatever pass 1 does, so its framing
+/// refusals and the node range check cover the whole file, as they did when
+/// the walk completed before pass 1 started. Renumber requires a sorted
+/// input, so the node blobs normally form one prefix: the partial batch is
+/// flushed at the first way or relation, so pass 1 is not kept waiting on
+/// its last node blobs while the walk crosses the rest of the file. A node
+/// blob found later is still published (no new refusal), and pass 1's task
+/// source answers "no more" only when the walk ends, so the consumer can
+/// still wait for the walk's tail once the node prefix is issued.
 ///
 /// Walks via the pread-only `HeaderWalker` + `posix_fadvise(RANDOM)` so
 /// blob bodies stay out of the page cache during this scan - renumber's
 /// downstream pread workers share one other description of the input and
 /// touch only the blobs they rewrite. Under `direct` (direct reads) the walk
 /// is `O_DIRECT` instead (`HeaderWalker::open_direct`), and fills no cache.
+/// The walker is opened here, on the producer thread: the direct walker's
+/// aligned scratch is not shareable across threads.
 #[hotpath::measure]
-pub(super) fn build_all_blob_schedules(
+pub(super) fn walk_blob_schedules(
     input: &PinnedInput,
     direct: bool,
+    start_node_id: i64,
+    publisher: &mut crate::scan::classify::Publisher<NodeTask>,
     host: &crate::host::Entered<'_>,
-) -> Result<(Vec<BlobTask>, Vec<BlobTask>, Vec<BlobTask>)> {
+) -> Result<Discovered> {
     // Its own open, derived from the run's pin, on purpose: this walk's
     // buffered descriptor carries FADV_RANDOM, which is kept off the
     // workers' shared plain body descriptor (advice sensitivity is
@@ -82,27 +114,38 @@ pub(super) fn build_all_blob_schedules(
         return walk(
             crate::read::header_walker::HeaderWalker::open_direct(input, host)?,
             input,
+            start_node_id,
+            publisher,
         );
     }
     let _ = direct;
     walk(
         crate::read::header_walker::HeaderWalker::open(input, host)?,
         input,
+        start_node_id,
+        publisher,
     )
 }
 
 fn walk<P: crate::read::header_walker::Positional>(
     mut walker: crate::read::header_walker::HeaderWalker<P>,
     input: &PinnedInput,
-) -> Result<(Vec<BlobTask>, Vec<BlobTask>, Vec<BlobTask>)> {
+    start_node_id: i64,
+    publisher: &mut crate::scan::classify::Publisher<NodeTask>,
+) -> Result<Discovered> {
     drop(
         walker
             .next_header()?
             .ok_or_else(|| crate::error::new_missing_header(input.path()))?,
     );
-    let mut nodes: Vec<BlobTask> = Vec::new();
-    let mut ways: Vec<BlobTask> = Vec::new();
-    let mut relations: Vec<BlobTask> = Vec::new();
+    let mut bases = super::BaseCursor::new(start_node_id, "node");
+    let mut found = Discovered {
+        ways: Vec::new(),
+        relations: Vec::new(),
+        node_total: 0,
+        node_range: Ok(()),
+    };
+    let mut in_node_prefix = true;
     while let Some(meta) = walker.next_header()? {
         if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
             continue;
@@ -116,20 +159,36 @@ fn walk<P: crate::read::header_walker::Positional>(
                 ),
             ));
         };
-        let sched = match idx.kind {
-            crate::ElementKind::Node => &mut nodes,
-            crate::ElementKind::Way => &mut ways,
-            crate::ElementKind::Relation => &mut relations,
-        };
-        sched.push(BlobTask {
+        let task = BlobTask {
             blob_index: meta.blob_index,
             frame_offset: meta.frame_start,
             data_offset: meta.data_offset,
             data_size: meta.data_size,
             element_count: idx.count,
-            max_id: idx.max_id,
             bbox: idx.bbox,
-        });
+        };
+        match idx.kind {
+            crate::ElementKind::Node => {
+                found.node_total = found.node_total.saturating_add(idx.count);
+                if found.node_range.is_ok() {
+                    match bases.next(idx.count) {
+                        Ok(base) => publisher.push(NodeTask { task, base }),
+                        Err(e) => found.node_range = Err(e),
+                    }
+                }
+            }
+            kind => {
+                if in_node_prefix {
+                    in_node_prefix = false;
+                    publisher.flush();
+                }
+                if kind == crate::ElementKind::Way {
+                    found.ways.push(task);
+                } else {
+                    found.relations.push(task);
+                }
+            }
+        }
     }
-    Ok((nodes, ways, relations))
+    Ok(found)
 }

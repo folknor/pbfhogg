@@ -1288,6 +1288,70 @@ fn a_corrupt_relation_blob_mid_stream_fails_instead_of_hanging() {
 }
 
 // ---------------------------------------------------------------------------
+// Pass 1 runs on the schedule walk's stream; the walk's verdicts still win
+// ---------------------------------------------------------------------------
+
+/// A node start from which the many-blob fixture's last node runs one past
+/// `i64::MAX`: only the last node blob overflows.
+const OVERFLOWING_START: i64 = i64::MAX - MANY + 2;
+
+/// Renumber the many-blob fixture after `mutate`, from `start_node_id`,
+/// and return the refusal, which must publish nothing.
+fn refusal(mutate: impl FnOnce(&[u8]) -> Vec<u8>, start_node_id: i64) -> String {
+    let _bound = pbfhogg_test_scratch::HangBound::arm(
+        pbfhogg::TEST_HANG_BOUND,
+        pbfhogg::TEST_HANG_REPORT_GRACE,
+        HUNG,
+    );
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("input.osm.pbf");
+    let output = dir.path().join("output.osm.pbf");
+    write_many_blob_fixture(&input);
+    let pbf = std::fs::read(&input).expect("read fixture");
+    std::fs::write(&input, mutate(&pbf)).expect("rewrite fixture");
+    let opts = RenumberOptions {
+        start_node_id,
+        ..default_opts()
+    };
+    let err = run_renumber(&input, &output, &opts).expect_err("the run must be refused");
+    assert!(!output.exists(), "a refused run publishes nothing");
+    err
+}
+
+/// The node range check covers every node blob the walk finds, though pass
+/// 1 starts before the walk reaches the last one: its refusal outranks a
+/// pass 1 failure at an earlier blob, as when the walk completed first.
+#[test]
+fn the_node_range_refusal_outranks_an_earlier_pass1_error() {
+    let corrupt = |pbf: &[u8]| mutate_blob_payload(pbf, frame(0, 1), garbage_payload);
+    let err = refusal(corrupt, 1);
+    assert!(err.contains("varint"), "the corrupt blob alone: {err}");
+    let err = refusal(corrupt, OVERFLOWING_START);
+    assert!(
+        err.contains("runs past the 64-bit id range"),
+        "the range refusal must win: {err}"
+    );
+}
+
+/// A framing refusal at the end of the file, found after pass 1 has met
+/// both a corrupt node blob and the node range overflow, still decides the
+/// run.
+#[test]
+fn a_late_framing_refusal_outranks_the_range_refusal_and_pass1_errors() {
+    let truncate = |pbf: &[u8]| {
+        let corrupt = mutate_blob_payload(pbf, frame(0, 1), garbage_payload);
+        let last = *locate_blobs(&corrupt).last().expect("a last blob");
+        // Cut inside the last relation blob's body: its frame runs past EOF.
+        corrupt[..last.blob_end - 1].to_vec()
+    };
+    let err = refusal(truncate, OVERFLOWING_START);
+    assert!(
+        err.contains("frame truncated") && err.contains("blob 600"),
+        "the walk's framing refusal must win: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Input ids must strictly increase within each kind
 // ---------------------------------------------------------------------------
 

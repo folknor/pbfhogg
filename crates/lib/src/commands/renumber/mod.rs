@@ -127,7 +127,7 @@ mod wire_rewrite;
 
 use pass1::pass1_parallel_scan;
 use relations::{R1Scan, relation_r2d_assembly};
-use schedule::{BlobTask, build_all_blob_schedules};
+use schedule::{BlobTask, Discovered, walk_blob_schedules};
 use stage2::stage2d_parallel_way_assembly;
 use wire_rewrite::IdSpace;
 
@@ -310,13 +310,41 @@ trait RewriteWorker {
 /// one-past-the-end cursor never has to. An empty blob's base is never used
 /// for an ID (an empty blob is not written, and a decoded count that
 /// disagrees with its claim of zero is an error), so it may saturate.
-fn positional_bases(start: i64, schedule: &[BlobTask], kind: &str) -> Result<Vec<i64>> {
-    let mut bases = Vec::with_capacity(schedule.len());
-    let up = start > 0;
-    let mut cursor = i128::from(start);
-    for task in schedule {
-        let count = i128::from(task.element_count);
+fn positional_bases(start: i64, schedule: &[BlobTask], kind: &'static str) -> Result<Vec<i64>> {
+    let mut cursor = BaseCursor::new(start, kind);
+    schedule
+        .iter()
+        .map(|task| cursor.next(task.element_count))
+        .collect()
+}
+
+/// [`positional_bases`] one blob at a time, for a schedule still being
+/// discovered: `next` takes the blobs in file order and answers each one's
+/// base, or the range refusal once a non-empty blob's last ID cannot fit.
+/// After a refusal the cursor is spent: the verdict is definitive, since
+/// counts only move the cursor further.
+struct BaseCursor {
+    start: i64,
+    kind: &'static str,
+    up: bool,
+    cursor: i128,
+}
+
+impl BaseCursor {
+    fn new(start: i64, kind: &'static str) -> Self {
+        Self {
+            start,
+            kind,
+            up: start > 0,
+            cursor: i128::from(start),
+        }
+    }
+
+    fn next(&mut self, element_count: u64) -> Result<i64> {
+        let count = i128::from(element_count);
+        let up = self.up;
         if count > 0 {
+            let cursor = self.cursor;
             let last = if up {
                 cursor.checked_add(count).and_then(|end| end.checked_sub(1))
             } else {
@@ -324,6 +352,7 @@ fn positional_bases(start: i64, schedule: &[BlobTask], kind: &str) -> Result<Vec
             }
             .and_then(|last| i64::try_from(last).ok());
             if last.is_none() {
+                let (start, kind) = (self.start, self.kind);
                 return Err(Error::invalid_data(format!(
                     "renumber: {kind} start id {start} plus the input's {kind} count \
                      runs past the 64-bit id range"
@@ -331,14 +360,14 @@ fn positional_bases(start: i64, schedule: &[BlobTask], kind: &str) -> Result<Vec
             }
         }
         let saturated = if up { i64::MAX } else { i64::MIN };
-        bases.push(i64::try_from(cursor).unwrap_or(saturated));
-        cursor = if up {
-            cursor.saturating_add(count)
+        let base = i64::try_from(self.cursor).unwrap_or(saturated);
+        self.cursor = if up {
+            self.cursor.saturating_add(count)
         } else {
-            cursor.saturating_sub(count)
+            self.cursor.saturating_sub(count)
         };
+        Ok(base)
     }
-    Ok(bases)
 }
 
 /// The output `BlobIndex` for a non-empty, positionally numbered blob. Its
@@ -489,36 +518,19 @@ pub(crate) fn renumber_external_to<'a>(
 
     host.invocation.marker("RENUMBER_EXT_START");
 
-    // ---- Blob schedule scan ----
-    let t_sched = Stopwatch::start();
-    let (pass1_schedule, way_schedule, relation_schedule) =
-        build_all_blob_schedules(&pin, direct_io, host)?;
-    host.invocation
-        .counter("renumber_ext_schedule_ms", t_sched.elapsed_ms());
-
-    // ---- Pass 1: parallel node rewrite ----
-    host.invocation.marker("RENUMBER_EXT_PASS1_START");
-    let pass1_total_nodes: u64 = pass1_schedule
-        .iter()
-        .fold(0_u64, |acc, t| acc.saturating_add(t.element_count));
-
-    // One shared IdSet, pre-allocated so workers can insert atomically
-    // through `&self` (word-batched per blob, `AtomicWordBatch`). Only
-    // pages hit by observed IDs materialise, including in overflow chunks.
-    // Keep the decision independent of indexdata density claims, which
-    // cannot establish which pages will actually be hit. The maximum
-    // claimed by the whole schedule is bounded by the file size.
+    // One shared IdSet per positional kind, pre-allocated so workers can
+    // insert atomically through `&self` (word-batched per blob,
+    // `AtomicWordBatch`). Sized from the file alone, before the walk has
+    // claimed any maximum: the reservation is lazy (directory cells; a chunk
+    // and its pages materialise only where an observed ID lands), so a bound
+    // above the IDs the file holds costs no bitmap, and an ID above it
+    // spills to the post-pass insert. Keep the decision independent of
+    // indexdata density claims, which cannot establish which pages will
+    // actually be hit.
+    let reservation =
+        crate::idset::IdSet::lazy_file_bound(file_len, RENUMBER_PREALLOC_IDS_PER_BYTE);
     let mut node_id_set = crate::idset::IdSet::new_paged_atomic();
-    if let Some(claimed_max) = pass1_schedule.iter().map(|t| t.max_id).max() {
-        let bound = crate::idset::IdSet::file_bounded_max_id(
-            claimed_max,
-            file_len,
-            RENUMBER_PREALLOC_IDS_PER_BYTE,
-        );
-        if bound >= 0 {
-            node_id_set.pre_allocate(bound);
-        }
-    }
+    node_id_set.pre_allocate(reservation);
 
     // Both rewrite stages take the decode-worker width from the host,
     // uncapped. Fixed at 4 and 6 workers they ran exactly that many threads
@@ -539,37 +551,64 @@ pub(crate) fn renumber_external_to<'a>(
         crate::tunables::DECODE_WORKERS_MIN,
         crate::tunables::DECODE_WORKERS_FALLBACK,
     );
-    let pass1_width = host_width.min(pass1_schedule.len()).max(1);
-    let stage2d_width = host_width.min(way_schedule.len()).max(1);
 
-    let pass1 = pass1_parallel_scan(
-        &pass1_schedule,
-        start_node_id,
-        &shared_file,
-        &source,
-        &node_id_set,
-        &mut writer,
-        pass1_width,
+    // ---- Schedule walk, with pass 1 on its stream ----
+    // The walk runs on a thread of its own and hands each node blob to pass
+    // 1, with its base new ID, as it finds it; the way and relation
+    // schedules come back once it ends. Pass 1's width cannot follow the
+    // node blob count, unknown until then: a worker with no blob idles.
+    // Precedence is the completed walk's: a framing refusal anywhere in the
+    // file first, then the node range refusal, then pass 1's own errors in
+    // blob order, then the count check. Pass 1's output is staged until the
+    // run publishes, so blocks written before a later refusal are dropped
+    // with it.
+    host.invocation.marker("RENUMBER_EXT_PASS1_START");
+    let (found, pass1) = crate::scan::classify::stream_discovery(
+        &host.invocation,
+        |publisher| {
+            host.invocation.marker("RENUMBER_EXT_SCHEDULE_START");
+            let t_sched = Stopwatch::start();
+            let found = walk_blob_schedules(&pin, direct_io, start_node_id, publisher, host);
+            host.invocation
+                .counter("renumber_ext_schedule_ms", t_sched.elapsed_ms());
+            host.invocation.marker("RENUMBER_EXT_SCHEDULE_END");
+            found
+        },
+        |rx| {
+            pass1_parallel_scan(
+                &mut rx.into_iter().flatten(),
+                &shared_file,
+                &source,
+                &node_id_set,
+                &mut writer,
+                host_width.max(1),
+            )
+        },
     )?;
-    if pass1.nodes_written != pass1_total_nodes {
+    let Discovered {
+        ways: way_schedule,
+        relations: relation_schedule,
+        node_total: pass1_total_nodes,
+        node_range,
+    } = found;
+    node_range?;
+    let mut pass1 = pass1?;
+    if pass1.written != pass1_total_nodes {
         return Err(Error::internal(format!(
             "pass1 node count mismatch: schedule reported {pass1_total_nodes}, \
              workers wrote {}",
-            pass1.nodes_written,
+            pass1.written,
         )));
     }
+    let stage2d_width = host_width.min(way_schedule.len()).max(1);
     // IDs the pre-allocation did not cover, inserted now that no worker
     // holds the set: negative IDs, and non-negative ones above the
     // pre-allocation. Already checked strictly ascending.
-    let mut overflow_ids: u64 = 0;
-    for ids in pass1.overflow {
-        overflow_ids = overflow_ids.saturating_add(u64::try_from(ids.len()).unwrap_or(u64::MAX));
-        for id in ids {
-            node_id_set.insert(id);
-        }
-    }
     host.invocation
-        .counter("renumber_ext_node_overflow_ids", overflow_ids);
+        .counter("renumber_ext_node_overflow_ids", pass1.overflow_ids());
+    for id in std::mem::take(&mut pass1.overflow).into_iter().flatten() {
+        node_id_set.insert(id);
+    }
     host.invocation.marker("RENUMBER_EXT_PASS1_END");
 
     // ---- Build rank index ----
@@ -586,7 +625,7 @@ pub(crate) fn renumber_external_to<'a>(
         .counter("renumber_ext_node_rank_ms", t_rank.elapsed_ms());
     host.invocation
         .counter("renumber_ext_node_map_entries", node_id_set.total_count());
-    set_matches_written("node", node_id_set.total_count(), pass1.nodes_written)?;
+    set_matches_written("node", node_id_set.total_count(), pass1.written)?;
     let nodes = IdSpace::new(&node_id_set, start_node_id);
 
     // ---- Stage 2d: fused way resolve + rewrite (single pass) ----
@@ -594,16 +633,7 @@ pub(crate) fn renumber_external_to<'a>(
     host.invocation.marker("RENUMBER_EXT_STAGE2D_START");
     // One shared way IdSet, pre-allocated like the node set above.
     let mut way_id_set = crate::idset::IdSet::new_paged_atomic();
-    if let Some(claimed_max) = way_schedule.iter().map(|t| t.max_id).max() {
-        let bound = crate::idset::IdSet::file_bounded_max_id(
-            claimed_max,
-            file_len,
-            RENUMBER_PREALLOC_IDS_PER_BYTE,
-        );
-        if bound >= 0 {
-            way_id_set.pre_allocate(bound);
-        }
-    }
+    way_id_set.pre_allocate(reservation);
     // ---- R1, started beside stage 2d ----
     // R1 reads only relation blobs and shares no state with stage 2d, so
     // its serial scan runs on a thread of its own from here and is admitted
@@ -699,7 +729,7 @@ pub(crate) fn renumber_external_to<'a>(
     host.invocation.marker("RENUMBER_EXT_END");
 
     Ok(RenumberStats {
-        nodes_written: pass1.nodes_written,
+        nodes_written: pass1.written,
         ways_written: stage2d.ways_written,
         relations_written: r2d.relations_written,
         orphan_refs: stage2d.orphan_refs.saturating_add(r2d.orphan_refs),
@@ -783,7 +813,6 @@ mod tests {
             data_offset: 0,
             data_size: 0,
             element_count: count,
-            max_id: 0,
             bbox: None,
         }
     }
@@ -860,20 +889,20 @@ mod tests {
         );
     }
 
-    /// An indexdata claim of `i64::MAX` from a small file must not
-    /// size the pre-allocation; an honest planet-scale claim still does.
+    /// The pre-allocation follows the file's size, with no claim in it, and
+    /// stops at the last ID the lazily reserved direct directory covers: a
+    /// file too large for that spills its higher IDs rather than allocate
+    /// every overflow chunk up front.
     #[test]
-    fn the_node_preallocation_is_bounded_by_the_file() {
-        let bound = |claimed, file_len| {
-            crate::idset::IdSet::file_bounded_max_id(
-                claimed,
-                file_len,
-                RENUMBER_PREALLOC_IDS_PER_BYTE,
-            )
+    fn the_preallocation_is_bounded_by_the_file_and_the_direct_directory() {
+        let bound = |file_len| {
+            crate::idset::IdSet::lazy_file_bound(file_len, RENUMBER_PREALLOC_IDS_PER_BYTE)
         };
-        assert_eq!(bound(i64::MAX, 4096), 262_144);
+        assert_eq!(bound(4096), 262_144);
         let planet = 80_u64 * 1024 * 1024 * 1024;
-        assert_eq!(bound(13_000_000_000, planet), 13_000_000_000);
-        assert_eq!(bound(i64::MAX, u64::MAX), i64::MAX);
+        assert_eq!(bound(planet), 5_497_558_138_880);
+        let last_direct = (1_i64 << 43) - 1;
+        assert_eq!(bound(u64::MAX), last_direct);
+        assert_eq!(bound(1 << 37), last_direct);
     }
 }

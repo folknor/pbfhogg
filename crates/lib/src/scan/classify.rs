@@ -41,7 +41,11 @@
 //! [`stream_project_accumulate`] folds projections into per-worker state.
 //! [`stream_node_phase`] feeds node descriptors to the first phase of an
 //! indexed kind-phased pass and keeps way and relation descriptors for
-//! later phases.
+//! later phases; [`run_stream_ordered`] is the ordered pool over such a
+//! stream. [`stream_scan_blobs_raw`] is the raw-bytes unordered form.
+//! Every one of them runs on [`stream_discovery`], which owns the walk's
+//! thread and arbitrates its verdict against the consumer's; a command
+//! whose walk is its own (renumber's) runs that walk on it directly.
 
 use crate::error::{Error, Result};
 use crate::read::header_walker::HeaderWalker;
@@ -1763,46 +1767,97 @@ fn with_schedule_stream<T>(
         walker = walker.skipping_tagdata();
     }
     let input = walker.input();
-    crate::threads::scope(&host.invocation, |scope| {
-        let (tx, rx) =
-            std::sync::mpsc::sync_channel::<Vec<ScheduledBlob>>(SCHEDULE_STREAM_QUEUE_BATCHES);
+    let (tag_skipped, work) = stream_discovery(
+        &host.invocation,
+        move |publisher: &mut Publisher<ScheduledBlob>| {
+            let (_, skipped) = visit_schedule(
+                walker,
+                filter.kind,
+                filter.blob,
+                claims,
+                |entry, index| {
+                    if route(&entry, index.as_ref()) {
+                        publisher.push(entry);
+                    }
+                },
+                host,
+            )?;
+            Ok(skipped)
+        },
+        |rx| consume(&input, rx),
+    )?;
+    Ok(Streamed { work, tag_skipped })
+}
+
+/// The producer side of [`stream_discovery`]: entries go out in batches of
+/// [`SCHEDULE_STREAM_BATCH_BLOBS`]. Once the consumer is gone it drops what
+/// it is handed, so a walk keeps validating without anyone to publish to.
+pub(crate) struct Publisher<P> {
+    tx: std::sync::mpsc::SyncSender<Vec<P>>,
+    batch: Vec<P>,
+    sending: bool,
+}
+
+impl<P> Publisher<P> {
+    pub(crate) fn push(&mut self, entry: P) {
+        if !self.sending {
+            return;
+        }
+        self.batch.push(entry);
+        if self.batch.len() == SCHEDULE_STREAM_BATCH_BLOBS {
+            self.flush();
+        }
+    }
+
+    /// Send the partial batch now, so the consumer does not wait for the
+    /// batch to fill: for a producer that knows no entry is coming soon.
+    pub(crate) fn flush(&mut self) {
+        if !self.sending || self.batch.is_empty() {
+            return;
+        }
+        let full = std::mem::replace(
+            &mut self.batch,
+            Vec::with_capacity(SCHEDULE_STREAM_BATCH_BLOBS),
+        );
+        self.sending = self.tx.send(full).is_ok();
+    }
+}
+
+/// Run a discovery walk (`produce`) on a thread of its own, handing what it
+/// publishes to `consume` on the calling thread while it is still walking,
+/// and arbitrate the two verdicts: a walk refusal that is not a
+/// cancellation outranks the consumer's whole result; a cancelled walk
+/// yields to the consumer's failure; a clean walk returns its own result
+/// beside the consumer's, which the caller has still to apply.
+///
+/// `consume` must drop its receiver before returning (it owns it), so an
+/// early consumer error releases the producer, which stops publishing but
+/// keeps validating framing to the end, as a completed walk would have
+/// before any work ran. A partial-index error can then name a blob earlier
+/// than the one where the walker detected the mixture.
+pub(crate) fn stream_discovery<P: Send, X: Send, T>(
+    invocation: &crate::host::Recorder,
+    produce: impl FnOnce(&mut Publisher<P>) -> Result<X> + Send,
+    consume: impl FnOnce(std::sync::mpsc::Receiver<Vec<P>>) -> Result<T>,
+) -> Result<(X, Result<T>)> {
+    crate::threads::scope(invocation, |scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<P>>(SCHEDULE_STREAM_QUEUE_BATCHES);
         let producer = scope
             .spawn(move || {
-                let mut batch = Vec::with_capacity(SCHEDULE_STREAM_BATCH_BLOBS);
-                let mut sending = true;
-                let (_, skipped) = visit_schedule(
-                    walker,
-                    filter.kind,
-                    filter.blob,
-                    claims,
-                    |entry, index| {
-                        if route(&entry, index.as_ref()) && sending {
-                            batch.push(entry);
-                            if batch.len() == SCHEDULE_STREAM_BATCH_BLOBS {
-                                let full = std::mem::replace(
-                                    &mut batch,
-                                    Vec::with_capacity(SCHEDULE_STREAM_BATCH_BLOBS),
-                                );
-                                sending = tx.send(full).is_ok();
-                            }
-                        }
-                    },
-                    host,
-                )?;
-                if !batch.is_empty() {
-                    drop(tx.send(batch));
-                }
-                Ok(skipped)
+                let mut publisher = Publisher {
+                    tx,
+                    batch: Vec::with_capacity(SCHEDULE_STREAM_BATCH_BLOBS),
+                    sending: true,
+                };
+                let found = produce(&mut publisher)?;
+                publisher.flush();
+                Ok(found)
             })
             .map_err(|e| Error::from(e).context("spawn schedule scanner"))?;
 
-        let work = consume(&input, rx);
+        let work = consume(rx);
 
-        // A failed consumer drops its receiver before joining. The producer
-        // stops publishing but keeps validating framing, just as the full
-        // schedule did before workers ran. A partial-index error can name a
-        // blob earlier than the one where the walker detected the mixture.
-        let discovery: Result<u64> = match producer.join() {
+        let discovery: Result<X> = match producer.join() {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         };
@@ -1810,7 +1865,7 @@ fn with_schedule_stream<T>(
             Err(e) if !matches!(e.kind(), crate::ErrorKind::Cancelled) => Err(e),
             // A cancelled walk yields to the pool's own failure.
             Err(cancelled) => Err(work.err().unwrap_or(cancelled)),
-            Ok(tag_skipped) => Ok(Streamed { work, tag_skipped }),
+            Ok(found) => Ok((found, work)),
         }
     })
 }

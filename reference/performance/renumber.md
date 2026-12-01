@@ -1,5 +1,78 @@
 # Renumber
 
+## Pass 1 on the schedule walk's stream (bygg, 2026-12-01, against `50758125`)
+
+```sh
+python3 scripts/evict_page_cache.py <input>   # cold cells only, before each
+brokkr bench --iterations 1 --commit HEAD id-remap --dataset germany
+brokkr bench --iterations 1 id-remap --dataset germany
+brokkr fstrim                                 # once, at the head of the planet suite
+brokkr bench --iterations 1 --commit HEAD id-remap --dataset planet
+brokkr bench --iterations 1 id-remap --dataset planet
+```
+
+A is `50758125`, whose schedule walk completes before pass 1 starts. B
+runs the walk on its own thread and hands each node blob, with its base
+new ID, to pass 1 as the walk finds it (pass 1 on the dispatching
+streamed pool); the node range check and framing refusals still cover the
+whole file and outrank pass 1's errors. B sizes the node and way sets from
+the file size alone. B used the streamed pool's default window (240 tasks
+at width 30); B′ is B with that window cut to width plus the result
+channel depth (62), the landed form. Default buffered output.
+
+Germany, input evicted before each cell:
+
+| Order | Arm | Run | Wall | Walk | Pass 1 end |
+|---|---|---|---:|---:|---:|
+| 1 | A | `bbd443d0` | 4.107 s | - | - |
+| 2 | B | `1097ef34` | 3.696 s | - | - |
+| 3 | B | `3fbd2059` | 3.676 s | 1906 ms | 1909 ms |
+| 4 | A | `9b16ba01` | 4.093 s | 1239 ms | 2322 ms |
+| 9 | B′ | `1fa51d97` | 3.747 s | - | - |
+| 10 | A | `97e5710e` | 4.084 s | - | - |
+
+Germany, warm:
+
+| Order | Arm | Run | Wall |
+|---|---|---|---:|
+| 5 | B | `9d036856` | 2.680 s |
+| 6 | A | `a190ba8e` | 2.701 s |
+| 7 | B | `29838e75` | 2.717 s |
+| 8 | A | `cba461fe` | 2.726 s |
+| 11 | B′ | `69f94cf6` | 2.771 s |
+
+Cold, B is 10% faster and B′ 8%. Warm is within noise (B′ about 2% over
+the A cells, one cell, not chased). Under the overlap the walk stretches
+from 1.24 s to 1.9 s, since pass 1's payload reads now share the drive
+with it, and pass 1 ends with the walk: the walk is the cold critical
+path. Stage 2d needs the complete way schedule, so ending pass 1 before
+the walk's tail would not shorten it. Peak anonymous memory was the same
+in both arms (2.6 GB).
+
+Planet, one `brokkr fstrim` at the head of the suite, input evicted
+before each cell except the first (the eviction command named the wrong
+file; only Germany cells ran before it, and planet is far larger than
+the page cache):
+
+| Order | Arm | Run | Wall | Walk | Pass 1 end | Peak anon |
+|---|---|---|---:|---:|---:|---:|
+| 1 | A | `69b241cf` | 63.07 s | - | - | - |
+| 2 | B | `b835f9c7` | 59.07 s | - | - | - |
+| 3 | B | `e667b3dc` | 61.54 s | 36.2 s | 36.2 s | 6.15 GB |
+| 4 | A | `453f4f2d` | 64.82 s | 6.6 s | 39.3 s | 4.41 GB |
+| 5 | B′ | `416e57f1` | 59.30 s | - | - | 4.74 GB |
+| 6 | A | `9ce284a3` | 79.62 s | - | - | 4.34 GB |
+| 7 | B′ | `2c3c74b5` | 90.49 s | - | - | 4.93 GB |
+
+Cells 1 to 5 are matched: B and B′ are 4 to 9% faster than A. Cells 6
+and 7 drifted on unchanged code (A ran 15 s slower than its earlier
+cells, B′ 31 s) after five back-to-back planet runs, and decide nothing
+about wall time; their peaks still count. B's peak was 1.7 GB above A's
+from the start of pass 1: with the default window every finished node
+block waits in its own task channel, 240 of them, where the counted pool
+keeps about its 32-slot result channel plus one per worker. B′ cuts the
+window to that run-ahead, leaving 0.3 to 0.6 GB above A.
+
 ## R1 beside stage 2d (bygg, 2026-11-30, against `1d28186c`)
 
 ```sh

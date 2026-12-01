@@ -5,8 +5,9 @@
 //! stable scratch reopen name a replaced input does not affect the run,
 //! and where opens go through the path the run fails with
 //! `InputReplaced` and publishes nothing. The replacement is armed after
-//! each open in turn, the last included. Every open is taken on the calling
-//! thread before any worker starts, so the counts are exact.
+//! each open in turn, the last included. The first two opens are taken on
+//! the calling thread and the walk's on the walk's own thread, before it
+//! publishes the first blob any worker reads, so the counts are exact.
 //!
 //! The opens, in order: the header read, the one description every data
 //! phase preads (pass 1, stage 2d, R1 and R2d), then the schedule walk's own

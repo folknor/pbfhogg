@@ -68,20 +68,16 @@ ID lists, `inspect tags` with any filter, `inspect --nodes` on either input,
 forced raw repack, and indexed repack's node phase; then (2026-12-01)
 check --locations' node pass (landed with a way-validation change, so its
 gain is not the port's alone) and degrade's node phase without `--drop-ids`
-(cold Germany -6.6%). The other ports gained 7-34% cold on Germany except
-relation-only selections, whose blobs end the file (neutral). Measurements
-are in `reference/performance/` per command.
+(cold Germany -6.6%); then renumber's pass 1, on its own walker through
+the shared `stream_discovery` (cold Germany -8%, planet -4 to -9%, warm
+neutral, planet peak +0.3 to 0.6 GB). The other ports gained 7-34% cold on
+Germany except relation-only selections, whose blobs end the file
+(neutral). Measurements are in `reference/performance/` per command.
 
 Remaining completed-walk routes, surveyed and sparred (codex sessions
 `01a22bc9`, `01a2300c`) but not ported, with what could start before the
 walk ends:
 
-- renumber, a strong candidate (unmeasured): `base_new_id` is a per-kind
-  prefix sum of claimed counts, known per blob as claims arrive. The signed
-  ID-range check must still cover the whole node schedule after a worker
-  fails, arbitrated framing first, then the range refusal, then ordered
-  work; the final claimed count and the max-sized atomic set reservation
-  need their own handling.
 - smart extract's unsorted pass 2 has its dependency IDs before it builds
   the fallback way schedule; on unsorted input ways can sit near the front,
   so the relation-tail argument does not apply. Each blob projects a
@@ -785,3 +781,24 @@ gate: at most about 1.6 s, and it would weaken an exact check.
 Revisit sharing when repeated scans are material on a large change listing.
 Keep per-expression decisions, action order and delete bodies.
 [Daily replay bound](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
+
+## PERF-096 - Streamed ordered routes buffer their whole window
+
+Found porting renumber's pass 1 onto the streamed walk. The dispatching
+streamed pool (`ordered_pool::run_ordered_streams_from`) gives every issued
+task its own channel, so a finished worker never blocks and, whenever the
+consumer is behind, the whole window of results waits buffered. The
+counted pool's ordinary run-ahead is its 32-slot result channel plus one
+result per worker, the full window only behind a slow head. With
+`default_window` (8 per worker, 240 at width 30) renumber's planet pass 1
+peaked 1.7 GB above the counted pool; `single_terminal_window` (width plus
+32) cut that to 0.3-0.6 GB
+([record](../reference/performance/renumber.md)).
+
+`classify::run_stream_ordered` still passes `default_window` (or a caller
+window) on time-filter snapshot, `cat --clean`, forced raw `repack` (whose
+planner sets 64) and the indexed `repack` and `degrade` node phases.
+Whether each holds a window of large results behind a busy writer, and
+what its peak costs at planet, is unmeasured. Read each route's planet
+peak anon against its counted predecessor before changing a window: a
+smaller one leaves fewer later tasks free behind a slow head.

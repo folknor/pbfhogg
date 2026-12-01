@@ -383,12 +383,13 @@ for a combined atomic bitmap cap of 1.5 times the input size plus chunk
 rounding. Refs outside the reservation are unioned serially. An unindexed
 input reserves nothing. [Reservation measurements](performance/add-locations-to-ways.md#sparse-injected-pass-0-reservation-bygg-2026-11-29-63e614d9).
 `repack` bounds its `BlockBuilder` pre-allocation the same way. `renumber`
-pre-allocates its node set to the smaller of the claimed `max_id` and a
-file-size bound and inserts any ID above it afterwards, so an overstated or
-understated claim costs neither memory nor a refusal. The geocode builder caps
-its node-set pre-allocation by the same file-size bound, but an understated
-claimed node `max_id` is a refusal at Pass 2a (above). The ID-bitset callers
-take the bound from `IdSet::file_bounded_max_id`.
+pre-allocates its node and way sets from the file-size bound alone, capped at
+the ID set's lazily reserved direct range (`IdSet::lazy_file_bound`), before
+any `max_id` is claimed, and inserts any ID above it afterwards, so no claim
+sizes them and a false one costs neither memory nor a refusal. The geocode
+builder caps its node-set pre-allocation by the same file-size bound, but an
+understated claimed node `max_id` is a refusal at Pass 2a (above). The other
+ID-bitset callers take the bound from `IdSet::file_bounded_max_id`.
 
 ## Verification coverage
 

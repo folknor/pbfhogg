@@ -4,8 +4,8 @@
 //! inline through the node `IdSpace` and splices new IDs into the wire
 //! format. Old way IDs go into one shared, pre-allocated `IdSet` via
 //! `try_insert_atomic`, as pass 1 does for nodes; an ID outside the
-//! pre-allocation is collected per worker and returned for the caller to
-//! insert after the stage. The set's dense storage therefore does not grow
+//! pre-allocation travels with its blob's result and is returned for the
+//! caller to insert after the stage. The set's dense storage therefore does not grow
 //! with the worker count: per-worker shards each materialised a bit array
 //! for every chunk the work-stealing order sent them into, which at planet
 //! width cost a 4 MiB chunk per worker per way chunk. The price is the one
@@ -23,7 +23,6 @@ struct Stage2dWorker {
     buffers: BlobBuffers,
     scratch: Scratch,
     reframe_buf: Vec<u8>,
-    overflow: Vec<i64>,
 }
 
 impl super::RewriteWorker for Stage2dWorker {
@@ -60,7 +59,6 @@ pub(super) fn stage2d_parallel_way_assembly(
             buffers: BlobBuffers::default(),
             scratch: Scratch::default(),
             reframe_buf: Vec::new(),
-            overflow: Vec::new(),
         })
         .collect();
 
@@ -81,12 +79,13 @@ pub(super) fn stage2d_parallel_way_assembly(
                 let payload = w.buffers.load(shared_file, task, &counters)?;
 
                 let t = crate::counters::Stopwatch::start();
+                let mut overflow = Vec::new();
                 let outcome = reframe_ways_with_new_ids(
                     payload.as_bytes(),
                     base,
                     nodes,
                     way_id_set,
-                    &mut w.overflow,
+                    &mut overflow,
                     &mut w.reframe_buf,
                     &mut w.scratch,
                 )?;
@@ -115,6 +114,7 @@ pub(super) fn stage2d_parallel_way_assembly(
                     span: outcome.span,
                     count: outcome.count,
                     orphans: outcome.orphans,
+                    overflow,
                 })
             })()
             .map_err(|e| task.locate(source, e))
@@ -124,6 +124,6 @@ pub(super) fn stage2d_parallel_way_assembly(
     Ok(Stage2dResult {
         ways_written: totals.written,
         orphan_refs: totals.orphans,
-        overflow: workers.into_iter().map(|w| w.overflow).collect(),
+        overflow: totals.overflow,
     })
 }

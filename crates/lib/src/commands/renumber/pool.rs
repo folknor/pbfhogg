@@ -31,12 +31,30 @@ pub(super) struct Rewritten {
     pub(super) span: Option<(i64, i64)>,
     pub(super) count: u64,
     pub(super) orphans: u64,
+    /// Input IDs of this blob the stage's shared atomic set had no
+    /// pre-allocated chunk for (negative, or above the reservation), for the
+    /// caller to insert once no worker holds the set. Empty on most input.
+    /// They travel with the blob rather than in per-worker state because a
+    /// streamed stage's worker state dies on its thread; only accepted
+    /// results contribute, and a failed stage discards the set anyway.
+    pub(super) overflow: Vec<i64>,
 }
 
 /// What a rewrite stage reports once every blob is written.
 pub(super) struct StageTotals {
     pub(super) written: u64,
     pub(super) orphans: u64,
+    /// The non-empty [`Rewritten::overflow`] lists, in schedule order.
+    pub(super) overflow: Vec<Vec<i64>>,
+}
+
+impl StageTotals {
+    /// How many overflow IDs the stage collected, for its counter.
+    pub(super) fn overflow_ids(&self) -> u64 {
+        self.overflow.iter().fold(0_u64, |acc, ids| {
+            acc.saturating_add(u64::try_from(ids.len()).unwrap_or(u64::MAX))
+        })
+    }
 }
 
 /// Enforces that input IDs of one element kind strictly ascend in canonical
@@ -103,14 +121,8 @@ where
     S: Send + super::RewriteWorker,
     W: Fn(&mut S, usize) -> crate::Result<Rewritten> + Sync,
 {
-    let mut order = StrictOrder::new(kind);
-    let mut totals = StageTotals {
-        written: 0,
-        orphans: 0,
-    };
-    let limits = crate::commands::split::Limits::new(writer.compression());
-    let sure = limits.sure();
     let cancel = writer.cancel_token().permit();
+    let mut sink = RewriteSink::new(kind, source, counters, writer);
     run_ordered(
         n_tasks,
         states,
@@ -132,53 +144,159 @@ where
             state.buffers().release_outliers(&cancel);
             result
         },
-        &mut ConsumeFn(|_, item: Rewritten| {
-            let at = |e: crate::Error| {
-                e.locate(crate::error::Location::new(
-                    Some(source),
-                    Some(item.blob_index),
-                    Some(crate::ByteOffset(item.frame_offset)),
-                ))
-            };
-            order.admit(item.span).map_err(at)?;
-            if let Some((bytes, index)) = item.block {
-                let t = crate::counters::Stopwatch::start();
-                // Deliberately write no tagdata: terminal renumber output is not
-                // tag-filtered. Carrying headers or rebuilding keys would add per-blob
-                // or per-tag work and change the historical output bytes.
-                let mut write = |bytes, index| {
-                    writer.write_primitive_block_owned(crate::block_builder::OwnedBlock {
-                        bytes,
-                        index,
-                        tagdata: None,
-                        way_members: None,
-                    })
-                };
-                if bytes.len() <= sure {
-                    write(bytes, index)?;
-                } else {
-                    // The block may be past what the writer frames: `split`
-                    // checks it and cuts it between elements if so, one input
-                    // blob still one result for the order check and the totals.
-                    // A block no cut fits is refused there, located here at
-                    // its input blob.
-                    let pieces =
-                        super::split::fit(bytes, index, item.numbering, &limits).map_err(at)?;
-                    for (bytes, index) in pieces {
-                        write(bytes, index)?;
-                    }
-                }
-                t.record_ns(&counters.consumer_write_ns);
-            }
-            // Counted after the write, so on a mid-stream error the totals cover
-            // only output actually emitted.
-            totals.written = totals.written.saturating_add(item.count);
-            totals.orphans = totals.orphans.saturating_add(item.orphans);
-            Ok(())
-        }),
+        &mut ConsumeFn(|_, item: Rewritten| sink.accept(item)),
     )?;
+    let totals = sink.totals;
     counters.emit(stage, &cancel);
     Ok(totals)
+}
+
+/// [`run_rewrite_stage`] over tasks `tasks` hands out as they are discovered
+/// (pass 1, beside the schedule walk), on the dispatching streamed pool
+/// (`ordered_pool::run_ordered_streams_from`). Each worker builds its state
+/// with `local` on its own thread. The order check, the writes and the
+/// failure order are the counted stage's: results are written in task
+/// order, and the lowest failing task's error is the stage's, ahead of a
+/// failure of `tasks` itself.
+///
+/// That pool records no `window_wait_ns` (no worker holds a task outside
+/// the window) and times its consumer's receive waits in the engine's own
+/// `ordered_pool_*` counters, so this stage leaves its two `*_wait_ns`
+/// stage counters at zero.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_rewrite_stream<P, L, I, W>(
+    kind: &'static str,
+    stage: Phase,
+    source: &std::sync::Arc<std::path::Path>,
+    tasks: &mut dyn FnMut() -> crate::Result<Option<P>>,
+    width: usize,
+    counters: &StageCounters,
+    writer: &mut crate::writer::PbfWriter<crate::write::file_writer::FileWriter>,
+    local: I,
+    work: W,
+) -> Result<StageTotals>
+where
+    P: Send,
+    L: super::RewriteWorker,
+    I: Fn() -> L + Sync,
+    W: Fn(&mut L, P) -> crate::Result<Rewritten> + Sync,
+{
+    let cancel = writer.cancel_token().permit();
+    let mut sink = RewriteSink::new(kind, source, counters, writer);
+    crate::ordered_pool::run_ordered_streams_from(
+        tasks,
+        width,
+        crate::ordered_pool::StreamConfig {
+            window: crate::ordered_pool::single_terminal_window(width),
+            depth: 1,
+            start_workers_after_first: true,
+            cancel: &cancel,
+        },
+        |_| local(),
+        |state, _, payload, _| {
+            let result = work(state, payload);
+            state.buffers().release_outliers(&cancel);
+            result
+        },
+        &mut sink,
+    )?;
+    let totals = sink.totals;
+    counters.emit(stage, &cancel);
+    Ok(totals)
+}
+
+/// The calling thread's side of every rewrite stage: checks cross-blob ID
+/// order and writes each result, in task order.
+struct RewriteSink<'a> {
+    order: StrictOrder,
+    totals: StageTotals,
+    limits: crate::commands::split::Limits,
+    source: &'a std::sync::Arc<std::path::Path>,
+    counters: &'a StageCounters,
+    writer: &'a mut crate::writer::PbfWriter<crate::write::file_writer::FileWriter>,
+}
+
+impl<'a> RewriteSink<'a> {
+    fn new(
+        kind: &'static str,
+        source: &'a std::sync::Arc<std::path::Path>,
+        counters: &'a StageCounters,
+        writer: &'a mut crate::writer::PbfWriter<crate::write::file_writer::FileWriter>,
+    ) -> Self {
+        Self {
+            order: StrictOrder::new(kind),
+            totals: StageTotals {
+                written: 0,
+                orphans: 0,
+                overflow: Vec::new(),
+            },
+            limits: crate::commands::split::Limits::new(writer.compression()),
+            source,
+            counters,
+            writer,
+        }
+    }
+
+    fn accept(&mut self, item: Rewritten) -> crate::Result<()> {
+        let source = self.source;
+        let at = |e: crate::Error| {
+            e.locate(crate::error::Location::new(
+                Some(source),
+                Some(item.blob_index),
+                Some(crate::ByteOffset(item.frame_offset)),
+            ))
+        };
+        self.order.admit(item.span).map_err(at)?;
+        if let Some((bytes, index)) = item.block {
+            let t = crate::counters::Stopwatch::start();
+            let writer = &mut *self.writer;
+            // Deliberately write no tagdata: terminal renumber output is not
+            // tag-filtered. Carrying headers or rebuilding keys would add per-blob
+            // or per-tag work and change the historical output bytes.
+            let mut write = |bytes, index| {
+                writer.write_primitive_block_owned(crate::block_builder::OwnedBlock {
+                    bytes,
+                    index,
+                    tagdata: None,
+                    way_members: None,
+                })
+            };
+            if bytes.len() <= self.limits.sure() {
+                write(bytes, index)?;
+            } else {
+                // The block may be past what the writer frames: `split`
+                // checks it and cuts it between elements if so, one input
+                // blob still one result for the order check and the totals.
+                // A block no cut fits is refused there, located here at
+                // its input blob.
+                let pieces =
+                    super::split::fit(bytes, index, item.numbering, &self.limits).map_err(at)?;
+                for (bytes, index) in pieces {
+                    write(bytes, index)?;
+                }
+            }
+            t.record_ns(&self.counters.consumer_write_ns);
+        }
+        // Counted after the write, so on a mid-stream error the totals cover
+        // only output actually emitted.
+        let totals = &mut self.totals;
+        totals.written = totals.written.saturating_add(item.count);
+        totals.orphans = totals.orphans.saturating_add(item.orphans);
+        if !item.overflow.is_empty() {
+            totals.overflow.push(item.overflow);
+        }
+        Ok(())
+    }
+}
+
+impl crate::ordered_pool::StreamConsumer<std::convert::Infallible, Rewritten> for RewriteSink<'_> {
+    fn item(&mut self, _: usize, item: std::convert::Infallible) -> crate::Result<()> {
+        match item {}
+    }
+
+    fn finish_task(&mut self, _: usize, item: Rewritten) -> crate::Result<()> {
+        self.accept(item)
+    }
 }
 
 #[cfg(test)]

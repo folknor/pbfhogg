@@ -508,3 +508,20 @@ window, the same as for stage 2d"; pass 1 uses `single_terminal_window`
 (workers plus the result channel depth), stage 2d `default_window`, so the
 windows differ. `renumber/pool.rs`'s module doc was corrected for the same
 move; reword these two to match it.
+
+## DOC-100 - pipeline.md describes sparse pass 0's reservation and spill as they were
+
+Reported by: the spar accounting of the discovery-overlap residue, from a
+scout lateral (2026-12-01); read from source.
+
+The add-locations-to-ways "Sparse" paragraph in `reference/pipeline.md`
+says pass 0 inserts into "a set reserved from the node blobs' claimed
+`max_id`, capped by the input size; refs outside the reservation, and every
+ref of an unindexed input, are unioned serially on the calling thread". Both
+halves are stale. Pass 0 now runs on the walk's stream and reserves from the
+walker's captured input size alone (`IdSet::lazy_file_bound`), unindexed
+input included, and refs outside the reservation go to the signed-chunk
+spill owners (`spill::Owners::collect` in
+`crates/lib/src/commands/altw/mod.rs`), not a serial union.
+`reference/indexdata-trust.md` "Allocation from claims" already states the
+current behaviour; reword the pipeline paragraph to match it.

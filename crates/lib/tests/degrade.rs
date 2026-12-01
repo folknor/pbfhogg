@@ -230,6 +230,69 @@ fn an_empty_reencode_needs_indexdata_unless_forced() {
     assert_eq!(forced.result.expect("forced").elements_written, 13);
 }
 
+/// A re-encode's node phase starts on the header walk's stream, so node
+/// workers run before the walk reaches an unindexed blob past them. The
+/// walk's partial-index refusal still decides the run, at that blob, and the
+/// staged output the node phase wrote to is never published.
+#[test]
+fn a_reencode_refuses_a_late_partial_index_after_node_workers_start() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("late-unindexed.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    let header = HeaderBuilder::new().sorted().build().expect("build header");
+    let mut writer = PbfWriter::new(Vec::new(), Compression::None);
+    writer.write_header(&header).expect("write header");
+    let mut nodes = BlockBuilder::new();
+    nodes.add_node(1, 0, 0, [], None);
+    let node = nodes.take().expect("take").expect("a block");
+    // The tail lies beyond the scanner queue and the reorder window.
+    for _ in 0..2_048 {
+        writer.write_primitive_block(node).expect("node");
+    }
+    let prefix = writer.into_inner().expect("bytes");
+    let refuse = |prefix: Vec<u8>| {
+        let tail = prefix.len() as u64;
+        let mut ways = BlockBuilder::new();
+        ways.add_way(1, [], &[1], None);
+        let mut writer = PbfWriter::new(prefix, Compression::None);
+        writer
+            .write_primitive_block_no_indexdata(ways.take().expect("take").expect("a block"))
+            .expect("unindexed way");
+        std::fs::write(&input, writer.into_inner().expect("bytes")).expect("write fixture");
+
+        let refused = run(&input, &output, reencode(Reencode::default()), false);
+        assert!(
+            refused
+                .counters
+                .iter()
+                .any(|(name, _)| name == "ordered_pool_result_recv_wait_ns"),
+            "the node phase's ordered pool ran"
+        );
+        let err = refused
+            .result
+            .err()
+            .expect("a late partial index is refused");
+        assert!(
+            matches!(
+                err.kind(),
+                pbfhogg::ErrorKind::MissingIndexdata { partial: true, .. }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.blob_index(), Some(2_049));
+        assert_eq!(err.byte_offset(), Some(pbfhogg::ByteOffset(tail)));
+        assert!(!output.exists(), "a refused run publishes nothing");
+    };
+    // Valid nodes, and a node payload the workers refuse long before the
+    // walk reaches the tail: the walk's refusal wins either way.
+    refuse(prefix.clone());
+    refuse(crate::common::adversarial::mutate_blob_payload(
+        &prefix,
+        2,
+        |payload| *payload = vec![0xff],
+    ));
+}
+
 #[test]
 fn forced_drop_ids_matches_indexed_output_with_signed_and_repeated_ids() {
     let dir = crate::common::test_scratch();

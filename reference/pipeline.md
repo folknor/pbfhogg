@@ -65,7 +65,8 @@ episodes run ahead of discovery on a cold dense file.
 
 Materialized schedules use `ordered_pool::run_ordered`: classify's ordered phase
 (`parallel_classify_phase_ordered`: geocode pass 2, indexed repack's way and
-relation phases, degrade, getparents, tags-filter pass 2,
+relation phases, degrade's way and relation phases and every phase under
+`--drop-ids` or forced unindexed input, getparents, tags-filter pass 2,
 multi-extract's region writer), renumber's rewrite stages, extract's
 `pread_execute`, multi-extract's node pass, and altw's sparse passthrough,
 external stage 1 pass A and external stage 4. Workers claim tasks from an
@@ -144,6 +145,15 @@ refusal publishes none. A file whose first data blob proves unindexed
 publishes nothing to the node phase and takes the unindexed route. If the
 input's size cannot be read before the walk, repack takes the completed
 walk instead, so a framing refusal still precedes that failure.
+
+`degrade`'s decode path without `--drop-ids` runs its node phase the same
+way. The input size (an fstat of the walk's file description), the output
+header and the staged writer are all taken inside the node phase, so a
+framing refusal also outranks their failures. The streamed node phase
+issues no payload `WILLNEED`; the completed way and relation phases do. `--drop-ids` keeps the completed
+walk: its selection needs every blob and must finish before the writer
+opens. A forced unindexed input publishes nothing to the node phase and
+runs all three phases over the completed schedule.
 
 The producer returns its framing outcome separately. On a consumer error,
 dropping the descriptor receiver releases the producer from queue waits so

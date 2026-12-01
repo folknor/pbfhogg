@@ -1057,6 +1057,15 @@ pub(crate) fn external_join_in(
     let ref_count_sidecar = scratch.file("way-ref-counts")?;
     let per_way_refcount_sidecar = scratch.file("per-way-refcounts")?;
 
+    // This walk completes before anything starts, on purpose. Stage 1 needs
+    // the completed metadata: the order check across blob ID ranges and the
+    // `KeyPlan` layout built from every node blob's claim, so it cannot
+    // begin on a streamed schedule. The relation-member scan is the only
+    // work that could start earlier, and it already runs beside stage 1 pass
+    // A; on the recorded planet cells it ended inside pass A. Starting it
+    // during discovery would move work that was off the critical path there,
+    // and would need new arbitration against a stage 1 failure, which today
+    // wins over the scan's result.
     host.invocation.marker("EXTJOIN_META_SCAN_START");
     let t_meta = crate::counters::Stopwatch::start();
     let blob_meta = blob_meta::scan_blob_metadata(input, !keep_untagged_nodes, host)?;

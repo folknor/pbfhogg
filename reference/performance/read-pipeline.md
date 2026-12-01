@@ -286,7 +286,8 @@ for one-frame read-ahead on the caller.
 
 The streaming adopters are time-snapshot, cat clean with or without a type
 selection, PBF ID-list reads, inspect tags with any blob filter, inspect
-nodes on either input, forced raw repack, and indexed repack's node phase.
+nodes on either input, forced raw repack, the node phases of indexed repack
+and of degrade without `--drop-ids`, and check --locations' node pass.
 Completed schedules still serve routes that size from global facts or plan
 across kinds before work. Streaming keeps late framing refusals ahead of
 worker errors where the completed walk had that precedence. Probe windows

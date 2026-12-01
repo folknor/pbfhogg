@@ -680,6 +680,11 @@ pub(super) fn run_pass1_5(
 /// read of the entire file (about 90 GB) to reach the relation blobs at its
 /// tail.
 ///
+/// The walk completes before Pass 1 rather than feeding it as it goes. On a
+/// sorted file the relation blobs Pass 1 reads are the file's tail, so a
+/// streamed Pass 1 could start only as the walk ends; the streamed ports
+/// whose selection was relation blobs measured neutral for that reason.
+///
 /// Consolidates two previously-separate header walks (Pass 1.5's
 /// `build_way_schedule_and_max_node_id` and Pass 2a's
 /// `build_classify_schedule(Node)`). At Europe the consolidated walk

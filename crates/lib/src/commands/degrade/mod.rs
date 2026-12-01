@@ -112,7 +112,7 @@ use crate::owned::{
 use crate::read::frame::Frames;
 use crate::read::input::InputSource;
 use crate::read::project_ids::{IdScratch, KindIds};
-use crate::scan::classify::{KindSchedules, parallel_project_phase};
+use crate::scan::classify::{KindSchedules, PhasedRest, parallel_project_phase};
 use crate::write::WriteOptions;
 use crate::writer::{Compression, PbfWriter, strip_blob_header_fields};
 use crate::{Element, ElementReader};
@@ -1197,35 +1197,6 @@ fn degrade_decode_path(
         .header()
         .clone();
 
-    let (schedules, shared_file, _max_ids) = crate::scan::classify::build_classify_schedules_split(
-        input,
-        crate::scan::classify::KindClaims::Refuse,
-        host,
-    )?;
-    // Use the input size as a preallocation budget for the caller-supplied
-    // cap. Compressed input can expand to more elements than bytes; the
-    // vectors grow as needed without changing the requested block cap.
-    let prealloc_bound =
-        usize::try_from(shared_file.file().metadata()?.len()).unwrap_or(usize::MAX);
-
-    // Selection must finish before opening the writer: an over-large N must
-    // not leave a header-only output behind.
-    let mut drop_occurrences: u64 = 0;
-    let drop_sets = if let Some(spec) = reencode.drop_ids {
-        host.invocation.marker("DEGRADE_DROP_SELECT_START");
-        let (sets, occurrences) = select_drop_sets(&shared_file, &schedules, spec, host)?;
-        host.invocation.marker("DEGRADE_DROP_SELECT_END");
-        drop_occurrences = occurrences;
-        Some(sets)
-    } else {
-        None
-    };
-
-    // Keep the per-kind rewrite schedules to preserve output order and blob
-    // boundaries. Forcing unindexed input still repeats inflation in the
-    // rewrite because a single pass would need to buffer or spool later kinds.
-    let (node_schedule, way_schedule, rel_schedule) = schedules.into_replicated();
-
     // Every way is re-encoded without inline coordinates or prepass fields;
     // under --strip-locations that is the request, not a loss to warn about.
     let facts = OutputFacts {
@@ -1245,47 +1216,148 @@ fn degrade_decode_path(
             Ways::Reencoded
         })
     };
-    let header_bytes = super::output_header::build_one(&header, &facts, overrides, host)?.bytes;
-    let mut writer = writer_from_header_bytes(output, compression, &header_bytes, backend, host)?;
+    // The walk descriptor's fstat is the preallocation budget for the
+    // caller-supplied cap: compressed input can expand to more elements than
+    // bytes, and the vectors grow as needed without changing the requested
+    // block cap.
+    let prealloc_bound_of = |file: &crate::read::input::InputFile| -> Result<usize> {
+        Ok(usize::try_from(file.file().metadata()?.len()).unwrap_or(usize::MAX))
+    };
+    let open_writer = || -> Result<PbfWriter<FileWriter>> {
+        let header_bytes = super::output_header::build_one(&header, &facts, overrides, host)?.bytes;
+        writer_from_header_bytes(output, compression, &header_bytes, backend, host)
+    };
+    let phase = |file: &crate::read::input::InputFile,
+                 entries: PhaseEntries<'_>,
+                 kind: ElementKind,
+                 prealloc_bound: usize,
+                 drop: Option<&FxHashSet<i64>>,
+                 writer: &mut PbfWriter<FileWriter>| {
+        run_kind_phase(
+            file,
+            entries,
+            kind,
+            reencode,
+            prealloc_bound,
+            flags,
+            compression,
+            drop,
+            writer,
+            host,
+        )
+    };
+
+    let mut drop_occurrences: u64 = 0;
+    let shared_file;
+    let prealloc_bound;
+    let mut writer;
+    let drop_sets;
+    let node_stats;
+    // Keep the per-kind rewrite schedules to preserve output order and blob
+    // boundaries. Forcing unindexed input still repeats inflation in the
+    // rewrite because a single pass would need to buffer or spool later kinds.
+    let (way_schedule, rel_schedule) = if let Some(spec) = reencode.drop_ids {
+        // Selection needs every blob's candidates, and must finish before the
+        // writer opens: an over-large N must not leave a header-only output
+        // behind. So this route completes the walk first.
+        let (schedules, file, _max_ids) = crate::scan::classify::build_classify_schedules_split(
+            input,
+            crate::scan::classify::KindClaims::Refuse,
+            host,
+        )?;
+        let bound = prealloc_bound_of(&file)?;
+        host.invocation.marker("DEGRADE_DROP_SELECT_START");
+        let (sets, occurrences) = select_drop_sets(&file, &schedules, spec, host)?;
+        host.invocation.marker("DEGRADE_DROP_SELECT_END");
+        drop_occurrences = occurrences;
+        let mut opened = open_writer()?;
+        let (node_schedule, ways, relations) = schedules.into_replicated();
+        host.invocation.marker("DEGRADE_NODES_START");
+        node_stats = phase(
+            &file,
+            PhaseEntries::Schedule(&node_schedule),
+            ElementKind::Node,
+            bound,
+            Some(sets.for_kind(ElementKind::Node)),
+            &mut opened,
+        )?;
+        host.invocation.marker("DEGRADE_NODES_END");
+        shared_file = file;
+        prealloc_bound = bound;
+        writer = opened;
+        drop_sets = Some(sets);
+        (ways, relations)
+    } else {
+        // The node phase runs on the header walk's stream. Everything it does
+        // is provisional, the output's opening included: a refusal from the
+        // full walk outranks its errors, and its frames reach only the staged
+        // output, which a failed run discards.
+        host.invocation.marker("DEGRADE_NODES_START");
+        let ((file, bound, mut opened, streamed), rest) = crate::scan::classify::stream_node_phase(
+            input.into(),
+            crate::scan::classify::KindClaims::Refuse,
+            host,
+            |file, entries| {
+                let bound = prealloc_bound_of(file)?;
+                let mut opened = open_writer()?;
+                let stats = phase(
+                    file,
+                    PhaseEntries::Stream(entries),
+                    ElementKind::Node,
+                    bound,
+                    None,
+                    &mut opened,
+                )?;
+                Ok((file.clone(), bound, opened, stats))
+            },
+        )?;
+        let rest = match rest {
+            PhasedRest::Indexed {
+                ways, relations, ..
+            } => {
+                node_stats = streamed;
+                (ways, relations)
+            }
+            // A forced unindexed input published nothing: no blob's kind is
+            // known before it is decoded, so every phase reads every blob.
+            PhasedRest::Unindexed(blobs) => {
+                node_stats = phase(
+                    &file,
+                    PhaseEntries::Schedule(&blobs),
+                    ElementKind::Node,
+                    bound,
+                    None,
+                    &mut opened,
+                )?;
+                (blobs.clone(), blobs)
+            }
+        };
+        host.invocation.marker("DEGRADE_NODES_END");
+        shared_file = file;
+        prealloc_bound = bound;
+        writer = opened;
+        drop_sets = None;
+        rest
+    };
 
     let mut blobs_written: u64 = 0;
     let mut elements_written: u64 = 0;
     let mut unsort_fired = [false; 3];
-
-    host.invocation.marker("DEGRADE_NODES_START");
-    let s = run_kind_phase(
-        &shared_file,
-        &node_schedule,
-        ElementKind::Node,
-        reencode,
-        prealloc_bound,
-        flags,
-        compression,
-        drop_sets
-            .as_ref()
-            .map(|sets| sets.for_kind(ElementKind::Node)),
-        &mut writer,
-        host,
-    )?;
-    host.invocation.marker("DEGRADE_NODES_END");
+    let s = node_stats;
     blobs_written += s.blobs;
     elements_written += s.elements;
     unsort_fired[0] = s.unsort_fired;
 
     host.invocation.marker("DEGRADE_WAYS_START");
-    let s = run_kind_phase(
+    let s = phase(
         &shared_file,
-        &way_schedule,
+        PhaseEntries::Schedule(&way_schedule),
         ElementKind::Way,
-        reencode,
         prealloc_bound,
-        flags,
-        compression,
         drop_sets
             .as_ref()
             .map(|sets| sets.for_kind(ElementKind::Way)),
         &mut writer,
-        host,
     )?;
     host.invocation.marker("DEGRADE_WAYS_END");
     blobs_written += s.blobs;
@@ -1293,19 +1365,15 @@ fn degrade_decode_path(
     unsort_fired[1] = s.unsort_fired;
 
     host.invocation.marker("DEGRADE_RELATIONS_START");
-    let s = run_kind_phase(
+    let s = phase(
         &shared_file,
-        &rel_schedule,
+        PhaseEntries::Schedule(&rel_schedule),
         ElementKind::Relation,
-        reencode,
         prealloc_bound,
-        flags,
-        compression,
         drop_sets
             .as_ref()
             .map(|sets| sets.for_kind(ElementKind::Relation)),
         &mut writer,
-        host,
     )?;
     host.invocation.marker("DEGRADE_RELATIONS_END");
     blobs_written += s.blobs;
@@ -1437,6 +1505,22 @@ struct PhaseStats {
     unsort_fired: bool,
 }
 
+impl PhaseStats {
+    const EMPTY: Self = Self {
+        blobs: 0,
+        elements: 0,
+        unsort_fired: false,
+    };
+}
+
+/// The blobs one per-kind phase reads: a completed schedule, which the
+/// ordered pool advises ahead of its window, or the entries the header walk
+/// publishes while it is still discovering the file.
+enum PhaseEntries<'a> {
+    Schedule(&'a [crate::scan::classify::ScheduledBlob]),
+    Stream(&'a mut dyn Iterator<Item = crate::scan::classify::ScheduledBlob>),
+}
+
 /// Run one per-kind phase. Without an unsort mode every worker re-encodes
 /// and frames its blob whole (blocks of the cap, then the remainder as its
 /// own block), so output blobs follow the input's blob boundaries, IDs stay
@@ -1453,7 +1537,7 @@ struct PhaseStats {
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn run_kind_phase(
     shared_file: &crate::read::input::InputFile,
-    schedule: &[crate::scan::classify::ScheduledBlob],
+    mut entries: PhaseEntries<'_>,
     kind: ElementKind,
     reencode: Reencode,
     prealloc_bound: usize,
@@ -1465,13 +1549,16 @@ fn run_kind_phase(
 ) -> Result<PhaseStats> {
     let cap = reencode.block_cap;
 
-    if schedule.is_empty() {
-        return Ok(PhaseStats {
-            blobs: 0,
-            elements: 0,
-            unsort_fired: false,
-        });
-    }
+    // An empty phase allocates nothing and writes nothing; a stream is
+    // empty once its first pull ends it.
+    let first = match &mut entries {
+        PhaseEntries::Schedule([]) => return Ok(PhaseStats::EMPTY),
+        PhaseEntries::Schedule(_) => None,
+        PhaseEntries::Stream(stream) => match stream.next() {
+            None => return Ok(PhaseStats::EMPTY),
+            first => first,
+        },
+    };
 
     type PhaseResult = crate::Result<WorkerOutput>;
 
@@ -1494,112 +1581,142 @@ fn run_kind_phase(
     let mut blobs: u64 = 0;
     let mut elements: u64 = 0;
 
+    // Each worker keeps one builder and its refs scratch across blobs. Its
+    // preallocation is the default block's at most: the cap is user input,
+    // and the vectors grow if a block needs more.
+    let worker_init = || {
+        (
+            crate::commands::WorkerBuilder::new(BlockBuilder::with_element_cap_prealloc(
+                cap,
+                prealloc_bound.min(crate::tunables::DEFAULT_ELEMENT_CAP.get()),
+            )),
+            Vec::<i64>::new(),
+        )
+    };
+    let classify = |block: &crate::PrimitiveBlock,
+                    state: &mut (crate::commands::WorkerBuilder, Vec<i64>)|
+     -> PhaseResult {
+        let (worker, refs_buf) = state;
+        worker_decode_kind(
+            block,
+            kind,
+            reencode,
+            &intra_settled,
+            drop,
+            worker,
+            refs_buf,
+            crate::commands::FramedBlocks::with_fields(
+                compression,
+                &host.invocation.metrics().writer,
+                !flags.strip_indexdata,
+                !flags.strip_tagdata,
+            ),
+        )
+    };
+    // `position` is the blob's ordinal within this phase; the unsort replay
+    // restores input-blob boundaries from it.
+    let mut merge = |position: usize, out: WorkerOutput| -> Result<()> {
+        match out {
+            WorkerOutput::Framed {
+                frames,
+                elements: n,
+            } => {
+                // No unsort mode: nothing is ever in the central
+                // builder, so the frames go out as they are, in
+                // schedule order.
+                blobs += frames.len() as u64;
+                for frame in frames {
+                    writer.write_raw_owned(frame)?;
+                }
+                elements += n;
+            }
+            WorkerOutput::Encoded {
+                mut blocks,
+                elements: n,
+            } => {
+                // A preceding owned tail can leave a partial block at
+                // its input boundary. Close it before the worker's blocks.
+                if !bb.is_empty() {
+                    flush_local(&mut bb, &mut output)?;
+                    blobs += write_central(&mut output, writer, flags)?;
+                }
+                blobs += write_central(&mut blocks, writer, flags)?;
+                elements += n;
+                intra_worker_blobs += 1;
+            }
+            WorkerOutput::Owned { records, bytes } => {
+                let tail_n = records.len() as u64;
+                // The worker and this state both follow
+                // `reencode.unsort`, so owned elements come only with it.
+                let Some(state) = unsort.as_mut() else {
+                    return Err(crate::error::Error::internal(
+                        "a degrade worker shipped owned elements without an unsort mode",
+                    ));
+                };
+                if state.done
+                    && let Some(batch) = &mut cross_blob
+                {
+                    blobs += batch.push(records, bytes, &mut bb, writer)?;
+                    elements += tail_n;
+                    return Ok(());
+                }
+                // `--unsort-intra` flushes the central builder at every
+                // input-blob boundary, so output blobs mirror input
+                // blobs (the swap of the first two same-kind elements
+                // lands inside the first output block whatever the
+                // boundaries). `--unsort` suppresses the flush so the
+                // central builder packs continuously to cap across
+                // input blobs and the boundary swap straddles a real
+                // output-blob boundary (cross-blob overlap).
+                if !reencode.suppress_boundary_flush() && !bb.is_empty() {
+                    flush_local(&mut bb, &mut output)?;
+                }
+                let was_done = state.done;
+                feed_tail_unsort(records, position as u64, state, &mut bb, &mut output)?;
+                if !was_done && state.done && state.mode == Unsort::IntraBlob {
+                    intra_settled.store(true, Relaxed);
+                }
+                blobs += write_central(&mut output, writer, flags)?;
+                elements += tail_n;
+            }
+        }
+        Ok(())
+    };
+
     // Results arrive in schedule order through the ordered pool, whose window
     // bounds the decoded payloads in flight. A write or encode error ends the
     // phase at its position.
-    crate::scan::classify::parallel_classify_phase_ordered(
-        shared_file,
-        schedule,
-        None,
-        None,
-        // Each worker keeps one builder and its refs scratch across blobs.
-        // Its preallocation is the default block's at most: the cap is user
-        // input, and the vectors grow if a block needs more.
-        || {
-            (
-                crate::commands::WorkerBuilder::new(BlockBuilder::with_element_cap_prealloc(
-                    cap,
-                    prealloc_bound.min(crate::tunables::DEFAULT_ELEMENT_CAP.get()),
-                )),
-                Vec::<i64>::new(),
-            )
-        },
-        |block, (worker, refs_buf)| -> PhaseResult {
-            worker_decode_kind(
-                block,
-                kind,
-                reencode,
-                &intra_settled,
-                drop,
-                worker,
-                refs_buf,
-                crate::commands::FramedBlocks::with_fields(
-                    compression,
-                    &host.invocation.metrics().writer,
-                    !flags.strip_indexdata,
-                    !flags.strip_tagdata,
-                ),
-            )
-        },
-        |position, out| {
-            match out {
-                WorkerOutput::Framed {
-                    frames,
-                    elements: n,
-                } => {
-                    // No unsort mode: nothing is ever in the central
-                    // builder, so the frames go out as they are, in
-                    // schedule order.
-                    blobs += frames.len() as u64;
-                    for frame in frames {
-                        writer.write_raw_owned(frame)?;
-                    }
-                    elements += n;
-                }
-                WorkerOutput::Encoded {
-                    mut blocks,
-                    elements: n,
-                } => {
-                    // A preceding owned tail can leave a partial block at
-                    // its input boundary. Close it before the worker's blocks.
-                    if !bb.is_empty() {
-                        flush_local(&mut bb, &mut output)?;
-                        blobs += write_central(&mut output, writer, flags)?;
-                    }
-                    blobs += write_central(&mut blocks, writer, flags)?;
-                    elements += n;
-                    intra_worker_blobs += 1;
-                }
-                WorkerOutput::Owned { records, bytes } => {
-                    let tail_n = records.len() as u64;
-                    // The worker and this state both follow
-                    // `reencode.unsort`, so owned elements come only with it.
-                    let Some(state) = unsort.as_mut() else {
-                        return Err(crate::error::Error::internal(
-                            "a degrade worker shipped owned elements without an unsort mode",
-                        ));
-                    };
-                    if state.done
-                        && let Some(batch) = &mut cross_blob
-                    {
-                        blobs += batch.push(records, bytes, &mut bb, writer)?;
-                        elements += tail_n;
-                        return Ok(());
-                    }
-                    // `--unsort-intra` flushes the central builder at every
-                    // input-blob boundary, so output blobs mirror input
-                    // blobs (the swap of the first two same-kind elements
-                    // lands inside the first output block whatever the
-                    // boundaries). `--unsort` suppresses the flush so the
-                    // central builder packs continuously to cap across
-                    // input blobs and the boundary swap straddles a real
-                    // output-blob boundary (cross-blob overlap).
-                    if !reencode.suppress_boundary_flush() && !bb.is_empty() {
-                        flush_local(&mut bb, &mut output)?;
-                    }
-                    let was_done = state.done;
-                    feed_tail_unsort(records, position as u64, state, &mut bb, &mut output)?;
-                    if !was_done && state.done && state.mode == Unsort::IntraBlob {
-                        intra_settled.store(true, Relaxed);
-                    }
-                    blobs += write_central(&mut output, writer, flags)?;
-                    elements += tail_n;
-                }
-            }
-            Ok(())
-        },
-        host,
-    )?;
+    match entries {
+        PhaseEntries::Schedule(schedule) => {
+            crate::scan::classify::parallel_classify_phase_ordered(
+                shared_file,
+                schedule,
+                None,
+                None,
+                worker_init,
+                classify,
+                &mut merge,
+                host,
+            )?;
+        }
+        PhaseEntries::Stream(rest) => {
+            let mut position = 0_usize;
+            crate::scan::classify::run_stream_ordered(
+                shared_file,
+                &mut first.into_iter().chain(rest),
+                None,
+                None,
+                worker_init,
+                |buffer, state| classify(&buffer.block()?, state),
+                |_, _, out| {
+                    let at = position;
+                    position += 1;
+                    merge(at, out)
+                },
+                host,
+            )?;
+        }
+    }
 
     // End-of-phase: settle anything still buffered (its elements were
     // already counted in their input tails), then flush the central builder

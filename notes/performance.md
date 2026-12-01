@@ -86,38 +86,53 @@ Streamed at 2026-11-30 (`with_schedule_stream` in `scan/classify.rs`, which
 takes kind and tag blob filters, and `stream_node_phase` for kind-phased
 passes): time-filter snapshot, `cat --clean` with or without `--type`, PBF
 ID lists, `inspect tags` with any filter, `inspect --nodes` on either input,
-forced raw repack, and indexed repack's node phase. Each port gained 7-34%
-cold on Germany except relation-only selections, whose blobs end the file
-(neutral). Measurements are in `reference/performance/` per command.
+forced raw repack, and indexed repack's node phase; then (2026-12-01)
+check --locations' node pass (landed with a way-validation change, so its
+gain is not the port's alone) and degrade's node phase without `--drop-ids`
+(cold Germany -6.6%). The other ports gained 7-34% cold on Germany except
+relation-only selections, whose blobs end the file (neutral). Measurements
+are in `reference/performance/` per command.
 
-Remaining completed-walk routes, surveyed and sparred (codex session
-`01a22bc9`) but not ported, with what could start before the walk ends:
+Remaining completed-walk routes, surveyed and sparred (codex sessions
+`01a22bc9`, `01a2300c`) but not ported, with what could start before the
+walk ends:
 
-- degrade without `--drop-ids`: the same node-phase overlap as indexed
-  repack through `stream_node_phase`, once its ordered phase takes an entry
-  stream. Drop selection needs the whole schedule before the writer opens,
-  but its per-blob candidates could be computed during discovery.
-- geocode build: indexed relation Pass 1 can start as relation descriptors
-  arrive; `max_node_id` first matters in Pass 1.5.
+- renumber, a strong candidate (unmeasured): `base_new_id` is a per-kind
+  prefix sum of claimed counts, known per blob as claims arrive. The signed
+  ID-range check must still cover the whole node schedule after a worker
+  fails, arbitrated framing first, then the range refusal, then ordered
+  work; the final claimed count and the max-sized atomic set reservation
+  need their own handling.
+- smart extract's unsorted pass 2 has its dependency IDs before it builds
+  the fallback way schedule; on unsorted input ways can sit near the front,
+  so the relation-tail argument does not apply. Each blob projects a
+  bounded result merged by set union.
 - tags-filter two-pass, sparse ALTW pass 0, `check --refs`: the claimed
   maxima only size the atomic fast paths, and spill paths already accept
   uncovered IDs, so collection could run during discovery into growable
   sets. Reference checks still need complete node membership before
-  judging ways. The allocation change needs its own measurement.
-- renumber: `base_new_id` is a per-kind prefix sum of claimed counts, known
-  per blob as claims arrive; the whole-kind ID-range precheck must keep its
-  precedence over earlier payload errors.
+  judging ways. The allocation change needs its own measurement against
+  the overlap.
 - `check --ids` and the bare check pair: per-blob judgements can start
   with provisional outcomes; `stop_on_finding` and the front probe's finding
   need separate arbitration.
-- external ALTW: stage 1 needs the whole-file order verdict and the
-  `KeyPlan` layout; only the optional relation-member scan could start
-  early.
-- smart extract's unsorted pass 2 has its dependency IDs before it builds
-  the fallback way schedule.
+- degrade `--drop-ids`: global selection and the writer stay behind the
+  walk, but each blob's smallest-N candidates could be computed during
+  discovery, keeping node, way, relation order among payload errors.
 
-Streamed routes issue no payload `WILLNEED`; measured neutral on the one
-selection where it could matter (relation tag counts).
+Not ported, with the reason at the code: geocode build's indexed Pass 1
+(on sorted input its relation blobs are the file's tail; unsorted indexed
+input, which geocode accepts, could place them earlier and is unmeasured)
+and external ALTW (stage 1 needs the completed walk; the relation-member
+scan ended inside pass A on the recorded planet cells).
+Other completed walks were never surveyed for this: sparse ALTW pass 1 and
+its relation-member scan, the ALTW route estimate and passthrough walks,
+`getid --add-referenced`, extract and multi-extract schedules, smart pass 1,
+the inspect scan, the apply-changes scanner and `blob_merge`. Several are
+selective consumers.
+
+Streamed phases issue no payload `WILLNEED`; the omission measured neutral
+on relation tag counts, and is unmeasured on its own elsewhere.
 
 Redesign (indexdata): one executing catalog per command (ordinal, offsets,
 lengths, complete index claim, optional compact tag metadata, observed facts

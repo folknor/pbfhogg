@@ -1,5 +1,37 @@
 # Repack Degrade
 
+## Streaming degrade's node phase (bygg, 2026-12-01, against `1ae77265`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD perturb-pbf --dataset germany --strip-locations yes
+brokkr bench --iterations 1 perturb-pbf --dataset germany --strip-locations yes
+```
+
+A is `1ae77265`, which finished the split header walk before the node
+phase. B runs the node phase on the walk's stream, with the output opened
+inside it, and the way and relation phases on the descriptors the walk
+kept. `--strip-locations` takes the decode path without `--drop-ids`, the
+route that streams. Before each cold cell `scripts/evict_page_cache.py`
+applied file-scoped `POSIX_FADV_DONTNEED` to the indexed Germany input;
+the warm pair followed with no eviction. A/B alternated in table order.
+
+| Cache | Arm | Wall | Run |
+|---|---|---:|---|
+| Cold | A | 7,996 ms | `1f2d5ecd` |
+| Cold | B | 7,459 ms | `e29f3d7e` |
+| Cold | A | 7,957 ms | `7101f905` |
+| Cold | B | 7,428 ms | `29e41052` |
+| Warm | A | 6,772 ms | `e521097a` |
+| Warm | B | 6,718 ms | `ad333681` |
+
+Keep. Cold wall fell 6.7% and 6.6%, warm 0.8%. In the second cold pair A
+spent 1,235 ms in `SCHEDULE_SCAN_LOOP` at 0.1 cores, then 3,424 ms of node
+phase; B's walk span, node work included, took 4,116 ms at 25 cores. Way
+(3.13 s and 3.12 s) and relation phases are unchanged. No io_uring arm:
+io_uring is disabled on bygg by its memlock limit, and the change does not
+touch output staging. The Denmark `degrade` verifier passed against
+osmium.
+
 ## Slice cursor that passes the prefix without building it (bygg, 2026-12-01, against `3ba9b049`)
 
 Grow slices used to reach their start with `elements().filter(kind).skip(start)`,

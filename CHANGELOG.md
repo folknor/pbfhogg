@@ -774,6 +774,14 @@
   (27.8%) and total scratch writes fell by 9.5% against `68ebf4d8`.
   [Measurements](reference/performance/add-locations-to-ways.md#compact-external-request-frames-bygg-2026-11-30-against-68ebf4d8).
 
+- **`degrade` re-encodes overlap cold header discovery with the node
+  phase.** Without `--drop-ids`, the decode path re-encodes node blobs
+  while the header walk finds the ways and relations: cold indexed Germany
+  on bygg took 6.6% less time against `1ae77265`, warm 0.8%. A late
+  framing refusal still wins over node-phase and output-opening errors, and
+  publishes nothing. `--drop-ids` and forced unindexed input are unchanged.
+  [Measurements](reference/performance/repack-degrade.md#streaming-degrades-node-phase-bygg-2026-12-01-against-1ae77265).
+
 - **Indexed `repack`, indexed `inspect --nodes`, `inspect tags` with
   `--type` or a tag filter, and `cat --clean --type` also overlap cold
   header discovery with payload work.** On cold indexed Germany on bygg

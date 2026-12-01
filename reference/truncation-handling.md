@@ -415,7 +415,8 @@ must fit `u32`, and dense `keys_vals` entries must fit a
 nonnegative `int32`. Neither guards memory safety (tag lookups are
 checked). The first keeps the element decoder in agreement with
 the raw scanners that read the same indices and refuse oversized
-ones (`blob_meta`'s tag scan, way classification in `scan/way.rs`);
+ones (`blob_meta`'s tag scan, the geocode builder's Pass 1.5 way
+classification);
 the second keeps every index representable as the nonnegative
 `i32` that the dense raw-tag iterator narrows it to. On top of the
 width, each tag index must also lie in the string table (step 6

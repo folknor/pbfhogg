@@ -1078,6 +1078,118 @@ mod tests {
         }
     }
 
+    /// Strings that appear twice in one string table, built by hand
+    /// because `BlockBuilder` interns. Index 1..=4 and 6..=9 hold the same
+    /// texts; index 5 is the shared name value and 10 an unused key.
+    const DUPLICATE_STRINGS: [&str; 11] = [
+        "",
+        "highway",
+        "name",
+        "residential",
+        "footway",
+        "Main",
+        "highway",
+        "name",
+        "residential",
+        "footway",
+        "unused",
+    ];
+
+    fn hand_way(id: i64, keys: &[u64], vals: &[u64]) -> Vec<u8> {
+        use crate::read::wire_fixtures::{deltas, field_bytes, field_varint, packed};
+        let mut way = Vec::new();
+        field_varint(&mut way, 1, u64::try_from(id).expect("positive id"));
+        field_bytes(&mut way, 2, &packed(keys.iter().copied()));
+        field_bytes(&mut way, 3, &packed(vals.iter().copied()));
+        field_bytes(&mut way, 8, &deltas(&[10 + id, 20 + id]));
+        way
+    }
+
+    /// Classification compares string bytes, never one resolved index per
+    /// literal: a key or highway value referenced through a later duplicate
+    /// in the string table classifies as through its first occurrence, as
+    /// the decoded tags (and libosmium, which keeps duplicates at their own
+    /// indices) read it.
+    #[test]
+    fn extraction_classifies_duplicate_string_table_entries_by_bytes() {
+        use super::super::way_store::{ROLE_STREET, VALUE_NAME};
+        use crate::read::wire_fixtures::{Group, block};
+        let bytes = block(
+            &DUPLICATE_STRINGS,
+            &[Group {
+                ways: vec![
+                    hand_way(1, &[1, 2], &[3, 5]),
+                    hand_way(2, &[6, 7], &[8, 5]),
+                    hand_way(3, &[1, 2], &[4, 5]),
+                    hand_way(4, &[6, 7], &[9, 5]),
+                    hand_way(5, &[1, 7], &[8, 5]),
+                    hand_way(6, &[6, 2], &[4, 5]),
+                ],
+                ..Group::default()
+            }],
+        );
+        let (records, _) = extract(&bytes, &crate::idset::IdSet::new());
+        let got: Vec<_> = records
+            .iter()
+            .map(|(id, roles, values, refs)| {
+                (*id, *roles, values[VALUE_NAME].clone(), refs.clone())
+            })
+            .collect();
+        let street = |id: i64| {
+            (
+                id,
+                ROLE_STREET,
+                Some("Main".to_owned()),
+                vec![10 + id, 20 + id],
+            )
+        };
+        // The footways (3, 4, 6) are excluded whichever index spells them.
+        assert_eq!(got, [street(1), street(2), street(5)]);
+    }
+
+    /// The scoped validator selects which value indices it checks by the
+    /// same per-index byte mask, so a value past the string table under a
+    /// later duplicate of a used key is refused, while under an unused key
+    /// it is skipped.
+    #[test]
+    fn scoped_validation_checks_values_under_duplicate_keys() {
+        use crate::read::wire_fixtures::{Group, block};
+        let project = |way: Vec<u8>| {
+            let bytes = block(
+                &DUPLICATE_STRINGS,
+                &[Group {
+                    ways: vec![way],
+                    ..Group::default()
+                }],
+            );
+            let mut w = super::ExtractWorker {
+                spans: Vec::new(),
+                matches: Vec::new(),
+                classes: Vec::new(),
+                refs_buf: Vec::new(),
+                segment: Vec::new(),
+                overflow_nodes: Vec::new(),
+            };
+            super::project_way_blob(
+                super::super::InputValidation::Scoped,
+                &bytes,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None,
+                &mut w,
+            )
+        };
+        project(hand_way(1, &[1, 10], &[3, 99])).expect("value under an unused key is skipped");
+        // The out-of-range value sits under the later `name`, then under the
+        // later `highway`.
+        for (keys, vals) in [([1, 7], [3, 99]), ([6, 2], [99, 5])] {
+            crate::test_support::assert_err_kind!(
+                project(hand_way(1, &keys, &vals)),
+                crate::ErrorKind::StringtableIndexOutOfBounds { index: 99 },
+            );
+        }
+    }
+
     /// The last occurrence of a key decides its value, and only the values
     /// a role reads are stored; refs outside the collector's range stay in
     /// the record.

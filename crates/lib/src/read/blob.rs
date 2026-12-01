@@ -489,15 +489,16 @@ impl<R: Read + Send> BlobReader<R> {
     /// Run this reader under `invocation`. It stops at the next frame once
     /// the token is tripped: iteration then yields one
     /// `ErrorKind::Cancelled` (unlocated: the run was stopped, nothing in the
-    /// input is at fault) and ends. Everything its reads record from here on
-    /// (page-cache advice, the pipelined engines' counters, their
-    /// decompression pools) counts into that invocation.
+    /// input is at fault) and ends. Page-cache advice during the walk and the
+    /// pipelined engines' counters and decompression pools count into that
+    /// invocation.
     ///
     /// Bind it before the first read. A reader built by a tokenless file
     /// constructor has already advised readahead at open under the fresh
     /// token it observes until rebound, so a failed advice at open stays
-    /// counted there; [`BlobReader::open_with`] binds the invocation from the
-    /// open.
+    /// counted there. A direct file reader also records its read-ahead totals
+    /// into the invocation that opened it. [`BlobReader::open_with`] binds
+    /// the invocation from the open.
     #[must_use]
     pub fn invocation(mut self, invocation: crate::host::Invocation) -> Self {
         self.frames.set_cancel(invocation);
@@ -774,8 +775,7 @@ impl BlobReader<FileReader> {
     #[cfg(feature = "linux-direct-io")]
     pub fn from_path_direct<P: AsRef<Path>>(path: P) -> Result<Self> {
         // O_DIRECT: no pages to evict, and `evict_page_cache` keeps it so.
-        let reader = FileReader::direct(path.as_ref())?;
-        Ok(Self::from_reader(reader, path.as_ref()))
+        Self::open(path, true)
     }
 
     /// Open a file under `host`: buffered or O_DIRECT per `direct`, with the

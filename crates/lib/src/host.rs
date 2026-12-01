@@ -814,7 +814,7 @@ mod word {
 /// that crossed the API boundary to the caller and still exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// A block iterator (`PipelinedBlocks`).
+    /// A block iterator (`PipelinedBlocks`) or an invocation-bound direct file reader.
     Session = 0,
     /// A `PbfWriter`.
     Writer = 1,
@@ -839,7 +839,7 @@ pub struct Capabilities {
     pub permits: u64,
     /// Whether a count saturated.
     pub saturated: bool,
-    /// Issued block iterators alive.
+    /// Issued block iterators and invocation-bound direct file readers alive.
     pub session: u64,
     /// Issued writers alive.
     pub writer: u64,
@@ -912,12 +912,13 @@ impl std::fmt::Display for SealRefusal {
 }
 
 /// The values issued to the caller that were still alive at a seal attempt,
-/// by kind: block iterators (`session`), writers (`writer`), bound outputs
+/// by kind: block iterators and direct file readers (`session`), writers
+/// (`writer`), bound outputs
 /// (`output`) and blocks (`buffer`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Census {
-    /// Issued block iterators alive.
+    /// Issued block iterators and invocation-bound direct file readers alive.
     pub session: u64,
     /// Issued writers alive.
     pub writer: u64,

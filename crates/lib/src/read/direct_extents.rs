@@ -1222,8 +1222,12 @@ impl DirectExtents {
         let Ok(call) = invocation.call() else {
             return;
         };
+        self.record_into(&call);
+    }
+
+    pub(crate) fn record_into(&self, recorder: &crate::host::Recorder) {
         let stats = self.stats.add(self.demand.stats);
-        let metrics = &call.metrics().direct_io;
+        let metrics = &recorder.metrics().direct_io;
         metrics.extent_leased_bytes.fetch_add(stats.leased, Relaxed);
         metrics
             .extent_copied_body_bytes

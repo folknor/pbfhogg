@@ -25,7 +25,23 @@ enum Inner {
     Buffered(BufReader<File>),
     /// O_DIRECT copying stream with read-ahead (Linux only).
     #[cfg(feature = "linux-direct-io")]
-    Direct(Box<DirectExtents>),
+    Direct(Box<DirectStream>),
+}
+
+#[cfg(feature = "linux-direct-io")]
+struct DirectStream {
+    extents: DirectExtents,
+    permit: Option<crate::host::Permit>,
+    _ticket: Option<crate::host::Ticket>,
+}
+
+#[cfg(feature = "linux-direct-io")]
+impl Drop for DirectStream {
+    fn drop(&mut self) {
+        if let Some(permit) = &self.permit {
+            self.extents.record_into(permit);
+        }
+    }
 }
 
 /// Name the file an open failed on, keeping the original error (and so its
@@ -132,8 +148,12 @@ impl FileReader {
         source: InputSource<'_>,
         invocation: Option<&crate::host::Recorder>,
     ) -> Result<Self> {
-        open_direct_with(source, invocation, DirectExtents::stream)
-            .map(|direct| Self(Inner::Direct(Box::new(direct))))
+        let extents = open_direct_with(source, invocation, DirectExtents::stream)?;
+        Ok(Self(Inner::Direct(Box::new(DirectStream {
+            extents,
+            permit: invocation.map(crate::host::Recorder::permit),
+            _ticket: invocation.map(|recorder| recorder.ticket(crate::host::Kind::Session)),
+        }))))
     }
 
     /// Open `source` under `invocation` as a leasing `O_DIRECT` frame source
@@ -196,7 +216,9 @@ impl FileReader {
     /// on the `direct` flag. A path (`&Path`, `&PathBuf`) is opened as
     /// given; a [`PinnedInput`](crate::read::input::PinnedInput) is opened as
     /// the file it pinned. A buffered open's failed readahead advice counts
-    /// into `invocation` (see [`FileReader::buffered_in`]).
+    /// into `invocation` (see [`FileReader::buffered_in`]). A direct reader
+    /// records its extent totals on drop and keeps the invocation open until
+    /// then.
     ///
     /// Returns an error if `direct` is true but the `linux-direct-io` feature
     /// is not enabled.
@@ -229,7 +251,7 @@ impl FileReader {
         match &self.0 {
             Inner::Buffered(r) => r.get_ref().metadata(),
             #[cfg(feature = "linux-direct-io")]
-            Inner::Direct(r) => r.file().metadata(),
+            Inner::Direct(r) => r.extents.file().metadata(),
         }
     }
 
@@ -268,7 +290,7 @@ impl FileReader {
                 r.read_exact(&mut sentinel)
             }
             #[cfg(feature = "linux-direct-io")]
-            Inner::Direct(r) => r.skip(n),
+            Inner::Direct(r) => r.extents.skip(n),
         }
     }
 }
@@ -292,7 +314,7 @@ impl FileReader {
         match &mut self.0 {
             Inner::Buffered(r) => append_buffered(r, n, out),
             #[cfg(feature = "linux-direct-io")]
-            Inner::Direct(r) => crate::read::frame::FrameSource::append(&mut **r, n, out),
+            Inner::Direct(r) => crate::read::frame::FrameSource::append(&mut r.extents, n, out),
         }
     }
 }
@@ -338,7 +360,7 @@ impl FileReader {
         use std::os::unix::io::AsRawFd;
         match &self.0 {
             Inner::Buffered(r) => r.get_ref().as_raw_fd(),
-            Inner::Direct(r) => r.file().as_raw_fd(),
+            Inner::Direct(r) => r.extents.file().as_raw_fd(),
         }
     }
 }
@@ -348,7 +370,7 @@ impl Read for FileReader {
         match &mut self.0 {
             Inner::Buffered(r) => r.read(buf),
             #[cfg(feature = "linux-direct-io")]
-            Inner::Direct(r) => r.read(buf),
+            Inner::Direct(r) => r.extents.read(buf),
         }
     }
 }
@@ -423,6 +445,37 @@ mod tests {
             assert_eq!((got_a, &x), (got_b, &y), "append of {n}");
         }
         assert!(!bytes.is_empty());
+    }
+
+    #[cfg(feature = "linux-direct-io")]
+    #[test]
+    fn a_direct_stream_records_read_ahead_when_dropped_early() {
+        use crate::host::{Invocation, SealOutcome};
+
+        let dir = crate::path_guard::tests::scratch();
+        let path = dir.path().join("in.bin");
+        let len = 4 * crate::write::IO_BUF_BYTES as u64;
+        std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+        let invocation = Invocation::new();
+        let mut reader = match super::FileReader::open_in(&path, true, &invocation) {
+            Err(err) if matches!(err.kind(), crate::ErrorKind::PlatformUnsupported { .. }) => {
+                return;
+            }
+            result => result.unwrap(),
+        };
+
+        reader.skip(len / 2).unwrap();
+        let SealOutcome::Outstanding(census) = invocation.seal() else {
+            panic!("the live stream should keep the invocation open");
+        };
+        assert_eq!(census.session, 1);
+        drop(reader);
+
+        let SealOutcome::Sealed(snapshot) = invocation.seal() else {
+            panic!("the dropped stream should let the invocation seal");
+        };
+        assert!(snapshot.get("direct_extent_bytes_high_water").unwrap_or(0) > 0);
+        assert_eq!(snapshot.get("direct_extent_leased_bytes").unwrap_or(0), 0);
     }
 
     /// Every Linux build hints sequential readahead on a buffered open. The

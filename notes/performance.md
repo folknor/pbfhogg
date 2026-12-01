@@ -785,17 +785,3 @@ gate: at most about 1.6 s, and it would weaken an exact check.
 Revisit sharing when repeated scans are material on a large change listing.
 Keep per-expression decisions, action order and delete bodies.
 [Daily replay bound](../reference/performance/verifier.md#tags-filter-reference-subsets-bygg-2026-11-29-1462b002).
-
-## PERF-095 - Direct streams report no read-ahead counters
-
-Reported by: the 2026-12-01 direct stream read-ahead landing.
-
-Every direct `FileReader` is now a copying `read::direct_extents` stream
-that reads ahead, but only the leased walks (`check --index`, plain cat)
-call `DirectExtents::record`, so `extent_read_wait_ns`,
-`extent_demand_handoffs` and `extent_bytes_high_water` stay zero for
-`BlobReader`, `ElementReader` and raw-frame streams. A `FileReader` holds
-no invocation to record into when it drops. Without the wait counter a
-stream's read-bound share has to be inferred from walls and core counts,
-as the diff record did. Wire the open's recorder through (the direct open
-already has it) and record on drop or at the walk's end.

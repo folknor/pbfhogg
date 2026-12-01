@@ -52,7 +52,7 @@ use crate::verify_opl::{self, Order};
 use pbfhogg_devkit::Bbox;
 
 /// The header feature a history file declares.
-const HISTORY: &str = "HistoricalInformation";
+pub(crate) const HISTORY: &str = "HistoricalInformation";
 
 /// How many repeated-way candidates the probe search tries.
 const PROBE_CANDIDATES: usize = 32;

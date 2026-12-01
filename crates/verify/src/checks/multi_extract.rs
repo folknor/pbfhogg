@@ -36,6 +36,18 @@
 //! sorted comparison can), and each is also compared through an
 //! osmium-sorted copy whose strict order proves it repeats no ID.
 //!
+//! Input repeating IDs. An input that declares `HistoricalInformation`, or
+//! a sort-claiming one osmium reads repeated IDs in (the extract check's
+//! history-route test, `extract_history::repeats`), has every record of a
+//! selected ID written, so no output is held to strict order. Each multi
+//! output is instead compared with its sequential extract as written, record
+//! for record and in sequence (metadata included), and file order follows
+//! from that, so no bytes are compared. On sort-claiming input the multi
+//! output's kind then ID must never descend, judged over the records the
+//! sequence walk paired (established on a pass, or by a descent; otherwise
+//! not reported); without the claim neither output may claim it. On
+//! declared history both outputs must keep declaring it.
+//!
 //! Route. Each config run's stderr must carry the single-pass banner naming
 //! the run's strategy, on sorted and unsorted input alike; pbfhogg has no
 //! per-region fallback. Which simple single-pass route ran (kind by kind on
@@ -66,20 +78,7 @@ use pbfhogg_devkit::Bbox;
 
 /// The claim a passing multi-extract check's summary line carries.
 fn claim(input_sorted: bool, strips: usize, polygons: &[PolygonInput]) -> String {
-    let configs = if strips == 0 {
-        let names: Vec<&str> = polygons.iter().map(|p| p.name.as_str()).collect();
-        format!("for a polygon-only config of {}", names.join(", "))
-    } else if polygons.is_empty() {
-        "for an all-strip config; no dataset polygon is configured, so no mixed strip and polygon \
-         config is run"
-            .to_owned()
-    } else {
-        let names: Vec<&str> = polygons.iter().map(|p| p.name.as_str()).collect();
-        format!(
-            "for an all-strip config and a config of the strips and polygons {}",
-            names.join(", ")
-        )
-    };
+    let configs = configs(strips, polygons);
     if input_sorted {
         format!(
             "for each of the simple, complete-ways and smart strategies, the config runs report \
@@ -100,8 +99,26 @@ fn claim(input_sorted: bool, strips: usize, polygons: &[PolygonInput]) -> String
     }
 }
 
+/// The configs a claim names.
+fn configs(strips: usize, polygons: &[PolygonInput]) -> String {
+    if strips == 0 {
+        let names: Vec<&str> = polygons.iter().map(|p| p.name.as_str()).collect();
+        format!("for a polygon-only config of {}", names.join(", "))
+    } else if polygons.is_empty() {
+        "for an all-strip config; no dataset polygon is configured, so no mixed strip and polygon \
+         config is run"
+            .to_owned()
+    } else {
+        let names: Vec<&str> = polygons.iter().map(|p| p.name.as_str()).collect();
+        format!(
+            "for an all-strip config and a config of the strips and polygons {}",
+            names.join(", ")
+        )
+    }
+}
+
 /// One region's sequential extract as compared: the output itself on sorted
-/// input, its osmium-sorted copy otherwise.
+/// input or input repeating IDs, its osmium-sorted copy otherwise.
 struct Sequential {
     /// The extract as written, for the byte comparison on unsorted input.
     output: PathBuf,
@@ -138,9 +155,18 @@ pub fn run(
     ));
 
     // --- Input order: the header claim the single pass needs ---
-    let input_sorted =
-        crate::verify_input_order::input_header(harness, pbf, &outdir)?.optional_sorted();
-    if !input_sorted {
+    let header = crate::verify_input_order::input_header(harness, pbf, &outdir)?;
+    let input_sorted = header.optional_sorted();
+    // Input repeating IDs, chosen as the extract check's history route
+    // chooses it: declared history, or repeats osmium reads.
+    let history = super::extract_history::repeats(harness, pbf, &header, &outdir)?
+        .map(|(_, declared)| declared);
+    if history.is_some() {
+        harness.msg(
+            "  input repeats IDs: outputs are compared with their sequential extracts record for \
+             record, in sequence",
+        );
+    } else if !input_sorted {
         harness.msg(&format!(
             "  input header does not declare {SORT_TYPE_THEN_ID} as an optional feature: \
              outputs are compared by bytes and through osmium-sorted copies"
@@ -148,7 +174,10 @@ pub fn run(
     }
     let unindexed =
         crate::pbf_frames::framing(pbf, Origin::Other)? == crate::pbf_frames::Framing::Unindexed;
-    let mut claim = claim(input_sorted, strips.len(), polygons);
+    let mut claim = match history {
+        Some(declared) => history_claim(input_sorted, declared, strips.len(), polygons),
+        None => claim(input_sorted, strips.len(), polygons),
+    };
     if unindexed {
         claim.push_str("; complete-ways and smart run with --force on unindexed input");
     }
@@ -163,6 +192,7 @@ pub fn run(
             polygons: !polygons.is_empty(),
             strategy: *strategy,
             input_sorted,
+            history,
             unindexed,
             direct_io,
             outdir: &dir,
@@ -183,6 +213,9 @@ struct StrategyRun<'a> {
     polygons: bool,
     strategy: ExtractStrategy,
     input_sorted: bool,
+    /// `Some` when the input repeats IDs, holding whether its header
+    /// declares history.
+    history: Option<bool>,
     unindexed: bool,
     direct_io: bool,
     outdir: &'a Path,
@@ -232,18 +265,25 @@ impl StrategyRun<'_> {
                 &captured,
                 crate::harness::WayLocations::Kept,
             )?;
-            let compared = if input_sorted {
+            let compared = if input_sorted || self.history.is_some() {
+                if !input_sorted {
+                    record_no_sort_claim(harness, &label, &seq_out)?;
+                }
+                if self.history == Some(true) {
+                    record_keeps_history(harness, &label, &seq_out)?;
+                }
                 seq_out.clone()
             } else {
                 record_no_sort_claim(harness, &label, &seq_out)?;
                 sorted_copy(harness, &seq_out)?
             };
-            let retained = if !input_sorted || (self.polygons && index < self.strips) {
+            let keyed_unsorted = !input_sorted && self.history.is_none();
+            let retained = if keyed_unsorted || (self.polygons && index < self.strips) {
                 Some(opl_compare::retain_sequential(harness, &compared)?)
             } else {
                 None
             };
-            if !input_sorted {
+            if keyed_unsorted {
                 // Record this verdict before either config runs. Read under
                 // the copy's comparison policy so its later merges can reuse
                 // this decoding. If its header is unreadable, keep the order
@@ -345,6 +385,16 @@ impl StrategyRun<'_> {
                 let seq = sequential.get(&named.stem).ok_or_else(|| {
                     Error::Tool(format!("no sequential extract for {}", named.stem))
                 })?;
+                if let Some(declared) = self.history {
+                    let same = self.compare_history(harness, &label, &multi_pbf, seq, declared)?;
+                    if last_pass
+                        && same
+                        && let Some(source) = &seq.retained
+                    {
+                        opl_compare::retire_sequential(harness, source)?;
+                    }
+                    continue;
+                }
                 let (compared, order) = if input_sorted {
                     (multi_pbf.clone(), format!("{label} output order"))
                 } else {
@@ -414,6 +464,155 @@ impl StrategyRun<'_> {
         }
         Ok(())
     }
+
+    /// One region on input repeating IDs: the multi output against its
+    /// sequential extract record for record, in sequence, metadata included
+    /// ([`opl_compare::compare_sequence_paired`]); neither side is held to
+    /// strict order, since every record of a repeated ID is written. Returns
+    /// whether the sequences are equal.
+    fn compare_history(
+        &self,
+        harness: &mut Harness,
+        label: &str,
+        multi_pbf: &Path,
+        seq: &Sequential,
+        declared: bool,
+    ) -> Result<bool, Error> {
+        if !self.input_sorted {
+            // The sequence comparison judges file order, so the bytes are
+            // not compared: blob cuts may differ between the engines.
+            record_no_sort_claim(harness, label, multi_pbf)?;
+        }
+        if declared {
+            record_keeps_history(harness, label, multi_pbf)?;
+        }
+        let first = (multi_pbf, Origin::Pbfhogg);
+        let second = (seq.output.as_path(), Origin::Pbfhogg);
+        let policy = Policy::between(first, second)?;
+        let mut order = PairedOrder::default();
+        let merged = opl_compare::compare_sequence_paired(
+            harness,
+            first,
+            second,
+            &crate::harness::listing_beside(multi_pbf),
+            policy,
+            |_| {},
+            |pair| order.observe((pair.kind, pair.id)),
+        )?;
+        let same = merged.identical();
+        harness.record(
+            &format!("{label} element content differs from the sequential extract"),
+            Verdict::from_pass(same),
+        );
+        harness.msg(&format!(
+            "  {label}: same record sequence as sequential {} ({} same, {} differ, {} only in \
+             multi, {} only in sequential)",
+            if same { "PASS" } else { "FAIL" },
+            merged.same,
+            merged.differs,
+            merged.first_only,
+            merged.second_only
+        ));
+        if self.input_sorted {
+            match order.verdict(same) {
+                Some(ordered) => {
+                    harness.msg(&format!(
+                        "  {label}: kind then ID never descending {}",
+                        if ordered { "PASS" } else { "FAIL" }
+                    ));
+                    harness.record(
+                        &format!("{label} output order"),
+                        Verdict::from_pass(ordered),
+                    );
+                }
+                None => harness.msg(&format!(
+                    "  {label}: order not established, the sequences differ"
+                )),
+            }
+        }
+        Ok(same)
+    }
+}
+
+/// Order over the records a sequence walk paired. Each pair consumes one
+/// record of each side, so the paired keys are a subsequence of both
+/// streams: a descent among them is a descent in both. When the sequences
+/// are equal every record is paired, so no descent means both streams keep
+/// kind then ID never descending. When they differ and no paired key
+/// descends, unpaired records may still descend, and order is undetermined.
+#[derive(Default)]
+struct PairedOrder {
+    last: Option<(usize, bool, u64)>,
+    descends: bool,
+}
+
+impl PairedOrder {
+    fn observe(&mut self, key: (usize, i64)) {
+        let rank = opl_compare::rank(key);
+        if self.last.is_some_and(|last| rank < last) {
+            self.descends = true;
+        }
+        self.last = Some(rank);
+    }
+
+    /// `Some(ordered)` where the walk establishes it, given whether the
+    /// sequences were equal.
+    fn verdict(&self, same: bool) -> Option<bool> {
+        if self.descends {
+            Some(false)
+        } else {
+            same.then_some(true)
+        }
+    }
+}
+
+/// The claim a passing check carries on input repeating IDs.
+fn history_claim(
+    input_sorted: bool,
+    declared: bool,
+    strips: usize,
+    polygons: &[PolygonInput],
+) -> String {
+    let configs = configs(strips, polygons);
+    let mut text = String::from(
+        "on input repeating IDs, for each of the simple, complete-ways and smart strategies, the \
+         config runs report that strategy's single pass, and per region the multi-extract output \
+         holds the same records in the same sequence, as osmium decodes both, as a sequential \
+         pbfhogg extract of the same strategy",
+    );
+    if input_sorted {
+        text.push_str(", with kind then ID never descending");
+    } else {
+        text.push_str(&format!(", and neither output claims {SORT_TYPE_THEN_ID}"));
+    }
+    if declared {
+        text.push_str(&format!(
+            ", and both outputs declare {}",
+            super::extract_history::HISTORY
+        ));
+    }
+    text.push_str(&format!(
+        ", {configs}; osmium's extract membership is not consulted"
+    ));
+    text
+}
+
+/// On declared history input, `output` must keep declaring it.
+fn record_keeps_history(harness: &mut Harness, label: &str, output: &Path) -> Result<(), Error> {
+    let history = super::extract_history::HISTORY;
+    let keeps = crate::pbf_frames::header(output, Origin::Pbfhogg)?
+        .required
+        .iter()
+        .any(|f| f == history);
+    harness.msg(&format!(
+        "  {label}: output declares {history} {}",
+        if keeps { "PASS" } else { "FAIL" }
+    ));
+    harness.record(
+        &format!("{label} output drops {history}"),
+        Verdict::from_pass(keeps),
+    );
+    Ok(())
 }
 
 /// Whether a config run's stderr carries the single-pass banner naming the
@@ -515,6 +714,40 @@ mod tests {
         assert!(mixed.contains("strips and polygons city"));
         assert!(mixed.starts_with("on unsorted input"));
         assert!(mixed.contains("holds the same bytes"));
+    }
+
+    #[test]
+    fn paired_order_is_claimed_only_where_the_walk_establishes_it() {
+        let walk = |keys: &[(usize, i64)]| {
+            let mut order = PairedOrder::default();
+            for &key in keys {
+                order.observe(key);
+            }
+            order
+        };
+        // Repeated IDs never descend.
+        let repeats = walk(&[(0, 1), (0, 1), (0, 2), (1, 1), (1, 1)]);
+        assert_eq!(repeats.verdict(true), Some(true));
+        // Differing sequences with no paired descent: undetermined.
+        assert_eq!(repeats.verdict(false), None);
+        // A paired descent is a descent in both streams.
+        let descent = walk(&[(0, 3), (0, 2)]);
+        assert_eq!(descent.verdict(true), Some(false));
+        assert_eq!(descent.verdict(false), Some(false));
+        assert_eq!(walk(&[(1, 1), (0, 9)]).verdict(true), Some(false));
+    }
+
+    #[test]
+    fn the_history_claim_names_its_order_and_header_judgments() {
+        let sorted = history_claim(true, true, 2, &[]);
+        assert!(sorted.starts_with("on input repeating IDs"));
+        assert!(sorted.contains("never descending"));
+        assert!(sorted.contains("both outputs declare HistoricalInformation"));
+        assert!(sorted.contains("no mixed strip and polygon config is run"));
+        let unsorted = history_claim(false, false, 2, &[]);
+        assert!(unsorted.contains("neither output claims"));
+        assert!(!unsorted.contains("never descending"));
+        assert!(!unsorted.contains("HistoricalInformation"));
     }
 
     #[test]

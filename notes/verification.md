@@ -73,20 +73,24 @@ input 2, expecting the input error.
 
 Kind: coverage gap.
 
-## VER-174 - The multi-extract verifier fails pbfhogg on history input
+## VER-175 - The repeated-ID route test misses two input shapes
 
-Reported by: the implementer of the extract history route (2026-12-01);
-reproduced on bygg.
+Reported by: the implementer of the multi-extract history route
+(2026-12-01), with its spar partner; read from source, not run.
 
-`verify multi-extract --dataset denmark --snapshot history-cuts` ends FAIL,
-not ERROR: "multi-extract simple strip-0: NOT in strict order (osmium OPL) -
-header declares Sort.Type_then_ID but element order disagrees". The output
-repeats IDs because the input does (every version of a selected ID is
-written), which the strict per-ID comparison in `checks/multi_extract.rs`
-reads as disorder and charges to pbfhogg. Either refuse an input repeating
-IDs up front as a verifier error, as `sort` and `getid-removeid` do, or
-compare the config outputs with the sequential extracts by
-`opl_compare::compare_sequence` on such input, as the extract check's
-history route (`checks/extract_history.rs`) does for its own arms.
+`extract_history::repeats` picks the repeated-ID route for both `extract`
+and `multi-extract`. Two shapes escape it:
+
+- It runs `osmium fileinfo -e` on every sort-claiming input. That refuses
+  a file whose ways lack their nodes with an invalid-location error (the
+  `opl_compare::order` doc says so), so a sort-claiming way-only or
+  filtered input now ends both checks as a verifier error before any
+  comparison. A decoded-key scan of the input would answer the same
+  question without the geometry dependency, at the cost of an input
+  decode.
+- An input that repeats IDs but declares neither history nor the sort
+  flag is not probed, so it takes the unsorted route, whose osmium-sorted
+  copies are held to strict order: a repeat that survives into a region
+  is recorded as the output repeating an ID, a FAIL charged to pbfhogg.
 
 Kind: wrong verdict.

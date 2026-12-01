@@ -270,9 +270,9 @@ fn conflict_from_packed(node_id: i64, prev: u64, packed: u64) -> Error {
 ///      disagrees, so no coordinate is picked by worker timing.
 ///   4. Wrap the mmap into `SparseArrayIndex`, return.
 ///
-/// `direct_io` is intentionally dropped: blob bodies are pread'd from
-/// the shared input file handle on worker threads, incompatible with
-/// `O_DIRECT` alignment requirements.
+/// This scan uses the buffered handle opened by the schedule's
+/// `HeaderWalker::open`, regardless of `direct_io`. The worker pool reads
+/// through `ReadBuf`, which handles alignment for direct inputs.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(
     clippy::cast_possible_truncation,

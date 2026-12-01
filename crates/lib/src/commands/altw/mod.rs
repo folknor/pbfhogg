@@ -1463,9 +1463,9 @@ fn insert_admitted_refs(
 /// Store size and peak memory depend on the input; see
 /// `reference/performance/add-locations-to-ways.md` for measurements.
 ///
-/// `direct_io` is intentionally dropped on this path: the blob bodies are
-/// pread from the shared file handle on worker threads, which is
-/// incompatible with `O_DIRECT`'s alignment requirements.
+/// This scan uses the buffered handle opened by the schedule's
+/// `HeaderWalker::open`, regardless of `direct_io`. The worker pool reads
+/// through `ReadBuf`, which handles alignment for direct inputs.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn collect_way_referenced_node_ids(
     input: &PinnedInput,
@@ -1581,9 +1581,9 @@ fn collect_way_referenced_node_ids(
 /// (commit `17b116c`). Set-union is commutative, so the worker-arrival
 /// order does not affect the final IdSet contents.
 ///
-/// `direct_io` is intentionally dropped on this path: blob bodies are
-/// pread from the shared file handle on worker threads, incompatible
-/// with `O_DIRECT` alignment requirements.
+/// This scan uses the buffered handle opened by the schedule's
+/// `HeaderWalker::open`, regardless of `direct_io`. The worker pool reads
+/// through `ReadBuf`, which handles alignment for direct inputs.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn collect_relation_member_ids(
     input: &PinnedInput,

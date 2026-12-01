@@ -2038,10 +2038,11 @@ trim step as observed, not to discard as a mechanism.
 Measurement consequence: a planet altw external A/B runs with
 `--fstrim yes` on every competitor, which also works inside one
 `brokkr bench --rounds` invocation, where a `brokkr fstrim` between
-cells cannot reach. The stored trace's predecessor line read "no earlier
-cell recorded on this host" for every iteration here, contrary to
-brokkr's documentation, so predecessor balancing is still read from run
-order, not from the trace.
+cells cannot reach. For `ea41f46b` and `cb27b6ef`, every stored
+predecessor line reads "no earlier cell recorded on this host" because of
+a brokkr cursor bug fixed in brokkr `be874d39`; the predecessor order for
+these runs came from the recorded run sequence. Later runs name their
+predecessor in the trace.
 
 ### altw external pass A swings with run history (bygg, 2026-10-31)
 

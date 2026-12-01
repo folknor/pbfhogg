@@ -561,7 +561,7 @@ version ordering" above.
 
 The inclusion rules themselves are stated in `docs/cli/commands.md`
 "### extract". For a bbox region they match osmium extract's
-(osmium-tool `strategy_*.cpp`) except in the two places below; everything
+(osmium-tool `strategy_*.cpp`) except in the places below; everything
 else - which nodes are inside, which ways and relations are matched, the
 recursive parent relations of complete_ways and smart, smart's completion of
 direct node and way members and their way nodes - is the same element set on
@@ -604,6 +604,19 @@ the early return it already fixed for ways. Boundary completion is pbfhogg's
 smart contract since the strategy was added: an administrative area cut at the
 extract edge is as broken a polygon as a multipolygon is, and pbfhogg's own
 `build-geocode-index` and `export` assemble `type=boundary` relations as areas.
+
+**Repeated way IDs (complete-ways and smart).** osmium's complete_ways and
+smart refuse a way ID that occurs twice: an adjacent repeat as "Way ID
+twice in input", a split one (`20, 21, 20`) as out of order. Only `-H`
+complete_ways accepts repeats, adding the nodes of every version of a
+matched way within a run of adjacent versions, and smart is refused on
+history. pbfhogg accepts repeated way IDs without a history flag and writes
+every record of a matched way ID; complete-ways and smart select every node
+ID any of those records references, wherever in the file the records lie,
+not only the refs of the record that matched. Which node records are then
+written follows the indexdata trust contract like every other selected
+node. A way matched in the region and one smart pulls in through a
+relation get their nodes by the same rule.
 
 **Cross-validation:** The equality above holds for bbox regions and for
 polygon regions osmium reads the same way (see the next section for the

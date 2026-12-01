@@ -507,3 +507,17 @@ each under its input action, and CORRECTNESS.md says the same (only
 `merge-changes --simplify` regroups). Since the streamed tags-filter landed,
 output is not grouped. Reword the row to "input order" after confirming the
 verifier's check claims no grouping.
+
+## DOC-097 - Extract strategies write a repeated node ID's occurrences differently, undocumented
+
+Reported by: the spar accounting of the repeated-way completion item, from a
+scout lateral (2026-12-01); read from code comments, not run.
+
+Simple skips node blobs its bbox claim misses, so an out-of-region
+occurrence of a repeated node ID there is not written (`simple.rs`
+comment). Complete-ways and smart cut node blobs by claimed ID range, so
+every occurrence of a selected node ID is written, out-of-region versions
+included (`node_frames.rs`: "Leave those extra occurrences to the ordinary
+write pass"). `docs/cli/commands.md` "extract" documents each route's reads
+separately and never names the difference for history-shaped input. State
+it there.

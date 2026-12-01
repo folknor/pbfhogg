@@ -72,3 +72,20 @@ silently. Add a cell with a regression in input 1 and a malformed element in
 input 2, expecting the input error.
 
 Kind: coverage gap.
+
+## VER-173 - Extract on repeated way IDs has no real-data check
+
+Reported by: the spar accounting of the repeated-way completion item, from a
+scout lateral (2026-12-01); read from reference/verify.md and brokkr results.
+
+Complete-ways and smart now select the nodes of every record of a repeated
+matched way ID (`select_repeat_risky` in `extract/common.rs`), and the only
+coverage is the synthetic fixture in `cli_extract.rs`. The extract verifier
+compares against osmium's non-history strategies in strict order, and osmium
+refuses repeated way IDs there, so the Denmark `history-cuts` snapshot cannot
+feed `verify extract` as it stands. A check that runs complete-ways and smart
+on `history-cuts` and asserts that every ref of every written way is present
+in the output (and against `osmium extract -H -s complete_ways` where its
+adjacent-run rule applies) would cover it.
+
+Kind: coverage gap.

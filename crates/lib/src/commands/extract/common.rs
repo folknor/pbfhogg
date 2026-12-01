@@ -242,6 +242,120 @@ pub(super) fn select_by_extent(
         .collect())
 }
 
+/// One way blob's IDs as the repeat sweep sees them, observed in block
+/// order across its groups: the first and last, and whether they strictly
+/// increase in canonical order (`osm_id`). Canonical, not signed, so a
+/// canonically sorted blob of negative IDs (`-1, -2`) counts as increasing.
+#[derive(Clone, Copy)]
+pub(super) struct WayOrder {
+    ends: Option<(i64, i64)>,
+    increasing: bool,
+}
+
+impl Default for WayOrder {
+    fn default() -> Self {
+        Self {
+            ends: None,
+            increasing: true,
+        }
+    }
+}
+
+impl WayOrder {
+    #[inline]
+    pub(super) fn observe(&mut self, id: i64) {
+        self.ends = Some(match self.ends {
+            None => (id, id),
+            Some((first, last)) => {
+                self.increasing &= !crate::osm_id::osm_id_le(id, last);
+                (first, id)
+            }
+        });
+    }
+
+    /// The span of canonical ordinals (`osm_id_ordinal`) the blob's IDs
+    /// cover: exact when they increase, otherwise the ordinals of its whole
+    /// signed `extent`, a superset (a mixed-sign extent covers 0, every
+    /// negative down to its minimum, and the positives up to its maximum).
+    fn span(self, extent: Extent) -> Option<(u64, u64)> {
+        use crate::osm_id::osm_id_ordinal as ord;
+        if self.increasing {
+            return self.ends.map(|(first, last)| (ord(first), ord(last)));
+        }
+        extent.map(|(lo, hi)| {
+            if lo >= 0 {
+                (ord(lo), ord(hi))
+            } else if hi <= 0 {
+                (ord(hi), ord(lo))
+            } else {
+                (0, ord(hi))
+            }
+        })
+    }
+}
+
+/// The entries of a way classify `schedule` that may hold another
+/// occurrence of a way ID some other record also carries, cut to those whose
+/// observed extent may hold a member of `sets`, in schedule order.
+///
+/// The write passes select ways by ID, so every record of a selected way ID
+/// is written, and the refs of every one of those records must reach the
+/// node sets, not only those of the record that matched (history files and
+/// undeclared repeats). An ID with two occurrences lies either twice in one
+/// blob, whose IDs then do not strictly increase, or in two blobs whose
+/// inclusive ordinal spans then intersect (`orders`, one per schedule
+/// entry). Every other blob holds each of its way IDs once in the whole
+/// file, so its classify already saw every record of them. On canonically
+/// sorted input without repeats no blob qualifies and the repair sweep reads
+/// nothing.
+pub(super) fn select_repeat_risky(
+    schedule: &[crate::scan::classify::ScheduledBlob],
+    extents: &[Extent],
+    orders: &[WayOrder],
+    sets: &[&dyn MayHold],
+) -> Result<Vec<crate::scan::classify::ScheduledBlob>> {
+    if extents.len() != schedule.len() || orders.len() != schedule.len() {
+        return Err(crate::error::Error::internal(
+            "extract: observed extents do not match the classify schedule entry for entry",
+        ));
+    }
+    let risky = repeat_risky(orders, extents);
+    Ok(schedule
+        .iter()
+        .zip(extents)
+        .zip(&risky)
+        .filter(|((_, e), risky)| **risky && any_may_hold(sets, **e))
+        .map(|((d, _), _)| *d)
+        .collect())
+}
+
+/// Per entry of `orders` (with its signed observed extent), whether that
+/// blob may hold a way ID another record also carries (see
+/// [`select_repeat_risky`]).
+fn repeat_risky(orders: &[WayOrder], extents: &[Extent]) -> Vec<bool> {
+    let mut risky: Vec<bool> = orders.iter().map(|o| !o.increasing).collect();
+    let mut by_lo: Vec<(u64, u64, usize)> = orders
+        .iter()
+        .zip(extents)
+        .enumerate()
+        .filter_map(|(at, (o, e))| o.span(*e).map(|(lo, hi)| (lo, hi, at)))
+        .collect();
+    by_lo.sort_unstable();
+    // An extent meets an earlier one when it starts at or below the
+    // earlier extents' furthest end, and a later one when its successor in
+    // `lo` order starts at or below its own end.
+    let mut reach: Option<u64> = None;
+    for (i, &(lo, hi, at)) in by_lo.iter().enumerate() {
+        let meets_earlier = reach.is_some_and(|r| lo <= r);
+        let meets_later = by_lo.get(i + 1).is_some_and(|&(next, _, _)| next <= hi);
+        if meets_earlier || meets_later {
+            risky[at] = true;
+        }
+        reach = Some(reach.map_or(hi, |r| r.max(hi)));
+    }
+    risky
+}
+
 /// Where a write-schedule blob's span comes from once the classify phases
 /// have run: a node blob's claim, or a way or relation blob's
 /// classify-schedule position.
@@ -936,6 +1050,50 @@ pub(super) fn relation_has_matched_member(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn order_of(ids: &[i64]) -> (WayOrder, Extent) {
+        let mut order = WayOrder::default();
+        let mut extent = None;
+        for &id in ids {
+            order.observe(id);
+            widen(&mut extent, id);
+        }
+        (order, extent)
+    }
+
+    /// A repeated way ID lies only in blobs the rule flags, and
+    /// canonically sorted blobs without repeats (negative IDs included,
+    /// `-1, -2` before `1`) are never flagged.
+    #[test]
+    fn repeat_risk_flags_exactly_the_blobs_a_repeat_can_lie_in() {
+        let risky = |blobs: &[&[i64]]| {
+            let (orders, extents): (Vec<WayOrder>, Vec<Extent>) =
+                blobs.iter().map(|ids| order_of(ids)).unzip();
+            repeat_risky(&orders, &extents)
+        };
+        assert_eq!(risky(&[&[-1, -2], &[-3], &[1, 2], &[]]), vec![false; 4]);
+        // In one blob: a repeat, or any step back.
+        assert_eq!(risky(&[&[1, 1], &[2]]), vec![true, false]);
+        assert_eq!(risky(&[&[1, 3, 2], &[4]]), vec![true, false]);
+        // Across blobs, including a wide blob covering a later narrow one
+        // past its immediate successor.
+        assert_eq!(risky(&[&[20], &[20], &[21]]), vec![true, true, false]);
+        assert_eq!(
+            risky(&[&[1, 100], &[2, 3], &[4, 5], &[200]]),
+            vec![true, true, true, false]
+        );
+        // An unordered blob's span still flags the blobs it overlaps.
+        assert_eq!(risky(&[&[5, 1], &[3], &[9]]), vec![true, true, false]);
+        // Canonical, not signed: [-1] then [-2, 1] holds no repeat.
+        assert_eq!(risky(&[&[-1], &[-2, 1]]), vec![false, false]);
+        // An unordered blob's span is a superset of its IDs' ordinals, so
+        // it flags every ordered blob that could share one: mixed-sign
+        // covers 0 and every negative down to its minimum, all-negative
+        // runs from its maximum to its minimum.
+        assert_eq!(risky(&[&[3, -4], &[-4], &[9]]), vec![true, true, false]);
+        assert_eq!(risky(&[&[3, -4], &[-2]]), vec![true, true]);
+        assert_eq!(risky(&[&[-4, -2], &[-3], &[-5]]), vec![true, true, false]);
+    }
 
     fn node_block() -> Vec<u8> {
         let mut bb = BlockBuilder::new();

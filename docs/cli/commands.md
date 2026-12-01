@@ -1798,7 +1798,11 @@ Which elements each strategy writes:
   added) and the matched relations. Nothing else.
 - **complete-ways**: as simple, plus every node of every matched way, plus
   every relation that has an included relation as a member, recursively to any
-  depth. A relation included as such a parent adds nothing else.
+  depth. A relation included as such a parent adds nothing else. Ways are
+  selected by ID: where a way ID occurs more than once (history-shaped input
+  or an undeclared repeat), every record of a matched ID is written, and the
+  nodes every one of those records references are selected, not only those
+  of the record that matched.
 - **`--smart`**: as complete-ways, plus, for every *matched* relation whose
   first `type` tag is `multipolygon` or `boundary`, its member nodes and member
   ways wherever they lie, and every node of those ways. Its relation-type
@@ -1814,7 +1818,11 @@ These are osmium extract's `simple`, `complete_ways` and `smart`, element for
 element on a bbox and on a polygon osmium reads the same way, except that osmium's simple decides a relation on its first
 node or way member only and osmium's smart completes `multipolygon` alone
 unless given `-S types=multipolygon,boundary`, and that on input with negative
-IDs osmium folds IDs onto their magnitude as above. pbfhogg has no `-S` options. See
+IDs osmium folds IDs onto their magnitude as above. The comparison holds for
+sorted input with one record per ID of each kind: osmium's complete_ways and
+smart refuse a repeated or out-of-order ID (complete_ways accepts history
+under `-H`), where pbfhogg selects by ID as above. pbfhogg has no `-S`
+options. See
 [DEVIATIONS.md](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#extract-per-strategy-membership-against-osmium).
 `--set-bounds` writes the region's envelope with each edge at the
 decimicrodegree it selects.

@@ -1417,6 +1417,16 @@
 
 ### Fixed
 
+- **`extract` complete-ways and smart select the nodes of every record of
+  a repeated way.** Where a way ID occurs more than once (a history file or
+  an undeclared repeat) and only one record references a node in the
+  region, every record of the ID was written but only the matching
+  record's nodes were selected, so the others could reference nodes
+  missing from the output. The nodes every written record references are
+  now selected, single- and multi-region alike. Sorted input without
+  repeated way IDs reads nothing extra; input whose way blobs may repeat
+  an ID rereads only those blobs.
+
 - **`check --locations --agreement` refuses a malformed blob that lies
   about holding ways, as the check without `--agreement` does.** A blob
   whose indexdata claims ways, which holds another kind and which the

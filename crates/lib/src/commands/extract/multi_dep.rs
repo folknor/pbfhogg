@@ -14,9 +14,13 @@
 //! 2. Way classify, per way record: the record's mask is the OR of its
 //!    refs' spatial masks. It is ORed into `matched_way` by way ID, and the
 //!    record's refs get that same record mask (less the regions each ref is
-//!    already spatial in) in `way_nodes`. A version's refs therefore never
-//!    reach a region only another version of the way matched, as in the
-//!    single-region pass, which adds the refs of the record that matched.
+//!    already spatial in) in `way_nodes`. The write pass emits every record
+//!    of a way ID in each region its `matched_way` mask names, so a sweep of
+//!    the way blobs that may hold a repeated ID (`select_repeat_risky`; none
+//!    on canonically sorted input without repeats) then gives the refs of every record
+//!    the way's whole `matched_way` mask, less spatial, as the single-region
+//!    pass does: the refs of a version that matched nowhere are selected
+//!    wherever another version matched.
 //! 3. Relation classify, per record: the direct mask from its node members'
 //!    spatial and way members' matched-way masks; every record, matched or
 //!    not, contributes its child-to-parent edges. Under smart, a record with
@@ -67,8 +71,9 @@ use crate::read::input::PinnedInput;
 use crate::scan::classify::ScheduledBlob;
 
 use super::common::{
-    BboxInt, BlobDesc, Extent, MatchableMember, MayHold, Passthrough, WriteSlot, matchable_members,
-    select_by_extent, select_write_schedule, spatial_blob_filter, widen,
+    BboxInt, BlobDesc, Extent, MatchableMember, MayHold, Passthrough, WayOrder, WriteSlot,
+    matchable_members, select_by_extent, select_repeat_risky, select_write_schedule,
+    spatial_blob_filter, widen,
 };
 use super::membership::{
     BatchBuilder, Membership, PageBatch, admits, full_mask, mask_words, regions_of,
@@ -265,6 +270,8 @@ pub(super) fn try_extract_multi_dependent(
     }
     // Observed extents, one per way and relation classify-schedule position.
     let mut way_extents: Vec<Extent> = vec![None; way_schedule.len()];
+    // Each way blob's ID order, for the repeat sweep.
+    let mut way_orders: Vec<WayOrder> = vec![WayOrder::default(); way_schedule.len()];
     let mut relation_extents: Vec<Extent> = vec![None; relation_schedule.len()];
     host.invocation.marker("MULTI_DEP_SCHEDULE_SCAN_END");
     let shared_file = walker.input();
@@ -438,7 +445,9 @@ pub(super) fn try_extract_multi_dependent(
                 let block = buffer.classify()?;
                 // Every occurrence, matched or not (see the write pass).
                 let mut extent: Extent = None;
+                let mut order = WayOrder::default();
                 for w in block.ways() {
+                    order.observe(w.id());
                     widen(&mut extent, w.id());
                     record.fill(0);
                     for r in w.refs() {
@@ -461,21 +470,67 @@ pub(super) fn try_extract_multi_dependent(
                         }
                     }
                 }
-                Ok((ways.finish(), nodes.finish(), extent))
+                Ok((ways.finish(), nodes.finish(), extent, order))
             },
-            |seq, (ways, nodes, extent): (PageBatch, PageBatch, Extent)| {
+            |seq, (ways, nodes, extent, order): (PageBatch, PageBatch, Extent, WayOrder)| {
                 matched_way.install(ways);
                 way_nodes.install(nodes);
                 if let Some(slot) = way_extents.get_mut(seq) {
                     *slot = extent;
+                }
+                if let Some(slot) = way_orders.get_mut(seq) {
+                    *slot = order;
                 }
             },
             host,
         )?;
     }
     matched_way.freeze();
-    way_nodes.freeze();
     host.invocation.marker("MULTI_DEP_WAY_CLASSIFY_END");
+
+    // --- Way repeats: the refs of every record of a matched way ID ---
+    host.invocation.marker("MULTI_DEP_WAY_REPEAT_START");
+    {
+        let repeats =
+            select_repeat_risky(&way_schedule, &way_extents, &way_orders, &[&matched_way])?;
+        host.invocation
+            .counter("extract_way_repeat_blobs", repeats.len());
+        let spatial = &spatial;
+        let matched_way = &matched_way;
+        crate::scan::classify::parallel_project_phase(
+            &shared_file,
+            &repeats,
+            None,
+            || {
+                (
+                    BatchBuilder::new(n),
+                    vec![0u64; mw],
+                    vec![0u64; mw],
+                    vec![0u64; mw],
+                )
+            },
+            |_, buffer, (nodes, way_mask, ref_mask, add)| {
+                let buffer = buffer.for_selection()?;
+                let block = buffer.classify()?;
+                for w in block.ways() {
+                    if !matched_way.mask_into(w.id(), way_mask) {
+                        continue;
+                    }
+                    for r in w.refs() {
+                        spatial.mask_into(r, ref_mask);
+                        if and_not(way_mask, ref_mask, add) {
+                            nodes.push_mask(r, add);
+                        }
+                    }
+                }
+                Ok(nodes.finish())
+            },
+            |_seq, batch: PageBatch| way_nodes.install(batch),
+            host,
+        )?;
+    }
+    way_nodes.freeze();
+    host.invocation.marker("MULTI_DEP_WAY_REPEAT_END");
 
     // --- Relation classify: direct masks, edges, smart extras ---
     //

@@ -14,9 +14,10 @@ use super::super::{
 use crate::idset::IdSet;
 
 use super::common::{
-    BboxInt, BlobDesc, Extent, MayHold, Passthrough, WriteSlot, WriteSpan, add_dense_node,
-    add_plain_node, any_may_hold, pread_write_pass_with_schedule, relation_has_matched_member,
-    select_by_extent, select_write_schedule, spatial_blob_filter, widen,
+    BboxInt, BlobDesc, Extent, MayHold, Passthrough, WayOrder, WriteSlot, WriteSpan,
+    add_dense_node, add_plain_node, any_may_hold, pread_write_pass_with_schedule,
+    relation_has_matched_member, select_by_extent, select_repeat_risky, select_write_schedule,
+    spatial_blob_filter, widen,
 };
 use super::node_frames::{self, RetainedFrames};
 use super::{ExtractStats, Region};
@@ -194,7 +195,8 @@ pub(super) fn completion_members<'a>(
 /// smart extract; reference/performance/extract.md). Collects:
 /// - `bbox_node_ids`: nodes within the bounding box
 /// - `matched_way_ids`: ways referencing at least one bbox node
-/// - `outside_way_node_ids`: node refs of matched ways outside the region
+/// - `outside_way_node_ids`: node refs outside the region of every record of
+///   a matched way ID, the records that did not match included
 /// - `matched_relation_ids`: relations with a member node in the region or a
 ///   member way matched, then every relation reaching one of those through
 ///   relation-type members, recursively (see [`add_parent_relations`])
@@ -327,6 +329,8 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         .counter("smart_pass1_pass3_blobs", write_schedule.len());
     // Observed extents, one per way and relation classify-schedule position.
     let mut way_extents: Vec<Extent> = vec![None; way_schedule.len()];
+    // Each way blob's ID order, for the repeat sweep.
+    let mut way_orders: Vec<WayOrder> = vec![WayOrder::default(); way_schedule.len()];
     let mut relation_extents: Vec<Extent> = vec![None; relation_schedule.len()];
 
     let shared_file = walker.input();
@@ -367,16 +371,18 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
             // the write pass read this blob only if its extent may hold a
             // way they need.
             let mut extent: Extent = None;
+            let mut order = WayOrder::default();
             for w in block.ways() {
+                order.observe(w.id());
                 widen(&mut extent, w.id());
                 if w.refs().any(|r| bbox_node_ids.get(r)) {
                     way_ids.push(w.id());
                     node_ids.extend(w.refs().filter(|&r| !bbox_node_ids.get(r)));
                 }
             }
-            Ok((way_ids, node_ids, extent))
+            Ok((way_ids, node_ids, extent, order))
         },
-        |seq, (way_ids, node_ids, extent)| {
+        |seq, (way_ids, node_ids, extent, order)| {
             for id in way_ids {
                 matched_way_ids.insert(id);
             }
@@ -386,10 +392,56 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
             if let Some(slot) = way_extents.get_mut(seq) {
                 *slot = extent;
             }
+            if let Some(slot) = way_orders.get_mut(seq) {
+                *slot = order;
+            }
         },
         host,
     )?;
     host.invocation.marker("PASS1_WAY_CLASSIFY_END");
+
+    // Phase 2b: the refs of every record of a matched way ID, not only of
+    // the record that matched, since the write pass emits every record of
+    // the ID. Only blobs that may hold a repeated ID are read again (none on
+    // canonically sorted input without repeats), and it runs before the relation
+    // classify so smart's member exclusion sees the final way-node set.
+    host.invocation.marker("PASS1_WAY_REPEAT_START");
+    let repeat_schedule = select_repeat_risky(
+        &way_schedule,
+        &way_extents,
+        &way_orders,
+        &[&matched_way_ids],
+    )?;
+    host.invocation
+        .counter("extract_way_repeat_blobs", repeat_schedule.len());
+    {
+        let matched_way_ids = &matched_way_ids;
+        let bbox_node_ids = &bbox_node_ids;
+        crate::scan::classify::parallel_project_phase(
+            &shared_file,
+            &repeat_schedule,
+            None,
+            || (),
+            |_, buffer, ()| {
+                let buffer = buffer.for_selection()?;
+                let block = buffer.classify()?;
+                let mut node_ids = Vec::new();
+                for w in block.ways() {
+                    if matched_way_ids.get(w.id()) {
+                        node_ids.extend(w.refs().filter(|&r| !bbox_node_ids.get(r)));
+                    }
+                }
+                Ok(node_ids)
+            },
+            |_, node_ids| {
+                for id in node_ids {
+                    outside_way_node_ids.insert(id);
+                }
+            },
+            host,
+        )?;
+    }
+    host.invocation.marker("PASS1_WAY_REPEAT_END");
 
     // Phase 3: Classify relations by member intersection. Smart also
     // checks the type of each directly matched relation for completion.
@@ -564,7 +616,8 @@ pub(super) fn extract_smart(
 
     // --- Pass 2: Resolve extra way node deps (parallel pread) ---
     host.invocation.marker("SMART_PASS2_START");
-    // For each way in extra_way_ids (none of them matched), collect the node
+    // For each way in extra_way_ids (none of them matched; pass 1 already
+    // holds the refs of every record of a matched way), collect the node
     // refs pass 1 does not include into extra_node_ids. The pass reads only
     // the way blobs whose observed extent may hold an extra way (none when
     // there are none).

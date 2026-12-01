@@ -21,6 +21,36 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Repeated way IDs completed from every record (bygg, 2026-12-01, variant uncommitted against `214db5af`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD region-extract --dataset germany --strategy complete
+brokkr bench --iterations 1 region-extract --dataset germany --strategy complete
+```
+
+B adds a per-way canonical order check to the way classify and a repeat
+sweep that rereads only way blobs that may repeat an ID (not strictly
+increasing inside, or overlapping another blob's span). On sorted Germany
+the sweep reads no blob (`extract_way_repeat_blobs` 0). Dataset bbox, no
+eviction between cells, after one cold first cell not counted.
+
+| Order | Arm | Run | Wall |
+|---|---|---|---:|
+| 1 | A | `e451aced` | 2,406 ms |
+| 2 | B | `e5141759` | 2,403 ms |
+| 3 | A | `bdc74878` | 2,348 ms |
+| 4 | B | `f986b3c5` | 2,393 ms |
+| 5 | A | `c3a4a36e` | 2,374 ms |
+| 6 | B | `5528d0d9` | 2,387 ms |
+
+Median pair delta +0.5 %, no clear wall effect in three pairs. An earlier B that computed the
+canonical ordinal on every way (`de59627f` 2,378 ms and `1f780518` 2,421 ms
+against `7a96c55e` 2,356 ms and `bcac5907` 2,364 ms) put about 11 ms on the
+way classify; the kept form compares signed IDs on the non-negative fast
+path and takes ordinals once per blob. On repeated input, one B cell on
+Denmark `history-cuts` (`95d21d99`, dataset bbox, 323 ms): the sweep reread
+417 of 7,446 way blobs in 4 ms.
+
 ### Unsorted extract on the sorted route's phases (bygg, 2026-12-01, variant uncommitted against `258c9dae`)
 
 ```sh

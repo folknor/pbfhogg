@@ -3398,8 +3398,9 @@ fn versioned(version: i32) -> Option<TestMeta> {
 
 /// Way 20 in two versions: version 1 refers to node 1 (in `BBOX_STR`) and
 /// outside node 5, version 2 only to outside node 8. Multipolygon 600 lists
-/// way 20 and node 4 (in `EAST`).
-fn version_split_pbf(path: &Path) {
+/// way 20 and node 4 (in `EAST`). `block_size` splits each kind into blobs
+/// of that many elements, putting the two versions in different blobs.
+fn version_split_pbf(path: &Path, block_size: Option<usize>) {
     let node = |id, lat, lon| TestNode {
         id,
         lat,
@@ -3435,45 +3436,49 @@ fn version_split_pbf(path: &Path) {
         tags: vec![("type", "multipolygon")],
         meta: versioned(3),
     }];
-    write_test_pbf_sorted(path, &nodes, &ways, &relations);
+    crate::common::write_test_pbf_impl(path, &nodes, &ways, &relations, true, block_size);
 }
 
 /// A way matched in one region by one version and reached in another only
-/// through a relation: the matching region completes only the version that
-/// matched (node 8 stays out), the relation-only region gets both versions
-/// and every version's refs. Cleaned and uncleaned.
+/// through a relation: the matching region writes both versions with every
+/// version's refs, node 8 of the version that matched nowhere included;
+/// under smart the relation-only region does the same, and under
+/// complete-ways it gets the relation and its own node 4 but no way.
+/// Cleaned and uncleaned, with the versions in one blob and in two.
 #[test]
-fn multi_extract_completes_ways_per_version_and_region() {
+fn multi_extract_completes_every_version_of_a_matched_way() {
     let dir = crate::common::test_scratch();
-    let input = dir.path().join("versions.osm.pbf");
-    version_split_pbf(&input);
-    for clean in [&[][..], &["--clean", "version"][..]] {
-        let tag = if clean.is_empty() {
-            "versions"
-        } else {
-            "versions-clean"
-        };
-        for strategy in [Strategy::CompleteWays, Strategy::Smart] {
-            let outputs = assert_multi_matches_singles(
-                dir.path(),
-                &input,
-                tag,
-                &[BBOX_STR, EAST],
-                strategy,
-                clean,
-            );
-            let a = read_all_elements(&outputs[0]);
-            let b = read_all_elements(&outputs[1]);
-            assert_eq!(way_ids(&a), vec![20, 20], "{tag} {strategy:?}");
-            assert!(!node_ids(&a).contains(&8), "{tag} {strategy:?}");
-            assert_eq!(relation_ids(&b), vec![600], "{tag} {strategy:?}");
-            if matches!(strategy, Strategy::Smart) {
-                assert_eq!(sorted_ids(node_ids(&a)), vec![1, 4, 5], "{tag}");
-                assert_eq!(way_ids(&b), vec![20, 20], "{tag}");
-                assert_eq!(sorted_ids(node_ids(&b)), vec![1, 4, 5, 8], "{tag}");
+    for (layout, block_size) in [("one", None), ("split", Some(1))] {
+        let input = dir.path().join(format!("versions-{layout}.osm.pbf"));
+        version_split_pbf(&input, block_size);
+        for clean in [&[][..], &["--clean", "version"][..]] {
+            let tag = if clean.is_empty() {
+                format!("versions-{layout}")
             } else {
-                assert_eq!(sorted_ids(node_ids(&a)), vec![1, 5], "{tag}");
-                assert!(way_ids(&b).is_empty(), "{tag}");
+                format!("versions-{layout}-clean")
+            };
+            let tag = tag.as_str();
+            for strategy in [Strategy::CompleteWays, Strategy::Smart] {
+                let outputs = assert_multi_matches_singles(
+                    dir.path(),
+                    &input,
+                    tag,
+                    &[BBOX_STR, EAST],
+                    strategy,
+                    clean,
+                );
+                let a = read_all_elements(&outputs[0]);
+                let b = read_all_elements(&outputs[1]);
+                assert_eq!(way_ids(&a), vec![20, 20], "{tag} {strategy:?}");
+                assert_eq!(relation_ids(&b), vec![600], "{tag} {strategy:?}");
+                if matches!(strategy, Strategy::Smart) {
+                    assert_eq!(sorted_ids(node_ids(&a)), vec![1, 4, 5, 8], "{tag}");
+                    assert_eq!(way_ids(&b), vec![20, 20], "{tag}");
+                    assert_eq!(sorted_ids(node_ids(&b)), vec![1, 4, 5, 8], "{tag}");
+                } else {
+                    assert_eq!(sorted_ids(node_ids(&a)), vec![1, 5, 8], "{tag}");
+                    assert!(way_ids(&b).is_empty(), "{tag}");
+                }
             }
         }
     }

@@ -809,23 +809,3 @@ divide the source counts pay it. Unmeasured: price it on forced unindexed
 Germany before changing anything. Candidate fixes are a kind-aware cursor
 that resumes at the split, or one walk per source that feeds every kind's
 slices.
-
-## PERF-094 - check --locations decodes every node blob again to build each store window
-
-Reported by: the spar review of the streamed location prepass (2026-12-01).
-
-The up-front pass decodes and validates every node blob, then drops the
-coordinates it decoded, keeping only the IDs in the key set. Each store
-window's replay (`RunCtx::node_phase`) then reads, inflates and decodes
-the node blobs whose range meets the window again. Warm Germany at
-`95688da8` spent about 600 ms of 3.7 s in seven replay windows, all inside
-one partition. For a file whose node records fit a charged staging budget,
-the up-front pass could keep a compact `(id, coordinate or invalid marker)`
-projection while the bytes are hot and build the store from it, falling
-back to positional replay when the budget is exceeded. This is not the
-closed node-backed lookup (way-blob-driven node reads, reference/performance/check.md,
-"Partition size and node-backed replay"): it changes only the store build.
-Duplicates must keep the store's join order (`empty < coordinate <
-conflicting < out of domain`), and exact invalid-coordinate details still
-come from the up-front pass. Unmeasured: the staging bytes per record and
-the wall the replay costs once a run needs more than one partition.

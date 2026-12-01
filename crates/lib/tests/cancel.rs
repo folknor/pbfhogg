@@ -493,6 +493,7 @@ fn check_locations(
             direct_io: false,
             agreement: false,
             store_budget_bytes: None,
+            projection_budget_bytes: None,
         },
         host,
     )

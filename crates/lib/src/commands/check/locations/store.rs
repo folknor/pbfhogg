@@ -179,13 +179,31 @@ impl PlainStore {
     }
 }
 
+/// What one node record contributes to its slot's join: a packed valid
+/// coordinate or `UNUSABLE`, never `EMPTY`, `CONFLICT` or an agreement
+/// state. The only constructor is [`NodeWord::of`], so a word kept for later
+/// (the prepass's projection) joins exactly as the record it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub(super) struct NodeWord(u64);
+
+impl NodeWord {
+    pub(super) fn of(coord: Coord) -> Self {
+        Self(match coord {
+            // In domain by construction, so `pack` cannot refuse it; the
+            // fallback keeps the join total rather than panicking.
+            Coord::Valid { lat, lon } => pack(lat, lon).unwrap_or(UNUSABLE),
+            Coord::Invalid { .. } => UNUSABLE,
+        })
+    }
+}
+
+#[cfg(test)]
 pub(super) fn join_node(slot: &AtomicU64, coord: Coord) {
-    let record = match coord {
-        // In domain by construction, so `pack` cannot refuse it; the
-        // fallback keeps the join total rather than panicking.
-        Coord::Valid { lat, lon } => pack(lat, lon).unwrap_or(UNUSABLE),
-        Coord::Invalid { .. } => UNUSABLE,
-    };
+    join_word(slot, NodeWord::of(coord));
+}
+
+pub(super) fn join_word(slot: &AtomicU64, NodeWord(record): NodeWord) {
     let mut cur = slot.load(Relaxed);
     loop {
         let next = match cur {

@@ -88,14 +88,38 @@ fn opts(agreement: bool, budget: Option<u64>) -> CheckLocationsOptions {
         direct_io: false,
         agreement,
         store_budget_bytes: budget,
+        projection_budget_bytes: None,
     }
 }
 
-fn run(path: &Path, agreement: bool, budget: Option<u64>) -> LocationsReport {
-    check_locations(path, &opts(agreement, budget), &crate::common::test_host())
+fn run_with(
+    path: &Path,
+    agreement: bool,
+    budget: Option<u64>,
+    projection: Option<u64>,
+) -> LocationsReport {
+    let opts = CheckLocationsOptions {
+        projection_budget_bytes: projection,
+        ..opts(agreement, budget)
+    };
+    check_locations(path, &opts, &crate::common::test_host())
         .unwrap()
         .complete()
         .expect("the location check completes")
+}
+
+/// The default run, which projects every node blob on the test host, after
+/// checking that replaying every node blob from the file instead gives the
+/// same report but for the cost figures.
+fn run(path: &Path, agreement: bool, budget: Option<u64>) -> LocationsReport {
+    let projected = run_with(path, agreement, budget, None);
+    let replayed = run_with(path, agreement, budget, Some(0));
+    assert_eq!(
+        format!("{:?}", comparable(replayed)),
+        format!("{:?}", comparable(projected.clone())),
+        "replayed and projected node blobs disagree"
+    );
+    projected
 }
 
 /// Node IDs far enough apart to land in different `IdSet` chunks and so
@@ -245,14 +269,51 @@ fn partitioned_runs_read_each_blob_only_where_needed() {
     fixture.indexed = false;
     fixture.write(&plain);
     // Node phases: [MIN, B) and [B, C) need the first node blob, [C, D)
-    // and [D, MAX] the second: 4. Way phases: 4 x 2. The up-front pass reads
-    // the node blobs (indexed) or every blob (unindexed).
-    let indexed_report = run(&indexed, false, Some(1));
-    assert_eq!(indexed_report.partitions, 4);
-    assert_eq!(indexed_report.blob_decodes, 2 + 4 + 8);
-    let plain_report = run(&plain, false, Some(1));
-    assert_eq!(plain_report.partitions, 4);
-    assert_eq!(plain_report.blob_decodes, 4 + 4 + 8);
+    // and [D, MAX] the second: 4, or none when the up-front pass projected
+    // them. Way phases: 4 x 2. The up-front pass reads the node blobs
+    // (indexed) or every blob (unindexed).
+    for (projection, replays) in [(Some(0), 4), (None, 0)] {
+        let indexed_report = run_with(&indexed, false, Some(1), projection);
+        assert_eq!(indexed_report.partitions, 4);
+        assert_eq!(indexed_report.blob_decodes, 2 + replays + 8);
+        let plain_report = run_with(&plain, false, Some(1), projection);
+        assert_eq!(plain_report.partitions, 4);
+        assert_eq!(plain_report.blob_decodes, 4 + replays + 8);
+    }
+    // A credit that takes either node blob's projection (39 and 26 bytes)
+    // but not both: which one depends on which worker finished first, each
+    // meets two windows, and the answer is the same either way.
+    let one = run_with(&indexed, false, Some(1), Some(40));
+    assert_eq!(one.blob_decodes, 2 + 2 + 8, "{one:?}");
+    assert_eq!(
+        format!("{:?}", comparable(one)),
+        format!("{:?}", comparable(run(&indexed, false, Some(1))))
+    );
+}
+
+/// Two records of one node in two blobs, with a credit that projects either
+/// blob (9 bytes each) but not both: one record joins the slot from its
+/// projection and the other from the file, and they still conflict.
+#[test]
+fn a_projected_and_a_replayed_record_join_the_same_slot() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("split.osm.pbf");
+    Fixture::new(
+        vec![vec![(A, 1, 1)], vec![(A, 2, 2)]],
+        vec![vec![(10, vec![A], Some(vec![(1, 1)]))]],
+    )
+    .write(&path);
+    let mixed = run_with(&path, false, None, Some(9));
+    let replayed = run_with(&path, false, None, Some(0));
+    // Up-front pass 2, replays 1 or 2, way phase 1.
+    assert_eq!(mixed.blob_decodes, 2 + 1 + 1, "{mixed:?}");
+    assert_eq!(replayed.blob_decodes, 2 + 2 + 1, "{replayed:?}");
+    assert_eq!(mixed.nodes_conflicting, 1);
+    assert_eq!(mixed.refs_to_conflicting_nodes, 1);
+    assert_eq!(
+        format!("{:?}", comparable(mixed)),
+        format!("{:?}", comparable(replayed))
+    );
 }
 
 #[test]

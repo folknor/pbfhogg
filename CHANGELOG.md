@@ -4,6 +4,19 @@
 
 ### Breaking
 
+- **`check --locations` keeps node records it already decoded, and
+  `CheckLocationsOptions` gains `projection_budget_bytes`.** The up-front
+  pass keeps a compact copy of each node blob's records, about 9 bytes per
+  node, where memory allows, and the store build joins from it instead of
+  decoding the blob again. Germany runs about 8% faster warm and 6% cold
+  (5% with `--agreement`), planet 1 to 2%. The copy shares a memory
+  ceiling with the node-ID set, which always takes precedence, so peak
+  memory rises only where there is room: Germany 4.4 to 6.2 GB on a
+  30 GB host, planet unchanged. Answers are unchanged; the JSON report's
+  `blob_decodes` cost figure drops by the decodes avoided. Library callers
+  that build `CheckLocationsOptions` set the new field: `None` derives it
+  from the host, `Some(0)` decodes every node blob again as before.
+
 - **Geocode index format 10: rebuild existing indexes.** Each
   interpolation section now stores its total length and per-segment prefix
   lengths, so a query no longer rescans a section to place a number, and

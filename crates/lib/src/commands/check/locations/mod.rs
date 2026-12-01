@@ -48,11 +48,15 @@
 //!    records counted and their IDs collected into the key set (the node IDs
 //!    that get a slot), and the element kinds and node-ID range it actually
 //!    holds recorded. Later passes route these blobs on what this pass saw,
-//!    not on their indexdata.
+//!    not on their indexdata. Where memory allows, the pass also keeps each
+//!    node blob's records as a projection (`projection`), so the store build
+//!    need not decode the blob again.
 //! 2. With `agreement`, every way blob's references join the key set too,
 //!    and this pass validates the blobs claiming ways as it scans them.
-//! 3. Replay node records in bounded windows of ranks. Join duplicates
-//!    before packing each window into chunks. Accumulate chunks until the
+//! 3. Join node records into bounded windows of ranks, from a blob's
+//!    projection where it has one and by reading the blob again otherwise.
+//!    Join duplicates before packing each window into chunks. Accumulate
+//!    chunks until the
 //!    next one would exceed the partition's store budget, then check every
 //!    way reference the partition owns. The first partition also makes the
 //!    checks independent of the partition and, without `agreement`,
@@ -64,7 +68,11 @@
 //!
 //! The store budget bounds one partition's coordinate store (with a
 //! one-slot minimum). The builder also holds one bounded window of node
-//! words and the compressed chunks produced from it. On top of those:
+//! words and the compressed chunks produced from it. Node projections share
+//! a ceiling with the key set during the key passes, the key set taking
+//! precedence, and after them are cut to what the key set, the store budget
+//! and one window leave; each is dropped after the last window its node
+//! range meets (see `projection::Credit`). On top of those:
 //! the key set (a bit set over the node-ID space, about 1.7 GB
 //! for a planet's node IDs) and its rank index, which follow the number of
 //! distinct IDs; each worker's decompressed blob (validated where it lies,
@@ -76,6 +84,7 @@
 //! at a time, so a long way costs no worker memory. No scratch disk is used.
 
 mod compressed;
+mod projection;
 mod scan;
 mod store;
 
@@ -92,15 +101,18 @@ use crate::tunables::{
     CHECK_LOCATIONS_BUILD_WINDOW_SLOTS, CHECK_LOCATIONS_FALLBACK_BUDGET_BYTES,
     CHECK_LOCATIONS_HEADROOM_BYTES, CHECK_LOCATIONS_KEY_BATCH, CHECK_LOCATIONS_KEY_SHARDS,
     CHECK_LOCATIONS_MIN_BUDGET_BYTES, CHECK_LOCATIONS_PARTITION_WARN,
-    CHECK_LOCATIONS_STORE_BUDGET_PCT,
+    CHECK_LOCATIONS_PROJECTION_PCT, CHECK_LOCATIONS_STORE_BUDGET_PCT,
 };
 
 use self::compressed::{Chunk, Store};
+use self::projection::{Credit, Projection, Projector};
 use self::scan::{
     Coord, Groups, Kinds, ValidateScratch, WayEvent, scan_nodes, scan_ways, validate_block,
     validate_scan_ways,
 };
-use self::store::{SlotState, in_partition, join_node, lowest_id_with_rank_at_least, range_meets};
+use self::store::{
+    NodeWord, SlotState, in_partition, join_word, lowest_id_with_rank_at_least, range_meets,
+};
 
 /// Options for [`check_locations`].
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +134,12 @@ pub struct CheckLocationsOptions {
     /// passes over the way blobs. See the module docs for the rest of the
     /// run's memory.
     pub store_budget_bytes: Option<u64>,
+    /// Bytes the up-front pass may keep as node projections, so the store
+    /// build joins those blobs' records without decoding them again. `None`
+    /// derives it from the host's available memory and the store budget;
+    /// `Some(0)` replays every node blob from the file. Changes the cost
+    /// figures, never the answer.
+    pub projection_budget_bytes: Option<u64>,
 }
 
 /// An e7 coordinate as `(latitude, longitude)`.
@@ -540,16 +558,21 @@ fn id_key(id: i64) -> u64 {
 /// insert straight into it: no ID vector per blob is queued for a merge
 /// thread, and the shards hold disjoint chunks, so joining them moves
 /// chunks rather than copying them.
-struct KeyShards {
+///
+/// Each chunk is charged to the projection credit before its first
+/// insertion, so a growing key set evicts projections before it allocates.
+struct KeyShards<'a> {
     shards: Vec<Mutex<IdSet>>,
+    credit: &'a Credit,
 }
 
-impl KeyShards {
-    fn new() -> Self {
+impl<'a> KeyShards<'a> {
+    fn new(credit: &'a Credit) -> Self {
         Self {
             shards: (0..CHECK_LOCATIONS_KEY_SHARDS)
                 .map(|_| Mutex::new(IdSet::new()))
                 .collect(),
+            credit,
         }
     }
 
@@ -569,6 +592,10 @@ impl KeyShards {
             let mut set = self.shards[shard]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Each chunk lives in one shard, so this is its only allocation.
+            if !set.has_chunk_for(first) {
+                self.credit.charge_key_chunk();
+            }
             for &id in &rest[..run] {
                 set.insert(id);
             }
@@ -657,12 +684,17 @@ fn walked_facts(entry: &ScheduledBlob, claim: Option<ElementKind>) -> Result<Blo
     })
 }
 
+/// Whether the node schedule takes a blob the up-front pass read.
+fn holds_nodes(facts: &BlobFacts) -> bool {
+    facts.kinds.has(ElementKind::Node) && facts.min_node <= facts.max_node
+}
+
 /// The node and way schedules, from what the up-front pass saw.
 fn route(walk: &Walk) -> (Schedule, Schedule) {
     let mut nodes = Schedule::default();
     let mut ways = Schedule::default();
     for (blob, facts) in walk.prepass.blobs.iter().zip(&walk.prepass.facts) {
-        if facts.kinds.has(ElementKind::Node) && facts.min_node <= facts.max_node {
+        if holds_nodes(facts) {
             nodes.push(*blob, *facts);
         }
         if facts.kinds.has(ElementKind::Way) {
@@ -673,6 +705,19 @@ fn route(walk: &Walk) -> (Schedule, Schedule) {
         ways.push(*blob, *facts);
     }
     (nodes, ways)
+}
+
+/// The retained projections, from up-front pass positions to the node
+/// schedule's. Taken once the key passes are over, since until then a
+/// growing key set may still evict by up-front pass position.
+fn node_projections(walk: &Walk, by_pos: Vec<Option<Projection>>) -> Vec<Option<Projection>> {
+    walk.prepass
+        .facts
+        .iter()
+        .zip(by_pos)
+        .filter(|(facts, _)| holds_nodes(facts))
+        .map(|(_, projection)| projection)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -720,6 +765,7 @@ struct PrepassBlob {
     min_node: i64,
     max_node: i64,
     details: Vec<LocationViolation>,
+    projection: Option<Projection>,
 }
 
 /// Per-worker state of the up-front and key passes.
@@ -728,6 +774,7 @@ struct KeyWorker {
     groups: Groups,
     batch: Vec<i64>,
     validate: ValidateScratch,
+    projector: Projector,
 }
 
 /// Totals one way blob contributes to one partition's way phase.
@@ -779,9 +826,10 @@ fn check_locations_inner(
         ..LocationsReport::default()
     };
 
-    let shards = KeyShards::new();
+    let credit = projection_credit(opts, available);
+    let shards = KeyShards::new(&credit);
     host.invocation.marker("CHECKLOC_NODES_START");
-    let walk = prepass(&pin, &shards, cap, &mut report, &mut details, host)?;
+    let walk = prepass(&pin, &shards, &credit, cap, &mut report, &mut details, host)?;
     host.invocation.marker("CHECKLOC_NODES_END");
     let (nodes, ways) = route(&walk);
 
@@ -794,8 +842,24 @@ fn check_locations_inner(
 
     let keys = shards.into_set();
     let key_bytes = key_set_bytes(&keys);
-    let keys = keys.into_ranked();
     let budget = store_budget(opts, available, key_bytes);
+    let window_bytes = build_window_slots(budget, Chunk::slots_for_budget(budget, opts.agreement))
+        * size_of::<AtomicU64>() as u64;
+    let allowance = projection_allowance(opts, available, key_bytes, budget, window_bytes);
+    host.invocation
+        .counter("checkloc_projection_credit", credit.cap());
+    host.invocation
+        .counter("checkloc_projection_admitted", credit.admitted());
+    host.invocation
+        .counter("checkloc_projection_key_charge", credit.key_charge());
+    host.invocation
+        .counter("checkloc_projection_allowance", allowance);
+    let mut projections =
+        node_projections(&walk, credit.into_projections(walk.prepass.blobs.len()));
+    // Before the rank index is built, which `key_bytes` already counts.
+    let kept = evict_projections(&mut projections, allowance);
+    host.invocation.counter("checkloc_projection_bytes", kept);
+    let keys = keys.into_ranked();
     if opts.agreement {
         report.nodes_absent = Some(0);
     }
@@ -808,7 +872,7 @@ fn check_locations_inner(
         agreement: opts.agreement,
         cap,
     };
-    ctx.run(budget, &mut report, &mut details, host)?;
+    ctx.run(budget, projections, &mut report, &mut details, host)?;
     record_partition_costs(&report, keys.total_count(), budget, host);
 
     report.violations = details.finish();
@@ -855,7 +919,8 @@ fn record_partition_costs(
 /// pass before both have succeeded.
 fn prepass(
     input: &PinnedInput,
-    shards: &KeyShards,
+    shards: &KeyShards<'_>,
+    credit: &Credit,
     cap: usize,
     report: &mut LocationsReport,
     details: &mut Details,
@@ -888,43 +953,10 @@ fn prepass(
         },
         KeyWorker::default,
         |_pos, entry, block, worker, gate| {
-            validate_block(block, &mut worker.validate)?;
-            let blob = walked_facts(entry, None)?.blob;
-            let mut local = Details::new(cap);
-            let mut out = PrepassBlob {
-                nodes: 0,
-                invalid: 0,
-                kinds: Kinds::default(),
-                min_node: i64::MAX,
-                max_node: i64::MIN,
-                details: Vec::new(),
-            };
-            let KeyWorker { groups, batch, .. } = worker;
-            let kinds = scan_nodes(block, groups, |ordinal, id, coord| {
-                out.nodes += 1;
-                out.min_node = out.min_node.min(id);
-                out.max_node = out.max_node.max(id);
-                shards.add(batch, id);
-                if let Coord::Invalid { lat_nano, lon_nano } = coord {
-                    out.invalid += 1;
-                    local.push(
-                        Some(blob),
-                        (KEY_INVALID_NODE, blob, ordinal, 0),
-                        LocationViolationKind::InvalidNodeRecord {
-                            node_id: id,
-                            lat_nano,
-                            lon_nano,
-                        },
-                    );
-                }
-                Ok(())
-            })?;
-            out.kinds = kinds;
-            shards.flush(batch);
-            out.details = local.finish();
+            let out = prepass_blob(entry, block, worker, shards, credit, cap)?;
             // Unchecked entries: the gate admits; the kinds are judged as
             // findings from `out.kinds`.
-            Ok((gate.admit(kinds)?, out))
+            Ok((gate.admit(out.kinds)?, out))
         },
         |pos, blob| {
             report.nodes += blob.nodes;
@@ -935,6 +967,7 @@ fn prepass(
                 seen.resize(pos + 1, (Kinds::default(), i64::MAX, i64::MIN));
             }
             seen[pos] = (blob.kinds, blob.min_node, blob.max_node);
+            credit.retain(pos, blob.projection);
             details.absorb(blob.details);
         },
         host,
@@ -966,6 +999,63 @@ fn prepass(
     Ok(walk)
 }
 
+/// One blob of the up-front pass: validate it, count and key its node
+/// records, retain its invalid-record details and project its records.
+fn prepass_blob(
+    entry: &ScheduledBlob,
+    block: &[u8],
+    worker: &mut KeyWorker,
+    shards: &KeyShards<'_>,
+    credit: &Credit,
+    cap: usize,
+) -> Result<PrepassBlob> {
+    validate_block(block, &mut worker.validate)?;
+    let blob = walked_facts(entry, None)?.blob;
+    let mut local = Details::new(cap);
+    let mut out = PrepassBlob {
+        nodes: 0,
+        invalid: 0,
+        kinds: Kinds::default(),
+        min_node: i64::MAX,
+        max_node: i64::MIN,
+        details: Vec::new(),
+        projection: None,
+    };
+    let KeyWorker {
+        groups,
+        batch,
+        projector,
+        ..
+    } = worker;
+    projector.start(credit.enabled());
+    out.kinds = scan_nodes(block, groups, |ordinal, id, coord| {
+        out.nodes += 1;
+        out.min_node = out.min_node.min(id);
+        out.max_node = out.max_node.max(id);
+        shards.add(batch, id);
+        projector.push(id, NodeWord::of(coord));
+        if let Coord::Invalid { lat_nano, lon_nano } = coord {
+            out.invalid += 1;
+            local.push(
+                Some(blob),
+                (KEY_INVALID_NODE, blob, ordinal, 0),
+                LocationViolationKind::InvalidNodeRecord {
+                    node_id: id,
+                    lat_nano,
+                    lon_nano,
+                },
+            );
+        }
+        Ok(())
+    })?;
+    shards.flush(batch);
+    out.details = local.finish();
+    // Charged last, once the blob has passed every check here; a blob
+    // without nodes leaves nothing to project.
+    out.projection = projector.finish(credit);
+    Ok(out)
+}
+
 /// Agreement mode: key every way reference too. This is the first pass that
 /// reads a blob claiming ways, so it validates the blob as it scans it
 /// ([`validate_scan_ways`]), and the reader's verdict, then the kind claim,
@@ -974,7 +1064,7 @@ fn prepass(
 fn key_refs(
     file: &InputFile,
     ways: &Schedule,
-    shards: &KeyShards,
+    shards: &KeyShards<'_>,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
     let facts = &ways.facts;
@@ -988,6 +1078,7 @@ fn key_refs(
                 groups,
                 batch,
                 validate,
+                ..
             } = worker;
             let claim = facts[pos].claim;
             let sink = |event: &WayEvent| {
@@ -1031,6 +1122,61 @@ fn store_budget(opts: &CheckLocationsOptions, available: Option<u64>, key_bytes:
     })
 }
 
+/// The key passes' projection credit (see [`Credit`]): the caller's cap on
+/// projections alone, or a share of the memory available before the run,
+/// less the headroom, shared with the key set's chunks. Provisional, since
+/// the key set and the store budget are not known yet; an unknown host
+/// projects nothing.
+fn projection_credit(opts: &CheckLocationsOptions, available: Option<u64>) -> Credit {
+    if let Some(bytes) = opts.projection_budget_bytes {
+        return Credit::capped(bytes);
+    }
+    Credit::shared(available.map_or(0, |available| {
+        available.saturating_sub(CHECK_LOCATIONS_HEADROOM_BYTES) / 100
+            * CHECK_LOCATIONS_PROJECTION_PCT
+    }))
+}
+
+/// Projection bytes the build may keep: the caller's, or what the memory
+/// available before the run leaves after the headroom, the key set, the
+/// store budget and one build window's raw words. Projections drain as the
+/// store fills on sorted input, but on unsorted input they can all live
+/// until the last window, so they are charged whole beside a full store.
+fn projection_allowance(
+    opts: &CheckLocationsOptions,
+    available: Option<u64>,
+    key_bytes: u64,
+    budget: u64,
+    window_bytes: u64,
+) -> u64 {
+    if let Some(bytes) = opts.projection_budget_bytes {
+        return bytes;
+    }
+    available.map_or(0, |available| {
+        available
+            .saturating_sub(CHECK_LOCATIONS_HEADROOM_BYTES)
+            .saturating_sub(key_bytes)
+            .saturating_sub(budget)
+            .saturating_sub(window_bytes)
+    })
+}
+
+/// Drop projections, last in the node schedule first (on sorted input the
+/// ones the build would hold longest), until they fit `allowance`; their
+/// blobs are replayed. Returns the bytes kept.
+fn evict_projections(projections: &mut [Option<Projection>], allowance: u64) -> u64 {
+    let mut kept: u64 = projections.iter().flatten().map(Projection::bytes).sum();
+    for slot in projections.iter_mut().rev() {
+        if kept <= allowance {
+            break;
+        }
+        if let Some(p) = slot.take() {
+            kept -= p.bytes();
+        }
+    }
+    kept
+}
+
 /// Slot of `rank` within a partition starting at `first_rank`. Both come
 /// from the same rank interval, whose length the store checked against usize.
 #[allow(clippy::cast_possible_truncation)]
@@ -1068,6 +1214,7 @@ impl RunCtx<'_> {
     fn run(
         &self,
         budget: u64,
+        mut projections: Vec<Option<Projection>>,
         report: &mut LocationsReport,
         details: &mut Details,
         host: &crate::host::Entered<'_>,
@@ -1089,6 +1236,7 @@ impl RunCtx<'_> {
                 replay_rank,
                 end - replay_rank,
                 chunk_slots,
+                &mut projections,
                 report,
                 host,
             )?;
@@ -1118,12 +1266,14 @@ impl RunCtx<'_> {
 
     /// A window's raw words are dropped before any way checks. Each chunk
     /// is independent after the node replay joins all workers.
+    #[allow(clippy::too_many_arguments)]
     fn build_chunks(
         &self,
         range: (i64, Option<i64>),
         first_rank: u64,
         len: u64,
         chunk_slots: usize,
+        projections: &mut [Option<Projection>],
         report: &mut LocationsReport,
         host: &crate::host::Entered<'_>,
     ) -> Result<Vec<Chunk>> {
@@ -1133,7 +1283,7 @@ impl RunCtx<'_> {
         let words: Vec<_> = std::iter::repeat_with(|| AtomicU64::new(0))
             .take(len)
             .collect();
-        self.node_phase(range, first_rank, &words, report, host)?;
+        self.node_phase(range, first_rank, &words, projections, report, host)?;
         host.invocation.marker("CHECKLOC_REPLAY_END");
 
         host.invocation.marker("CHECKLOC_COMPRESS_START");
@@ -1173,41 +1323,76 @@ impl RunCtx<'_> {
 
     /// The blobs holding nodes in the window's interval, as the up-front
     /// pass saw them; each record in the interval joins its temporary word.
+    /// A projected blob's records come from its projection, any other blob's
+    /// from the file. A projection is dropped after the last window its
+    /// node range meets.
     fn node_phase(
         &self,
         range: (i64, Option<i64>),
         first_rank: u64,
         words: &[AtomicU64],
+        projections: &mut [Option<Projection>],
         report: &mut LocationsReport,
         host: &crate::host::Entered<'_>,
     ) -> Result<()> {
         let mut blobs = Vec::new();
-        for (blob, facts) in self.nodes.blobs.iter().zip(&self.nodes.facts) {
+        let mut projected = Vec::new();
+        for ((blob, facts), projection) in self
+            .nodes
+            .blobs
+            .iter()
+            .zip(&self.nodes.facts)
+            .zip(projections.iter())
+        {
             if range_meets(facts.min_node, facts.max_node, range) {
-                blobs.push(*blob);
+                match projection {
+                    Some(projection) => projected.push(projection),
+                    None => blobs.push(*blob),
+                }
             }
         }
         let keys = self.keys;
-        parallel_scan_blobs_raw(
-            self.file,
-            &blobs,
-            None,
-            Groups::new,
-            |_pos, block, groups, gate| {
-                let kinds = scan_nodes(block, groups, |_ordinal, id, coord| {
-                    if in_partition(id, range)
-                        && let Some(rank) = keys.numeric_rank_if_set(id)
-                    {
-                        join_node(&words[slot_index(rank, first_rank)], coord);
-                    }
-                    Ok(())
-                })?;
-                Ok((gate.admit(kinds)?, ()))
-            },
-            |_pos, ()| {},
-            host,
-        )?;
+        let join = |id: i64, word: NodeWord| {
+            if in_partition(id, range)
+                && let Some(rank) = keys.numeric_rank_if_set(id)
+            {
+                join_word(&words[slot_index(rank, first_rank)], word);
+            }
+        };
+        host.executor.install(|| {
+            projected.par_iter().try_for_each(|projection| {
+                host.invocation.check()?;
+                projection.for_each(join);
+                Ok::<_, Error>(())
+            })
+        })?;
+        if !blobs.is_empty() {
+            parallel_scan_blobs_raw(
+                self.file,
+                &blobs,
+                None,
+                Groups::new,
+                |_pos, block, groups, gate| {
+                    let kinds = scan_nodes(block, groups, |_ordinal, id, coord| {
+                        join(id, NodeWord::of(coord));
+                        Ok(())
+                    })?;
+                    Ok((gate.admit(kinds)?, ()))
+                },
+                |_pos, ()| {},
+                host,
+            )?;
+        }
         report.blob_decodes += blobs.len() as u64;
+        // Every window below `hi` has run, and windows start at `i64::MIN`,
+        // so a blob whose range ends below it has met its last one. The last
+        // window (`hi` is `None`) retires everything.
+        let (_, hi) = range;
+        for (facts, projection) in self.nodes.facts.iter().zip(projections.iter_mut()) {
+            if hi.is_none_or(|hi| facts.max_node < hi) {
+                *projection = None;
+            }
+        }
         Ok(())
     }
 
@@ -1540,6 +1725,7 @@ mod budget_tests {
             direct_io: false,
             agreement: false,
             store_budget_bytes: pinned,
+            projection_budget_bytes: None,
         }
     }
 

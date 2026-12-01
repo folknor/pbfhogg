@@ -1319,10 +1319,15 @@ file's way blobs too, which an indexed file's it skips. The key set is built by 
 `IdSet` chunk, so no per-blob ID vector waits in a queue. It is then ranked
 and its rank space cut into partitions whose store fits the budget;
 partition `k` owns the node IDs of a contiguous ID interval, the intervals
-cover all of `i64`, and each ID belongs to exactly one. Per partition, the
-blobs holding nodes in the interval are decoded and their records joined into
-the store (a join over `empty < coordinate < conflicting < out of domain`, so
-the result is independent of worker order), then every blob holding ways is
+cover all of `i64`, and each ID belongs to exactly one. The store is built in
+bounded windows of slots: for each window, the records of every blob holding
+nodes in its ID interval are joined into it (a join over `empty < coordinate
+< conflicting < out of domain`, so the result is independent of worker
+order), taken from the blob's projection where the up-front pass kept one
+and by decoding the blob again otherwise. A projection is the blob's node
+IDs and the values they join with, in record order, kept while the bytes
+were already decoded; whether a blob has one changes the cost figures, never
+the answer. Once a partition's store is full, every blob holding ways is
 decoded and each reference the partition owns is compared, streaming one
 reference at a time; later partitions scale a coordinate only for an owned
 reference, while the first scales every one for its structural checks.
@@ -1346,7 +1351,7 @@ holding a conflicting or unusable node keeps exact 8-byte words. Absent
 slots take no coordinate space, but under `--agreement` each one takes an
 8-byte slot. Partitions are cut by encoded bytes, so how many a file needs
 depends on how closely neighbouring IDs' coordinates pack. Node records are
-replayed into the store in bounded windows of slots. The budget is 60 % of the memory the host reported available
+joined into the store in bounded windows of slots. The budget is 60 % of the memory the host reported available
 before the run read any blob, less 2 GiB of headroom and an upper bound on
 the key set and its rank index (`IdSet::ranked_bytes_upper_bound`: 4 MiB
 and its block prefixes per allocated chunk, plus the chunk directory and its
@@ -1363,12 +1368,27 @@ of distinct IDs; each worker holds its decompressed blob, validated where
 it lies, and a fixed ID batch; and retained violation details: with a
 non-zero `--max-errors`, at most that many per finished blob and in the
 report, and up to twice that (at least 64) in a list still collecting
-before it trims back; unbounded with `--max-errors 0`. No scratch disk is used. A planet that keeps every node has
+before it trims back; unbounded with `--max-errors 0`. No scratch disk is used.
+
+Node projections take about 9 bytes per node record on sorted input. While
+the up-front pass (and the `--agreement` reference pass) build the key set,
+projections and the key set's chunks share 40 % of the memory available
+before the run less the headroom; each key chunk is charged at its full
+4 MiB before its first ID goes in, and a charge that crosses that line drops
+retained projections at once, so the key set always takes precedence. Once
+the store budget is known, projections are cut, latest first, to what the
+headroom, the key set, the store budget and one window's raw words leave,
+and each is dropped after the last window its node range meets. A host that
+reports no available memory projects nothing. A blob with more than 1 Mi
+node records is never projected.
+
+A planet that keeps every node has
 about 10 billion slots, tens of GB of store even packed: on a host with
 28 GB free that is several partitions, so the way blobs are read several
-times. In a sorted planet each node blob is replayed once, or twice where
-it straddles a replay window's boundary. In an unsorted file, a node blob
-whose IDs are spread out can meet every window. A default `add-locations-to-ways` planet keeps a few
+times. A node blob without a projection is decoded again for each window
+its node range meets: in a sorted planet once, or twice where it straddles
+a window's boundary; in an unsorted file, a node blob whose IDs are spread
+out can meet every window. A default `add-locations-to-ways` planet keeps a few
 percent of its nodes and fits one partition; with `--agreement` it needs as
 many as a complete one. The `partitions` and `blob_decodes` fields of the
 JSON report are these cost figures; they follow the host, not the file.

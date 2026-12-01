@@ -1448,6 +1448,25 @@ pub(crate) const CHECK_LOCATIONS_CHUNK_SLOTS: usize = 1 << 15;
 /// startup and rereads of blobs that straddle windows.
 pub(crate) const CHECK_LOCATIONS_BUILD_WINDOW_SLOTS: usize = 1 << 26;
 
+/// `check --locations`: share, in percent, of the host's available memory
+/// (measured before the check reads any blob, less
+/// `CHECK_LOCATIONS_HEADROOM_BYTES`) that node projections and the key set's
+/// chunks may take together during the key passes, so the store build joins
+/// projected blobs' records without decoding them again. Key chunks are
+/// charged first and evict projections when they cross it. Provisional:
+/// once the key set and the store budget are known, projections beyond the
+/// memory the store, the key set and one build window leave are dropped and
+/// their blobs replayed. The store's own share leaves 40 % of that memory.
+pub(crate) const CHECK_LOCATIONS_PROJECTION_PCT: u64 = 40;
+
+/// `check --locations`: node records one blob may have and still be
+/// projected, bounding each worker's projection scratch at 18 MiB of
+/// payload (10-byte ID deltas at worst, 8-byte words), about 24 MiB of
+/// retained capacity. A blob with more is replayed from the file. The
+/// reindexed planet's node blobs hold more than 128 Ki records, so a
+/// smaller bound projects almost none of them.
+pub(crate) const CHECK_LOCATIONS_PROJECTION_BLOB_RECORDS: usize = 1 << 20;
+
 /// `inspect --anomalies` flags a block whose element count is below
 /// `ANOMALY_SMALL_NUMERATOR / ANOMALY_SMALL_DENOMINATOR` of its type's median.
 pub(crate) const ANOMALY_SMALL_NUMERATOR: u64 = 1;

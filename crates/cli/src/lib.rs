@@ -3904,6 +3904,7 @@ fn run_check(
             direct_io,
             agreement,
             store_budget_bytes: None,
+            projection_budget_bytes: None,
         };
         let report = pbfhogg::check::locations::check_locations(input, &opts, host)?;
         if !report.passed(pbfhogg::check::locations::LocationsReport::passed) {

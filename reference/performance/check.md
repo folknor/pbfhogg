@@ -1,5 +1,62 @@
 # Check
 
+## check --locations joins node projections instead of decoding node blobs again (bygg, 2026-12-01, against `8f4a1164`)
+
+The up-front pass keeps each node blob's records as a projection, zigzag
+varint ID deltas plus the 8-byte join word, and the store build joins
+from it rather than reading, inflating and decoding the blob again for
+every window its range meets. Unprojected blobs are still decoded again.
+Projections and key chunks share 40 % of available memory less the
+headroom while the key set grows, with key chunks charged at 4 MiB each
+before their first insertion and evicting projections when they cross;
+after the passes, projections are cut to what the key set, the store
+budget and one window leave.
+
+A is `8f4a1164` (`--commit 8f4a1164`), B the working tree, interleaved
+`brokkr bench --iterations 1 location-integrity` cells, Germany
+`altw-keep-untagged`. The first warm and cold rows ran an earlier B, without
+the shared ceiling (Germany projected everything in both versions: 3.87
+GB at about 9.03 bytes per record); the last two rows are the landed code.
+
+| Cells | A wall and run | B wall and run |
+|---|---|---|
+| warm | 3,622 ms `12ef7bce` | 3,326 ms `89f29add` |
+| warm | 3,629 ms `55ef368b` | 3,342 ms `5d602549` |
+| cold, evicted with `scripts/evict_page_cache.py` | 4,473 ms `011a0e1c` | 4,188 ms `9a68e336` |
+| cold, evicted | 4,497 ms `00d404ef` | 4,204 ms `03cc9ebc` |
+| warm, landed | 3,637 ms `a0f0dd27` | 3,344 ms `bd406447` |
+| warm, `--agreement yes`, landed | 4,969 ms `67ed262e`, 4,947 ms `1acead3e` | 4,704 ms `9f758d35`, 4,705 ms `05178934` |
+
+Warm -8.1%, cold -6.4%, agreement -5.1%, B ahead in every pair. In
+`55ef368b` against `5d602549` the seven replay windows fell from 608 to 232
+ms (`CHECKLOC_REPLAY` x7) and the up-front pass grew from 850 to 915 ms;
+peak RSS rose from 4.4 to 6.2 GB.
+
+Planet `altw-keep-untagged`, one trim at the head of the suite. The first
+B pair projected only 178 MB (`0a4538a1`): the reindexed planet's node
+blobs hold more than the then 128 Ki records per blob the projection
+allowed, so the bound was raised to 1 Mi records. Rows after that use the
+raised bound; the last pair is the landed code.
+
+| Arm | Wall | Run | Note |
+|---|---:|---|---|
+| A | 138.05 s | `b1ff8d17` | |
+| B | 138.42 s | `f8e52804` | 178 MB projected |
+| B | 138.32 s | `15106e2f` | 178 MB projected |
+| A | 137.64 s | `38c37cbb` | |
+| B | 135.19 s | `e93f51f6` | raised bound |
+| A | 137.28 s | `19ddc6da` | |
+| B | 135.09 s | `2d75c4db` | raised bound, 10.28 GB kept |
+| B | 135.99 s | `493720f8` | landed: key charge 1.70 GB, 11.2 GB admitted, 9.70 GB kept |
+| A | 137.41 s | `07f48cad` | |
+
+Planet -1.0 to -1.7% with the raised bound: replay 28.4 to 25.7 s over 156
+windows, up-front pass about 1.3 s longer, the four way passes unchanged,
+peak RSS 18.8 to 18.9 GB, since the projections drain in the first
+partition's windows before its store fills. The planet keeps only the
+projections of its lowest node IDs, which serve the first of four
+partitions.
+
 ## check --locations streams its walk and validates way blobs as it scans them (bygg, 2026-12-01, against `95688da8`)
 
 Two changes, measured together. The up-front pass runs on the header walk's

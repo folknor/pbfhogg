@@ -1847,6 +1847,20 @@ impl IdSet {
     /// built over disjoint chunk keys [`merge`](Self::merge) by moving
     /// chunks, with no copy, which is what lets a caller shard one set's
     /// construction across threads by chunk.
+    /// Payload bytes of one chunk at its largest: a dense bit array. A
+    /// sparse or paged chunk never holds more payload than this; directory
+    /// and allocator overhead come on top.
+    pub(crate) const MAX_CHUNK_PAYLOAD_BYTES: u64 = CHUNK_BYTES as u64;
+
+    /// Whether the chunk holding `id` is materialised, in any
+    /// representation. Inserting into an unmaterialised chunk allocates it.
+    pub(crate) fn has_chunk_for(&self, id: i64) -> bool {
+        match family(id) {
+            Family::NonNeg(key) => self.nonneg.chunk(key.split().0).is_some(),
+            Family::Neg(key) => self.neg.chunk(key.split().0).is_some(),
+        }
+    }
+
     pub(crate) fn chunk_of(id: i64) -> u64 {
         match family(id) {
             Family::NonNeg(key) => key.split().0 << 1,

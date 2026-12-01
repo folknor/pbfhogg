@@ -761,8 +761,8 @@ const ROWS: &[Row] = &[
     },
 ];
 
-/// Two config-driven outputs, so the multi-extract path (single pass on
-/// sorted input, one extract per region otherwise) is covered.
+/// Two config-driven outputs, so the multi-extract path (one shared run, on
+/// sorted and unsorted input alike) is covered.
 fn extract_config(fx: &Fx, f: Fixture) -> Invocation {
     let n = fx.out("config");
     let dir = n.with_extension("d");
@@ -1230,8 +1230,8 @@ fn every_command_declares_what_an_injected_prepass_input_yields() {
 
 /// Extract stamped `Sort.Type_then_ID` on every output, whatever the input
 /// declared. On unsorted input every strategy keeps the input's order, so the
-/// output must not claim sorted - single region and the per-region fallback
-/// of a config alike.
+/// output must not claim sorted - single region and the shared run of a
+/// config alike.
 #[test]
 fn an_extract_of_unsorted_input_does_not_declare_sorted() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();

@@ -1123,7 +1123,7 @@ fn registry_tail() -> Vec<CommandCoverage> {
         tested(
             "extract",
             extract_scenarios(),
-            "Polygons, complete-ways single extracts, cleaned single extracts and multi-extract's unsorted per-region fallback are not exercised.",
+            "Polygons, complete-ways single extracts, cleaned single extracts and multi-extract on unsorted input are not exercised.",
         ),
         tested(
             "getid",

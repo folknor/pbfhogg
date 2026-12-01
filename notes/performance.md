@@ -649,25 +649,26 @@ applied as a starting point. Decide whether pass-1 worker framing is worth
 a planet peak and stage-span pair on the streamed pool; either way drop or
 replace the stash.
 
-## PERF-099 - Unsorted multi-extract runs one full extract per region
+## PERF-099 - Multi-extract's membership merge is unpriced on ID-shuffled input
 
-Reported by: the unsorted extract pass 1 item (2026-12-01), from reading
-the code after it landed.
+Reported by: the unsorted extract pass 1 item (2026-12-01); narrowed when
+unsorted `--config` moved to one shared run (2026-12-01).
 
-On a header without `Sort.Type_then_ID`, `extract_multi_to`
-(`extract/mod.rs`) declines its single pass (`probe_sorted_header`) and
-runs one extract per region, so N regions read and classify the file N
-times. Single-region complete-ways and smart now take the same route on
-sorted and unsorted input (one header walk, kind-ordered phases on the
-pool; Germany unsorted 37 s to 4 s), which removes the reason the
-dependency engine (`multi_dep.rs`) declined unsorted input for the
-classification itself. What remains to check before admitting unsorted
-input there: the `Membership` page merge (`membership.rs` says only a page
-two blobs share is merged on honestly sorted input, so unsorted input may
-merge far more pages; price it), and simple's fused multi pass, whose
-planner relies on disjoint ID ranges in file order and would need its
-classify-then-write form on unsorted input. Unmeasured: no unsorted
-multi-extract cell exists on any dataset.
+Every `--config` run now classifies into shared `Membership` tables on
+any input (`extract/multi.rs`, `extract/multi_dep.rs`). The matched cells
+(`reference/performance/extract.md`, "Unsorted multi-extract in one shared
+run") are on Germany `unsorted`, which is ID-ordered within each kind
+apart from three swaps, and Denmark `unsorted`; neither has node blobs
+shuffled by ID. On such input many blobs revisit one 4,096-ID page, which
+turns to its incidence form after `MEMBERSHIP_MERGE_BUDGET` merges, and
+each further incidence scans the regions present on the page
+(`membership.rs`). Part of this already happens on sorted input:
+memberships keyed by referenced IDs (`way_nodes`, `relation_nodes`,
+`extra_way`) receive pages from every way or relation blob, so the
+`membership.rs` note that only pages two blobs share are merged covers
+only the kinds keyed by a blob's own IDs. Next: one Germany cell on a
+snapshot whose node blobs each hold IDs scattered over the whole ID range,
+many regions, with the node classify span read against the sorted file's.
 
 # pbfhogg-verify (2026-11-21 hunt)
 

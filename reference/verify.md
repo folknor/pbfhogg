@@ -1107,17 +1107,16 @@ after all registered aliases have had their last use, subject to pins
 and failure evidence. The strategy releases any remaining registrations
 when it ends. Retained decodings can exceed the idle decoding budget.
 Adjacent strips share an inclusive edge, so a node on
-it belongs to both. This does not establish osmium membership. Fallback
-outputs equal the sequential reference by construction, so each config
-run's stderr must report the route the input header predicts: the
-`[multi-extract] single-pass: N regions, S strategy` banner on sorted
-input, with S the run's strategy (`simple`, `complete_ways`, `smart`), the
-`Note: Multi-extract single-pass probe declined the input` line on unsorted
-input, and not the other; neither or both fails. Which single-pass
-classifier ran is not confirmed. Without the optional sort feature pbfhogg
-uses its sequential fallback: neither output may claim sorted, and
-comparisons use sorted copies with strict order checks. The PASS line
-states that no single-pass route was exercised. Config outputs receive private staging;
+it belongs to both. This does not establish osmium membership. A run of
+one extract per region would equal the sequential reference by
+construction, so each config run's stderr must carry the
+`[multi-extract] single-pass: N regions, S strategy` banner, with S the
+run's strategy (`simple`, `complete_ways`, `smart`), on sorted and
+unsorted input alike; its absence fails. Which single-pass route and
+classifier ran is not confirmed. Without the optional sort feature neither
+output may claim sorted, each multi output must hold the same bytes as its
+sequential extract (the only check of its file order), and comparisons
+also use sorted copies with strict order checks. Config outputs receive private staging;
 config and polygon paths are declared reads, and selected polygon files
 are watched like PBF inputs.
 

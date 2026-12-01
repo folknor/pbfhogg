@@ -26,22 +26,21 @@
 //! strips too. Both compare against the same sequential extracts, one per
 //! region. With zero strips, the only config contains the dataset polygons.
 //!
-//! Input order. pbfhogg's single pass needs `Sort.Type_then_ID` among the
-//! input header's optional features. With it, each multi output must be in
-//! strict order. Without it (an unsorted snapshot) pbfhogg declines the
-//! single pass and runs every region on its sequential fallback, so no
-//! single-pass route is exercised; every multi and sequential output must
-//! then not claim the flag (an extract keeps its input's order claim), and
-//! each is compared through an osmium-sorted copy whose strict order proves
-//! it repeats no ID.
+//! Input order. With `Sort.Type_then_ID` among the input header's optional
+//! features, each multi output must be in strict order. Without it (an
+//! unsorted snapshot) pbfhogg still takes its single pass, writing each
+//! region in the input's file order as the sequential extract does; every
+//! multi and sequential output must then not claim the flag (an extract
+//! keeps its input's order claim), each multi output must hold the same
+//! bytes as its sequential extract (which judges file order, which no
+//! sorted comparison can), and each is also compared through an
+//! osmium-sorted copy whose strict order proves it repeats no ID.
 //!
-//! Route. The fallback's outputs equal the sequential reference by
-//! construction, so parity alone cannot show the single pass ran. Each config
-//! run's stderr must carry the route the header predicts: the single-pass
-//! banner naming the run's strategy on sorted input, the sequential-fallback
-//! note on unsorted input, and not the other. Which simple single-pass
-//! classifier ran (the all-bbox one or the polygon one of a mixed config) has
-//! no diagnostic and is not confirmed.
+//! Route. Each config run's stderr must carry the single-pass banner naming
+//! the run's strategy, on sorted and unsorted input alike; pbfhogg has no
+//! per-region fallback. Which simple single-pass route ran (kind by kind on
+//! sorted input, file order on unsorted; the all-bbox or the polygon
+//! classifier) has no diagnostic and is not confirmed.
 //!
 //! The strips are adjacent, and polygons overlap them only where the dataset's
 //! polygons happen to; identical regions with distinct outputs and a
@@ -91,12 +90,12 @@ fn claim(input_sorted: bool, strips: usize, polygons: &[PolygonInput]) -> String
         )
     } else {
         format!(
-            "on unsorted input, where pbfhogg declines its single pass so no single-pass route is \
-             exercised and the config runs of every strategy report the fallback: per region \
-             neither output claims {SORT_TYPE_THEN_ID}, and the multi output, through an \
-             osmium-sorted copy, repeats no ID and is element-content identical, as osmium \
-             decodes both, to a sequential pbfhogg extract of the same strategy, {configs}; \
-             osmium's extract membership is not consulted"
+            "on unsorted input, for each of the simple, complete-ways and smart strategies, the \
+             config runs report that strategy's single pass, and per region neither output \
+             claims {SORT_TYPE_THEN_ID}, the multi output holds the same bytes as a sequential \
+             pbfhogg extract of the same strategy, and through an osmium-sorted copy it repeats \
+             no ID and is element-content identical, as osmium decodes both, to that extract, \
+             {configs}; osmium's extract membership is not consulted"
         )
     }
 }
@@ -104,6 +103,8 @@ fn claim(input_sorted: bool, strips: usize, polygons: &[PolygonInput]) -> String
 /// One region's sequential extract as compared: the output itself on sorted
 /// input, its osmium-sorted copy otherwise.
 struct Sequential {
+    /// The extract as written, for the byte comparison on unsorted input.
+    output: PathBuf,
     compared: PathBuf,
     retained: Option<Source>,
 }
@@ -142,8 +143,7 @@ pub fn run(
     if !input_sorted {
         harness.msg(&format!(
             "  input header does not declare {SORT_TYPE_THEN_ID} as an optional feature: \
-             pbfhogg runs every region sequentially, and outputs are compared through \
-             osmium-sorted copies"
+             outputs are compared by bytes and through osmium-sorted copies"
         ));
     }
     let unindexed =
@@ -233,7 +233,7 @@ impl StrategyRun<'_> {
                 crate::harness::WayLocations::Kept,
             )?;
             let compared = if input_sorted {
-                seq_out
+                seq_out.clone()
             } else {
                 record_no_sort_claim(harness, &label, &seq_out)?;
                 sorted_copy(harness, &seq_out)?
@@ -259,7 +259,14 @@ impl StrategyRun<'_> {
                 let unique = harness.check_sorted_as(&label, seq_side, policy)?;
                 harness.record(&format!("{label} output repeats an ID"), unique);
             }
-            sequential.insert(named.stem.clone(), Sequential { compared, retained });
+            sequential.insert(
+                named.stem.clone(),
+                Sequential {
+                    output: seq_out,
+                    compared,
+                    retained,
+                },
+            );
         }
 
         // --- Each config: single pass, then every region against its sequential ---
@@ -301,28 +308,19 @@ impl StrategyRun<'_> {
                 harness.pbfhogg_discard(multi_args.arg_if(self.direct_io, "--direct-io"))?;
             harness.require_success(&captured, &format!("pbfhogg {label_prefix}"))?;
 
-            // Fallback outputs equal the sequential reference by construction, so
-            // parity alone cannot show the single pass ran: the route is judged
-            // from the run's own diagnostics.
-            let route = Route::from_stderr(&captured.stderr_text(), strategy);
-            let expected = if input_sorted {
-                Route::SinglePass
-            } else {
-                Route::Fallback
-            };
+            // A run of one extract per region would equal the sequential
+            // reference by construction, so parity alone cannot show the
+            // single pass ran: the route is judged from the run's own
+            // diagnostics.
+            let single = single_pass_reported(&captured.stderr_text(), strategy);
             harness.msg(&format!(
-                "  {label_prefix}: route {} (expected {}) {}",
-                route.name(),
-                expected.name(),
-                if route == expected { "PASS" } else { "FAIL" }
+                "  {label_prefix}: single-pass banner {} {}",
+                if single { "reported" } else { "missing" },
+                if single { "PASS" } else { "FAIL" }
             ));
             harness.record(
-                &format!(
-                    "{label_prefix} took route {} where the input header predicts {}",
-                    route.name(),
-                    expected.name()
-                ),
-                Verdict::from_pass(route == expected),
+                &format!("{label_prefix} did not report the {name} single pass"),
+                Verdict::from_pass(single),
             );
 
             // Counts alone let a region with substituted IDs or changed content
@@ -344,18 +342,29 @@ impl StrategyRun<'_> {
                     &captured,
                     crate::harness::WayLocations::Kept,
                 )?;
+                let seq = sequential.get(&named.stem).ok_or_else(|| {
+                    Error::Tool(format!("no sequential extract for {}", named.stem))
+                })?;
                 let (compared, order) = if input_sorted {
                     (multi_pbf.clone(), format!("{label} output order"))
                 } else {
                     record_no_sort_claim(harness, &label, &multi_pbf)?;
+                    // File order is the input's on unsorted input, which the
+                    // sorted copies below cannot judge: the bytes must match.
+                    let same = crate::checks::degrade::same_bytes(&multi_pbf, &seq.output)?;
+                    harness.msg(&format!(
+                        "  {label}: same bytes as sequential {}",
+                        if same { "PASS" } else { "FAIL" }
+                    ));
+                    harness.record(
+                        &format!("{label} output bytes differ from the sequential extract"),
+                        Verdict::from_pass(same),
+                    );
                     (
                         sorted_copy(harness, &multi_pbf)?,
                         format!("{label} output repeats an ID"),
                     )
                 };
-                let seq = sequential.get(&named.stem).ok_or_else(|| {
-                    Error::Tool(format!("no sequential extract for {}", named.stem))
-                })?;
                 // Both sides are pbfhogg's outputs on sorted input, osmium's
                 // sorted copies of them otherwise.
                 let origin = if input_sorted {
@@ -407,46 +416,17 @@ impl StrategyRun<'_> {
     }
 }
 
-/// Which route a config run reports having taken, from its stderr.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
-    /// The single-pass banner naming the run's strategy, alone.
-    SinglePass,
-    /// The sequential-fallback note alone.
-    Fallback,
-    /// Neither line, or both: no route is established. Requiring positive
-    /// evidence makes a reworded diagnostic fail rather than pass. A path
-    /// holding a newline could counterfeit a line, but only add one, so the
-    /// genuine line of the route actually taken still vetoes a wrong verdict.
-    Unknown,
-}
-
-impl Route {
-    fn from_stderr(stderr: &str, strategy: ExtractStrategy) -> Self {
-        // The banner names the strategy by its stats name, which is osmium's.
-        let tail = format!(" regions, {} strategy", strategy.osmium_name());
-        let single = stderr.lines().any(|l| {
-            l.strip_prefix("[multi-extract] single-pass: ")
-                .and_then(|rest| rest.strip_suffix(tail.as_str()))
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        });
-        let fallback = stderr
-            .lines()
-            .any(|l| l.starts_with("Note: Multi-extract single-pass probe declined the input"));
-        match (single, fallback) {
-            (true, false) => Self::SinglePass,
-            (false, true) => Self::Fallback,
-            _ => Self::Unknown,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::SinglePass => "single-pass",
-            Self::Fallback => "sequential fallback",
-            Self::Unknown => "unknown",
-        }
-    }
+/// Whether a config run's stderr carries the single-pass banner naming the
+/// run's strategy. Requiring positive evidence makes a reworded diagnostic
+/// fail rather than pass.
+fn single_pass_reported(stderr: &str, strategy: ExtractStrategy) -> bool {
+    // The banner names the strategy by its stats name, which is osmium's.
+    let tail = format!(" regions, {} strategy", strategy.osmium_name());
+    stderr.lines().any(|l| {
+        l.strip_prefix("[multi-extract] single-pass: ")
+            .and_then(|rest| rest.strip_suffix(tail.as_str()))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// On unsorted input, `output` must not claim the sort flag.
@@ -533,26 +513,24 @@ mod tests {
         };
         let mixed = claim(false, 2, &[polygon]);
         assert!(mixed.contains("strips and polygons city"));
-        assert!(mixed.contains("no single-pass route is exercised"));
+        assert!(mixed.starts_with("on unsorted input"));
+        assert!(mixed.contains("holds the same bytes"));
     }
 
     #[test]
-    fn the_route_needs_its_own_line_and_not_the_other() {
+    fn the_route_needs_the_banner_line() {
         let simple = ExtractStrategy::Simple;
         let single = "[multi-extract] single-pass: 5 regions, simple strategy\n";
-        let fallback = "Note: Multi-extract single-pass probe declined the input; using one \
-                        full pass per region\n[1/5] Extracting to a.osm.pbf\n";
-        assert_eq!(Route::from_stderr(single, simple), Route::SinglePass);
-        assert_eq!(Route::from_stderr(fallback, simple), Route::Fallback);
-        assert_eq!(Route::from_stderr("", simple), Route::Unknown);
-        assert_eq!(
-            Route::from_stderr(&format!("{single}{fallback}"), simple),
-            Route::Unknown
-        );
-        assert_eq!(
-            Route::from_stderr("Note: Region grid declined\n", simple),
-            Route::Unknown
-        );
+        assert!(single_pass_reported(single, simple));
+        assert!(!single_pass_reported("", simple));
+        assert!(!single_pass_reported(
+            "[1/5] Extracting to a.osm.pbf\n",
+            simple
+        ));
+        assert!(!single_pass_reported(
+            "[multi-extract] single-pass:  regions, simple strategy\n",
+            simple
+        ));
     }
 
     #[test]
@@ -560,21 +538,9 @@ mod tests {
         let simple = "[multi-extract] single-pass: 5 regions, simple strategy\n";
         let complete = "[multi-extract] single-pass: 3 regions, complete_ways strategy\n";
         let smart = "[multi-extract] single-pass: 3 regions, smart strategy\n";
-        assert_eq!(
-            Route::from_stderr(simple, ExtractStrategy::Smart),
-            Route::Unknown
-        );
-        assert_eq!(
-            Route::from_stderr(complete, ExtractStrategy::Complete),
-            Route::SinglePass
-        );
-        assert_eq!(
-            Route::from_stderr(smart, ExtractStrategy::Smart),
-            Route::SinglePass
-        );
-        assert_eq!(
-            Route::from_stderr(smart, ExtractStrategy::Complete),
-            Route::Unknown
-        );
+        assert!(!single_pass_reported(simple, ExtractStrategy::Smart));
+        assert!(single_pass_reported(complete, ExtractStrategy::Complete));
+        assert!(single_pass_reported(smart, ExtractStrategy::Smart));
+        assert!(!single_pass_reported(smart, ExtractStrategy::Complete));
     }
 }

@@ -1828,12 +1828,13 @@ options. See
 decimicrodegree it selects.
 
 Node blobs whose indexdata bbox misses the region are skipped unread, and the
-sorted-input schedules split blobs on their indexdata kind; both claims are
+schedules split blobs on their indexdata kind, on sorted and unsorted input
+alike; both claims are
 believed. Through `--config` a node blob is read when its bbox meets any
 region, and its nodes are selected for, and written to, only the regions
 its bbox meets, so a node ID repeated in several blobs (history-shaped input)
 reaches each region from the blobs its single-region extract reads.
-Complete-ways and `--smart` on sorted input write from only the node blobs
+Complete-ways and `--smart` write from only the node blobs
 whose indexdata ID range may hold a selected node (that claim is believed
 too), and from only the way and relation blobs that the classification
 found to hold an ID in range of a selected way or relation; smart reads a
@@ -1853,10 +1854,13 @@ See
 [indexdata-trust.md](https://github.com/folknor/pbfhogg/blob/main/reference/indexdata-trust.md).
 
 Supports multi-extract via `--config` with a JSON config file specifying multiple regions.
-On sorted input every strategy takes a shared route: `--simple` (cleaned or
+Every strategy takes one shared route, sorted input or not, announced by a
+`[multi-extract] single-pass` line. On sorted input `--simple` (cleaned or
 not) selects and writes every region in one read of a kind with disjoint ID
 ranges, and otherwise classifies the kind once for all regions and writes
-them in a second pass; complete-ways and `--smart` classify nodes, ways and relations once for
+them in a second pass; on unsorted input it classifies every kind once for
+all regions, then writes every region in one pass in file order, copying no
+node blob raw, as its single-region extract does. Complete-ways and `--smart` classify nodes, ways and relations once for
 all regions, resolve way completion, relation parents and (smart) relation
 completion per region in shared membership tables, and write every region in
 one pass over the input. Each region's output and summary line are those of a
@@ -1864,8 +1868,10 @@ single-region extract with the same strategy and flags (on claims that are
 exact; see the indexdata paragraph above). The shared route
 writes every output through a buffered writer, `--direct-io` or not (see
 the I/O matrix), and asks for one descriptor per region
-up front. Unsorted input takes one full extract per region, announced by a
-`Note: Multi-extract single-pass probe declined the input` line.
+up front. Where a run meets several faults, which one a `--config` run
+reports can differ from the one the first region's single extract would
+report: every region is classified before any is written, and simple opens
+every output, header included, before it reads the input.
 Relative `directory` and `polygon_file` values resolve from the config file's
 directory. Relative `output` paths resolve from `directory`, or from the config
 file's directory when it is omitted. `-d` rebases configured outputs under its

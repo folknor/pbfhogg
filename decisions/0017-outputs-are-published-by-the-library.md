@@ -116,7 +116,7 @@ output any other way.
   (`sort_to(input, &output, ...)`, which takes `&BoundOutput`) and calls
   `output.publish()` as its last step, after every post-write gate (the altw
   missing-locations check on the sparse index runs before publication). Engines that dispatch to
-  other engines (`extract_multi` to `extract_to`, altw to the external join,
+  other engines (`extract_multi` to its shared-run engines, altw to the external join,
   derive to its parallel driver) pass the borrow; publication authority
   cannot be borrowed because `publish` takes `self`. Every PBF backend -
   buffered, `O_DIRECT`, `io_uring`, parallel - writes the staging file through

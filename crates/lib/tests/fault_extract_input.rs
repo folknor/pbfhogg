@@ -25,11 +25,10 @@
 //!   three classify phases), smart's pass 2 descriptor, the header read and
 //!   the write pass.
 //! - multi-extract, simple (cleaned or not) on a sorted input: the probe
-//!   and the schedule walk, whose descriptor serves every phase.
-//!   Complete and smart on a sorted input: the indexdata front read, the
-//!   probe, the schedule walk (every classify phase's descriptor) and the
-//!   write pass. On a declined probe, after the reads before it, one
-//!   extract per region, every one of them on the run's one pin.
+//!   and the schedule walk, whose descriptor serves every phase; on an
+//!   unsorted input also the file-order write pass. Complete and smart,
+//!   sorted or not: the indexdata front read, the probe, the schedule walk
+//!   (every classify phase's descriptor) and the write pass.
 
 use crate::pinned_cell::{self, Cell, Judged};
 
@@ -112,8 +111,7 @@ impl Route {
     /// (`pinned_cell::check`), following the extract row of
     /// `io_reach.rs`: the front reads (the indexdata front read, the
     /// probes, the header read) direct; the schedule walks and the classify
-    /// and write-pass preads buffered. A declined multi-extract probe is
-    /// followed by each region's single extract without its front read.
+    /// and write-pass preads buffered.
     fn transports(self) -> &'static str {
         match (self.multi, self.strategy, self.sorted) {
             (false, Strategy::Simple, true) => "DBDBBB",
@@ -121,30 +119,26 @@ impl Route {
             (false, Strategy::Complete, _) => "DDBDB",
             (false, Strategy::Smart, _) => "DDBBDB",
             (true, Strategy::Simple, true) => "DB",
-            (true, Strategy::Simple, false) => "DDBBDBDBBDB",
-            (true, Strategy::Complete | Strategy::Smart, true) => "DDBB",
-            (true, Strategy::Complete, false) => "DDDBDBDBDB",
-            (true, Strategy::Smart, false) => "DDDBBDBDBBDB",
+            (true, Strategy::Simple, false) => "DBB",
+            (true, Strategy::Complete | Strategy::Smart, _) => "DDBB",
         }
     }
 
     fn opens(self) -> u64 {
-        let per_extract = self.strategy.opens(self.sorted);
         if !self.multi {
-            return per_extract;
+            return self.strategy.opens(self.sorted);
         }
-        // Complete and smart take the indexdata front read before the probe.
-        let front = u64::from(self.strategy != Strategy::Simple);
         match (self.strategy, self.sorted) {
-            // The single-pass probe accepts: probe and schedule walk.
+            // The probe and the schedule walk, whose descriptor serves
+            // every phase.
             (Strategy::Simple, true) => 2,
-            // The front read, the probe, the schedule walk (its descriptor
-            // shared by every classify phase and smart's extra-way sweep)
-            // and the write pass.
-            (_, true) => 4,
-            // The probe declines, then one extract per region, each without
-            // the front read the run already took.
-            (_, false) => front + 1 + 2 * (per_extract - front),
+            // The probe, the schedule walk (every classify phase's
+            // descriptor) and the file-order write pass.
+            (Strategy::Simple, false) => 3,
+            // The indexdata front read, the probe, the schedule walk (its
+            // descriptor shared by every classify phase and smart's
+            // extra-way sweep) and the write pass, sorted or not.
+            (_, _) => 4,
         }
     }
 
@@ -367,12 +361,11 @@ fn smart_reads_only_the_pinned_input() {
 
 #[test]
 fn multi_extract_reads_only_the_pinned_input() {
-    // Single pass.
+    // Sorted simple's kind-by-kind pass, and unsorted simple's classify
+    // phases with their file-order write.
     check_route(Route::multi(Strategy::Simple, true));
-    // The probe declines; arming after open 6 replaces the input between
-    // the two regions' extracts.
     check_route(Route::multi(Strategy::Simple, false));
-    // The dependency strategies' single pass, and their declined probe.
+    // The dependency engine, on either header.
     check_route(Route::multi(Strategy::Complete, true));
     check_route(Route::multi(Strategy::Smart, true));
     check_route(Route::multi(Strategy::Complete, false));

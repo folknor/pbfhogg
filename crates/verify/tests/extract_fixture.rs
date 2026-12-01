@@ -41,8 +41,9 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
         (true, "content", harness::CheckStatus::Failed),
         // Only the version differs: both checks compare metadata.
         (true, "metadata", harness::CheckStatus::Failed),
-        // The outputs are right but the config run took the fallback.
+        // The outputs are right but the config run reports no single pass.
         (true, "route", harness::CheckStatus::Failed),
+        (false, "route", harness::CheckStatus::Failed),
     ] {
         std::fs::write(dir.join("sorted"), if sorted { "yes" } else { "no" }).unwrap();
         let unindexed = sorted && fault.is_empty();
@@ -199,12 +200,12 @@ const MULTI_ARMS: [&str; 15] = [
 
 /// The multi-extract verdicts the route fault fails, in order.
 const ROUTE_ARMS: [&str; 6] = [
-    "multi-extract simple took route sequential fallback where the input header predicts single-pass",
-    "multi-extract simple mixed took route sequential fallback where the input header predicts single-pass",
-    "multi-extract complete took route sequential fallback where the input header predicts single-pass",
-    "multi-extract complete mixed took route sequential fallback where the input header predicts single-pass",
-    "multi-extract smart took route sequential fallback where the input header predicts single-pass",
-    "multi-extract smart mixed took route sequential fallback where the input header predicts single-pass",
+    "multi-extract simple did not report the simple single pass",
+    "multi-extract simple mixed did not report the simple single pass",
+    "multi-extract complete did not report the complete single pass",
+    "multi-extract complete mixed did not report the complete single pass",
+    "multi-extract smart did not report the smart single pass",
+    "multi-extract smart mixed did not report the smart single pass",
 ];
 
 /// pbfhogg gets the typed bbox, osmium its plain restatement;
@@ -300,11 +301,10 @@ pub fn tool(args: &[OsString]) -> i32 {
                     serde_json::from_slice(&std::fs::read(value("--config")).unwrap()).unwrap();
                 let regions = doc["extracts"].as_array().unwrap();
                 assert_polygon_only_if_unindexed(regions, unindexed);
-                // The route line pbfhogg prints: the one the input's sort
-                // claim selects, or under the route fault the fallback on a
-                // sorted input, as a probe that declines it would.
-                let sorted = std::fs::read_to_string(root.join("sorted")).unwrap() == "yes";
-                if sorted && fault != "route" {
+                // The single-pass banner pbfhogg prints on every input; the
+                // route fault replaces it with a per-region run's note, as a
+                // pbfhogg that ran one extract per region would.
+                if fault != "route" {
                     let strategy = if args.contains(&"--simple") {
                         "simple"
                     } else if args.contains(&"--smart") {
@@ -317,10 +317,7 @@ pub fn tool(args: &[OsString]) -> i32 {
                         regions.len()
                     );
                 } else {
-                    eprintln!(
-                        "Note: Multi-extract single-pass probe declined the input; using one \
-                         full pass per region"
-                    );
+                    eprintln!("[1/{}] Extracting to a region", regions.len());
                 }
                 for region in regions {
                     let output = Path::new(doc["directory"].as_str().unwrap())

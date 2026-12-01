@@ -17,8 +17,8 @@ use crate::read::input::{InputFile, PinnedInput};
 use crate::scan::classify::ScheduledBlob;
 
 use super::common::{
-    BboxInt, MatchableMember, dense_only_payload, matchable_members, spatial_blob_filter,
-    visit_node_coordinates, warn_passthrough_demotions,
+    BboxInt, BlobDesc, MatchableMember, Passthrough, dense_only_payload, matchable_members,
+    spatial_blob_filter, visit_node_coordinates, warn_passthrough_demotions,
 };
 use super::membership::{
     BatchBuilder, Membership, PageBatch, admits, full_mask, mask_words, regions_of, restrict,
@@ -59,10 +59,17 @@ pub(super) fn try_extract_multi_single_pass(
     direct_io: bool,
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
-) -> Result<Option<Vec<ExtractStats>>> {
-    let Some(header) = probe_sorted_header(input, direct_io, host)? else {
-        return Ok(None);
-    };
+) -> Result<Vec<ExtractStats>> {
+    let header = probe_header(input, direct_io, host)?;
+    // A sorted header takes the kind-by-kind route below: fused where the
+    // planner admits, raw copies, each kind written after its classify. On
+    // any other header the single extract classifies every kind and then
+    // writes in file order, copying nothing raw
+    // (`simple::extract_simple_two_pass`), so this run does the same: the
+    // three classify phases, then one file-order write through the
+    // dependency engine's write pass (`multi_dep::write_pass`) over the
+    // union of the single extracts' write schedules.
+    let sorted = header.is_sorted();
 
     let n = regions.len();
     let coords = crate::owned::WayCoords::of_input(&header);
@@ -150,12 +157,25 @@ pub(super) fn try_extract_multi_single_pass(
     let mut node_blobs: Vec<NodeBlob> = Vec::new();
     let mut way_blobs: Vec<KindBlob> = Vec::new();
     let mut relation_blobs: Vec<KindBlob> = Vec::new();
+    // Unsorted only: every blob some region's single extract may write, in
+    // file order, with its node admission (`None`: every region).
+    let mut file_order: Vec<(BlobDesc, Option<Box<[u64]>>)> = Vec::new();
     while let Some(meta) = walker.next_header()? {
         if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
             continue;
         }
         walker.observe_filter_index(meta.index.as_ref());
         let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Refuse)?;
+        let desc = BlobDesc {
+            frame_offset: meta.frame_start,
+            frame_size: meta.frame_size,
+            offset: meta.data_offset,
+            size: meta.data_size,
+            kind: meta.index.as_ref().map(|i| i.kind),
+            bbox: meta.index.as_ref().and_then(|i| i.bbox),
+            index: meta.index,
+            passthrough: Passthrough::No,
+        };
         // Both decisions below are taken on indexdata claims, never decoded
         // to check: a blob claimed as nodes whose bbox misses every region
         // is skipped unread, and each blob joins the one per-kind schedule
@@ -178,11 +198,15 @@ pub(super) fn try_extract_multi_single_pass(
                     }
                     // Nominated per region on the indexdata bbox claim, as
                     // each single extract nominates; the node pass verifies.
-                    let candidates = if clean.any() {
+                    // The unsorted single extract copies nothing raw.
+                    let candidates = if clean.any() || !sorted {
                         None
                     } else {
                         raw_candidates(&inside_bbox_ints, regions, idx)
                     };
+                    if !sorted {
+                        file_order.push((desc, admit.clone()));
+                    }
                     node_blobs.push(NodeBlob {
                         entry,
                         claim: Some(*idx),
@@ -200,7 +224,13 @@ pub(super) fn try_extract_multi_single_pass(
                     claim: Some(*idx),
                 }),
             }
+            if !sorted && idx.kind != crate::ElementKind::Node {
+                file_order.push((desc, None));
+            }
         } else {
+            if !sorted {
+                file_order.push((desc, None));
+            }
             // No indexdata - include in all schedules (conservative).
             node_blobs.push(NodeBlob {
                 entry,
@@ -275,14 +305,21 @@ pub(super) fn try_extract_multi_single_pass(
     // emission and the exact claim check on the worker, overlapping blobs
     // read together (multi_fused.rs). Any other kind classifies, freezes,
     // then rereads.
-    let node_fused = fused_blobs(node_blobs.iter().map(|blob| {
-        (
-            blob.entry,
-            blob.claim,
-            blob.candidates.as_deref(),
-            blob.admit.as_deref(),
-        )
-    }));
+    // Unsorted input never fuses: fusing writes each kind as it reads it.
+    let node_fused = sorted
+        .then(|| {
+            fused_blobs(node_blobs.iter().map(|blob| {
+                (
+                    blob.entry,
+                    blob.claim,
+                    blob.candidates.as_deref(),
+                    blob.admit.as_deref(),
+                )
+            }))
+        })
+        .flatten();
+    // The regions with a selected node, for the unsorted write schedule.
+    let mut node_regions = vec![0u64; mw];
     if let Some(fused) = node_fused {
         host.invocation.marker("MULTI_NODE_FUSED_START");
         let select = super::multi_fused::MultiSelect::Nodes(&classifier);
@@ -370,16 +407,20 @@ pub(super) fn try_extract_multi_single_pass(
                     if verified.is_some() {
                         buffer.validate_passthrough()?;
                     }
+                    let hit = hit_regions(!sorted, mw, n, |r| !scratch[r].is_empty());
                     for (region, ids) in scratch.iter().enumerate() {
                         for &id in ids {
                             builder.push(id, region);
                         }
                     }
-                    Ok((builder.finish(), verified))
+                    Ok((builder.finish(), verified, hit))
                 },
-                |pos, (batch, verified): (PageBatch, Option<Verified>)| {
+                |pos, (batch, verified, hit): (PageBatch, Option<Verified>, Vec<u64>)| {
                     node_members.install(batch);
                     verified_nodes[pos] = verified;
+                    for (word, h) in node_regions.iter_mut().zip(hit) {
+                        *word |= h;
+                    }
                 },
                 host,
             )?;
@@ -419,11 +460,15 @@ pub(super) fn try_extract_multi_single_pass(
                     if verified.is_some() {
                         buffer.validate_passthrough()?;
                     }
-                    Ok((builder.finish(), verified))
+                    let hit = hit_regions(!sorted, mw, n, |r| hits[r] > 0);
+                    Ok((builder.finish(), verified, hit))
                 },
-                |pos, (batch, verified): (PageBatch, Option<Verified>)| {
+                |pos, (batch, verified, hit): (PageBatch, Option<Verified>, Vec<u64>)| {
                     node_members.install(batch);
                     verified_nodes[pos] = verified;
+                    for (word, h) in node_regions.iter_mut().zip(hit) {
+                        *word |= h;
+                    }
                 },
                 host,
             )?;
@@ -453,60 +498,75 @@ pub(super) fn try_extract_multi_single_pass(
         warn_passthrough_demotions(verified_blobs, demoted_blobs, host);
 
         // Phase 1 write: parallel decode with raw passthrough for fully-contained node blobs.
-        host.invocation.marker("MULTI_NODE_WRITE_START");
-        multi_extract_pread_write_nodes(
-            &shared_file,
-            &node_blobs,
-            n,
-            |block, admit, bbs, output, _scratch| {
-                let mut counts = vec![0u64; n];
-                let mask = std::cell::RefCell::new(vec![0; mw]);
-                // An occurrence goes only to the regions its blob is read
-                // for (`node_blob_regions`), as in each single extract.
-                let member = |id: i64, mask: &mut [u64]| {
-                    node_members.mask_into(id, mask) && restrict(mask, admit)
-                };
-                block.visit_retained(
-                    |kind, id| kind == ElementKind::Node && member(id, &mut mask.borrow_mut()),
-                    |element| {
-                        let mask = mask.borrow();
-                        match &element {
-                            Element::DenseNode(dn) => {
-                                let id = dn.id();
-                                let (lat, lon) = super::common::dense_coords(dn)?;
-                                let meta = clean_metadata(dense_node_metadata(dn)?, clean);
-                                for i in regions_of(&mask) {
-                                    ensure_node_capacity_local(&mut bbs[i], &mut output[i])?;
-                                    bbs[i].add_node_dense(id, lat, lon, dn.tags(), meta.as_ref());
-                                    counts[i] += 1;
+        // Unsorted input writes every kind later, in file order.
+        if sorted {
+            host.invocation.marker("MULTI_NODE_WRITE_START");
+            multi_extract_pread_write_nodes(
+                &shared_file,
+                &node_blobs,
+                n,
+                |block, admit, bbs, output, _scratch| {
+                    let mut counts = vec![0u64; n];
+                    let mask = std::cell::RefCell::new(vec![0; mw]);
+                    // An occurrence goes only to the regions its blob is read
+                    // for (`node_blob_regions`), as in each single extract.
+                    let member = |id: i64, mask: &mut [u64]| {
+                        node_members.mask_into(id, mask) && restrict(mask, admit)
+                    };
+                    block.visit_retained(
+                        |kind, id| kind == ElementKind::Node && member(id, &mut mask.borrow_mut()),
+                        |element| {
+                            let mask = mask.borrow();
+                            match &element {
+                                Element::DenseNode(dn) => {
+                                    let id = dn.id();
+                                    let (lat, lon) = super::common::dense_coords(dn)?;
+                                    let meta = clean_metadata(dense_node_metadata(dn)?, clean);
+                                    for i in regions_of(&mask) {
+                                        ensure_node_capacity_local(&mut bbs[i], &mut output[i])?;
+                                        bbs[i].add_node_dense(
+                                            id,
+                                            lat,
+                                            lon,
+                                            dn.tags(),
+                                            meta.as_ref(),
+                                        );
+                                        counts[i] += 1;
+                                    }
                                 }
-                            }
-                            Element::Node(nd) => {
-                                let id = nd.id();
-                                let (lat, lon) = super::common::plain_coords(nd)?;
-                                let meta = clean_partial_metadata(
-                                    element_metadata(ElementKind::Node, id, &nd.info())?,
-                                    clean,
-                                );
-                                for i in regions_of(&mask) {
-                                    ensure_node_capacity_local(&mut bbs[i], &mut output[i])?;
-                                    bbs[i].add_node_partial(id, lat, lon, nd.tags(), meta.as_ref());
-                                    counts[i] += 1;
+                                Element::Node(nd) => {
+                                    let id = nd.id();
+                                    let (lat, lon) = super::common::plain_coords(nd)?;
+                                    let meta = clean_partial_metadata(
+                                        element_metadata(ElementKind::Node, id, &nd.info())?,
+                                        clean,
+                                    );
+                                    for i in regions_of(&mask) {
+                                        ensure_node_capacity_local(&mut bbs[i], &mut output[i])?;
+                                        bbs[i].add_node_partial(
+                                            id,
+                                            lat,
+                                            lon,
+                                            nd.tags(),
+                                            meta.as_ref(),
+                                        );
+                                        counts[i] += 1;
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
-                        }
-                        Ok(())
-                    },
-                )?;
-                Ok(counts)
-            },
-            &framing,
-            &mut writers,
-            &mut stats,
-            host,
-        )?;
-        host.invocation.marker("MULTI_NODE_WRITE_END");
+                            Ok(())
+                        },
+                    )?;
+                    Ok(counts)
+                },
+                &framing,
+                &mut writers,
+                &mut stats,
+                host,
+            )?;
+            host.invocation.marker("MULTI_NODE_WRITE_END");
+        }
     }
 
     // Phase 2: Parallel way classification → way membership.
@@ -519,11 +579,17 @@ pub(super) fn try_extract_multi_single_pass(
     // A way's mask is the OR of its refs' node masks; the walk stops once
     // every region has matched.
     //
-    let way_fused = fused_blobs(
-        way_blobs
-            .iter()
-            .map(|blob| (blob.entry, blob.claim, None, None)),
-    );
+    let way_fused = sorted
+        .then(|| {
+            fused_blobs(
+                way_blobs
+                    .iter()
+                    .map(|blob| (blob.entry, blob.claim, None, None)),
+            )
+        })
+        .flatten();
+    // Whether any region matched a way, for the unsorted write schedule.
+    let mut any_way = false;
     if let Some(fused) = way_fused {
         host.invocation.marker("MULTI_WAY_FUSED_START");
         let select = super::multi_fused::MultiSelect::Ways {
@@ -556,6 +622,7 @@ pub(super) fn try_extract_multi_single_pass(
             |_, buffer, (builder, acc): &mut (BatchBuilder, Vec<u64>)| {
                 let buffer = buffer.for_selection()?;
                 let block = buffer.classify()?;
+                let mut any = false;
                 for w in block.ways() {
                     acc.fill(0);
                     for node_id in w.refs() {
@@ -563,57 +630,63 @@ pub(super) fn try_extract_multi_single_pass(
                             break;
                         }
                     }
+                    any |= !sorted && acc.iter().any(|&word| word != 0);
                     builder.push_mask(w.id(), acc);
                 }
-                Ok(builder.finish())
+                Ok((builder.finish(), any))
             },
-            |_seq, batch: PageBatch| way_members.install(batch),
+            |_seq, (batch, any): (PageBatch, bool)| {
+                any_way |= any;
+                way_members.install(batch);
+            },
             host,
         )?;
         way_members.freeze();
         host.invocation.marker("MULTI_WAY_CLASSIFY_END");
 
         // Phase 2 write: parallel decode, write matching ways to N writers.
-        host.invocation.marker("MULTI_WAY_WRITE_START");
-        multi_extract_pread_write(
-            &shared_file,
-            &way_schedule,
-            n,
-            |block, bbs, output, way| {
-                let mut counts = vec![0u64; n];
-                let mask = std::cell::RefCell::new(vec![0; mw]);
-                block.visit_retained(
-                    |kind, id| {
-                        kind == ElementKind::Way
-                            && way_members.mask_into(id, &mut mask.borrow_mut())
-                    },
-                    |element| {
-                        let mask = mask.borrow();
-                        if let Element::Way(w) = &element {
-                            let wid = w.id();
-                            way.prepare(w, coords)?;
-                            let meta = clean_partial_metadata(
-                                element_metadata(ElementKind::Way, wid, &w.info())?,
-                                clean,
-                            );
-                            for i in regions_of(&mask) {
-                                ensure_way_capacity_local(&mut bbs[i], &mut output[i])?;
-                                way.write(&mut bbs[i], w.tags(), meta.as_ref());
-                                counts[i] += 1;
+        if sorted {
+            host.invocation.marker("MULTI_WAY_WRITE_START");
+            multi_extract_pread_write(
+                &shared_file,
+                &way_schedule,
+                n,
+                |block, bbs, output, way| {
+                    let mut counts = vec![0u64; n];
+                    let mask = std::cell::RefCell::new(vec![0; mw]);
+                    block.visit_retained(
+                        |kind, id| {
+                            kind == ElementKind::Way
+                                && way_members.mask_into(id, &mut mask.borrow_mut())
+                        },
+                        |element| {
+                            let mask = mask.borrow();
+                            if let Element::Way(w) = &element {
+                                let wid = w.id();
+                                way.prepare(w, coords)?;
+                                let meta = clean_partial_metadata(
+                                    element_metadata(ElementKind::Way, wid, &w.info())?,
+                                    clean,
+                                );
+                                for i in regions_of(&mask) {
+                                    ensure_way_capacity_local(&mut bbs[i], &mut output[i])?;
+                                    way.write(&mut bbs[i], w.tags(), meta.as_ref());
+                                    counts[i] += 1;
+                                }
                             }
-                        }
-                        Ok(())
-                    },
-                )?;
-                Ok(counts)
-            },
-            &framing,
-            &mut writers,
-            &mut stats,
-            |s| &mut s.ways_written,
-            host,
-        )?;
-        host.invocation.marker("MULTI_WAY_WRITE_END");
+                            Ok(())
+                        },
+                    )?;
+                    Ok(counts)
+                },
+                &framing,
+                &mut writers,
+                &mut stats,
+                |s| &mut s.ways_written,
+                host,
+            )?;
+            host.invocation.marker("MULTI_WAY_WRITE_END");
+        }
     }
 
     // Phase 3: Parallel relation classification → relation membership.
@@ -623,11 +696,17 @@ pub(super) fn try_extract_multi_single_pass(
     // region). Streamed per blob like the other kinds: classification reads
     // only the finished node and way memberships.
     //
-    let relation_fused = fused_blobs(
-        relation_blobs
-            .iter()
-            .map(|blob| (blob.entry, blob.claim, None, None)),
-    );
+    let relation_fused = sorted
+        .then(|| {
+            fused_blobs(
+                relation_blobs
+                    .iter()
+                    .map(|blob| (blob.entry, blob.claim, None, None)),
+            )
+        })
+        .flatten();
+    // Whether any region matched a relation, for the unsorted write schedule.
+    let mut any_relation = false;
     if let Some(fused) = relation_fused {
         // Nothing reads relation membership after this pass.
         host.invocation.marker("MULTI_REL_FUSED_START");
@@ -660,6 +739,7 @@ pub(super) fn try_extract_multi_single_pass(
             |_, buffer, (builder, acc): &mut (BatchBuilder, Vec<u64>)| {
                 let buffer = buffer.for_selection()?;
                 let block = buffer.classify()?;
+                let mut any = false;
                 for r in block.relations() {
                     acc.fill(0);
                     for member in matchable_members(r.members()) {
@@ -671,63 +751,88 @@ pub(super) fn try_extract_multi_single_pass(
                             break;
                         }
                     }
+                    any |= !sorted && acc.iter().any(|&word| word != 0);
                     builder.push_mask(r.id(), acc);
                 }
-                Ok(builder.finish())
+                Ok((builder.finish(), any))
             },
-            |_seq, batch: PageBatch| relation_members.install(batch),
+            |_seq, (batch, any): (PageBatch, bool)| {
+                any_relation |= any;
+                relation_members.install(batch);
+            },
             host,
         )?;
         relation_members.freeze();
         host.invocation.marker("MULTI_REL_CLASSIFY_END");
 
         // Phase 3 write: parallel decode, write matching relations to N writers.
-        host.invocation.marker("MULTI_REL_WRITE_START");
-        multi_extract_pread_write(
-            &shared_file,
-            &relation_schedule,
-            n,
-            |block, bbs, output, _scratch| {
-                let mut counts = vec![0u64; n];
-                let mut members_buf: Vec<MemberData<'_>> = Vec::new();
-                let mask = std::cell::RefCell::new(vec![0; mw]);
-                block.visit_retained(
-                    |kind, id| {
-                        kind == ElementKind::Relation
-                            && relation_members.mask_into(id, &mut mask.borrow_mut())
-                    },
-                    |element| {
-                        let mask = mask.borrow();
-                        if let Element::Relation(r) = &element {
-                            let rid = r.id();
-                            r.members_into(&mut members_buf)?;
-                            let meta = clean_partial_metadata(
-                                element_metadata(ElementKind::Relation, rid, &r.info())?,
-                                clean,
-                            );
-                            for i in regions_of(&mask) {
-                                ensure_relation_capacity_local(&mut bbs[i], &mut output[i])?;
-                                bbs[i].add_relation_partial(
-                                    rid,
-                                    r.tags(),
-                                    &members_buf,
-                                    meta.as_ref(),
+        if sorted {
+            host.invocation.marker("MULTI_REL_WRITE_START");
+            multi_extract_pread_write(
+                &shared_file,
+                &relation_schedule,
+                n,
+                |block, bbs, output, _scratch| {
+                    let mut counts = vec![0u64; n];
+                    let mut members_buf: Vec<MemberData<'_>> = Vec::new();
+                    let mask = std::cell::RefCell::new(vec![0; mw]);
+                    block.visit_retained(
+                        |kind, id| {
+                            kind == ElementKind::Relation
+                                && relation_members.mask_into(id, &mut mask.borrow_mut())
+                        },
+                        |element| {
+                            let mask = mask.borrow();
+                            if let Element::Relation(r) = &element {
+                                let rid = r.id();
+                                r.members_into(&mut members_buf)?;
+                                let meta = clean_partial_metadata(
+                                    element_metadata(ElementKind::Relation, rid, &r.info())?,
+                                    clean,
                                 );
-                                counts[i] += 1;
+                                for i in regions_of(&mask) {
+                                    ensure_relation_capacity_local(&mut bbs[i], &mut output[i])?;
+                                    bbs[i].add_relation_partial(
+                                        rid,
+                                        r.tags(),
+                                        &members_buf,
+                                        meta.as_ref(),
+                                    );
+                                    counts[i] += 1;
+                                }
                             }
-                        }
-                        Ok(())
-                    },
-                )?;
-                Ok(counts)
-            },
+                            Ok(())
+                        },
+                    )?;
+                    Ok(counts)
+                },
+                &framing,
+                &mut writers,
+                &mut stats,
+                |s| &mut s.relations_written,
+                host,
+            )?;
+            host.invocation.marker("MULTI_REL_WRITE_END");
+        }
+    }
+
+    if !sorted {
+        host.invocation.marker("MULTI_UNSORTED_WRITE_START");
+        unsorted_write(
+            input,
+            file_order,
+            &node_regions,
+            any_way,
+            any_relation,
+            [&node_members, &way_members, &relation_members],
+            clean,
+            coords,
             &framing,
             &mut writers,
             &mut stats,
-            |s| &mut s.relations_written,
             host,
         )?;
-        host.invocation.marker("MULTI_REL_WRITE_END");
+        host.invocation.marker("MULTI_UNSORTED_WRITE_END");
     }
 
     // Flush all writers (workers already flushed their BlockBuilders per blob).
@@ -760,44 +865,109 @@ pub(super) fn try_extract_multi_single_pass(
         .counter("multi_extract_relations_written", total_relations);
     host.invocation.marker("MULTI_EXTRACT_END");
 
-    Ok(Some(stats))
+    Ok(stats)
+}
+
+/// The regions of `0..n` for which `hit` holds, as a mask of `mw` words,
+/// when `wanted` (the unsorted write schedule reads it); empty otherwise, so
+/// the sorted route does no work for it.
+fn hit_regions(wanted: bool, mw: usize, n: usize, hit: impl Fn(usize) -> bool) -> Vec<u64> {
+    if !wanted {
+        return Vec::new();
+    }
+    let mut mask = vec![0u64; mw];
+    for region in (0..n).filter(|&r| hit(r)) {
+        mask[region / 64] |= 1u64 << (region % 64);
+    }
+    mask
+}
+
+/// Unsorted simple's write: one pass in file order over the union of the
+/// regions' single-extract write schedules (`simple::extract_simple_two_pass`),
+/// through the dependency engine's writer with no completion sets.
+///
+/// A region's single extract writes every unindexed blob, an indexed node
+/// blob whose bbox claim meets the region when the region selected a node,
+/// and an indexed way or relation blob when the region matched that kind.
+/// The union is therefore: every unindexed blob, each admitted node blob
+/// whose admission meets a region with a selected node, and the way and
+/// relation blobs when any region matched that kind. The writer restricts
+/// each node occurrence to its blob's admission, so a region never writes an
+/// occurrence from a node blob its single extract skips.
+#[allow(clippy::too_many_arguments)]
+fn unsorted_write(
+    input: &PinnedInput,
+    file_order: Vec<(BlobDesc, Option<Box<[u64]>>)>,
+    node_regions: &[u64],
+    any_way: bool,
+    any_relation: bool,
+    [nodes, ways, relations]: [&Membership; 3],
+    clean: &crate::cat::CleanAttrs,
+    coords: crate::owned::WayCoords,
+    framing: &RegionFraming<'_>,
+    writers: &mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
+    stats: &mut [ExtractStats],
+    host: &crate::host::Entered<'_>,
+) -> Result<()> {
+    let n = writers.len();
+    let (schedule, admit): (Vec<_>, Vec<_>) = file_order
+        .into_iter()
+        .filter(|(desc, admit)| match desc.kind {
+            None => true,
+            Some(ElementKind::Node) => admit.as_deref().map_or_else(
+                || node_regions.iter().any(|&word| word != 0),
+                |admit| admit.iter().zip(node_regions).any(|(a, r)| a & r != 0),
+            ),
+            Some(ElementKind::Way) => any_way,
+            Some(ElementKind::Relation) => any_relation,
+        })
+        .unzip();
+    let empty = Membership::new(n);
+    let sets = super::multi_dep::WriteSets {
+        spatial: nodes,
+        way_nodes: &empty,
+        relation_nodes: &empty,
+        matched_way: ways,
+        extra_way: &empty,
+        relations,
+        mw: mask_words(n),
+        clean,
+        coords,
+        strategy: "simple",
+    };
+    host.invocation
+        .counter("multi_extract_write_blobs", schedule.len());
+    super::multi_dep::write_pass(
+        input,
+        &schedule,
+        Some(&admit),
+        &sets,
+        framing,
+        writers,
+        stats,
+        super::multi_dep::RetainedNodes::default(),
+        host,
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Pieces shared with the dependency engine (multi_dep.rs)
 // ---------------------------------------------------------------------------
 
-/// The single pass's entry probe: the input's `OsmHeader` when the file
-/// declares itself sorted, `None` (the caller falls back to one extract per
-/// region) when it is unsorted, empty, starts with a data blob, or its first
-/// blob cannot be read.
-pub(super) fn probe_sorted_header(
+/// The multi-region run's leading `OsmHeader`, read as a single extract
+/// reads it (`leading_header`): an empty input, a leading data blob or an
+/// unreadable first blob is refused here, as each single extract would
+/// refuse it. Every input takes the shared run, sorted or not.
+pub(super) fn probe_header(
     input: &PinnedInput,
     direct_io: bool,
     host: &crate::host::Entered<'_>,
-) -> Result<Option<Box<crate::HeaderBlock>>> {
-    let mut br = crate::BlobReader::open_in(input, direct_io, host)?;
-    match br.next() {
-        Some(Ok(blob)) => match blob.decode()? {
-            crate::blob::BlobDecode::OsmHeader(h) if h.is_sorted() => Ok(Some(h)),
-            _ => Ok(None),
-        },
-        Some(Err(e)) => {
-            // Declining here keeps the historical fallback (the sequential
-            // passes then fail on their own read), but the first error must
-            // not vanish: name it before falling back.
-            crate::host::diag!(
-                host.diagnostics,
-                Note,
-                "extract.multi.probe_read_error",
-                "Multi-extract single-pass probe could not read the first blob: {}",
-                e.report()
-            );
-            host.invocation.counter("multi_extract_probe_read_error", 1);
-            Ok(None)
-        }
-        None => Ok(None),
-    }
+) -> Result<crate::HeaderBlock> {
+    let mut reader = crate::BlobReader::open_in(input, direct_io, host)?;
+    let blob = reader.leading_header()?;
+    let source = reader.source().cloned();
+    blob.to_headerblock()
+        .map_err(|e| blob.locate_error(source.as_ref(), e))
 }
 
 /// The smallest box holding every region's blob-selection box, for the

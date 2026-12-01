@@ -21,6 +21,53 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Unsorted multi-extract in one shared run (bygg, 2026-12-01, variant uncommitted against `e893de62`)
+
+```sh
+python3 scripts/evict_page_cache.py <input>   # before each Germany cell
+brokkr bench --iterations 1 --commit HEAD region-extract --dataset D --snapshot unsorted --mode multi --strategy S
+brokkr bench --iterations 1 region-extract --dataset D --snapshot unsorted --mode multi --strategy S
+```
+
+A is `e893de62`: on a header without `Sort.Type_then_ID`, `--config` ran
+one full single-region extract per region. B takes one shared run on every
+input: complete-ways and smart through the dependency engine unchanged;
+simple classifies every kind once for all regions (no fused pass, no raw
+copies, as its single unsorted extract), then writes once in file order
+through the dependency engine's write pass, each node occurrence limited
+to the regions whose bbox its blob meets. Default five longitude strips
+over the dataset bbox. Germany cold (input evicted before each cell),
+Denmark warm.
+
+| Order | Dataset | Strategy | Arm | Run | Wall |
+|---|---|---|---|---|---:|
+| 1 | germany | simple | A | `d1d69c33` | 19.0 s |
+| 2 | germany | simple | B | `759eded3` | 4.5 s |
+| 3 | germany | complete-ways | A | `141c178f` | 12.0 s |
+| 4 | germany | complete-ways | B | `4c689aae` | 4.3 s |
+| 5 | germany | smart | A | `7fb63930` | 12.9 s |
+| 6 | germany | smart | B | `dda55ac7` | 4.6 s |
+| 7 | denmark | simple | A | `696ba72b` | 1.4 s |
+| 8 | denmark | simple | B | `482fab26` | 369 ms |
+| 9 | denmark | smart | A | `b6586754` | 1.4 s |
+| 10 | denmark | smart | B | `261e3e0d` | 453 ms |
+
+About 3x to 4x in every pair, one pair per cell since the effect dwarfs any
+drift. B's Germany walls sit level with one single-region extract of the
+same snapshot (previous record). The Germany snapshot is ID-ordered within
+each kind apart from three overlap swaps, so these cells do not price the
+membership merge on input whose blobs are shuffled by ID: there a page is
+revisited by many blobs and turns to its incidence form after the merge
+budget (`membership.rs`), a cost no cell here measures.
+
+Sorted input is unchanged: Germany (sorted, indexed) simple, five strips,
+warm, alternating A `89e3f15e` 3.8 s (first cell, colder cache, not
+counted), B `8cecdb39` 2.5 s, A `4a48d750` 2.5 s, B `4277a9f7` 2.4 s, A
+`2ea5a3c0` 2.5 s, B `42f3afe2` 2.5 s. These sorted B cells include a later
+edit that skips the unsorted route's region bookkeeping on sorted input;
+the unsorted B cells above predate it, and it does not change the unsorted
+route.
+
 ### Repeated way IDs completed from every record (bygg, 2026-12-01, variant uncommitted against `214db5af`)
 
 ```sh
@@ -86,7 +133,8 @@ identical (smart 188,239,125 bytes, simple 185,528,408). B's smart split on
 `fcf1a931`: schedule walk 1,443 ms, node classify 889 ms, way classify
 714 ms, relation classify 45 ms, pass 2 73 ms, pass 3 839 ms, level with
 the sorted Germany file's 3.9-4.0 s (`e0261f9e`, `133ce870`). Unsorted
-multi-extract still runs one such extract per region.
+multi-extract then still ran one such extract per region; see the next
+record up.
 
 ### Unsorted smart pass 2 on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `7635933d`)
 

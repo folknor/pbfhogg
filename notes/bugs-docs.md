@@ -521,3 +521,21 @@ included (`node_frames.rs`: "Leave those extra occurrences to the ordinary
 write pass"). `docs/cli/commands.md` "extract" documents each route's reads
 separately and never names the difference for history-shaped input. State
 it there.
+
+## DOC-098 - todo.md's shape-3 caller list names routes that left the split walk
+
+Reported by: the spar accounting of the third streamed-walk pass and the
+unsorted extract item, from two scout laterals (2026-12-01); read from the
+source.
+
+The blob-density item in `notes/todo.md` lists the shape-3 hybrid callers as
+"`check --refs`, `check --ids`, `degrade --drop-ids` and forced unindexed
+`degrade`, `extract --smart`, all via `build_classify_schedules_split`".
+Three of those no longer take that builder: smart extract walks with its own
+`HeaderWalker` on every input (the unsorted route now shares it), forced
+unindexed `degrade` without `--drop-ids` goes through `stream_node_phase`'s
+unindexed rest, and plain `check --ids` streams on one ordered pool (only
+`check --ids --full` and the bare check pair keep the split walk).
+`reference/blob-density.md` already gives the current split between
+completed and streamed walks. Reword the todo item to the routes that still
+complete the walk, or point it at that document instead of listing them.

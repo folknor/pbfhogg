@@ -1,6 +1,8 @@
-//! Multi-extract for the dependency strategies (complete-ways and smart) on
-//! sorted input: one run over the input for all N regions, each region's
-//! output equal to the single-region extract of that region.
+//! Multi-extract for the dependency strategies (complete-ways and smart):
+//! one run over the input for all N regions, sorted or not, each region's
+//! output equal to the single-region extract of that region. The write pass
+//! is shared with unsorted simple multi-extract (`multi.rs`), which hands it
+//! empty completion sets and a per-blob node admission.
 //!
 //! The single-region engines (complete.rs, smart.rs) hold one `IdSet` per
 //! selection; here each selection is a shared [`Membership`] holding, per
@@ -76,10 +78,10 @@ use super::common::{
     spatial_blob_filter, widen,
 };
 use super::membership::{
-    BatchBuilder, Membership, PageBatch, admits, full_mask, mask_words, regions_of,
+    BatchBuilder, Membership, PageBatch, admits, full_mask, mask_words, regions_of, restrict,
 };
 use super::multi::{
-    RegionFraming, node_blob_regions, open_region_writers, probe_sorted_header, union_bbox,
+    RegionFraming, node_blob_regions, open_region_writers, probe_header, union_bbox,
 };
 use super::node_frames::{self, RegionNodeFrame};
 use super::polygon::RegionClassifier;
@@ -117,18 +119,15 @@ fn empty_stats(strategy: &'static str) -> ExtractStats {
     }
 }
 
-struct RetainedNodeFrames {
+pub(super) struct RetainedNodeFrames {
     extent: (i64, i64),
     frames: Vec<RegionNodeFrame>,
 }
 
-type RetainedNodes = rustc_hash::FxHashMap<u64, RetainedNodeFrames>;
+pub(super) type RetainedNodes = rustc_hash::FxHashMap<u64, RetainedNodeFrames>;
 
-/// Run complete-ways or smart for every region in one run over a sorted
-/// input. Returns `None`, before any output is written, when the input does
-/// not declare itself sorted (or the probe cannot read it): the caller then
-/// runs one extract per region. `strategy` must be `CompleteWays` or
-/// `Smart`.
+/// Run complete-ways or smart for every region in one run over the input,
+/// sorted or not. `strategy` must be `CompleteWays` or `Smart`.
 ///
 /// Every output is written through a buffered sync writer whatever the
 /// configured backend, as the simple single pass writes; the pool workers
@@ -151,7 +150,7 @@ pub(super) fn try_extract_multi_dependent(
     direct_io: bool,
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
-) -> Result<Option<Vec<ExtractStats>>> {
+) -> Result<Vec<ExtractStats>> {
     let (smart, name) = match strategy {
         ExtractStrategy::CompleteWays => (false, "complete_ways"),
         ExtractStrategy::Smart => (true, "smart"),
@@ -161,9 +160,10 @@ pub(super) fn try_extract_multi_dependent(
             ));
         }
     };
-    let Some(header) = probe_sorted_header(input, direct_io, host)? else {
-        return Ok(None);
-    };
+    // Nothing below reads the header's sort flag: every phase installs into
+    // order-independent memberships and the write pass runs in file order,
+    // the single-region engines' write order on sorted and unsorted input.
+    let header = probe_header(input, direct_io, host)?;
 
     let n = regions.len();
     host.invocation.marker("MULTI_DEP_EXTRACT_START");
@@ -743,6 +743,7 @@ pub(super) fn try_extract_multi_dependent(
     write_pass(
         input,
         &write_schedule,
+        None,
         &sets,
         &framing,
         &mut writers,
@@ -787,7 +788,7 @@ pub(super) fn try_extract_multi_dependent(
         sum(|s| s.relations_written),
     );
     host.invocation.marker("MULTI_DEP_EXTRACT_END");
-    Ok(Some(stats))
+    Ok(stats)
 }
 
 /// One relation blob's classify output: directly matched relation IDs,
@@ -917,18 +918,20 @@ impl RelationMasks {
 // Write pass
 // ---------------------------------------------------------------------------
 
-/// The final masks the write pass reads, shared across the workers.
-struct WriteSets<'a> {
-    spatial: &'a Membership,
-    way_nodes: &'a Membership,
-    relation_nodes: &'a Membership,
-    matched_way: &'a Membership,
-    extra_way: &'a Membership,
-    relations: &'a Membership,
-    mw: usize,
-    clean: &'a crate::cat::CleanAttrs,
-    coords: crate::owned::WayCoords,
-    strategy: &'static str,
+/// The final masks the write pass reads, shared across the workers. Simple
+/// passes empty `way_nodes`, `relation_nodes` and `extra_way` sets and its
+/// direct relation masks as `relations`.
+pub(super) struct WriteSets<'a> {
+    pub(super) spatial: &'a Membership,
+    pub(super) way_nodes: &'a Membership,
+    pub(super) relation_nodes: &'a Membership,
+    pub(super) matched_way: &'a Membership,
+    pub(super) extra_way: &'a Membership,
+    pub(super) relations: &'a Membership,
+    pub(super) mw: usize,
+    pub(super) clean: &'a crate::cat::CleanAttrs,
+    pub(super) coords: crate::owned::WayCoords,
+    pub(super) strategy: &'static str,
 }
 
 /// One write worker's thread-local state.
@@ -1012,10 +1015,19 @@ impl crate::ordered_pool::OrderedConsumer<RegionWrite> for WriteConsumer<'_> {
 /// In schedule order, interleave retained node frames with the decoded
 /// blobs. Each decoded element is written to every region in its final
 /// selection mask. Pool workers frame the rebuilt blocks.
+///
+/// `node_admit`, when given, holds one entry per schedule position: the
+/// regions a node occurrence in that blob may be written to (`None` for
+/// every region), so a region never writes an occurrence from a node blob
+/// its single extract does not read. The test runs in the selector, so an
+/// occurrence no admitted region takes is not validated either. The
+/// dependency strategies pass `None`: their single extracts select a node
+/// blob by ID range, not by bbox.
 #[allow(clippy::too_many_arguments)]
-fn write_pass(
+pub(super) fn write_pass(
     input: &PinnedInput,
     schedule: &[BlobDesc],
+    node_admit: Option<&[Option<Box<[u64]>>]>,
     sets: &WriteSets<'_>,
     framing: &RegionFraming<'_>,
     writers: &mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
@@ -1072,7 +1084,9 @@ fn write_pass(
             ],
         },
         |(), local: &mut WriteLocal, task| {
-            let d = &schedule[decode_at.position(task)];
+            let position = decode_at.position(task);
+            let d = &schedule[position];
+            let admit = node_admit.and_then(|admit| admit[position].as_deref());
             let result = (|| -> Result<RegionWrite> {
                 let raw = local.read_buf.read_exact_at(file, d.offset, d.size)?;
                 let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
@@ -1088,7 +1102,7 @@ fn write_pass(
                 for v in &mut local.output {
                     v.clear();
                 }
-                let counts = write_block(&block, sets, local)?;
+                let counts = write_block(&block, sets, admit, local)?;
                 let mut frames = Vec::with_capacity(n);
                 for i in 0..n {
                     flush_local(&mut local.bbs[i], &mut local.output[i])?;
@@ -1130,6 +1144,7 @@ fn write_pass(
 fn write_block(
     block: &SelectionBlock,
     sets: &WriteSets<'_>,
+    node_admit: Option<&[u64]>,
     local: &mut WriteLocal,
 ) -> crate::Result<Vec<ExtractStats>> {
     let n = local.bbs.len();
@@ -1166,7 +1181,7 @@ fn write_block(
                 for ((u, &s), &w) in union.iter_mut().zip(first.iter()).zip(second.iter()) {
                     *u |= s | w;
                 }
-                a || b || c
+                (a || b || c) && restrict(union, node_admit)
             }
             ElementKind::Way => {
                 let matched = sets.matched_way.mask_into(id, first);

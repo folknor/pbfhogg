@@ -597,7 +597,7 @@ fn parse_extract_geometry(
     parse_geojson(&polygon_path)
 }
 
-/// Run one extract per region, writing region `i` to member `i` of
+/// Extract every region in one run, writing region `i` to member `i` of
 /// `outputs`, and publish the whole set once every extract has succeeded.
 ///
 /// `outputs` is checked in full when it is built, so a refusal for any
@@ -611,18 +611,19 @@ fn parse_extract_geometry(
 /// Where a later open cannot reach the pinned file, an input replaced
 /// mid-run fails with `InputReplaced`.
 ///
-/// On a sorted input every strategy, cleaned or not, serves every region
-/// from one run over the input rather than one extract per region (simple
-/// reads each blob of a kind once when every blob of the kind carries an
-/// indexdata ID range, blobs whose ranges overlap read together, refusing a
-/// blob whose range or count is not exact, and otherwise (an overlap the
-/// planner refuses) visits the kind twice, a classify pass and a write pass;
-/// complete-ways
-/// and smart classify every kind into shared region masks, smart sweeps the
-/// way blobs once more, and one write pass follows). That run writes every
-/// output through a buffered synchronous writer whatever the configured
-/// backend, and no node blob is copied raw under complete-ways or smart. An
-/// unsorted input runs one extract per region. The run holds a writer per
+/// Every strategy, cleaned or not, sorted input or not, serves every region
+/// from one run over the input rather than one extract per region. On a
+/// sorted input simple reads each blob of a kind once when every blob of the
+/// kind carries an indexdata ID range, blobs whose ranges overlap read
+/// together, refusing a blob whose range or count is not exact, and
+/// otherwise (an overlap the planner refuses) visits the kind twice, a
+/// classify pass and a write pass; on an unsorted input it classifies every
+/// kind, then writes once in file order, copying no node blob raw, as its
+/// single extract does. Complete-ways and smart classify every kind into
+/// shared region masks, smart sweeps the way blobs once more, and one write
+/// pass in file order follows. The run writes every output through a
+/// buffered synchronous writer whatever the configured backend, and no node
+/// blob is copied raw under complete-ways or smart. The run holds a writer per
 /// region, so before the input is pinned it asks the host for those
 /// descriptors (`ProcessActions::fd_allowance`), plus the pin and a fixed
 /// allowance, whatever the strategy. The library never
@@ -662,8 +663,8 @@ pub fn extract_multi<'a>(
     // Held to the end of the run, past the pin and every writer: declared
     // before the pin, so it drops after it.
     let _reservation = admit_multi_descriptors(source, regions.len(), host)?;
-    // One pin for the run: the single-pass attempt and, when it declines or
-    // is not tried, every region's extract open the input again through it.
+    // One pin for the run: every pass of the shared run opens the input
+    // again through it.
     let pin = source.pin(host)?;
     let stats = extract_multi_to(
         &pin, regions, &outputs, strategy, set_bounds, clean, write, overrides, host,
@@ -674,11 +675,9 @@ pub fn extract_multi<'a>(
 
 /// Ask the host for the descriptors a multi-region run opens and holds, and
 /// refuse it up front when allowed fewer, before the input is pinned or
-/// read. Every strategy may take its single pass, which holds one
-/// synchronous writer per region for the whole scan, so it asks for one per
-/// region; the route is chosen only after the input's header is read, so an
-/// input that turns out unsorted (one region at a time) is still asked for
-/// the single pass's count. It adds the new pin (none for a caller's pin)
+/// read. Every strategy takes one shared run, which holds one synchronous
+/// writer per region for the whole scan, so it asks for one per region. It
+/// adds the new pin (none for a caller's pin)
 /// and [`EXTRACT_MULTI_EXTRA_FDS`]. The outputs' staging descriptors were opened
 /// when the caller built the set and are already counted as open.
 ///
@@ -717,11 +716,11 @@ fn extract_multi_to(
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<Vec<ExtractStats>> {
-    // Try the single pass on sorted input: simple's per-kind pass, or the
+    // One shared run for every input, sorted or not: simple's pass, or the
     // dependency engine for complete-ways and smart. Both write through the
     // synchronous writer whatever the backend, so only the compression and
     // the input-side direct-IO flag reach them.
-    let single_pass = match strategy {
+    match strategy {
         ExtractStrategy::Simple => multi::try_extract_multi_single_pass(
             input,
             regions,
@@ -732,7 +731,7 @@ fn extract_multi_to(
             write.direct_reads,
             overrides,
             host,
-        )?,
+        ),
         ExtractStrategy::CompleteWays | ExtractStrategy::Smart => {
             // The admission `extract_to` applies to these strategies, once
             // for the run: refused without indexdata unless forced.
@@ -748,48 +747,9 @@ fn extract_multi_to(
                 write.direct_reads,
                 overrides,
                 host,
-            )?
+            )
         }
-    };
-    if let Some(stats) = single_pass {
-        return Ok(stats);
     }
-
-    // The single-pass probe declines unsorted, empty or missing-header input
-    // and a first-blob read error. Keep the fallback visible; the probe
-    // reports a swallowed read error under its own event first.
-    // pbfhogg-verify's multi-extract check reads this line and the probe's
-    // single-pass banner to judge the route; keep their openings.
-    crate::host::diag!(
-        host.diagnostics,
-        Note,
-        "extract.multi.sequential_fallback",
-        "Multi-extract single-pass probe declined the input; using one full pass per region"
-    );
-    host.invocation
-        .counter("multi_extract_sequential_fallback", 1);
-
-    // Sequential fallback: one extract at a time, each into its borrowed
-    // member. Nothing is published until every region has succeeded.
-    let mut all_stats = Vec::with_capacity(regions.len());
-    for (i, (region, output)) in regions.iter().zip(outputs.iter()).enumerate() {
-        crate::host::diag!(
-            host.diagnostics,
-            Progress,
-            "extract.multi.slot",
-            "[{}/{}] Extracting to {}",
-            i + 1,
-            regions.len(),
-            output.destination().display()
-        );
-        // Admitted once above for the dependency strategies; simple has no
-        // admission.
-        let stats = extract_admitted(
-            input, output, region, strategy, set_bounds, clean, write, overrides, None, host,
-        )?;
-        all_stats.push(stats);
-    }
-    Ok(all_stats)
 }
 
 // ---------------------------------------------------------------------------
@@ -982,9 +942,9 @@ pub(crate) fn extract_to(
     )
 }
 
-/// [`extract_to`] after its indexdata admission, for a caller that has
-/// already admitted the input once for the run (multi-extract's per-region
-/// fallback), so a forced run warns once rather than once per region more.
+/// [`extract_to`] after its indexdata admission, with the node-frame limits
+/// chosen by the caller (the node-frame tests run it without frames or with
+/// small limits).
 #[allow(clippy::too_many_arguments)]
 fn extract_admitted(
     input: &PinnedInput,
@@ -1077,13 +1037,27 @@ mod tests {
     use pbfhogg_test_scratch::TestScratch;
     use std::io::Write as _;
 
+    const SCOPED_STRINGS: [&str; 5] = ["", "name", "fixture", "type", "multipolygon"];
+
     fn scoped_fixture(discarded: bool) -> [Vec<u8>; 3] {
+        scoped_groups(discarded)
+            .map(|groups| crate::read::wire_fixtures::block(&SCOPED_STRINGS, &groups))
+    }
+
+    /// The fixture's groups in one block, ways first, then nodes, then
+    /// relations: kinds out of order inside one unindexed blob.
+    fn scoped_mixed_block(discarded: bool) -> Vec<u8> {
+        let [nodes, ways, relations] = scoped_groups(discarded);
+        let groups: Vec<_> = ways.into_iter().chain(nodes).chain(relations).collect();
+        crate::read::wire_fixtures::block(&SCOPED_STRINGS, &groups)
+    }
+
+    fn scoped_groups(discarded: bool) -> [Vec<crate::read::wire_fixtures::Group>; 3] {
         use crate::read::wire_fixtures::{
-            Group, block, dense, field_bytes, packed, plain_node, relation, way,
+            Group, dense, field_bytes, packed, plain_node, relation, way,
         };
 
-        let strings = ["", "name", "fixture", "type", "multipolygon"];
-        let bad_sid = strings.len() as u64;
+        let bad_sid = SCOPED_STRINGS.len() as u64;
         let mut plain = plain_node(7, 70_000_000, 70_000_000, &[(1, 2)], None);
         if discarded {
             field_bytes(&mut plain, 4, &[0x08]);
@@ -1115,44 +1089,52 @@ mod tests {
             &packed([if discarded { bad_sid } else { 4 }]),
         );
         [
-            block(
-                &strings,
-                // An indexed block may have both encodings, each in its
-                // own group. The index scanner refuses mixed group fields.
-                &[
-                    Group {
-                        dense: Some(nodes),
-                        ..Group::default()
-                    },
-                    Group {
-                        nodes: vec![plain],
-                        ..Group::default()
-                    },
+            // An indexed block may have both encodings, each in its own
+            // group. The index scanner refuses mixed group fields.
+            vec![
+                Group {
+                    dense: Some(nodes),
+                    ..Group::default()
+                },
+                Group {
+                    nodes: vec![plain],
+                    ..Group::default()
+                },
+            ],
+            vec![Group {
+                ways: vec![
+                    matched_way,
+                    way(11, &[4, 5], (1, 2)),
+                    way(12, &[7], (1, if discarded { bad_sid } else { 2 })),
                 ],
-            ),
-            block(
-                &strings,
-                &[Group {
-                    ways: vec![
-                        matched_way,
-                        way(11, &[4, 5], (1, 2)),
-                        way(12, &[7], (1, if discarded { bad_sid } else { 2 })),
-                    ],
-                    ..Group::default()
-                }],
-            ),
-            block(
-                &strings,
-                &[Group {
-                    relations: vec![
-                        matched_relation,
-                        relation(21, &[(0, 20, 2)]),
-                        discarded_relation,
-                    ],
-                    ..Group::default()
-                }],
-            ),
+                ..Group::default()
+            }],
+            vec![Group {
+                relations: vec![
+                    matched_relation,
+                    relation(21, &[(0, 20, 2)]),
+                    discarded_relation,
+                ],
+                ..Group::default()
+            }],
         ]
+    }
+
+    /// The scoped fixture as one unindexed, unsorted blob holding every kind,
+    /// ways first.
+    fn write_scoped_mixed_fixture(path: &Path, discarded: bool) {
+        use crate::block_builder::HeaderBuilder;
+        use crate::write::compression::Compression;
+        use crate::writer::PbfWriter;
+
+        let mut writer = PbfWriter::new(std::fs::File::create(path).unwrap(), Compression::None);
+        writer
+            .write_header(&HeaderBuilder::new().build().unwrap())
+            .unwrap();
+        writer
+            .write_primitive_block_no_indexdata(&scoped_mixed_block(discarded))
+            .unwrap();
+        writer.flush().unwrap();
     }
 
     fn write_scoped_fixture(path: &Path, discarded: bool, indexed: bool, sorted: bool) {
@@ -1292,14 +1274,27 @@ mod tests {
             Region::Bbox(parse_bbox("-1,-1,1,1").unwrap()),
             Region::Bbox(parse_bbox("1.5,1.5,2.5,2.5").unwrap()),
         ];
-        for (case, (indexed, sorted)) in [(true, true), (false, true), (false, false)]
-            .into_iter()
-            .enumerate()
+        // The last case holds every kind in one unsorted, unindexed blob,
+        // ways first, so the shared file-order write meets kind changes
+        // inside one block.
+        for (case, (indexed, sorted, mixed)) in [
+            (true, true, false),
+            (false, true, false),
+            (false, false, false),
+            (false, false, true),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let input = scratch.path().join(format!("good-{case}.pbf"));
             let malformed = scratch.path().join(format!("discarded-{case}.pbf"));
-            write_scoped_fixture(&input, false, indexed, sorted);
-            write_scoped_fixture(&malformed, true, indexed, sorted);
+            if mixed {
+                write_scoped_mixed_fixture(&input, false);
+                write_scoped_mixed_fixture(&malformed, true);
+            } else {
+                write_scoped_fixture(&input, false, indexed, sorted);
+                write_scoped_fixture(&malformed, true, indexed, sorted);
+            }
             for strategy in STRATEGIES {
                 let outputs = [0, 1].map(|region| {
                     scratch

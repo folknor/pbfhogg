@@ -503,17 +503,22 @@ classifier - element walk, dense columns plus plain nodes, the multi-extract
 grid, the raw-passthrough proof - compares stored decimicrodegrees against that
 one box.
 
-Multi-extract via `--config` JSON: on sorted input, one shared run producing
-multiple output files - for simple, one fused read per kind whose blobs
-all carry indexdata ID ranges (`extract/multi_fused.rs`: selection, emission
-and framing on the worker, blobs whose ranges overlap read as one task) and
-classify and write passes for a kind the planner refuses (`extract/multi.rs`), or for complete-ways and smart a dependency engine
-(`extract/multi_dep.rs`) that keeps per-region bit masks per kind in shared
-`Membership` tables (spatial nodes, matched ways, way-completion nodes,
-relations after the parent closure, smart's extra ways and their nodes) and
-writes every region in one pass over the blobs that may hold an element some
-region needs, cut as the single-region write is. Unsorted input
-runs one extract per region. Node classification against N regions
+Multi-extract via `--config` JSON: one shared run producing multiple output
+files, sorted input or not - for simple on sorted input, one fused read per
+kind whose blobs all carry indexdata ID ranges (`extract/multi_fused.rs`:
+selection, emission and framing on the worker, blobs whose ranges overlap
+read as one task) and classify and write passes for a kind the planner
+refuses (`extract/multi.rs`); for simple on unsorted input, the three
+classify phases, then one file-order write over the union of the regions'
+single-extract write schedules, through the dependency engine's write pass
+with no completion sets and each node occurrence restricted to the regions
+whose bbox its blob meets; for complete-ways and smart, sorted or not, a
+dependency engine (`extract/multi_dep.rs`) that keeps per-region bit masks
+per kind in shared `Membership` tables (spatial nodes, matched ways,
+way-completion nodes, relations after the parent closure, smart's extra
+ways and their nodes) and writes every region in one pass in file order
+over the blobs that may hold an element some region needs, cut as the
+single-region write is. Node classification against N regions
 (`RegionClassifier`, `commands/extract/polygon/subdivision.rs`) uses a
 shared subdivision of every region when one can be built; otherwise it
 prunes candidates with a CSR grid (`RegionGrid`,
@@ -1200,14 +1205,11 @@ External `add-locations-to-ways` holds its stage-1 reservation until stage
 
 A multi-region `extract` (`extract_multi`) admits the same way, through
 the same helper (`commands::descriptors::admit`), once its output set is
-bound and before its input is pinned. Every strategy may take its shared
-route (simple's single pass, cleaned or not, or the complete-ways and
-smart dependency engine, `extract/multi_dep.rs`), which holds a
+bound and before its input is pinned. Every strategy takes its shared
+route on every input (simple's pass, cleaned or not, or the complete-ways
+and smart dependency engine, `extract/multi_dep.rs`), which holds a
 synchronous writer per region for the whole run, so it asks for one
-descriptor per region; the route is known only after the input's header
-is read, so an input that then falls back to one pass per region, closing
-each region's descriptors before the next, was still asked for the shared
-route's count. It adds the new pin and a fixed allowance (`EXTRACT_MULTI_EXTRA_FDS`), and hold
+descriptor per region. It adds the new pin and a fixed allowance (`EXTRACT_MULTI_EXTRA_FDS`), and holds
 the reservation past the pin and every writer. Each output's staging
 descriptor (ADR-0017) is opened when the caller builds the `OutputSet`,
 before the call, so the probe already counts it as open and the request

@@ -507,7 +507,7 @@ fn judge_repeat(
 }
 
 /// Whether two files hold the same bytes.
-fn same_bytes(a: &Path, b: &Path) -> Result<bool, Error> {
+pub(crate) fn same_bytes(a: &Path, b: &Path) -> Result<bool, Error> {
     use std::io::{BufRead, BufReader, Read};
     if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
         return Ok(false);

@@ -715,8 +715,26 @@
   no longer reaches the unsorted classify and write passes, which now
   read through the buffered pread pool like the sorted ones. A malformed
   frame or partial index anywhere in an unsorted file now outranks a
-  damaged blob, as on sorted input. Unsorted
-  `--config` still runs one such extract per region.
+  damaged blob, as on sorted input.
+
+- **`extract --config` on input not sorted by type runs every region in one
+  shared run.** It used to run one full extract per region. Every strategy
+  now classifies the file once for all regions and writes them in one
+  pass, as on sorted input; `--simple` writes in the input's file order and
+  copies no node blob raw, so each region's output is still the one its
+  single-region extract writes. With five regions on bygg: Germany
+  unsorted (cold) simple 19.0 to 4.5 s, complete-ways 12.0 to 4.3 s, smart
+  12.9 to 4.6 s; Denmark unsorted 1.4 s to 0.37-0.45 s. The run prints the
+  `[multi-extract] single-pass` line on every input; the `Note:
+  Multi-extract single-pass probe declined the input` and per-region
+  `[i/N] Extracting to` lines are gone. Its outputs are written through a
+  buffered writer, as on sorted input, so `--direct-io` and a library
+  caller's output backend no longer reach them. An empty input, or one
+  without a leading header, is refused by the run itself rather than by
+  the first region's extract, and where a run meets several faults the
+  error reported can be another than the first region's extract would
+  report: every region is classified before any is written, and `--simple`
+  writes every output header before it reads the input.
 
 - **`check --ids` reads blobs while it is still reading the file's blob
   headers, and names the first damaged blob in file order.** Without

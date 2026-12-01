@@ -1624,29 +1624,39 @@ fn multi_extract_diagnostics_use_final_output_paths() {
         "single-pass diagnostics must not expose scratch paths; stderr:\n{simple_stderr}"
     );
 
-    // Every strategy takes the single pass on sorted input, so the
-    // sequential control is an unsorted one.
+    // An unsorted input takes the same one shared run, in every strategy.
     let unsorted = dir.path().join("unsorted.osm.pbf");
     write_test_pbf(&unsorted, &test_nodes(), &test_ways(), &test_relations());
-    let sequential_output = dir.path().join("sequential.osm.pbf");
-    std::fs::write(
-        &config,
-        format!(
-            r#"{{"directory":"{}","extracts":[{{"output":"sequential.osm.pbf","bbox":[12.4,55.6,12.7,55.8]}}]}}"#,
-            dir.path().display()
-        ),
-    )
-    .expect("write config");
-    let sequential = run_extract_multi(&unsorted, &config, Strategy::CompleteWays);
-    let sequential_stderr = sequential.stderr_str();
-    assert!(
-        sequential_stderr.contains(&format!("Extracting to {}", sequential_output.display())),
-        "sequential diagnostics should report the final output path; stderr:\n{sequential_stderr}"
-    );
-    assert!(
-        !sequential_stderr.contains(".pbfhogg-tmp-"),
-        "sequential diagnostics must not expose scratch paths; stderr:\n{sequential_stderr}"
-    );
+    for strategy in [Strategy::Simple, Strategy::CompleteWays, Strategy::Smart] {
+        let name = format!("unsorted-{strategy:?}.osm.pbf");
+        let unsorted_output = dir.path().join(&name);
+        std::fs::write(
+            &config,
+            format!(
+                r#"{{"directory":"{}","extracts":[{{"output":"{name}","bbox":[12.4,55.6,12.7,55.8]}}]}}"#,
+                dir.path().display()
+            ),
+        )
+        .expect("write config");
+        let run = run_extract_multi(&unsorted, &config, strategy);
+        let stderr = run.stderr_str();
+        assert!(
+            stderr.contains("[multi-extract] single-pass: 1 regions"),
+            "{strategy:?}: unsorted input should take the shared run; stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("declined"),
+            "{strategy:?}: no per-region fallback remains; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(unsorted_output.to_string_lossy().as_ref()),
+            "{strategy:?}: the summary should report the final output path; stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(".pbfhogg-tmp-"),
+            "{strategy:?}: diagnostics must not expose scratch paths; stderr:\n{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -3313,6 +3323,93 @@ fn multi_extract_reads_a_repeated_id_only_from_each_regions_blobs() {
             // and 2 from the blobs at its coordinate.
             assert_eq!(node_ids(&a), vec![1, 2, 3]);
             assert_eq!(node_ids(&south), vec![1, 2]);
+        }
+    }
+}
+
+/// An unsorted input whose blobs interleave the kinds (ways before their
+/// nodes, a relation between node blobs) and repeat IDs across blobs: node
+/// 1 in a blob at `BBOX_STR`, in one at `SOUTH` and in one far from every
+/// region (read by no region), way 10 and relation 20 in two blobs each,
+/// matching different regions. Each region of the one shared `--config`
+/// run equals its single extract (elements, metadata, file order, summary),
+/// indexed and unindexed, under every strategy.
+#[test]
+fn multi_extract_unsorted_interleaved_input_matches_its_single_extracts() {
+    use crate::common::{FixtureFraming, encode_fixture_blocks, frame_fixture_blocks};
+    let dir = crate::common::test_scratch();
+    let far = |id: i64| TestNode {
+        id,
+        lat: 100_000_000,
+        lon: -500_000_000,
+        tags: vec![],
+        meta: None,
+    };
+    let way = |id: i64, refs: Vec<i64>| TestWay {
+        id,
+        refs,
+        tags: vec![],
+        meta: None,
+    };
+    let relation = |id: i64, members: Vec<MemberId>| TestRelation {
+        id,
+        members: members
+            .into_iter()
+            .map(|id| TestMember { id, role: "" })
+            .collect(),
+        tags: vec![("type", "multipolygon")],
+        meta: None,
+    };
+    let blocks: Vec<Vec<u8>> = [
+        encode_fixture_blocks(&[], &[way(10, vec![1, 3]), way(11, vec![2])], &[], None),
+        encode_fixture_blocks(&[node_at(3, true), node_at(2, false)], &[], &[], None),
+        encode_fixture_blocks(
+            &[],
+            &[],
+            &[relation(20, vec![MemberId::Node(1), MemberId::Way(11)])],
+            None,
+        ),
+        encode_fixture_blocks(&[node_at(1, true)], &[], &[], None),
+        encode_fixture_blocks(&[node_at(1, false), node_at(4, false)], &[], &[], None),
+        encode_fixture_blocks(&[], &[way(10, vec![4])], &[], None),
+        encode_fixture_blocks(&[far(1), far(5)], &[], &[], None),
+        encode_fixture_blocks(
+            &[],
+            &[],
+            &[
+                relation(20, vec![MemberId::Way(10)]),
+                relation(21, vec![MemberId::Relation(20)]),
+            ],
+            None,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for (tag, framing) in [
+        ("indexed", FixtureFraming::INDEXED.unsorted()),
+        ("unindexed", FixtureFraming::NON_INDEXED.unsorted()),
+    ] {
+        let input = dir.path().join(format!("interleaved-{tag}.osm.pbf"));
+        frame_fixture_blocks(&input, &blocks, framing);
+        for strategy in [Strategy::Simple, Strategy::CompleteWays, Strategy::Smart] {
+            for bboxes in [&[BBOX_STR, SOUTH][..], &[BBOX_STR, WIDE, SOUTH][..]] {
+                let outputs =
+                    assert_multi_matches_singles(dir.path(), &input, tag, bboxes, strategy, &[]);
+                // Framing too: each region's bytes are its single extract's.
+                for (i, output) in outputs.iter().enumerate() {
+                    let single = output.with_file_name(format!(
+                        "{tag}-{strategy:?}-{}-{i}-single.osm.pbf",
+                        bboxes.len()
+                    ));
+                    assert_eq!(
+                        std::fs::read(output).unwrap(),
+                        std::fs::read(&single).unwrap(),
+                        "{tag} {strategy:?} {} regions: region {i} bytes",
+                        bboxes.len()
+                    );
+                }
+            }
         }
     }
 }

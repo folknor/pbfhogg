@@ -24,6 +24,14 @@ fn entry(file: &str, xxhash: &str) -> FileEntry {
 
 const HASH: &str = "0123456789abcdef0123456789abcdef";
 
+/// `root/brokkr.toml`, loaded and locked for a registry edit.
+fn locked(root: &Path) -> crate::Registry {
+    Config::load(&root.join("brokkr.toml"), None)
+        .unwrap()
+        .lock_registry()
+        .unwrap()
+}
+
 fn read(root: &Path, name: &str) -> String {
     std::fs::read_to_string(root.join(name)).unwrap()
 }
@@ -46,7 +54,7 @@ file = \"planet-seq4913.osc.gz\"
 xxhash = \"0123456789ABCDEF0123456789abcdef\"
 ";
     let (_s, root) = root_with(&[("brokkr.toml", before)]);
-    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let config = locked(&root);
     let mut edit = config.edit_dataset("h", "planet").unwrap();
     edit.rotate_primary_to_snapshot("20260223", "2026-02-23", "2026-04-11")
         .unwrap();
@@ -104,7 +112,7 @@ fn edits_preserve_comments_and_escape_names() {
     let before =
         "# top\nproject = \"pbfhogg\"\n\n# kept\n[h.datasets.d]\norigin = \"x\" # trailing\n";
     let (_s, root) = root_with(&[("brokkr.toml", before)]);
-    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let config = locked(&root);
     let mut edit = config.edit_dataset("h", "d").unwrap();
     edit.set_pbf("raw", &entry("odd \"name\\.osm.pbf", HASH))
         .unwrap();
@@ -121,9 +129,9 @@ fn edits_preserve_comments_and_escape_names() {
 
 #[test]
 fn uncommitted_edits_write_nothing() {
-    let before = "project = \"pbfhogg\"\n";
+    let before = "project = \"pbfhogg\"\n[h]\ndata = \"data\"\n";
     let (_s, root) = root_with(&[("brokkr.toml", before)]);
-    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let config = locked(&root);
     let mut edit = config.edit_dataset("h", "d").unwrap();
     edit.set_pbf("raw", &entry("r.osm.pbf", HASH)).unwrap();
     drop(edit);
@@ -137,7 +145,7 @@ fn the_included_file_holding_the_dataset_is_edited() {
         ("brokkr.toml", root_text),
         ("hosts/h.toml", "[h.datasets.d]\norigin = \"x\"\n"),
     ]);
-    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let config = locked(&root);
     let mut edit = config.edit_dataset("h", "d").unwrap();
     edit.set_pbf("raw", &entry("r.osm.pbf", HASH)).unwrap();
     edit.commit().unwrap();
@@ -152,7 +160,7 @@ fn a_new_dataset_goes_to_the_file_holding_the_host_datasets() {
         ("brokkr.toml", root_text),
         ("hosts/h.toml", "[h.datasets.other]\norigin = \"x\"\n"),
     ]);
-    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let config = locked(&root);
     let mut edit = config.edit_dataset("h", "new").unwrap();
     edit.set_origin("planet.openstreetmap.org").unwrap();
     edit.commit().unwrap();
@@ -178,19 +186,21 @@ fn a_split_dataset_and_a_doubly_spelled_host_are_refused() {
         ),
         ("a.toml", "[h.datasets.d]\norigin = \"x\"\n"),
     ]);
-    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let config = locked(&root);
     pbfhogg_test_scratch::refused(
         config.edit_dataset("h", "d"),
         "dataset 'd' of host 'h' is split across",
     );
 
+    // The host inventory is checked whole, so the lock itself refuses.
     let (_s, root) = root_with(&[(
         "brokkr.toml",
         "project = \"p\"\n[h]\ndata = \"x\"\n[host.h]\ndata = \"y\"\n",
     )]);
-    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
     pbfhogg_test_scratch::refused(
-        config.edit_dataset("h", "d"),
+        Config::load(&root.join("brokkr.toml"), None)
+            .unwrap()
+            .lock_registry(),
         "host 'h' is configured both as [h] and [host.h]",
     );
 }
@@ -205,7 +215,7 @@ fn both_host_namespaces_are_kept() {
         ("project = \"p\"\n[h.datasets.d]\norigin = \"x\"\n", false),
     ] {
         let (_s, root) = root_with(&[("brokkr.toml", text)]);
-        let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+        let config = locked(&root);
         let mut edit = config.edit_dataset("h", "d").unwrap();
         edit.set_pbf("raw", &entry("r.osm.pbf", HASH)).unwrap();
         edit.commit().unwrap();
@@ -221,7 +231,7 @@ fn sequence_insert_preserves_entry_and_refuses_replacement() {
         "brokkr.toml",
         "[h.datasets.d.pbf.raw]\nfile = \"raw\" # keep\n",
     )]);
-    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let config = locked(&root);
     let mut edit = config.edit_dataset("h", "d").unwrap();
     pbfhogg_test_scratch::refused(
         edit.set_pbf_seq("absent", 10),
@@ -250,7 +260,7 @@ fn host_inventory_includes_composed_datasets_and_every_file_kind() {
     let (_scratch, root) = root_with(&[
         (
             "brokkr.toml",
-            "include = [\"host.toml\"]\n[host.h.datasets.a.pbf.raw]\nfile = \"a\"\n[host.empty]\n",
+            "include = [\"host.toml\"]\n[host.h.datasets.a.pbf.raw]\nfile = \"a\"\n[host.empty]\ndata = \"data\"\n",
         ),
         (
             "host.toml",
@@ -275,7 +285,10 @@ fn host_inventory_includes_composed_datasets_and_every_file_kind() {
         ]
     );
     assert!(config.registered_files("empty").unwrap().is_empty());
-    pbfhogg_test_scratch::refused(config.registered_files("absent"), "unknown host 'absent'");
+    pbfhogg_test_scratch::refused(
+        config.registered_files("absent"),
+        "unknown host 'absent'; configured: empty, h",
+    );
 }
 
 #[test]
@@ -284,7 +297,7 @@ fn snapshot_sequence_insert_never_replaces_or_creates_a_pbf() {
         "brokkr.toml",
         "[h.datasets.d.snapshot.s.pbf.raw]\nfile = \"raw\" # keep\n",
     )]);
-    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let config = locked(&root);
     let mut edit = config.edit_dataset("h", "d").unwrap();
     pbfhogg_test_scratch::refused(
         edit.set_snapshot_pbf_seq("s", "absent", 10),
@@ -318,21 +331,32 @@ fn replace_file_refuses_an_existing_staging_path_without_touching_it() {
     std::fs::write(&registered, "registered bytes").unwrap();
     let staging = root.join(".brokkr.toml.tmp");
     std::fs::write(&staging, "stale or registered").unwrap();
+    let replace = |hook: &dyn Fn() -> Result<(), crate::Error>| {
+        crate::registry::replace_file(&target, b"new", hook)
+    };
     pbfhogg_test_scratch::refused(
-        crate::replace_file(&target, b"new"),
+        replace(&|| Ok(())),
         "already exists; refusing to overwrite it",
     );
     assert_eq!(std::fs::read(&staging).unwrap(), b"stale or registered");
     std::fs::remove_file(&staging).unwrap();
     std::os::unix::fs::symlink(&registered, &staging).unwrap();
     pbfhogg_test_scratch::refused(
-        crate::replace_file(&target, b"new"),
+        replace(&|| Ok(())),
         "already exists; refusing to overwrite it",
     );
     assert_eq!(std::fs::read(&registered).unwrap(), b"registered bytes");
     assert_eq!(std::fs::read(&target).unwrap(), b"old");
     std::fs::remove_file(&staging).unwrap();
-    crate::replace_file(&target, b"new").unwrap();
+    // A refusal just before the rename leaves the target and removes the
+    // staged file.
+    pbfhogg_test_scratch::refused(
+        replace(&|| Err(crate::Error::message("late refusal"))),
+        "late refusal",
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    assert!(!staging.exists());
+    assert_eq!(replace(&|| Ok(())).unwrap(), crate::Publication::Durable);
     assert_eq!(std::fs::read(&target).unwrap(), b"new");
     assert!(!staging.exists());
 }

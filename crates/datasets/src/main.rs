@@ -20,7 +20,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use pbfhogg_devkit::{Config, user_config_path};
+use pbfhogg_devkit::{Config, Registry, user_config_path};
 
 #[derive(Parser)]
 #[command(
@@ -106,7 +106,7 @@ fn curl_env() -> Vec<(OsString, OsString)> {
 }
 
 /// Configuration and environment access stays at this executable boundary.
-fn boundary(args: &Args) -> Result<(Config, String, Option<process::Tools>), String> {
+fn boundary(args: &Args) -> Result<(Registry, String, Option<process::Tools>), String> {
     let override_path = std::env::var_os("BROKKR_USER_CONFIG");
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME");
@@ -117,7 +117,16 @@ fn boundary(args: &Args) -> Result<(Config, String, Option<process::Tools>), Str
     let path = std::env::var_os("PATH");
     let curl_env = curl_env();
     let user = user_config_path(override_path.as_deref(), xdg.as_deref(), home.as_deref());
-    let config = Config::load(&args.config, user.as_deref()).map_err(|e| e.to_string())?;
+    // Every decision this run makes rests on the config it locks here, and
+    // the lock is held until the run ends: no sibling invocation can change
+    // the registry in between (devkit's `Registry`).
+    let protect: Vec<&Path> = match &args.command {
+        Action::Promote { file, .. } => vec![file.as_path()],
+        Action::Download { .. } => Vec::new(),
+    };
+    let config = Config::load_for_registry(&args.config, user.as_deref())
+        .and_then(|config| config.lock_registry_protecting(&protect))
+        .map_err(|e| e.to_string())?;
     let host = match &args.host {
         Some(host) => host.clone(),
         None => hostname()?,

@@ -89,21 +89,6 @@ configures the wrong sequence namespace, which `base_seq` then trusts. The
 documentation and refusal policy are correct. The operational guidance is
 what is wrong.
 
-## TOOL-019 - replace_file promises a rollback it cannot give after the rename
-
-Reported by: datasets-devkit [P3].
-
-The public contract of `replace_file` (`registry.rs`) says a failure leaves
-the destination unchanged. But the rename succeeds before the directory
-open/fsync, either of which can fail, and the function then returns `Err`
-with the new registry already installed. The hunter says the documentation is
-what is wrong. The result contract should distinguish failure before
-replacement from a replacement whose durability could not be confirmed. The
-same hunter's structural note: give publication one complete registry
-ownership inventory and one shared acquisition and recovery protocol, because
-parsing pins, sequence keys, aliases and ownership separately in each path is
-already producing contradictory answers.
-
 ## TOOL-028 - diff-text accepts raw inputs that bypass its advertised engine
 
 Reported by: bench.
@@ -239,21 +224,6 @@ dedupe, diff, sort-cold and vs-osmium benches, but not by `ref-integrity`,
 the cache state is not part of the stored run and a cell run without the
 step reads as cold-labelled warm. Give these benches the cold option and
 record it as a bound param.
-
-## TOOL-072 - devkit and brokkr disagree on a host named `program`
-
-Reported by: the spar on bz 82 and 89 (2026-12-01).
-
-brokkr reads a top-level `program` table as a legacy host only when it parses
-as a host table, and otherwise as the `[program.NAME]` named-program
-namespace that `brokkr.toml` now uses. devkit's `reserved_host` list in
-`crates/devkit/src/datasets.rs` does not name `program`, so `--host program`
-in verify, datasets or library selects the named-program table as a host,
-and a config holding both `[host.program]` and `[program.*]` refuses as a
-duplicate spelling (`selected_host`, and the registry's `dataset_owner`).
-No host is named `program` today. Fix: follow brokkr's shape rule, or
-reserve `program` and say a legacy `[program]` host must move to
-`[host.program]`.
 
 ## TOOL-073 - reference/verify.md says the verifier does not probe flags
 

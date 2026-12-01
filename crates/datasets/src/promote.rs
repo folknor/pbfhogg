@@ -3,7 +3,7 @@
 //! Neither the caller's file nor displaced snapshot files are deleted.
 use std::path::Path;
 
-use pbfhogg_devkit::{Config, FileEntry, digest_open, file_digest, open_regular};
+use pbfhogg_devkit::{FileEntry, Registry, digest_open, file_digest, open_regular};
 
 use crate::{date::CivilDate, layout, lock::DatasetLock, output};
 
@@ -15,7 +15,7 @@ pub(crate) enum Producer {
 }
 
 pub(crate) struct Request<'a> {
-    pub(crate) config: &'a Config,
+    pub(crate) config: &'a Registry,
     pub(crate) host: &'a str,
     pub(crate) dataset: &'a str,
     pub(crate) file: &'a Path,
@@ -42,14 +42,16 @@ pub(crate) fn run(req: &Request<'_>) -> Result<(), String> {
     if req.strip_indexdata && req.producer != Producer::Degrade {
         return Err("--strip-indexdata is only valid with --producer degrade".into());
     }
-    let dir = req.config.data_dir(req.host).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let _lock = DatasetLock::acquire(req.config, req.host, &dir, req.dataset, &[req.file])?;
+    // The registry is locked, so this view holds for the whole run; it is
+    // read before anything is created, so an unknown host refuses first.
     let view = req
         .config
         .dataset(req.host, req.dataset)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("dataset '{}' is not registered", req.dataset))?;
+    let dir = req.config.data_dir(req.host).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _lock = DatasetLock::acquire(req.config, req.host, &dir, req.dataset, &[req.file])?;
     if view.snapshots.contains_key(req.snapshot) && !req.replace {
         return Err(format!(
             "snapshot '{}' is already registered; use --replace-snapshot",
@@ -98,9 +100,7 @@ pub(crate) fn run(req: &Request<'_>) -> Result<(), String> {
         },
     )
     .map_err(|e| e.to_string())?;
-    for line in edit.commit().map_err(|e| e.to_string())? {
-        output::note(&line);
-    }
+    output::committed(&edit.commit().map_err(|e| e.to_string())?, "");
     Ok(())
 }
 
@@ -166,6 +166,36 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    /// The config at `path`, loaded and locked as the tool locks it. A
+    /// registry holds its locks until dropped, so a test that locks the
+    /// config again drops the earlier one first.
+    fn registry(path: &Path) -> Registry {
+        pbfhogg_devkit::Config::load(path, None)
+            .unwrap()
+            .lock_registry()
+            .unwrap()
+    }
+
+    /// The config at `path`, unlocked, for reading what a run registered.
+    fn reread(path: &Path) -> pbfhogg_devkit::Config {
+        pbfhogg_devkit::Config::load(path, None).unwrap()
+    }
+
+    /// A first `cat` promotion of `file` as snapshot `snapshot` of dataset
+    /// `tiny` on host `h`; tests override the fields they exercise.
+    fn request<'a>(config: &'a Registry, file: &'a Path, snapshot: &'a str) -> Request<'a> {
+        Request {
+            config,
+            host: "h",
+            dataset: "tiny",
+            file,
+            snapshot,
+            replace: false,
+            producer: Producer::Cat,
+            strip_indexdata: false,
+        }
+    }
+
     #[test]
     fn promotion_replaces_whole_snapshot_without_destroying_shared_files() {
         let scratch = pbfhogg_test_scratch::scratch();
@@ -178,23 +208,16 @@ mod tests {
         .unwrap();
         let input = root.join("output.osm.pbf");
         std::fs::write(&input, b"locally generated producer output").unwrap();
-        let load = || Config::load(&path, None).unwrap();
-        let config = load();
-        let mut req = Request {
-            config: &config,
-            host: "h",
-            dataset: "tiny",
-            file: &input,
-            snapshot: "20261113",
-            replace: false,
-            producer: Producer::Cat,
-            strip_indexdata: false,
-        };
-        run(&req).unwrap();
+        let config = registry(&path);
+        run(&request(&config, &input, "20261113")).unwrap();
+        drop(config);
         let old_config = std::fs::read(&path).unwrap();
-        let config = load();
-        req.config = &config;
-        assert!(run(&req).unwrap_err().contains("already registered"));
+        let config = registry(&path);
+        assert!(
+            run(&request(&config, &input, "20261113"))
+                .unwrap_err()
+                .contains("already registered")
+        );
         assert_eq!(old_config, std::fs::read(&path).unwrap());
         let before = config.dataset("h", "tiny").unwrap().unwrap();
         let old = &before.snapshots["20261113"].pbf["indexed"];
@@ -206,15 +229,18 @@ mod tests {
         let mut edit = config.edit_dataset("h", "tiny").unwrap();
         edit.set_snapshot_osc("20261113", 4, old).unwrap();
         edit.commit().unwrap();
-        let config = load();
-        req.config = &config;
-        req.replace = true;
-        req.producer = Producer::Repack;
-        run(&req).unwrap();
-        req.producer = Producer::Degrade;
-        req.strip_indexdata = true;
-        run(&req).unwrap();
-        let after = load().dataset("h", "tiny").unwrap().unwrap();
+        drop(config);
+        for (producer, strip_indexdata) in [(Producer::Repack, false), (Producer::Degrade, true)] {
+            let config = registry(&path);
+            run(&Request {
+                replace: true,
+                producer,
+                strip_indexdata,
+                ..request(&config, &input, "20261113")
+            })
+            .unwrap();
+        }
+        let after = reread(&path).dataset("h", "tiny").unwrap().unwrap();
         let snap = &after.snapshots["20261113"];
         assert!(snap.osc.is_empty());
         assert_eq!(
@@ -237,21 +263,21 @@ mod tests {
         std::fs::write(&path, "[h]\ndata = 'data'\n[h.datasets.tiny]\n").unwrap();
         let input = root.join("output.osm.pbf");
         std::fs::write(&input, b"first output").unwrap();
-        let config = Config::load(&path, None).unwrap();
-        let mut req = Request {
-            config: &config,
-            host: "h",
-            dataset: "tiny",
-            file: &input,
-            snapshot: "named",
-            replace: false,
+        let config = registry(&path);
+        run(&Request {
             producer: Producer::Repack,
-            strip_indexdata: false,
-        };
-        run(&req).unwrap();
-        let config = Config::load(&path, None).unwrap();
-        req.config = &config;
-        req.replace = true;
+            ..request(&config, &input, "named")
+        })
+        .unwrap();
+        drop(config);
+        fn replace<'a>(config: &'a Registry, input: &'a Path) -> Request<'a> {
+            Request {
+                replace: true,
+                producer: Producer::Repack,
+                ..request(config, input, "named")
+            }
+        }
+        let config = registry(&path);
         let old =
             config.dataset("h", "tiny").unwrap().unwrap().snapshots["named"].pbf["indexed"].clone();
         let before = std::fs::read(&path).unwrap();
@@ -259,7 +285,11 @@ mod tests {
         // Force the writer's staging open to fail after PBF publication.
         let blocked = root.join(".brokkr.toml.tmp");
         std::fs::create_dir(&blocked).unwrap();
-        pbfhogg_test_scratch::refused(run(&req), "already exists; refusing to overwrite it");
+        pbfhogg_test_scratch::refused(
+            run(&replace(&config, &input)),
+            "already exists; refusing to overwrite it",
+        );
+        drop(config);
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(
             file_digest(&root.join("data").join(&old.file)).unwrap(),
@@ -271,12 +301,8 @@ mod tests {
         ));
         assert!(published.exists());
         std::fs::remove_dir(blocked).unwrap();
-        run(&req).unwrap();
-        let after = Config::load(&path, None)
-            .unwrap()
-            .dataset("h", "tiny")
-            .unwrap()
-            .unwrap();
+        run(&replace(&registry(&path), &input)).unwrap();
+        let after = reread(&path).dataset("h", "tiny").unwrap().unwrap();
         assert_eq!(
             after.snapshots["named"].pbf["indexed"]
                 .xxhash
@@ -300,21 +326,17 @@ mod tests {
         let dest = dir.join(format!("tiny-named-indexed-{digest}.osm.pbf"));
         let staged = layout::partial("tiny", &dest);
         std::fs::rename(&input, &staged).unwrap();
-        let config = Config::load(&path, None).unwrap();
-        let mut req = Request {
-            config: &config,
-            host: "h",
-            dataset: "tiny",
-            file: &staged,
-            snapshot: "named",
-            replace: false,
-            producer: Producer::Degrade,
-            strip_indexdata: false,
-        };
-        assert!(run(&req).unwrap_err().contains("staging name"));
+        let config = registry(&path);
+        assert!(
+            run(&Request {
+                producer: Producer::Degrade,
+                ..request(&config, &staged, "named")
+            })
+            .unwrap_err()
+            .contains("staging name")
+        );
         assert_eq!(std::fs::read(&staged).unwrap(), b"generated");
         std::fs::rename(&staged, &input).unwrap();
-        req.file = &input;
         // A separate dataset references staging through a symlink alias.
         std::os::unix::fs::symlink(&staged, dir.join("alias")).unwrap();
         let mut edit = config.edit_dataset("h", "other").unwrap();
@@ -328,8 +350,12 @@ mod tests {
         )
         .unwrap();
         edit.commit().unwrap();
-        let config = Config::load(&path, None).unwrap();
-        req.config = &config;
+        drop(config);
+        let config = registry(&path);
+        let req = Request {
+            producer: Producer::Degrade,
+            ..request(&config, &input, "named")
+        };
         // Resolving the alias looks up the staging entry, so the staging
         // name is protected whether or not a file sits there yet.
         assert!(run(&req).unwrap_err().contains("already registered"));
@@ -358,18 +384,13 @@ mod tests {
             staged.file_name().unwrap().to_str().unwrap()
         );
         std::fs::write(&path, &text).unwrap();
-        let config = Config::load(&path, None).unwrap();
-        let req = Request {
-            config: &config,
-            host: "h",
-            dataset: "tiny",
-            file: &input,
-            snapshot: "named",
-            replace: false,
-            producer: Producer::Cat,
-            strip_indexdata: false,
-        };
-        assert!(run(&req).unwrap_err().contains("staging name"));
+        let config = registry(&path);
+        assert!(
+            run(&request(&config, &input, "named"))
+                .unwrap_err()
+                .contains("staging name")
+        );
+        drop(config);
         assert_eq!(std::fs::read(&staged).unwrap(), b"polygon");
         std::fs::remove_file(&staged).unwrap();
         // A registration through a dangling alias of the absent final name
@@ -378,12 +399,8 @@ mod tests {
         let text =
             "[h]\ndata = 'data'\n[h.datasets.tiny]\n[h.datasets.other.pmtiles.t]\nfile = 'alias'\n";
         std::fs::write(&path, text).unwrap();
-        let config = Config::load(&path, None).unwrap();
-        let err = run(&Request {
-            config: &config,
-            ..req
-        })
-        .unwrap_err();
+        let config = registry(&path);
+        let err = run(&request(&config, &input, "named")).unwrap_err();
         assert!(err.contains("publication name"), "{err}");
         pbfhogg_test_scratch::refused(dest.symlink_metadata(), "No such file or directory");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
@@ -404,7 +421,7 @@ mod tests {
         let base = "[h]\ndata = 'data'\n[h.datasets.tiny]\norigin = 'local'\n";
         let load = |text: &str| {
             std::fs::write(&path, text).unwrap();
-            Config::load(&path, None).unwrap()
+            registry(&path)
         };
 
         // A registration naming the lock, directly or through a dangling
@@ -416,6 +433,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("dataset lock name"), "{err}");
+        drop(direct);
         symlink(&lock, dir.join("alias")).unwrap();
         let aliased = load(&format!(
             "{base}[h.datasets.other.pmtiles.t]\nfile = 'alias'\n"
@@ -424,6 +442,7 @@ mod tests {
             DatasetLock::acquire(&aliased, "h", &dir, "tiny", &[]),
             "passes through it; it is already registered",
         );
+        drop(aliased);
         let plain = load(base);
         pbfhogg_test_scratch::refused(
             DatasetLock::acquire(&plain, "h", &dir, "tiny", &[&dir.join("alias")]),
@@ -476,7 +495,7 @@ mod tests {
         let path = root.join("brokkr.toml");
         let text = "[h]\ndata = 'data'\n[h.datasets.tiny]\norigin = 'local'\n";
         std::fs::write(&path, text).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let input = root.join("output.osm.pbf");
         std::fs::write(&input, b"generated").unwrap();
         let mut req = Request {
@@ -504,6 +523,9 @@ mod tests {
         pbfhogg_test_scratch::refused(run(&req), "dataset 'missing' is not registered");
         req.dataset = "tiny";
         let dir = root.join("data");
+        // The refusals above came before the data directory was created.
+        assert!(!dir.exists());
+        std::fs::create_dir(&dir).unwrap();
         let lock = DatasetLock::acquire(&config, "h", &dir, "tiny", &[]).unwrap();
         assert!(run(&req).unwrap_err().contains("held"));
         drop(lock);
@@ -533,7 +555,7 @@ mod tests {
             "[h]\ndata = 'data'\n[h.datasets.tiny]\norigin = 'local'\n",
         )
         .unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let dir = root.join("data");
         std::fs::create_dir_all(&dir).unwrap();
         let input = root.join("output.osm.pbf");

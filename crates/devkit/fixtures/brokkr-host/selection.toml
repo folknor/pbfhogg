@@ -1,0 +1,113 @@
+[[case]]
+name = "reserved-section-without-hosts"
+hostname = "data"
+config = '''
+project = "pbfhogg"
+
+[data.sample]
+file = "project-data.pbf"
+'''
+[case.expected]
+selection = "no_sections"
+
+[[case]]
+name = "legacy-full-hostname"
+hostname = "runner.example"
+config = '''
+project = "pbfhogg"
+
+[host.runner]
+data = "short-name-data"
+
+["runner.example"]
+data = "full-name-data"
+'''
+[case.expected]
+selection = "matched"
+section = ["runner.example"]
+data = "full-name-data"
+
+[[case]]
+name = "explicit-reserved-hostname"
+hostname = "data"
+config = '''
+project = "pbfhogg"
+
+[data.sample]
+file = "project-data.pbf"
+
+[host.data]
+data = "host-data"
+'''
+[case.expected]
+selection = "matched"
+section = ["host", "data"]
+data = "host-data"
+
+[[case]]
+name = "value-key-as-legacy-host"
+hostname = "strip_rustflags"
+config = '''
+project = "pbfhogg"
+
+[strip_rustflags]
+data = "host-data"
+'''
+[case.expected]
+selection = "matched"
+section = ["strip_rustflags"]
+data = "host-data"
+
+[[case]]
+name = "value-key-as-array"
+hostname = "strip_rustflags"
+config = '''
+project = "pbfhogg"
+strip_rustflags = []
+'''
+[case.expected]
+selection = "no_sections"
+
+[[case]]
+name = "unmatched-hostname-case"
+hostname = "Runner"
+config = '''
+project = "pbfhogg"
+
+[host.zulu]
+data = "zulu-data"
+
+[runner]
+data = "runner-data"
+'''
+[case.expected]
+selection = "unmatched"
+configured = ["runner", "zulu"]
+
+[[case]]
+name = "unmatched-full-hostname"
+hostname = "runner.example"
+config = '''
+project = "pbfhogg"
+
+[runner]
+data = "short-name-data"
+'''
+[case.expected]
+selection = "unmatched"
+configured = ["runner"]
+
+[[case]]
+name = "duplicate-host-spellings"
+hostname = "runner"
+config = '''
+project = "pbfhogg"
+
+[runner]
+data = "legacy-data"
+
+[host.runner]
+data = "explicit-data"
+'''
+[case.expected]
+selection = "duplicate"

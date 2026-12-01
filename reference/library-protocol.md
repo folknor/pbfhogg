@@ -209,11 +209,14 @@ Acquisition and registry writes are documented in [datasets](datasets.md);
 completed producer outputs use [snapshot promotion](dataset-promotion.md).
 
 `pbfhogg-devkit` composes recursive includes, the optional user-wide layer,
-`[host.H.datasets.D]` and legacy `[H.datasets.D]`. A host present in both
-namespaces is refused. Includes resolve relative to their canonical source
-file (a symlink target included); dataset paths resolve through host `data`
-(default `data`) relative to the root config's project directory. Scratch
-uses the same host namespace and relative-path rules. Named snapshots never
+`[host.H.datasets.D]` and legacy `[H.datasets.D]`, selecting the host by
+brokkr's rules ([host selection](datasets.md#host-selection)). A host
+present in both namespaces is refused. Includes resolve relative to their
+canonical source file (a symlink target included); dataset paths resolve
+through host `data` (default `data`) relative to the root config's project
+directory. Scratch uses the same host namespace and relative-path rules,
+with its own default `data/scratch`. A host without a table of its own has
+no datasets but gets both path defaults, as brokkr gives them. Named snapshots never
 fall back to primary PBF entries. The user layer permits only personal
 convention keys, never datasets; unrelated tool sections are merged without
 being validated or executed. OSC, PMTiles and polygon resolution are outside

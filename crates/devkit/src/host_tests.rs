@@ -1,0 +1,436 @@
+//! Host selection and the registry lock.
+//!
+//! The conformance tests run brokkr's own host-selection and data-path
+//! fixtures, vendored verbatim with their README under
+//! `crates/devkit/fixtures/brokkr-host/` from the host fixtures directory of
+//! brokkr's source tree; refresh the copy when brokkr changes them. Each case's `config` is written
+//! to a fresh project directory and its `hostname` handed to the resolver.
+//! This crate has no `output` path, so that column is not checked.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use std::path::{Path, PathBuf};
+
+use crate::{Config, FileEntry, HostSelection};
+
+fn project(text: &str) -> (pbfhogg_test_scratch::TestScratch, PathBuf) {
+    let scratch = pbfhogg_test_scratch::scratch();
+    let root = std::fs::canonicalize(scratch.path()).unwrap();
+    std::fs::write(root.join("brokkr.toml"), text).unwrap();
+    (scratch, root)
+}
+
+fn load(root: &Path) -> Config {
+    Config::load(&root.join("brokkr.toml"), None).unwrap()
+}
+
+fn cases(text: &str) -> Vec<toml::Table> {
+    let table: toml::Table = toml::from_str(text).unwrap();
+    table["case"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|case| case.as_table().unwrap().clone())
+        .collect()
+}
+
+fn string<'a>(table: &'a toml::Table, key: &str) -> &'a str {
+    table[key].as_str().unwrap()
+}
+
+fn strings(table: &toml::Table, key: &str) -> Vec<String> {
+    table[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn brokkr_host_selection_conformance() {
+    for case in cases(include_str!("../fixtures/brokkr-host/selection.toml")) {
+        let name = string(&case, "name");
+        let hostname = string(&case, "hostname");
+        let (_s, root) = project(string(&case, "config"));
+        let config = load(&root);
+        let expected = case["expected"].as_table().unwrap();
+        let selection = config.host_selection(hostname);
+        match string(expected, "selection") {
+            "duplicate" => {
+                let err = selection.unwrap_err().to_string();
+                assert!(err.contains("keep one spelling"), "{name}: {err}");
+                continue;
+            }
+            "matched" => {
+                let HostSelection::Matched { segments, table } = selection.unwrap() else {
+                    panic!("{name}: not matched");
+                };
+                assert_eq!(segments, strings(expected, "section"), "{name}");
+                assert_eq!(
+                    table["data"].as_str(),
+                    Some(string(expected, "data")),
+                    "{name}"
+                );
+                assert_eq!(
+                    config.data_dir(hostname).unwrap().as_os_str(),
+                    root.join(string(expected, "data")).as_os_str(),
+                    "{name}"
+                );
+                continue;
+            }
+            "no_sections" => {
+                assert_eq!(selection.unwrap(), HostSelection::NoSections, "{name}");
+            }
+            "unmatched" => {
+                assert_eq!(
+                    selection.unwrap(),
+                    HostSelection::Unmatched {
+                        configured: strings(expected, "configured")
+                    },
+                    "{name}"
+                );
+            }
+            other => panic!("{name}: unknown selection {other}"),
+        }
+        // Both outcomes without a table take the path defaults.
+        assert_eq!(
+            config.data_dir(hostname).unwrap(),
+            root.join("data"),
+            "{name}"
+        );
+        assert_eq!(
+            config.scratch_root(hostname).unwrap(),
+            root.join("data/scratch"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn brokkr_data_paths_conformance() {
+    for case in cases(include_str!("../fixtures/brokkr-host/data-paths.toml")) {
+        let name = string(&case, "name");
+        let hostname = string(&case, "hostname");
+        let (_s, root) = project(string(&case, "config"));
+        let filesystem = case.get("filesystem").and_then(toml::Value::as_table);
+        if let Some(fs) = filesystem {
+            for dir in strings(fs, "directories") {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            std::os::unix::fs::symlink(string(fs, "target"), root.join(string(fs, "link")))
+                .unwrap();
+        }
+        let config = load(&root);
+        let paths = case["paths"].as_table().unwrap();
+        let got = [
+            ("data", config.data_dir(hostname).unwrap()),
+            ("scratch", config.scratch_root(hostname).unwrap()),
+        ];
+        for (key, path) in &got {
+            // Full spelling: `..` is not folded and nothing is canonicalized.
+            assert_eq!(
+                path.as_os_str(),
+                root.join(string(paths, key)).as_os_str(),
+                "{name}: {key}"
+            );
+        }
+        if let Some(fs) = filesystem {
+            let physical = fs["physical"].as_table().unwrap();
+            for (key, path) in &got {
+                assert_eq!(
+                    std::fs::canonicalize(path).unwrap(),
+                    root.join(string(physical, key)),
+                    "{name}: physical {key}"
+                );
+            }
+        }
+    }
+}
+
+/// `program` is reserved here (brokkr decides it by deserializing a host
+/// config, which this crate does not port): a host of that name is spelled
+/// `[host.program]`, and asking for it beside a top-level `program` table
+/// refuses rather than defaulting.
+#[test]
+fn program_is_reserved_and_never_silently_defaulted() {
+    let (_s, root) = project("[program.worker]\nbin = 'worker'\n");
+    let config = load(&root);
+    assert_eq!(
+        config.host_selection("other").unwrap(),
+        HostSelection::NoSections
+    );
+    pbfhogg_test_scratch::refused(
+        config.scratch_root("program"),
+        "select a host named 'program' as [host.program]",
+    );
+
+    let (_s, root) = project("[program.worker]\nbin = 'worker'\n[host.program]\ndata = 'p'\n");
+    let config = load(&root);
+    assert_eq!(config.data_dir("program").unwrap(), root.join("p"));
+
+    // A brokkr legacy host spelled [program] is not read as one here.
+    let (_s, root) = project("[program]\ndata = 'p'\n");
+    let config = load(&root);
+    assert_eq!(
+        config.host_selection("other").unwrap(),
+        HostSelection::NoSections
+    );
+    pbfhogg_test_scratch::refused(config.dataset("program", "d"), "[host.program]");
+}
+
+#[test]
+fn the_inventory_is_checked_whole() {
+    for (text, needle) in [
+        (
+            "[a]\ndata = 'x'\n[host.a]\ndata = 'y'\n[b]\ndata = 'z'\n",
+            "host 'a' is configured both",
+        ),
+        ("[host]\n", "[host] is empty"),
+        ("host = 1\n", "[host] must be a table"),
+        ("[host]\nb = 1\n", "[host.b] must be a host table"),
+        ("stray = 1\n", "unknown top-level key 'stray'"),
+        ("[b]\n", "[b] is an empty host section"),
+    ] {
+        let (_s, root) = project(text);
+        // The requested host is a different one: the whole inventory counts.
+        pbfhogg_test_scratch::refused(load(&root).data_dir("b"), needle);
+    }
+}
+
+const ENTRY: &str = "denmark-20260411.osm.pbf";
+
+fn entry() -> FileEntry {
+    FileEntry {
+        file: ENTRY.into(),
+        xxhash: None,
+        seq: None,
+    }
+}
+
+#[test]
+fn a_held_lock_refuses_a_sibling_and_a_stale_view_refuses_to_lock() {
+    let (_s, root) = project("[h]\ndata = 'data'\n[h.datasets.d]\norigin = 'x'\n");
+    // Two invocations load the same config before either locks.
+    let first = load(&root);
+    let second = load(&root);
+    let registry = first.lock_registry().unwrap();
+    pbfhogg_test_scratch::refused(
+        load(&root).lock_registry(),
+        "another dataset tool is editing this config's registry",
+    );
+    let mut edit = registry.edit_dataset("h", "d").unwrap();
+    edit.set_snapshot_header("s", "2026-04-11").unwrap();
+    edit.set_snapshot_pbf("s", "raw", &entry()).unwrap();
+    let committed = edit.commit().unwrap();
+    assert_ne!(committed.outcome, crate::Publication::Unchanged);
+    // The registry commits once.
+    pbfhogg_test_scratch::refused(registry.edit_dataset("h", "d"), "already committed");
+    drop(registry);
+    // The second invocation decided nothing yet, but its view predates the
+    // first one's publication: it refuses to lock rather than act on it.
+    pbfhogg_test_scratch::refused(
+        second.lock_registry(),
+        "the config changed since it was loaded",
+    );
+    // A fresh load sees the snapshot.
+    assert!(
+        load(&root)
+            .dataset("h", "d")
+            .unwrap()
+            .unwrap()
+            .snapshots
+            .contains_key("s")
+    );
+}
+
+#[test]
+fn a_hand_edit_or_a_retargeted_include_refuses_the_commit() {
+    let (_s, root) = project("include = ['site.toml']\n[h]\ndata = 'data'\n");
+    std::fs::write(root.join("a.toml"), "[h.datasets.d]\norigin = 'x'\n").unwrap();
+    std::fs::write(root.join("b.toml"), "[h.datasets.d]\norigin = 'x'\n").unwrap();
+    std::os::unix::fs::symlink("a.toml", root.join("site.toml")).unwrap();
+
+    let registry = load(&root).lock_registry().unwrap();
+    let mut edit = registry.edit_dataset("h", "d").unwrap();
+    edit.set_pbf("raw", &entry()).unwrap();
+    // The include now names another file with identical bytes.
+    std::fs::remove_file(root.join("site.toml")).unwrap();
+    std::os::unix::fs::symlink("b.toml", root.join("site.toml")).unwrap();
+    pbfhogg_test_scratch::refused(edit.commit(), "the config changed since it was loaded");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.toml")).unwrap(),
+        "[h.datasets.d]\norigin = 'x'\n"
+    );
+    drop(registry);
+
+    let registry = load(&root).lock_registry().unwrap();
+    let mut edit = registry.edit_dataset("h", "d").unwrap();
+    edit.set_pbf("raw", &entry()).unwrap();
+    std::fs::write(root.join("b.toml"), "[h.datasets.d]\norigin = 'y'\n").unwrap();
+    pbfhogg_test_scratch::refused(edit.commit(), "the config changed since it was loaded");
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.toml")).unwrap(),
+        "[h.datasets.d]\norigin = 'y'\n"
+    );
+}
+
+#[test]
+fn an_edit_a_later_file_would_shadow_refuses_before_publication() {
+    // `a.toml` declares d, `b.toml` (merged after it) replaces the host's
+    // datasets with a scalar, and the root declares e: the composed
+    // registry has e only.
+    let (_s, root) = project("include = ['a.toml', 'b.toml']\n[h.datasets.e]\norigin = 'x'\n");
+    std::fs::write(
+        root.join("a.toml"),
+        "[h.datasets.d]\norigin = 'x'\n[h]\ndata = 'data'\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("b.toml"), "[h]\ndatasets = false\n").unwrap();
+    let registry = load(&root).lock_registry().unwrap();
+    pbfhogg_test_scratch::refused(registry.edit_dataset("h", "d"), "would not take effect");
+}
+
+#[test]
+fn a_registration_through_a_reserved_name_refuses() {
+    let (_s, root) = project("[h]\ndata = '.'\n[h.datasets.d]\norigin = 'x'\n");
+    let registry = load(&root).lock_registry().unwrap();
+    let mut edit = registry.edit_dataset("h", "d").unwrap();
+    edit.set_pbf(
+        "raw",
+        &FileEntry {
+            file: ".brokkr.toml.registry.lock".into(),
+            xxhash: None,
+            seq: None,
+        },
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(root.join("brokkr.toml")).unwrap();
+    pbfhogg_test_scratch::refused(edit.commit(), "which the dataset registry reserves");
+    assert_eq!(
+        std::fs::read_to_string(root.join("brokkr.toml")).unwrap(),
+        before
+    );
+    // The check reads the candidate, not the setter history.
+    let mut edit = registry.edit_dataset("h", "d").unwrap();
+    edit.set_pbf(
+        "raw",
+        &FileEntry {
+            file: ".brokkr.toml.registry.lock".into(),
+            xxhash: None,
+            seq: None,
+        },
+    )
+    .unwrap();
+    edit.set_pbf("raw", &entry()).unwrap();
+    edit.commit().unwrap();
+}
+
+#[test]
+fn the_lock_name_is_never_a_registered_file() {
+    let (_s, root) =
+        project("[h]\ndata = '.'\n[h.datasets.d.pbf.raw]\nfile = '.brokkr.toml.registry.lock'\n");
+    pbfhogg_test_scratch::refused(load(&root).lock_registry(), "registered by 'd' of host 'h'");
+    pbfhogg_test_scratch::refused(
+        root.join(".brokkr.toml.registry.lock").symlink_metadata(),
+        "No such file or directory",
+    );
+}
+
+#[test]
+fn a_registry_config_must_be_a_regular_file() {
+    let (_s, root) = project("include = ['fifo.toml']\n[h]\ndata = 'data'\n");
+    std::fs::write(root.join("fifo.toml"), "").unwrap();
+    let config = load(&root);
+    std::fs::remove_file(root.join("fifo.toml")).unwrap();
+    let c_path =
+        std::ffi::CString::new(root.join("fifo.toml").as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path and a scalar mode.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    pbfhogg_test_scratch::refused(config.lock_registry(), "must be a regular file");
+    // A FIFO there from the start refuses the registry load without waiting
+    // for a writer.
+    pbfhogg_test_scratch::refused(
+        Config::load_for_registry(&root.join("brokkr.toml"), None),
+        "must be a regular file",
+    );
+}
+
+#[test]
+fn preflight_refuses_what_the_commit_would_whatever_the_entries() {
+    // A registration at the absent registry staging name.
+    let (_s, root) =
+        project("[h]\ndata = '.'\n[h.datasets.d.pbf.raw]\nfile = '.brokkr.toml.tmp'\n");
+    let registry = load(&root).lock_registry().unwrap();
+    pbfhogg_test_scratch::refused(registry.preflight_edit("h", "d"), "registry staging name");
+
+    // Nothing to refuse: the preflight writes nothing.
+    let (_s, root) = project("[h]\ndata = 'data'\n[h.datasets.d]\norigin = 'x'\n");
+    let before = std::fs::read_to_string(root.join("brokkr.toml")).unwrap();
+    let registry = load(&root).lock_registry().unwrap();
+    registry.preflight_edit("h", "d").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("brokkr.toml")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn a_user_config_and_a_protected_input_are_reserved() {
+    let (_s, root) = project("[h]\ndata = 'data'\n");
+    std::fs::write(root.join("user.toml"), "").unwrap();
+    let registry = Config::load(&root.join("brokkr.toml"), Some(&root.join("user.toml")))
+        .unwrap()
+        .lock_registry()
+        .unwrap();
+    pbfhogg_test_scratch::refused(
+        registry.refuse_reserved(&root.join("user.toml"), "staging name"),
+        "which the dataset registry reserves",
+    );
+    drop(registry);
+    // A promotion input reached through the absent lock name: the lock is
+    // not created.
+    std::os::unix::fs::symlink(root.join(".brokkr.toml.registry.lock"), root.join("input"))
+        .unwrap();
+    let input = root.join("input");
+    pbfhogg_test_scratch::refused(
+        load(&root).lock_registry_protecting(&[&input]),
+        "registry lock name",
+    );
+}
+
+#[test]
+fn an_unchanged_config_holding_nan_revalidates() {
+    let (_s, root) =
+        project("[h]\ndata = 'data'\n[h.tilegen]\nthreshold = nan\n[h.datasets.d]\norigin = 'x'\n");
+    let registry = load(&root).lock_registry().unwrap();
+    let mut edit = registry.edit_dataset("h", "d").unwrap();
+    edit.set_pbf("raw", &entry()).unwrap();
+    edit.commit().unwrap();
+}
+
+#[test]
+fn an_include_reached_through_a_symlink_is_reserved_by_that_name_too() {
+    let (_s, root) = project("include = ['data/alias.toml']\n[h]\ndata = 'data'\n");
+    std::fs::write(root.join("site.toml"), "[h.datasets.d]\norigin = 'x'\n").unwrap();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::os::unix::fs::symlink(root.join("site.toml"), root.join("data/alias.toml")).unwrap();
+    let registry = load(&root).lock_registry().unwrap();
+    pbfhogg_test_scratch::refused(
+        registry.refuse_reserved(&root.join("data/alias.toml"), "staging name"),
+        "which the dataset registry reserves",
+    );
+    // A failed commit before the rename leaves the registry usable.
+    let mut edit = registry.edit_dataset("h", "d").unwrap();
+    edit.set_pbf(
+        "raw",
+        &FileEntry {
+            file: "alias.toml".into(),
+            xxhash: None,
+            seq: None,
+        },
+    )
+    .unwrap();
+    pbfhogg_test_scratch::refused(edit.commit(), "which the dataset registry reserves");
+    let mut edit = registry.edit_dataset("h", "d").unwrap();
+    edit.set_pbf("raw", &entry()).unwrap();
+    edit.commit().unwrap();
+}

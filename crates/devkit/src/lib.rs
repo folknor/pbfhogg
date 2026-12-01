@@ -4,13 +4,19 @@
 //! environment or discovers the host. Callers select the host and user config.
 mod compose;
 mod datasets;
+mod hosts;
+mod lock;
+mod paths;
 mod registry;
 mod selection;
 mod tunables;
 
 pub use compose::{Config, user_config_path};
 pub use datasets::{ResolvedInput, digest_open, file_digest, open_regular};
-pub use registry::{DatasetEdit, DatasetView, FileEntry, Generation, replace_file};
+pub use hosts::HostSelection;
+pub use lock::Registry;
+pub use paths::{DirEntry, resolves_through};
+pub use registry::{Committed, DatasetEdit, DatasetView, FileEntry, Generation, Publication};
 pub use selection::Bbox;
 
 /// A configuration, input selection or file verification failure.
@@ -36,3 +42,6 @@ mod tests;
 
 #[cfg(test)]
 mod registry_tests;
+
+#[cfg(test)]
+mod host_tests;

@@ -49,7 +49,10 @@ writes download's recovery journal. brokkr holds its machine lock around the who
 
 The copy is staged as a hidden sibling, checked against the input digest,
 fsynced, renamed, and followed by directory fsync. Only then does devkit's
-registry writer atomically replace the owning config file. The writer
+registry writer atomically replace the owning config file, under the
+registry lock the tool took when it loaded the config (see
+[datasets.md](datasets.md#locks-publication-and-registry-ownership)); the
+dataset must be registered before anything is created. The writer
 preserves the owning include and legacy or explicit host namespace; split
 ownership refuses. Existing final files are reused only when regular and
 byte-equal, and are fsynced with their directory before registration.

@@ -32,17 +32,46 @@ pub fn user_config_path(
 pub struct Config {
     pub(crate) root: PathBuf,
     pub(crate) table: toml::Table,
-    /// Every project file (the project's own first, then its includes in
-    /// visit order) with its own parsed contents, before composition. Only
-    /// the registry writer reads it, to pick the file that owns a table.
+    /// Every project file in merge order (post-order: each include before
+    /// the file including it, so the project's own file is last), with its
+    /// raw text and its own parsed contents, before composition. The
+    /// registry reads it to pick the file that owns a table, to lock the
+    /// config graph and to check an edit's effect.
     pub(crate) sources: Vec<Source>,
+    /// What the config was loaded from, so a registry lock can load it again
+    /// and prove nothing moved.
+    pub(crate) inputs: Inputs,
 }
 
-/// One project config file as written, for table provenance.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Inputs {
+    pub(crate) project_file: PathBuf,
+    pub(crate) user_file: Option<PathBuf>,
+}
+
+/// One project config file as written, for table provenance. Two loads of
+/// one file compare by `path` and `text` (`table` may hold a NaN float,
+/// which never equals itself).
+#[derive(Debug, Clone)]
 pub(crate) struct Source {
+    /// Canonical path.
     pub(crate) path: PathBuf,
+    /// The path the project file was given as, or its includer named it by
+    /// (relative to the includer's canonical directory): the lookup that
+    /// reaches `path`, possibly through symlinks.
+    pub(crate) reached: PathBuf,
+    pub(crate) text: String,
+    /// `text` parsed, with `include` removed.
     pub(crate) table: toml::Table,
+}
+
+/// How config files are opened. A registry transaction reads them again
+/// while it holds its locks, so it never waits on one: each is opened
+/// nonblocking and must be a regular file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opening {
+    Plain,
+    Regular,
 }
 
 impl Config {
@@ -50,6 +79,30 @@ impl Config {
     /// layer. A missing user file is normal; a missing project/include is not.
     /// The caller supplies the user path selected by [`user_config_path`].
     pub fn load(project_file: &Path, user_file: Option<&Path>) -> Result<Self, Error> {
+        Self::load_with(project_file, user_file, Opening::Plain)
+    }
+
+    /// Load as [`Config::load`] does, for a registry transaction: every file
+    /// is opened without waiting and must be a regular file, so a FIFO at a
+    /// config name refuses instead of blocking.
+    pub fn load_for_registry(project_file: &Path, user_file: Option<&Path>) -> Result<Self, Error> {
+        Self::load_with(project_file, user_file, Opening::Regular)
+    }
+
+    /// Load this config again from the inputs it was loaded from.
+    pub(crate) fn reload(&self, opening: Opening) -> Result<Self, Error> {
+        Self::load_with(
+            &self.inputs.project_file,
+            self.inputs.user_file.as_deref(),
+            opening,
+        )
+    }
+
+    pub(crate) fn load_with(
+        project_file: &Path,
+        user_file: Option<&Path>,
+        opening: Opening,
+    ) -> Result<Self, Error> {
         // A symlinked config takes includes from its target, but dataset
         // paths still belong to the project directory containing the link.
         let parent = project_file
@@ -59,9 +112,12 @@ impl Config {
         let root = std::fs::canonicalize(parent)
             .map_err(|e| Error::message(format!("{}: {e}", parent.display())))?;
         let mut table = toml::Table::new();
-        let mut walk = Walk::default();
+        let mut walk = Walk {
+            opening,
+            ..Walk::default()
+        };
         if let Some(path) = user_file {
-            match std::fs::read_to_string(path) {
+            match read(path, opening) {
                 Ok(text) => {
                     let mut user = parse(path, &text)?;
                     for key in user.keys() {
@@ -91,12 +147,14 @@ impl Config {
             }
         }
         walk.visit(project_file, false, &mut table)?;
-        // The project's own file is visited last (post-order); put it first.
-        walk.sources.rotate_right(1);
         Ok(Self {
             root,
             table,
             sources: walk.sources,
+            inputs: Inputs {
+                project_file: project_file.to_path_buf(),
+                user_file: user_file.map(Path::to_path_buf),
+            },
         })
     }
 
@@ -115,11 +173,61 @@ fn parse(path: &Path, text: &str) -> Result<toml::Table, Error> {
     toml::from_str(text).map_err(|e| Error::message(format!("{}: {e}", path.display())))
 }
 
-#[derive(Default)]
+fn read(path: &Path, opening: Opening) -> std::io::Result<String> {
+    match opening {
+        Opening::Plain => std::fs::read_to_string(path),
+        Opening::Regular => {
+            use std::io::Read as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other(
+                    "a config edited under the registry lock must be a regular file",
+                ));
+            }
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            Ok(text)
+        }
+    }
+}
+
+/// Compose project tables in merge order, by the same rules as `load`. The
+/// user layer is left out: it may hold no host or dataset key.
+pub(crate) fn compose(tables: impl IntoIterator<Item = toml::Table>) -> toml::Table {
+    let mut out = toml::Table::new();
+    for table in tables {
+        merge(&mut out, table, &mut Vec::new());
+    }
+    out
+}
+
+/// Parse a source's text the way `load` does: `include` removed.
+pub(crate) fn source_table(path: &Path, text: &str) -> Result<toml::Table, Error> {
+    let mut table = parse(path, text)?;
+    table.remove("include");
+    Ok(table)
+}
+
 struct Walk {
+    opening: Opening,
     stack: Vec<PathBuf>,
     seen: HashSet<PathBuf>,
     sources: Vec<Source>,
+}
+
+impl Default for Walk {
+    fn default() -> Self {
+        Self {
+            opening: Opening::Plain,
+            stack: Vec::new(),
+            seen: HashSet::new(),
+            sources: Vec::new(),
+        }
+    }
 }
 
 impl Walk {
@@ -137,7 +245,7 @@ impl Walk {
         if !self.seen.insert(canonical.clone()) {
             return Err(at("included more than once".into()));
         }
-        let text = std::fs::read_to_string(&canonical).map_err(|e| at(e.to_string()))?;
+        let text = read(&canonical, self.opening).map_err(|e| at(e.to_string()))?;
         let mut table = parse(path, &text)?;
         if included && table.contains_key("project") {
             return Err(at(
@@ -168,6 +276,8 @@ impl Walk {
         self.stack.pop();
         self.sources.push(Source {
             path: canonical.clone(),
+            reached: path.to_path_buf(),
+            text,
             table: table.clone(),
         });
         merge(merged, table, &mut Vec::new());

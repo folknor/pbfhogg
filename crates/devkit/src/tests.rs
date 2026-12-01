@@ -295,7 +295,11 @@ fn absolute_data_and_file_paths_and_symlinked_config() {
     let root = std::fs::canonicalize(scratch.path()).unwrap();
     write(&root, "shared/data/input", "contents");
     write(&root, "data/input", "project bytes");
-    write(&root, "shared/include.toml", "included = true");
+    write(
+        &root,
+        "shared/include.toml",
+        "[gremlins]\nincluded = true\n",
+    );
     write(
         &root,
         "shared/brokkr.toml",
@@ -304,7 +308,10 @@ fn absolute_data_and_file_paths_and_symlinked_config() {
     std::os::unix::fs::symlink(root.join("shared/brokkr.toml"), root.join("link.toml")).unwrap();
     let config = Config::load(&root.join("link.toml"), None).unwrap();
     assert_eq!(config.project_root(), root);
-    assert_eq!(config.composed()["included"].as_bool(), Some(true));
+    assert_eq!(
+        config.composed()["gremlins"]["included"].as_bool(),
+        Some(true)
+    );
     assert_eq!(
         config
             .resolve_input("check", "d", None, "r", "raw")
@@ -342,19 +349,38 @@ fn scratch_selection_shares_dataset_host_rules() {
     write(
         root,
         "brokkr.toml",
-        "[host.explicit]\nscratch = 'custom'\n[legacy]\n[bad]\nscratch = 42\n",
+        "[host.explicit]\nscratch = 'custom'\n[legacy]\ndata = 'elsewhere'\n[bad]\nscratch = 42\n",
     );
     let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
     assert_eq!(
         config.scratch_root("explicit").unwrap(),
         root.join("custom")
     );
+    // The scratch default is its own, not under a custom `data`.
     assert_eq!(
         config.scratch_root("legacy").unwrap(),
         root.join("data/scratch")
     );
     pbfhogg_test_scratch::refused(config.scratch_root("bad"), "'scratch' must be a string");
-    pbfhogg_test_scratch::refused(config.scratch_root("unknown"), "unknown host 'unknown'");
+    // A host without a table gets brokkr's path defaults; its datasets are
+    // still refused.
+    assert_eq!(
+        config.scratch_root("unknown").unwrap(),
+        root.join("data/scratch")
+    );
+    assert_eq!(config.data_dir("unknown").unwrap(), root.join("data"));
+    pbfhogg_test_scratch::refused(
+        config.dataset("unknown", "d"),
+        "unknown host 'unknown'; configured: bad, explicit, legacy",
+    );
+    // An empty host table is refused, as brokkr refuses it.
+    write(root, "brokkr.toml", "[legacy]\n");
+    pbfhogg_test_scratch::refused(
+        Config::load(&root.join("brokkr.toml"), None)
+            .unwrap()
+            .scratch_root("other"),
+        "[legacy] is an empty host section",
+    );
 }
 
 #[test]
@@ -378,9 +404,14 @@ fn pbfhogg_host_is_not_reserved_by_a_library_child() {
                 .resolve_input("pbfhogg", "d", None, "r", "raw")
                 .is_ok()
         );
-        config.edit_dataset("pbfhogg", "d").unwrap();
+        let registry = config.lock_registry().unwrap();
+        registry.edit_dataset("pbfhogg", "d").unwrap();
     }
-    write(&root, "brokkr.toml", "[pbfhogg.library]\n[host.pbfhogg]\n");
+    write(
+        &root,
+        "brokkr.toml",
+        "[pbfhogg.library]\n[host.pbfhogg]\ndata = 'data'\n",
+    );
     let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
     assert!(
         config
@@ -390,7 +421,7 @@ fn pbfhogg_host_is_not_reserved_by_a_library_child() {
             .contains("both")
     );
     pbfhogg_test_scratch::refused(
-        config.edit_dataset("pbfhogg", "d"),
+        config.lock_registry(),
         "host 'pbfhogg' is configured both as [pbfhogg] and [host.pbfhogg]",
     );
     write(
@@ -602,6 +633,8 @@ fn selection_primitives_validate_configured_entries() {
             ),
             ("file = 3", "'file' must be a string"),
             ("file = ''", "file entry requires a non-empty 'file'"),
+            // Names are literal, as brokkr reads them: spaces name a file.
+            ("file = ' '", "data/ : No such file or directory"),
             ("file = '.'", "data/.: expected a regular file"),
             (
                 "file = 'a.osc'\nsha256 = 'retired'",
@@ -628,6 +661,23 @@ fn selection_primitives_validate_configured_entries() {
         ("polygon = 3", "'polygon' must be a table"),
         ("bbox = 3", "'bbox' must be a string"),
         ("bbox = '1,2,NaN,4'", "bbox component 2 must be finite"),
+        // A configured box takes brokkr's domain at selection.
+        (
+            "bbox = '-181,0,1,1'",
+            "longitude coordinates must be between -180 and 180",
+        ),
+        (
+            "bbox = '0,0,1,90.5'",
+            "latitude coordinates must be between -90 and 90",
+        ),
+        (
+            "bbox = '2,0,1,1'",
+            "longitude minimum (2) must be <= maximum (1)",
+        ),
+        (
+            "bbox = '0,2,1,1'",
+            "latitude minimum (2) must be <= maximum (1)",
+        ),
     ] {
         write(root, "brokkr.toml", &format!("[m.datasets.d]\n{setting}\n"));
         let c = Config::load(&root.join("brokkr.toml"), None).unwrap();
@@ -639,4 +689,15 @@ fn selection_primitives_validate_configured_entries() {
         };
         pbfhogg_test_scratch::refused(refusal, needle);
     }
+    // Equal edges and the domain's own edges are a box.
+    write(
+        root,
+        "brokkr.toml",
+        "[m.datasets.d]\nbbox = '-180,-90,-180,90'\n",
+    );
+    let c = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    assert_eq!(
+        c.select_bbox("m", "d").unwrap().unwrap().coordinates(),
+        [-180.0, -90.0, -180.0, 90.0]
+    );
 }

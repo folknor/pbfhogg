@@ -123,8 +123,10 @@ impl Config {
         variant: &str,
         entry: &toml::Table,
     ) -> Result<ResolvedInput, Error> {
+        // File names are literal, as brokkr reads them: only the empty name,
+        // which would name the data directory itself, is refused.
         let file = optional_string(entry, "file")?
-            .filter(|file| !file.trim().is_empty())
+            .filter(|file| !file.is_empty())
             .ok_or_else(|| Error::message("file entry requires a non-empty 'file'"))?;
         refuse_retired_pin(entry)?;
         let expected_digest = optional_string(entry, "xxhash")?
@@ -149,43 +151,37 @@ impl Config {
         })
     }
 
-    /// Host scratch path, using the same host namespace rules as dataset resolution.
+    /// How `host` selects a host table of this config, by brokkr's rules.
+    pub fn host_selection(&self, host: &str) -> Result<crate::HostSelection<'_>, Error> {
+        crate::hosts::select(&self.table, host)
+    }
+
+    /// Host scratch path: `scratch` (default "data/scratch", independent of
+    /// `data`) under the project root, joined without folding `..`. A host
+    /// with no table of its own gets the default, as brokkr gives it.
     pub fn scratch_root(&self, host: &str) -> Result<PathBuf, Error> {
-        let selected = self.selected_host(host)?;
-        Ok(self
-            .root
-            .join(optional_string(selected, "scratch")?.unwrap_or("data/scratch")))
+        self.host_path(host, "scratch", "data/scratch")
     }
 
-    /// Host data directory: `data` (default "data") under the project root.
+    /// Host data directory: `data` (default "data") under the project root,
+    /// joined without folding `..`. A host with no table of its own gets the
+    /// default, as brokkr gives it; the dataset readers and the registry still
+    /// refuse such a host.
     pub fn data_dir(&self, host: &str) -> Result<PathBuf, Error> {
-        let selected = self.selected_host(host)?;
-        Ok(self
-            .root
-            .join(optional_string(selected, "data")?.unwrap_or("data")))
+        self.host_path(host, "data", "data")
     }
 
+    fn host_path(&self, host: &str, key: &str, default: &str) -> Result<PathBuf, Error> {
+        let value = match self.host_selection(host)? {
+            crate::HostSelection::Matched { table, .. } => optional_string(table, key)?,
+            crate::HostSelection::NoSections | crate::HostSelection::Unmatched { .. } => None,
+        };
+        Ok(self.root.join(value.unwrap_or(default)))
+    }
+
+    /// The host's own table; a host without one is refused.
     pub(crate) fn selected_host(&self, host: &str) -> Result<&toml::Table, Error> {
-        let explicit = match self.table.get("host") {
-            Some(value) => Some(
-                value
-                    .as_table()
-                    .ok_or_else(|| Error::message("'host' must be a table"))?,
-            ),
-            None => None,
-        }
-        .and_then(|hosts| hosts.get(host));
-        let legacy = self.table.get(host).filter(|_| !reserved_host(host));
-        if explicit.is_some() && legacy.is_some() {
-            return Err(Error::message(format!(
-                "host '{host}' is configured both as [{host}] and [host.{host}]; keep one spelling"
-            )));
-        }
-        explicit
-            .or(legacy)
-            .ok_or_else(|| Error::message(format!("unknown host '{host}'")))?
-            .as_table()
-            .ok_or_else(|| Error::message(format!("host '{host}' must be a table")))
+        crate::hosts::require(&self.table, host).map(|(_, table)| table)
     }
 }
 
@@ -229,45 +225,6 @@ pub(crate) fn normalize_digest(value: &str) -> Result<String, Error> {
         )));
     }
     Ok(value.to_ascii_lowercase())
-}
-
-// A reserved section can still be selected through [host.NAME].
-pub(crate) fn reserved_host(name: &str) -> bool {
-    matches!(
-        name,
-        "project"
-            | "include"
-            | "host"
-            | "litehtml"
-            | "sluggrs"
-            | "ratatoskr"
-            | "piners"
-            | "dellingr"
-            | "mogwai"
-            | "dependency_rule"
-            | "check"
-            | "test"
-            | "quarantine"
-            | "capture_env"
-            | "gremlins"
-            | "header"
-            | "textlint"
-            | "textlint_preset"
-            | "script_check"
-            | "manifest"
-            | "rustdoc"
-            | "deps"
-            | "clippy"
-            | "lints"
-            | "bin"
-            | "member_check"
-            | "fixture_lint"
-            | "disable_toolchain"
-            | "cargo_env"
-            | "bench"
-            | "bench_params"
-            | "data"
-    )
 }
 
 // Same stable-read check as brokkr's preflight digest path. This detects

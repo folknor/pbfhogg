@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pbfhogg_devkit::{Config, FileEntry, Generation, file_digest};
+use pbfhogg_devkit::{Committed, FileEntry, Generation, Registry, file_digest};
 
 use crate::date::CivilDate;
 use crate::journal::{Journal, Kind};
@@ -27,8 +27,12 @@ use crate::output::note;
 use crate::process::Programs;
 use crate::source::{Source, resolve};
 
+fn narrate(committed: &Committed) {
+    crate::output::committed(committed, "  ");
+}
+
 pub(crate) struct Request<'a> {
-    pub(crate) config: &'a Config,
+    pub(crate) config: &'a Registry,
     pub(crate) host: &'a str,
     pub(crate) region: &'a str,
     pub(crate) osc_seq: Option<u64>,
@@ -468,9 +472,7 @@ fn run_refresh(
         )
         .map_err(|e| e.to_string())?;
     }
-    for change in edit.commit().map_err(|e| e.to_string())? {
-        note(&format!("  {change}"));
-    }
+    narrate(&edit.commit().map_err(|e| e.to_string())?);
     Ok(())
 }
 
@@ -616,9 +618,7 @@ fn extend_snapshot(
         )
         .map_err(|e| e.to_string())?;
     }
-    for change in edit.commit().map_err(|e| e.to_string())? {
-        note(&format!("  {change}"));
-    }
+    narrate(&edit.commit().map_err(|e| e.to_string())?);
     Ok(())
 }
 
@@ -713,9 +713,7 @@ fn run_snapshot(
         edit.set_snapshot_osc(snap, seq, &entry)
             .map_err(|e| e.to_string())?;
     }
-    for change in edit.commit().map_err(|e| e.to_string())? {
-        note(&format!("  {change}"));
-    }
+    narrate(&edit.commit().map_err(|e| e.to_string())?);
     Ok(())
 }
 
@@ -769,9 +767,7 @@ fn register(
         edit.set_download_date(&req.today.iso())
             .map_err(|e| e.to_string())?;
     }
-    for change in edit.commit().map_err(|e| e.to_string())? {
-        note(&format!("  {change}"));
-    }
+    narrate(&edit.commit().map_err(|e| e.to_string())?);
     if new_raw.is_some() && osc.learned.is_none() {
         let entries =
             if new_indexed.is_some() || primary.is_some_and(|g| g.pbf.contains_key("indexed")) {
@@ -791,6 +787,39 @@ fn register(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// The config at `path`, loaded and locked as the tool locks it. A
+    /// registry holds its locks until dropped, so a test that locks the
+    /// config again drops the earlier one first.
+    fn registry(path: &Path) -> Registry {
+        pbfhogg_devkit::Config::load(path, None)
+            .unwrap()
+            .lock_registry()
+            .unwrap()
+    }
+
+    /// The config at `path`, unlocked, for reading what a run registered.
+    fn reread(path: &Path) -> pbfhogg_devkit::Config {
+        pbfhogg_devkit::Config::load(path, None).unwrap()
+    }
+
+    /// A primary download of `denmark` on host `h`, today, with an indexed
+    /// variant; tests override the fields they exercise.
+    fn request<'a>(config: &'a Registry, tools: &'a dyn Programs) -> Request<'a> {
+        Request {
+            config,
+            host: "h",
+            region: "denmark",
+            osc_seq: None,
+            refresh: false,
+            force: false,
+            as_snapshot: None,
+            snapshot: None,
+            indexed: true,
+            tools,
+            today: CivilDate::today(),
+        }
+    }
 
     struct RefreshPrograms {
         upstream: Option<i64>,
@@ -823,7 +852,7 @@ mod tests {
         std::fs::write(&path, &before).unwrap();
         std::fs::write(dir.join("old.osm.pbf"), b"old raw").unwrap();
         std::fs::write(dir.join("old.osc.gz"), b"old diff").unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let mut tools = RefreshPrograms {
             upstream: None,
             inner: SnapshotPrograms {
@@ -868,7 +897,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         tools.inner.fail_cat.set(false);
         run(&req).unwrap();
-        let updated = Config::load(&path, None).unwrap();
+        drop(config);
+        let updated = registry(&path);
         let view = updated.dataset("h", "denmark").unwrap().unwrap();
         assert_eq!(view.snapshots["20200101"].pbf["raw"].seq, Some(9));
         assert!(view.snapshots["20200101"].osc.contains_key(&10));
@@ -881,8 +911,11 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("old.osm.pbf")).unwrap(), b"old raw");
         assert!(
             run(&Request {
-                config: &updated,
-                ..req
+                refresh: true,
+                force: true,
+                osc_seq: Some(13),
+                today,
+                ..request(&updated, &tools)
             })
             .unwrap_err()
             .contains("same-day")
@@ -925,7 +958,7 @@ mod tests {
             let before = format!("{head}{tail}");
             std::fs::write(&path, &before).unwrap();
             std::fs::write(dir.join("denmark-20260411.osm.pbf"), b"foreign").unwrap();
-            let config = Config::load(&path, None).unwrap();
+            let config = registry(&path);
             let req = Request {
                 config: &config,
                 host: "h",
@@ -986,7 +1019,7 @@ mod tests {
             dir.to_str().unwrap()
         );
         std::fs::write(&path, &before).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let tools = SnapshotPrograms {
             fail_cat: std::cell::Cell::new(false),
             fetches: std::cell::Cell::new(0),
@@ -1031,7 +1064,7 @@ mod tests {
             spelled.to_str().unwrap()
         );
         std::fs::write(&path, &before).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let tools = SnapshotPrograms {
             fail_cat: std::cell::Cell::new(false),
             fetches: std::cell::Cell::new(0),
@@ -1056,11 +1089,12 @@ mod tests {
         let before =
             format!("{before}[h.datasets.other.polygon.p]\nfile = \"denmark-s.osm.pbf\"\n");
         std::fs::write(&path, &before).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        drop(config);
+        let config = registry(&path);
         let err = run(&Request {
-            config: &config,
             as_snapshot: Some("s"),
-            ..req
+            today: CivilDate::parse_yyyymmdd("20260411").unwrap(),
+            ..request(&config, &tools)
         })
         .unwrap_err();
         assert!(err.contains("registered by 'other'"), "{err}");
@@ -1077,7 +1111,7 @@ mod tests {
         let path = dir.join("brokkr.toml");
         let head = format!("[h]\ndata = {:?}\n[h.datasets]\n", dir.to_str().unwrap());
         std::fs::write(&path, &head).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let tools = SnapshotPrograms {
             fail_cat: std::cell::Cell::new(true),
             fetches: std::cell::Cell::new(0),
@@ -1107,14 +1141,15 @@ mod tests {
             ..asia
         })
         .unwrap();
-        let config = Config::load(&path, None).unwrap();
+        drop(config);
+        let config = registry(&path);
         let registered = std::fs::read_to_string(&path).unwrap();
         // A US snapshot at the leftover's name refuses rather than adopt it.
         let err = run(&Request {
-            config: &config,
             region: "north-america/us/georgia",
             as_snapshot: Some("20260411"),
-            ..asia
+            today: CivilDate::parse_yyyymmdd("20260411").unwrap(),
+            ..request(&config, &tools)
         })
         .unwrap_err();
         assert!(err.contains("was not published"), "{err}");
@@ -1150,7 +1185,7 @@ mod tests {
             dir.to_str().unwrap()
         );
         std::fs::write(&path, &before).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let tools = RegenPrograms(std::cell::Cell::new(0));
         let req = Request {
             config: &config,
@@ -1206,7 +1241,7 @@ mod tests {
             }
             let before = format!("{head}[h.datasets.other.pbf.raw]\nfile = {file:?}\n");
             std::fs::write(&path, &before).unwrap();
-            let config = Config::load(&path, None).unwrap();
+            let config = registry(&path);
             let tools = SnapshotPrograms {
                 fail_cat: std::cell::Cell::new(false),
                 fetches: std::cell::Cell::new(0),
@@ -1346,7 +1381,7 @@ mod tests {
         let path = dir.join("brokkr.toml");
         let before = format!("[h]\ndata = {:?}\n[h.datasets]\n", dir.to_str().unwrap());
         std::fs::write(&path, &before).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let no_cli = RawOnlyPrograms {
             cli: false,
             fetches: std::cell::Cell::new(0),
@@ -1375,7 +1410,8 @@ mod tests {
         };
         run(&Request { tools: &cli, ..req }).unwrap();
         assert_eq!(cli.fetches.get(), 2);
-        let config = Config::load(&path, None).unwrap();
+        drop(config);
+        let config = registry(&path);
         let view = config.dataset("h", "denmark").unwrap().unwrap();
         assert_eq!(
             view.primary
@@ -1392,13 +1428,13 @@ mod tests {
 
         // Without a CLI and without --osc-seq, a raw-only snapshot registers.
         run(&Request {
-            config: &config,
-            osc_seq: None,
             as_snapshot: Some("20260101"),
-            ..req
+            indexed: false,
+            today: CivilDate::parse_yyyymmdd("20260411").unwrap(),
+            ..request(&config, &no_cli)
         })
         .unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = reread(&path);
         let view = config.dataset("h", "denmark").unwrap().unwrap();
         assert_eq!(
             view.snapshots["20260101"]
@@ -1421,7 +1457,7 @@ mod tests {
             dir.to_str().unwrap()
         );
         std::fs::write(&path, &before).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let tools = RawOnlyPrograms {
             cli: false,
             fetches: std::cell::Cell::new(0),
@@ -1470,7 +1506,7 @@ mod tests {
             .unwrap();
         };
         let tools = LocalPrograms;
-        let config = Config::load(&config_path, None).unwrap();
+        let config = registry(&config_path);
         let req = Request {
             refresh: false,
             force: false,
@@ -1508,29 +1544,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
         assert!(dir.join("denmark-seq13.osc.gz").is_file());
         run(&req).unwrap();
-        let config = Config::load(&config_path, None).unwrap();
+        drop(config);
+        let config = registry(&config_path);
         let g = config.dataset("h", "denmark").unwrap().unwrap().primary;
         assert_eq!(g.osc.keys().copied().collect::<Vec<_>>(), [11, 12, 13]);
         assert_eq!(g.pbf["raw"].seq, Some(10));
         assert_eq!(g.pbf["indexed"].seq, Some(10));
         assert!(g.osc[&11].xxhash.is_some());
-        run(&Request {
-            refresh: false,
-            force: false,
-            config: &config,
-            ..req
-        })
-        .unwrap();
+        let again = Request {
+            osc_seq: Some(13),
+            ..request(&config, &tools)
+        };
+        run(&again).unwrap();
         std::fs::write(dir.join("denmark-seq11.osc.gz"), b"changed").unwrap();
-        pbfhogg_test_scratch::refused(
-            run(&Request {
-                refresh: false,
-                force: false,
-                config: &config,
-                ..req
-            }),
-            "denmark-seq11.osc.gz: xxhash mismatch",
-        );
+        pbfhogg_test_scratch::refused(run(&again), "denmark-seq11.osc.gz: xxhash mismatch");
     }
 
     struct SnapshotPrograms {
@@ -1581,7 +1608,7 @@ mod tests {
             dir.to_str().unwrap()
         );
         std::fs::write(&path, &before).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let tools = SnapshotPrograms {
             fail_cat: std::cell::Cell::new(true),
             fetches: std::cell::Cell::new(0),
@@ -1630,7 +1657,14 @@ mod tests {
         std::fs::remove_file(&stale).unwrap();
         run(&req).unwrap();
         assert_eq!(tools.fetches.get(), 4);
-        let updated = Config::load(&path, None).unwrap();
+        drop(config);
+        let updated = registry(&path);
+        let req = Request {
+            osc_seq: Some(13),
+            as_snapshot: Some("20260411"),
+            today: CivilDate::from_unix_timestamp(0).unwrap(),
+            ..request(&updated, &tools)
+        };
         let view = updated.dataset("h", "denmark").unwrap().unwrap();
         assert_eq!(view.primary.pbf["raw"].seq, Some(999));
         assert_eq!(view.primary.download_date.as_deref(), Some("2020-01-01"));
@@ -1645,24 +1679,17 @@ mod tests {
             std::fs::read(dir.join(&snap.pbf["indexed"].file)).unwrap(),
             b"new indexed"
         );
-        pbfhogg_test_scratch::refused(
-            run(&Request {
-                config: &updated,
-                ..req
-            }),
-            "snapshot '20260411' is already registered",
-        );
+        pbfhogg_test_scratch::refused(run(&req), "snapshot '20260411' is already registered");
         assert_eq!(tools.fetches.get(), 4);
         // Non-date keys use today's date and need no header or OSC lookup.
         run(&Request {
-            config: &updated,
             snapshot: None,
             as_snapshot: Some("named-key"),
             osc_seq: None,
             ..req
         })
         .unwrap();
-        let updated = Config::load(&path, None).unwrap();
+        let updated = reread(&path);
         assert_eq!(
             updated.dataset("h", "denmark").unwrap().unwrap().snapshots["named-key"]
                 .download_date
@@ -1713,7 +1740,7 @@ mod tests {
             fail_cat: std::cell::Cell::new(true),
             fetches: std::cell::Cell::new(0),
         });
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let req = Request {
             config: &config,
             host: "h",
@@ -1745,7 +1772,14 @@ mod tests {
         assert!(dir.join("planet-seq13.osc.gz").is_file());
         run(&req).unwrap();
         assert_eq!(tools.0.fetches.get(), 1);
-        let updated = Config::load(&path, None).unwrap();
+        drop(config);
+        let updated = registry(&path);
+        let req = Request {
+            region: "planet",
+            osc_seq: Some(13),
+            snapshot: Some("s"),
+            ..request(&updated, &tools)
+        };
         let view = updated.dataset("h", "planet").unwrap().unwrap();
         assert_eq!(view.primary.pbf["raw"].seq, Some(999));
         assert_eq!(view.primary.osc.len(), 1);
@@ -1758,11 +1792,7 @@ mod tests {
             [11, 12, 13]
         );
         assert_eq!(view.snapshots["s"].osc[&11].file, "planet-seq11.osc.gz");
-        run(&Request {
-            config: &updated,
-            ..req
-        })
-        .unwrap();
+        run(&req).unwrap();
         assert_eq!(tools.0.fetches.get(), 1);
         assert!(
             run(&Request {
@@ -1774,11 +1804,14 @@ mod tests {
         );
         // Planet must not borrow the primary's day seq when its own is absent.
         std::fs::write(&path, before.replace("seq = 10\n", "")).unwrap();
-        let no_seq = Config::load(&path, None).unwrap();
+        drop(updated);
+        let no_seq = registry(&path);
         assert!(
             run(&Request {
-                config: &no_seq,
-                ..req
+                region: "planet",
+                osc_seq: Some(13),
+                snapshot: Some("s"),
+                ..request(&no_seq, &tools)
             })
             .unwrap_err()
             .contains("needs seq")
@@ -1799,7 +1832,7 @@ mod tests {
             fail_cat: std::cell::Cell::new(true),
             fetches: std::cell::Cell::new(0),
         });
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         run(&Request {
             config: &config,
             host: "h",
@@ -1814,7 +1847,7 @@ mod tests {
             today: CivilDate::today(),
         })
         .unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = reread(&path);
         let view = config.dataset("h", "denmark").unwrap().unwrap();
         for variant in ["raw", "indexed"] {
             assert_eq!(view.snapshots["s"].pbf[variant].seq, Some(10));
@@ -1844,7 +1877,7 @@ mod tests {
         // Primary indexed generation is intentionally already registered.
         let before = before.replace("[h.datasets.planet.snapshot.a.osc.11]", "[h.datasets.planet.pbf.indexed]\nfile = \"raw\"\n[h.datasets.planet.snapshot.a.osc.11]");
         std::fs::write(&path, &before).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = registry(&path);
         let req = Request {
             config: &config,
             host: "h",
@@ -1869,11 +1902,13 @@ mod tests {
             "file = \"b\"\nxxhash = \"00000000000000000000000000000000\"",
         );
         std::fs::write(&path, bad_pin).unwrap();
-        let config = Config::load(&path, None).unwrap();
+        drop(config);
+        let config = registry(&path);
         assert!(
             run(&Request {
-                config: &config,
-                ..req
+                region: "planet",
+                osc_seq: Some(11),
+                ..request(&config, &tools)
             })
             .unwrap_err()
             .contains("xxhash mismatch")

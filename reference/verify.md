@@ -370,7 +370,7 @@ launch whose invocation shape writes run scratch gets a private `--tmp-dir`.
 ## Run directory
 
 `SCRATCH/tools/verify/RUNID/` (SCRATCH is the host's `scratch`, default
-`data/scratch`). RUNID is time, process ID and random bits, created
+`data/scratch`, also for a host without a table of its own). RUNID is time, process ID and random bits, created
 exclusively, never reused. Each check writes under `checks/NAME/`; each launch
 gets its own private directory there. A run in which every executed check passed is
 removed unless `--keep`; any other run is kept and its path printed.
@@ -723,9 +723,11 @@ writes its own input as OPL in the run and converts it with real osmium and
 pbfhogg (check-ids' fixed fixtures; `geocode-seam`, which judges the
 antimeridian and latitudes past 85 degrees), and those runs prove it.
 
-`brokkr run pbfhogg-verify -- clean-references` removes completed entries and
+`brokkr run verify clean-references` removes completed entries and
 old staging/trash without needing a pbfhogg executable, dataset or reference
-tool. It uses the same config and scratch selection as verification.
+tool. It uses the same config and scratch selection as verification; a host
+without a table of its own gets the default scratch, as brokkr resolves it,
+and the run names the scratch it prunes.
 
 ## Results
 

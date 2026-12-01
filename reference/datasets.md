@@ -127,6 +127,36 @@ archived sequence. Old seq values and OSCs archive together.
 
 ## Locks, publication and registry ownership
 
+The tool locks the registry as soon as it has loaded the config, before
+it decides anything, and holds that lock until it exits: devkit's
+`Registry` takes a nonblocking exclusive flock on a sibling
+`.NAME.registry.lock` beside every file of the composed config (the
+project's own file and each include, so projects sharing an include
+contend on it), then loads the config again and refuses unless the
+project root and every file's canonical path and bytes are what it
+decided from. A second invocation on the same config therefore refuses
+at once, and one whose loaded view another run's publication made stale
+refuses to lock rather than act on it. Every config file is opened without
+waiting and must be a regular file. Each directory holding a config file
+must be writable for its lock. Registry lock files are never renamed,
+unlinked or written; each is opened without following a symlink and
+without waiting, must be a regular file with one link, and is refused when
+creating it would fill or break a registered file of any host of the
+config, a config file (by its canonical path or the path it was reached
+by), or the input being promoted. The registry write's own staging name
+takes the same check. A hand edit takes no lock; it is caught by the same
+revalidation, repeated when a registry transaction opens and again after
+the edited file is staged and synced, just before its rename, so only an
+edit landing between that last check and the rename can be lost. A
+registry lock commits one edit; a commit refused before its rename leaves
+it able to try again. Before any new file is staged, the tool checks
+everything the final registry edit would refuse whatever its entries:
+ownership, visibility, and a registry staging name whose creation would
+fill a protected path. A table on the edited path that the writer cannot
+edit in place (an inline table or dotted key) still refuses only at the
+edit, leaving the published file unregistered and recoverable. The user
+config's path is reserved too, though it is never locked or written.
+
 The permanent `DATA/.KEY.download.lock` uses a nonblocking exclusive flock
 held through registry commit. It is never unlinked, renamed or explicitly
 unlocked. Each acquisition child inherits the lock as stdin, so an orphaned
@@ -163,7 +193,9 @@ contain `.`, so two datasets, which hold different locks, never share a
 staging name. One rule protects every directory entry the tool changes -
 staging names, final publication names, the journal and its staging
 name, and the lock name, which creating the lock would fill: the change refuses when resolving any file registered on the
-selected host (or the input being promoted) would look up that entry,
+selected host, any name the registry reserves (the config files, their
+registry locks and their staging names), or the input being promoted
+would look up that entry,
 whether the registration names it directly, traverses it as a symlinked
 directory, or reaches it through a symlink, dangling or not. Directories
 compare by device and inode, so a bind-mounted alias is seen through; names
@@ -186,11 +218,21 @@ run that published it may have died before its directory fsync. One atomic
 registry write follows, using its own staged write, fsync, rename and
 directory fsync. A final acquisition filename therefore denotes complete
 bytes; failure before registration can leave recoverable unregistered
-files.
+files. A registry write that fails before its rename leaves the config
+file byte-identical. Once the rename lands the edit is in effect, so a
+failed directory fsync after it is narrated as a warning that the edit's
+durability is unconfirmed, not reported as a failure.
 
-Devkit edits the one project/include file owning the dataset table.
-Dataset ownership split across files refuses. A new dataset goes into the
-one file holding that host's datasets, otherwise the project config.
+Devkit edits the one project/include file owning the dataset table, under
+the host's spelling as the composed config selects it. A dataset declared
+in more than one file refuses, even where a later file shadows an earlier
+declaration (the rule is about declarations, since a rotation moves whole
+`pbf`/`osc` trees). A new dataset goes into the one file declaring that
+host's datasets, otherwise the project config. Before anything is
+published the tool refuses when a later file would shadow the edit, and
+the commit refuses unless the staged file, composed with the others,
+carries exactly the edited dataset table; it also refuses a registered
+`file` that resolves through a name the registry reserves.
 The writer preserves legacy `[HOST]` or explicit `[host.HOST]` spelling;
 both spellings together refuse. It writes brokkr host-schema keys only.
 Paths resolve through host `data` relative to the root project directory,
@@ -221,6 +263,10 @@ The tool promises this behaviour for such a config:
   composed config as `[HOST]` or `[host.HOST]` (reserved section names only
   as `[host.HOST]`); there is no default-host fallback, so a host that
   stores no datasets still needs its table. Both spellings together refuse.
+  This is stricter than brokkr, which gives a host without a table its
+  path defaults: a mistyped `--host` must never create a host table.
+  Which top-level tables are hosts follows brokkr (see
+  [host selection](#host-selection)).
 - The host's `data` resolves against that project's root (an absolute
   `data` stays absolute). The dataset lock, staged files and new
   publications live in that directory; registered entries keep whatever
@@ -236,3 +282,43 @@ The tool promises this behaviour for such a config:
 OSC names follow this tool's layout (`KEY-seqN.osc.gz`), recorded in the
 registry; a project whose own loader expects another layout, as nidhogg's
 does, acquires its diffs itself.
+
+## Host selection
+
+Devkit selects a host by brokkr's rules, held to them by brokkr's own
+host-selection and data-path conformance fixtures, vendored under
+`crates/devkit/fixtures/brokkr-host/` and run by devkit's unit tests. A
+host is an explicit `[host.NAME]` table or a top-level table that is not a
+section brokkr reserves; a top-level key brokkr claims only as a value
+(`strip_rustflags` and its kin) is a host when it holds a table. The
+inventory is checked whole, as brokkr checks it: a host spelled both ways,
+an empty host table, an empty or malformed `[host]` and an unclaimed
+top-level scalar refuse, whichever host was asked for. Host field types are
+not checked beyond the fields devkit reads; `brokkr run` has already loaded
+pbfhogg's own config, but a `--config` target gets only this check.
+
+A host without a table of its own (none declared, or none of that name)
+gets brokkr's path defaults: `data` is `data` and `scratch` is
+`data/scratch`, each under the project root, independent of each other and
+joined without folding `..`. The dataset readers and the registry writer
+still refuse such a host, as above.
+
+Deliberate divergences from brokkr, each refusing rather than reading
+ambiguously:
+
+- `program` is always reserved. brokkr reads a top-level `program` table
+  as a legacy host when it deserializes as a host config, otherwise as its
+  named-program registry; deciding that needs brokkr's whole typed host
+  schema. A host named `program` is selected as `[host.program]`, and
+  asking for host `program` beside a top-level `program` table refuses
+  instead of defaulting.
+- An `osc` key must be a canonical decimal sequence (above). brokkr accepts
+  any key; devkit identifies a diff by its number, so `011` beside `11`
+  would name one sequence twice.
+- A configured dataset `bbox` takes brokkr's bounds and ordering (longitudes
+  within -180 to 180, latitudes within -90 to 90, minimum at most maximum,
+  equal edges allowed) when it is selected; brokkr checks every dataset's
+  box at load.
+
+A registered `file` name is literal, as brokkr reads it: only the empty
+name is refused, by readers and the writer alike.

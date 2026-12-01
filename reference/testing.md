@@ -276,8 +276,11 @@ NAME` list each harness in turn to find one test.
   process because the verifier enables child-subreaper state. Their Rust
   fixtures exercise process cleanup and protocol judgment independently of
   pbfhogg types. Driver unit tests cover strict documents, publications,
-  identity and certification; devkit unit tests cover composition and pinned
-  dataset resolution. The all/musl sweeps cover these feature-independent
+  identity and certification; devkit unit tests cover composition, pinned
+  dataset resolution, the registry lock and host selection, the last held
+  to brokkr by brokkr's conformance fixtures, checked in verbatim under
+  `crates/devkit/fixtures/brokkr-host/` (TOML case tables, not data inputs).
+  The all/musl sweeps cover these feature-independent
   packages. See [the protocol](library-protocol.md).
 - **`crates/lib/tests/fifo_cleanup.rs`** owns its process for the immediate
   BrokenPipe assertion after unwind cleanup. A sibling test's fork can

@@ -396,11 +396,19 @@ fn execute(args: &Args, mut life: process::Lifecycle) -> Result<ExitCode, Error>
     if matches!(args.check, Check::CleanReferences) {
         let config = load_config(args)?;
         let host = args.host.clone().map(Ok).unwrap_or_else(hostname)?;
-        let cache = reference_cache::ReferenceCache::new(
-            &config.scratch_root(&host)?,
-            String::new(),
-            false,
-        )?;
+        let scratch = config.scratch_root(&host)?;
+        // A host without its own table prunes the default scratch, as brokkr
+        // resolves it; say which, so a mistyped --host is visible.
+        if !matches!(
+            config.host_selection(&host)?,
+            pbfhogg_devkit::HostSelection::Matched { .. }
+        ) {
+            output::note(&format!(
+                "host '{host}' has no table in the config; pruning the default scratch {}",
+                scratch.display()
+            ));
+        }
+        let cache = reference_cache::ReferenceCache::new(&scratch, String::new(), false)?;
         life.checkpoint()?;
         cache.retain(Some(0));
         return Ok(ExitCode::SUCCESS);

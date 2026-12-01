@@ -6,9 +6,10 @@ use crate::registry::osc_entries;
 use crate::{Config, Error, ResolvedInput};
 
 /// Four finite coordinates, preserving the spelling used on command lines.
-/// Coordinate ranges and min/max ordering are not constrained here: brokkr
-/// range-checks a dataset bbox at config load and allows equal edges, and a
-/// consumer whose tools need a stricter domain refuses outside it itself.
+/// Coordinate ranges and min/max ordering are not constrained by `parse`: a
+/// configured dataset box gets brokkr's bounds from `Config::select_bbox`,
+/// and a consumer whose tools need a stricter domain refuses outside it
+/// itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bbox {
     coordinates: [f64; 4],
@@ -41,6 +42,34 @@ impl Bbox {
             coordinates,
             source: value.to_owned(),
         })
+    }
+
+    /// Apply brokkr's configured-bbox domain: each longitude within
+    /// -180..=180, each latitude within -90..=90, minimum at most maximum.
+    fn configured(self) -> Result<Self, Error> {
+        let [lon_min, lat_min, lon_max, lat_max] = self.coordinates;
+        let source = &self.source;
+        if !(-180.0..=180.0).contains(&lon_min) || !(-180.0..=180.0).contains(&lon_max) {
+            return Err(Error::message(format!(
+                "bbox longitude coordinates must be between -180 and 180: '{source}'"
+            )));
+        }
+        if !(-90.0..=90.0).contains(&lat_min) || !(-90.0..=90.0).contains(&lat_max) {
+            return Err(Error::message(format!(
+                "bbox latitude coordinates must be between -90 and 90: '{source}'"
+            )));
+        }
+        if lon_min > lon_max {
+            return Err(Error::message(format!(
+                "bbox longitude minimum ({lon_min}) must be <= maximum ({lon_max})"
+            )));
+        }
+        if lat_min > lat_max {
+            return Err(Error::message(format!(
+                "bbox latitude minimum ({lat_min}) must be <= maximum ({lat_max})"
+            )));
+        }
+        Ok(self)
     }
 
     /// Original spelling.
@@ -314,10 +343,14 @@ impl Config {
             .collect()
     }
 
-    /// Dataset bbox. Missing is optional; malformed is an error.
+    /// Dataset bbox. Missing is optional; malformed is an error. A configured
+    /// box takes brokkr's bounds and ordering here, at selection time
+    /// (longitudes within -180..=180, latitudes within -90..=90, minimum at
+    /// most maximum, equal edges allowed); brokkr checks every dataset's box
+    /// at config load, this checks only the one requested.
     pub fn select_bbox(&self, host: &str, dataset: &str) -> Result<Option<Bbox>, Error> {
         optional_string(self.dataset_table(host, dataset)?, "bbox")?
-            .map(Bbox::parse)
+            .map(|text| Bbox::parse(text)?.configured())
             .transpose()
     }
 

@@ -12,9 +12,13 @@
 //! orphan sharing the open file description too); it goes when the last
 //! holder exits.
 //!
+//! It is taken after the registry lock (devkit's `Registry`), which the
+//! tool holds from config load to exit.
+//!
 //! The lock name takes the same protection as every other entry the tool
-//! changes: it is refused when a registration (or the input being promoted)
-//! resolves through it, since creating it would fill that name. The open
+//! changes: it is refused when a registration, a name the registry reserves
+//! (or the input being promoted) resolves through it, since creating it
+//! would fill that name. The open
 //! never follows a symlink and never waits (a FIFO, or a lease held on the
 //! file, refuses), and only a regular file with a single link is a lock: a
 //! hard link would couple this key's exclusion to whatever file shares the
@@ -32,7 +36,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use pbfhogg_devkit::Config;
+use pbfhogg_devkit::Registry;
 
 use crate::layout;
 
@@ -46,7 +50,7 @@ impl DatasetLock {
     /// besides the host's registrations whose resolution must not pass
     /// through the lock name (promotion's input).
     pub(crate) fn acquire(
-        config: &Config,
+        config: &Registry,
         host: &str,
         data_dir: &Path,
         key: &str,

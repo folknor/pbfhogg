@@ -1,0 +1,85 @@
+[[case]]
+name = "no-host-defaults"
+hostname = "runner"
+config = '''
+project = "elivagar"
+'''
+[case.paths]
+data = "data"
+scratch = "data/scratch"
+output = "data/tilegen"
+
+[[case]]
+name = "unmatched-host-defaults"
+hostname = "runner"
+config = '''
+project = "elivagar"
+
+[host.other]
+data = "other-data"
+scratch = "other-scratch"
+output = "other-output"
+'''
+[case.paths]
+data = "data"
+scratch = "data/scratch"
+output = "data/tilegen"
+
+[[case]]
+name = "independent-defaults"
+hostname = "runner"
+config = '''
+project = "elivagar"
+
+[host.runner]
+data = "custom-data"
+'''
+[case.paths]
+data = "custom-data"
+scratch = "data/scratch"
+output = "data/tilegen"
+
+[[case]]
+name = "absolute-overrides"
+hostname = "runner"
+config = '''
+project = "elivagar"
+
+[runner]
+data = "/fixture-volume/data"
+scratch = "/fixture-volume/scratch"
+output = "/fixture-volume/output"
+'''
+[case.paths]
+data = "/fixture-volume/data"
+scratch = "/fixture-volume/scratch"
+output = "/fixture-volume/output"
+
+[[case]]
+name = "symlink-before-dotdot"
+hostname = "runner"
+config = '''
+project = "elivagar"
+
+[host.runner]
+data = "alias/../data"
+scratch = "alias/../scratch"
+output = "alias/../output"
+'''
+[case.paths]
+data = "alias/../data"
+scratch = "alias/../scratch"
+output = "alias/../output"
+
+[case.filesystem]
+directories = [
+    "data", "scratch", "output",
+    "volume/inside", "volume/data", "volume/scratch", "volume/output",
+]
+link = "alias"
+target = "volume/inside"
+
+[case.filesystem.physical]
+data = "volume/data"
+scratch = "volume/scratch"
+output = "volume/output"

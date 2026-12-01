@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pbfhogg_devkit::Config;
+use pbfhogg_devkit::Registry;
 
 use crate::layout;
 
@@ -58,7 +58,7 @@ struct Record {
 }
 
 pub(crate) struct Journal<'a> {
-    config: &'a Config,
+    config: &'a Registry,
     host: &'a str,
     dir: &'a Path,
     key: &'a str,
@@ -71,7 +71,7 @@ impl<'a> Journal<'a> {
     /// symlink or other non-regular file at the journal name refuses, so no
     /// other file can supply recovery evidence.
     pub(crate) fn load(
-        config: &'a Config,
+        config: &'a Registry,
         host: &'a str,
         dir: &'a Path,
         key: &'a str,
@@ -237,7 +237,10 @@ mod tests {
             format!("[h]\ndata = {:?}\n[h.datasets]\n", dir.to_str().unwrap()),
         )
         .unwrap();
-        let config = Config::load(&path, None).unwrap();
+        let config = pbfhogg_devkit::Config::load(&path, None)
+            .unwrap()
+            .lock_registry()
+            .unwrap();
         std::fs::write(dir.join("i.osm.pbf"), b"old").unwrap();
         let mut journal = Journal::load(&config, "h", &dir, "d").unwrap();
         journal

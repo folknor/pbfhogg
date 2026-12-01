@@ -2,13 +2,16 @@
 //! writer that edits it.
 //!
 //! The writer is a port of brokkr's `DatasetToml`. Every edit is one
-//! transaction: parse the file that owns the dataset's table into a
-//! `toml_edit` document, apply the whole batch in memory, and commit once
+//! transaction under a locked [`crate::Registry`] (see `lock.rs` for what
+//! the lock guarantees): parse the file that owns the dataset's table into
+//! a `toml_edit` document, apply the whole batch in memory, and commit once
 //! with an atomic replace (sibling temp file, fsync, rename, directory
-//! fsync). A failure anywhere before the commit leaves the file
-//! byte-identical; comments and formatting of everything the edit does not
-//! touch survive (`toml_edit` is lossless). Keys and values are written by
-//! `toml_edit`, so a quote, backslash or dot in a name stays one key.
+//! fsync). A failure before the rename leaves the file byte-identical; a
+//! failed directory fsync after it is reported as an unconfirmed
+//! publication, not a failure. Comments and formatting of everything the
+//! edit does not touch survive (`toml_edit` is lossless). Keys and values
+//! are written by `toml_edit`, so a quote, backslash or dot in a name stays
+//! one key.
 //!
 //! The writer only emits keys brokkr's host schema accepts (`origin`,
 //! `download_date`, `file`, `xxhash`, `seq`, `snapshot.KEY.*`), because brokkr
@@ -120,79 +123,109 @@ impl Config {
         }))
     }
 
-    /// The config file that owns `[HOST.datasets.KEY]` and whether the host
-    /// uses the explicit `[host.HOST]` namespace. A dataset defined in exactly
-    /// one file is edited there; one split across files is refused, because a
-    /// rotation moves whole `pbf`/`osc` trees. A dataset not yet registered
-    /// goes into the one file holding the host's datasets, else the project's
-    /// own file.
-    fn dataset_owner(&self, host: &str, key: &str) -> Result<(PathBuf, bool), Error> {
-        let explicit = self
-            .sources
-            .iter()
-            .any(|s| lookup(&s.table, &["host", host]).is_some());
-        let legacy = !crate::datasets::reserved_host(host)
-            && self.sources.iter().any(|s| s.table.contains_key(host));
-        if explicit && legacy {
-            return Err(Error::message(format!(
-                "host '{host}' is configured both as [{host}] and [host.{host}]; keep one spelling"
-            )));
-        }
-        let mut path: Vec<&str> = if explicit {
-            vec!["host", host, "datasets", key]
-        } else {
-            vec![host, "datasets", key]
+    /// The index in `sources` of the file that owns `HOST.datasets.KEY`, and
+    /// the dataset table's key path. The host is the composed selection (it
+    /// must have a table of its own), so its spelling and segments are the
+    /// ones brokkr selects. A dataset declared in exactly one file is edited
+    /// there; one declared in several is refused, because a rotation moves
+    /// whole `pbf`/`osc` trees. That is a rule about source declarations:
+    /// a declaration a later file shadowed still counts. A dataset not yet
+    /// declared goes into the one file declaring the host's datasets table,
+    /// else the project's own file. Whether the edit then takes effect in the
+    /// composed config is checked separately (`visible`).
+    fn dataset_owner(&self, host: &str, key: &str) -> Result<(usize, Vec<String>), Error> {
+        let (segments, _) = crate::hosts::require(&self.table, host)?;
+        let mut path: Vec<String> = segments;
+        path.push("datasets".to_owned());
+        path.push(key.to_owned());
+        let holders = |path: &[String]| -> Vec<usize> {
+            (0..self.sources.len())
+                .filter(|&i| lookup(&self.sources[i].table, path).is_some())
+                .collect()
         };
-        let holders: Vec<&Path> = self
-            .sources
-            .iter()
-            .filter(|s| lookup(&s.table, &path).is_some())
-            .map(|s| s.path.as_path())
-            .collect();
-        match holders.as_slice() {
-            [one] => return Ok(((*one).to_path_buf(), explicit)),
+        match holders(&path).as_slice() {
+            [one] => return Ok((*one, path)),
             [] => {}
             many => {
                 return Err(Error::message(format!(
                     "dataset '{key}' of host '{host}' is split across {}; keep it in one file",
                     many.iter()
-                        .map(|p| p.display().to_string())
+                        .map(|&i| self.sources[i].path.display().to_string())
                         .collect::<Vec<_>>()
                         .join(", ")
                 )));
             }
         }
-        path.pop();
-        let hosts: Vec<&Path> = self
-            .sources
-            .iter()
-            .filter(|s| lookup(&s.table, &path).is_some())
-            .map(|s| s.path.as_path())
-            .collect();
-        let owner = match hosts.as_slice() {
-            [one] => (*one).to_path_buf(),
+        let owner = match holders(&path[..path.len() - 1]).as_slice() {
+            [one] => *one,
             _ => self
                 .sources
-                .first()
-                .map(|s| s.path.clone())
+                .len()
+                .checked_sub(1)
                 .ok_or_else(|| Error::message("config has no project file"))?,
         };
-        Ok((owner, explicit))
+        Ok((owner, path))
     }
 
+    /// The composed config with source `index` replaced by `table`.
+    fn compose_with(&self, index: usize, table: toml::Table) -> toml::Table {
+        let mut replacement = Some(table);
+        crate::compose::compose(self.sources.iter().enumerate().map(|(i, s)| {
+            if i == index
+                && let Some(table) = replacement.take()
+            {
+                table
+            } else {
+                s.table.clone()
+            }
+        }))
+    }
+}
+
+/// A key that cannot clash with any registry key, for the visibility probe.
+const PROBE: &str = "\u{0}pbfhogg-devkit-visibility-probe";
+
+impl crate::Registry {
     /// Open one registry transaction on the file owning `HOST.datasets.KEY`.
-    pub fn edit_dataset(&self, host: &str, key: &str) -> Result<DatasetEdit, Error> {
-        let (path, explicit) = self.dataset_owner(host, key)?;
-        let at = |e: &dyn std::fmt::Display| Error::message(format!("{}: {e}", path.display()));
-        let text = std::fs::read_to_string(&path).map_err(|e| at(&e))?;
-        let doc: toml_edit::DocumentMut = text.parse().map_err(|e| at(&e))?;
-        let mut base = Vec::new();
-        if explicit {
-            base.push("host".to_owned());
+    /// The registry is revalidated against disk first, and the transaction
+    /// is refused, before anything is published, when a key written at the
+    /// dataset's path in the owning file would not be visible in the
+    /// composed config (a later file shadows it).
+    pub fn edit_dataset(&self, host: &str, key: &str) -> Result<DatasetEdit<'_>, Error> {
+        self.authorize()?;
+        let config: &Config = self;
+        let (owner, base) = config.dataset_owner(host, key)?;
+        let source = &config.sources[owner];
+        let mut probe = source.table.clone();
+        let mut table = &mut probe;
+        for segment in &base {
+            let entry = table
+                .entry(segment.clone())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            table = entry.as_table_mut().ok_or_else(|| {
+                Error::message(format!(
+                    "{}: [{}] is not a table",
+                    source.path.display(),
+                    base.join(".")
+                ))
+            })?;
         }
-        base.extend([host.to_owned(), "datasets".to_owned(), key.to_owned()]);
+        table.insert(PROBE.to_owned(), toml::Value::Boolean(true));
+        let composed = config.compose_with(owner, probe);
+        let mut probed = base.clone();
+        probed.push(PROBE.to_owned());
+        if lookup(&composed, &probed).is_none() {
+            return Err(shadowed(&source.path, &base));
+        }
+        let doc: toml_edit::DocumentMut = source
+            .text
+            .parse()
+            .map_err(|e| Error::message(format!("{}: {e}", source.path.display())))?;
         Ok(DatasetEdit {
-            path,
+            registry: self,
+            owner,
+            host: host.to_owned(),
+            path: source.path.clone(),
             doc,
             base,
             changes: Vec::new(),
@@ -200,11 +233,63 @@ impl Config {
     }
 }
 
-fn lookup<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Value> {
+impl crate::Registry {
+    /// Refuse now, before anything is published, what a registry edit of
+    /// `HOST.datasets.KEY` would refuse whatever its entries: what
+    /// [`crate::Registry::edit_dataset`] refuses (an unknown host, split
+    /// ownership, an edit a later file would shadow) and a registry staging
+    /// name whose creation would fill a protected path. The transaction
+    /// itself is opened later, when its entries are known; the commit checks
+    /// again. What depends on the entries (a table on the edited path the
+    /// writer cannot edit in place, being inline or a dotted key) still
+    /// refuses only at the edit, after publication, leaving the published
+    /// file unregistered and recoverable.
+    pub fn preflight_edit(&self, host: &str, key: &str) -> Result<(), Error> {
+        let edit = self.edit_dataset(host, key)?;
+        self.refuse_protected(&staging_path(&edit.path)?, "registry staging name")
+    }
+}
+
+/// Every string `file` under `value`, at any depth: the registrations of a
+/// dataset table, whatever their kind (see `Config::registered_files`).
+fn file_values(value: &toml::Value) -> Vec<String> {
+    fn walk(value: &toml::Value, out: &mut Vec<String>) {
+        match value {
+            toml::Value::Table(table) => {
+                if let Some(toml::Value::String(file)) = table.get("file") {
+                    out.push(file.clone());
+                }
+                for child in table.values() {
+                    walk(child, out);
+                }
+            }
+            toml::Value::Array(items) => {
+                for child in items {
+                    walk(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, &mut out);
+    out
+}
+
+fn shadowed(path: &Path, base: &[String]) -> Error {
+    Error::message(format!(
+        "{}: [{}] would not take effect: a file merged after it overrides it; \
+         edit the overriding file",
+        path.display(),
+        base.join(".")
+    ))
+}
+
+fn lookup<'a, S: AsRef<str>>(table: &'a toml::Table, path: &[S]) -> Option<&'a toml::Value> {
     let (first, rest) = path.split_first()?;
-    let mut value = table.get(*first)?;
+    let mut value = table.get(first.as_ref())?;
     for key in rest {
-        value = value.as_table()?.get(*key)?;
+        value = value.as_table()?.get(key.as_ref())?;
     }
     Some(value)
 }
@@ -290,8 +375,9 @@ fn file_entry(value: &toml::Value) -> Result<FileEntry, Error> {
 }
 
 fn file_entry_table(table: &toml::Table) -> Result<FileEntry, Error> {
+    // Literal, as brokkr reads it; only the empty name is refused.
     let file = string(table, "file")?
-        .filter(|f| !f.trim().is_empty())
+        .filter(|f| !f.is_empty())
         .ok_or_else(|| Error::message("a file entry requires a non-empty 'file'"))?;
     refuse_retired_pin(table)?;
     let xxhash = string(table, "xxhash")?
@@ -308,10 +394,15 @@ fn file_entry_table(table: &toml::Table) -> Result<FileEntry, Error> {
     Ok(FileEntry { file, xxhash, seq })
 }
 
-/// One read-modify-write transaction on the file owning a dataset table.
-/// Dropping it without [`DatasetEdit::commit`] writes nothing.
+/// One read-modify-write transaction on the file owning a dataset table,
+/// under a locked [`crate::Registry`]. Dropping it without
+/// [`DatasetEdit::commit`] writes nothing.
 #[derive(Debug)]
-pub struct DatasetEdit {
+pub struct DatasetEdit<'r> {
+    registry: &'r crate::Registry,
+    /// Index of the owning file in the registry's sources.
+    owner: usize,
+    host: String,
     path: PathBuf,
     doc: toml_edit::DocumentMut,
     /// `[host.]HOST.datasets.KEY` as table keys.
@@ -320,7 +411,27 @@ pub struct DatasetEdit {
     changes: Vec<String>,
 }
 
-impl DatasetEdit {
+/// What a commit did.
+#[derive(Debug)]
+pub struct Committed {
+    /// One line per change, for the caller to narrate; empty when unchanged.
+    pub changes: Vec<String>,
+    pub outcome: Publication,
+}
+
+/// Whether, and how surely, a registry edit was published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Publication {
+    /// Nothing was written: the transaction had no change.
+    Unchanged,
+    /// The edit replaced the file and the directory fsync confirmed it.
+    Durable,
+    /// The edit replaced the file, so it is in effect, but the directory
+    /// fsync failed: a power loss could still revert it. The text says why.
+    Unconfirmed(String),
+}
+
+impl DatasetEdit<'_> {
     /// The file this transaction edits.
     pub fn path(&self) -> &Path {
         &self.path
@@ -383,6 +494,11 @@ impl DatasetEdit {
         let mut full = rest.to_vec();
         full.push(key);
         let label = self.label(&full);
+        if entry.file.is_empty() {
+            return Err(Error::message(format!(
+                "{label}: a file entry requires a non-empty 'file'"
+            )));
+        }
         let parent = self.table_mut(rest)?;
         let mut table = toml_edit::Table::new();
         table.decor_mut().set_prefix("\n");
@@ -521,19 +637,66 @@ impl DatasetEdit {
         Ok(())
     }
 
-    /// Atomically replace the file with the edited document. Returns one
-    /// line per change, for the caller to narrate.
-    pub fn commit(self) -> Result<Vec<String>, Error> {
+    /// Atomically replace the owning file with the edited document.
+    ///
+    /// Before the replacement, under the registry's locks: every file this
+    /// edit registers must not resolve through a name the registry reserves
+    /// (a config file, a lock, a staging name); creating the staging name
+    /// must not fill a registered file or a config path; the staged bytes,
+    /// composed with the other sources, must carry exactly the edited
+    /// dataset table; and, with the staged file already written and synced,
+    /// the config graph on disk must still be the one the registry locked.
+    /// An error means nothing was replaced, and the registry may open
+    /// another transaction. Once the rename lands the edit is in effect
+    /// whatever follows, so a failed directory fsync is reported as
+    /// [`Publication::Unconfirmed`], not as an error, and the registry is
+    /// spent: it commits one edit.
+    pub fn commit(self) -> Result<Committed, Error> {
         if self.changes.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Committed {
+                changes: Vec::new(),
+                outcome: Publication::Unchanged,
+            });
         }
-        replace_file(&self.path, self.doc.to_string().as_bytes())?;
+        let registry = self.registry;
+        registry.authorize()?;
+        let config: &Config = registry;
+        let staged = self.doc.to_string();
+        let table = crate::compose::source_table(&self.path, &staged)?;
+        // Every registration the candidate adds to the dataset, whatever
+        // setter history produced it, must not resolve through a reserved
+        // name; registrations it already had are not new uses.
+        let data_dir = config.data_dir(&self.host)?;
+        let before = lookup(&config.table, &self.base)
+            .map(file_values)
+            .unwrap_or_default();
+        for file in lookup(&table, &self.base)
+            .map(file_values)
+            .unwrap_or_default()
+        {
+            if !before.contains(&file) {
+                registry.refuse_reserved(&data_dir.join(&file), "registered file")?;
+            }
+        }
+        registry.refuse_protected(&staging_path(&self.path)?, "registry staging name")?;
+        // Compared as rendered TOML: a NaN float never equals itself.
+        let render = |value: Option<&toml::Value>| value.map(toml::Value::to_string);
+        let intended = render(lookup(&table, &self.base));
+        let composed = config.compose_with(self.owner, table);
+        if render(lookup(&composed, &self.base)) != intended {
+            return Err(shadowed(&self.path, &self.base));
+        }
+        let outcome = replace_file(&self.path, staged.as_bytes(), || registry.revalidate())?;
+        registry.spend();
         let shown = self.path.display().to_string();
-        Ok(self
-            .changes
-            .into_iter()
-            .map(|c| format!("{c} in {shown}"))
-            .collect())
+        Ok(Committed {
+            changes: self
+                .changes
+                .into_iter()
+                .map(|c| format!("{c} in {shown}"))
+                .collect(),
+            outcome,
+        })
     }
 }
 
@@ -549,14 +712,8 @@ fn min_table_position(item: &toml_edit::Item) -> Option<isize> {
     }
 }
 
-/// Replace `path` with `bytes` durably: write a sibling temp file, fsync it,
-/// rename it over `path`, fsync the directory. A failure leaves `path` as it
-/// was. The temp is opened create-new, so an existing entry at the temp name
-/// (a registered data file that happens to carry it, a symlink, or a stale
-/// temp from a killed run) is refused and left untouched rather than
-/// truncated; a stale temp must be removed by hand.
-pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let at = |e: std::io::Error| Error::message(format!("{}: {e}", path.display()));
+/// The staging sibling `replace_file` writes before renaming over `path`.
+pub(crate) fn staging_path(path: &Path) -> Result<PathBuf, Error> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -567,7 +724,30 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
     tmp_name.push(".tmp");
-    let tmp = dir.join(tmp_name);
+    Ok(dir.join(tmp_name))
+}
+
+/// Replace `path` with `bytes`: write a sibling temp file, set its
+/// permissions, fsync it, run `before_rename`, rename it over `path`, fsync
+/// the directory. An error means `path` was not replaced (the temp is
+/// removed). After the rename the new bytes are in effect, so a failed
+/// directory fsync returns [`Publication::Unconfirmed`] and the staging name,
+/// which may already name something new, is not touched. The temp is opened
+/// create-new, so an existing entry at the temp name (a registered data file
+/// that happens to carry it, a symlink, or a stale temp from a killed run)
+/// is refused and left untouched rather than truncated; a stale temp must be
+/// removed by hand.
+pub(crate) fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    before_rename: impl FnOnce() -> Result<(), Error>,
+) -> Result<Publication, Error> {
+    let at = |e: std::io::Error| Error::message(format!("{}: {e}", path.display()));
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = staging_path(path)?;
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -584,18 +764,26 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         }
         Err(e) => return Err(at(e)),
     };
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
+    let staged = (|| {
+        file.write_all(bytes).map_err(at)?;
         if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
+            file.set_permissions(meta.permissions()).map_err(at)?;
         }
-        std::fs::rename(&tmp, path)?;
-        std::fs::File::open(dir)?.sync_all()
+        file.sync_all().map_err(at)?;
+        drop(file);
+        before_rename()?;
+        std::fs::rename(&tmp, path).map_err(at)
     })();
-    if result.is_err() {
+    if let Err(e) = staged {
         std::fs::remove_file(&tmp).ok();
+        return Err(e);
     }
-    result.map_err(at)
+    Ok(match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Ok(()) => Publication::Durable,
+        Err(e) => Publication::Unconfirmed(format!(
+            "{}: replaced, but syncing {} failed: {e}",
+            path.display(),
+            dir.display()
+        )),
+    })
 }

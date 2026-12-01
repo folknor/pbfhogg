@@ -39,8 +39,8 @@ impl RawSegments {
 /// `Raw` is the common case: one whole frame, either assembled by a framing
 /// job (a compressed `OSMData` blob, see `framing::frame_blob_into`) or
 /// pre-framed by the caller. `RawChunks` carries several pre-framed buffers
-/// (passthrough or rewrites). `CopyRange` asks the backend to splice bytes from another
-/// fd via `copy_file_range`.
+/// (passthrough or rewrites). `CopyRange` gives the backend an input file
+/// and byte range to copy.
 pub(crate) enum OutputChunk {
     /// One frame as an envelope and a body in separate owned buffers
     /// (cat's leased passthrough, uncompressed `OSMData` framing).
@@ -49,8 +49,8 @@ pub(crate) enum OutputChunk {
     Raw(Vec<u8>),
     /// Multiple framed blob chunks in output order, kept in their own buffers.
     RawChunks(Vec<Vec<u8>>),
-    /// Kernel-space copy from the input file (avoids a userspace copy for
-    /// passthrough).
+    /// Passthrough from an input range. Buffered and parallel sinks can use
+    /// `copy_file_range`. The io_uring sink reads into registered buffers.
     ///
     /// The input is carried as an `Arc<File>`, not a `RawFd`. A raw descriptor
     /// number queued into another thread's channel has no lifetime tie to the

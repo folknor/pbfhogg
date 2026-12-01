@@ -1178,15 +1178,15 @@ described in the CLI reference.
 filters (`research/osmium-tool/src/command_tags_count.cpp`): no expression and
 an expression without `=` count keys, an expression with `=` (`key=*`
 included) counts key=value pairs, and a tag both select counts in both rows.
-The rows differ from osmium's in three places:
+Counting and output differ from osmium in these cases:
 
 - **Quoting.** Osmium wraps the key and value in double quotes and doubles
   any quote inside, escaping nothing else, so a tab or newline in the text
   breaks its row framing. pbfhogg writes each as a JSON string literal
   (backslash escapes, the CLI reference has the rules), so a row always
-  splits on tabs into two or three fields. The counts and the row order are
-  osmium's; a byte comparison of the two outputs differs only on text holding
-  a quote, a backslash or a control character.
+  splits on tabs into two or three fields. With the same counts and row
+  order, a byte comparison differs on text holding a quote, a backslash
+  or a control character.
 - **`-e` with no positional expression.** Osmium decides "no expression" from
   the positional arguments alone, before it reads the `-e` file, so
   `osmium tags-count in.pbf -e file` counts every key and the file's
@@ -1200,6 +1200,10 @@ The rows differ from osmium's in three places:
   value, a key row first. The two orders agree for every key without a NUL
   byte (osmium cannot hold one, as its strings are NUL-terminated); with one,
   osmium's rows are ambiguous and pbfhogg's are not.
+- **Count width.** pbfhogg uses unsigned 64-bit row counts and accepts
+  unsigned 64-bit `--min-count` and `--max-count` values. Osmium uses
+  unsigned 32-bit counts and thresholds (`counter_type`), so its counts
+  wrap above 4,294,967,295 and its CLI rejects thresholds above that limit.
 
 **An empty key is an error, not an empty-string match.** `get_string_matcher`
 returns `equal{""}` for an empty key, so osmium accepts `=value` and matches

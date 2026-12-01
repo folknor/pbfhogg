@@ -743,8 +743,9 @@ host's choice, so it keeps the directory and the flag.
 `sort` and `cat --dedupe` can create scratch after planning a qualifying
 large overlap component. They put one temporary directory at a time
 beside the staging file, including under `--staging-dir` when supplied,
-and remove it after that component. See [sort](#sort) and [cat](#cat)
-for the spill budgets.
+and remove it after that component. If scratch fills, `sort` fails and
+`cat --dedupe` can fall back to its serial sweep. See [sort](#sort) for
+space requirements and [cat](#cat) for the dedupe spill budget.
 
 - `--tmp-dir <DIR>` chooses the directory the run directory is made in. It must exist and be
   writable, and it is checked before any input is opened, so a bad value fails at once. Without
@@ -1572,9 +1573,12 @@ elements each, the same for `sort` and `cat --dedupe`. In `sort`, a
 connected overlap component of at least one million records can use
 parallel key ranges. It spills a 16-byte index key per record, the
 encoded records and their string tables to scratch beside the staging
-file, then maps the spill for the range workers. One component's spill
-is live at a time and is removed after the range merge. Its size depends
-on the decoded records and can exceed the size of the compressed input.
+file, then maps the spill for the range workers. Allow free space for the
+largest qualifying component's full spill (16 bytes per record plus the
+encoded record bodies and per-frame string tables), alongside the staged
+output. This can exceed the size of the compressed input. The
+[measured Denmark wide-overlap fixture](https://github.com/folknor/pbfhogg/blob/main/reference/performance/sort.md)
+spilled 2,090,116,081 bytes (about 1.95 GiB). Sort fails if scratch fills.
 See [Scratch files](#scratch-files).
 
 Records gathered from several input blobs can make such a block too large

@@ -528,9 +528,8 @@ sorted**, so overlap count is ~zero and pass 2 is pure blob-level
 `copy_file_range` passthrough - the command runs as a verify-and-reframe
 step, not a sort. The genuinely-unsorted path (osmosis output, hand-edited
 fixtures) is the only scenario exercising the decode-merge path. Its
-benchmark inputs are Denmark snapshots (`unsorted`, `twin`, `chained`);
-reference/performance/sort.md, "Sort across the blob-merge engine move on
-unsorted Denmark", has what each one exercises.
+benchmark inputs and the overlap shapes they exercise are described with
+the individual measurements in this file.
 
 Optimization arc drafted 2026-04-23 in a sort plan note (retired 2026-07-13;
 this is its durable record). All measurements plantasjen, NVMe->NVMe on one

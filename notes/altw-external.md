@@ -184,23 +184,26 @@ Shape (post-A1 rankless join, `--inject-prepass` capable):
    no fixed cap; 22 on plantasjen, 30 on bygg). Per ref, emits one
    IdRecord `(local_node_id | CLOSURE_FLAG, blob_idx, blob_local_slot)`
    packed into one `u64` word by `IdCodec` (two words when the slot
-   escapes) into 256 id-bucket shards (per-worker files),
+   escapes) into producer-private request files with a directory of
+   extents for each of the 256 ID buckets,
    plus the blob-order refcount sidecars. Relation scan (sequential,
    pread-only over relation blobs) runs concurrently in the same scope.
-3. Stage 2: 6 workers claim id buckets, read the bucket's shards back,
+3. Stage 2: 6 workers claim ID buckets, read each bucket's request extents,
    sort by masked `local_node_id`, decode intersecting node blobs by
    indexdata range, merge-walk, emit 12-byte ResolvedEntry
    `(local_slot_pos u32, lat i32, lon i32)` into 256 shared slot buckets.
    Under `--inject-prepass`, shared-node pin decisions ride bit 0 of a
    doubled lat.
 4. Stage 3 + stage 4 streaming: stage 3 (4 workers) reads slot buckets,
-   scatters into dense per-bucket coord buffers, encodes per-way-blob
-   delta-varint coord payloads into worker tmp files, publishes via the
-   ConcurrentBlobLocationRouter; stage 4 (host parallelism minus 2 decode
-   threads, uncapped) preads input
-   + payloads, wire-reframes way blobs, decodes/rebuilds node blobs
-   (filtering untagged non-members), passthrough for relations, all
-   through the generic parallel PbfWriter at zlib:6.
+   scatters into dense per-bucket coord buffers and publishes via the
+   `ConcurrentBlobLocationRouter`. It hands off slots in memory for whole
+   way blobs in admitted buckets and writes delta-varint payloads for
+   other contained blobs to worker scratch. Straddling blobs join their
+   halves into an encoded payload in memory. Stage 4 preads input and scratch
+   payloads, wire-reframes ways, rebuilds node blobs while filtering
+   untagged non-members, and passes relations through. Stage 4 workers
+   compress and frame rewritten blobs. The ordered consumer writes the
+   framed bytes.
 
 Planet volumes (run `abe2ebf2`, commit `856efc3`, plantasjen): 12.435 B
 refs; 17,529 way blobs / 32,835 node blobs / 452 relation blobs; max node
@@ -393,15 +396,19 @@ vs trailing sidecar table. The `--inject-prepass` field-5/field-20 layer
 Scope: cat encoder + reader plumbing + ALTW consumption. Moderate.
 Payoff: enables N1(a); deletes sidecar round trip; -7 s meta scan.
 
-### N3. Delete the payload tmp round trip: bounded in-RAM handoff (PROMOTED 2026-07-14)
+### N3. Delete the payload tmp round trip: bounded in-RAM handoff (first slice shipped)
+
+`9550e5f1` added a 512 MiB budget for whole-blob coordinate slots. Stage 3
+publishes the slots in memory when it can acquire the budget immediately.
+Contained blobs in buckets that exceed the available budget still use
+encoded scratch payloads. Straddling blobs use encoded payloads in memory.
+The measurements below describe the original all-scratch route.
 
 **This item now owns the measured planet streaming constraint.** The
 zstd:1 cell (section above) showed the phase is not compression-bound;
 once the writer is cheap, decode threads block on payload readiness
 (`s4_readiness_wait_ms` 1395 s cum, ~63 s per thread of a 240 s phase).
-N3 is what removes that. It stays behind N1/N2 in the ordering only
-because N1 shrinks the two largest byte streams and is the bigger
-join-side win; if N1 slips, N3 is the next thing to start.
+The in-memory handoff removes the payload read for the blobs it serves.
 
 **The round trip is read-dominated 32:1** (`s4_coord_payload_pread_ms`
 771.7 s cum vs `s3_tmp_pwrite_ms` 24.1 s cum at `ed5dd6c5`). Frame this
@@ -627,15 +634,12 @@ pass A 22.2 to 28.2 s trimmed and 22.6 to 35.1 s untrimmed, with 241 and
 tenth. The convoy caution held. A lock-free reserved-offset variant would
 queue on the ext4 inode lock instead. Not retried as is.
 
-Still open, neither built: private per-worker files opened on flush from
-a bounded descriptor cache (keeps one writer per inode and makes the
-descriptor need independent of the worker count), and striping each
-bucket across a few files. The motive is the library caller at soft 1024,
-which gets `min(cpu_cap, (available - 64) / 256)` = three stage-1
-workers on any host and is refused below 320 available; whether three
-workers cost that caller anything is unmeasured (the library harness,
-pbfhogg#34, can measure it). Not motivated by a failure: no recorded
-EMFILE or memory failure exists at 30 workers.
+A later private descriptor-cache trial bounded open files while retaining
+one request file per worker and bucket. Producer-private request extents
+superseded the cache. Each producer writes one request file and tracks
+extents by bucket, so the file count is independent of the request buffer
+budget. See "Producer-private external request extents" in
+[the performance record](../reference/performance/add-locations-to-ways.md).
 
 ---
 

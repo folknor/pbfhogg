@@ -977,7 +977,8 @@ crate::counters::counter_set! {
     /// Blocking time in this module's two unordered pools,
     /// [`run_unordered_per_blob`] (behind [`parallel_project_phase`],
     /// [`parallel_classify_phase_abortable`] and [`parallel_scan_blobs_raw`])
-    /// and [`parallel_project_accumulate`], for `brokkr sidecar --stalls`.
+    /// and [`run_accumulate_decoded`] (behind [`parallel_project_accumulate`]
+    /// and [`stream_project_accumulate`]), for `brokkr sidecar --stalls`.
     /// The ordered phase runs on `crate::ordered_pool`, which records into
     /// that engine's own set (`ordered_pool_*_wait_ns`) instead.
     ///
@@ -2262,9 +2263,9 @@ pub(crate) fn stream_project_accumulate<S: Send>(
     )
 }
 
-/// The pool behind [`parallel_project_accumulate`]: each worker carries one `S` across all
-/// its blobs, hands each blob's decompressed buffer to `work`, and sends
-/// `S` once when the schedule is exhausted.
+/// The pool behind [`parallel_project_accumulate`] and [`stream_project_accumulate`].
+/// Each worker carries one `S` across all its blobs, hands each blob's
+/// decompressed buffer to `work`, and sends `S` once the schedule is exhausted.
 #[allow(clippy::too_many_arguments)]
 fn run_accumulate_decoded<S: Send, D: Send>(
     input: &InputFile,

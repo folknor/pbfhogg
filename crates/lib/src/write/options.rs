@@ -74,14 +74,12 @@ impl OutputBackend {
         }
     }
 
-    /// Whether `PbfWriter::write_raw_copy` (a kernel-space `copy_file_range`
-    /// splice of an input byte range into the output) is available.
+    /// Whether the backend accepts input byte ranges via `PbfWriter::write_raw_copy`.
     ///
-    /// True iff the backend writes through a regular file descriptor:
-    /// `Buffered`, `Parallel` or `Uring`, in every build (the splice used to
-    /// need the `linux-direct-io` feature, though it has nothing to do with
-    /// `O_DIRECT`). `Direct` is excluded because splicing would bypass its
-    /// page-aligned buffering.
+    /// `Buffered`, `Parallel` and `Uring` accept ranges in every build.
+    /// On Linux, `Buffered` and `Parallel` can try `copy_file_range` for
+    /// non-direct inputs. `Uring` reads ranges into its registered buffers.
+    /// `Direct` requires writes through its page-aligned buffering.
     #[must_use]
     pub const fn supports_copy_range(self) -> bool {
         matches!(self, Self::Buffered | Self::Parallel | Self::Uring)

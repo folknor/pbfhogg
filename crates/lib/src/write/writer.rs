@@ -1585,16 +1585,13 @@ impl<W: Write> Drop for PbfWriter<W> {
 }
 
 impl PbfWriter<FileWriter> {
-    /// Write a passthrough blob via kernel-space copy (`copy_file_range`).
+    /// Queue a passthrough blob as an input range for the output backend.
     ///
-    /// Instead of copying blob bytes through userspace, this tells the kernel
-    /// to copy directly between file descriptors. On filesystems with reflink
-    /// support (btrfs, xfs), this is a metadata-only operation.
-    ///
-    /// Available in every build; it used to need the `linux-direct-io`
-    /// feature. Where the kernel refuses the copy, and on every platform but
-    /// Linux, the range is copied in userspace instead. Off Linux that copy
-    /// is refused for the input and output being the same file, an
+    /// On Linux, the buffered and parallel sinks try `copy_file_range` for
+    /// non-direct inputs. The filesystem may implement the copy as a reflink.
+    /// If the kernel refuses the copy, these sinks fall back to userspace.
+    /// Off Linux, these sinks always copy in userspace and refuse a copy
+    /// with the input and output being the same file, an
     /// append-mode output, or a range past `i64::MAX`, which Linux would
     /// first offer to the kernel (and accept for disjoint ranges of one
     /// file).
@@ -1602,7 +1599,7 @@ impl PbfWriter<FileWriter> {
     /// `in_file` is the open input PBF and its path, shared rather than
     /// borrowed: the pipelined path queues this request into the writer
     /// thread and returns immediately, so the input has to stay open until
-    /// the splice actually runs. Passing a bare `RawFd` could not express
+    /// the range copy completes. Passing a bare `RawFd` could not express
     /// that - see `OutputChunk::CopyRange` (in `crate::write::pipeline`).
     /// The path names the input when the read or splice fails. An input the
     /// crate opened `O_DIRECT` (pass 2 of `sort` and `cat --dedupe` under

@@ -443,10 +443,9 @@ Conditional measurement work; run only when the stated question arises:
   time; in-pass dirty throttling and device-side state need per-cell
   device stats (brokkr#74). Shared per-bucket shard files were built and
   refused (pass A +27 % trimmed, +55 % untrimmed, all in append-lock
-  waits; "Shared per-bucket id shards, refused"). No implementation lever
-  on the exposure is left in hand: the unbuilt shapes there (a bounded
-  descriptor cache over private files, striped buckets) bound
-  descriptors, not write exposure.
+  waits; "Shared per-bucket id shards, refused"). Producer-private request
+  extents decoupled the file count from the buffer budget. The sustained-write
+  question remains open.
 - [ ] **Byte-budgeted fused task engine (2026-11-08).** One execution model for decode, transform, encode
   and frame under one byte budget, replacing the unordered classify pool,
   `run_ordered`, the writer's separate rayon framing dispatch and

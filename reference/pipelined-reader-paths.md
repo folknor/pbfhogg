@@ -207,11 +207,12 @@ dropped queue releases a pipeline parked in its send.
 These paths were evaluated and chose non-pipelined primitives, and
 should stay that way:
 
-- `inspect --nodes` - `parallel_project_accumulate` (pread workers, a
-  projection on the block validator)
-- `inspect --tags` - `parallel_project_accumulate` (pread workers, a
-  projection on the block validator; each worker merges its blobs into a
-  sharded count table)
+- `inspect --nodes` and `inspect --tags` - `stream_project_accumulate`
+  (streamed schedule, pread workers and a projection on the block
+  validator). For tags, each worker merges its blobs into a sharded
+  count table.
+- Simple `extract` - `parallel_project_accumulate` (completed schedule,
+  using the same accumulator pool)
 - `inspect` default - `HeaderWalker`
 - `inspect --indexed` alone - the first-data-blob probe (`Frames` over a
   `FileReader`, stopping after the first data frame)

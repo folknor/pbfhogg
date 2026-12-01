@@ -1770,13 +1770,17 @@ Three strategies: `--simple` (single pass, fast, may have dangling refs), comple
 
 Which elements each strategy writes:
 
-- **Inside the region.** A node is inside a bbox when its stored
-  decimicrodegree coordinates lie within the four edges, inclusive. A node
+- **Inside the region.** A visible node record is inside a bbox when its
+  stored decimicrodegree coordinates lie within the four edges, inclusive. A
+  deleted node record (`visible` false) is never inside any region,
+  whatever coordinates its writer stored: it has no location, as libosmium
+  reads it. Its ID can still be selected through another record of it.
+  A node
   the extract classifies or writes whose block framing (granularity,
   offsets) puts a coordinate beyond what an `i32` decimicrodegree holds
   fails the extract, under every strategy, rather than being placed at a
-  wrapped coordinate. (A node blob skipped on its bbox claim is not
-  decoded.) Each edge
+  wrapped coordinate, deleted records included. (A node blob skipped on its
+  bbox claim is not decoded.) Each edge
   is the decimal it was typed as, rounded half away from zero to a
   decimicrodegree, from its own text in both `-b` and `--config` (so `12.4`
   is exactly column `124000000`, and a node on it is inside). A polygon region
@@ -1841,6 +1845,9 @@ by ID and each strategy applies its own blob filter when writing:
   node blob whose claimed ID range contains a selected ID, including blobs
   skipped during spatial classification. With accurate indexdata, this
   includes every record of a selected node ID, wherever it lies.
+
+A deleted record written this way keeps the coordinates its input stored;
+osmium writes it at its undefined location.
 
 These filters apply when indexdata is available. With `--config`, each
 region applies its own filter even if another region needs the same blob.

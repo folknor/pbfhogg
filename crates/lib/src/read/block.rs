@@ -1888,34 +1888,28 @@ impl<'a> ClassificationBlock<'a> {
         self.kinds.has(kind)
     }
 
-    /// Iterate dense and plain nodes in element order. Use their checked
-    /// `decimicro_lat` and `decimicro_lon` accessors before testing membership.
-    pub(crate) fn nodes(&self) -> impl Iterator<Item = Element<'a>> {
+    /// Every plain `Node` message, in element order, as its ID and its
+    /// classification location: the checked stored coordinates of a visible
+    /// record, [`UNDEFINED_LOCATION`] on both axes for a deleted one (see
+    /// [`Self::decode_dense_columns`]). The stored coordinates are checked
+    /// either way, so a record that cannot be scaled is refused whatever its
+    /// visibility. Of the `Info`, only `visible` is read; a malformed `Info`
+    /// framing is refused.
+    pub(crate) fn plain_locations(&self) -> impl Iterator<Item = Result<(i64, i32, i32)>> + 'a {
         let wire = self.wire;
         (0..wire.group_count()).flat_map(move |i| {
-            let group = WireGroup::new(wire.group(i));
-            let dense = validated_dense(&group)
-                .map(|mut dense| {
-                    dense.keys_vals_data = &[];
-                    DenseNodeIter::new_skip_metadata(wire, dense)
-                })
-                .into_iter()
-                .flatten()
-                .map(Element::DenseNode);
-            dense.chain(
-                group
-                    .nodes()
-                    .map(move |bytes| Element::Node(classification_node(wire, bytes))),
-            )
-        })
-    }
-
-    pub(crate) fn plain_nodes(&self) -> impl Iterator<Item = Node<'a>> {
-        let wire = self.wire;
-        (0..wire.group_count()).flat_map(move |i| {
-            WireGroup::new(wire.group(i))
-                .nodes()
-                .map(move |bytes| classification_node(wire, bytes))
+            WireGroup::new(wire.group(i)).nodes().map(move |bytes| {
+                let parsed = validated(WireNode::parse(bytes), "Node");
+                let info = parsed.info_data;
+                let node = classification_node(wire, bytes);
+                let (lat, lon) = (node.decimicro_lat()?, node.decimicro_lon()?);
+                match info {
+                    Some(info) if super::wire::WireInfo::invisible(info)? => {
+                        Ok((node.id(), UNDEFINED_LOCATION, UNDEFINED_LOCATION))
+                    }
+                    _ => Ok((node.id(), lat, lon)),
+                }
+            })
         })
     }
 
@@ -1945,12 +1939,23 @@ impl<'a> ClassificationBlock<'a> {
     }
 
     /// Fill the scratch columns from all dense groups. Plain nodes are
-    /// available separately through [`Self::plain_nodes`].
+    /// available separately through [`Self::plain_locations`].
     ///
     /// [`DenseNodeColumns::decode_append`](super::columnar::DenseNodeColumns::decode_append)
     /// checks both axes against the exact scaling rule. If any coordinate
     /// does not fit in an `i32` decimicrodegree, return the node scanner's
     /// wire error. Callers must use the columns for membership only on success.
+    ///
+    /// The coordinates are each record's classification location, which is
+    /// libosmium's: a deleted record (`visible` false in its group's
+    /// DenseInfo) has no location, whatever coordinates its writer stored
+    /// (osmium stores the undefined location, other writers may keep the
+    /// last position), so its row reads [`UNDEFINED_LOCATION`] on both axes
+    /// and no region, all of which lie in the WGS84 domain, contains it.
+    /// The row itself stays, so IDs, extents and occurrence positions keep
+    /// counting every record. Of the DenseInfo only the `visible` column is
+    /// read and validated (present means one value per ID, as
+    /// [`validate_dense_info_arrays`] holds it).
     pub(crate) fn decode_dense_columns(
         &self,
         columns: &mut super::columnar::DenseNodeColumns,
@@ -1959,12 +1964,21 @@ impl<'a> ClassificationBlock<'a> {
         columns.clear();
         for group in GroupIter::new(wire) {
             if let Some(dense) = validated_dense(&group.group) {
+                let first = columns.ids.len();
                 columns.decode_append(
                     &dense,
                     wire.granularity,
                     wire.lat_offset,
                     wire.lon_offset,
                 )?;
+                let rows = columns.ids.len() - first;
+                for_each_invisible_row(dense.info_data, rows, |row| {
+                    for axis in [&mut columns.lats, &mut columns.lons] {
+                        if let Some(value) = axis.get_mut(first + row) {
+                            *value = UNDEFINED_LOCATION;
+                        }
+                    }
+                })?;
             }
         }
         Ok(columns.len())
@@ -3185,6 +3199,43 @@ fn validate_dense_tag_sid(sid: u64, strings: usize) -> Result<()> {
     }
     if sid >= strings as u64 {
         return Err(sid_past_the_table(sid));
+    }
+    Ok(())
+}
+
+/// libosmium's undefined location, `i32::MAX` decimicrodegrees on each axis:
+/// what libosmium holds for a deleted node record (its PBF decoder sets a
+/// location only on a visible node) and what its PBF writer stores for one.
+/// Extract classifies a deleted record at it, outside every region.
+pub(crate) const UNDEFINED_LOCATION: i32 = i32::MAX;
+
+/// Call `invisible` with the position of every node a dense group's
+/// DenseInfo (`info_data`, `rows` IDs) marks deleted. Only the `visible`
+/// column is read: absent means every node is visible, as every reader
+/// takes it; a present column must hold one value per ID, the length rule
+/// [`validate_dense_info_arrays`] applies, refused otherwise.
+pub(crate) fn for_each_invisible_row(
+    info_data: Option<&[u8]>,
+    rows: usize,
+    mut invisible: impl FnMut(usize),
+) -> Result<()> {
+    let Some(info) = info_data else {
+        return Ok(());
+    };
+    let visible = WireDenseInfo::visible_column(info)?;
+    let count = packed_varint_count(visible)?;
+    if count == 0 {
+        return Ok(());
+    }
+    if count != rows {
+        return Err(new_wire_error(
+            "dense denseinfo visible array length does not match the id array",
+        ));
+    }
+    for (row, shown) in super::wire::PackedBoolIter::new(visible).enumerate() {
+        if !shown {
+            invisible(row);
+        }
     }
     Ok(())
 }
@@ -4447,8 +4498,11 @@ mod strict_validation_tests {
                 .decode_dense_columns(&mut columns)
                 .ok()
                 .map(|_| columns.lats);
-            let (checked, permissive): (Vec<Option<i32>>, Vec<i32>) = block
-                .nodes()
+            let full =
+                PrimitiveBlock::from_vec(scaled_dense_block(granularity, lat_offset, raw_lat))
+                    .unwrap();
+            let (checked, permissive): (Vec<Option<i32>>, Vec<i32>) = full
+                .elements()
                 .filter_map(|e| match e {
                     Element::DenseNode(n) => {
                         Some((n.decimicro_lat().ok(), n.decimicro_lat_wrapping()))
@@ -4841,9 +4895,142 @@ mod strict_validation_tests {
         let block = BlockBuffer::new(bytes, None, &mut st, &mut groups, None)
             .for_selection()
             .unwrap();
-        assert_eq!(block.classify().unwrap().nodes().count(), 2);
+        let mut columns = crate::read::columnar::DenseNodeColumns::new();
+        assert_eq!(
+            block
+                .classify()
+                .unwrap()
+                .decode_dense_columns(&mut columns)
+                .unwrap(),
+            2
+        );
         block.visit_retained(|_, _| false, |_| Ok(())).unwrap();
         assert_extract_refusal(block.visit_retained(|_, id| id == 2, |_| Ok(())), &full);
+    }
+
+    /// A deleted record classifies at the undefined location, dense (packed
+    /// and unpacked `visible`, in a second group so the row offset counts)
+    /// and plain, while its row and ID stay; the other DenseInfo columns
+    /// are not what decides it.
+    #[test]
+    fn classification_places_deleted_records_at_the_undefined_location() {
+        use crate::read::wire_fixtures::{
+            Group, block, dense, field_bytes, field_varint, packed, plain_node, zigzag,
+        };
+
+        let mut first = dense(&[(1, 10, 20), (2, 30, 40)], &[]);
+        let mut info = Vec::new();
+        field_bytes(&mut info, 1, &packed([1, 1]));
+        field_bytes(&mut info, 6, &packed([1, 0]));
+        field_bytes(&mut first, 5, &info);
+        let mut second = dense(&[(3, 50, 60)], &[]);
+        let mut info = Vec::new();
+        field_varint(&mut info, 6, 0);
+        field_bytes(&mut second, 5, &info);
+        let mut deleted_plain = Vec::new();
+        field_varint(&mut deleted_plain, 1, zigzag(4));
+        let mut info = Vec::new();
+        field_varint(&mut info, 1, 2);
+        field_varint(&mut info, 6, 0);
+        field_bytes(&mut deleted_plain, 4, &info);
+        field_varint(&mut deleted_plain, 8, zigzag(70));
+        field_varint(&mut deleted_plain, 9, zigzag(80));
+        let bytes = block(
+            &[""],
+            &[
+                Group {
+                    dense: Some(first),
+                    ..Group::default()
+                },
+                Group {
+                    dense: Some(second),
+                    ..Group::default()
+                },
+                Group {
+                    nodes: vec![deleted_plain, plain_node(5, 90, 100, &[], None)],
+                    ..Group::default()
+                },
+            ],
+        );
+        let (mut st, mut groups) = (Vec::new(), Vec::new());
+        let block = BlockBuffer::new(bytes, None, &mut st, &mut groups, None)
+            .for_selection()
+            .unwrap();
+        let classified = block.classify().unwrap();
+        let mut columns = crate::read::columnar::DenseNodeColumns::new();
+        assert_eq!(classified.decode_dense_columns(&mut columns).unwrap(), 3);
+        let undefined = super::UNDEFINED_LOCATION;
+        assert_eq!(columns.ids, [1, 2, 3]);
+        assert_eq!(columns.lats, [10, undefined, undefined]);
+        assert_eq!(columns.lons, [20, undefined, undefined]);
+        let plain: Vec<_> = classified
+            .plain_locations()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(plain, [(4, undefined, undefined), (5, 90, 100)]);
+    }
+
+    /// Classification reads a plain node's `visible`, so an `Info` it
+    /// cannot frame is refused there.
+    #[test]
+    fn classification_refuses_a_truncated_plain_info() {
+        use crate::read::wire_fixtures::{Group, block, field_bytes, plain_node};
+
+        let mut node = plain_node(7, 1, 1, &[], None);
+        field_bytes(&mut node, 4, &[0x08]);
+        let bytes = block(
+            &[""],
+            &[Group {
+                nodes: vec![node],
+                ..Group::default()
+            }],
+        );
+        let (mut st, mut groups) = (Vec::new(), Vec::new());
+        let block = BlockBuffer::new(bytes, None, &mut st, &mut groups, None)
+            .for_selection()
+            .unwrap();
+        let classified = block.classify().unwrap();
+        let err = classified
+            .plain_locations()
+            .find_map(std::result::Result::err)
+            .expect("a truncated Info must be refused");
+        assert!(
+            matches!(err.kind(), crate::ErrorKind::WireFormat { .. }),
+            "got: {err}"
+        );
+    }
+
+    /// A present `visible` column shorter than the IDs is refused by
+    /// classification, which now reads it.
+    #[test]
+    fn classification_refuses_a_short_visible_column() {
+        use crate::read::wire_fixtures::{Group, block, dense, field_bytes, packed};
+
+        let mut nodes = dense(&[(1, 0, 0), (2, 1, 1)], &[]);
+        let mut info = Vec::new();
+        field_bytes(&mut info, 6, &packed([0]));
+        field_bytes(&mut nodes, 5, &info);
+        let bytes = block(
+            &[""],
+            &[Group {
+                dense: Some(nodes),
+                ..Group::default()
+            }],
+        );
+        let (mut st, mut groups) = (Vec::new(), Vec::new());
+        let block = BlockBuffer::new(bytes, None, &mut st, &mut groups, None)
+            .for_selection()
+            .unwrap();
+        let mut columns = crate::read::columnar::DenseNodeColumns::new();
+        let err = block
+            .classify()
+            .unwrap()
+            .decode_dense_columns(&mut columns)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("visible array length"),
+            "got: {err}"
+        );
     }
 
     fn assert_extract_structural_refusal(bytes: Vec<u8>, claim: Option<crate::ElementKind>) {

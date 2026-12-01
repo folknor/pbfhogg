@@ -364,9 +364,9 @@ pub(super) fn try_extract_multi_single_pass(
                 classifier.collect_bbox_columns(columns, &bboxes, scratch);
                 // Dense columns deliberately exclude plain Node messages. Visit
                 // only those messages here; keep dense classification batched.
-                for node in block.plain_nodes() {
-                    let (lat, lon) = super::common::plain_coords(&node)?;
-                    classifier.visit(lat, lon, None, |region| scratch[region].push(node.id()));
+                for located in block.plain_locations() {
+                    let (id, lat, lon) = located?;
+                    classifier.visit(lat, lon, None, |region| scratch[region].push(id));
                 }
                 Ok(())
             };
@@ -447,7 +447,7 @@ pub(super) fn try_extract_multi_single_pass(
                     hits.fill(0);
                     let mut observed = 0usize;
                     let admit = node_blobs_ref[position].admit.as_deref();
-                    visit_node_coordinates(&block, Some(columns), |id, lat, lon| {
+                    visit_node_coordinates(&block, columns, |id, lat, lon| {
                         observed += 1;
                         classifier.visit(lat, lon, admit, |region| {
                             builder.push(id, region);

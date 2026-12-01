@@ -618,6 +618,25 @@ written follows the indexdata trust contract like every other selected
 node. A way matched in the region and one smart pulls in through a
 relation get their nodes by the same rule.
 
+**Deleted node records.** A record with `visible` false is never inside a
+region, on every strategy, whatever coordinates it stores, matching
+libosmium, which reads an invisible node with no location, and osmium
+extract, which tests `location.valid()` first. Two differences remain.
+osmium's ordinary complete_ways and smart read their first pass without
+metadata, so the plain-`Node` decoder there never sees `visible` and
+matches a plain deleted record by its stored coordinates (dense records
+carry visibility in either mode); pbfhogg applies the one rule to both
+encodings. And a deleted record written because its ID is selected keeps
+the coordinates its input stored, where osmium writes libosmium's
+undefined location (`2147483647` on each axis); pbfhogg still checks those
+stored coordinates for `i32` representability, which osmium never converts.
+
+**Rationale:** A deleted node has no position in OSM. Testing what a writer
+left in the record made the answer depend on the writer (osmium stores the
+undefined location, outside every region; another may keep the last
+position or zero), a silent wrong answer. Output records keep their stored
+fields, as every other pbfhogg command does.
+
 **Cross-validation:** The equality above holds for bbox regions and for
 polygon regions osmium reads the same way (see the next section for the
 polygon input pbfhogg reads differently). A bbox edge token written with an
@@ -1073,9 +1092,11 @@ indexdata ID ranges and counts. Simple's two-phase node and way
 classifiers now apply those structural checks during classification,
 including on blobs whose output is rebuilt later.
 
-Classification uses IDs, node coordinates, way refs and relation member
-IDs and types. It skips the contents of Info and DenseInfo and skips
-tag index validation. Smart looks up the first `type` tag of each directly
+Classification uses IDs, node coordinates and visibility, way refs and
+relation member IDs and types. Of Info and DenseInfo it reads only
+`visible`: a node Info must frame, and a dense `visible` column must be
+well formed and, when non-empty, one value per ID. It skips the other
+metadata fields and skips tag index validation. Smart looks up the first `type` tag of each directly
 matched relation, checking each key it reads and the matching value.
 Unmatched relations and relations included only by parent closure have
 no tag-based selection. Simple and complete-ways do not use relation tags

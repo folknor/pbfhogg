@@ -354,12 +354,12 @@ pub(super) fn try_extract_multi_dependent(
                 }
             }
             // Dense columns deliberately exclude plain Node messages.
-            for node in block.plain_nodes() {
+            for located in block.plain_locations() {
+                let (id, lat, lon) = located?;
                 if frames.is_some() {
-                    widen(&mut extent, node.id());
+                    widen(&mut extent, id);
                 }
-                let (lat, lon) = super::common::plain_coords(&node)?;
-                classifier.visit(lat, lon, admit, |region| scratch[region].push(node.id()));
+                classifier.visit(lat, lon, admit, |region| scratch[region].push(id));
             }
             // The bbox column kernels take no admission mask.
             for (region, ids) in scratch.iter().enumerate() {

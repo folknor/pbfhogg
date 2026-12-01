@@ -359,10 +359,10 @@ fn prepare(
                 spatial_hits(classifier, lat, lon, i as u32, &mut local.dense_hits);
             }
             local.dense_ids.extend_from_slice(&columns.ids[..len]);
-            for node in classified.plain_nodes() {
-                let (lat, lon) = plain_coords(&node)?;
+            for located in classified.plain_locations() {
+                let (id, lat, lon) = located?;
                 let occ = local.plain_ids.len() as u32;
-                local.plain_ids.push(node.id());
+                local.plain_ids.push(id);
                 spatial_hits(classifier, lat, lon, occ, &mut local.plain_hits);
             }
         }

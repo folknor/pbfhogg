@@ -171,18 +171,3 @@ whether current `repack` still writes relations out of canonical order is
 unknown. Next: rerun `check --ids` on the 8k snapshot (or on a fresh repack
 at a small blob cap); if clean, record that and drop the side finding's
 "open" wording; if not, find where repack orders relation blobs.
-
-## CMD-095 - Extract tests a deleted node record's stored coordinates against the region
-
-Reported by: the codex spar of the extract history verifier (2026-12-01);
-read from source, not reproduced.
-
-`extract/node_frames.rs` `node_hits` puts a node ID in the region set from
-the coordinates its record stores, whatever its visibility. libosmium clears
-the location of an invisible PBF node and `osmium extract -H` never matches
-one. On a history file whose writer stores a deleted node's last coordinates
-(osmium writes the undefined coordinate, outside every region, so the
-`history-cuts` snapshot cannot show it), pbfhogg would select the ID, its
-other records and the ways referencing it, where osmium would not. DEVIATIONS.md says nothing of it. Decide whether a
-deleted record takes part in the region test, then either skip invisible
-records there or record the deviation.

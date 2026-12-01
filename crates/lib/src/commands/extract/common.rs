@@ -39,34 +39,23 @@ pub(super) fn plain_coords(node: &crate::Node<'_>) -> crate::error::Result<(i32,
     Ok((node.decimicro_lat()?, node.decimicro_lon()?))
 }
 
-/// Visit checked coordinates for ID membership and occurrence counts. With
-/// column scratch, dense occurrences precede plain ones. Emission still
+/// Visit every node record's ID and classification location (checked stored
+/// coordinates, or the undefined location for a deleted record; see
+/// `ClassificationBlock::decode_dense_columns`) for ID membership and
+/// occurrence counts. Dense occurrences precede plain ones. Emission still
 /// walks the original block in source order.
 pub(super) fn visit_node_coordinates(
     block: &ClassificationBlock<'_>,
-    columns: Option<&mut DenseNodeColumns>,
+    columns: &mut DenseNodeColumns,
     mut visit: impl FnMut(i64, i32, i32),
 ) -> crate::error::Result<()> {
-    if let Some(columns) = columns {
-        block.decode_dense_columns(columns)?;
-        for ((&id, &lat), &lon) in columns.ids.iter().zip(&columns.lats).zip(&columns.lons) {
-            visit(id, lat, lon);
-        }
-        for node in block.plain_nodes() {
-            let (lat, lon) = plain_coords(&node)?;
-            visit(node.id(), lat, lon);
-        }
-    } else {
-        for element in block.nodes() {
-            let (id, lat, lon) = match element {
-                Element::DenseNode(node) => {
-                    (node.id(), node.decimicro_lat()?, node.decimicro_lon()?)
-                }
-                Element::Node(node) => (node.id(), node.decimicro_lat()?, node.decimicro_lon()?),
-                _ => continue,
-            };
-            visit(id, lat, lon);
-        }
+    block.decode_dense_columns(columns)?;
+    for ((&id, &lat), &lon) in columns.ids.iter().zip(&columns.lats).zip(&columns.lons) {
+        visit(id, lat, lon);
+    }
+    for located in block.plain_locations() {
+        let (id, lat, lon) = located?;
+        visit(id, lat, lon);
     }
     Ok(())
 }
@@ -482,6 +471,39 @@ fn single_dense_info(dense: &[u8]) -> crate::error::Result<bool> {
     Ok(true)
 }
 
+/// Whether a decompressed node payload holds a dense record its DenseInfo
+/// marks deleted, read by the rule classification applies
+/// (`for_each_invisible_row`). A deleted record has no location and is
+/// never inside a region, so a blob holding one is never wholly inside it:
+/// fused simple's raw-copy proof, which counts the node scanner's stored
+/// coordinates rather than classification locations, needs this to agree
+/// with the other routes, whose proof fails on the record's undefined
+/// location by itself.
+pub(super) fn holds_deleted_dense_record(decompressed: &[u8]) -> crate::error::Result<bool> {
+    let mut cursor = Cursor::new(decompressed);
+    while let Some((field, wire_type)) = cursor.read_tag()? {
+        if field != 2 || wire_type != WIRE_LEN {
+            cursor.skip_field(wire_type)?;
+            continue;
+        }
+        let mut group = Cursor::new(cursor.read_len_delimited()?);
+        while let Some((field, wire_type)) = group.read_tag()? {
+            if field != 2 || wire_type != WIRE_LEN {
+                group.skip_field(wire_type)?;
+                continue;
+            }
+            let dense = crate::read::wire::WireDenseNodes::parse(group.read_len_delimited()?)?;
+            let rows = crate::read::block::packed_varint_count(dense.id_data)?;
+            let mut deleted = false;
+            crate::read::block::for_each_invisible_row(dense.info_data, rows, |_| deleted = true)?;
+            if deleted {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Report the outcome of passthrough verification: counters always, and a
 /// warning when a candidate failed: either its indexdata bbox claimed a
 /// containment its own payload contradicts, or the payload has a shape no
@@ -501,9 +523,10 @@ pub(super) fn warn_passthrough_demotions(
             Warning,
             "extract.passthrough_demoted",
             "{demoted} node blob(s) whose indexdata bbox lies inside a region \
-             hold nodes outside it or content other than DenseNodes, so they were \
-             filtered instead of copied raw for that region. The input's indexdata \
-             may be wrong."
+             hold nodes outside it (a deleted node record is never inside a region) \
+             or content other than DenseNodes, so they were filtered instead of \
+             copied raw for that region. Unless they hold deleted node records, the \
+             input's indexdata may be wrong."
         );
     }
 }

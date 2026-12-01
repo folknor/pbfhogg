@@ -1435,6 +1435,19 @@
 
 ### Fixed
 
+- **`extract` never places a deleted node record inside a region.** A
+  record with `visible` false was tested at whatever coordinates its writer
+  stored, so on history input that keeps a deleted node's last position
+  every strategy could select its ID by that record, and the ways and
+  relations referencing it, where `osmium extract -H` selects nothing by
+  it. A deleted record now has no location, as libosmium reads it; its ID
+  is still selected through another record of it. Classification now reads
+  `visible` and refuses a non-empty dense `visible` column whose length is
+  not the ID count, and a plain node `Info` it cannot frame. Library: `extract` and `extract_multi`
+  refuse, as an invalid argument, a `Region::Bbox` built outside the WGS84
+  domain or with an inverted axis. Simple extract of a bbox now classifies
+  on the same decoded columns as a polygon, about 13% faster on Germany.
+
 - **`extract --config` complete-ways and smart read only the blobs their
   single extracts read.** The multi-region run picked blobs by 4,096-ID
   pages of the selected IDs, so it could read a blob holding no selected

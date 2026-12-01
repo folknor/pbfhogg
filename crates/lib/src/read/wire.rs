@@ -991,6 +991,24 @@ impl<'a> WireDenseInfo<'a> {
             visible_data,
         })
     }
+
+    /// The `visible` column alone, under [`Self::parse`]'s rules for that
+    /// field (packed or unpacked, empty segments ignored, a second
+    /// data-bearing segment refused). The other columns are only skipped
+    /// over, so classification, which reads visibility and nothing else of
+    /// the metadata, validates nothing else of it.
+    pub fn visible_column(data: &'a [u8]) -> Result<&'a [u8]> {
+        let mut cursor = Cursor::new(data);
+        let mut visible_data: &[u8] = &[];
+        while let Some((field, wire_type)) = cursor.read_tag()? {
+            if field == 6 && matches!(wire_type, WIRE_LEN | WIRE_VARINT) {
+                take_packed(&mut cursor, wire_type, &mut visible_data, DUP_DI_VISIBLE)?;
+            } else {
+                cursor.skip_field(wire_type)?;
+            }
+        }
+        Ok(visible_data)
+    }
 }
 
 /// Parsed Info sub-message - all scalars, no byte references needed.
@@ -1005,6 +1023,23 @@ pub(crate) struct WireInfo {
 }
 
 impl WireInfo {
+    /// Whether an `Info` marks its element deleted, reading `visible` alone
+    /// as [`Self::parse`] reads it (the last occurrence wins, any nonzero
+    /// varint is true, absent is visible). The other fields are only
+    /// skipped over.
+    pub fn invisible(data: &[u8]) -> Result<bool> {
+        let mut cursor = Cursor::new(data);
+        let mut visible = true;
+        while let Some((field, wire_type)) = cursor.read_tag()? {
+            if (field, wire_type) == (6, WIRE_VARINT) {
+                visible = cursor.read_varint()? != 0;
+            } else {
+                cursor.skip_field(wire_type)?;
+            }
+        }
+        Ok(!visible)
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut cursor = Cursor::new(data);
         let mut info = Self::default();

@@ -112,6 +112,34 @@ impl Region {
         }
     }
 
+    /// Refuse a box outside the WGS84 domain or with an inverted axis.
+    ///
+    /// `Bbox`'s fields are public, so a box can bypass [`Bbox::try_new`]. A
+    /// region must lie in the domain: a deleted node record classifies at
+    /// libosmium's undefined location (`i32::MAX` decimicrodegrees on each
+    /// axis, 214.7483647 degrees), and only the domain keeps every region
+    /// from containing it. Equal edges are allowed: a parsed box whose two
+    /// edges quantize to one column is a valid one-column box. A polygon is
+    /// built only through [`Polygon::new`], which validates its rings.
+    fn check_domain(&self) -> Result<()> {
+        let Region::Bbox(b) = self else {
+            return Ok(());
+        };
+        for (name, value) in [("min_lat", b.min_lat), ("max_lat", b.max_lat)] {
+            crate::coord_pack::validate_lat(name, value).map_err(Error::invalid_argument_from)?;
+        }
+        for (name, value) in [("min_lon", b.min_lon), ("max_lon", b.max_lon)] {
+            crate::coord_pack::validate_lon(name, value).map_err(Error::invalid_argument_from)?;
+        }
+        if b.min_lon > b.max_lon || b.min_lat > b.max_lat {
+            return Err(Error::invalid_argument(format!(
+                "extract bbox edges are inverted: lon {}..{}, lat {}..{}",
+                b.min_lon, b.max_lon, b.min_lat, b.max_lat
+            )));
+        }
+        Ok(())
+    }
+
     /// Returns the bounding box of this region.
     pub fn bbox(&self) -> &Bbox {
         match self {
@@ -649,6 +677,9 @@ pub fn extract_multi<'a>(
     overrides: &HeaderOverrides,
     host: &crate::host::Host,
 ) -> Result<Vec<ExtractStats>> {
+    for region in regions {
+        region.check_domain()?;
+    }
     let host = &host.enter()?;
     let outputs = crate::output::bind_unissued(outputs, &host.invocation)?;
     host.invocation.check()?;
@@ -784,9 +815,11 @@ pub enum ExtractStrategy {
 /// Element counts for one extract. Every counter is observed - counted from
 /// elements this command decoded - never taken from `BlobHeader.indexdata`.
 pub struct ExtractStats {
-    /// Nodes inside the region. A blob copied through raw contributes the
-    /// node count its classify-phase decode observed, not its indexdata
-    /// `count`; see `common::Passthrough`.
+    /// Node records written for IDs selected inside the region. Where an ID
+    /// repeats (history-shaped input), every record written for it counts,
+    /// including a deleted one or one outside the region. A blob copied
+    /// through raw contributes the node count its classify-phase decode
+    /// observed, not its indexdata `count`; see `common::Passthrough`.
     pub nodes_in_bbox: u64,
     pub nodes_from_ways: u64,
     pub nodes_from_relations: u64,
@@ -892,6 +925,7 @@ pub fn extract<'a>(
     overrides: &HeaderOverrides,
     host: &crate::host::Host,
 ) -> Result<ExtractStats> {
+    region.check_domain()?;
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
@@ -1060,7 +1094,13 @@ mod tests {
         let bad_sid = SCOPED_STRINGS.len() as u64;
         let mut plain = plain_node(7, 70_000_000, 70_000_000, &[(1, 2)], None);
         if discarded {
-            field_bytes(&mut plain, 4, &[0x08]);
+            // A well-framed Info whose user_sid lies past the string table:
+            // classification reads only `visible` from a plain node's Info
+            // (a truncated Info is refused there), so only the write walk of
+            // a retained node would meet this.
+            let mut info = Vec::new();
+            crate::read::wire_fixtures::field_varint(&mut info, 5, bad_sid);
+            field_bytes(&mut plain, 4, &info);
         }
         let mut nodes = dense(
             &[
@@ -1335,6 +1375,146 @@ mod tests {
                     assert_eq!(std::fs::read(good).unwrap(), std::fs::read(bad).unwrap());
                 }
             }
+        }
+    }
+
+    /// A deleted node record has no location, as libosmium reads it, so its
+    /// stored coordinates never put its ID in a region. The record sits in a
+    /// second dense group of a node blob whose indexdata bbox (which covers
+    /// stored coordinates) lies inside the region, so fused simple would
+    /// otherwise copy the blob raw, and a way referencing only it must not
+    /// be selected by any strategy, single or multi-region.
+    #[test]
+    fn extract_never_places_a_deleted_node_record_in_a_region() {
+        use crate::block_builder::{HeaderBuilder, OwnedBlock};
+        use crate::read::wire_fixtures::{
+            Group, block, dense, field_bytes, field_varint, packed, way,
+        };
+        use crate::write::compression::Compression;
+        use crate::writer::PbfWriter;
+
+        // Node 1's second version is deleted: written because its visible
+        // version selects the ID.
+        let mut visible = dense(&[(1, 1_000_000, 1_000_000), (1, 3_000_000, 3_000_000)], &[]);
+        let mut info = Vec::new();
+        field_bytes(&mut info, 1, &packed([1, 2]));
+        field_bytes(&mut info, 6, &packed([1, 0]));
+        field_bytes(&mut visible, 5, &info);
+        let mut deleted = dense(&[(2, 2_000_000, 2_000_000)], &[]);
+        let mut info = Vec::new();
+        field_bytes(&mut info, 1, &packed([2]));
+        field_varint(&mut info, 6, 0);
+        field_bytes(&mut deleted, 5, &info);
+        let nodes = block(
+            &["", "k", "v"],
+            &[
+                Group {
+                    dense: Some(visible),
+                    ..Group::default()
+                },
+                Group {
+                    dense: Some(deleted),
+                    ..Group::default()
+                },
+            ],
+        );
+        let ways = block(
+            &["", "k", "v"],
+            &[Group {
+                ways: vec![way(10, &[2], (1, 2)), way(11, &[1], (1, 2))],
+                ..Group::default()
+            }],
+        );
+
+        let scratch = pbfhogg_test_scratch::scratch();
+        let region = Region::Bbox(parse_bbox("-1,-1,1,1").unwrap());
+        let regions = [
+            Region::Bbox(parse_bbox("-1,-1,1,1").unwrap()),
+            Region::Bbox(parse_bbox("-0.5,-0.5,0.5,0.5").unwrap()),
+        ];
+        for indexed in [true, false] {
+            let input = scratch.path().join(format!("deleted-{indexed}.pbf"));
+            let mut writer =
+                PbfWriter::new(std::fs::File::create(&input).unwrap(), Compression::None);
+            writer
+                .write_header(&HeaderBuilder::new().sorted().build().unwrap())
+                .unwrap();
+            for bytes in [&nodes, &ways] {
+                if indexed {
+                    writer
+                        .write_primitive_block_owned(OwnedBlock {
+                            bytes: bytes.clone(),
+                            index: crate::blob_meta::scan_block_ids(bytes).unwrap(),
+                            tagdata: None,
+                            way_members: None,
+                        })
+                        .unwrap();
+                } else {
+                    writer.write_primitive_block_no_indexdata(bytes).unwrap();
+                }
+            }
+            writer.flush().unwrap();
+
+            for strategy in STRATEGIES {
+                let case = format!("indexed {indexed} {strategy:?}");
+                let single = scratch
+                    .path()
+                    .join(format!("deleted-single-{indexed}-{strategy:?}.pbf"));
+                scoped_extract(&input, &single, &region, strategy, !indexed).unwrap();
+                let outputs = [0, 1].map(|slot| {
+                    scratch
+                        .path()
+                        .join(format!("deleted-multi-{indexed}-{strategy:?}-{slot}.pbf"))
+                });
+                scoped_extract_multi(&input, &outputs, &regions, strategy, !indexed).unwrap();
+                for path in std::iter::once(&single).chain(&outputs) {
+                    let (mut node_ids, mut way_ids) = (Vec::new(), Vec::new());
+                    crate::ElementReader::open_with(path, false, &crate::host::Host::for_tests())
+                        .unwrap()
+                        .for_each(|element| match element {
+                            crate::Element::DenseNode(n) => node_ids.push(n.id()),
+                            crate::Element::Node(n) => node_ids.push(n.id()),
+                            crate::Element::Way(w) => way_ids.push(w.id()),
+                            crate::Element::Relation(_) => {}
+                        })
+                        .unwrap();
+                    assert_eq!(node_ids, [1, 1], "{case} {}", path.display());
+                    assert_eq!(way_ids, [11], "{case} {}", path.display());
+                }
+            }
+        }
+    }
+
+    /// A library caller can build a `Bbox` past `Bbox::try_new`; extract
+    /// refuses one outside the WGS84 domain, which is what keeps the
+    /// undefined location (`i32::MAX` decimicrodegrees) outside every region.
+    #[test]
+    fn extract_refuses_a_bbox_outside_the_domain() {
+        let scratch = pbfhogg_test_scratch::scratch();
+        let input = scratch.path().join("domain.pbf");
+        write_scoped_fixture(&input, false, true, true);
+        let region = Region::Bbox(Bbox {
+            min_lon: 214.0,
+            min_lat: 214.0,
+            max_lon: 214.748_364_7,
+            max_lat: 214.748_364_7,
+        });
+        // A one-column box (equal edges, as a parsed box whose edges quantize
+        // to one decimicrodegree) stays valid.
+        let column = Region::Bbox(Bbox {
+            min_lon: 0.0,
+            min_lat: -1.0,
+            max_lon: 0.0,
+            max_lat: 1.0,
+        });
+        for strategy in STRATEGIES {
+            let output = scratch.path().join(format!("domain-{strategy:?}.pbf"));
+            crate::test_support::assert_err_kind!(
+                scoped_extract(&input, &output, &region, strategy, false),
+                crate::ErrorKind::InvalidArgument { .. },
+            );
+            let output = scratch.path().join(format!("column-{strategy:?}.pbf"));
+            scoped_extract(&input, &output, &column, strategy, false).unwrap();
         }
     }
 

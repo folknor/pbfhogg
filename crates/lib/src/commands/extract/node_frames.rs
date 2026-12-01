@@ -19,9 +19,7 @@ use crate::write::metrics::WriterMetrics;
 use crate::{Element, ElementKind, Result};
 
 use super::Region;
-use super::common::{
-    BboxInt, BlobDesc, Extent, add_dense_node, add_plain_node, plain_coords, widen,
-};
+use super::common::{BboxInt, BlobDesc, Extent, add_dense_node, add_plain_node, widen};
 use super::membership::{admits, regions_of};
 
 #[derive(Clone, Copy)]
@@ -361,13 +359,13 @@ fn node_hits<const OBSERVE: bool>(
         extent = dense_extent(columns);
     }
     // The columns exclude plain Node messages.
-    for node in block.plain_nodes() {
-        let (lat, lon) = plain_coords(&node)?;
+    for located in block.plain_locations() {
+        let (id, lat, lon) = located?;
         if OBSERVE {
-            widen(&mut extent, node.id());
+            widen(&mut extent, id);
         }
         if region.contains_decimicro(bbox, lat, lon) {
-            hits.push(node.id());
+            hits.push(id);
         }
     }
     Ok((hits, extent))

@@ -47,8 +47,9 @@ use super::super::{
     flush_local,
 };
 use super::common::{
-    BboxInt, BlobDesc, Passthrough, dense_coords, dense_only_payload, merge_extract_stats,
-    plain_coords, relation_has_matched_member, visit_node_coordinates, warn_passthrough_demotions,
+    BboxInt, BlobDesc, Passthrough, dense_coords, dense_only_payload, holds_deleted_dense_record,
+    merge_extract_stats, plain_coords, relation_has_matched_member, visit_node_coordinates,
+    warn_passthrough_demotions,
 };
 use super::{ExtractStats, Region};
 use crate::owned::{dense_node_metadata, element_metadata};
@@ -162,7 +163,6 @@ impl Select<'_> {
         };
         match self {
             Self::Nodes { region, exact } => {
-                let columns = matches!(region, Region::Polygon(_)).then_some(columns);
                 visit_node_coordinates(block, columns, |id, lat, lon| {
                     record(id, region.contains_decimicro(exact, lat, lon));
                 })?;
@@ -461,7 +461,10 @@ fn prepare(
                 matching += 1;
             }
         }
-        if matching == local.tuples.len() && dense_only_payload(&buf)? {
+        if matching == local.tuples.len()
+            && dense_only_payload(&buf)?
+            && !holds_deleted_dense_record(&buf)?
+        {
             // Under the dense-only shape the scan saw every element, so the
             // tally is the blob's and the claim is checked exactly.
             tally.refuse_inexact(&claim)?;

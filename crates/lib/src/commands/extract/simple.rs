@@ -123,19 +123,17 @@ fn extract_simple_two_pass(
     // phase skipping on the label lost those matches.
     host.invocation
         .marker("SIMPLE_UNSORTED_NODE_CLASSIFY_START");
-    // Polygon columns use the same exact coordinate predicate as the scalar
-    // path and still visit plain nodes in mixed groups.
     crate::scan::classify::parallel_project_phase(
         &classify_input,
         &schedule_of(ElementKind::Node)?,
         None,
-        || matches!(region, Region::Polygon(_)).then(DenseNodeColumns::new),
+        DenseNodeColumns::new,
         |_, buffer, columns| {
             let buffer = buffer.for_selection()?;
             let block = buffer.classify()?;
             let mut matching = Vec::new();
             if block.has_kind(ElementKind::Node) {
-                visit_node_coordinates(&block, columns.as_mut(), |id, lat, lon| {
+                visit_node_coordinates(&block, columns, |id, lat, lon| {
                     if region.contains_decimicro(&exact_bbox, lat, lon) {
                         matching.push(id);
                     }
@@ -543,13 +541,13 @@ fn simple_nodes_two_phase(
             &classify_input,
             &classify_schedule,
             None,
-            || matches!(region_ref, Region::Polygon(_)).then(DenseNodeColumns::new),
+            DenseNodeColumns::new,
             |position, buffer, columns| {
                 let buffer = buffer.for_selection()?;
                 let block = buffer.classify()?;
                 let mut matching = Vec::new();
                 let mut scanned = 0;
-                visit_node_coordinates(&block, columns.as_mut(), |id, lat, lon| {
+                visit_node_coordinates(&block, columns, |id, lat, lon| {
                     scanned += 1;
                     if region_ref.contains_decimicro(exact_bbox_ref, lat, lon) {
                         matching.push(id);

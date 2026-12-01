@@ -21,6 +21,40 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Deleted records at the undefined location; bbox simple on columns (bygg, 2026-12-01, variant uncommitted against `096d7e13`)
+
+```sh
+brokkr bench --iterations 1 --commit HEAD region-extract --dataset germany --strategy S
+brokkr bench --iterations 1 region-extract --dataset germany --strategy S
+```
+
+A is `096d7e13`. B reads each dense group's `visible` column during
+classification and places a deleted record at the undefined location,
+and every simple route now classifies a bbox through the checked dense
+columns (polygon regions already did, previous record's "Polygon columns"
+section), not the element walk. Germany sorted indexed, dataset bbox, warm,
+alternating.
+
+| Strategy | Arm | Run | Wall |
+|---|---|---|---:|
+| simple | A | `5f91c1a1` | 3,738 ms (first cell, cold, not counted) |
+| simple | B | `42350357` | 2,124 ms |
+| simple | A | `1a1f9675` | 2,445 ms |
+| simple | B | `2d80f8d5` | 2,127 ms |
+| simple | A | `16f797b8` | 2,452 ms |
+| simple | B | `81db0fe8` | 2,130 ms |
+| smart | A | `6a57d285` | 2,670 ms |
+| smart | B | `72236ee1` | 2,694 ms |
+| smart | A | `9c8c254a` | 2,664 ms |
+| smart | B | `eac2aedf` | 2,692 ms |
+
+Simple about 13 % faster in both warm pairs: the bbox element walk was
+slower than the columns, as the polygon routes found. Smart, which already
+classified on columns and only gains the `visible` read, is +0.9 % in both
+pairs, inside noise. Germany is a snapshot with no deleted record, so
+neither number prices the masking itself, which only history-shaped input
+reaches.
+
 ### Unsorted multi-extract in one shared run (bygg, 2026-12-01, variant uncommitted against `e893de62`)
 
 ```sh

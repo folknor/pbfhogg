@@ -340,6 +340,7 @@ fn count_blobs(
         classify::StreamFilter {
             kind: plan.kind_filter,
             blob: plan.blob_filter.as_ref(),
+            ..classify::StreamFilter::ALL
         },
         thread_override,
         init,

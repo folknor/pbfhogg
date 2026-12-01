@@ -138,6 +138,16 @@ ordinary run-ahead, not the eight-per-worker default; `cat --clean` and
 `repack` set their own 64.
 The initial precondition reader uses its own description of the same pin.
 
+`check --ids` without `--full` runs one pass on the same pool through
+`stream_project_phase_ordered_routed`, whose route sees every data blob on
+the walk's thread: it records each claimed blob's frame offset for type
+order, whether or not the blob is read, and publishes the blobs claiming a
+selected kind and every unindexed blob. Results merge in file order, so of
+two damaged blobs the earlier in the file is reported, on every run. The
+kind-phased `--full` and the bare check pair keep the completed walk: they
+size ID sets from its claimed maxima, and the pair arbitrates its front
+probe against the walk.
+
 Forced raw `repack` feeds its existing planner with a 64-blob result
 window and the same retained-source budget. It writes nodes to staged
 output and spools ways and relations for replay in kind order. The replay
@@ -473,7 +483,12 @@ classify phases record each blob's observed ID extent, every occurrence
 included, so smart's extra-way pass reads only way blobs whose extent may hold
 an extra way, and the write pass only way and relation blobs whose extent may
 hold a selected one and node blobs whose claimed ID range may hold a selected
-node (every unindexed blob under `--force`). At a small region the node write
+node (every unindexed blob under `--force`). On unsorted input smart's
+extra-way pass has no extents to cut by and reads every way blob as a new
+header walk discovers it (`stream_project_phase_unordered`, pruning by kind
+in the walk); its dependency IDs are complete after pass 1 and it merges
+by set union, so the walk's refusal still outranks it and nothing waits for
+the walk's end. At a small region the node write
 still reads most node blobs: OSM IDs are chronological, so a city's nodes
 reach nearly every node blob.
 

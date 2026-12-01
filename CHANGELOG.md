@@ -702,6 +702,16 @@
 
 ### Changed
 
+- **`check --ids` reads blobs while it is still reading the file's blob
+  headers, and names the first damaged blob in file order.** Without
+  `--full` the ID check used to walk every header, then read one kind at a
+  time; it now judges every kind in one pass that starts on the first blob
+  the walk finds. Reports are unchanged. On a file with two damaged blobs of
+  different kinds, the one earlier in the file is now reported on every
+  run, where the kind read first used to win. A malformed frame or partial
+  index anywhere in the file still outranks any blob error. On bygg against
+  `7635933d`, Germany took 27% less time cold and 3% less warm.
+
 - **`renumber` rewrites nodes while it is still reading the file's blob
   headers.** The node pass used to wait for a walk over every header in
   the file; it now starts on the first node blob the walk finds. Output

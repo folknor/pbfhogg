@@ -690,29 +690,11 @@ pub(super) fn extract_smart(
     // refs pass 1 does not include into extra_node_ids. On sorted input the
     // pass reads only the way blobs whose observed extent may hold an extra
     // way (none when there are none); the unsorted fallback builds a full
-    // way schedule.
+    // way schedule, reading way blobs as the header walk discovers them.
+    // Every input is complete after pass 1 and the merge is a set union, so
+    // nothing waits for the walk; a walk refusal still outranks the pass,
+    // and nothing it inserts is used before both succeed.
     {
-        host.invocation.marker("SMART_PASS2_SCHEDULE_START");
-        let (way_schedule, shared_file) = match &result.schedules {
-            Some(schedules) => (
-                select_by_extent(
-                    &schedules.way_schedule,
-                    &schedules.way_extents,
-                    &[&handler.extra_way_ids],
-                )?,
-                crate::read::input::InputFile::open(input)?,
-            ),
-            None => crate::scan::classify::build_classify_schedule(
-                input,
-                Some(crate::ElementKind::Way),
-                crate::scan::classify::KindClaims::Refuse,
-                host,
-            )?,
-        };
-        host.invocation
-            .counter("smart_pass2_way_blobs", way_schedule.len());
-        host.invocation.marker("SMART_PASS2_SCHEDULE_END");
-
         let extra_way_ids_ref = &handler.extra_way_ids;
         let bbox_node_ids_ref = &result.bbox_node_ids;
         let outside_way_node_ids_ref = &result.outside_way_node_ids;
@@ -724,35 +706,60 @@ pub(super) fn extract_smart(
         // memory peak it was originally framed as fixing turned out to be
         // elsewhere (cold-arena-page residency cascade, addressed by the
         // PASS1 schedule-reuse commits `d4ea760` and `0b085b1`).
-        host.invocation.marker("SMART_PASS2_CLASSIFY_START");
-        crate::scan::classify::parallel_project_phase(
-            &shared_file,
-            &way_schedule,
-            None,
-            Vec::<i64>::new,
-            |_, buffer, scratch| {
-                let buffer = buffer.for_selection()?;
-                let block = buffer.classify()?;
-                scratch.clear();
-                for way in block.ways() {
-                    // Extra ways exclude the direct matches, and refs pass 1
-                    // already includes stay out of the extra node IDs.
-                    if extra_way_ids_ref.get(way.id()) {
-                        scratch.extend(way.refs().filter(|&id| {
-                            !bbox_node_ids_ref.get(id) && !outside_way_node_ids_ref.get(id)
-                        }));
-                    }
+        let project = |buffer: crate::read::block::BlockBuffer<'_>, scratch: &mut Vec<i64>| {
+            let buffer = buffer.for_selection()?;
+            let block = buffer.classify()?;
+            scratch.clear();
+            for way in block.ways() {
+                // Extra ways exclude the direct matches, and refs pass 1
+                // already includes stay out of the extra node IDs.
+                if extra_way_ids_ref.get(way.id()) {
+                    scratch.extend(way.refs().filter(|&id| {
+                        !bbox_node_ids_ref.get(id) && !outside_way_node_ids_ref.get(id)
+                    }));
                 }
-                Ok(std::mem::take(scratch))
-            },
-            |_seq, refs| {
-                for id in refs {
-                    extra_node_ids.insert(id);
-                }
-            },
-            host,
-        )?;
+            }
+            Ok(std::mem::take(scratch))
+        };
+        let mut way_blobs = 0_usize;
+        let mut merge = |refs: Vec<i64>| {
+            way_blobs += 1;
+            for id in refs {
+                extra_node_ids.insert(id);
+            }
+        };
+        if let Some(schedules) = &result.schedules {
+            host.invocation.marker("SMART_PASS2_SCHEDULE_START");
+            let way_schedule = select_by_extent(
+                &schedules.way_schedule,
+                &schedules.way_extents,
+                &[&handler.extra_way_ids],
+            )?;
+            let shared_file = crate::read::input::InputFile::open(input)?;
+            host.invocation.marker("SMART_PASS2_SCHEDULE_END");
+            host.invocation.marker("SMART_PASS2_CLASSIFY_START");
+            crate::scan::classify::parallel_project_phase(
+                &shared_file,
+                &way_schedule,
+                None,
+                Vec::<i64>::new,
+                |_, buffer, scratch| project(buffer, scratch),
+                |_seq, refs| merge(refs),
+                host,
+            )?;
+        } else {
+            host.invocation.marker("SMART_PASS2_CLASSIFY_START");
+            crate::scan::classify::stream_project_phase_unordered(
+                input.into(),
+                crate::scan::classify::StreamFilter::kind(Some(crate::ElementKind::Way)),
+                Vec::<i64>::new,
+                project,
+                merge,
+                host,
+            )?;
+        }
         host.invocation.marker("SMART_PASS2_CLASSIFY_END");
+        host.invocation.counter("smart_pass2_way_blobs", way_blobs);
     }
 
     host.invocation.marker("SMART_PASS2_END");

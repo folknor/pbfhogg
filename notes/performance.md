@@ -70,27 +70,28 @@ check --locations' node pass (landed with a way-validation change, so its
 gain is not the port's alone) and degrade's node phase without `--drop-ids`
 (cold Germany -6.6%); then renumber's pass 1, on its own walker through
 the shared `stream_discovery` (cold Germany -8%, planet -4 to -9%, warm
-neutral, planet peak +0.3 to 0.6 GB). The other ports gained 7-34% cold on
+neutral, planet peak +0.3 to 0.6 GB); then `check --ids` without `--full`
+(one ordered pool over every kind, errors in file order; cold Germany
+-27%, warm -3%) and smart extract's unsorted pass 2 (pass 2 -15%, about
+300 ms of a wall dominated by pass 1). The other ports gained 7-34% cold on
 Germany except relation-only selections, whose blobs end the file
 (neutral). Measurements are in `reference/performance/` per command.
 
 Remaining completed-walk routes, surveyed and sparred (codex sessions
-`01a22bc9`, `01a2300c`) but not ported, with what could start before the
-walk ends:
+`01a22bc9`, `01a2300c`, `01a23116`) but not ported, with what could start
+before the walk ends:
 
-- smart extract's unsorted pass 2 has its dependency IDs before it builds
-  the fallback way schedule; on unsorted input ways can sit near the front,
-  so the relation-tail argument does not apply. Each blob projects a
-  bounded result merged by set union.
 - tags-filter two-pass, sparse ALTW pass 0, `check --refs`: the claimed
   maxima only size the atomic fast paths, and spill paths already accept
   uncovered IDs, so collection could run during discovery into growable
   sets. Reference checks still need complete node membership before
   judging ways. The allocation change needs its own measurement against
   the overlap.
-- `check --ids` and the bare check pair: per-blob judgements can start
-  with provisional outcomes; `stop_on_finding` and the front probe's finding
-  need separate arbitration.
+- `check --ids --full` sizes its ID sets from the claimed maxima, like the
+  three above. The bare check pair needs `stop_on_finding` and the front
+  probe's finding arbitrated separately; ported, it would also take the
+  plain `--ids` rule that the first damaged blob in file order is reported,
+  where today it reports by kind phase.
 - degrade `--drop-ids`: global selection and the writer stay behind the
   walk, but each blob's smallest-N candidates could be computed during
   discovery, keeping node, way, relation order among payload errors.
@@ -623,6 +624,50 @@ requires sorted indexed input.
 Kind: reuse join algorithms; generalize later.
 
 Commit `53c1f364` parallelized stage A streets. Price further producer/consumer changes with that path on both arms.
+
+## PERF-097 - Renumber pass-1 worker framing was ruled on the pool pass 1 left
+
+Reported by: the spar accounting of the streamed-window item, from a scout
+lateral (2026-12-01); read from source, not measured.
+
+Renumber keeps writer-side framing for its rewrite stages (the comment above
+`run_rewrite_stage`, `renumber/pool.rs`; the node trial in
+[renumber.md](../reference/performance/renumber.md#node-worker-framing-bygg-2026-11-29-against-29ff24a1)),
+with reopening tied to a change in worker waits or pool scheduling. Both
+measurements ran pass 1 on the counted pool. Since `5fb8ac7f` pass 1 runs on
+the streamed pool (`run_rewrite_stream`, `single_terminal_window`), where
+every finished task holds its whole rewritten node block until the writer
+takes it, and the pass-1 planet peak sits 0.3 to 0.6 GB above the counted
+pool. Framed results are smaller (time-filter snapshot's compressed-frame
+results did not move its peak when the window shrank), so worker framing
+on pass 1 now trades differently from what was ruled.
+
+`notes/stashed-perf-009-renumber-pass1-worker-framing.patch` (linked from
+`notes/briefs/queue.md`) patches the `Phase::Pass1` branch of
+`run_rewrite_stage`, which no longer handles pass 1, so it cannot be
+applied as a starting point. Decide whether pass-1 worker framing is worth
+a planet peak and stage-span pair on the streamed pool; either way drop or
+replace the stash.
+
+## PERF-098 - Unsorted smart extract pass 1 decodes on one thread
+
+Reported by: the PERF-004 residue pass (2026-12-01), from its Germany
+cells.
+
+On a header without `Sort.Type_then_ID`, smart's pass 1 (`extract/smart.rs`,
+the `!is_sorted` branch) runs three sequential `BlobReader` sweeps, one per
+kind, each decompressing and classifying on the calling thread. On the
+Germany `unsorted` snapshot (indexed) with the dataset bbox, pass 1 took
+33.9-35.6 s of a 37.5-39.4 s wall on bygg against `7635933d`, where passes
+2 and 3 together take about 3.5 s
+([cells](../reference/performance/extract.md#unsorted-smart-pass-2-on-the-header-walks-stream-bygg-2026-12-01-variant-uncommitted-against-7635933d)).
+The sweeps must stay kind-ordered (ways need the complete node set,
+relations the complete way set), but within a sweep each blob's work is
+independent apart from set inserts. The sorted branch already runs the same
+three phases on the parallel pools. The cost and the merge shape for the
+relation sweep's parent edges and member extras are unmeasured; price a
+per-kind parallel phase on indexed unsorted input (blobs routed by claim)
+and on unindexed input (every blob decoded per sweep) before building.
 
 # pbfhogg-verify (2026-11-21 hunt)
 

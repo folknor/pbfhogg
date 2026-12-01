@@ -601,27 +601,119 @@ fn verify_ids_streaming_parallel(
         crate::commands::input_front::sorted_and_indexed(pin, opts.direct_io, host)?;
 
     let type_filter = TypeFilter::or_all(opts.type_filter);
-
-    let (schedules, shared_file, _max_ids) = crate::scan::classify::build_classify_schedules_split(
-        pin,
-        crate::scan::classify::KindClaims::Refuse,
-        host,
-    )?;
-
-    let scanned = scan_kinds(
-        &shared_file,
-        &schedules,
-        &type_filter,
-        [None, None, None],
-        opts.max_errors,
-        host,
-    )?;
+    let scanned = streamed_scan(pin, &type_filter, opts.max_errors, host)?;
 
     host.invocation.marker("VERIFYIDS_SCAN_END");
 
     Ok(scanned
         .into_report(opts.max_errors)
         .into_report(header_sorted, indexed, false))
+}
+
+/// The default mode's scan, on the header walk's stream: [`scan_kinds`]'s
+/// judgement without its ID sets, its blobs read as the walk discovers them
+/// rather than after it.
+///
+/// One ordered pool over the blobs a selected kind needs: every blob
+/// claiming a selected kind, and every unindexed blob. A claimed blob is
+/// judged for its kind and an unindexed one for every selected kind, both
+/// by the projection [`unindexed_pass`] runs, whose results arrive in file
+/// order, so each kind's per-blob results are in file order for
+/// [`merge_kind`]. Type order covers every kind, as in [`scan_kinds`]: from
+/// every claimed blob's frame offset, recorded on the walk's thread whether
+/// or not the blob is read, or from an unindexed blob's group spans at
+/// `(frame offset, group)`. A file is one or the other: the walk refuses a
+/// partial index, and that refusal outranks the pool's result.
+///
+/// The error a damaged file reports is the first payload failure in file
+/// order, where the kind-phased scan reported the first in its node, way,
+/// relation phase order; on a file sorted by type the two agree across
+/// kinds.
+fn streamed_scan(
+    pin: &PinnedInput,
+    type_filter: &TypeFilter,
+    max_errors: usize,
+    host: &crate::host::Entered<'_>,
+) -> Result<Scanned> {
+    let limit = effective_error_limit(max_errors);
+    let mut kinds = ElementKindSet::default();
+    for kind in KINDS {
+        if selects(type_filter, kind) {
+            kinds.add(kind);
+        }
+    }
+    let mut claimed: KindSpans<(u64, usize)> = [None; 3];
+    let mut grouped: KindSpans<(u64, usize)> = [None; 3];
+    let mut per_kind: PerKind = std::array::from_fn(|_| Vec::new());
+    crate::scan::classify::stream_project_phase_ordered_routed(
+        pin.into(),
+        crate::scan::classify::StreamFilter {
+            note_unindexed: true,
+            ..crate::scan::classify::StreamFilter::ALL
+        },
+        crate::scan::classify::StreamIndex::RefusePartial(
+            crate::scan::classify::KindClaims::Refuse,
+        ),
+        None,
+        None,
+        |entry, _| match entry.claim() {
+            Some(kind) => {
+                let at = (entry.frame_start(), 0);
+                widen(&mut claimed[usize::from(kind.ordinal())], at, at);
+                selects(type_filter, kind)
+            }
+            None => true,
+        },
+        || (),
+        |buffer, _: &mut ()| -> Result<([BlobVerifyResult; 3], KindSpans<usize>)> {
+            let mut judges = KINDS.map(|kind| KindJudge::new(kind, limit));
+            let mut groups = GroupKinds::default();
+            buffer.project_ids(
+                kinds,
+                |kind, id| judges[usize::from(kind.ordinal())].push(id, None),
+                &mut groups,
+            )?;
+            Ok((judges.map(|judge| judge.r), groups.spans))
+        },
+        |_, entry, (results, groups)| {
+            let claim = entry.claim();
+            for ((kind, slots), r) in KINDS.into_iter().zip(&mut per_kind).zip(results) {
+                if selects(type_filter, kind) && claim.is_none_or(|claim| claim == kind) {
+                    slots.push(Some(r));
+                }
+            }
+            if claim.is_none() {
+                let offset = entry.frame_start();
+                for (span, group) in grouped.iter_mut().zip(groups) {
+                    if let Some((first, last)) = group {
+                        widen(span, (offset, first), (offset, last));
+                    }
+                }
+            }
+            Ok(())
+        },
+        host,
+    )?;
+    let mut scanned = Scanned {
+        type_order: Vec::new(),
+        type_order_total: 0,
+        kinds: [None, None, None],
+    };
+    // The walk refuses a mixture, so at most one of the two holds spans.
+    let spans: KindSpans<(u64, usize)> =
+        std::array::from_fn(|index| claimed[index].or(grouped[index]));
+    check_type_order(
+        &spans,
+        &mut scanned.type_order,
+        &mut scanned.type_order_total,
+        limit,
+    );
+    for (kind, per_blob) in KINDS.into_iter().zip(per_kind) {
+        if selects(type_filter, kind) {
+            scanned.kinds[usize::from(kind.ordinal())] = Some(merge_kind(per_blob, kind, limit)?);
+        }
+    }
+    Ok(scanned)
 }
 
 // ---------------------------------------------------------------------------

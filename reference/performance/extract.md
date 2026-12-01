@@ -21,6 +21,33 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Unsorted smart pass 2 on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `7635933d`)
+
+```sh
+python3 scripts/evict_page_cache.py <input>   # before each cell
+brokkr bench --iterations 1 --commit HEAD region-extract --dataset germany --snapshot unsorted --strategy smart
+brokkr bench --iterations 1 region-extract --dataset germany --snapshot unsorted --strategy smart
+```
+
+A is `7635933d`: on unsorted input smart's extra-way pass completes a way
+schedule walk, then decodes. B decodes way blobs as the walk discovers
+them (`stream_project_phase_unordered`). Germany `unsorted` snapshot
+(indexed), dataset bbox, input evicted before each cell. Pass 2 is the
+`SMART_PASS2` span.
+
+| Order | Arm | Run | Wall | Pass 1 | Pass 2 |
+|---|---|---|---:|---:|---:|
+| 1 | A | `783f560c` | 39.37 s | 35.64 s | 1954 ms |
+| 2 | B | `7b5ab2a1` | 37.51 s | 34.09 s | 1651 ms |
+| 3 | B | `78021c50` | 37.78 s | 34.37 s | 1655 ms |
+| 4 | A | `f7da4cb4` | 37.59 s | 33.89 s | 1952 ms |
+
+Pass 2 is 15% shorter in both pairs (about 300 ms). The walk is still the
+pass's critical path: it runs cold (1.42 s in A) although pass 1 read the
+whole file, and under B it stretches to 1.64 s while the workers finish
+16 ms after it. The wall differences are pass 1's variance (33.9-35.6 s),
+which the change does not touch. Landed as a small real gain.
+
 ### Complete-ways write-pass work and group-table reuse (bygg, 2026-11-30, against `f48ba9a6`)
 
 ```sh

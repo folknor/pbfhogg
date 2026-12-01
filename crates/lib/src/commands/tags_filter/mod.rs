@@ -880,7 +880,7 @@ fn tags_filter_two_pass(
                 blob: entry,
                 kind: meta.index.as_ref().map(|i| i.kind),
             });
-            // Same predicate as `build_classify_schedule_blob_filtered`: only
+            // Same predicate as the schedule walk's (`visit_schedule`): only
             // a kind or bbox filter loses pruning on an unindexed blob.
             if expr_filter.as_ref().is_some_and(BlobFilter::uses_index) {
                 walker.observe_filter_index(meta.index.as_ref());

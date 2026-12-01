@@ -100,18 +100,15 @@ build the per-kind schedule, then hands it to the parallel classify
 phase (shape-2 throughput). The serial walk is invisible at 50 k blobs
 (~3.5 s) but dominant at 1.45 M (~102 s of a 153 s wall - see the
 check-refs cell below), so these **regress on high blob count** via the
-walk term even though their payload phase is shape-2. Callers of
-`build_classify_schedules_split` (`crates/lib/src/scan/classify.rs`):
-
-- `check --refs` (`crates/lib/src/commands/check/refs.rs`)
-- `check --ids` (`crates/lib/src/commands/check/verify_ids.rs`)
-- `cat --clean` (`crates/lib/src/commands/cat/mod.rs`), which now walks through
-  `build_classify_schedule_blob_filtered` into one schedule, the same
-  serial walk
-- `repack` (`crates/lib/src/commands/repack/mod.rs`)
-- `degrade` (`crates/lib/src/commands/degrade/mod.rs`)
-- `extract --smart` shares the pattern
-  (`crates/lib/src/commands/extract/common.rs::pread_execute`)
+walk term even though their payload phase is shape-2. The completed
+walks in `crates/lib/src/scan/classify.rs` (`build_classify_schedules_split`
+and its siblings, behind `check --refs`, `check --ids --full`, the bare
+check pair and `degrade --drop-ids`, among others) have this shape. The
+streamed routes (`with_schedule_stream` and `stream_discovery`, behind
+plain `check --ids`, `cat --clean`, `repack`'s node phase, `degrade`'s
+node phase and others; `reference/pipeline.md` names them) walk the same
+serial chain, but their workers start on the first published batch, so the
+walk term overlaps the payload phase instead of preceding it.
 
 The serial walk cannot be trivially parallelized: PBF has no top-level
 blob index, so blob N+1's offset is only known after reading blob N's

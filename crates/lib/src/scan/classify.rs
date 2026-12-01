@@ -445,7 +445,7 @@ fn resolve_thread_count(threads: Option<usize>, resources: &dyn crate::host::Res
 ///
 /// Lives here rather than in `tags_filter` because the tag index is a
 /// schedule-building concern: `tags_count` reaches the same blobs through
-/// [`build_classify_schedule_blob_filtered`] and must apply the identical rule,
+/// the streamed schedule walk ([`visit_schedule`]) and must apply the identical rule,
 /// and two copies of "when may I skip this blob" is exactly how a filter starts
 /// dropping matches on one path and not the other.
 pub(crate) fn blob_filter_check(
@@ -487,14 +487,18 @@ pub(crate) fn blob_filter_check(
 /// file handle (opened with `posix_fadvise(RANDOM)`) and path, reused to
 /// avoid a second `open` at scan end. A pinned `input` is opened from its
 /// pin, so the walk and the workers read the file the run pinned.
+///
+/// Test-only: every production pass that reads a whole kind runs on the
+/// walk's stream ([`stream_project_phase_unordered`] and its siblings), or
+/// needs the claims beside the schedule.
+#[cfg(test)]
 pub(crate) fn build_classify_schedule<'a>(
     input: impl Into<InputSource<'a>>,
     kind_filter: Option<crate::ElementKind>,
     claims: KindClaims,
     host: &crate::host::Entered<'_>,
 ) -> Result<(Vec<ScheduledBlob>, InputFile)> {
-    let (schedule, file, _skipped) =
-        build_classify_schedule_blob_filtered(input, kind_filter, None, claims, host)?;
+    let (schedule, file, _skipped) = schedule_walk(input, kind_filter, None, claims, None, host)?;
     Ok((schedule, file))
 }
 
@@ -548,27 +552,6 @@ fn consume_leading_header(
     Ok(())
 }
 
-/// [`build_classify_schedule`] plus an optional blob-level tag filter.
-///
-/// The third return value is how many blobs the tag index let us skip, for the
-/// caller to report.
-///
-/// `blob_filter` must be derived from the *same* expressions the per-element
-/// pass will apply, or blobs holding matches get dropped. `tags_filter`'s
-/// `blob_filter_from_expressions` is the one producer; it deliberately clears
-/// the whole key set when any expression's key matcher cannot be expressed as
-/// key-set membership, because the filter is a union.
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn build_classify_schedule_blob_filtered<'a>(
-    input: impl Into<InputSource<'a>>,
-    kind_filter: Option<crate::ElementKind>,
-    blob_filter: Option<&crate::blob_meta::BlobFilter>,
-    claims: KindClaims,
-    host: &crate::host::Entered<'_>,
-) -> Result<(Vec<ScheduledBlob>, InputFile, u64)> {
-    schedule_walk(input, kind_filter, blob_filter, claims, None, host)
-}
-
 /// The one schedule walk. `indexes`, when given, receives each scheduled
 /// entry's indexdata claim at the entry's position.
 fn schedule_walk<'a>(
@@ -585,6 +568,7 @@ fn schedule_walk<'a>(
         walker,
         kind_filter,
         blob_filter,
+        false,
         claims,
         |entry, index| {
             schedule.push(entry);
@@ -624,6 +608,7 @@ fn visit_schedule(
     mut walker: HeaderWalker,
     kind_filter: Option<crate::ElementKind>,
     blob_filter: Option<&crate::blob_meta::BlobFilter>,
+    note_unindexed: bool,
     claims: KindClaims,
     mut visit: impl FnMut(ScheduledBlob, Option<crate::blob_meta::BlobIndex>),
     host: &crate::host::Entered<'_>,
@@ -638,7 +623,8 @@ fn visit_schedule(
         // A tag-key-only blob filter prunes through tagdata, so missing
         // indexdata only matters to a kind filter or an index-backed blob
         // filter (same predicate as the pipelined reader's note).
-        if kind_filter.is_some()
+        if note_unindexed
+            || kind_filter.is_some()
             || blob_filter.is_some_and(crate::blob_meta::BlobFilter::uses_index)
         {
             walker.observe_filter_index(meta.index.as_ref());
@@ -720,9 +706,9 @@ impl KindSchedules {
 }
 
 /// Like [`build_classify_schedule`] but sorts every data blob by kind from a
-/// single header pass. At planet / Europe scale the header walk is itself
-/// ~15 s; callers that need all three kinds would otherwise pay that cost
-/// three times.
+/// single header pass. A cold header walk over a large file costs seconds;
+/// callers that need all three kinds would otherwise pay that cost three
+/// times.
 ///
 /// An indexed file yields one schedule per claimed kind and an unindexed one
 /// a single schedule of every blob ([`KindSchedules`]); a partially indexed
@@ -939,6 +925,7 @@ pub(crate) fn parallel_project_phase<S: Send, R: Send>(
 /// private until the full framing walk and the worker pool both succeed.
 pub(crate) fn stream_project_phase_unordered<S: Send, R: Send>(
     source: InputSource<'_>,
+    filter: StreamFilter<'_>,
     worker_init: impl Fn() -> S + Send + Sync,
     project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Send + Sync,
     mut merge: impl FnMut(R),
@@ -946,7 +933,7 @@ pub(crate) fn stream_project_phase_unordered<S: Send, R: Send>(
 ) -> Result<()> {
     with_schedule_stream(
         source,
-        StreamFilter::ALL,
+        filter,
         StreamIndex::RefusePartial(KindClaims::Refuse),
         host,
         publish_all,
@@ -1662,7 +1649,39 @@ pub(crate) fn stream_project_phase_ordered<S, R: Send>(
     merge: impl FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>,
     host: &crate::host::Entered<'_>,
 ) -> Result<u64> {
-    let streamed = with_schedule_stream(source, filter, index, host, publish_all, |input, rx| {
+    stream_project_phase_ordered_routed(
+        source,
+        filter,
+        index,
+        threads,
+        window,
+        publish_all,
+        worker_init,
+        project,
+        merge,
+        host,
+    )
+}
+
+/// [`stream_project_phase_ordered`] with a `route` that sees every entry
+/// the filter selects, in file order on the walk's thread, with its
+/// indexdata claim, and says whether to publish it: for a pass that keeps
+/// a fact about every blob (`check --ids`' type order covers kinds it does
+/// not read) while reading only some.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_project_phase_ordered_routed<S, R: Send>(
+    source: InputSource<'_>,
+    filter: StreamFilter<'_>,
+    index: StreamIndex,
+    threads: Option<usize>,
+    window: Option<std::num::NonZeroUsize>,
+    route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>) -> bool + Send,
+    worker_init: impl Fn() -> S + Sync,
+    project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Sync,
+    merge: impl FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>,
+    host: &crate::host::Entered<'_>,
+) -> Result<u64> {
+    let streamed = with_schedule_stream(source, filter, index, host, route, |input, rx| {
         run_stream_ordered(
             input,
             &mut rx.into_iter().flatten(),
@@ -1723,16 +1742,21 @@ pub(crate) fn run_stream_ordered<S, R: Send>(
 pub(crate) struct StreamFilter<'f> {
     pub(crate) kind: Option<crate::ElementKind>,
     pub(crate) blob: Option<&'f crate::blob_meta::BlobFilter>,
+    /// Report an unindexed data blob as a filter that cannot skip it, as
+    /// the walk does for a kind or index-backed blob filter: for a caller
+    /// that prunes by kind in its own `route` instead.
+    pub(crate) note_unindexed: bool,
 }
 
 impl StreamFilter<'_> {
     pub(crate) const ALL: Self = Self {
         kind: None,
         blob: None,
+        note_unindexed: false,
     };
 
     pub(crate) fn kind(kind: Option<crate::ElementKind>) -> Self {
-        Self { kind, blob: None }
+        Self { kind, ..Self::ALL }
     }
 }
 
@@ -1780,6 +1804,7 @@ fn with_schedule_stream<T>(
                 walker,
                 filter.kind,
                 filter.blob,
+                filter.note_unindexed,
                 claims,
                 |entry, index| {
                     if route(&entry, index.as_ref()) {

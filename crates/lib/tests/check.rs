@@ -1061,6 +1061,99 @@ fn check_ids_stops_on_a_way_blob_claiming_another_kind() {
     assert_eq!(unseen.way_count, 0);
 }
 
+/// `check --ids` reads its blobs as the header walk discovers them, in one
+/// ordered pool, so of two lying blobs of different claimed kinds the one
+/// earlier in the file is named, every run: here a blob claiming relations
+/// before one claiming ways, which a scan phased by kind would reverse.
+#[test]
+fn check_ids_names_the_first_lying_blob_in_file_order() {
+    let dir = crate::common::test_scratch();
+    let honest = dir.path().join("honest.osm.pbf");
+    write_blobs(
+        &honest,
+        &[Blob::Ways(&[way(10, &[1])]), Blob::Nodes(&[node(1)])],
+        true,
+    );
+    let bytes = std::fs::read(&honest).expect("read the fixture");
+    let bytes = crate::common::adversarial::mutate_blob_header_indexdata(&bytes, 1, |index| {
+        assert_eq!(index[1], 1, "frame 1 is the way blob");
+        index[1] = 2;
+    });
+    let bytes = crate::common::adversarial::mutate_blob_header_indexdata(&bytes, 2, |index| {
+        assert_eq!(index[1], 0, "frame 2 is the node blob");
+        index[1] = 1;
+    });
+    let path = dir.path().join("two-lies.osm.pbf");
+    std::fs::write(&path, bytes).expect("write the forged file");
+    for run in 0..16 {
+        let pbfhogg::check::CheckOutcome::Stopped(stopped) = verify_ids_outcome(&path, false, None)
+        else {
+            panic!("run {run}: the check must stop at a contradicted claim");
+        };
+        assert_eq!(stopped.blob, Some(1), "run {run}");
+        assert_eq!(
+            stopped.contradiction(),
+            Some(pbfhogg::KindContradiction {
+                claimed: pbfhogg::ElementKind::Relation,
+                found: pbfhogg::ElementKind::Way,
+            }),
+            "run {run}"
+        );
+    }
+}
+
+/// `check --ids` starts its workers on the header walk's stream, before the
+/// walk reaches an unindexed blob past them. The walk's partial-index
+/// verdict still decides the check, at that blob, over valid blobs and over
+/// a payload the workers refused long before the walk reached the tail.
+#[test]
+fn check_ids_stops_on_a_late_partial_index_after_workers_start() {
+    use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
+    use pbfhogg::writer::{Compression, PbfWriter};
+
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("late-unindexed.osm.pbf");
+    let header = HeaderBuilder::new().sorted().build().expect("build header");
+    let mut writer = PbfWriter::new(Vec::new(), Compression::None);
+    writer.write_header(&header).expect("write header");
+    let mut nodes = BlockBuilder::new();
+    nodes.add_node(1, 0, 0, [], None);
+    let node = nodes.take().expect("take").expect("a block");
+    // The tail lies beyond the scanner queue and the reorder window.
+    for _ in 0..2_048 {
+        writer.write_primitive_block(node).expect("node");
+    }
+    let prefix = writer.into_inner().expect("bytes");
+    let stop = |prefix: Vec<u8>, what: &str| {
+        let tail = prefix.len() as u64;
+        let mut ways = BlockBuilder::new();
+        ways.add_way(1, [], &[1], None);
+        let mut writer = PbfWriter::new(prefix, Compression::None);
+        writer
+            .write_primitive_block_no_indexdata(ways.take().expect("take").expect("a block"))
+            .expect("unindexed way");
+        std::fs::write(&path, writer.into_inner().expect("bytes")).expect("write fixture");
+
+        let pbfhogg::check::CheckOutcome::Stopped(stopped) = verify_ids_outcome(&path, false, None)
+        else {
+            panic!("{what}: a late partial index stops the check");
+        };
+        assert!(
+            matches!(stopped.reason, pbfhogg::check::StopReason::PartiallyIndexed),
+            "{what}: {stopped:?}"
+        );
+        assert_eq!(stopped.blob, Some(2_049), "{what}");
+        assert_eq!(stopped.offset, Some(tail), "{what}");
+    };
+    stop(prefix.clone(), "valid nodes");
+    stop(
+        crate::common::adversarial::mutate_blob_payload(&prefix, 2, |payload| {
+            *payload = vec![0xff];
+        }),
+        "a refused node payload",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Unindexed input: one combined pass, rejudged on a miss
 // ---------------------------------------------------------------------------

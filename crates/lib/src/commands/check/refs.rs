@@ -849,8 +849,8 @@ pub(super) fn check_refs_inner(
 
     host.invocation.marker("CHECKREFS_SCAN_START");
 
-    // Single header-chain walk sorting every blob by kind at once. At
-    // Europe scale the header walk is ~15 s; one walk per kind would triple
+    // Single header-chain walk sorting every blob by kind at once. A cold
+    // walk over a large file costs seconds; one walk per kind would triple
     // that cost.
     let (schedules, shared_file, max_ids) =
         build_classify_schedules_split(input, crate::scan::classify::KindClaims::Refuse, host)?;

@@ -290,6 +290,7 @@ pub fn parse_ids_from_pbf<'a>(
     }
     crate::scan::classify::stream_project_phase_unordered(
         input.into(),
+        crate::scan::classify::StreamFilter::ALL,
         crate::read::project_ids::IdScratch::default,
         |buffer, scratch| {
             let (crate::read::project_ids::KindIds { .. }, accepted) = buffer

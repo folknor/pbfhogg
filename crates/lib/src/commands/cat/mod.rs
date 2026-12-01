@@ -1474,8 +1474,8 @@ fn run_filtered_pass(
     let pass = classify::stream_project_phase_ordered(
         file.into(),
         classify::StreamFilter {
-            kind: None,
             blob: kind_filter,
+            ..classify::StreamFilter::ALL
         },
         StreamIndex::AcceptPartial,
         None,

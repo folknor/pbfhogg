@@ -1,5 +1,33 @@
 # Check
 
+## check --ids reads its blobs on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `7635933d`)
+
+```sh
+python3 scripts/evict_page_cache.py <input>   # cold cells only, before each
+brokkr bench --iterations 1 --commit HEAD id-order --dataset germany
+brokkr bench --iterations 1 id-order --dataset germany
+```
+
+A is `7635933d`: the split walk completes, then one unordered phase per
+kind. B judges every blob in one ordered pool fed by the walk as it runs
+(`stream_project_phase_ordered_routed`), type order from the claims the
+walk's route records. Default `check --ids`, indexed Germany.
+
+| Order | Arm | Cache | Run | Wall |
+|---|---|---|---|---:|
+| 1 | A | cold | `e2368f70` | 2057.7 ms |
+| 2 | B | cold | `7fbacdc5` | 1504.9 ms |
+| 3 | B | cold | `a6ff0800` | 1500.7 ms |
+| 4 | A | cold | `33827a8a` | 2052.6 ms |
+| 5 | A | warm | `e86b48d9` | 798.6 ms |
+| 6 | B | warm | `6b9a8100` | 772.1 ms |
+| 7 | A | warm | `1b4ab0c6` | 802.7 ms |
+| 8 | B | warm | `2cc7bf1c` | 777.1 ms |
+
+Cold, B is 27% faster: the cold walk (about 1.25 s) no longer precedes
+the workers. Warm, B is 3% faster, one phase's pool startup and teardown
+instead of three. Landed. Planet not run: Germany resolves both effects.
+
 ## check --locations joins node projections instead of decoding node blobs again (bygg, 2026-12-01, against `8f4a1164`)
 
 The up-front pass keeps each node blob's records as a projection, zigzag

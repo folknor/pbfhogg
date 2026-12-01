@@ -418,14 +418,11 @@ cells land. This section tracks the remaining axes and dataset gaps.
   snapshot-range axis is a single pairing. Downloading another
   snapshot 2-4 weeks away would let us measure diff-wall vs
   snapshot-delta-size empirically.
-- [ ] **No real dataset crosses the antimeridian (bz pbfhogg#75).** The
-  geocode model is periodic in longitude and has no domain bound, and
-  `pbfhogg-verify geocode-seam` judges a fixed fixture across the seam and
-  past 85 degrees of latitude on every suite run. What real data would add
-  is breadth: a Fiji dataset (Geofabrik `australia-oceania/fiji` via
-  `brokkr run --with pbfhogg pbfhogg-datasets -- download australia-oceania/fiji`,
-  plus its `brokkr.d/hosts` block) judged by `geocode`, which needs Fiji
-  in the verifier's ELIGIBLE_DATASETS, the maintainer's call.
+- [ ] **Fiji is registered on bygg only.** Real seam data is judged by
+  `brokkr run verify geocode --dataset fiji` (eligible, seam-required),
+  but dm6 and plantasjen have no fiji entry; on each host run
+  `brokkr run datasets download australia-oceania/fiji` and add `seq`
+  from the header (TOOL-074).
 
 ### Un-benched permutations (low priority)
 

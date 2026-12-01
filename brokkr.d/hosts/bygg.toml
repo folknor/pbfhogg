@@ -668,3 +668,17 @@ xxhash = "2ddabda24ca9bbc244d8dadb78763154"
 
 [bygg.datasets.planet.expect.diff-snapshots]
 "7facb6386ff18bba38b176ee720fec62+e7f431ab422a0ccdb75d270528ac3e2e" = "differs"
+
+[bygg.datasets.fiji]
+origin = "download.geofabrik.de/australia-oceania/fiji"
+download_date = "2026-12-01"
+
+[bygg.datasets.fiji.pbf.raw]
+file = "fiji-20261201.osm.pbf"
+xxhash = "734fb22e30ef84be9dd38efbea54d66c"
+seq = 4917
+
+[bygg.datasets.fiji.pbf.indexed]
+file = "fiji-20261201-with-indexdata.osm.pbf"
+xxhash = "226ad7bfe8ceeac224c334ae43819781"
+seq = 4917

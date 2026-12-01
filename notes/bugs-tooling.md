@@ -89,6 +89,20 @@ configures the wrong sequence namespace, which `base_seq` then trusts. The
 documentation and refusal policy are correct. The operational guidance is
 what is wrong.
 
+## TOOL-074 - A Geofabrik download without --osc-seq leaves seq to be copied by hand
+
+Reported by: spar implementer for bz pbfhogg#75 [P3].
+
+`brokkr run datasets download australia-oceania/fiji` registered the raw
+and indexed entries without `seq` and printed the NOTE asking for
+`header.replication.sequence` to be added by hand (`download.rs`, the
+`osc.learned.is_none()` branch). For a Geofabrik source the header
+sequence is in the namespace of the region's own `-updates` feed, and the
+tool has just run `pbfhogg cat` over the file, so it could read and
+register the sequence itself; the entries were completed by hand (4917).
+Planet differs (TOOL-018): its header sequence is minutely, so the same
+automation must not apply there.
+
 ## TOOL-028 - diff-text accepts raw inputs that bypass its advertised engine
 
 Reported by: bench.

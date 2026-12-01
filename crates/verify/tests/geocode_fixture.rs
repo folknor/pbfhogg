@@ -236,7 +236,9 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
         h.run.watch(&input).unwrap();
         std::fs::write(dir.join("fault"), fault).unwrap();
         let name = format!("geocode-{}", if fault.is_empty() { "clean" } else { fault });
-        let judged = super::judge(&mut h, &name, |h| checks::geocode::run(h, &input, true));
+        let judged = super::judge(&mut h, &name, |h| {
+            checks::geocode::run(h, &input, true, false)
+        });
         match (failed, error) {
             (None, None) => {
                 assert_eq!(
@@ -275,9 +277,27 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
     fake_pbf::write(&empty, &[SORTED], "empty");
     h.run = run::Run::create(&dir, exe, true).unwrap();
     h.run.watch(&empty).unwrap();
-    let result = h.run_check("geocode-empty", |h| checks::geocode::run(h, &empty, true));
+    let result = h.run_check("geocode-empty", |h| {
+        checks::geocode::run(h, &empty, true, false)
+    });
     assert!(
         matches!(result, Err(error::Error::Tool(ref why)) if why.contains("no address point and no street")),
+        "{result:?}"
+    );
+    seam_required(&mut h, exe, &dir, &input);
+}
+
+/// Required to judge across the antimeridian, an input nowhere near it is
+/// a verifier coverage error, never a PASS that did not look there.
+fn seam_required(h: &mut harness::Harness, exe: &Path, dir: &Path, input: &Path) {
+    h.run = run::Run::create(dir, exe, true).unwrap();
+    h.run.watch(input).unwrap();
+    let result = h.run_check("geocode-seam-required", |h| {
+        checks::geocode::run(h, input, true, true)
+    });
+    assert!(
+        matches!(result, Err(error::Error::Tool(ref why))
+            if why.contains("no judgment the model certifies across the antimeridian")),
         "{result:?}"
     );
 }

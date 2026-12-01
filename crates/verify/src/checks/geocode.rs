@@ -111,8 +111,9 @@ use crate::reference::{Origin, ToolRun};
 use crate::tunables::{
     GEOCODE_ADMIN_EXACT_BAND_M, GEOCODE_ADMIN_TOLERANCE_M, GEOCODE_ADMIN_WITNESS_REACH_M,
     GEOCODE_ADMIN_WITNESSES, GEOCODE_COARSE_RADIUS_M, GEOCODE_DISTANCE_TOLERANCE_M as TOL,
-    GEOCODE_FINE_RADIUS_M, GEOCODE_GRID_E7, GEOCODE_SEED, GEOCODE_UNIFORM_QUERIES,
-    GEOCODE_WITNESS_ATTEMPTS, GEOCODE_WITNESS_QUOTA, GEOCODE_WITNESS_REACH_M,
+    GEOCODE_FINE_RADIUS_M, GEOCODE_GRID_E7, GEOCODE_SEAM_ATTEMPTS, GEOCODE_SEAM_SEED,
+    GEOCODE_SEAM_WITNESSES, GEOCODE_SEED, GEOCODE_UNIFORM_QUERIES, GEOCODE_WITNESS_ATTEMPTS,
+    GEOCODE_WITNESS_QUOTA, GEOCODE_WITNESS_REACH_M,
 };
 use crate::verify_diff_opl::{decode, parse_decimicro};
 use crate::verify_input_order::InputOrder;
@@ -155,6 +156,16 @@ struct Segment {
     a: (i32, i32),
     b_lat: i32,
     dlon: i64,
+    /// The raw endpoints lie more than half a turn apart: the path crosses
+    /// the antimeridian (or joins its two spellings).
+    crosses: bool,
+}
+
+/// Whether two raw longitudes lie more than half a turn apart, so the
+/// shorter way between them crosses the antimeridian. `-180` against `+180`
+/// is a full turn apart and counts.
+fn across(a: i64, b: i64) -> bool {
+    (b - a).abs() > lon::HALF_E7
 }
 
 /// Cell keys: a latitude row and a longitude column, columns periodic.
@@ -315,6 +326,7 @@ impl Model {
                     a,
                     b_lat: b.0,
                     dlon,
+                    crosses: across(i64::from(a.1), i64::from(b.1)),
                 });
             }
         }
@@ -355,8 +367,12 @@ impl Model {
         keys
     }
 
-    fn expect_address(&self, lat: f64, lon: f64) -> Expect<Address> {
+    /// The address expectation, and whether every tied candidate was
+    /// measured over a wrapped longitude delta.
+    fn expect_address(&self, lat: f64, lon: f64) -> (Expect<Address>, bool) {
         let (qlat, qlon, cos) = (lat.to_radians(), lon.to_radians(), lat.to_radians().cos());
+        #[allow(clippy::cast_possible_truncation)]
+        let qlon_e7 = (lon * 1e7).round() as i64;
         let mut found: Vec<(f64, usize)> = Vec::new();
         for key in Self::cells_near(lat, lon) {
             for &i in self.address_cells.get(&key).into_iter().flatten() {
@@ -367,13 +383,19 @@ impl Model {
                 found.push((d, i as usize));
             }
         }
-        expectation(&found, |i| self.addresses[i].clone())
+        expectation(
+            &found,
+            |i| self.addresses[i].clone(),
+            |i| across(qlon_e7, i64::from(self.addresses[i].lon)),
+        )
     }
 
-    fn expect_street(&self, lat: f64, lon: f64) -> Expect<StreetAnswer> {
+    /// The street expectation, and whether every tied candidate came from a
+    /// crossing segment or a query image a turn away.
+    fn expect_street(&self, lat: f64, lon: f64) -> (Expect<StreetAnswer>, bool) {
         let (qlat, qlon, cos) = (lat.to_radians(), lon.to_radians(), lat.to_radians().cos());
         let mut seen = std::collections::HashSet::new();
-        let mut found: Vec<(f64, StreetAnswer)> = Vec::new();
+        let mut found: Vec<(f64, StreetAnswer, bool)> = Vec::new();
         for key in Self::cells_near(lat, lon) {
             for &i in self.segment_cells.get(&key).into_iter().flatten() {
                 if !seen.insert(i) {
@@ -381,7 +403,7 @@ impl Model {
                 }
                 let s = self.segments[i as usize];
                 // Every image of the query is a candidate with its own snap.
-                for (t, distance_m) in projections(qlat, qlon, cos, s.a, s.b_lat, s.dlon) {
+                for (t, distance_m, turned) in projections(qlat, qlon, cos, s.a, s.b_lat, s.dlon) {
                     let (snap_lat, snap_lon) = snap(s.a, s.b_lat, s.dlon, t);
                     found.push((
                         distance_m,
@@ -390,12 +412,13 @@ impl Model {
                             snap_lat,
                             snap_lon,
                         },
+                        s.crosses || turned,
                     ));
                 }
             }
         }
         let indexed: Vec<(f64, usize)> = found.iter().enumerate().map(|(i, f)| (f.0, i)).collect();
-        expectation(&indexed, |i| found[i].1.clone())
+        expectation(&indexed, |i| found[i].1.clone(), |i| found[i].2)
     }
 
     /// Resolve the interpolation ways once every address point is known.
@@ -407,10 +430,14 @@ impl Model {
         Ok(())
     }
 
-    fn expect_interp(&self, lat: f64, lon: f64) -> Expect<interp::InterpAnswer> {
+    /// The interpolation expectation, and whether every tied candidate came
+    /// from a crossing segment or a query image a turn away. Numbering that
+    /// depends on an earlier crossing segment or an anchor joined across the
+    /// two spellings of the antimeridian is not counted.
+    fn expect_interp(&self, lat: f64, lon: f64) -> (Expect<interp::InterpAnswer>, bool) {
         let (qlat, qlon, cos) = (lat.to_radians(), lon.to_radians(), lat.to_radians().cos());
         let mut seen = std::collections::HashSet::new();
-        let mut found: Vec<(f64, interp::InterpAnswer)> = Vec::new();
+        let mut found: Vec<(f64, interp::InterpAnswer, bool)> = Vec::new();
         for key in Self::cells_near(lat, lon) {
             for &i in self.interp_cells.get(&key).into_iter().flatten() {
                 if !seen.insert(i) {
@@ -420,13 +447,18 @@ impl Model {
                 let section = &self.interp.sections[s.section as usize];
                 let index = usize::from(s.index);
                 let (a, b) = (section.nodes[index], section.nodes[index + 1]);
-                for (t, distance_m) in projections(qlat, qlon, cos, a, b.0, s.dlon) {
-                    found.push((distance_m, section.answer(index, t, s.dlon)));
+                let crosses = across(i64::from(a.1), i64::from(b.1));
+                for (t, distance_m, turned) in projections(qlat, qlon, cos, a, b.0, s.dlon) {
+                    found.push((
+                        distance_m,
+                        section.answer(index, t, s.dlon),
+                        crosses || turned,
+                    ));
                 }
             }
         }
         let indexed: Vec<(f64, usize)> = found.iter().enumerate().map(|(i, f)| (f.0, i)).collect();
-        expectation(&indexed, |i| found[i].1.clone())
+        expectation(&indexed, |i| found[i].1.clone(), |i| found[i].2)
     }
 }
 
@@ -436,6 +468,9 @@ impl Model {
 /// longitude scaled by the query's cosine and y the latitude, both radians;
 /// the query's longitude is periodic, so its image nearest `a` and the two a
 /// turn either side are all measured, and each is a candidate of its own.
+/// The third value is whether that image lies a whole turn from the raw
+/// query, taken as an integer turn index so rounding cannot flag the
+/// unshifted image.
 fn projections(
     qlat: f64,
     qlon: f64,
@@ -443,19 +478,17 @@ fn projections(
     a: (i32, i32),
     b_lat: i32,
     dlon: i64,
-) -> [(f64, f64); 3] {
+) -> [(f64, f64, bool); 3] {
+    use std::f64::consts::TAU;
     let ax = rad(i64::from(a.1));
     let near = ax + lon::wrap_rad(qlon - ax);
+    #[allow(clippy::cast_possible_truncation)]
+    let turn = ((near - qlon) / TAU).round() as i64;
     let dx = rad(dlon) * cos;
     let dy = rad(i64::from(b_lat)) - rad(i64::from(a.0));
     let len_sq = dx * dx + dy * dy;
     let ay = rad(i64::from(a.0)) - qlat;
-    [
-        near,
-        near + std::f64::consts::TAU,
-        near - std::f64::consts::TAU,
-    ]
-    .map(|px| {
+    [(near, turn), (near + TAU, turn + 1), (near - TAU, turn - 1)].map(|(px, turn)| {
         let ax = (ax - px) * cos;
         let t = if len_sq == 0.0 {
             0.0
@@ -463,7 +496,7 @@ fn projections(
             (-(ax * dx + ay * dy) / len_sq).clamp(0.0, 1.0)
         };
         let (x, y) = (ax + t * dx, ay + t * dy);
-        (t, (x * x + y * y).sqrt() * EARTH_RADIUS_M)
+        (t, (x * x + y * y).sqrt() * EARTH_RADIUS_M, turn != 0)
     })
 }
 
@@ -479,21 +512,37 @@ pub(super) fn snap(a: (i32, i32), b_lat: i32, dlon: i64, t: f64) -> (i64, i64) {
     (lat, lon::fold_e7(lon))
 }
 
-/// The expectation of one class from every candidate's distance.
-fn expectation<T>(found: &[(f64, usize)], get: impl Fn(usize) -> T) -> Expect<T> {
+/// The expectation of one class from every candidate's distance, and
+/// whether every tied candidate is `seam` (false unless some answer is
+/// expected). The flag is the model's, fixed before any answer is read, so
+/// the tool under test cannot choose whether a judgment counts.
+fn expectation<T>(
+    found: &[(f64, usize)],
+    get: impl Fn(usize) -> T,
+    seam: impl Fn(usize) -> bool,
+) -> (Expect<T>, bool) {
     let nearest = found.iter().map(|f| f.0).fold(f64::INFINITY, f64::min);
     if nearest >= GEOCODE_COARSE_RADIUS_M + TOL {
-        return Expect::None;
+        return (Expect::None, false);
     }
     if nearest > GEOCODE_COARSE_RADIUS_M - TOL {
-        return Expect::Unjudged;
+        return (Expect::Unjudged, false);
     }
+    let tied: Vec<usize> = found
+        .iter()
+        .filter(|f| f.0 <= nearest + TOL)
+        .map(|&(_, i)| i)
+        .collect();
+    let all_seam = tied.iter().all(|&i| seam(i));
     let tied = found
         .iter()
         .filter(|f| f.0 <= nearest + TOL)
         .map(|&(d, i)| (d, get(i)))
         .collect();
-    Expect::Some(nearest < GEOCODE_FINE_RADIUS_M, tied)
+    (
+        Expect::Some(nearest < GEOCODE_FINE_RADIUS_M, tied),
+        all_seam,
+    )
 }
 
 /// The value of tag `key` in a decoded tag list, the last occurrence winning.
@@ -862,14 +911,22 @@ struct Query {
     address: Expect<Address>,
     street: Expect<StreetAnswer>,
     interpolation: Expect<interp::InterpAnswer>,
+    /// Per class, whether every candidate the model permits used the
+    /// antimeridian: a wrapped longitude delta for an address, a crossing
+    /// segment or a query image a turn away for a street or interpolation.
+    seam: [bool; 3],
 }
 
 fn query(model: &Model, lat: f64, lon: f64) -> Query {
     let (text, lat, lon) = point(lat, lon);
+    let (address, address_seam) = model.expect_address(lat, lon);
+    let (street, street_seam) = model.expect_street(lat, lon);
+    let (interpolation, interp_seam) = model.expect_interp(lat, lon);
     Query {
-        address: model.expect_address(lat, lon),
-        street: model.expect_street(lat, lon),
-        interpolation: model.expect_interp(lat, lon),
+        address,
+        street,
+        interpolation,
+        seam: [address_seam, street_seam, interp_seam],
         text,
         lat,
         lon,
@@ -877,6 +934,14 @@ fn query(model: &Model, lat: f64, lon: f64) -> Query {
 }
 
 const CLASSES: [&str; 3] = ["address", "street", "interpolation"];
+/// What each class's seam count observes: the operation the model used for
+/// every candidate it permitted, not a claim that a seam-blind tool would
+/// have answered otherwise.
+const SEAM_LABELS: [&str; 3] = [
+    "every permitted candidate at a wrapped longitude delta",
+    "every permitted candidate on a crossing segment or a query image a turn away",
+    "every permitted candidate on a crossing segment or a query image a turn away",
+];
 const CATEGORIES: [&str; 3] = ["within the fine radius", "between the radii", "beyond both"];
 
 /// A point `reach_m` meters from `(lat, lon)` (decimicrodegrees) at
@@ -894,7 +959,8 @@ pub(super) fn offset(lat: i32, lon: i32, reach_m: f64, bearing: f64) -> (f64, f6
 /// The fixed query set: uniform points over the extent, then witnesses
 /// until every class the model holds has its quota in each category, then
 /// admin witnesses near boundary vertices, then same-level overlap
-/// witnesses, then `named` as given.
+/// witnesses, then seam witnesses (their count is the third value), then
+/// `named` as given.
 ///
 /// Building every class's full expectation per attempt is deliberate and
 /// cheap beside the model build; the overlap search and its witness tests
@@ -906,7 +972,7 @@ fn queries(
     model: &Model,
     admin: &admin::AdminModel,
     named: &[(f64, f64)],
-) -> Result<(Vec<Query>, admin::OverlapAccount), Error> {
+) -> Result<(Vec<Query>, admin::OverlapAccount, usize), Error> {
     let extent = model
         .extent
         .ok_or_else(|| Error::tool("the input holds no address point and no street"))?;
@@ -1004,17 +1070,104 @@ fn queries(
             out.push(query(model, lat, lon));
         }
     }
-    // Overlap witnesses, after every other draw so the queries before them
-    // do not move: points the model alone finds inside two areas of one
+    // Overlap witnesses, after every other draw of this stream so the
+    // queries before them do not move: points the model alone finds inside two areas of one
     // level, one of them certified larger.
     let (points, account) = admin.overlap_witnesses(&mut draw);
     for (lat, lon) in points {
         out.push(query(model, lat, lon));
     }
+    // Seam witnesses after every other draw, from their own stream: an
+    // input with nothing near the antimeridian appends none, so its query
+    // set is what it was without this stage. Named queries stay last, where
+    // `seam` finds them by position.
+    let seam = seam_witnesses(model);
+    let seam_found = seam.len();
+    out.extend(seam);
     for &(lat, lon) in named {
         out.push(query(model, lat, lon));
     }
-    Ok((out, account))
+    Ok((out, account, seam_found))
+}
+
+/// Queries across the antimeridian from the model's anchors near it, each
+/// kept only where the model reaches every candidate it permits in some
+/// class across the antimeridian (`Query::seam`), so a kept witness is
+/// certified before any answer is read. An anchor is an address point, a
+/// street segment's endpoint or an interpolation node whose distance to
+/// the meridian, along its parallel, is under the coarse radius; the query
+/// is placed on the other side, at the anchor's latitude, no farther from
+/// the meridian than the radius left over (and never past a quarter turn,
+/// which near a pole the radius would exceed). An anchor on the meridian
+/// itself proposes both sides, since either spelling may be stored. OSM
+/// data is split at the meridian by convention, so the earlier stages
+/// rarely land a query whose answer lies across it.
+fn seam_witnesses(model: &Model) -> Vec<Query> {
+    let meters_per_e7 = EARTH_RADIUS_M * (1e-7_f64).to_radians();
+    #[allow(clippy::cast_precision_loss)]
+    let to_meridian = |lat: i32, lon: i64| -> f64 {
+        let cos = (f64::from(lat) * 1e-7).to_radians().cos();
+        (lon::HALF_E7 - lon::fold_e7(lon).abs()) as f64 * meters_per_e7 * cos
+    };
+    // (latitude, the anchor's longitude is positive, meters to the meridian).
+    let mut anchors: Vec<(i32, bool, f64)> = Vec::new();
+    let mut consider = |lat: i32, lon: i64| {
+        let d = to_meridian(lat, lon);
+        if d < GEOCODE_COARSE_RADIUS_M {
+            let folded = lon::fold_e7(lon);
+            if folded == lon::HALF_E7 {
+                anchors.push((lat, true, d));
+                anchors.push((lat, false, d));
+            } else {
+                anchors.push((lat, folded > 0, d));
+            }
+        }
+    };
+    for a in &model.addresses {
+        consider(a.lat, i64::from(a.lon));
+    }
+    for s in &model.segments {
+        consider(s.a.0, i64::from(s.a.1));
+        consider(s.b_lat, i64::from(s.a.1) + s.dlon);
+    }
+    for section in &model.interp.sections {
+        for &(lat, lon) in &section.nodes {
+            consider(lat, i64::from(lon));
+        }
+    }
+    let mut out = Vec::new();
+    if anchors.is_empty() {
+        return out;
+    }
+    let mut draw = Draw(GEOCODE_SEAM_SEED);
+    for _ in 0..GEOCODE_SEAM_ATTEMPTS {
+        if out.len() >= GEOCODE_SEAM_WITNESSES {
+            break;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let (lat, positive, d) = anchors[(draw.next() % anchors.len() as u64) as usize];
+        let cos = (f64::from(lat) * 1e-7).to_radians().cos();
+        // Degrees of longitude the leftover radius spans on the far side,
+        // at most a quarter turn so the query stays in that hemisphere (a
+        // pole's cosine is zero or a rounding above it).
+        let reach_deg = if cos > 0.0 {
+            ((GEOCODE_COARSE_RADIUS_M - d) / (meters_per_e7 * cos) * 1e-7).min(90.0)
+        } else {
+            90.0
+        };
+        let beyond_deg = draw.unit() * reach_deg;
+        // A positive anchor's far side is the one spelled from -180.
+        let lon_deg = if positive {
+            -180.0 + beyond_deg
+        } else {
+            180.0 - beyond_deg
+        };
+        let q = query(model, f64::from(lat) * 1e-7, lon_deg);
+        if q.seam.iter().any(|&s| s) {
+            out.push(q);
+        }
+    }
+    out
 }
 
 fn tally(filled: &mut [[usize; 3]; 3], q: &Query) {
@@ -1174,9 +1327,16 @@ fn answers(
         .collect()
 }
 
-/// Judge the nearest-candidate classes, recording one verdict per class.
-fn judge_classes(harness: &mut Harness, model: &Model, queries: &[Query], answered: &[Value]) {
+/// Judge the nearest-candidate classes, recording one verdict per class;
+/// returns each class's passing seam count (see [`Query::seam`]).
+fn judge_classes(
+    harness: &mut Harness,
+    model: &Model,
+    queries: &[Query],
+    answered: &[Value],
+) -> [usize; 3] {
     let mut judged = [[0_usize; 3]; 3];
+    let mut seam = [0_usize; 3];
     let mut mismatches: [Vec<String>; 3] = Default::default();
     for (q, answer) in queries.iter().zip(answered) {
         let class = |key: &str| {
@@ -1191,7 +1351,12 @@ fn judge_classes(harness: &mut Harness, model: &Model, queries: &[Query], answer
         ];
         for (class, result) in results.into_iter().enumerate() {
             match result {
-                Ok(Some(c)) => judged[class][c] += 1,
+                Ok(Some(c)) => {
+                    judged[class][c] += 1;
+                    if q.seam[class] {
+                        seam[class] += 1;
+                    }
+                }
                 Ok(None) => {}
                 Err(why) => mismatches[class].push(format!("query {}: {why}", q.text)),
             }
@@ -1203,9 +1368,11 @@ fn judge_classes(harness: &mut Harness, model: &Model, queries: &[Query], answer
         let wrong = &mismatches[class];
         harness.msg(&format!(
             "  {name}: {} judged ({fine} within the fine radius, {between} between the radii, \
-             {none} beyond both), {} wrong{}",
+             {none} beyond both), {} wrong; {} passing with {}{}",
             fine + between + none + wrong.len(),
             wrong.len(),
+            seam[class],
+            SEAM_LABELS[class],
             if class == 2 && absence_only {
                 "; the input holds no answering range, so only absence was judged"
             } else {
@@ -1220,38 +1387,79 @@ fn judge_classes(harness: &mut Harness, model: &Model, queries: &[Query], answer
             Verdict::from_pass(wrong.is_empty()),
         );
     }
+    seam
 }
 
-/// Judge one build's admin answers at `band_m`, recording its verdict.
+/// Both builds' admin expectations, tolerance 0 first, and the seam floor.
+/// Every expectation is the model's, fixed before pbfhogg is asked, so the
+/// floor is a precondition: a missing witness never masks a wrong answer,
+/// and a wrong answer on a witness is a product failure.
+fn expect_admin(
+    harness: &mut Harness,
+    admin: &admin::AdminModel,
+    queries: &[Query],
+    require_seam: bool,
+) -> Result<[Vec<admin::AdminExpect>; 2], Error> {
+    let exact = admin_expects(harness, admin, queries, GEOCODE_ADMIN_EXACT_BAND_M);
+    let band = admin_expects(harness, admin, queries, admin::TOLERANCE_BAND_M);
+    let certified = queries.iter().any(|q| q.seam.iter().any(|&s| s))
+        || exact.iter().chain(&band).any(admin::AdminExpect::seam);
+    if require_seam && !certified {
+        return Err(Error::tool(
+            "the query search found no judgment the model certifies across the antimeridian, \
+             which this dataset is verified for; the check cannot cover that path",
+        ));
+    }
+    Ok([exact, band])
+}
+
+/// The model's admin expectation of every query at `band_m`.
+fn admin_expects(
+    harness: &mut Harness,
+    admin: &admin::AdminModel,
+    queries: &[Query],
+    band_m: f64,
+) -> Vec<admin::AdminExpect> {
+    harness.timed("admin expect", || {
+        queries
+            .iter()
+            .map(|q| admin.expect(q.lat, q.lon, band_m))
+            .collect()
+    })
+}
+
+/// Judge one build's admin answers against `expects` (one per query),
+/// recording its verdict; returns the passing seam counts (containing,
+/// excluded by holes).
 fn judge_admin(
     harness: &mut Harness,
     admin: &admin::AdminModel,
     queries: &[Query],
+    expects: &[admin::AdminExpect],
     answered: &[Value],
     label: &str,
-    band_m: f64,
-) -> Result<Vec<admin::AdminExpect>, Error> {
+) -> Result<[usize; 2], Error> {
     let mut tally = admin::AdminTally::default();
     let mut wrong = Vec::new();
-    let mut expects = Vec::with_capacity(queries.len());
     harness.timed("admin judge", || {
-        for (q, answer) in queries.iter().zip(answered) {
-            let expect = admin.expect(q.lat, q.lon, band_m);
+        for ((q, expect), answer) in queries.iter().zip(expects).zip(answered) {
             let result = answer
                 .get("admin")
                 .ok_or_else(|| "the answer has no admin key".to_owned())
-                .and_then(|v| admin.judge(&expect, v, &mut tally));
+                .and_then(|v| admin.judge(expect, v, &mut tally));
             if let Err(why) = result {
                 wrong.push(format!("query {}: {why}", q.text));
             }
-            expects.push(expect);
         }
     });
     harness.msg(&format!(
         "  admin {label}: {} containing answers judged ({} among several containing areas, \
          {} of them with a competitor certified larger, {} with a certified unique least; \
          {} postal, {} with a country code), {} empty levels inside a polygon's box, {} \
-         levels inside an owned hole, {} levels not judged, {} queries wrong",
+         levels inside an owned hole, {} levels not judged, {} queries wrong; across the \
+         antimeridian, {} passing containing answers with every permitted area holding the \
+         query only at an image a turn away and {} passing empty levels with every excluding \
+         hole doing so",
         tally.containing,
         tally.several,
         tally.ruled_out,
@@ -1261,7 +1469,9 @@ fn judge_admin(
         tally.empty_boxed,
         tally.in_owned_hole,
         tally.unjudged,
-        wrong.len()
+        wrong.len(),
+        tally.seam_containing,
+        tally.seam_hole,
     ));
     for why in wrong.iter().take(SHOWN_MISMATCHES) {
         harness.msg(&format!("    {why}"));
@@ -1278,7 +1488,7 @@ fn judge_admin(
         &format!("geocode admin answers {label} vs the osmium-derived model"),
         Verdict::from_pass(wrong.is_empty()),
     );
-    Ok(expects)
+    Ok([tally.seam_containing, tally.seam_hole])
 }
 
 /// Build the index at the non-zero admin tolerance into `index` and at
@@ -1347,15 +1557,35 @@ fn report_unmodelled(harness: &mut Harness, admin: &admin::AdminModel) {
     }
 }
 
-pub fn run(harness: &mut Harness, pbf: &Path, direct_io: bool) -> Result<Option<String>, Error> {
+/// Judge `pbf`. With `require_seam` (a dataset admitted for its antimeridian
+/// data, see `SEAM_DATASETS` in main.rs), a query set in which the model
+/// certifies no judgment across the antimeridian is a coverage error: the
+/// search found no witness, which does not establish that none exists.
+pub fn run(
+    harness: &mut Harness,
+    pbf: &Path,
+    direct_io: bool,
+    require_seam: bool,
+) -> Result<Option<String>, Error> {
     let outdir = harness.subdir("geocode")?;
     harness.msg("=== verify geocode (address, street, interpolation and admin answers) ===");
-    let judged = judge_input(harness, pbf, &outdir, direct_io, &[])?;
+    let judged = judge_input(harness, pbf, &outdir, direct_io, &[], require_seam)?;
+    let [address, street, interpolation] = judged.seam;
+    let [[exact_in, exact_hole], [band_in, band_hole]] = judged.admin_seam;
     Ok(Some(format!(
         "{} queries: every judged address, street and interpolation answer is the nearest \
          documented candidate in the osmium decoding of the input, or none beyond the radii, \
-         and every judged admin level the least containing area of the modelled boundaries",
-        judged.queries.len()
+         and every judged admin level the least containing area of the modelled boundaries; \
+         passing judgments whose every permitted candidate the model reached across the \
+         antimeridian ({}): {address} address, {street} street, {interpolation} \
+         interpolation, admin {exact_in} containing and {exact_hole} hole exclusions at \
+         tolerance 0, {band_in} and {band_hole} outside the band",
+        judged.queries.len(),
+        if require_seam {
+            "at least one certified judgment required of this dataset"
+        } else {
+            "an observation, no floor"
+        }
     )))
 }
 
@@ -1368,17 +1598,25 @@ struct Judged {
     answered: Vec<Value>,
     admin: admin::AdminModel,
     admin_expects: [Vec<admin::AdminExpect>; 2],
+    /// Passing seam judgments per class (see [`Query::seam`]).
+    seam: [usize; 3],
+    /// Passing admin seam judgments per band, tolerance 0 first:
+    /// containing answers, then hole exclusions.
+    admin_seam: [[usize; 2]; 2],
 }
 
 /// Build both indexes of `pbf`, model its decodings, draw the queries (with
 /// `named` last) and judge every class, recording one verdict per class and
-/// per admin build.
+/// per admin build. With `require_seam`, a query set holding no judgment the
+/// model certifies across the antimeridian (any class, either admin build,
+/// whichever stage drew it) is a coverage error.
 fn judge_input(
     harness: &mut Harness,
     pbf: &Path,
     outdir: &Path,
     direct_io: bool,
     named: &[(f64, f64)],
+    require_seam: bool,
 ) -> Result<Judged, Error> {
     let outdir = outdir.to_path_buf();
     let index = outdir.join("index");
@@ -1425,11 +1663,14 @@ fn judge_input(
         admin.unmodelled.len(),
     ));
     report_unmodelled(harness, &admin);
-    let (queries, overlap) = harness.timed("query draw", || queries(&model, &admin, named))?;
+    let (queries, overlap, seam_found) =
+        harness.timed("query draw", || queries(&model, &admin, named))?;
     harness.msg(&format!(
         "  same-level overlap search: {} pairs of one level with meeting boxes, {} seed \
          sites, {} witnesses kept inside two areas with one certified larger (the search \
-         finds what it finds; it does not claim every overlap)",
+         finds what it finds; it does not claim every overlap)\n  seam witness search: \
+         {seam_found} queries kept across the antimeridian from anchors within the coarse \
+         radius of it, each certified by the model before any answer is read",
         overlap.pairs, overlap.seeds, overlap.kept
     ));
     let points = outdir.join("points.txt");
@@ -1442,6 +1683,7 @@ fn judge_input(
     }
     harness.run.watch(&points)?;
 
+    let [exact_expects, band_expects] = expect_admin(harness, &admin, &queries, require_seam)?;
     let answered = answers(
         harness,
         &index,
@@ -1449,7 +1691,7 @@ fn judge_input(
         &outdir.join("pbfhogg-answers.jsonl"),
         &queries,
     )?;
-    judge_classes(harness, &model, &queries, &answered);
+    let seam = judge_classes(harness, &model, &queries, &answered);
     let exact = answers(
         harness,
         &exact_index,
@@ -1457,27 +1699,29 @@ fn judge_input(
         &outdir.join("pbfhogg-answers-tolerance-0.jsonl"),
         &queries,
     )?;
-    let exact_expects = judge_admin(
+    let exact_seam = judge_admin(
         harness,
         &admin,
         &queries,
+        &exact_expects,
         &exact,
         "at --admin-tolerance 0",
-        GEOCODE_ADMIN_EXACT_BAND_M,
     )?;
-    let band_expects = judge_admin(
+    let band_seam = judge_admin(
         harness,
         &admin,
         &queries,
+        &band_expects,
         &answered,
         "outside the band of a non-zero --admin-tolerance",
-        admin::TOLERANCE_BAND_M,
     )?;
     Ok(Judged {
         queries,
         answered,
         admin,
         admin_expects: [exact_expects, band_expects],
+        seam,
+        admin_seam: [exact_seam, band_seam],
     })
 }
 
@@ -1725,12 +1969,12 @@ mod tests {
         ]);
         let dlons: Vec<i64> = m.segments.iter().map(|s| s.dlon).collect();
         assert_eq!(dlons, [-1_600_000_000, -1_800_000_000, 1_800_000_000]);
-        let Expect::Some(true, tied) = m.expect_address(-17.0, 179.9999) else {
-            panic!("an address across the antimeridian is within the fine radius");
+        let (Expect::Some(true, tied), true) = m.expect_address(-17.0, 179.9999) else {
+            panic!("an address across the antimeridian is within the fine radius, wrapped");
         };
         assert_eq!(tied[0].1.lon, -1_800_000_000);
-        let Expect::Some(true, tied) = m.expect_street(0.0, 179.99995) else {
-            panic!("a street across the antimeridian is within the fine radius");
+        let (Expect::Some(true, tied), true) = m.expect_street(0.0, 179.99995) else {
+            panic!("a street across the antimeridian is within the fine radius, crossing");
         };
         assert_eq!(tied[0].1.name, "A");
         // A building across the antimeridian is placed beside it.
@@ -1739,6 +1983,82 @@ mod tests {
             Ok(Some((0, 1_799_999_666)))
         );
         assert_eq!(building_point(&[(0, 0), (0, 1_800_000_000)]), Ok(None));
+    }
+
+    /// The seam flag is the model's operation: a segment wholly on one side
+    /// reached from the other through a query image a turn away, a crossing
+    /// segment, and a wrapped address delta all count; a query beside a
+    /// segment on its own side, or a tie with one local candidate, does not.
+    #[test]
+    fn the_seam_flag_marks_candidates_reached_across_the_antimeridian() {
+        let m = model(&[
+            "w1 v1 Thighway=residential,name=East Nn1x-179.9999y-17.0,n2x-179.999y-17.0",
+            "w2 v1 Thighway=residential,name=Home Nn3x12.0y55.0,n4x12.01y55.0",
+            "n5 v1 Taddr:housenumber=1,addr:street=S x179.9999 y-17.0",
+        ]);
+        assert!(matches!(
+            m.expect_street(-17.0, 179.9999),
+            (Expect::Some(true, _), true)
+        ));
+        assert!(matches!(
+            m.expect_street(55.0, 12.005),
+            (Expect::Some(true, _), false)
+        ));
+        // The address on the query's own side is not wrapped.
+        assert!(matches!(
+            m.expect_address(-17.0, 179.9998),
+            (Expect::Some(true, _), false)
+        ));
+        assert!(matches!(
+            m.expect_address(-17.0, -179.9999),
+            (Expect::Some(true, _), true)
+        ));
+        let found = [(10.0, 0), (10.0, 1)];
+        assert!(matches!(expectation(&found, |i| i, |i| i == 0), (_, false)));
+        assert!(matches!(expectation(&found, |i| i, |_| true), (_, true)));
+        assert!(matches!(
+            expectation(&[(GEOCODE_COARSE_RADIUS_M + 1.0, 0)], |i| i, |_| true),
+            (Expect::None, false)
+        ));
+        assert!(matches!(
+            expectation(&[(GEOCODE_COARSE_RADIUS_M, 0)], |i| i, |_| true),
+            (Expect::Unjudged, false)
+        ));
+    }
+
+    /// Seam witnesses lie across the meridian from their anchor, in the
+    /// longitude domain even beside a pole, and an anchor stored at -180
+    /// proposes the side spelled from +180 too.
+    #[test]
+    fn seam_witnesses_cross_from_either_spelling_and_stay_in_the_domain() {
+        let m = model(&["n1 v1 Taddr:housenumber=1,addr:street=S x-180.0 y-17.0"]);
+        let found = seam_witnesses(&m);
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|q| q.seam[0]));
+        assert!(
+            found.iter().any(|q| q.lon > 0.0),
+            "no witness from the +180 side"
+        );
+        let polar = model(&[
+            "w1 v1 Thighway=residential,name=P Nn1x179.9y89.99999,n2x-179.9y89.99999",
+            "n3 v1 Taddr:housenumber=3,addr:street=P x179.99999 y89.99999",
+        ]);
+        let found = seam_witnesses(&polar);
+        assert!(!found.is_empty());
+        for q in &found {
+            assert!(
+                (-180.0..=180.0).contains(&q.lon) && q.lon.abs() >= 90.0,
+                "{}",
+                q.text
+            );
+        }
+        // Nothing near the meridian: no witness, so the query set is as before.
+        assert!(
+            seam_witnesses(&model(&[
+                "n1 v1 Taddr:housenumber=1,addr:street=S x12.0 y55.0"
+            ]))
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1757,26 +2077,29 @@ mod tests {
     #[test]
     fn the_nearest_candidate_within_the_larger_radius_is_expected() {
         let m = model(&["w1 v1 Thighway=residential,name=A Nn1x12.0y55.0,n2x12.01y55.0"]);
-        let Expect::Some(true, tied) = m.expect_street(55.0, 12.005) else {
+        let (Expect::Some(true, tied), _) = m.expect_street(55.0, 12.005) else {
             panic!("a street through the query is within the fine radius");
         };
         assert!(tied[0].0 < 1e-6, "{tied:?}");
         assert!((tied[0].1.snap_lon - 120_050_000).abs() <= 1, "{tied:?}");
         // About 556 m north: beyond the fine radius, within the coarse one.
         assert!(matches!(
-            m.expect_street(55.005, 12.005),
+            m.expect_street(55.005, 12.005).0,
             Expect::Some(false, _)
         ));
-        assert!(matches!(m.expect_street(55.05, 12.005), Expect::None));
-        assert!(matches!(m.expect_address(55.0, 12.005), Expect::None));
+        assert!(matches!(m.expect_street(55.05, 12.005).0, Expect::None));
+        assert!(matches!(m.expect_address(55.0, 12.005).0, Expect::None));
     }
 
     #[test]
     fn a_candidate_on_the_coarse_radius_is_not_judged() {
         let found = [(GEOCODE_COARSE_RADIUS_M, 0)];
-        assert!(matches!(expectation(&found, |_| ()), Expect::Unjudged));
+        assert!(matches!(
+            expectation(&found, |_| (), |_| true).0,
+            Expect::Unjudged
+        ));
         let found = [(10.0, 0), (10.0 + TOL / 2.0, 1), (11.0, 2)];
-        let Expect::Some(true, tied) = expectation(&found, |i| i) else {
+        let (Expect::Some(true, tied), _) = expectation(&found, |i| i, |_| false) else {
             panic!("within the fine radius");
         };
         assert_eq!(tied.iter().map(|t| t.1).collect::<Vec<_>>(), [0, 1]);

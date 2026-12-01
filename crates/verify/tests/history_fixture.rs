@@ -300,6 +300,7 @@ impl Fixture<'_> {
             &[],
             None,
             Err("no locations base"),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -321,7 +322,16 @@ impl Fixture<'_> {
         assert_eq!(skips, expected);
         assert_eq!(counts.skipped as usize, expected.len());
         self.h.run = run::Run::create(self.dir, self.exe, true).unwrap();
-        match all::run(self.h, self.input, false, None, &[], None, Err("none")) {
+        match all::run(
+            self.h,
+            self.input,
+            false,
+            None,
+            &[],
+            None,
+            Err("none"),
+            false,
+        ) {
             Err(crate::error::Error::Tool(why)) => {
                 assert!(why.contains("need a region"), "{why}");
             }

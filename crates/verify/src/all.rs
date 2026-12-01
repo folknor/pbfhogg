@@ -101,7 +101,9 @@ impl Suite<'_> {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+/// `require_seam`: the input is a dataset admitted for its antimeridian
+/// data, so `geocode` must judge across it (`SEAM_DATASETS` in main.rs).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) fn run(
     h: &mut Harness,
     pbf: &Path,
@@ -110,6 +112,7 @@ pub(crate) fn run(
     polygons: &[crate::extract_config::PolygonInput],
     osc: Option<&Path>,
     locations_base: Result<&Path, &str>,
+    require_seam: bool,
 ) -> Result<Counts, Error> {
     let start = Instant::now();
     if let Some(bbox) = bbox {
@@ -181,7 +184,9 @@ pub(crate) fn run(
     s.check("add-locations-to-ways", |h| {
         checks::add_locations::run(h, pbf, checks::add_locations::AltwMode::All, direct_io)
     })?;
-    s.check("geocode", |h| checks::geocode::run(h, pbf, direct_io))?;
+    s.check("geocode", |h| {
+        checks::geocode::run(h, pbf, direct_io, require_seam)
+    })?;
     s.check("geocode-seam", |h| checks::geocode::seam::run(h, direct_io))?;
     s.check("check-refs", |h| checks::check_refs::run(h, pbf))?;
     s.check("check-ids", |h| checks::check_ids::run(h, pbf, direct_io))?;

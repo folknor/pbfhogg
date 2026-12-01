@@ -144,6 +144,17 @@ pub(crate) const GEOCODE_OVERLAP_WITNESSES: usize = 300;
 /// Geocode check: candidate overlap witness points tried before giving up.
 /// Each costs one admin expectation, a scan of every polygon's box.
 pub(crate) const GEOCODE_OVERLAP_ATTEMPTS: usize = 6000;
+/// Geocode check: seam witnesses kept, each a query across the antimeridian
+/// from an address, street or interpolation node within the coarse radius
+/// of it, kept only where every candidate the model permits in some class
+/// is reached across the antimeridian. Real data is split at the meridian
+/// by OSM convention, so without these the draw lands no such query.
+pub(crate) const GEOCODE_SEAM_WITNESSES: usize = 150;
+/// Geocode check: candidate seam witness points tried before giving up.
+pub(crate) const GEOCODE_SEAM_ATTEMPTS: usize = 6000;
+/// Geocode check: the seed of the seam witness draw, its own stream so its
+/// budget never moves the queries drawn before it.
+pub(crate) const GEOCODE_SEAM_SEED: u64 = 0x7365_616d_7769_746e;
 /// Geocode check: total length (radians) under which the reader leaves an
 /// interpolation range unusable, mirrored so the model expects no answer
 /// from one (pbfhogg's `INTERP_MIN_TOTAL_LEN`; the verifier links no

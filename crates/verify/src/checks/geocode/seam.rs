@@ -347,7 +347,9 @@ pub fn run(harness: &mut Harness, direct_io: bool) -> Result<Option<String>, Err
         .map(|n| (n.1, n.2))
         .chain(TIES.iter().map(|t| (t.1, t.2)))
         .collect();
-    let judged = judge_input(harness, &fixture, &outdir, direct_io, &points)?;
+    // The fixture is drawn across the antimeridian, so its run requires a
+    // certified seam judgment too.
+    let judged = judge_input(harness, &fixture, &outdir, direct_io, &points, true)?;
     let first = judged.queries.len() - points.len();
     for (k, (what, _, _, rule)) in NAMED.iter().enumerate() {
         let i = first + k;

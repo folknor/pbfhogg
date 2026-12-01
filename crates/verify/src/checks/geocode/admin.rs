@@ -233,6 +233,13 @@ impl Ring {
             .iter()
             .any(|&k| inside(&self.pts, y, x + k as f64))
     }
+
+    /// Whether the query at its own longitude is inside, before any image a
+    /// turn away is tried. Exact for the model's unwrapped frame; it says
+    /// nothing of what a raw-ring implementation would answer.
+    fn contains_unshifted(&self, y: f64, x: f64) -> bool {
+        inside(&self.pts, y, x)
+    }
 }
 
 /// Whether the closed raw ring's frame answers the same whichever vertex
@@ -1145,6 +1152,8 @@ impl AdminModel {
         let mut unjudged = [false; 12];
         let mut boxed = [false; 12];
         let mut in_hole = [false; 12];
+        // Some excluding hole held the query at its own longitude.
+        let mut hole_unshifted = [false; 12];
         let mut containing: [Vec<usize>; 12] = Default::default();
         for &(level, b) in &self.unmodelled {
             if in_box(b) {
@@ -1165,8 +1174,12 @@ impl AdminModel {
             if !polygon.outer.contains(y, x) {
                 continue;
             }
-            if polygon.holes.iter().any(|h| h.contains(y, x)) {
+            let excluding: Vec<&Ring> = polygon.holes.iter().filter(|h| h.contains(y, x)).collect();
+            if !excluding.is_empty() {
                 in_hole[level] = true;
+                if excluding.iter().any(|h| h.contains_unshifted(y, x)) {
+                    hole_unshifted[level] = true;
+                }
                 continue;
             }
             containing[level].push(p);
@@ -1180,15 +1193,34 @@ impl AdminModel {
                 Level::None {
                     boxed: boxed[l],
                     in_hole: in_hole[l],
+                    seam: in_hole[l] && !hole_unshifted[l],
                 }
             } else {
+                let candidates = std::mem::take(&mut containing[l]);
+                let seam = self
+                    .permitted(&candidates)
+                    .all(|i| !self.polygons[i].outer.contains_unshifted(y, x));
                 Level::Some {
-                    candidates: std::mem::take(&mut containing[l]),
+                    candidates,
                     in_hole: in_hole[l],
+                    seam,
                 }
             };
         }
         out
+    }
+
+    /// The candidates some answer could pass as, decided from the model
+    /// alone: those whose least possible area is at most every other
+    /// candidate's greatest, the area condition the judge holds an answer
+    /// to. Never empty for a non-empty list, since the candidate of least
+    /// lower bound always qualifies.
+    fn permitted<'a>(&'a self, candidates: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+        candidates.iter().copied().filter(move |&i| {
+            candidates
+                .iter()
+                .all(|&j| j == i || self.polygons[i].area.0 <= self.polygons[j].area.1)
+        })
     }
 }
 
@@ -1405,12 +1437,20 @@ pub(super) enum Level {
     #[default]
     Unjudged,
     /// No containing polygon; `boxed` when some polygon of the level boxes
-    /// the query, `in_hole` when a hole of one excludes it.
-    None { boxed: bool, in_hole: bool },
-    /// The containing polygons, by index.
+    /// the query, `in_hole` when a hole of one excludes it, `seam` when
+    /// holes excluded it and each did so only at a query image a turn away.
+    None {
+        boxed: bool,
+        in_hole: bool,
+        seam: bool,
+    },
+    /// The containing polygons, by index; `seam` when every candidate an
+    /// answer could pass as (see [`AdminModel::permitted`]) contains the
+    /// query only at an image a turn away.
     Some {
         candidates: Vec<usize>,
         in_hole: bool,
+        seam: bool,
     },
 }
 
@@ -1418,6 +1458,17 @@ pub(super) enum Level {
 #[derive(Debug, Default)]
 pub(super) struct AdminExpect {
     pub(super) levels: [Level; 12],
+}
+
+impl AdminExpect {
+    /// Whether some level's expectation is certified across the
+    /// antimeridian (see [`Level`]).
+    pub(super) fn seam(&self) -> bool {
+        self.levels.iter().any(|l| match l {
+            Level::None { seam, .. } | Level::Some { seam, .. } => *seam,
+            Level::Unjudged => false,
+        })
+    }
 }
 
 /// What was judged, per path.
@@ -1435,6 +1486,12 @@ pub(super) struct AdminTally {
     pub(super) postal: usize,
     pub(super) country_code: usize,
     pub(super) unjudged: usize,
+    /// Passing containing answers whose every permitted candidate held the
+    /// query only at an image a turn away.
+    pub(super) seam_containing: usize,
+    /// Passing empty levels whose every excluding hole held the query only
+    /// at an image a turn away.
+    pub(super) seam_hole: usize,
 }
 
 /// One answered admin entry.
@@ -1493,12 +1550,22 @@ impl AdminModel {
             let got = entries.get(&level);
             match (&expect.levels[usize::from(level)], got) {
                 (Level::Unjudged, _) => tally.unjudged += 1,
-                (Level::None { boxed, in_hole }, None) => {
+                (
+                    Level::None {
+                        boxed,
+                        in_hole,
+                        seam,
+                    },
+                    None,
+                ) => {
                     if *boxed {
                         tally.empty_boxed += 1;
                     }
                     if *in_hole {
                         tally.in_owned_hole += 1;
+                    }
+                    if *seam {
+                        tally.seam_hole += 1;
                     }
                 }
                 (Level::None { .. }, Some(e)) => {
@@ -1517,6 +1584,7 @@ impl AdminModel {
                     Level::Some {
                         candidates,
                         in_hole,
+                        seam,
                     },
                     Some(e),
                 ) => {
@@ -1541,6 +1609,9 @@ impl AdminModel {
                         ));
                     };
                     tally.containing += 1;
+                    if *seam {
+                        tally.seam_containing += 1;
+                    }
                     if candidates.len() > 1 {
                         tally.several += 1;
                         let larger = |j: &usize| {
@@ -1974,6 +2045,10 @@ mod tests {
         assert!(seam.contains(500_000.0, -1_799_500_000.0));
         assert!(seam.contains(500_000.0, 1_800_000_000.0));
         assert!(!seam.contains(500_000.0, 0.0));
+        // The ring's frame starts east of the antimeridian: its own side is
+        // inside unshifted, the far side only at an image a turn away.
+        assert!(seam.contains_unshifted(500_000.0, 1_799_500_000.0));
+        assert!(!seam.contains_unshifted(500_000.0, -1_799_500_000.0));
         // The unwrapped area is the ring's own, not the rest of the world's.
         let (lo, hi) = area_interval(&seam);
         assert!(lo <= 2e12 && 2e12 <= hi, "{lo} {hi}");
@@ -1994,6 +2069,53 @@ mod tests {
             (10, 0),
             (0, 0)
         ]));
+    }
+
+    /// The seam flag of an expected level covers every candidate an answer
+    /// could pass as, decided before any answer is read: a far-side query
+    /// in one crossing area counts, the same area's own side does not, and
+    /// a local area that could also be the answer keeps it from counting.
+    #[test]
+    fn a_level_counts_as_seam_only_when_every_permitted_area_needs_a_turn() {
+        let polygon = |outer: Ring, area: (f64, f64)| Polygon {
+            level: 4,
+            name: String::new(),
+            country_code: None,
+            outer,
+            holes: Vec::new(),
+            area,
+        };
+        let crossing = || Ring::new(&seam_ring(0, 1_000_000, 1_799_000_000));
+        let seam_of = |model: &AdminModel, lon: f64| match &model.expect(0.05, lon, 0.0).levels[4] {
+            Level::Some { seam, .. } => *seam,
+            other => panic!("expected a containing level, got {other:?}"),
+        };
+        let alone = AdminModel {
+            polygons: vec![polygon(crossing(), (1.0, 2.0))],
+            ..AdminModel::default()
+        };
+        assert!(seam_of(&alone, -179.95));
+        assert!(!seam_of(&alone, 179.95));
+        // A local area whose area interval overlaps the crossing one's could
+        // be the answer too: not counted. One certified larger is not
+        // permitted, so it does not stop the count.
+        let local = || Ring::new(&square(0, -1_799_900_000, 1_000_000));
+        let tied = AdminModel {
+            polygons: vec![
+                polygon(crossing(), (1.0, 2.0)),
+                polygon(local(), (1.5, 3.0)),
+            ],
+            ..AdminModel::default()
+        };
+        assert!(!seam_of(&tied, -179.95));
+        let larger = AdminModel {
+            polygons: vec![
+                polygon(crossing(), (1.0, 2.0)),
+                polygon(local(), (5.0, 6.0)),
+            ],
+            ..AdminModel::default()
+        };
+        assert!(seam_of(&larger, -179.95));
     }
 
     #[test]

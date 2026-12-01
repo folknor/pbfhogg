@@ -85,7 +85,7 @@ struct Args {
 /// Where a check's input PBF comes from.
 #[derive(ClapArgs, Debug, Clone)]
 struct Source {
-    /// Dataset: denmark or germany (larger regions are bench-only).
+    /// Dataset: denmark, germany or fiji (larger regions are bench-only).
     #[arg(long, default_value = "denmark")]
     dataset: String,
     #[arg(long, default_value = "indexed")]
@@ -346,8 +346,24 @@ fn executable(path: &Path) -> Result<PathBuf, Error> {
 /// Germany is the scale upper bound, and on germany real runs surfaced
 /// problems denmark did not: the osmium sort reference was OOM-killed, OPL
 /// decodings filled scratch, and renumber met a far larger orphan volume.
-/// More regions are not expected; a new one is a one-line change here.
-const ELIGIBLE_DATASETS: &[&str] = &["denmark", "germany"];
+/// Fiji is the one region whose data reaches the antimeridian, so `geocode`
+/// judges real seam data there ([`SEAM_DATASETS`] requires it) (the `geocode-seam` fixture holds the exact
+/// semantics; Fiji adds breadth). A region is admitted for what its data
+/// exercises that the others do not; a new one is a one-line change here.
+const ELIGIBLE_DATASETS: &[&str] = &["denmark", "germany", "fiji"];
+
+/// The eligible datasets admitted for their antimeridian data. Selecting
+/// one asks for a seam-bearing run: `geocode` on any of its dataset-resolved
+/// inputs (every variant and snapshot under the name) requires at least one
+/// judgment the model certifies across the antimeridian, and a query set
+/// holding none is a coverage error. A fixture named with `--input` never
+/// requires it.
+const SEAM_DATASETS: &[&str] = &["fiji"];
+
+/// Whether `geocode` on this source must judge across the antimeridian.
+fn requires_seam(source: &Source) -> bool {
+    source.input.is_none() && SEAM_DATASETS.contains(&source.dataset.as_str())
+}
 
 /// Refuse a dataset-backed input from a dataset outside
 /// [`ELIGIBLE_DATASETS`]. Every dataset-resolved input (PBF, snapshot, OSC,
@@ -541,10 +557,17 @@ fn dispatch(b: &Boundary, h: &mut Harness, check: &Check) -> Result<Ending, Erro
                 checks::sort::run(h, &input, direct_io)
             })?))
         }
+        Check::Geocode(pbf) => {
+            let input = resolve_input(b, &pbf.source)?;
+            h.run.watch(&input)?;
+            let require_seam = requires_seam(&pbf.source);
+            Ok(Ending::Single(h.run_check("geocode", |h| {
+                checks::geocode::run(h, &input, pbf.direct_io, require_seam)
+            })?))
+        }
         Check::Cat(pbf)
         | Check::CatDedupe(pbf)
         | Check::InspectTags(pbf)
-        | Check::Geocode(pbf)
         | Check::Getparents(pbf)
         | Check::GetidRemoveid(pbf)
         | Check::Ids(pbf)
@@ -634,7 +657,6 @@ fn read_check(check: &Check) -> (&'static str, checks::ReadCheck) {
         Check::Cat(_) => ("cat", checks::cat::run),
         Check::CatDedupe(_) => ("cat --dedupe", checks::cat_dedupe::run),
         Check::InspectTags(_) => ("inspect-tags", checks::inspect_tags::run),
-        Check::Geocode(_) => ("geocode", checks::geocode::run),
         Check::Ids(_) => ("check-ids", checks::check_ids::run),
         Check::Repack(_) => ("repack", checks::repack::run),
         Check::Degrade(DegradeArgs {
@@ -706,6 +728,7 @@ fn dispatch_all(b: &Boundary, h: &mut Harness, suite: &SuiteArgs) -> Result<Endi
                 } else {
                     "no altw-keep-untagged base configured"
                 }),
+            requires_seam(&pbf.source),
         )?
     }))
 }
@@ -1018,12 +1041,32 @@ mod tests {
     }
 
     #[test]
-    fn only_denmark_and_germany_are_verified_on_real_data() {
-        assert!(eligible("denmark").is_ok());
-        assert!(eligible("germany").is_ok());
-        for name in ["planet", "europe", "north-america", "malta", ""] {
+    fn only_the_listed_regions_are_verified_on_real_data() {
+        for name in ["denmark", "germany", "fiji"] {
+            assert!(eligible(name).is_ok(), "{name}");
+        }
+        for name in ["planet", "europe", "north-america", "malta", "japan", ""] {
             crate::test_support::refused(eligible(name), "is not verified on real data");
         }
+        for name in SEAM_DATASETS {
+            assert!(
+                ELIGIBLE_DATASETS.contains(name),
+                "{name} is seam but not eligible"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_seam_dataset_resolved_from_the_registry_requires_seam_judgments() {
+        let source = |dataset: &str, input: Option<&str>| Source {
+            dataset: dataset.to_owned(),
+            variant: "indexed".to_owned(),
+            snapshot: None,
+            input: input.map(PathBuf::from),
+        };
+        assert!(requires_seam(&source("fiji", None)));
+        assert!(!requires_seam(&source("denmark", None)));
+        assert!(!requires_seam(&source("fiji", Some("fixture.pbf"))));
     }
 
     #[test]

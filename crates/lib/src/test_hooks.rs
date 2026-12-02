@@ -267,6 +267,9 @@ pub struct FaultPlan {
     /// Header steps a positional cache warmer completed (a header read and
     /// its payload extent passed).
     pub positional_warm_steps: Watched<AtomicU64>,
+    /// Times a positional cache warmer found every window in reach claimed
+    /// and was about to wait for discovery to move.
+    pub positional_claim_waits: Watched<AtomicU64>,
     /// The frame boundary, counted from 0 (before the first frame), at which
     /// the positional read moves from its serial start to the threaded
     /// shape: it waits there (bounded, setting `positional_hook_timed_out`
@@ -878,6 +881,7 @@ impl FaultPlan {
             positional_discovery_idle: Watched::<AtomicU64>::new(0),
             positional_budget_waits: Watched::<AtomicU64>::new(0),
             positional_warm_steps: Watched::<AtomicU64>::new(0),
+            positional_claim_waits: Watched::<AtomicU64>::new(0),
             positional_promote_at: AtomicUsize::new(0),
             built_pool_spawn_fail_at: AtomicUsize::new(usize::MAX),
             hold_built_pool_threads: AtomicBool::new(false),
@@ -1388,6 +1392,12 @@ impl FaultPlan {
     /// Called by a positional cache warmer after each completed step.
     pub(crate) fn on_positional_warm_step(&self) {
         self.positional_warm_steps.fetch_add(1, &self.bell);
+    }
+
+    /// Called by a positional cache warmer, under the windows' lock, when
+    /// every window in reach is claimed and it is about to wait.
+    pub(crate) fn on_positional_claim_wait(&self) {
+        self.positional_claim_waits.fetch_add(1, &self.bell);
     }
 
     // ---- library-built rayon pools ---------------------------------------

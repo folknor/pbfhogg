@@ -2248,7 +2248,12 @@ mod tests {
         // visible by the time that frame's blob is delivered. (The
         // first blob's callback can run before or after release reaches the
         // second frame, and the second's before or after it reaches the
-        // refusal, so neither bound is pinned tighter here.)
+        // refusal, so neither bound is pinned tighter here. Nor should it
+        // be: release runs ahead of the consumer by design, no contract
+        // promises a warning is unseen by an earlier blob's callback, and the
+        // consumer cannot observe where release stands. Visible by its own
+        // frame's delivery, suppressed after an earlier failure and
+        // published with its own frame's failure is the whole contract.)
         let mut pbf = fused_pbf(0);
         append_way(&mut pbf, 12);
         let warned = pbf.len();
@@ -2288,6 +2293,28 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(!faults.positional_hook_timed_out.load(Relaxed));
         assert_eq!(faults.positional_budget_waits.load(Relaxed), 0);
+
+        // The warning-bearing frame is the one that fails: its header was
+        // read whole, so its warning is published with its error, as the
+        // stream reports a header warning before its payload's failure.
+        let mut pbf = fused_pbf(0);
+        let warned = pbf.len();
+        append_frame_with_indexdata(&mut pbf, &way_body(34), &[0; 5]);
+        std::fs::write(&path, &pbf).unwrap();
+        let invocation = crate::host::Invocation::new();
+        invocation
+            .faults()
+            .positional_body_read_fail
+            .store(true, Relaxed);
+        let (result, seen, warnings) = read(&invocation);
+        let err = result.unwrap_err();
+        assert_eq!(err.blob_index(), Some(1), "{err}");
+        assert!(seen.is_empty(), "{seen:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(&format!(" at byte offset {warned}")),
+            "{warnings:?}"
+        );
     }
 
     /// With eviction asked for, the positional read advises the consumed

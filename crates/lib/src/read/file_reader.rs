@@ -504,6 +504,75 @@ mod tests {
         assert!(!bytes.is_empty());
     }
 
+    /// The positional read's eligibility probe: bytes below the size, none
+    /// at or past it, and no evidence (`None`) when the read itself fails,
+    /// which keeps the read on the stream. The probe reads by position, so
+    /// the stream goes on from where it stood, descriptor offset included.
+    #[test]
+    fn holds_bytes_at_tells_the_end_of_a_buffered_file_and_leaves_the_stream() {
+        use std::io::Seek as _;
+        let (mut r, bytes, dir) = small_buffered(100);
+        let mut out = Vec::new();
+        assert_eq!(r.append_to(5, &mut out).unwrap(), 5);
+        let fd_offset = |r: &super::FileReader| match &r.0 {
+            super::Inner::Buffered(b) => {
+                let mut file: &std::fs::File = b.get_ref();
+                file.stream_position().unwrap()
+            }
+            #[cfg(feature = "linux-direct-io")]
+            super::Inner::Direct(_) => unreachable!("a buffered reader"),
+        };
+        let before = fd_offset(&r);
+        assert_eq!(r.holds_bytes_at(0), Some(true));
+        assert_eq!(r.holds_bytes_at(99), Some(true));
+        assert_eq!(r.holds_bytes_at(100), Some(false));
+        assert_eq!(r.holds_bytes_at(1 << 40), Some(false));
+        assert_eq!(fd_offset(&r), before);
+        // The rest, across several refills of the 16-byte buffer.
+        assert_eq!(r.append_to(500, &mut out).unwrap(), 95);
+        assert_eq!(out, bytes);
+
+        // A descriptor that cannot be read says nothing either way.
+        let path = dir.path().join("write-only.bin");
+        std::fs::write(&path, b"bytes").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let r = super::FileReader::over_buffered(BufReader::new(file));
+        assert_eq!(r.holds_bytes_at(0), None);
+        assert_eq!(r.holds_bytes_at(5), None);
+    }
+
+    /// The probe under `O_DIRECT`, at a size no alignment divides: an aligned
+    /// read whose short delivery at the end answers `Some(false)`, and the
+    /// stream goes on with the bytes it had not yet delivered.
+    #[cfg(feature = "linux-direct-io")]
+    #[test]
+    fn holds_bytes_at_tells_the_end_of_a_direct_file_and_leaves_the_stream() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = dir.path().join("in.bin");
+        let len = 3 * 4096 + 777;
+        #[allow(clippy::cast_possible_truncation)]
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let invocation = crate::host::Invocation::new();
+        let mut r = match super::FileReader::open_in(&path, true, &invocation) {
+            Err(err) if matches!(err.kind(), crate::ErrorKind::PlatformUnsupported { .. }) => {
+                return;
+            }
+            result => result.unwrap(),
+        };
+        let mut out = Vec::new();
+        assert_eq!(r.append_to(1000, &mut out).unwrap(), 1000);
+        let size = len as u64;
+        assert_eq!(r.holds_bytes_at(0), Some(true));
+        assert_eq!(r.holds_bytes_at(size - 1), Some(true));
+        assert_eq!(r.holds_bytes_at(size), Some(false));
+        assert_eq!(r.holds_bytes_at(size + 4096), Some(false));
+        // A failed read, here a range that overflows, is no evidence.
+        assert_eq!(r.holds_bytes_at(u64::MAX), None);
+        assert_eq!(r.append_to(len, &mut out).unwrap(), len - 1000);
+        assert_eq!(out, bytes);
+    }
+
     #[cfg(feature = "linux-direct-io")]
     #[test]
     fn a_direct_stream_records_read_ahead_when_dropped_early() {

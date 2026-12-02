@@ -57,9 +57,10 @@
 //!   of the walk, finds a frame start in it by its header's bytes and walks
 //!   a throwaway chain from there, whose probes leave the header pages
 //!   cached. Nothing it does is trusted: a false start costs only its
-//!   bounded reads, and the walk reads every header itself. Release starts
-//!   them once the pipeline's decode pool is built, so they never take a
-//!   thread the required startup needs.
+//!   bounded reads, and the walk reads every header itself. They start when
+//!   the read moves to its threaded shape, which waits for the pipeline's
+//!   decode pool to be built, so they never take a thread the required
+//!   startup needs.
 //!
 //! # What is read
 //!
@@ -251,10 +252,15 @@ struct Windows {
     end: u64,
     /// The frontier at which discovery next wakes waiting warmers.
     notify_at: AtomicU64,
+    /// The read's own invocation, whose fault plan observes claim waits.
+    #[cfg(pbfhogg_test_hooks)]
+    invocation: crate::host::Invocation,
 }
 
 impl Windows {
-    fn new(start: u64, end: u64) -> Self {
+    fn new(start: u64, end: u64, invocation: &crate::host::Invocation) -> Self {
+        #[cfg(not(pbfhogg_test_hooks))]
+        let _ = invocation;
         // The window the walk starts in is the walk's own.
         let first = start.saturating_add(POSITIONAL_WINDOW_BYTES);
         Self {
@@ -262,6 +268,8 @@ impl Windows {
             moved: Condvar::new(),
             end,
             notify_at: AtomicU64::new(first),
+            #[cfg(pbfhogg_test_hooks)]
+            invocation: invocation.clone(),
         }
     }
 
@@ -288,6 +296,8 @@ impl Windows {
                 *next = start.saturating_add(POSITIONAL_WINDOW_BYTES);
                 return Some((start, (*next).min(self.end)));
             }
+            #[cfg(pbfhogg_test_hooks)]
+            self.invocation.faults().on_positional_claim_wait();
             next = self
                 .moved
                 .wait(next)
@@ -455,7 +465,7 @@ pub(crate) fn feed(
         stop: AtomicBool::new(false),
         frontier: AtomicU64::new(start),
         budget: Budget::new(&cancel),
-        windows: Windows::new(start, file_size),
+        windows: Windows::new(start, file_size, &cancel),
     };
     let ctx = Ctx {
         file: &file,
@@ -1326,30 +1336,59 @@ const SEED_LEN: usize = 4 + DATA_HEADER_START.len();
 fn warm_windows(ctx: &Ctx<'_>) {
     let shared = ctx.shared;
     let mut chunk = vec![0_u8; POSITIONAL_SEED_CHUNK_BYTES];
-    while let Some((start, end)) = shared.windows.claim(shared) {
-        if let Some(seed) = seed(ctx, &mut chunk, start, end) {
-            warm(ctx, seed, end);
-        }
-    }
-}
-
-/// A plausible frame start in the first `POSITIONAL_SEED_SEARCH_BYTES` of
-/// `[start, end)`: a 4-byte length prefix whose value a header could have,
-/// followed by [`DATA_HEADER_START`]. Candidates start below that limit;
-/// the reads stop at the limit plus one candidate's bytes, and at the file.
-fn seed(ctx: &Ctx<'_>, chunk: &mut [u8], start: u64, end: u64) -> Option<u64> {
-    use std::os::unix::fs::FileExt as _;
-    let limit = start.saturating_add(POSITIONAL_SEED_SEARCH_BYTES).min(end);
-    let read_end = limit.saturating_add(SEED_LEN as u64).min(ctx.file_size);
     let counted = &ctx
         .invocation
         .metrics()
         .pipeline
         .positional_seed_search_bytes;
+    let give_up = |at: u64| shared.stopped() || shared.frontier.load(Relaxed) >= at;
+    while let Some((start, end)) = shared.windows.claim(shared) {
+        let window = SeedWindow {
+            start,
+            end,
+            file_size: ctx.file_size,
+        };
+        if let Some(seed) = seed(ctx.file, window, &mut chunk, counted, give_up) {
+            warm(ctx, seed, end);
+        }
+    }
+}
+
+/// The window [`seed`] searches, `[start, end)`, in a file of `file_size`
+/// bytes.
+#[derive(Clone, Copy)]
+struct SeedWindow {
+    start: u64,
+    end: u64,
+    file_size: u64,
+}
+
+/// A plausible frame start in the first `POSITIONAL_SEED_SEARCH_BYTES` of
+/// the window: a 4-byte length prefix whose value a header could have,
+/// followed by [`DATA_HEADER_START`]. Candidates start below that limit;
+/// the reads, `chunk`'s length at a time and counted into `counted`, stop at
+/// the limit plus one candidate's bytes, and at the file. `give_up(at)`,
+/// asked before each read at `at`, ends the search (a stop, or discovery
+/// having reached `at`).
+fn seed(
+    file: &File,
+    window: SeedWindow,
+    chunk: &mut [u8],
+    counted: &AtomicU64,
+    give_up: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    use std::os::unix::fs::FileExt as _;
+    let SeedWindow {
+        start,
+        end,
+        file_size,
+    } = window;
+    let limit = start.saturating_add(POSITIONAL_SEED_SEARCH_BYTES).min(end);
+    let read_end = limit.saturating_add(SEED_LEN as u64).min(file_size);
     let mut at = start;
     // loop-ends: each pass reads one chunk forward, bounded by `read_end`
     while at < limit {
-        if ctx.shared.stopped() || ctx.shared.frontier.load(Relaxed) >= at {
+        if give_up(at) {
             return None;
         }
         let want = usize::try_from(read_end.saturating_sub(at))
@@ -1360,7 +1399,7 @@ fn seed(ctx: &Ctx<'_>, chunk: &mut [u8], start: u64, end: u64) -> Option<u64> {
         }
         let mut got = 0;
         while got < want {
-            match ctx.file.read_at(&mut chunk[got..want], at + got as u64) {
+            match file.read_at(&mut chunk[got..want], at + got as u64) {
                 Ok(0) => break,
                 Ok(n) => {
                     got += n;
@@ -1466,7 +1505,7 @@ mod tests {
                 stop: AtomicBool::new(false),
                 frontier: AtomicU64::new(0),
                 budget: Budget::new(&invocation),
-                windows: Windows::new(0, 0),
+                windows: Windows::new(0, 0, &invocation),
             };
             let permits: Vec<_> = held
                 .iter()
@@ -1516,6 +1555,147 @@ mod tests {
         assert_eq!(*budget.held.lock().unwrap(), (1, POSITIONAL_BODY_BYTES * 2));
         drop(huge);
         assert_eq!(*budget.held.lock().unwrap(), (0, 0));
+    }
+
+    /// A warmer claims every window in reach at once, then waits; discovery
+    /// moving on wakes it to claim the next window, passing over windows
+    /// discovery has entered; the read's stop wakes a waiting claim to give
+    /// up.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_warmer_claim_waits_for_discovery_then_claims_the_next_window() {
+        use super::{Budget, Shared, Windows};
+        use crate::tunables::{POSITIONAL_SPECULATORS, POSITIONAL_WINDOW_BYTES as W};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+        let fresh = |invocation: &crate::host::Invocation| Shared {
+            stop: AtomicBool::new(false),
+            frontier: AtomicU64::new(0),
+            budget: Budget::new(invocation),
+            windows: Windows::new(0, 20 * W, invocation),
+        };
+        let invocation = crate::host::Invocation::new();
+        let faults = invocation.faults();
+        let shared = fresh(&invocation);
+        // The walk owns the first window; the next ones up to
+        // `POSITIONAL_SPECULATORS` windows past the frontier are in reach.
+        for i in 1..POSITIONAL_SPECULATORS as u64 {
+            assert_eq!(shared.windows.claim(&shared), Some((i * W, (i + 1) * W)));
+        }
+        assert_eq!(faults.positional_claim_waits.load(Relaxed), 0);
+        // Park a claim with nothing in reach; when it is seen waiting,
+        // discovery moves to `frontier`. The count is taken before the
+        // claim starts, since a spurious wake rings it again.
+        let park_then_advance = |label: &'static str, frontier: u64| {
+            let waits = faults.positional_claim_waits.load(Relaxed);
+            let (claimed, ()) = crate::test_support::with_parked_thread(
+                label,
+                || shared.windows.claim(&shared),
+                || shared.stop(),
+                || {
+                    assert!(
+                        faults.wait_for(|| faults.positional_claim_waits.load(Relaxed) > waits),
+                        "{label}: the claim never found every window in reach claimed"
+                    );
+                    shared.frontier.store(frontier, Relaxed);
+                    shared.windows.advanced(frontier);
+                },
+            );
+            claimed
+        };
+        // Discovery in the third window brings two more in reach.
+        assert_eq!(
+            park_then_advance("a claim did not wake when discovery moved on", 3 * W),
+            Some((8 * W, 9 * W))
+        );
+        assert_eq!(shared.windows.claim(&shared), Some((9 * W, 10 * W)));
+        assert_eq!(shared.windows.claim(&shared), Some((10 * W, 11 * W)));
+        // Discovery jumping from before the cursor to the start of the
+        // window two past it: the two windows it has entered are passed
+        // over, and the one it stands at the start of is the next claimed.
+        assert_eq!(
+            park_then_advance("a claim did not wake when discovery jumped", 13 * W),
+            Some((13 * W, 14 * W))
+        );
+
+        // The stop alone wakes a waiting claim, which gives up.
+        let invocation = crate::host::Invocation::new();
+        let faults = invocation.faults();
+        let shared = fresh(&invocation);
+        for _ in 1..POSITIONAL_SPECULATORS {
+            assert!(shared.windows.claim(&shared).is_some());
+        }
+        let (claimed, ()) = crate::test_support::with_parked_thread(
+            "a waiting claim did not wake on the stop",
+            || shared.windows.claim(&shared),
+            || shared.stop(),
+            || {
+                assert!(
+                    faults.wait_for(|| faults.positional_claim_waits.load(Relaxed) > 0),
+                    "the claim never found every window in reach claimed"
+                );
+                shared.stop();
+            },
+        );
+        assert_eq!(claimed, None);
+    }
+
+    /// The seed search reads chunk by chunk and steps back so a candidate
+    /// whose bytes cross a read's end is found by the next read, the
+    /// earliest such candidate included; a candidate may start at most one
+    /// byte before the window's end, and none at it; giving up ends the
+    /// search before the read it was asked about.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_seed_split_across_two_reads_is_found_and_none_starts_at_the_window_end() {
+        use super::{DATA_HEADER_START, SEED_LEN, SeedWindow, seed};
+        use crate::tunables::POSITIONAL_SEED_CHUNK_BYTES as CHUNK;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("seed.bin");
+        let chunk = CHUNK as u64;
+        // A window ending inside the file, far below the search cap, with
+        // more than one candidate's bytes after it.
+        let size = 4 * chunk;
+        let window = SeedWindow {
+            start: 100,
+            end: 100 + 3 * chunk,
+            file_size: size,
+        };
+        let search = |planted: u64, give_up: &dyn Fn(u64) -> bool| {
+            #[allow(clippy::cast_possible_truncation)]
+            let mut bytes = vec![0xAA_u8; size as usize];
+            #[allow(clippy::cast_possible_truncation)]
+            let at = planted as usize;
+            bytes[at..at + 4].copy_from_slice(&13_u32.to_be_bytes());
+            bytes[at + 4..at + SEED_LEN].copy_from_slice(DATA_HEADER_START);
+            std::fs::write(&path, &bytes).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let counted = AtomicU64::new(0);
+            let found = seed(&file, window, &mut vec![0; CHUNK], &counted, give_up);
+            (found, counted.load(Relaxed))
+        };
+        let never = |_: u64| false;
+        let first_read_end = window.start + chunk;
+        // Within the first read.
+        let inside = first_read_end - SEED_LEN as u64;
+        assert_eq!(search(inside, &never), (Some(inside), chunk));
+        // The earliest candidate the first read cannot finish, and one
+        // crossing its end further in: each found by the second read.
+        for split in [first_read_end - SEED_LEN as u64 + 1, first_read_end - 5] {
+            let (found, counted) = search(split, &never);
+            assert_eq!(found, Some(split), "candidate at {split}");
+            assert!(counted > chunk, "candidate at {split} found in one read");
+        }
+        // The last start the window allows, and the first it does not.
+        assert_eq!(search(window.end - 1, &never).0, Some(window.end - 1));
+        assert_eq!(search(window.end, &never).0, None);
+        // Giving up at the first read reads nothing; at the second, the
+        // split candidate is never found.
+        assert_eq!(search(first_read_end - 5, &|_| true), (None, 0));
+        let (found, counted) = search(first_read_end - 5, &|at| at > window.start);
+        assert_eq!((found, counted), (None, chunk));
     }
 
     #[test]

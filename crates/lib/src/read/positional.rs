@@ -443,7 +443,11 @@ pub(crate) fn feed(
     if direct_align.is_none() {
         // No kernel readahead on this description: the walk's probes and the
         // body reads are exact, and readahead would pull in the payloads the
-        // walk passes over.
+        // walk passes over. Measured cost: on an unindexed file under a kind
+        // filter nothing is passed over, every body is read, and planet runs
+        // about 7 % slower than the stream it replaced (28.0 s against
+        // 26.2 s on bygg, reference/performance/read-pipeline.md); left as is
+        // pending the maintainer's decision.
         #[cfg(target_os = "linux")]
         crate::fadvise::advise(&file, 0, 0, crate::fadvise::Hint::Random, &cancel);
     }

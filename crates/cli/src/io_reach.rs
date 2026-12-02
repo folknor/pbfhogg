@@ -104,7 +104,7 @@ pub(super) const REACH: &[Reach] = &[
     Reach {
         path: &["tags-filter"],
         direct: RW,
-        reads: "Front read and -R stream direct; two-pass preads and dependency scans buffered",
+        reads: "Front read and -R read direct (-R by position on a regular file); two-pass preads and dependency scans buffered",
         writes: "All PBF writes direct; OSC refuses flag",
         uring: "-",
     },

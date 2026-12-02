@@ -927,9 +927,10 @@ params.io-uring = { choices = ["yes", "no"], default = "no", help = "yes: use io
 [bench.tag-select]
 script_file = "../benches/tags-filter/tag-select.lua"
 description = "Filter PBF objects with optional references, or filter OSC changes, on a dataset or snapshot"
-version = 4
-date = 2026-11-14
+version = 5
+date = 2026-12-02
 changelog = [
+  { version = 5, date = 2026-12-02, note = "New force param passes --force, so a PBF filter can run on unindexed input; workload unchanged at the default no" },
   { version = 4, date = 2026-11-14, note = "The refusal-only io-uring param is gone; brokkr refuses it as unknown, and the explicit no-op spelling is refused too; workload unchanged" },
   { date = 2026-11-11, note = "--jobs checked by its typed u64 domain at bind, so a leading + or zero is refused; workload unchanged" },
   { version = 3, date = 2026-11-10, note = "Restore indexed as the PBF input default; OSC sequences remain explicit, with only the selected input kind bound" },
@@ -951,6 +952,7 @@ params.invert-match = { choices = ["yes", "no"], default = "no", help = "yes: ke
 params.remove-tags = { choices = ["yes", "no"], default = "no", help = "yes: strip tags from referenced but unmatched PBF objects" }
 params.jobs = { integer = "u64", help = "worker threads for two-pass PBF or OSC; 0 is auto, omitted uses pbfhogg's default" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: use O_DIRECT on PBF input" }
+params.force = { choices = ["yes", "no"], default = "no", help = "yes: pass --force so a PBF filter proceeds on unindexed input" }
 params.compression = { validated = true, help = "PBF only: none, zlib[:0-9] or zstd[:signed 32-bit level]; omitted keeps the binary's default" }
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END; also works with profiling" }
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }

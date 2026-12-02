@@ -2,7 +2,8 @@
 
 ## Positional read starts serially, threads optional (bygg, 2026-12-02, `7450cc02` against `7aa6b16b`)
 
-`7450cc02` starts the positional filtered read serially on stage 1 and
+`7450cc02` (landed, differing only in this file, as `4d42163b`; `7450cc02`
+itself is reachable only through the reflog) starts the positional filtered read serially on stage 1 and
 moves it to the threaded shape at the first frame boundary after the decode
 pool is built, every positional thread spawned as optional. The normal path
 changes only at startup. `brokkr bench --rounds 4`, `tag-select --dataset
@@ -15,7 +16,46 @@ threaded shape. Verdict: no cost. The `w/highway=primary` cell and
 `--direct-io` were not run; startup is the only changed path and the
 relation cell is the shortest planet read, so it is the most sensitive to it.
 
+## Positional filtered read, committed A/B (bygg, 2026-12-02, `0119514b` against `2a7bf0f3`)
+
+`brokkr bench --rounds 4 --commit 2a7bf0f3 --commit 0119514b tag-select
+--dataset planet --omit-referenced yes`, tag-select v5, one trim at the
+suite head, every shape one invocation; A to C were repeated afterwards
+with the commit order and the shape order reversed. Medians of the
+paired rounds; every pair wrote the same element counts. Disk read is the
+scan phase's `brokkr sidecar --compare` column for one round-2 pair.
+
+| Shape | Base | Landing | Disk read base / landing | Invocations |
+|---|---:|---:|---:|---|
+| A `r/type=multipolygon`, official planet (`indexed`) | 24.8 s | 1.6 s | 36.9 / 1.7 GB | `c5d689d7`, reversed `7100624d` |
+| B same, `altw` planet | 30.6 s | 3.2 s | 78.5 / 2.6 GB | `14819c2d`, reversed `06e8f165` |
+| C `w/highway=primary`, `indexed` (whole way section kept) | 27.5 s | 12.4 s | - | `57d22478`, reversed `b21b21cf` |
+| D1 A with `--direct-io yes` | 13.4 s | 7.4 s | 87.1 / 1.7 GB | `19cbe84f` |
+| D2 C with `--direct-io yes` | 20.0 s | 15.4 s | - | `31f08d0e` |
+| E `w/military_service=*`, `indexed` (about 1,675 of 17,529 way frames kept, scattered) | 25.0 s | 1.7 s | - | `6d5c72e9` |
+| F A on the unindexed planet (`raw`, `--force yes`) | 26.2 s | 28.0 s | 86.9 / 87.0 GB | `9bdb9262` |
+| F again, `4d42163b` as the variant | 26.2 s | 27.9 s | - | `897832cd` |
+
+The only round off its arm's median is each invocation's first cell when
+it is the base (A 13.1 s, B 32.0 s, C 28.0 s, F 27.4 s), the entry state;
+the reversed repeats put the landing first and agree.
+
+Verdicts. A, B, C, E: the win stands, the base walls of A and B are lower
+than the earlier single cells (25.6 and 44.8 s). D: a win on direct input
+too, but the positional direct read is latency-bound, 2.4 cores on 1.7 GB
+against 12.7 on the buffered landing; synchronous aligned header probes
+and body reads without warmers. F: a cost, about 1.8 s or 7 %, unchanged
+by `4d42163b`. Both arms read the same 87 GB; an unindexed frame cannot be
+rejected before its body, so every body is read by exact `pread` under
+`POSIX_FADV_RANDOM` where the stream had sequential read-ahead. Reaching it
+from the CLI takes `tags-filter --force`; a library reader over an
+unindexed file with a kind filter takes it without asking. Not decided
+here; reported for the maintainer.
+
 ## Positional filtered read (bygg, 2026-12-02, uncommitted against `2a7bf0f3`)
+
+Superseded by the committed A/B above; kept for the mechanism and the frame
+counts.
 
 Question: does a filtered pipelined read of a file still read the bodies
 its filter rejects? It did. Since `c0ec89ca` the reader thread decides a
@@ -56,9 +96,8 @@ regress, a filter keeping a whole section,
 3,983,027 ways written; the relation cells wrote the same 7,795,333
 relations as their baselines.
 
-These are single dirty-tree cells against baselines from other days; the
-committed `--rounds` A/B replaces them. Not measured: `--direct-io` input,
-and a filter keeping scattered frames.
+These were single dirty-tree cells, and the `w/highway=primary` baseline
+came from another commit; the committed A/B above replaces their numbers.
 
 ## Way hook carries the validator's ref count (bygg, 2026-12-01, `24a1b3c6` against `87606898`)
 

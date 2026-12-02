@@ -738,9 +738,13 @@
   now walks the blob headers and reads only the bodies the filter keeps,
   by position, instead of streaming the whole file. On bygg, a
   relation-only `tags-filter -R` over planet reads 1.7 GB instead of
-  37.8 GB and takes 1.7 s instead of 25.6 s; over a planet with locations
-  on ways, 2.6 GB instead of 80.5 GB, 3.3 s instead of 44.8 s;
-  `-R w/highway=primary` takes 12.5 s instead of 27.1 s. Behavior change:
+  36.9 GB and takes 1.6 s instead of 24.8 s; over a planet with locations
+  on ways, 2.6 GB instead of 78.5 GB, 3.2 s instead of 30.6 s;
+  `-R w/highway=primary` takes 12.4 s instead of 27.5 s. Under
+  `--direct-io` the relation read takes 7.4 s instead of 13.4 s. One shape
+  is slower: a kind filter over an unindexed file (`tags-filter --force`)
+  still reads every body, now by position without read-ahead, about 7 %
+  slower (28.0 s instead of 26.2 s). Behavior change:
   the payload of a rejected blob is no longer fetched, so a malformed or
   unreadable Blob envelope inside it is no longer reported; its framing and
   declared extent still are, so a truncated file still fails. The file must

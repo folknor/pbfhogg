@@ -2942,7 +2942,7 @@ Where commands use `--direct-io` (O_DIRECT bypass of page cache) and `--io-uring
 | degrade | Front read and raw frames direct; decode classify preads buffered | All PBF writes direct | Yes |
 | renumber | All reads direct | All PBF writes direct | - |
 | extract | Front reads direct; pread passes buffered | Single output direct; config single-pass outputs buffered | - |
-| tags-filter | Front read and -R stream direct; two-pass preads and dependency scans buffered | All PBF writes direct; OSC refuses flag | - |
+| tags-filter | Front read and -R read direct (-R by position on a regular file); two-pass preads and dependency scans buffered | All PBF writes direct; OSC refuses flag | - |
 | export | No direct I/O flag | No PBF output | - |
 | getid | Front reads and sequential fallback direct; scheduled and ID-file preads buffered | All PBF writes direct | - |
 | getparents | Dispatch probe and fallback stream direct; scheduled preads buffered | All PBF writes direct | - |

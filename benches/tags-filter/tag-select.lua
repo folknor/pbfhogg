@@ -30,8 +30,8 @@ function validate(params)
     if params["input-kind"] == "osc" then
         if params["omit-referenced"] == "yes" or params["invert-match"] == "yes"
             or params["remove-tags"] == "yes" or params["direct-io"] == "yes"
-            or params.compression then
-            fail("OSC input refuses reference flags, inversion, direct I/O and compression")
+            or params.force == "yes" or params.compression then
+            fail("OSC input refuses reference flags, inversion, direct I/O, force and compression")
         end
     end
     if params["omit-referenced"] == "yes" and (params["remove-tags"] == "yes" or params.jobs) then
@@ -52,6 +52,7 @@ function bench(params)
         ["invert-match"] = params["invert-match"] == "yes",
         ["remove-tags"] = params["remove-tags"] == "yes",
         ["direct-io"] = params["direct-io"] == "yes",
+        force = params.force == "yes",
         jobs = params.jobs,
         compression = compression.parse(params.compression),
     }):ok()

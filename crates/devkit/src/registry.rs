@@ -56,24 +56,6 @@ impl Config {
     /// registration (PBF, OSC, polygon, PMTiles, or a kind this crate does
     /// not read), so `file` is a reserved field in dataset tables.
     pub fn registered_files(&self, host: &str) -> Result<Vec<(String, String)>, Error> {
-        fn walk(value: &toml::Value, key: &str, out: &mut Vec<(String, String)>) {
-            match value {
-                toml::Value::Table(table) => {
-                    if let Some(toml::Value::String(file)) = table.get("file") {
-                        out.push((key.to_owned(), file.clone()));
-                    }
-                    for child in table.values() {
-                        walk(child, key, out);
-                    }
-                }
-                toml::Value::Array(items) => {
-                    for child in items {
-                        walk(child, key, out);
-                    }
-                }
-                _ => {}
-            }
-        }
         let table = self.selected_host(host)?;
         let Some(datasets) = table.get("datasets") else {
             return Ok(Vec::new());
@@ -81,11 +63,48 @@ impl Config {
         let datasets = datasets
             .as_table()
             .ok_or_else(|| Error::message("datasets must be a table"))?;
+        Ok(files_under(datasets))
+    }
+
+    /// Candidate registrations in the top-level tables this crate reserves
+    /// (`host_shaped` keys, today `program`), as (section, dataset key,
+    /// path). brokkr reads such a table as a legacy host when it deserializes
+    /// as a host config, which this crate does not decide (see `hosts.rs`),
+    /// so it is never in the host inventory; a table that is a legacy host to
+    /// brokkr could still register a file the registry would otherwise fill
+    /// with a lock or staging name. Every string `file` under its `datasets`
+    /// table is taken as a candidate without judging whether the table is a
+    /// host, resolved as brokkr resolves a host's files: under the project
+    /// root joined with `data` (default "data"). A non-string `data` cannot
+    /// be a brokkr host, so only absolute files are kept then. A named-program
+    /// table has no `file` fields today, so this protects nothing for one.
+    pub(crate) fn reserved_section_files(&self) -> Vec<(String, String, PathBuf)> {
         let mut out = Vec::new();
-        for (key, dataset) in datasets {
-            walk(dataset, key, &mut out);
+        for (name, value) in &self.table {
+            if crate::keys::claim(name) != Some(crate::keys::Claim::HostShaped) {
+                continue;
+            }
+            let Some(section) = value.as_table() else {
+                continue;
+            };
+            let Some(datasets) = section.get("datasets").and_then(toml::Value::as_table) else {
+                continue;
+            };
+            let dir = match section.get("data") {
+                None => Some(self.root.join("data")),
+                Some(toml::Value::String(data)) => Some(self.root.join(data)),
+                Some(_) => None,
+            };
+            for (key, file) in files_under(datasets) {
+                let path = match &dir {
+                    Some(dir) => dir.join(&file),
+                    None if Path::new(&file).is_absolute() => PathBuf::from(&file),
+                    None => continue,
+                };
+                out.push((format!("[{name}]"), key, path));
+            }
         }
-        Ok(out)
+        out
     }
 
     /// The dataset `key` of `host`, or `None` when the host has no such
@@ -443,39 +462,72 @@ impl DatasetEdit<'_> {
         format!("[{}]", parts.join("."))
     }
 
-    /// The table at `base.rest...`, creating missing levels as implicit
-    /// tables (no header of their own).
-    fn table_mut(&mut self, rest: &[&str]) -> Result<&mut toml_edit::Table, Error> {
+    /// The table-like item at `base.rest...`, in whatever spelling the file
+    /// uses: a standard table, a dotted-key table or an inline table. With
+    /// `create`, a missing level is created in its parent's spelling (an
+    /// implicit standard table, with no header of its own, under a standard
+    /// parent; an inline table under an inline parent); without it, a missing
+    /// level is `None` and nothing is created. A level that exists and is not
+    /// a table refuses.
+    fn walk(&mut self, rest: &[&str], create: bool) -> Result<Option<&mut toml_edit::Item>, Error> {
         let mut path = self.base.clone();
         path.extend(rest.iter().map(|p| (*p).to_owned()));
         let shown = self.path.display().to_string();
-        let mut table = self.doc.as_table_mut();
+        let not_table = |depth: usize| {
+            Error::message(format!(
+                "{shown}: [{}] is not a table",
+                path[..depth].join(".")
+            ))
+        };
+        let mut item = self.doc.as_item_mut();
         for (depth, key) in path.iter().enumerate() {
+            let inline = item.is_inline_table();
+            let table = item.as_table_like_mut().ok_or_else(|| not_table(depth))?;
             if !table.contains_key(key) {
-                let mut fresh = toml_edit::Table::new();
-                fresh.set_implicit(true);
-                table.insert(key, toml_edit::Item::Table(fresh));
-            }
-            table = table
-                .get_mut(key)
-                .and_then(toml_edit::Item::as_table_mut)
-                .ok_or_else(|| {
-                    Error::message(format!(
-                        "{shown}: [{}] is not a table (inline tables and dotted keys are \
-                         not supported here)",
-                        path[..=depth].join(".")
+                if !create {
+                    return Ok(None);
+                }
+                let fresh = if inline {
+                    toml_edit::Item::Value(toml_edit::Value::InlineTable(
+                        toml_edit::InlineTable::new(),
                     ))
-                })?;
+                } else {
+                    let mut fresh = toml_edit::Table::new();
+                    fresh.set_implicit(true);
+                    toml_edit::Item::Table(fresh)
+                };
+                table.insert(key, fresh);
+            }
+            item = table.get_mut(key).ok_or_else(|| not_table(depth + 1))?;
         }
-        Ok(table)
+        if !item.is_table_like() {
+            return Err(not_table(path.len()));
+        }
+        Ok(Some(item))
+    }
+
+    /// [`Self::walk`] with creation: the item is always there.
+    fn walk_create(&mut self, rest: &[&str]) -> Result<&mut toml_edit::Item, Error> {
+        let label = self.label(rest);
+        self.walk(rest, true)?
+            .ok_or_else(|| Error::message(format!("{label} could not be created")))
+    }
+
+    /// Insert `key = value` into the dataset table (made explicit when it is
+    /// a standard one).
+    fn set_dataset_value(&mut self, key: &str, value: toml_edit::Item) -> Result<(), Error> {
+        let ds = self.walk_create(&[])?;
+        if let toml_edit::Item::Table(table) = ds {
+            table.set_implicit(false);
+        }
+        table_like(ds)?.insert(key, value);
+        Ok(())
     }
 
     /// Make the dataset table explicit and set its `origin`.
     pub fn set_origin(&mut self, origin: &str) -> Result<(), Error> {
         let label = self.label(&[]);
-        let ds = self.table_mut(&[])?;
-        ds.set_implicit(false);
-        ds.insert("origin", toml_edit::value(origin));
+        self.set_dataset_value("origin", toml_edit::value(origin))?;
         self.changes.push(format!("set origin of {label}"));
         Ok(())
     }
@@ -483,13 +535,13 @@ impl DatasetEdit<'_> {
     /// Set the primary data's `download_date` (`YYYY-MM-DD`).
     pub fn set_download_date(&mut self, date: &str) -> Result<(), Error> {
         let label = self.label(&[]);
-        let ds = self.table_mut(&[])?;
-        ds.set_implicit(false);
-        ds.insert("download_date", toml_edit::value(date));
+        self.set_dataset_value("download_date", toml_edit::value(date))?;
         self.changes.push(format!("set download_date of {label}"));
         Ok(())
     }
 
+    /// Add the entry `key` under `base.rest...`, in the parent's spelling.
+    /// The entry is validated before any level is created.
     fn set_file_entry(&mut self, rest: &[&str], key: &str, entry: &FileEntry) -> Result<(), Error> {
         let mut full = rest.to_vec();
         full.push(key);
@@ -499,7 +551,6 @@ impl DatasetEdit<'_> {
                 "{label}: a file entry requires a non-empty 'file'"
             )));
         }
-        let parent = self.table_mut(rest)?;
         let mut table = toml_edit::Table::new();
         table.decor_mut().set_prefix("\n");
         table.insert("file", toml_edit::value(entry.file.as_str()));
@@ -511,7 +562,13 @@ impl DatasetEdit<'_> {
                 .map_err(|_| Error::message(format!("seq {seq} does not fit a TOML integer")))?;
             table.insert("seq", toml_edit::value(seq));
         }
-        parent.insert(key, toml_edit::Item::Table(table));
+        let parent = self.walk_create(rest)?;
+        let item = if parent.is_inline_table() {
+            toml_edit::Item::Value(toml_edit::Value::InlineTable(table.into_inline_table()))
+        } else {
+            toml_edit::Item::Table(table)
+        };
+        table_like(parent)?.insert(key, item);
         self.changes.push(format!("added {label}"));
         Ok(())
     }
@@ -536,15 +593,17 @@ impl DatasetEdit<'_> {
         self.set_seq(&["snapshot", snap, "pbf"], variant, seq)
     }
 
+    /// Insert `seq` on an existing entry in whatever spelling it has; the
+    /// entry and its parents are never created.
     fn set_seq(&mut self, rest: &[&str], variant: &str, seq: u64) -> Result<(), Error> {
-        let label = self.label(&[rest, &[variant]].concat());
+        let full = [rest, &[variant]].concat();
+        let label = self.label(&full);
         let seq = i64::try_from(seq)
             .map_err(|_| Error::message("sequence does not fit a TOML integer"))?;
-        let parent = self.table_mut(rest)?;
-        let table = parent
-            .get_mut(variant)
-            .and_then(toml_edit::Item::as_table_mut)
+        let entry = self
+            .walk(&full, false)?
             .ok_or_else(|| Error::message(format!("{label} does not exist")))?;
+        let table = table_like(entry)?;
         if table.contains_key("seq") {
             return Err(Error::message(format!("{label} already has seq")));
         }
@@ -561,22 +620,29 @@ impl DatasetEdit<'_> {
     /// `[..snapshot.KEY]` with its `download_date`.
     pub fn set_snapshot_header(&mut self, snap: &str, date: &str) -> Result<(), Error> {
         let label = self.label(&["snapshot", snap]);
-        let table = self.table_mut(&["snapshot", snap])?;
-        table.set_implicit(false);
-        table.insert("download_date", toml_edit::value(date));
-        if table.decor().prefix().is_none() {
-            table.decor_mut().set_prefix("\n");
+        let item = self.walk_create(&["snapshot", snap])?;
+        if let toml_edit::Item::Table(table) = item {
+            table.set_implicit(false);
+            if table.decor().prefix().is_none() {
+                table.decor_mut().set_prefix("\n");
+            }
         }
+        table_like(item)?.insert("download_date", toml_edit::value(date));
         self.changes.push(format!("added {label}"));
         Ok(())
     }
 
-    /// Remove an entire snapshot, including OSCs and extension tables.
-    /// The caller must explicitly authorize replacement before calling this.
+    /// Remove an entire snapshot, including OSCs and extension tables; an
+    /// absent snapshot is no change. The caller must explicitly authorize
+    /// replacement before calling this.
     pub fn remove_snapshot(&mut self, snap: &str) -> Result<(), Error> {
         let label = self.label(&["snapshot", snap]);
-        self.table_mut(&["snapshot"])?.remove(snap);
-        self.changes.push(format!("removed {label}"));
+        let Some(snapshots) = self.walk(&["snapshot"], false)? else {
+            return Ok(());
+        };
+        if table_like(snapshots)?.remove(snap).is_some() {
+            self.changes.push(format!("removed {label}"));
+        }
         Ok(())
     }
 
@@ -604,6 +670,13 @@ impl DatasetEdit<'_> {
     /// `seq` and comments kept), give that snapshot `old_date`, and set the
     /// dataset's own `download_date` to `new_date`. The snapshot header is
     /// pinned just ahead of the first moved table so it renders above them.
+    ///
+    /// The archive key must be new, and that is checked before anything
+    /// moves. Under a standard dataset table an inline `snapshot` namespace
+    /// is first expanded to a standard table, so the moved standard tables
+    /// stay standard and keep their comments instead of being reformatted
+    /// into inline values; under an inline dataset everything moved is
+    /// already inline.
     pub fn rotate_primary_to_snapshot(
         &mut self,
         snap: &str,
@@ -611,26 +684,51 @@ impl DatasetEdit<'_> {
         new_date: &str,
     ) -> Result<(), Error> {
         let label = self.label(&[]);
-        let ds = self.table_mut(&[])?;
-        let pbf = ds.remove("pbf");
-        let osc = ds.remove("osc");
-        ds.set_implicit(false);
-        ds.insert("download_date", toml_edit::value(new_date));
+        if self.walk(&["snapshot", snap], false)?.is_some() {
+            return Err(Error::message(format!(
+                "{} already exists",
+                self.label(&["snapshot", snap])
+            )));
+        }
+        let ds = self.walk_create(&[])?;
+        if let toml_edit::Item::Table(ds) = ds
+            && let Some(namespace) = ds.get_mut("snapshot")
+            && namespace.is_inline_table()
+            && let toml_edit::Item::Value(toml_edit::Value::InlineTable(inline)) =
+                std::mem::take(namespace)
+        {
+            *namespace = toml_edit::Item::Table(expand_inline(&inline));
+        }
+        let ds = table_like(ds)?;
+        let pbf = remove_keyed(ds, "pbf");
+        let osc = remove_keyed(ds, "osc");
+        self.set_dataset_value("download_date", toml_edit::value(new_date))?;
         let first = [pbf.as_ref(), osc.as_ref()]
             .into_iter()
             .flatten()
-            .filter_map(min_table_position)
+            .filter_map(|(_, item)| min_table_position(item))
             .min();
         self.set_snapshot_header(snap, old_date)?;
-        let table = self.table_mut(&["snapshot", snap])?;
-        if let Some(pos) = first {
+        let item = self.walk_create(&["snapshot", snap])?;
+        if let (toml_edit::Item::Table(table), Some(pos)) = (&mut *item, first) {
             table.set_position(Some(pos));
         }
-        if let Some(item) = pbf {
-            table.insert("pbf", item);
-        }
-        if let Some(item) = osc {
-            table.insert("osc", item);
+        for (key, moved) in [pbf, osc].into_iter().flatten() {
+            // The key travels with its formatting, so a comment written
+            // before `pbf = { ... }` in an inline dataset moves with it
+            // (`TableLike::entry_format` drops it for inline tables).
+            match &mut *item {
+                toml_edit::Item::Table(table) => {
+                    table.insert_formatted(&key, moved);
+                }
+                toml_edit::Item::Value(toml_edit::Value::InlineTable(table)) => {
+                    let value = moved
+                        .into_value()
+                        .map_err(|_| Error::message(format!("{label}: cannot inline {key}")))?;
+                    table.insert_formatted(&key, value);
+                }
+                _ => return Err(Error::message(format!("{label}: expected a table"))),
+            }
         }
         self.changes
             .push(format!("rotated {label} pbf/osc tables -> snapshot.{snap}"));
@@ -698,6 +796,100 @@ impl DatasetEdit<'_> {
             outcome,
         })
     }
+}
+
+/// The table view of an item [`DatasetEdit::walk`] already proved table-like.
+fn table_like(item: &mut toml_edit::Item) -> Result<&mut dyn toml_edit::TableLike, Error> {
+    item.as_table_like_mut()
+        .ok_or_else(|| Error::message("registry edit: expected a table"))
+}
+
+/// Remove `name` with its formatted key.
+fn remove_keyed(
+    table: &mut dyn toml_edit::TableLike,
+    name: &str,
+) -> Option<(toml_edit::Key, toml_edit::Item)> {
+    let key = table.key(name)?.clone();
+    table.remove(name).map(|item| (key, item))
+}
+
+/// A standard table holding an inline table's entries, keeping each
+/// entry's key and value formatting (comments of a multi-line inline table
+/// included) and carrying a comment after or inside the braces onto the new
+/// header, where `InlineTable::into_table` would reformat them all away.
+/// Whitespace that only spaced the entries inside the braces is dropped.
+fn expand_inline(inline: &toml_edit::InlineTable) -> toml_edit::Table {
+    fn only_space(raw: Option<&toml_edit::RawString>) -> bool {
+        raw.and_then(toml_edit::RawString::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    }
+    let mut out = toml_edit::Table::new();
+    let names: Vec<String> = inline.iter().map(|(name, _)| name.to_owned()).collect();
+    for name in names {
+        let Some((key, item)) = inline.get_key_value(&name) else {
+            continue;
+        };
+        let mut key = key.clone();
+        let mut item = item.clone();
+        let decor = key.leaf_decor_mut();
+        if only_space(decor.prefix()) {
+            decor.set_prefix("");
+        }
+        if only_space(decor.suffix()) {
+            decor.set_suffix(" ");
+        }
+        if let Some(value) = item.as_value_mut() {
+            let decor = value.decor_mut();
+            if only_space(decor.prefix()) {
+                decor.set_prefix(" ");
+            }
+            if only_space(decor.suffix()) {
+                decor.set_suffix("");
+            }
+        }
+        out.insert_formatted(&key, item);
+    }
+    let mut prefix = String::from("\n");
+    for raw in [inline.decor().suffix(), Some(inline.trailing())] {
+        if let Some(text) = raw.and_then(toml_edit::RawString::as_str)
+            && !text.trim().is_empty()
+        {
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                prefix.push_str(line);
+                prefix.push('\n');
+            }
+        }
+    }
+    out.decor_mut().set_prefix(prefix);
+    out
+}
+
+/// Every string `file` under a `datasets` table, as (dataset key, file), at
+/// any depth in any table or array of tables.
+fn files_under(datasets: &toml::Table) -> Vec<(String, String)> {
+    fn walk(value: &toml::Value, key: &str, out: &mut Vec<(String, String)>) {
+        match value {
+            toml::Value::Table(table) => {
+                if let Some(toml::Value::String(file)) = table.get("file") {
+                    out.push((key.to_owned(), file.clone()));
+                }
+                for child in table.values() {
+                    walk(child, key, out);
+                }
+            }
+            toml::Value::Array(items) => {
+                for child in items {
+                    walk(child, key, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (key, dataset) in datasets {
+        walk(dataset, key, &mut out);
+    }
+    out
 }
 
 fn min_table_position(item: &toml_edit::Item) -> Option<isize> {

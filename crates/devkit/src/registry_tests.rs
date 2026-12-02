@@ -255,6 +255,155 @@ fn sequence_insert_preserves_entry_and_refuses_replacement() {
     );
 }
 
+/// The writer edits a registration in any spelling brokkr reads: a learned
+/// seq and the entries batched with it land on standard, inline, inline
+/// ancestor and dotted-key spellings alike, and the result reads back as
+/// exactly the expected dataset.
+#[test]
+fn every_table_spelling_takes_a_learned_seq_and_new_entries() {
+    let primary = [
+        "[h.datasets.d.pbf.raw]\nfile = \"raw\"\n",
+        "[h.datasets.d.pbf]\nraw = { file = \"raw\" } # keep\n",
+        "[h.datasets]\nd = { pbf = { raw = { file = \"raw\" } } } # keep\n",
+        "[h.datasets.d]\npbf.raw.file = \"raw\" # keep\n",
+        "[h.datasets.d]\npbf = { raw.file = \"raw\" } # keep\n",
+    ];
+    for text in primary {
+        let (_s, root) = root_with(&[("brokkr.toml", text)]);
+        let config = locked(&root);
+        let mut edit = config.edit_dataset("h", "d").unwrap();
+        edit.set_pbf_seq("raw", 10).unwrap();
+        pbfhogg_test_scratch::refused(
+            edit.set_pbf_seq("raw", 11),
+            "[h.datasets.d.pbf.raw] already has seq",
+        );
+        edit.set_pbf("indexed", &entry("i", HASH)).unwrap();
+        edit.set_osc(11, &entry("o", HASH)).unwrap();
+        edit.set_download_date("2026-12-02").unwrap();
+        edit.commit().unwrap();
+        let after = read(&root, "brokkr.toml");
+        if text.contains("# keep") {
+            assert!(after.contains("# keep"), "{after}");
+        }
+        let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+        let view = config.dataset("h", "d").unwrap().unwrap();
+        let mut expected = crate::Generation {
+            download_date: Some("2026-12-02".into()),
+            ..Default::default()
+        };
+        expected.pbf.insert(
+            "raw".into(),
+            FileEntry {
+                file: "raw".into(),
+                xxhash: None,
+                seq: Some(10),
+            },
+        );
+        expected.pbf.insert("indexed".into(), entry("i", HASH));
+        expected.osc.insert(11, entry("o", HASH));
+        assert_eq!(view.primary, expected, "{text}\n->\n{after}");
+        assert!(view.snapshots.is_empty(), "{after}");
+    }
+
+    let (_s, root) = root_with(&[(
+        "brokkr.toml",
+        "[h.datasets.d]\nsnapshot = { s = { pbf = { raw = { file = \"raw\" } } } }\n",
+    )]);
+    let config = locked(&root);
+    let mut edit = config.edit_dataset("h", "d").unwrap();
+    edit.set_snapshot_pbf_seq("s", "raw", 10).unwrap();
+    edit.set_snapshot_osc("s", 11, &entry("o", HASH)).unwrap();
+    edit.commit().unwrap();
+    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let snap = &config.dataset("h", "d").unwrap().unwrap().snapshots["s"];
+    assert_eq!(snap.pbf["raw"].seq, Some(10));
+    assert_eq!(snap.osc[&11], entry("o", HASH));
+}
+
+#[test]
+fn a_scalar_on_the_edited_path_refuses_and_absence_creates_nothing() {
+    let (_s, root) = root_with(&[("brokkr.toml", "[h.datasets.d.pbf]\nraw = \"x\"\n")]);
+    let config = locked(&root);
+    let mut edit = config.edit_dataset("h", "d").unwrap();
+    pbfhogg_test_scratch::refused(
+        edit.set_pbf_seq("raw", 10),
+        "[h.datasets.d.pbf.raw] is not a table",
+    );
+    pbfhogg_test_scratch::refused(
+        edit.set_snapshot_pbf_seq("s", "raw", 10),
+        "[h.datasets.d.snapshot.s.pbf.raw] does not exist",
+    );
+    edit.remove_snapshot("s").unwrap();
+    assert!(matches!(
+        edit.commit().unwrap().outcome,
+        crate::Publication::Unchanged
+    ));
+    assert_eq!(
+        read(&root, "brokkr.toml"),
+        "[h.datasets.d.pbf]\nraw = \"x\"\n"
+    );
+}
+
+/// Rotating a standard primary beside an inline snapshot namespace expands
+/// the namespace, so the moved tables keep their comments; an existing
+/// archive key refuses before anything moves.
+#[test]
+fn rotation_handles_inline_namespaces_and_refuses_an_existing_archive() {
+    let before = "\
+[h.datasets.d]
+download_date = \"2026-02-01\"
+snapshot = { earlier = { download_date = \"2026-01-01\" } } # existing archives
+
+# Keep this comment with the archived raw.
+[h.datasets.d.pbf.raw]
+file = \"old\"
+seq = 10
+";
+    let (_s, root) = root_with(&[("brokkr.toml", before)]);
+    let config = locked(&root);
+    let mut edit = config.edit_dataset("h", "d").unwrap();
+    pbfhogg_test_scratch::refused(
+        edit.rotate_primary_to_snapshot("earlier", "2026-02-01", "2026-03-01"),
+        "[h.datasets.d.snapshot.earlier] already exists",
+    );
+    edit.rotate_primary_to_snapshot("feb", "2026-02-01", "2026-03-01")
+        .unwrap();
+    edit.commit().unwrap();
+    let after = read(&root, "brokkr.toml");
+    assert!(after.contains("# Keep this comment"), "{after}");
+    assert!(after.contains("# existing archives"), "{after}");
+    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let view = config.dataset("h", "d").unwrap().unwrap();
+    assert!(view.primary.pbf.is_empty(), "{after}");
+    assert_eq!(view.primary.download_date.as_deref(), Some("2026-03-01"));
+    assert_eq!(
+        view.snapshots["earlier"].download_date.as_deref(),
+        Some("2026-01-01")
+    );
+    let feb = &view.snapshots["feb"];
+    assert_eq!(feb.download_date.as_deref(), Some("2026-02-01"));
+    assert_eq!(feb.pbf["raw"].seq, Some(10));
+    assert_eq!(feb.pbf["raw"].file, "old");
+
+    // A wholly inline dataset rotates as values, a comment on its primary
+    // key moving with it.
+    let (_s, root) = root_with(&[(
+        "brokkr.toml",
+        "[h.datasets]\nd = {\n  # the primary capture\n  pbf = { raw = { file = \"old\", seq = 10 } },\n}\n",
+    )]);
+    let config = locked(&root);
+    let mut edit = config.edit_dataset("h", "d").unwrap();
+    edit.rotate_primary_to_snapshot("feb", "2026-02-01", "2026-03-01")
+        .unwrap();
+    edit.commit().unwrap();
+    let after = read(&root, "brokkr.toml");
+    assert!(after.contains("# the primary capture"), "{after}");
+    let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
+    let view = config.dataset("h", "d").unwrap().unwrap();
+    assert!(view.primary.pbf.is_empty());
+    assert_eq!(view.snapshots["feb"].pbf["raw"].seq, Some(10));
+}
+
 #[test]
 fn host_inventory_includes_composed_datasets_and_every_file_kind() {
     let (_scratch, root) = root_with(&[

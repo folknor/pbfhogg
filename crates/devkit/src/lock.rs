@@ -170,6 +170,20 @@ impl Registry {
                 }
             }
         }
+        // Best effort: these candidates are inferred, not registrations of a
+        // known host, so one that cannot be resolved counts as no match
+        // rather than failing an unrelated lock or commit.
+        for (section, key, path) in self.config.reserved_section_files() {
+            if resolves_through(&path, &entry).unwrap_or(false) {
+                return Err(Error::message(format!(
+                    "{} is the {role}, but resolving {} registered by '{key}' of the \
+                     reserved top-level {section} table, which brokkr may read as a legacy \
+                     host, passes through it",
+                    target.display(),
+                    path.display()
+                )));
+            }
+        }
         Ok(())
     }
 

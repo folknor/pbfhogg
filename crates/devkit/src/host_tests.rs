@@ -343,6 +343,66 @@ fn program_is_reserved_and_never_silently_defaulted() {
     pbfhogg_test_scratch::refused(config.dataset("program", "d"), "[host.program]");
 }
 
+/// A top-level `[program]` table is never a host here, but brokkr may read
+/// it as a legacy one, so the files it would register are still protected
+/// from the registry's lock and staging names, whatever else is configured.
+#[test]
+fn a_reserved_program_table_still_protects_its_registrations() {
+    const LOCK: &str = ".brokkr.toml.registry.lock";
+    let lock_absent = |root: &Path| {
+        assert!(!root.join(LOCK).exists(), "the lock file was created");
+    };
+    for extra in ["", "[host.program]\ndata = 'p'\n"] {
+        let (_s, root) = project(&format!(
+            "[h]\ndata = 'data'\n{extra}[program]\ndata = '.'\n\
+             [program.datasets.d.pbf.raw]\nfile = '{LOCK}'\n"
+        ));
+        pbfhogg_test_scratch::refused(
+            load(&root).lock_registry(),
+            "registered by 'd' of the reserved top-level [program] table",
+        );
+        lock_absent(&root);
+    }
+
+    // A non-string `data` is no brokkr host: only an absolute file counts.
+    let (_s, root) = project("[h]\ndata = 'data'\n");
+    let absolute = root.join(LOCK);
+    std::fs::write(
+        root.join("brokkr.toml"),
+        format!(
+            "[h]\ndata = 'data'\n[program]\ndata = 3\n\
+             [program.datasets.d.pbf.raw]\nfile = '{}'\n",
+            absolute.display()
+        ),
+    )
+    .unwrap();
+    pbfhogg_test_scratch::refused(load(&root).lock_registry(), "[program] table");
+    lock_absent(&root);
+    let (_s, root) = project(&format!(
+        "[h]\ndata = 'data'\n[program]\ndata = 3\n\
+         [program.datasets.d.pbf.raw]\nfile = '{LOCK}'\n"
+    ));
+    drop(load(&root).lock_registry().unwrap());
+
+    // The registry's staging name takes the same check.
+    let (_s, root) = project(
+        "[h]\ndata = 'data'\n[program]\ndata = '.'\n\
+         [program.datasets.d.pbf.raw]\nfile = '.brokkr.toml.tmp'\n",
+    );
+    let registry = load(&root).lock_registry().unwrap();
+    let mut edit = registry.edit_dataset("h", "d").unwrap();
+    edit.set_pbf("raw", &entry()).unwrap();
+    pbfhogg_test_scratch::refused(edit.commit(), "reserved top-level [program] table");
+    assert!(!root.join(".brokkr.toml.tmp").exists());
+
+    // A named-program registry like this project's own is untouched.
+    let (_s, root) = project(
+        "[h]\ndata = 'data'\n[program.datasets]\nbin = 'datasets'\n\
+         [program.datasets.command.download]\nwith = ['pbfhogg']\n",
+    );
+    drop(load(&root).lock_registry().unwrap());
+}
+
 #[test]
 fn the_inventory_is_checked_whole() {
     for (text, needle) in [

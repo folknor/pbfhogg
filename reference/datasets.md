@@ -156,7 +156,9 @@ must be writable for its lock. Registry lock files are never renamed,
 unlinked or written; each is opened without following a symlink and
 without waiting, must be a regular file with one link, and is refused when
 creating it would fill or break a registered file of any host of the
-config, a config file (by its canonical path or the path it was reached
+config (including, best effort, a string `file` under the `datasets` of a
+reserved top-level `program` table, which brokkr may read as a legacy host;
+see Host selection), a config file (by its canonical path or the path it was reached
 by), or the input being promoted. The registry write's own staging name
 takes the same check. A hand edit takes no lock; it is caught by the same
 revalidation, repeated when a registry transaction opens and again after
@@ -166,9 +168,17 @@ registry lock commits one edit; a commit refused before its rename leaves
 it able to try again. Before any new file is staged, the tool checks
 everything the final registry edit would refuse whatever its entries:
 ownership, visibility, and a registry staging name whose creation would
-fill a protected path. A table on the edited path that the writer cannot
-edit in place (an inline table or dotted key) still refuses only at the
-edit, leaving the published file unregistered and recoverable. The user
+fill a protected path. The writer reads and edits registry tables spelled
+as standard tables, dotted keys or inline tables: a learned `seq` goes into
+the existing entry, and a new entry or level is created inline under an
+inline parent and as a standard table otherwise (under a dotted parent it
+may render with a bracketed header). Rotating a standard primary into an
+inline `snapshot` namespace expands that namespace to a standard table,
+keeping its entries and comments. The dataset table is checked by the
+ownership probe, and the generations a command reads by its typed dataset
+read, before anything is staged; a non-table value on an edited path
+neither of those reads refuses only at the edit, leaving the published file
+unregistered and recoverable. The user
 config's path is reserved too, though it is never locked or written.
 
 The permanent `DATA/.KEY.download.lock` uses a nonblocking exclusive flock
@@ -332,7 +342,13 @@ ambiguously:
   deciding that needs brokkr's whole typed host schema. A host named
   `program` is selected as `[host.program]`, and asking for host `program`
   when no `[host.program]` exists but a top-level `program` table does
-  refuses instead of defaulting. A refreshed fixture that claims another
+  refuses instead of defaulting. Because such a table may still be a host
+  to brokkr, the registry lock and staging names stay clear of every string
+  `file` under its `datasets`, resolved under the project root joined with
+  its `data` (default `data`; only absolute files when `data` is not a
+  string), without judging whether it is a host; a candidate that cannot be
+  resolved is skipped. The publication veto does not see them. A refreshed
+  fixture that claims another
   key `host_shaped` refuses to load until devkit decides how to read it.
 - The user-wide config's `results_server` must be a string, and devkit
   discards it; brokkr also validates it as a URL, which devkit does not

@@ -213,34 +213,31 @@ the cache state is not part of the stored run and a cell run without the
 step reads as cold-labelled warm. Give these benches the cold option and
 record it as a bound param.
 
-## TOOL-075 - A legacy [program] host's registered files go unprotected
+## TOOL-077 - The publication veto sees only the selected host's registrations
 
-Reported by: the spar on bz 90 and 91 (2026-12-02).
+Reported by: the spar on TOOL-075 and TOOL-076 (2026-12-02), from source.
 
-Devkit reserves the top-level `program` key outright (a deliberate
-divergence in `reference/datasets.md` Host selection), so `hosts::names`
-never lists a legacy top-level `[program]` section (an explicit
-`[host.program]` is inventoried). brokkr reads a `[program]` table that loads as a host config
-as a legacy host, so a brokkr-valid `[program]` host can register a file such
-as `.brokkr.toml.registry.lock`, and the registry writer, working on another
-host, would create its lock there without seeing the registration
-(`Registry::refuse_protected` in `crates/devkit/src/lock.rs` only walks the
-inventoried hosts). The selection refusal fires only when host `program` is
-asked for. Cheap mitigation: have the registry also scan
-`program.datasets.*` for string `file` registrations under `program`'s data
-root and protect those paths, without judging whether the table is a host.
-pbfhogg's own `[program.datasets]` program entry holds no such registrations,
-so this protects nothing extra in practice. Refusing registry writes when
-`program.datasets` exists is wrong: it would refuse pbfhogg's own config.
+`crates/datasets/src/layout.rs` vetoes a change to a staging name, final
+name, journal or `.KEY.download.lock` only against the files registered on
+the selected host (plus the registry's reserved names). Another host of the
+same config, or the reserved top-level `program` table, can register an
+absolute path or a path through a data-directory alias that names one of
+those entries, and the download or promote would fill or replace it.
+`reference/datasets.md` states this as contract ("Registrations in other
+configs or hosts sharing the data directory are not visible"), while the
+registry lock already protects every host. Deciding it means widening the
+veto to one collision inventory of the whole composed config, carrying
+each registration's section and resolved path so no relative file is joined
+against the wrong host's data directory, and rewording that sentence.
 
-## TOOL-076 - A learned raw seq cannot be written on an inline-table entry
+## TOOL-078 - A dataset-level `path` registration is not protected
 
-Reported by: the TOOL-074 spar (2026-12-02), from source.
+Reported by: the spar on TOOL-075 and TOOL-076 (2026-12-02), from source.
 
-`download --osc-seq` (primary or `--snapshot`) on a registered raw without
-`seq` learns its base from the header and writes it with the devkit
-`set_seq` (`crates/devkit/src/registry.rs`), which takes the entry only as
-a standard table. A raw registered as an inline table (`raw = { file =
-"..." }`), which the reader accepts, makes it fail with "does not exist"
-after the OSC transfers, and the transaction aborts. Either support inline
-entries in `set_seq` or refuse the layout before any transfer.
+brokkr also accepts a plain `path` at `datasets.KEY`, resolved against the
+project root rather than the data directory. devkit's registration walk
+(`files_under` in `crates/devkit/src/registry.rs`) collects only string
+`file` fields, so neither the registry lock nor the publication veto
+protects a file named that way, for any host. Either recognise
+`datasets.KEY.path` at that exact level with its own root rule, or word the
+contract as covering `file` registrations only.

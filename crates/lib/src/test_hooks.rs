@@ -267,6 +267,14 @@ pub struct FaultPlan {
     /// Header steps a positional cache warmer completed (a header read and
     /// its payload extent passed).
     pub positional_warm_steps: Watched<AtomicU64>,
+    /// The frame boundary, counted from 0 (before the first frame), at which
+    /// the positional read moves from its serial start to the threaded
+    /// shape: it waits there (bounded, setting `positional_hook_timed_out`
+    /// at the bound) for the decode pool to be built, then starts its body
+    /// reader and discovery. At no other boundary does it try; `usize::MAX`
+    /// keeps the read serial throughout. Default 0: threaded from the first
+    /// frame, the shape the schedule tests above are written for.
+    pub positional_promote_at: AtomicUsize,
 
     // --- library-built rayon pools (`joined_pool::JoinedPool`) ---
     /// Index of the pool thread whose spawn fails with an injected I/O error
@@ -870,6 +878,7 @@ impl FaultPlan {
             positional_discovery_idle: Watched::<AtomicU64>::new(0),
             positional_budget_waits: Watched::<AtomicU64>::new(0),
             positional_warm_steps: Watched::<AtomicU64>::new(0),
+            positional_promote_at: AtomicUsize::new(0),
             built_pool_spawn_fail_at: AtomicUsize::new(usize::MAX),
             hold_built_pool_threads: AtomicBool::new(false),
             built_pool_threads_held: Watched::<AtomicU64>::new(0),
@@ -1366,6 +1375,14 @@ impl FaultPlan {
     /// Called when the positional read's discovery returns from its walk.
     pub(crate) fn on_positional_discovery_exit(&self) {
         self.positional_discovery_idle.fetch_add(1, &self.bell);
+    }
+
+    /// Called by the positional read at its `positional_promote_at`
+    /// boundary: wait (bounded) until `ready`, which reads only state whose
+    /// writers ring this plan (the pipeline rings when its decode pool is
+    /// built or failed).
+    pub(crate) fn on_positional_promote(&self, ready: impl Fn() -> bool) {
+        self.wait_until(&self.positional_hook_timed_out, ready);
     }
 
     /// Called by a positional cache warmer after each completed step.

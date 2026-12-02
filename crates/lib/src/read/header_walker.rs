@@ -500,6 +500,55 @@ impl<P> PreadSource<P> {
         }
     }
 
+    /// This walk's source on another transport over the same file: every
+    /// piece of walk state crosses, the probe window and its retained bytes
+    /// included, so the walk reads exactly as it would have; only the
+    /// transport changes. The old transport is handed back. How a walk
+    /// moves to another thread when its transport cannot (the positional
+    /// read's switch from its serial start: `read::positional`).
+    pub(crate) fn swap_transport<Q>(self, file: Arc<Q>) -> (Arc<P>, PreadSource<Q>) {
+        // Exhaustive: a new field must decide whether it crosses.
+        let Self {
+            file: old,
+            pos,
+            file_size,
+            window,
+            window_at,
+            window_len,
+            frame_start,
+            frames_done,
+            recent,
+            miss_streak,
+            residency_known,
+            advised_to,
+            in_episode,
+            invocation,
+            stats,
+            probe_only,
+            read_past_size,
+        } = self;
+        let moved = PreadSource {
+            file,
+            pos,
+            file_size,
+            window,
+            window_at,
+            window_len,
+            frame_start,
+            frames_done,
+            recent,
+            miss_streak,
+            residency_known,
+            advised_to,
+            in_episode,
+            invocation,
+            stats,
+            probe_only,
+            read_past_size,
+        };
+        (old, moved)
+    }
+
     /// Whether a tail read found bytes past the captured size.
     pub(crate) fn read_past_size(&self) -> bool {
         self.read_past_size

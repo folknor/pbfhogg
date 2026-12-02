@@ -11,6 +11,20 @@
 //!
 //! # Shape
 //!
+//! The read starts **serially** on this stage's own thread: it walks one
+//! frame, reads its body if kept, and releases it, in turn. Its threads
+//! are all optional (`threads::Scope::spawn_optional`): at the first frame
+//! boundary after the pipeline's decode pool is built, so none takes a
+//! thread the pipeline's required startup needs, it starts one body reader
+//! and discovery and hands the walk over whole, probe window included
+//! (`PreadSource::swap_transport`); then the further body readers and the
+//! warmers. A refused first reader or discovery leaves the read serial to
+//! its end, a refused further reader or warmer is one fewer: never a
+//! failure, since the stream it replaces needed no thread beyond this
+//! stage's, so a filtered read runs wherever the stream ran. Serial and
+//! threaded run the same frame decision, body read and release; only who
+//! runs them differs.
+//!
 //! - **Discovery** (one thread) is the walk: the reader's own `Frames`,
 //!   detached from its stream and attached to a probe-only `PreadSource` on
 //!   the reader's own open file, so every framing rule (the leading header,
@@ -454,6 +468,14 @@ pub(crate) fn feed(
         live: AtomicUsize::new(0),
     };
     let queue = &queue;
+    let ends = Ends {
+        evict,
+        cancel: &cancel,
+        raw_tx,
+        diagnostics,
+        pipeline_stop,
+    };
+    let ends = &ends;
     crate::threads::scope(&cancel, |scope| {
         let (release_tx, release_rx) = sync_channel::<Release<'_>>(POSITIONAL_RELEASE_DEPTH);
         // First, so the read is ended on every way out of this body.
@@ -461,86 +483,238 @@ pub(crate) fn feed(
             shared: &shared,
             rx: Some(release_rx),
         };
-        // One body reader is required; the rest start with the warmers.
-        let mut refused = None;
-        let member = Member::join(queue);
-        if let Err(e) = scope.spawn(move || body_reader(ctx, member)) {
-            refused = Some(Error::from(e).context("spawn a positional body reader"));
-        }
-        if refused.is_none() {
+        let mut releaser = Releaser::new(ctx, guard, ends, filter);
+        // The walk's handoff to discovery. The one sender lives in this
+        // body, so it drops before the scope joins: a discovery thread still
+        // waiting for the walk (this body returned or unwound) wakes and
+        // returns, dropping the job sender, which wakes the reader.
+        let (handoff_tx, handoff_rx) = sync_channel::<Handoff>(1);
+        let mut senders = Some((job_tx, release_tx, handoff_rx));
+        // The threads, every one optional: the read starts serially on this
+        // thread and moves to the threaded shape (one body reader and
+        // discovery) once the pipeline's decode pool is built, so none of
+        // them takes a thread the pipeline's required startup needs. A
+        // refused one leaves the read serial; nothing is refused.
+        let mut promote = || -> bool {
+            let Some((job_tx, release_tx, handoff_rx)) = senders.take() else {
+                return false;
+            };
+            let member = Member::join(queue);
+            if scope
+                .spawn_optional(move || body_reader(ctx, member))
+                .is_err()
+            {
+                return false;
+            }
             // Owns both senders: when the walk ends, release sees the end of
-            // the frames and the readers the end of the jobs.
+            // the frames and the readers the end of the jobs. A refused spawn
+            // drops them with it, so the reader above sees the jobs end.
             let discovery = move || {
                 let (job_tx, release_tx) = (job_tx, release_tx);
-                discover(ctx, frames, filter, skip_unknown, &job_tx, &release_tx);
+                let Ok((src, frames)) = handoff_rx.recv() else {
+                    return;
+                };
+                discover(ctx, src, frames, filter, skip_unknown, &job_tx, &release_tx);
                 #[cfg(pbfhogg_test_hooks)]
                 ctx.invocation.faults().on_positional_discovery_exit();
             };
-            if let Err(e) = scope.spawn(discovery) {
-                refused = Some(Error::from(e).context("spawn the positional header walk"));
-            }
-        } else {
-            // The walk never starts; the readers already running see the job
-            // channel close.
-            drop(job_tx);
-            drop(release_tx);
-        }
-        if let Some(err) = refused {
-            shared.stop();
-            drop(crate::counters::send_recording_wait(
-                raw_tx,
-                (0, Err(err)),
-                &invocation.metrics().pipeline.raw_send_wait_ns,
-            ));
+            scope.spawn_optional(discovery).is_ok()
+        };
+        let promoted = serial(
+            ctx,
+            frames,
+            filter,
+            skip_unknown,
+            &mut releaser,
+            &Promotion {
+                pool_ready,
+                handoff: &handoff_tx,
+            },
+            &mut promote,
+        );
+        if !promoted {
+            drop(exit);
             return;
         }
-        // The optional threads, started once the pipeline's decode pool is
-        // built so they never take a thread its required startup needs: the
-        // further body readers, then (buffered input past one window) the
-        // warmers. A refused one is one fewer.
+        // Threaded: the further body readers, then (buffered input past one
+        // window) the warmers. A refused one is one fewer.
+        for _ in 1..POSITIONAL_BODY_READERS {
+            let member = Member::join(queue);
+            if scope
+                .spawn_optional(move || body_reader(ctx, member))
+                .is_err()
+            {
+                break;
+            }
+        }
         let warm =
             direct_align.is_none() && file_size > start.saturating_add(POSITIONAL_WINDOW_BYTES);
-        let mut optional_started = false;
-        let mut start_warmers = || {
-            if optional_started || !pool_ready.load(Relaxed) || shared.stopped() {
-                return;
-            }
-            optional_started = true;
-            for _ in 1..POSITIONAL_BODY_READERS {
-                let member = Member::join(queue);
-                if scope
-                    .spawn_optional(move || body_reader(ctx, member))
-                    .is_err()
-                {
+        if warm {
+            for _ in 0..POSITIONAL_SPECULATORS {
+                if scope.spawn_optional(move || warm_windows(ctx)).is_err() {
                     break;
                 }
             }
-            if warm {
-                for _ in 0..POSITIONAL_SPECULATORS {
-                    if scope.spawn_optional(move || warm_windows(ctx)).is_err() {
-                        break;
-                    }
-                }
-            }
-        };
+        }
         if let Some(rx) = exit.rx.as_ref() {
-            release(
-                ctx,
-                rx,
-                guard,
-                &Ends {
-                    evict,
-                    cancel: &cancel,
-                    raw_tx,
-                    diagnostics,
-                    pipeline_stop,
-                },
-                filter,
-                &mut start_warmers,
-            );
+            releaser.drain(rx);
         }
         drop(exit);
     });
+}
+
+/// The walk as it crosses to discovery: its source parked off any
+/// transport (`PreadSource::swap_transport`), and its state.
+type Handoff = (PreadSource<()>, Frames<Detached>);
+
+/// When and where the serial read moves to the threaded shape.
+struct Promotion<'a> {
+    /// Set once the pipeline's decode pool is built.
+    pool_ready: &'a AtomicBool,
+    /// Discovery's wait for the walk.
+    handoff: &'a SyncSender<Handoff>,
+}
+
+/// Run the read serially on this thread, the walk, the kept bodies' reads
+/// and release in turn, until it ends (`false`) or moves to the threaded
+/// shape (`true`): between frames, once the decode pool is built, `promote`
+/// starts a body reader and discovery, and the walk goes to discovery;
+/// a refused one leaves the read serial for good.
+fn serial(
+    ctx: &Ctx<'_>,
+    frames: Frames<Detached>,
+    filter: &BlobFilter,
+    skip_unknown: bool,
+    releaser: &mut Releaser<'_, '_>,
+    promotion: &Promotion<'_>,
+    promote: &mut dyn FnMut() -> bool,
+) -> bool {
+    let Some(pos) = frames.position() else {
+        return false;
+    };
+    #[cfg(feature = "linux-direct-io")]
+    if let Some(align) = ctx.direct_align {
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "the serial walk's own source, made and used on this thread only; a \
+                      promotion moves the walk to discovery without it"
+        )]
+        let direct = Arc::new(crate::read::direct_positional::DirectPositional::shared(
+            Arc::clone(ctx.file),
+            align,
+            ctx.invocation,
+        ));
+        let source =
+            PreadSource::probing_from(direct, ctx.file_size, pos, frames.cancel_token().clone());
+        return serial_walk(
+            ctx,
+            frames.attach(source),
+            filter,
+            skip_unknown,
+            releaser,
+            promotion,
+            promote,
+        );
+    }
+    let source = PreadSource::probing_from(
+        Arc::clone(ctx.file),
+        ctx.file_size,
+        pos,
+        frames.cancel_token().clone(),
+    );
+    serial_walk(
+        ctx,
+        frames.attach(source),
+        filter,
+        skip_unknown,
+        releaser,
+        promotion,
+        promote,
+    )
+}
+
+fn serial_walk<P: Positional>(
+    ctx: &Ctx<'_>,
+    mut frames: Frames<PreadSource<P>>,
+    filter: &BlobFilter,
+    skip_unknown: bool,
+    releaser: &mut Releaser<'_, '_>,
+    promotion: &Promotion<'_>,
+    promote: &mut dyn FnMut() -> bool,
+) -> bool {
+    let pipeline_stop = releaser.ends.pipeline_stop;
+    let mut read = BodyRead::new(ctx);
+    let mut serial_only = false;
+    #[cfg(pbfhogg_test_hooks)]
+    let promote_at = ctx
+        .invocation
+        .faults()
+        .positional_promote_at
+        .load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(pbfhogg_test_hooks)]
+    let mut frame = 0_usize;
+    // loop-ends: each pass completes one frame; the walk's end, an error, a
+    // stop, a closed raw channel or the move to the threaded shape ends it
+    loop {
+        // Under the hooks a test fixes the frame boundary the move happens
+        // at (waiting there for the decode pool); otherwise it is the first
+        // boundary after the pool is built, the start of the walk included.
+        #[cfg(pbfhogg_test_hooks)]
+        let ready = {
+            let at = frame == promote_at;
+            frame += 1;
+            if at {
+                ctx.invocation.faults().on_positional_promote(|| {
+                    promotion.pool_ready.load(Relaxed) || pipeline_stop.load(Relaxed)
+                });
+            }
+            at && promotion.pool_ready.load(Relaxed)
+        };
+        #[cfg(not(pbfhogg_test_hooks))]
+        let ready = promotion.pool_ready.load(Relaxed);
+        // After the hook's wait, which a failed decode pool also ends: no
+        // probe and no body read once the pipeline is stopping.
+        if ctx.shared.stopped() || pipeline_stop.load(Relaxed) {
+            return false;
+        }
+        if !serial_only && ready {
+            if !promote() {
+                serial_only = true;
+            } else {
+                let Some(pos) = frames.position() else {
+                    return false;
+                };
+                // Before the walk moves: warmers claim against it.
+                ctx.shared.frontier.store(pos, Relaxed);
+                let Ok((src, parked)) = frames.detach() else {
+                    releaser.internal("the positional walk could not move between frames");
+                    return false;
+                };
+                let (_, src) = src.swap_transport(Arc::new(()));
+                if promotion.handoff.send((src, parked)).is_err() {
+                    // Discovery is gone without its walk: it can only have
+                    // unwound, which the scope re-raises.
+                    if !ctx.shared.stopped() {
+                        releaser
+                            .internal("the positional header walk ended before taking the walk");
+                    }
+                    return false;
+                }
+                return true;
+            }
+        }
+        let mut inline = |job: Job| {
+            run_job(ctx, &mut read, job);
+            true
+        };
+        let Some((item, last)) = next_item(ctx, &mut frames, filter, skip_unknown, &mut inline)
+        else {
+            return false;
+        };
+        if !releaser.step(item) || last {
+            return false;
+        }
+    }
 }
 
 /// What the threads of one read borrow.
@@ -564,30 +738,29 @@ impl Ctx<'_> {
 // Discovery
 // ---------------------------------------------------------------------------
 
+/// Discovery: the walk handed over by the serial start, put back on a
+/// transport of this thread's own and run to its end.
 fn discover<'a>(
     ctx: &Ctx<'a>,
+    src: PreadSource<()>,
     frames: Frames<Detached>,
     filter: &BlobFilter,
     skip_unknown: bool,
     job_tx: &Sender<Job>,
     release_tx: &SyncSender<Release<'a>>,
 ) {
-    let Some(pos) = frames.position() else {
-        return;
-    };
     #[cfg(feature = "linux-direct-io")]
     if let Some(align) = ctx.direct_align {
         #[expect(
             clippy::arc_with_non_send_sync,
-            reason = "the walk's own source, made and used on the discovery thread only"
+            reason = "the walk's own transport, made and used on the discovery thread only"
         )]
         let direct = Arc::new(crate::read::direct_positional::DirectPositional::shared(
             Arc::clone(ctx.file),
             align,
             ctx.invocation,
         ));
-        let source =
-            PreadSource::probing_from(direct, ctx.file_size, pos, frames.cancel_token().clone());
+        let (_, source) = src.swap_transport(direct);
         return walk_frames(
             ctx,
             frames.attach(source),
@@ -597,12 +770,7 @@ fn discover<'a>(
             release_tx,
         );
     }
-    let source = PreadSource::probing_from(
-        Arc::clone(ctx.file),
-        ctx.file_size,
-        pos,
-        frames.cancel_token().clone(),
-    );
+    let (_, source) = src.swap_transport(Arc::clone(ctx.file));
     walk_frames(
         ctx,
         frames.attach(source),
@@ -622,33 +790,16 @@ fn walk_frames<'a, P: Positional>(
     release_tx: &SyncSender<Release<'a>>,
 ) {
     let shared = ctx.shared;
+    let mut queued = |job: Job| job_tx.send(job).is_ok();
     // loop-ends: each pass decides one frame; the end of the input, an
     // error, a stop or a closed release channel ends it
     loop {
         if shared.stopped() {
             return;
         }
-        let (item, last) = match frames.next_header() {
-            Ok(Some(header)) => {
-                match decide(ctx, &mut frames, header, filter, skip_unknown, job_tx) {
-                    Some(decided) => decided,
-                    None => return,
-                }
-            }
-            Ok(None) => (
-                Release::End {
-                    warning: frames.take_index_warning(),
-                    read_past_size: frames.src.read_past_size(),
-                },
-                true,
-            ),
-            Err(err) => (
-                Release::Failed {
-                    warning: frames.take_index_warning(),
-                    err,
-                },
-                true,
-            ),
+        let Some((item, last)) = next_item(ctx, &mut frames, filter, skip_unknown, &mut queued)
+        else {
+            return;
         };
         if release_tx.send(item).is_err() || last {
             return;
@@ -660,15 +811,44 @@ fn walk_frames<'a, P: Positional>(
     }
 }
 
-/// Decide one frame whose header was just read: its release item and
-/// whether the walk ends with it, or `None` when the read stopped meanwhile.
+/// The walk's next frame decided: its release item and whether the walk
+/// ends with it, or `None` when the read stopped meanwhile. A kept body's
+/// read goes to `sink` (false: no reader will take it), the body readers'
+/// queue or, on the serial start, a read right here.
+fn next_item<'a, P: Positional>(
+    ctx: &Ctx<'a>,
+    frames: &mut Frames<PreadSource<P>>,
+    filter: &BlobFilter,
+    skip_unknown: bool,
+    sink: &mut dyn FnMut(Job) -> bool,
+) -> Option<(Release<'a>, bool)> {
+    Some(match frames.next_header() {
+        Ok(Some(header)) => return decide(ctx, frames, header, filter, skip_unknown, sink),
+        Ok(None) => (
+            Release::End {
+                warning: frames.take_index_warning(),
+                read_past_size: frames.src.read_past_size(),
+            },
+            true,
+        ),
+        Err(err) => (
+            Release::Failed {
+                warning: frames.take_index_warning(),
+                err,
+            },
+            true,
+        ),
+    })
+}
+
+/// Decide one frame whose header was just read (see [`next_item`]).
 fn decide<'a, P: Positional>(
     ctx: &Ctx<'a>,
     frames: &mut Frames<PreadSource<P>>,
     header: FrameHeader,
     filter: &BlobFilter,
     skip_unknown: bool,
-    job_tx: &Sender<Job>,
+    sink: &mut dyn FnMut(Job) -> bool,
 ) -> Option<(Release<'a>, bool)> {
     let warning = frames.take_index_warning();
     let FrameHeader {
@@ -737,7 +917,7 @@ fn decide<'a, P: Positional>(
         parse,
         tx,
     };
-    if job_tx.send(job).is_err() {
+    if !sink(job) {
         return None;
     }
     Some((
@@ -780,11 +960,18 @@ fn body_reader(ctx: &Ctx<'_>, member: Member<'_>) {
             // Dropped unread: its sender goes with it.
             return;
         }
-        #[cfg(pbfhogg_test_hooks)]
-        if let Some(e) = ctx.invocation.faults().on_positional_body_read() {
-            drop(job.tx.send(BodyOutcome::Read(e.into())));
-            continue;
-        }
+        run_job(ctx, &mut read, job);
+    }
+}
+
+/// Read one kept body and send its outcome to the frame's release.
+fn run_job(ctx: &Ctx<'_>, read: &mut BodyRead<'_>, job: Job) {
+    #[cfg(pbfhogg_test_hooks)]
+    if let Some(e) = ctx.invocation.faults().on_positional_body_read() {
+        drop(job.tx.send(BodyOutcome::Read(e.into())));
+        return;
+    }
+    {
         let outcome = match read.read(job.payload_start, job.data_size) {
             Err(err) => BodyOutcome::Read(err),
             Ok(body) => {
@@ -917,38 +1104,81 @@ impl Ends<'_> {
     }
 }
 
-/// Complete the frames in file order (see the module doc).
-#[allow(clippy::too_many_lines)]
-fn release(
-    ctx: &Ctx<'_>,
-    frames: &Receiver<Release<'_>>,
-    mut guard: Option<PartialIndexGuard<FrameId>>,
-    ends: &Ends<'_>,
-    filter: &BlobFilter,
-    start_warmers: &mut dyn FnMut(),
-) {
-    let metrics = &ctx.invocation.metrics().pipeline;
-    let mut unindexed = UnindexedFilterNote::new(Some(filter));
-    let mut seq = 0;
+/// Release: completes the frames in file order (see the module doc), from
+/// the serial start and then, if the read moves, from discovery's channel.
+/// One state across both: the partial-index guard, the raw numbering, the
+/// unindexed-filter note.
+struct Releaser<'c, 'e> {
+    ctx: &'c Ctx<'c>,
+    guard: Option<PartialIndexGuard<FrameId>>,
+    ends: &'e Ends<'e>,
+    unindexed: UnindexedFilterNote,
+    seq: usize,
     #[cfg(pbfhogg_test_hooks)]
-    let mut ordinal = 0_usize;
-    // loop-ends: each pass completes one frame; the walk's end, an error or
-    // a closed raw channel ends it
-    while let Ok(item) = frames.recv() {
-        start_warmers();
+    ordinal: usize,
+}
+
+impl<'c, 'e> Releaser<'c, 'e> {
+    fn new(
+        ctx: &'c Ctx<'c>,
+        guard: Option<PartialIndexGuard<FrameId>>,
+        ends: &'e Ends<'e>,
+        filter: &BlobFilter,
+    ) -> Self {
+        Self {
+            ctx,
+            guard,
+            ends,
+            unindexed: UnindexedFilterNote::new(Some(filter)),
+            seq: 0,
+            #[cfg(pbfhogg_test_hooks)]
+            ordinal: 0,
+        }
+    }
+
+    /// Report a broken invariant as the read's last item.
+    fn internal(&self, what: &'static str) {
+        self.ends
+            .send(self.ctx, self.seq, Err(Error::internal(what)));
+    }
+
+    /// Complete discovery's frames until the walk ends.
+    fn drain(&mut self, frames: &Receiver<Release<'_>>) {
+        // loop-ends: each pass completes one frame; the walk's end, an error
+        // or a closed raw channel ends it
+        while let Ok(item) = frames.recv() {
+            if !self.step(item) {
+                return;
+            }
+        }
+        // The walk's channel closed with no end and no error: only a stop
+        // (or a walk that unwound, which the scope re-raises) does that, so
+        // anything else is a broken invariant, never a short read reported
+        // as complete.
+        if !self.ctx.shared.stopped() {
+            self.internal("the positional header walk ended without reaching the end of the input");
+        }
+    }
+
+    /// Complete one frame; `false` once the read is over.
+    #[allow(clippy::too_many_lines)]
+    fn step(&mut self, item: Release<'_>) -> bool {
+        let (ctx, ends) = (self.ctx, self.ends);
+        let metrics = &ctx.invocation.metrics().pipeline;
+        let seq = self.seq;
         #[cfg(pbfhogg_test_hooks)]
         {
-            ctx.invocation.faults().on_positional_release(ordinal);
-            ordinal += 1;
+            ctx.invocation.faults().on_positional_release(self.ordinal);
+            self.ordinal += 1;
         }
         if ends.pipeline_stop.load(Relaxed) {
-            return;
+            return false;
         }
         match item {
             Release::Failed { warning, err } => {
                 ends.publish(ctx, warning);
                 ends.send(ctx, seq, Err(err));
-                return;
+                false
             }
             Release::End {
                 warning,
@@ -958,7 +1188,7 @@ fn release(
                 if let Some(err) = walk_end(ctx, read_past_size) {
                     ends.send(ctx, seq, Err(err));
                 }
-                return;
+                false
             }
             Release::Skipped {
                 completion,
@@ -967,15 +1197,17 @@ fn release(
                 frame_end,
             } => {
                 ends.publish(ctx, warning);
-                if let Some(guard) = guard.as_mut()
+                if let Some(guard) = self.guard.as_mut()
                     && let Err(err) = guard.commit(completion, |id| ctx.location(id))
                 {
                     ends.send(ctx, seq, Err(err));
-                    return;
+                    return false;
                 }
                 ends.evict(ctx, frame_end);
                 metrics.blobs_skipped_by_filter.fetch_add(1, Relaxed);
-                unindexed.observe(indexed, ends.diagnostics, ctx.invocation);
+                self.unindexed
+                    .observe(indexed, ends.diagnostics, ctx.invocation);
+                true
             }
             Release::Kept {
                 completion,
@@ -992,7 +1224,7 @@ fn release(
                     Ok(BodyOutcome::Done(envelope)) => envelope,
                     Ok(BodyOutcome::Read(err)) => {
                         ends.send(ctx, seq, Err(err.locate(ctx.location(completion.id))));
-                        return;
+                        return false;
                     }
                     Err(_) => {
                         // No reader will answer: the read is ending, or every
@@ -1004,21 +1236,21 @@ fn release(
                             .locate(ctx.location(completion.id));
                             ends.send(ctx, seq, Err(err));
                         }
-                        return;
+                        return false;
                     }
                 };
                 if let Some(err) = overrun {
                     // The read at the declared length succeeded past the
                     // captured size: the file grew, it is not truncated.
                     ends.send(ctx, seq, Err(walk_end(ctx, true).unwrap_or(err)));
-                    return;
+                    return false;
                 }
                 // Then the partial-index observation.
-                if let Some(guard) = guard.as_mut()
+                if let Some(guard) = self.guard.as_mut()
                     && let Err(err) = guard.commit(completion, |id| ctx.location(id))
                 {
                     ends.send(ctx, seq, Err(err));
-                    return;
+                    return false;
                 }
                 ends.evict(ctx, frame_end);
                 // Then the envelope.
@@ -1026,31 +1258,21 @@ fn release(
                     None => {}
                     Some(Err(err)) => {
                         ends.send(ctx, seq, Err(err));
-                        return;
+                        return false;
                     }
                     Some(Ok(blob)) => {
-                        unindexed.observe(indexed, ends.diagnostics, ctx.invocation);
+                        self.unindexed
+                            .observe(indexed, ends.diagnostics, ctx.invocation);
                         if !ends.send(ctx, seq, Ok(blob)) {
-                            return;
+                            return false;
                         }
-                        seq += 1;
+                        self.seq += 1;
                     }
                 }
                 drop(permit);
+                true
             }
         }
-    }
-    // The walk's channel closed with no end and no error: only a stop (or a
-    // walk that unwound, which the scope re-raises) does that, so anything
-    // else is a broken invariant, never a short read reported as complete.
-    if !ctx.shared.stopped() {
-        ends.send(
-            ctx,
-            seq,
-            Err(Error::internal(
-                "the positional header walk ended without reaching the end of the input",
-            )),
-        );
     }
 }
 

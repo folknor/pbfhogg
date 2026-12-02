@@ -1,5 +1,20 @@
 # Read Pipeline
 
+## Positional read starts serially, threads optional (bygg, 2026-12-02, `7450cc02` against `7aa6b16b`)
+
+`7450cc02` starts the positional filtered read serially on stage 1 and
+moves it to the threaded shape at the first frame boundary after the decode
+pool is built, every positional thread spawned as optional. The normal path
+changes only at startup. `brokkr bench --rounds 4`, `tag-select --dataset
+planet --filter r/type=multipolygon --omit-referenced yes`, after one trim,
+invocation `773d2f5d`: base median 1640.2 ms, variant 1640.1 ms, 2 faster
+and 2 slower of 4 paired rounds, median paired difference +3.2 ms. The
+phase split (`6e79da4b` against `e5582920`) is flat. The variant's warmers
+ran (47,937 speculative steps, 452 body reads), so the read did move to the
+threaded shape. Verdict: no cost. The `w/highway=primary` cell and
+`--direct-io` were not run; startup is the only changed path and the
+relation cell is the shortest planet read, so it is the most sensitive to it.
+
 ## Positional filtered read (bygg, 2026-12-02, uncommitted against `2a7bf0f3`)
 
 Question: does a filtered pipelined read of a file still read the bodies

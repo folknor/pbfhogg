@@ -237,7 +237,14 @@ Only the pipelined iteration methods honour it; the sequential `for_each` and
 opened from a regular file reads a filter that can reject a blob by
 position (`crates/lib/src/read/positional.rs`): a rejected data blob's
 payload gets no dedicated read and no envelope check. Any other reader, or a
-filter that can reject nothing, streams.
+filter that can reject nothing, streams. The positional read starts serially
+on the stage 1 thread and, at the first frame boundary after the decode pool
+is built, moves the walk to a discovery thread with body readers and cache
+warmers beside it. Every one of those threads is optional: a refused
+discovery thread or first body reader leaves the read serial, a refused
+further reader or warmer is one fewer, so it needs no thread the stream did
+not. This is
+the one stage whose refused spawn is not an error.
 
 ### Pipelined Write
 

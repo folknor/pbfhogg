@@ -816,7 +816,7 @@ where
     let scratch_pool = &AtomicU64::new(0);
     let shutdown = &AtomicBool::new(false);
     // Set once the dispatcher's decode pool is built: optional stage-1
-    // threads (the positional read's cache warmers) start only after it, so
+    // threads (every thread of the positional read) start only after it, so
     // they never take a thread the required startup needs.
     let pool_ready = &AtomicBool::new(false);
     // Declared before the scope so it drops after the scope has joined.
@@ -880,10 +880,10 @@ where
         //   thread count stays close to the physical core count, avoiding excessive
         //   context switching. The minimum is clamped to 1 to handle tiny VMs / CI.
         //   The positional filtered read (`super::positional`) adds threads of
-        //   its own to stage 1: a header walk and a body reader that it needs,
-        //   and further body readers and cache warmers it starts only once
-        //   this pool is built, mostly blocked on I/O, which this count does
-        //   not reserve for.
+        //   its own to stage 1, every one optional and started only once this
+        //   pool is built: a header walk, body readers and cache warmers,
+        //   mostly blocked on I/O, which this count does not reserve for.
+        //   Refused, they leave that read serial on stage 1.
         //
         //   Previously this was hardcoded to 4, which under-utilized machines with
         //   many cores and over-subscribed 2-core machines. Dynamic sizing ensures
@@ -920,10 +920,15 @@ where
             ) {
                 Ok(pool) => {
                     pool_ready.store(true, Relaxed);
+                    // A positional read's promotion hook waits on it.
+                    #[cfg(pbfhogg_test_hooks)]
+                    faults.ring();
                     pool
                 }
                 Err(err) => {
                     shutdown.store(true, Relaxed);
+                    #[cfg(pbfhogg_test_hooks)]
+                    faults.ring();
                     // The build has joined the threads it spawned. Seq 0 is
                     // correct here, not a magic value that can collide
                     // with a real item: the pool is built before the loop over
@@ -2425,7 +2430,8 @@ mod tests {
     /// consumer holds the first blob until a warmer has walked a frame, so
     /// the pipeline backs up, discovery parks on the body budget among the
     /// leading ways and the second window stays ahead of it. Optional spawn
-    /// 4 is refused: the three further body readers and one warmer start,
+    /// 6 is refused: the first body reader and discovery, the three further
+    /// body readers and one warmer start,
     /// the second warmer is refused, and the read is unaffected.
     #[cfg(pbfhogg_test_hooks)]
     #[test]
@@ -2481,7 +2487,8 @@ mod tests {
 
         let invocation = crate::host::Invocation::new();
         let faults = invocation.faults();
-        faults.optional_spawn_refuse_at.store(4, Relaxed);
+        // Spawns 0 and 1 are the first body reader and discovery.
+        faults.optional_spawn_refuse_at.store(6, Relaxed);
         let reader = ElementReader::from_path(&path)
             .unwrap()
             .invocation(invocation.clone())
@@ -2506,12 +2513,103 @@ mod tests {
         let mut expected = way_ids(1, 1..=200);
         expected.extend(way_ids(201 + holes, 1001..=1003));
         assert_eq!(ids, expected);
-        assert_eq!(faults.optional_spawns.load(Relaxed), 5);
+        assert_eq!(faults.optional_spawns.load(Relaxed), 7);
         let call = invocation.call().unwrap();
         let pipeline = &call.metrics().pipeline;
         assert_eq!(pipeline.positional_body_reads.load(Relaxed), 203);
         assert!(pipeline.positional_seed_search_bytes.load(Relaxed) > 0);
         assert!(pipeline.positional_speculative_steps.load(Relaxed) > 0);
+    }
+
+    /// The positional read's threads are optional: it starts serially on
+    /// stage 1 and moves to the threaded shape at one frame boundary. Moved
+    /// before the first frame, mid-read (after indexed frames the
+    /// partial-index guard has observed, a rejected one among them), never,
+    /// or with its body reader or discovery refused (before the first frame
+    /// or mid-read), it reads the same: the same blobs, the same refusal of
+    /// the partial index at the same frame, the same bodies read. Run
+    /// buffered and, where the scratch accepts it, `O_DIRECT`, whose walk
+    /// changes transport at the move.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn the_positional_read_reads_the_same_serial_threaded_or_moved_between() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("handoff.osm.pbf");
+        let host = crate::host::Host::for_tests();
+        let entered = host.enter().unwrap();
+        let mut pbf = fused_pbf(0);
+        for id in 1..=3 {
+            append_way(&mut pbf, id);
+        }
+        append_data_frame(&mut pbf, &[0x10, 1], Some(&node_index()), None, 0);
+        for id in 4..=6 {
+            append_way(&mut pbf, id);
+        }
+        let refused_at = u64::try_from(pbf.len()).unwrap();
+        // Unindexed, so kept; malformed, but the guard refuses it first.
+        append_data_frame(&mut pbf, &[0x00], None, None, 0);
+        std::fs::write(&path, &pbf).unwrap();
+        let mut expected = way_ids(1, 1..=3);
+        expected.extend(way_ids(5, 4..=6));
+        // (promote at, optional spawn refused, optional spawns attempted).
+        // Boundaries count frames after the OSMHeader: 4 follows the three
+        // ways and the rejected node frame.
+        let schedules: &[(usize, usize, usize)] = &[
+            (0, usize::MAX, 5),
+            (4, usize::MAX, 5),
+            (usize::MAX, usize::MAX, 0),
+            (0, 0, 1),
+            (0, 1, 2),
+            (4, 0, 1),
+            (4, 1, 2),
+        ];
+        #[cfg(feature = "linux-direct-io")]
+        let modes = if crate::test_support::direct_reads_supported(dir.path(), "the O_DIRECT runs")
+        {
+            vec![false, true]
+        } else {
+            vec![false]
+        };
+        #[cfg(not(feature = "linux-direct-io"))]
+        let modes = vec![false];
+        for direct in modes {
+            for &(promote_at, refuse_at, spawns) in schedules {
+                let label = format!("direct {direct}, promote at {promote_at}, refuse {refuse_at}");
+                let invocation = crate::host::Invocation::new();
+                let faults = invocation.faults();
+                faults.positional_promote_at.store(promote_at, Relaxed);
+                faults.optional_spawn_refuse_at.store(refuse_at, Relaxed);
+                let reader = ElementReader::open_in(&path, direct, &entered).unwrap();
+                let (result, ids) = assert_completes(&label, || {
+                    filtered_ids(
+                        reader,
+                        Some(BlobFilter::new(false, true, false)),
+                        &invocation,
+                    )
+                });
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains("partially indexed"),
+                    "{label}: {err}"
+                );
+                assert_eq!(err.blob_index(), Some(8), "{label}");
+                assert_eq!(
+                    err.byte_offset(),
+                    Some(crate::blob::ByteOffset(refused_at)),
+                    "{label}"
+                );
+                assert_eq!(ids, expected, "{label}");
+                assert!(!faults.positional_hook_timed_out.load(Relaxed), "{label}");
+                // Spawns 0 and 1 are the body reader and discovery; the
+                // three further readers follow a move (no warmers: the file
+                // is under one window, and none under O_DIRECT).
+                assert_eq!(faults.optional_spawns.load(Relaxed), spawns, "{label}");
+                let call = invocation.call().unwrap();
+                let pipeline = &call.metrics().pipeline;
+                assert_eq!(pipeline.positional_body_reads.load(Relaxed), 7, "{label}");
+                assert_eq!(pipeline.blobs_skipped_by_filter.load(Relaxed), 1, "{label}");
+            }
+        }
     }
 
     /// A frame of an unknown type with `body` as its payload, `missing_bytes`

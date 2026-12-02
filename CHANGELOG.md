@@ -747,8 +747,12 @@
   not change during the read; one found shorter, or longer than its size at
   the start, is refused at the end of the walk. Readers built with
   `ElementReader::new` over any other `Read`, and filters that cannot reject
-  any blob, keep streaming and keep validating rejected envelopes. A
-  filtered read now needs two more threads than the stream did.
+  any blob, keep streaming and keep validating rejected envelopes. The
+  read's own threads (a header walk, body readers and cache warmers) are
+  optional, started once the decode pool is built: where the process
+  cannot create the header walk or its first body reader, the read runs
+  serially on its reader thread, and a refused further reader or warmer
+  is one fewer, so a filtered read needs no thread the stream did not.
 
 - **`extract` on input not sorted by type runs about 9x faster.** Every
   strategy used to read the whole file three times on one thread to
@@ -2099,8 +2103,11 @@
   `add-locations-to-ways`, `build-geocode-index`, the classify scans behind
   `check`, `extract`, `getid`, `tags-count` and the rest, the pipelined
   readers, `ElementReader::par_map_reduce`, `into_blocks_pipelined` and the
-  pipelined `PbfWriter` constructors. A refused thread is never
-  worked around by running with fewer.
+  pipelined `PbfWriter` constructors. A refused worker is never
+  worked around by running with fewer. The one exception is the filtered
+  pipelined read of a file, whose helper threads only speed it up: it
+  completes with the ones it got, serially if it got neither its header
+  walk nor its first body reader, as the stream it replaces did.
 - Indexed `diff` (text, `-c`, `-q` and `--format osc`) refuses, with exit
   `2`, every blob it decodes whose indexdata is not exact (a count, least
   or greatest ID that is not what the blob holds) or whose elements are out

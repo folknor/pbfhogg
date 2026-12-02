@@ -24,7 +24,7 @@
 -- --keep-member-nodes on add-locations-to-ways, since pbfhogg always keeps
 -- relation-member nodes. The inspect tags rows are bare on both sides and
 -- print their full report to stdout, which brokkr spools. getid uses the
--- dataset's getid_ids, else the Denmark IDs the typed getid bench uses;
+-- dataset's getid_ids, else the Denmark IDs id-select also defaults to;
 -- osmium exits 1 on an ID it cannot find, which fails the run, so an osmium
 -- run that passes proves every ID exists. The inspect row has no osmium
 -- counterpart: bare inspect answers from indexdata, and `osmium fileinfo -e`

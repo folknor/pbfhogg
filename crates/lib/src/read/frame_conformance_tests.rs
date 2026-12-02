@@ -7,9 +7,11 @@
 //! path (`next`) and its seek-and-sentinel skip path
 //! (`next_header_skip_blob`), the raw-frame walk over a buffered
 //! `FileReader` (`Frames::next_raw`), the front probes' header-then-skip
-//! over the same reader, and the pread `HeaderWalker`. Every one of them
+//! over the same reader, the pread `HeaderWalker`, and the probing pread walk
+//! the positional filtered read attaches mid-file. Every one of them
 //! also runs over `O_DIRECT` (a direct `FileReader`, whose reads and skips
-//! are a copying `DirectExtents` stream's, `HeaderWalker::open_direct`, and
+//! are a copying `DirectExtents` stream's, `HeaderWalker::open_direct`, the
+//! probing walk over `DirectPositional`, and
 //! the leasing `DirectExtents` under `Frames::next_leased`). They used to be
 //! separate decoders that disagreed about where an error was located,
 //! whether it named the blob and how a truncation was worded; this table is
@@ -56,6 +58,15 @@ enum Source {
     /// `HeaderWalker::next_header`: pread, payload extent checked against the
     /// file size taken at open.
     Walk,
+    /// `Frames::next_header` then `skip_payload` over a probing
+    /// `PreadSource` (`PreadSource::probing_from`), the positional filtered
+    /// read's discovery walk: probes only, never a dense window or advice,
+    /// and a short tail read rather than recognised from the captured size.
+    Probe,
+    /// The same probing walk over `DirectPositional`, whose tail read is the
+    /// `Positional::read_upto` default.
+    #[cfg(feature = "linux-direct-io")]
+    DirectProbe,
     /// The same walk opened `O_DIRECT` (`HeaderWalker::open_direct`): every
     /// probe an aligned read of the blocks covering it.
     #[cfg(feature = "linux-direct-io")]
@@ -90,6 +101,7 @@ fn sources(dir: &Path) -> Vec<Source> {
         Source::Raw,
         Source::HeaderThenSkip,
         Source::Walk,
+        Source::Probe,
     ];
     #[cfg(feature = "linux-direct-io")]
     let all = {
@@ -97,6 +109,7 @@ fn sources(dir: &Path) -> Vec<Source> {
         if crate::test_support::direct_reads_supported(dir, "the direct frame sources") {
             all.extend([
                 Source::DirectWalk,
+                Source::DirectProbe,
                 Source::DirectRead,
                 Source::DirectRaw,
                 Source::DirectHeaderThenSkip,
@@ -191,6 +204,9 @@ fn run(source: Source, path: &Path) -> Outcome {
             HeaderWalker::open(path, &crate::host::Host::for_tests().entered()),
             path,
         ),
+        Source::Probe => run_probe(path, false),
+        #[cfg(feature = "linux-direct-io")]
+        Source::DirectProbe => run_probe(path, true),
         #[cfg(feature = "linux-direct-io")]
         Source::DirectWalk => walk_all(
             HeaderWalker::open_direct(path, &crate::host::Host::for_tests().entered()),
@@ -227,6 +243,56 @@ fn run_leased(path: &Path) -> Outcome {
                     twin.blob_bytes(),
                     "payload of frame {frames}"
                 );
+                frames += 1;
+            }
+            Ok(None) => return ended(frames),
+            Err(e) => return refused(frames, &e, path),
+        }
+    }
+}
+
+/// The probing walk over the file's own descriptor, as the positional read
+/// attaches it, buffered or `O_DIRECT` per `direct`.
+fn run_probe(path: &Path, direct: bool) -> Outcome {
+    use crate::read::header_walker::PreadSource;
+    let host_owner = crate::host::Host::for_tests();
+    let host = host_owner.entered();
+    let reader = FileReader::open_in(path, direct, &host.invocation).unwrap();
+    let (file, align) = reader.into_shared();
+    assert_eq!(align.is_some(), direct, "the reader's transport");
+    let size = file.metadata().unwrap().len();
+    let invocation = host.invocation.handle().clone();
+    #[cfg(feature = "linux-direct-io")]
+    if let Some(align) = align {
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "the walk's own source, as the positional read makes it, used on this thread only"
+        )]
+        let direct = std::sync::Arc::new(crate::read::direct_positional::DirectPositional::shared(
+            file,
+            align,
+            &host.invocation,
+        ));
+        let source = PreadSource::probing_from(direct, size, 0, invocation);
+        return probe_all(Frames::of_input(source, path, &host), path);
+    }
+    let source = PreadSource::probing_from(file, size, 0, invocation);
+    probe_all(Frames::of_input(source, path, &host), path)
+}
+
+fn probe_all<P: crate::read::header_walker::Positional>(
+    mut walk: Frames<crate::read::header_walker::PreadSource<P>>,
+    path: &Path,
+) -> Outcome {
+    // As in `file_frames`: the frame layer, without the partial-index policy.
+    walk.accept_partial_index();
+    let mut frames = 0;
+    loop {
+        match walk.next_header() {
+            Ok(Some(_)) => {
+                if let Err(e) = walk.skip_payload() {
+                    return refused(frames, &e, path);
+                }
                 frames += 1;
             }
             Ok(None) => return ended(frames),

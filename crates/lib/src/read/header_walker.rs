@@ -1085,6 +1085,9 @@ pub(crate) mod tests {
         advised: std::sync::Mutex<Vec<(u64, u64)>>,
         /// Whether advised bytes become resident (advice that landed).
         advice_lands: bool,
+        /// Bytes whose exact read fails with `EIO`: a read overlapping them
+        /// fails whole, as a device error inside the range would.
+        failing: Option<std::ops::Range<u64>>,
     }
 
     impl LoggedFile {
@@ -1100,6 +1103,12 @@ pub(crate) mod tests {
         #[allow(clippy::unwrap_in_result)]
         fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
             self.reads.lock().expect("reads").push((offset, buf.len()));
+            if let Some(failing) = &self.failing
+                && offset < failing.end
+                && failing.start < offset + buf.len() as u64
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
             let bytes = self.bytes.lock().expect("bytes");
             let start = usize::try_from(offset).expect("offset");
             let Some(src) = bytes.get(start..start + buf.len()) else {
@@ -1963,6 +1972,115 @@ pub(crate) mod tests {
             count_headers(&path),
             crate::ErrorKind::Blob(crate::BlobError::HeaderTooBig { .. }),
             "a complete prefix must not be excused as EOF"
+        );
+    }
+
+    /// A walk over `file` whose size was captured as `size`: probing (the
+    /// positional read's) or not (every other walk's).
+    fn source_walk<P: super::Positional>(
+        file: &std::sync::Arc<P>,
+        size: u64,
+        probing: bool,
+    ) -> crate::read::frame::Frames<super::PreadSource<P>> {
+        let file = std::sync::Arc::clone(file);
+        let invocation = crate::host::Invocation::new();
+        let source = if probing {
+            super::PreadSource::probing_from(file, size, 0, invocation)
+        } else {
+            super::PreadSource::new(file, size, invocation)
+        };
+        let fields = crate::read::frame::HeaderFields {
+            tagdata: false,
+            indexdata: false,
+            waymembers: false,
+        };
+        crate::read::frame::Frames::new(source, Some(0), fields)
+    }
+
+    /// Walk to the end, header then payload skip: the frame count, or the
+    /// first error.
+    fn walk_skipping<P: super::Positional>(
+        walk: &mut crate::read::frame::Frames<super::PreadSource<P>>,
+    ) -> super::Result<usize> {
+        let mut n = 0;
+        while walk.next_header()?.is_some() {
+            walk.skip_payload()?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// A probe is an optimisation: when the 4 KiB probe fails inside a
+    /// payload the walk never needs, a probing walk retries with exactly the
+    /// prefix bytes it still wants and reads the header exactly, so the
+    /// failure is not the walk's. A walk that is not probing reports it.
+    #[test]
+    fn a_probing_walk_retries_a_failed_probe_with_the_prefix_alone() {
+        let (bytes, starts) = raw_file(&[(64 * 1024, 0), (64 * 1024, 0)]);
+        let size = bytes.len() as u64;
+        // Inside data frame 1's payload, past its header, within the probes
+        // taken at frame 0 and at frame 1.
+        let payload_1 = starts[1] + (frame_len(64 * 1024) - 64 * 1024) as u64;
+        let file = std::sync::Arc::new(LoggedFile {
+            failing: Some(payload_1 + 100..payload_1 + 101),
+            ..LoggedFile::new(bytes)
+        });
+        let mut walk = source_walk(&file, size, true);
+        assert_eq!(walk_skipping(&mut walk).expect("the probing walk"), 3);
+        let reads = file.reads.lock().expect("reads").clone();
+        for &start in &starts[..2] {
+            assert!(
+                reads.contains(&(start, super::HEADER_PROBE_SIZE)),
+                "the probe at {start}: {reads:?}"
+            );
+            assert!(
+                reads.contains(&(start, 4)),
+                "the prefix retry at {start}: {reads:?}"
+            );
+        }
+        // The frame past the failing bytes probes them no more.
+        assert!(!reads.contains(&(starts[2], 4)), "{reads:?}");
+
+        let mut walk = source_walk(&file, size, false);
+        crate::test_support::assert_err_kind!(
+            walk_skipping(&mut walk),
+            crate::ErrorKind::Io(e) if e.raw_os_error() == Some(libc::EIO),
+        );
+    }
+
+    /// A probing walk reads a short tail instead of recognising it from the
+    /// captured size, through `Positional::read_upto`. The trait's default
+    /// (the `O_DIRECT` transport's) backs off from the full prefix through
+    /// end-of-file until a read succeeds. A tail inside the captured size is
+    /// the clean end; bytes past it are recorded as the size understating
+    /// the file; and a failing tail read is the walk's error.
+    #[test]
+    fn a_probing_walk_reads_its_tail_through_the_default_read_upto() {
+        let (frames, _) = raw_file(&[(64, 0)]);
+        let end = frames.len() as u64;
+        let mut tailed = frames.clone();
+        tailed.extend_from_slice(&[0xAA, 0xAA]);
+
+        let file = std::sync::Arc::new(LoggedFile::new(tailed.clone()));
+        let mut walk = source_walk(&file, end + 2, true);
+        assert_eq!(walk_skipping(&mut walk).expect("a captured tail"), 2);
+        assert!(!walk.src.read_past_size());
+        let reads = file.reads.lock().expect("reads").clone();
+        assert_eq!(reads[reads.len() - 3..], [(end, 4), (end, 3), (end, 2)]);
+
+        let file = std::sync::Arc::new(LoggedFile::new(tailed.clone()));
+        let mut walk = source_walk(&file, end, true);
+        assert_eq!(walk_skipping(&mut walk).expect("an uncaptured tail"), 2);
+        assert!(walk.src.read_past_size());
+
+        let file = std::sync::Arc::new(LoggedFile {
+            failing: Some(end..end + 1),
+            ..LoggedFile::new(tailed)
+        });
+        let mut walk = source_walk(&file, end + 2, true);
+        crate::test_support::assert_err_kind!(
+            walk_skipping(&mut walk),
+            crate::ErrorKind::Io(e) if e.raw_os_error() == Some(libc::EIO),
         );
     }
 

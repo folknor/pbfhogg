@@ -156,6 +156,9 @@ impl Drop for StopOnExit<'_, '_> {
 struct Budget {
     held: Mutex<(usize, u64)>,
     freed: Condvar,
+    /// The read's own invocation, whose fault plan observes budget waits.
+    #[cfg(pbfhogg_test_hooks)]
+    invocation: crate::host::Invocation,
 }
 
 /// One kept body's share of the [`Budget`], returned when it drops: after
@@ -172,10 +175,14 @@ impl Drop for Permit<'_> {
 }
 
 impl Budget {
-    fn new() -> Self {
+    fn new(invocation: &crate::host::Invocation) -> Self {
+        #[cfg(not(pbfhogg_test_hooks))]
+        let _ = invocation;
         Self {
             held: Mutex::new((0, 0)),
             freed: Condvar::new(),
+            #[cfg(pbfhogg_test_hooks)]
+            invocation: invocation.clone(),
         }
     }
 
@@ -197,6 +204,8 @@ impl Budget {
                     bytes,
                 });
             }
+            #[cfg(pbfhogg_test_hooks)]
+            self.invocation.faults().on_positional_budget_wait();
             held = self
                 .freed
                 .wait(held)
@@ -427,7 +436,7 @@ pub(crate) fn feed(
     let shared = Shared {
         stop: AtomicBool::new(false),
         frontier: AtomicU64::new(start),
-        budget: Budget::new(),
+        budget: Budget::new(&cancel),
         windows: Windows::new(start, file_size),
     };
     let ctx = Ctx {
@@ -464,6 +473,8 @@ pub(crate) fn feed(
             let discovery = move || {
                 let (job_tx, release_tx) = (job_tx, release_tx);
                 discover(ctx, frames, filter, skip_unknown, &job_tx, &release_tx);
+                #[cfg(pbfhogg_test_hooks)]
+                ctx.invocation.faults().on_positional_discovery_exit();
             };
             if let Err(e) = scope.spawn(discovery) {
                 refused = Some(Error::from(e).context("spawn the positional header walk"));
@@ -1196,6 +1207,8 @@ fn warm(ctx: &Ctx<'_>, seed: u64, end: u64) {
                 if walk.skip_payload().is_err() {
                     return;
                 }
+                #[cfg(pbfhogg_test_hooks)]
+                ctx.invocation.faults().on_positional_warm_step();
             }
             Ok(None) | Err(_) => return,
         }
@@ -1205,6 +1218,79 @@ fn warm(ctx: &Ctx<'_>, seed: u64, end: u64) {
 #[cfg(test)]
 mod tests {
     use super::find_seed;
+
+    /// A budget full by bytes or by count makes the next acquisition wait,
+    /// and the read's stop alone wakes it, every permit still held, to give
+    /// up; the first frame is admitted whatever its size.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_body_budget_admits_by_count_and_bytes_and_a_stop_wakes_its_waiter() {
+        use super::{Budget, Shared, Windows};
+        use crate::tunables::{POSITIONAL_BODY_BYTES, POSITIONAL_BODY_FRAMES};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+        // Fill a fresh budget with `held` (one permit per byte count), then
+        // a one-byte acquisition must wait, and the stop alone, every permit
+        // still held, must wake it to give up.
+        let full = |label: &'static str, held: &[u64]| {
+            let invocation = crate::host::Invocation::new();
+            let faults = invocation.faults();
+            let shared = Shared {
+                stop: AtomicBool::new(false),
+                frontier: AtomicU64::new(0),
+                budget: Budget::new(&invocation),
+                windows: Windows::new(0, 0),
+            };
+            let permits: Vec<_> = held
+                .iter()
+                .map(|&bytes| shared.budget.acquire(bytes, &shared.stop).unwrap())
+                .collect();
+            let (gave_up, ()) = crate::test_support::with_parked_thread(
+                label,
+                || shared.budget.acquire(1, &shared.stop).is_none(),
+                || shared.stop(),
+                || {
+                    assert!(
+                        faults.wait_for(|| faults.positional_budget_waits.load(Relaxed) > 0),
+                        "{label}: the waiter never found the budget full"
+                    );
+                    shared.stop();
+                },
+            );
+            assert!(
+                gave_up,
+                "{label}: the waiter was admitted past a full budget"
+            );
+            drop(permits);
+            assert_eq!(*shared.budget.held.lock().unwrap(), (0, 0));
+        };
+        // By bytes: one frame holding every byte.
+        full(
+            "the byte-full budget's waiter did not wake on the stop",
+            &[POSITIONAL_BODY_BYTES],
+        );
+        // By count: a frame per slot, one byte each.
+        full(
+            "the count-full budget's waiter did not wake on the stop",
+            &[1; POSITIONAL_BODY_FRAMES],
+        );
+        // The first frame is admitted whatever its size.
+        let invocation = crate::host::Invocation::new();
+        let budget = Budget::new(&invocation);
+        // A regression parks this acquisition with no one to wake it.
+        let _bound = pbfhogg_test_scratch::HangBound::arm(
+            crate::tunables::TEST_HANG_BOUND,
+            crate::tunables::TEST_HANG_REPORT_GRACE,
+            "the first frame was not admitted whatever its size",
+        );
+        let huge = budget
+            .acquire(POSITIONAL_BODY_BYTES * 2, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(*budget.held.lock().unwrap(), (1, POSITIONAL_BODY_BYTES * 2));
+        drop(huge);
+        assert_eq!(*budget.held.lock().unwrap(), (0, 0));
+    }
 
     #[test]
     fn a_seed_is_a_plausible_prefix_before_the_data_header_bytes() {

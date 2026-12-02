@@ -693,7 +693,7 @@ profile = "release"
 features = ["linux-direct-io"]
 hotpath_features = ["hotpath"]
 alloc_features = ["hotpath-alloc"]
-params.dataset = { from = "datasets", default = "denmark", help = "the dataset; uses its getid_ids or the typed runner's built-in Denmark IDs" }
+params.dataset = { from = "datasets", default = "denmark", help = "the dataset; uses its getid_ids, else the script's Denmark IDs, unless --id-osm-file supplies the IDs; the list does not split pairing, record.ids shows it" }
 params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
 params.ids-dataset = { from = "datasets", help = "the dataset that supplies the PBF ID list" }
@@ -722,7 +722,7 @@ profile = "release"
 features = ["linux-direct-io"]
 hotpath_features = ["hotpath"]
 alloc_features = ["hotpath-alloc"]
-params.dataset = { from = "datasets", default = "denmark", help = "the dataset; uses its getparents_ids or the typed runner's built-in Denmark IDs" }
+params.dataset = { from = "datasets", default = "denmark", help = "the dataset; uses its getparents_ids, else the script's Denmark IDs; the list does not split pairing, record.ids shows it" }
 params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: use O_DIRECT" }

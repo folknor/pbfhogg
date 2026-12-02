@@ -642,9 +642,11 @@ The contract is pinned at several layers:
 **Frame conformance** (`crates/lib/src/read/frame_conformance_tests.rs`): every
 truncation shape, size guard and boundary case driven through every
 frame source (`BlobReader`'s read and skip paths, the raw-frame walk,
-the front probes' header-then-skip walk and `HeaderWalker`, and, where
-the filesystem accepts `O_DIRECT`, the read path, the raw-frame walk,
-the header-then-skip walk and `HeaderWalker` over direct reads), each
+the front probes' header-then-skip walk, `HeaderWalker` and the probing
+walk the positional filtered read attaches mid-file, and, where the
+filesystem accepts `O_DIRECT`, the read path, the raw-frame walk, the
+header-then-skip walk, `HeaderWalker`, the probing walk and the leased
+walk over direct reads), each
 case held to one outcome, error kind, file, blob index and byte offset
 for all of them, and the error text compared across sources. Payloads
 wider than one direct transfer end at an aligned and at an unaligned
@@ -652,7 +654,11 @@ offset past the point where the direct stream starts reading ahead.
 Every matrix file is complete before it is opened; the direct stream's
 own handoffs, short transfers and failed transfers are pinned by the
 unit tests in `read::direct_extents`. The envelope difference has its
-own test beside it.
+own test beside it. The probing walk's own policies (a failed probe
+retried with the prefix alone, a short tail read rather than
+recognised, a tail read past the captured size recorded) are pinned in
+`read::header_walker`, and the positional read's end-of-walk refusals
+of an input whose size moved in `read::pipeline`.
 
 **Reader layer** (`crates/lib/tests/read_paths.rs`): unit tests on
 `BlobReader::next` directly, independent of any command's policy

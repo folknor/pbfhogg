@@ -179,7 +179,7 @@ only the selected snapshot's OSC table, without this fallback.
 - `xxhash` - XXH128 hash. `brokkr env` shows computed values.
 - `pbf.altw-keep-untagged` - the LocationsOnWays base `brokkr run verify all` runs its `apply-changes -l` check on (built with `--keep-untagged-nodes` from the same base the dataset's OSCs chain from; absent, the check is skipped). No brokkr producer registers it: build it with `brokkr run pbfhogg -- add-locations-to-ways ...` and add the block by hand with the hash `brokkr env` prints.
 - `bbox` (dataset level) - default box for `extract` / `multi-extract` benches and `verify`; absent, verify skips extract and multi-extract. Choose it for verify cost on the host, not only for lying inside the region.
-- `getid_ids` / `getparents_ids` (dataset level) - IDs the getid/getparents benches request; absent, brokkr's built-in Denmark IDs. A configured list qualifies the result rows' pairing key. `brokkr man datasets` has the full rules.
+- `getid_ids` / `getparents_ids` (dataset level) - IDs the `id-select` and `parent-select` benches request (`id-select` ignores its list under `--id-osm-file`), and `vs-osmium`'s getid row; absent, the scripts' own Denmark IDs. Neither list is a bound param, so neither splits a script run's pairing key: runs paired across a list change, or across hosts whose configs set different lists, may have used different IDs, and the `record.ids` that `id-select` and `parent-select` write shows which. Only stored typed rows carry an `ids=` qualifier. `brokkr man datasets` has the full rules.
 
 Legacy typed results are in `.brokkr/results.db` (SQLite, tracked in git); script results use the per-user bench store.
 

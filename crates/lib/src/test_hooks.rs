@@ -247,6 +247,26 @@ pub struct FaultPlan {
     /// When set, every body read of the positional read fails with `EIO`,
     /// as a device error inside the body would.
     pub positional_body_read_fail: AtomicBool,
+    /// Ordinal, counted from 0 in release order, of the frame at which the
+    /// positional read's ordered release waits (bounded), before the panic
+    /// check, until `positional_discovery_idle` is nonzero: discovery has
+    /// found the body budget full or returned. A fixture whose discovery
+    /// can do nothing else before one of those (no full release channel, no
+    /// stop) gets the schedule in which discovery has run as far as it can
+    /// before release judges that frame; the count records a past event,
+    /// so a test asserts which of the two it was.
+    pub positional_release_hold_at: AtomicUsize,
+    /// Set when that hold reached its bound instead.
+    pub positional_hook_timed_out: AtomicBool,
+    /// Times the positional read's discovery found the body budget full
+    /// (counted into `positional_budget_waits` first) or returned from its
+    /// walk. Not counted when the walk unwinds.
+    pub positional_discovery_idle: Watched<AtomicU64>,
+    /// Times discovery found the body budget full and was about to wait.
+    pub positional_budget_waits: Watched<AtomicU64>,
+    /// Header steps a positional cache warmer completed (a header read and
+    /// its payload extent passed).
+    pub positional_warm_steps: Watched<AtomicU64>,
 
     // --- library-built rayon pools (`joined_pool::JoinedPool`) ---
     /// Index of the pool thread whose spawn fails with an injected I/O error
@@ -845,6 +865,11 @@ impl FaultPlan {
             optional_spawns: AtomicUsize::new(0),
             positional_release_panic_at: AtomicUsize::new(usize::MAX),
             positional_body_read_fail: AtomicBool::new(false),
+            positional_release_hold_at: AtomicUsize::new(usize::MAX),
+            positional_hook_timed_out: AtomicBool::new(false),
+            positional_discovery_idle: Watched::<AtomicU64>::new(0),
+            positional_budget_waits: Watched::<AtomicU64>::new(0),
+            positional_warm_steps: Watched::<AtomicU64>::new(0),
             built_pool_spawn_fail_at: AtomicUsize::new(usize::MAX),
             hold_built_pool_threads: AtomicBool::new(false),
             built_pool_threads_held: Watched::<AtomicU64>::new(0),
@@ -1313,6 +1338,11 @@ impl FaultPlan {
     /// frame `ordinal` (counted from 0 in release order); panics at the
     /// armed one.
     pub(crate) fn on_positional_release(&self, ordinal: usize) {
+        if ordinal == self.positional_release_hold_at.load(Ordering::SeqCst) {
+            self.wait_until(&self.positional_hook_timed_out, || {
+                self.positional_discovery_idle.load(Ordering::SeqCst) > 0
+            });
+        }
         if ordinal == self.positional_release_panic_at.load(Ordering::SeqCst) {
             panic!("{INJECTED_POSITIONAL_RELEASE_PANIC}");
         }
@@ -1324,6 +1354,23 @@ impl FaultPlan {
         self.positional_body_read_fail
             .load(Ordering::SeqCst)
             .then(|| std::io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    /// Called by the positional read's discovery, under the budget's lock,
+    /// when it found the budget full and is about to wait on it.
+    pub(crate) fn on_positional_budget_wait(&self) {
+        self.positional_budget_waits.fetch_add(1, &self.bell);
+        self.positional_discovery_idle.fetch_add(1, &self.bell);
+    }
+
+    /// Called when the positional read's discovery returns from its walk.
+    pub(crate) fn on_positional_discovery_exit(&self) {
+        self.positional_discovery_idle.fetch_add(1, &self.bell);
+    }
+
+    /// Called by a positional cache warmer after each completed step.
+    pub(crate) fn on_positional_warm_step(&self) {
+        self.positional_warm_steps.fetch_add(1, &self.bell);
     }
 
     // ---- library-built rayon pools ---------------------------------------

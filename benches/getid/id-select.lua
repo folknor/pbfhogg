@@ -1,7 +1,9 @@
 -- id-select: the typed `brokkr getid` workload, one child per iteration.
--- Use dataset-level getid_ids even for snapshots, as the typed runner does;
--- otherwise use its fixed Denmark IDs. Keep their order and canonicalize
--- leading zeros without converting 64-bit IDs to Lua numbers.
+-- Use dataset-level getid_ids even for snapshots, otherwise this script's
+-- fixed Denmark IDs. Keep their order and canonicalize leading zeros without
+-- converting 64-bit IDs to Lua numbers. The list is not a bound param, so it
+-- does not split pairing; record.ids keeps the IDs a run used (empty when
+-- --id-osm-file supplies them).
 -- --ids-dataset and --id-osm-file select a PBF ID list instead.
 -- --warm-inputs yes warms and checks both PBF inputs under the bench lock.
 -- Child wall matches the typed workload; iteration

@@ -572,6 +572,16 @@ impl<R: Read + Send> BlobReader<R> {
         }
     }
 
+    /// Keep this reader on the stream even for a filtered read: a test's
+    /// way to drive the stream route over a file reader, the only reader
+    /// that can carry the command inputs' partial-index refusal.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn streaming(mut self) -> Self {
+        self.select_positional = None;
+        self
+    }
+
     /// Creates a new `BlobReader`.
     ///
     /// # Example

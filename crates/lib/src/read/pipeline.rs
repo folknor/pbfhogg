@@ -1889,6 +1889,12 @@ mod tests {
         }
     }
 
+    /// A rejected, unindexed frame with a malformed envelope, on a reader
+    /// that refuses a partially indexed input. The stream validates every
+    /// envelope but commits the partial-index observation first; the
+    /// positional read never fetches the envelope. Both refuse the partial
+    /// index at the frame. Without the refusal the stream reports the
+    /// envelope, so the guard's precedence is what the first run shows.
     #[test]
     fn filtered_blobs_keep_partial_index_refusal_ahead_of_envelope_errors() {
         let dir = pbfhogg_test_scratch::scratch();
@@ -1902,12 +1908,41 @@ mod tests {
         let start = u64::try_from(pbf.len()).unwrap();
         append_data_frame(&mut pbf, &[0x00], None, Some(&tagdata), 0);
         std::fs::write(&path, &pbf).unwrap();
-        assert_filtered_refusal(
-            || ElementReader::open_in(&path, false, &entered).unwrap(),
-            BlobFilter::new(true, true, true).with_required_tag_keys(vec!["keep".to_owned()]),
-            "partially indexed",
-            Some(crate::blob::ByteOffset(start)),
+        let filter =
+            || BlobFilter::new(true, true, true).with_required_tag_keys(vec!["keep".to_owned()]);
+        let open = |stream: bool, refusing: bool| {
+            let mut blobs = BlobReader::open_in(&path, false, &entered).unwrap();
+            if !refusing {
+                blobs = blobs.accepting_partial_index();
+            }
+            if stream {
+                blobs = blobs.streaming();
+            }
+            ElementReader::with_blobs(blobs, &entered).unwrap()
+        };
+        for stream in [true, false] {
+            let invocation = crate::host::Invocation::new();
+            let (result, ids) = filtered_ids(open(stream, true), Some(filter()), &invocation);
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("partially indexed"), "{err}");
+            assert_eq!(err.blob_index(), Some(2));
+            assert_eq!(err.byte_offset(), Some(crate::blob::ByteOffset(start)));
+            assert_eq!(ids, [(Some(1), vec![12])]);
+            // The route: only the positional read reads bodies by position.
+            let call = invocation.call().unwrap();
+            assert_eq!(
+                call.metrics().pipeline.positional_body_reads.load(Relaxed),
+                u64::from(!stream),
+                "stream {stream}"
+            );
+        }
+        let (permissive, _) = filtered_ids(
+            open(true, false),
+            Some(filter()),
+            &crate::host::Invocation::new(),
         );
+        let err = permissive.unwrap_err();
+        assert!(err.to_string().contains("tag has field number 0"), "{err}");
     }
 
     /// A kept frame (unindexed, so a kind filter cannot reject it) whose
@@ -1983,26 +2018,33 @@ mod tests {
     }
 
     /// A panic in the positional read's ordered release ends the read with
-    /// that panic, every thread of the read joined, instead of hanging. (On
-    /// this small fixture the walk has usually finished when the panic
-    /// lands; it does not force a thread to be parked at that moment.)
+    /// that panic, every thread of the read joined, instead of hanging. The
+    /// panic lands with discovery parked on the full body budget: the first
+    /// frame is rejected, so the panicking item returns no permit, and every
+    /// admitted permit stays queued until the read's end drops it, after the
+    /// stop is set. Which of the two wakes discovery is not told apart here;
+    /// that the stop alone wakes a budget waiter is pinned in `positional`'s
+    /// own tests.
     #[cfg(pbfhogg_test_hooks)]
     #[test]
     fn a_positional_release_panic_ends_the_read() {
         let dir = pbfhogg_test_scratch::scratch();
         let path = dir.path().join("release-panic.osm.pbf");
-        std::fs::write(&path, fused_pbf(8)).unwrap();
+        let mut pbf = fused_pbf(0);
+        append_data_frame(&mut pbf, &[0x10, 1], Some(&node_index()), None, 0);
+        for id in 1..=40 {
+            append_way(&mut pbf, id);
+        }
+        std::fs::write(&path, &pbf).unwrap();
         let invocation = crate::host::Invocation::new();
-        invocation
-            .faults()
-            .positional_release_panic_at
-            .store(1, Relaxed);
+        let faults = invocation.faults();
+        faults.positional_release_hold_at.store(0, Relaxed);
+        faults.positional_release_panic_at.store(0, Relaxed);
         let panicked = assert_completes("positional release panic", || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 filtered_ids(
                     ElementReader::from_path(&path).unwrap(),
-                    // A filter that can reject, so the read goes positional.
-                    Some(BlobFilter::new(true, true, false)),
+                    Some(BlobFilter::new(false, true, false)),
                     &invocation,
                 )
             }))
@@ -2013,6 +2055,463 @@ mod tests {
             message.contains(crate::test_hooks::INJECTED_POSITIONAL_RELEASE_PANIC),
             "{message}"
         );
+        assert!(!faults.positional_hook_timed_out.load(Relaxed));
+        assert!(faults.positional_budget_waits.load(Relaxed) >= 1);
+    }
+
+    /// The body budget holds discovery: with release held on the first kept
+    /// frame, discovery admits a budget's worth and waits; released, the read
+    /// delivers every frame in order.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn the_body_budget_holds_discovery_until_release_frees_it() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("budget.osm.pbf");
+        let mut pbf = fused_pbf(0);
+        for id in 1..=40 {
+            append_way(&mut pbf, id);
+        }
+        std::fs::write(&path, &pbf).unwrap();
+        let invocation = crate::host::Invocation::new();
+        let faults = invocation.faults();
+        faults.positional_release_hold_at.store(0, Relaxed);
+        let (result, ids) = assert_completes("positional body budget", || {
+            filtered_ids(
+                ElementReader::from_path(&path).unwrap(),
+                Some(BlobFilter::new(false, true, false)),
+                &invocation,
+            )
+        });
+        result.unwrap();
+        assert_eq!(ids, way_ids(1, 1..=40));
+        assert!(!faults.positional_hook_timed_out.load(Relaxed));
+        assert!(faults.positional_budget_waits.load(Relaxed) >= 1);
+    }
+
+    /// One way blob per id, numbered from blob `first`.
+    #[cfg(pbfhogg_test_hooks)]
+    fn way_ids(first: u64, ids: std::ops::RangeInclusive<i64>) -> DeliveredIds {
+        ids.zip(first..)
+            .map(|(id, blob)| (Some(blob), vec![id]))
+            .collect()
+    }
+
+    /// An earlier kept frame's body failure is reported ahead of a later
+    /// frame's refusal that discovery reached first: release is held on the
+    /// kept frame until the walk has queued the truncation and ended.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn an_earlier_body_failure_precedes_a_later_refusal() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("two-faults.osm.pbf");
+        let mut pbf = fused_pbf(0);
+        let kept = u64::try_from(pbf.len()).unwrap();
+        append_way(&mut pbf, 12);
+        // Rejected by the filter and truncated: a discovery-side refusal.
+        append_data_frame(&mut pbf, &[0x10, 1], Some(&node_index()), None, 5);
+        std::fs::write(&path, &pbf).unwrap();
+        let ways = || BlobFilter::new(false, true, false);
+
+        let (control, _) = filtered_ids(
+            ElementReader::from_path(&path).unwrap(),
+            Some(ways()),
+            &crate::host::Invocation::new(),
+        );
+        let control = control.unwrap_err();
+        assert!(control.to_string().contains("frame truncated"), "{control}");
+        assert_eq!(control.blob_index(), Some(2));
+
+        let invocation = crate::host::Invocation::new();
+        let faults = invocation.faults();
+        faults.positional_body_read_fail.store(true, Relaxed);
+        faults.positional_release_hold_at.store(0, Relaxed);
+        let (failed, ids) = assert_completes("two positional faults", || {
+            filtered_ids(
+                ElementReader::from_path(&path).unwrap(),
+                Some(ways()),
+                &invocation,
+            )
+        });
+        let failed = failed.unwrap_err();
+        assert!(
+            matches!(failed.kind(), crate::ErrorKind::Io(e) if e.raw_os_error() == Some(libc::EIO)),
+            "{failed}"
+        );
+        assert_eq!(failed.blob_index(), Some(1));
+        assert_eq!(failed.byte_offset(), Some(crate::blob::ByteOffset(kept)));
+        assert!(ids.is_empty());
+        assert!(!faults.positional_hook_timed_out.load(Relaxed));
+        assert_eq!(faults.positional_budget_waits.load(Relaxed), 0);
+    }
+
+    /// A data frame of `body` whose header carries `indexdata` verbatim.
+    #[cfg(pbfhogg_test_hooks)]
+    fn append_frame_with_indexdata(pbf: &mut Vec<u8>, body: &[u8], indexdata: &[u8]) {
+        use crate::read::wire_schema::blob_header;
+        use protohoggr::{encode_bytes_field, encode_int32_field};
+
+        let mut header = Vec::new();
+        encode_bytes_field(&mut header, blob_header::TYPE, b"OSMData");
+        encode_bytes_field(&mut header, blob_header::INDEXDATA, indexdata);
+        encode_int32_field(
+            &mut header,
+            blob_header::DATASIZE,
+            i32::try_from(body.len()).unwrap(),
+        );
+        pbf.extend_from_slice(&u32::try_from(header.len()).unwrap().to_be_bytes());
+        pbf.extend_from_slice(&header);
+        pbf.extend_from_slice(body);
+    }
+
+    /// The `Blob` envelope of one way.
+    #[cfg(pbfhogg_test_hooks)]
+    fn way_body(id: i64) -> Vec<u8> {
+        let mut builder = BlockBuilder::new();
+        builder.add_way(id, std::iter::empty::<(&str, &str)>(), &[1], None);
+        let block = builder.take_owned().unwrap().unwrap();
+        let mut body = Vec::new();
+        protohoggr::encode_bytes_field(
+            &mut body,
+            crate::read::wire_schema::blob::RAW,
+            &block.bytes,
+        );
+        body
+    }
+
+    /// Diagnostic events, by key and text.
+    #[cfg(pbfhogg_test_hooks)]
+    #[derive(Default)]
+    struct Collect(std::sync::Mutex<Vec<(&'static str, String)>>);
+
+    #[cfg(pbfhogg_test_hooks)]
+    impl crate::host::DiagnosticSink for Collect {
+        fn event(&self, event: &crate::host::Event<'_>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.key, event.args.to_string()));
+        }
+    }
+
+    #[cfg(pbfhogg_test_hooks)]
+    fn warnings_of(collect: &Collect) -> Vec<String> {
+        collect
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| *key == "indexdata.unrecognised_length")
+            .map(|(_, text)| text.clone())
+            .collect()
+    }
+
+    /// A frame's deferred indexdata warning is published when release
+    /// reaches the frame, as the stream reports it: before a later frame's
+    /// refusal, and never for a frame after the one that failed, though
+    /// discovery read its header first.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn deferred_indexdata_warnings_follow_release_order() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("warnings.osm.pbf");
+        let ways = || BlobFilter::new(false, true, false);
+        // The read's outcome, the warnings, and how many had been published
+        // when each blob reached the consumer.
+        let read = |invocation: &crate::host::Invocation| {
+            let collect = Arc::new(Collect::default());
+            let reader = ElementReader::from_path(&path)
+                .unwrap()
+                .diagnostics(crate::host::Diagnostics::new(Arc::<Collect>::clone(
+                    &collect,
+                )))
+                .invocation(invocation.clone())
+                .decode_threads(2)
+                .read_ahead(1)
+                .decode_ahead(1)
+                .with_blob_filter(ways());
+            let mut seen = Vec::new();
+            let result = assert_completes("positional warnings", || {
+                reader.for_each_fused_blob(BlobIds, |(blob, _)| {
+                    seen.push((blob, warnings_of(&collect).len()));
+                    Ok(())
+                })
+            });
+            (result, seen, warnings_of(&collect))
+        };
+
+        // The warning-bearing frame, then a later refusal: the warning is
+        // visible by the time that frame's blob is delivered. (The
+        // first blob's callback can run before or after release reaches the
+        // second frame, and the second's before or after it reaches the
+        // refusal, so neither bound is pinned tighter here.)
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 12);
+        let warned = pbf.len();
+        append_frame_with_indexdata(&mut pbf, &way_body(34), &[0; 5]);
+        append_data_frame(&mut pbf, &[0x10, 1], Some(&node_index()), None, 5);
+        std::fs::write(&path, &pbf).unwrap();
+        let (result, seen, warnings) = read(&crate::host::Invocation::new());
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("frame truncated"), "{err}");
+        assert_eq!(err.blob_index(), Some(3));
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1], (Some(2), 1));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("(5 bytes"), "{warnings:?}");
+        assert!(
+            warnings[0].contains(&format!(" at byte offset {warned}")),
+            "{warnings:?}"
+        );
+
+        // A failed frame, then the warning-bearing one: with the fault off
+        // the warning is real; with it on, release fails first and the
+        // warning, though discovered, is never published.
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 12);
+        append_frame_with_indexdata(&mut pbf, &way_body(34), &[0; 5]);
+        std::fs::write(&path, &pbf).unwrap();
+        let (result, _, warnings) = read(&crate::host::Invocation::new());
+        result.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let invocation = crate::host::Invocation::new();
+        let faults = invocation.faults();
+        faults.positional_body_read_fail.store(true, Relaxed);
+        faults.positional_release_hold_at.store(0, Relaxed);
+        let (result, _, warnings) = read(&invocation);
+        let err = result.unwrap_err();
+        assert_eq!(err.blob_index(), Some(1), "{err}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!faults.positional_hook_timed_out.load(Relaxed));
+        assert_eq!(faults.positional_budget_waits.load(Relaxed), 0);
+    }
+
+    /// With eviction asked for, the positional read advises the consumed
+    /// prefix away once per frame it completes, kept and rejected alike;
+    /// without, never.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_positional_read_evicts_behind_every_frame_when_asked() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("evict.osm.pbf");
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 12);
+        append_data_frame(&mut pbf, &[0x10, 1], Some(&node_index()), None, 0);
+        append_way(&mut pbf, 34);
+        std::fs::write(&path, &pbf).unwrap();
+        for evict in [false, true] {
+            let invocation = crate::host::Invocation::new();
+            let (result, ids) = filtered_ids(
+                ElementReader::from_path_with_eviction(&path, evict).unwrap(),
+                Some(BlobFilter::new(false, true, false)),
+                &invocation,
+            );
+            result.unwrap();
+            assert_eq!(ids, [(Some(1), vec![12]), (Some(3), vec![34])]);
+            let mut evictions = None;
+            invocation.for_each_counter(|name, value| {
+                if name == "fadvise_input_evictions" {
+                    evictions = Some(value);
+                }
+            });
+            let call = invocation.call().unwrap();
+            assert_eq!(
+                call.metrics().pipeline.positional_body_reads.load(Relaxed),
+                2
+            );
+            assert_eq!(evictions, Some(if evict { 3 } else { 0 }), "evict {evict}");
+        }
+    }
+
+    /// The positional read of `path`, driven directly with a ways filter,
+    /// after `resize` changed the file through a second handle once the
+    /// read had captured its size: what it sent, and its body reads.
+    fn feed_resized(
+        path: &std::path::Path,
+        resize: impl FnOnce(&std::fs::File),
+    ) -> (Vec<RawItem>, u64) {
+        let host = crate::host::Host::for_tests();
+        let entered = host.enter().unwrap();
+        let mut blobs = BlobReader::open_in(path, false, &entered).unwrap();
+        blobs.leading_header().unwrap();
+        let Ok(input) = blobs.into_positional() else {
+            panic!("a regular file's reader goes positional");
+        };
+        resize(&std::fs::OpenOptions::new().write(true).open(path).unwrap());
+        let (tx, rx) = mpsc::sync_channel(64);
+        let call = &entered.invocation;
+        super::super::positional::feed(
+            input,
+            &BlobFilter::new(false, true, false),
+            &tx,
+            &crate::host::Diagnostics::discard(),
+            call,
+            &AtomicBool::new(false),
+            &AtomicBool::new(true),
+        );
+        drop(tx);
+        let items = rx.iter().collect();
+        let reads = call.metrics().pipeline.positional_body_reads.load(Relaxed);
+        (items, reads)
+    }
+
+    /// `items` are one blob, then `want` located at the file alone.
+    fn assert_one_blob_then(items: &[RawItem], kind: std::io::ErrorKind, want: &str) {
+        let [(0, Ok(_)), (1, Err(err))] = items else {
+            panic!("one blob, then an error: {items:?}");
+        };
+        assert!(
+            matches!(err.kind(), crate::ErrorKind::Io(e) if e.kind() == kind),
+            "{err}"
+        );
+        assert!(err.to_string().contains(want), "{err}");
+        assert!(err.source_path().is_some(), "{err}");
+        assert_eq!(err.blob_index(), None);
+        assert_eq!(err.byte_offset(), None);
+    }
+
+    /// The positional read checks every extent against the size it captured
+    /// at its start, and at the end refuses an input whose size moved: one
+    /// that shrank (its tail read finds nothing where the captured size had
+    /// bytes), one whose tail read returns bytes past the captured size, and
+    /// a kept frame whose extent ran past it but whose body, read whole at
+    /// its declared length, was there after all.
+    #[test]
+    fn the_positional_read_refuses_an_input_whose_size_moved() {
+        use std::os::unix::fs::FileExt as _;
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("moved.osm.pbf");
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 12);
+        let end = u64::try_from(pbf.len()).unwrap();
+
+        let mut tailed = pbf.clone();
+        tailed.extend_from_slice(&[0xAA, 0xAA]);
+        std::fs::write(&path, &tailed).unwrap();
+        let (items, _) = feed_resized(&path, |file| file.set_len(end).unwrap());
+        assert_one_blob_then(
+            &items,
+            std::io::ErrorKind::UnexpectedEof,
+            &format!("shrank from {} to {end} bytes", end + 2),
+        );
+
+        std::fs::write(&path, &pbf).unwrap();
+        let (items, _) = feed_resized(&path, |file| file.set_len(end + 2).unwrap());
+        assert_one_blob_then(
+            &items,
+            std::io::ErrorKind::InvalidData,
+            &format!("past its reported size of {end} bytes"),
+        );
+
+        let mut grown = pbf.clone();
+        append_way(&mut grown, 34);
+        let short = grown.len() - 3;
+        std::fs::write(&path, &grown[..short]).unwrap();
+        let (items, reads) = feed_resized(&path, |file| {
+            file.write_all_at(&grown[short..], u64::try_from(short).unwrap())
+                .unwrap();
+        });
+        assert_one_blob_then(
+            &items,
+            std::io::ErrorKind::InvalidData,
+            &format!("past its reported size of {short} bytes"),
+        );
+        // The overrun frame's body was read whole.
+        assert_eq!(reads, 2);
+    }
+
+    /// The cache warmers at the production window. A sparse file: kept way
+    /// frames, then rejected frames whose payloads are holes, sized so the
+    /// next frames start just inside the second window's seed search. The
+    /// consumer holds the first blob until a warmer has walked a frame, so
+    /// the pipeline backs up, discovery parks on the body budget among the
+    /// leading ways and the second window stays ahead of it. Optional spawn
+    /// 4 is refused: the three further body readers and one warmer start,
+    /// the second warmer is refused, and the read is unaffected.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_cache_warmer_walks_a_window_ahead_of_discovery() {
+        use crate::tunables::{POSITIONAL_SEED_SEARCH_BYTES, POSITIONAL_WINDOW_BYTES};
+        use std::os::unix::fs::FileExt as _;
+        const STEP: u64 = 28 * 1024 * 1024;
+        let hole_header = |datasize: u64| {
+            let mut header = Vec::new();
+            append_data_frame(
+                &mut header,
+                &[],
+                Some(&node_index()),
+                None,
+                usize::try_from(datasize).unwrap(),
+            );
+            header
+        };
+
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("warm.osm.pbf");
+        let mut head = fused_pbf(0);
+        let start = u64::try_from(head.len()).unwrap();
+        for id in 1..=200 {
+            append_way(&mut head, id);
+        }
+        let file = std::fs::File::create(&path).unwrap();
+        file.write_all_at(&head, 0).unwrap();
+        // Inside the second window's seed search, past its first chunk.
+        let target = start + POSITIONAL_WINDOW_BYTES + POSITIONAL_SEED_SEARCH_BYTES / 4;
+        let mut at = u64::try_from(head.len()).unwrap();
+        let mut holes = 0;
+        while at < target {
+            let left = target - at;
+            let datasize = if left > STEP + 4 * 1024 * 1024 {
+                STEP
+            } else {
+                let width = u64::try_from(hole_header(left).len()).unwrap();
+                left - width
+            };
+            let header = hole_header(datasize);
+            file.write_all_at(&header, at).unwrap();
+            at += u64::try_from(header.len()).unwrap() + datasize;
+            holes += 1;
+        }
+        assert_eq!(at, target, "the holes end where the next frames start");
+        let mut tail = Vec::new();
+        for id in 1001..=1003 {
+            append_way(&mut tail, id);
+        }
+        file.write_all_at(&tail, at).unwrap();
+        drop(file);
+
+        let invocation = crate::host::Invocation::new();
+        let faults = invocation.faults();
+        faults.optional_spawn_refuse_at.store(4, Relaxed);
+        let reader = ElementReader::from_path(&path)
+            .unwrap()
+            .invocation(invocation.clone())
+            .decode_threads(2)
+            .read_ahead(1)
+            .decode_ahead(1)
+            .with_blob_filter(BlobFilter::new(false, true, false));
+        let mut ids = Vec::new();
+        let mut warmed = None;
+        let result = assert_completes("positional warmers", || {
+            reader.for_each_fused_blob(BlobIds, |item| {
+                if warmed.is_none() {
+                    warmed =
+                        Some(faults.wait_for(|| faults.positional_warm_steps.load(Relaxed) > 0));
+                }
+                ids.push(item);
+                Ok(())
+            })
+        });
+        result.unwrap();
+        assert_eq!(warmed, Some(true), "no warmer walked a frame");
+        let mut expected = way_ids(1, 1..=200);
+        expected.extend(way_ids(201 + holes, 1001..=1003));
+        assert_eq!(ids, expected);
+        assert_eq!(faults.optional_spawns.load(Relaxed), 5);
+        let call = invocation.call().unwrap();
+        let pipeline = &call.metrics().pipeline;
+        assert_eq!(pipeline.positional_body_reads.load(Relaxed), 203);
+        assert!(pipeline.positional_seed_search_bytes.load(Relaxed) > 0);
+        assert!(pipeline.positional_speculative_steps.load(Relaxed) > 0);
     }
 
     /// A frame of an unknown type with `body` as its payload, `missing_bytes`

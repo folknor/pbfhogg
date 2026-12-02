@@ -1,7 +1,8 @@
 -- parent-select: the typed `brokkr getparents` workload, one child per iteration.
--- Use dataset-level getparents_ids even for snapshots, as the typed runner
--- does; otherwise use its fixed Denmark IDs. Preserve their order and
--- canonicalize leading zeros without converting 64-bit IDs to Lua numbers.
+-- Use dataset-level getparents_ids even for snapshots, otherwise this
+-- script's fixed Denmark IDs. Preserve their order and canonicalize leading
+-- zeros without converting 64-bit IDs to Lua numbers. The list is not a bound
+-- param, so it does not split pairing; record.ids keeps the IDs a run used.
 -- No cache preparation. Child wall matches the typed workload; iteration
 -- wall also includes Lua bookkeeping. Output is iteration-owned under
 -- bench-iterations on the host's resolved scratch.

@@ -257,15 +257,18 @@ struct BodyMap {
     /// The end of the walk's completed prefix: nothing ending at or below it
     /// is kept or accepted.
     cutoff: u64,
-    /// Bytes charged to entries, whatever their state.
-    held: u64,
-    /// By payload start.
+    /// By payload start. What the cache holds is the sum of its entries'
+    /// lengths, whatever their state ([`Self::held`]); there is no separate
+    /// count to drift, and nothing to release on any path, a drop included.
     map: std::collections::BTreeMap<u64, Body>,
     /// Discovery will reserve nothing more: idle readers end.
     done: bool,
     /// Reservations parked on a full cache.
     #[cfg(test)]
     parked: crate::test_support::Parked,
+    /// Walk takes parked on a body being read.
+    #[cfg(test)]
+    taking: crate::test_support::Parked,
 }
 
 enum Body {
@@ -290,8 +293,16 @@ impl Body {
 }
 
 impl BodyMap {
+    /// The bytes the cache holds: every entry's length, a body still being
+    /// read for a frame the walk passed included, until its claim settles.
+    /// At most `POSITIONAL_BODY_FRAMES` entries are summed (one more is
+    /// never admitted past that bound).
+    fn held(&self) -> u64 {
+        self.map.values().map(|body| body.len() as u64).sum()
+    }
+
     /// Advance the cutoff to `end` and retire what it passes: a queued or
-    /// ready body is dropped and uncharged; one being read is marked passed.
+    /// ready body is dropped; one being read is marked passed.
     fn retire(&mut self, end: u64) {
         if end <= self.cutoff {
             return;
@@ -308,9 +319,7 @@ impl BodyMap {
                 *passed = true;
                 continue;
             }
-            if let Some(body) = self.map.remove(&start) {
-                self.held = self.held.saturating_sub(body.len() as u64);
-            }
+            self.map.remove(&start);
         }
     }
 }
@@ -336,11 +345,23 @@ impl BodyCache {
             if caches.stopped.load(Relaxed) || start + len as u64 <= state.cutoff {
                 return false;
             }
+            // One discovery walks one forward header chain. It reserves a
+            // body only after passing its frame, and restarts only when the
+            // walk has overtaken it, from the walk's completed prefix: every
+            // body it reserved before ends at or below that point (it may
+            // not be retired yet, the frontier advancing first), and the
+            // next payload starts strictly after it. So an offset already
+            // held has no meaning, and a claim names its entry by offset:
+            // a second one is refused in release rather than replacing the
+            // first.
+            assert!(
+                !state.map.contains_key(&start),
+                "body cache: offset {start} reserved twice"
+            );
             let fits = state.map.is_empty()
                 || (state.map.len() < POSITIONAL_BODY_FRAMES
-                    && state.held + len as u64 <= POSITIONAL_BODY_BYTES);
+                    && state.held() + len as u64 <= POSITIONAL_BODY_BYTES);
             if fits {
-                state.held += len as u64;
                 state.map.insert(start, Body::Queued(len));
                 drop(state);
                 self.changed.notify_all();
@@ -363,10 +384,10 @@ impl BodyCache {
         self.changed.notify_all();
     }
 
-    /// A body reader's next body: the first queued one, now `Reading`;
-    /// waits for one; `None` once discovery is done and none is queued, or
-    /// the helpers stopped.
-    fn next_job(&self, caches: &Caches) -> Option<(u64, usize)> {
+    /// A body reader's next body: the first queued one, now `Reading` and
+    /// owned by the returned claim; waits for one; `None` once discovery is
+    /// done and none is queued, or the helpers stopped.
+    fn next_job(&self, caches: &Caches) -> Option<Claim<'_>> {
         let mut state = self.lock();
         // loop-ends: a reservation, discovery finishing, or a stop notifies
         loop {
@@ -381,8 +402,13 @@ impl BodyCache {
                 }
                 _ => None,
             });
-            if queued.is_some() {
-                return queued;
+            if let Some((start, len)) = queued {
+                return Some(Claim {
+                    bodies: self,
+                    start,
+                    len,
+                    settled: false,
+                });
             }
             if state.done {
                 return None;
@@ -394,23 +420,23 @@ impl BodyCache {
         }
     }
 
-    /// The body at `start` was read (`Some`) or its read failed (`None`):
-    /// a failure is dropped, and the walk reads the body itself; a body the
-    /// walk passed meanwhile is dropped too.
-    fn complete(&self, start: u64, read: Option<Vec<u8>>) {
+    /// Settle the `Reading` body at `start`: read (`Some`) or failed
+    /// (`None`). A failure is dropped, and the walk reads the body itself; a
+    /// body the walk passed meanwhile is dropped too. Only a `Reading` entry
+    /// is touched, so settling one twice, or settling where no read is in
+    /// flight, changes nothing.
+    fn settle(&self, start: u64, read: Option<Vec<u8>>) {
         let mut state = self.lock();
-        let keep = match state.map.get(&start) {
-            Some(Body::Reading { len, passed }) => {
-                !passed && read.as_ref().is_some_and(|bytes| bytes.len() == *len)
-            }
-            _ => false,
+        let Some(&Body::Reading { len, passed }) = state.map.get(&start) else {
+            return;
         };
-        if keep {
-            if let (Some(body), Some(bytes)) = (state.map.get_mut(&start), read) {
-                *body = Body::Ready(bytes);
+        match read {
+            Some(bytes) if !passed && bytes.len() == len => {
+                state.map.insert(start, Body::Ready(bytes));
             }
-        } else if let Some(body) = state.map.remove(&start) {
-            state.held = state.held.saturating_sub(body.len() as u64);
+            _ => {
+                state.map.remove(&start);
+            }
         }
         drop(state);
         self.changed.notify_all();
@@ -428,45 +454,75 @@ impl BodyCache {
     }
 
     /// The walk reads the whole body of `len` bytes at `start`: the body
-    /// read for it, moved out, waiting for one being read; `None` when none
-    /// is held (a queued one is taken over: the walk reads it itself).
+    /// read for it, moved out, waiting for one being read; otherwise the
+    /// walk reads it itself, and the outcome says why (a queued one is taken
+    /// over: no reader reads it). Also the time spent waiting on a body in
+    /// flight, whatever the outcome.
     #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
-    pub(crate) fn take_whole(&self, start: u64, len: usize, caches: &Caches) -> Option<Vec<u8>> {
+    pub(crate) fn take_whole(&self, start: u64, len: usize, caches: &Caches) -> (Taken, u64) {
         let mut state = self.lock();
+        let mut waited: Option<crate::counters::Stopwatch> = None;
         // loop-ends: a body reader completing, or a stop, notifies
         let taken = loop {
             match state.map.get(&start) {
-                Some(body) if body.len() != len => break None,
+                Some(body) if body.len() != len => break Taken::Absent,
                 Some(Body::Reading { .. }) if !caches.stopped.load(Relaxed) => {
+                    waited.get_or_insert_with(crate::counters::Stopwatch::start);
+                    #[cfg(test)]
+                    state.taking.enter(&self.observer);
                     state = self
                         .changed
                         .wait(state)
                         .unwrap_or_else(PoisonError::into_inner);
+                    #[cfg(test)]
+                    state.taking.leave();
                 }
                 Some(_) => match state.map.remove(&start) {
-                    Some(Body::Ready(bytes)) => {
-                        state.held = state.held.saturating_sub(bytes.len() as u64);
-                        break Some(bytes);
-                    }
+                    Some(Body::Ready(bytes)) => break Taken::Body(bytes),
                     Some(Body::Reading { len, .. }) => {
                         // The helpers are stopping with this read in
-                        // flight: it stays charged until it returns.
+                        // flight: it stays held until its claim settles.
                         state.map.insert(start, Body::Reading { len, passed: true });
-                        break None;
+                        break Taken::Stopped;
                     }
-                    Some(body) => {
-                        state.held = state.held.saturating_sub(body.len() as u64);
-                        break None;
-                    }
-                    None => break None,
+                    Some(_) => break Taken::Unclaimed,
+                    None => break Taken::Absent,
                 },
-                None => break None,
+                // Gone while the walk waited: the read failed.
+                None if waited.is_some() => break Taken::Failed,
+                None => break Taken::Absent,
             }
         };
         state.retire(start + len as u64);
         drop(state);
         self.changed.notify_all();
-        taken
+        (taken, waited.map_or(0, |w| w.elapsed_ns()))
+    }
+}
+
+/// How [`BodyCache::take_whole`] served the walk's body.
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+pub(crate) enum Taken {
+    /// A body reader's read, moved in.
+    Body(Vec<u8>),
+    /// None held for it (never authorized, never reserved, or of another
+    /// length): the walk reads it.
+    Absent,
+    /// Queued and not yet claimed: taken over, the walk reads it.
+    Unclaimed,
+    /// Its read failed while the walk waited: the walk reads it.
+    Failed,
+    /// The helpers stopped with its read in flight: the walk reads it.
+    Stopped,
+}
+
+#[cfg(test)]
+impl Taken {
+    fn body(self) -> Option<Vec<u8>> {
+        match self {
+            Taken::Body(bytes) => Some(bytes),
+            _ => None,
+        }
     }
 }
 
@@ -768,8 +824,10 @@ fn discover_over<P, A>(
     }
 }
 
-/// The bodies discovery advised on buffered input that the walk has not
-/// passed, by end and length.
+/// The advice discovery issued on buffered input over bodies the walk has
+/// not passed, by end of the advised prefix and its length: an issued-advice
+/// budget, counting the bytes passed to advice calls (`fadvise::will_need`),
+/// whether or not a call succeeded.
 #[derive(Default)]
 struct Advised {
     ahead: std::collections::VecDeque<(u64, u64)>,
@@ -781,19 +839,35 @@ impl Advised {
     fn reap(&mut self, done: u64) {
         while self.ahead.front().is_some_and(|&(end, _)| end <= done) {
             if let Some((_, len)) = self.ahead.pop_front() {
-                self.bytes -= len;
+                self.bytes = self.bytes.checked_sub(len).unwrap_or_else(|| {
+                    panic!(
+                        "advice budget underflow: {len} bytes reaped from {}",
+                        self.bytes
+                    )
+                });
             }
         }
     }
 
     /// Advise `WILLNEED` over the body `[start, end)`, the kernel then
-    /// reading it into the page cache, once its bytes and an entry fit the
-    /// advice bounds (one body always fits an empty queue): waits for the
-    /// walk meanwhile, and drops the body unadvised if the walk passes it
-    /// first. `false` when the helpers stopped.
+    /// reading it into the page cache, once the bytes advice can be issued
+    /// for and an entry fit the advice bounds (one body always fits an empty
+    /// queue): waits for the walk meanwhile, and drops the body unadvised if
+    /// the walk passes it first. A body no advice can be issued for (off
+    /// Linux, past the file's end) is passed at once and charges nothing; a
+    /// body crossing the end is admitted and charged for its issuable prefix
+    /// only. `false` when the helpers stopped.
     fn advise(&mut self, shared: &Shared<'_>, start: u64, end: u64) -> bool {
         let frontier = &shared.seed.frontier;
-        let len = end - start;
+        // Checked once: the budget waits on, and the advice is issued over,
+        // exactly this extent.
+        let Some(extent) =
+            crate::fadvise::WillNeedExtent::of(&shared.seed.file, start, end - start)
+        else {
+            return !shared.stopped();
+        };
+        let len = extent.len();
+        let end = start + len;
         // loop-ends: the walk advancing, or a stop, ends each wait
         loop {
             let done = frontier.load();
@@ -812,9 +886,11 @@ impl Advised {
             }
             frontier.wait_past(done, || shared.stopped());
         }
-        shared.seed.file.will_need(start, len, shared.invocation);
-        self.ahead.push_back((end, len));
-        self.bytes += len;
+        let issued = crate::fadvise::will_need_extent(&shared.seed.file, extent, shared.invocation);
+        if issued > 0 {
+            self.ahead.push_back((start + issued, issued));
+            self.bytes += issued;
+        }
         true
     }
 }
@@ -833,26 +909,21 @@ fn body_reader(shared: &Shared<'_>) {
     let bodies = &shared.seed.caches.bodies;
     // loop-ends: each pass reads one body; discovery finishing with nothing
     // queued, or a stop, ends it
-    while let Some((start, len)) = bodies.next_job(&shared.seed.caches) {
-        // Fails the body on every way out but its completion, unwinding
-        // included, so the walk never waits on a read nobody will finish.
-        let mut pending = FailOnExit {
-            bodies,
-            start: Some(start),
-        };
+    while let Some(claim) = bodies.next_job(&shared.seed.caches) {
         #[cfg_attr(not(feature = "linux-direct-io"), allow(unused_mut))]
-        let mut body = vec![0_u8; len];
+        let mut body = Vec::with_capacity(claim.len);
         #[cfg(feature = "linux-direct-io")]
         let read = {
             use std::os::unix::fs::FileExt as _;
             let file = &*shared.seed.file;
             let began = std::time::Instant::now();
-            let read = crate::read::direct_positional::read_aligned(
-                &mut body,
-                start,
+            let read = crate::read::direct_positional::read_aligned_in(
+                claim.len,
+                claim.start,
                 &mut scratch,
                 |dst, at| file.read_at(dst, at),
-            );
+            )
+            .map(|bytes| body.extend_from_slice(bytes));
             shared
                 .invocation
                 .metrics()
@@ -868,22 +939,35 @@ fn body_reader(shared: &Shared<'_>) {
         };
         #[cfg(not(feature = "linux-direct-io"))]
         let read: std::io::Result<()> = Err(std::io::ErrorKind::Unsupported.into());
-        pending.start = None;
-        bodies.complete(start, read.ok().map(|()| body)); // ok-deliberate: a failed prefetch is the walk's to read
+        claim.complete(read.ok().map(|()| body)); // ok-deliberate: a failed prefetch is the walk's to read
     }
 }
 
-/// A body reader's claimed body, failed (the walk then reads it itself)
-/// unless its completion disarmed this first.
-struct FailOnExit<'a> {
+/// A body reader's claim on one `Reading` body ([`BodyCache::next_job`]):
+/// settled by [`Self::complete`], or failed when dropped unsettled,
+/// unwinding included (the walk then reads the body itself), so the walk
+/// never waits on a read nobody will finish. Settling touches only a
+/// `Reading` entry, so the drop after an interrupted completion cannot
+/// discard a body that completion already made ready.
+struct Claim<'a> {
     bodies: &'a BodyCache,
-    start: Option<u64>,
+    start: u64,
+    len: usize,
+    settled: bool,
 }
 
-impl Drop for FailOnExit<'_> {
+impl Claim<'_> {
+    /// The read's result: the body's bytes, or `None` when it failed.
+    fn complete(mut self, read: Option<Vec<u8>>) {
+        self.bodies.settle(self.start, read);
+        self.settled = true;
+    }
+}
+
+impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        if let Some(start) = self.start.take() {
-            self.bodies.complete(start, None);
+        if !self.settled {
+            self.bodies.settle(self.start, None);
         }
     }
 }
@@ -1247,26 +1331,204 @@ mod tests {
         let bodies = &caches.bodies;
         assert!(bodies.reserve(100, 4, &caches));
         assert!(bodies.reserve(200, 2, &caches));
-        assert_eq!(bodies.next_job(&caches), Some((100, 4)));
-        bodies.complete(100, Some(vec![1, 2, 3, 4]));
-        assert_eq!(bodies.take_whole(100, 4, &caches), Some(vec![1, 2, 3, 4]));
-        assert_eq!(bodies.take_whole(100, 4, &caches), None, "moved out once");
+        let claim = bodies.next_job(&caches).unwrap();
+        assert_eq!((claim.start, claim.len), (100, 4));
+        claim.complete(Some(vec![1, 2, 3, 4]));
+        let (taken, waited) = bodies.take_whole(100, 4, &caches);
+        assert_eq!(taken.body(), Some(vec![1, 2, 3, 4]));
+        assert_eq!(waited, 0, "a ready body is taken without a wait");
+        assert!(
+            matches!(bodies.take_whole(100, 4, &caches).0, super::Taken::Absent),
+            "moved out once"
+        );
         // Queued, never claimed: the walk takes it over and no reader gets it.
-        assert_eq!(bodies.take_whole(200, 2, &caches), None);
+        assert!(matches!(
+            bodies.take_whole(200, 2, &caches).0,
+            super::Taken::Unclaimed
+        ));
         assert!(bodies.lock().map.is_empty());
         // Passed while being read: charged until the read returns, then
         // dropped, and a later reservation there is refused.
         assert!(bodies.reserve(300, 2, &caches));
-        assert_eq!(bodies.next_job(&caches), Some((300, 2)));
+        let claim = bodies.next_job(&caches).unwrap();
+        assert_eq!(claim.start, 300);
         bodies.retire(400);
-        assert_eq!(bodies.lock().held, 2, "still charged while in flight");
-        bodies.complete(300, Some(vec![7, 8]));
-        assert_eq!(bodies.lock().held, 0);
+        assert_eq!(bodies.lock().held(), 2, "still charged while in flight");
+        claim.complete(Some(vec![7, 8]));
+        assert_eq!(bodies.lock().held(), 0);
         assert!(bodies.lock().map.is_empty());
         assert!(!bodies.reserve(300, 2, &caches), "the walk is past it");
         // Discovery finished with nothing queued: a reader ends.
         bodies.finish();
-        assert_eq!(bodies.next_job(&caches), None);
+        assert!(bodies.next_job(&caches).is_none());
+    }
+
+    /// On O_DIRECT input a payload the walk's probe already holds whole is
+    /// served from the probe, never waiting on a helper's read of it: with
+    /// the frame's body claimed and its read never finishing, the walk still
+    /// reads the frame, decodes it, and retires the body, which the late
+    /// completion then drops, uncharged.
+    #[cfg(feature = "linux-direct-io")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_probed_payload_does_not_wait_on_a_helper_read() {
+        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::writer::{Compression, PbfWriter};
+        let dir = pbfhogg_test_scratch::scratch();
+        if !crate::test_support::direct_reads_supported(dir.path(), "probed payload") {
+            return;
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut writer = PbfWriter::new(&mut bytes, Compression::None);
+            writer
+                .write_header(&HeaderBuilder::new().build().unwrap())
+                .unwrap();
+            writer.flush().unwrap();
+        }
+        let frame = bytes.len();
+        {
+            let mut block = BlockBuilder::new();
+            block.add_node(1, 100, 200, std::iter::empty::<(&str, &str)>(), None);
+            let payload = block.take().unwrap().unwrap();
+            let mut writer = PbfWriter::new(&mut bytes, Compression::None);
+            writer.write_primitive_block(payload).unwrap();
+            writer.flush().unwrap();
+        }
+        let header_len = u32::from_be_bytes(bytes[frame..frame + 4].try_into().unwrap()) as usize;
+        let payload_start = frame + 4 + header_len;
+        let payload_len = bytes.len() - payload_start;
+        assert!(
+            bytes.len() < crate::tunables::HEADER_PROBE_SIZE,
+            "the whole file fits one probe"
+        );
+        let path = dir.path().join("probed.osm.pbf");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut reader = crate::BlobReader::from_path_direct(&path)
+            .unwrap()
+            .positional();
+        let seed = reader.speculation_seed().unwrap();
+        let caches = &seed.caches;
+        let bodies = &caches.bodies;
+        assert!(bodies.reserve(payload_start as u64, payload_len, caches));
+        let claim = bodies.next_job(caches).unwrap();
+        assert_eq!(claim.start, payload_start as u64);
+
+        let _bound = pbfhogg_test_scratch::HangBound::arm(
+            crate::tunables::TEST_HANG_BOUND,
+            crate::tunables::TEST_HANG_REPORT_GRACE,
+            "a walk waited on a helper read of a probed payload",
+        );
+        let header = reader.next().unwrap().unwrap();
+        assert!(matches!(header.get_type(), crate::BlobType::OsmHeader));
+        let data = reader.next().unwrap().unwrap();
+        assert!(matches!(
+            data.decode().unwrap(),
+            crate::BlobDecode::OsmData(_)
+        ));
+        assert!(reader.next().is_none());
+        drop(_bound);
+
+        assert_eq!(
+            bodies.lock().held(),
+            payload_len as u64,
+            "charged while in flight"
+        );
+        claim.complete(Some(vec![0; payload_len]));
+        assert_eq!(bodies.lock().held(), 0);
+        assert!(bodies.lock().map.is_empty(), "the passed body is dropped");
+    }
+
+    /// A body reader that unwinds while the walk waits on its body: the
+    /// unwind drops the claim, which fails the body, and the walk wakes to
+    /// read it itself (`Failed`), its wait timed, nothing left held.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_reader_unwinding_fails_the_body_the_walk_waits_on() {
+        use super::{Caches, Taken};
+        use crate::test_support::{wait_parked, with_parked_thread};
+        let caches = Caches::default();
+        let bodies = &caches.bodies;
+        assert!(bodies.reserve(100, 4, &caches));
+        let claim = bodies.next_job(&caches).unwrap();
+        let ((taken, waited), ()) = with_parked_thread(
+            "a walk waiting on a body did not wake when its reader unwound",
+            || bodies.take_whole(100, 4, &caches),
+            || {
+                caches
+                    .stopped
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                bodies.wake();
+            },
+            || {
+                drop(wait_parked(
+                    &bodies.state,
+                    &bodies.observer,
+                    |s| &s.taking,
+                    1,
+                ));
+                // The reader's thread unwinds through its claim; the
+                // library's scope joins it whole and hands back the panic.
+                let invocation = crate::host::Invocation::new();
+                let unwound = crate::threads::scope(&invocation, |scope| {
+                    scope
+                        .spawn(move || {
+                            let _claim = claim;
+                            std::panic::resume_unwind(Box::new("body reader fault"));
+                        })
+                        .expect("spawn the body reader")
+                        .join()
+                });
+                let payload = unwound.expect_err("the reader unwound");
+                assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"body reader fault"),
+                    "the reader's own unwind"
+                );
+            },
+        );
+        assert!(matches!(taken, Taken::Failed), "the walk reads it itself");
+        assert!(waited > 0, "the wait on the body in flight is timed");
+        assert!(bodies.lock().map.is_empty());
+        assert_eq!(bodies.lock().held(), 0);
+    }
+
+    /// A body reader's claim settles only its own `Reading` body: dropped
+    /// unsettled (an unwinding reader) it fails the body, uncharged, so the
+    /// walk reads it itself; a second settlement after a completion leaves
+    /// the ready body alone; a read of the wrong length is a failure.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_body_claim_settles_only_its_own_read() {
+        use super::Caches;
+        let caches = Caches::default();
+        let bodies = &caches.bodies;
+        assert!(bodies.reserve(100, 4, &caches));
+        drop(bodies.next_job(&caches).unwrap());
+        assert!(
+            bodies.lock().map.is_empty(),
+            "a dropped claim fails its body"
+        );
+        assert_eq!(bodies.lock().held(), 0);
+        assert!(matches!(
+            bodies.take_whole(100, 4, &caches).0,
+            super::Taken::Absent
+        ));
+
+        assert!(bodies.reserve(200, 2, &caches));
+        bodies.next_job(&caches).unwrap().complete(Some(vec![5, 6]));
+        bodies.settle(200, None);
+        assert_eq!(
+            bodies.take_whole(200, 2, &caches).0.body(),
+            Some(vec![5, 6]),
+            "a second settlement must not discard a ready body"
+        );
+
+        assert!(bodies.reserve(300, 2, &caches));
+        bodies.next_job(&caches).unwrap().complete(Some(vec![1]));
+        assert!(bodies.lock().map.is_empty(), "a short read is a failure");
+        assert_eq!(bodies.lock().held(), 0);
     }
 
     /// A full body cache parks the next reservation; the walk completing
@@ -1408,9 +1670,47 @@ mod tests {
         }
     }
 
+    /// Advice the kernel can be given for nothing is passed at once and
+    /// charges nothing, even with the budget full: a body past the file's
+    /// end (and off Linux, every body) never parks discovery. A body crossing
+    /// the end is charged for its issuable prefix only, and reaped at that
+    /// prefix's end.
+    #[test]
+    fn advice_budgets_only_what_it_can_issue() {
+        use super::Advised;
+        use crate::tunables::POSITIONAL_ADVICE_BYTES;
+        let size = POSITIONAL_ADVICE_BYTES * 4;
+        let dir = pbfhogg_test_scratch::scratch();
+        let call = crate::host::Call::detached();
+        let shared = test_shared(&call, dir.path(), size, 0);
+        let mut advised = Advised::default();
+        // Fill the budget (on Linux; off it nothing is ever charged).
+        assert!(advised.advise(&shared, 0, POSITIONAL_ADVICE_BYTES * 2));
+        // Past the end: no wait, no charge, whatever the budget holds.
+        let before = (advised.ahead.len(), advised.bytes);
+        assert!(advised.advise(&shared, size, size + 100));
+        assert_eq!((advised.ahead.len(), advised.bytes), before);
+        if cfg!(not(target_os = "linux")) {
+            assert_eq!(before, (0, 0), "no advice is issued off Linux");
+            return;
+        }
+        // Crossing the end: once the walk frees the budget, only the
+        // prefix inside the file is charged, reaped at its own end.
+        shared.seed.frontier.advance(POSITIONAL_ADVICE_BYTES * 2);
+        assert!(advised.advise(&shared, size - 10, size + 90));
+        assert_eq!(advised.ahead.back().copied(), Some((size, 10)));
+        assert_eq!(advised.bytes, 10);
+        advised.reap(size - 1);
+        assert_eq!(advised.bytes, 10, "not yet past the prefix end");
+        advised.reap(size);
+        assert_eq!((advised.ahead.len(), advised.bytes), (0, 0));
+    }
+
     /// Advice is admitted once a body's bytes and an entry fit, one body
     /// always fitting an empty record; past either cap the advice waits for
     /// the walk; a body the walk passes meanwhile is dropped unadvised.
+    /// Linux only: elsewhere no advice can be issued, so none is budgeted.
+    #[cfg(target_os = "linux")]
     #[test]
     fn advice_waits_on_its_caps_and_drops_what_the_walk_passed() {
         use super::Advised;

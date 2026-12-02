@@ -1,5 +1,123 @@
 # Read Pipeline
 
+## Unindexed kind filter, stream against positional with advice (bygg, 2026-12-02, `76b125ab` against `2a7bf0f3`)
+
+The F cell of the committed A/B below, re-measured after the positional
+mode gained discovery's `WILLNEED` advice over authorized bodies. One trim
+at the suite head, then `brokkr bench --rounds 4 --commit 2a7bf0f3
+--commit 76b125ab tag-select --dataset planet --input raw --force yes
+--filter r/type=multipolygon --omit-referenced yes`, tag-select v5,
+invocation `a6ccab2e`:
+
+| Arm | Rounds | Median |
+|---|---|---:|
+| `2a7bf0f3`, stream | 27.4, 26.2, 26.3, 27.6 s | 26.9 s |
+| `76b125ab`, positional | 18.9, 19.2, 19.0, 19.4 s | 19.1 s |
+
+Host kernel Linux 7.2.14 (xanmod). Disk-read figures in this section are
+converted from brokkr's sidecar display, which shows MiB under an MB label
+(brokkr#243); older sections of this file that quote sidecar disk reads in
+GB divided that display by 1000 and read about 4.6 % low.
+
+Positional faster in 4 of 4, median paired difference 7.763 s. Phase
+split, round 2 (`e50699f0` against `8031855f`): the one scan phase 26.2 to
+19.2 s, disk read 91.1 to 91.5 GB, cores 16.8 to 25.7, sampled device
+requests in flight median 3 to 14 and p90 4 to 39. Both arms read every
+body. The comparison changes the whole acquisition path, so it does not
+assign the gain to the `WILLNEED` advice alone. The F cost recorded below
+(1.8 s) is reversed on this host and read.
+
+Same suite with `--direct-io yes`, invocation `8244be83`: stream rounds
+18.1, 18.9, 18.0, 17.8 s (median 18.0 s), positional 18.8, 18.9, 18.9,
+18.8 s (median 18.8 s); positional slower in 4 of 4, median paired
+difference +797 ms (4 %). Round 3 (`4103b66f` against `b02264dd`): cores
+26.8 to 25.2, disk read 90.9 to 92.3 GB. `--direct-io` switches the output
+writer as well as the input reader, and the scan span includes the
+writer's flush, so buffered and direct walls compare end to end, not
+reader to reader. Both pairs compare the two revisions; the same-HEAD
+stream cells below cross-check the commit confound.
+
+Exploratory single dirty cells on the direct read, each named against
+HEAD; the rows after the first two carry the changes they name together:
+
+| Variant | Wall | Peak in flight | Run |
+|---|---:|---:|---|
+| `POSITIONAL_BODY_READERS` 16 | 19.2 s | 66 | `57eb0414` |
+| no warmers (spawn count 0, horizon kept) | 19.2 s | - | `22fb89a3` |
+| no warmers, and the body read without zero fill | 18.7 s | 44 | `f1623633` |
+| body read without zero fill, `POSITIONAL_BODY_FRAMES` 256 | 18.6 s | 48 | `f4e571cd` |
+| same, and `POSITIONAL_BODY_READERS` 16 | 18.5 s | 59 | `f8cac6d7` |
+| HEAD with the positional branch disabled (stream), direct | 18.0 s | - | `49f242f6` |
+| HEAD with the positional branch disabled (stream), buffered | 28.2 s | - | `815a8bd2` |
+
+The two stream rows are single dirty runs against committed round
+medians, with other predecessors; they address the commit confound of the
+A/Bs above, not drift. On them, at HEAD on this read: buffered stream
+28.2 s against positional 19.1 s, direct stream 18.0 s against positional
+18.5 to 19.2 s over the variants. Counters on every direct positional cell
+show stage 1 blocked on a full raw channel for long stretches (raw send
+wait about 8.5 s) and total CPU matching the stream (about 475 core-s).
+These settings did not recover the gap in these runs; they do not rule
+out interactions among them, and no cell measured where decode waits. The
+mechanism is open (pbfhogg#117).
+
+The interim change for pbfhogg#101 (claim-owned body cache with no
+release on any drop path, direct body read without zero fill, advice
+budgeted on what can be issued, a probed payload served from the probe,
+body-service and dispatcher counters), single cells on the dirty tree,
+direct, against `--commit 76b125ab`. The first column is an early state of
+the change; the second is the code as committed:
+
+| Read | Early | Committed | HEAD | Runs |
+|---|---:|---:|---:|---|
+| `raw --force`, `r/type=multipolygon` (keeps all) | 18.5 s | 18.7 s | 19.1 s | `6fb246d6`, `8419da79`, `712ed6fa` |
+| `indexed`, `w/highway=primary` (whole way section) | 11.6 s | 11.7 s | 11.8 s | `8bb9f869`, `6409f3fa`, `fb4e2a9d` |
+| `indexed`, `r/type=multipolygon` (selective) | 1.1 s | 1.1 s | 1.1 s | `54f79911`, `fc13fd3b`, `eb427b23` |
+
+Single cells, not a matched A/B, with different predecessors: they show
+the change level with HEAD on these reads and measure no gain. For scale,
+the same code (HEAD) is 18.8 s as a round median and 19.1 s as a single
+cell. The committed keep-all cell's new counters: 50,758 bodies from the
+helpers and 58 read by the walk (54 with none held, 4 taken over while
+queued); the walk waited on a helper's read in flight 29,632 times, 9.7 s
+in all, and the dispatcher waited 9.7 s on an empty raw channel. These are
+totals: they cannot say whether those waits coincide.
+
+### Small frames: Germany, buffered, cold
+
+Same code in both arms, the stream arm with the positional branch in
+`run_pipeline` disabled; `tag-select --dataset germany --input raw --force
+yes --filter r/type=multipolygon --omit-referenced yes`, `--iterations 3`,
+buffered. Germany raw is 62,461 frames of about 75 KB (planet raw: 50,816
+of about 1.8 MB). Every iteration read the whole file from the device
+(sidecar disk read about 4.3 GiB each):
+
+| Arm | Iterations | Run |
+|---|---|---|
+| stream | 1,575 / 1,384 / 1,403 ms | `8d71f59c` |
+| positional | 1,694 / 1,700 / 1,691 ms | `5c00903d` |
+| positional, walk body read without zero fill | about 1.7 s each | `cfa780d9` |
+| positional, no warmers | 3.3 / 2.9 / 2.9 s | `b89ca12b` |
+
+Positional is about 0.3 s (22 %) slower here. The zero fill is not the
+cost; the warmers are essential to the walk's dependent header chain on a
+cold small-frame file. Against the stream: stage 1 raw send wait 0.23 s
+against 0.03 s, decode admission wait 0.55 s against 0.22 s, dispatcher
+empty-channel wait 1.07 s against 1.10 s, total CPU about equal (29
+against 28 core-s). The dispatcher's extra time is admission, whose cause
+these totals do not identify.
+
+Verdict for pbfhogg#101 so far, on this host: with selections that reject
+nothing, positional wins on buffered planet-sized frames (median paired
+7.763 s), loses on buffered small frames (Germany, about 0.3 s) and loses
+on direct planet (median paired 0.797 s). A routing switch on a
+whole-file signal is the wrong fix (Germany and planet both reject
+nothing and favour opposite acquisitions); 101 stays open for dense-keep
+acquisition in runs, the buffered slice of pbfhogg#119. The direct
+residual is pbfhogg#117 (newer kernels are reported to change O_DIRECT
+performance substantially, so re-measure there first); the buffered
+stream's shallow device queue is pbfhogg#118.
+
 ## Positional mode in `FileReader`, speculative helpers (bygg, 2026-12-02, uncommitted against `36d98807`)
 
 The positional filtered read becomes a mode of `FileReader`
@@ -158,8 +276,9 @@ by `4d42163b`. Both arms read the same 87 GB; an unindexed frame cannot be
 rejected before its body, so every body is read by exact `pread` under
 `POSIX_FADV_RANDOM` where the stream had sequential read-ahead. Reaching it
 from the CLI takes `tags-filter --force`; a library reader over an
-unindexed file with a kind filter takes it without asking. Not decided
-here; reported for the maintainer.
+unindexed file with a kind filter takes it without asking. Decided by
+pbfhogg#101 in the section "Unindexed kind filter" above: since the
+positional mode's `WILLNEED` advice, the positional read wins this cell.
 
 ## Positional filtered read (bygg, 2026-12-02, uncommitted against `2a7bf0f3`)
 

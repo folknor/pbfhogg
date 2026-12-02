@@ -976,8 +976,9 @@ impl<R: Read + Send> BlobReader<R> {
 
     fn read_frame(&mut self, header: FrameHeader) -> Result<RawFrame> {
         // Sized to the declared payload, so the bounded read fills it with
-        // no reallocation (and, for a reader opened from a file, with no
-        // zero-fill: `Frames::over_file`). One fresh allocation per blob, so under a glibc mmap threshold
+        // no reallocation (and, for a stream opened from a file, with no
+        // zero-fill: `Frames::over_file`; the positional mode zero-fills a
+        // payload it reads itself). One fresh allocation per blob, so under a glibc mmap threshold
         // below the frame size every frame is mapped and unmapped: at
         // planet a 1 MiB threshold cost getid's second pass about 4 %
         // (reference/performance/memory.md, "glibc's sliding mmap threshold across

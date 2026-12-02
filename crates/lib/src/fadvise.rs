@@ -114,6 +114,47 @@ pub(crate) fn advise(
     true
 }
 
+/// A range `WILLNEED` advice can be issued over: nonempty, clipped to the
+/// file's size when it was checked, and within what `off_t` can express. A
+/// caller that budgets advice before issuing it checks once
+/// ([`Self::of`]) and issues exactly this ([`will_need_extent`]), so the
+/// budget and the issue cannot disagree. The size is that of the check: if
+/// the file shrinks after it, the advice may reach past the end, which is
+/// harmless for a hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WillNeedExtent {
+    offset: u64,
+    len: u64,
+}
+
+impl WillNeedExtent {
+    /// The part of `len` bytes of `file` from `offset` that advice can be
+    /// issued over now; `None` when there is none (off Linux, `len` zero,
+    /// `offset` at or past the size, a size the descriptor cannot report).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of(file: &File, offset: u64, len: u64) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        let meta = file.metadata().ok()?;
+        let room = meta.len().checked_sub(offset)?;
+        let off_t_room = off_t_max().checked_sub(offset)?;
+        let len = len.min(room).min(off_t_room);
+        (len > 0).then_some(Self { offset, len })
+    }
+
+    /// Off Linux there is no advice to give.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn of(_file: &File, _offset: u64, _len: u64) -> Option<Self> {
+        None
+    }
+
+    /// Bytes in the range.
+    pub(crate) fn len(self) -> u64 {
+        self.len
+    }
+}
+
 /// Ask the kernel to start reading `len` (nonzero) bytes of `file` from
 /// `offset` into the page cache, clipped to the file's current size.
 ///
@@ -136,27 +177,28 @@ pub(crate) fn advise(
 /// was read. Each call's elapsed time is summed into the invocation's
 /// `fadvise_willneed_wait_ns`, and each failed call counts into
 /// `fadvise_failures`.
-#[cfg(target_os = "linux")]
 pub(crate) fn will_need(
     file: &File,
     offset: u64,
     len: u64,
     invocation: &crate::host::Invocation,
 ) -> u64 {
+    WillNeedExtent::of(file, offset, len)
+        .map_or(0, |extent| will_need_extent(file, extent, invocation))
+}
+
+/// [`will_need`] over an extent already checked against `file`
+/// ([`WillNeedExtent::of`]), with no second look at its size. Returns the
+/// bytes passed to advice calls: the extent's length unless a conversion
+/// ended it early.
+#[cfg(target_os = "linux")]
+pub(crate) fn will_need_extent(
+    file: &File,
+    extent: WillNeedExtent,
+    invocation: &crate::host::Invocation,
+) -> u64 {
     use crate::tunables::WILLNEED_CALL_BYTES;
-    if len == 0 {
-        return 0;
-    }
-    let Ok(meta) = file.metadata() else {
-        return 0;
-    };
-    let Some(room) = meta.len().checked_sub(offset) else {
-        return 0;
-    };
-    let Some(off_t_room) = off_t_max().checked_sub(offset) else {
-        return 0;
-    };
-    let total = len.min(room).min(off_t_room);
+    let WillNeedExtent { offset, len: total } = extent;
     let mut issued = 0_u64;
     let mut wait_ns = 0_u64;
     let mut failures = 0_u32;
@@ -331,12 +373,12 @@ pub(crate) fn advise(
     false
 }
 
-/// Off Linux there is no advice to give.
+/// Off Linux there is no advice to give (and no extent to give it over:
+/// [`WillNeedExtent::of`] returns none).
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn will_need(
+pub(crate) fn will_need_extent(
     _file: &File,
-    _offset: u64,
-    _len: u64,
+    _extent: WillNeedExtent,
     _invocation: &crate::host::Invocation,
 ) -> u64 {
     0

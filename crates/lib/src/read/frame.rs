@@ -106,7 +106,10 @@ impl<R: Read> FrameSource for R {
     /// `FileReader` is such a reader, and `Read::read_buf` is unstable, so it
     /// cannot opt out here. A `Frames` built over a `FileReader` by
     /// [`Frames::over_file`] or [`Frames::of_file_input`] uses
-    /// `FileReader::append_payload` instead, which is zero-free; this fallback
+    /// `FileReader::append_payload` instead, which reads into spare capacity
+    /// without zero fill on the buffered and `O_DIRECT` streams (the
+    /// positional mode still zero-fills a payload it reads itself, unless a
+    /// helper read it); this fallback
     /// remains for every other reader, including a `FileReader` handed to
     /// the public `BlobReader::new`, where it is slower but equally correct.
     fn append(&mut self, n: usize, out: &mut Vec<u8>) -> std::io::Result<usize> {
@@ -413,8 +416,10 @@ impl<S: FrameSource> Frames<S> {
 }
 
 impl Frames<FileReader> {
-    /// [`Frames::new`] over a `FileReader`, appending through the zero-free
-    /// `FileReader::append_header` and `FileReader::append_payload`. Every
+    /// [`Frames::new`] over a `FileReader`, appending through
+    /// `FileReader::append_header` and `FileReader::append_payload`, which
+    /// avoid std's zero-filling default (zero fill by transport: see
+    /// `FrameSource::append`). Every
     /// `Frames<FileReader>` the crate builds goes through this or
     /// [`Self::of_file_input`].
     pub(crate) fn over_file(src: FileReader, start: Option<u64>, fields: HeaderFields) -> Self {

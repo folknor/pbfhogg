@@ -124,10 +124,41 @@ crate::counters::counter_set! {
         /// reads.
         pub positional_probe_cache_misses => "pipeline_positional_probe_cache_misses",
         pub positional_probe_miss_wait_ns => "pipeline_positional_probe_miss_wait_ns",
-        /// Time payload reads on `O_DIRECT` input spent in their device
-        /// reads: the body readers' prefetches and the walk's own reads of
-        /// bodies no prefetch served, summed.
+        /// Time payload reads on `O_DIRECT` input spent: the body readers'
+        /// prefetches (their device reads and the copy out of the aligned
+        /// scratch) and the walk's own reads of bodies no prefetch served,
+        /// summed.
         pub positional_direct_body_wait_ns => "pipeline_positional_direct_body_wait_ns",
+        /// Where each completed positional payload read got its bytes,
+        /// exclusive sources summing to `positional_body_reads`: the walk's
+        /// header probe already held it whole; a body reader's read was
+        /// moved in (`O_DIRECT`); the walk read it itself.
+        pub positional_body_from_probe => "pipeline_positional_body_from_probe",
+        pub positional_body_from_helper => "pipeline_positional_body_from_helper",
+        pub positional_body_walk_reads => "pipeline_positional_body_walk_reads",
+        /// Why the walk read a body itself on `O_DIRECT` input, which has
+        /// body readers (buffered walk reads have no cause and count only in
+        /// `positional_body_walk_reads`): none was held for it; it was
+        /// queued and taken over before a reader claimed it; its read failed
+        /// while the walk waited; the helpers stopped with it in flight.
+        pub positional_body_absent => "pipeline_positional_body_absent",
+        pub positional_body_taken_over => "pipeline_positional_body_taken_over",
+        pub positional_body_failed => "pipeline_positional_body_failed",
+        pub positional_body_stopped => "pipeline_positional_body_stopped",
+        /// Times the walk waited on a body a reader had in flight, whatever
+        /// came of it, and the time it waited.
+        pub positional_body_helper_waits => "pipeline_positional_body_helper_waits",
+        pub positional_body_helper_wait_ns => "pipeline_positional_body_helper_wait_ns",
+        /// Time the stage-2 dispatcher waited on an empty raw channel for
+        /// the next blob, timed only after a non-blocking receive found it
+        /// empty; a wait that ended in the channel closing (the end of the
+        /// read, or stage 1 stopping) is counted apart. An empty channel
+        /// says the dispatcher had nothing to admit, not that decode workers
+        /// were idle: work already submitted may still run. These are
+        /// totals, so they cannot say when the waits fell relative to decode
+        /// activity.
+        pub raw_recv_wait_ns => "pipeline_raw_recv_wait_ns",
+        pub raw_recv_end_wait_ns => "pipeline_raw_recv_end_wait_ns",
     }
 }
 

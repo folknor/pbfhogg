@@ -462,10 +462,12 @@ impl FileReader {
         }
     }
 
-    /// Append up to `n` bytes to `out` without zero-filling them, stopping
-    /// short only where the input ends; returns how many were appended (not
-    /// counting what `out` already held). The `Frames` append for this
-    /// reader's payloads (`Frames::over_file`).
+    /// Append up to `n` bytes to `out`, stopping short only where the input
+    /// ends; returns how many were appended (not counting what `out` already
+    /// held). The `Frames` append for this reader's payloads
+    /// (`Frames::over_file`). The streams append without zero-filling; the
+    /// positional mode zero-fills a payload it reads itself, and moves in a
+    /// body a helper read.
     ///
     /// The generic route, a bounded `read_to_end` over this `Read`, goes
     /// through std's default `read_buf`, which zero-fills every byte and
@@ -477,11 +479,18 @@ impl FileReader {
     /// storage it read into. The positional mode reads exactly at the
     /// declared length (`PositionalSource::append_payload`).
     pub(crate) fn append_payload(&mut self, n: usize, out: &mut Vec<u8>) -> io::Result<usize> {
-        out.reserve(n);
         match &mut self.0 {
-            Inner::Buffered(r) => append_buffered(r, n, out),
+            Inner::Buffered(r) => {
+                out.reserve(n);
+                append_buffered(r, n, out)
+            }
             #[cfg(feature = "linux-direct-io")]
-            Inner::Direct(r) => crate::read::frame::FrameSource::append(&mut r.extents, n, out),
+            Inner::Direct(r) => {
+                out.reserve(n);
+                crate::read::frame::FrameSource::append(&mut r.extents, n, out)
+            }
+            // Reserves only for a payload it reads itself: a helper's body
+            // replaces an empty `out` whole.
             Inner::Positional(p) => p.append_payload(n, out),
         }
     }
@@ -604,7 +613,8 @@ mod tests {
         assert_eq!(r.append_payload(4, &mut tail).unwrap(), 0);
     }
 
-    /// The zero-free append agrees with the generic `Read` route it replaces.
+    /// The buffered stream's append, which reads without zero fill, agrees
+    /// with the generic `Read` route it replaces.
     #[test]
     fn append_to_matches_the_read_route() {
         let (mut a, bytes, _da) = small_buffered(300);

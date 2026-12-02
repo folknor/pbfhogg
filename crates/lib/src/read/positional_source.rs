@@ -337,15 +337,23 @@ impl PositionalSource {
         let start = out.len();
         // On O_DIRECT input a body a helper read whole for this frame is
         // moved in (into an empty `out`, the blob read's own buffer) rather
-        // than read again; its bytes are those of the same open file.
+        // than read again; its bytes are those of the same open file. A
+        // payload the probe already holds whole is served from the probe
+        // first, never waiting on a helper's read of bytes in hand; the
+        // frame's completion below retires whatever a helper holds for it.
+        let probed = self.windowed().len() >= n;
         #[cfg(feature = "linux-direct-io")]
-        let cached = if self.direct.is_some() {
-            self.caches.bodies.take_whole(self.pos, n, &self.caches)
+        let (cached, cause, waited_ns) = if self.direct.is_some() && !probed {
+            match self.caches.bodies.take_whole(self.pos, n, &self.caches) {
+                (super::positional::Taken::Body(body), waited) => (Some(body), None, waited),
+                (cause, waited) => (None, Some(cause), waited),
+            }
         } else {
-            None
+            (None, None, 0)
         };
         #[cfg(not(feature = "linux-direct-io"))]
-        let cached: Option<Vec<u8>> = None;
+        let (cached, waited_ns): (Option<Vec<u8>>, u64) = (None, 0);
+        let from_helper = cached.is_some();
         if let Some(body) = cached {
             if out.is_empty() {
                 *out = body;
@@ -372,6 +380,31 @@ impl PositionalSource {
         let pipeline = &self.permit.metrics().pipeline;
         pipeline.positional_body_reads.fetch_add(1, Relaxed);
         pipeline.positional_body_bytes.fetch_add(n as u64, Relaxed);
+        if waited_ns > 0 {
+            pipeline.positional_body_helper_waits.fetch_add(1, Relaxed);
+            pipeline
+                .positional_body_helper_wait_ns
+                .fetch_add(waited_ns, Relaxed);
+        }
+        let source = if from_helper {
+            &pipeline.positional_body_from_helper
+        } else if probed {
+            &pipeline.positional_body_from_probe
+        } else {
+            &pipeline.positional_body_walk_reads
+        };
+        source.fetch_add(1, Relaxed);
+        #[cfg(feature = "linux-direct-io")]
+        if let Some(cause) = cause {
+            use super::positional::Taken;
+            let counter = match cause {
+                Taken::Absent | Taken::Body(_) => &pipeline.positional_body_absent,
+                Taken::Unclaimed => &pipeline.positional_body_taken_over,
+                Taken::Failed => &pipeline.positional_body_failed,
+                Taken::Stopped => &pipeline.positional_body_stopped,
+            };
+            counter.fetch_add(1, Relaxed);
+        }
         if self.pos > self.size {
             return Err(self.read_past_size());
         }

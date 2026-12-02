@@ -385,6 +385,32 @@ pub(crate) fn recv_recording_wait<T>(
     recv_recording_wait_observing(rx, wait_ns, || {}, |watch| watch.elapsed_ns())
 }
 
+/// [`recv_recording_wait`] with the wait that ends in the channel closing
+/// added to `end_wait_ns` instead of `wait_ns`, so a consumer's wait for
+/// work stays apart from its wait for the producer to finish.
+#[inline]
+pub(crate) fn recv_recording_wait_apart<T>(
+    rx: &Receiver<T>,
+    wait_ns: &AtomicU64,
+    end_wait_ns: &AtomicU64,
+) -> Result<T, RecvError> {
+    match rx.try_recv() {
+        Ok(item) => Ok(item),
+        Err(TryRecvError::Disconnected) => Err(RecvError),
+        Err(TryRecvError::Empty) => {
+            let blocked = Stopwatch::start();
+            let received = rx.recv();
+            let into = if received.is_ok() {
+                wait_ns
+            } else {
+                end_wait_ns
+            };
+            into.fetch_add(blocked.elapsed_ns(), Relaxed);
+            received
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn recv_recording_wait_observing<T>(
     rx: &Receiver<T>,

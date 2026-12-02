@@ -965,7 +965,12 @@ where
             // fetched (`super::positional_source`), and speculative helpers
             // read ahead for the walk (`super::positional`). A selection that
             // cannot reject anything keeps the stream and its sequential
-            // readahead.
+            // readahead. The test is static: one that can reject but rejects
+            // nothing in this file (a kind filter without indexdata) still
+            // goes positional. Measured against the stream with the helpers
+            // below, that wins on buffered planet-sized frames and loses on
+            // small frames and on O_DIRECT (reference/pipeline.md, "Blob
+            // Filtering"); no whole-file signal separates those cases.
             if selection.can_reject() {
                 blob_reader = blob_reader.into_positional();
                 if let Some(seed) = blob_reader.speculation_seed() {
@@ -1111,7 +1116,12 @@ where
                 reason = "the read's own joined decode pool, not the host executor"
             )]
             decode_pool.pool().in_place_scope(|task_scope| {
-                for (seq, blob_result) in raw_rx {
+                // loop-ends: stage 1 closing the raw channel, or a break below
+                while let Ok((seq, blob_result)) = crate::counters::recv_recording_wait_apart(
+                    &raw_rx,
+                    &metrics.raw_recv_wait_ns,
+                    &metrics.raw_recv_end_wait_ns,
+                ) {
                     if shutdown.load(Relaxed) {
                         break;
                     }
@@ -2136,6 +2146,8 @@ mod tests {
 
     /// A filter that can reject nothing keeps the stream: an all-kinds
     /// filter, and a tag clause with an empty key, read no body by position.
+    /// The test is on the filter's configuration, not on this file: a
+    /// filter that can reject goes positional even where it rejects nothing.
     #[test]
     fn a_filter_that_cannot_reject_keeps_the_stream() {
         let dir = pbfhogg_test_scratch::scratch();
@@ -2166,6 +2178,50 @@ mod tests {
             BlobFilter::new(true, true, true)
                 .with_required_tag_keys(vec!["keep".to_owned()])
                 .can_reject()
+        );
+    }
+
+    /// A filter that can reject goes positional even where it rejects
+    /// nothing: a kind filter over a wholly unindexed file has no header to
+    /// rule a blob out by, yet the routing test is on the filter, so every
+    /// data frame is delivered, none is skipped, and each payload is read
+    /// in the positional mode. Which route is faster for such a read
+    /// depends on the file (`reference/pipeline.md`, "Blob Filtering").
+    #[test]
+    fn a_filter_that_can_reject_goes_positional_where_it_rejects_nothing() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("unindexed.osm.pbf");
+        let mut pbf = fused_pbf(0);
+        for id in [12, 13, 14] {
+            let mut builder = BlockBuilder::new();
+            builder.add_way(id, std::iter::empty::<(&str, &str)>(), &[1], None);
+            let block = builder.take_owned().unwrap().unwrap();
+            let mut body = Vec::new();
+            protohoggr::encode_bytes_field(
+                &mut body,
+                crate::read::wire_schema::blob::RAW,
+                &block.bytes,
+            );
+            append_data_frame(&mut pbf, &body, None, None, 0);
+        }
+        std::fs::write(&path, &pbf).unwrap();
+        let filter = BlobFilter::only_relations();
+        assert!(filter.can_reject());
+        let invocation = crate::host::Invocation::new();
+        let (result, ids) = filtered_ids(
+            ElementReader::from_path(&path).unwrap(),
+            Some(filter),
+            &invocation,
+        );
+        result.unwrap();
+        assert_eq!(ids.len(), 3, "every unindexed frame is kept");
+        let call = invocation.call().unwrap();
+        let pipeline = &call.metrics().pipeline;
+        assert_eq!(pipeline.blobs_skipped_by_filter.load(Relaxed), 0);
+        assert_eq!(
+            pipeline.positional_body_reads.load(Relaxed),
+            3,
+            "one positional payload read per data frame"
         );
     }
 

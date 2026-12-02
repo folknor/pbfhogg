@@ -559,9 +559,11 @@ impl BlobIndex {
 /// Filter for skipping blobs by element type during pipelined reads.
 ///
 /// When a `BlobFilter` is set on an [`ElementReader`](crate::ElementReader),
-/// the pipeline skips decompressing blobs whose element type (from indexdata)
-/// does not match the filter. Files without indexdata are unaffected - all
-/// blobs pass through.
+/// the pipeline skips decompressing blobs its header rules out: readable
+/// indexdata can reject a blob on its element kind or, for node blobs, its
+/// spatial bounds, and readable tagdata can reject one on its tag keys,
+/// independently. A blob with neither passes through, so a kind or bbox
+/// filter over a file without indexdata decodes every blob.
 ///
 /// # Example
 /// ```no_run
@@ -569,7 +571,8 @@ impl BlobIndex {
 ///
 /// let reader = ElementReader::from_path("data.osm.pbf")?;
 /// let reader = reader.with_blob_filter(BlobFilter::only_ways());
-/// // Only way blobs are decompressed; node and relation blobs are skipped.
+/// // On a file with indexdata, only way blobs are decompressed; node and
+/// // relation blobs are skipped.
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone)]

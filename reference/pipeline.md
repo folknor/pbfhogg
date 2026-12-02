@@ -242,6 +242,21 @@ opened from a regular file reads a selection that can reject a blob in
 the stage 1 walk is the stream's, frame for frame, but a rejected data blob's
 payload is passed by its declared extent, never read, and its envelope never
 checked. Any other reader, or a selection that can reject nothing, streams.
+"Can reject" is a property of the selection's configuration, decided once
+before the walk, not of what it rejects in a given file: a kind filter over
+an unindexed file goes positional and reads every body by position. Which
+acquisition wins such a read depends on the file
+(`reference/performance/read-pipeline.md`, "Unindexed kind filter"): on
+one NVMe host, cold, the pipelined positional read with its helpers was
+faster than the stream on buffered planet-sized frames, slower on buffered
+small frames (Germany, about 75 KB) and slightly slower on `O_DIRECT`
+planet. A whole-file routing signal cannot tell these apart, since all
+three reject nothing; the open fix is acquiring dense keeps in runs.
+A file held in the page cache and slower storage were not measured. This
+covers only the pipelined read. Of the serial walks below, those that start no
+helpers (`getid`'s forced scan, the `diff` and `derive-changes` pair
+cursor) read each kept body by one synchronous exact `pread` with
+readahead off, and on input where nothing is rejected that is unmeasured.
 The same mode serves the serial header-first walks (`cat --type`, `getid`'s
 forced scan, `inspect --show-element`, a kind-restricted `diff`, the front
 probes).

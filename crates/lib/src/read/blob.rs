@@ -490,9 +490,15 @@ pub struct BlobReader<R: Read + Send> {
     /// Skip frames of unknown type without parsing their body
     /// ([`Self::skipping_unknown_frames`]).
     skip_unknown: bool,
+    /// Hands this reader over to the positional filtered read
+    /// (`super::positional`). Set only by the file constructors; the
+    /// generic `Read` constructors leave it unset and keep the stream.
+    select_positional: Option<SelectPositional<R>>,
 }
 
 type SelectBodySkip<R> = fn(&R) -> Option<BodySkip<R>>;
+type SelectPositional<R> =
+    fn(BlobReader<R>) -> std::result::Result<super::positional::PositionalInput, BlobReader<R>>;
 
 impl<R: Read + Send> BlobReader<R> {
     /// Attach per-run diagnostics to this reader.
@@ -545,6 +551,24 @@ impl<R: Read + Send> BlobReader<R> {
             #[cfg(target_os = "linux")]
             evict_calls: 0,
             skip_unknown: false,
+            select_positional: None,
+        }
+    }
+
+    /// Hand this reader over to the positional filtered read, when it was
+    /// opened from a regular file whose reported size the reads agree with,
+    /// and stands healthy between frames: the walk's state, the reader's own
+    /// open file and its settings. The reader back, untouched, otherwise.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the refusal hands the reader back whole; taken once per read"
+    )]
+    pub(crate) fn into_positional(
+        self,
+    ) -> std::result::Result<super::positional::PositionalInput, Self> {
+        match self.select_positional {
+            Some(select) => select(self),
+            None => Err(self),
         }
     }
 
@@ -851,7 +875,64 @@ impl BlobReader<FileReader> {
                 .is_ok_and(|metadata| metadata.is_file())
                 .then_some(<FileReader as FrameSkip>::skip_bytes as BodySkip<FileReader>)
         });
+        reader.select_positional = Some(Self::positional_input);
         reader
+    }
+
+    /// [`BlobReader::into_positional`] for a file reader. Every check comes
+    /// before the reader is taken apart, so a refusal hands it back whole:
+    /// only a regular file (a path can also open a pipe or a device, which
+    /// stay streams), only one whose reported size covers what the walk has
+    /// already read and whose reads end at that size (a file system that
+    /// reports an uninformative size, such as zero, would otherwise read as
+    /// empty), only between frames of a healthy walk. A check that cannot be
+    /// made keeps the stream, which reads the same frames and raises any
+    /// error the file has.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the refusal hands the reader back whole; taken once per read"
+    )]
+    fn positional_input(self) -> std::result::Result<super::positional::PositionalInput, Self> {
+        let Ok(metadata) = self.frames.src.metadata() else {
+            return Err(self);
+        };
+        let size = metadata.len();
+        let eligible = metadata.is_file()
+            && self.frames.detachable()
+            && self.frames.position().is_some_and(|pos| pos <= size)
+            && self.frames.src.holds_bytes_at(size) == Some(false);
+        if !eligible {
+            return Err(self);
+        }
+        #[cfg(target_os = "linux")]
+        let evict = self.evict_prefix.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let evict = false;
+        let skip_unknown = self.skip_unknown;
+        let (src, frames) = match self.frames.detach() {
+            Ok(parts) => parts,
+            Err(frames) => {
+                return Err(Self {
+                    frames,
+                    select_body_skip: self.select_body_skip,
+                    #[cfg(target_os = "linux")]
+                    evict_prefix: self.evict_prefix,
+                    #[cfg(target_os = "linux")]
+                    evict_calls: self.evict_calls,
+                    skip_unknown,
+                    select_positional: self.select_positional,
+                });
+            }
+        };
+        let (file, direct_align) = src.into_shared();
+        Ok(super::positional::PositionalInput {
+            frames,
+            file,
+            file_size: size,
+            direct_align,
+            evict,
+            skip_unknown,
+        })
     }
 }
 
@@ -871,6 +952,17 @@ pub(crate) struct RawFrame {
 }
 
 impl RawFrame {
+    /// A frame whose body was read outside the walk (the positional
+    /// pipelined read), with its header and identity from the walk.
+    pub(crate) fn new(header: WireBlobHeader, body: Bytes, id: FrameId, frame_len: usize) -> Self {
+        Self {
+            header,
+            body,
+            id,
+            frame_len,
+        }
+    }
+
     /// Parse the body's `Blob` envelope. `source` names the input the frame
     /// came from, as for [`Blob::locate_error`]; a failure is located at the
     /// frame, like every other failure of a blob.

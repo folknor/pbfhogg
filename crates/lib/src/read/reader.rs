@@ -110,9 +110,24 @@ impl<R: Read + Send> ElementReader<R> {
     }
 
     /// Sets a header-based filter for the pipelined reader. The filter uses
-    /// readable indexdata and tagdata when present. The reader still validates
-    /// the framing and Blob envelope of a filtered-out data blob and skips
-    /// its payload without decompressing it.
+    /// readable indexdata and tagdata when present; a data blob without
+    /// readable indexdata passes a kind or bbox filter and is decoded, though
+    /// readable tagdata can still reject it under a tag filter.
+    ///
+    /// A reader opened from a regular file by a file constructor
+    /// ([`from_path`](Self::from_path), [`open`](Self::open),
+    /// [`open_with`](Self::open_with) and their kin) reads by position: it
+    /// issues no dedicated read for the payload of a filtered-out data blob.
+    /// Those bytes can still be touched incidentally (the header read at
+    /// construction, a 4 KiB header probe spanning small payloads,
+    /// `O_DIRECT` alignment, bounded searches that warm the page cache ahead
+    /// of the header walk). Its framing and declared extent are still
+    /// checked, so a truncated file still fails, but a malformed or
+    /// unreadable Blob envelope inside a filtered-out payload is not
+    /// reported. The file's bytes must not change during the read. Any other reader (one built by [`new`](Self::new) over any
+    /// `Read`, a `File` included) streams, validating the framing and Blob
+    /// envelope of a filtered-out data blob and skipping its payload without
+    /// decompressing it.
     /// This optimization is consumed by the pipelined iteration methods only;
     /// the sequential [`for_each`](Self::for_each) and parallel
     /// [`par_map_reduce`](Self::par_map_reduce) methods process every element.

@@ -34,18 +34,18 @@ use crate::tunables::FILTER_DRAIN_BUF_BYTES;
 /// tag-key-only filter skips through tagdata, which this note does not
 /// cover); costs one branch per blob on the reader thread after the first
 /// data blob.
-struct UnindexedFilterNote {
+pub(super) struct UnindexedFilterNote {
     pending: bool,
 }
 
 impl UnindexedFilterNote {
-    fn new(filter: Option<&BlobFilter>) -> Self {
+    pub(super) fn new(filter: Option<&BlobFilter>) -> Self {
         Self {
             pending: filter.is_some_and(BlobFilter::uses_index),
         }
     }
 
-    fn observe(
+    pub(super) fn observe(
         &mut self,
         indexed: Option<bool>,
         diagnostics: &crate::host::Diagnostics,
@@ -80,7 +80,7 @@ type DecodedItem<T> = (usize, Option<Result<T>>, Option<Permit>);
 ///
 /// Checks indexdata (element type + spatial bbox) and tagdata (tag key presence).
 /// Only readable metadata can rule a blob out.
-fn should_skip_blob(
+pub(super) fn should_skip_blob(
     filter: &BlobFilter,
     header: &WireBlobHeader,
     index: Option<&BlobIndex>,
@@ -721,8 +721,14 @@ where
 
 /// Runs a three-stage pipeline over a PBF file:
 ///
-/// 1. **Reader thread**: sequential I/O, filters headers, validates skipped
-///    envelopes and sends the remaining `Blob`s to the dispatcher.
+/// 1. **Reader thread**: an ordered producer that sends the kept `Blob`s,
+///    numbered in file order, to the dispatcher. Two implementations: the
+///    stream ([`feed_raw`]: sequential I/O, filtering by header, validating
+///    the envelopes of skipped frames), and for a filtered read of a regular
+///    file the positional read (`super::positional`: a header walk, body
+///    reads by position for the kept frames only, completion in file order,
+///    each kept body's admission held until its blob is handed to the raw
+///    channel).
 /// 2. **Rayon pool**: parallel decompression (zlib) + protobuf parse, then
 ///    the [`DecodeTransform`] on the same worker. The pool is built for this
 ///    run and joined before it returns, thread-local destructors included.
@@ -809,6 +815,10 @@ where
     // read has its own decode pool.
     let scratch_pool = &AtomicU64::new(0);
     let shutdown = &AtomicBool::new(false);
+    // Set once the dispatcher's decode pool is built: optional stage-1
+    // threads (the positional read's cache warmers) start only after it, so
+    // they never take a thread the required startup needs.
+    let pool_ready = &AtomicBool::new(false);
     // Declared before the scope so it drops after the scope has joined.
     let _emit = EmitOnDrop(metrics, invocation);
     let result = crate::threads::scope(invocation, |scope| {
@@ -819,6 +829,28 @@ where
         // spawn drops this closure and its `raw_tx`, the dispatcher's receive
         // loop ends, and the scope joins it.
         let reader = move || {
+            let mut blob_reader = blob_reader;
+            // A filtered read of a regular file goes positional: the frames
+            // the filter rejects are never fetched (`super::positional`). A
+            // filter that cannot reject anything keeps the stream and its
+            // sequential readahead.
+            if let Some(filter) = blob_filter.as_ref().filter(|f| f.can_reject()) {
+                match blob_reader.into_positional() {
+                    Ok(input) => {
+                        super::positional::feed(
+                            input,
+                            filter,
+                            &raw_tx,
+                            &diagnostics,
+                            invocation,
+                            shutdown,
+                            pool_ready,
+                        );
+                        return;
+                    }
+                    Err(reader) => blob_reader = reader,
+                }
+            }
             feed_raw(
                 blob_reader,
                 blob_filter.as_ref(),
@@ -847,6 +879,11 @@ where
         //   We subtract those 2 from the available hardware parallelism so the total
         //   thread count stays close to the physical core count, avoiding excessive
         //   context switching. The minimum is clamped to 1 to handle tiny VMs / CI.
+        //   The positional filtered read (`super::positional`) adds threads of
+        //   its own to stage 1: a header walk and a body reader that it needs,
+        //   and further body readers and cache warmers it starts only once
+        //   this pool is built, mostly blocked on I/O, which this count does
+        //   not reserve for.
         //
         //   Previously this was hardcoded to 4, which under-utilized machines with
         //   many cores and over-subscribed 2-core machines. Dynamic sizing ensures
@@ -881,7 +918,10 @@ where
                 decode_threads,
                 invocation,
             ) {
-                Ok(pool) => pool,
+                Ok(pool) => {
+                    pool_ready.store(true, Relaxed);
+                    pool
+                }
                 Err(err) => {
                     shutdown.store(true, Relaxed);
                     // The build has joined the threads it spawned. Seq 0 is
@@ -1769,8 +1809,30 @@ mod tests {
         );
     }
 
+    /// A filtered read of `open` delivers the way blob and passes over the
+    /// rejected frame without a refusal: the positional read never fetches
+    /// a rejected payload, so a malformed envelope there is not reported.
+    fn assert_filtered_skip<R: Read + Send>(
+        open: impl Fn() -> ElementReader<R>,
+        filter: BlobFilter,
+    ) {
+        let invocation = crate::host::Invocation::new();
+        let (filtered, filtered_ids) = filtered_ids(open(), Some(filter), &invocation);
+        filtered.unwrap();
+        assert_eq!(filtered_ids, [(Some(1), vec![12])]);
+        let call = invocation.call().unwrap();
+        let pipeline = &call.metrics().pipeline;
+        assert_eq!(pipeline.blobs_skipped_by_filter.load(Relaxed), 1);
+        assert_eq!(pipeline.positional_body_reads.load(Relaxed), 1);
+        assert!(pipeline.positional_body_bytes.load(Relaxed) > 0);
+    }
+
+    /// The stream validates a rejected frame's envelope and refuses what the
+    /// unfiltered read refuses. The positional read of a file refuses only
+    /// what its framing and declared extent show: a truncated payload, not a
+    /// malformed envelope it never fetched.
     #[test]
-    fn filtered_blobs_keep_the_original_refusals() {
+    fn filtered_blobs_refuse_by_route() {
         let cases: &[(&[u8], usize, &str)] = &[
             (&[0x00], 0, "tag has field number 0"),
             (&[0x80], 0, "truncated varint"),
@@ -1805,12 +1867,19 @@ mod tests {
             let start = u64::try_from(pbf.len()).unwrap();
             append_data_frame(&mut pbf, body, Some(&node_index()), None, missing);
             std::fs::write(&path, &pbf).unwrap();
-            assert_filtered_refusal(
-                || ElementReader::from_path(&path).unwrap(),
-                BlobFilter::new(false, true, false),
-                message,
-                Some(crate::blob::ByteOffset(start)),
-            );
+            if missing == 0 {
+                assert_filtered_skip(
+                    || ElementReader::from_path(&path).unwrap(),
+                    BlobFilter::new(false, true, false),
+                );
+            } else {
+                assert_filtered_refusal(
+                    || ElementReader::from_path(&path).unwrap(),
+                    BlobFilter::new(false, true, false),
+                    message,
+                    Some(crate::blob::ByteOffset(start)),
+                );
+            }
             assert_filtered_refusal(
                 || ElementReader::for_tests(Cursor::new(&pbf)).unwrap(),
                 BlobFilter::new(false, true, false),
@@ -1839,6 +1908,299 @@ mod tests {
             "partially indexed",
             Some(crate::blob::ByteOffset(start)),
         );
+    }
+
+    /// A kept frame (unindexed, so a kind filter cannot reject it) whose
+    /// envelope is malformed, after an indexed one, on a refusing reader: the
+    /// positional read reads its body, then commits the partial-index
+    /// observation before judging the envelope, as the stream does.
+    #[test]
+    fn a_kept_frame_meets_the_partial_index_refusal_before_its_envelope() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("kept-partial.osm.pbf");
+        let host = crate::host::Host::for_tests();
+        let entered = host.enter().unwrap();
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 12);
+        let start = u64::try_from(pbf.len()).unwrap();
+        append_data_frame(&mut pbf, &[0x00], None, None, 0);
+        std::fs::write(&path, &pbf).unwrap();
+        assert_filtered_refusal(
+            || ElementReader::open_in(&path, false, &entered).unwrap(),
+            BlobFilter::new(false, true, false),
+            "partially indexed",
+            Some(crate::blob::ByteOffset(start)),
+        );
+        // It was the positional read that refused, having read the body.
+        let invocation = crate::host::Invocation::new();
+        let (result, _) = filtered_ids(
+            ElementReader::open_in(&path, false, &entered).unwrap(),
+            Some(BlobFilter::new(false, true, false)),
+            &invocation,
+        );
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("partially indexed"), "{err}");
+        let call = invocation.call().unwrap();
+        assert_eq!(
+            call.metrics().pipeline.positional_body_reads.load(Relaxed),
+            2
+        );
+    }
+
+    /// A filter that can reject nothing keeps the stream: an all-kinds
+    /// filter, and a tag clause with an empty key, read no body by position.
+    #[test]
+    fn a_filter_that_cannot_reject_keeps_the_stream() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("all-pass.osm.pbf");
+        let mut pbf = fused_pbf(2);
+        append_way(&mut pbf, 12);
+        std::fs::write(&path, &pbf).unwrap();
+        for filter in [
+            BlobFilter::new(true, true, true),
+            BlobFilter::new(true, true, true).with_required_tag_keys(vec![String::new()]),
+        ] {
+            assert!(!filter.can_reject());
+            let invocation = crate::host::Invocation::new();
+            let (result, ids) = filtered_ids(
+                ElementReader::from_path(&path).unwrap(),
+                Some(filter),
+                &invocation,
+            );
+            result.unwrap();
+            assert_eq!(ids.len(), 3);
+            let call = invocation.call().unwrap();
+            assert_eq!(
+                call.metrics().pipeline.positional_body_reads.load(Relaxed),
+                0
+            );
+        }
+        assert!(
+            BlobFilter::new(true, true, true)
+                .with_required_tag_keys(vec!["keep".to_owned()])
+                .can_reject()
+        );
+    }
+
+    /// A panic in the positional read's ordered release ends the read with
+    /// that panic, every thread of the read joined, instead of hanging. (On
+    /// this small fixture the walk has usually finished when the panic
+    /// lands; it does not force a thread to be parked at that moment.)
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_positional_release_panic_ends_the_read() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("release-panic.osm.pbf");
+        std::fs::write(&path, fused_pbf(8)).unwrap();
+        let invocation = crate::host::Invocation::new();
+        invocation
+            .faults()
+            .positional_release_panic_at
+            .store(1, Relaxed);
+        let panicked = assert_completes("positional release panic", || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                filtered_ids(
+                    ElementReader::from_path(&path).unwrap(),
+                    // A filter that can reject, so the read goes positional.
+                    Some(BlobFilter::new(true, true, false)),
+                    &invocation,
+                )
+            }))
+        });
+        let payload = panicked.err().unwrap();
+        let message = crate::error::panic_message(&*payload);
+        assert!(
+            message.contains(crate::test_hooks::INJECTED_POSITIONAL_RELEASE_PANIC),
+            "{message}"
+        );
+    }
+
+    /// A frame of an unknown type with `body` as its payload, `missing_bytes`
+    /// of it cut off the end of the input.
+    fn append_unknown_frame(pbf: &mut Vec<u8>, body: &[u8], missing_bytes: usize) {
+        use crate::read::wire_schema::blob_header;
+        use protohoggr::{encode_bytes_field, encode_int32_field};
+
+        let mut header = Vec::new();
+        encode_bytes_field(&mut header, blob_header::TYPE, b"Extension");
+        encode_int32_field(
+            &mut header,
+            blob_header::DATASIZE,
+            i32::try_from(body.len() + missing_bytes).unwrap(),
+        );
+        pbf.extend_from_slice(&u32::try_from(header.len()).unwrap().to_be_bytes());
+        pbf.extend_from_slice(&header);
+        pbf.extend_from_slice(body);
+    }
+
+    /// Unknown frames on the positional read: still read, parsed unless the
+    /// reader skips them. Parsing refuses a malformed envelope as the stream
+    /// does; skipping passes over it and delivers what follows; a truncated
+    /// one fails either way.
+    #[test]
+    fn positional_unknown_frames_are_read_and_parsed_unless_skipped() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("unknown.osm.pbf");
+        let host = crate::host::Host::for_tests();
+        let entered = host.enter().unwrap();
+        let ways = || BlobFilter::new(false, true, false);
+        let skipping = || {
+            ElementReader::with_blobs(
+                crate::BlobReader::open_in(&path, false, &entered)
+                    .unwrap()
+                    .skipping_unknown_frames(),
+                &entered,
+            )
+            .unwrap()
+        };
+
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 12);
+        append_unknown_frame(&mut pbf, &[0x00], 0);
+        append_way(&mut pbf, 34);
+        std::fs::write(&path, &pbf).unwrap();
+
+        // Parsed: the envelope error, as on the stream.
+        let parsed = crate::host::Invocation::new();
+        let (file, file_ids) = filtered_ids(
+            ElementReader::from_path(&path).unwrap(),
+            Some(ways()),
+            &parsed,
+        );
+        // Positional: the way's body and the unknown frame's were read (and
+        // the readers may have read the way after it before release stopped).
+        let call = parsed.call().unwrap();
+        assert!(call.metrics().pipeline.positional_body_reads.load(Relaxed) >= 2);
+        drop(call);
+        let (stream, stream_ids) = filtered_ids(
+            ElementReader::for_tests(Cursor::new(&pbf)).unwrap(),
+            Some(ways()),
+            &crate::host::Invocation::new(),
+        );
+        // The file names its path and offset, the cursor neither.
+        let (file, stream) = (file.unwrap_err(), stream.unwrap_err());
+        for err in [&file, &stream] {
+            assert!(err.to_string().contains("tag has field number 0"), "{err}");
+            assert_eq!(err.blob_index(), Some(2));
+        }
+        assert_eq!(file_ids, stream_ids);
+
+        // Skipped: read, not parsed, and the way after it is delivered.
+        let invocation = crate::host::Invocation::new();
+        let (skipped, skipped_ids) = filtered_ids(skipping(), Some(ways()), &invocation);
+        skipped.unwrap();
+        assert_eq!(skipped_ids, [(Some(1), vec![12]), (Some(3), vec![34])]);
+        let call = invocation.call().unwrap();
+        assert_eq!(
+            call.metrics().pipeline.positional_body_reads.load(Relaxed),
+            3
+        );
+        drop(call);
+
+        // Truncated: refused whether parsed or skipped.
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 12);
+        append_unknown_frame(&mut pbf, &[0x00], 1);
+        std::fs::write(&path, &pbf).unwrap();
+        for reader in [ElementReader::from_path(&path).unwrap(), skipping()] {
+            let (result, _) = filtered_ids(reader, Some(ways()), &crate::host::Invocation::new());
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("frame truncated"), "{err}");
+            assert_eq!(err.blob_index(), Some(2));
+        }
+    }
+
+    /// An `O_DIRECT` reader goes positional too, reading kept bodies through
+    /// aligned scratch, and delivers what the stream delivers, rejected and
+    /// unaligned frames included.
+    #[cfg(feature = "linux-direct-io")]
+    #[test]
+    fn a_direct_positional_read_delivers_what_the_stream_delivers() {
+        let dir = pbfhogg_test_scratch::scratch();
+        if !crate::test_support::direct_reads_supported(dir.path(), "the whole test") {
+            return;
+        }
+        let path = dir.path().join("direct.osm.pbf");
+        let mut pbf = fused_pbf(3);
+        append_way(&mut pbf, 12);
+        append_data_frame(&mut pbf, &[0x10, 1], Some(&node_index()), None, 0);
+        append_way(&mut pbf, 34);
+        std::fs::write(&path, &pbf).unwrap();
+        let ways = || BlobFilter::new(false, true, false);
+        let invocation = crate::host::Invocation::new();
+        let (direct, direct_ids) = filtered_ids(
+            ElementReader::from_path_direct(&path).unwrap(),
+            Some(ways()),
+            &invocation,
+        );
+        let stream_invocation = crate::host::Invocation::new();
+        let (stream, stream_ids) = filtered_ids(
+            ElementReader::for_tests(Cursor::new(&pbf)).unwrap(),
+            Some(ways()),
+            &stream_invocation,
+        );
+        direct.unwrap();
+        stream.unwrap();
+        assert_eq!(direct_ids, stream_ids);
+        assert!(direct_ids.iter().any(|(_, ids)| ids == &[12]));
+        let call = invocation.call().unwrap();
+        let pipeline = &call.metrics().pipeline;
+        assert_eq!(pipeline.positional_body_reads.load(Relaxed), 2);
+        let stream_call = stream_invocation.call().unwrap();
+        assert_eq!(
+            pipeline.blobs_skipped_by_filter.load(Relaxed),
+            stream_call
+                .metrics()
+                .pipeline
+                .blobs_skipped_by_filter
+                .load(Relaxed)
+        );
+        assert_eq!(
+            stream_call
+                .metrics()
+                .pipeline
+                .positional_body_reads
+                .load(Relaxed),
+            0
+        );
+    }
+
+    /// A kept frame whose declared payload runs past the input is still read
+    /// at its declared length, so a device error inside the bytes that are
+    /// there is reported before the truncation, as on the stream.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_body_read_error_precedes_the_overrun_of_a_kept_frame() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("overrun.osm.pbf");
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 12);
+        let start = u64::try_from(pbf.len()).unwrap();
+        append_data_frame(&mut pbf, &[0x10, 1], Some(&node_index()), None, 5);
+        std::fs::write(&path, &pbf).unwrap();
+        let nodes = || BlobFilter::new(true, false, false);
+
+        let (plain, _) = filtered_ids(
+            ElementReader::from_path(&path).unwrap(),
+            Some(nodes()),
+            &crate::host::Invocation::new(),
+        );
+        let plain = plain.unwrap_err();
+        assert!(plain.to_string().contains("frame truncated"), "{plain}");
+
+        let invocation = crate::host::Invocation::new();
+        invocation
+            .faults()
+            .positional_body_read_fail
+            .store(true, Relaxed);
+        let (failed, _) = filtered_ids(
+            ElementReader::from_path(&path).unwrap(),
+            Some(nodes()),
+            &invocation,
+        );
+        let failed = failed.unwrap_err();
+        assert!(!failed.to_string().contains("frame truncated"), "{failed}");
+        assert_eq!(failed.byte_offset(), Some(crate::blob::ByteOffset(start)));
     }
 
     #[test]

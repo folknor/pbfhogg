@@ -15,7 +15,7 @@ This document has two parts:
 
 | Stage | Thread | Work | Buffer |
 |-------|--------|------|--------|
-| 1. I/O | Dedicated | Read raw compressed blobs sequentially via `BlobReader` | 16-blob read-ahead channel |
+| 1. I/O | Dedicated | Read raw compressed blobs sequentially via `BlobReader`; for a filtered read of a regular file whose filter can reject a blob, the positional read instead (`read/positional.rs`: header walk, kept bodies read by position, completion in file order) | 16-blob read-ahead channel; the positional read adds up to 32 bodies or 256 MiB in flight |
 | 2. Decode | Per-read rayon pool, joined before the read returns (sized below) | Decompress (thread-local zlib and zstd contexts) + parse `PrimitiveBlock` | `DecompressPool` recycles `Vec<u8>` buffers |
 | 3. Reorder | Caller's thread | `ReorderBuffer` restores file order, delivers blocks to consumer | 32-slot decode-ahead |
 
@@ -229,9 +229,15 @@ phases (`KindSchedules::into_replicated`). `cat --clean` has no
 per-kind phases: it skips a blob whose indexdata names an unselected kind and
 keeps every decoded element of a selected kind, whatever its blob claims.
 
-Applied via `ElementReader::with_blob_filter()`. Used by `cat --type`, `tags-filter`, `extract`.
+Applied via `ElementReader::with_blob_filter()`. In the CLI, single-pass
+`tags-filter` is its one user; `cat --type`, `extract` and the schedule
+builders apply the same `BlobFilter` rules through their own walks.
 Only the pipelined iteration methods honour it; the sequential `for_each` and
-`par_map_reduce` decode every blob and ignore a configured filter.
+`par_map_reduce` decode every blob and ignore a configured filter. A reader
+opened from a regular file reads a filter that can reject a blob by
+position (`crates/lib/src/read/positional.rs`): a rejected data blob's
+payload gets no dedicated read and no envelope check. Any other reader, or a
+filter that can reject nothing, streams.
 
 ### Pipelined Write
 

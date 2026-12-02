@@ -182,6 +182,22 @@ pub(crate) trait Positional {
     /// that follows decides.
     fn read_cached(&self, buf: &mut [u8], offset: u64) -> Cached;
 
+    /// Read up to `buf.len()` bytes at `offset`, stopping short only where
+    /// the file ends, and return how many: what a probing walk asks at a
+    /// tail the captured size calls too short for a frame, so the end is
+    /// observed by reading, as a stream observes it.
+    fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        // Exact reads, longest first: a tail is at most a length prefix.
+        for len in (1..=buf.len()).rev() {
+            match self.pread_exact(&mut buf[..len], offset) {
+                Ok(()) => return Ok(len),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(0)
+    }
+
     /// Advise that `len` (nonzero) bytes at `offset` will be read soon.
     /// Optional: whatever it does, the exact reads that follow decide every
     /// byte, EOF and error. Returns the bytes advised, a prefix from
@@ -261,6 +277,20 @@ impl Positional for std::fs::File {
     #[cfg(not(target_os = "linux"))]
     fn read_cached(&self, _buf: &mut [u8], _offset: u64) -> Cached {
         Cached::Unsupported
+    }
+
+    fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt as _;
+        let mut got = 0;
+        while got < buf.len() {
+            match self.read_at(&mut buf[got..], offset + got as u64) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(got)
     }
 
     fn will_need(&self, offset: u64, len: u64, invocation: &crate::host::Invocation) -> u64 {
@@ -396,6 +426,15 @@ pub(crate) struct PreadSource<P = std::fs::File> {
     /// The invocation advice failures and wait time count into.
     invocation: crate::host::Invocation,
     stats: WindowStats,
+    /// Never read a dense window or advise `WILLNEED`: every refill is one
+    /// [`HEADER_PROBE_SIZE`] probe. For a walk whose promise is that the
+    /// payloads it passes over are not fetched (the positional pipelined
+    /// read), and whose queue depth comes from elsewhere.
+    probe_only: bool,
+    /// A probing walk's tail read returned bytes past the captured size:
+    /// the size understates the file. Observed, never erased; the walk's
+    /// owner refuses the read at its end.
+    read_past_size: bool,
 }
 
 /// What a walk's refills did, emitted as counters when the walk ends.
@@ -418,9 +457,31 @@ pub(crate) struct WindowStats {
 
 impl<P> PreadSource<P> {
     fn new(file: Arc<P>, file_size: u64, invocation: crate::host::Invocation) -> Self {
+        Self::at(file, file_size, 0, invocation, false)
+    }
+
+    /// A source positioned at `pos` that only ever probes (see
+    /// `probe_only`), for a walk moved onto it mid-file (`Frames::detach`
+    /// and `Frames::attach`).
+    pub(crate) fn probing_from(
+        file: Arc<P>,
+        file_size: u64,
+        pos: u64,
+        invocation: crate::host::Invocation,
+    ) -> Self {
+        Self::at(file, file_size, pos, invocation, true)
+    }
+
+    fn at(
+        file: Arc<P>,
+        file_size: u64,
+        pos: u64,
+        invocation: crate::host::Invocation,
+        probe_only: bool,
+    ) -> Self {
         Self {
             file,
-            pos: 0,
+            pos,
             file_size,
             window: Vec::new(),
             window_at: 0,
@@ -434,7 +495,14 @@ impl<P> PreadSource<P> {
             in_episode: false,
             invocation,
             stats: WindowStats::default(),
+            probe_only,
+            read_past_size: false,
         }
+    }
+
+    /// Whether a tail read found bytes past the captured size.
+    pub(crate) fn read_past_size(&self) -> bool {
+        self.read_past_size
     }
 
     /// Record a completed frame ending at the current position.
@@ -452,6 +520,9 @@ impl<P> PreadSource<P> {
     /// Whether recent frames are dense: false before any data frame has
     /// completed.
     fn dense(&self) -> bool {
+        if self.probe_only {
+            return false;
+        }
         let samples = self
             .frames_done
             .saturating_sub(1)
@@ -491,7 +562,9 @@ impl<P: Positional> PreadSource<P> {
     /// exact read, the [`HEADER_WINDOW_SIZE`] window once
     /// [`HEADER_WINDOW_MISS_STREAK`] dense refills in a row have missed,
     /// else the probe.
-    fn refill(&mut self) -> std::io::Result<()> {
+    /// `need` is how many bytes the caller still wants from the position (a
+    /// probing walk's retry reads exactly those).
+    fn refill(&mut self, need: usize) -> std::io::Result<()> {
         let remaining = usize::try_from(self.remaining()).unwrap_or(usize::MAX);
         let mut size = remaining.min(HEADER_PROBE_SIZE);
         if self.in_episode && self.pos >= self.advised_to {
@@ -533,7 +606,21 @@ impl<P: Positional> PreadSource<P> {
             }
         }
         self.window.resize(size, 0);
-        self.file.pread_exact(&mut self.window, self.pos)?;
+        if let Err(err) = self.file.pread_exact(&mut self.window, self.pos) {
+            // A probe is an optimisation: the bytes past the length prefix
+            // may belong to a payload this walk never needs, and a failure
+            // there must not become an error a walk reading only the prefix
+            // and header would not see. So a probing walk retries with
+            // exactly the prefix bytes still wanted; the header is then read
+            // exactly by `append`.
+            let prefix = need.min(remaining);
+            if !self.probe_only || size <= prefix {
+                return Err(err);
+            }
+            size = prefix;
+            self.window.truncate(size);
+            self.file.pread_exact(&mut self.window, self.pos)?;
+        }
         self.window_at = self.pos;
         self.window_len = size;
         Ok(())
@@ -565,6 +652,19 @@ impl<P: Positional> crate::frame::FrameSource for PreadSource<P> {
         // A frame boundary: `fill` is only asked for a length prefix.
         self.frame_start = self.pos;
         if self.remaining() < buf.len() as u64 {
+            if self.probe_only {
+                // A probing walk reads the tail, as a stream would: an error
+                // there is the walk's, and bytes past the captured size are
+                // recorded rather than taken as a frame.
+                let remaining = usize::try_from(self.remaining()).unwrap_or(usize::MAX);
+                let got = self.file.read_upto(buf, self.pos)?;
+                if got > remaining {
+                    self.read_past_size = true;
+                }
+                let tail = got.min(remaining);
+                self.pos += tail as u64;
+                return Ok(tail);
+            }
             // The clean tail (or the end): not read, as the walk always did,
             // whether or not a window holds it.
             return Ok(0);
@@ -575,7 +675,7 @@ impl<P: Positional> crate::frame::FrameSource for PreadSource<P> {
                 // The remaining extent covers the whole request, so a prefix
                 // the old window ended inside is completed here, never cut
                 // short.
-                self.refill()?;
+                self.refill(buf.len() - filled)?;
             }
             let have = self.windowed();
             let n = have.len().min(buf.len() - filled);

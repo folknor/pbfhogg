@@ -732,6 +732,24 @@
 
 ### Changed
 
+- **A filtered pipelined read of a file no longer reads the blobs its
+  filter rejects.** An `ElementReader` opened from a regular file
+  (`from_path`, `open`, `open_with` and their kin) with `with_blob_filter`
+  now walks the blob headers and reads only the bodies the filter keeps,
+  by position, instead of streaming the whole file. On bygg, a
+  relation-only `tags-filter -R` over planet reads 1.7 GB instead of
+  37.8 GB and takes 1.7 s instead of 25.6 s; over a planet with locations
+  on ways, 2.6 GB instead of 80.5 GB, 3.3 s instead of 44.8 s;
+  `-R w/highway=primary` takes 12.5 s instead of 27.1 s. Behavior change:
+  the payload of a rejected blob is no longer fetched, so a malformed or
+  unreadable Blob envelope inside it is no longer reported; its framing and
+  declared extent still are, so a truncated file still fails. The file must
+  not change during the read; one found shorter, or longer than its size at
+  the start, is refused at the end of the walk. Readers built with
+  `ElementReader::new` over any other `Read`, and filters that cannot reject
+  any blob, keep streaming and keep validating rejected envelopes. A
+  filtered read now needs two more threads than the stream did.
+
 - **`extract` on input not sorted by type runs about 9x faster.** Every
   strategy used to read the whole file three times on one thread to
   classify an unsorted input; it now takes the route sorted input takes,

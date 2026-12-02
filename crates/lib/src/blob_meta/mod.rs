@@ -725,6 +725,23 @@ impl BlobFilter {
         self
     }
 
+    /// Whether this filter can reject a blob from its header at all: a kind
+    /// is unwanted, a node bbox is set, or a tag clause is configured with no
+    /// empty key, prefix or substring (an empty one passes every blob under
+    /// the union rule of [`Self::wants_tag_index`]). A filter that cannot
+    /// reject keeps every frame, and the pipelined reader streams it.
+    pub(crate) fn can_reject(&self) -> bool {
+        let empty = |list: &Option<Box<[Box<[u8]>]>>| {
+            list.as_ref()
+                .is_some_and(|list| list.iter().any(|entry| entry.is_empty()))
+        };
+        let tags_can_reject = self.has_tag_filter()
+            && !empty(&self.required_tag_keys)
+            && !empty(&self.required_tag_prefixes)
+            && !empty(&self.required_tag_substrings);
+        self.uses_index() || tags_can_reject
+    }
+
     /// Returns true if a tag-based blob filter is configured.
     pub(crate) fn has_tag_filter(&self) -> bool {
         self.required_tag_keys.is_some()

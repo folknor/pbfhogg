@@ -92,9 +92,23 @@ crate::counters::counter_set! {
         /// Number of decode tasks dispatched. A transform may decline to
         /// decode a dispatched blob. Reader-filtered blobs are counted below.
         pub decode_tasks => "pipeline_decode_tasks",
-        /// Number of blobs skipped by the reader's index/tag filter after
-        /// validating their envelopes.
+        /// Number of blobs skipped by the reader's index/tag filter: on the
+        /// stream after validating their envelopes, on the positional read
+        /// (`read::positional`) from their header alone.
         pub blobs_skipped_by_filter => "pipeline_blobs_skipped_by_filter",
+        /// Completed logical body reads of the positional filtered read
+        /// (`read::positional`), one per kept frame, and their bytes. Not
+        /// every byte it read: header probes, `O_DIRECT` alignment and the
+        /// warmers' searches are outside these.
+        pub positional_body_reads => "pipeline_positional_body_reads",
+        pub positional_body_bytes => "pipeline_positional_body_bytes",
+        /// Header steps the positional read's cache warmers attempted ahead
+        /// of its header walk (one per frame they walk, however many reads
+        /// that took).
+        pub positional_speculative_steps => "pipeline_positional_speculative_steps",
+        /// Bytes the warmers' frame-start searches returned, each read
+        /// counted, partial ones and overlapping re-reads included.
+        pub positional_seed_search_bytes => "pipeline_positional_seed_search_bytes",
     }
 }
 

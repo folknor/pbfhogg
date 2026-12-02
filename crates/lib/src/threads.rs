@@ -81,6 +81,24 @@ impl<'w, 'scope, 'env> Scope<'w, 'scope, 'env> {
         self.spawn_with(std::thread::Builder::new().name(name), f)
     }
 
+    /// Spawn a thread the caller can do without: its refusal is ignored by
+    /// the caller, so the required-spawn refusal sweep
+    /// (`FaultPlan::scoped_spawn_refuse_at`) does not count it; its own
+    /// refusal is `FaultPlan::optional_spawn_refuse_at`. Registered and
+    /// joined like any other.
+    pub(crate) fn spawn_optional<T, F>(
+        &'w self,
+        f: F,
+    ) -> std::io::Result<Handle<'w, 'scope, 'env, T>>
+    where
+        F: FnOnce() -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
+        #[cfg(pbfhogg_test_hooks)]
+        self.invocation.faults().on_optional_spawn()?;
+        self.spawn_registered(std::thread::Builder::new(), f)
+    }
+
     fn spawn_with<T, F>(
         &'w self,
         builder: std::thread::Builder,
@@ -92,6 +110,18 @@ impl<'w, 'scope, 'env> Scope<'w, 'scope, 'env> {
     {
         #[cfg(pbfhogg_test_hooks)]
         self.invocation.faults().on_scoped_spawn()?;
+        self.spawn_registered(builder, f)
+    }
+
+    fn spawn_registered<T, F>(
+        &'w self,
+        builder: std::thread::Builder,
+        f: F,
+    ) -> std::io::Result<Handle<'w, 'scope, 'env, T>>
+    where
+        F: FnOnce() -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
         let slot = Arc::new(Mutex::new(None));
         let theirs = Arc::clone(&slot);
         #[allow(

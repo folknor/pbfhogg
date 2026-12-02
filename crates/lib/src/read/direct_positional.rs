@@ -221,7 +221,7 @@ pub(crate) fn read_aligned_in(
 /// a buffered `pread` does; the price is that this type, and anything sharing
 /// it through an `Arc`, stays on the thread that made it.
 pub(crate) struct DirectPositional {
-    file: File,
+    file: std::sync::Arc<File>,
     /// The file's direct I/O alignment, for reads through another scratch.
     align: usize,
     /// Owns the file's direct I/O alignment too.
@@ -234,6 +234,16 @@ impl DirectPositional {
     /// `file`, opened `O_DIRECT` by `crate::direct_io` with the alignment
     /// `align` it reported, read for `invocation`.
     pub(crate) fn new(file: File, align: usize, invocation: &crate::host::Recorder) -> Self {
+        Self::shared(std::sync::Arc::new(file), align, invocation)
+    }
+
+    /// [`Self::new`] over a file other readers share, each with its own
+    /// scratch (the positional pipelined read's walk and body readers).
+    pub(crate) fn shared(
+        file: std::sync::Arc<File>,
+        align: usize,
+        invocation: &crate::host::Recorder,
+    ) -> Self {
         Self {
             file,
             align,

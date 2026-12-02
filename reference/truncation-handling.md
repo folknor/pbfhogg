@@ -186,7 +186,18 @@ layer and so differ by reader:
   payload that is not a Blob message is therefore refused by the
   iterator (located at its frame) and passed by the other readers;
   it surfaces at decode, or not at all on a passthrough that copies
-  it verbatim.
+  it verbatim. The positional filtered read
+  (`crates/lib/src/read/positional.rs`) parses the envelope of every
+  frame it keeps and fetches no payload of a data frame its filter
+  rejects, so such a payload's envelope is never checked; that frame's
+  framing and declared extent are, as on every source.
+- The positional filtered read's end of walk. It captures the input's
+  size when the read starts and checks every extent against it; at the
+  end of the walk it refuses an input that is now shorter, or whose
+  reads returned bytes past the captured size (a kept body whose
+  declared extent overran that size but read whole is the same
+  refusal, not a truncation). A rewrite in place is outside the
+  contract, as everywhere (the Stance).
 - Shape 5 is invisible to every frame reader; it surfaces when the
   payload is decompressed.
 

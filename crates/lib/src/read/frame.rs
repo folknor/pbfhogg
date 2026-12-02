@@ -248,6 +248,28 @@ impl<L> Default for PartialIndexGuard<L> {
     }
 }
 
+impl PartialIndexGuard<FrameId> {
+    /// Commit one completed frame's observation (`completion`), the step
+    /// every frame walk takes once the frame's payload is accounted for: a
+    /// frame whose payload read failed or was truncated never reaches it,
+    /// and an envelope error is judged after it. The refusal is located by
+    /// `locate` at the first unindexed data blob, which may be an earlier
+    /// frame. A frame that is not a data blob observes nothing.
+    pub(crate) fn commit(
+        &mut self,
+        completion: FrameCompletion,
+        locate: impl FnOnce(FrameId) -> Location,
+    ) -> Result<()> {
+        match completion.readable_index {
+            Some(readable) => match self.observe(readable, completion.id) {
+                Some(first_unindexed) => Err(partial_index_error().locate(locate(first_unindexed))),
+                None => Ok(()),
+            },
+            None => Ok(()),
+        }
+    }
+}
+
 impl<L: Copy> PartialIndexGuard<L> {
     /// Record one data blob, `indexed` when it carries readable indexdata.
     /// Returns the location of the first unindexed data blob once the file
@@ -265,6 +287,16 @@ impl<L: Copy> PartialIndexGuard<L> {
             Some(_) => None,
         }
     }
+}
+
+/// A frame whose payload has been accounted for (read, skipped, or for a
+/// positional walk extent-checked with its read still to come), as the
+/// partial-index guard needs it: the frame and, for a data frame on a walk
+/// that judges the mixture, whether its header carried readable indexdata.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameCompletion {
+    pub(crate) id: FrameId,
+    pub(crate) readable_index: Option<bool>,
 }
 
 /// The refusal [`PartialIndexGuard`] raises, unlocated: the caller locates
@@ -319,6 +351,11 @@ pub(crate) struct Frames<S> {
     /// default on a command input ([`Self::of_input`], and
     /// `BlobReader::open_in`); see [`Self::accept_partial_index`].
     partial_index: Option<PartialIndexGuard<FrameId>>,
+    /// The guard was detached ([`Self::detach_partial_index`]): the walk
+    /// still parses each data frame's indexdata for the observation and
+    /// hands it out in its [`FrameCompletion`], and whoever holds the guard
+    /// commits it in frame order.
+    guard_detached: bool,
 }
 
 /// The append a [`Frames`] reads header and payload bytes with.
@@ -350,6 +387,7 @@ impl<S: FrameSource> Frames<S> {
             pending: None,
             failed: false,
             partial_index: None,
+            guard_detached: false,
         }
     }
 
@@ -377,6 +415,122 @@ impl Frames<FileReader> {
         host: &crate::host::Entered<'_>,
     ) -> Self {
         Self::over_file(src, Some(0), HeaderFields::INDEXES).command_input(path, host)
+    }
+}
+
+/// The source of a walk taken off its own ([`Frames::detach`]) and not yet
+/// given a new one ([`Frames::attach`]). It is not a [`FrameSource`], so a
+/// detached walk cannot be read at all.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Detached;
+
+/// The append a detached walk carries; unreachable, since no read method
+/// exists on a walk whose source is not a [`FrameSource`].
+fn detached_append(_: &mut Detached, _: usize, _: &mut Vec<u8>) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+impl<S> Frames<S> {
+    /// Whether this walk stands between frames, unfailed, at a known
+    /// position: the state [`Self::detach`] moves.
+    pub(crate) fn detachable(&self) -> bool {
+        !self.failed && self.pending.is_none() && self.pos.is_some()
+    }
+
+    /// Take this walk off its source, between frames: the source, and the
+    /// walk's state (position, stream start, ordinal, path, diagnostics,
+    /// cancellation, field retention, warning deferral and the partial-index
+    /// guard with what it has seen) parked on [`Detached`] until
+    /// [`Frames::attach`] gives it a new source. The walk back, unchanged,
+    /// when it is not [`Self::detachable`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "the refusal hands the walk back whole; taken once per read"
+    )]
+    pub(crate) fn detach(self) -> std::result::Result<(S, Frames<Detached>), Self> {
+        if !self.detachable() {
+            return Err(self);
+        }
+        let Frames {
+            src,
+            append: _,
+            pos,
+            stream_start,
+            next_ordinal,
+            path,
+            diagnostics,
+            defer_index_warnings,
+            index_warning,
+            cancel,
+            header_buf: _,
+            fields,
+            pending: _,
+            failed: _,
+            partial_index,
+            guard_detached,
+        } = self;
+        let state = Frames {
+            src: Detached,
+            append: detached_append,
+            pos,
+            stream_start,
+            next_ordinal,
+            path,
+            diagnostics,
+            defer_index_warnings,
+            index_warning,
+            cancel,
+            header_buf: Vec::new(),
+            fields,
+            pending: None,
+            failed: false,
+            partial_index,
+            guard_detached,
+        };
+        Ok((src, state))
+    }
+}
+
+impl Frames<Detached> {
+    /// Give a detached walk its new source `src`, which must stand at the
+    /// walk's position: the walk goes on exactly where it stood.
+    pub(crate) fn attach<T: FrameSource>(self, src: T) -> Frames<T> {
+        let Frames {
+            src: Detached,
+            append: _,
+            pos,
+            stream_start,
+            next_ordinal,
+            path,
+            diagnostics,
+            defer_index_warnings,
+            index_warning,
+            cancel,
+            header_buf,
+            fields,
+            pending,
+            failed,
+            partial_index,
+            guard_detached,
+        } = self;
+        Frames {
+            src,
+            append: <T as FrameSource>::append,
+            pos,
+            stream_start,
+            next_ordinal,
+            path,
+            diagnostics,
+            defer_index_warnings,
+            index_warning,
+            cancel,
+            header_buf,
+            fields,
+            pending,
+            failed,
+            partial_index,
+            guard_detached,
+        }
     }
 }
 
@@ -421,6 +575,20 @@ impl<S> Frames<S> {
     /// descriptions. The call site says which.
     pub(crate) fn accept_partial_index(&mut self) {
         self.partial_index = None;
+        self.guard_detached = false;
+    }
+
+    /// Take the partial-index guard out of this walk, with what it has seen,
+    /// for a reader that completes frames in order on another thread than
+    /// the one walking headers. The walk keeps parsing each data frame's
+    /// indexdata for the observation and returns it in each
+    /// [`FrameCompletion`] instead of judging it; the holder commits each
+    /// completion with [`PartialIndexGuard::commit`] once that frame's
+    /// payload is accounted for. `None` when the walk was not refusing.
+    pub(crate) fn detach_partial_index(&mut self) -> Option<PartialIndexGuard<FrameId>> {
+        let guard = self.partial_index.take();
+        self.guard_detached = guard.is_some();
+        guard
     }
 
     pub(crate) fn set_path(&mut self, path: Option<Arc<Path>>) {
@@ -562,22 +730,26 @@ impl<S> Frames<S> {
     /// A refusing walk then judges the completed frame: it is observed only
     /// once whole, so a frame whose payload is truncated is the truncation
     /// error, and a probe that drops the walk at a header observes nothing.
-    fn finish(&mut self, pending: Pending) -> Result<()> {
+    fn finish(&mut self, pending: Pending) -> Result<FrameCompletion> {
         self.pos = self
             .pos
             .map(|payload_start| payload_start + pending.data_size as u64);
         self.next_ordinal = self.next_ordinal.map(|n| n + 1);
-        if let Some(readable) = pending.readable_index
-            && let Some(guard) = self.partial_index.as_mut()
-            && let Some(first_unindexed) = guard.observe(readable, pending.id)
-        {
+        let completion = FrameCompletion {
+            id: pending.id,
+            readable_index: pending.readable_index,
+        };
+        if let Some(mut guard) = self.partial_index.take() {
             // Located at the first unindexed data blob, which may be an
             // earlier frame than this one, and then the walk ends.
-            let err = partial_index_error().locate(self.location(first_unindexed));
-            self.poison();
-            return Err(err);
+            let judged = guard.commit(completion, |id| self.location(id));
+            self.partial_index = Some(guard);
+            if let Err(err) = judged {
+                self.poison();
+                return Err(err);
+            }
         }
-        Ok(())
+        Ok(completion)
     }
 }
 
@@ -636,7 +808,7 @@ impl<S: FrameSource> Frames<S> {
             return Err(truncated(TruncatedPart::Header, header_len, header_start));
         }
 
-        let refusing = self.partial_index.is_some();
+        let refusing = self.partial_index.is_some() || self.guard_detached;
         let mut header = WireBlobHeader::parse(
             &self.header_buf,
             self.fields.tagdata,
@@ -709,7 +881,7 @@ impl<S: FrameSource> Frames<S> {
             let err = truncated(TruncatedPart::Payload, pending.data_size, self.pos);
             return Err(self.fail(pending.id, err));
         }
-        self.finish(pending)
+        self.finish(pending).map(|_| ())
     }
 
     fn append_envelope(&self, header: &FrameHeader, bytes: &mut Vec<u8>) {
@@ -835,6 +1007,16 @@ impl<S: Read> Frames<S> {
 impl<S: FrameSkip> Frames<S> {
     /// Pass over the pending payload without reading it.
     pub(crate) fn skip_payload(&mut self) -> Result<()> {
+        self.skip_payload_completed().map(|_| ())
+    }
+
+    /// [`Self::skip_payload`], returning the frame's completion: what a walk
+    /// whose guard is detached ([`Self::detach_partial_index`]) hands to the
+    /// guard's holder. On a positional source the skip is the check of the
+    /// payload's declared extent against the input's size, so a frame whose
+    /// body is read later on another thread passes through here too: the
+    /// extent check and the truncation it raises are the skip's.
+    pub(crate) fn skip_payload_completed(&mut self) -> Result<FrameCompletion> {
         let pending = self.take_pending()?;
         match self.src.skip_bytes(pending.data_size as u64) {
             Ok(true) => self.finish(pending),
@@ -891,6 +1073,13 @@ fn used_after_failure() -> Error {
 enum TruncatedPart {
     Header,
     Payload,
+}
+
+/// The payload truncation, for a reader that reads a payload outside the
+/// walk (the positional pipelined read): the same error the walk raises.
+#[cold]
+pub(crate) fn payload_truncated(len: usize, payload_start: Option<u64>) -> Error {
+    truncated(TruncatedPart::Payload, len, payload_start)
 }
 
 /// The one truncation error: the frame's declared part of `len` bytes from

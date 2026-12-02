@@ -247,6 +247,42 @@ pub(crate) const REPACK_RETAINED_SOURCE_BYTES: usize = 128 * 1024 * 1024;
 /// in chunks of this size through one reused buffer per pipeline.
 pub(crate) const FILTER_DRAIN_BUF_BYTES: usize = 8 * 1024;
 
+/// Positional filtered read (`read::positional`): threads reading the
+/// bodies of kept frames by position, each one exact read per frame. The
+/// header walk decides frames far faster than one device latency per body,
+/// so these supply the read queue depth for kept bodies.
+pub(crate) const POSITIONAL_BODY_READERS: usize = 4;
+
+/// Positional filtered read: kept frames whose body read has been issued
+/// but whose blob the ordered release has not yet passed on, and the body
+/// bytes they may hold. Bounds the memory the header walk can run ahead
+/// with; one frame is always admitted whatever its size.
+pub(crate) const POSITIONAL_BODY_FRAMES: usize = 32;
+pub(crate) const POSITIONAL_BODY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Positional filtered read: frames the header walk may have decided ahead
+/// of the ordered release (skipped and kept alike).
+pub(crate) const POSITIONAL_RELEASE_DEPTH: usize = 1024;
+
+/// Positional filtered read, speculative header warming: walker threads,
+/// each claiming the next window of this many bytes ahead of the header
+/// walk, at most `POSITIONAL_SPECULATORS` windows past it. The header walk
+/// is a dependency chain at queue depth one; the speculators walk later
+/// windows from a resynchronised frame start so that the walk's probes
+/// find their pages cached. A window holds about 140 official-planet
+/// frames, or about four thousand 66 KB ones: long enough that the seed
+/// search is a small part of it, short enough that a seedless window costs
+/// the walk little.
+pub(crate) const POSITIONAL_SPECULATORS: usize = 8;
+pub(crate) const POSITIONAL_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Positional filtered read: how far into its window a speculative walker
+/// searches for a frame start, in reads of `POSITIONAL_SEED_CHUNK_BYTES`.
+/// Above the largest frame a writer produces in practice (the official
+/// planet's are about 1.8 MB), so a window holds a frame start within it.
+pub(crate) const POSITIONAL_SEED_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const POSITIONAL_SEED_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Number of raw blobs the I/O thread can read ahead.
 pub(crate) const DEFAULT_READ_AHEAD: usize = 16;
 

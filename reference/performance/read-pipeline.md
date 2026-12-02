@@ -1,5 +1,50 @@
 # Read Pipeline
 
+## Positional filtered read (bygg, 2026-12-02, uncommitted against `2a7bf0f3`)
+
+Question: does a filtered pipelined read of a file still read the bodies
+its filter rejects? It did. Since `c0ec89ca` the reader thread decides a
+frame from its header and seeks over a rejected body, but the buffered
+stream's one-byte sentinel read after each seek refills the 256 KiB buffer
+at the far side, the rejected envelope's leading bytes are read, and
+`POSIX_FADV_SEQUENTIAL` readahead follows. Single-pass
+`tag-select --filter r/type=multipolygon --omit-referenced yes`,
+`--iterations 1`, at `2a7bf0f3`:
+
+| Input | Size | Frames skipped | Disk read | Wall | Cores | Run |
+|---|---:|---:|---:|---:|---:|---|
+| official planet (`indexed`), about 1.8 MB frames | 92.0 GB | 50,364 | 37.8 GB | 25.6 s | 0.8 | `44f7811d` |
+| planet with locations on ways (`altw`), about 470 KB frames | 92.6 GB | 197,133 | 80.5 GB | 44.8 s | 0.5 | `017081ad` |
+
+On `altw` that is 87 % of the file at 1.8 GB/s, below a plain sequential
+read of the whole file: the synchronous refills defeat the read-ahead.
+
+The change (`read::positional`): for a filtered read of a regular file the
+reader's frame walk is detached from its stream and attached to a
+probe-only positional source on the same open file; rejected data frames
+are passed over by their declared extent, kept bodies are read by position
+on four threads, an ordered release completes each frame as the stream
+would, and up to eight warmers walk windows ahead of the header walk to
+warm its probes' pages. Same cells on the uncommitted tree at `2a7bf0f3`:
+
+| Input | Disk read | Wall | Cores | Body reads | Run |
+|---|---:|---:|---:|---:|---|
+| official planet | 1.7 GB | 1.7 s | 11.7 | - | `ec864bf8` |
+| `altw` planet | 2.6 GB | 3.3 s | 6.2 | 452, 848 MB | `96e98cd4`, repeated after the review fixes as `7fa04019` (3.3 s) |
+
+The relation bodies are 848 MB of the 2.6 GB; the rest is the 4 KiB header
+probes of about 197,000 frames and the warmers' probes and searches. The
+official-planet cell is now decode-bound. The case a positional read could
+regress, a filter keeping a whole section,
+`tag-select --omit-referenced yes` (`w/highway=primary`, official planet):
+27.1 s at `d64b3548` (`4651a102`) against 12.5 s (`2c870196`), the same
+3,983,027 ways written; the relation cells wrote the same 7,795,333
+relations as their baselines.
+
+These are single dirty-tree cells against baselines from other days; the
+committed `--rounds` A/B replaces them. Not measured: `--direct-io` input,
+and a filter keeping scattered frames.
+
 ## Way hook carries the validator's ref count (bygg, 2026-12-01, `24a1b3c6` against `87606898`)
 
 `24a1b3c6` makes `validate_way_geometry_arrays` return the `refs` count it

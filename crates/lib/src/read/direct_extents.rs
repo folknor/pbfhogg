@@ -1185,6 +1185,17 @@ impl DirectExtents {
         &self.file
     }
 
+    /// The file's direct I/O alignment (a power of two).
+    pub(crate) fn align(&self) -> usize {
+        self.align
+    }
+
+    /// The opened file, shared, for a reader that goes on by position after
+    /// this source is dropped (the positional pipelined read).
+    pub(crate) fn shared_file(&self) -> Arc<File> {
+        Arc::clone(&self.file)
+    }
+
     /// Start read-ahead on a lazy source at its position, once: when the
     /// demand reader is drained (so no read byte is left behind it), before
     /// its end, past `DIRECT_STREAM_READ_AHEAD_AFTER`, and at an aligned

@@ -233,6 +233,20 @@ pub struct FaultPlan {
     pub scoped_spawns: AtomicUsize,
     /// Set when the armed scoped spawn refusal was delivered.
     pub scoped_spawn_refused: AtomicBool,
+    /// Ordinal, counted from 0 across the invocation's optional spawns
+    /// (`threads::Scope::spawn_optional`), of the one refused as the OS
+    /// refusing the thread would. Separate from the required count above.
+    pub optional_spawn_refuse_at: AtomicUsize,
+    /// Optional spawns attempted so far, the refused one included.
+    pub optional_spawns: AtomicUsize,
+
+    // --- positional filtered read (`read::positional`) ---
+    /// Ordinal, counted from 0, of the frame at which the positional read's
+    /// ordered release panics (message [`INJECTED_POSITIONAL_RELEASE_PANIC`]).
+    pub positional_release_panic_at: AtomicUsize,
+    /// When set, every body read of the positional read fails with `EIO`,
+    /// as a device error inside the body would.
+    pub positional_body_read_fail: AtomicBool,
 
     // --- library-built rayon pools (`joined_pool::JoinedPool`) ---
     /// Index of the pool thread whose spawn fails with an injected I/O error
@@ -741,6 +755,10 @@ pub const INJECTED_BACKEND_REFUSAL: &str = "test-hooks: injected output backend 
 /// ([`FaultPlan::scoped_spawn_refuse_at`]).
 pub const INJECTED_SCOPED_SPAWN_REFUSAL: &str = "test-hooks: injected scoped thread spawn refusal";
 
+/// The panic message of the positional read's injected release panic
+/// ([`FaultPlan::positional_release_panic_at`]).
+pub const INJECTED_POSITIONAL_RELEASE_PANIC: &str = "test-hooks: injected positional release panic";
+
 /// The message of the injected I/O error behind a failed pool-thread spawn
 /// ([`FaultPlan::built_pool_spawn_fail_at`]).
 pub const INJECTED_POOL_SPAWN_FAILURE: &str = "test-hooks: injected pool thread spawn failure";
@@ -823,6 +841,10 @@ impl FaultPlan {
             scoped_spawn_refuse_at: AtomicUsize::new(usize::MAX),
             scoped_spawns: AtomicUsize::new(0),
             scoped_spawn_refused: AtomicBool::new(false),
+            optional_spawn_refuse_at: AtomicUsize::new(usize::MAX),
+            optional_spawns: AtomicUsize::new(0),
+            positional_release_panic_at: AtomicUsize::new(usize::MAX),
+            positional_body_read_fail: AtomicBool::new(false),
             built_pool_spawn_fail_at: AtomicUsize::new(usize::MAX),
             hold_built_pool_threads: AtomicBool::new(false),
             built_pool_threads_held: Watched::<AtomicU64>::new(0),
@@ -1269,6 +1291,39 @@ impl FaultPlan {
             ));
         }
         Ok(())
+    }
+
+    /// Called by `threads::Scope::spawn_optional` before every optional
+    /// spawn; the armed ordinal is refused as the OS refusing the thread
+    /// would.
+    pub(crate) fn on_optional_spawn(&self) -> std::io::Result<()> {
+        let ordinal = self.optional_spawns.fetch_add(1, Ordering::SeqCst);
+        if ordinal == self.optional_spawn_refuse_at.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                INJECTED_SCOPED_SPAWN_REFUSAL,
+            ));
+        }
+        Ok(())
+    }
+
+    // ---- positional filtered read ------------------------------------------
+
+    /// Called by the positional read's ordered release before completing
+    /// frame `ordinal` (counted from 0 in release order); panics at the
+    /// armed one.
+    pub(crate) fn on_positional_release(&self, ordinal: usize) {
+        if ordinal == self.positional_release_panic_at.load(Ordering::SeqCst) {
+            panic!("{INJECTED_POSITIONAL_RELEASE_PANIC}");
+        }
+    }
+
+    /// Called by the positional read's body readers before each read: the
+    /// device error to report instead, when armed.
+    pub(crate) fn on_positional_body_read(&self) -> Option<std::io::Error> {
+        self.positional_body_read_fail
+            .load(Ordering::SeqCst)
+            .then(|| std::io::Error::from_raw_os_error(libc::EIO))
     }
 
     // ---- library-built rayon pools ---------------------------------------

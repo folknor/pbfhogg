@@ -85,17 +85,74 @@ impl FileReader {
         match &self.0 {
             // An empty prefix is not advised: length zero would mean the
             // whole file.
-            Inner::Buffered(reader) => {
-                offset != 0 && crate::fadvise::evict_input(reader.get_ref(), 0, offset, invocation)
-            }
+            Inner::Buffered(reader) => Self::evict_prefix_of(reader.get_ref(), offset, invocation),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(_) => false,
         }
     }
 
+    /// [`Self::evict_consumed_prefix`] for a buffered reader's file read by
+    /// position elsewhere (the positional pipelined read, which reads a
+    /// descriptor of this reader's file), under the same caller policy.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn evict_prefix_of(
+        file: &File,
+        offset: u64,
+        invocation: &crate::host::Invocation,
+    ) -> bool {
+        offset != 0 && crate::fadvise::evict_input(file, 0, offset, invocation)
+    }
+
     /// Whether this reads through the page cache (not `O_DIRECT`).
     pub(crate) fn is_buffered(&self) -> bool {
         matches!(self.0, Inner::Buffered(_))
+    }
+
+    /// Whether the file holds bytes at offset `size`: one logical byte read
+    /// by position (aligned under `O_DIRECT`), which leaves the stream where
+    /// it is. `Some(false)` at the end of the file, `None` when the read
+    /// fails, which says nothing either way.
+    pub(crate) fn holds_bytes_at(&self, size: u64) -> Option<bool> {
+        use std::os::unix::fs::FileExt as _;
+        let mut byte = [0_u8; 1];
+        let read = match &self.0 {
+            Inner::Buffered(r) => loop {
+                match r.get_ref().read_at(&mut byte, size) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    other => break other,
+                }
+            },
+            #[cfg(feature = "linux-direct-io")]
+            Inner::Direct(r) => {
+                let file = r.extents.file();
+                let mut scratch = super::direct_positional::AlignedScratch::new(r.extents.align());
+                match super::direct_positional::read_aligned(
+                    &mut byte,
+                    size,
+                    &mut scratch,
+                    |dst, at| file.read_at(dst, at),
+                ) {
+                    Ok(()) => Ok(1),
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        read.ok().map(|n| n > 0) // ok-deliberate: no evidence either way
+    }
+
+    /// This reader's open file, shared, for a reader that goes on by
+    /// position from where this stream's walk stands (the positional
+    /// pipelined read): no new descriptor, so the same file whatever the
+    /// path names by now. With the `O_DIRECT` alignment its reads must keep,
+    /// `None` for a buffered reader. What the stream buffered is dropped,
+    /// and a direct stream's read-ahead is joined as it drops.
+    pub(crate) fn into_shared(self) -> (std::sync::Arc<File>, Option<usize>) {
+        match self.0 {
+            Inner::Buffered(r) => (std::sync::Arc::new(r.into_inner()), None),
+            #[cfg(feature = "linux-direct-io")]
+            Inner::Direct(r) => (r.extents.shared_file(), Some(r.extents.align())),
+        }
     }
 
     /// A buffered reader over an already opened file, with no advice.

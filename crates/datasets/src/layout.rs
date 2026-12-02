@@ -32,33 +32,14 @@ pub(crate) fn partial(key: &str, dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
-/// Every file registered on the host: (dataset key, path joined to `dir`).
-pub(crate) fn registered_paths(
-    config: &Registry,
-    host: &str,
-    dir: &Path,
-) -> Result<Vec<(String, PathBuf)>, String> {
-    Ok(config
-        .registered_files(host)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|(key, file)| (key, dir.join(file)))
-        .collect())
-}
-
-/// Refuse when replacing, filling or unlinking the directory entry `target`
-/// would break a registered file anywhere on the host, a name the locked
-/// dataset registry reserves (its config files, their locks and staging
-/// names), or any path in `protect`; `role` names the entry in the refusal.
-/// The resolution test is devkit's `resolves_through`.
-fn veto(
-    config: &Registry,
-    host: &str,
-    dir: &Path,
-    target: &Path,
-    role: &str,
-    protect: &[&Path],
-) -> Result<(), String> {
+/// Refuse when creating, replacing, filling or unlinking the directory entry
+/// `target` would break a name the locked dataset registry reserves (its
+/// config files, their locks and staging names), any path in `protect`, or
+/// a registration of any host of the config (devkit's
+/// `Registry::refuse_registered`, which also sees a dataset-level input tree
+/// containing the entry); `role` names the entry in the refusal. The
+/// resolution test is devkit's `resolves_through`.
+fn veto(config: &Registry, target: &Path, role: &str, protect: &[&Path]) -> Result<(), String> {
     let entry = DirEntry::of(target).map_err(|e| e.to_string())?;
     let resolution_uses =
         |path: &Path, entry: &DirEntry| resolves_through(path, entry).map_err(|e| e.to_string());
@@ -81,51 +62,41 @@ fn veto(
             ));
         }
     }
-    for (owner, path) in registered_paths(config, host, dir)? {
-        if resolution_uses(&path, &entry)? {
-            return Err(format!(
-                "{} is the {role}, but resolving {} registered by '{owner}' passes \
-                 through it; it is already registered",
-                target.display(),
-                path.display()
-            ));
-        }
-    }
-    Ok(())
+    config
+        .refuse_registered(target, role)
+        .map_err(|e| e.to_string())
 }
 
 /// Refuse to write, replace or adopt the final name `dest` when any
-/// registration on the host resolves through that directory entry (see
+/// registration resolves through or contains that directory entry (see
 /// `veto`). Every producer asks this before touching a final name.
-pub(crate) fn claim(config: &Registry, host: &str, dir: &Path, dest: &Path) -> Result<(), String> {
-    veto(config, host, dir, dest, "publication name", &[])
+pub(crate) fn claim(config: &Registry, dest: &Path) -> Result<(), String> {
+    veto(config, dest, "publication name", &[])
 }
 
-/// Refuse to create or open the dataset lock at `lock` when any registration
-/// on the host, or any path in `protect`, resolves through that directory
-/// entry (see `veto`): its creation would fill an absent registered name.
+/// Refuse to create or open the dataset lock at `lock` when any
+/// registration, or any path in `protect`, resolves through or contains that
+/// directory entry (see `veto`): its creation would fill an absent
+/// registered name or change a registered tree.
 pub(crate) fn reserve_lock(
     config: &Registry,
-    host: &str,
-    dir: &Path,
     lock: &Path,
     protect: &[&Path],
 ) -> Result<(), String> {
-    veto(config, host, dir, lock, "dataset lock name", protect)
+    veto(config, lock, "dataset lock name", protect)
 }
 
-/// Prepare the staged sibling of `dest` for a writer of dataset `key`:
-/// refuse when the registry edit that will record it would refuse whatever
-/// its entries (devkit's `Registry::preflight_edit`), or when unlinking it
-/// would break a registered file anywhere on the host, or any path in
-/// `protect` (see `veto`), else remove whatever stale file is there. Every
-/// new file the tool publishes is staged here first, so a refusal the
-/// registry would make comes before anything is transferred or published,
-/// and a run that publishes nothing new never asks.
+/// Prepare the staged sibling of `dest` for a writer of dataset `key` of
+/// `host`: refuse when the registry edit that will record it would refuse
+/// whatever its entries (devkit's `Registry::preflight_edit`), or when
+/// unlinking it would break a registration or any path in `protect` (see
+/// `veto`), else remove whatever stale file is there. Every new file the
+/// tool publishes is staged here first, so a refusal the registry would
+/// make comes before anything is transferred or published, and a run that
+/// publishes nothing new never asks.
 pub(crate) fn stage(
     config: &Registry,
     host: &str,
-    dir: &Path,
     key: &str,
     dest: &Path,
     protect: &[&Path],
@@ -134,7 +105,7 @@ pub(crate) fn stage(
         .preflight_edit(host, key)
         .map_err(|e| e.to_string())?;
     let staged = partial(key, dest);
-    veto(config, host, dir, &staged, "staging name", protect)?;
+    veto(config, &staged, "staging name", protect)?;
     clear(&staged)?;
     Ok(staged)
 }

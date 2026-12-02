@@ -86,11 +86,11 @@ fn indexed_name_for(raw: &str, key: &str, today: CivilDate) -> String {
 type Produced = (String, PathBuf, String);
 type New = Option<Produced>;
 
-/// Refuse before any transfer when a registration on the host resolves
-/// through one of a run's known final names.
+/// Refuse before any transfer when a registration resolves through or
+/// contains one of a run's known final names.
 fn preflight_names(req: &Request<'_>, dir: &Path, names: &[String]) -> Result<(), String> {
     for name in names {
-        claim(req.config, req.host, dir, &dir.join(name))?;
+        claim(req.config, &dir.join(name))?;
     }
     Ok(())
 }
@@ -116,7 +116,7 @@ fn obtain(
     let key = resolved.key.as_str();
     let origin = resolved.source.origin();
     let dest = dir.join(name);
-    claim(req.config, req.host, dir, &dest)?;
+    claim(req.config, &dest)?;
     match std::fs::symlink_metadata(&dest) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", dest.display())),
@@ -149,7 +149,7 @@ fn obtain(
             }
         }
     }
-    let staged = stage(req.config, req.host, dir, key, &dest, protect)?;
+    let staged = stage(req.config, req.host, key, &dest, protect)?;
     produce(&staged)?;
     let digest = file_digest(&staged).map_err(|e| e.to_string())?;
     journal.pending(name, kind, &origin, &digest)?;
@@ -542,8 +542,7 @@ pub(crate) fn run(req: &Request<'_>) -> Result<(), String> {
     }
     let key = resolved.key.as_str();
     let data_dir = req.config.data_dir(req.host).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
-    let lock = DatasetLock::acquire(req.config, req.host, &data_dir, key, &[])?;
+    let lock = DatasetLock::acquire(req.config, &data_dir, key, &[])?;
     note(&format!("=== {key} ({}) ===", resolved.source.origin()));
 
     if let Some(snap) = req.snapshot {

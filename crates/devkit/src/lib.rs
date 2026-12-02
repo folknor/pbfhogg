@@ -3,6 +3,7 @@
 //! Configuration is supplied explicitly: this crate never reads the process
 //! environment or discovers the host. Callers select the host and user config.
 mod compose;
+mod create;
 mod datasets;
 mod hosts;
 mod keys;

@@ -155,20 +155,21 @@ waiting and must be a regular file. Each directory holding a config file
 must be writable for its lock. Registry lock files are never renamed,
 unlinked or written; each is opened without following a symlink and
 without waiting, must be a regular file with one link, and is refused when
-creating it would fill or break a registered file of any host of the
-config (including, best effort, a string `file` under the `datasets` of a
-reserved top-level `program` table, which brokkr may read as a legacy host;
-see Host selection), a config file (by its canonical path or the path it was reached
-by), or the input being promoted. The registry write's own staging name
-takes the same check. A hand edit takes no lock; it is caught by the same
+creating it would fill or break a registration of the config (the
+inventory and rule are the publication veto's, below), a config file (by
+its canonical path or the path it was reached by), or the input being
+promoted. The registry write's own staging name takes the same check, and
+replacing the edited config file refuses when a registration or the input
+being promoted resolves through it, or a registered input tree contains it;
+the preflight below checks both names. A hand edit takes no lock; it is caught by the same
 revalidation, repeated when a registry transaction opens and again after
 the edited file is staged and synced, just before its rename, so only an
 edit landing between that last check and the rename can be lost. A
 registry lock commits one edit; a commit refused before its rename leaves
 it able to try again. Before any new file is staged, the tool checks
 everything the final registry edit would refuse whatever its entries:
-ownership, visibility, and a registry staging name whose creation would
-fill a protected path. The writer reads and edits registry tables spelled
+ownership, visibility, a registry staging name whose creation would
+fill a protected path, and a config file a registration or input uses. The writer reads and edits registry tables spelled
 as standard tables, dotted keys or inline tables: a learned `seq` goes into
 the existing entry, and a new entry or level is created inline under an
 inline parent and as a standard table otherwise (under a dotted parent it
@@ -214,11 +215,13 @@ are referenced, never written, and need no record.
 
 The staged sibling of `NAME` is `.partial.KEY.NAME`; dataset keys never
 contain `.`, so two datasets, which hold different locks, never share a
-staging name. One rule protects every directory entry the tool changes -
-staging names, final publication names, the journal and its staging
-name, and the lock name, which creating the lock would fill: the change refuses when resolving any file registered on the
-selected host, any name the registry reserves (the config files, their
-registry locks and their staging names), or the input being promoted
+staging name. One rule protects every directory entry the tool itself
+names - staging names, final publication names, the journal and its staging
+name, and the lock name, which creating the lock would fill (the temporary
+sibling a `pbfhogg cat` child reserves for its own output while writing the
+indexed staged file is that child's choice, outside this rule): the change refuses when resolving any registration of
+any host of the config, any name the registry reserves (the config files,
+their registry locks and their staging names), or the input being promoted
 would look up that entry,
 whether the registration names it directly, traverses it as a symlinked
 directory, or reaches it through a symlink, dangling or not. Directories
@@ -226,10 +229,25 @@ compare by device and inode, so a bind-mounted alias is seen through; names
 compare bytewise, so the guarantee holds on case-sensitive directories
 only. An unused symlink at a name that merely points at a registered file
 is not a use of the entry. Every table under a dataset that carries a
-`file` key counts as a registration, whatever its kind (PBF, OSC, polygon,
-PMTiles or any other), so `file` is reserved in dataset tables.
-Registrations in other configs or hosts sharing the data directory are not
-visible. Final names of different dataset keys can coincide (`foo-bar`
+string `file` counts as a registration, whatever its kind (PBF, OSC,
+polygon, PMTiles or any other), so `file` is reserved in dataset tables; it
+resolves against its own host's `data`, never the selected host's. A
+string `path` directly on a dataset is brokkr's plain input, resolved
+against the project root, and counts too; since it may name a directory
+tree, an entry inside the directory it resolves to also refuses (containment
+is by directory identity along the entry's canonical ancestry, so an alias
+of the tree root is seen through, but an alias entering the tree below its
+root, such as a bind mount of an interior directory, is not). The reserved
+top-level `program` table's candidates (see Host selection) are included
+best effort: one that cannot be resolved counts as no match, where a real
+host's resolution error refuses. Registrations in other configs sharing
+the data directory are not visible. The data directory and its missing
+ancestors are created only after the same inventory is checked over the
+whole planned creation: it refuses when, once every planned directory
+exists, resolving a reserved name, the input being promoted or a
+registration would end at one of them, or a registered input tree would
+contain one; a lookup that merely passes through a directory the run
+creates is not refused, since it failed there before. Final names of different dataset keys can coincide (`foo-bar`
 snapshot `baz` and `foo` snapshot `bar-baz`); only brokkr's machine lock
 serialises such runs. Stale staged files are removed under the lock before
 their writer starts. Leftovers from the older `.partial-NAME` spelling are
@@ -259,8 +277,8 @@ carries exactly the edited dataset table; it also refuses a registered
 `file` that resolves through a name the registry reserves.
 The writer preserves legacy `[HOST]` or explicit `[host.HOST]` spelling;
 both spellings together refuse. It writes brokkr host-schema keys only.
-Paths resolve through host `data` relative to the root project directory,
-not an include's parent. Provenance chooses the file to edit, not path
+`file` paths resolve through host `data`, and `data` and a dataset-level
+`path` relative to the root project directory, not an include's parent. Provenance chooses the file to edit, not path
 resolution. See [library dataset resolution](library-protocol.md#dataset-resolution)
 for composition and input digest checking.
 
@@ -343,12 +361,13 @@ ambiguously:
   `program` is selected as `[host.program]`, and asking for host `program`
   when no `[host.program]` exists but a top-level `program` table does
   refuses instead of defaulting. Because such a table may still be a host
-  to brokkr, the registry lock and staging names stay clear of every string
+  to brokkr, every check over the registrations (registry lock and staging
+  names, the publication veto, directory creation) also sees every string
   `file` under its `datasets`, resolved under the project root joined with
   its `data` (default `data`; only absolute files when `data` is not a
-  string), without judging whether it is a host; a candidate that cannot be
-  resolved is skipped. The publication veto does not see them. A refreshed
-  fixture that claims another
+  string), and every dataset-level string `path`, resolved against the
+  project root, without judging whether it is a host; a candidate that
+  cannot be resolved is skipped. A refreshed fixture that claims another
   key `host_shaped` refuses to load until devkit decides how to read it.
 - The user-wide config's `results_server` must be a string, and devkit
   discards it; brokkr also validates it as a URL, which devkit does not

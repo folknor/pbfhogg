@@ -18,8 +18,8 @@
 //! Lock files are never renamed, unlinked or written. Each is opened without
 //! following a symlink and without waiting, must be a regular file with a
 //! single link, and is refused when its creation would fill or break a name
-//! the registry protects: a registered file of any host of the config, or
-//! another source. Its directory must be writable, even for an include the
+//! the registry protects: a registration of any host of the config (a file,
+//! or a dataset-level input with every entry of its tree), or another source. Its directory must be writable, even for an include the
 //! transaction never edits. A lock directory moved aside and replaced is
 //! seen: each revalidation checks every held lock against its live name.
 //! The user config layer is neither locked nor written; it may hold no host
@@ -31,7 +31,8 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::compose::Opening;
-use crate::paths::{DirEntry, resolves_through};
+use crate::paths::{DirEntry, contains, resolves_through};
+use crate::registry::{Kind, Registration};
 use crate::{Config, Error};
 
 /// A config whose registry is locked for writing. Reads go through
@@ -156,35 +157,74 @@ impl Registry {
                 )));
             }
         }
-        for host in crate::hosts::names(&self.config.table)? {
-            let dir = self.config.data_dir(&host)?;
-            for (key, file) in self.config.registered_files(&host)? {
-                let path = dir.join(file);
-                if resolves_through(&path, &entry)? {
+        self.refuse_registered(target, role)
+    }
+
+    /// Refuse when creating, filling, replacing or unlinking the directory
+    /// entry `target` would change a registration of any host of the config
+    /// or a candidate of a reserved top-level table (see
+    /// `Config::registrations`): resolving the registration looks the entry
+    /// up, whether it names it, traverses it as a symlinked directory or
+    /// reaches it through a symlink, dangling or not; or the registration is
+    /// a dataset-level `path` resolving to a directory that contains the
+    /// entry. `role` names the entry in the refusal.
+    pub fn refuse_registered(&self, target: &Path, role: &str) -> Result<(), Error> {
+        let entry = DirEntry::of(target)?;
+        for reg in self.config.registrations()? {
+            let hit = |reg: &Registration| -> Result<Option<&str>, Error> {
+                Ok(if resolves_through(&reg.path, &entry)? {
+                    Some("passes through it")
+                } else if reg.kind == Kind::Input && contains(&reg.path, &entry)? {
+                    Some("is a directory containing it")
+                } else {
+                    None
+                })
+            };
+            let used = match hit(&reg) {
+                Ok(used) => used,
+                // An inferred candidate that cannot be resolved counts as no
+                // match rather than failing an unrelated operation.
+                Err(_) if reg.best_effort => None,
+                Err(e) => {
                     return Err(Error::message(format!(
-                        "{} is the {role}, but resolving {} registered by '{key}' of host \
-                         '{host}' passes through it",
-                        target.display(),
-                        path.display()
+                        "resolving {} registered by {}: {e}",
+                        reg.path.display(),
+                        reg.owner
                     )));
                 }
-            }
-        }
-        // Best effort: these candidates are inferred, not registrations of a
-        // known host, so one that cannot be resolved counts as no match
-        // rather than failing an unrelated lock or commit.
-        for (section, key, path) in self.config.reserved_section_files() {
-            if resolves_through(&path, &entry).unwrap_or(false) {
+            };
+            if let Some(how) = used {
+                let what = match reg.kind {
+                    Kind::File => "resolving",
+                    Kind::Input => "the input",
+                };
                 return Err(Error::message(format!(
-                    "{} is the {role}, but resolving {} registered by '{key}' of the \
-                     reserved top-level {section} table, which brokkr may read as a legacy \
-                     host, passes through it",
+                    "{} is the {role}, but {what} {} registered by {} {how}; it is already \
+                     registered",
                     target.display(),
-                    path.display()
+                    reg.path.display(),
+                    reg.owner
                 )));
             }
         }
         Ok(())
+    }
+
+    /// Refuse to replace the config file `path` with an edited copy when a
+    /// registration or a protected input resolves through it. Its own
+    /// sources are the registry's to rewrite, so they are not checked here.
+    pub(crate) fn refuse_replacing_config(&self, path: &Path) -> Result<(), Error> {
+        let entry = DirEntry::of(path)?;
+        for input in &self.protect {
+            if resolves_through(input, &entry)? {
+                return Err(Error::message(format!(
+                    "{} is the registry config file, but resolving {} passes through it",
+                    path.display(),
+                    input.display()
+                )));
+            }
+        }
+        self.refuse_registered(path, "registry config file")
     }
 
     /// Prove the locks are still the live names and the config on disk is

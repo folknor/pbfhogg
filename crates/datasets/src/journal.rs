@@ -152,8 +152,8 @@ impl<'a> Journal<'a> {
     }
 
     fn write(&self) -> Result<(), String> {
-        layout::claim(self.config, self.host, self.dir, &self.path)?;
-        let staged = layout::stage(self.config, self.host, self.dir, self.key, &self.path, &[])?;
+        layout::claim(self.config, &self.path)?;
+        let staged = layout::stage(self.config, self.host, self.key, &self.path, &[])?;
         let text: String = self
             .records
             .iter()

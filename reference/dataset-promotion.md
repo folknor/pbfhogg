@@ -52,14 +52,15 @@ fsynced, renamed, and followed by directory fsync. Only then does devkit's
 registry writer atomically replace the owning config file, under the
 registry lock the tool took when it loaded the config (see
 [datasets.md](datasets.md#locks-publication-and-registry-ownership)); the
-dataset must be registered before anything is created. The writer
+dataset must be registered before anything but those registry locks is
+created. The writer
 preserves the owning include and legacy or explicit host namespace; split
 ownership refuses. Existing final files are reused only when regular and
 byte-equal, and are fsynced with their directory before registration.
 Symlinks and different bytes refuse. Publication never clears a staging
-path or fills an absent destination that any registration on the host
-resolves through, of any kind and through any symlink, dangling or not
-(the rule in [datasets.md](datasets.md#locks-publication-and-registry-ownership)).
+path or fills an absent destination that any registration of any host of
+the config resolves through, of any kind and through any symlink, dangling
+or not, or that a registered input tree contains (the rule in [datasets.md](datasets.md#locks-publication-and-registry-ownership)).
 
 Digest-qualified names keep replacement safe across process death: before
 the registry commit the old registry still names unchanged old bytes. A

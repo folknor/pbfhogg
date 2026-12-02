@@ -49,37 +49,84 @@ pub struct DatasetView {
     pub snapshots: BTreeMap<String, Generation>,
 }
 
-impl Config {
-    /// Every file registered on one host, as (dataset key, `file` value), for
-    /// publication collision checks. Kind-agnostic: any table, or table in
-    /// an array, anywhere under a dataset that carries a string `file` is a
-    /// registration (PBF, OSC, polygon, PMTiles, or a kind this crate does
-    /// not read), so `file` is a reserved field in dataset tables.
-    pub fn registered_files(&self, host: &str) -> Result<Vec<(String, String)>, Error> {
-        let table = self.selected_host(host)?;
-        let Some(datasets) = table.get("datasets") else {
-            return Ok(Vec::new());
-        };
-        let datasets = datasets
-            .as_table()
-            .ok_or_else(|| Error::message("datasets must be a table"))?;
-        Ok(files_under(datasets))
-    }
+/// What a registration names, which decides what changing a directory
+/// entry does to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A string `file` anywhere under a dataset: one file, broken by a
+    /// change to any entry its resolution looks up.
+    File,
+    /// A string `path` directly on a dataset (brokkr's plain input, pinned
+    /// by `xxh128`/`tree_digest` or not): a file or a directory tree, so
+    /// also broken by a change to any entry inside the tree it resolves to.
+    Input,
+}
 
-    /// Candidate registrations in the top-level tables this crate reserves
-    /// (`host_shaped` keys, today `program`), as (section, dataset key,
-    /// path). brokkr reads such a table as a legacy host when it deserializes
-    /// as a host config, which this crate does not decide (see `hosts.rs`),
-    /// so it is never in the host inventory; a table that is a legacy host to
-    /// brokkr could still register a file the registry would otherwise fill
-    /// with a lock or staging name. Every string `file` under its `datasets`
-    /// table is taken as a candidate without judging whether the table is a
-    /// host, resolved as brokkr resolves a host's files: under the project
-    /// root joined with `data` (default "data"). A non-string `data` cannot
-    /// be a brokkr host, so only absolute files are kept then. A named-program
-    /// table has no `file` fields today, so this protects nothing for one.
-    pub(crate) fn reserved_section_files(&self) -> Vec<(String, String, PathBuf)> {
+/// One registration of the composed config, resolved to the path brokkr
+/// reads.
+#[derive(Debug, Clone)]
+pub(crate) struct Registration {
+    /// Who registers it, for refusals: `'KEY' of host 'HOST'` or the
+    /// reserved section's wording.
+    pub(crate) owner: String,
+    pub(crate) path: PathBuf,
+    pub(crate) kind: Kind,
+    /// An inferred candidate (a reserved top-level table brokkr may read as
+    /// a legacy host): a resolution error counts as no match rather than
+    /// failing an unrelated operation.
+    pub(crate) best_effort: bool,
+}
+
+impl Config {
+    /// Every registration of every host of the composed config, and the
+    /// candidates of the reserved top-level tables, resolved as brokkr
+    /// resolves them: a `file` against its host's `data` directory, a
+    /// dataset-level `path` against the project root (the root `data`
+    /// resolves against, whichever composed file defines the dataset).
+    ///
+    /// `file` is kind-agnostic: any table, or table in an array, anywhere
+    /// under a dataset that carries a string `file` is a registration (PBF,
+    /// OSC, polygon, PMTiles, or a kind this crate does not read), so `file`
+    /// is a reserved field in dataset tables. `path` counts only directly on
+    /// the dataset, where brokkr reads it.
+    ///
+    /// A malformed host (`datasets` not a table, a non-string `data`) is an
+    /// error. A reserved top-level table (`host_shaped` keys, today
+    /// `program`) is read as brokkr would read it if it were a legacy host,
+    /// which this crate does not decide (see `hosts.rs`), so it is never in
+    /// the host inventory, yet it could still register a file. Its
+    /// candidates are taken without judging whether it is a host, best
+    /// effort: a non-string `data` cannot be a brokkr host, so only absolute
+    /// files and the root-relative `path` are kept then.
+    pub(crate) fn registrations(&self) -> Result<Vec<Registration>, Error> {
         let mut out = Vec::new();
+        for host in crate::hosts::names(&self.table)? {
+            let dir = self.data_dir(&host)?;
+            let table = self.selected_host(&host)?;
+            let Some(datasets) = table.get("datasets") else {
+                continue;
+            };
+            let datasets = datasets.as_table().ok_or_else(|| {
+                Error::message(format!("host '{host}': datasets must be a table"))
+            })?;
+            let owner = |key: &str| format!("'{key}' of host '{host}'");
+            for (key, file) in files_under(datasets) {
+                out.push(Registration {
+                    owner: owner(&key),
+                    path: dir.join(file),
+                    kind: Kind::File,
+                    best_effort: false,
+                });
+            }
+            for (key, path) in inputs_under(datasets) {
+                out.push(Registration {
+                    owner: owner(&key),
+                    path: self.root.join(path),
+                    kind: Kind::Input,
+                    best_effort: false,
+                });
+            }
+        }
         for (name, value) in &self.table {
             if crate::keys::claim(name) != Some(crate::keys::Claim::HostShaped) {
                 continue;
@@ -95,16 +142,35 @@ impl Config {
                 Some(toml::Value::String(data)) => Some(self.root.join(data)),
                 Some(_) => None,
             };
+            let owner = |key: &str| {
+                format!(
+                    "'{key}' of the reserved top-level [{name}] table, which brokkr may read \
+                     as a legacy host,"
+                )
+            };
             for (key, file) in files_under(datasets) {
                 let path = match &dir {
                     Some(dir) => dir.join(&file),
                     None if Path::new(&file).is_absolute() => PathBuf::from(&file),
                     None => continue,
                 };
-                out.push((format!("[{name}]"), key, path));
+                out.push(Registration {
+                    owner: owner(&key),
+                    path,
+                    kind: Kind::File,
+                    best_effort: true,
+                });
+            }
+            for (key, path) in inputs_under(datasets) {
+                out.push(Registration {
+                    owner: owner(&key),
+                    path: self.root.join(path),
+                    kind: Kind::Input,
+                    best_effort: true,
+                });
             }
         }
-        out
+        Ok(out)
     }
 
     /// The dataset `key` of `host`, or `None` when the host has no such
@@ -265,12 +331,13 @@ impl crate::Registry {
     /// file unregistered and recoverable.
     pub fn preflight_edit(&self, host: &str, key: &str) -> Result<(), Error> {
         let edit = self.edit_dataset(host, key)?;
-        self.refuse_protected(&staging_path(&edit.path)?, "registry staging name")
+        self.refuse_protected(&staging_path(&edit.path)?, "registry staging name")?;
+        self.refuse_replacing_config(&edit.path)
     }
 }
 
 /// Every string `file` under `value`, at any depth: the registrations of a
-/// dataset table, whatever their kind (see `Config::registered_files`).
+/// dataset table, whatever their kind (see `Config::registrations`).
 fn file_values(value: &toml::Value) -> Vec<String> {
     fn walk(value: &toml::Value, out: &mut Vec<String>) {
         match value {
@@ -777,6 +844,7 @@ impl DatasetEdit<'_> {
             }
         }
         registry.refuse_protected(&staging_path(&self.path)?, "registry staging name")?;
+        registry.refuse_replacing_config(&self.path)?;
         // Compared as rendered TOML: a NaN float never equals itself.
         let render = |value: Option<&toml::Value>| value.map(toml::Value::to_string);
         let intended = render(lookup(&table, &self.base));
@@ -890,6 +958,18 @@ fn files_under(datasets: &toml::Table) -> Vec<(String, String)> {
         walk(dataset, key, &mut out);
     }
     out
+}
+
+/// Every string `path` directly on a dataset of a `datasets` table, as
+/// (dataset key, path): brokkr's plain input, read at that level only.
+fn inputs_under(datasets: &toml::Table) -> Vec<(String, String)> {
+    datasets
+        .iter()
+        .filter_map(|(key, dataset)| match dataset.get("path") {
+            Some(toml::Value::String(path)) => Some((key.clone(), path.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 fn min_table_position(item: &toml_edit::Item) -> Option<isize> {

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::path::{Path, PathBuf};
 
+use crate::registry::Kind;
 use crate::{Config, FileEntry};
 
 fn root_with(files: &[(&str, &str)]) -> (pbfhogg_test_scratch::TestScratch, PathBuf) {
@@ -405,11 +406,11 @@ seq = 10
 }
 
 #[test]
-fn host_inventory_includes_composed_datasets_and_every_file_kind() {
+fn inventory_covers_every_host_composed_datasets_file_kinds_and_inputs() {
     let (_scratch, root) = root_with(&[
         (
             "brokkr.toml",
-            "include = [\"host.toml\"]\n[host.h.datasets.a.pbf.raw]\nfile = \"a\"\n[host.empty]\ndata = \"data\"\n",
+            "include = [\"host.toml\"]\n[host.h.datasets.a.pbf.raw]\nfile = \"a\"\n[host.empty]\ndata = \"data\"\n[host.o]\ndata = \"other\"\n[host.o.datasets.c]\npath = \"pinned/tree\"\n[host.o.datasets.c.pbf.raw]\nfile = \"c\"\npath = \"not-an-input\"\n",
         ),
         (
             "host.toml",
@@ -417,27 +418,30 @@ fn host_inventory_includes_composed_datasets_and_every_file_kind() {
         ),
     ]);
     let config = Config::load(&root.join("brokkr.toml"), None).unwrap();
-    let mut files = config.registered_files("h").unwrap();
-    files.sort();
-    let files: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(k, f)| (k.as_str(), f.as_str()))
+    let h = config.data_dir("h").unwrap();
+    let o = config.data_dir("o").unwrap();
+    let mut regs: Vec<(String, std::path::PathBuf, Kind)> = config
+        .registrations()
+        .unwrap()
+        .into_iter()
+        .inspect(|r| assert!(!r.best_effort))
+        .map(|r| (r.owner, r.path, r.kind))
         .collect();
-    assert_eq!(
-        files,
-        [
-            ("a", "a"),
-            ("b", "b"),
-            ("b", "f"),
-            ("b", "p.json"),
-            ("b", "t.pmtiles")
-        ]
-    );
-    assert!(config.registered_files("empty").unwrap().is_empty());
-    pbfhogg_test_scratch::refused(
-        config.registered_files("absent"),
-        "unknown host 'absent'; configured: empty, h",
-    );
+    regs.sort_by(|a, b| a.1.cmp(&b.1));
+    let host = |key: &str, name: &str| format!("'{key}' of host '{name}'");
+    let mut want = vec![
+        (host("a", "h"), h.join("a"), Kind::File),
+        (host("b", "h"), h.join("b"), Kind::File),
+        (host("b", "h"), h.join("f"), Kind::File),
+        (host("b", "h"), h.join("p.json"), Kind::File),
+        (host("b", "h"), h.join("t.pmtiles"), Kind::File),
+        (host("c", "o"), o.join("c"), Kind::File),
+        // A dataset-level path resolves against the project root, never a
+        // host's data directory; `path` deeper in a dataset is not read.
+        (host("c", "o"), config.root.join("pinned/tree"), Kind::Input),
+    ];
+    want.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(regs, want);
 }
 
 #[test]

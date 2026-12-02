@@ -600,6 +600,90 @@ fn preflight_refuses_what_the_commit_would_whatever_the_entries() {
 }
 
 #[test]
+fn a_registration_of_the_config_file_itself_refuses_the_edit() {
+    // Another host registers the config the edit would replace.
+    let (_s, root) = project(
+        "[h]\ndata = 'data'\n[h.datasets.d]\norigin = 'x'\n[g]\ndata = '.'\n[g.datasets.c.pbf.raw]\nfile = 'brokkr.toml'\n",
+    );
+    let registry = load(&root).lock_registry().unwrap();
+    pbfhogg_test_scratch::refused(
+        registry.preflight_edit("h", "d"),
+        "is the registry config file, but resolving",
+    );
+}
+
+#[test]
+fn a_planned_directory_refuses_only_where_a_lookup_would_end() {
+    let (_s, root) = project("[h]\ndata = 'data'\n[h.datasets.d.pbf.raw]\nfile = 'base'\n");
+    // Every registration of the host traverses the absent data directory;
+    // creating it fills none of them.
+    let registry = load(&root).lock_registry().unwrap();
+    registry.create_dirs(&root.join("data"), &[]).unwrap();
+    assert!(root.join("data").is_dir());
+    drop(registry);
+
+    // A registration whose lookup ends at a planned directory only once the
+    // whole plan exists (`new/sub/..` is `new`) refuses before any mkdir.
+    let (_s, root) = project("[h]\ndata = 'data'\n[h.datasets.d]\npath = 'data/new/sub/..'\n");
+    std::fs::create_dir(root.join("data")).unwrap();
+    let registry = load(&root).lock_registry().unwrap();
+    pbfhogg_test_scratch::refused(
+        registry.create_dirs(&root.join("data/new/sub"), &[]),
+        "is a directory this run would create, but the input",
+    );
+    pbfhogg_test_scratch::refused(
+        root.join("data/new").symlink_metadata(),
+        "No such file or directory",
+    );
+    drop(registry);
+
+    // A tree that only resolves once the plan exists (`new/..` is `data`)
+    // contains the new directory.
+    let (_s, root) = project("[h]\ndata = 'data'\n[h.datasets.d]\npath = 'data/new/..'\n");
+    std::fs::create_dir(root.join("data")).unwrap();
+    let registry = load(&root).lock_registry().unwrap();
+    pbfhogg_test_scratch::refused(
+        registry.create_dirs(&root.join("data/new"), &[]),
+        "is a directory containing it",
+    );
+    drop(registry);
+
+    // A dangling symlink on the way is never repaired.
+    let (_s, root) = project("[h]\ndata = 'data'\n");
+    std::os::unix::fs::symlink(root.join("elsewhere/missing"), root.join("data")).unwrap();
+    let registry = load(&root).lock_registry().unwrap();
+    pbfhogg_test_scratch::refused(
+        registry.create_dirs(&root.join("data/sub"), &[]),
+        "never created through the link",
+    );
+    assert!(!root.join("elsewhere").exists());
+    drop(registry);
+
+    // A lookup through a name neither present nor planned stops there.
+    let (_s, root) = project("[h]\ndata = 'data'\n[h.datasets.d.pbf.raw]\nfile = 'never/../new'\n");
+    std::fs::create_dir(root.join("data")).unwrap();
+    let registry = load(&root).lock_registry().unwrap();
+    registry.create_dirs(&root.join("data/new"), &[]).unwrap();
+    drop(registry);
+
+    // A symlink reached only through a planned directory is followed: the
+    // new directory lands in a registered tree.
+    let (_s, root) = project("[h]\ndata = 'data'\n[h.datasets.t]\npath = 'tree'\n");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir(root.join("tree")).unwrap();
+    std::os::unix::fs::symlink(root.join("tree"), root.join("data/alias")).unwrap();
+    let registry = load(&root).lock_registry().unwrap();
+    pbfhogg_test_scratch::refused(
+        registry.create_dirs(&root.join("data/new/../alias/sub"), &[]),
+        "is a directory containing it",
+    );
+    pbfhogg_test_scratch::refused(
+        root.join("tree/sub").symlink_metadata(),
+        "No such file or directory",
+    );
+}
+
+#[test]
 fn a_user_config_and_a_protected_input_are_reserved() {
     let (_s, root) = project("[h]\ndata = 'data'\n");
     std::fs::write(root.join("user.toml"), "").unwrap();

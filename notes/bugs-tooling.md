@@ -213,31 +213,17 @@ the cache state is not part of the stored run and a cell run without the
 step reads as cold-labelled warm. Give these benches the cold option and
 record it as a bound param.
 
-## TOOL-077 - The publication veto sees only the selected host's registrations
+## TOOL-079 - The indexed producer's child temp name escapes the registry veto
 
-Reported by: the spar on TOOL-075 and TOOL-076 (2026-12-02), from source.
+Reported by: the spar on TOOL-077 and TOOL-078 (2026-12-02), from source.
 
-`crates/datasets/src/layout.rs` vetoes a change to a staging name, final
-name, journal or `.KEY.download.lock` only against the files registered on
-the selected host (plus the registry's reserved names). Another host of the
-same config, or the reserved top-level `program` table, can register an
-absolute path or a path through a data-directory alias that names one of
-those entries, and the download or promote would fill or replace it.
-`reference/datasets.md` states this as contract ("Registrations in other
-configs or hosts sharing the data directory are not visible"), while the
-registry lock already protects every host. Deciding it means widening the
-veto to one collision inventory of the whole composed config, carrying
-each registration's section and resolved path so no relative file is joined
-against the wrong host's data directory, and rewording that sentence.
-
-## TOOL-078 - A dataset-level `path` registration is not protected
-
-Reported by: the spar on TOOL-075 and TOOL-076 (2026-12-02), from source.
-
-brokkr also accepts a plain `path` at `datasets.KEY`, resolved against the
-project root rather than the data directory. devkit's registration walk
-(`files_under` in `crates/devkit/src/registry.rs`) collects only string
-`file` fields, so neither the registry lock nor the publication veto
-protects a file named that way, for any host. Either recognise
-`datasets.KEY.path` at that exact level with its own root rule, or word the
-contract as covering `file` registrations only.
+Indexed generation in `crates/datasets/src/process.rs` runs
+`pbfhogg cat -o STAGED`, and the library's output path
+(`crates/lib/src/output.rs`) reserves its own `.pbfhogg-tmp-*` sibling of
+the staged file before renaming onto it. That name never passes the
+acquisition tool's registry veto, so a registration naming it directly or
+through a dangling symlink can be filled. `reference/datasets.md` now
+states the rule covers only the names the tool itself chooses. Closing it
+means either predicting or fixing the child's temp name (an output-path
+option the tool can veto first) or writing the indexed output to a
+directory no registration can reach.

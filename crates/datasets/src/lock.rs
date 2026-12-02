@@ -46,18 +46,23 @@ pub(crate) struct DatasetLock {
 }
 
 impl DatasetLock {
-    /// Take the lock of dataset `key` in `data_dir`. `protect` names paths
-    /// besides the host's registrations whose resolution must not pass
-    /// through the lock name (promotion's input).
+    /// Take the lock of dataset `key` in `data_dir`, creating the directory
+    /// first (devkit's `Registry::create_dirs` refuses one that would fill a
+    /// protected name or land in a registered input tree).
+    /// `protect` names paths besides the registrations whose resolution must
+    /// not pass through the lock name or a created directory (promotion's
+    /// input).
     pub(crate) fn acquire(
         config: &Registry,
-        host: &str,
         data_dir: &Path,
         key: &str,
         protect: &[&Path],
     ) -> Result<Self, String> {
+        config
+            .create_dirs(data_dir, protect)
+            .map_err(|e| e.to_string())?;
         let path = data_dir.join(format!(".{key}.download.lock"));
-        layout::reserve_lock(config, host, data_dir, &path, protect)?;
+        layout::reserve_lock(config, &path, protect)?;
         let at = |e: std::io::Error| format!("{}: {e}", path.display());
         // O_NONBLOCK stays set on the descriptor the children inherit;
         // regular-file I/O ignores it.

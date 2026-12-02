@@ -50,8 +50,7 @@ pub(crate) fn run(req: &Request<'_>) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("dataset '{}' is not registered", req.dataset))?;
     let dir = req.config.data_dir(req.host).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let _lock = DatasetLock::acquire(req.config, req.host, &dir, req.dataset, &[req.file])?;
+    let _lock = DatasetLock::acquire(req.config, &dir, req.dataset, &[req.file])?;
     if view.snapshots.contains_key(req.snapshot) && !req.replace {
         return Err(format!(
             "snapshot '{}' is already registered; use --replace-snapshot",
@@ -86,7 +85,7 @@ pub(crate) fn run(req: &Request<'_>) -> Result<(), String> {
         req.dataset, req.snapshot
     );
     let dest = dir.join(&name);
-    publish_output(req, &mut input, &dir, &dest, &digest)?;
+    publish_output(req, &mut input, &dest, &digest)?;
     let date = CivilDate::parse_yyyymmdd(req.snapshot).unwrap_or_else(CivilDate::today);
     edit.set_snapshot_header(req.snapshot, &date.iso())
         .map_err(|e| e.to_string())?;
@@ -107,7 +106,6 @@ pub(crate) fn run(req: &Request<'_>) -> Result<(), String> {
 fn publish_output(
     req: &Request<'_>,
     input: &mut std::fs::File,
-    dir: &Path,
     dest: &Path,
     digest: &str,
 ) -> Result<(), String> {
@@ -127,10 +125,10 @@ fn publish_output(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Recovery must not fill an absent destination any registration
             // resolves through, dangling aliases included.
-            layout::claim(req.config, req.host, dir, dest)?;
+            layout::claim(req.config, dest)?;
             // Even an unusual manually configured staging name belongs to
             // the registry, and the output must survive its staging.
-            let staged = layout::stage(req.config, req.host, dir, req.dataset, dest, &[req.file])?;
+            let staged = layout::stage(req.config, req.host, req.dataset, dest, &[req.file])?;
             copy_staged(input, &staged).map_err(|e| format!("copy output: {e}"))?;
             // Hash the staged copy and the input descriptor again after
             // copying: concurrent input changes must never turn the
@@ -429,7 +427,7 @@ mod tests {
         let direct = load(&format!(
             "{base}[h.datasets.other.pmtiles.t]\nfile = '.tiny.download.lock'\n"
         ));
-        let err = DatasetLock::acquire(&direct, "h", &dir, "tiny", &[])
+        let err = DatasetLock::acquire(&direct, &dir, "tiny", &[])
             .err()
             .unwrap();
         assert!(err.contains("dataset lock name"), "{err}");
@@ -439,34 +437,34 @@ mod tests {
             "{base}[h.datasets.other.pmtiles.t]\nfile = 'alias'\n"
         ));
         pbfhogg_test_scratch::refused(
-            DatasetLock::acquire(&aliased, "h", &dir, "tiny", &[]),
+            DatasetLock::acquire(&aliased, &dir, "tiny", &[]),
             "passes through it; it is already registered",
         );
         drop(aliased);
         let plain = load(base);
         pbfhogg_test_scratch::refused(
-            DatasetLock::acquire(&plain, "h", &dir, "tiny", &[&dir.join("alias")]),
+            DatasetLock::acquire(&plain, &dir, "tiny", &[&dir.join("alias")]),
             "passes through it; move it elsewhere first",
         );
         pbfhogg_test_scratch::refused(lock.symlink_metadata(), "No such file or directory");
 
         // A symlink at the lock name, live or dangling, is not followed.
         symlink(&elsewhere, &lock).unwrap();
-        let err = DatasetLock::acquire(&plain, "h", &dir, "tiny", &[])
+        let err = DatasetLock::acquire(&plain, &dir, "tiny", &[])
             .err()
             .unwrap();
         assert!(err.contains("symlink"), "{err}");
         pbfhogg_test_scratch::refused(elsewhere.symlink_metadata(), "No such file or directory");
         std::fs::write(&elsewhere, b"x").unwrap();
         pbfhogg_test_scratch::refused(
-            DatasetLock::acquire(&plain, "h", &dir, "tiny", &[]),
+            DatasetLock::acquire(&plain, &dir, "tiny", &[]),
             "is a symlink, not a lock file",
         );
         std::fs::remove_file(&lock).unwrap();
 
         // A hard link shares another file's inode.
         std::fs::hard_link(&elsewhere, &lock).unwrap();
-        let err = DatasetLock::acquire(&plain, "h", &dir, "tiny", &[])
+        let err = DatasetLock::acquire(&plain, &dir, "tiny", &[])
             .err()
             .unwrap();
         assert!(err.contains("single link"), "{err}");
@@ -476,16 +474,79 @@ mod tests {
         let c_path = std::ffi::CString::new(lock.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: a valid NUL-terminated path and a scalar mode.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-        let err = DatasetLock::acquire(&plain, "h", &dir, "tiny", &[])
+        let err = DatasetLock::acquire(&plain, &dir, "tiny", &[])
             .err()
             .unwrap();
         assert!(err.contains("regular file"), "{err}");
         std::fs::remove_file(&lock).unwrap();
 
         // An ordinary lock is created, then reused in place.
-        drop(DatasetLock::acquire(&plain, "h", &dir, "tiny", &[]).unwrap());
-        assert!(DatasetLock::acquire(&plain, "h", &dir, "tiny", &[]).is_ok());
+        drop(DatasetLock::acquire(&plain, &dir, "tiny", &[]).unwrap());
+        assert!(DatasetLock::acquire(&plain, &dir, "tiny", &[]).is_ok());
         assert_eq!(std::fs::read(&elsewhere).unwrap(), b"x");
+    }
+
+    /// The veto sees every registration of the config, not only the
+    /// selected host's: another host's file, a reserved `[program]` table's
+    /// candidate, and a dataset-level `path` input, which as a directory owns
+    /// every entry of its tree; a directory the run would create is vetoed
+    /// before it exists.
+    #[test]
+    fn every_host_and_every_input_tree_is_protected() {
+        let scratch = pbfhogg_test_scratch::scratch();
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let dir = root.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = root.join("brokkr.toml");
+        let lock = dir.join(".tiny.download.lock");
+        let base = "[h]\ndata = 'data'\n[h.datasets.tiny]\norigin = 'local'\n";
+        let load = |extra: &str| {
+            std::fs::write(&path, format!("{base}{extra}")).unwrap();
+            registry(&path)
+        };
+        let shown = lock.display();
+
+        let other = load(&format!(
+            "[g]\ndata = 'gdata'\n[g.datasets.x.pbf.raw]\nfile = '{shown}'\n"
+        ));
+        pbfhogg_test_scratch::refused(
+            DatasetLock::acquire(&other, &dir, "tiny", &[]),
+            "registered by 'x' of host 'g' passes through it",
+        );
+        drop(other);
+        let legacy = load(&format!("[program.datasets.x.pbf.raw]\nfile = '{shown}'\n"));
+        pbfhogg_test_scratch::refused(
+            DatasetLock::acquire(&legacy, &dir, "tiny", &[]),
+            "reserved top-level [program] table",
+        );
+        drop(legacy);
+        let tree = load("[g]\ndata = 'gdata'\n[g.datasets.t]\npath = 'data'\n");
+        pbfhogg_test_scratch::refused(
+            DatasetLock::acquire(&tree, &dir, "tiny", &[]),
+            "registered by 't' of host 'g' is a directory containing it",
+        );
+        pbfhogg_test_scratch::refused(lock.symlink_metadata(), "No such file or directory");
+        drop(tree);
+
+        // The selected host's own dataset-level input counts as well, and a
+        // missing directory the run would create inside or at it is vetoed
+        // before it is made.
+        let deep = dir.join("new/sub");
+        let absent = load("[h.datasets.p]\npath = 'data/new'\n");
+        pbfhogg_test_scratch::refused(
+            DatasetLock::acquire(&absent, &deep, "tiny", &[]),
+            "is a directory this run would create, but the input",
+        );
+        pbfhogg_test_scratch::refused(
+            dir.join("new").symlink_metadata(),
+            "No such file or directory",
+        );
+        drop(absent);
+
+        // A file input outside the run's names leaves it alone.
+        let clear = load("[g]\ndata = 'gdata'\n[g.datasets.t]\npath = 'pin.txt'\n");
+        drop(DatasetLock::acquire(&clear, &deep, "tiny", &[]).unwrap());
+        assert!(deep.join(".tiny.download.lock").is_file());
     }
 
     #[test]
@@ -526,7 +587,7 @@ mod tests {
         // The refusals above came before the data directory was created.
         assert!(!dir.exists());
         std::fs::create_dir(&dir).unwrap();
-        let lock = DatasetLock::acquire(&config, "h", &dir, "tiny", &[]).unwrap();
+        let lock = DatasetLock::acquire(&config, &dir, "tiny", &[]).unwrap();
         assert!(run(&req).unwrap_err().contains("held"));
         drop(lock);
         let digest = file_digest(&input).unwrap();
@@ -580,7 +641,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         std::fs::rename(&fifo, &input).unwrap();
         let dest = dir.join(format!("tiny-ok-indexed-{digest}.osm.pbf"));
-        let err = publish_output(&req, &mut held, &dir, &dest, &digest).unwrap_err();
+        let err = publish_output(&req, &mut held, &dest, &digest).unwrap_err();
         assert!(err.contains("changed while it was hashed"), "{err}");
         assert!(!dest.exists());
     }

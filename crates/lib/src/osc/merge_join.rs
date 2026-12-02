@@ -995,14 +995,20 @@ pub(crate) struct BlobCursor {
 
 impl BlobCursor {
     /// Open `source` as a command input, buffered or `O_DIRECT` per
-    /// `direct_io`, under `host`'s eviction policy.
+    /// `direct_io`, under `host`'s eviction policy. `positional` reads it by
+    /// position, so the payloads of excluded kinds are passed over unread
+    /// (`read::positional_source`): for a merge restricted to some kinds.
     pub(crate) fn open(
         source: crate::read::input::InputSource<'_>,
         direct_io: bool,
+        positional: bool,
         host: &crate::host::Entered<'_>,
     ) -> Result<Self> {
         let path: std::sync::Arc<std::path::Path> = std::sync::Arc::from(source.path());
         let mut reader = crate::blob::BlobReader::open_in(source, direct_io, host)?;
+        if positional {
+            reader = reader.positional();
+        }
         reader.set_parse_indexdata(true);
         Ok(Self {
             reader,
@@ -1129,7 +1135,6 @@ impl BlobCursor {
     pub(crate) fn path(&self) -> &std::sync::Arc<std::path::Path> {
         &self.path
     }
-
     /// Walk the rest of the file, headers checked and bodies skipped.
     pub(crate) fn finish(&mut self) -> Result<()> {
         loop {
@@ -1905,6 +1910,96 @@ mod tests {
     use crate::block_builder::{BlockBuilder, Metadata};
     use crate::osm_id::osm_id_key;
     use crate::read::wire_fixtures::field_bytes;
+
+    /// A header frame, then one indexed node blob per `(id, missing)`: its
+    /// claim is that node, and `missing` bytes of the last one's payload
+    /// are cut off the end of the file. `unindexed` drops the last one's
+    /// claim.
+    fn cursor_fixture(path: &Path, nodes: &[i64], missing: usize, unindexed: bool) {
+        use crate::read::wire_schema::blob_header;
+        use crate::write::writer::{Compression, PbfWriter};
+        use protohoggr::{encode_bytes_field, encode_int32_field};
+        let mut pbf = Vec::new();
+        {
+            let mut writer = PbfWriter::new(&mut pbf, Compression::None);
+            writer
+                .write_header(
+                    &crate::block_builder::HeaderBuilder::new()
+                        .build()
+                        .expect("header"),
+                )
+                .expect("write header");
+            writer.flush().expect("flush");
+        }
+        for (i, &id) in nodes.iter().enumerate() {
+            let last = i + 1 == nodes.len();
+            let mut builder = BlockBuilder::new();
+            builder.add_node(id, 0, 0, std::iter::empty::<(&str, &str)>(), None);
+            let block = builder.take_owned().expect("take").expect("block");
+            let mut body = Vec::new();
+            encode_bytes_field(&mut body, crate::read::wire_schema::blob::RAW, &block.bytes);
+            let mut header = Vec::new();
+            encode_bytes_field(&mut header, blob_header::TYPE, b"OSMData");
+            if !(last && unindexed) {
+                encode_bytes_field(
+                    &mut header,
+                    blob_header::INDEXDATA,
+                    &block.index.serialize(),
+                );
+            }
+            let cut = if last { missing } else { 0 };
+            encode_int32_field(
+                &mut header,
+                blob_header::DATASIZE,
+                i32::try_from(body.len() + cut).expect("size"),
+            );
+            pbf.extend_from_slice(&u32::try_from(header.len()).expect("len").to_be_bytes());
+            pbf.extend_from_slice(&header);
+            pbf.extend_from_slice(&body);
+        }
+        std::fs::write(path, pbf).expect("write fixture");
+    }
+
+    /// The cursor's walk to the way section and on to the end, on the
+    /// stream and by position, as (error text, blob, offset).
+    fn cursor_outcome(path: &Path, positional: bool) -> Option<(String, Option<u64>, Option<u64>)> {
+        let host = crate::host::Host::for_tests();
+        let entered = host.enter().expect("enter");
+        let mut cursor =
+            BlobCursor::open(path.into(), false, positional, &entered).expect("open cursor");
+        let result = cursor
+            .reaches(ElementKind::Way)
+            .and_then(|_| cursor.finish());
+        result.err().map(|err| {
+            (
+                err.to_string(),
+                err.blob_index(),
+                err.byte_offset().map(|o| o.0),
+            )
+        })
+    }
+
+    /// The pair cursor reports the same fault at the same place whether it
+    /// streams or reads by position (a kind-restricted `diff`): a frame both
+    /// out of claimed order and truncated is the claim-order error, judged
+    /// from its header before its payload is accounted for; a truncated
+    /// frame without a readable claim is the truncation, its payload
+    /// accounted for before the missing claim is refused.
+    #[test]
+    fn the_positional_cursor_refuses_as_the_stream_does() {
+        let dir = crate::path_guard::tests::scratch();
+        for (name, nodes, unindexed, expect) in [
+            ("order", &[10_i64, 5][..], false, "order"),
+            ("unindexed", &[10, 20][..], true, "truncated"),
+        ] {
+            let path = dir.path().join(format!("{name}.osm.pbf"));
+            cursor_fixture(&path, nodes, 3, unindexed);
+            let stream = cursor_outcome(&path, false).expect("the stream refuses");
+            let positional = cursor_outcome(&path, true).expect("the positional walk refuses");
+            assert!(stream.0.contains(expect), "{name}: {}", stream.0);
+            assert_eq!(positional, stream, "{name}");
+        }
+    }
 
     /// A run drained from a pending head crosses from a visibility-only
     /// dense group into a complete one, and every emitted element is the

@@ -15,7 +15,7 @@ This document has two parts:
 
 | Stage | Thread | Work | Buffer |
 |-------|--------|------|--------|
-| 1. I/O | Dedicated | Read raw compressed blobs sequentially via `BlobReader`; for a filtered read of a regular file whose filter can reject a blob, the positional read instead (`read/positional.rs`: header walk, kept bodies read by position, completion in file order) | 16-blob read-ahead channel; the positional read adds up to 32 bodies or 256 MiB in flight |
+| 1. I/O | Dedicated | Read raw compressed blobs sequentially via `BlobReader`; for a read of a regular file whose blob filter or transform can reject a blob by header, the same walk with the file in `FileReader`'s positional mode (`read/positional_source.rs`: exact header probes, rejected payloads passed by extent, kept ones read by exact `pread`) and speculative helpers reading ahead (`read/positional.rs`) | 16-blob read-ahead channel; the helpers advise or hold bodies ahead of the walk, bounded from its completed prefix |
 | 2. Decode | Per-read rayon pool, joined before the read returns (sized below) | Decompress (thread-local zlib and zstd contexts) + parse `PrimitiveBlock` | `DecompressPool` recycles `Vec<u8>` buffers |
 | 3. Reorder | Caller's thread | `ReorderBuffer` restores file order, delivers blocks to consumer | 32-slot decode-ahead |
 
@@ -231,20 +231,31 @@ keeps every decoded element of a selected kind, whatever its blob claims.
 
 Applied via `ElementReader::with_blob_filter()`. In the CLI, single-pass
 `tags-filter` is its one user; `cat --type`, `extract` and the schedule
-builders apply the same `BlobFilter` rules through their own walks.
+builders apply the same `BlobFilter` rules through their own walks. A
+transform can carry a selection of its own, judged from each header the same
+way (`DecodeTransform::wants`: `getparents`' full-scan arm, and `export`,
+which never emits relations and passes over the kinds `--type` leaves out).
 Only the pipelined iteration methods honour it; the sequential `for_each` and
 `par_map_reduce` decode every blob and ignore a configured filter. A reader
-opened from a regular file reads a filter that can reject a blob by
-position (`crates/lib/src/read/positional.rs`): a rejected data blob's
-payload gets no dedicated read and no envelope check. Any other reader, or a
-filter that can reject nothing, streams. The positional read starts serially
-on the stage 1 thread and, at the first frame boundary after the decode pool
-is built, moves the walk to a discovery thread with body readers and cache
-warmers beside it. Every one of those threads is optional: a refused
-discovery thread or first body reader leaves the read serial, a refused
-further reader or warmer is one fewer, so it needs no thread the stream did
-not. This is
-the one stage whose refused spawn is not an error.
+opened from a regular file reads a selection that can reject a blob in
+`FileReader`'s positional mode (`crates/lib/src/read/positional_source.rs`):
+the stage 1 walk is the stream's, frame for frame, but a rejected data blob's
+payload is passed by its declared extent, never read, and its envelope never
+checked. Any other reader, or a selection that can reject nothing, streams.
+The same mode serves the serial header-first walks (`cat --type`, `getid`'s
+forced scan, `inspect --show-element`, a kind-restricted `diff`, the front
+probes).
+
+Speculative helpers read ahead for a positional walk
+(`crates/lib/src/read/positional.rs`): a discovery thread walking the true
+header chain ahead of the walk and prefetching the bodies the selection keeps
+(`WILLNEED` over each body's exact extent on buffered input, reads into a
+bounded body cache on `O_DIRECT` input), and cache warmers seeding header
+walks further ahead. They never decide or report anything: the walk reads,
+judges and completes every frame itself, in its own order. Stage 1 starts them
+once the decode pool is built, and every one is optional: a refused spawn is
+one fewer, and a walk with none reads the same frames. This is the one stage
+whose refused spawn is not an error.
 
 ### Pipelined Write
 

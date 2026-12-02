@@ -6,9 +6,11 @@
 //! over several sources with different I/O: `BlobReader`'s streaming read
 //! path (`next`) and its seek-and-sentinel skip path
 //! (`next_header_skip_blob`), the raw-frame walk over a buffered
-//! `FileReader` (`Frames::next_raw`), the front probes' header-then-skip
-//! over the same reader, the pread `HeaderWalker`, and the probing pread walk
-//! the positional filtered read attaches mid-file. Every one of them
+//! `FileReader` (`Frames::next_raw`), a header-then-skip walk over the same
+//! reader, the read, raw and header-then-skip walks over a `FileReader` in
+//! the positional mode (the front probes' and the header-first commands'),
+//! the pread `HeaderWalker`, and the probing pread walk a positional walk's
+//! speculative helpers take. Every one of them
 //! also runs over `O_DIRECT` (a direct `FileReader`, whose reads and skips
 //! are a copying `DirectExtents` stream's, `HeaderWalker::open_direct`, the
 //! probing walk over `DirectPositional`, and
@@ -49,12 +51,31 @@ enum Source {
     /// `Frames::next_raw` over a buffered `FileReader`.
     Raw,
     /// `Frames::next_header` then `skip_payload` over a buffered
-    /// `FileReader`, the step the front probes take on every frame they
-    /// pass, the deciding data frame included. The probes themselves stop
-    /// at the first data frame, so their early return is pinned beside
-    /// them (`commands::input_front` tests and the CLI input contract), not
-    /// by this whole-file walk.
+    /// `FileReader` stream, the step a header-first walk takes on every
+    /// frame it passes.
     HeaderThenSkip,
+    /// `Read` over a `FileReader` in the positional mode
+    /// (`BlobReader::positional`): every payload read by exact `pread`.
+    PositionalRead,
+    /// `Raw` over a `FileReader` in the positional mode.
+    PositionalRaw,
+    /// `HeaderThenSkip` over a `FileReader` in the positional mode: every
+    /// payload passed by its extent alone. The step the front probes take
+    /// on every frame they pass, the deciding data frame included, and the
+    /// header-first commands on every frame they reject. The probes
+    /// themselves stop at the first data frame, so their early return is
+    /// pinned beside them (`commands::input_front` tests and the CLI input
+    /// contract), not by this whole-file walk.
+    PositionalHeaderThenSkip,
+    /// `PositionalRead` over an `O_DIRECT` file.
+    #[cfg(feature = "linux-direct-io")]
+    DirectPositionalRead,
+    /// `PositionalRaw` over an `O_DIRECT` file.
+    #[cfg(feature = "linux-direct-io")]
+    DirectPositionalRaw,
+    /// `PositionalHeaderThenSkip` over an `O_DIRECT` file.
+    #[cfg(feature = "linux-direct-io")]
+    DirectPositionalHeaderThenSkip,
     /// `HeaderWalker::next_header`: pread, payload extent checked against the
     /// file size taken at open.
     Walk,
@@ -100,6 +121,9 @@ fn sources(dir: &Path) -> Vec<Source> {
         Source::Skip,
         Source::Raw,
         Source::HeaderThenSkip,
+        Source::PositionalRead,
+        Source::PositionalRaw,
+        Source::PositionalHeaderThenSkip,
         Source::Walk,
         Source::Probe,
     ];
@@ -114,6 +138,9 @@ fn sources(dir: &Path) -> Vec<Source> {
                 Source::DirectRaw,
                 Source::DirectHeaderThenSkip,
                 Source::DirectLeased,
+                Source::DirectPositionalRead,
+                Source::DirectPositionalRaw,
+                Source::DirectPositionalHeaderThenSkip,
             ]);
         }
         all
@@ -200,6 +227,19 @@ fn run(source: Source, path: &Path) -> Outcome {
         Source::Skip => run_skip(path),
         Source::Raw => run_raw(file_frames(path, false), path),
         Source::HeaderThenSkip => run_header_then_skip(file_frames(path, false), path),
+        Source::PositionalRead => run_read(positional_reader(path, false), path),
+        Source::PositionalRaw => run_raw(positional_frames(path, false), path),
+        Source::PositionalHeaderThenSkip => {
+            run_header_then_skip(positional_frames(path, false), path)
+        }
+        #[cfg(feature = "linux-direct-io")]
+        Source::DirectPositionalRead => run_read(positional_reader(path, true), path),
+        #[cfg(feature = "linux-direct-io")]
+        Source::DirectPositionalRaw => run_raw(positional_frames(path, true), path),
+        #[cfg(feature = "linux-direct-io")]
+        Source::DirectPositionalHeaderThenSkip => {
+            run_header_then_skip(positional_frames(path, true), path)
+        }
         Source::Walk => walk_all(
             HeaderWalker::open(path, &crate::host::Host::for_tests().entered()),
             path,
@@ -251,8 +291,8 @@ fn run_leased(path: &Path) -> Outcome {
     }
 }
 
-/// The probing walk over the file's own descriptor, as the positional read
-/// attaches it, buffered or `O_DIRECT` per `direct`.
+/// The probing walk over the file's own descriptor, as a positional walk's
+/// speculative helpers take it, buffered or `O_DIRECT` per `direct`.
 fn run_probe(path: &Path, direct: bool) -> Outcome {
     use crate::read::header_walker::PreadSource;
     let host_owner = crate::host::Host::for_tests();
@@ -266,7 +306,7 @@ fn run_probe(path: &Path, direct: bool) -> Outcome {
     if let Some(align) = align {
         #[expect(
             clippy::arc_with_non_send_sync,
-            reason = "the walk's own source, as the positional read makes it, used on this thread only"
+            reason = "the walk's own source, as the speculative helpers make it, used on this thread only"
         )]
         let direct = std::sync::Arc::new(crate::read::direct_positional::DirectPositional::shared(
             file,
@@ -335,6 +375,35 @@ fn file_frames(path: &Path, direct: bool) -> Frames<FileReader> {
     let mut frames = Frames::of_file_input(reader, path, &host);
     frames.accept_partial_index();
     frames
+}
+
+/// [`file_frames`] with its reader in the positional mode.
+fn positional_frames(path: &Path, direct: bool) -> Frames<FileReader> {
+    let Ok(frames) = file_frames(path, direct).into_positional() else {
+        panic!("a regular file's walk enters the positional mode");
+    };
+    frames
+}
+
+/// A public file reader in the positional mode.
+fn positional_reader(path: &Path, direct: bool) -> BlobReader<FileReader> {
+    #[cfg(feature = "linux-direct-io")]
+    let reader = if direct {
+        BlobReader::from_path_direct(path)
+    } else {
+        BlobReader::from_path(path)
+    };
+    #[cfg(not(feature = "linux-direct-io"))]
+    let reader = {
+        assert!(!direct, "no direct reads in this build");
+        BlobReader::from_path(path)
+    };
+    let reader = reader.unwrap().positional();
+    assert!(
+        reader.speculation_seed().is_some(),
+        "a regular file's reader enters the positional mode"
+    );
+    reader
 }
 
 fn run_raw(mut walk: Frames<FileReader>, path: &Path) -> Outcome {
@@ -965,9 +1034,9 @@ fn only_the_blob_reader_parses_the_envelope() {
     std::fs::write(&path, &garbage).unwrap();
     for source in sources(fx.dir.path()) {
         let expect = match source {
-            Source::Read => fx.refusal(Kind::Wire),
+            Source::Read | Source::PositionalRead => fx.refusal(Kind::Wire),
             #[cfg(feature = "linux-direct-io")]
-            Source::DirectRead => fx.refusal(Kind::Wire),
+            Source::DirectRead | Source::DirectPositionalRead => fx.refusal(Kind::Wire),
             _ => Seen::End { frames: 3 },
         };
         assert_eq!(run(source, &path).0, expect, "{source:?}");

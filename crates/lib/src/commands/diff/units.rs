@@ -198,11 +198,17 @@ pub(super) fn run<C: UnitConsumer>(
     consumer: &mut C,
     host: &crate::host::Entered<'_>,
 ) -> Result<BlockPairMergeStats> {
-    let old_cursor = BlobCursor::open(old.into(), direct_io, host)?;
-    let new_cursor = BlobCursor::open(new.into(), direct_io, host)?;
+    let kinds: Vec<ElementKind> = phases.iter().map(|p| p.kind).collect();
+    // A kind restriction leaves whole sections of both inputs unread: the
+    // cursors read by position and pass over excluded payloads unread.
+    // Without one every body is read, which the stream does with readahead.
+    let restricted = [ElementKind::Node, ElementKind::Way, ElementKind::Relation]
+        .iter()
+        .any(|kind| !kinds.contains(kind));
+    let old_cursor = BlobCursor::open(old.into(), direct_io, restricted, host)?;
+    let new_cursor = BlobCursor::open(new.into(), direct_io, restricted, host)?;
     let old_path = Arc::clone(old_cursor.path());
     let new_path = Arc::clone(new_cursor.path());
-    let kinds: Vec<ElementKind> = phases.iter().map(|p| p.kind).collect();
     let cut = UnitCut::new(&host.invocation, prints_every_element);
     let workers = jobs.max(1);
     let invocation = &host.invocation;
@@ -214,7 +220,12 @@ pub(super) fn run<C: UnitConsumer>(
         let planner = scope
             .spawn(move || {
                 let mut cursors = [old_cursor, new_cursor];
-                let msg = match plan(&mut cursors, &kinds, cut, &tx, invocation) {
+                // No speculative helpers for the cursors (`read::positional`):
+                // the planner runs before the ordered pool spawns its required
+                // workers, which optional helper threads must never crowd out,
+                // and the pair would want one budget across both inputs.
+                let planned = plan(&mut cursors, &kinds, cut, &tx, invocation);
+                let msg = match planned {
                     Ok(()) => PlanMsg::Done,
                     Err(e) => PlanMsg::Failed(e),
                 };

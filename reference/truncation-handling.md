@@ -186,18 +186,52 @@ layer and so differ by reader:
   payload that is not a Blob message is therefore refused by the
   iterator (located at its frame) and passed by the other readers;
   it surfaces at decode, or not at all on a passthrough that copies
-  it verbatim. The positional filtered read
-  (`crates/lib/src/read/positional.rs`) parses the envelope of every
-  frame it keeps and fetches no payload of a data frame its filter
-  rejects, so such a payload's envelope is never checked; that frame's
-  framing and declared extent are, as on every source.
-- The positional filtered read's end of walk. It captures the input's
-  size when the read starts and checks every extent against it; at the
-  end of the walk it refuses an input that is now shorter, or whose
-  reads returned bytes past the captured size (a kept body whose
-  declared extent overran that size but read whole is the same
-  refusal, not a truncation). A rewrite in place is outside the
-  contract, as everywhere (the Stance).
+  it verbatim.
+- Rejected payloads. A header-first walk decides each data frame from
+  its `BlobHeader` (a blob filter, a type filter, an ID range, a
+  transform's selection) before its payload. What a frame rejected from
+  its header owes depends on the transport, never on the command:
+  - on a regular file, which header-first walks read in `FileReader`'s
+    positional mode (`crates/lib/src/read/positional_source.rs`), and
+    on the probing `HeaderWalker` walks that select by header, its
+    framing, its declared extent and its header-level checks at the
+    walk's own logical point, and nothing about its payload: the
+    payload is not read, its envelope never checked, so a malformed or
+    unreadable payload there is not reported;
+  - on a stream (a pipe, a generic `Read`), which must consume the
+    payload to reach the next header, the filtered pipelined read still
+    validates the rejected payload's `Blob` envelope, and any read of
+    those bytes can fail; a raw-frame or opaque skip consumes them
+    without validating.
+  The bytes a positional walk does not read can still be touched
+  incidentally: a header probe spanning a small payload, the page or
+  folio granularity of the kernel's reads, `O_DIRECT` alignment, a
+  speculative helper's bounded seed search, and the stream read of the
+  leading header before a pipelined read switches to positional.
+- Reads past what the walk needs. A positional walk's 4 KiB header probe
+  reads bytes past the header it needs; a failed probe (or, on a
+  `HeaderWalker` walk, a failed window) is retried for exactly the bytes
+  needed, so a fault in bytes the walk passes over is not reported, and
+  since an I/O error cannot say which bytes caused it, a transient fault
+  in the needed bytes that the retry does not meet goes unreported too.
+  Speculative helpers (`crates/lib/src/read/positional.rs`) may prefetch
+  the payloads the walk will keep (advice on buffered input, owned reads
+  on `O_DIRECT` input): the walk's own read decides every byte, error and
+  location, but a helper's successful read can satisfy the walk's read of
+  the same range, and a helper's failed one is dropped and the range read
+  again, so a transient device fault can be met or missed differently
+  than by a walk without helpers, as under any read-ahead. A `HeaderWalker`
+  probe that comes back short inside the captured extent is never
+  retried: it is how such a walk sees the file shrink.
+- The positional mode's size. It captures the input's size when the
+  walk enters the mode and checks every extent against it. A kept
+  payload is read at its declared length whatever that size says, so a
+  read error in the bytes that exist comes before the truncation; a
+  read that returns bytes past the captured size, and a file found
+  shorter than it when the walk reaches its clean end, are refused at
+  the input's path (the file changed size; neither is a truncation of
+  a frame). A rewrite in place is outside the contract, as everywhere
+  (the Stance).
 - Shape 5 is invisible to every frame reader; it surfaces when the
   payload is decompressed.
 
@@ -642,11 +676,12 @@ The contract is pinned at several layers:
 **Frame conformance** (`crates/lib/src/read/frame_conformance_tests.rs`): every
 truncation shape, size guard and boundary case driven through every
 frame source (`BlobReader`'s read and skip paths, the raw-frame walk,
-the front probes' header-then-skip walk, `HeaderWalker` and the probing
-walk the positional filtered read attaches mid-file, and, where the
-filesystem accepts `O_DIRECT`, the read path, the raw-frame walk, the
-header-then-skip walk, `HeaderWalker`, the probing walk and the leased
-walk over direct reads), each
+the header-then-skip walk, the same three over `FileReader`'s
+positional mode, `HeaderWalker` and the probing walk the positional
+mode's helpers take, and, where the filesystem accepts `O_DIRECT`, the
+read path, the raw-frame walk, the header-then-skip walk, their
+positional-mode counterparts, `HeaderWalker`, the probing walk and the
+leased walk over direct reads), each
 case held to one outcome, error kind, file, blob index and byte offset
 for all of them, and the error text compared across sources. Payloads
 wider than one direct transfer end at an aligned and at an unaligned
@@ -657,8 +692,8 @@ unit tests in `read::direct_extents`. The envelope difference has its
 own test beside it. The probing walk's own policies (a failed probe
 retried with the prefix alone, a short tail read rather than
 recognised, a tail read past the captured size recorded) are pinned in
-`read::header_walker`, and the positional read's end-of-walk refusals
-of an input whose size moved in `read::pipeline`.
+`read::header_walker`, and the positional mode's refusals of an input
+whose size moved in `read::pipeline`.
 
 **Reader layer** (`crates/lib/tests/read_paths.rs`): unit tests on
 `BlobReader::next` directly, independent of any command's policy

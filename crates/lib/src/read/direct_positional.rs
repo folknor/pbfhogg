@@ -238,7 +238,7 @@ impl DirectPositional {
     }
 
     /// [`Self::new`] over a file other readers share, each with its own
-    /// scratch (the positional pipelined read's walk and body readers).
+    /// scratch (a positional-mode walk and its speculative helpers).
     pub(crate) fn shared(
         file: std::sync::Arc<File>,
         align: usize,

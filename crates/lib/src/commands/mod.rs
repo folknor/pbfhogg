@@ -971,7 +971,10 @@ pub(crate) fn front_frames(
     frames.set_path(Some(std::sync::Arc::from(path)));
     frames.set_diagnostics(diagnostics.clone());
     frames.set_cancel(cancel.clone());
-    frames
+    // Positional: the probes skip the payloads they pass, so they are not
+    // read (`read::positional_source`); a stream would read ahead into the
+    // file to answer a question about its first frames.
+    frames.into_positional().unwrap_or_else(|frames| frames)
 }
 
 /// Read the first frame's header, leaving the walk at its payload. A

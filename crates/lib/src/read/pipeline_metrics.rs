@@ -92,36 +92,41 @@ crate::counters::counter_set! {
         /// Number of decode tasks dispatched. A transform may decline to
         /// decode a dispatched blob. Reader-filtered blobs are counted below.
         pub decode_tasks => "pipeline_decode_tasks",
-        /// Number of blobs skipped by the reader's index/tag filter: on the
-        /// stream after validating their envelopes, on the positional read
-        /// (`read::positional`) from their header alone.
+        /// Number of data blobs stage 1 passed over by header, the blob
+        /// filter's rejections and a selecting transform's alike
+        /// (`DecodeTransform::wants`): on a stream after validating their
+        /// envelopes, in the positional mode (`read::positional_source`)
+        /// from their header alone.
         pub blobs_skipped_by_filter => "pipeline_blobs_skipped_by_filter",
-        /// Completed logical body reads of the positional filtered read
-        /// (`read::positional`), one per kept frame, and their bytes. Not
-        /// every byte it read: header probes, `O_DIRECT` alignment and the
-        /// warmers' searches are outside these.
+        /// Completed payload reads of a walk in `FileReader`'s positional
+        /// mode (`read::positional_source`), one per kept frame, and their
+        /// bytes: every walk in the mode counts here, a command's serial
+        /// walk and its front probe as well as the pipeline's stage 1, though
+        /// only the pipeline emits the set. Not every byte read: header
+        /// probes, `O_DIRECT` alignment and the helpers' reads are outside
+        /// these.
         pub positional_body_reads => "pipeline_positional_body_reads",
         pub positional_body_bytes => "pipeline_positional_body_bytes",
-        /// Header steps the positional read's cache warmers attempted ahead
-        /// of its header walk (one per frame they walk, however many reads
-        /// that took).
+        /// Header steps the positional walk's cache warmers attempted ahead
+        /// of discovery (one per frame they walk, however many reads that
+        /// took).
         pub positional_speculative_steps => "pipeline_positional_speculative_steps",
         /// Bytes the warmers' frame-start searches returned, each
         /// successful read counted, buffered partial ones and overlapping
         /// re-reads included: logical search bytes, not device traffic.
         pub positional_seed_search_bytes => "pipeline_positional_seed_search_bytes",
-        /// Header-walk reads of a positional read on `O_DIRECT` input
-        /// (probes and header continuations) served from a warmer's read of
-        /// the same range, rather than read by the walk.
+        /// Header reads of a positional walk on `O_DIRECT` input (probes and
+        /// header continuations) served from a helper's read of the same
+        /// range (discovery's or a warmer's), rather than read by the walk.
         pub positional_probe_cache_hits => "pipeline_positional_probe_cache_hits",
-        /// Header-walk reads of that same transport that no warmer's read
-        /// served, so the walk read the device itself, and the time it spent
-        /// in those reads. The serial start, before warmers exist, is not
-        /// counted.
+        /// Header reads of that same walk that no helper's read served, so
+        /// the walk read the device itself, and the time it spent in those
+        /// reads.
         pub positional_probe_cache_misses => "pipeline_positional_probe_cache_misses",
         pub positional_probe_miss_wait_ns => "pipeline_positional_probe_miss_wait_ns",
-        /// Time the positional read's body reads on `O_DIRECT` input spent in
-        /// their device reads, summed over the readers.
+        /// Time payload reads on `O_DIRECT` input spent in their device
+        /// reads: the body readers' prefetches and the walk's own reads of
+        /// bodies no prefetch served, summed.
         pub positional_direct_body_wait_ns => "pipeline_positional_direct_body_wait_ns",
     }
 }

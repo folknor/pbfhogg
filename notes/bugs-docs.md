@@ -512,3 +512,21 @@ spill owners (`spill::Owners::collect` in
 `crates/lib/src/commands/altw/mod.rs`), not a serial union.
 `reference/indexdata-trust.md` "Allocation from claims" already states the
 current behaviour; reword the pipeline paragraph to match it.
+
+## DOC-101 - read-pipeline.md cites measured variants that only the reflog keeps
+
+Reported by: the spar accounting of PERF-102r, from a scout lateral
+(2026-12-02); read from source.
+
+Three sections of `reference/performance/read-pipeline.md` name their
+measured variant by a commit that was amended away and survives only in the
+reflog: `0b12ea47` (landed as `36d98807`), `cc8214b0` (landed as `54e6b83e`)
+and `7450cc02` (landed as `4d42163b`). Each section says so, and each gives
+the `brokkr bench --rounds ... --commit VARIANT` command that produced it.
+Once the reflog expires and `git gc` prunes the objects, those SHAs no longer
+resolve, so the recorded commands cannot be re-run and the variant code
+cannot be inspected. The landed commits differ from the variants only in
+markdown and test gating, per the sections themselves. Either cite the
+landed commit as the reproducible arm, noting that the measured object was
+its pre-amend twin, or stop amending measured variants so the measured SHA
+stays on the branch.

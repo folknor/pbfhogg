@@ -1113,63 +1113,83 @@ fn write_type_passthrough(
     let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
     let mut refs_buf: Vec<i64> = Vec::new();
 
+    // What the walk will read of a data frame, from its header: an indexed
+    // frame the type filter keeps, and every unindexed one. Speculative
+    // helpers prefetch exactly those bodies (`read::positional`).
+    let reads = |header: &crate::blob::WireBlobHeader| {
+        header
+            .index()
+            .is_none_or(|idx| blob_filter.wants_index(&idx))
+    };
     for input in files {
         let mut raw = RawInput::open(input, write.direct_reads, host)?;
-        while let Some(frame) = raw.next_header()? {
-            if !matches!(frame.header.blob_type, BlobKind::OsmData) {
-                raw.frames.skip_payload()?;
-                continue;
-            }
-            if let Some(idx) = frame.header.index() {
-                if blob_filter.wants_index(&idx) {
-                    writer.write_raw_owned(raw.read_frame(&frame)?)?;
-                    blobs_passthrough += 1;
-                } else {
-                    // Indexed passthrough has always treated the Blob body
-                    // as opaque, even when the type filter drops the frame.
-                    raw.frames.skip_payload()?;
-                }
-                continue;
-            }
+        let seed = raw.frames.src.speculation_seed();
+        crate::read::positional::with_speculation(
+            seed,
+            Some(&reads),
+            crate::tunables::POSITIONAL_SPECULATORS,
+            &host.invocation,
+            || -> Result<()> {
+                while let Some(frame) = raw.next_header()? {
+                    if !matches!(frame.header.blob_type, BlobKind::OsmData) {
+                        raw.frames.skip_payload()?;
+                        continue;
+                    }
+                    if let Some(idx) = frame.header.index() {
+                        if blob_filter.wants_index(&idx) {
+                            writer.write_raw_owned(raw.read_frame(&frame)?)?;
+                            blobs_passthrough += 1;
+                        } else {
+                            // Indexed passthrough has always treated the Blob
+                            // body as opaque, even when the type filter drops
+                            // the frame; in the positional mode it is not read.
+                            raw.frames.skip_payload()?;
+                        }
+                        continue;
+                    }
 
-            let mut blob_bytes = Vec::with_capacity(frame.data_size);
-            raw.frames.read_payload(&mut blob_bytes)?;
-            decompress_buf.clear();
-            let locate = |e: Error| raw.frames.locate(frame.id, e);
-            decompress_blob_raw_into(&blob_bytes, &mut decompress_buf).map_err(locate)?;
-            // Give the block the decompressed Vec directly, without copying it.
-            let block = PrimitiveBlock::from_vec_with_scratch(
-                std::mem::take(&mut decompress_buf),
-                &mut st_scratch,
-                &mut gr_scratch,
-            )
-            .map_err(locate)?;
-            output_blocks.clear();
-            let count = process_block(
-                &block,
-                &mut bb,
-                &mut output_blocks,
-                &tf,
-                &clean,
-                &mut refs_buf,
-            )?;
-            flush_local(&mut bb, &mut output_blocks)?;
-            if declared.way_enrichment()
-                && output_blocks
-                    .iter()
-                    .any(|b| b.index.kind == ElementKind::Way)
-            {
-                return Err(locate(
-                    declared.broken_by_unindexed_way_blob("re-encoding it"),
-                ));
-            }
-            super::split::fit_blocks(&mut output_blocks, &limits).map_err(locate)?;
-            for block in output_blocks.drain(..) {
-                writer.write_primitive_block_owned(block)?;
-            }
-            blobs_decoded += 1;
-            elements_written += count;
-        }
+                    let mut blob_bytes = Vec::with_capacity(frame.data_size);
+                    raw.frames.read_payload(&mut blob_bytes)?;
+                    decompress_buf.clear();
+                    let locate = |e: Error| raw.frames.locate(frame.id, e);
+                    decompress_blob_raw_into(&blob_bytes, &mut decompress_buf).map_err(locate)?;
+                    // Give the block the decompressed Vec directly, without
+                    // copying it.
+                    let block = PrimitiveBlock::from_vec_with_scratch(
+                        std::mem::take(&mut decompress_buf),
+                        &mut st_scratch,
+                        &mut gr_scratch,
+                    )
+                    .map_err(locate)?;
+                    output_blocks.clear();
+                    let count = process_block(
+                        &block,
+                        &mut bb,
+                        &mut output_blocks,
+                        &tf,
+                        &clean,
+                        &mut refs_buf,
+                    )?;
+                    flush_local(&mut bb, &mut output_blocks)?;
+                    if declared.way_enrichment()
+                        && output_blocks
+                            .iter()
+                            .any(|b| b.index.kind == ElementKind::Way)
+                    {
+                        return Err(locate(
+                            declared.broken_by_unindexed_way_blob("re-encoding it"),
+                        ));
+                    }
+                    super::split::fit_blocks(&mut output_blocks, &limits).map_err(locate)?;
+                    for block in output_blocks.drain(..) {
+                        writer.write_primitive_block_owned(block)?;
+                    }
+                    blobs_decoded += 1;
+                    elements_written += count;
+                }
+                Ok(())
+            },
+        )?;
     }
 
     // Only an unindexed blob is opened, and every one is re-encoded.

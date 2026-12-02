@@ -77,7 +77,9 @@ pub(crate) fn estimate_blob_count<'a>(
     // partial-index refusal, which the chosen arm's own read makes over the
     // whole file. Refusing here would judge only the sample, and would keep
     // the arm that does the work from ever meeting the file.
-    let mut walker = HeaderWalker::open(source, host)?.accepting_partial_index();
+    let mut walker = HeaderWalker::open(source, host)?
+        .accepting_partial_index()
+        .probing();
     let file_size = walker.file_size();
     if file_size == 0 {
         return Err(crate::error::new_missing_header(path));
@@ -428,12 +430,16 @@ pub(crate) struct PreadSource<P = std::fs::File> {
     stats: WindowStats,
     /// Never read a dense window or advise `WILLNEED`: every refill is one
     /// [`HEADER_PROBE_SIZE`] probe. For a walk whose promise is that the
-    /// payloads it passes over are not fetched (the positional pipelined
-    /// read), and whose queue depth comes from elsewhere.
+    /// payloads it passes over are not fetched (the speculative helpers of
+    /// a walk in the positional mode, `read::positional`), and whose queue
+    /// depth comes from elsewhere.
     probe_only: bool,
     /// A probing walk's tail read returned bytes past the captured size:
-    /// the size understates the file. Observed, never erased; the walk's
-    /// owner refuses the read at its end.
+    /// the size understates the file. Observed, never erased. The probing
+    /// walks are speculative and report nothing, so only the tests read it;
+    /// the walk they read ahead for refuses such a file itself
+    /// (`read::positional_source`).
+    #[cfg_attr(not(test), allow(dead_code))]
     read_past_size: bool,
 }
 
@@ -500,56 +506,8 @@ impl<P> PreadSource<P> {
         }
     }
 
-    /// This walk's source on another transport over the same file: every
-    /// piece of walk state crosses, the probe window and its retained bytes
-    /// included, so the walk reads exactly as it would have; only the
-    /// transport changes. The old transport is handed back. How a walk
-    /// moves to another thread when its transport cannot (the positional
-    /// read's switch from its serial start: `read::positional`).
-    pub(crate) fn swap_transport<Q>(self, file: Arc<Q>) -> (Arc<P>, PreadSource<Q>) {
-        // Exhaustive: a new field must decide whether it crosses.
-        let Self {
-            file: old,
-            pos,
-            file_size,
-            window,
-            window_at,
-            window_len,
-            frame_start,
-            frames_done,
-            recent,
-            miss_streak,
-            residency_known,
-            advised_to,
-            in_episode,
-            invocation,
-            stats,
-            probe_only,
-            read_past_size,
-        } = self;
-        let moved = PreadSource {
-            file,
-            pos,
-            file_size,
-            window,
-            window_at,
-            window_len,
-            frame_start,
-            frames_done,
-            recent,
-            miss_streak,
-            residency_known,
-            advised_to,
-            in_episode,
-            invocation,
-            stats,
-            probe_only,
-            read_past_size,
-        };
-        (old, moved)
-    }
-
     /// Whether a tail read found bytes past the captured size.
+    #[cfg(test)]
     pub(crate) fn read_past_size(&self) -> bool {
         self.read_past_size
     }
@@ -656,14 +614,19 @@ impl<P: Positional> PreadSource<P> {
         }
         self.window.resize(size, 0);
         if let Err(err) = self.file.pread_exact(&mut self.window, self.pos) {
-            // A probe is an optimisation: the bytes past the length prefix
-            // may belong to a payload this walk never needs, and a failure
-            // there must not become an error a walk reading only the prefix
-            // and header would not see. So a probing walk retries with
-            // exactly the prefix bytes still wanted; the header is then read
-            // exactly by `append`.
+            // A probe or window is an optimisation: the bytes past the length
+            // prefix may belong to a payload this walk never needs, and a
+            // failure there must not become an error a walk reading only the
+            // prefix and header would not see (a rejected payload owes no
+            // readability, `reference/truncation-handling.md`). So a failed
+            // read is retried for exactly the prefix bytes still wanted, and
+            // the header is then read exactly by `append`. A read that was
+            // already exact reports its own error, and so does a short read:
+            // the read lay inside the captured extent, so the file shrank
+            // after open, which must fail the walk however few bytes it
+            // needs.
             let prefix = need.min(remaining);
-            if !self.probe_only || size <= prefix {
+            if size <= prefix || err.kind() == std::io::ErrorKind::UnexpectedEof {
                 return Err(err);
             }
             size = prefix;
@@ -932,6 +895,16 @@ impl<P: Positional> HeaderWalker<P> {
             path: Arc::from(path),
             file_size,
         }
+    }
+
+    /// This walk with probes only: never a dense window or `WILLNEED` advice
+    /// over a span it has not classified, so a payload it rejects by header
+    /// is not read (`read::positional_source` holds the same promise). For a
+    /// walk that selects blobs by header and reads few of them.
+    #[must_use]
+    pub(crate) fn probing(mut self) -> Self {
+        self.frames.src.probe_only = true;
+        self
     }
 
     /// Exempt this walk from the command-input refusal of a partially
@@ -2025,7 +1998,8 @@ pub(crate) mod tests {
     }
 
     /// A walk over `file` whose size was captured as `size`: probing (the
-    /// positional read's) or not (every other walk's).
+    /// speculative helpers', and the selection walks' set `probing`) or
+    /// not.
     fn source_walk<P: super::Positional>(
         file: &std::sync::Arc<P>,
         size: u64,
@@ -2090,10 +2064,38 @@ pub(crate) mod tests {
         // The frame past the failing bytes probes them no more.
         assert!(!reads.contains(&(starts[2], 4)), "{reads:?}");
 
+        // A walk that may read windows retries the same way: the failing
+        // bytes are a payload it passes over, which owes no readability.
         let mut walk = source_walk(&file, size, false);
-        crate::test_support::assert_err_kind!(
-            walk_skipping(&mut walk),
-            crate::ErrorKind::Io(e) if e.raw_os_error() == Some(libc::EIO),
+        assert_eq!(walk_skipping(&mut walk).expect("the windowed walk"), 3);
+    }
+
+    /// On a cold file of dense frames the walk reads windows; a window that
+    /// fails on a byte inside a payload it passes over is retried for the
+    /// header bytes alone, and the walk completes: a rejected payload owes
+    /// no readability, windows or not.
+    #[test]
+    fn a_failed_window_over_a_passed_payload_is_retried_for_the_header_alone() {
+        const PAYLOAD: usize = 8 * 1024;
+        let (bytes, starts) = raw_file(&vec![(PAYLOAD, 0); 400]);
+        let size = bytes.len() as u64;
+        let payload_300 = starts[300] + (frame_len(PAYLOAD) - PAYLOAD) as u64;
+        let failing = payload_300 + 10..payload_300 + 11;
+        let file = std::sync::Arc::new(LoggedFile {
+            failing: Some(failing.clone()),
+            ..LoggedFile::new(bytes)
+        });
+        let mut walk = source_walk(&file, size, false);
+        assert_eq!(walk_skipping(&mut walk).expect("the windowed walk"), 401);
+        assert!(walk.src.stats.windows > 0, "no window was read");
+        let reads = file.reads.lock().expect("reads").clone();
+        assert!(
+            reads.iter().any(|&(at, len)| {
+                len > super::HEADER_PROBE_SIZE
+                    && at < failing.end
+                    && failing.start < at + len as u64
+            }),
+            "no window covered the failing byte: {reads:?}"
         );
     }
 

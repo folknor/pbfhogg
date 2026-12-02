@@ -461,6 +461,26 @@ fn add_self_selects_node_and_way_blobs_by_claimed_range() {
     );
 }
 
+/// A blob the selection rejects by its claim owes its framing and declared
+/// extent, not a readable payload: both arms pass over a node blob whose
+/// `Blob` envelope is garbage when no node is queried, and agree on the
+/// output. (The full-scan arm used to fetch and parse that envelope, and
+/// refused the file the walker arm read.)
+#[test]
+fn both_arms_pass_over_a_rejected_blob_with_a_malformed_envelope() {
+    let dir = crate::common::test_scratch();
+    let honest = dir.path().join("honest.osm.pbf");
+    write_claim_fixture(&honest);
+    let mut bytes = std::fs::read(&honest).expect("read the fixture");
+    let node_blob = crate::common::adversarial::locate_blobs(&bytes)[NODE_BLOB];
+    bytes[node_blob.blob_start..node_blob.blob_end].fill(0);
+    let garbled = dir.path().join("garbled-nodes.osm.pbf");
+    std::fs::write(&garbled, &bytes).expect("write the garbled file");
+    for run in add_self_on_every_arm(&garbled, &["w10"]) {
+        assert_eq!(run, [('w', 10), ('r', 30)]);
+    }
+}
+
 /// A way blob claiming relations is scheduled for a node query (any
 /// relation may reference the node) and refused after decoding. Before
 /// the refusal the way holding the parent of node 1 was dropped from the

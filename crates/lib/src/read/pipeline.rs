@@ -99,28 +99,85 @@ pub(super) fn should_skip_blob(
     false
 }
 
-fn feed_raw<R: Read + Send>(
+/// What stage 1 passes over by header: the blob filter's rejections and the
+/// transform's ([`DecodeTransform::wants`]).
+struct Selection<'a, X> {
+    filter: Option<&'a BlobFilter>,
+    transform: Option<&'a X>,
+}
+
+impl<X: DecodeTransform> Selection<'_, X> {
+    fn new<'a>(filter: Option<&'a BlobFilter>, transform: &'a X) -> Selection<'a, X> {
+        Selection {
+            filter,
+            transform: X::SELECTS.then_some(transform),
+        }
+    }
+
+    /// Whether anything can be rejected by header.
+    fn can_reject(&self) -> bool {
+        self.transform.is_some() || self.filter.is_some_and(BlobFilter::can_reject)
+    }
+
+    /// Whether a frame is decided by header at all.
+    fn active(&self) -> bool {
+        self.transform.is_some() || self.filter.is_some()
+    }
+
+    /// Whether the data frame with `header` (its indexdata `index`) is
+    /// passed over.
+    fn skips(&self, header: &WireBlobHeader, index: Option<&BlobIndex>) -> bool {
+        self.rejection(header, index).is_some()
+    }
+
+    /// Which part of the selection passes the frame over: the blob filter
+    /// first.
+    fn rejection(&self, header: &WireBlobHeader, index: Option<&BlobIndex>) -> Option<Rejection> {
+        if self
+            .filter
+            .is_some_and(|filter| should_skip_blob(filter, header, index))
+        {
+            return Some(Rejection::Filter);
+        }
+        self.transform
+            .is_some_and(|transform| !transform.wants(header))
+            .then_some(Rejection::Transform)
+    }
+}
+
+/// Who passed a frame over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rejection {
+    Filter,
+    Transform,
+}
+
+/// Stage 1 of [`run_pipeline`]: the blobs of `reader` (those `selection`
+/// keeps) into `raw_tx` in file order, the first error as the last item.
+fn feed_raw<R: Read + Send, X: DecodeTransform>(
     mut reader: BlobReader<R>,
-    filter: Option<&BlobFilter>,
+    selection: &Selection<'_, X>,
     raw_tx: &SyncSender<RawItem>,
     diagnostics: &crate::host::Diagnostics,
     invocation: &crate::host::Recorder,
     shutdown: &AtomicBool,
 ) {
     let metrics = &invocation.metrics().pipeline;
-    let mut unindexed = UnindexedFilterNote::new(filter);
+    let mut unindexed = UnindexedFilterNote::new(selection.filter);
     let mut scratch = [0; FILTER_DRAIN_BUF_BYTES];
-    let seek = filter.and_then(|_| reader.body_skip());
+    let seek = selection.active().then(|| reader.body_skip()).flatten();
     let mut seq = 0;
     // loop-ends: each pass reads one blob; EOF, an error or a closed channel breaks out
     while !shutdown.load(Relaxed) {
-        let result = if let Some(filter) = filter {
+        let result = if selection.active() {
             let mut indexed = None;
+            let mut rejection = None;
             let result = reader.next_filtered_blob(
                 |header| {
                     let index = header.index();
                     indexed = Some(index.is_some());
-                    should_skip_blob(filter, header, index.as_ref())
+                    rejection = selection.rejection(header, index.as_ref());
+                    rejection.is_some()
                 },
                 seek,
                 &mut scratch,
@@ -131,6 +188,11 @@ fn feed_raw<R: Read + Send>(
             match result {
                 Some(Ok(None)) => {
                     metrics.blobs_skipped_by_filter.fetch_add(1, Relaxed);
+                    if rejection == Some(Rejection::Transform)
+                        && let Some(transform) = selection.transform
+                    {
+                        transform.passed_over();
+                    }
                     continue;
                 }
                 Some(Ok(Some(blob))) => Ok(blob),
@@ -153,6 +215,50 @@ fn feed_raw<R: Read + Send>(
         // This key counts only channel items. Frames tracks the physical
         // ordinal and offset, including the filtered frames.
         seq += 1;
+    }
+}
+
+/// Whether the decode pool was built (`Some(true)`) or will never be
+/// (`Some(false)`), for stage 1 to wait on before it starts optional threads.
+#[derive(Default)]
+struct PoolGate {
+    built: Mutex<Option<bool>>,
+    settled: Condvar,
+}
+
+impl PoolGate {
+    /// The first settlement stands; later ones are ignored.
+    fn settle(&self, built: bool) {
+        let mut state = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.is_none() {
+            *state = Some(built);
+        }
+        drop(state);
+        self.settled.notify_all();
+    }
+
+    /// Wait until the build settles; whether the pool was built.
+    fn wait(&self) -> bool {
+        let mut state = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        // loop-ends: the dispatcher settles the gate on every way out
+        loop {
+            if let Some(built) = *state {
+                return built;
+            }
+            state = self
+                .settled
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Settles a [`PoolGate`] as failed when dropped, unless already settled.
+struct SettleOnExit<'a>(&'a PoolGate);
+
+impl Drop for SettleOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.settle(false);
     }
 }
 
@@ -294,7 +400,7 @@ impl Default for PipelineConfig {
 /// [`apply`](Self::apply) is called for every blob the reader yields after
 /// the leading header, concurrently and in unspecified order (the consumer
 /// still sees the results in file order), except a data blob the blob filter
-/// skips, which never reaches it. It runs inside the engine's
+/// or [`wants`](Self::wants) passes over, which never reaches it. It runs inside the engine's
 /// `catch_unwind`, and an error it returns is located at the blob by the
 /// engine.
 ///
@@ -309,6 +415,26 @@ pub(crate) trait DecodeTransform: Sync {
     /// [`crate::blob::Blob::index`] answers in `apply`. With no blob filter
     /// set, the engine skips parsing it otherwise.
     const PARSE_INDEXDATA: bool;
+
+    /// Whether [`Self::wants`] can reject a data blob. When it can, the
+    /// engine decides each data frame by its header with it, as it does with
+    /// a blob filter, before fetching anything.
+    const SELECTS: bool = false;
+
+    /// Whether this transform needs the data blob whose header is `header`
+    /// (its indexdata parsed when [`Self::PARSE_INDEXDATA`]), judged from the
+    /// header alone. A blob it rejects is passed over like one the blob filter
+    /// skips: on a regular file its payload is never read
+    /// (`super::positional_source`), and it never reaches [`Self::apply`].
+    /// Consulted only when [`Self::SELECTS`].
+    fn wants(&self, _header: &WireBlobHeader) -> bool {
+        true
+    }
+
+    /// Stage 1 passed over a data blob [`Self::wants`] rejected (and the
+    /// blob filter, if any, did not), its framing and extent accounted for:
+    /// once per such blob, on the read's own walk only.
+    fn passed_over(&self) {}
 
     /// The slot's result: `None` delivers nothing for this blob. `decode`
     /// decodes the blob as a data block, or runs a projection over its
@@ -722,13 +848,14 @@ where
 /// Runs a three-stage pipeline over a PBF file:
 ///
 /// 1. **Reader thread**: an ordered producer that sends the kept `Blob`s,
-///    numbered in file order, to the dispatcher. Two implementations: the
-///    stream ([`feed_raw`]: sequential I/O, filtering by header, validating
-///    the envelopes of skipped frames), and for a filtered read of a regular
-///    file the positional read (`super::positional`: a header walk, body
-///    reads by position for the kept frames only, completion in file order,
-///    each kept body's admission held until its blob is handed to the raw
-///    channel).
+///    numbered in file order, to the dispatcher: [`feed_raw`], deciding each
+///    data frame by its header (the blob filter, the transform's
+///    [`DecodeTransform::wants`]). On a stream it reads sequentially and
+///    validates the envelopes of skipped frames; for a selective read of a
+///    regular file the same walk runs with the file in `FileReader`'s
+///    positional mode (`super::positional_source`: a skipped payload is not
+///    read, a kept one is read by position), with speculative helpers
+///    reading ahead (`super::positional`).
 /// 2. **Rayon pool**: parallel decompression (zlib) + protobuf parse, then
 ///    the [`DecodeTransform`] on the same worker. The pool is built for this
 ///    run and joined before it returns, thread-local destructors included.
@@ -792,7 +919,9 @@ where
     let has_tag_filter = blob_filter.as_ref().is_some_and(BlobFilter::has_tag_filter);
     blob_reader.set_parse_tagdata(has_tag_filter);
     let refuse_kinds = pipeline_config.kind_claims == crate::scan::classify::KindClaims::Refuse;
-    blob_reader.set_parse_indexdata(blob_filter.is_some() || X::PARSE_INDEXDATA || refuse_kinds);
+    blob_reader.set_parse_indexdata(
+        blob_filter.is_some() || X::PARSE_INDEXDATA || X::SELECTS || refuse_kinds,
+    );
     let source = blob_reader.source().cloned();
     // The capability the caller runs the read under (a reader method's call,
     // a block iterator thread's permit), borrowed by every stage through
@@ -815,10 +944,10 @@ where
     // read has its own decode pool.
     let scratch_pool = &AtomicU64::new(0);
     let shutdown = &AtomicBool::new(false);
-    // Set once the dispatcher's decode pool is built: optional stage-1
-    // threads (every thread of the positional read) start only after it, so
-    // they never take a thread the required startup needs.
-    let pool_ready = &AtomicBool::new(false);
+    // Settled once the dispatcher's decode pool is built or failed: optional
+    // stage-1 threads (the positional read's helpers) start only after a
+    // build, so they never take a thread the required startup needs.
+    let pool_gate = &PoolGate::default();
     // Declared before the scope so it drops after the scope has joined.
     let _emit = EmitOnDrop(metrics, invocation);
     let result = crate::threads::scope(invocation, |scope| {
@@ -830,30 +959,45 @@ where
         // loop ends, and the scope joins it.
         let reader = move || {
             let mut blob_reader = blob_reader;
-            // A filtered read of a regular file goes positional: the frames
-            // the filter rejects are never fetched (`super::positional`). A
-            // filter that cannot reject anything keeps the stream and its
-            // sequential readahead.
-            if let Some(filter) = blob_filter.as_ref().filter(|f| f.can_reject()) {
-                match blob_reader.into_positional() {
-                    Ok(input) => {
-                        super::positional::feed(
-                            input,
-                            filter,
+            let selection = &Selection::new(blob_filter.as_ref(), transform);
+            // A selective read of a regular file goes positional: the frames
+            // the blob filter or the transform rejects by header are never
+            // fetched (`super::positional_source`), and speculative helpers
+            // read ahead for the walk (`super::positional`). A selection that
+            // cannot reject anything keeps the stream and its sequential
+            // readahead.
+            if selection.can_reject() {
+                blob_reader = blob_reader.into_positional();
+                if let Some(seed) = blob_reader.speculation_seed() {
+                    let authorize =
+                        |header: &WireBlobHeader| !selection.skips(header, header.index().as_ref());
+                    let authorize = &authorize;
+                    crate::threads::scope(invocation, |scope| {
+                        // Started once the decode pool is built (a
+                        // millisecond-scale wait), so no helper takes a
+                        // thread the pipeline's required startup needs;
+                        // every one is optional. A failed build stops the
+                        // pipeline instead, and the walk then sends nothing.
+                        let helpers = pool_gate.wait().then(|| {
+                            super::positional::speculate(scope, seed, Some(authorize), invocation)
+                        });
+                        feed_raw(
+                            blob_reader,
+                            selection,
                             &raw_tx,
                             &diagnostics,
                             invocation,
                             shutdown,
-                            pool_ready,
                         );
-                        return;
-                    }
-                    Err(reader) => blob_reader = reader,
+                        // Stopped before the scope joins them.
+                        drop(helpers);
+                    });
+                    return;
                 }
             }
             feed_raw(
                 blob_reader,
-                blob_filter.as_ref(),
+                selection,
                 &raw_tx,
                 &diagnostics,
                 invocation,
@@ -881,9 +1025,9 @@ where
         //   context switching. The minimum is clamped to 1 to handle tiny VMs / CI.
         //   The positional filtered read (`super::positional`) adds threads of
         //   its own to stage 1, every one optional and started only once this
-        //   pool is built: a header walk, body readers and cache warmers,
-        //   mostly blocked on I/O, which this count does not reserve for.
-        //   Refused, they leave that read serial on stage 1.
+        //   pool is built: discovery, body readers on `O_DIRECT` input and
+        //   cache warmers, mostly blocked on I/O, which this count does not
+        //   reserve for. Refused, they leave the walk on stage 1 unaided.
         //
         //   Previously this was hardcoded to 4, which under-utilized machines with
         //   many cores and over-subscribed 2-core machines. Dynamic sizing ensures
@@ -902,6 +1046,9 @@ where
         // outlives an error return from this closure: the reader
         // thread will block forever on a full channel.
         let dispatcher = scope.spawn(move || {
+            // Settles the gate as failed on every way out that did not build
+            // the pool, unwinding included, so stage 1 never waits on it.
+            let _settle = SettleOnExit(pool_gate);
             let decode_threads = decode_thread_count.unwrap_or_else(|| {
                 crate::host::sized_workers(
                     resources.as_ref().map_or(
@@ -919,8 +1066,8 @@ where
                 invocation,
             ) {
                 Ok(pool) => {
-                    pool_ready.store(true, Relaxed);
-                    // A positional read's promotion hook waits on it.
+                    pool_gate.settle(true);
+                    // Hooks waiting on the pipeline's progress observe it.
                     #[cfg(pbfhogg_test_hooks)]
                     faults.ring();
                     pool
@@ -2022,19 +2169,14 @@ mod tests {
         );
     }
 
-    /// A panic in the positional read's ordered release ends the read with
-    /// that panic, every thread of the read joined, instead of hanging. The
-    /// panic lands with discovery parked on the full body budget: the first
-    /// frame is rejected, so the panicking item returns no permit, and every
-    /// admitted permit stays queued until the read's end drops it, after the
-    /// stop is set. Which of the two wakes discovery is not told apart here;
-    /// that the stop alone wakes a budget waiter is pinned in `positional`'s
-    /// own tests.
+    /// A consumer that ends the read early ends its speculation too: the
+    /// helpers stop and are joined before the read returns, whatever they
+    /// were doing, and the consumer's error is the read's.
     #[cfg(pbfhogg_test_hooks)]
     #[test]
-    fn a_positional_release_panic_ends_the_read() {
+    fn a_consumer_error_ends_the_positional_read_and_its_helpers() {
         let dir = pbfhogg_test_scratch::scratch();
-        let path = dir.path().join("release-panic.osm.pbf");
+        let path = dir.path().join("early-end.osm.pbf");
         let mut pbf = fused_pbf(0);
         append_data_frame(&mut pbf, &[0x10, 1], Some(&node_index()), None, 0);
         for id in 1..=40 {
@@ -2042,55 +2184,18 @@ mod tests {
         }
         std::fs::write(&path, &pbf).unwrap();
         let invocation = crate::host::Invocation::new();
-        let faults = invocation.faults();
-        faults.positional_release_hold_at.store(0, Relaxed);
-        faults.positional_release_panic_at.store(0, Relaxed);
-        let panicked = assert_completes("positional release panic", || {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                filtered_ids(
-                    ElementReader::from_path(&path).unwrap(),
-                    Some(BlobFilter::new(false, true, false)),
-                    &invocation,
-                )
-            }))
+        let reader = ElementReader::from_path(&path)
+            .unwrap()
+            .invocation(invocation.clone())
+            .decode_threads(2)
+            .read_ahead(1)
+            .decode_ahead(1)
+            .with_blob_filter(BlobFilter::new(false, true, false));
+        let result = assert_completes("positional early end", || {
+            reader.for_each_fused_blob(BlobIds, |_| Err(crate::Error::internal("consumer stop")))
         });
-        let payload = panicked.err().unwrap();
-        let message = crate::error::panic_message(&*payload);
-        assert!(
-            message.contains(crate::test_hooks::INJECTED_POSITIONAL_RELEASE_PANIC),
-            "{message}"
-        );
-        assert!(!faults.positional_hook_timed_out.load(Relaxed));
-        assert!(faults.positional_budget_waits.load(Relaxed) >= 1);
-    }
-
-    /// The body budget holds discovery: with release held on the first kept
-    /// frame, discovery admits a budget's worth and waits; released, the read
-    /// delivers every frame in order.
-    #[cfg(pbfhogg_test_hooks)]
-    #[test]
-    fn the_body_budget_holds_discovery_until_release_frees_it() {
-        let dir = pbfhogg_test_scratch::scratch();
-        let path = dir.path().join("budget.osm.pbf");
-        let mut pbf = fused_pbf(0);
-        for id in 1..=40 {
-            append_way(&mut pbf, id);
-        }
-        std::fs::write(&path, &pbf).unwrap();
-        let invocation = crate::host::Invocation::new();
-        let faults = invocation.faults();
-        faults.positional_release_hold_at.store(0, Relaxed);
-        let (result, ids) = assert_completes("positional body budget", || {
-            filtered_ids(
-                ElementReader::from_path(&path).unwrap(),
-                Some(BlobFilter::new(false, true, false)),
-                &invocation,
-            )
-        });
-        result.unwrap();
-        assert_eq!(ids, way_ids(1, 1..=40));
-        assert!(!faults.positional_hook_timed_out.load(Relaxed));
-        assert!(faults.positional_budget_waits.load(Relaxed) >= 1);
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("consumer stop"), "{err}");
     }
 
     /// One way blob per id, numbered from blob `first`.
@@ -2102,8 +2207,8 @@ mod tests {
     }
 
     /// An earlier kept frame's body failure is reported ahead of a later
-    /// frame's refusal that discovery reached first: release is held on the
-    /// kept frame until the walk has queued the truncation and ended.
+    /// frame's refusal, which speculative discovery may have reached first:
+    /// the walk alone reports, in its own order.
     #[cfg(pbfhogg_test_hooks)]
     #[test]
     fn an_earlier_body_failure_precedes_a_later_refusal() {
@@ -2111,7 +2216,7 @@ mod tests {
         let path = dir.path().join("two-faults.osm.pbf");
         let mut pbf = fused_pbf(0);
         let kept = u64::try_from(pbf.len()).unwrap();
-        append_way(&mut pbf, 12);
+        append_padded_way(&mut pbf, 12);
         // Rejected by the filter and truncated: a discovery-side refusal.
         append_data_frame(&mut pbf, &[0x10, 1], Some(&node_index()), None, 5);
         std::fs::write(&path, &pbf).unwrap();
@@ -2129,7 +2234,6 @@ mod tests {
         let invocation = crate::host::Invocation::new();
         let faults = invocation.faults();
         faults.positional_body_read_fail.store(true, Relaxed);
-        faults.positional_release_hold_at.store(0, Relaxed);
         let (failed, ids) = assert_completes("two positional faults", || {
             filtered_ids(
                 ElementReader::from_path(&path).unwrap(),
@@ -2145,8 +2249,6 @@ mod tests {
         assert_eq!(failed.blob_index(), Some(1));
         assert_eq!(failed.byte_offset(), Some(crate::blob::ByteOffset(kept)));
         assert!(ids.is_empty());
-        assert!(!faults.positional_hook_timed_out.load(Relaxed));
-        assert_eq!(faults.positional_budget_waits.load(Relaxed), 0);
     }
 
     /// A data frame of `body` whose header carries `indexdata` verbatim.
@@ -2168,7 +2270,10 @@ mod tests {
         pbf.extend_from_slice(body);
     }
 
-    /// The `Blob` envelope of one way.
+    /// The `Blob` envelope of one way, padded with an unknown field past the
+    /// positional walk's header probe, so the walk reads part of it from
+    /// the device (where an injected body-read fault lands) rather than
+    /// wholly from its probe.
     #[cfg(pbfhogg_test_hooks)]
     fn way_body(id: i64) -> Vec<u8> {
         let mut builder = BlockBuilder::new();
@@ -2180,7 +2285,28 @@ mod tests {
             crate::read::wire_schema::blob::RAW,
             &block.bytes,
         );
+        // Field 15 is not in the Blob schema: skipped as unknown.
+        protohoggr::encode_bytes_field(
+            &mut body,
+            15,
+            &vec![0; 2 * crate::tunables::HEADER_PROBE_SIZE],
+        );
         body
+    }
+
+    /// [`append_way`] with the padded envelope of [`way_body`].
+    #[cfg(pbfhogg_test_hooks)]
+    fn append_padded_way(pbf: &mut Vec<u8>, id: i64) {
+        let mut builder = BlockBuilder::new();
+        builder.add_way(id, std::iter::empty::<(&str, &str)>(), &[1], None);
+        let block = builder.take_owned().unwrap().unwrap();
+        append_data_frame(
+            pbf,
+            &way_body(id),
+            Some(&block.index),
+            block.tagdata.as_deref(),
+            0,
+        );
     }
 
     /// Diagnostic events, by key and text.
@@ -2210,13 +2336,13 @@ mod tests {
             .collect()
     }
 
-    /// A frame's deferred indexdata warning is published when release
-    /// reaches the frame, as the stream reports it: before a later frame's
-    /// refusal, and never for a frame after the one that failed, though
-    /// discovery read its header first.
+    /// A frame's indexdata warning is published when the walk reaches the
+    /// frame, as the stream reports it: before a later frame's refusal, and
+    /// never for a frame after the one that failed, though speculative
+    /// discovery may have read its header first.
     #[cfg(pbfhogg_test_hooks)]
     #[test]
-    fn deferred_indexdata_warnings_follow_release_order() {
+    fn indexdata_warnings_follow_the_walk_order() {
         let dir = pbfhogg_test_scratch::scratch();
         let path = dir.path().join("warnings.osm.pbf");
         let ways = || BlobFilter::new(false, true, false);
@@ -2246,12 +2372,12 @@ mod tests {
 
         // The warning-bearing frame, then a later refusal: the warning is
         // visible by the time that frame's blob is delivered. (The
-        // first blob's callback can run before or after release reaches the
+        // first blob's callback can run before or after the walk reaches the
         // second frame, and the second's before or after it reaches the
         // refusal, so neither bound is pinned tighter here. Nor should it
-        // be: release runs ahead of the consumer by design, no contract
+        // be: the walk runs ahead of the consumer by design, no contract
         // promises a warning is unseen by an earlier blob's callback, and the
-        // consumer cannot observe where release stands. Visible by its own
+        // consumer cannot observe where the walk stands. Visible by its own
         // frame's delivery, suppressed after an earlier failure and
         // published with its own frame's failure is the whole contract.)
         let mut pbf = fused_pbf(0);
@@ -2274,10 +2400,10 @@ mod tests {
         );
 
         // A failed frame, then the warning-bearing one: with the fault off
-        // the warning is real; with it on, release fails first and the
-        // warning, though discovered, is never published.
+        // the warning is real; with it on, the walk fails first and the
+        // warning is never published.
         let mut pbf = fused_pbf(0);
-        append_way(&mut pbf, 12);
+        append_padded_way(&mut pbf, 12);
         append_frame_with_indexdata(&mut pbf, &way_body(34), &[0; 5]);
         std::fs::write(&path, &pbf).unwrap();
         let (result, _, warnings) = read(&crate::host::Invocation::new());
@@ -2286,13 +2412,10 @@ mod tests {
         let invocation = crate::host::Invocation::new();
         let faults = invocation.faults();
         faults.positional_body_read_fail.store(true, Relaxed);
-        faults.positional_release_hold_at.store(0, Relaxed);
         let (result, _, warnings) = read(&invocation);
         let err = result.unwrap_err();
         assert_eq!(err.blob_index(), Some(1), "{err}");
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(!faults.positional_hook_timed_out.load(Relaxed));
-        assert_eq!(faults.positional_budget_waits.load(Relaxed), 0);
 
         // The warning-bearing frame is the one that fails: its header was
         // read whole, so its warning is published with its error, as the
@@ -2354,42 +2477,53 @@ mod tests {
         }
     }
 
-    /// The positional read of `path`, driven directly with a ways filter,
-    /// after `resize` changed the file through a second handle once the
-    /// read had captured its size: what it sent, and its body reads.
-    fn feed_resized(
+    /// The positional read of `path` with a ways filter, after `resize`
+    /// changed the file through a second handle once the reader had entered
+    /// the positional mode and captured its size: what it delivered, and its
+    /// body reads.
+    fn read_resized(
         path: &std::path::Path,
         resize: impl FnOnce(&std::fs::File),
-    ) -> (Vec<RawItem>, u64) {
+    ) -> ((Result<()>, DeliveredIds), u64) {
         let host = crate::host::Host::for_tests();
         let entered = host.enter().unwrap();
         let mut blobs = BlobReader::open_in(path, false, &entered).unwrap();
         blobs.leading_header().unwrap();
-        let Ok(input) = blobs.into_positional() else {
-            panic!("a regular file's reader goes positional");
-        };
-        resize(&std::fs::OpenOptions::new().write(true).open(path).unwrap());
-        let (tx, rx) = mpsc::sync_channel(64);
-        let call = &entered.invocation;
-        super::super::positional::feed(
-            input,
-            &BlobFilter::new(false, true, false),
-            &tx,
-            &crate::host::Diagnostics::discard(),
-            call,
-            &AtomicBool::new(false),
-            &AtomicBool::new(true),
+        let blobs = blobs.into_positional();
+        assert!(
+            blobs.speculation_seed().is_some(),
+            "a regular file's reader goes positional"
         );
-        drop(tx);
-        let items = rx.iter().collect();
+        resize(&std::fs::OpenOptions::new().write(true).open(path).unwrap());
+        let call = &entered.invocation;
+        let mut ids = Vec::new();
+        let result = run_pipeline(
+            blobs,
+            call,
+            Some(1),
+            PipelineConfig::default(),
+            Some(BlobFilter::new(false, true, false)),
+            None,
+            crate::host::Diagnostics::discard(),
+            BlobIds,
+            |item| {
+                ids.push(item);
+                Ok(())
+            },
+        );
         let reads = call.metrics().pipeline.positional_body_reads.load(Relaxed);
-        (items, reads)
+        ((result, ids), reads)
     }
 
-    /// `items` are one blob, then `want` located at the file alone.
-    fn assert_one_blob_then(items: &[RawItem], kind: std::io::ErrorKind, want: &str) {
-        let [(0, Ok(_)), (1, Err(err))] = items else {
-            panic!("one blob, then an error: {items:?}");
+    /// One blob delivered, then `want` located at the file alone.
+    fn assert_one_blob_then(
+        (result, ids): &(Result<()>, DeliveredIds),
+        kind: std::io::ErrorKind,
+        want: &str,
+    ) {
+        assert_eq!(ids.len(), 1, "one blob, then an error: {ids:?}");
+        let Err(err) = result else {
+            panic!("one blob, then an error: {result:?}");
         };
         assert!(
             matches!(err.kind(), crate::ErrorKind::Io(e) if e.kind() == kind),
@@ -2419,7 +2553,7 @@ mod tests {
         let mut tailed = pbf.clone();
         tailed.extend_from_slice(&[0xAA, 0xAA]);
         std::fs::write(&path, &tailed).unwrap();
-        let (items, _) = feed_resized(&path, |file| file.set_len(end).unwrap());
+        let (items, _) = read_resized(&path, |file| file.set_len(end).unwrap());
         assert_one_blob_then(
             &items,
             std::io::ErrorKind::UnexpectedEof,
@@ -2427,7 +2561,7 @@ mod tests {
         );
 
         std::fs::write(&path, &pbf).unwrap();
-        let (items, _) = feed_resized(&path, |file| file.set_len(end + 2).unwrap());
+        let (items, _) = read_resized(&path, |file| file.set_len(end + 2).unwrap());
         assert_one_blob_then(
             &items,
             std::io::ErrorKind::InvalidData,
@@ -2438,7 +2572,7 @@ mod tests {
         append_way(&mut grown, 34);
         let short = grown.len() - 3;
         std::fs::write(&path, &grown[..short]).unwrap();
-        let (items, reads) = feed_resized(&path, |file| {
+        let (items, reads) = read_resized(&path, |file| {
             file.write_all_at(&grown[short..], u64::try_from(short).unwrap())
                 .unwrap();
         });
@@ -2454,16 +2588,14 @@ mod tests {
     /// The cache warmers at the production window. A sparse file: kept way
     /// frames, then rejected frames whose payloads are holes, sized so the
     /// next frames start just inside the second window's seed search, and
-    /// last rejected hole frames reaching into a third window. The
-    /// consumer holds the first blob until a warmer has walked a frame, so
-    /// the pipeline backs up, discovery parks on the body budget among the
-    /// leading ways and the second window stays ahead of it. Optional spawn
-    /// 6 is refused: the first body reader and discovery, the three further
-    /// body readers and one warmer start,
-    /// the second warmer is refused, and the read is unaffected. Buffered,
-    /// the warmer's probes go to the page cache; `O_DIRECT`, where the
-    /// scratch accepts it, they go to the read's probe cache, and the walk
-    /// takes at least one header from there.
+    /// last rejected hole frames reaching into a third window. Discovery
+    /// waits after its first header until a warmer has walked a frame, so
+    /// the second window stays ahead of it. The second warmer's spawn is
+    /// refused (after discovery, and on `O_DIRECT` input the four body
+    /// readers, and the first warmer), and the read is unaffected.
+    /// Buffered, the warmer's probes go to the page cache; `O_DIRECT`, where
+    /// the scratch accepts it, they go to the walk's probe cache, and the
+    /// walk takes at least one header from there.
     #[cfg(pbfhogg_test_hooks)]
     #[test]
     fn a_cache_warmer_walks_a_window_ahead_of_discovery() {
@@ -2478,6 +2610,7 @@ mod tests {
     }
 
     #[cfg(pbfhogg_test_hooks)]
+    #[allow(clippy::too_many_lines, reason = "one fixture, one read, its checks")]
     fn warmer_walks_ahead(direct: bool) {
         use crate::tunables::{POSITIONAL_SEED_SEARCH_BYTES, POSITIONAL_WINDOW_BYTES};
         use std::os::unix::fs::FileExt as _;
@@ -2538,8 +2671,15 @@ mod tests {
 
         let invocation = crate::host::Invocation::new();
         let faults = invocation.faults();
-        // Spawns 0 and 1 are the first body reader and discovery.
-        faults.optional_spawn_refuse_at.store(6, Relaxed);
+        faults
+            .positional_discovery_waits_for_warmer
+            .store(true, Relaxed);
+        // On O_DIRECT input spawns 0 to 3 are the body readers; then
+        // discovery; then the two warmers, the second refused.
+        let second_warmer = if direct { 6 } else { 2 };
+        faults
+            .optional_spawn_refuse_at
+            .store(second_warmer, Relaxed);
         #[cfg(feature = "linux-direct-io")]
         let opened = if direct {
             ElementReader::from_path_direct(&path)
@@ -2569,10 +2709,11 @@ mod tests {
         });
         result.unwrap();
         assert_eq!(warmed, Some(true), "no warmer walked a frame");
+        assert!(!faults.positional_hook_timed_out.load(Relaxed));
         let mut expected = way_ids(1, 1..=200);
         expected.extend(way_ids(201 + holes, 1001..=1003));
         assert_eq!(ids, expected);
-        assert_eq!(faults.optional_spawns.load(Relaxed), 7);
+        assert_eq!(faults.optional_spawns.load(Relaxed), second_warmer + 1);
         let call = invocation.call().unwrap();
         let pipeline = &call.metrics().pipeline;
         assert_eq!(pipeline.positional_body_reads.load(Relaxed), 203);
@@ -2586,18 +2727,16 @@ mod tests {
         }
     }
 
-    /// The positional read's threads are optional: it starts serially on
-    /// stage 1 and moves to the threaded shape at one frame boundary. Moved
-    /// before the first frame, mid-read (after indexed frames the
-    /// partial-index guard has observed, a rejected one among them), never,
-    /// or with its body reader or discovery refused (before the first frame
-    /// or mid-read), it reads the same: the same blobs, the same refusal of
-    /// the partial index at the same frame, the same bodies read. Run
-    /// buffered and, where the scratch accepts it, `O_DIRECT`, whose walk
-    /// changes transport at the move.
+    /// The positional read's helpers are optional and change nothing but
+    /// timing: with every helper, with discovery refused (so none), or with
+    /// the first body reader refused on `O_DIRECT` input, it reads the
+    /// same: the same blobs, the same refusal of the partial index at the
+    /// same frame (after indexed frames the guard has observed, a rejected
+    /// one among them), the same bodies read. Run buffered and, where the
+    /// scratch accepts it, `O_DIRECT`.
     #[cfg(pbfhogg_test_hooks)]
     #[test]
-    fn the_positional_read_reads_the_same_serial_threaded_or_moved_between() {
+    fn the_positional_read_reads_the_same_whatever_helpers_start() {
         let dir = pbfhogg_test_scratch::scratch();
         let path = dir.path().join("handoff.osm.pbf");
         let host = crate::host::Host::for_tests();
@@ -2616,18 +2755,11 @@ mod tests {
         std::fs::write(&path, &pbf).unwrap();
         let mut expected = way_ids(1, 1..=3);
         expected.extend(way_ids(5, 4..=6));
-        // (promote at, optional spawn refused, optional spawns attempted).
-        // Boundaries count frames after the OSMHeader: 4 follows the three
-        // ways and the rejected node frame.
-        let schedules: &[(usize, usize, usize)] = &[
-            (0, usize::MAX, 5),
-            (4, usize::MAX, 5),
-            (usize::MAX, usize::MAX, 0),
-            (0, 0, 1),
-            (0, 1, 2),
-            (4, 0, 1),
-            (4, 1, 2),
-        ];
+        // Optional spawn refused: none; spawn 0 (discovery on buffered
+        // input, the first body reader on O_DIRECT input, which then runs
+        // discovery on headers alone); spawn 1 (the second body reader, on
+        // O_DIRECT input). The file is under one window: no warmers.
+        let schedules: &[usize] = &[usize::MAX, 0, 1];
         #[cfg(feature = "linux-direct-io")]
         let modes = if crate::test_support::direct_reads_supported(dir.path(), "the O_DIRECT runs")
         {
@@ -2638,11 +2770,19 @@ mod tests {
         #[cfg(not(feature = "linux-direct-io"))]
         let modes = vec![false];
         for direct in modes {
-            for &(promote_at, refuse_at, spawns) in schedules {
-                let label = format!("direct {direct}, promote at {promote_at}, refuse {refuse_at}");
+            for &refuse_at in schedules {
+                // On O_DIRECT input four body readers until the refused one
+                // (a refusal ends them), then discovery; buffered, discovery
+                // alone.
+                let spawns = match (direct, refuse_at) {
+                    (false, _) => 1,
+                    (true, 0) => 2,
+                    (true, 1) => 3,
+                    (true, _) => 5,
+                };
+                let label = format!("direct {direct}, refuse {refuse_at}");
                 let invocation = crate::host::Invocation::new();
                 let faults = invocation.faults();
-                faults.positional_promote_at.store(promote_at, Relaxed);
                 faults.optional_spawn_refuse_at.store(refuse_at, Relaxed);
                 let reader = ElementReader::open_in(&path, direct, &entered).unwrap();
                 let (result, ids) = assert_completes(&label, || {
@@ -2664,10 +2804,6 @@ mod tests {
                     "{label}"
                 );
                 assert_eq!(ids, expected, "{label}");
-                assert!(!faults.positional_hook_timed_out.load(Relaxed), "{label}");
-                // Spawns 0 and 1 are the body reader and discovery; the
-                // three further readers follow a move (no warmers: the file
-                // is under one window, and none under O_DIRECT).
                 assert_eq!(faults.optional_spawns.load(Relaxed), spawns, "{label}");
                 let call = invocation.call().unwrap();
                 let pipeline = &call.metrics().pipeline;
@@ -2729,10 +2865,14 @@ mod tests {
             Some(ways()),
             &parsed,
         );
-        // Positional: the way's body and the unknown frame's were read (and
-        // the readers may have read the way after it before release stopped).
+        // Positional: the way's body and the unknown frame's were read, and
+        // the walk stopped at the unknown frame's envelope, before the way
+        // after it.
         let call = parsed.call().unwrap();
-        assert!(call.metrics().pipeline.positional_body_reads.load(Relaxed) >= 2);
+        assert_eq!(
+            call.metrics().pipeline.positional_body_reads.load(Relaxed),
+            2
+        );
         drop(call);
         let (stream, stream_ids) = filtered_ids(
             ElementReader::for_tests(Cursor::new(&pbf)).unwrap(),

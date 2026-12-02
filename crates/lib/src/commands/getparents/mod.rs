@@ -204,8 +204,9 @@ pub(crate) fn getparents_with_arm(
 }
 
 /// Which data blobs can contribute a match, judged from each blob's
-/// indexdata claim. The one rule both arms select by: the walker schedules
-/// through it, the full scan's transform skips before decoding through it.
+/// indexdata claim. The one rule both arms select by, from the header,
+/// before a rejected blob's payload is fetched: the walker schedules
+/// through it, the full scan's pipeline passes over through it.
 ///
 /// - node blob: only a queried node itself (`--add-self`), so only when the
 ///   claimed ID range holds a queried node ID;
@@ -228,9 +229,10 @@ pub(crate) fn getparents_with_arm(
 /// query, is structural: a parent is found through its refs and members,
 /// which no indexdata claim describes. Only a reverse index from referenced
 /// IDs to blobs, bound to the exact file, would narrow it, and that pays
-/// only for repeated queries against one file. On the full-scan arm the wall
-/// is the sequential read of every byte (europe 34 GB in about 10.5 s,
-/// unchanged by this selection), so nothing short of skipping bytes moves it.
+/// only for repeated queries against one file. On the full-scan arm of a
+/// regular file the blobs this rule rejects are not read at all
+/// (`read::positional_source`), so the wall is the read of the selected
+/// kinds' bytes: for a node query, the way and relation sections.
 struct Selection<'q> {
     ids: &'q ElementIds,
     add_self: bool,
@@ -265,18 +267,30 @@ impl<'q> Selection<'q> {
 }
 
 /// The full scan arm's transform: a data blob [`Selection`] refuses is
-/// skipped before it is decompressed and counted; every other data blob
-/// goes through [`parents_in`].
+/// passed over by its header, before anything of it is fetched, as the
+/// walker arm passes it over (`DecodeTransform::wants`); every other data
+/// blob goes through [`parents_in`].
 struct SelectedParents<'q, 'l> {
     selection: Selection<'q>,
     coords: crate::owned::WayCoords,
     limits: &'l crate::commands::split::Limits,
+    /// Data blobs this read passed over by the selection.
     skipped: &'l std::sync::atomic::AtomicU64,
 }
 
 impl crate::read::pipeline::DecodeTransform for SelectedParents<'_, '_> {
     type Out = (Vec<OwnedBlock>, (u64, u64, u64));
     const PARSE_INDEXDATA: bool = true;
+    const SELECTS: bool = true;
+
+    fn wants(&self, header: &crate::blob::WireBlobHeader) -> bool {
+        self.selection.wants(header.index().as_ref())
+    }
+
+    fn passed_over(&self) {
+        self.skipped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 
     fn apply(
         &self,
@@ -284,11 +298,6 @@ impl crate::read::pipeline::DecodeTransform for SelectedParents<'_, '_> {
         decode: crate::read::pipeline::Decoder<'_>,
     ) -> Option<crate::Result<Self::Out>> {
         if blob.get_type() != crate::blob::BlobType::OsmData {
-            return None;
-        }
-        if !self.selection.wants(blob.index().as_ref()) {
-            self.skipped
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return None;
         }
         let (ids, add_self) = (self.selection.ids, self.selection.add_self);
@@ -309,6 +318,13 @@ fn getparents_walker(
     let selection = Selection::new(ids, opts);
 
     host.invocation.marker("GETPARENTS_SCHEDULE_START");
+    // Windows allowed: on a cold file of dense frames the walker reads
+    // headers a window at a time and advises the stretch after it, which
+    // reads rejected payloads too; probes alone walked a Germany-sized file
+    // at one device round trip per frame (6.0 s cold against 0.64 s warm,
+    // bygg). A rejected payload still owes no readability: a failed window
+    // is retried for the needed bytes alone. Whether helpers that read
+    // headers only should replace the windows here is pbfhogg#103's.
     let mut walker = HeaderWalker::open(input, host)?;
     let mut header_block: Option<crate::HeaderBlock> = None;
     let mut schedule: Vec<crate::scan::classify::ScheduledBlob> = Vec::new();
@@ -430,8 +446,9 @@ fn getparents_pipelined(
     host: &crate::host::Entered<'_>,
 ) -> Result<GetparentsStats> {
     // No `BlobFilter`: the selection needs the query's ID sets, which a
-    // filter cannot borrow, so the transform applies it, at the same point
-    // in the decode task (before decompression) where a filter would.
+    // filter cannot borrow, so the transform carries it
+    // (`DecodeTransform::wants`) and the pipeline applies it to each header,
+    // as it applies a filter: a rejected payload is never fetched.
     let reader = ElementReader::open_in(input, write.direct_reads, host)?.refusing_kind_claims();
     let coords = crate::owned::WayCoords::of_input(reader.header());
     let header_bytes = super::output_header::build_one(

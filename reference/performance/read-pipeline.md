@@ -1,5 +1,42 @@
 # Read Pipeline
 
+## Positional mode in `FileReader`, speculative helpers (bygg, 2026-12-02, uncommitted against `36d98807`)
+
+The positional filtered read becomes a mode of `FileReader`
+(`read::positional_source`): the pipeline's stage 1 is the stream's own
+walk, serial, with rejected payloads passed by extent and kept ones read by
+exact `pread`, and the release state machine, body budget and walk handoff
+are gone. Speculative helpers (`read::positional`) read ahead: a discovery
+thread on the true header chain advising `WILLNEED` over each kept body's
+exact extent (buffered) or reading it into a body cache (`O_DIRECT`), plus the
+32 warmers. The serial header-first commands enter the same mode. Single
+exploratory `--iterations 1` cells on the dirty tree; the HEAD figures for
+the tag-select shapes are the committed A/B medians recorded below, the
+copy-pbf and parent-select ones fresh `--commit 36d98807` cells:
+
+| Shape (planet) | HEAD | Dirty | Run(s) |
+|---|---:|---:|---|
+| `tag-select r/type=multipolygon --omit-referenced yes` | 1.06 s | 1.1 s | `bc157faf` |
+| same, `w/highway=primary` (whole way section kept) | 12.4 s | 11.8 s | `03d3f2c1` |
+| relation, `--direct-io yes` | 1.03 s | 1.1 s | `9c1c80d3` |
+| `copy-pbf --type relation` (`cat --type relation`) | 12.2 s | 0.68 s | `4454dfce`, `3a5f7b17` |
+| `parent-select` (walker arm, unchanged) | 9.4 s | 9.4 s | `82313a59`, `ce1305c6` |
+
+After the review fixes (body cache as the readers' queue, retirement on
+every frame, whole-body moves on `O_DIRECT`, and the helpers' horizon
+counted from the walk) the direct relation cell took 1.7 s (`a3f5390e`):
+the warmers were capped at 2 GiB past the walk instead of their own 8 GiB
+past discovery, and the walk read 11,570 headers itself (1.02 s of miss
+wait) against 3,079 (0.37 s) before. With the horizon at the warmers' reach
+plus one window: 1.1 s direct (`7b930bac`), 1.2 s buffered (`30e75271`).
+
+Serial copy-out of kept bodies on stage 1 does not bind the dense keep
+(11.8 s); parallel copy-out stays unbuilt. `parent-select`'s default query
+takes the walker arm on planet, which already selected before fetching, so
+the full-scan arm's change does not show there. No bench restricts the
+indexed `diff` pair to some kinds. A committed matched A/B replaces these
+cells.
+
 ## Positional read keeps header continuations, 32 warmers (bygg, 2026-12-02, `0b12ea47` against `54e6b83e`)
 
 New counters split the direct relation read's 3.3 s: the header walk

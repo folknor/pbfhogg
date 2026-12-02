@@ -190,11 +190,12 @@ enum Formatted {
     Oversize(PrimitiveBlock, EscapedStrings),
 }
 
-/// The decode-worker side of export: skips a data blob whose indexdata
-/// claims a kind export does not emit under `--type` (relations always),
-/// and formats every other data block.
+/// The decode-worker side of export: passes over a data blob whose
+/// indexdata claims a kind export does not emit under `--type` (relations
+/// always), by its header before anything of it is fetched
+/// (`DecodeTransform::wants`), and formats every other data block.
 ///
-/// The skip is made here, not through a `BlobFilter`: a filter makes the
+/// The skip is the transform's, not a `BlobFilter`'s: a filter makes the
 /// read note an unindexed input, and export proceeds without indexdata
 /// silently. Expression and tag-key pruning are not made at all, though the
 /// expressions and tagdata would allow them: the summary counts untagged
@@ -208,6 +209,14 @@ struct ExportBlocks<'o> {
 impl DecodeTransform for ExportBlocks<'_> {
     type Out = Formatted;
     const PARSE_INDEXDATA: bool = true;
+    const SELECTS: bool = true;
+
+    /// An unindexed blob is kept: its elements are selected after decoding.
+    fn wants(&self, header: &crate::blob::WireBlobHeader) -> bool {
+        header
+            .index()
+            .is_none_or(|index| admits_kind(self.opts.types, index.kind))
+    }
 
     fn apply(
         &self,
@@ -215,11 +224,6 @@ impl DecodeTransform for ExportBlocks<'_> {
         decode: Decoder<'_>,
     ) -> Option<crate::Result<Formatted>> {
         if blob.get_type() != crate::blob::BlobType::OsmData {
-            return None;
-        }
-        if let Some(index) = blob.index()
-            && !admits_kind(self.opts.types, index.kind)
-        {
             return None;
         }
         Some(
@@ -751,6 +755,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A blob of a kind `--type` leaves out is passed over by its header and
+    /// never read: a nodes-only export of a file whose way blob carries a
+    /// garbage `Blob` envelope succeeds with the nodes an intact file gives.
+    #[test]
+    fn an_excluded_kind_is_not_read() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("fixture.osm.pbf");
+        write_fixture(&input);
+        let opts = ExportOptions::new(
+            ExportFormat::GeoJsonSeq,
+            ExportTypes::NodesOnly,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .expect("options");
+        let (want, want_counts) = run(&input, &opts, usize::MAX);
+
+        let mut bytes = std::fs::read(&input).expect("read fixture");
+        let host = crate::host::Host::for_tests();
+        let entered = host.enter().expect("enter");
+        let mut walker =
+            crate::read::header_walker::HeaderWalker::open(&input, &entered).expect("walker");
+        let mut garbled = false;
+        while let Some(meta) = walker.next_header().expect("header") {
+            if meta
+                .index
+                .as_ref()
+                .is_some_and(|idx| idx.kind == crate::ElementKind::Way)
+            {
+                let start = usize::try_from(meta.data_offset).expect("offset");
+                bytes[start..start + meta.data_size].fill(0);
+                garbled = true;
+            }
+        }
+        assert!(garbled, "the fixture has an indexed way blob");
+        let garbled_input = dir.path().join("garbled-ways.osm.pbf");
+        std::fs::write(&garbled_input, &bytes).expect("write garbled");
+        let (got, counts) = run(&garbled_input, &opts, usize::MAX);
+        assert_eq!(counts, want_counts);
+        assert!(got == want, "output differs");
     }
 
     #[test]

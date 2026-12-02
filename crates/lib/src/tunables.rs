@@ -247,26 +247,47 @@ pub(crate) const REPACK_RETAINED_SOURCE_BYTES: usize = 128 * 1024 * 1024;
 /// in chunks of this size through one reused buffer per pipeline.
 pub(crate) const FILTER_DRAIN_BUF_BYTES: usize = 8 * 1024;
 
-/// Positional filtered read (`read::positional`): threads reading the
-/// bodies of kept frames by position, each one exact read per frame. The
-/// header walk decides frames far faster than one device latency per body,
-/// so these supply the read queue depth for kept bodies.
+/// Speculation for a walk in the positional mode (`read::positional`), on
+/// `O_DIRECT` input: threads reading the bodies discovery authorizes ahead of
+/// the walk, each one exact read per frame, into the body cache the walk
+/// takes them from. They supply the read queue depth for kept bodies that
+/// the page cache and `WILLNEED` supply on buffered input.
 pub(crate) const POSITIONAL_BODY_READERS: usize = 4;
 
-/// Positional filtered read: kept frames whose body read has been issued
-/// but whose blob the ordered release has not yet passed on, and the body
-/// bytes they may hold. Bounds the memory the header walk can run ahead
-/// with; one frame is always admitted whatever its size.
+/// Speculation on `O_DIRECT` input: the bodies the body cache may hold or
+/// have in flight ahead of the walk, and their bytes. A full cache holds
+/// discovery, never the walk, which reads a body itself when it is not
+/// there; one body is always admitted whatever its size.
 pub(crate) const POSITIONAL_BODY_FRAMES: usize = 32;
 pub(crate) const POSITIONAL_BODY_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Positional filtered read: frames the header walk may have decided ahead
-/// of the ordered release (skipped and kept alike).
-pub(crate) const POSITIONAL_RELEASE_DEPTH: usize = 1024;
+/// Speculation: how far past the end of the walk's completed prefix
+/// discovery may walk headers and the warmers may claim windows. Helpers
+/// wait there, so a stalled consumer does not leave them warming headers it
+/// will not reach for a long time. The warmers' own reach past discovery
+/// (`POSITIONAL_SPECULATORS` windows) plus the window discovery stands in:
+/// at a quarter of that, 2 GiB, the warmers fell behind a planet relation
+/// walk on `O_DIRECT` input and it read about 11,600 headers itself instead
+/// of about 3,100 (1.7 s against 1.1 s, bygg, 2026-12-02).
+pub(crate) const POSITIONAL_LOOKAHEAD_BYTES: u64 =
+    POSITIONAL_WINDOW_BYTES * (POSITIONAL_SPECULATORS as u64 + 1);
 
-/// Positional filtered read, speculative header warming: walker threads,
-/// each claiming the next window of this many bytes ahead of the header
-/// walk, at most `POSITIONAL_SPECULATORS` windows past it. The header walk
+/// Speculation on buffered input: the bytes of authorized bodies discovery
+/// may have advised `WILLNEED` past the end of the walk's completed prefix.
+/// The kernel reads them asynchronously, which is the read queue depth for
+/// kept bodies; past this discovery waits for the walk.
+pub(crate) const POSITIONAL_ADVICE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Speculation on buffered input: the bodies discovery may have advised past
+/// the end of the walk's completed prefix, whatever their bytes, so a run of
+/// tiny kept frames behind a stalled walk does not grow discovery's record of
+/// them without bound. Far above what `POSITIONAL_ADVICE_BYTES` admits of
+/// planet-sized frames.
+pub(crate) const POSITIONAL_ADVICE_FRAMES: usize = 4096;
+
+/// Speculation, header warming: walker threads, each claiming the next
+/// window of this many bytes ahead of discovery's header walk, at most
+/// `POSITIONAL_SPECULATORS` windows past it. The header walk
 /// is a dependency chain at queue depth one; the speculators walk later
 /// windows from a resynchronised frame start so that the walk's probes
 /// find their pages cached (on `O_DIRECT` input, their bytes in the read's
@@ -288,12 +309,25 @@ pub(crate) const POSITIONAL_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const POSITIONAL_SEED_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const POSITIONAL_SEED_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Positional filtered read on `O_DIRECT` input: the most probe bytes the
-/// warmers may hold for the header walk, which bypasses the page cache and
-/// so cannot be warmed through it. A planet's lookahead holds a few
-/// thousand 4 KiB probes; a dense file could hold far more, and a full
-/// cache only means the walk reads the rest itself.
-pub(crate) const POSITIONAL_PROBE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Speculation on `O_DIRECT` input: the most probe bytes discovery and the
+/// warmers may hold for the walk, which bypasses the page cache and so
+/// cannot be warmed through it. Sized for the lookahead it serves
+/// (`POSITIONAL_LOOKAHEAD_BYTES`): on a planet with locations on ways
+/// (about 470 KB frames) that is about 18,800 frames, each a 4 KiB probe and
+/// usually a header continuation. Admission is first come, so a cache too
+/// small for the lookahead keeps the far heads of the warmers' windows and
+/// refuses what the walk reaches next; a full cache only means the walk
+/// reads the rest itself.
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+pub(crate) const POSITIONAL_PROBE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Speculation on `O_DIRECT` input: the most probe entries held, whatever
+/// their bytes, since a header continuation can be a few bytes and a
+/// payload-byte cap alone would not bound the map. Two entries per frame of
+/// the lookahead on the smallest frames measured (the 470 KB above), with
+/// room to spare.
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+pub(crate) const POSITIONAL_PROBE_CACHE_ENTRIES: usize = 96 * 1024;
 
 /// Number of raw blobs the I/O thread can read ahead.
 pub(crate) const DEFAULT_READ_AHEAD: usize = 16;

@@ -1191,7 +1191,7 @@ impl DirectExtents {
     }
 
     /// The opened file, shared, for a reader that goes on by position after
-    /// this source is dropped (the positional pipelined read).
+    /// this source is dropped (`FileReader`'s positional mode).
     pub(crate) fn shared_file(&self) -> Arc<File> {
         Arc::clone(&self.file)
     }

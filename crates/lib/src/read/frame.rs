@@ -28,8 +28,13 @@
 //! a seekable stream (a plain `Seek::seek` discards the buffer, see
 //! `reference/performance/read-pipeline.md` "`seek_raw` BufReader-discard fix"),
 //! `FileReader::skip` for the command readers (the same for buffered input,
-//! a discarding read for O_DIRECT), and an extent check against the size
-//! captured at open for the pread walker.
+//! a discarding read for O_DIRECT, and in the positional mode an extent
+//! check against the size captured on entering it), and an extent check
+//! against the size captured at open for the pread walker. A
+//! `Frames<FileReader>` appends a header and a payload through separate
+//! functions (`FileReader::append_header`, `FileReader::append_payload`),
+//! so the positional mode can clip the one to the captured size and read
+//! the other at its declared length.
 //!
 //! # EOF policy
 //!
@@ -101,7 +106,7 @@ impl<R: Read> FrameSource for R {
     /// `FileReader` is such a reader, and `Read::read_buf` is unstable, so it
     /// cannot opt out here. A `Frames` built over a `FileReader` by
     /// [`Frames::over_file`] or [`Frames::of_file_input`] uses
-    /// `FileReader::append_to` instead, which is zero-free; this fallback
+    /// `FileReader::append_payload` instead, which is zero-free; this fallback
     /// remains for every other reader, including a `FileReader` handed to
     /// the public `BlobReader::new`, where it is slower but equally correct.
     fn append(&mut self, n: usize, out: &mut Vec<u8>) -> std::io::Result<usize> {
@@ -323,11 +328,16 @@ pub(crate) fn partial_index_error() -> Error {
 #[derive(Clone, Debug)]
 pub(crate) struct Frames<S> {
     pub(crate) src: S,
-    /// How header and payload bytes are appended from `src`: the source's
-    /// [`FrameSource::append`], or the zero-free `FileReader::append_to`
-    /// chosen by the `FileReader` constructors (a trait impl cannot pick it:
-    /// the blanket impl over `Read` already covers `FileReader`).
+    /// How header bytes are appended from `src`: the source's
+    /// [`FrameSource::append`], or `FileReader::append_header` chosen by the
+    /// `FileReader` constructors (a trait impl cannot pick it: the blanket
+    /// impl over `Read` already covers `FileReader`).
     append: AppendFn<S>,
+    /// How payload bytes are appended: the same as `append` for every source
+    /// but a `FileReader`, whose positional mode reads a payload at its
+    /// declared length where it clips a header to the captured size
+    /// (`FileReader::append_payload`).
+    append_payload: AppendFn<S>,
     /// The source's position: a frame boundary between frames, the payload
     /// start while one is pending. `None` when the source has no position or
     /// a failure left it unknown.
@@ -351,11 +361,6 @@ pub(crate) struct Frames<S> {
     /// default on a command input ([`Self::of_input`], and
     /// `BlobReader::open_in`); see [`Self::accept_partial_index`].
     partial_index: Option<PartialIndexGuard<FrameId>>,
-    /// The guard was detached ([`Self::detach_partial_index`]): the walk
-    /// still parses each data frame's indexdata for the observation and
-    /// hands it out in its [`FrameCompletion`], and whoever holds the guard
-    /// commits it in frame order.
-    guard_detached: bool,
 }
 
 /// The append a [`Frames`] reads header and payload bytes with.
@@ -367,13 +372,21 @@ impl<S: FrameSource> Frames<S> {
     /// beginning of the input or has no position to say otherwise, and is
     /// unknown for a walk that starts mid-input.
     pub(crate) fn new(src: S, start: Option<u64>, fields: HeaderFields) -> Self {
-        Self::with_append(src, start, fields, <S as FrameSource>::append)
+        let append = <S as FrameSource>::append;
+        Self::with_append(src, start, fields, append, append)
     }
 
-    fn with_append(src: S, start: Option<u64>, fields: HeaderFields, append: AppendFn<S>) -> Self {
+    fn with_append(
+        src: S,
+        start: Option<u64>,
+        fields: HeaderFields,
+        append: AppendFn<S>,
+        append_payload: AppendFn<S>,
+    ) -> Self {
         Frames {
             src,
             append,
+            append_payload,
             pos: start,
             stream_start: start.unwrap_or(0),
             next_ordinal: matches!(start, None | Some(0)).then_some(0),
@@ -387,7 +400,6 @@ impl<S: FrameSource> Frames<S> {
             pending: None,
             failed: false,
             partial_index: None,
-            guard_detached: false,
         }
     }
 
@@ -402,10 +414,42 @@ impl<S: FrameSource> Frames<S> {
 
 impl Frames<FileReader> {
     /// [`Frames::new`] over a `FileReader`, appending through the zero-free
-    /// `FileReader::append_to`. Every `Frames<FileReader>` the crate builds
-    /// goes through this or [`Self::of_file_input`].
+    /// `FileReader::append_header` and `FileReader::append_payload`. Every
+    /// `Frames<FileReader>` the crate builds goes through this or
+    /// [`Self::of_file_input`].
     pub(crate) fn over_file(src: FileReader, start: Option<u64>, fields: HeaderFields) -> Self {
-        Self::with_append(src, start, fields, FileReader::append_to)
+        Self::with_append(
+            src,
+            start,
+            fields,
+            FileReader::append_header,
+            FileReader::append_payload,
+        )
+    }
+
+    /// This walk with its reader in the positional mode
+    /// (`FileReader::into_positional`), when it stands healthy between
+    /// frames at a known position and the reader qualifies: from here on a
+    /// skipped payload is not read. The walk back, unchanged, otherwise.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the refusal hands the walk back whole; taken once per walk"
+    )]
+    pub(crate) fn into_positional(self) -> std::result::Result<Self, Self> {
+        if self.src.is_positional() {
+            return Ok(self);
+        }
+        // Detachable means between frames, unfailed, at a known position.
+        let (src, parked) = self.detach()?;
+        let Some(pos) = parked.position() else {
+            return Err(parked.attach_file(src));
+        };
+        let path = parked.path.clone();
+        let cancel = parked.cancel.clone();
+        match src.into_positional(pos, path, &cancel) {
+            Ok(src) => Ok(parked.attach_file(src)),
+            Err(src) => Err(parked.attach_file(src)),
+        }
     }
 
     /// [`Frames::of_input`] over a `FileReader`, as [`Self::over_file`].
@@ -454,6 +498,7 @@ impl<S> Frames<S> {
         let Frames {
             src,
             append: _,
+            append_payload: _,
             pos,
             stream_start,
             next_ordinal,
@@ -467,11 +512,11 @@ impl<S> Frames<S> {
             pending: _,
             failed: _,
             partial_index,
-            guard_detached,
         } = self;
         let state = Frames {
             src: Detached,
             append: detached_append,
+            append_payload: detached_append,
             pos,
             stream_start,
             next_ordinal,
@@ -485,19 +530,20 @@ impl<S> Frames<S> {
             pending: None,
             failed: false,
             partial_index,
-            guard_detached,
         };
         Ok((src, state))
     }
 }
 
 impl Frames<Detached> {
-    /// Give a detached walk its new source `src`, which must stand at the
-    /// walk's position: the walk goes on exactly where it stood.
-    pub(crate) fn attach<T: FrameSource>(self, src: T) -> Frames<T> {
+    /// Give a detached walk the `FileReader` `src`, which must stand at the
+    /// walk's position, with its own header and payload appends
+    /// ([`Frames::over_file`]): the walk goes on exactly where it stood.
+    pub(crate) fn attach_file(self, src: FileReader) -> Frames<FileReader> {
         let Frames {
             src: Detached,
             append: _,
+            append_payload: _,
             pos,
             stream_start,
             next_ordinal,
@@ -511,11 +557,11 @@ impl Frames<Detached> {
             pending,
             failed,
             partial_index,
-            guard_detached,
         } = self;
         Frames {
             src,
-            append: <T as FrameSource>::append,
+            append: FileReader::append_header,
+            append_payload: FileReader::append_payload,
             pos,
             stream_start,
             next_ordinal,
@@ -529,7 +575,6 @@ impl Frames<Detached> {
             pending,
             failed,
             partial_index,
-            guard_detached,
         }
     }
 }
@@ -575,20 +620,6 @@ impl<S> Frames<S> {
     /// descriptions. The call site says which.
     pub(crate) fn accept_partial_index(&mut self) {
         self.partial_index = None;
-        self.guard_detached = false;
-    }
-
-    /// Take the partial-index guard out of this walk, with what it has seen,
-    /// for a reader that completes frames in order on another thread than
-    /// the one walking headers. The walk keeps parsing each data frame's
-    /// indexdata for the observation and returns it in each
-    /// [`FrameCompletion`] instead of judging it; the holder commits each
-    /// completion with [`PartialIndexGuard::commit`] once that frame's
-    /// payload is accounted for. `None` when the walk was not refusing.
-    pub(crate) fn detach_partial_index(&mut self) -> Option<PartialIndexGuard<FrameId>> {
-        let guard = self.partial_index.take();
-        self.guard_detached = guard.is_some();
-        guard
     }
 
     pub(crate) fn set_path(&mut self, path: Option<Arc<Path>>) {
@@ -808,7 +839,7 @@ impl<S: FrameSource> Frames<S> {
             return Err(truncated(TruncatedPart::Header, header_len, header_start));
         }
 
-        let refusing = self.partial_index.is_some() || self.guard_detached;
+        let refusing = self.partial_index.is_some();
         let mut header = WireBlobHeader::parse(
             &self.header_buf,
             self.fields.tagdata,
@@ -863,8 +894,15 @@ impl<S: FrameSource> Frames<S> {
     /// Append the pending payload to `out`.
     pub(crate) fn read_payload(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let pending = self.take_pending()?;
-        let got = (self.append)(&mut self.src, pending.data_size, out);
+        let got = (self.append_payload)(&mut self.src, pending.data_size, out);
         self.complete_payload(pending, got)
+    }
+
+    /// The pending frame's `BlobHeader` bytes, as read: valid between
+    /// [`Self::next_header`] and the next header. For a caller that writes
+    /// the frame out verbatim (typed `cat`).
+    pub(crate) fn header_bytes(&self) -> &[u8] {
+        &self.header_buf
     }
 
     /// Judge a payload read that delivered `got` bytes of the pending
@@ -1005,21 +1043,13 @@ impl<S: Read> Frames<S> {
 }
 
 impl<S: FrameSkip> Frames<S> {
-    /// Pass over the pending payload without reading it.
+    /// Pass over the pending payload without reading it. On a positional
+    /// source the skip is the check of the payload's declared extent against
+    /// the input's size.
     pub(crate) fn skip_payload(&mut self) -> Result<()> {
-        self.skip_payload_completed().map(|_| ())
-    }
-
-    /// [`Self::skip_payload`], returning the frame's completion: what a walk
-    /// whose guard is detached ([`Self::detach_partial_index`]) hands to the
-    /// guard's holder. On a positional source the skip is the check of the
-    /// payload's declared extent against the input's size, so a frame whose
-    /// body is read later on another thread passes through here too: the
-    /// extent check and the truncation it raises are the skip's.
-    pub(crate) fn skip_payload_completed(&mut self) -> Result<FrameCompletion> {
         let pending = self.take_pending()?;
         match self.src.skip_bytes(pending.data_size as u64) {
-            Ok(true) => self.finish(pending),
+            Ok(true) => self.finish(pending).map(|_| ()),
             Ok(false) => {
                 let err = truncated(TruncatedPart::Payload, pending.data_size, self.pos);
                 Err(self.fail(pending.id, err))
@@ -1073,13 +1103,6 @@ fn used_after_failure() -> Error {
 enum TruncatedPart {
     Header,
     Payload,
-}
-
-/// The payload truncation, for a reader that reads a payload outside the
-/// walk (the positional pipelined read): the same error the walk raises.
-#[cold]
-pub(crate) fn payload_truncated(len: usize, payload_start: Option<u64>) -> Error {
-    truncated(TruncatedPart::Payload, len, payload_start)
 }
 
 /// The one truncation error: the frame's declared part of `len` bytes from

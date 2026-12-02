@@ -757,11 +757,36 @@
   the start, is refused at the end of the walk. Readers built with
   `ElementReader::new` over any other `Read`, and filters that cannot reject
   any blob, keep streaming and keep validating rejected envelopes. The
-  read's own threads (a header walk, body readers and cache warmers) are
-  optional, started once the decode pool is built: where the process
-  cannot create the header walk or its first body reader, the read runs
-  serially on its reader thread, and a refused further reader or warmer
-  is one fewer, so a filtered read needs no thread the stream did not.
+  read's own helper threads (a header walk running ahead, body readers on
+  `--direct-io` input and cache warmers) are optional, started once the
+  decode pool is built: a refused one is one fewer, and with none the read
+  runs on its reader thread alone, so a filtered read needs no thread the
+  stream did not.
+
+- **Header-first commands no longer read the blobs they pass over.**
+  `cat --type`, a `diff` or `derive-changes` restricted to some kinds,
+  `inspect --show-element`, `getid`'s forced scan, `export` (blobs of
+  kinds `--type` leaves out), the indexdata probe every command runs
+  first, and `getparents` on large inputs now walk a regular file's blob
+  headers by position and read only the bodies they keep, as the filtered
+  read above does (`getparents` on smaller inputs keeps its header walk,
+  which on a file of small blobs reads ahead in windows that can cover
+  blobs it passes over); `cat --type` and `inspect --show-element` with the same helper
+  threads reading ahead. On bygg, `cat --type relation` over planet takes
+  0.68 s instead of 12.2 s. Behavior change, the same as the filtered
+  read's: on a regular file, a blob any of these passes over by its
+  header is checked for its framing and declared extent only, and its
+  payload is not read, so an unreadable payload there is no longer
+  reported. `export` and `getparents` on large inputs also used to parse
+  the envelope of such a blob and refuse a malformed one; they no longer
+  do (`getparents` on smaller inputs never did, so its two routes now
+  agree); the other commands always passed such a payload unparsed. A
+  failed read of header bytes is retried for exactly the bytes needed,
+  and read-ahead may satisfy a kept body's read, so a transient device
+  error can go unreported where it was reported before. The file must not
+  change during the read: one found shorter, or returning bytes past its
+  size at the start, is refused, at the frame where a read meets the
+  change, or at the end of the walk.
 
 - **`extract` on input not sorted by type runs about 9x faster.** Every
   strategy used to read the whole file three times on one thread to

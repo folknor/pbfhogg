@@ -40,9 +40,72 @@ fn show_element_inner<W: Write>(
     // An inspect description, exempt from the command-input refusal of a
     // partially indexed file: a blob without indexdata is decoded and
     // searched like the rest.
-    let mut reader =
-        crate::blob::BlobReader::open_in(path, direct_io, host)?.accepting_partial_index();
+    // Positional: a payload the indexdata rules out is passed over by its
+    // declared extent and never read (`read::positional_source`).
+    let mut reader = crate::blob::BlobReader::open_in(path, direct_io, host)?
+        .accepting_partial_index()
+        .positional();
     reader.set_parse_indexdata(true);
+    let target = Target {
+        kind: target_kind,
+        id: target_id,
+    };
+    let Some(seed) = reader.speculation_seed() else {
+        return search(&mut reader, path, target, out, &mut || {});
+    };
+    // Speculative helpers read ahead of the walk (`read::positional`), the
+    // headers and the bodies whose claim can hold the target. Started once
+    // the first data blob has missed, so a hit there pays for none of them;
+    // stopped and joined when the walk ends, at a hit too.
+    let could_hold =
+        |header: &crate::blob::WireBlobHeader| header.index().is_none_or(|idx| target.within(&idx));
+    crate::threads::scope(&host.invocation, |scope| {
+        let mut seed = Some(seed);
+        let mut helpers = None;
+        let found = search(&mut reader, path, target, out, &mut || {
+            if let Some(seed) = seed.take() {
+                helpers = Some(crate::read::positional::speculate(
+                    scope,
+                    seed,
+                    Some(&could_hold),
+                    &host.invocation,
+                ));
+            }
+        });
+        drop(helpers);
+        found
+    })
+}
+
+/// The element looked up.
+#[derive(Clone, Copy)]
+struct Target {
+    kind: ElementKind,
+    id: i64,
+}
+
+impl Target {
+    /// Whether a blob claiming `idx` can hold the target: its kind, and the
+    /// target inside the claimed range (a signed numeric compare, exact for
+    /// IDs of either sign).
+    fn within(self, idx: &crate::blob_meta::BlobIndex) -> bool {
+        idx.kind == self.kind && self.id >= idx.min_id && self.id <= idx.max_id
+    }
+}
+
+/// The header-first walk of [`show_element_inner`]; `missed` runs after each
+/// data blob that did not hold the target.
+fn search<W: Write>(
+    reader: &mut crate::blob::BlobReader<crate::file_reader::FileReader>,
+    path: &Path,
+    target: Target,
+    out: &mut W,
+    missed: &mut dyn FnMut(),
+) -> Result<bool> {
+    let Target {
+        kind: target_kind,
+        id: target_id,
+    } = target;
     let mut decompress_buf: Vec<u8> = Vec::new();
     let mut st_scratch: Vec<(u32, u32)> = Vec::new();
     let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
@@ -78,17 +141,17 @@ fn show_element_inner<W: Write>(
         }
 
         // Skip blobs that cannot contain the target element: wrong element
-        // type, or the target outside the claimed range (a signed numeric
-        // compare, exact for IDs of either sign).
+        // type, or the target outside the claimed range.
         let index = frame
             .header
             .indexdata
             .as_ref()
             .and_then(|d| crate::blob_meta::BlobIndex::deserialize(d));
         if let Some(idx) = index
-            && (idx.kind != target_kind || target_id < idx.min_id || target_id > idx.max_id)
+            && !target.within(&idx)
         {
             reader.skip_frame_payload()?;
+            missed();
             continue;
         }
 
@@ -136,6 +199,7 @@ fn show_element_inner<W: Write>(
                 _ => {}
             }
         }
+        missed();
     }
 
     if first {

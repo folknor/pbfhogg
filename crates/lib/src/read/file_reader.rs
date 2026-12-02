@@ -4,8 +4,10 @@
 //! `linux-direct-io` feature is enabled) a copying stream over
 //! `read::direct_extents`, which bypasses the kernel page cache and reads
 //! ahead in whole extents once it is past its first transfer. All read-path
-//! code uses `FileReader` as the concrete reader type, so the O_DIRECT path
-//! is zero-cost when the feature is off (single-variant enum optimizes away).
+//! code uses `FileReader` as the concrete reader type. A header-first frame
+//! walk can put it in the positional mode
+//! (`FileReader::into_positional`, `read::positional_source`), where the
+//! same file is read by exact `pread` and a skipped payload is not read.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
@@ -26,6 +28,10 @@ enum Inner {
     /// O_DIRECT copying stream with read-ahead (Linux only).
     #[cfg(feature = "linux-direct-io")]
     Direct(Box<DirectStream>),
+    /// A regular file read by position, buffered or `O_DIRECT`, for a frame
+    /// walk that must not fetch the payloads it rejects
+    /// ([`FileReader::into_positional`], `read::positional_source`).
+    Positional(Box<super::positional_source::PositionalSource>),
 }
 
 #[cfg(feature = "linux-direct-io")]
@@ -88,12 +94,15 @@ impl FileReader {
             Inner::Buffered(reader) => Self::evict_prefix_of(reader.get_ref(), offset, invocation),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(_) => false,
+            Inner::Positional(p) => {
+                p.is_buffered() && Self::evict_prefix_of(p.file(), offset, invocation)
+            }
         }
     }
 
-    /// [`Self::evict_consumed_prefix`] for a buffered reader's file read by
-    /// position elsewhere (the positional pipelined read, which reads a
-    /// descriptor of this reader's file), under the same caller policy.
+    /// [`Self::evict_consumed_prefix`] for a buffered file read by position
+    /// (the positional mode, which reads the descriptor this reader opened),
+    /// under the same caller policy.
     #[cfg(target_os = "linux")]
     pub(crate) fn evict_prefix_of(
         file: &File,
@@ -105,7 +114,88 @@ impl FileReader {
 
     /// Whether this reads through the page cache (not `O_DIRECT`).
     pub(crate) fn is_buffered(&self) -> bool {
-        matches!(self.0, Inner::Buffered(_))
+        match &self.0 {
+            Inner::Buffered(_) => true,
+            #[cfg(feature = "linux-direct-io")]
+            Inner::Direct(_) => false,
+            Inner::Positional(p) => p.is_buffered(),
+        }
+    }
+
+    /// Whether this reader is in the positional mode
+    /// ([`Self::into_positional`]).
+    pub(crate) fn is_positional(&self) -> bool {
+        matches!(self.0, Inner::Positional(_))
+    }
+
+    /// This reader in the positional mode, reading on from `pos` (where the
+    /// frame walk over it stands, between frames): a regular file whose
+    /// reported size covers `pos` and whose reads end at that size. What the
+    /// stream buffered is dropped and its open file kept, so the same file is
+    /// read whatever the path names by now; a buffered file is advised
+    /// `POSIX_FADV_RANDOM`, since the mode's reads are exact and readahead
+    /// would pull in the payloads it passes over. The reader back, untouched,
+    /// when a check fails or cannot be made (a pipe or a device stays a
+    /// stream, which reads the same frames and raises any error the file
+    /// has). `path` is what the mode's size refusals name.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the refusal hands the reader back whole; taken once per walk"
+    )]
+    pub(crate) fn into_positional(
+        self,
+        pos: u64,
+        path: Option<std::sync::Arc<Path>>,
+        invocation: &crate::host::Invocation,
+    ) -> std::result::Result<Self, Self> {
+        if self.is_positional() {
+            return Ok(self);
+        }
+        let Ok(metadata) = self.metadata() else {
+            return Err(self);
+        };
+        let size = metadata.len();
+        if !metadata.is_file() || pos > size || self.holds_bytes_at(size) != Some(false) {
+            return Err(self);
+        }
+        let Ok(call) = invocation.call() else {
+            return Err(self);
+        };
+        let (file, align) = self.into_shared();
+        #[cfg(target_os = "linux")]
+        if align.is_none() {
+            crate::fadvise::advise(&file, 0, 0, crate::fadvise::Hint::Random, invocation);
+        }
+        #[cfg(feature = "linux-direct-io")]
+        let direct = align.map(|align| {
+            super::direct_positional::DirectPositional::shared(
+                std::sync::Arc::clone(&file),
+                align,
+                &call,
+            )
+        });
+        #[cfg(not(feature = "linux-direct-io"))]
+        let _ = align;
+        Ok(Self(Inner::Positional(Box::new(
+            super::positional_source::PositionalSource::new(
+                file,
+                #[cfg(feature = "linux-direct-io")]
+                direct,
+                size,
+                pos,
+                path,
+                call.permit(),
+            ),
+        ))))
+    }
+
+    /// What speculative helpers for this reader's walk need
+    /// (`read::positional::speculate`), when it is in the positional mode.
+    pub(crate) fn speculation_seed(&self) -> Option<super::positional::Seed> {
+        match &self.0 {
+            Inner::Positional(p) => Some(p.seed()),
+            _ => None,
+        }
     }
 
     /// Whether the file holds bytes at offset `size`: one logical byte read
@@ -137,6 +227,7 @@ impl FileReader {
                     Err(e) => Err(e),
                 }
             }
+            Inner::Positional(p) => return p.holds_bytes_at(size),
         };
         read.ok().map(|n| n > 0) // ok-deliberate: no evidence either way
     }
@@ -152,6 +243,7 @@ impl FileReader {
             Inner::Buffered(r) => (std::sync::Arc::new(r.into_inner()), None),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => (r.extents.shared_file(), Some(r.extents.align())),
+            Inner::Positional(p) => (std::sync::Arc::clone(p.file()), p.direct_align()),
         }
     }
 
@@ -309,6 +401,7 @@ impl FileReader {
             Inner::Buffered(r) => r.get_ref().metadata(),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => r.extents.file().metadata(),
+            Inner::Positional(p) => p.file().metadata(),
         }
     }
 
@@ -330,7 +423,11 @@ impl FileReader {
     /// read-ahead reads them anyway), and a short delivery is
     /// `UnexpectedEof`, as for a stream's bounded read.
     ///
-    /// Forward only, and it must stay so: [`Self::append_to`] reads past a
+    /// In the positional mode nothing is read: the skip is the check of the
+    /// extent against the size captured on entering the mode,
+    /// `UnexpectedEof` when it runs past it.
+    ///
+    /// Forward only, and it must stay so: [`Self::append_payload`] reads past a
     /// drained `BufReader` straight from the `File`, which leaves the
     /// consumed buffer behind the real position, so a backward
     /// `seek_relative` would land in stale bytes.
@@ -348,15 +445,27 @@ impl FileReader {
             }
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => r.extents.skip(n),
+            // No read: the extent check against the captured size.
+            Inner::Positional(p) => p.skip(n),
         }
     }
 }
 
 impl FileReader {
+    /// The `Frames` append for a frame's `BlobHeader` bytes
+    /// (`Frames::over_file`): [`Self::append_payload`] on a stream; in the
+    /// positional mode, from the probe and clipped to the captured size.
+    pub(crate) fn append_header(&mut self, n: usize, out: &mut Vec<u8>) -> io::Result<usize> {
+        match &mut self.0 {
+            Inner::Positional(p) => p.append_header(n, out),
+            _ => self.append_payload(n, out),
+        }
+    }
+
     /// Append up to `n` bytes to `out` without zero-filling them, stopping
     /// short only where the input ends; returns how many were appended (not
     /// counting what `out` already held). The `Frames` append for this
-    /// reader (`Frames::over_file`).
+    /// reader's payloads (`Frames::over_file`).
     ///
     /// The generic route, a bounded `read_to_end` over this `Read`, goes
     /// through std's default `read_buf`, which zero-fills every byte and
@@ -365,18 +474,20 @@ impl FileReader {
     /// is read by a bounded `read_to_end` on the `File` itself (whose native
     /// `read_buf` reads into uninitialised capacity), and a smaller one is
     /// refilled through the buffer. O_DIRECT copies out of the aligned
-    /// storage it read into.
-    pub(crate) fn append_to(&mut self, n: usize, out: &mut Vec<u8>) -> io::Result<usize> {
+    /// storage it read into. The positional mode reads exactly at the
+    /// declared length (`PositionalSource::append_payload`).
+    pub(crate) fn append_payload(&mut self, n: usize, out: &mut Vec<u8>) -> io::Result<usize> {
         out.reserve(n);
         match &mut self.0 {
             Inner::Buffered(r) => append_buffered(r, n, out),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => crate::read::frame::FrameSource::append(&mut r.extents, n, out),
+            Inner::Positional(p) => p.append_payload(n, out),
         }
     }
 }
 
-/// [`FileReader::append_to`] for a buffered reader. Reading the `File`
+/// [`FileReader::append_payload`] for a buffered reader. Reading the `File`
 /// directly is sound only with the buffer drained, which the loop
 /// guarantees; it leaves the consumed buffer behind the file position,
 /// harmless because the reader never seeks backward ([`FileReader::skip`]).
@@ -418,16 +529,20 @@ impl FileReader {
         match &self.0 {
             Inner::Buffered(r) => r.get_ref().as_raw_fd(),
             Inner::Direct(r) => r.extents.file().as_raw_fd(),
+            Inner::Positional(p) => p.file().as_raw_fd(),
         }
     }
 }
 
+/// A `Frames` walk reads only length prefixes through this (the blanket
+/// `FrameSource::fill`); in the positional mode that is the probe read.
 impl Read for FileReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match &mut self.0 {
             Inner::Buffered(r) => r.read(buf),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => r.extents.read(buf),
+            Inner::Positional(p) => p.fill(buf),
         }
     }
 }
@@ -466,27 +581,27 @@ mod tests {
         let (mut r, bytes, _dir) = small_buffered(200);
         let mut out = vec![0xAA];
         // 5 bytes: a fill, then a partial drain of the buffer.
-        assert_eq!(r.append_to(5, &mut out).unwrap(), 5);
+        assert_eq!(r.append_payload(5, &mut out).unwrap(), 5);
         // 0 bytes: nothing read, nothing appended.
-        assert_eq!(r.append_to(0, &mut out).unwrap(), 0);
+        assert_eq!(r.append_payload(0, &mut out).unwrap(), 0);
         // 11 left in the buffer, then 40 more past capacity read directly.
-        assert_eq!(r.append_to(51, &mut out).unwrap(), 51);
+        assert_eq!(r.append_payload(51, &mut out).unwrap(), 51);
         // Exactly the capacity, with the buffer empty: the direct read.
-        assert_eq!(r.append_to(16, &mut out).unwrap(), 16);
+        assert_eq!(r.append_payload(16, &mut out).unwrap(), 16);
         // Below the capacity: a refill through the buffer.
-        assert_eq!(r.append_to(15, &mut out).unwrap(), 15);
+        assert_eq!(r.append_payload(15, &mut out).unwrap(), 15);
         assert_eq!(out[0], 0xAA);
         assert_eq!(&out[1..], &bytes[..87]);
         // A forward skip after the direct reads, then the next bytes.
         r.skip(13).unwrap();
         let mut next = Vec::new();
-        assert_eq!(r.append_to(20, &mut next).unwrap(), 20);
+        assert_eq!(r.append_payload(20, &mut next).unwrap(), 20);
         assert_eq!(next, bytes[100..120]);
         // A request past the end is a short count with every byte there.
         let mut tail = Vec::new();
-        assert_eq!(r.append_to(500, &mut tail).unwrap(), 80);
+        assert_eq!(r.append_payload(500, &mut tail).unwrap(), 80);
         assert_eq!(tail, bytes[120..]);
-        assert_eq!(r.append_to(4, &mut tail).unwrap(), 0);
+        assert_eq!(r.append_payload(4, &mut tail).unwrap(), 0);
     }
 
     /// The zero-free append agrees with the generic `Read` route it replaces.
@@ -497,7 +612,7 @@ mod tests {
         for n in [1usize, 15, 16, 17, 64, 3, 100] {
             let mut x = Vec::new();
             let mut y = Vec::new();
-            let got_a = a.append_to(n, &mut x).unwrap();
+            let got_a = a.append_payload(n, &mut x).unwrap();
             let got_b = b.by_ref().take(n as u64).read_to_end(&mut y).unwrap();
             assert_eq!((got_a, &x), (got_b, &y), "append of {n}");
         }
@@ -513,7 +628,7 @@ mod tests {
         use std::io::Seek as _;
         let (mut r, bytes, dir) = small_buffered(100);
         let mut out = Vec::new();
-        assert_eq!(r.append_to(5, &mut out).unwrap(), 5);
+        assert_eq!(r.append_payload(5, &mut out).unwrap(), 5);
         let fd_offset = |r: &super::FileReader| match &r.0 {
             super::Inner::Buffered(b) => {
                 let mut file: &std::fs::File = b.get_ref();
@@ -521,6 +636,7 @@ mod tests {
             }
             #[cfg(feature = "linux-direct-io")]
             super::Inner::Direct(_) => unreachable!("a buffered reader"),
+            super::Inner::Positional(_) => unreachable!("a stream reader"),
         };
         let before = fd_offset(&r);
         assert_eq!(r.holds_bytes_at(0), Some(true));
@@ -529,7 +645,7 @@ mod tests {
         assert_eq!(r.holds_bytes_at(1 << 40), Some(false));
         assert_eq!(fd_offset(&r), before);
         // The rest, across several refills of the 16-byte buffer.
-        assert_eq!(r.append_to(500, &mut out).unwrap(), 95);
+        assert_eq!(r.append_payload(500, &mut out).unwrap(), 95);
         assert_eq!(out, bytes);
 
         // A descriptor that cannot be read says nothing either way.
@@ -561,7 +677,7 @@ mod tests {
             result => result.unwrap(),
         };
         let mut out = Vec::new();
-        assert_eq!(r.append_to(1000, &mut out).unwrap(), 1000);
+        assert_eq!(r.append_payload(1000, &mut out).unwrap(), 1000);
         let size = len as u64;
         assert_eq!(r.holds_bytes_at(0), Some(true));
         assert_eq!(r.holds_bytes_at(size - 1), Some(true));
@@ -569,7 +685,7 @@ mod tests {
         assert_eq!(r.holds_bytes_at(size + 4096), Some(false));
         // A failed read, here a range that overflows, is no evidence.
         assert_eq!(r.holds_bytes_at(u64::MAX), None);
-        assert_eq!(r.append_to(len, &mut out).unwrap(), len - 1000);
+        assert_eq!(r.append_payload(len, &mut out).unwrap(), len - 1000);
         assert_eq!(out, bytes);
     }
 

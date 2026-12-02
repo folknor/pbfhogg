@@ -978,17 +978,24 @@ fn filter_by_id_streaming(
     let mut blobs_skipped: u64 = 0;
     let mut osmdata_blobs: u64 = 0;
 
+    // Positional: a payload whose indexdata rules it out is passed over by
+    // its declared extent, never read (`read::positional_source`).
     let mut frames = Frames::of_file_input(
         FileReader::open_in(input, write.direct_reads, &host.invocation)?,
         input.path(),
         host,
-    );
+    )
+    .into_positional()
+    .unwrap_or_else(|frames| frames);
     let mut decompress_buf: Vec<u8> = Vec::new();
     let mut bb = None;
     let mut output_blocks: Vec<OwnedBlock> = Vec::new();
     let mut st_scratch: Vec<(u32, u32)> = Vec::new();
     let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
 
+    // No speculative helpers (`read::positional`): the walk starts the
+    // output writer, whose required threads optional helpers must never
+    // crowd out.
     while let Some(frame) = frames.next_header()? {
         // The frame loop owns the provenance of failures on this frame.
         let id = frame.id;
@@ -1026,23 +1033,12 @@ fn filter_by_id_streaming(
                     .indexdata
                     .as_ref()
                     .and_then(|data| crate::blob_meta::BlobIndex::deserialize(data));
-                if let Some(ref idx) = index {
-                    let has_match = match idx.kind {
-                        crate::ElementKind::Node => {
-                            ids.node_ids.any_in_numeric_range(idx.min_id, idx.max_id)
-                        }
-                        crate::ElementKind::Way => {
-                            ids.way_ids.any_in_numeric_range(idx.min_id, idx.max_id)
-                        }
-                        crate::ElementKind::Relation => ids
-                            .relation_ids
-                            .any_in_numeric_range(idx.min_id, idx.max_id),
-                    };
-                    if !blob_filter.wants_index(idx) || !has_match {
-                        frames.skip_payload()?;
-                        blobs_skipped += 1;
-                        continue;
-                    }
+                if let Some(ref idx) = index
+                    && (!blob_filter.wants_index(idx) || !claims_a_queried_id(ids, idx))
+                {
+                    frames.skip_payload()?;
+                    blobs_skipped += 1;
+                    continue;
                 }
                 // Blob might contain matching IDs, or carries no indexdata
                 // and must be decoded to check.
@@ -1098,6 +1094,18 @@ fn filter_by_id_streaming(
     writer.flush()?;
     host.invocation.marker("GETID_SCAN_END");
     Ok(stats)
+}
+
+/// Whether a blob claiming `idx` can hold one of the queried IDs of its
+/// kind, by the claimed range.
+fn claims_a_queried_id(ids: &ElementIds, idx: &crate::blob_meta::BlobIndex) -> bool {
+    match idx.kind {
+        crate::ElementKind::Node => ids.node_ids.any_in_numeric_range(idx.min_id, idx.max_id),
+        crate::ElementKind::Way => ids.way_ids.any_in_numeric_range(idx.min_id, idx.max_id),
+        crate::ElementKind::Relation => ids
+            .relation_ids
+            .any_in_numeric_range(idx.min_id, idx.max_id),
+    }
 }
 
 // ---------------------------------------------------------------------------

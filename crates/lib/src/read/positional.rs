@@ -1,166 +1,189 @@
-//! The positional filtered read: stage 1 of the pipelined reader for a
-//! filtered read of a regular file, which reads the bodies of the frames the
-//! filter keeps and issues no dedicated read for the payloads it rejects.
+//! Speculation for a frame walk in `FileReader`'s positional mode
+//! (`read::positional_source`): helper threads that read ahead of the walk
+//! so its exact reads find their bytes ready, without ever deciding,
+//! reporting or completing anything the walk would not.
 //!
-//! The stream (`pipeline::feed_raw`) decides each frame from its header too,
-//! but a buffered stream that seeks over a body refills its buffer at the
-//! far side, and kernel readahead follows it: on a planet file where a
-//! relation filter rejects nearly every byte, the stream still read 87 % of
-//! the file (`reference/performance/read-pipeline.md`, "Positional filtered
-//! read"). Here nothing streams.
+//! The walk is a dependency chain - each header gives the next frame's
+//! offset - so on a cold file it runs at one device latency per frame, and a
+//! kept body read by the walk itself is one more. The helpers:
 //!
-//! # Shape
+//! - **Discovery** (one thread) walks the true header chain from the end of
+//!   the walk's completed prefix, ahead of it, never more than
+//!   `POSITIONAL_LOOKAHEAD_BYTES` past it (restarting there if the walk
+//!   overtakes it). Its probes warm the header pages on buffered input and
+//!   are kept in the probe cache on `O_DIRECT` input. For each data frame
+//!   the caller's predicate authorizes, it prefetches the body: `WILLNEED`
+//!   over the body's exact extent on buffered input, at most
+//!   `POSITIONAL_ADVICE_BYTES` of them past the walk; on `O_DIRECT` input a
+//!   job for a body reader.
+//! - **Body readers** (`O_DIRECT` input only, `POSITIONAL_BODY_READERS`
+//!   threads) read authorized bodies into the body cache, at most
+//!   `POSITIONAL_BODY_FRAMES` and `POSITIONAL_BODY_BYTES` ahead.
+//! - **Warmers** (`POSITIONAL_SPECULATORS` threads) claim windows ahead of
+//!   discovery, find a frame start in each by its header's bytes and walk a
+//!   throwaway chain from there. On buffered input their probes leave the
+//!   header pages in the page cache, where discovery's probes and the
+//!   walk's find them. On `O_DIRECT` input their probes go to the probe
+//!   cache, which only the walk consults: discovery reads the device for
+//!   its own, so there the warmers speed the walk, not discovery.
 //!
-//! The read starts **serially** on this stage's own thread: it walks one
-//! frame, reads its body if kept, and releases it, in turn. Its threads
-//! are all optional (`threads::Scope::spawn_optional`): at the first frame
-//! boundary after the pipeline's decode pool is built, so none takes a
-//! thread the pipeline's required startup needs, it starts one body reader
-//! and discovery and hands the walk over whole, probe window included
-//! (`PreadSource::swap_transport`); then the further body readers and the
-//! warmers. A refused first reader or discovery leaves the read serial to
-//! its end, a refused further reader or warmer is one fewer: never a
-//! failure, since the stream it replaces needed no thread beyond this
-//! stage's, so a filtered read runs wherever the stream ran. Serial and
-//! threaded run the same frame decision, body read and release; only who
-//! runs them differs.
-//!
-//! - **Discovery** (one thread) is the walk: the reader's own `Frames`,
-//!   detached from its stream and attached to a probe-only `PreadSource` on
-//!   the reader's own open file, so every framing rule (the leading header,
-//!   truncation and its wording, ordinals and offsets, cancellation, field
-//!   retention) is the one walk's. It decides each frame: a data frame the
-//!   filter rejects is passed over by its declared extent alone; every other
-//!   frame's body is handed to a body reader. The partial-index guard is
-//!   detached from it (`Frames::detach_partial_index`) and indexdata
-//!   warnings are deferred, so each frame's observation and warning travel
-//!   with it in order.
-//! - **Body readers** (`POSITIONAL_BODY_READERS` threads) read each kept
-//!   body at its declared length, one read per frame, and parse its `Blob`
-//!   envelope, returning the read outcome and the envelope outcome apart
-//!   through the frame's own one-shot channel.
-//! - **Release** (this stage's own thread) takes the frames in file order
-//!   and completes each as the stream does: the payload's read (or, for a
-//!   rejected frame, its extent), then the partial-index observation, then
-//!   page-cache eviction, then the envelope, then the blob into the raw
-//!   channel with the stream's numbering. So the first error follows the
-//!   serial walk's logical precedence under the same logical reads, though
-//!   discovery runs ahead: an earlier frame's body failure precedes a later
-//!   frame's refusal, and within one frame a failed read precedes the
-//!   guard. (The operating system can fail differently for different read
-//!   ranges; the reads here are exact, the stream's are buffered, so an
-//!   input fault can surface as a different I/O error.)
-//! - **Warmers** (`POSITIONAL_SPECULATORS` threads, optional) cache headers
-//!   for discovery. The walk is a dependency chain - each header gives the
-//!   next frame's offset - so on a cold file it runs at one device latency
-//!   per frame. A warmer claims a window ahead of the walk, finds a frame
-//!   start in it by its header's bytes and walks a throwaway chain from
-//!   there. On buffered input its probes leave the header pages in the page
-//!   cache. On `O_DIRECT` input, which bypasses that cache, its reads stay
-//!   `O_DIRECT` and its probes are kept in the read's own bounded probe
-//!   cache, keyed by exact offset and length, which discovery consults
-//!   before reading a range itself. Nothing a warmer decides is trusted: a
-//!   false start costs only its bounded reads, and discovery parses and
-//!   decides every header from bytes of the same open file, a warmer's
-//!   earlier read of the range standing in for its own (so an I/O error
-//!   that would have hit only discovery's read can go unseen, as under any
-//!   read-ahead). They start when
-//!   the read moves to its threaded shape, which waits for the pipeline's
-//!   decode pool to be built, so they never take a thread the required
-//!   startup needs.
+//! Every helper is optional: a refused spawn is one fewer, and a walk with
+//! none reads the same bytes, only later. Nothing a helper reads is trusted
+//! or published. The walk parses and decides every header from bytes of the
+//! same open file; a helper's read of a range stands in only for the walk's
+//! own read of exactly that range, and a failed helper read is dropped and
+//! the walk reads the range itself, so an I/O fault that a helper's read
+//! met and the walk's would not have (or the reverse) can change which read
+//! fails, as under any read-ahead. The predicate authorizes reads only: it
+//! may keep fewer bodies than the caller will read, never more, and a body
+//! the walk then passes over cost a prefetch and nothing else.
 //!
 //! # What is read
 //!
-//! A data frame the filter rejects gets no dedicated payload read and no
-//! envelope check, so a malformed or unreadable payload there is not
-//! reported; its framing and declared extent still are. Its bytes can still
-//! be touched incidentally: by the constructor's first buffered read, by a
-//! 4 KiB header probe that spans small payloads, by `O_DIRECT` alignment and
-//! by the warmers' bounded searches (`pipeline_positional_seed_search_bytes`).
-//! Frames of unknown type are read (and, unless the reader skips them,
-//! parsed), as on the stream.
-//!
-//! The bytes must not change during the read. The input's size is captured
-//! when the read starts and every extent is checked against it; at the end
-//! of the input walk a file found shorter, or reads that returned bytes past
-//! the captured size, are refused, but a rewrite in place is not detected
-//! (`reference/truncation-handling.md`, Stance).
+//! Discovery advises or reads only the exact extents of authorized bodies,
+//! never a span it has not classified. Its probes and the warmers' seed
+//! searches can touch rejected payloads incidentally (a 4 KiB probe spanning
+//! a small payload, a bounded search, the page or folio granularity of the
+//! kernel's reads, `O_DIRECT` alignment): the same touches as the walk's own.
 
 use std::fs::File;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+// The frontier's notification pairs a store with a load on two variables,
+// so both sides use SeqCst (a waiter must not miss an advance).
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use bytes::Bytes;
-
-use super::blob::{Blob, BlobKind, RawFrame, WireBlobHeader};
-use super::frame::{
-    Detached, FrameCompletion, FrameHeader, FrameId, Frames, HeaderFields, IndexWarning,
-    PartialIndexGuard,
-};
+use super::blob::WireBlobHeader;
+use super::frame::{Frames, HeaderFields};
 use super::header_walker::{Positional, PreadSource};
-use super::pipeline::{UnindexedFilterNote, should_skip_blob};
-use crate::ByteOffset;
-use crate::blob_meta::BlobFilter;
-use crate::error::{Error, Location, Result};
 use crate::tunables::{
-    POSITIONAL_BODY_BYTES, POSITIONAL_BODY_FRAMES, POSITIONAL_BODY_READERS,
-    POSITIONAL_RELEASE_DEPTH, POSITIONAL_SEED_CHUNK_BYTES, POSITIONAL_SEED_SEARCH_BYTES,
-    POSITIONAL_SPECULATORS, POSITIONAL_WINDOW_BYTES,
+    POSITIONAL_ADVICE_BYTES, POSITIONAL_ADVICE_FRAMES, POSITIONAL_BODY_BYTES,
+    POSITIONAL_BODY_FRAMES, POSITIONAL_BODY_READERS, POSITIONAL_LOOKAHEAD_BYTES,
+    POSITIONAL_SEED_CHUNK_BYTES, POSITIONAL_SEED_SEARCH_BYTES, POSITIONAL_SPECULATORS,
+    POSITIONAL_WINDOW_BYTES,
 };
 
-type RawItem = (usize, Result<Blob>);
+// ---------------------------------------------------------------------------
+// What the walk and its helpers share
+// ---------------------------------------------------------------------------
 
-/// A file reader handed over to the positional read
-/// (`BlobReader::into_positional`).
-pub(crate) struct PositionalInput {
-    /// The reader's walk, between frames, detached from its stream.
-    pub(crate) frames: Frames<Detached>,
-    /// The reader's own open file.
+/// What a walk in the positional mode hands its helpers
+/// (`FileReader::speculation_seed`): the open file, its captured size, the
+/// end of the walk's completed prefix, and the caches the walk consults on
+/// `O_DIRECT` input.
+pub(crate) struct Seed {
     pub(crate) file: Arc<File>,
-    /// The input's size when it was handed over.
-    pub(crate) file_size: u64,
-    /// The `O_DIRECT` alignment, `None` for a buffered reader.
+    pub(crate) size: u64,
+    pub(crate) frontier: Arc<Frontier>,
     pub(crate) direct_align: Option<usize>,
-    /// Whether the reader evicts the page cache behind its read head.
-    pub(crate) evict: bool,
-    /// Whether the reader skips frames of unknown type unparsed.
-    pub(crate) skip_unknown: bool,
+    pub(crate) caches: Arc<Caches>,
 }
 
-// ---------------------------------------------------------------------------
-// Shared state
-// ---------------------------------------------------------------------------
-
-/// What every thread of one positional read shares.
-struct Shared {
-    /// Set when the read ends for any reason; every wait below wakes on it.
-    stop: AtomicBool,
-    /// Where discovery's next frame starts: warmers claim windows ahead of
-    /// it and abandon what it has passed.
-    frontier: AtomicU64,
-    budget: Budget,
-    windows: Windows,
-    /// On `O_DIRECT` input, the warmers' probes for the header walk.
-    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
-    probes: ProbeCache,
+/// The end of the walk's completed prefix, which discovery waits on when it
+/// is as far ahead as it may run. The walk advances it after every frame;
+/// it notifies only while discovery waits, so an advance costs the walk an
+/// atomic store and an atomic load otherwise.
+pub(crate) struct Frontier {
+    pos: AtomicU64,
+    waiting: AtomicBool,
+    lock: Mutex<FrontierWait>,
+    moved: Condvar,
+    /// Notified when a waiter parks, for a test to observe.
+    #[cfg(test)]
+    observer: Condvar,
 }
 
-/// Header probes the warmers read on `O_DIRECT` input, which bypasses the
-/// page cache, kept for the header walk: what the page cache does for the
-/// walk on buffered input. Keyed by the exact request, offset and length,
-/// so a hit is the bytes the walk's own read of that range would return
-/// from the same open file. Bounded by `POSITIONAL_PROBE_CACHE_BYTES`; the
-/// walk's every request moves a cutoff below which nothing is kept or
-/// accepted, so entries it passed over (a warmer's false chain, a probe
-/// it read inside an earlier window) are dropped.
+/// What the frontier's lock guards: nothing but, in tests, who waits.
 #[derive(Default)]
-struct ProbeCache {
+struct FrontierWait {
+    #[cfg(test)]
+    parked: crate::test_support::Parked,
+}
+
+impl Frontier {
+    pub(crate) fn new(pos: u64) -> Self {
+        Self {
+            pos: AtomicU64::new(pos),
+            waiting: AtomicBool::new(false),
+            lock: Mutex::new(FrontierWait::default()),
+            moved: Condvar::new(),
+            #[cfg(test)]
+            observer: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn load(&self) -> u64 {
+        self.pos.load(Relaxed)
+    }
+
+    /// The walk completed a frame ending at `pos`.
+    pub(crate) fn advance(&self, pos: u64) {
+        self.pos.store(pos, std::sync::atomic::Ordering::SeqCst);
+        if self.waiting.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(self.lock.lock().unwrap_or_else(PoisonError::into_inner));
+            self.moved.notify_all();
+        }
+    }
+
+    /// Wait until the frontier is past `from` or `stopped` holds (the
+    /// helpers' stop, which wakes this through [`Self::wake`]).
+    fn wait_past(&self, from: u64, stopped: impl Fn() -> bool) {
+        let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.waiting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // loop-ends: the walk advancing past `from`, or a stop, notifies
+        while self.pos.load(std::sync::atomic::Ordering::SeqCst) <= from && !stopped() {
+            #[cfg(test)]
+            guard.parked.enter(&self.observer);
+            guard = self
+                .moved
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            guard.parked.leave();
+        }
+        self.waiting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn wake(&self) {
+        drop(self.lock.lock().unwrap_or_else(PoisonError::into_inner));
+        self.moved.notify_all();
+    }
+}
+
+/// The bytes helpers read for the walk on `O_DIRECT` input, which bypasses
+/// the page cache: what the page cache does for the walk on buffered input.
+#[derive(Default)]
+pub(crate) struct Caches {
+    /// Set when the helpers stop: every wait on a cache wakes and gives up.
+    stopped: AtomicBool,
+    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+    pub(crate) probes: ProbeCache,
+    pub(crate) bodies: BodyCache,
+}
+
+impl Caches {
+    fn stop(&self) {
+        self.stopped.store(true, Relaxed);
+        self.bodies.wake();
+    }
+}
+
+/// Header probes discovery and the warmers read on `O_DIRECT` input, kept
+/// for the walk. Keyed by the exact request, offset and length, so a hit is
+/// the bytes the walk's own read of that range would return from the same
+/// open file. Bounded by `POSITIONAL_PROBE_CACHE_BYTES`; the walk's every
+/// request moves a cutoff below which nothing is kept or accepted, so entries
+/// it passed over (a warmer's false chain, a probe it read inside an earlier
+/// probe) are dropped.
+#[derive(Default)]
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+pub(crate) struct ProbeCache {
     entries: Mutex<ProbeEntries>,
 }
 
 #[derive(Default)]
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
 struct ProbeEntries {
     cutoff: u64,
     held: u64,
@@ -171,11 +194,12 @@ struct ProbeEntries {
 impl ProbeCache {
     /// Keep `bytes`, read at `offset`, unless the walk is past it, it is
     /// held already or the cache is full.
-    fn deposit(&self, offset: u64, bytes: &[u8]) {
+    pub(crate) fn deposit(&self, offset: u64, bytes: &[u8]) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let len = bytes.len() as u64;
         if offset < entries.cutoff
             || entries.held.saturating_add(len) > crate::tunables::POSITIONAL_PROBE_CACHE_BYTES
+            || entries.map.len() >= crate::tunables::POSITIONAL_PROBE_CACHE_ENTRIES
             || entries.map.contains_key(&offset)
         {
             return;
@@ -185,9 +209,9 @@ impl ProbeCache {
     }
 
     /// The walk asks for `buf.len()` bytes at `offset`: fill `buf` from a
-    /// warmer's read of exactly that range if one is held, and drop every
+    /// helper's read of exactly that range if one is held, and drop every
     /// entry below `offset` either way.
-    fn take(&self, buf: &mut [u8], offset: u64) -> bool {
+    pub(crate) fn take(&self, buf: &mut [u8], offset: u64) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let entries = &mut *entries;
         if offset > entries.cutoff {
@@ -210,230 +234,683 @@ impl ProbeCache {
     }
 }
 
-/// A warmer's transport on `O_DIRECT` input: every successful exact read is
-/// deposited for the walk. Those are its probes and the header
-/// continuations past them, each under the 64 KiB a header length may
-/// declare; the seed search's chunks go through `read_upto` and are not
-/// kept. A continuation is most of a planet frame's header, so keeping only
-/// probe-sized reads left the walk reading about 30,000 of them itself.
-#[cfg(feature = "linux-direct-io")]
-struct Recording<'a> {
-    inner: crate::read::direct_positional::DirectPositional,
-    probes: &'a ProbeCache,
+/// Bodies read ahead of the walk on `O_DIRECT` input, each keyed by its
+/// payload's start, and the body readers' queue: discovery reserves a body
+/// (`Queued`), a reader claims it (`Reading`) and fills it (`Ready`), the walk
+/// takes it, takes it over (a `Queued` one: the walk reads it itself), or
+/// passes it. Every transition is under the one lock, so a body the walk took
+/// over or passed is never read for it, and the cache is the whole queue,
+/// bounded by `POSITIONAL_BODY_FRAMES` and `POSITIONAL_BODY_BYTES`. A body the
+/// walk passes while it is being read stays charged until its read returns
+/// (and is then dropped), so the byte bound covers every allocation alive.
+#[derive(Default)]
+pub(crate) struct BodyCache {
+    state: Mutex<BodyMap>,
+    changed: Condvar,
+    /// Notified when a reservation parks, for a test to observe.
+    #[cfg(test)]
+    observer: Condvar,
 }
 
-#[cfg(feature = "linux-direct-io")]
-impl super::header_walker::Positional for Recording<'_> {
-    fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-        self.inner.pread_exact(buf, offset)?;
-        self.probes.deposit(offset, buf);
-        Ok(())
-    }
+#[derive(Default)]
+struct BodyMap {
+    /// The end of the walk's completed prefix: nothing ending at or below it
+    /// is kept or accepted.
+    cutoff: u64,
+    /// Bytes charged to entries, whatever their state.
+    held: u64,
+    /// By payload start.
+    map: std::collections::BTreeMap<u64, Body>,
+    /// Discovery will reserve nothing more: idle readers end.
+    done: bool,
+    /// Reservations parked on a full cache.
+    #[cfg(test)]
+    parked: crate::test_support::Parked,
+}
 
-    fn read_cached(&self, buf: &mut [u8], offset: u64) -> super::header_walker::Cached {
-        self.inner.read_cached(buf, offset)
-    }
-
-    fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        self.inner.read_upto(buf, offset)
-    }
-
-    fn will_need(&self, offset: u64, len: u64, invocation: &crate::host::Invocation) -> u64 {
-        self.inner.will_need(offset, len, invocation)
-    }
-
-    fn read_into<'b>(
-        &self,
-        buf: &'b mut crate::read::read_buf::ReadBuf,
-        offset: u64,
+enum Body {
+    /// Authorized, its read not yet started.
+    Queued(usize),
+    /// Being read. `passed`: the walk went past it meanwhile, so its bytes
+    /// are dropped when the read returns.
+    Reading {
         len: usize,
-    ) -> std::io::Result<&'b [u8]> {
-        self.inner.read_into(buf, offset, len)
-    }
+        passed: bool,
+    },
+    Ready(Vec<u8>),
 }
 
-/// The header walk's transport on `O_DIRECT` input once warmers run: an
-/// exact read is served from a warmer's read of the same range when one is
-/// held, else read from the device. Only `pread_exact` consults the cache:
-/// the tail read (`read_upto`), which observes the end of the file and
-/// bytes past its captured size, always reads the device.
-#[cfg(feature = "linux-direct-io")]
-struct Consulting<'a> {
-    inner: crate::read::direct_positional::DirectPositional,
-    probes: &'a ProbeCache,
-    metrics: &'a crate::counters::InvocationMetrics,
-}
-
-#[cfg(feature = "linux-direct-io")]
-impl super::header_walker::Positional for Consulting<'_> {
-    fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-        if self.probes.take(buf, offset) {
-            self.metrics
-                .pipeline
-                .positional_probe_cache_hits
-                .fetch_add(1, Relaxed);
-            return Ok(());
-        }
-        let began = std::time::Instant::now();
-        let read = self.inner.pread_exact(buf, offset);
-        let waited = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let pipeline = &self.metrics.pipeline;
-        pipeline.positional_probe_cache_misses.fetch_add(1, Relaxed);
-        pipeline
-            .positional_probe_miss_wait_ns
-            .fetch_add(waited, Relaxed);
-        read
-    }
-
-    fn read_cached(&self, buf: &mut [u8], offset: u64) -> super::header_walker::Cached {
-        self.inner.read_cached(buf, offset)
-    }
-
-    fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        self.inner.read_upto(buf, offset)
-    }
-
-    fn will_need(&self, offset: u64, len: u64, invocation: &crate::host::Invocation) -> u64 {
-        self.inner.will_need(offset, len, invocation)
-    }
-
-    fn read_into<'b>(
-        &self,
-        buf: &'b mut crate::read::read_buf::ReadBuf,
-        offset: u64,
-        len: usize,
-    ) -> std::io::Result<&'b [u8]> {
-        self.inner.read_into(buf, offset, len)
-    }
-}
-
-impl Shared {
-    fn stopped(&self) -> bool {
-        self.stop.load(Relaxed)
-    }
-
-    /// End the read: every waiter wakes and gives up.
-    fn stop(&self) {
-        self.stop.store(true, Relaxed);
-        self.budget.wake();
-        self.windows.wake();
-    }
-}
-
-/// Ends the read when the release thread leaves the scope body, on return
-/// and on unwind alike, before the scope joins: stops and wakes every
-/// waiter, and drops the release receiver so discovery blocked sending to
-/// it wakes too.
-struct StopOnExit<'a, 'r> {
-    shared: &'a Shared,
-    rx: Option<Receiver<Release<'r>>>,
-}
-
-impl Drop for StopOnExit<'_, '_> {
-    fn drop(&mut self) {
-        self.shared.stop();
-        drop(self.rx.take());
-    }
-}
-
-/// Bounds the kept bodies in flight between discovery and the raw channel,
-/// by count and bytes. One frame is always admitted, whatever its size.
-struct Budget {
-    held: Mutex<(usize, u64)>,
-    freed: Condvar,
-    /// The read's own invocation, whose fault plan observes budget waits.
-    #[cfg(pbfhogg_test_hooks)]
-    invocation: crate::host::Invocation,
-}
-
-/// One kept body's share of the [`Budget`], returned when it drops: after
-/// its blob has gone into the raw channel, or with it on any other exit.
-struct Permit<'a> {
-    budget: &'a Budget,
-    bytes: u64,
-}
-
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        self.budget.release(self.bytes);
-    }
-}
-
-impl Budget {
-    fn new(invocation: &crate::host::Invocation) -> Self {
-        #[cfg(not(pbfhogg_test_hooks))]
-        let _ = invocation;
-        Self {
-            held: Mutex::new((0, 0)),
-            freed: Condvar::new(),
-            #[cfg(pbfhogg_test_hooks)]
-            invocation: invocation.clone(),
+impl Body {
+    fn len(&self) -> usize {
+        match self {
+            Body::Queued(len) | Body::Reading { len, .. } => *len,
+            Body::Ready(bytes) => bytes.len(),
         }
     }
+}
 
-    /// Admit a body of `bytes`; `None` when the read stopped first.
-    fn acquire<'a>(&'a self, bytes: u64, stop: &AtomicBool) -> Option<Permit<'a>> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        // loop-ends: a released permit or a stop notifies `freed`
+impl BodyMap {
+    /// Advance the cutoff to `end` and retire what it passes: a queued or
+    /// ready body is dropped and uncharged; one being read is marked passed.
+    fn retire(&mut self, end: u64) {
+        if end <= self.cutoff {
+            return;
+        }
+        self.cutoff = end;
+        let passed: Vec<u64> = self
+            .map
+            .iter()
+            .filter(|(start, body)| **start + body.len() as u64 <= end)
+            .map(|(start, _)| *start)
+            .collect();
+        for start in passed {
+            if let Some(Body::Reading { passed, .. }) = self.map.get_mut(&start) {
+                *passed = true;
+                continue;
+            }
+            if let Some(body) = self.map.remove(&start) {
+                self.held = self.held.saturating_sub(body.len() as u64);
+            }
+        }
+    }
+}
+
+impl BodyCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BodyMap> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wake(&self) {
+        drop(self.lock());
+        self.changed.notify_all();
+    }
+
+    /// Reserve room for the body of `len` bytes at `start` and queue it,
+    /// waiting while the cache is full; `false` when the helpers stopped or
+    /// the walk is past it.
+    fn reserve(&self, start: u64, len: usize, caches: &Caches) -> bool {
+        let mut state = self.lock();
+        // loop-ends: the walk taking, taking over or passing a body, a read
+        // returning, or a stop notifies
         loop {
-            if stop.load(Relaxed) {
+            if caches.stopped.load(Relaxed) || start + len as u64 <= state.cutoff {
+                return false;
+            }
+            let fits = state.map.is_empty()
+                || (state.map.len() < POSITIONAL_BODY_FRAMES
+                    && state.held + len as u64 <= POSITIONAL_BODY_BYTES);
+            if fits {
+                state.held += len as u64;
+                state.map.insert(start, Body::Queued(len));
+                drop(state);
+                self.changed.notify_all();
+                return true;
+            }
+            #[cfg(test)]
+            state.parked.enter(&self.observer);
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            state.parked.leave();
+        }
+    }
+
+    /// Discovery reserves nothing more.
+    fn finish(&self) {
+        self.lock().done = true;
+        self.changed.notify_all();
+    }
+
+    /// A body reader's next body: the first queued one, now `Reading`;
+    /// waits for one; `None` once discovery is done and none is queued, or
+    /// the helpers stopped.
+    fn next_job(&self, caches: &Caches) -> Option<(u64, usize)> {
+        let mut state = self.lock();
+        // loop-ends: a reservation, discovery finishing, or a stop notifies
+        loop {
+            if caches.stopped.load(Relaxed) {
                 return None;
             }
-            let (frames, total) = *held;
-            if frames == 0
-                || (frames < POSITIONAL_BODY_FRAMES && total + bytes <= POSITIONAL_BODY_BYTES)
-            {
-                *held = (frames + 1, total + bytes);
-                return Some(Permit {
-                    budget: self,
-                    bytes,
-                });
+            let queued = state.map.iter_mut().find_map(|(&start, body)| match body {
+                Body::Queued(len) => {
+                    let len = *len;
+                    *body = Body::Reading { len, passed: false };
+                    Some((start, len))
+                }
+                _ => None,
+            });
+            if queued.is_some() {
+                return queued;
             }
-            #[cfg(pbfhogg_test_hooks)]
-            self.invocation.faults().on_positional_budget_wait();
-            held = self
-                .freed
-                .wait(held)
+            if state.done {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
-    fn release(&self, bytes: u64) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        held.0 = held.0.saturating_sub(1);
-        held.1 = held.1.saturating_sub(bytes);
-        drop(held);
-        self.freed.notify_all();
+    /// The body at `start` was read (`Some`) or its read failed (`None`):
+    /// a failure is dropped, and the walk reads the body itself; a body the
+    /// walk passed meanwhile is dropped too.
+    fn complete(&self, start: u64, read: Option<Vec<u8>>) {
+        let mut state = self.lock();
+        let keep = match state.map.get(&start) {
+            Some(Body::Reading { len, passed }) => {
+                !passed && read.as_ref().is_some_and(|bytes| bytes.len() == *len)
+            }
+            _ => false,
+        };
+        if keep {
+            if let (Some(body), Some(bytes)) = (state.map.get_mut(&start), read) {
+                *body = Body::Ready(bytes);
+            }
+        } else if let Some(body) = state.map.remove(&start) {
+            state.held = state.held.saturating_sub(body.len() as u64);
+        }
+        drop(state);
+        self.changed.notify_all();
     }
 
-    fn wake(&self) {
-        // Taken so a waiter between its stop check and its wait sees it.
-        drop(self.held.lock().unwrap_or_else(PoisonError::into_inner));
-        self.freed.notify_all();
+    /// The walk completed a frame ending at `end`: retire what it passed.
+    pub(crate) fn retire(&self, end: u64) {
+        let mut state = self.lock();
+        if end <= state.cutoff {
+            return;
+        }
+        state.retire(end);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// The walk reads the whole body of `len` bytes at `start`: the body
+    /// read for it, moved out, waiting for one being read; `None` when none
+    /// is held (a queued one is taken over: the walk reads it itself).
+    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+    pub(crate) fn take_whole(&self, start: u64, len: usize, caches: &Caches) -> Option<Vec<u8>> {
+        let mut state = self.lock();
+        // loop-ends: a body reader completing, or a stop, notifies
+        let taken = loop {
+            match state.map.get(&start) {
+                Some(body) if body.len() != len => break None,
+                Some(Body::Reading { .. }) if !caches.stopped.load(Relaxed) => {
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(_) => match state.map.remove(&start) {
+                    Some(Body::Ready(bytes)) => {
+                        state.held = state.held.saturating_sub(bytes.len() as u64);
+                        break Some(bytes);
+                    }
+                    Some(Body::Reading { len, .. }) => {
+                        // The helpers are stopping with this read in
+                        // flight: it stays charged until it returns.
+                        state.map.insert(start, Body::Reading { len, passed: true });
+                        break None;
+                    }
+                    Some(body) => {
+                        state.held = state.held.saturating_sub(body.len() as u64);
+                        break None;
+                    }
+                    None => break None,
+                },
+                None => break None,
+            }
+        };
+        state.retire(start + len as u64);
+        drop(state);
+        self.changed.notify_all();
+        taken
     }
 }
 
+// ---------------------------------------------------------------------------
+// Starting and stopping the helpers
+// ---------------------------------------------------------------------------
+
+/// What every helper of one walk shares.
+struct Shared<'a> {
+    seed: Seed,
+    /// Set when the helpers stop; every wait below wakes on it.
+    stop: AtomicBool,
+    /// Where discovery's next frame starts: warmers claim windows ahead of
+    /// it and abandon what it has passed.
+    discovery: AtomicU64,
+    windows: Windows,
+    invocation: &'a crate::host::Recorder,
+}
+
+impl Shared<'_> {
+    fn stopped(&self) -> bool {
+        self.stop.load(Relaxed)
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Relaxed);
+        self.seed.caches.stop();
+        self.seed.frontier.wake();
+        self.windows.wake();
+    }
+}
+
+/// Stops a walk's helpers when dropped, on return and on unwind alike:
+/// before the scope they run in joins them.
+pub(crate) struct Helpers<'a> {
+    shared: Arc<Shared<'a>>,
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        self.shared.stop();
+    }
+}
+
+/// How discovery prefetches the bodies the caller authorizes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prefetch {
+    /// Not at all: header speculation only.
+    Headers,
+    /// `WILLNEED` over each body's exact extent (buffered input).
+    Advise,
+    /// Reserve it in the body cache for the body readers (`O_DIRECT`).
+    Read,
+}
+
+/// Discovery's end, when discovery never started.
+fn shared_finish(helpers: &Helpers<'_>) {
+    helpers.shared.seed.caches.bodies.finish();
+}
+
+/// Tells the body readers discovery reserves nothing more, on every way it
+/// ends, unwinding included.
+struct FinishOnExit<'a>(&'a BodyCache);
+
+impl Drop for FinishOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+/// Run `body` with helpers for the walk `seed` came from (none when `seed`
+/// is `None`: a reader that did not enter the positional mode), stopped and
+/// joined when `body` returns or unwinds. For a serial walk that owns no
+/// scope of its own. `warmers` caps the cache warmers.
+pub(crate) fn with_speculation<T, A>(
+    seed: Option<Seed>,
+    authorize: Option<&A>,
+    warmers: usize,
+    invocation: &crate::host::Recorder,
+    body: impl FnOnce() -> T,
+) -> T
+where
+    A: Fn(&WireBlobHeader) -> bool + Sync,
+{
+    let Some(seed) = seed else {
+        return body();
+    };
+    crate::threads::scope(invocation, |scope| {
+        let helpers = speculate_with(scope, seed, authorize, warmers, invocation);
+        let result = body();
+        drop(helpers);
+        result
+    })
+}
+
+/// Start the helpers of the walk `seed` came from, in `scope`, every one
+/// optional. `authorize` says which data frames' bodies discovery may
+/// prefetch; `None` prefetches none (headers only). The returned guard stops
+/// them; drop it before the scope ends.
+pub(crate) fn speculate<'w, 'scope, 'env, 'a, A>(
+    scope: &'w crate::threads::Scope<'w, 'scope, 'env>,
+    seed: Seed,
+    authorize: Option<&'a A>,
+    invocation: &'a crate::host::Recorder,
+) -> Helpers<'a>
+where
+    'a: 'scope,
+    A: Fn(&WireBlobHeader) -> bool + Sync,
+{
+    speculate_with(scope, seed, authorize, POSITIONAL_SPECULATORS, invocation)
+}
+
+/// [`speculate`] with at most `max_warmers` cache warmers.
+pub(crate) fn speculate_with<'w, 'scope, 'env, 'a, A>(
+    scope: &'w crate::threads::Scope<'w, 'scope, 'env>,
+    seed: Seed,
+    authorize: Option<&'a A>,
+    max_warmers: usize,
+    invocation: &'a crate::host::Recorder,
+) -> Helpers<'a>
+where
+    'a: 'scope,
+    A: Fn(&WireBlobHeader) -> bool + Sync,
+{
+    let start = seed.frontier.load();
+    let size = seed.size;
+    let direct = seed.direct_align.is_some();
+    let shared = Arc::new(Shared {
+        seed,
+        stop: AtomicBool::new(false),
+        discovery: AtomicU64::new(start),
+        windows: Windows::new(start, size, invocation),
+        invocation,
+    });
+    let helpers = Helpers {
+        shared: Arc::clone(&shared),
+    };
+    // On O_DIRECT input the body readers start first, so discovery knows
+    // whether anyone will read the bodies it would reserve: with none it
+    // walks headers only. They take their work from the body cache.
+    let mut readers = 0;
+    if direct && authorize.is_some() {
+        for _ in 0..POSITIONAL_BODY_READERS {
+            let shared = Arc::clone(&shared);
+            if scope.spawn_optional(move || body_reader(&shared)).is_err() {
+                break;
+            }
+            readers += 1;
+        }
+    }
+    let mode = match (authorize, direct) {
+        (None, _) => Prefetch::Headers,
+        (Some(_), false) => Prefetch::Advise,
+        (Some(_), true) if readers > 0 => Prefetch::Read,
+        (Some(_), true) => Prefetch::Headers,
+    };
+    {
+        let shared = Arc::clone(&shared);
+        if scope
+            .spawn_optional(move || discover(&shared, authorize, mode))
+            .is_err()
+        {
+            // No discovery, so nothing will be reserved: the readers end.
+            shared_finish(&helpers);
+            return helpers;
+        }
+    }
+    // At most one warmer per window past the one the walk starts in, and at
+    // most `max_warmers`, so a short input does not spawn the whole set.
+    let windows = size
+        .saturating_sub(start.saturating_add(POSITIONAL_WINDOW_BYTES))
+        .div_ceil(POSITIONAL_WINDOW_BYTES);
+    let warmers = usize::try_from(windows).map_or(max_warmers, |windows| windows.min(max_warmers));
+    for _ in 0..warmers {
+        let shared = Arc::clone(&shared);
+        if scope.spawn_optional(move || warm_windows(&shared)).is_err() {
+            break;
+        }
+    }
+    helpers
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+/// Discovery: walk the true chain ahead of the walk, prefetching authorized
+/// bodies, until the input ends, a header fails (the walk will meet it
+/// itself) or the helpers stop.
+fn discover<A>(shared: &Shared<'_>, authorize: Option<&A>, mode: Prefetch)
+where
+    A: Fn(&WireBlobHeader) -> bool + Sync,
+{
+    let _finish = FinishOnExit(&shared.seed.caches.bodies);
+    let authorize = authorize.filter(|_| mode != Prefetch::Headers);
+    #[cfg(feature = "linux-direct-io")]
+    if let Some(align) = shared.seed.direct_align {
+        // This thread's own transport, depositing its probes for the walk.
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "discovery's own transport, made and used on its thread only"
+        )]
+        let transport = Arc::new(Recording {
+            inner: crate::read::direct_positional::DirectPositional::shared(
+                Arc::clone(&shared.seed.file),
+                align,
+                shared.invocation,
+            ),
+            probes: &shared.seed.caches.probes,
+        });
+        return discover_over(shared, &transport, authorize, mode);
+    }
+    discover_over(shared, &shared.seed.file, authorize, mode);
+}
+
+fn discover_over<P, A>(
+    shared: &Shared<'_>,
+    transport: &Arc<P>,
+    authorize: Option<&A>,
+    mode: Prefetch,
+) where
+    P: Positional,
+    A: Fn(&WireBlobHeader) -> bool + Sync,
+{
+    let fields = HeaderFields {
+        tagdata: authorize.is_some(),
+        indexdata: authorize.is_some(),
+        waymembers: false,
+    };
+    let frontier = &shared.seed.frontier;
+    let mut advised = Advised::default();
+    // loop-ends: each pass walks from the walk's frontier until the walk
+    // overtakes it (a restart), or the input ends, a header fails or a stop
+    'restart: loop {
+        let start = frontier.load();
+        let source = PreadSource::probing_from(
+            Arc::clone(transport),
+            shared.seed.size,
+            start,
+            crate::host::Invocation::new(),
+        );
+        let mut walk = Frames::new(source, Some(start), fields);
+        // loop-ends: each pass takes one header step; as above
+        loop {
+            if shared.stopped() {
+                return;
+            }
+            let Some(pos) = walk.position() else { return };
+            let done = frontier.load();
+            if pos < done {
+                // The walk overtook discovery: go on from where it stands.
+                continue 'restart;
+            }
+            if pos >= done.saturating_add(POSITIONAL_LOOKAHEAD_BYTES) {
+                frontier.wait_past(done, || shared.stopped());
+                continue;
+            }
+            shared.discovery.store(pos, Relaxed);
+            shared.windows.advanced(pos);
+            let header = match walk.next_header() {
+                Ok(Some(header)) => header,
+                Ok(None) | Err(_) => return,
+            };
+            #[cfg(pbfhogg_test_hooks)]
+            shared.invocation.faults().on_positional_discovery_step();
+            let payload_start = pos + header.payload_offset() as u64;
+            let len = header.data_size;
+            let wanted = matches!(header.header.blob_type, super::blob::BlobKind::OsmData)
+                && authorize.is_some_and(|authorize| authorize(&header.header));
+            if walk.skip_payload().is_err() {
+                return;
+            }
+            if !wanted {
+                continue;
+            }
+            let end = payload_start + len as u64;
+            match mode {
+                Prefetch::Headers => {}
+                Prefetch::Read => {
+                    // O_DIRECT: a body reader reads it into the body cache,
+                    // which bounds what is held and queued.
+                    if !shared
+                        .seed
+                        .caches
+                        .bodies
+                        .reserve(payload_start, len, &shared.seed.caches)
+                        && shared.stopped()
+                    {
+                        return;
+                    }
+                }
+                Prefetch::Advise => {
+                    if !advised.advise(shared, payload_start, end) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The bodies discovery advised on buffered input that the walk has not
+/// passed, by end and length.
+#[derive(Default)]
+struct Advised {
+    ahead: std::collections::VecDeque<(u64, u64)>,
+    bytes: u64,
+}
+
+impl Advised {
+    /// Forget what the walk has passed.
+    fn reap(&mut self, done: u64) {
+        while self.ahead.front().is_some_and(|&(end, _)| end <= done) {
+            if let Some((_, len)) = self.ahead.pop_front() {
+                self.bytes -= len;
+            }
+        }
+    }
+
+    /// Advise `WILLNEED` over the body `[start, end)`, the kernel then
+    /// reading it into the page cache, once its bytes and an entry fit the
+    /// advice bounds (one body always fits an empty queue): waits for the
+    /// walk meanwhile, and drops the body unadvised if the walk passes it
+    /// first. `false` when the helpers stopped.
+    fn advise(&mut self, shared: &Shared<'_>, start: u64, end: u64) -> bool {
+        let frontier = &shared.seed.frontier;
+        let len = end - start;
+        // loop-ends: the walk advancing, or a stop, ends each wait
+        loop {
+            let done = frontier.load();
+            self.reap(done);
+            if shared.stopped() {
+                return false;
+            }
+            if end <= done {
+                return true;
+            }
+            let fits = self.ahead.is_empty()
+                || (self.ahead.len() < POSITIONAL_ADVICE_FRAMES
+                    && self.bytes + len <= POSITIONAL_ADVICE_BYTES);
+            if fits {
+                break;
+            }
+            frontier.wait_past(done, || shared.stopped());
+        }
+        shared.seed.file.will_need(start, len, shared.invocation);
+        self.ahead.push_back((end, len));
+        self.bytes += len;
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Body readers (O_DIRECT)
+// ---------------------------------------------------------------------------
+
+fn body_reader(shared: &Shared<'_>) {
+    #[cfg(feature = "linux-direct-io")]
+    let Some(align) = shared.seed.direct_align else {
+        return;
+    };
+    #[cfg(feature = "linux-direct-io")]
+    let mut scratch = crate::read::direct_positional::AlignedScratch::new(align);
+    let bodies = &shared.seed.caches.bodies;
+    // loop-ends: each pass reads one body; discovery finishing with nothing
+    // queued, or a stop, ends it
+    while let Some((start, len)) = bodies.next_job(&shared.seed.caches) {
+        // Fails the body on every way out but its completion, unwinding
+        // included, so the walk never waits on a read nobody will finish.
+        let mut pending = FailOnExit {
+            bodies,
+            start: Some(start),
+        };
+        #[cfg_attr(not(feature = "linux-direct-io"), allow(unused_mut))]
+        let mut body = vec![0_u8; len];
+        #[cfg(feature = "linux-direct-io")]
+        let read = {
+            use std::os::unix::fs::FileExt as _;
+            let file = &*shared.seed.file;
+            let began = std::time::Instant::now();
+            let read = crate::read::direct_positional::read_aligned(
+                &mut body,
+                start,
+                &mut scratch,
+                |dst, at| file.read_at(dst, at),
+            );
+            shared
+                .invocation
+                .metrics()
+                .pipeline
+                .positional_direct_body_wait_ns
+                .fetch_add(
+                    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    Relaxed,
+                );
+            // A large body must not pin its aligned span here.
+            scratch.release_outlier(shared.invocation);
+            read
+        };
+        #[cfg(not(feature = "linux-direct-io"))]
+        let read: std::io::Result<()> = Err(std::io::ErrorKind::Unsupported.into());
+        pending.start = None;
+        bodies.complete(start, read.ok().map(|()| body)); // ok-deliberate: a failed prefetch is the walk's to read
+    }
+}
+
+/// A body reader's claimed body, failed (the walk then reads it itself)
+/// unless its completion disarmed this first.
+struct FailOnExit<'a> {
+    bodies: &'a BodyCache,
+    start: Option<u64>,
+}
+
+impl Drop for FailOnExit<'_> {
+    fn drop(&mut self) {
+        if let Some(start) = self.start.take() {
+            self.bodies.complete(start, None);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Warmers
+// ---------------------------------------------------------------------------
+
 /// The warmers' windows: a monotonic claim cursor, so a window once claimed
 /// is never claimed again, at most `POSITIONAL_SPECULATORS` windows ahead of
-/// the frontier.
+/// discovery.
 struct Windows {
     next: Mutex<u64>,
     moved: Condvar,
     end: u64,
-    /// The frontier at which discovery next wakes waiting warmers.
+    /// The position at which discovery next wakes waiting warmers.
     notify_at: AtomicU64,
-    /// The read's own invocation, whose fault plan observes claim waits.
+    /// The walk's own invocation, whose fault plan observes claim waits.
     #[cfg(pbfhogg_test_hooks)]
     invocation: crate::host::Invocation,
 }
 
 impl Windows {
-    fn new(start: u64, end: u64, invocation: &crate::host::Invocation) -> Self {
+    fn new(start: u64, end: u64, invocation: &crate::host::Recorder) -> Self {
         #[cfg(not(pbfhogg_test_hooks))]
         let _ = invocation;
-        // The window the walk starts in is the walk's own. Unwarmed, on
-        // direct input, it costs the walk at most two device reads per
-        // frame in it, a few hundred on planet: not worth a warmer.
+        // The window the walk starts in is discovery's own.
         let first = start.saturating_add(POSITIONAL_WINDOW_BYTES);
         Self {
             next: Mutex::new(first),
@@ -441,13 +918,14 @@ impl Windows {
             end,
             notify_at: AtomicU64::new(first),
             #[cfg(pbfhogg_test_hooks)]
-            invocation: invocation.clone(),
+            invocation: invocation.handle().clone(),
         }
     }
 
     /// The next window `[start, end)` for a warmer, waiting while every
-    /// window in reach is claimed; `None` once the file or the read is done.
-    fn claim(&self, shared: &Shared) -> Option<(u64, u64)> {
+    /// window in reach is claimed; `None` once the file or the helpers are
+    /// done.
+    fn claim(&self, shared: &Shared<'_>) -> Option<(u64, u64)> {
         let lookahead = POSITIONAL_WINDOW_BYTES.saturating_mul(POSITIONAL_SPECULATORS as u64);
         let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
         // loop-ends: discovery crossing a window or a stop notifies `moved`
@@ -455,15 +933,20 @@ impl Windows {
             if shared.stopped() || *next >= self.end {
                 return None;
             }
-            let frontier = shared.frontier.load(Relaxed);
-            // Windows the walk has entered are its own now.
+            let frontier = shared.discovery.load(Relaxed);
+            // Windows discovery has entered are its own now.
             while *next < self.end && next.saturating_add(POSITIONAL_WINDOW_BYTES) <= frontier {
                 *next = next.saturating_add(POSITIONAL_WINDOW_BYTES);
             }
             if *next >= self.end {
                 return None;
             }
-            if *next < frontier.saturating_add(lookahead) {
+            // In reach of discovery, and within the speculation's horizon
+            // from the walk's own completed prefix.
+            let walk = shared.seed.frontier.load();
+            if *next < frontier.saturating_add(lookahead)
+                && *next < walk.saturating_add(POSITIONAL_LOOKAHEAD_BYTES)
+            {
                 let start = *next;
                 *next = start.saturating_add(POSITIONAL_WINDOW_BYTES);
                 return Some((start, (*next).min(self.end)));
@@ -493,1033 +976,47 @@ impl Windows {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Items between the threads
-// ---------------------------------------------------------------------------
-
-/// A kept body's read, as its reader returns it.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one per kept frame, sent once and moved once into the raw channel's item"
-)]
-enum BodyOutcome {
-    /// The read failed: the payload's error (a short read is the walk's
-    /// payload truncation), unlocated.
-    Read(Error),
-    /// The body was read and its envelope parsed (or the frame is opaque and
-    /// the bytes were dropped unparsed: `None`). The envelope outcome is
-    /// judged after the partial-index observation.
-    Done(Option<Result<Blob>>),
+/// A helper's transport on `O_DIRECT` input: every successful exact read is
+/// deposited for the walk. Those are probes and the header continuations
+/// past them, each under the 64 KiB a header length may declare; the seed
+/// search's chunks go through `read_upto` and are not kept. A continuation
+/// is most of a planet frame's header, so keeping only probe-sized reads
+/// left the walk reading about 30,000 of them itself.
+#[cfg(feature = "linux-direct-io")]
+struct Recording<'a> {
+    inner: crate::read::direct_positional::DirectPositional,
+    probes: &'a ProbeCache,
 }
 
-/// A body read for a reader thread. Its result goes back through `tx`; a
-/// job dropped unread (a stopped read, or the last reader gone) drops `tx`,
-/// which release sees as the reader side having closed.
-struct Job {
-    header: WireBlobHeader,
-    id: FrameId,
-    payload_start: u64,
-    data_size: usize,
-    frame_len: usize,
-    parse: bool,
-    tx: SyncSender<BodyOutcome>,
-}
-
-/// The body readers' job queue. The readers own its receive side: when the
-/// last of them exits, for any reason, the receiver goes and with it every
-/// queued job, so release never waits on a job no reader will take.
-struct JobQueue {
-    rx: Mutex<Option<Receiver<Job>>>,
-    live: AtomicUsize,
-}
-
-/// One reader's membership of the [`JobQueue`]. Made before the reader is
-/// spawned and moved into it, so a refused spawn drops it too.
-struct Member<'a>(&'a JobQueue);
-
-impl<'a> Member<'a> {
-    fn join(queue: &'a JobQueue) -> Self {
-        queue.live.fetch_add(1, Relaxed);
-        Self(queue)
-    }
-}
-
-impl Drop for Member<'_> {
-    fn drop(&mut self) {
-        if self.0.live.fetch_sub(1, Relaxed) == 1 {
-            drop(
-                self.0
-                    .rx
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take(),
-            );
-        }
-    }
-}
-
-/// One frame decided by discovery, in file order.
-enum Release<'a> {
-    /// Passed over by its extent: a data frame the filter rejected.
-    Skipped {
-        completion: FrameCompletion,
-        indexed: Option<bool>,
-        warning: Option<IndexWarning>,
-        frame_end: u64,
-    },
-    /// Its body is being read.
-    Kept {
-        completion: FrameCompletion,
-        indexed: Option<bool>,
-        warning: Option<IndexWarning>,
-        outcome: Receiver<BodyOutcome>,
-        permit: Permit<'a>,
-        frame_end: u64,
-        /// The walk's refusal of this frame's declared extent: reported if
-        /// the body read itself does not fail first. The walk ends here.
-        overrun: Option<Error>,
-    },
-    /// The walk ended in an error at this point (located already).
-    Failed {
-        warning: Option<IndexWarning>,
-        err: Error,
-    },
-    /// The walk reached a clean end of the input.
-    End {
-        warning: Option<IndexWarning>,
-        read_past_size: bool,
-    },
-}
-
-// ---------------------------------------------------------------------------
-// Entry
-// ---------------------------------------------------------------------------
-
-/// Stage 1 of `run_pipeline` for a positional input: send the kept blobs of
-/// `input` in file order into `raw_tx`, numbered as the stream numbers them,
-/// and the first error as the last item. `pool_ready` is set once the
-/// pipeline's decode pool is built; the optional warmers wait for it.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn feed(
-    input: PositionalInput,
-    filter: &BlobFilter,
-    raw_tx: &SyncSender<RawItem>,
-    diagnostics: &crate::host::Diagnostics,
-    invocation: &crate::host::Recorder,
-    pipeline_stop: &AtomicBool,
-    pool_ready: &AtomicBool,
-) {
-    let PositionalInput {
-        mut frames,
-        file,
-        file_size,
-        direct_align,
-        evict,
-        skip_unknown,
-    } = input;
-    let path = frames.path().cloned();
-    let cancel = frames.cancel_token().clone();
-    let guard = frames.detach_partial_index();
-    frames.defer_index_warnings();
-    let start = frames.position().unwrap_or(0);
-    if direct_align.is_none() {
-        // No kernel readahead on this description: the walk's probes and the
-        // body reads are exact, and readahead would pull in the payloads the
-        // walk passes over. Measured cost: on an unindexed file under a kind
-        // filter nothing is passed over, every body is read, and planet runs
-        // about 7 % slower than the stream it replaced (28.0 s against
-        // 26.2 s on bygg, reference/performance/read-pipeline.md); left as is
-        // pending the maintainer's decision.
-        #[cfg(target_os = "linux")]
-        crate::fadvise::advise(&file, 0, 0, crate::fadvise::Hint::Random, &cancel);
-    }
-    let shared = Shared {
-        stop: AtomicBool::new(false),
-        frontier: AtomicU64::new(start),
-        budget: Budget::new(&cancel),
-        windows: Windows::new(start, file_size, &cancel),
-        probes: ProbeCache::default(),
-    };
-    let ctx = Ctx {
-        file: &file,
-        file_size,
-        direct_align,
-        path: path.as_ref(),
-        invocation,
-        shared: &shared,
-    };
-    let ctx = &ctx;
-    let (job_tx, job_rx) = channel::<Job>();
-    let queue = JobQueue {
-        rx: Mutex::new(Some(job_rx)),
-        live: AtomicUsize::new(0),
-    };
-    let queue = &queue;
-    let ends = Ends {
-        evict,
-        cancel: &cancel,
-        raw_tx,
-        diagnostics,
-        pipeline_stop,
-    };
-    let ends = &ends;
-    crate::threads::scope(&cancel, |scope| {
-        let (release_tx, release_rx) = sync_channel::<Release<'_>>(POSITIONAL_RELEASE_DEPTH);
-        // First, so the read is ended on every way out of this body.
-        let exit = StopOnExit {
-            shared: &shared,
-            rx: Some(release_rx),
-        };
-        let mut releaser = Releaser::new(ctx, guard, ends, filter);
-        // The walk's handoff to discovery. The one sender lives in this
-        // body, so it drops before the scope joins: a discovery thread still
-        // waiting for the walk (this body returned or unwound) wakes and
-        // returns, dropping the job sender, which wakes the reader.
-        let (handoff_tx, handoff_rx) = sync_channel::<Handoff>(1);
-        let mut senders = Some((job_tx, release_tx, handoff_rx));
-        // The threads, every one optional: the read starts serially on this
-        // thread and moves to the threaded shape (one body reader and
-        // discovery) once the pipeline's decode pool is built, so none of
-        // them takes a thread the pipeline's required startup needs. A
-        // refused one leaves the read serial; nothing is refused.
-        let mut promote = || -> bool {
-            let Some((job_tx, release_tx, handoff_rx)) = senders.take() else {
-                return false;
-            };
-            let member = Member::join(queue);
-            if scope
-                .spawn_optional(move || body_reader(ctx, member))
-                .is_err()
-            {
-                return false;
-            }
-            // Owns both senders: when the walk ends, release sees the end of
-            // the frames and the readers the end of the jobs. A refused spawn
-            // drops them with it, so the reader above sees the jobs end.
-            let discovery = move || {
-                let (job_tx, release_tx) = (job_tx, release_tx);
-                let Ok((src, frames)) = handoff_rx.recv() else {
-                    return;
-                };
-                discover(ctx, src, frames, filter, skip_unknown, &job_tx, &release_tx);
-                #[cfg(pbfhogg_test_hooks)]
-                ctx.invocation.faults().on_positional_discovery_exit();
-            };
-            scope.spawn_optional(discovery).is_ok()
-        };
-        let promoted = serial(
-            ctx,
-            frames,
-            filter,
-            skip_unknown,
-            &mut releaser,
-            &Promotion {
-                pool_ready,
-                handoff: &handoff_tx,
-            },
-            &mut promote,
-        );
-        if !promoted {
-            drop(exit);
-            return;
-        }
-        // Threaded: the further body readers, then (input past one window)
-        // the warmers. A refused one is one fewer.
-        for _ in 1..POSITIONAL_BODY_READERS {
-            let member = Member::join(queue);
-            if scope
-                .spawn_optional(move || body_reader(ctx, member))
-                .is_err()
-            {
-                break;
-            }
-        }
-        // At most one warmer per window past the one the read started in,
-        // and at most `POSITIONAL_SPECULATORS`, so a short input does not
-        // spawn the whole set. Counted from the read's start, so walk
-        // progress can still leave a warmer nothing to claim.
-        let windows = file_size
-            .saturating_sub(start.saturating_add(POSITIONAL_WINDOW_BYTES))
-            .div_ceil(POSITIONAL_WINDOW_BYTES);
-        let warmers = usize::try_from(windows).map_or(POSITIONAL_SPECULATORS, |windows| {
-            windows.min(POSITIONAL_SPECULATORS)
-        });
-        for _ in 0..warmers {
-            if scope.spawn_optional(move || warm_windows(ctx)).is_err() {
-                break;
-            }
-        }
-        if let Some(rx) = exit.rx.as_ref() {
-            releaser.drain(rx);
-        }
-        drop(exit);
-    });
-}
-
-/// The walk as it crosses to discovery: its source parked off any
-/// transport (`PreadSource::swap_transport`), and its state.
-type Handoff = (PreadSource<()>, Frames<Detached>);
-
-/// When and where the serial read moves to the threaded shape.
-struct Promotion<'a> {
-    /// Set once the pipeline's decode pool is built.
-    pool_ready: &'a AtomicBool,
-    /// Discovery's wait for the walk.
-    handoff: &'a SyncSender<Handoff>,
-}
-
-/// Run the read serially on this thread, the walk, the kept bodies' reads
-/// and release in turn, until it ends (`false`) or moves to the threaded
-/// shape (`true`): between frames, once the decode pool is built, `promote`
-/// starts a body reader and discovery, and the walk goes to discovery;
-/// a refused one leaves the read serial for good.
-fn serial(
-    ctx: &Ctx<'_>,
-    frames: Frames<Detached>,
-    filter: &BlobFilter,
-    skip_unknown: bool,
-    releaser: &mut Releaser<'_, '_>,
-    promotion: &Promotion<'_>,
-    promote: &mut dyn FnMut() -> bool,
-) -> bool {
-    let Some(pos) = frames.position() else {
-        return false;
-    };
-    #[cfg(feature = "linux-direct-io")]
-    if let Some(align) = ctx.direct_align {
-        #[expect(
-            clippy::arc_with_non_send_sync,
-            reason = "the serial walk's own source, made and used on this thread only; a \
-                      promotion moves the walk to discovery without it"
-        )]
-        let direct = Arc::new(crate::read::direct_positional::DirectPositional::shared(
-            Arc::clone(ctx.file),
-            align,
-            ctx.invocation,
-        ));
-        let source =
-            PreadSource::probing_from(direct, ctx.file_size, pos, frames.cancel_token().clone());
-        return serial_walk(
-            ctx,
-            frames.attach(source),
-            filter,
-            skip_unknown,
-            releaser,
-            promotion,
-            promote,
-        );
-    }
-    let source = PreadSource::probing_from(
-        Arc::clone(ctx.file),
-        ctx.file_size,
-        pos,
-        frames.cancel_token().clone(),
-    );
-    serial_walk(
-        ctx,
-        frames.attach(source),
-        filter,
-        skip_unknown,
-        releaser,
-        promotion,
-        promote,
-    )
-}
-
-fn serial_walk<P: Positional>(
-    ctx: &Ctx<'_>,
-    mut frames: Frames<PreadSource<P>>,
-    filter: &BlobFilter,
-    skip_unknown: bool,
-    releaser: &mut Releaser<'_, '_>,
-    promotion: &Promotion<'_>,
-    promote: &mut dyn FnMut() -> bool,
-) -> bool {
-    let pipeline_stop = releaser.ends.pipeline_stop;
-    let mut read = BodyRead::new(ctx);
-    let mut serial_only = false;
-    #[cfg(pbfhogg_test_hooks)]
-    let promote_at = ctx
-        .invocation
-        .faults()
-        .positional_promote_at
-        .load(std::sync::atomic::Ordering::SeqCst);
-    #[cfg(pbfhogg_test_hooks)]
-    let mut frame = 0_usize;
-    // loop-ends: each pass completes one frame; the walk's end, an error, a
-    // stop, a closed raw channel or the move to the threaded shape ends it
-    loop {
-        // Under the hooks a test fixes the frame boundary the move happens
-        // at (waiting there for the decode pool); otherwise it is the first
-        // boundary after the pool is built, the start of the walk included.
-        #[cfg(pbfhogg_test_hooks)]
-        let ready = {
-            let at = frame == promote_at;
-            frame += 1;
-            if at {
-                ctx.invocation.faults().on_positional_promote(|| {
-                    promotion.pool_ready.load(Relaxed) || pipeline_stop.load(Relaxed)
-                });
-            }
-            at && promotion.pool_ready.load(Relaxed)
-        };
-        #[cfg(not(pbfhogg_test_hooks))]
-        let ready = promotion.pool_ready.load(Relaxed);
-        // After the hook's wait, which a failed decode pool also ends: no
-        // probe and no body read once the pipeline is stopping.
-        if ctx.shared.stopped() || pipeline_stop.load(Relaxed) {
-            return false;
-        }
-        if !serial_only && ready {
-            if !promote() {
-                serial_only = true;
-            } else {
-                let Some(pos) = frames.position() else {
-                    return false;
-                };
-                // Before the walk moves: warmers claim against it.
-                ctx.shared.frontier.store(pos, Relaxed);
-                let Ok((src, parked)) = frames.detach() else {
-                    releaser.internal("the positional walk could not move between frames");
-                    return false;
-                };
-                let (_, src) = src.swap_transport(Arc::new(()));
-                if promotion.handoff.send((src, parked)).is_err() {
-                    // Discovery is gone without its walk: it can only have
-                    // unwound, which the scope re-raises.
-                    if !ctx.shared.stopped() {
-                        releaser
-                            .internal("the positional header walk ended before taking the walk");
-                    }
-                    return false;
-                }
-                return true;
-            }
-        }
-        let mut inline = |job: Job| {
-            run_job(ctx, &mut read, job);
-            true
-        };
-        let Some((item, last)) = next_item(ctx, &mut frames, filter, skip_unknown, &mut inline)
-        else {
-            return false;
-        };
-        if !releaser.step(item) || last {
-            return false;
-        }
-    }
-}
-
-/// What the threads of one read borrow.
-struct Ctx<'a> {
-    file: &'a Arc<File>,
-    file_size: u64,
-    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
-    direct_align: Option<usize>,
-    path: Option<&'a Arc<Path>>,
-    invocation: &'a crate::host::Recorder,
-    shared: &'a Shared,
-}
-
-impl Ctx<'_> {
-    fn location(&self, id: FrameId) -> Location {
-        Location::new(self.path, id.ordinal, id.start.map(ByteOffset))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Discovery
-// ---------------------------------------------------------------------------
-
-/// Discovery: the walk handed over by the serial start, put back on a
-/// transport of this thread's own and run to its end.
-fn discover<'a>(
-    ctx: &Ctx<'a>,
-    src: PreadSource<()>,
-    frames: Frames<Detached>,
-    filter: &BlobFilter,
-    skip_unknown: bool,
-    job_tx: &Sender<Job>,
-    release_tx: &SyncSender<Release<'a>>,
-) {
-    #[cfg(feature = "linux-direct-io")]
-    if let Some(align) = ctx.direct_align {
-        #[expect(
-            clippy::arc_with_non_send_sync,
-            reason = "the walk's own transport, made and used on the discovery thread only"
-        )]
-        let direct = Arc::new(Consulting {
-            inner: crate::read::direct_positional::DirectPositional::shared(
-                Arc::clone(ctx.file),
-                align,
-                ctx.invocation,
-            ),
-            probes: &ctx.shared.probes,
-            metrics: ctx.invocation.metrics(),
-        });
-        let (_, source) = src.swap_transport(direct);
-        return walk_frames(
-            ctx,
-            frames.attach(source),
-            filter,
-            skip_unknown,
-            job_tx,
-            release_tx,
-        );
-    }
-    let (_, source) = src.swap_transport(Arc::clone(ctx.file));
-    walk_frames(
-        ctx,
-        frames.attach(source),
-        filter,
-        skip_unknown,
-        job_tx,
-        release_tx,
-    );
-}
-
-fn walk_frames<'a, P: Positional>(
-    ctx: &Ctx<'a>,
-    mut frames: Frames<PreadSource<P>>,
-    filter: &BlobFilter,
-    skip_unknown: bool,
-    job_tx: &Sender<Job>,
-    release_tx: &SyncSender<Release<'a>>,
-) {
-    let shared = ctx.shared;
-    let mut queued = |job: Job| job_tx.send(job).is_ok();
-    // loop-ends: each pass decides one frame; the end of the input, an
-    // error, a stop or a closed release channel ends it
-    loop {
-        if shared.stopped() {
-            return;
-        }
-        let Some((item, last)) = next_item(ctx, &mut frames, filter, skip_unknown, &mut queued)
-        else {
-            return;
-        };
-        if release_tx.send(item).is_err() || last {
-            return;
-        }
-        if let Some(pos) = frames.position() {
-            shared.frontier.store(pos, Relaxed);
-            shared.windows.advanced(pos);
-        }
-    }
-}
-
-/// The walk's next frame decided: its release item and whether the walk
-/// ends with it, or `None` when the read stopped meanwhile. A kept body's
-/// read goes to `sink` (false: no reader will take it), the body readers'
-/// queue or, on the serial start, a read right here.
-fn next_item<'a, P: Positional>(
-    ctx: &Ctx<'a>,
-    frames: &mut Frames<PreadSource<P>>,
-    filter: &BlobFilter,
-    skip_unknown: bool,
-    sink: &mut dyn FnMut(Job) -> bool,
-) -> Option<(Release<'a>, bool)> {
-    Some(match frames.next_header() {
-        Ok(Some(header)) => return decide(ctx, frames, header, filter, skip_unknown, sink),
-        Ok(None) => (
-            Release::End {
-                warning: frames.take_index_warning(),
-                read_past_size: frames.src.read_past_size(),
-            },
-            true,
-        ),
-        Err(err) => (
-            Release::Failed {
-                warning: frames.take_index_warning(),
-                err,
-            },
-            true,
-        ),
-    })
-}
-
-/// Decide one frame whose header was just read (see [`next_item`]).
-fn decide<'a, P: Positional>(
-    ctx: &Ctx<'a>,
-    frames: &mut Frames<PreadSource<P>>,
-    header: FrameHeader,
-    filter: &BlobFilter,
-    skip_unknown: bool,
-    sink: &mut dyn FnMut(Job) -> bool,
-) -> Option<(Release<'a>, bool)> {
-    let warning = frames.take_index_warning();
-    let FrameHeader {
-        id,
-        header_len,
-        data_size,
-        header,
-    } = header;
-    let payload_start = id.start.unwrap_or(0) + 4 + header_len as u64;
-    let frame_end = payload_start + data_size as u64;
-    let (keep, parse, indexed) = match header.blob_type {
-        BlobKind::OsmData => {
-            let index = header.index();
-            let indexed = Some(index.is_some());
-            (
-                !should_skip_blob(filter, &header, index.as_ref()),
-                true,
-                indexed,
-            )
-        }
-        BlobKind::Unknown(_) => (true, !skip_unknown, None),
-        // The walk refuses any OSMHeader after the first frame.
-        BlobKind::OsmHeader => (true, true, None),
-    };
-    // The payload's declared extent, checked as a skip.
-    let extent = frames.skip_payload_completed();
-    if !keep {
-        return Some(match extent {
-            Ok(completion) => (
-                Release::Skipped {
-                    completion,
-                    indexed,
-                    warning,
-                    frame_end,
-                },
-                false,
-            ),
-            Err(err) => (Release::Failed { warning, err }, true),
-        });
-    }
-    // A kept body is read at its declared length even when the extent runs
-    // past the input, as the stream reads it: a read error inside the bytes
-    // that are there comes before the truncation.
-    let (completion, overrun) = match extent {
-        Ok(completion) => (completion, None),
-        Err(err) => (
-            FrameCompletion {
-                id,
-                readable_index: None,
-            },
-            Some(err),
-        ),
-    };
-    let last = overrun.is_some();
-    let permit = ctx
-        .shared
-        .budget
-        .acquire(data_size as u64, &ctx.shared.stop)?;
-    let (tx, outcome) = sync_channel(1);
-    let job = Job {
-        header,
-        id,
-        payload_start,
-        data_size,
-        frame_len: 4 + header_len + data_size,
-        parse,
-        tx,
-    };
-    if !sink(job) {
-        return None;
-    }
-    Some((
-        Release::Kept {
-            completion,
-            indexed,
-            warning,
-            outcome,
-            permit,
-            frame_end,
-            overrun,
-        },
-        last,
-    ))
-}
-
-// ---------------------------------------------------------------------------
-// Body readers
-// ---------------------------------------------------------------------------
-
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "held for its drop: the last member to go closes the queue"
-)]
-fn body_reader(ctx: &Ctx<'_>, member: Member<'_>) {
-    let queue = member.0;
-    let mut read = BodyRead::new(ctx);
-    // loop-ends: each pass takes one job; the job channel closing, the
-    // queue gone or a stop ends it
-    loop {
-        let job = {
-            let rx = queue.rx.lock().unwrap_or_else(PoisonError::into_inner);
-            match rx.as_ref() {
-                Some(rx) => rx.recv(),
-                None => return,
-            }
-        };
-        let Ok(job) = job else { return };
-        if ctx.shared.stopped() {
-            // Dropped unread: its sender goes with it.
-            return;
-        }
-        run_job(ctx, &mut read, job);
-    }
-}
-
-/// Read one kept body and send its outcome to the frame's release.
-fn run_job(ctx: &Ctx<'_>, read: &mut BodyRead<'_>, job: Job) {
-    #[cfg(pbfhogg_test_hooks)]
-    if let Some(e) = ctx.invocation.faults().on_positional_body_read() {
-        drop(job.tx.send(BodyOutcome::Read(e.into())));
-        return;
-    }
-    {
-        let outcome = match read.read(job.payload_start, job.data_size) {
-            Err(err) => BodyOutcome::Read(err),
-            Ok(body) => {
-                let metrics = &ctx.invocation.metrics().pipeline;
-                metrics.positional_body_reads.fetch_add(1, Relaxed);
-                metrics
-                    .positional_body_bytes
-                    .fetch_add(job.data_size as u64, Relaxed);
-                if job.parse {
-                    BodyOutcome::Done(Some(
-                        RawFrame::new(job.header, Bytes::from(body), job.id, job.frame_len)
-                            .into_blob(ctx.path),
-                    ))
-                } else {
-                    BodyOutcome::Done(None)
-                }
-            }
-        };
-        // Release gone: the read is ending.
-        drop(job.tx.send(outcome));
-    }
-}
-
-/// How a body reader reads: by position on the shared file, through the
-/// page cache, or `O_DIRECT` through an aligned scratch of its own.
-enum BodyRead<'a> {
-    Buffered(&'a File),
-    #[cfg(feature = "linux-direct-io")]
-    Direct {
-        file: &'a File,
-        scratch: crate::read::direct_positional::AlignedScratch,
-        invocation: &'a crate::host::Recorder,
-    },
-}
-
-impl<'a> BodyRead<'a> {
-    fn new(ctx: &Ctx<'a>) -> Self {
-        #[cfg(feature = "linux-direct-io")]
-        if let Some(align) = ctx.direct_align {
-            return Self::Direct {
-                file: ctx.file,
-                scratch: crate::read::direct_positional::AlignedScratch::new(align),
-                invocation: ctx.invocation,
-            };
-        }
-        Self::Buffered(ctx.file)
+#[cfg(feature = "linux-direct-io")]
+impl Positional for Recording<'_> {
+    fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.inner.pread_exact(buf, offset)?;
+        self.probes.deposit(offset, buf);
+        Ok(())
     }
 
-    /// The `len` body bytes at `offset`. A short read is the walk's payload
-    /// truncation, so a file that ends early words it the same. The direct
-    /// read's zero-filled copy out of the scratch was measured as a suspect
-    /// for the direct read's gap to the buffered one on planet and cleared:
-    /// these reads summed about 0.5 s over all readers of a 1 s read
-    /// (`pipeline_positional_direct_body_wait_ns`).
-    fn read(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        use std::os::unix::fs::FileExt as _;
-        let mut body = vec![0_u8; len];
-        let read = match self {
-            Self::Buffered(file) => file.read_exact_at(&mut body, offset),
-            #[cfg(feature = "linux-direct-io")]
-            Self::Direct {
-                file,
-                scratch,
-                invocation,
-            } => {
-                let began = std::time::Instant::now();
-                let read = crate::read::direct_positional::read_aligned(
-                    &mut body,
-                    offset,
-                    scratch,
-                    |dst, at| file.read_at(dst, at),
-                );
-                invocation
-                    .metrics()
-                    .pipeline
-                    .positional_direct_body_wait_ns
-                    .fetch_add(
-                        u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        Relaxed,
-                    );
-                // A large body must not pin its aligned span here, failed
-                // or not.
-                scratch.release_outlier(invocation);
-                read
-            }
-        };
-        match read {
-            Ok(()) => Ok(body),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                Err(super::frame::payload_truncated(len, Some(offset)))
-            }
-            Err(e) => Err(e.into()),
-        }
+    fn read_cached(&self, buf: &mut [u8], offset: u64) -> super::header_walker::Cached {
+        self.inner.read_cached(buf, offset)
+    }
+
+    fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.inner.read_upto(buf, offset)
+    }
+
+    fn will_need(&self, offset: u64, len: u64, invocation: &crate::host::Invocation) -> u64 {
+        self.inner.will_need(offset, len, invocation)
+    }
+
+    fn read_into<'b>(
+        &self,
+        buf: &'b mut crate::read::read_buf::ReadBuf,
+        offset: u64,
+        len: usize,
+    ) -> std::io::Result<&'b [u8]> {
+        self.inner.read_into(buf, offset, len)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Release
-// ---------------------------------------------------------------------------
-
-/// Where release's results and side effects go.
-struct Ends<'a> {
-    evict: bool,
-    cancel: &'a crate::host::Invocation,
-    raw_tx: &'a SyncSender<RawItem>,
-    diagnostics: &'a crate::host::Diagnostics,
-    pipeline_stop: &'a AtomicBool,
-}
-
-impl Ends<'_> {
-    fn send(&self, ctx: &Ctx<'_>, seq: usize, item: Result<Blob>) -> bool {
-        crate::counters::send_recording_wait(
-            self.raw_tx,
-            (seq, item),
-            &ctx.invocation.metrics().pipeline.raw_send_wait_ns,
-        )
-        .is_ok()
-    }
-
-    /// Report a frame's deferred indexdata warning when release reaches it.
-    fn publish(&self, ctx: &Ctx<'_>, warning: Option<IndexWarning>) {
-        if let Some(warning) = warning {
-            crate::blob::warn_unrecognised_indexdata(
-                self.diagnostics,
-                self.cancel,
-                warning.len,
-                crate::blob::BlobSite {
-                    source: ctx.path.map(|p| &**p),
-                    offset: warning.offset,
-                },
-            );
-        }
-    }
-
-    /// Evict the consumed prefix, when the reader asked for it.
-    fn evict(&self, ctx: &Ctx<'_>, frame_end: u64) {
-        #[cfg(target_os = "linux")]
-        if self.evict {
-            crate::file_reader::FileReader::evict_prefix_of(ctx.file, frame_end, self.cancel);
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (ctx, frame_end);
-    }
-}
-
-/// Release: completes the frames in file order (see the module doc), from
-/// the serial start and then, if the read moves, from discovery's channel.
-/// One state across both: the partial-index guard, the raw numbering, the
-/// unindexed-filter note.
-struct Releaser<'c, 'e> {
-    ctx: &'c Ctx<'c>,
-    guard: Option<PartialIndexGuard<FrameId>>,
-    ends: &'e Ends<'e>,
-    unindexed: UnindexedFilterNote,
-    seq: usize,
-    #[cfg(pbfhogg_test_hooks)]
-    ordinal: usize,
-}
-
-impl<'c, 'e> Releaser<'c, 'e> {
-    fn new(
-        ctx: &'c Ctx<'c>,
-        guard: Option<PartialIndexGuard<FrameId>>,
-        ends: &'e Ends<'e>,
-        filter: &BlobFilter,
-    ) -> Self {
-        Self {
-            ctx,
-            guard,
-            ends,
-            unindexed: UnindexedFilterNote::new(Some(filter)),
-            seq: 0,
-            #[cfg(pbfhogg_test_hooks)]
-            ordinal: 0,
-        }
-    }
-
-    /// Report a broken invariant as the read's last item.
-    fn internal(&self, what: &'static str) {
-        self.ends
-            .send(self.ctx, self.seq, Err(Error::internal(what)));
-    }
-
-    /// Complete discovery's frames until the walk ends.
-    fn drain(&mut self, frames: &Receiver<Release<'_>>) {
-        // loop-ends: each pass completes one frame; the walk's end, an error
-        // or a closed raw channel ends it
-        while let Ok(item) = frames.recv() {
-            if !self.step(item) {
-                return;
-            }
-        }
-        // The walk's channel closed with no end and no error: only a stop
-        // (or a walk that unwound, which the scope re-raises) does that, so
-        // anything else is a broken invariant, never a short read reported
-        // as complete.
-        if !self.ctx.shared.stopped() {
-            self.internal("the positional header walk ended without reaching the end of the input");
-        }
-    }
-
-    /// Complete one frame; `false` once the read is over.
-    #[allow(clippy::too_many_lines)]
-    fn step(&mut self, item: Release<'_>) -> bool {
-        let (ctx, ends) = (self.ctx, self.ends);
-        let metrics = &ctx.invocation.metrics().pipeline;
-        let seq = self.seq;
-        #[cfg(pbfhogg_test_hooks)]
-        {
-            ctx.invocation.faults().on_positional_release(self.ordinal);
-            self.ordinal += 1;
-        }
-        if ends.pipeline_stop.load(Relaxed) {
-            return false;
-        }
-        match item {
-            Release::Failed { warning, err } => {
-                ends.publish(ctx, warning);
-                ends.send(ctx, seq, Err(err));
-                false
-            }
-            Release::End {
-                warning,
-                read_past_size,
-            } => {
-                ends.publish(ctx, warning);
-                if let Some(err) = walk_end(ctx, read_past_size) {
-                    ends.send(ctx, seq, Err(err));
-                }
-                false
-            }
-            Release::Skipped {
-                completion,
-                indexed,
-                warning,
-                frame_end,
-            } => {
-                ends.publish(ctx, warning);
-                if let Some(guard) = self.guard.as_mut()
-                    && let Err(err) = guard.commit(completion, |id| ctx.location(id))
-                {
-                    ends.send(ctx, seq, Err(err));
-                    return false;
-                }
-                ends.evict(ctx, frame_end);
-                metrics.blobs_skipped_by_filter.fetch_add(1, Relaxed);
-                self.unindexed
-                    .observe(indexed, ends.diagnostics, ctx.invocation);
-                true
-            }
-            Release::Kept {
-                completion,
-                indexed,
-                warning,
-                outcome,
-                permit,
-                frame_end,
-                overrun,
-            } => {
-                ends.publish(ctx, warning);
-                // The payload's read first.
-                let envelope = match outcome.recv() {
-                    Ok(BodyOutcome::Done(envelope)) => envelope,
-                    Ok(BodyOutcome::Read(err)) => {
-                        ends.send(ctx, seq, Err(err.locate(ctx.location(completion.id))));
-                        return false;
-                    }
-                    Err(_) => {
-                        // No reader will answer: the read is ending, or every
-                        // reader is gone.
-                        if !ctx.shared.stopped() {
-                            let err = Error::internal(
-                                "the positional read's body readers exited before reading this frame",
-                            )
-                            .locate(ctx.location(completion.id));
-                            ends.send(ctx, seq, Err(err));
-                        }
-                        return false;
-                    }
-                };
-                if let Some(err) = overrun {
-                    // The read at the declared length succeeded past the
-                    // captured size: the file grew, it is not truncated.
-                    ends.send(ctx, seq, Err(walk_end(ctx, true).unwrap_or(err)));
-                    return false;
-                }
-                // Then the partial-index observation.
-                if let Some(guard) = self.guard.as_mut()
-                    && let Err(err) = guard.commit(completion, |id| ctx.location(id))
-                {
-                    ends.send(ctx, seq, Err(err));
-                    return false;
-                }
-                ends.evict(ctx, frame_end);
-                // Then the envelope.
-                match envelope {
-                    None => {}
-                    Some(Err(err)) => {
-                        ends.send(ctx, seq, Err(err));
-                        return false;
-                    }
-                    Some(Ok(blob)) => {
-                        self.unindexed
-                            .observe(indexed, ends.diagnostics, ctx.invocation);
-                        if !ends.send(ctx, seq, Ok(blob)) {
-                            return false;
-                        }
-                        self.seq += 1;
-                    }
-                }
-                drop(permit);
-                true
-            }
-        }
-    }
-}
-
-/// The end of the input walk: the refusal of an input found shorter than
-/// the size captured at the start, or whose reads returned bytes past it.
-fn walk_end(ctx: &Ctx<'_>, read_past_size: bool) -> Option<Error> {
-    let at = Location::new(ctx.path, None, None);
-    if read_past_size {
-        return Some(
-            Error::io_kind(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "the input's reads returned bytes past its reported size of {} bytes",
-                    ctx.file_size
-                ),
-            )
-            .locate(at),
-        );
-    }
-    // An fstat that fails says nothing about the size; the extents were all
-    // checked against the size captured at the start.
-    let now = ctx.file.metadata().ok()?.len(); // ok-deliberate: no evidence of a shrink
-    (now < ctx.file_size).then(|| {
-        Error::io_kind(
-            std::io::ErrorKind::UnexpectedEof,
-            format!(
-                "the input shrank from {} to {now} bytes during the read",
-                ctx.file_size
-            ),
-        )
-        .locate(at)
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Warmers
-// ---------------------------------------------------------------------------
 
 /// The bytes a data frame's `BlobHeader` starts with: field 1 (`type`),
 /// length 7, `OSMData`. Every writer puts the type first; a header that
@@ -1529,12 +1026,12 @@ const DATA_HEADER_START: &[u8] = b"\x0a\x07OSMData";
 /// The bytes of a length prefix followed by [`DATA_HEADER_START`].
 const SEED_LEN: usize = 4 + DATA_HEADER_START.len();
 
-/// A warmer: on buffered input its probes warm the page cache the walk
-/// reads through; on `O_DIRECT` input, which bypasses it, they are kept for
-/// the walk in the read's probe cache.
-fn warm_windows(ctx: &Ctx<'_>) {
+/// A warmer: on buffered input its probes warm the page cache discovery
+/// reads through; on `O_DIRECT` input, which bypasses it, they are kept in
+/// the probe cache.
+fn warm_windows(shared: &Shared<'_>) {
     #[cfg(feature = "linux-direct-io")]
-    if let Some(align) = ctx.direct_align {
+    if let Some(align) = shared.seed.direct_align {
         // This thread's own transport: `DirectPositional` stays on the
         // thread that made it.
         #[expect(
@@ -1543,34 +1040,33 @@ fn warm_windows(ctx: &Ctx<'_>) {
         )]
         let transport = Arc::new(Recording {
             inner: crate::read::direct_positional::DirectPositional::shared(
-                Arc::clone(ctx.file),
+                Arc::clone(&shared.seed.file),
                 align,
-                ctx.invocation,
+                shared.invocation,
             ),
-            probes: &ctx.shared.probes,
+            probes: &shared.seed.caches.probes,
         });
-        return warm_windows_over(ctx, &transport);
+        return warm_windows_over(shared, &transport);
     }
-    warm_windows_over(ctx, ctx.file);
+    warm_windows_over(shared, &shared.seed.file);
 }
 
-fn warm_windows_over<P: Positional>(ctx: &Ctx<'_>, transport: &Arc<P>) {
-    let shared = ctx.shared;
+fn warm_windows_over<P: Positional>(shared: &Shared<'_>, transport: &Arc<P>) {
     let mut chunk = vec![0_u8; POSITIONAL_SEED_CHUNK_BYTES];
-    let counted = &ctx
+    let counted = &shared
         .invocation
         .metrics()
         .pipeline
         .positional_seed_search_bytes;
-    let give_up = |at: u64| shared.stopped() || shared.frontier.load(Relaxed) >= at;
+    let give_up = |at: u64| shared.stopped() || shared.discovery.load(Relaxed) >= at;
     while let Some((start, end)) = shared.windows.claim(shared) {
         let window = SeedWindow {
             start,
             end,
-            file_size: ctx.file_size,
+            file_size: shared.seed.size,
         };
         if let Some(seed) = seed(&**transport, window, &mut chunk, counted, give_up) {
-            warm(ctx, transport, seed, end);
+            warm(shared, transport, seed, end);
         }
     }
 }
@@ -1653,13 +1149,12 @@ fn find_seed(buf: &[u8]) -> Option<usize> {
 
 /// Walk a throwaway chain from `seed` to `end` over `transport`, so the
 /// headers it probes are cached (in the page cache, or in the probe cache
-/// on `O_DIRECT` input) when the real walk reaches them. Every failure only
+/// on `O_DIRECT` input) when discovery reaches them. Every failure only
 /// ends the warming.
-fn warm<P: Positional>(ctx: &Ctx<'_>, transport: &Arc<P>, seed: u64, end: u64) {
-    let shared = ctx.shared;
+fn warm<P: Positional>(shared: &Shared<'_>, transport: &Arc<P>, seed: u64, end: u64) {
     let source = PreadSource::probing_from(
         Arc::clone(transport),
-        ctx.file_size,
+        shared.seed.size,
         seed,
         crate::host::Invocation::new(),
     );
@@ -1669,16 +1164,16 @@ fn warm<P: Positional>(ctx: &Ctx<'_>, transport: &Arc<P>, seed: u64, end: u64) {
         waymembers: false,
     };
     let mut walk = Frames::new(source, Some(seed), fields);
-    let steps = &ctx
+    let steps = &shared
         .invocation
         .metrics()
         .pipeline
         .positional_speculative_steps;
-    // loop-ends: each pass takes one header step; the window's end, the
-    // walk overtaking it, a stop or a broken chain ends it
+    // loop-ends: each pass takes one header step; the window's end,
+    // discovery overtaking it, a stop or a broken chain ends it
     loop {
         let Some(pos) = walk.position() else { return };
-        if pos >= end || shared.stopped() || shared.frontier.load(Relaxed) >= pos {
+        if pos >= end || shared.stopped() || shared.discovery.load(Relaxed) >= pos {
             return;
         }
         steps.fetch_add(1, Relaxed);
@@ -1688,7 +1183,7 @@ fn warm<P: Positional>(ctx: &Ctx<'_>, transport: &Arc<P>, seed: u64, end: u64) {
                     return;
                 }
                 #[cfg(pbfhogg_test_hooks)]
-                ctx.invocation.faults().on_positional_warm_step();
+                shared.invocation.faults().on_positional_warm_step();
             }
             Ok(None) | Err(_) => return,
         }
@@ -1699,7 +1194,7 @@ fn warm<P: Positional>(ctx: &Ctx<'_>, transport: &Arc<P>, seed: u64, end: u64) {
 mod tests {
     use super::find_seed;
 
-    /// The probe cache serves only a request for exactly the range a warmer
+    /// The probe cache serves only a request for exactly the range a helper
     /// read, once; a request drops every entry below it and refuses later
     /// deposits there; a deposit past the byte budget is dropped.
     #[test]
@@ -1739,165 +1234,266 @@ mod tests {
         assert_eq!(cache.entries.lock().unwrap().held, 0);
     }
 
-    /// A budget full by bytes or by count makes the next acquisition wait,
-    /// and the read's stop alone wakes it, every permit still held, to give
-    /// up; the first frame is admitted whatever its size.
-    #[cfg(pbfhogg_test_hooks)]
+    /// The body cache as the readers' queue: a reader takes the first
+    /// queued body; the walk moves a ready one out once; a queued one the
+    /// walk takes over is never handed to a reader; a body the walk passes
+    /// is retired, one still being read only once its read returns, its
+    /// bytes charged until then; discovery finishing ends idle readers.
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn the_body_budget_admits_by_count_and_bytes_and_a_stop_wakes_its_waiter() {
-        use super::{Budget, Shared, Windows};
-        use crate::tunables::{POSITIONAL_BODY_BYTES, POSITIONAL_BODY_FRAMES};
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-
-        // Fill a fresh budget with `held` (one permit per byte count), then
-        // a one-byte acquisition must wait, and the stop alone, every permit
-        // still held, must wake it to give up.
-        let full = |label: &'static str, held: &[u64]| {
-            let invocation = crate::host::Invocation::new();
-            let faults = invocation.faults();
-            let shared = Shared {
-                stop: AtomicBool::new(false),
-                frontier: AtomicU64::new(0),
-                budget: Budget::new(&invocation),
-                windows: Windows::new(0, 0, &invocation),
-                probes: super::ProbeCache::default(),
-            };
-            let permits: Vec<_> = held
-                .iter()
-                .map(|&bytes| shared.budget.acquire(bytes, &shared.stop).unwrap())
-                .collect();
-            let (gave_up, ()) = crate::test_support::with_parked_thread(
-                label,
-                || shared.budget.acquire(1, &shared.stop).is_none(),
-                || shared.stop(),
-                || {
-                    assert!(
-                        faults.wait_for(|| faults.positional_budget_waits.load(Relaxed) > 0),
-                        "{label}: the waiter never found the budget full"
-                    );
-                    shared.stop();
-                },
-            );
-            assert!(
-                gave_up,
-                "{label}: the waiter was admitted past a full budget"
-            );
-            drop(permits);
-            assert_eq!(*shared.budget.held.lock().unwrap(), (0, 0));
-        };
-        // By bytes: one frame holding every byte.
-        full(
-            "the byte-full budget's waiter did not wake on the stop",
-            &[POSITIONAL_BODY_BYTES],
-        );
-        // By count: a frame per slot, one byte each.
-        full(
-            "the count-full budget's waiter did not wake on the stop",
-            &[1; POSITIONAL_BODY_FRAMES],
-        );
-        // The first frame is admitted whatever its size.
-        let invocation = crate::host::Invocation::new();
-        let budget = Budget::new(&invocation);
-        // A regression parks this acquisition with no one to wake it.
-        let _bound = pbfhogg_test_scratch::HangBound::arm(
-            crate::tunables::TEST_HANG_BOUND,
-            crate::tunables::TEST_HANG_REPORT_GRACE,
-            "the first frame was not admitted whatever its size",
-        );
-        let huge = budget
-            .acquire(POSITIONAL_BODY_BYTES * 2, &AtomicBool::new(false))
-            .unwrap();
-        assert_eq!(*budget.held.lock().unwrap(), (1, POSITIONAL_BODY_BYTES * 2));
-        drop(huge);
-        assert_eq!(*budget.held.lock().unwrap(), (0, 0));
+    fn the_body_cache_queues_hands_over_and_retires_bodies() {
+        use super::Caches;
+        let caches = Caches::default();
+        let bodies = &caches.bodies;
+        assert!(bodies.reserve(100, 4, &caches));
+        assert!(bodies.reserve(200, 2, &caches));
+        assert_eq!(bodies.next_job(&caches), Some((100, 4)));
+        bodies.complete(100, Some(vec![1, 2, 3, 4]));
+        assert_eq!(bodies.take_whole(100, 4, &caches), Some(vec![1, 2, 3, 4]));
+        assert_eq!(bodies.take_whole(100, 4, &caches), None, "moved out once");
+        // Queued, never claimed: the walk takes it over and no reader gets it.
+        assert_eq!(bodies.take_whole(200, 2, &caches), None);
+        assert!(bodies.lock().map.is_empty());
+        // Passed while being read: charged until the read returns, then
+        // dropped, and a later reservation there is refused.
+        assert!(bodies.reserve(300, 2, &caches));
+        assert_eq!(bodies.next_job(&caches), Some((300, 2)));
+        bodies.retire(400);
+        assert_eq!(bodies.lock().held, 2, "still charged while in flight");
+        bodies.complete(300, Some(vec![7, 8]));
+        assert_eq!(bodies.lock().held, 0);
+        assert!(bodies.lock().map.is_empty());
+        assert!(!bodies.reserve(300, 2, &caches), "the walk is past it");
+        // Discovery finished with nothing queued: a reader ends.
+        bodies.finish();
+        assert_eq!(bodies.next_job(&caches), None);
     }
 
-    /// A warmer claims every window in reach at once, then waits; discovery
-    /// moving on wakes it to claim the next window, passing over windows
-    /// discovery has entered; the read's stop wakes a waiting claim to give
+    /// A full body cache parks the next reservation; the walk completing
+    /// the frame of a held body (no read of it: a probe served it, or it
+    /// was passed over) retires it and wakes the reservation; the helpers'
+    /// stop alone wakes one too, to give up. One body is admitted whatever
+    /// its size.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_full_body_cache_parks_discovery_until_the_walk_retires_or_stops() {
+        use super::Caches;
+        use crate::test_support::{wait_parked, with_parked_thread};
+        use crate::tunables::{POSITIONAL_BODY_BYTES, POSITIONAL_BODY_FRAMES};
+        let huge = usize::try_from(POSITIONAL_BODY_BYTES * 2).unwrap();
+        let caches = Caches::default();
+        let bodies = &caches.bodies;
+        assert!(bodies.reserve(1000, huge, &caches));
+        let next = 1000 + huge as u64;
+        let (admitted, ()) = with_parked_thread(
+            "a reservation past a full body cache did not wake on retirement",
+            || bodies.reserve(next, 1, &caches),
+            || caches.stop(),
+            || {
+                drop(wait_parked(
+                    &bodies.state,
+                    &bodies.observer,
+                    |s| &s.parked,
+                    1,
+                ));
+                bodies.retire(next);
+            },
+        );
+        assert!(admitted, "the retirement freed room");
+        // Full by count, then stopped.
+        let caches = Caches::default();
+        let bodies = &caches.bodies;
+        for i in 0..POSITIONAL_BODY_FRAMES as u64 {
+            assert!(bodies.reserve(i * 10, 1, &caches));
+        }
+        let (admitted, ()) = with_parked_thread(
+            "a reservation past a full body cache did not wake on the stop",
+            || bodies.reserve(10_000, 1, &caches),
+            || caches.stop(),
+            || {
+                drop(wait_parked(
+                    &bodies.state,
+                    &bodies.observer,
+                    |s| &s.parked,
+                    1,
+                ));
+                caches.stop();
+            },
+        );
+        assert!(!admitted, "a stopped cache admits nothing");
+    }
+
+    /// A discovery waiting for the walk wakes when the walk advances past
+    /// where it waited, not for an advance short of it, and wakes on the
+    /// helpers' stop alone, to give up.
+    #[test]
+    fn the_frontier_wakes_its_waiter_on_an_advance_past_it_and_on_the_stop() {
+        use super::Frontier;
+        use crate::test_support::{wait_parked, with_parked_thread};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let frontier = Frontier::new(100);
+        let stopped = AtomicBool::new(false);
+        let ((), ()) = with_parked_thread(
+            "a frontier waiter did not wake on an advance past it",
+            || frontier.wait_past(200, || stopped.load(SeqCst)),
+            || {
+                stopped.store(true, SeqCst);
+                frontier.wake();
+            },
+            || {
+                drop(wait_parked(
+                    &frontier.lock,
+                    &frontier.observer,
+                    |s| &s.parked,
+                    1,
+                ));
+                // Short of it: still waiting.
+                frontier.advance(200);
+                drop(wait_parked(
+                    &frontier.lock,
+                    &frontier.observer,
+                    |s| &s.parked,
+                    1,
+                ));
+                frontier.advance(201);
+            },
+        );
+        assert_eq!(frontier.load(), 201);
+        let ((), ()) = with_parked_thread(
+            "a frontier waiter did not wake on the stop",
+            || frontier.wait_past(500, || stopped.load(SeqCst)),
+            || {
+                stopped.store(true, SeqCst);
+                frontier.wake();
+            },
+            || {
+                drop(wait_parked(
+                    &frontier.lock,
+                    &frontier.observer,
+                    |s| &s.parked,
+                    1,
+                ));
+                stopped.store(true, SeqCst);
+                frontier.wake();
+            },
+        );
+        assert_eq!(frontier.load(), 201, "the stop moved nothing");
+    }
+
+    /// Helpers' shared state over a scratch file of `size` bytes, the walk
+    /// at `walk`.
+    fn test_shared<'a>(
+        recorder: &'a crate::host::Recorder,
+        dir: &std::path::Path,
+        size: u64,
+        walk: u64,
+    ) -> super::Shared<'a> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let path = dir.join("shared.bin");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(size).expect("size");
+        super::Shared {
+            seed: super::Seed {
+                file: Arc::new(file),
+                size,
+                frontier: Arc::new(super::Frontier::new(walk)),
+                direct_align: None,
+                caches: Arc::default(),
+            },
+            stop: AtomicBool::new(false),
+            discovery: AtomicU64::new(walk),
+            windows: super::Windows::new(walk, size, recorder),
+            invocation: recorder,
+        }
+    }
+
+    /// Advice is admitted once a body's bytes and an entry fit, one body
+    /// always fitting an empty record; past either cap the advice waits for
+    /// the walk; a body the walk passes meanwhile is dropped unadvised.
+    #[test]
+    fn advice_waits_on_its_caps_and_drops_what_the_walk_passed() {
+        use super::Advised;
+        use crate::test_support::{wait_parked, with_parked_thread};
+        use crate::tunables::{POSITIONAL_ADVICE_BYTES, POSITIONAL_ADVICE_FRAMES};
+        let dir = pbfhogg_test_scratch::scratch();
+        let call = crate::host::Call::detached();
+        let shared = test_shared(&call, dir.path(), 1 << 40, 0);
+        let frontier = &shared.seed.frontier;
+        let mut advised = Advised::default();
+        // One body past the byte cap is admitted on an empty record.
+        let big = POSITIONAL_ADVICE_BYTES * 2;
+        assert!(advised.advise(&shared, 0, big));
+        assert_eq!(advised.bytes, big);
+        // The next waits until the walk passes the first.
+        let (admitted, ()) = with_parked_thread(
+            "advice past its byte cap did not wake on the walk",
+            || advised.advise(&shared, big, big + 10),
+            || shared.stop(),
+            || {
+                drop(wait_parked(
+                    &frontier.lock,
+                    &frontier.observer,
+                    |s| &s.parked,
+                    1,
+                ));
+                frontier.advance(big);
+            },
+        );
+        assert!(admitted);
+        assert_eq!((advised.ahead.len(), advised.bytes), (1, 10));
+        // A body the walk has already passed is dropped unadvised.
+        frontier.advance(big + 100);
+        assert!(advised.advise(&shared, big + 20, big + 30));
+        assert_eq!((advised.ahead.len(), advised.bytes), (0, 0));
+        // The entry cap: tiny bodies up to it, then a wait.
+        let base = big + 100;
+        for i in 0..POSITIONAL_ADVICE_FRAMES as u64 {
+            assert!(advised.advise(&shared, base + i, base + i + 1));
+        }
+        let last = base + POSITIONAL_ADVICE_FRAMES as u64;
+        let (admitted, ()) = with_parked_thread(
+            "advice past its entry cap did not wake on the stop",
+            || advised.advise(&shared, last, last + 1),
+            || shared.stop(),
+            || {
+                drop(wait_parked(
+                    &frontier.lock,
+                    &frontier.observer,
+                    |s| &s.parked,
+                    1,
+                ));
+                shared.stop();
+            },
+        );
+        assert!(!admitted, "a stop ends the wait without advice");
+    }
+
+    /// A warmer claims windows in reach of discovery, but none past the
+    /// helpers' horizon from the walk: with discovery far ahead of a walk
+    /// that has not moved, the claim waits, and the stop wakes it to give
     /// up.
     #[cfg(pbfhogg_test_hooks)]
     #[test]
-    fn a_warmer_claim_waits_for_discovery_then_claims_the_next_window() {
-        use super::{Budget, Shared, Windows};
-        use crate::tunables::{POSITIONAL_SPECULATORS, POSITIONAL_WINDOW_BYTES as W};
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-
-        let s = POSITIONAL_SPECULATORS as u64;
-        let fresh = |invocation: &crate::host::Invocation| Shared {
-            stop: AtomicBool::new(false),
-            frontier: AtomicU64::new(0),
-            budget: Budget::new(invocation),
-            windows: Windows::new(0, (s + 12) * W, invocation),
-            probes: super::ProbeCache::default(),
-        };
-        let invocation = crate::host::Invocation::new();
-        let faults = invocation.faults();
-        let shared = fresh(&invocation);
-        // The walk owns the first window; the next ones up to
-        // `POSITIONAL_SPECULATORS` windows past the frontier are in reach.
-        for i in 1..POSITIONAL_SPECULATORS as u64 {
-            assert_eq!(shared.windows.claim(&shared), Some((i * W, (i + 1) * W)));
-        }
-        assert_eq!(faults.positional_claim_waits.load(Relaxed), 0);
-        // Park a claim with nothing in reach; when it is seen waiting,
-        // discovery moves to `frontier`. The count is taken before the
-        // claim starts, since a spurious wake rings it again.
-        let park_then_advance = |label: &'static str, frontier: u64| {
-            let waits = faults.positional_claim_waits.load(Relaxed);
-            let (claimed, ()) = crate::test_support::with_parked_thread(
-                label,
-                || shared.windows.claim(&shared),
-                || shared.stop(),
-                || {
-                    assert!(
-                        faults.wait_for(|| faults.positional_claim_waits.load(Relaxed) > waits),
-                        "{label}: the claim never found every window in reach claimed"
-                    );
-                    shared.frontier.store(frontier, Relaxed);
-                    shared.windows.advanced(frontier);
-                },
-            );
-            claimed
-        };
-        // Discovery at the start of the fourth window brings three more
-        // in reach.
-        assert_eq!(
-            park_then_advance("a claim did not wake when discovery moved on", 3 * W),
-            Some((s * W, (s + 1) * W))
-        );
-        assert_eq!(
-            shared.windows.claim(&shared),
-            Some(((s + 1) * W, (s + 2) * W))
-        );
-        assert_eq!(
-            shared.windows.claim(&shared),
-            Some(((s + 2) * W, (s + 3) * W))
-        );
-        // Discovery jumping from before the cursor to the start of the
-        // window two past it: the two windows it has entered are passed
-        // over, and the one it stands at the start of is the next claimed.
-        assert_eq!(
-            park_then_advance("a claim did not wake when discovery jumped", (s + 5) * W),
-            Some(((s + 5) * W, (s + 6) * W))
-        );
-
-        // The stop alone wakes a waiting claim, which gives up.
-        let invocation = crate::host::Invocation::new();
-        let faults = invocation.faults();
-        let shared = fresh(&invocation);
-        for _ in 1..POSITIONAL_SPECULATORS {
-            assert!(shared.windows.claim(&shared).is_some());
-        }
+    fn a_warmer_claim_stops_at_the_horizon_from_the_walk() {
+        use crate::tunables::{POSITIONAL_LOOKAHEAD_BYTES, POSITIONAL_WINDOW_BYTES as W};
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = pbfhogg_test_scratch::scratch();
+        let call = crate::host::Call::detached();
+        let shared = test_shared(&call, dir.path(), POSITIONAL_LOOKAHEAD_BYTES * 4, 0);
+        let faults = call.faults();
+        // Discovery entered the windows up to the horizon: the window that
+        // starts there is in its reach but past the walk's horizon.
+        let horizon = POSITIONAL_LOOKAHEAD_BYTES.div_ceil(W) * W;
+        shared.discovery.store(horizon, Relaxed);
         let (claimed, ()) = crate::test_support::with_parked_thread(
-            "a waiting claim did not wake on the stop",
+            "a claim past the horizon did not wake on the stop",
             || shared.windows.claim(&shared),
             || shared.stop(),
             || {
                 assert!(
                     faults.wait_for(|| faults.positional_claim_waits.load(Relaxed) > 0),
-                    "the claim never found every window in reach claimed"
+                    "the claim never found the horizon reached"
                 );
                 shared.stop();
             },

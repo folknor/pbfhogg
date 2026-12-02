@@ -240,44 +240,27 @@ pub struct FaultPlan {
     /// Optional spawns attempted so far, the refused one included.
     pub optional_spawns: AtomicUsize,
 
-    // --- positional filtered read (`read::positional`) ---
-    /// Ordinal, counted from 0, of the frame at which the positional read's
-    /// ordered release panics (message [`INJECTED_POSITIONAL_RELEASE_PANIC`]).
-    pub positional_release_panic_at: AtomicUsize,
-    /// When set, every body read of the positional read fails with `EIO`,
-    /// as a device error inside the body would.
+    // --- positional mode and its speculation (`read::positional_source`,
+    // `read::positional`) ---
+    /// When set, every kept payload read of a walk in the positional mode
+    /// fails with `EIO`, as a device error inside the body would.
     pub positional_body_read_fail: AtomicBool,
-    /// Ordinal, counted from 0 in release order, of the frame at which the
-    /// positional read's ordered release waits (bounded), before the panic
-    /// check, until `positional_discovery_idle` is nonzero: discovery has
-    /// found the body budget full or returned. A fixture whose discovery
-    /// can do nothing else before one of those (no full release channel, no
-    /// stop) gets the schedule in which discovery has run as far as it can
-    /// before release judges that frame; the count records a past event,
-    /// so a test asserts which of the two it was.
-    pub positional_release_hold_at: AtomicUsize,
-    /// Set when that hold reached its bound instead.
+    /// Header steps speculative discovery completed (a header read, before
+    /// its payload extent is passed).
+    pub positional_discovery_steps: Watched<AtomicU64>,
+    /// When set, speculative discovery waits (bounded, setting
+    /// `positional_hook_timed_out` at the bound) after its first header
+    /// until a warmer has completed a step: the schedule in which the
+    /// warmers run ahead of discovery.
+    pub positional_discovery_waits_for_warmer: AtomicBool,
+    /// Set when that wait reached its bound instead.
     pub positional_hook_timed_out: AtomicBool,
-    /// Times the positional read's discovery found the body budget full
-    /// (counted into `positional_budget_waits` first) or returned from its
-    /// walk. Not counted when the walk unwinds.
-    pub positional_discovery_idle: Watched<AtomicU64>,
-    /// Times discovery found the body budget full and was about to wait.
-    pub positional_budget_waits: Watched<AtomicU64>,
     /// Header steps a positional cache warmer completed (a header read and
     /// its payload extent passed).
     pub positional_warm_steps: Watched<AtomicU64>,
     /// Times a positional cache warmer found every window in reach claimed
     /// and was about to wait for discovery to move.
     pub positional_claim_waits: Watched<AtomicU64>,
-    /// The frame boundary, counted from 0 (before the first frame), at which
-    /// the positional read moves from its serial start to the threaded
-    /// shape: it waits there (bounded, setting `positional_hook_timed_out`
-    /// at the bound) for the decode pool to be built, then starts its body
-    /// reader and discovery. At no other boundary does it try; `usize::MAX`
-    /// keeps the read serial throughout. Default 0: threaded from the first
-    /// frame, the shape the schedule tests above are written for.
-    pub positional_promote_at: AtomicUsize,
 
     // --- library-built rayon pools (`joined_pool::JoinedPool`) ---
     /// Index of the pool thread whose spawn fails with an injected I/O error
@@ -786,10 +769,6 @@ pub const INJECTED_BACKEND_REFUSAL: &str = "test-hooks: injected output backend 
 /// ([`FaultPlan::scoped_spawn_refuse_at`]).
 pub const INJECTED_SCOPED_SPAWN_REFUSAL: &str = "test-hooks: injected scoped thread spawn refusal";
 
-/// The panic message of the positional read's injected release panic
-/// ([`FaultPlan::positional_release_panic_at`]).
-pub const INJECTED_POSITIONAL_RELEASE_PANIC: &str = "test-hooks: injected positional release panic";
-
 /// The message of the injected I/O error behind a failed pool-thread spawn
 /// ([`FaultPlan::built_pool_spawn_fail_at`]).
 pub const INJECTED_POOL_SPAWN_FAILURE: &str = "test-hooks: injected pool thread spawn failure";
@@ -874,15 +853,12 @@ impl FaultPlan {
             scoped_spawn_refused: AtomicBool::new(false),
             optional_spawn_refuse_at: AtomicUsize::new(usize::MAX),
             optional_spawns: AtomicUsize::new(0),
-            positional_release_panic_at: AtomicUsize::new(usize::MAX),
             positional_body_read_fail: AtomicBool::new(false),
-            positional_release_hold_at: AtomicUsize::new(usize::MAX),
+            positional_discovery_steps: Watched::<AtomicU64>::new(0),
+            positional_discovery_waits_for_warmer: AtomicBool::new(false),
             positional_hook_timed_out: AtomicBool::new(false),
-            positional_discovery_idle: Watched::<AtomicU64>::new(0),
-            positional_budget_waits: Watched::<AtomicU64>::new(0),
             positional_warm_steps: Watched::<AtomicU64>::new(0),
             positional_claim_waits: Watched::<AtomicU64>::new(0),
-            positional_promote_at: AtomicUsize::new(0),
             built_pool_spawn_fail_at: AtomicUsize::new(usize::MAX),
             hold_built_pool_threads: AtomicBool::new(false),
             built_pool_threads_held: Watched::<AtomicU64>::new(0),
@@ -1345,48 +1321,30 @@ impl FaultPlan {
         Ok(())
     }
 
-    // ---- positional filtered read ------------------------------------------
+    // ---- positional mode and its speculation ---------------------------------
 
-    /// Called by the positional read's ordered release before completing
-    /// frame `ordinal` (counted from 0 in release order); panics at the
-    /// armed one.
-    pub(crate) fn on_positional_release(&self, ordinal: usize) {
-        if ordinal == self.positional_release_hold_at.load(Ordering::SeqCst) {
-            self.wait_until(&self.positional_hook_timed_out, || {
-                self.positional_discovery_idle.load(Ordering::SeqCst) > 0
-            });
-        }
-        if ordinal == self.positional_release_panic_at.load(Ordering::SeqCst) {
-            panic!("{INJECTED_POSITIONAL_RELEASE_PANIC}");
-        }
-    }
-
-    /// Called by the positional read's body readers before each read: the
-    /// device error to report instead, when armed.
+    /// Called by a walk in the positional mode before each kept payload
+    /// read: the device error to report instead, when armed.
     pub(crate) fn on_positional_body_read(&self) -> Option<std::io::Error> {
         self.positional_body_read_fail
             .load(Ordering::SeqCst)
             .then(|| std::io::Error::from_raw_os_error(libc::EIO))
     }
 
-    /// Called by the positional read's discovery, under the budget's lock,
-    /// when it found the budget full and is about to wait on it.
-    pub(crate) fn on_positional_budget_wait(&self) {
-        self.positional_budget_waits.fetch_add(1, &self.bell);
-        self.positional_discovery_idle.fetch_add(1, &self.bell);
-    }
-
-    /// Called when the positional read's discovery returns from its walk.
-    pub(crate) fn on_positional_discovery_exit(&self) {
-        self.positional_discovery_idle.fetch_add(1, &self.bell);
-    }
-
-    /// Called by the positional read at its `positional_promote_at`
-    /// boundary: wait (bounded) until `ready`, which reads only state whose
-    /// writers ring this plan (the pipeline rings when its decode pool is
-    /// built or failed).
-    pub(crate) fn on_positional_promote(&self, ready: impl Fn() -> bool) {
-        self.wait_until(&self.positional_hook_timed_out, ready);
+    /// Called by speculative discovery after each header it read; after the
+    /// first, waits for a warmer when armed.
+    pub(crate) fn on_positional_discovery_step(&self) {
+        let before = self.positional_discovery_steps.load(Ordering::SeqCst);
+        self.positional_discovery_steps.fetch_add(1, &self.bell);
+        if before == 0
+            && self
+                .positional_discovery_waits_for_warmer
+                .load(Ordering::SeqCst)
+        {
+            self.wait_until(&self.positional_hook_timed_out, || {
+                self.positional_warm_steps.load(Ordering::SeqCst) > 0
+            });
+        }
     }
 
     /// Called by a positional cache warmer after each completed step.

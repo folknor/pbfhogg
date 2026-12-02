@@ -110,6 +110,53 @@ pub(crate) fn stage(
     Ok(staged)
 }
 
+/// The private staging directory a pbfhogg child writing an output for
+/// dataset `key` in `dir` gets as `--staging-dir`, so the child's own
+/// `.pbfhogg-tmp-*` entry, a name only the child chooses, lands inside a
+/// directory this tool vetoed and created. Keyed by the dataset alone (its
+/// lock serializes every writer of the key in the directory) and ending in
+/// `.work`, which no generated file name does.
+pub(crate) fn child_staging_dir(key: &str, dir: &Path) -> PathBuf {
+    dir.join(format!(".child.{key}.work"))
+}
+
+/// Veto and exclusively create the child staging directory of `key` in
+/// `dir` (see `child_staging_dir`). Anything already at that name is
+/// refused, never removed, even an empty directory: a root veto cannot see a
+/// registration reaching it or its contents through a bind mount of it, so
+/// only the run that created it may remove it.
+pub(crate) fn make_child_staging(
+    config: &Registry,
+    key: &str,
+    dir: &Path,
+    protect: &[&Path],
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let work = child_staging_dir(key, dir);
+    veto(config, &work, "child staging directory", protect)?;
+    match std::fs::DirBuilder::new().mode(0o700).create(&work) {
+        Ok(()) => Ok(work),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "{} already exists, perhaps left by a killed run; it is never removed \
+             automatically: inspect and remove it, then retry",
+            work.display()
+        )),
+        Err(e) => Err(format!("{}: {e}", work.display())),
+    }
+}
+
+/// Remove the child staging directory once the child has exited. It must be
+/// empty: a child that succeeded leaves nothing in it, and anything left is
+/// reported rather than deleted.
+pub(crate) fn remove_child_staging(work: &Path) -> Result<(), String> {
+    std::fs::remove_dir(work).map_err(|e| {
+        format!(
+            "cannot remove the child staging directory {}: {e}; inspect and remove it",
+            work.display()
+        )
+    })
+}
+
 /// Make a file found complete at its final name durable before it is
 /// registered: a run that died between rename and directory fsync left a
 /// name a power failure could still lose.

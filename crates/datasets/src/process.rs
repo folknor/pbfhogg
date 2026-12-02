@@ -55,7 +55,15 @@ pub(crate) trait Programs {
     fn head(&self, url: &str, lock: &DatasetLock) -> Result<Option<i64>, String>;
     fn inspect_get(&self, file: &Path, key: &str, lock: &DatasetLock) -> Result<String, String>;
     fn fetch(&self, url: &str, staged: &Path, lock: &DatasetLock) -> Result<(), String>;
-    fn cat(&self, input: &Path, output: &Path, lock: &DatasetLock) -> Result<(), String>;
+    /// Write `input` re-encoded with indexdata to `output`, the child's own
+    /// staging entry going in the existing directory `staging`.
+    fn cat(
+        &self,
+        input: &Path,
+        output: &Path,
+        staging: &Path,
+        lock: &DatasetLock,
+    ) -> Result<(), String>;
     /// Whether `inspect_get` and `cat` have a CLI to run, so a run that
     /// needs one refuses before transferring anything.
     fn has_cli(&self) -> bool {
@@ -105,11 +113,23 @@ impl Programs for Tools {
         run(cmd, &format!("curl {url}"))
     }
 
-    /// `pbfhogg cat INPUT -o OUTPUT`: the form pbfhogg documents for
-    /// generating indexdata.
-    fn cat(&self, input: &Path, output: &Path, lock: &DatasetLock) -> Result<(), String> {
+    /// `pbfhogg cat INPUT -o OUTPUT --staging-dir STAGING`: the form pbfhogg
+    /// documents for generating indexdata, with the child's own staging
+    /// entry confined to a directory the tool vetoed and created.
+    fn cat(
+        &self,
+        input: &Path,
+        output: &Path,
+        staging: &Path,
+        lock: &DatasetLock,
+    ) -> Result<(), String> {
         let mut cmd = command(self.cli()?, lock, Stdio::null())?;
-        cmd.arg("cat").arg(input).arg("-o").arg(output);
+        cmd.arg("cat")
+            .arg(input)
+            .arg("-o")
+            .arg(output)
+            .arg("--staging-dir")
+            .arg(staging);
         run(cmd, &format!("pbfhogg cat {}", input.display()))
     }
 

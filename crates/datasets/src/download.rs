@@ -20,7 +20,8 @@ use pbfhogg_devkit::{Committed, FileEntry, Generation, Registry, file_digest};
 use crate::date::CivilDate;
 use crate::journal::{Journal, Kind};
 use crate::layout::{
-    claim, indexed_pbf_filename, make_durable, osc_filename, publish, raw_pbf_filename, stage,
+    claim, indexed_pbf_filename, make_child_staging, make_durable, osc_filename, publish,
+    raw_pbf_filename, remove_child_staging, stage,
 };
 use crate::lock::DatasetLock;
 use crate::output::note;
@@ -211,7 +212,13 @@ fn generate_indexed(
                 "  generating indexed PBF via pbfhogg cat -> {}",
                 data_dir.join(&name).display()
             ));
-            req.tools.cat(raw, staged, lock)
+            let work = make_child_staging(req.config, &resolved.key, data_dir, &[raw])?;
+            let made = req.tools.cat(raw, staged, &work, lock);
+            match (made, remove_child_staging(&work)) {
+                (Err(e), Err(cleanup)) => Err(format!("{e}; {cleanup}")),
+                (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+                (Ok(()), Ok(())) => Ok(()),
+            }
         },
     )
 }
@@ -907,8 +914,8 @@ mod tests {
         fn fetch(&self, u: &str, p: &Path, l: &DatasetLock) -> Result<(), String> {
             self.inner.fetch(u, p, l)
         }
-        fn cat(&self, p: &Path, o: &Path, l: &DatasetLock) -> Result<(), String> {
-            self.inner.cat(p, o, l)
+        fn cat(&self, p: &Path, o: &Path, s: &Path, l: &DatasetLock) -> Result<(), String> {
+            self.inner.cat(p, o, s, l)
         }
     }
 
@@ -1240,10 +1247,85 @@ mod tests {
         fn fetch(&self, _: &str, _: &Path, _: &DatasetLock) -> Result<(), String> {
             Err("injected transfer failure".into())
         }
-        fn cat(&self, _: &Path, staged: &Path, _: &DatasetLock) -> Result<(), String> {
+        fn cat(
+            &self,
+            _: &Path,
+            staged: &Path,
+            staging: &Path,
+            _: &DatasetLock,
+        ) -> Result<(), String> {
+            let entries = std::fs::read_dir(staging).map_err(|e| e.to_string())?;
+            assert_eq!(entries.count(), 0);
+            assert_eq!(staging.parent(), staged.parent());
             self.0.set(self.0.get() + 1);
             std::fs::write(staged, [self.0.get()]).map_err(|e| e.to_string())
         }
+    }
+
+    #[test]
+    fn the_child_staging_directory_is_vetoed_fresh_and_never_removed_when_found() {
+        use std::os::unix::fs::symlink;
+        let scratch = pbfhogg_test_scratch::scratch();
+        let dir = std::fs::canonicalize(scratch.path()).unwrap();
+        let path = dir.join("brokkr.toml");
+        let work = dir.join(".child.denmark.work");
+        std::fs::write(dir.join("d.osm.pbf"), b"raw").unwrap();
+        let head = format!(
+            "[h]\ndata = {:?}\n[h.datasets.denmark]\norigin = \"download.geofabrik.de/europe/denmark\"\n[h.datasets.denmark.pbf.raw]\nfile = \"d.osm.pbf\"\nseq = 10\n",
+            dir.to_str().unwrap()
+        );
+        let tools = RegenPrograms(std::cell::Cell::new(0));
+        fn request<'a>(config: &'a Registry, tools: &'a RegenPrograms) -> Request<'a> {
+            Request {
+                config,
+                host: "h",
+                region: "denmark",
+                refresh: false,
+                force: false,
+                snapshot: None,
+                as_snapshot: None,
+                osc_seq: Some(11),
+                indexed: true,
+                tools,
+                today: CivilDate::parse_yyyymmdd("20260411").unwrap(),
+            }
+        }
+        // A registration naming an entry inside the directory, directly or
+        // through a dangling symlink, refuses before the child runs.
+        symlink(work.join(".pbfhogg-tmp-1-0.x"), dir.join("dangling")).unwrap();
+        for file in [".child.denmark.work/.pbfhogg-tmp-1-0.x", "dangling"] {
+            let before = format!("{head}[h.datasets.other.pbf.raw]\nfile = {file:?}\n");
+            std::fs::write(&path, &before).unwrap();
+            let config = registry(&path);
+            let err = run(&request(&config, &tools)).unwrap_err();
+            assert!(err.contains("registered by 'other'"), "{err}");
+            assert_eq!(tools.0.get(), 0);
+            assert_eq!(
+                work.symlink_metadata().unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        std::fs::write(&path, &head).unwrap();
+        let config = registry(&path);
+        // A directory already there refuses, even empty, and is kept.
+        std::fs::create_dir(&work).unwrap();
+        let err = run(&request(&config, &tools)).unwrap_err();
+        assert!(err.contains("never removed automatically"), "{err}");
+        assert_eq!(tools.0.get(), 0);
+        assert!(work.is_dir());
+        // Once removed, the child gets a fresh directory, removed after it.
+        std::fs::remove_dir(&work).unwrap();
+        assert!(
+            run(&request(&config, &tools))
+                .unwrap_err()
+                .contains("injected transfer failure")
+        );
+        assert_eq!(tools.0.get(), 1);
+        assert_eq!(
+            work.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -1408,7 +1490,7 @@ mod tests {
             std::fs::write(staged, b"fixture").map_err(|e| e.to_string())
         }
 
-        fn cat(&self, _: &Path, _: &Path, _: &DatasetLock) -> Result<(), String> {
+        fn cat(&self, _: &Path, _: &Path, _: &Path, _: &DatasetLock) -> Result<(), String> {
             Err("unexpected indexed generation".into())
         }
     }
@@ -1430,7 +1512,7 @@ mod tests {
             self.fetches.set(self.fetches.get() + 1);
             std::fs::write(staged, b"raw only").map_err(|e| e.to_string())
         }
-        fn cat(&self, _: &Path, _: &Path, _: &DatasetLock) -> Result<(), String> {
+        fn cat(&self, _: &Path, _: &Path, _: &Path, _: &DatasetLock) -> Result<(), String> {
             Err("unexpected indexed generation".into())
         }
         fn has_cli(&self) -> bool {
@@ -1541,7 +1623,7 @@ mod tests {
             self.fetches.set(self.fetches.get() + 1);
             std::fs::write(staged, b"raw").map_err(|e| e.to_string())
         }
-        fn cat(&self, _: &Path, staged: &Path, _: &DatasetLock) -> Result<(), String> {
+        fn cat(&self, _: &Path, staged: &Path, _: &Path, _: &DatasetLock) -> Result<(), String> {
             std::fs::write(staged, b"indexed").map_err(|e| e.to_string())
         }
     }
@@ -1764,7 +1846,7 @@ mod tests {
             };
             std::fs::write(staged, bytes).map_err(|e| e.to_string())
         }
-        fn cat(&self, _: &Path, staged: &Path, _: &DatasetLock) -> Result<(), String> {
+        fn cat(&self, _: &Path, staged: &Path, _: &Path, _: &DatasetLock) -> Result<(), String> {
             if self.fail_cat.get() {
                 return Err("injected cat failure".into());
             }
@@ -1881,7 +1963,7 @@ mod tests {
         fn inspect_get(&self, raw: &Path, key: &str, lock: &DatasetLock) -> Result<String, String> {
             LocalPrograms.inspect_get(raw, key, lock)
         }
-        fn cat(&self, _: &Path, _: &Path, _: &DatasetLock) -> Result<(), String> {
+        fn cat(&self, _: &Path, _: &Path, _: &Path, _: &DatasetLock) -> Result<(), String> {
             Err("unexpected cat".into())
         }
         fn fetch(&self, url: &str, staged: &Path, lock: &DatasetLock) -> Result<(), String> {

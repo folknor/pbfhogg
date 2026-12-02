@@ -215,11 +215,19 @@ are referenced, never written, and need no record.
 
 The staged sibling of `NAME` is `.partial.KEY.NAME`; dataset keys never
 contain `.`, so two datasets, which hold different locks, never share a
-staging name. One rule protects every directory entry the tool itself
-names - staging names, final publication names, the journal and its staging
-name, and the lock name, which creating the lock would fill (the temporary
-sibling a `pbfhogg cat` child reserves for its own output while writing the
-indexed staged file is that child's choice, outside this rule): the change refuses when resolving any registration of
+staging name. The `pbfhogg cat` child that writes an indexed staged file
+reserves a temporary entry of its own, under a name only the child picks;
+the tool therefore runs it with `--staging-dir .child.KEY.work`, a directory
+beside the data file that the tool vetoes and creates exclusively before the
+child starts, and tries to remove (it must be empty) once the child has
+exited, whether or not it succeeded; a failed removal stops the indexed
+publication. Anything already at that name, such as a directory a killed run
+left, refuses the generation and is never removed automatically, since a bind
+mount of it could hide a registration from the veto. One rule protects every directory entry the tool itself
+names - staging names, the child staging directory and so everything the
+child creates inside it, final publication names, the journal and its
+staging name, and the lock name, which creating the lock would fill: the
+change refuses when resolving any registration of
 any host of the config, any name the registry reserves (the config files,
 their registry locks and their staging names), or the input being promoted
 would look up that entry,

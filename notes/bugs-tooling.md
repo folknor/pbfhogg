@@ -212,18 +212,3 @@ dedupe, diff, sort-cold and vs-osmium benches, but not by `ref-integrity`,
 the cache state is not part of the stored run and a cell run without the
 step reads as cold-labelled warm. Give these benches the cold option and
 record it as a bound param.
-
-## TOOL-079 - The indexed producer's child temp name escapes the registry veto
-
-Reported by: the spar on TOOL-077 and TOOL-078 (2026-12-02), from source.
-
-Indexed generation in `crates/datasets/src/process.rs` runs
-`pbfhogg cat -o STAGED`, and the library's output path
-(`crates/lib/src/output.rs`) reserves its own `.pbfhogg-tmp-*` sibling of
-the staged file before renaming onto it. That name never passes the
-acquisition tool's registry veto, so a registration naming it directly or
-through a dangling symlink can be filled. `reference/datasets.md` now
-states the rule covers only the names the tool itself chooses. Closing it
-means either predicting or fixing the child's temp name (an output-path
-option the tool can veto first) or writing the indexed output to a
-directory no registration can reach.

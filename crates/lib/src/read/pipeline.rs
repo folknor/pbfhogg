@@ -2459,10 +2459,25 @@ mod tests {
     /// leading ways and the second window stays ahead of it. Optional spawn
     /// 6 is refused: the first body reader and discovery, the three further
     /// body readers and one warmer start,
-    /// the second warmer is refused, and the read is unaffected.
+    /// the second warmer is refused, and the read is unaffected. Buffered,
+    /// the warmer's probes go to the page cache; `O_DIRECT`, where the
+    /// scratch accepts it, they go to the read's probe cache, and the walk
+    /// takes at least one header from there.
     #[cfg(pbfhogg_test_hooks)]
     #[test]
     fn a_cache_warmer_walks_a_window_ahead_of_discovery() {
+        warmer_walks_ahead(false);
+        #[cfg(feature = "linux-direct-io")]
+        {
+            let dir = pbfhogg_test_scratch::scratch();
+            if crate::test_support::direct_reads_supported(dir.path(), "the O_DIRECT warmer") {
+                warmer_walks_ahead(true);
+            }
+        }
+    }
+
+    #[cfg(pbfhogg_test_hooks)]
+    fn warmer_walks_ahead(direct: bool) {
         use crate::tunables::{POSITIONAL_SEED_SEARCH_BYTES, POSITIONAL_WINDOW_BYTES};
         use std::os::unix::fs::FileExt as _;
         const STEP: u64 = 28 * 1024 * 1024;
@@ -2516,7 +2531,15 @@ mod tests {
         let faults = invocation.faults();
         // Spawns 0 and 1 are the first body reader and discovery.
         faults.optional_spawn_refuse_at.store(6, Relaxed);
-        let reader = ElementReader::from_path(&path)
+        #[cfg(feature = "linux-direct-io")]
+        let opened = if direct {
+            ElementReader::from_path_direct(&path)
+        } else {
+            ElementReader::from_path(&path)
+        };
+        #[cfg(not(feature = "linux-direct-io"))]
+        let opened = ElementReader::from_path(&path);
+        let reader = opened
             .unwrap()
             .invocation(invocation.clone())
             .decode_threads(2)
@@ -2546,6 +2569,12 @@ mod tests {
         assert_eq!(pipeline.positional_body_reads.load(Relaxed), 203);
         assert!(pipeline.positional_seed_search_bytes.load(Relaxed) > 0);
         assert!(pipeline.positional_speculative_steps.load(Relaxed) > 0);
+        let hits = pipeline.positional_probe_cache_hits.load(Relaxed);
+        if direct {
+            assert!(hits > 0, "the O_DIRECT walk took no probe a warmer read");
+        } else {
+            assert_eq!(hits, 0, "a buffered walk consulted the probe cache");
+        }
     }
 
     /// The positional read's threads are optional: it starts serially on

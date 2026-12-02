@@ -106,9 +106,14 @@ crate::counters::counter_set! {
         /// of its header walk (one per frame they walk, however many reads
         /// that took).
         pub positional_speculative_steps => "pipeline_positional_speculative_steps",
-        /// Bytes the warmers' frame-start searches returned, each read
-        /// counted, partial ones and overlapping re-reads included.
+        /// Bytes the warmers' frame-start searches returned, each
+        /// successful read counted, buffered partial ones and overlapping
+        /// re-reads included: logical search bytes, not device traffic.
         pub positional_seed_search_bytes => "pipeline_positional_seed_search_bytes",
+        /// Header-walk reads of a positional read on `O_DIRECT` input
+        /// (probes and header continuations) served from a warmer's read of
+        /// the same range, rather than read by the walk.
+        pub positional_probe_cache_hits => "pipeline_positional_probe_cache_hits",
     }
 }
 

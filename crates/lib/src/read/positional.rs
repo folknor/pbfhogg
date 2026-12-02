@@ -50,14 +50,21 @@
 //!   guard. (The operating system can fail differently for different read
 //!   ranges; the reads here are exact, the stream's are buffered, so an
 //!   input fault can surface as a different I/O error.)
-//! - **Warmers** (`POSITIONAL_SPECULATORS` threads, buffered input only,
-//!   optional) warm the page cache for discovery. The walk is a dependency
-//!   chain - each header gives the next frame's offset - so on a cold file
-//!   it runs at one device latency per frame. A warmer claims a window ahead
-//!   of the walk, finds a frame start in it by its header's bytes and walks
-//!   a throwaway chain from there, whose probes leave the header pages
-//!   cached. Nothing it does is trusted: a false start costs only its
-//!   bounded reads, and the walk reads every header itself. They start when
+//! - **Warmers** (`POSITIONAL_SPECULATORS` threads, optional) cache headers
+//!   for discovery. The walk is a dependency chain - each header gives the
+//!   next frame's offset - so on a cold file it runs at one device latency
+//!   per frame. A warmer claims a window ahead of the walk, finds a frame
+//!   start in it by its header's bytes and walks a throwaway chain from
+//!   there. On buffered input its probes leave the header pages in the page
+//!   cache. On `O_DIRECT` input, which bypasses that cache, its reads stay
+//!   `O_DIRECT` and its probes are kept in the read's own bounded probe
+//!   cache, keyed by exact offset and length, which discovery consults
+//!   before reading a range itself. Nothing a warmer decides is trusted: a
+//!   false start costs only its bounded reads, and discovery parses and
+//!   decides every header from bytes of the same open file, a warmer's
+//!   earlier read of the range standing in for its own (so an I/O error
+//!   that would have hit only discovery's read can go unseen, as under any
+//!   read-ahead). They start when
 //!   the read moves to its threaded shape, which waits for the pipeline's
 //!   decode pool to be built, so they never take a thread the required
 //!   startup needs.
@@ -135,6 +142,156 @@ struct Shared {
     frontier: AtomicU64,
     budget: Budget,
     windows: Windows,
+    /// On `O_DIRECT` input, the warmers' probes for the header walk.
+    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+    probes: ProbeCache,
+}
+
+/// Header probes the warmers read on `O_DIRECT` input, which bypasses the
+/// page cache, kept for the header walk: what the page cache does for the
+/// walk on buffered input. Keyed by the exact request, offset and length,
+/// so a hit is the bytes the walk's own read of that range would return
+/// from the same open file. Bounded by `POSITIONAL_PROBE_CACHE_BYTES`; the
+/// walk's every request moves a cutoff below which nothing is kept or
+/// accepted, so entries it passed over (a warmer's false chain, a probe
+/// it read inside an earlier window) are dropped.
+#[derive(Default)]
+struct ProbeCache {
+    entries: Mutex<ProbeEntries>,
+}
+
+#[derive(Default)]
+struct ProbeEntries {
+    cutoff: u64,
+    held: u64,
+    map: std::collections::BTreeMap<u64, Box<[u8]>>,
+}
+
+#[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
+impl ProbeCache {
+    /// Keep `bytes`, read at `offset`, unless the walk is past it, it is
+    /// held already or the cache is full.
+    fn deposit(&self, offset: u64, bytes: &[u8]) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let len = bytes.len() as u64;
+        if offset < entries.cutoff
+            || entries.held.saturating_add(len) > crate::tunables::POSITIONAL_PROBE_CACHE_BYTES
+            || entries.map.contains_key(&offset)
+        {
+            return;
+        }
+        entries.held += len;
+        entries.map.insert(offset, bytes.into());
+    }
+
+    /// The walk asks for `buf.len()` bytes at `offset`: fill `buf` from a
+    /// warmer's read of exactly that range if one is held, and drop every
+    /// entry below `offset` either way.
+    fn take(&self, buf: &mut [u8], offset: u64) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entries = &mut *entries;
+        if offset > entries.cutoff {
+            entries.cutoff = offset;
+            let kept = entries.map.split_off(&offset);
+            let passed = std::mem::replace(&mut entries.map, kept);
+            let freed: u64 = passed.values().map(|bytes| bytes.len() as u64).sum();
+            entries.held = entries.held.saturating_sub(freed);
+        }
+        match entries.map.get(&offset) {
+            Some(bytes) if bytes.len() == buf.len() => {
+                buf.copy_from_slice(bytes);
+            }
+            _ => return false,
+        }
+        if let Some(bytes) = entries.map.remove(&offset) {
+            entries.held = entries.held.saturating_sub(bytes.len() as u64);
+        }
+        true
+    }
+}
+
+/// A warmer's transport on `O_DIRECT` input: every successful read of at
+/// most a header probe's length is deposited for the walk.
+#[cfg(feature = "linux-direct-io")]
+struct Recording<'a> {
+    inner: crate::read::direct_positional::DirectPositional,
+    probes: &'a ProbeCache,
+}
+
+#[cfg(feature = "linux-direct-io")]
+impl super::header_walker::Positional for Recording<'_> {
+    fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.inner.pread_exact(buf, offset)?;
+        if buf.len() <= crate::tunables::HEADER_PROBE_SIZE {
+            self.probes.deposit(offset, buf);
+        }
+        Ok(())
+    }
+
+    fn read_cached(&self, buf: &mut [u8], offset: u64) -> super::header_walker::Cached {
+        self.inner.read_cached(buf, offset)
+    }
+
+    fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.inner.read_upto(buf, offset)
+    }
+
+    fn will_need(&self, offset: u64, len: u64, invocation: &crate::host::Invocation) -> u64 {
+        self.inner.will_need(offset, len, invocation)
+    }
+
+    fn read_into<'b>(
+        &self,
+        buf: &'b mut crate::read::read_buf::ReadBuf,
+        offset: u64,
+        len: usize,
+    ) -> std::io::Result<&'b [u8]> {
+        self.inner.read_into(buf, offset, len)
+    }
+}
+
+/// The header walk's transport on `O_DIRECT` input once warmers run: an
+/// exact read is served from a warmer's read of the same range when one is
+/// held, else read from the device. Only `pread_exact` consults the cache:
+/// the tail read (`read_upto`), which observes the end of the file and
+/// bytes past its captured size, always reads the device.
+#[cfg(feature = "linux-direct-io")]
+struct Consulting<'a> {
+    inner: crate::read::direct_positional::DirectPositional,
+    probes: &'a ProbeCache,
+    hits: &'a AtomicU64,
+}
+
+#[cfg(feature = "linux-direct-io")]
+impl super::header_walker::Positional for Consulting<'_> {
+    fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        if self.probes.take(buf, offset) {
+            self.hits.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+        self.inner.pread_exact(buf, offset)
+    }
+
+    fn read_cached(&self, buf: &mut [u8], offset: u64) -> super::header_walker::Cached {
+        self.inner.read_cached(buf, offset)
+    }
+
+    fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.inner.read_upto(buf, offset)
+    }
+
+    fn will_need(&self, offset: u64, len: u64, invocation: &crate::host::Invocation) -> u64 {
+        self.inner.will_need(offset, len, invocation)
+    }
+
+    fn read_into<'b>(
+        &self,
+        buf: &'b mut crate::read::read_buf::ReadBuf,
+        offset: u64,
+        len: usize,
+    ) -> std::io::Result<&'b [u8]> {
+        self.inner.read_into(buf, offset, len)
+    }
 }
 
 impl Shared {
@@ -466,6 +623,7 @@ pub(crate) fn feed(
         frontier: AtomicU64::new(start),
         budget: Budget::new(&cancel),
         windows: Windows::new(start, file_size, &cancel),
+        probes: ProbeCache::default(),
     };
     let ctx = Ctx {
         file: &file,
@@ -550,8 +708,8 @@ pub(crate) fn feed(
             drop(exit);
             return;
         }
-        // Threaded: the further body readers, then (buffered input past one
-        // window) the warmers. A refused one is one fewer.
+        // Threaded: the further body readers, then (input past one window)
+        // the warmers. A refused one is one fewer.
         for _ in 1..POSITIONAL_BODY_READERS {
             let member = Member::join(queue);
             if scope
@@ -561,9 +719,7 @@ pub(crate) fn feed(
                 break;
             }
         }
-        let warm =
-            direct_align.is_none() && file_size > start.saturating_add(POSITIONAL_WINDOW_BYTES);
-        if warm {
+        if file_size > start.saturating_add(POSITIONAL_WINDOW_BYTES) {
             for _ in 0..POSITIONAL_SPECULATORS {
                 if scope.spawn_optional(move || warm_windows(ctx)).is_err() {
                     break;
@@ -769,11 +925,19 @@ fn discover<'a>(
             clippy::arc_with_non_send_sync,
             reason = "the walk's own transport, made and used on the discovery thread only"
         )]
-        let direct = Arc::new(crate::read::direct_positional::DirectPositional::shared(
-            Arc::clone(ctx.file),
-            align,
-            ctx.invocation,
-        ));
+        let direct = Arc::new(Consulting {
+            inner: crate::read::direct_positional::DirectPositional::shared(
+                Arc::clone(ctx.file),
+                align,
+                ctx.invocation,
+            ),
+            probes: &ctx.shared.probes,
+            hits: &ctx
+                .invocation
+                .metrics()
+                .pipeline
+                .positional_probe_cache_hits,
+        });
         let (_, source) = src.swap_transport(direct);
         return walk_frames(
             ctx,
@@ -1333,7 +1497,32 @@ const DATA_HEADER_START: &[u8] = b"\x0a\x07OSMData";
 /// The bytes of a length prefix followed by [`DATA_HEADER_START`].
 const SEED_LEN: usize = 4 + DATA_HEADER_START.len();
 
+/// A warmer: on buffered input its probes warm the page cache the walk
+/// reads through; on `O_DIRECT` input, which bypasses it, they are kept for
+/// the walk in the read's probe cache.
 fn warm_windows(ctx: &Ctx<'_>) {
+    #[cfg(feature = "linux-direct-io")]
+    if let Some(align) = ctx.direct_align {
+        // This thread's own transport: `DirectPositional` stays on the
+        // thread that made it.
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "a warmer's own transport, made and used on its thread only"
+        )]
+        let transport = Arc::new(Recording {
+            inner: crate::read::direct_positional::DirectPositional::shared(
+                Arc::clone(ctx.file),
+                align,
+                ctx.invocation,
+            ),
+            probes: &ctx.shared.probes,
+        });
+        return warm_windows_over(ctx, &transport);
+    }
+    warm_windows_over(ctx, ctx.file);
+}
+
+fn warm_windows_over<P: Positional>(ctx: &Ctx<'_>, transport: &Arc<P>) {
     let shared = ctx.shared;
     let mut chunk = vec![0_u8; POSITIONAL_SEED_CHUNK_BYTES];
     let counted = &ctx
@@ -1348,8 +1537,8 @@ fn warm_windows(ctx: &Ctx<'_>) {
             end,
             file_size: ctx.file_size,
         };
-        if let Some(seed) = seed(ctx.file, window, &mut chunk, counted, give_up) {
-            warm(ctx, seed, end);
+        if let Some(seed) = seed(&**transport, window, &mut chunk, counted, give_up) {
+            warm(ctx, transport, seed, end);
         }
     }
 }
@@ -1370,14 +1559,13 @@ struct SeedWindow {
 /// the limit plus one candidate's bytes, and at the file. `give_up(at)`,
 /// asked before each read at `at`, ends the search (a stop, or discovery
 /// having reached `at`).
-fn seed(
-    file: &File,
+fn seed<P: Positional + ?Sized>(
+    file: &P,
     window: SeedWindow,
     chunk: &mut [u8],
     counted: &AtomicU64,
     give_up: impl Fn(u64) -> bool,
 ) -> Option<u64> {
-    use std::os::unix::fs::FileExt as _;
     let SeedWindow {
         start,
         end,
@@ -1397,18 +1585,12 @@ fn seed(
         if want < SEED_LEN {
             return None;
         }
-        let mut got = 0;
-        while got < want {
-            match file.read_at(&mut chunk[got..want], at + got as u64) {
-                Ok(0) => break,
-                Ok(n) => {
-                    got += n;
-                    counted.fetch_add(n as u64, Relaxed);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            }
-        }
+        // Up to `want`, short only where the file ends (on `O_DIRECT`
+        // input, aligned reads through the warmer's own scratch).
+        let Ok(got) = file.read_upto(&mut chunk[..want], at) else {
+            return None;
+        };
+        counted.fetch_add(got as u64, Relaxed);
         let buf = &chunk[..got];
         if let Some(found) = find_seed(buf) {
             let candidate = at + found as u64;
@@ -1437,13 +1619,14 @@ fn find_seed(buf: &[u8]) -> Option<usize> {
     })
 }
 
-/// Walk a throwaway chain from `seed` to `end`, so the header pages it
-/// probes are cached when the real walk reaches them. Every failure only
+/// Walk a throwaway chain from `seed` to `end` over `transport`, so the
+/// headers it probes are cached (in the page cache, or in the probe cache
+/// on `O_DIRECT` input) when the real walk reaches them. Every failure only
 /// ends the warming.
-fn warm(ctx: &Ctx<'_>, seed: u64, end: u64) {
+fn warm<P: Positional>(ctx: &Ctx<'_>, transport: &Arc<P>, seed: u64, end: u64) {
     let shared = ctx.shared;
     let source = PreadSource::probing_from(
-        Arc::clone(ctx.file),
+        Arc::clone(transport),
         ctx.file_size,
         seed,
         crate::host::Invocation::new(),
@@ -1484,6 +1667,46 @@ fn warm(ctx: &Ctx<'_>, seed: u64, end: u64) {
 mod tests {
     use super::find_seed;
 
+    /// The probe cache serves only a request for exactly the range a warmer
+    /// read, once; a request drops every entry below it and refuses later
+    /// deposits there; a deposit past the byte budget is dropped.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_probe_cache_serves_exact_ranges_ahead_of_the_walk_within_its_budget() {
+        use super::ProbeCache;
+        use crate::tunables::POSITIONAL_PROBE_CACHE_BYTES;
+        let cache = ProbeCache::default();
+        cache.deposit(100, &[1, 2, 3, 4]);
+        cache.deposit(200, &[5, 6]);
+        cache.deposit(300, &[7, 8]);
+        let mut buf = [0_u8; 3];
+        // A shorter request at a held offset is not that range.
+        assert!(!cache.take(&mut buf, 100));
+        let mut buf = [0_u8; 4];
+        assert!(cache.take(&mut buf, 100));
+        assert_eq!(buf, [1, 2, 3, 4]);
+        assert!(!cache.take(&mut buf, 100), "an entry serves once");
+        // A request at 250 drops 200 and refuses a deposit below it.
+        let mut two = [0_u8; 2];
+        assert!(!cache.take(&mut two, 250));
+        cache.deposit(200, &[5, 6]);
+        assert!(!cache.take(&mut two, 200));
+        assert!(cache.take(&mut two, 300));
+        assert_eq!(two, [7, 8]);
+        // The budget: a deposit that would pass it is dropped.
+        let big = vec![9_u8; usize::try_from(POSITIONAL_PROBE_CACHE_BYTES).unwrap()];
+        cache.deposit(1000, &big);
+        cache.deposit(2000, &[1]);
+        assert_eq!(
+            cache.entries.lock().unwrap().held,
+            POSITIONAL_PROBE_CACHE_BYTES
+        );
+        let mut one = [0_u8; 1];
+        assert!(!cache.take(&mut one, 2000));
+        // That request passed the big entry, which freed its bytes.
+        assert_eq!(cache.entries.lock().unwrap().held, 0);
+    }
+
     /// A budget full by bytes or by count makes the next acquisition wait,
     /// and the read's stop alone wakes it, every permit still held, to give
     /// up; the first frame is admitted whatever its size.
@@ -1506,6 +1729,7 @@ mod tests {
                 frontier: AtomicU64::new(0),
                 budget: Budget::new(&invocation),
                 windows: Windows::new(0, 0, &invocation),
+                probes: super::ProbeCache::default(),
             };
             let permits: Vec<_> = held
                 .iter()
@@ -1573,6 +1797,7 @@ mod tests {
             frontier: AtomicU64::new(0),
             budget: Budget::new(invocation),
             windows: Windows::new(0, 20 * W, invocation),
+            probes: super::ProbeCache::default(),
         };
         let invocation = crate::host::Invocation::new();
         let faults = invocation.faults();

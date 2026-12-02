@@ -283,6 +283,13 @@ pub(crate) const POSITIONAL_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const POSITIONAL_SEED_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const POSITIONAL_SEED_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Positional filtered read on `O_DIRECT` input: the most probe bytes the
+/// warmers may hold for the header walk, which bypasses the page cache and
+/// so cannot be warmed through it. A planet's lookahead holds a few
+/// thousand 4 KiB probes; a dense file could hold far more, and a full
+/// cache only means the walk reads the rest itself.
+pub(crate) const POSITIONAL_PROBE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Number of raw blobs the I/O thread can read ahead.
 pub(crate) const DEFAULT_READ_AHEAD: usize = 16;
 

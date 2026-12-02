@@ -632,21 +632,21 @@ only the kinds keyed by a blob's own IDs. Next: one Germany cell on a
 snapshot whose node blobs each hold IDs scattered over the whole ID range,
 many regions, with the node classify span read against the sorted file's.
 
-## PERF-102 - The positional filtered read is latency-bound on direct input
+## PERF-102 - The positional filtered read on direct input is still twice the buffered one
 
 Reported by: the committed positional-read A/B (2026-12-02).
 
-`reference/performance/read-pipeline.md` ("Positional filtered read,
-committed A/B"): relation-only `tags-filter -R` over planet reads 1.7 GB
-either way, but takes 7.4 s at 2.4 cores under `--direct-io` against 1.6 s
-at 12.7 cores buffered. On direct input `read/positional.rs` runs no
-warmers, and the header walk's probes and the body reads are synchronous
-aligned reads, so about 50,000 header probes are serial device round
-trips. Still a win over the direct stream (13.4 s); the gap to buffered is
-the opportunity. Candidates: batched or queued header probes on direct
-input, or a direct-input warmer equivalent. Same file, unindexed input
-under a kind filter costs about 7 % against the stream (every body read
-by exact pread without read-ahead); that one waits on the maintainer.
+Residue after the direct-input warmers landed
+(`reference/performance/read-pipeline.md`, "Positional read warmers on
+direct input"): relation-only `tags-filter -R --direct-io` over planet
+takes 3.3 s at 5.7 cores against 1.6 s at 12.7 cores buffered, reading
+2.26 GB against 1.7 GB. Unattributed. Suspects, none measured: the first
+256 MiB window, which no warmer claims, walked at device latency; the
+body readers' synchronous aligned reads with a zero-filled copy out of
+the scratch (`BodyRead::read`); probes the walk reads itself when it
+outruns the warmers. A sidecar counter of walk-side probe misses would
+split the first and third. The unindexed-input shape F cost is
+pbfhogg#97, handled outside this entry.
 
 ## PERF-101 - No dataset holds deleted node records, so history-input extract is unmeasured
 

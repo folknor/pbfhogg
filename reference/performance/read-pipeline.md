@@ -1,5 +1,31 @@
 # Read Pipeline
 
+## Positional read warmers on direct input (bygg, 2026-12-02, `cc8214b0` against `adb4ed93`)
+
+`cc8214b0` (the code of the landing commit, reachable only through the
+reflog) runs the positional read's warmers on `O_DIRECT` input too: their
+reads stay `O_DIRECT`, and their header probes are held in a bounded
+in-memory cache keyed by exact offset and length, which the header walk
+consults before reading a range itself. Before, the direct walk was about
+50,000 serial 4 KiB device round trips. One trim at the suite head, then
+`brokkr bench --rounds 4 --commit adb4ed93 --commit cc8214b0 tag-select
+--dataset planet --omit-referenced yes`, tag-select v5:
+
+| Shape | Base | Variant | Faster in | Invocation |
+|---|---:|---:|---:|---|
+| `r/type=multipolygon --direct-io yes` | 7,354 ms | 3,329 ms | 4 of 4 | `b4508edc` |
+| `w/highway=primary --direct-io yes` | 15,586 ms | 12,631 ms | 4 of 4 | `90e2ad53` |
+| `r/type=multipolygon`, buffered (guard) | 1,654 ms | 1,642 ms | 2 of 4, +3.0 ms paired | `063bbdbb` |
+
+Phase split, relation direct round 2 (`23cbb24e` against `f77609ba`): the
+one scan phase 7,340 to 3,316 ms, cores 2.4 to 5.7, disk read 1,652 to
+2,256 MB (the warmers' seed searches, 337 MB, and probes the walk read
+before a warmer's arrived). The variant's counters: 50,672 speculative
+steps, 69,553 header-walk reads served from the cache, 452 body reads.
+Verdict: landed. The buffered path is unchanged within noise. The direct
+read is still twice the buffered one (3.3 s against 1.6 s); not
+attributed here.
+
 ## Positional read starts serially, threads optional (bygg, 2026-12-02, `7450cc02` against `7aa6b16b`)
 
 `7450cc02` (landed, differing only in this file, as `4d42163b`; `7450cc02`

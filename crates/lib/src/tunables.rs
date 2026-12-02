@@ -269,11 +269,16 @@ pub(crate) const POSITIONAL_RELEASE_DEPTH: usize = 1024;
 /// walk, at most `POSITIONAL_SPECULATORS` windows past it. The header walk
 /// is a dependency chain at queue depth one; the speculators walk later
 /// windows from a resynchronised frame start so that the walk's probes
-/// find their pages cached. A window holds about 140 official-planet
-/// frames, or about four thousand 66 KB ones: long enough that the seed
+/// find their pages cached (on `O_DIRECT` input, their bytes in the read's
+/// probe cache). Each speculator is itself a chain at device latency, so
+/// their count is the queue depth the walk is warmed with: at eight the
+/// walk outran them on planet and read thousands of headers itself. At most
+/// one is spawned per window past the walk's own. A window holds about 140
+/// official-planet frames, or about four thousand 66 KB ones: long enough
+/// that the seed
 /// search is a small part of it, short enough that a seedless window costs
 /// the walk little.
-pub(crate) const POSITIONAL_SPECULATORS: usize = 8;
+pub(crate) const POSITIONAL_SPECULATORS: usize = 32;
 pub(crate) const POSITIONAL_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Positional filtered read: how far into its window a speculative walker

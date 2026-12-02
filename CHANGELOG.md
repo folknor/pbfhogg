@@ -738,14 +738,15 @@
   now walks the blob headers and reads only the bodies the filter keeps,
   by position, instead of streaming the whole file. On bygg, a
   relation-only `tags-filter -R` over planet reads 1.7 GB instead of
-  36.9 GB and takes 1.6 s instead of 24.8 s; over a planet with locations
+  36.9 GB and takes 1.1 s instead of 24.8 s; over a planet with locations
   on ways, 2.6 GB instead of 78.5 GB, 3.2 s instead of 30.6 s;
   `-R w/highway=primary` takes 12.4 s instead of 27.5 s. Under
-  `--direct-io` the relation read took 7.4 s instead of 13.4 s, and with
-  its cache warmers now running on direct input too (their header probes
-  held in memory, since `O_DIRECT` bypasses the page cache) 3.3 s;
-  `-R w/highway=primary` under `--direct-io` takes 12.6 s instead of
-  15.6 s. One shape
+  `--direct-io` the relation read takes 1.0 s instead of 13.4 s, its cache
+  warmers running on direct input too (the header bytes they read held in
+  memory, since `O_DIRECT` bypasses the page cache);
+  `-R w/highway=primary` under `--direct-io` takes 11.8 s instead of
+  20.0 s. The cache warmers' threads (up to 32) add about 170 MB to the
+  peak of a planet `--direct-io` highway read. One shape
   is slower: a kind filter over an unindexed file (`tags-filter --force`)
   still reads every body, now by position without read-ahead, about 7 %
   slower (28.0 s instead of 26.2 s). Behavior change:

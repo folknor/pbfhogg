@@ -114,6 +114,15 @@ crate::counters::counter_set! {
         /// (probes and header continuations) served from a warmer's read of
         /// the same range, rather than read by the walk.
         pub positional_probe_cache_hits => "pipeline_positional_probe_cache_hits",
+        /// Header-walk reads of that same transport that no warmer's read
+        /// served, so the walk read the device itself, and the time it spent
+        /// in those reads. The serial start, before warmers exist, is not
+        /// counted.
+        pub positional_probe_cache_misses => "pipeline_positional_probe_cache_misses",
+        pub positional_probe_miss_wait_ns => "pipeline_positional_probe_miss_wait_ns",
+        /// Time the positional read's body reads on `O_DIRECT` input spent in
+        /// their device reads, summed over the readers.
+        pub positional_direct_body_wait_ns => "pipeline_positional_direct_body_wait_ns",
     }
 }
 

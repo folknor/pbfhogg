@@ -2453,7 +2453,8 @@ mod tests {
 
     /// The cache warmers at the production window. A sparse file: kept way
     /// frames, then rejected frames whose payloads are holes, sized so the
-    /// next frames start just inside the second window's seed search. The
+    /// next frames start just inside the second window's seed search, and
+    /// last rejected hole frames reaching into a third window. The
     /// consumer holds the first blob until a warmer has walked a frame, so
     /// the pipeline backs up, discovery parks on the body budget among the
     /// leading ways and the second window stays ahead of it. Optional spawn
@@ -2502,29 +2503,37 @@ mod tests {
         }
         let file = std::fs::File::create(&path).unwrap();
         file.write_all_at(&head, 0).unwrap();
+        // Rejected frames with hole payloads from `at` to exactly `target`.
+        let holes_to = |mut at: u64, target: u64| {
+            let mut holes = 0;
+            while at < target {
+                let left = target - at;
+                let datasize = if left > STEP + 4 * 1024 * 1024 {
+                    STEP
+                } else {
+                    left - u64::try_from(hole_header(left).len()).unwrap()
+                };
+                let header = hole_header(datasize);
+                file.write_all_at(&header, at).unwrap();
+                at += u64::try_from(header.len()).unwrap() + datasize;
+                holes += 1;
+            }
+            assert_eq!(at, target, "the holes end where the next frames start");
+            holes
+        };
         // Inside the second window's seed search, past its first chunk.
         let target = start + POSITIONAL_WINDOW_BYTES + POSITIONAL_SEED_SEARCH_BYTES / 4;
-        let mut at = u64::try_from(head.len()).unwrap();
-        let mut holes = 0;
-        while at < target {
-            let left = target - at;
-            let datasize = if left > STEP + 4 * 1024 * 1024 {
-                STEP
-            } else {
-                let width = u64::try_from(hole_header(left).len()).unwrap();
-                left - width
-            };
-            let header = hole_header(datasize);
-            file.write_all_at(&header, at).unwrap();
-            at += u64::try_from(header.len()).unwrap() + datasize;
-            holes += 1;
-        }
-        assert_eq!(at, target, "the holes end where the next frames start");
+        let holes = holes_to(u64::try_from(head.len()).unwrap(), target);
         let mut tail = Vec::new();
         for id in 1001..=1003 {
             append_way(&mut tail, id);
         }
-        file.write_all_at(&tail, at).unwrap();
+        file.write_all_at(&tail, target).unwrap();
+        // More holes carry the file past a second speculative window, so a
+        // second warmer is attempted.
+        let at = target + u64::try_from(tail.len()).unwrap();
+        holes_to(at, at + POSITIONAL_WINDOW_BYTES);
+        file.set_len(at + POSITIONAL_WINDOW_BYTES).unwrap();
         drop(file);
 
         let invocation = crate::host::Invocation::new();

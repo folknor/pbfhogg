@@ -1,5 +1,51 @@
 # Read Pipeline
 
+## Positional read keeps header continuations, 32 warmers (bygg, 2026-12-02, `0b12ea47` against `54e6b83e`)
+
+New counters split the direct relation read's 3.3 s: the header walk
+missed the probe cache 29,829 times against 69,310 hits and spent 2.81 s
+in its own device reads, while the direct body reads summed 0.48 s over
+all readers. Neither the first window nor the body copy was the cost.
+Single exploratory cells on the dirty tree (`brokkr bench --iterations 1`,
+same filter, direct) then separated two causes:
+
+| Cell | Wall | Walk misses | Miss wait |
+|---|---:|---:|---:|
+| `54e6b83e` shape (`e283b149`) | 3.3 s | 29,829 | 2.81 s |
+| 32 warmers only (`9e66a350`) | 3.3 s | 29,100 | 2.81 s |
+| every warmer exact read kept, 8 warmers (`763e14d9`) | 1.76 s | 12,728 | 1.09 s |
+| same, cache budget 512 MiB (`89ecb0bb`) | 1.75 s | 12,915 | 1.08 s |
+| every exact read kept, 32 warmers (`9b9c4f78`) | 1.06 s | 3,185 | 0.37 s |
+
+The warmers deposited only reads up to a 4 KiB probe, but most planet
+frames' headers run past the probe, and the continuation read was never
+kept, so the walk read it itself on every such frame. With those kept, the
+walk outran eight latency-bound warmers; 32 keep ahead. The cache budget
+was not a limit.
+
+`0b12ea47` (the code of the landing commit, reachable only through the
+reflog) keeps every successful warmer exact read, raises
+`POSITIONAL_SPECULATORS` to 32 for both transports and spawns at most one
+warmer per window past the read's first. One trim at the suite head, then
+`brokkr bench --rounds 4 --commit 54e6b83e --commit 0b12ea47 tag-select
+--dataset planet --omit-referenced yes`, tag-select v5:
+
+| Shape | Base | Variant | Faster in | Invocation |
+|---|---:|---:|---:|---|
+| `r/type=multipolygon --direct-io yes` | 3,307 ms | 1,029 ms | 4 of 4 | `f07a9e70` |
+| `r/type=multipolygon`, buffered | 1,651 ms | 1,061 ms | 4 of 4 | `62cc25ce` |
+| `w/highway=primary --direct-io yes` | 12,473 ms | 11,828 ms | 4 of 4 | `dd60189f` |
+
+Phase split, round 1 of each: relation direct (`7eac83d0` against
+`3fd91802`) scan 3,313 to 1,007 ms, cores 5.7 to 20.5, disk read 2,260 to
+1,711 MB, peak RSS 588 to 618 MB, walk misses 3,046; relation buffered
+(`ebc1363f` against `961f0e71`) 1,712 to 1,066 ms, cores 11.8 to 21.0;
+highway direct (`5d06952b` against `b15ce17e`) 12,452 to 11,765 ms, peak
+RSS 675 to 842 MB. The 167 MB is not attributed: the probe cache is
+bounded at 64 MiB of data, and the extra warmers' buffers are a few MiB.
+Verdict: landed. Direct input is now level with buffered on the relation
+read.
+
 ## Positional read warmers on direct input (bygg, 2026-12-02, `cc8214b0` against `adb4ed93`)
 
 `cc8214b0` (the code of the landing commit, reachable only through the
@@ -19,12 +65,12 @@ consults before reading a range itself. Before, the direct walk was about
 
 Phase split, relation direct round 2 (`23cbb24e` against `f77609ba`): the
 one scan phase 7,340 to 3,316 ms, cores 2.4 to 5.7, disk read 1,652 to
-2,256 MB (the warmers' seed searches, 337 MB, and probes the walk read
-before a warmer's arrived). The variant's counters: 50,672 speculative
+2,256 MB (the warmers' seed searches, 337 MB, and header continuations
+the walk read itself, which the next section attributes). The variant's counters: 50,672 speculative
 steps, 69,553 header-walk reads served from the cache, 452 body reads.
 Verdict: landed. The buffered path is unchanged within noise. The direct
-read is still twice the buffered one (3.3 s against 1.6 s); not
-attributed here.
+read was still twice the buffered one (3.3 s against 1.6 s); the section
+above closes that.
 
 ## Positional read starts serially, threads optional (bygg, 2026-12-02, `7450cc02` against `7aa6b16b`)
 

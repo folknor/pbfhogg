@@ -210,8 +210,12 @@ impl ProbeCache {
     }
 }
 
-/// A warmer's transport on `O_DIRECT` input: every successful read of at
-/// most a header probe's length is deposited for the walk.
+/// A warmer's transport on `O_DIRECT` input: every successful exact read is
+/// deposited for the walk. Those are its probes and the header
+/// continuations past them, each under the 64 KiB a header length may
+/// declare; the seed search's chunks go through `read_upto` and are not
+/// kept. A continuation is most of a planet frame's header, so keeping only
+/// probe-sized reads left the walk reading about 30,000 of them itself.
 #[cfg(feature = "linux-direct-io")]
 struct Recording<'a> {
     inner: crate::read::direct_positional::DirectPositional,
@@ -222,9 +226,7 @@ struct Recording<'a> {
 impl super::header_walker::Positional for Recording<'_> {
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         self.inner.pread_exact(buf, offset)?;
-        if buf.len() <= crate::tunables::HEADER_PROBE_SIZE {
-            self.probes.deposit(offset, buf);
-        }
+        self.probes.deposit(offset, buf);
         Ok(())
     }
 
@@ -259,17 +261,28 @@ impl super::header_walker::Positional for Recording<'_> {
 struct Consulting<'a> {
     inner: crate::read::direct_positional::DirectPositional,
     probes: &'a ProbeCache,
-    hits: &'a AtomicU64,
+    metrics: &'a crate::counters::InvocationMetrics,
 }
 
 #[cfg(feature = "linux-direct-io")]
 impl super::header_walker::Positional for Consulting<'_> {
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         if self.probes.take(buf, offset) {
-            self.hits.fetch_add(1, Relaxed);
+            self.metrics
+                .pipeline
+                .positional_probe_cache_hits
+                .fetch_add(1, Relaxed);
             return Ok(());
         }
-        self.inner.pread_exact(buf, offset)
+        let began = std::time::Instant::now();
+        let read = self.inner.pread_exact(buf, offset);
+        let waited = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let pipeline = &self.metrics.pipeline;
+        pipeline.positional_probe_cache_misses.fetch_add(1, Relaxed);
+        pipeline
+            .positional_probe_miss_wait_ns
+            .fetch_add(waited, Relaxed);
+        read
     }
 
     fn read_cached(&self, buf: &mut [u8], offset: u64) -> super::header_walker::Cached {
@@ -418,7 +431,9 @@ impl Windows {
     fn new(start: u64, end: u64, invocation: &crate::host::Invocation) -> Self {
         #[cfg(not(pbfhogg_test_hooks))]
         let _ = invocation;
-        // The window the walk starts in is the walk's own.
+        // The window the walk starts in is the walk's own. Unwarmed, on
+        // direct input, it costs the walk at most two device reads per
+        // frame in it, a few hundred on planet: not worth a warmer.
         let first = start.saturating_add(POSITIONAL_WINDOW_BYTES);
         Self {
             next: Mutex::new(first),
@@ -719,11 +734,19 @@ pub(crate) fn feed(
                 break;
             }
         }
-        if file_size > start.saturating_add(POSITIONAL_WINDOW_BYTES) {
-            for _ in 0..POSITIONAL_SPECULATORS {
-                if scope.spawn_optional(move || warm_windows(ctx)).is_err() {
-                    break;
-                }
+        // At most one warmer per window past the one the read started in,
+        // and at most `POSITIONAL_SPECULATORS`, so a short input does not
+        // spawn the whole set. Counted from the read's start, so walk
+        // progress can still leave a warmer nothing to claim.
+        let windows = file_size
+            .saturating_sub(start.saturating_add(POSITIONAL_WINDOW_BYTES))
+            .div_ceil(POSITIONAL_WINDOW_BYTES);
+        let warmers = usize::try_from(windows).map_or(POSITIONAL_SPECULATORS, |windows| {
+            windows.min(POSITIONAL_SPECULATORS)
+        });
+        for _ in 0..warmers {
+            if scope.spawn_optional(move || warm_windows(ctx)).is_err() {
+                break;
             }
         }
         if let Some(rx) = exit.rx.as_ref() {
@@ -932,11 +955,7 @@ fn discover<'a>(
                 ctx.invocation,
             ),
             probes: &ctx.shared.probes,
-            hits: &ctx
-                .invocation
-                .metrics()
-                .pipeline
-                .positional_probe_cache_hits,
+            metrics: ctx.invocation.metrics(),
         });
         let (_, source) = src.swap_transport(direct);
         return walk_frames(
@@ -1199,7 +1218,11 @@ impl<'a> BodyRead<'a> {
     }
 
     /// The `len` body bytes at `offset`. A short read is the walk's payload
-    /// truncation, so a file that ends early words it the same.
+    /// truncation, so a file that ends early words it the same. The direct
+    /// read's zero-filled copy out of the scratch was measured as a suspect
+    /// for the direct read's gap to the buffered one on planet and cleared:
+    /// these reads summed about 0.5 s over all readers of a 1 s read
+    /// (`pipeline_positional_direct_body_wait_ns`).
     fn read(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
         use std::os::unix::fs::FileExt as _;
         let mut body = vec![0_u8; len];
@@ -1211,12 +1234,21 @@ impl<'a> BodyRead<'a> {
                 scratch,
                 invocation,
             } => {
+                let began = std::time::Instant::now();
                 let read = crate::read::direct_positional::read_aligned(
                     &mut body,
                     offset,
                     scratch,
                     |dst, at| file.read_at(dst, at),
                 );
+                invocation
+                    .metrics()
+                    .pipeline
+                    .positional_direct_body_wait_ns
+                    .fetch_add(
+                        u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        Relaxed,
+                    );
                 // A large body must not pin its aligned span here, failed
                 // or not.
                 scratch.release_outlier(invocation);
@@ -1792,11 +1824,12 @@ mod tests {
         use crate::tunables::{POSITIONAL_SPECULATORS, POSITIONAL_WINDOW_BYTES as W};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
+        let s = POSITIONAL_SPECULATORS as u64;
         let fresh = |invocation: &crate::host::Invocation| Shared {
             stop: AtomicBool::new(false),
             frontier: AtomicU64::new(0),
             budget: Budget::new(invocation),
-            windows: Windows::new(0, 20 * W, invocation),
+            windows: Windows::new(0, (s + 12) * W, invocation),
             probes: super::ProbeCache::default(),
         };
         let invocation = crate::host::Invocation::new();
@@ -1828,19 +1861,26 @@ mod tests {
             );
             claimed
         };
-        // Discovery in the third window brings two more in reach.
+        // Discovery at the start of the fourth window brings three more
+        // in reach.
         assert_eq!(
             park_then_advance("a claim did not wake when discovery moved on", 3 * W),
-            Some((8 * W, 9 * W))
+            Some((s * W, (s + 1) * W))
         );
-        assert_eq!(shared.windows.claim(&shared), Some((9 * W, 10 * W)));
-        assert_eq!(shared.windows.claim(&shared), Some((10 * W, 11 * W)));
+        assert_eq!(
+            shared.windows.claim(&shared),
+            Some(((s + 1) * W, (s + 2) * W))
+        );
+        assert_eq!(
+            shared.windows.claim(&shared),
+            Some(((s + 2) * W, (s + 3) * W))
+        );
         // Discovery jumping from before the cursor to the start of the
         // window two past it: the two windows it has entered are passed
         // over, and the one it stands at the start of is the next claimed.
         assert_eq!(
-            park_then_advance("a claim did not wake when discovery jumped", 13 * W),
-            Some((13 * W, 14 * W))
+            park_then_advance("a claim did not wake when discovery jumped", (s + 5) * W),
+            Some(((s + 5) * W, (s + 6) * W))
         );
 
         // The stop alone wakes a waiting claim, which gives up.

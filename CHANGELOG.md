@@ -775,9 +775,9 @@
   `--direct-io` the relation read takes 1.0 s instead of 13.4 s, its cache
   warmers running on direct input too (the header bytes they read held in
   memory, since `O_DIRECT` bypasses the page cache);
-  `-R w/highway=primary` under `--direct-io` takes 11.8 s instead of
-  20.0 s, and peaks at about 1 GB of memory instead of 0.5 GB. A kind filter over an
-  unindexed file (`tags-filter --force`) can reject nothing and still reads
+  `-R w/highway=primary` under `--direct-io` takes 11.6 s instead of
+  20.0 s, and peaks at about 0.65 GB of memory instead of 0.45 GB. A kind
+  filter over an unindexed file (`tags-filter --force`) can reject nothing and still reads
   every body, by position: buffered it is faster than before on planet
   (19 s instead of 27 s) and level on Germany, and about 0.2 s slower on Germany under
   `--direct-io` (1.2 s instead of 1.0 s). Behavior change:

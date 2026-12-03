@@ -23,13 +23,18 @@ tickets hold the full design inputs (`bz show N`), and
 - **#122 is closed**: output waits about 0.3 s on planet, no code change.
 - **#113 has landed**, as the first slice of #119: kept buffered payloads are read
   with no zero fill.
+- **#124 has landed**: planet reads with `--direct-io` peak about 0.3 GB lower. They still
+  take 0.15 to 0.2 GB more than the stream. That gap is noted on #119.
+- **Nothing is in progress.** What is open below waits for a newer kernel (#117) or for
+  the user (#119).
 - **Do not build the direct header work.** It is worth at most 0.17 s, on
   `--direct-io` reads of unindexed files with small frames, and #117 waits for a newer
   kernel. The details are in `read-pipeline.md`, "Where a direct read of small frames
   waits".
 - **#119: ask the user before starting.** What is left is one way to own payloads and
   account for their memory. Its case is simpler code and a firm memory limit; nothing
-  measured says it makes a read faster. The ticket scout has run: the report is
+  measured says it makes a read faster. Codex recommends starting with direct reads into
+  aligned buffers that decode then holds (last comment on #119). The ticket scout has run: the report is
   `.plans/scout-119.md`, and its laterals are dealt with. Keep it until #119 is settled.
 - #101 stays as decided: a filter that can reject goes positional. With
   #118's read-ahead the stream is 5 to 8 % faster where the filter rejects
@@ -41,7 +46,6 @@ tickets hold the full design inputs (`bz show N`), and
 | Ticket | What it is | What to know |
 |---|---|---|
 | #117 | Positional read trails the stream on `O_DIRECT` | Direct Germany is still about 0.17 s behind. The lead is header discovery, not body reads. Measure again on a newer kernel first |
-| #124 | Direct positional reads of planet peak about 0.5 GB above the stream | Measured. Most of it comes with the 32 body readers, of which planet needs about four |
 | #119 | One owned-payload acquisition for every pipelined read of a regular file | Holds the run-reading design that was first meant for #101. See "Design inputs for #119" |
 
 ## Loose ends
@@ -63,8 +67,12 @@ tickets hold the full design inputs (`bz show N`), and
   run `--hotpath`. Three guesses were wrong before doing that.
 - `inspect --extended` (`file-info --mode extended`) is the production read that
   streams a whole file; `tag-select --cache cold|warm` verifies the cache state.
+- Peak memory: `brokkr sidecar UUID --stat hwm`, in KiB. It is sampled every 0.1 s and
+  misses a rise after the last sample, so read the last samples too
+  (`--samples --tail 5`). Germany and Europe peak at their very end.
 - A prototype in the dirty tree answers most design questions in one planet
   cell. Revert it before every review launch.
+- `git diff --output=.plans/NAME.patch` keeps a prototype for a reviewer to read.
 
 ## Design inputs for #119
 
@@ -521,3 +529,12 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - One planet cell settled it. The leftover scout findings were dealt with, and those
   that matter for #119 are in a comment there.
 - **Verification.** `brokkr check` green. No production code changed.
+
+### Session 10: #124 measured, implemented and landed
+
+- The ticket's own idea (wake the last parked reader) saved little. Prototypes found what
+  did: which thread allocates the bodies.
+- No review found a defect in the code. What they corrected was the record, mostly the
+  memory figures of short runs.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both
+  on the final code.

@@ -11,17 +11,51 @@ branch disabled. The tree was dirty in comments, tests and markdown only.
 |---|---:|---:|
 | Planet indexed, `w/highway=primary`, `--direct-io yes` | 962 to 1,014 MB (`1544e466`) | 453 to 471 MB (`bcd4b489`) |
 | Planet raw, `r/type=multipolygon --force yes`, `--direct-io yes` | 1,064 to 1,105 MB (`98c0149a`) | 604 to 618 MB (`759b81f6`) |
-| Planet raw, the same, buffered | at most 562 MB (`4e548a20`) | at most 575 MB (`ca364158`) |
-| Germany raw, the same, `--direct-io yes` | at most 203 MB (`39dbf9cc`) | at most 209 MB (`1989cddc`) |
+| Planet raw, the same, buffered | highest 562 MB (`4e548a20`) | highest 575 MB (`ca364158`) |
+| Germany raw, the same, `--direct-io yes` | highest sampled 203 MB (`39dbf9cc`) | highest sampled 209 MB (`1989cddc`) |
 
-Direct planet reads take about 0.5 GB more than the stream. The other two are level.
+Direct planet reads took about 0.5 GB more than the stream. The buffered planet read is
+level. Germany is not settled. `hwm` is sampled every 0.1 s and misses a rise after the
+last sample, and Germany rises to its peak in its last 0.1 s. The same code gave 194 MB
+(`cc9fb3b1`) and 258 MB (`ec9ff827`).
 
-Most of it comes with the number of body readers. With `POSITIONAL_BODY_READERS` at 4
-instead of 32, the direct highway read peaked at 612 to 625 MB and took 11.6 s
-(`89d2918f`), the same as with 32. Why the other readers cost memory was not
-measured. Four are too few for small frames ("Positional helpers sized by frames").
+Discovery now allocates the body it queues for a reader, where each reader allocated
+its own, and the readers share their aligned buffers (pbfhogg#124). Matched rounds of
+such reads, `--direct-io yes`, against `95bca33b`, which has the code of the table
+above. `673d2bb7` is the measured revision, an earlier state of the landing commit. Its
+`positional_direct_body_wait_ns` also covers taking and returning the aligned buffer.
+Peaks are the range over the rounds:
 
-Verdict: nothing changed yet (pbfhogg#124).
+| Read | Peak, `95bca33b` | Peak, `673d2bb7` | Wall, `95bca33b` | Wall, `673d2bb7` | Slower in | Invocation |
+|---|---:|---:|---:|---:|---:|---|
+| Planet, `w/highway=primary` | 952 to 1,019 MB | 642 to 663 MB | 11,469 ms | 11,604 ms | 4 of 4 | `27ff5f62` |
+| Planet raw, everything kept | 1,062 to 1,188 MB | 733 to 766 MB | 17,885 ms | 17,893 ms | 3 of 4 | `3059c2aa` |
+| Europe raw, everything kept | 421 to 434 MB | 397 to 424 MB | 8,586 ms | 8,634 ms | 3 of 4 | `11485d18` |
+| Germany raw, everything kept | not compared | not compared | 1,203 ms | 1,206 ms | 6 of 10 | `b09c81a4` |
+
+Europe also peaks at its very end, so its peaks depend on the last sample. Its mean
+resident size from 5.0 to 7.5 s, one run each, was 303 MB before (`861329fe`) and 254 MB
+after (`e547f780`).
+
+Verdict: landed, as an interim fix. The direct payload work in pbfhogg#119 is meant to
+replace this allocation and the copy. Against the stream cells of the first table, about
+0.2 GB is left on the highway read and about 0.15 GB on the planet read that keeps
+everything. The highway read was slower in every round. The median of the paired
+differences is 157 ms (1.4 %), cause not looked for.
+
+Prototypes on the direct highway read, dirty trees, all 11.5 to 11.7 s:
+
+- `POSITIONAL_BODY_READERS` at 4 instead of 32: 612 to 625 MB (`89d2918f`). Four are too
+  few for small frames ("Positional helpers sized by frames").
+- Waking the reader that parked last: 875 to 950 MB (`3a62ac9c`). 15 to 17 of the 32
+  readers still read a body (`12c851b7`).
+- Discovery allocating the body: 695 to 715 MB (`2fc05ec1`). Sharing the aligned buffers
+  as well: 653 to 682 MB (`480c1e0e`).
+
+Hypothesis, not measured: each reader allocated from a malloc arena of its own, the
+decode threads freed the bodies, and every arena kept its own peak. Minor page faults on
+the highway read fell from 429,837 (`e136d36b`) to 167,345 (`bb256589`), which fits that
+and does not prove it.
 
 ## Positional payloads read without a zero fill (bygg, 2026-12-03, against `7942e2ae`)
 

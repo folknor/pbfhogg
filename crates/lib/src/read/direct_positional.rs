@@ -18,7 +18,8 @@ use std::ptr::NonNull;
 // ---------------------------------------------------------------------------
 
 /// A growable aligned byte buffer, zeroed on every growth so the whole of it
-/// can be handed to `pread` as an initialised slice. Never shrinks.
+/// can be handed to `pread` as an initialised slice. It keeps its size until
+/// it is released.
 pub(crate) struct AlignedScratch {
     align: usize,
     alloc: Option<(NonNull<u8>, Layout)>,

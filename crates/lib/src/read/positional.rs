@@ -190,7 +190,7 @@ impl ProbeCache {
 /// bounded by `POSITIONAL_BODY_FRAMES` and `POSITIONAL_BODY_BYTES`. A body the
 /// walk passes while it is being read stays charged until its read returns
 /// (and is then dropped), so the byte bound covers every body the cache or a
-/// reader has for it; a reader's aligned scratch and alignment padding are
+/// reader has for it; the readers' aligned buffers and alignment padding are
 /// not in it.
 #[derive(Default)]
 pub(crate) struct BodyCache {
@@ -240,8 +240,12 @@ struct BodyMap {
 }
 
 enum Body {
-    /// Authorized, its read not yet started.
-    Queued(usize),
+    /// Authorized, its read not yet started: `buffer`, empty with room for
+    /// `len` bytes, is what its reader fills.
+    Queued {
+        len: usize,
+        buffer: Vec<u8>,
+    },
     /// Being read. `passed`: the walk went past it meanwhile, so its bytes
     /// are dropped when the read returns.
     Reading {
@@ -254,24 +258,50 @@ enum Body {
 impl Body {
     fn len(&self) -> usize {
         match self {
-            Body::Queued(len) | Body::Reading { len, .. } => *len,
+            Body::Queued { len, .. } | Body::Reading { len, .. } => *len,
             Body::Ready(bytes) => bytes.len(),
         }
     }
 }
 
+/// Whether a read of `len` bytes fits beside `reading` bytes in flight: one
+/// always does when none is.
+fn fits_in_flight(reading: u64, len: usize) -> bool {
+    reading == 0 || reading + len as u64 <= POSITIONAL_BODY_READ_BYTES
+}
+
 impl BodyMap {
-    /// Queue the body of `len` bytes at `start`.
+    /// Queue the body of `len` bytes at `start`, and allocate it. Discovery
+    /// does this, the one thread that queues bodies, and not the reader that
+    /// fills it: a planet read peaked higher when every reader allocated its
+    /// own (reference/performance/read-pipeline.md, "Peak memory of the
+    /// positional read").
     fn queue(&mut self, start: u64, len: usize) {
         self.held += len as u64;
-        self.map.insert(start, Body::Queued(len));
+        let buffer = Vec::with_capacity(len);
+        self.map.insert(start, Body::Queued { len, buffer });
     }
 
-    /// The queued body at `start` is being read now.
-    fn begin(&mut self, start: u64, len: usize) {
-        self.reading += len as u64;
-        self.queued_from = start + 1;
-        self.map.insert(start, Body::Reading { len, passed: false });
+    /// Start reading the first queued body, unless none is queued or it does
+    /// not fit beside the reads in flight: its start, its length and the
+    /// buffer to fill. In file order: one that does not fit yet holds the
+    /// later ones.
+    fn begin_next(&mut self) -> Option<(u64, usize, Vec<u8>)> {
+        for (&start, body) in self.map.range_mut(self.queued_from..) {
+            let Body::Queued { len, buffer } = body else {
+                continue;
+            };
+            let len = *len;
+            if !fits_in_flight(self.reading, len) {
+                return None;
+            }
+            let buffer = std::mem::take(buffer);
+            *body = Body::Reading { len, passed: false };
+            self.reading += len as u64;
+            self.queued_from = start + 1;
+            return Some((start, len, buffer));
+        }
+        None
     }
 
     /// The body at `start`, being read, is ready: `bytes`.
@@ -301,15 +331,14 @@ impl BodyMap {
         self.map
             .range(self.queued_from..)
             .find_map(|(&start, body)| match body {
-                Body::Queued(len) => Some((start, *len)),
+                Body::Queued { len, .. } => Some((start, *len)),
                 Body::Reading { .. } | Body::Ready(_) => None,
             })
     }
 
-    /// Whether a read of `len` bytes fits beside those in flight: one always
-    /// does when none is.
+    /// [`fits_in_flight`] beside the bodies being read now.
     fn may_read(&self, len: usize) -> bool {
-        self.reading == 0 || self.reading + len as u64 <= POSITIONAL_BODY_READ_BYTES
+        fits_in_flight(self.reading, len)
     }
 
     /// Whether a reader is parked and has something to do: the first queued
@@ -447,24 +476,23 @@ impl BodyCache {
             if caches.stopped.load(Relaxed) {
                 return None;
             }
-            if let Some((start, len)) = state.first_queued() {
-                // In file order: one that does not fit yet holds the later
-                // ones, and a read returning wakes a reader for it.
-                if state.may_read(len) {
-                    state.begin(start, len);
-                    // The next one may fit as well: hand on the wake, one
-                    // reader at a time.
-                    if state.reader_wanted() {
-                        self.work.notify_one();
-                    }
-                    return Some(Claim {
-                        bodies: self,
-                        start,
-                        len,
-                        settled: false,
-                    });
+            if let Some((start, len, buffer)) = state.begin_next() {
+                // The next one may fit as well: hand on the wake, one reader
+                // at a time.
+                if state.reader_wanted() {
+                    self.work.notify_one();
                 }
-            } else if state.done {
+                return Some(Claim {
+                    bodies: self,
+                    start,
+                    len,
+                    buffer,
+                    settled: false,
+                });
+            }
+            // One queued that does not fit yet: a read returning wakes a
+            // reader for it.
+            if state.done && state.first_queued().is_none() {
                 // Pass the end on to any reader still asleep.
                 self.work.notify_one();
                 return None;
@@ -590,12 +618,50 @@ struct Shared<'a> {
     /// it and abandon what it has passed.
     discovery: AtomicU64,
     windows: Windows,
+    /// The aligned buffers no body reader is using, the last one used on top:
+    /// as many as reads have been in flight at once, not one per reader.
+    #[cfg(feature = "linux-direct-io")]
+    scratches: Mutex<Vec<crate::read::direct_positional::AlignedScratch>>,
     invocation: &'a crate::host::Recorder,
 }
 
 impl Shared<'_> {
     fn stopped(&self) -> bool {
         self.stop.load(Relaxed)
+    }
+
+    /// The body reader's read of `len` bytes at `start` into `body`, through
+    /// an aligned buffer aligned to `align`.
+    #[cfg(feature = "linux-direct-io")]
+    fn read_body(
+        &self,
+        start: u64,
+        len: usize,
+        align: usize,
+        body: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        use crate::read::direct_positional::{AlignedScratch, append_aligned};
+        let idle = || {
+            self.scratches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let free = idle().pop();
+        let mut scratch = free.unwrap_or_else(|| AlignedScratch::new(align));
+        let began = std::time::Instant::now();
+        let read = append_aligned(&self.seed.file, len, start, &mut scratch, body);
+        self.invocation
+            .metrics()
+            .pipeline
+            .positional_direct_body_wait_ns
+            .fetch_add(
+                u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Relaxed,
+            );
+        // A large body must not pin its aligned span here.
+        scratch.release_outlier(self.invocation);
+        idle().push(scratch);
+        read
     }
 
     fn stop(&self) {
@@ -692,6 +758,8 @@ where
         stop: AtomicBool::new(false),
         discovery: AtomicU64::new(start),
         windows: Windows::new(start, size, invocation),
+        #[cfg(feature = "linux-direct-io")]
+        scratches: Mutex::default(),
         invocation,
     });
     let helpers = Helpers {
@@ -958,37 +1026,14 @@ fn body_reader(shared: &Shared<'_>) {
     let Some(align) = shared.seed.direct_align else {
         return;
     };
-    #[cfg(feature = "linux-direct-io")]
-    let mut scratch = crate::read::direct_positional::AlignedScratch::new(align);
     let bodies = &shared.seed.caches.bodies;
     // loop-ends: each pass reads one body; discovery finishing with nothing
     // queued, or a stop, ends it
-    while let Some(claim) = bodies.next_job(&shared.seed.caches) {
+    while let Some(mut claim) = bodies.next_job(&shared.seed.caches) {
         #[cfg_attr(not(feature = "linux-direct-io"), allow(unused_mut))]
-        let mut body = Vec::with_capacity(claim.len);
+        let mut body = std::mem::take(&mut claim.buffer);
         #[cfg(feature = "linux-direct-io")]
-        let read = {
-            let began = std::time::Instant::now();
-            let read = crate::read::direct_positional::append_aligned(
-                &shared.seed.file,
-                claim.len,
-                claim.start,
-                &mut scratch,
-                &mut body,
-            );
-            shared
-                .invocation
-                .metrics()
-                .pipeline
-                .positional_direct_body_wait_ns
-                .fetch_add(
-                    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                    Relaxed,
-                );
-            // A large body must not pin its aligned span here.
-            scratch.release_outlier(shared.invocation);
-            read
-        };
+        let read = shared.read_body(claim.start, claim.len, align, &mut body);
         #[cfg(not(feature = "linux-direct-io"))]
         let read: std::io::Result<()> = Err(std::io::ErrorKind::Unsupported.into());
         claim.complete(read.ok().map(|()| body)); // ok-deliberate: a failed prefetch is the walk's to read
@@ -1004,7 +1049,10 @@ fn body_reader(shared: &Shared<'_>) {
 struct Claim<'a> {
     bodies: &'a BodyCache,
     start: u64,
+    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
     len: usize,
+    /// Empty, with room for the body, until the reader takes it.
+    buffer: Vec<u8>,
     settled: bool,
 }
 
@@ -1534,6 +1582,7 @@ mod tests {
         assert!(bodies.reserve(200, 2, &caches));
         let claim = bodies.next_job(&caches).unwrap();
         assert_eq!((claim.start, claim.len), (100, 4));
+        assert!(claim.buffer.is_empty() && claim.buffer.capacity() >= 4);
         claim.complete(Some(vec![1, 2, 3, 4]));
         let (taken, waited) = bodies.take_whole(100, 4, &caches);
         assert_eq!(taken.body(), Some(vec![1, 2, 3, 4]));
@@ -1907,7 +1956,13 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64};
         let path = dir.join("shared.bin");
-        let file = std::fs::File::create(&path).expect("create");
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create");
         file.set_len(size).expect("size");
         super::Shared {
             seed: super::Seed {
@@ -1920,8 +1975,61 @@ mod tests {
             stop: AtomicBool::new(false),
             discovery: AtomicU64::new(walk),
             windows: super::Windows::new(walk, size, recorder),
+            #[cfg(feature = "linux-direct-io")]
+            scratches: std::sync::Mutex::default(),
             invocation: recorder,
         }
+    }
+
+    /// A body read takes the aligned buffer the last one left, and a failed
+    /// read leaves its buffer too.
+    #[cfg(feature = "linux-direct-io")]
+    #[test]
+    fn body_reads_share_their_aligned_buffers() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let call = crate::host::Call::detached();
+        let size = 64 * 1024;
+        let shared = test_shared(&call, dir.path(), size, 0);
+        let align = crate::direct_io::DIO_ALIGN_FLOOR;
+        let held = || -> Vec<usize> {
+            let idle = shared.scratches.lock().expect("the idle buffers");
+            idle.iter()
+                .map(super::super::direct_positional::AlignedScratch::held)
+                .collect()
+        };
+        assert!(held().is_empty());
+        let mut body = Vec::new();
+        shared
+            .read_body(10, 5000, align, &mut body)
+            .expect("a read inside the file");
+        assert_eq!(body, vec![0; 5000]);
+        let one = held();
+        assert_eq!(one.len(), 1);
+        shared
+            .read_body(20, 3000, align, &mut body)
+            .expect("a second read");
+        assert_eq!(body.len(), 8000, "appended");
+        assert_eq!(held(), one, "the same buffer again");
+        // The one on top is taken first: an empty one grows, and the larger
+        // one below it is left alone.
+        shared
+            .scratches
+            .lock()
+            .expect("the idle buffers")
+            .push(super::super::direct_positional::AlignedScratch::new(align));
+        shared
+            .read_body(20, 3000, align, &mut body)
+            .expect("a third read");
+        let two = held();
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0], one[0], "below, untouched");
+        assert!(two[1] > 0 && two[1] < one[0], "on top, grown to its read");
+        let error = shared
+            .read_body(size - 10, 100, align, &mut body)
+            .expect_err("a read past the end of the file");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(body.len(), 11000, "a failed read appends nothing");
+        assert_eq!(held().len(), 2, "its buffer is back");
     }
 
     /// Advice the kernel can be given for nothing is passed at once and

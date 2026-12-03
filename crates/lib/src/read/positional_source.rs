@@ -44,6 +44,7 @@
 
 use std::fs::File;
 use std::io;
+use std::mem::MaybeUninit;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -179,8 +180,9 @@ impl PositionalSource {
         self.file.pread_exact(buf, offset)
     }
 
-    /// The walk's own exact read of payload bytes, from the device.
-    fn pread_body(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    /// The walk's own exact read of `n` payload bytes at `offset`, appended
+    /// to `out`, which a failure leaves as it was.
+    fn pread_body(&self, n: usize, offset: u64, out: &mut Vec<u8>) -> io::Result<()> {
         #[cfg(pbfhogg_test_hooks)]
         if let Some(e) = self.permit.faults().on_positional_body_read() {
             return Err(e);
@@ -188,7 +190,7 @@ impl PositionalSource {
         #[cfg(feature = "linux-direct-io")]
         if let Some(direct) = &self.direct {
             let began = std::time::Instant::now();
-            let read = direct.read_exact_at(buf, offset);
+            let read = direct.append_exact_at(n, offset, out);
             self.permit
                 .metrics()
                 .pipeline
@@ -196,7 +198,7 @@ impl PositionalSource {
                 .fetch_add(elapsed_ns(began), Relaxed);
             return read;
         }
-        self.file.pread_exact(buf, offset)
+        append_exact_at(&self.file, n, offset, out)
     }
 
     fn read_upto(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -368,9 +370,7 @@ impl PositionalSource {
             let rest = n - from_window;
             if rest > 0 {
                 let at = self.pos + from_window as u64;
-                let body = out.len();
-                out.resize(body + rest, 0);
-                if let Err(e) = self.pread_body(&mut out[body..], at) {
+                if let Err(e) = self.pread_body(rest, at, out) {
                     out.truncate(start);
                     return Err(e);
                 }
@@ -483,6 +483,72 @@ impl PositionalSource {
     }
 }
 
+/// Append exactly the `n` bytes of `file` at `offset` to `out`, read into its
+/// spare capacity. A failure leaves `out` as it was.
+fn append_exact_at(file: &File, n: usize, offset: u64, out: &mut Vec<u8>) -> io::Result<()> {
+    out.reserve(n);
+    read_exact_uninit(file, &mut out.spare_capacity_mut()[..n], offset)?;
+    // Safety: the read initialised the `n` bytes past the length, which the
+    // reservation made part of the capacity.
+    unsafe { out.set_len(out.len() + n) };
+    Ok(())
+}
+
+/// Fill `dst` with the bytes of `file` at `offset`: `FileExt::read_exact_at`
+/// takes initialised bytes only, so it would have every payload written
+/// twice. `UnexpectedEof` when the file ends first. `Ok` means every byte of
+/// `dst` is initialised.
+fn read_exact_uninit(
+    file: &File,
+    mut dst: &mut [MaybeUninit<u8>],
+    mut offset: u64,
+) -> io::Result<()> {
+    // `off_t` can be 32 bits where `pread64` exists: std's own choice.
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "musl")),
+        target_os = "android",
+        target_os = "hurd"
+    )))]
+    use libc::{off_t, pread};
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "musl")),
+        target_os = "android",
+        target_os = "hurd"
+    ))]
+    use libc::{off64_t as off_t, pread64 as pread};
+    use std::os::unix::io::AsRawFd as _;
+    // loop-ends: each pass fills bytes, fails, or was interrupted by a signal
+    while !dst.is_empty() {
+        let at =
+            off_t::try_from(offset).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // The crate's one `pread` call.
+        #[allow(clippy::disallowed_methods)]
+        // Safety: the pointer and length are those of `dst`, borrowed
+        // exclusively for the call, as the borrow of `file` keeps the
+        // descriptor open.
+        let got = unsafe { pread(file.as_raw_fd(), dst.as_mut_ptr().cast(), dst.len(), at) };
+        match usize::try_from(got) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(got) => {
+                // The caller trusts this count for which bytes are initialised.
+                assert!(
+                    got <= dst.len(),
+                    "pread returned more than it was asked for"
+                );
+                dst = &mut std::mem::take(&mut dst)[got..];
+                offset += got as u64;
+            }
+            Err(_) => {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "linux-direct-io")]
 fn elapsed_ns(began: std::time::Instant) -> u64 {
     u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
@@ -495,4 +561,72 @@ fn elapsed_ns(began: std::time::Instant) -> u64 {
 /// its own truncation.
 fn carried(err: Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The bytes asked for land after what the buffer held. A file that ends
+    /// inside them, and an offset no read can name, are refused and leave the
+    /// buffer as it was.
+    #[test]
+    fn an_appended_read_is_exact_or_leaves_the_buffer() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("in.bin");
+        let bytes: Vec<u8> = (0..=250).cycle().take(100_000).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+
+        let mut out = b"held".to_vec();
+        append_exact_at(&file, 90_000, 7, &mut out).unwrap();
+        assert_eq!(&out[..4], b"held");
+        assert_eq!(&out[4..], &bytes[7..90_007]);
+
+        append_exact_at(&file, 0, 7, &mut out).unwrap();
+        assert_eq!(out.len(), 90_004);
+
+        // Ten bytes are there to be read before the end.
+        let mut out = b"held".to_vec();
+        let short = append_exact_at(&file, 11, 99_990, &mut out).unwrap_err();
+        assert_eq!(short.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(out, b"held");
+        let far = append_exact_at(&file, 1, u64::MAX, &mut out).unwrap_err();
+        assert_eq!(far.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(out, b"held");
+    }
+
+    /// A read at an offset that 32 bits cannot hold, signed or not.
+    #[test]
+    fn an_appended_read_reaches_past_four_gibibytes() {
+        use std::os::unix::fs::FileExt as _;
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("sparse.bin");
+        let at = (5 << 30) + 5;
+        let file = File::create(&path).unwrap();
+        file.write_all_at(b"far", at).unwrap();
+        let mut out = Vec::new();
+        append_exact_at(&File::open(&path).unwrap(), 3, at, &mut out).unwrap();
+        assert_eq!(out, b"far");
+    }
+
+    /// A payload the file ends inside leaves the caller's buffer as it was,
+    /// the bytes read before the end included.
+    #[test]
+    fn a_short_payload_leaves_the_buffer_as_it_was() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("in.bin");
+        std::fs::write(&path, vec![7_u8; 10_000]).unwrap();
+        let call = crate::host::Call::detached();
+        let reader = crate::file_reader::FileReader::buffered_in(&path, &call).unwrap();
+        let Ok(mut reader) = reader.into_positional(0, None, &crate::host::Invocation::new())
+        else {
+            panic!("a regular file enters the positional mode");
+        };
+        let mut out = b"held".to_vec();
+        let short = reader.append_payload(10_001, &mut out).unwrap_err();
+        assert_eq!(short.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(out, b"held");
+    }
 }

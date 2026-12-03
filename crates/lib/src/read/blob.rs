@@ -1027,10 +1027,10 @@ impl<R: Read + Send> BlobReader<R> {
     }
 
     fn read_frame(&mut self, header: FrameHeader) -> Result<RawFrame> {
-        // Sized to the declared payload, so the bounded read fills it with
-        // no reallocation (and, for a stream opened from a file, with no
-        // zero-fill: `Frames::over_file`; the positional mode zero-fills a
-        // payload it reads itself). One fresh allocation per blob, so under a glibc mmap threshold
+        // Empty: the append reserves the declared payload and fills it with no
+        // reallocation (for a reader opened from a file, with no zero fill of
+        // it first: `Frames::over_file`), or moves in a body a helper read.
+        // One fresh allocation per blob, so under a glibc mmap threshold
         // below the frame size every frame is mapped and unmapped: at
         // planet a 1 MiB threshold cost getid's second pass about 4 %
         // (reference/performance/memory.md, "glibc's sliding mmap threshold across
@@ -1041,7 +1041,7 @@ impl<R: Read + Send> BlobReader<R> {
         // read at a time took 1.37 s; reads now come from read-ahead. See
         // reference/performance/read-pipeline.md.
         let frame_len = header.payload_offset() + header.data_size;
-        let mut blob_data = Vec::with_capacity(header.data_size);
+        let mut blob_data = Vec::new();
         self.frames.read_payload(&mut blob_data)?;
 
         // Evict page cache pages behind the read head. After the blob data is

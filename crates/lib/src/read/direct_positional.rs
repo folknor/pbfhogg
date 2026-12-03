@@ -215,6 +215,20 @@ pub(crate) fn read_aligned_in(
     Ok(&buf[lead..need])
 }
 
+/// Append the `len` bytes of `file` at `offset` to `out`, read through
+/// `scratch` ([`read_aligned_in`]). A failure leaves `out` as it was.
+pub(crate) fn append_aligned(
+    file: &File,
+    len: usize,
+    offset: u64,
+    scratch: &mut AlignedScratch,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    read_aligned_in(len, offset, scratch, |dst, at| file.read_at(dst, at))
+        .map(|bytes| out.extend_from_slice(bytes))
+}
+
 /// An `O_DIRECT` file read by position: any byte range at any offset, read
 /// through [`read_aligned`] at the file's direct I/O alignment. The aligned
 /// scratch it reads into sits behind a `RefCell`, so a read takes `&self` as
@@ -276,6 +290,20 @@ impl DirectPositional {
         let read = read_aligned(buf, offset, &mut scratch, |dst, at| {
             self.file.read_at(dst, at)
         });
+        scratch.release_outlier(&self.permit);
+        read
+    }
+
+    /// [`Self::read_exact_at`], appending the `len` bytes to `out`, which a
+    /// failure leaves as it was.
+    pub(crate) fn append_exact_at(
+        &self,
+        len: usize,
+        offset: u64,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let mut scratch = self.scratch.borrow_mut();
+        let read = append_aligned(&self.file, len, offset, &mut scratch, out);
         scratch.release_outlier(&self.permit);
         read
     }
@@ -444,6 +472,16 @@ mod tests {
             .read_exact_at(&mut out, bytes.len() as u64 - 5)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        // An append lands after what the buffer held, or leaves it.
+        let mut out = b"held".to_vec();
+        reader.append_exact_at(4000, 5, &mut out).unwrap();
+        assert_eq!(&out[..4], b"held");
+        assert_eq!(&out[4..], &bytes[5..4005]);
+        let err = reader
+            .append_exact_at(10, bytes.len() as u64 - 5, &mut out)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(out.len(), 4004);
         // A file truncated after open fails the bytes it lost.
         std::fs::OpenOptions::new()
             .write(true)

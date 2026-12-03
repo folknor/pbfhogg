@@ -493,9 +493,9 @@ impl FileReader {
     /// Append up to `n` bytes to `out`, stopping short only where the input
     /// ends; returns how many were appended (not counting what `out` already
     /// held). The `Frames` append for this reader's payloads
-    /// (`Frames::over_file`). The streams append without zero-filling; the
-    /// positional mode zero-fills a payload it reads itself, and moves in a
-    /// body a helper read.
+    /// (`Frames::over_file`). No transport zero-fills `out` first. In the
+    /// positional mode a body a helper read is moved into an empty `out` and
+    /// copied into any other.
     ///
     /// The generic route, a bounded `read_to_end` over this `Read`, goes
     /// through std's default `read_buf`, which zero-fills every byte and

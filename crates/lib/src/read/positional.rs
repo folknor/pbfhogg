@@ -968,16 +968,14 @@ fn body_reader(shared: &Shared<'_>) {
         let mut body = Vec::with_capacity(claim.len);
         #[cfg(feature = "linux-direct-io")]
         let read = {
-            use std::os::unix::fs::FileExt as _;
-            let file = &*shared.seed.file;
             let began = std::time::Instant::now();
-            let read = crate::read::direct_positional::read_aligned_in(
+            let read = crate::read::direct_positional::append_aligned(
+                &shared.seed.file,
                 claim.len,
                 claim.start,
                 &mut scratch,
-                |dst, at| file.read_at(dst, at),
-            )
-            .map(|bytes| body.extend_from_slice(bytes));
+                &mut body,
+            );
             shared
                 .invocation
                 .metrics()

@@ -1,5 +1,81 @@
 # Read Pipeline
 
+## Positional payloads read without a zero fill (bygg, 2026-12-03, against `7942e2ae`)
+
+The positional walk reads a kept buffered payload into spare capacity, where it
+zero-filled the buffer first and so wrote every byte twice (pbfhogg#113). It also no
+longer allocates a buffer that a helper's body replaced unused. Matched rounds of
+`tag-select --omit-referenced yes`, host kernel Linux 7.2.14 (xanmod). `7ba3d939` is
+the landing commit's code, and is not on the branch.
+
+| Read, buffered | `7942e2ae` | `7ba3d939` | Faster in | Median paired | Invocation |
+|---|---:|---:|---:|---:|---|
+| Planet raw, `r/type=multipolygon --force yes` (keeps everything, 91.5 GB of bodies) | 19,307 ms | 18,728 ms | 4 of 4 | -581 ms | `29245922` |
+| Germany raw, the same, `--cache cold` | 1,324 ms | 1,261 ms | 6 of 6 | -64 ms | `8ea1f390` |
+| Planet indexed, `r/type=multipolygon`, `--cache cold` (selective) | 1,090 ms | 1,069 ms | 3 of 4 | -38 ms | `85b102ed` |
+| Planet indexed, `w/highway=primary` (a whole section kept, 29.2 GB of bodies) | 11,672 ms | 11,676 ms | 2 of 4 | +7 ms | `c2428a05` |
+
+Verdict: landed. The two reads that keep everything gain. The last one does not: it
+already kept the pipeline fed, with stage 1 blocked 4.0 to 4.6 s on a full raw channel
+and the dispatcher waiting about 0.1 s for frames (`7f185f74`, `8963d3f6`). CPU was not
+compared. Earlier states of the code, after one trim, gave -465 ms on planet
+(`48c03100`, `ed1ebf7c`), -56 ms on Germany (`01b53772`), +0.1 ms on the selective read
+(`8f02dc9e`, `55b6efa7`) and +37 ms on the last (`ea97dfd2`). The earlier Germany cell
+without the zero fill (`cfa780d9`, section "Small frames") showed no gain, before the
+helpers were sized by frames.
+
+A prototype ran the direct body readers (32 threads, at most 8 MiB being read at
+once) on buffered input too, each body advised `WILLNEED` first. One planet cell
+each, on dirty trees: 18.8 s (`473daa2c`) against 18.7 s with the zero fill alone
+removed (`b9ee810a`), so no gain was seen. That does not settle how pbfhogg#119
+should read bodies. Without the advice it was 28.4 s (`0c60fb24`), cause not
+isolated.
+
+## Where a direct read of small frames waits (bygg, 2026-12-03, `7942e2ae`)
+
+Question (pbfhogg#117, pbfhogg#119): why does the positional read trail the stream
+by about 0.2 s on direct Germany, where everything is kept? The positional cells
+are clean `7942e2ae`, before the zero fill went (section above). The stream cells are
+the same revision with the positional branch disabled in the tree. Germany ran three
+iterations (the best is shown), planet one:
+
+| Read, everything kept | Positional | Stream |
+|---|---:|---:|
+| Germany, buffered, cold | 1,292 ms (`5262ac9b`) | 1,193 ms (`3ceb0fd1`) |
+| Planet, buffered | 19.5 s (`41939b86`) | 18.6 s (`ad16f141`) |
+| Germany, `--direct-io yes` | 1,196 ms (`f9874fbb`) | 1,028 ms (`913584e9`) |
+| Planet, `--direct-io yes` | 18.0 s (`cea378dc`) | 17.7 s (`0c357930`) |
+
+Prototypes on direct Germany, dirty trees, 3 to 5 iterations each. They show where
+the gap builds up in those runs and leave its cause open:
+
+- **Where it builds up.** An instrumented stream (`024ab8cc`) and the positional
+  read with merged body requests as below (`8ec003cc`) were compared. By frame
+  53,248 the stream stood at 0.418 s and the positional read at 0.575 s, and the
+  dispatcher had waited 0.050 and 0.212 s on an empty raw channel. The rest of the
+  two runs took about the same time. The walk had waited 0.229 s on body reads in
+  flight, which can overlap the dispatcher's wait.
+- **Merging body requests did not move the wall.** The body readers made one request
+  per body, 62,461 in all. Taking neighbours into one request of up to 1 MiB left
+  about 18,000 (`c128549d`), and about 12,500 with 32 MiB in flight (`0e562512`).
+  The prototypes counted requests in `pipeline_positional_body_failed`.
+- **Hypothesis: header latency.** Discovery spent 0.44 s fetching headers, 0.41 s of
+  it in about 1,850 of 61,000 steps, at about 220 us each (`80870d34`). With 64
+  warmers instead of 32, on top of the merged requests, the read took 1,148 to
+  1,168 ms and such steps fell to about 970 (`11ebc7eb`). Whether the slow steps
+  held up the walk was not shown.
+
+- **A window read at a missed header did not help.** On the landing commit of the
+  section above, a header discovery did not find read 1 MiB there, which served the
+  headers after it. The wall was 1,190 to 1,211 ms (`43774298`). With merged body
+  requests as well it was about 1.25 s (`4233ed67`), which also copied each merged
+  body once more than before. Slow steps fell to 608 and took about 810 us each, so
+  discovery spent as long on headers as before.
+
+Verdict: nothing landed for it. Not run: several windows in flight ahead of discovery,
+which is what the stream does; 64 warmers without merged requests; 64 warmers on
+planet; where the next frame waits while a decode worker is idle.
+
 ## Read-ahead for whole-file walks outside the pipelined read (bygg, 2026-12-03, against `4aabc0de`)
 
 Question (pbfhogg#121): do the commands that read every byte of a buffered file
@@ -379,8 +455,9 @@ of about 1.8 MB). Every iteration read the whole file from the device
 | positional, walk body read without zero fill | about 1.7 s each | `cfa780d9` |
 | positional, no warmers | 3.3 / 2.9 / 2.9 s | `b89ca12b` |
 
-Positional is about 0.3 s (22 %) slower here. The zero fill is not the
-cost; the warmers are essential to the walk's dependent header chain on a
+Positional is about 0.3 s (22 %) slower here. Removing the zero fill did not
+improve the wall in this run (section "Positional payloads read without a zero
+fill" has the matched result since); the warmers are essential to the walk's dependent header chain on a
 cold small-frame file. Against the stream: stage 1 raw send wait 0.23 s
 against 0.03 s, decode admission wait 0.55 s against 0.22 s, dispatcher
 empty-channel wait 1.07 s against 1.10 s, total CPU about equal (29

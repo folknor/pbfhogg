@@ -20,7 +20,17 @@ tickets hold the full design inputs (`bz show N`), and
 - **#120 is closed**: no slowdown on the unfiltered stream, no code change.
 - **#121 has landed**: whole-file walks outside the pipelined read have read-ahead,
   and `getid --invert` on indexed input reads whole frames.
-- **Next: #119.** #113 lands inside the first slice of #119.
+- **#113 has landed**, as the first slice of #119: kept buffered payloads are read
+  with no zero fill.
+- **Next: #119, the direct header work.** On direct Germany the positional read is
+  0.17 s behind the stream. Merging body reads did not help; slow header discovery is
+  the lead (`read-pipeline.md`, "Where a direct read of small frames waits"). One
+  window read at a missed header was tried and did not help. What is left is several
+  windows in flight ahead of discovery, which needs a change to
+  `truncation-handling.md` and a cap on what may be read in vain. The gain is at most
+  0.17 s, on `--direct-io` reads of unindexed files with small frames. The owned-payload
+  rewrite stays in #119 as its own deliverable; nothing measured so far says it makes a
+  read faster.
 - #101 stays as decided: a filter that can reject goes positional. With
   #118's read-ahead the stream is 5 to 8 % faster where the filter rejects
   nothing (single cells), but nothing known before the walk identifies such a
@@ -30,8 +40,7 @@ tickets hold the full design inputs (`bz show N`), and
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #117 | Positional read trails the stream on `O_DIRECT` | Direct Germany is still about 0.2 s behind. Likely cause, not isolated: each header is read separately from its body. #119 is the likely fix |
-| #113 | Zero fill on the positional walk | The cost is a bandwidth estimate, not a measurement; removing the body readers' zero fill did not move Germany. Belongs in #119 |
+| #117 | Positional read trails the stream on `O_DIRECT` | Direct Germany is still about 0.17 s behind. The lead is header discovery, not body reads. #119 is the likely fix |
 | #119 | One owned-payload acquisition for every pipelined read of a regular file | Holds the run-reading design that was first meant for #101. See "Design inputs for #119" |
 | #122 | A kind-restricted diff can write its first output late | Older than #112, read from the code, not measured |
 | brokkr#243 | Sidecar shows MiB and KiB under MB and kB labels | Convert disk figures until it is fixed |
@@ -48,6 +57,8 @@ tickets hold the full design inputs (`bz show N`), and
 
 ## Measuring a read
 
+- **There is no budget on benchmarks** for this work (the user, 2026-12-03): run the
+  cells a question needs without asking.
 - Start from the time curve:
   `brokkr sidecar UUID --samples --fields t,rd,utime`. It overturned the
   agreed #101 design in minutes, after totals had misled us.
@@ -496,6 +507,16 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - The reviews moved the end-of-input check into the frame decoder and replaced two
   hand-written handovers with one walk (`frame_pool::walk_ordered`). What they left
   is in the last two comments on #119.
-- The ticket used over 20 planet cells. Past about ten, ask first.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both
+  on the final code.
+
+### Session 8: #113 landed, #119 designed and measured
+
+- A time curve and cumulative waits sampled every 4,096 frames found the direct gap;
+  both earlier explanations (small padded body reads, bytes in flight) were wrong.
+- Prototypes overturned my own design twice. The spar rejected switching transport
+  mid-read: recent kept frames do not authorize reading what comes next.
+- The zero-fill slice is small (2 to 5 % on keep-all reads) but took two l4 rounds.
+  They found a portability hole, and most of the rest was claims in the record.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both
   on the final code.

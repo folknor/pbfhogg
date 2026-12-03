@@ -1143,7 +1143,7 @@ fn write_type_passthrough(
                         continue;
                     }
 
-                    let mut blob_bytes = Vec::with_capacity(frame.data_size);
+                    let mut blob_bytes = Vec::new();
                     raw.frames.read_payload(&mut blob_bytes)?;
                     decompress_buf.clear();
                     let locate = |e: Error| raw.frames.locate(frame.id, e);

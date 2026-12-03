@@ -1,9 +1,9 @@
 /*!
 A fast reader and writer for the OpenStreetMap PBF file format (\*.osm.pbf).
 
-Unix only. Positional reads go through `std::os::unix::fs::FileExt` and
-resource limits through `libc` without a platform shim, so non-Unix targets
-do not build; no port is planned.
+Unix only. Positional reads and resource limits use Unix APIs (`libc` and
+`std::os::unix`) without a platform shim, so non-Unix targets do not build; no
+port is planned.
 
 ## Usage
 

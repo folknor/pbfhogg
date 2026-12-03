@@ -29,7 +29,8 @@ pread schedules cut from one header walk.
 `decisions/0009-fused-command-transforms.md`): the per-block command
 transform runs INSIDE the decode worker - decode and transform on the
 same thread - and only the compact `(Vec<OwnedBlock>, stats)` result
-crosses to the ordered consumer. There is no second rayon dispatch and
+crosses to the ordered consumer (getid's single-pass scan and getparents'
+full scan also compress and frame it there). There is no second rayon dispatch and
 no 64-block materialization. The earlier shape that batch-dispatched
 decoded blocks to the **global** rayon pool via `par_iter` (~14 threads
 on an 8-core host) is gone; the fused callers below carry
@@ -94,8 +95,8 @@ heavier. Adding to the list of pipelined callers is fine; removing
 from it is not.
 
 **The decode pool is joined.** It is a `joined_pool::JoinedPool`
-(`crates/lib/src/joined_pool.rs`), built per read on the dispatcher thread; every
-worker has exited, thread-local destructors included, before the read
+(`crates/lib/src/joined_pool.rs`), built per read on the calling thread before
+any stage starts; every worker has exited, thread-local destructors included, before the read
 returns (for `into_blocks_pipelined`, before `PipelinedBlocks`' drop
 returns), on success, error and unwind. A new pipelined caller inherits
 this; rayon's own pool constructors are disallowed in `clippy.toml` for
@@ -248,9 +249,8 @@ should stay that way:
   converted to pread workers when the external-join rewrite landed.
 - ALTW external stages 1-4 (`crates/lib/src/commands/altw/external/`) -
   pread workers
-- `getid` single-pass (include / invert) - walker arm `HeaderWalker` +
-  raw-frame reads; the include FullScan arm (ADR-0006) is a sequential
-  `Frames` stream, not the pipelined reader
+- `getid --invert` on indexed input - `HeaderWalker` + raw-frame reads (every
+  other single-pass `getid` run is a fused pipelined caller)
 - `getparents` walker arm - `HeaderWalker` (pread-only). The FullScan
   arm IS a fused pipelined caller (see Callers above); ADR-0006 picks
   the arm by blob count.

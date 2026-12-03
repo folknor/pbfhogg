@@ -6,6 +6,8 @@
 -- --id-osm-file supplies them).
 -- --ids-dataset and --id-osm-file select a PBF ID list instead.
 -- --warm-inputs yes warms and checks both PBF inputs under the bench lock.
+-- --cache cold or warm has brokkr put the selection target's page cache in
+-- that state before the child; the result is then the child's wall alone.
 -- Child wall matches the typed workload; iteration
 -- wall also includes Lua bookkeeping. Output is iteration-owned under
 -- bench-iterations on the host's resolved scratch.
@@ -42,8 +44,18 @@ function validate(params)
     if params["add-referenced"] == "yes" and params.invert == "yes" then
         fail("--add-referenced and --invert are mutually exclusive")
     end
+    if params.cache ~= "none" and params["warm-inputs"] == "yes" then
+        fail("--cache and --warm-inputs are mutually exclusive")
+    end
     compression.parse(params.compression)
     stops.resolve(params.stop)
+end
+
+function preflight(params)
+    if params.cache ~= "none" then
+        local why = page_cache(params.variant.file, params.cache)
+        if why then fail(why) end
+    end
 end
 
 function bench(params)
@@ -57,12 +69,17 @@ function bench(params)
         ["add-referenced"] = params["add-referenced"] == "yes",
         invert = params.invert == "yes",
         ["direct-io"] = params["direct-io"] == "yes",
+        force = params.force == "yes",
         compression = compression.parse(params.compression),
     })
     local options = profiling.options("getid", params.stop)
     if params["warm-inputs"] == "yes" then
         options.warm = { params.variant.file }
         if id_pbf then options.warm[2] = id_pbf.file end
+    end
+    if params.cache ~= "none" then
+        options[params.cache] = { params.variant.file }
+        options.measured = true
     end
     local r = binary_with(options, table.unpack(args)):ok()
     record.ids = ids

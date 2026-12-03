@@ -1062,6 +1062,8 @@ pub(crate) struct DirectExtents {
     /// by the one attempt, so a source that started it and handed over, or
     /// failed to start it, stays on the demand reader.
     pending_start: bool,
+    /// Put off that attempt ([`Self::hold_read_ahead`]).
+    start_held: bool,
     depth: usize,
     /// Published chunks, contiguous from `cursor` to `frontier`.
     held: VecDeque<Chunk>,
@@ -1167,6 +1169,7 @@ impl DirectExtents {
             ahead,
             workers,
             pending_start: workers > 0 && startup == Startup::Lazy,
+            start_held: false,
             depth,
             held: VecDeque::new(),
             cursor: 0,
@@ -1196,13 +1199,20 @@ impl DirectExtents {
         Arc::clone(&self.file)
     }
 
+    /// Hold back a lazy source's read-ahead, or let it go: while held it reads
+    /// on demand, and the first read after that can start it. For the header
+    /// read of a caller whose required threads do not exist yet.
+    pub(crate) fn hold_read_ahead(&mut self, held: bool) {
+        self.start_held = held;
+    }
+
     /// Start read-ahead on a lazy source at its position, once: when the
     /// demand reader is drained (so no read byte is left behind it), before
     /// its end, past `DIRECT_STREAM_READ_AHEAD_AFTER`, and at an aligned
     /// offset, where a job can start. The demand reader stays as it is,
     /// drained in its bounce window, for a handoff to restart.
     fn start_read_ahead(&mut self) {
-        if !self.pending_start || self.demand.unread() > 0 || self.demand.eof {
+        if !self.pending_start || self.start_held || self.demand.unread() > 0 || self.demand.eof {
             return;
         }
         let at = self.cursor;
@@ -1987,6 +1997,19 @@ mod tests {
         h.source.skip(60_000).unwrap();
         assert_eq!(h.append(1000).unwrap(), h.data[60_007..61_007]);
         assert!(h.source.ahead.is_none() && h.source.pending_start);
+    }
+
+    #[test]
+    fn a_held_stream_starts_no_worker_until_it_is_let_go() {
+        let len = 8 * IO_BUF_BYTES;
+        let mut h = Ahead::stream(Scripted::new(len, usize::MAX));
+        h.source.hold_read_ahead(true);
+        let head = 2 * IO_BUF_BYTES;
+        assert_eq!(h.append(head).unwrap(), h.data[..head]);
+        assert!(h.source.ahead.is_none() && h.source.pending_start);
+        h.source.hold_read_ahead(false);
+        assert_eq!(h.append(len).unwrap(), h.data[head..]);
+        assert!(!h.source.pending_start);
     }
 
     #[test]

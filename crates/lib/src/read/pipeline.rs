@@ -5,7 +5,7 @@
 
 pub(crate) mod pair;
 
-use super::blob::{BlobReader, BlobType, DecompressPool, WireBlobHeader};
+use super::blob::{BlobReader, BlobType, DecompressPool, Step, WireBlobHeader};
 use super::block::PrimitiveBlock;
 use super::pipeline_metrics::PipelineMetrics;
 use crate::blob_meta::{BlobFilter, BlobIndex};
@@ -107,10 +107,14 @@ struct Selection<'a, X> {
 }
 
 impl<X: DecodeTransform> Selection<'_, X> {
-    fn new<'a>(filter: Option<&'a BlobFilter>, transform: &'a X) -> Selection<'a, X> {
+    fn new<'a>(
+        filter: Option<&'a BlobFilter>,
+        transform: &'a X,
+        selects: bool,
+    ) -> Selection<'a, X> {
         Selection {
             filter,
-            transform: X::SELECTS.then_some(transform),
+            transform: selects.then_some(transform),
         }
     }
 
@@ -167,43 +171,40 @@ fn feed_raw<R: Read + Send, X: DecodeTransform>(
     let mut scratch = [0; FILTER_DRAIN_BUF_BYTES];
     let seek = selection.active().then(|| reader.body_skip()).flatten();
     let mut seq = 0;
-    // loop-ends: each pass reads one blob; EOF, an error or a closed channel breaks out
+    // loop-ends: each pass takes one frame; EOF, an error or a closed channel breaks out
     while !shutdown.load(Relaxed) {
-        let result = if selection.active() {
-            let mut indexed = None;
-            let mut rejection = None;
-            let result = reader.next_filtered_blob(
-                |header| {
-                    let index = header.index();
-                    indexed = Some(index.is_some());
-                    rejection = selection.rejection(header, index.as_ref());
-                    rejection.is_some()
-                },
-                seek,
-                &mut scratch,
-            );
-            if matches!(&result, Some(Ok(_))) {
-                unindexed.observe(indexed, diagnostics, invocation);
-            }
-            match result {
-                Some(Ok(None)) => {
-                    metrics.blobs_skipped_by_filter.fetch_add(1, Relaxed);
-                    if rejection == Some(Rejection::Transform)
-                        && let Some(transform) = selection.transform
-                    {
-                        transform.passed_over();
-                    }
-                    continue;
+        let mut indexed = None;
+        let mut rejection = None;
+        let step = reader.step(
+            |header| {
+                if !selection.active() {
+                    return false;
                 }
-                Some(Ok(Some(blob))) => Ok(blob),
-                Some(Err(e)) => Err(e),
-                None => break,
+                let index = header.index();
+                indexed = Some(index.is_some());
+                rejection = selection.rejection(header, index.as_ref());
+                rejection.is_some()
+            },
+            seek,
+            &mut scratch,
+        );
+        let Some(step) = step else { break };
+        if step.is_ok() {
+            unindexed.observe(indexed, diagnostics, invocation);
+        }
+        let result = match step {
+            Ok(Step::Blob(blob)) => Ok(blob),
+            Ok(Step::Rejected) => {
+                metrics.blobs_skipped_by_filter.fetch_add(1, Relaxed);
+                if rejection == Some(Rejection::Transform)
+                    && let Some(transform) = selection.transform
+                {
+                    transform.passed_over();
+                }
+                continue;
             }
-        } else {
-            let Some(result) = reader.next_blob() else {
-                break;
-            };
-            result
+            Ok(Step::Opaque) => continue,
+            Err(e) => Err(e),
         };
         let failed = result.is_err();
         if crate::counters::send_recording_wait(raw_tx, (seq, result), &metrics.raw_send_wait_ns)
@@ -215,50 +216,6 @@ fn feed_raw<R: Read + Send, X: DecodeTransform>(
         // This key counts only channel items. Frames tracks the physical
         // ordinal and offset, including the filtered frames.
         seq += 1;
-    }
-}
-
-/// Whether the decode pool was built (`Some(true)`) or will never be
-/// (`Some(false)`), for stage 1 to wait on before it starts optional threads.
-#[derive(Default)]
-struct PoolGate {
-    built: Mutex<Option<bool>>,
-    settled: Condvar,
-}
-
-impl PoolGate {
-    /// The first settlement stands; later ones are ignored.
-    fn settle(&self, built: bool) {
-        let mut state = self.built.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.is_none() {
-            *state = Some(built);
-        }
-        drop(state);
-        self.settled.notify_all();
-    }
-
-    /// Wait until the build settles; whether the pool was built.
-    fn wait(&self) -> bool {
-        let mut state = self.built.lock().unwrap_or_else(PoisonError::into_inner);
-        // loop-ends: the dispatcher settles the gate on every way out
-        loop {
-            if let Some(built) = *state {
-                return built;
-            }
-            state = self
-                .settled
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
-
-/// Settles a [`PoolGate`] as failed when dropped, unless already settled.
-struct SettleOnExit<'a>(&'a PoolGate);
-
-impl Drop for SettleOnExit<'_> {
-    fn drop(&mut self) {
-        self.0.settle(false);
     }
 }
 
@@ -419,14 +376,17 @@ pub(crate) trait DecodeTransform: Sync {
     /// Whether [`Self::wants`] can reject a data blob. When it can, the
     /// engine decides each data frame by its header with it, as it does with
     /// a blob filter, before fetching anything.
-    const SELECTS: bool = false;
+    /// Asked once per read.
+    fn selects(&self) -> bool {
+        false
+    }
 
     /// Whether this transform needs the data blob whose header is `header`
     /// (its indexdata parsed when [`Self::PARSE_INDEXDATA`]), judged from the
     /// header alone. A blob it rejects is passed over like one the blob filter
     /// skips: on a regular file its payload is never read
     /// (`super::positional_source`), and it never reaches [`Self::apply`].
-    /// Consulted only when [`Self::SELECTS`].
+    /// Consulted only when [`Self::selects`].
     fn wants(&self, _header: &WireBlobHeader) -> bool {
         true
     }
@@ -920,8 +880,9 @@ where
     let has_tag_filter = blob_filter.as_ref().is_some_and(BlobFilter::has_tag_filter);
     blob_reader.set_parse_tagdata(has_tag_filter);
     let refuse_kinds = pipeline_config.kind_claims == crate::scan::classify::KindClaims::Refuse;
+    let selects = transform.selects();
     blob_reader.set_parse_indexdata(
-        blob_filter.is_some() || X::PARSE_INDEXDATA || X::SELECTS || refuse_kinds,
+        blob_filter.is_some() || X::PARSE_INDEXDATA || selects || refuse_kinds,
     );
     let source = blob_reader.source().cloned();
     // The capability the caller runs the read under (a reader method's call,
@@ -945,12 +906,64 @@ where
     // read has its own decode pool.
     let scratch_pool = &AtomicU64::new(0);
     let shutdown = &AtomicBool::new(false);
-    // Settled once the dispatcher's decode pool is built or failed: optional
-    // stage-1 threads (the positional read's helpers, a stream's adviser)
-    // start only after a build, so they never take a thread the required startup needs.
-    let pool_gate = &PoolGate::default();
-    // Declared before the scope so it drops after the scope has joined.
+    // Declared before the pool and the scope so it drops after both have
+    // joined their threads.
     let _emit = EmitOnDrop(metrics, invocation);
+    cancel.check()?;
+    // The decode pool exists before any stage does, so no optional thread
+    // stage 1 starts (the positional read's helpers, a stream's adviser, a
+    // direct stream's read-ahead; `ElementReader`'s `read_file_header` has the
+    // exception) takes a thread the pool needs, and a pool that cannot be
+    // built reads nothing. The executor a writer frames on is not covered:
+    // under `Executor::Ambient` it can start later.
+    //
+    // We use a dedicated rayon pool rather than the global rayon pool so that
+    // the caller's own parallelism (e.g. geometry processing, tile generation)
+    // is not starved by decode work. The global pool is left entirely free,
+    // and so is the host's `Executor`: this pool is a dedicated per-read
+    // worker set, which the `Executor` rustdoc names as outside it. It is a
+    // `JoinedPool` owned by this call and lent to the dispatcher: it drops once
+    // the scope has joined the stages, on every path, and joins its workers,
+    // thread-local destructors included, so none outlives the read.
+    //
+    // Thread count rationale:
+    //   The pipeline occupies 2 threads beyond this pool: the Stage 1 I/O reader
+    //   thread and the Stage 3 main/consumer thread (which runs `consume`).
+    //   We subtract those 2 from the available hardware parallelism so the total
+    //   thread count stays close to the physical core count, avoiding excessive
+    //   context switching. The minimum is clamped to 1 to handle tiny VMs / CI.
+    //   The positional filtered read (`super::positional`) adds threads of
+    //   its own to stage 1, every one optional: discovery, body readers on
+    //   `O_DIRECT` input and cache warmers, mostly blocked on I/O, which this
+    //   count does not reserve for. A buffered stream that can reject nothing
+    //   adds one such thread (`super::stream_ahead`). Refused, they leave the
+    //   walk on stage 1 unaided.
+    //
+    //   Previously this was hardcoded to 4, which under-utilized machines with
+    //   many cores and over-subscribed 2-core machines. Dynamic sizing ensures
+    //   the decode pool scales with the hardware.
+    //
+    //   This pool is the primary bottleneck for pipelined reads: each blob
+    //   requires zlib decompression followed by protobuf deserialization, both
+    //   of which are CPU-bound. Maximizing the thread count here directly
+    //   reduces wall-clock time for large files.
+    let decode_threads = decode_thread_count.unwrap_or_else(|| {
+        crate::host::sized_workers(
+            resources.as_ref().map_or(
+                &crate::host::MachineProbe as &dyn crate::host::Resources,
+                |r| &*r.0,
+            ),
+            DECODE_WORKERS_RESERVED,
+            DECODE_WORKERS_MIN,
+            DECODE_WORKERS_FALLBACK,
+        )
+    });
+    let decode_pool =
+        crate::joined_pool::JoinedPool::build("decode pool", decode_threads, invocation)?;
+    let decode_pool = &decode_pool;
+    // Hooks waiting on the pipeline's progress observe it.
+    #[cfg(pbfhogg_test_hooks)]
+    faults.ring();
     let result = crate::threads::scope(invocation, |scope| {
         // Stage 1: Sequential I/O reader thread. Spawned LAST, after the
         // dispatcher: the reader runs the caller's `Read`, which no drop can
@@ -960,7 +973,7 @@ where
         // loop ends, and the scope joins it.
         let reader = move || {
             let mut blob_reader = blob_reader;
-            let selection = &Selection::new(blob_filter.as_ref(), transform);
+            let selection = &Selection::new(blob_filter.as_ref(), transform, selects);
             // A selective read of a regular file goes positional: the frames
             // the blob filter or the transform rejects by header are never
             // fetched (`super::positional_source`), and speculative helpers
@@ -978,14 +991,9 @@ where
                         |header: &WireBlobHeader| !selection.skips(header, header.index().as_ref());
                     let authorize = &authorize;
                     crate::threads::scope(invocation, |scope| {
-                        // Started once the decode pool is built (a
-                        // millisecond-scale wait), so no helper takes a
-                        // thread the pipeline's required startup needs;
-                        // every one is optional. A failed build stops the
-                        // pipeline instead, and the walk then sends nothing.
-                        let helpers = pool_gate.wait().then(|| {
-                            super::positional::speculate(scope, seed, Some(authorize), invocation)
-                        });
+                        // Every one is optional.
+                        let helpers =
+                            super::positional::speculate(scope, seed, Some(authorize), invocation);
                         feed_raw(
                             blob_reader,
                             selection,
@@ -1002,13 +1010,10 @@ where
             } else if let Some(ahead) = blob_reader.stream_ahead() {
                 // The stream reads whatever it reaches of a buffered regular
                 // file, so one optional thread advises ahead of it
-                // (`super::stream_ahead`), started like the helpers above.
+                // (`super::stream_ahead`).
                 let ahead = &Arc::new(ahead);
                 crate::threads::scope(invocation, |scope| {
-                    let adviser = pool_gate
-                        .wait()
-                        .then(|| ahead.start(scope, shutdown, invocation))
-                        .flatten();
+                    let adviser = ahead.start(scope, shutdown, invocation);
                     if adviser.is_some() {
                         blob_reader = blob_reader.reading_ahead(Arc::clone(ahead));
                     }
@@ -1035,92 +1040,13 @@ where
             );
         };
 
-        // Stage 2: Dispatcher thread - fans out to dedicated pool for parallel decode.
-        //
-        // We use a dedicated rayon pool rather than the global rayon pool so that
-        // the caller's own parallelism (e.g. geometry processing, tile generation)
-        // is not starved by decode work. The global pool is left entirely free,
-        // and so is the host's `Executor`: this pool is a dedicated per-read
-        // worker set, which the `Executor` rustdoc names as outside it. It is
-        // a `JoinedPool` owned by this closure: when the closure ends (on
-        // every path) its workers are joined, thread-local destructors
-        // included, so none outlives the read. The scope below waits for this
-        // thread, and so for that join, before `run_pipeline` returns.
-        //
-        // Thread count rationale:
-        //   The pipeline occupies 2 threads beyond this pool: the Stage 1 I/O reader
-        //   thread and the Stage 3 main/consumer thread (which runs `consume`).
-        //   We subtract those 2 from the available hardware parallelism so the total
-        //   thread count stays close to the physical core count, avoiding excessive
-        //   context switching. The minimum is clamped to 1 to handle tiny VMs / CI.
-        //   The positional filtered read (`super::positional`) adds threads of
-        //   its own to stage 1, every one optional and started only once this
-        //   pool is built: discovery, body readers on `O_DIRECT` input and
-        //   cache warmers, mostly blocked on I/O, which this count does not
-        //   reserve for. A buffered stream that can reject nothing adds one
-        //   such thread (`super::stream_ahead`). Refused, they leave the walk
-        //   on stage 1 unaided.
-        //
-        //   Previously this was hardcoded to 4, which under-utilized machines with
-        //   many cores and over-subscribed 2-core machines. Dynamic sizing ensures
-        //   the decode pool scales with the hardware.
-        //
-        //   This pool is the primary bottleneck for pipelined reads: each blob
-        //   requires zlib decompression followed by protobuf deserialization, both
-        //   of which are CPU-bound. Maximizing the thread count here directly
-        //   reduces wall-clock time for large files.
+        // Stage 2: Dispatcher thread - fans out to the decode pool.
         let dispatch_tx = decoded_tx.clone();
-        // `move` captures `raw_rx` into the stage-2 closure. On early
-        // return from pool-build failure below, `raw_rx` drops with
-        // the closure's locals and `sync_channel::send` in stage 1
-        // wakes blocked senders with `Err`, letting stage 1 exit
-        // cleanly. Do not refactor this into a form where `raw_rx`
-        // outlives an error return from this closure: the reader
-        // thread will block forever on a full channel.
+        // `move` captures `raw_rx` into the stage-2 closure, so any exit of it
+        // drops `raw_rx` and wakes a stage 1 blocked sending, which then ends.
+        // Do not refactor this into a form where `raw_rx` outlives the closure:
+        // the reader thread will block forever on a full channel.
         let dispatcher = scope.spawn(move || {
-            // Settles the gate as failed on every way out that did not build
-            // the pool, unwinding included, so stage 1 never waits on it.
-            let _settle = SettleOnExit(pool_gate);
-            let decode_threads = decode_thread_count.unwrap_or_else(|| {
-                crate::host::sized_workers(
-                    resources.as_ref().map_or(
-                        &crate::host::MachineProbe as &dyn crate::host::Resources,
-                        |r| &*r.0,
-                    ),
-                    DECODE_WORKERS_RESERVED,
-                    DECODE_WORKERS_MIN,
-                    DECODE_WORKERS_FALLBACK,
-                )
-            });
-            let decode_pool = match crate::joined_pool::JoinedPool::build(
-                "decode pool",
-                decode_threads,
-                invocation,
-            ) {
-                Ok(pool) => {
-                    pool_gate.settle(true);
-                    // Hooks waiting on the pipeline's progress observe it.
-                    #[cfg(pbfhogg_test_hooks)]
-                    faults.ring();
-                    pool
-                }
-                Err(err) => {
-                    shutdown.store(true, Relaxed);
-                    #[cfg(pbfhogg_test_hooks)]
-                    faults.ring();
-                    // The build has joined the threads it spawned. Seq 0 is
-                    // correct here, not a magic value that can collide
-                    // with a real item: the pool is built before the loop over
-                    // `raw_rx` below, so nothing has been dispatched yet and 0
-                    // is legitimately the reorder buffer's first push. Keep the
-                    // build above the loop if this is ever restructured.
-                    drop(dispatch_tx.send((0, Some(Err(err)), None)));
-                    return;
-                }
-            };
-            // Rebound after the pool so that on an unwind too the sender drops
-            // (closing the decoded channel) before the pool is joined.
-            let dispatch_tx = dispatch_tx;
             let buffer_pool = DecompressPool::new(invocation);
             let gate = Arc::new(AdmissionGate::new(pipeline_config.decode_ahead));
             // Tasks borrow the reader's path from this scope: one capture per
@@ -1195,11 +1121,8 @@ where
                     }
                 }
             });
-            // The decoded channel closes once every task clone is gone too;
-            // then the pool's workers are joined (on an unwind, the same two
-            // drops happen in the same order, by declaration order).
-            drop(dispatch_tx);
-            drop(decode_pool);
+            // `dispatch_tx` drops with this closure: the decoded channel closes
+            // once every task clone is gone too.
         });
         dispatcher
             .map_err(|e| crate::Error::from(e).context("spawn the read pipeline dispatcher"))?;
@@ -2600,12 +2523,12 @@ mod tests {
         );
     }
 
-    /// With eviction asked for, the positional read advises the consumed
-    /// prefix away once per frame it completes, kept and rejected alike;
-    /// without, never.
+    /// With eviction asked for, the positional read advises away what it read
+    /// once per kept frame, and nothing for a rejected one, whose header page
+    /// stays for the next walk; without, never.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_positional_read_evicts_behind_every_frame_when_asked() {
+    fn a_positional_read_evicts_behind_every_kept_frame_when_asked() {
         let dir = pbfhogg_test_scratch::scratch();
         let path = dir.path().join("evict.osm.pbf");
         let mut pbf = fused_pbf(0);
@@ -2633,7 +2556,7 @@ mod tests {
                 call.metrics().pipeline.positional_body_reads.load(Relaxed),
                 2
             );
-            assert_eq!(evictions, Some(if evict { 3 } else { 0 }), "evict {evict}");
+            assert_eq!(evictions, Some(if evict { 2 } else { 0 }), "evict {evict}");
         }
     }
 
@@ -2992,10 +2915,10 @@ mod tests {
         pbf.extend_from_slice(body);
     }
 
-    /// Unknown frames on the positional read: still read, parsed unless the
+    /// Unknown frames on the positional read: read and parsed unless the
     /// reader skips them. Parsing refuses a malformed envelope as the stream
-    /// does; skipping passes over it and delivers what follows; a truncated
-    /// one fails either way.
+    /// does; skipping passes over it unread and delivers what follows; a
+    /// truncated one fails either way.
     #[test]
     fn positional_unknown_frames_are_read_and_parsed_unless_skipped() {
         let dir = pbfhogg_test_scratch::scratch();
@@ -3048,7 +2971,7 @@ mod tests {
         }
         assert_eq!(file_ids, stream_ids);
 
-        // Skipped: read, not parsed, and the way after it is delivered.
+        // Skipped: not read, and the way after it is delivered.
         let invocation = crate::host::Invocation::new();
         let (skipped, skipped_ids) = filtered_ids(skipping(), Some(ways()), &invocation);
         skipped.unwrap();
@@ -3056,7 +2979,7 @@ mod tests {
         let call = invocation.call().unwrap();
         assert_eq!(
             call.metrics().pipeline.positional_body_reads.load(Relaxed),
-            3
+            2
         );
         drop(call);
 

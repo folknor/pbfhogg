@@ -204,6 +204,14 @@ impl<R: Read + Send> ElementReader<R> {
         self
     }
 
+    /// Skip frames of unknown type without parsing their body
+    /// ([`BlobReader::skipping_unknown_frames`]).
+    #[must_use]
+    pub(crate) fn skipping_unknown_frames(mut self) -> Self {
+        self.blob_iter = self.blob_iter.skipping_unknown_frames();
+        self
+    }
+
     /// Decodes the PBF structure sequentially on the calling thread - no background I/O,
     /// no rayon, no channels. Elements are delivered in file order, which is canonical
     /// OSM ID order when [`header().is_sorted()`](HeaderBlock::is_sorted) is `true` and
@@ -1291,7 +1299,7 @@ impl ElementReader<FileReader> {
     #[cfg(feature = "linux-direct-io")]
     pub fn from_path_direct<P: AsRef<Path>>(path: P) -> Result<Self> {
         let mut blob_iter = BlobReader::from_path_direct(path)?;
-        let header = read_header_blob(&mut blob_iter)?;
+        let header = read_file_header(&mut blob_iter)?;
         Ok(ElementReader {
             blob_iter,
             header,
@@ -1344,9 +1352,9 @@ impl ElementReader<FileReader> {
     /// the header blob before returning, so by the time this method can be
     /// called the header has already been read under the constructor's choice
     /// (no eviction, for the public constructors). Passing `true` here
-    /// therefore evicts behind the element blobs, and the header's pages go
-    /// with the first of them, because the advised range is the whole consumed
-    /// prefix. Use [`ElementReader::from_path_with_eviction`] to fix the choice
+    /// therefore evicts behind the element blobs, and on a stream the header's
+    /// pages go with the first of them, because the advised range is the whole
+    /// consumed prefix. Use [`ElementReader::from_path_with_eviction`] to fix the choice
     /// before the header is read.
     #[must_use]
     pub fn evict_page_cache(mut self, enabled: bool) -> Self {
@@ -1384,7 +1392,7 @@ impl ElementReader<FileReader> {
         mut blob_iter: BlobReader<FileReader>,
         host: &crate::host::Entered<'_>,
     ) -> Result<Self> {
-        let header = read_header_blob(&mut blob_iter)?;
+        let header = read_file_header(&mut blob_iter)?;
         Ok(Self {
             blob_iter,
             header,
@@ -1402,7 +1410,7 @@ impl ElementReader<FileReader> {
     /// The page cache is left alone; see [`ElementReader::evict_page_cache`].
     pub fn open<P: AsRef<Path>>(path: P, direct: bool) -> Result<Self> {
         let mut blob_iter = BlobReader::open(path, direct)?;
-        let header = read_header_blob(&mut blob_iter)?;
+        let header = read_file_header(&mut blob_iter)?;
         Ok(ElementReader {
             blob_iter,
             header,
@@ -1413,6 +1421,18 @@ impl ElementReader<FileReader> {
             diagnostics: crate::host::Diagnostics::discard(),
         })
     }
+}
+
+/// [`read_header_blob`] for a file reader, with a direct stream's read-ahead
+/// held back: the header is read before the threads its caller requires
+/// exist. [`ElementReader::new`] over a direct `FileReader` cannot do this;
+/// there a header frame of more than `DIRECT_STREAM_READ_AHEAD_AFTER` bytes
+/// can start read-ahead early.
+fn read_file_header(blob_iter: &mut BlobReader<FileReader>) -> Result<HeaderBlock> {
+    blob_iter.hold_read_ahead(true);
+    let header = read_header_blob(blob_iter);
+    blob_iter.hold_read_ahead(false);
+    header
 }
 
 /// Read and parse the header blob from a `BlobReader`.

@@ -1,0 +1,481 @@
+# Read acquisition: running handoff
+
+Running handoff for the tickets that came out of #101: how a pipelined read of
+a regular file gets its bytes (stream or positional, buffered or `O_DIRECT`).
+
+You are free to remove anything here that is no longer relevant, if you are
+certain.
+
+Update "Where we are", "Tickets" and "Loose ends" in place at the end of each
+session. Add one short entry to the session log. The
+tickets hold the full design inputs (`bz show N`), and
+`reference/performance/read-pipeline.md` holds the measurements.
+
+## Where we are
+
+- **#118 and #112 have landed**, in one commit on top of `3b0c1391`
+  ("Measurement variant", which holds #118's code).
+- **#117 waits for a newer kernel.** bygg still runs 7.2.14, the kernel of every
+  earlier cell.
+- **Next: #120, then #121.** #113 lands inside the first slice of #119.
+- #101 stays as decided: a filter that can reject goes positional. With
+  #118's read-ahead the stream is 5 to 8 % faster where the filter rejects
+  nothing (single cells), but nothing known before the walk identifies such a
+  file. #119 is where that gets fixed.
+
+## Tickets
+
+| Ticket | What it is | What to know |
+|---|---|---|
+| #121 | Buffered whole-file reads outside the pipeline (plain `cat`, `degrade`, `check --index`) have no read-ahead | Unmeasured. First cell: `copy-pbf` on planet |
+| #117 | Positional read trails the stream on `O_DIRECT` | Direct Germany is still about 0.2 s behind. Likely cause, not isolated: each header is read separately from its body. #119 is the likely fix |
+| #120 | Possible buffered stream slowdown, `2a7bf0f3` to `76b125ab` | Unconfirmed; may be predecessor drift |
+| #113 | Zero fill on the positional walk | The cost is a bandwidth estimate, not a measurement; removing the body readers' zero fill did not move Germany. Belongs in #119 |
+| #119 | One owned-payload acquisition for every pipelined read of a regular file | Holds the run-reading design that was first meant for #101. See "Design inputs for #119" |
+| #122 | A kind-restricted diff can write its first output late | Older than #112, read from the code, not measured |
+| brokkr#243 | Sidecar shows MiB and KiB under MB and kB labels | Convert disk figures until it is fixed |
+
+## Loose ends
+
+- **Memory is unreported.** Profiled direct Germany runs showed about 220 to
+  250 MB resident, against 72 MB for the stream. The changelog's "about
+  170 MB" predates the 32 body readers. Measure the peak properly before a
+  release.
+- **No matched stream comparison.** The #101 A/B compares old and new code.
+  The stream figures are separate runs with the positional branch switched
+  off by hand.
+
+## Measuring a read
+
+- Start from the time curve:
+  `brokkr sidecar UUID --samples --fields t,rd,utime`. It overturned the
+  agreed #101 design in minutes, after totals had misled us.
+- For a stream arm, put `&& std::hint::black_box(false)` on
+  `selection.can_reject()` in `run_pipeline`, then revert it.
+- For "which step is slow", add temporary `hotpath::measure` attributes and
+  run `--hotpath`. Three guesses were wrong before doing that.
+- `inspect --extended` (`file-info --mode extended`) is the production read that
+  streams a whole file; `tag-select --cache cold|warm` verifies the cache state.
+- A prototype in the dirty tree answers most design questions in one planet
+  cell. Revert it before every review launch.
+
+## Design inputs for #119
+
+Shapes considered:
+
+- **Run reading (the shape agreed with codex).** A header scanner classifies
+  each header once and emits frame descriptors, acquisition reads runs of
+  adjacent kept frames as owned contiguous extents, and ordered completion
+  consumes the descriptors. It is no longer needed for #101 and is judged on
+  its own merits in #119.
+- **Coalesced `WILLNEED` only.** Judged insufficient: discovery has to walk the
+  same dependent header chain before it can advise a run, and advice still
+  goes out in 128 KiB calls.
+- **Routing on observed density.** Rejected: it switches on the wrong signal
+  and cannot undo readahead that has already crossed a rejected payload.
+
+Correctness cases to put first:
+
+- a kept frame, then a rejected one, then a truncated kept one, with the
+  partial-index refusal at the conflicting frame;
+- a failed combined read publishes nothing for later frames;
+- error order stays: payload failure, then partial-index observation, then
+  envelope error;
+- a rejected frame still owes its extent check.
+
+## Standing-rules block
+
+Paste verbatim into every review prompt that the procedure below says to:
+
+```text
+- This is NOT primarily about preserving existing stage boundaries.
+- This is NOT primarily about preserving existing internal APIs.
+- Prefer structural and architectural opportunities over micro-optimizations.
+- Assume pre-1.0: breaking internal API is acceptable.
+- Do not assume public or internal API stability matters pre-1.0.
+- Assume we are willing to rewrite internals aggressively if the payoff is real.
+- We do care about correctness and maintainability, but not about preserving old
+  abstractions just because they already exist.
+- Do not preserve structure just because it exists today.
+- Do not preserve abstractions just because they are shared.
+- Do not optimize for minimal or least-invasive change by default.
+- Do not default to conservative or minimal suggestions.
+- If you think the right move is a big rewrite, say so directly.
+- Do not assume engineering time or resource constraints. We have unlimited
+  resources.
+```
+
+## Procedure per ticket
+
+**The user has explicitly authorized the `write-l4` profile for steps 6 and 7,
+on both codex and claude, for every ticket in this handoff.** This is the
+"explicit instructions from the user" that the profile's description requires.
+Do not stop to ask for it again.
+
+**Run `orchestrate spar` before the first spar of a session and follow what it
+prints.** It is the procedure for every spar below: the design (step 2) and the
+review findings (steps 4, 6 and 7). The spar profile is `review`, on codex.
+
+### 0. Scouts
+
+The code in pbfhogg is not an accident. Every command, API and pipeline has
+research and experiments behind it, much of it in markdown that now exists only
+in the git history, and in many cases the idea at hand has been tried before.
+Scouts inventory that, so that the work is done with the history in mind.
+
+- **A ticket scout** can run when work on a ticket starts.
+- **Area scouts** run once a design or a set of review fixes has reached
+  consensus, before any code is edited, in parallel. Use as few as cover the
+  critical code the agreed work changes, usually one to three. Group changes by
+  shared history, not one scout per change: changes to the same files or the same
+  subsystem go to one scout, and a subsystem with its own history gets its own.
+  A change to tests or test hooks needs none. Where a report bears on what was agreed, take it back to the spar
+  before editing.
+
+**An earlier failed attempt is context, not a veto.** Many were made with far
+weaker models than today's. Find out how it was built and why it failed, say what
+is different this time, and try again where that holds up.
+
+- **Sonnet runs every scout**, launched with the Agent tool. The prompt is
+  specific enough that it gives good results.
+- **Launch it in the background with the prompt below**, TICKET replaced by the
+  number. An area scout gets the area opening in place of the first paragraph,
+  which states the agreed change in plain words. Add nothing else of your own: no
+  reasons, no suspected cause, no expected findings. A scout handed a hypothesis
+  collects evidence for it. Never launch it as a fork.
+- **The report goes to `.plans/scout-TICKET.md`**, or
+  `.plans/scout-TICKET-AREA.md` for an area (change the path in the prompt's last
+  paragraph to match). Git ignores that folder. A Claude
+  scout writes it there itself; never ask it to repeat the report in a message,
+  and never copy it out. If the file is missing or cut short, launch a fresh
+  scout. Any other scout replies with the report, and you write the file. For
+  that one, replace the prompt's last paragraph with "Edit nothing. Reply with
+  the whole report."
+- **The report is an inventory to verify**, not a ruling. Read it in full, and
+  hand it to other agents by path.
+- **Its laterals (L1, L2, ...) must each end somewhere:** absorbed by the work,
+  mistaken, already filed, or filed now. Delete the report once all of them have.
+
+The area opening:
+
+```text
+Inventory everything that bears on changing one area of the code. The work
+belongs to pbfhogg#TICKET. Read it with: bz show TICKET
+The area: FILES AND FUNCTIONS
+The agreed change: ONE OR TWO PLAIN SENTENCES
+Where this prompt says "the ticket", it means this area and this change.
+```
+
+The prompt. Neither text has apostrophes, so both can go through
+`echo '...' | hrafnar`:
+
+```text
+Inventory everything outside the text of one ticket that bears on resolving it.
+The ticket is pbfhogg#TICKET. Read it with: bz show TICKET
+
+You inventory; you do not rule. Say what exists, where, and why it bears on the
+ticket, never what the fix should be. Do not size the problem, test the premise
+or the proposed approaches of the ticket, or plan how to measure a change. Do
+not trim what may turn out not to matter: an extra paragraph costs minutes,
+where a missing fact costs rework.
+
+Read notes/read-acquisition-handoff.md as the ledger of landed commits and
+rulings, and carry into your report the ones that bear on this ticket.
+
+Cover each of these:
+- bz. Open and closed tickets touching the symptom, the footprint or the
+  decision the ticket turns on. Search titles and comments (bz search TEXT).
+  Each by ID, with what in it matters here.
+- Provenance. Follow whatever the ticket cites to the primary record: comments,
+  links, raw reports, verdicts, user rulings. Say so if there is no record
+  behind it.
+- Item drift. Where the text of the item lives in a tracked file, diff its entry
+  from the commit that filed it to HEAD and report each rewrite. Recount a claim
+  of drift at the filing commit first.
+- Standing procedure. The documented ways this project does the kind of thing
+  the fix will do, and the lints, text rules and checks that cover the
+  footprint. Leave out rules you already inherit from the project instructions.
+- Standing decisions. Documents in docs/, reference/ and decisions/, plus
+  CORRECTNESS.md and DEVIATIONS.md, that constrain the ticket or that the
+  obvious fix would contradict: path, section, and the ruling quoted where it is
+  short. List every hit your searches for the key terms returned, the irrelevant
+  ones included.
+- History. The full log of every source file in the footprint, with every commit
+  that touched the relevant code accounted for: the commit that introduced the
+  shape, earlier attempts, reverts, later changes of policy. The history of a
+  function is every change inside its line range, not the commits that mention
+  its name. Then sweep from when the ticket was written to HEAD for new code of
+  the same shape, and date each hit against the ticket. A claim that a commit
+  introduced something comes from searching history for it, not from a diffstat.
+- Earlier attempts. This project has years of research and experiments behind
+  it, and much of the writing about them has been deleted from the tree. Search
+  the whole git history for attempts at this change or anything close to it:
+  commit messages, reverted code, deleted markdown (notes, plans, research, old
+  performance records), and the stashed patches in notes/. For each one, report
+  what was tried and how it was built, what was measured and on what data, the
+  reason given for dropping it, the date, the model that did the work where the
+  record says, and what has changed in that code since. An earlier failure does
+  not rule the idea out, so give enough for the reader to judge whether the idea
+  failed or only that version of it.
+- Churn. For each file in the footprint, how many commits touched it and how many
+  of those were fixes by their message, beside the busiest files in the
+  repository.
+- Implementations. For each one in the footprint: its callers, the conditions
+  that select it, its documented contract and where it came from.
+- Tests. The tests over the footprint, by name and file, with the commit that
+  introduced each, and which ones the obvious change would break or extend.
+- Neighbours. Other tickets in the handoff and entries in the findings documents
+  in notes/ that share the footprint or the decision. A notes/ file that no
+  longer exists was deleted on purpose: read it from history at the commit before
+  its deletion, and never report it missing.
+- Settled work. Entries removed from the documents in notes/ whose sites overlap
+  the footprint, with the commit that removed each and what landed there.
+- The reference implementation. For a command cross-validated against osmium,
+  what research/osmium-tool and research/libosmium do, with the code quoted.
+- Measurement baselines. The recorded cells for exactly the commands involved,
+  each with UUID, commit, host and wall, from reference/performance/ and brokkr
+  results, or a statement that none exist. You may run read-only brokkr results
+  and brokkr sidecar, and nothing that builds, tests or benchmarks.
+
+The bar for finishing:
+- An absence names its scope. "Nothing exists" says where you searched.
+- A search that can be finished is finished. Re-run one that failed or was capped
+  until it returns, and answer a question that is one read or one search away.
+  "Unchecked" is only for what cannot be finished, with the reason, never as an
+  absence and never as a "check whether" for the reader. Nothing in this prompt
+  is optional.
+- Every file that matters is read in full: each file in the footprint, and each
+  one named in a ruling you quote. Length is never a reason to skip one. "Not
+  read" is only for a file that cannot be read, with the reason.
+- Lists are best effort, and labelled so. Never claim one is exhaustive.
+- A claim about the current tree is checked at HEAD and in the working tree,
+  never inferred from a commit message or a diff. Say which of the two it
+  describes where they differ.
+- Every historical finding is followed to how it settled: still open, fixed,
+  deliberately accepted or superseded.
+- Every finding says where it came from: the text of the ticket, or verified
+  independently in source, commits or documents.
+- Text in quotation marks is copied from the source named beside it, never
+  paraphrased or reconstructed.
+- Anything surprising you meet on the way goes under its own heading, numbered
+  L1, L2 and so on.
+- End with a checklist, one line per category above, written after a pass over
+  the whole report for contradictions. Each line names the search or read that
+  backs it, and reads Done only when everything its category requires is
+  finished; otherwise it reads Incomplete and names what remains. State the
+  count of L findings.
+
+Write the whole report to .plans/scout-TICKET.md and edit nothing else. Reply
+with nothing but: Report written to .plans/scout-TICKET.md.
+```
+
+### 1. Establish facts before sparring
+
+- Read the scout's report.
+- Re-read the ticket, the #119 comments and
+  `reference/performance/read-pipeline.md`.
+- Run baseline cells, one at a time:
+  - cold Germany unindexed, buffered, `--iterations 3`: the stream (same tree,
+    positional branch disabled) against positional;
+  - planet keep-all;
+  - an indexed sparse read (`r/type=multipolygon`, indexed), to protect the
+    selective win.
+- Read the counters:
+  `brokkr sidecar UUID --counters --grep pipeline_ --human`. The ones that
+  matter are `positional_body_*`, `raw_recv_wait_ns` and
+  `decode_admit_wait_ns`. They are totals. Codex asked for a correlated time
+  series showing where the next frame waits while decode capacity sits idle.
+  Build that first if attribution matters.
+
+### 2. Spar with review (codex) to consensus
+
+- Launch: `echo '...' | hrafnar -p review --harness codex`, with
+  `run_in_background: true` and `timeout: 18000000`. Single quotes, no
+  apostrophes in the prompt.
+- Give it the problem, the facts, at least three candidate shapes with their
+  strengths and weaknesses, and your pick. Ask it to find the flaw. Paste the
+  standing-rules block verbatim.
+- Every two or three exchanges, ask: "Are we still arguing about how to
+  implement the original request in line with the project goals and ecosystem,
+  or are we drifting into territory that is probably out of scope?"
+- Take its correctness findings seriously, verifying each in the code first.
+  Overrule its scope caution by naming the rule that settles it. If it proposes
+  a new design every round, start a fresh session with the problem and your
+  current position.
+
+### 3. Implement yourself
+
+Run the area scouts first (step 0), and read their reports. The same goes for
+review fixes in steps 4, 6 and 7.
+
+No subagents for the implementation itself. `brokkr check` green after each phase. Never edit the tree while
+a hrafnar session is reading it.
+
+### 4. Review the implementation with review
+
+A fresh session on the diff. Name the ticket and the `bz show N` and
+`bz search TEXT` commands. Ask open questions: Is it correct on any path or
+build? Is the decision right in either direction? Is the ticket actually done?
+Is anything in the docs or record false? What would it do differently? Resolve
+the findings, and spar any you disagree with.
+
+### 5. Benchmark
+
+- Exploratory single cells: the dirty tree against HEAD via `--commit HEAD`,
+  recorded with UUIDs, commit and host.
+- A matched `--rounds` comparison needs both arms committed: commit the variant
+  locally, trim once at the start of the planet suite, and run
+  `--rounds 4 --commit BASE --commit VARIANT`. `git reset` is not allowlisted,
+  so the variant commit stays the tip: amend it as the code changes, and
+  finally into the landing commit. Reviews then diff against BASE, not HEAD.
+  Check `git status` before amending: once the variant is on `origin/main`, it
+  must not be amended, and the landing commit goes on top.
+
+### 6. l4 review on codex
+
+Run `hrafnar -p write-l4 --harness codex`. The profile is workspace-write, so
+the first line of the prompt must be the read-only instruction:
+
+> READ-ONLY REVIEW. Do not edit, create or delete any file, do not run git
+> commands that change state, and do not build, test or benchmark. Read and
+> reason only. Report your findings in your reply.
+
+Then:
+
+- what to review (the git diff against HEAD; ignore `notes/`);
+- the bz commands, with each relevant ticket and one line on why it matters;
+- what the ticket asked, then "At this point the decision is ...", stated
+  plainly (the reviewer does not know what "the spar" is);
+- the performance context with run IDs, pointing at the record;
+- what the change does, numbered;
+- the standing-rules block, verbatim;
+- open questions: Is it correct? Is the decision right? Is the ticket done? Is
+  anything false, stale or unsupported? What would you do differently? Flag
+  anything else you notice.
+
+Do not send a narrow checklist; on #101 the open questions found the real
+issues.
+
+To resolve its findings: verify each one against the code or the store, write a
+disposition for each, and send all of them to a fresh review session. Argue them
+there to consensus, as `orchestrate spar` describes, before acting. On #101 that overturned two dispositions: tolerating a duplicate
+reservation, and charging advice before clipping it. Then fix, run fmt, run
+check, and re-run the affected cells.
+
+### 7. l4 review on claude
+
+Run `hrafnar -p write-l4 --harness claude`. Same brief, updated to the code as
+it now stands. Add:
+
+- what the codex round raised and fixed, stated as part of the change;
+- what was rejected, with the reason, so claude can attack the reasoning
+  instead of re-raising it;
+- the question "Were the earlier rejections right?";
+- the instruction: "Do not edit any file in the tree. Write your full report to
+  .plans/review-TICKET-claude.md and reply with only that path."
+
+Resolve the same way: verify, write dispositions, spar with review, fix. On
+#101 this round found a panic reachable from `Drop` (an ADR-0021 breach), the
+misread raw-send baseline, a false claim that walks with no helpers were
+covered, and the scope wording.
+
+### 8. Before committing
+
+- Run `brokkr run verify all --dataset denmark` when the read path under
+  cross-validated commands changes.
+- Update the record and the docs before the commit. Commit when satisfied, then
+  close the ticket in bz with the commit.
+
+## Traps
+
+- **Peaks mislead.** Peak in-flight overstates queue depth; quote the median
+  and p90.
+- **Commit confounds.** An old stream commit is not a same-code baseline.
+  Disable the positional branch on the same tree for a fair stream arm, and
+  revert it afterwards.
+- **"Warm" was cold.** Germany iterations taken for warm read from the device
+  every time. Check the disk-read figures before claiming cache state.
+- **Totals do not attribute.** End-of-run counters do not say where decode
+  waited. Raw-send wait means a full channel, not a starving decode.
+- **Exploratory edits.** Revert them before every review launch and every
+  commit. Check `git diff --stat`.
+- **Lints that bit.** `enum_variant_names` (a variant may not start with its
+  enum's name), and the source-policy `any_error` rule (assert the specific
+  error or panic payload, never a bare `.is_err()`). `timed_waits` refuses
+  sleeps and yield loops: wait on a `Watched` hook counter with
+  `faults.wait_for`. A read-side `.ok()` needs `// ok-deliberate: <reason>` on
+  its own line.
+- **Code comments must not cite bz tickets**, since tickets are transient.
+
+## Session log
+
+### Session 1: `7d391c62`, interim work on #101
+
+"Own positional body reads by claim and budget only issuable advice."
+
+The finding: on reads that reject nothing, the winning transport depended on
+the file, not the filter, so no routing rule based on the whole file could
+separate them. Figures as of this session; session 2 changed the Germany
+result.
+
+| Read (unindexed, cold) | Frames | Winner |
+|---|---|---|
+| Buffered planet | 50,816 of about 1.8 MB | positional, median paired -7.76 s |
+| Buffered Germany | 62,461 of about 75 KB | stream, about 0.3 s (22 %) faster |
+| Direct-I/O planet | as buffered planet | stream, median paired -0.80 s |
+
+On Germany, removing the zero fill did not help, and removing the warmers made
+it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
+#101, #112 and #113.
+
+### Session 2: `8c088412`, #101 closed
+
+"Size the positional read's helpers by frames, not bytes."
+
+- The matched A/B is in `read-pipeline.md`, "Positional helpers sized by
+  frames": Germany much faster, planet buffered 1.7 % slower and not chased.
+- With a warm cache, buffered Germany is level with the stream (1.06 s against
+  1.04 s). `tag-select` gained `--cache cold|warm` for this.
+- Direct Germany stayed about 0.2 s behind the stream. Larger reads and cheaper
+  bookkeeping showed no gain (but see the #117 correction on larger reads).
+- Updated #112, #117, #118 and #119. #101 and #119 both say the run-reading
+  design moved to #119.
+- **Verification.** `brokkr check` green on the committed code. `verify all` on
+  Denmark passed 25 of 25 just before the last small change, to when parked
+  helper threads wake; it was not re-run after it.
+
+### Session 3: #118 implemented
+
+- The time curve found it: the stream read a flat 3.3 GB/s while decode starved.
+  One advising thread fixed it. Planet `inspect --extended` 28.3 to 25.1 s,
+  faster in 4 of 4 matched rounds.
+- The reviews changed the design three times: the operation grants the
+  read-ahead, never the reader; progress is reported at the physical frame,
+  before eviction; the lead grows with what was read.
+- Filed #121, commented on #119, corrected #117.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25,
+  both on the final code.
+
+### Session 4: #112 implemented
+
+- The ticket was wrong about getid's path; reading the dispatch before sparring
+  found it. Measure a ticket's claim before designing for it.
+- A repeat run is warm: the first prototype cell read 361 ms only because the
+  baseline had cached the headers. `id-select` and `diff-pair` now take
+  `--cache cold`.
+- The spar changed the diff design: a gate opened by the first unit opens after
+  the slow part.
+- **Verification.** `brokkr check` green on the final code. `verify all` on
+  Denmark 25 of 25 before the last changes, which were tests, docs, comments and
+  bench scripts.
+
+### Session 5: #112 through both l4 reviews
+
+- Codex found that getid's writer could start its pool after the optional read
+  threads. Claude found that the gate both reviews had worked around was
+  unnecessary: build the required threads first. Both rounds changed the code.
+- The scouts found earlier attempts at framing on the workers, which decided what
+  to measure. Measure before editing: a baseline needs the old code.
+- The procedure gained scouts (step 0) and `orchestrate spar`.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25,
+  both on the final code.

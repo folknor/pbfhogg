@@ -516,6 +516,79 @@ mod tier3 {
     }
 }
 
+/// An output that fails on its first write, once the planner is held.
+struct FailsOnceHeld<'a>(&'a pbfhogg::test_hooks::FaultPlan);
+
+impl std::io::Write for FailsOnceHeld<'_> {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        assert!(
+            self.0
+                .wait_for(|| self.0.diff_planner_held.load(Ordering::SeqCst)),
+            "the planner never reached the armed way blob"
+        );
+        Err(std::io::ErrorKind::StorageFull.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An output that fails while the planner of a node-only diff still walks the
+/// ways it leaves out: the planner stops at its next frame, and the caller
+/// gets the output's own error.
+#[test]
+fn a_failed_output_stops_a_planner_still_walking() {
+    let dir = crate::common::test_scratch();
+    // Six node units: more than the pool's window at one job, so output
+    // starts, and few enough that the planner queues them all and walks on.
+    let write = |name: &str, moved: i32| {
+        let path = dir.path().join(name);
+        let nodes: Vec<TestNode> = generate_nodes(60, 1)
+            .into_iter()
+            .map(|mut n| {
+                n.lat = n.lat.saturating_add(moved);
+                n
+            })
+            .collect();
+        write_multi_block_test_pbf(&path, &nodes, &generate_ways(30, 1_000, 3, 1), &[], 10);
+        path
+    };
+    let (old, new) = (write("old.osm.pbf", 0), write("new.osm.pbf", 7));
+    let host = crate::common::test_host();
+    let faults = host.invocation.faults();
+    faults.diff_unit_target_bytes.store(1, Ordering::Relaxed);
+    // Each input's first way blob ends the node phase; the third one walked
+    // is in the tail, after every unit was queued.
+    faults.diff_planner_hold_way.store(3, Ordering::SeqCst);
+    let options = DiffOptions {
+        suppress_common: false,
+        verbose: false,
+        type_filter: Some(pbfhogg::TypeFilter {
+            nodes: true,
+            ways: false,
+            relations: false,
+        }),
+        parallelism: pbfhogg::Parallelism::from_jobs(1),
+        locations: false,
+    };
+    let err = diff(
+        &old,
+        &new,
+        &mut FailsOnceHeld(faults),
+        &options,
+        false,
+        &host,
+    )
+    .expect_err("the output failed");
+    let pbfhogg::ErrorKind::Io(source) = err.kind() else {
+        panic!("{}", err.report());
+    };
+    assert_eq!(source.kind(), std::io::ErrorKind::StorageFull);
+    assert!(!faults.diff_planner_hook_timed_out.load(Ordering::SeqCst));
+    assert!(faults.diff_planner_stopped.load(Ordering::SeqCst));
+}
+
 /// A panic in a unit worker surfaces as that unit's error, not an unwind,
 /// and leaves nothing on disk; the count-only driver runs the same workers.
 #[test]

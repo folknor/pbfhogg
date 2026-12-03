@@ -161,6 +161,10 @@ Planet-scale operations read and write 80 GB+, polluting the entire page cache. 
 Without the page cache there is no kernel read-ahead, so sequential direct input of a regular file reads ahead itself, on two threads per input, in whole 8 MiB extents, once it is past its first 256 KiB. Whether `--direct-io` is faster or slower than buffered I/O depends on the command and the host; see the commit- and host-pinned measurements in
 [reference/performance/README.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/README.md).
 
+### Read-ahead on buffered input
+
+On Linux, a pipelined read of a regular file that cannot pass any blob over (for example `inspect --extended`, or an `ElementReader` opened from a file and read through its pipelined methods without a filter) starts one more thread when more than 64 MiB is left to read. It asks the kernel to load the file up to 64 MiB ahead of the reader. If the thread cannot start, the read goes on without it.
+
 ### io_uring for large writes
 
 The `--io-uring` flag replaces the synchronous writer thread with io_uring `WriteFixed`. Compare it with buffered writes on the intended workload; see the commit- and host-pinned measurements in

@@ -118,7 +118,7 @@ no kind claim to refuse (its order checks are below).
 `tags-filter --distrust-metadata` and `sort --distrust-metadata` believe no
 claim and are never refused. A blob a phase skips or copies on its claim without decoding
 it is still believed, which is the residual the table below records; in
-getid's include and streaming paths, which handle every decoded element by
+getid's single-pass scan, which handles every decoded element by
 its real kind, the refusal makes a lie visible rather than changes an
 answer.
 
@@ -540,7 +540,7 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   `inspect tags` are not descriptions of the file but analyses of its
   elements, and refuse. Probes that look at the front of a file only are
   not reads of it and are not armed: the first-blob gate, and the
-  blob-count estimate `getid` and `getparents` pick their arm with, whose
+  blob-count estimate `getparents` picks its arm with, whose
   chosen arm then reads, and judges, the whole file.
 - **Which refusal comes first depends on the order.** With the first data
   blob indexed, the first-blob gate passes and the partial refusal stops

@@ -209,7 +209,10 @@ struct ExportBlocks<'o> {
 impl DecodeTransform for ExportBlocks<'_> {
     type Out = Formatted;
     const PARSE_INDEXDATA: bool = true;
-    const SELECTS: bool = true;
+
+    fn selects(&self) -> bool {
+        true
+    }
 
     /// An unindexed blob is kept: its elements are selected after decoding.
     fn wants(&self, header: &crate::blob::WireBlobHeader) -> bool {

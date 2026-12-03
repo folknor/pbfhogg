@@ -84,34 +84,33 @@ impl FileReader {
     /// `fadvise::evict_input`: the advice counts into `invocation`'s
     /// `fadvise_input_evictions` (and a failure into its `fadvise_failures`),
     /// and none is issued under a sealed invocation.
+    ///
+    /// `run` is where the run of frames read whole that ends at `offset`
+    /// began. A stream drops its whole consumed prefix; the positional mode
+    /// drops that run alone, so the next walk of the same file can find the
+    /// headers of the frames it passed over, and a read that keeps every
+    /// frame still drops everything behind it.
     #[cfg(target_os = "linux")]
     pub(crate) fn evict_consumed_prefix(
         &self,
+        run: u64,
         offset: u64,
         invocation: &crate::host::Invocation,
     ) -> bool {
         match &self.0 {
             // An empty prefix is not advised: length zero would mean the
             // whole file.
-            Inner::Buffered(reader) => Self::evict_prefix_of(reader.get_ref(), offset, invocation),
+            Inner::Buffered(reader) => {
+                offset != 0 && crate::fadvise::evict_input(reader.get_ref(), 0, offset, invocation)
+            }
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(_) => false,
             Inner::Positional(p) => {
-                p.is_buffered() && Self::evict_prefix_of(p.file(), offset, invocation)
+                p.is_buffered()
+                    && offset > run
+                    && crate::fadvise::evict_input(p.file(), run, offset - run, invocation)
             }
         }
-    }
-
-    /// [`Self::evict_consumed_prefix`] for a buffered file read by position
-    /// (the positional mode, which reads the descriptor this reader opened),
-    /// under the same caller policy.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn evict_prefix_of(
-        file: &File,
-        offset: u64,
-        invocation: &crate::host::Invocation,
-    ) -> bool {
-        offset != 0 && crate::fadvise::evict_input(file, 0, offset, invocation)
     }
 
     /// Whether this reads through the page cache (not `O_DIRECT`).
@@ -121,6 +120,18 @@ impl FileReader {
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(_) => false,
             Inner::Positional(p) => p.is_buffered(),
+        }
+    }
+
+    /// Hold back a direct stream's read-ahead threads, or let them go
+    /// (`DirectExtents::hold_read_ahead`). Nothing for any other reader.
+    pub(crate) fn hold_read_ahead(&mut self, held: bool) {
+        match &mut self.0 {
+            #[cfg(feature = "linux-direct-io")]
+            Inner::Direct(r) => r.extents.hold_read_ahead(held),
+            Inner::Buffered(_) | Inner::Positional(_) => {
+                let _ = held;
+            }
         }
     }
 
@@ -745,6 +756,41 @@ mod tests {
         };
         assert!(snapshot.get("direct_extent_bytes_high_water").unwrap_or(0) > 0);
         assert_eq!(snapshot.get("direct_extent_leased_bytes").unwrap_or(0), 0);
+    }
+
+    /// The header is read before the threads the operation requires exist, so
+    /// one long enough to start a direct stream's read-ahead starts none.
+    #[cfg(feature = "linux-direct-io")]
+    #[test]
+    fn reading_a_long_header_starts_no_direct_read_ahead() {
+        use crate::host::SealOutcome;
+
+        let dir = crate::path_guard::tests::scratch();
+        let path = dir.path().join("in.osm.pbf");
+        let program = "x".repeat(4 * crate::write::IO_BUF_BYTES);
+        let header = crate::block_builder::HeaderBuilder::new()
+            .writing_program(&program)
+            .build()
+            .unwrap();
+        let mut writer = crate::writer::PbfWriter::new(
+            std::fs::File::create(&path).unwrap(),
+            crate::writer::Compression::None,
+        );
+        writer.write_header(&header).unwrap();
+        writer.flush().unwrap();
+        let host = crate::host::Host::for_tests();
+        let reader = match crate::ElementReader::open_with(&path, true, &host) {
+            Err(err) if crate::test_support::is_direct_io_refusal(&err) => {
+                crate::test_support::skip(format!("O_DIRECT not supported: {err}"));
+                return;
+            }
+            result => result.unwrap(),
+        };
+        drop(reader);
+        let SealOutcome::Sealed(snapshot) = host.invocation.seal() else {
+            panic!("the dropped reader should let the invocation seal");
+        };
+        assert_eq!(snapshot.get("direct_extent_bytes_high_water"), Some(0));
     }
 
     /// Every Linux build hints sequential readahead on a buffered open. The

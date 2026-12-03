@@ -320,6 +320,32 @@ fn diff_parallel(
     scratch: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
+    diff_of_kinds(i, out, scratch, host, None)
+}
+
+/// Restricted to one kind the planner waits for the merge workers and starts
+/// speculative helpers.
+fn diff_relations(
+    i: &Inputs,
+    out: &Path,
+    scratch: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    let relations = pbfhogg::TypeFilter {
+        nodes: false,
+        ways: false,
+        relations: true,
+    };
+    diff_of_kinds(i, out, scratch, host, Some(relations))
+}
+
+fn diff_of_kinds(
+    i: &Inputs,
+    out: &Path,
+    scratch: &Path,
+    host: &pbfhogg::host::Host,
+    type_filter: Option<pbfhogg::TypeFilter>,
+) -> pbfhogg::Result<()> {
     // A text diff writes neither a file output nor scratch.
     let _ = (out, scratch);
     pbfhogg::diff::diff(
@@ -329,7 +355,7 @@ fn diff_parallel(
         &pbfhogg::diff::DiffOptions {
             suppress_common: false,
             verbose: false,
-            type_filter: None,
+            type_filter,
             parallelism: pbfhogg::Parallelism::from_jobs(2),
             locations: false,
         },
@@ -1098,12 +1124,13 @@ fn registry_head() -> Vec<CommandCoverage> {
                     "text diff, two jobs, include common, no type filter",
                     diff_parallel,
                 ),
+                light("text diff, two jobs, relations only", diff_relations),
                 light(
                     "derive XML gzip changes, two jobs, default flags",
                     derive_changes,
                 ),
             ],
-            "Serial execution, suppressed common, verbose, type filtering and other derive options are not exercised.",
+            "Serial execution, suppressed common, verbose and other derive options are not exercised.",
         ),
         tested(
             "digest",

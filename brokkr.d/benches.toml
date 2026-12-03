@@ -469,6 +469,7 @@ description = "Diff two independent snapshots with text or OSC output"
 version = 3
 date = 2026-11-26
 changelog = [
+  { date = 2026-12-03, note = "New type param restricts the diff to one kind, and new cache param prepares both inputs' page cache; workload unchanged at the defaults" },
   { date = 2026-12-01, note = "Expose optional direct I/O on both inputs; buffered workload unchanged" },
   { date = 2026-11-26, note = "Add --output-name to select a filename, including gzip OSC output; defaults unchanged" },
   { version = 3, date = 2026-11-15, note = "The require-expectation param and the declared-answer judging are gone: exit 0 and exit 1 both complete, no verdict is returned and no answer recorded; workload unchanged" },
@@ -492,6 +493,8 @@ params.variant = { from = "datasets.{dataset}.snapshot.{from}.pbf", default = "i
 
 params.to-variant = { from = "datasets.{dataset}.snapshot.{to}.pbf", default = "indexed", help = "second variant; must equal variant (set both explicitly for non-indexed pairs)" }
 params.output-name = { free = true, split = false, help = "output filename; defaults to diff.osc for OSC and diff.txt for text" }
+params.type = { choices = ["node", "way", "relation"], help = "diff only this kind, text output only; omitted compares every kind" }
+params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave both inputs' page-cache state as it is; cold or warm: prepare it so before the child" }
 
 [bench.diff-text]
 script_file = "../benches/diff/diff-text.lua"
@@ -685,6 +688,7 @@ description = "Select IDs, their referenced objects or their complement from a d
 version = 1
 date = 2026-11-09
 changelog = [
+  { date = 2026-12-03, note = "New force param passes --force, so a selection can run on unindexed input, and new cache param prepares the target's page cache; workload unchanged at the defaults" },
   { date = 2026-11-29, note = "Allow a registered PBF as the ID list and optionally warm inputs under the bench lock" },
   { date = 2026-11-09, note = "Use shared compression, stop, profiling helpers; workload unchanged" },
   { version = 1, date = 2026-11-09, note = "Ported typed getid: configured IDs, reference closure, inversion, snapshots, compression, direct I/O and profiling with marker stops" },
@@ -701,6 +705,8 @@ params.id-osm-file = { from = "datasets.{ids-dataset}.pbf", help = "the primary 
 params.warm-inputs = { choices = ["yes", "no"], default = "no", help = "yes: warm and check the PBF inputs before launching the child" }
 params.add-referenced = { choices = ["yes", "no"], default = "no", help = "yes: include referenced objects recursively; conflicts with invert" }
 params.invert = { choices = ["yes", "no"], default = "no", help = "yes: select everything outside the ID set" }
+params.force = { choices = ["yes", "no"], default = "no", help = "yes: pass --force so the selection proceeds on unindexed input" }
+params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave the selection target's page-cache state as it is; cold or warm: prepare it so before the child" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: use O_DIRECT" }
 params.compression = { validated = true, help = "none, zlib[:0-9] or zstd[:signed 32-bit level]; omitted keeps the binary's default" }
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END; also works with profiling" }

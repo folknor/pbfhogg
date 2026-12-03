@@ -946,13 +946,15 @@ pub(crate) fn missing_index_error() -> crate::Error {
     )
 }
 
-/// One input of a block-pair merge, read as one sequential stream across
-/// every kind, taking each header as it arrives and reading the bodies of
-/// the selected kinds from the same stream.
+/// One input of a block-pair merge, read once front to back across every
+/// kind, taking each header as it arrives and reading the bodies of the
+/// selected kinds. A merge of every kind streams it; one restricted to some
+/// kinds reads it by position, with speculative helpers reading ahead
+/// (`read::positional`), and passes over the other kinds unread.
 ///
 /// There is no up-front walk: a whole-file header walk is a chain of
 /// dependent `pread`s, one per blob, which cost about a quarter of a planet
-/// diff's wall before any merge started. The stream is a command-input
+/// diff's wall before any merge started. The reader is a command-input
 /// [`crate::blob::BlobReader`], so it honours `--direct-io` and the host's
 /// page-cache eviction, and refuses a partially indexed file through the
 /// frame walk's own guard.
@@ -962,7 +964,7 @@ pub(crate) fn missing_index_error() -> crate::Error {
 /// wall matched the warm one (4.32 s against 4.28-4.29 s on bygg at
 /// `826fc69b`) with the comparison workers holding nearly every core: the
 /// planner's buffered reads overlap that work and are not what sets the
-/// wall, so concurrent readers here were declined. Under `--direct-io`
+/// wall, so concurrent readers were declined for a stream. Under `--direct-io`
 /// they were: one synchronous 256 KiB read at a time ran Germany at 6.6 s,
 /// and the direct stream's whole-extent read-ahead brought it to 4.5 s,
 /// level with buffered. See `reference/performance/diff.md` for the
@@ -991,6 +993,8 @@ pub(crate) struct BlobCursor {
     /// becomes the next blob's [`BlobDesc::prev_last`] when it is of that
     /// kind.
     last_of_kind: Option<(ElementKind, OsmIdKey)>,
+    /// Set once nobody wants the walk any more ([`Self::stopping_on`]).
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl BlobCursor {
@@ -1018,7 +1022,24 @@ impl BlobCursor {
             exhausted: false,
             lookahead: None,
             last_of_kind: None,
+            stop: None,
         })
+    }
+
+    /// Fail the walk at its next frame once `stop` is set, by a consumer that
+    /// is gone and reads no more of it, the failure included.
+    pub(crate) fn stopping_on(
+        mut self,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    /// What speculative helpers need for this walk
+    /// (`read::positional::speculate`), when it reads by position.
+    pub(crate) fn speculation_seed(&self) -> Option<crate::read::positional::Seed> {
+        self.reader.speculation_seed()
     }
 
     #[cold]
@@ -1035,7 +1056,21 @@ impl BlobCursor {
         if self.lookahead.is_some() || self.exhausted {
             return Ok(());
         }
+        // loop-ends: each pass takes one frame; a data header, the end of the
+        // input, an error or a stop ends it
         loop {
+            if let Some(stop) = &self.stop
+                && stop.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                #[cfg(pbfhogg_test_hooks)]
+                self.reader
+                    .faults()
+                    .diff_planner_stopped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(crate::Error::internal(
+                    "block-pair stream: walked on after its consumer ended",
+                ));
+            }
             let Some(header) = self.reader.next_frame_header()? else {
                 self.exhausted = true;
                 return Ok(());
@@ -1066,6 +1101,10 @@ impl BlobCursor {
             };
             if let Err(e) = self.order.observe(&index) {
                 return Err(self.locate(blob_index, frame_offset, e));
+            }
+            #[cfg(pbfhogg_test_hooks)]
+            if let Some(stop) = &self.stop {
+                self.reader.faults().on_diff_planner_blob(index.kind, stop);
             }
             let prev_last = self
                 .last_of_kind

@@ -134,6 +134,46 @@ fn decode_pool_partial_build_failure_joins_the_spawned_threads() {
     );
 }
 
+/// Counts the reads made of the input.
+struct CountingRead {
+    file: std::fs::File,
+    reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl std::io::Read for CountingRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.fetch_add(1, SeqCst);
+        self.file.read(buf)
+    }
+}
+
+/// The reader thread reads nothing before the decode pool exists, so a pool
+/// that cannot be built leaves the input where the header read left it.
+#[test]
+fn a_failed_decode_pool_build_reads_nothing_past_the_header() {
+    let (_dir, path) = many_block_input();
+    let invocation = Invocation::new();
+    invocation
+        .faults()
+        .built_pool_spawn_fail_at
+        .store(0, SeqCst);
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let reader = ElementReader::new(CountingRead {
+        file: std::fs::File::open(&path).unwrap(),
+        reads: std::sync::Arc::clone(&reads),
+    })
+    .unwrap()
+    .invocation(invocation)
+    .decode_threads(2);
+    let header_reads = reads.load(SeqCst);
+    let err = reader.for_each_block_pipelined(|_| Ok(())).unwrap_err();
+    assert!(
+        err.to_string().contains("failed to build decode pool"),
+        "{err}"
+    );
+    assert_eq!(reads.load(SeqCst), header_reads);
+}
+
 #[test]
 fn decode_pool_is_joined_before_a_panicking_consumer_unwinds() {
     let (_dir, path) = many_block_input();

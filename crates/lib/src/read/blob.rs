@@ -476,7 +476,12 @@ pub struct BlobReader<R: Read + Send> {
     /// only when the caller opted in (`evict_page_cache(true)` or a host with
     /// `PageCachePolicy::Evict`).
     #[cfg(target_os = "linux")]
-    evict_prefix: Option<fn(&R, u64, &crate::host::Invocation) -> bool>,
+    evict_prefix: Option<EvictPrefix<R>>,
+    /// The end of the last frame passed over unread: where the run of frames
+    /// read whole began, which is what the positional mode evicts
+    /// (`FileReader::evict_consumed_prefix`).
+    #[cfg(target_os = "linux")]
+    read_run: u64,
     /// Count of `posix_fadvise(DONTNEED)` calls this reader has issued.
     ///
     /// Exists so a test can tell "never evicted anything" apart from "evicted,
@@ -501,6 +506,11 @@ pub struct BlobReader<R: Read + Send> {
 }
 
 type SelectBodySkip<R> = fn(&R) -> Option<BodySkip<R>>;
+
+/// `FileReader::evict_consumed_prefix`: the start of the current run of frames
+/// read whole, then the read head.
+#[cfg(target_os = "linux")]
+type EvictPrefix<R> = fn(&R, u64, u64, &crate::host::Invocation) -> bool;
 
 /// What a file reader does that a generic reader cannot: enter the positional
 /// mode, hand its helpers a seed and pass over a rejected payload by its
@@ -577,6 +587,8 @@ impl<R: Read + Send> BlobReader<R> {
             select_body_skip: None,
             #[cfg(target_os = "linux")]
             evict_prefix: None,
+            #[cfg(target_os = "linux")]
+            read_run: 0,
             #[cfg(target_os = "linux")]
             evict_calls: 0,
             skip_unknown: false,
@@ -779,10 +791,23 @@ impl BlobReader<FileReader> {
         self.frames.src.metadata()
     }
 
+    /// The fault plan of the token this reader observes.
+    #[cfg(pbfhogg_test_hooks)]
+    pub(crate) fn faults(&self) -> &crate::test_hooks::FaultPlan {
+        self.frames.cancel_token().faults()
+    }
+
+    /// Hold back a direct stream's read-ahead threads, or let them go
+    /// (`FileReader::hold_read_ahead`).
+    pub(crate) fn hold_read_ahead(&mut self, held: bool) {
+        self.frames.src.hold_read_ahead(held);
+    }
+
     /// Enable or disable page-cache eviction behind the read head.
     ///
     /// When enabled, a buffered reader advises `POSIX_FADV_DONTNEED` over the
-    /// consumed prefix after every blob, which keeps a sequential pass over a
+    /// consumed prefix after every blob (a selective pipelined read of a
+    /// regular file, only over the runs of blobs it read whole), which keeps a sequential pass over a
     /// 90 GB planet file from pulling the whole file into the page cache and
     /// displacing everything else there. It is a *global* effect: the page
     /// cache is shared, so a second pass over the same file - a two-pass
@@ -947,6 +972,22 @@ impl BlobReader<FileReader> {
     };
 }
 
+/// What one [`BlobReader::step`] did with a frame.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "moved once per frame; a box would allocate for every blob"
+)]
+pub(crate) enum Step {
+    /// The frame's blob.
+    Blob(Blob),
+    /// A data frame the caller declined by its header, its payload fully
+    /// accounted for.
+    Rejected,
+    /// A frame of unknown type the reader skips
+    /// ([`BlobReader::skipping_unknown_frames`]), passed over whole.
+    Opaque,
+}
+
 /// One frame read in full - length prefix, `BlobHeader` and body bytes - with
 /// the body's `Blob` envelope not yet parsed. [`RawFrame::into_blob`]
 /// parses the envelope.
@@ -1053,31 +1094,39 @@ impl<R: Read + Send> BlobReader<R> {
             .and_then(|select| select(&self.frames.src))
     }
 
-    /// As `next_blob`, except the predicate can decline an OSMData frame
-    /// based on its header. `Some(Ok(None))` means one filtered body was
-    /// fully accounted for and its envelope was valid.
-    pub(crate) fn next_filtered_blob(
+    /// One frame: its blob, or what was passed over. `skip_data` can decline
+    /// an OSMData frame by its header. Every frame returns, skipped ones
+    /// included, so a caller with a stop flag of its own sees it between them.
+    pub(crate) fn step(
         &mut self,
         mut skip_data: impl FnMut(&WireBlobHeader) -> bool,
         seek: Option<BodySkip<R>>,
         scratch: &mut [u8],
-    ) -> Option<Result<Option<Blob>>> {
-        loop {
-            let header = match self.next_header()? {
-                Ok(header) => header,
-                Err(err) => return Some(Err(err)),
-            };
-            if matches!(header.header.blob_type, BlobKind::OsmData) && skip_data(&header.header) {
-                return Some(self.validate_skipped_frame(header.id, seek, scratch));
-            }
-            let frame = match self.read_frame(header) {
-                Ok(frame) => frame,
-                Err(err) => return Some(Err(err)),
-            };
-            if !self.skip_unknown || !matches!(frame.header.blob_type, BlobKind::Unknown(_)) {
-                return Some(self.parse_frame(frame).map(Some));
-            }
+    ) -> Option<Result<Step>> {
+        let header = match self.next_header()? {
+            Ok(header) => header,
+            Err(err) => return Some(Err(err)),
+        };
+        if matches!(header.header.blob_type, BlobKind::OsmData) && skip_data(&header.header) {
+            let skipped = self.validate_skipped_frame(header.id, seek, scratch);
+            return Some(skipped.map(|()| Step::Rejected));
         }
+        let opaque = self.skip_unknown && matches!(header.header.blob_type, BlobKind::Unknown(_));
+        // In the positional mode a frame of unknown type owes its extent
+        // only, like a rejected one: its body is never fetched.
+        if opaque && let Some(skipped) = self.skip_extent() {
+            return Some(skipped.map(|()| Step::Opaque));
+        }
+        let frame = match self.read_frame(header) {
+            Ok(frame) => frame,
+            Err(err) => return Some(Err(err)),
+        };
+        // Its body is never parsed, so one that is not a `Blob` message
+        // cannot fail the walk.
+        if opaque {
+            return Some(Ok(Step::Opaque));
+        }
+        Some(self.parse_frame(frame).map(Step::Blob))
     }
 
     fn validate_skipped_frame(
@@ -1085,17 +1134,12 @@ impl<R: Read + Send> BlobReader<R> {
         id: FrameId,
         seek: Option<BodySkip<R>>,
         scratch: &mut [u8],
-    ) -> Result<Option<Blob>> {
+    ) -> Result<()> {
         // In the positional mode a rejected payload owes its declared extent
         // only: it is passed over unread, its envelope never checked
         // (`read::positional_source`).
-        if let Some(skipped) = self
-            .file_ops
-            .and_then(|ops| (ops.skip_extent)(&mut self.frames))
-        {
-            skipped?;
-            self.frame_passed();
-            return Ok(None);
+        if let Some(skipped) = self.skip_extent() {
+            return skipped;
         }
         let envelope = self.frames.validate_payload(seek, scratch)?;
         self.frame_passed();
@@ -1104,7 +1148,24 @@ impl<R: Read + Send> BlobReader<R> {
             self.frames.poison();
             err
         })?;
-        Ok(None)
+        Ok(())
+    }
+
+    /// Pass over the pending payload by its declared extent, when this reader
+    /// is in the positional mode; `None` otherwise, with nothing done.
+    fn skip_extent(&mut self) -> Option<Result<()>> {
+        let skipped = (self.file_ops?.skip_extent)(&mut self.frames)?;
+        self.frame_unread();
+        Some(skipped)
+    }
+
+    /// A frame was passed over with its payload unread: the next run of
+    /// frames read whole starts after it.
+    fn frame_unread(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(pos) = self.frames.position() {
+            self.read_run = pos;
+        }
     }
 
     /// A frame's payload was consumed, whatever its type and whether or not
@@ -1120,7 +1181,12 @@ impl<R: Read + Send> BlobReader<R> {
         #[cfg(target_os = "linux")]
         if let Some(evict) = self.evict_prefix
             && let Some(offset) = self.frames.position()
-            && evict(&self.frames.src, offset, self.frames.cancel_token())
+            && evict(
+                &self.frames.src,
+                self.read_run,
+                offset,
+                self.frames.cancel_token(),
+            )
         {
             self.evict_calls += 1;
         }
@@ -1141,6 +1207,8 @@ impl BlobReader<FileReader> {
             #[cfg(target_os = "linux")]
             evict_prefix,
             #[cfg(target_os = "linux")]
+            read_run,
+            #[cfg(target_os = "linux")]
             evict_calls,
             skip_unknown,
             file_ops,
@@ -1159,6 +1227,8 @@ impl BlobReader<FileReader> {
             select_body_skip,
             #[cfg(target_os = "linux")]
             evict_prefix,
+            #[cfg(target_os = "linux")]
+            read_run,
             #[cfg(target_os = "linux")]
             evict_calls,
             skip_unknown,
@@ -1186,7 +1256,9 @@ impl BlobReader<FileReader> {
 
     /// Pass over the pending payload without reading it.
     pub(crate) fn skip_frame_payload(&mut self) -> Result<()> {
-        self.frames.skip_payload()
+        self.frames.skip_payload()?;
+        self.frame_unread();
+        Ok(())
     }
 
     /// Read the pending payload of `header` (just returned by
@@ -1235,18 +1307,13 @@ impl<R: Read + Send> BlobReader<R> {
     /// thread's permit). A background walk must not hold a call across a
     /// read that can block on the caller's stream.
     pub(crate) fn next_blob(&mut self) -> Option<Result<Blob>> {
-        let frame = loop {
-            match self.next_frame()? {
-                // Skipped opaque: its body is never parsed, so a body that
-                // is not a `Blob` message cannot fail the walk.
-                Ok(frame)
-                    if self.skip_unknown
-                        && matches!(frame.header.blob_type, BlobKind::Unknown(_)) => {}
-                Ok(frame) => break frame,
+        loop {
+            match self.step(|_| false, None, &mut [])? {
+                Ok(Step::Blob(blob)) => return Some(Ok(blob)),
+                Ok(Step::Rejected | Step::Opaque) => {}
                 Err(e) => return Some(Err(e)),
             }
-        };
-        Some(self.parse_frame(frame))
+        }
     }
 
     fn parse_frame(&mut self, frame: RawFrame) -> Result<Blob> {
@@ -1653,6 +1720,67 @@ mod tests {
             "eviction must not change what is delivered"
         );
         assert!(kept_elements > 0, "the fixture must contain elements");
+    }
+
+    /// Each skipped frame of unknown type is a step of its own, read or passed
+    /// by its extent, so a caller can stop between them.
+    #[test]
+    fn every_skipped_unknown_frame_is_one_step() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = dir.child("unknown.osm.pbf");
+        // Type `Extra` (field 1), a body of 100 bytes (field 3), the body.
+        let mut frame = vec![0, 0, 0, 9, 0x0a, 5];
+        frame.extend_from_slice(b"Extra");
+        frame.extend_from_slice(&[0x18, 100]);
+        frame.resize(frame.len() + 100, 0);
+        std::fs::write(path.as_path(), frame.repeat(3)).unwrap();
+        for positional in [false, true] {
+            let mut reader = BlobReader::from_path(path.as_path())
+                .unwrap()
+                .skipping_unknown_frames();
+            if positional {
+                reader = reader.positional();
+            }
+            assert_eq!(reader.frames.src.is_positional(), positional);
+            for _ in 0..3 {
+                let step = reader.step(|_| false, None, &mut []);
+                assert!(matches!(step, Some(Ok(Step::Opaque))));
+            }
+            assert!(reader.step(|_| false, None, &mut []).is_none());
+        }
+    }
+
+    /// A positional walk asks to evict from the end of the last frame it
+    /// passed over, so the headers of the frames it passed over stay out of
+    /// every range and a run of kept frames is covered whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_positional_walk_evicts_each_run_of_frames_it_read() {
+        let dir = crate::path_guard::tests::scratch();
+        let fixture = dir.child("input.osm.pbf");
+        crate::test_support::multi_blob_pbf(&fixture);
+        let mut reader = BlobReader::from_path(fixture.as_path())
+            .unwrap()
+            .evict_page_cache(true)
+            .positional();
+        assert!(reader.frames.src.is_positional());
+        let (mut run, mut frames, mut evictions) = (0, 0, 0);
+        while reader.next_frame_header().unwrap().is_some() {
+            if frames == 1 {
+                reader.skip_frame_payload().unwrap();
+                run = reader.frames.position().unwrap();
+            } else {
+                reader.read_frame_payload(&mut Vec::new()).unwrap();
+                evictions += 1;
+            }
+            assert_eq!(reader.read_run, run, "frame {frames}");
+            assert_eq!(reader.evict_call_count(), evictions, "frame {frames}");
+            frames += 1;
+        }
+        assert!(
+            frames >= 3,
+            "the fixture must hold a frame after the skipped one"
+        );
     }
 
     /// Hand-encode `[4-byte BE header_len][BlobHeader]` for an `OSMData` blob

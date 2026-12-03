@@ -1,7 +1,24 @@
 # ADR-0006: Blob-count threshold dispatch for selective scans
 
 Date: 2026-07-11
-Status: Accepted
+Status: Accepted for `getparents`; withdrawn for `getid` on 2026-12-03
+
+## Amendment, 2026-12-03: `getid` no longer dispatches
+
+`getid`'s single-pass query runs on the pipelined reader at every blob count,
+indexed or not. The rejection of that reader below was measured when every
+frame crossed the pipeline's channels. Since then a transform rejects a blob by
+its header, its payload is never read, and helpers read ahead of the header
+walk, which both arms did one device latency at a time by the time they were
+replaced. On the planet-8k file of that measurement a cold query takes 5.1 s on
+the pipelined reader. The high-count arm took 28 s there while it streamed, and
+124 s after it read by position without helpers. With the headers cached the
+pipelined reader is 0.11 s slower (`reference/performance/getid.md`). One precedence changed with it: the
+blob-count estimate no longer reads up to 1,000 frame headers before the scan,
+so a malformed frame there is met in file order.
+
+The rest of this record is the original decision. It still holds for
+`getparents`, and for `removeid` on indexed input, which walks headers.
 
 ## Decision
 

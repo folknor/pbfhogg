@@ -1,10 +1,11 @@
 # Blob density - scaling signal for PBF workloads
 
-Status: the getparents and getid include-mode decision is resolved by
+Status: the getparents decision is resolved by
 [`ADR-0006`](../decisions/0006-blob-count-threshold-dispatch.md): a bounded
-blob-count estimate dispatches those commands between the walker and a
-full-file scan (pipelined reader for getparents, sequential streaming for
-getid). Other consumers are priced by shape (see "Two command shapes"
+blob-count estimate dispatches it between the walker and a pipelined
+full-file scan. getid was dispatched the same way until 2026-12-03; its
+single-pass query now runs on the pipelined reader, which reads ahead of the header walk
+(`performance/getid.md`), so the getid measurements below are history. Other consumers are priced by shape (see "Two command shapes"
 below): tags-filter is confirmed pure parallel-classify and *gains* on
 dense encodings; check-refs and the rest of the
 `build_classify_schedules_split` family carry a single-threaded schedule
@@ -71,7 +72,8 @@ payload work; on a 50 k-blob planet PBF it is ~40x cheaper. These are
 the commands that win on planet primary and lose on Geofabrik / 8k
 encodings:
 
-- `getid` include mode (`crates/lib/src/commands/getid/mod.rs`) - **dispatched**
+- `getid` include mode (`crates/lib/src/commands/getid/mod.rs`) - **resolved**,
+  on the pipelined reader with read-ahead
 - `getparents` (`crates/lib/src/commands/getparents/mod.rs`) - **dispatched**
 - `removeid` raw-frame passthrough - walker-only (unmeasured full-scan;
   see ADR-0006)
@@ -194,7 +196,7 @@ Only shape-1 (selective header-walk) commands are candidates; shape-2
 parallel-classify commands do not regress on density and are off this
 list. Current status:
 
-- `getid` include mode - **RESOLVED** (ADR-0006, 150 k-blob dispatch)
+- `getid` include mode - **RESOLVED** (pipelined reader at every blob count)
 - `getparents` - **RESOLVED** (ADR-0006, 150 k-blob dispatch)
 - `sort` pass 1 - **not converted.** Excluded from ADR-0006: pass 1
   uses a third mechanism (seek-skip index build), not the walker vs
@@ -317,8 +319,8 @@ Second, the divergence is therefore much steeper than getparents'
 (+209 % vs +57 % at 8k), which argues for placing the shared dispatch
 constant toward the LOW end of the 51 k-522 k bracket (~150 k blobs):
 getid pays more for a wrong high-side call than getparents pays for a
-wrong low-side one. getid and getparents are the two current dispatch
-consumers; sort pass 1 remains a separately-priced follow-on. Cross-epoch
+wrong low-side one. getparents is the remaining dispatch
+consumer; sort pass 1 remains a separately-priced follow-on. Cross-epoch
 caveat: scan cells ran the April tree via
 `--commit`; margins of 2.2-3x dwarf any plausible tree drift.
 

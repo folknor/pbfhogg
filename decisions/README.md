@@ -131,11 +131,12 @@ The skeleton has exactly two sections. `Context`, `Consequences`, and
   insurance for latent-only invariants: triage rule of
   `debug_assert` + comment / doc-only / drop-from-triage, no
   blanket sweep. Superseded by ADR-0021.
-- [ADR-0006](0006-blob-count-threshold-dispatch.md) - `getid` and
-  `getparents` dispatch on estimated OSMData blob count (bounded
+- [ADR-0006](0006-blob-count-threshold-dispatch.md) - `getparents`
+  dispatches on estimated OSMData blob count (bounded
   header probe): `HeaderWalker` below 150,000 blobs, full scan at or
   above - resolves the HeaderWalker regression on high-blob-count
-  encodings.
+  encodings. Withdrawn for `getid`, whose single-pass query runs on the
+  pipelined reader at every blob count.
 - [ADR-0007](0007-injected-prepass-wire-extensions.md) - Private,
   opt-in PBF wire extensions (`pbfhogg.WayMembers-v1` BlobHeader
   field 5, `pbfhogg.SharedNodePins-v1` Way field 20) for

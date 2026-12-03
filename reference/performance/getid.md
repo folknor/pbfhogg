@@ -1,5 +1,44 @@
 # Getid
 
+## Single-pass getid on the pipelined reader (bygg, 2026-12-03, against `3b0c1391`)
+
+Question (pbfhogg#112): what do the walks that start no speculative helpers
+cost? Nine fixed IDs (six on Germany), `id-select`, single cold cells with the
+input's page cache evicted first (`--cache cold`), and best of three with the
+headers cached by the run before. Host kernel Linux 7.2.14 (xanmod). The old
+code read one header per device latency (peak one request in flight, no CPU) on
+planet, and decoded every blob on one thread on unindexed input.
+
+| Input | Blobs | Cold, old | Cold, new | Cached, old | Cached, new |
+|---|---:|---:|---:|---:|---:|
+| planet `indexed` | 50,816 | 7.1 s (`1371a45a`) | 0.42 s (`f2078e8c`) | 81 ms (`2f45d7a4`) | 83 ms (`042bff12`) |
+| planet `altw` | 197,585 | 19.3 s (`59f6504c`) | 0.94 s (`552132de`) | 186 ms (`63b3b36a`) | 172 ms (`c1b9ac08`) |
+| planet snapshot `8k` | 1.45 M | 124 s (`9b8898d3`) | 5.1 s (`34f9fae9`) | 700 ms (`079375f5`) | 813 ms (`344a1438`) |
+| Germany `raw`, `--force yes` | 62,461 | 20.6 s (`08399da7`) | 1.1 s (`d4abeff6`) | - | - |
+
+The new cells are of the final code. The old ones are earlier runs, not matched
+rounds. A cold planet query also leaves the pages its warmers searched for frame
+starts in the page cache: 327 MB of reads counted (`58e0112f`,
+`pipeline_positional_seed_search_bytes`). A repeated query searches much of the
+same.
+
+Output is compressed and framed on the decode workers, so that the writer needs
+no pool of its own after the read's helpers exist. The case that writes most,
+`--invert yes --force yes` on Germany `raw`, cold, three iterations each: 7.4 s
+framing on the writer's pool (`38d44eb3`), 7.4 to 7.5 s on the decode workers
+(`34cc53c1`). No difference.
+
+Positional reads used to evict the whole consumed prefix after every frame,
+skipped ones included, and so dropped the header pages: repeated `altw` queries then
+took 0.3, 1.1 and 1.0 s (`ffbe8daf`). The cells compare whole designs; they do
+not separate what the helpers, the routing and the eviction each gave.
+
+Verdict: one scan for every input; the blob-count dispatch is gone from getid
+(ADR-0006). The 0.11 s on a cached 1.45 M blob file is accepted. The old `8k`
+cell was 28 s on 2026-11-10 (below), when the arm streamed; reading by position
+without helpers (`76b125ab`) is the likely cause of the 124 s, not isolated.
+Not run: matched rounds, `--direct-io`, broad queries, slower storage.
+
 ## Streaming a PBF ID list (bygg, 2026-11-29, against `60a723ad`)
 
 ```sh

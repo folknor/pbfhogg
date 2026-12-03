@@ -54,10 +54,6 @@ Tests go where they couple least.
   cells must announce a typed refusal through the skip helper. In a
   loop of backends or targets, a skip ends only that iteration. Every
   successful iteration asserts the witness of the backend it ran.
-  The getid full-scan unit cell exercises private dispatch with an injected
-  threshold. It checks the selected arm, ordered input transports and
-  invocation read-open count on the reference and each successful matrix
-  iteration. A typed direct setup refusal ends only the affected iteration.
   Tests that assert a refusal itself inspect the
   error directly and are not affected. What the gate guarantees is
   that a required backend's refusal cannot pass as a skip, so it goes
@@ -134,9 +130,9 @@ Tests go where they couple least.
   which owns the reference run, its exact list (buffered runs
   included), and the replacement matrix after it, judging every
   matrix run from that run's own report (a refused run's verified
-  opens hold to the list's prefix); the getid full-scan unit cell and
-  the apply-changes `direct_reads_reach_every_base_open` cell assert
-  their lists by hand. The expected lists follow the reach each
+  opens hold to the list's prefix); the apply-changes
+  `direct_reads_reach_every_base_open` cell asserts its list by hand.
+  The expected lists follow the reach each
   command documents (`crates/cli/src/io_reach.rs`). Every route the
   driver runs runs in every read mode the build has, buffered and
   direct, so each such route's direct list is pinned and a new route

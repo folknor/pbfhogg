@@ -1,5 +1,80 @@
 # Read Pipeline
 
+## Read-ahead for the buffered stream (bygg, 2026-12-03, `3b0c1391` against `8c088412`)
+
+`3b0c1391` holds the read-ahead code. `brokkr bench --rounds 4`, planet indexed,
+buffered, in the suite that the earlier state `b0666328` opened with one trim:
+
+| Read | `8c088412` | `3b0c1391` | Faster in | Median paired | Invocation |
+|---|---:|---:|---:|---:|---|
+| `file-info --mode extended` (`inspect --extended`) | 28,297 ms | 25,109 ms | 4 of 4 | -3,188 ms | `298e45cf` |
+| `tag-select r/type=multipolygon --omit-referenced yes` (guard, positional) | 1,041 ms | 1,063 ms | 1 of 4 | +19 ms | `6f88bc57` |
+
+The guard is there because positional discovery shares the walk frontier that
+changed. Its 1.8 % is under the line for chasing, and `b0666328`, with the same
+frontier, measured -21 ms (3 of 4 faster, `ae5efefd`).
+
+`b0666328` advised its whole 64 MiB at once, where the landing code starts at
+16 MiB and grows. Its `inspect --extended` rounds (28,299 to 25,393 ms, 4 of 4,
+`46a67d84`) show the mechanism: the device never had more than 4 requests in
+flight at a sample without advice and peaked at 43 to 61 with it, cores went
+from 23.2-24.7 to 29.7-29.8, and in round 2 the dispatcher's wait on an empty
+raw channel fell from 23.2 to 0.14 s (`48a57ca5`, `afbf525c`). Peak anonymous
+memory rose by a median of about 70 MB over the paired rounds, cause not
+measured.
+
+Question (pbfhogg#118): why does a buffered stream read slower than the drive?
+One thread reading front to back through the kernel's readahead window keeps
+about three requests in flight (`read_ahead_kb` is 128 on bygg's drive). On
+planet raw that was a flat 3.3 GB/s through the node section while decode had
+cores to spare; with advice the same section read at 6.2 GB/s (device reads over
+the first 10 s of `815a8bd2` and `708cbf55`). The baseline with the device's own
+readahead raised was not run, so the window as the cause is inferred.
+
+The change: where a pipelined read of a buffered regular file can reject
+nothing, one optional thread keeps up to 64 MiB past the walk advised
+`WILLNEED`, by byte range (`read::stream_ahead`). The rest of this section is single
+exploratory cells on the dirty tree, not matched rounds; host kernel Linux
+7.2.14 (xanmod):
+
+| Read, buffered | Before | With read-ahead |
+|---|---:|---:|
+| Planet indexed, `inspect --extended` | 29.2 s (`9ae272f9`) | 25.4 s (`222387a2`) |
+| Planet raw, nothing rejected, positional branch off | 28.2 s (`815a8bd2`, at `76b125ab`) | 18.5 s (`4aa99abd`) |
+| Germany raw, the same, cold | 1.3 to 1.4 s (`243ff89a`) | 1.18 to 1.20 s (`8de037af`) |
+
+`9ae272f9` was a clean run of `8c088412`. The planet raw baseline is an older
+commit, and pbfhogg#120 is an open question about the stream up to that commit,
+from `2a7bf0f3`.
+
+Prototypes, on the same cells, that decided the shape:
+
+| Advice | Planet raw, positional branch off | `inspect --extended` |
+|---|---:|---:|
+| none | 28.2 s (`815a8bd2`) | 29.2 s (`9ae272f9`) |
+| issued by the reading thread, in bursts | 20.9 s (`14953861`) | 25.3 s (`641e302d`) |
+| issued by a thread of its own | 18.7 s (`708cbf55`) | 25.3 s (`5098b0ba`) |
+
+The reading thread gets most of the gain but does not keep the drive busy
+where the read is bound by it: issuing the advice takes about 14 s of a 25 s
+`inspect --extended` (`fadvise_willneed_wait_ns`, `e0e69ad7`). On a file already
+in the page cache one pair of cells was level to the precision recorded: warm
+Germany 1.0 s with it (`f24b790e`) and 1.04 s without (`8b05d5c7`). Total kernel CPU on planet raw rose from about 8 to 27
+core-seconds (the positional read uses about 25); cause not measured.
+
+Against the positional read, which is what a filter that can reject takes even
+where it rejects nothing (the pbfhogg#101 question), same base with the stream
+arm forced: planet 18.5 s stream (`4aa99abd`) against 19.5 s positional
+(`7be3bc41`), cold Germany 1.18 to 1.20 s (`8de037af`) against 1.28 to 1.31 s
+(`275034e5`). The stream was 5 to 8 % ahead in these single cells. The read is a
+kind filter over an unindexed file, which is any file that did not pass through
+pbfhogg: the ordinary case for a library reader. Some commands need `--force`
+for it.
+Verdict: the routing stays, since nothing known before the walk tells that file
+from one the filter does reject in, and pbfhogg#119 is where one acquisition
+serves both. Not run:
+the same on `O_DIRECT`, other lead distances, slower storage.
+
 ## Positional helpers sized by frames, direct discovery from the probe cache (bygg, 2026-12-03, `4676930e` against `7d391c62`)
 
 `4676930e` is the code of the landing commit, reachable only through the
@@ -113,9 +188,10 @@ Germany was level both ways: warm, 1,058 ms positional (`9e6eafa1`) against
 1,038 ms stream (`8b05d5c7`); cold, 1,292 ms (`34691876`) against 1,341 ms
 (`487d73d7`).
 
-Verdict: the positional read stays the acquisition for a selection that
-rejects nothing, with no routing to the stream, on one host and unmatched
-cells. On buffered input it is level with the stream on Germany and, from
+Verdict, from before the buffered stream had read-ahead (the section above has
+the comparison since): the positional read stays the acquisition for a
+selection that rejects nothing, with no routing to the stream, on one host and
+unmatched cells. On buffered input it is level with the stream on Germany and, from
 the matched pair below, ahead on planet (`76b125ab` against `2a7bf0f3`); on
 direct Germany it is about 0.2 s behind (pbfhogg#117). Reopen it if the
 buffered stream gets a real device queue (pbfhogg#118). Not run: a matched

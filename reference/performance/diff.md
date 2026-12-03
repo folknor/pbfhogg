@@ -1,5 +1,30 @@
 # Diff
 
+## Kind-restricted diff reads ahead (bygg, 2026-12-03, against `3b0c1391`)
+
+Question (pbfhogg#112): what does the pair cursor cost without speculative
+helpers? `brokkr bench --iterations 1 diff-pair --dataset planet --from base
+--to 20260411 --type KIND --cache cold`, both inputs evicted first, Linux 7.2.14
+(xanmod). The baseline tree already held the getid and writer changes of the same
+day, and not the diff one. The new cells are of the final code (`relation` is the
+fastest of three iterations, 1.7 to 1.8 s).
+
+| `--type` | No helpers | Helpers on both cursors |
+|---|---:|---:|
+| `relation` | 15.4 s (`79370e7f`) | 1.7 s (`0e1cb195`) |
+| `way` | 51.5 s (`7931970b`) | 31.8 s (`7592b443`) |
+
+Each cursor has the full set of helpers. The planner walks one input at a time,
+and a set split between them was slower (relation, three iterations each: 2.1 s,
+`f9a21e95`, against 1.8 s, `00b1ec2b`).
+
+Verdict: keep. The merge workers start before the planner, so that no helper
+takes a thread they need. Starting them before the first unit instead of with it
+cost nothing measurable on an unrestricted diff: Germany `--from base --to
+20260420`, warm, three iterations each, 4.4 s (`76888aa5`) against 4.5 s
+(`04b5f0d3`). Not run: matched rounds, `--direct-io`. OSC output takes no `--type`,
+compares every kind and streams both inputs.
+
 ## Direct indexed diff reads ahead (bygg, 2026-12-01, against `4a3df15d`)
 
 `brokkr bench --iterations 1 diff-pair --dataset germany --from base --to

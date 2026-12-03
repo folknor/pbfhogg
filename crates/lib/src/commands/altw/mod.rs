@@ -1765,7 +1765,7 @@ fn write_output_decode_all(
     // Blocks cross to the writer's framing jobs. Framing them inside the
     // transform instead, on the decode pool, measured on bygg Germany at
     // 5d4e90ef: identical bytes, pass 2 median about 1% slower (noise)
-    // and about 80 MB (2.5%) less peak anon. Not taken: the same move
+    // and about 80 MB (2.5%) less median anon. Not taken: the same move
     // slowed renumber and external stage 4 on planet, where the writer's
     // pool overlaps compression with the workers' waits. See
     // reference/performance/add-locations-to-ways.md, "Stage 4 worker

@@ -652,6 +652,24 @@ pub(crate) fn fit_blocks(blocks: &mut Vec<OwnedBlock>, limits: &Limits) -> crate
     Ok(())
 }
 
+/// Frame every block of `blocks`, already fitted by [`fit_blocks`], on the
+/// calling thread, in order, as the writer's own framing jobs would: for a
+/// pipelined read whose decode workers finish its output, so that its writer
+/// needs no framing pool. The consumer writes the frames with
+/// `PbfWriter::write_encoded_frame`.
+pub(crate) fn frame_fitted(
+    blocks: Vec<OwnedBlock>,
+    limits: &Limits,
+    metrics: &crate::write::metrics::WriterMetrics,
+) -> crate::Result<Vec<crate::writer::EncodedFrame>> {
+    blocks
+        .into_iter()
+        .map(|block| {
+            crate::writer::frame_owned_block_pipelined(block, &limits.compression, metrics)
+        })
+        .collect()
+}
+
 /// Cut a block lent as bytes (a `BlockBuilder::lend_encoded` block, which
 /// carries no field-5 payload) into pieces that each frame under `limits`,
 /// handing each to `emit` with its scanned index and tagdata. Returns

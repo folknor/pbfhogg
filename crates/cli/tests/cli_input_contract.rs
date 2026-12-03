@@ -175,7 +175,7 @@ impl Fx {
         let cut = last.blob_start + (last.blob_end - last.blob_start) / 2;
         std::fs::write(p.join("payload-past-eof.osm.pbf"), &bytes[..cut]).unwrap();
         // The same two-header shape without indexdata on any data blob, for
-        // getid's walker on the forced unindexed route.
+        // getid's forced unindexed route.
         crate::common::write_test_pbf_non_indexed(
             &p.join("unindexed.osm.pbf"),
             &crate::common::generate_nodes(5, 1),
@@ -1544,7 +1544,7 @@ const FIRST_BLOB_ONLY: &[MixedRow] = &[
         tags_filter_distrust,
         Mixed::RefusesPartial,
     ),
-    // getid refuses on every path, whichever arm the blob count picks. The
+    // getid refuses on every path. The
     // way-ID row runs `--add-referenced`'s classify walk, the other its
     // second pass alone, and the `-I` rows read this file as the ID source
     // (getparents shares that reader).
@@ -1996,7 +1996,7 @@ fn a_file_without_a_leading_header_is_the_missing_header_error_in_every_command(
 }
 
 /// The frame decoder owns the one-header policy, so the commands that walk
-/// frames themselves carry no guard of their own (getid's walker, altw's
+/// frames themselves carry no guard of their own (getid's scan, altw's
 /// schedule build, apply-changes' header read). This is the proof they still
 /// refuse a second OSMHeader: exit 2, the one error, and no output published.
 #[test]
@@ -2061,12 +2061,9 @@ fn a_payload_running_past_eof_is_refused_with_its_location_by_every_command() {
     run_property(Prop::PayloadPastEof, payload_past_eof_is_located);
 }
 
-/// getid on unindexed input with `--force` skips the arm estimate and walks
-/// the headers (an unindexed input always takes the walker); it refuses a
-/// second OSMHeader like the indexed route above. The streaming full-scan
-/// arm, which no CLI fixture reaches, takes its refusal from
-/// the raw-frame walk (`Frames::next_raw`), which the frame conformance
-/// tests cover.
+/// getid on unindexed input with `--force` streams the whole file instead of
+/// reading it by position; it refuses a second OSMHeader like the indexed
+/// route above.
 #[test]
 fn getid_forced_unindexed_route_refuses_a_second_header() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();

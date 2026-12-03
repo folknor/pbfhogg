@@ -804,9 +804,12 @@ impl PbfWriter<FileWriter> {
 
         // Spawn the writer thread and hand it the writer wrapped in a sink.
         let sink = FileOutputSink::new(writer, finish, framed_header.len() as u64, cancel.clone());
-        let pipeline = WritePipeline::spawn(executor, cancel.clone(), move |rx, expected| {
-            writer_thread(rx, sink, expected)
-        })?;
+        let pipeline = WritePipeline::spawn_with_init(
+            "writer thread",
+            executor,
+            cancel.clone(),
+            move |rx, init_tx, expected| writer_thread(rx, sink, init_tx, expected),
+        )?;
         Ok(Self::from_pipeline(compression, pipeline, cancel))
     }
 }
@@ -1746,6 +1749,40 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("spawn parallel writer pool worker 1"),
+            "{err}"
+        );
+    }
+
+    /// A refused writeback helper fails the buffered constructor itself: the
+    /// writer does not report itself started before every thread it requires
+    /// exists, so a caller may start optional ones after it.
+    #[cfg(all(pbfhogg_test_hooks, target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_refused_writeback_helper_fails_the_buffered_constructor() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = dir.path().join("refused.pbf");
+        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let invocation = crate::host::Call::detached().permit();
+        invocation
+            .faults()
+            .scoped_spawn_refuse_at
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let result = PbfWriter::to_path_in(
+            &path,
+            Compression::None,
+            &header,
+            Executor::for_tests(),
+            crate::host::Diagnostics::discard(),
+            crate::write::Finish::Deferred,
+            invocation.clone(),
+        );
+        let Err(err) = result else {
+            panic!("a refused writeback helper must fail the constructor");
+        };
+        assert!(matches!(err.kind(), ErrorKind::Io(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("spawn staged output writeback helper"),
             "{err}"
         );
     }

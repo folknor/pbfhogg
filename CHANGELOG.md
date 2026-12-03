@@ -732,6 +732,27 @@
 
 ### Changed
 
+- **`getid` reads ahead and decodes in parallel.** This covers a query without
+  `--add-referenced`, and `--invert` on unindexed input. From a cold cache on
+  bygg, nine IDs out of planet take 0.4 s instead of 7.1 s, and 0.9 s instead of
+  19.3 s from a planet with locations on ways; a `--force` query on unindexed
+  Germany takes 1.1 s instead of 20.6 s. `--direct-io` now covers the input of
+  these runs too. A repeated query on a planet of 1.45 million small blobs is
+  about 0.1 s slower once its headers are cached.
+
+- **`diff --type` reads ahead past the kinds it leaves out.** From a cold
+  cache on bygg, two planets compared with `--type relation` take 1.7 s
+  instead of 15.4 s, and with `--type way` 31.8 s instead of 51.5 s.
+
+- **Buffered pipelined reads of a whole file keep a fast drive busier.**
+  Where a pipelined read of a regular file cannot pass any blob over
+  (for example `inspect --extended`, or an `ElementReader` opened from a file and read
+  through its pipelined methods without a filter), one optional thread asks
+  the kernel for up to 64 MiB ahead of the reader. On bygg,
+  `inspect --extended` over planet takes 25.1 s instead of 28.3 s. Files with
+  64 MiB or less to read, `--direct-io` reads and platforms other than Linux are
+  unchanged.
+
 - **A filtered pipelined read of a file no longer reads the blobs its
   filter rejects.** An `ElementReader` opened from a regular file
   (`from_path`, `open`, `open_with` and their kin) with `with_blob_filter`

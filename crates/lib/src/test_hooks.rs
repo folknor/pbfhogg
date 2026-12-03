@@ -456,6 +456,16 @@ pub struct FaultPlan {
     /// output-bound frames at which a unit closes) when nonzero, so a small
     /// fixture is cut by elements while the byte target stays far away.
     pub diff_unit_lone_elements: AtomicU64,
+    /// Which way blob the diff planner walks (counted from 1 over both
+    /// inputs) holds it until its consumer ends; 0, the default, holds none.
+    pub diff_planner_hold_way: AtomicU64,
+    diff_planner_ways: AtomicU64,
+    /// The planner reached the armed way blob and waits there.
+    pub diff_planner_held: Watched<AtomicBool>,
+    /// The planner's walk ended because its consumer had.
+    pub diff_planner_stopped: AtomicBool,
+    /// The planner's hold passed its bound without the consumer ending.
+    pub diff_planner_hook_timed_out: AtomicBool,
 
     // --- apply-changes create runs ---
     /// Overrides the blocks of one create run encoded per executor call
@@ -915,6 +925,11 @@ impl FaultPlan {
             diff_text_chunk_bytes: AtomicUsize::new(0),
             diff_text_overflow_bytes: AtomicUsize::new(0),
             diff_unit_lone_elements: AtomicU64::new(0),
+            diff_planner_hold_way: AtomicU64::new(0),
+            diff_planner_ways: AtomicU64::new(0),
+            diff_planner_held: Watched::<AtomicBool>::new(false),
+            diff_planner_stopped: AtomicBool::new(false),
+            diff_planner_hook_timed_out: AtomicBool::new(false),
             apply_changes_create_batch_blocks: AtomicUsize::new(0),
             merge_changes_spill_first: AtomicUsize::new(usize::MAX),
             merge_changes_members_spilled: Watched::<AtomicU64>::new(0),
@@ -1369,6 +1384,23 @@ impl FaultPlan {
     /// Called by a stream's adviser after each batch of advice.
     pub(crate) fn on_stream_ahead_batch(&self) {
         self.stream_ahead_batches.fetch_add(1, &self.bell);
+    }
+
+    // ---- diff planner ----------------------------------------------------
+
+    /// Called by a planner's walk for each data blob it observes; the armed
+    /// way blob waits until `stop` says the consumer has ended.
+    pub(crate) fn on_diff_planner_blob(&self, kind: crate::ElementKind, stop: &AtomicBool) {
+        if kind != crate::ElementKind::Way {
+            return;
+        }
+        let way = self.diff_planner_ways.fetch_add(1, Ordering::SeqCst) + 1;
+        if way == self.diff_planner_hold_way.load(Ordering::SeqCst) {
+            self.diff_planner_held.store(true, &self.bell);
+            self.wait_until(&self.diff_planner_hook_timed_out, || {
+                stop.load(Ordering::SeqCst)
+            });
+        }
     }
 
     // ---- library-built rayon pools ---------------------------------------

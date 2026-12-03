@@ -15,14 +15,12 @@ use crate::error::Error;
 use crate::file_writer::FileWriter;
 use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, Selection, SelectionRefs};
-use crate::read::header_walker::ScanArm;
 use crate::read::input::{InputFile, InputSource, PinnedInput};
 use crate::read::project_ids::{RelationSpans, WaySpans};
 use crate::scan::classify::ScheduledBlob;
-use crate::tunables::FULL_SCAN_ARM_MIN_BLOBS;
 use crate::write::WriteOptions;
 use crate::writer::PbfWriter;
-use crate::{BlobFilter, Element, ElementKind, ElementReader, MemberId};
+use crate::{Element, ElementKind, ElementReader, MemberId};
 
 use super::Result;
 
@@ -456,37 +454,9 @@ pub(crate) fn getid_to<'a>(
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<GetidStats> {
-    let (_, stats) = getid_dispatched(
-        input,
-        output,
-        ids,
-        opts,
-        write,
-        overrides,
-        FULL_SCAN_ARM_MIN_BLOBS,
-        host,
-    )?;
-    Ok(stats)
-}
-
-/// Dispatch the single-pass include mode on the blob-count estimate, then
-/// run. Returns the arm (`None` on the two-pass `--add-referenced` path,
-/// which is not dispatched) alongside the stats so tests can inject
-/// `min_blobs` and assert which arm auto-dispatch actually executed.
-#[allow(clippy::too_many_arguments)]
-fn getid_dispatched<'a>(
-    input: impl Into<InputSource<'a>>,
-    output: &crate::output::BoundOutput,
-    ids: &ElementIds,
-    opts: &GetidOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    min_blobs: u64,
-    host: &crate::host::Entered<'_>,
-) -> Result<(Option<ScanArm>, GetidStats)> {
     // Every route opens the input more than once, each open its own open
-    // file description (the indexdata probe, the arm estimate, the walker or
-    // the streaming reader; `add_referenced`'s one schedule walk, whose
+    // file description (the indexdata probe and the include scan's reader;
+    // `add_referenced`'s one schedule walk, whose
     // descriptor serves every reference phase, and pass 2's reader), and each is
     // derived from this one pin, so a file renamed over the input mid-run
     // cannot be read partly from each: where `/proc/self/fd` reopens the pin
@@ -501,7 +471,7 @@ fn getid_dispatched<'a>(
     // relation blob.
     // `--add-referenced` with no way or relation requested pulls nothing in
     // (only ways and relations reference anything), so it is plain include
-    // and runs on the include arms.
+    // and runs on the include scan.
     let add_referenced = opts
         .add_referenced
         .as_ref()
@@ -516,20 +486,16 @@ fn getid_dispatched<'a>(
     };
     let has_indexdata = require_indexdata(input, write.direct_reads, write.force, reason, host)?;
 
-    // The indexdata result selects an arm only for the no-references path.
-    // add_referenced still shares the refusal above: --force explicitly opts
-    // into its slower unindexed scans even though it does not dispatch an arm.
-    //
     // A partially indexed file (indexdata on some data blobs and not others,
-    // in either order) is refused on every path: both include arms, the
-    // invert walker, `--add-referenced`'s two passes and `-I`'s walk each
-    // read through a command-input walk, which refuses it once both kinds of
-    // blob have been seen (`Frames::refuse_partial_index`), whichever arm the
-    // blob count picked. An unindexed first data blob is refused by the probe
-    // above before that, unless `--force`. reference/indexdata-trust.md,
-    // "Missing and partial indexdata".
-    let (arm, result) = if let Some(add) = add_referenced {
-        let stats = getid_with_refs(
+    // in either order) is refused on every path: the include and removal
+    // scans, `--add-referenced`'s two passes and `-I`'s walk each read
+    // through a command-input walk, which refuses it once both kinds of
+    // blob have been seen (`Frames::refuse_partial_index`). An unindexed
+    // first data blob is refused by the probe above before that, unless
+    // `--force`. reference/indexdata-trust.md, "Missing and partial
+    // indexdata".
+    let result = if let Some(add) = add_referenced {
+        getid_with_refs(
             input,
             output,
             ids,
@@ -538,21 +504,24 @@ fn getid_dispatched<'a>(
             write,
             overrides,
             host,
-        )?;
-        (None, stats)
+        )?
     } else {
-        let arm = super::dispatch_scan_arm(input, has_indexdata, min_blobs, host)?;
-        let stats = filter_by_id(
+        let selection = IdSelection {
+            ids,
+            pulled: None,
+            include_matches: true,
+            strip_tags: false,
+            report_found: opts.report_found,
+        };
+        scan_by_id(
             input,
             output,
-            ids,
-            Filter::Include(arm),
+            selection,
+            has_indexdata,
             write,
             overrides,
-            opts.report_found,
             host,
-        )?;
-        (Some(arm), stats)
+        )?
     };
     host.invocation
         .counter("getid_nodes_written", result.nodes_written);
@@ -560,13 +529,13 @@ fn getid_dispatched<'a>(
         .counter("getid_ways_written", result.ways_written);
     host.invocation
         .counter("getid_relations_written", result.relations_written);
-    Ok((arm, result))
+    Ok(result)
 }
 
 /// Remove elements matching the given IDs (output everything else).
 ///
 /// Requires blob-level indexdata so the invert-mode raw-passthrough fast
-/// path at `filter_by_id` can skip re-encoding non-matching blobs. On a
+/// path at `remove_by_id` can skip re-encoding non-matching blobs. On a
 /// non-indexed PBF the fast path is unreachable and every blob would
 /// decode-and-re-encode silently; `--force` overrides.
 ///
@@ -598,7 +567,7 @@ pub(crate) fn removeid_to<'a>(
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<GetidStats> {
-    // The probe and the walk each open the input; see `getid_dispatched`.
+    // The probe and the scan each open the input; see `getid_to`.
     let pin = input.into().pin(host)?;
     let input = &pin;
     let indexed = require_indexdata(
@@ -610,121 +579,49 @@ pub(crate) fn removeid_to<'a>(
          blob is decompressed and re-encoded (significantly slower).",
         host,
     )?;
-    // Every way blob is copied whole when no way ID is requested and the blobs
-    // carry indexdata (an unindexed blob behind an indexed first blob makes
-    // the file partially indexed, which the walk refuses). The output is a
-    // subset of the input with nothing changed, so the copied declarations
-    // still hold. Otherwise way blobs are rewritten, and the rewritten ways
-    // keep their inline coordinates exactly when the input declares them, so
-    // they agree with the copied ones.
-    let ways_copied = indexed && !ids.way_ids.has_any();
-    // Invert mode is pinned to the walker arm. The streaming full-scan
-    // arm implements include mode only; fusing invert's raw passthrough
-    // into a sequential stream is possible but unmeasured (ADR-0006).
-    filter_by_id(
-        input,
-        output,
+    let selection = IdSelection {
         ids,
-        Filter::Remove { ways_copied },
-        write,
-        overrides,
-        false,
-        host,
-    )
+        pulled: None,
+        include_matches: false,
+        strip_tags: false,
+        report_found: false,
+    };
+    if indexed {
+        remove_by_id(input, output, &selection, write, overrides, host)
+    } else {
+        // Nothing can be copied whole, so every blob is decoded.
+        scan_by_id(input, output, selection, false, write, overrides, host)
+    }
 }
 
-/// What [`filter_by_id`] does with the requested IDs, and how it scans.
-/// Removal runs only on the walker arm: the streaming full-scan arm
-/// implements include mode alone, so a removal on it is not expressible.
-#[derive(Clone, Copy)]
-enum Filter {
-    /// Write the requested elements, scanning on the given arm. Every way
-    /// blob written is re-encoded.
-    Include(ScanArm),
-    /// Write everything but the requested elements, on the walker; with
-    /// `ways_copied`, every way blob is copied whole.
-    Remove { ways_copied: bool },
-}
-
-// ---------------------------------------------------------------------------
-// Single-pass filter (shared by getid without refs and removeid).
-// Include mode: skip non-matching blobs by type and ID range.
-// Invert mode: raw passthrough for non-matching blobs.
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
+/// Removal from indexed input: one header walk that copies each blob whose
+/// claimed range holds no requested ID whole, and decodes the rest on this
+/// thread (a handful for a narrow removal).
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-fn filter_by_id(
+fn remove_by_id(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
-    ids: &ElementIds,
-    filter: Filter,
+    selection: &IdSelection<'_>,
     write: &WriteOptions,
     overrides: &HeaderOverrides,
-    report_found: bool,
-    host: &crate::host::Entered<'_>,
-) -> Result<GetidStats> {
-    let (include_mode, ways_copied) = match filter {
-        Filter::Include(ScanArm::FullScan) => {
-            return filter_by_id_streaming(
-                input,
-                output,
-                ids,
-                write,
-                overrides,
-                report_found,
-                host,
-            );
-        }
-        Filter::Include(ScanArm::Walker) => (true, false),
-        Filter::Remove { ways_copied } => (false, ways_copied),
-    };
-    filter_by_id_walker(
-        input,
-        output,
-        ids,
-        include_mode,
-        ways_copied,
-        write,
-        overrides,
-        report_found,
-        host,
-    )
-}
-
-/// The walker arm: one header walk, decoding on this thread each blob the
-/// claimed kind and range keep. Decoding serially is deliberate: an
-/// include query decodes only the blobs whose range holds a requested ID,
-/// a handful on a narrow query (planet include warm under 0.2 s), and a
-/// file with enough blobs for the walk to dominate goes to the full scan
-/// arm (ADR-0006). A decode pool here would only add a hop.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)]
-fn filter_by_id_walker(
-    input: &PinnedInput,
-    output: &crate::output::BoundOutput,
-    ids: &ElementIds,
-    include_mode: bool,
-    ways_copied: bool,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    report_found: bool,
     host: &crate::host::Entered<'_>,
 ) -> Result<GetidStats> {
     use crate::blob::{BlobKind, decode_blob_to_headerblock};
     use crate::read::header_walker::HeaderWalker;
 
+    // Every way blob is copied whole when no way ID is requested (an
+    // unindexed blob behind an indexed first blob makes the file partially
+    // indexed, which the walk refuses). The output is a subset of the input
+    // with nothing changed, so the copied declarations still hold. Otherwise
+    // way blobs are rewritten, and the rewritten ways keep their inline
+    // coordinates exactly when the input declares them, so they agree with
+    // the copied ones.
+    let ids = selection.ids;
+    let ways_copied = !ids.way_ids.has_any();
     let limits = crate::commands::split::Limits::new(write.compression);
     host.invocation.marker("GETID_SCAN_START");
 
-    // Single pread-based pass over blob headers. Data bodies are only
-    // read (via pread) when the blob matters: OsmHeader (once, to emit
-    // the output header), OsmData-with-match in include mode, every
-    // OsmData in invert mode (the raw-passthrough path still needs the
-    // frame bytes). Include mode with a small ID set thus reads only
-    // the header index (~140 MB at planet) plus a handful of matching
-    // blob bodies.
     let mut walker = HeaderWalker::open(input, host)?;
     let mut data_buf = crate::read::read_buf::ReadBuf::default();
     let mut frame_buf = crate::read::read_buf::ReadBuf::default();
@@ -738,21 +635,8 @@ fn filter_by_id_walker(
         passthrough_claimed: 0,
         ways_written: 0,
         relations_written: 0,
-        found: report_found.then(ElementIds::empty),
+        found: None,
     };
-    let blob_filter = BlobFilter::new(
-        ids.node_ids.has_any(),
-        ids.way_ids.has_any(),
-        ids.relation_ids.has_any(),
-    );
-    let selection = IdSelection {
-        ids,
-        pulled: None,
-        include_matches: include_mode,
-        strip_tags: false,
-        report_found,
-    };
-    let mut blobs_skipped: u64 = 0;
     let mut blobs_passthrough: u64 = 0;
     let mut osmdata_blobs: u64 = 0;
 
@@ -796,51 +680,34 @@ fn filter_by_id_walker(
                     .as_mut()
                     .ok_or_else(|| crate::error::new_missing_header(input.path()))?;
 
-                if let Some(ref idx) = meta.index {
-                    let has_match = match idx.kind {
-                        crate::ElementKind::Node => {
-                            ids.node_ids.any_in_numeric_range(idx.min_id, idx.max_id)
-                        }
-                        crate::ElementKind::Way => {
-                            ids.way_ids.any_in_numeric_range(idx.min_id, idx.max_id)
-                        }
-                        crate::ElementKind::Relation => ids
-                            .relation_ids
-                            .any_in_numeric_range(idx.min_id, idx.max_id),
-                    };
-                    if include_mode {
-                        if !blob_filter.wants_index(idx) || !has_match {
-                            blobs_skipped += 1;
-                            continue;
-                        }
-                    } else if !has_match {
-                        // Invert mode, no ID match: raw passthrough. We
-                        // need the full frame bytes (length prefix +
-                        // header + data) to write verbatim.
-                        walker
-                            .pread_data(meta.frame_start, meta.frame_size, &mut frame_buf)
-                            .map_err(locate)?;
-                        // The blob is copied verbatim and never decoded, so
-                        // `idx.count` is what the file says about itself, not
-                        // something this command observed. It goes in its own
-                        // counter rather than into `*_written`.
-                        stats.passthrough_claimed += idx.count;
-                        // A direct walker lends the frame from this buffer's
-                        // aligned scratch, which `take` copies and leaves
-                        // behind; it follows the retention line like any
-                        // other read buffer, released before the writer
-                        // call so an oversized scratch and its copy are not
-                        // both held while the writer waits.
-                        let frame = frame_buf.take();
-                        frame_buf.release_outlier(&host.invocation);
-                        w.write_raw_owned(frame)?;
-                        blobs_passthrough += 1;
-                        continue;
-                    }
+                if let Some(ref idx) = meta.index
+                    && !claims_a_queried_id(ids, idx)
+                {
+                    // No ID match: raw passthrough. We need the full frame
+                    // bytes (length prefix + header + data) to write
+                    // verbatim.
+                    walker
+                        .pread_data(meta.frame_start, meta.frame_size, &mut frame_buf)
+                        .map_err(locate)?;
+                    // The blob is copied verbatim and never decoded, so
+                    // `idx.count` is what the file says about itself, not
+                    // something this command observed. It goes in its own
+                    // counter rather than into `*_written`.
+                    stats.passthrough_claimed += idx.count;
+                    // A direct walker lends the frame from this buffer's
+                    // aligned scratch, which `take` copies and leaves
+                    // behind; it follows the retention line like any
+                    // other read buffer, released before the writer
+                    // call so an oversized scratch and its copy are not
+                    // both held while the writer waits.
+                    let frame = frame_buf.take();
+                    frame_buf.release_outlier(&host.invocation);
+                    w.write_raw_owned(frame)?;
+                    blobs_passthrough += 1;
+                    continue;
                 }
-                // Blob might contain matching IDs, or the blob carries no
-                // indexdata and we must decode to check. Pread the data
-                // and run the per-element filter.
+                // The blob may hold an ID to remove: decode it and run the
+                // per-element filter.
                 let data = walker
                     .pread_data(meta.data_offset, meta.data_size, &mut data_buf)
                     .map_err(locate)?;
@@ -864,9 +731,8 @@ fn filter_by_id_walker(
                     meta.index.as_ref().map(|idx| idx.kind),
                 );
                 output_blocks.clear();
-                let outcome =
-                    process_block(buffer, &mut bb, &mut output_blocks, &selection, coords)
-                        .map_err(locate)?;
+                let outcome = process_block(buffer, &mut bb, &mut output_blocks, selection, coords)
+                    .map_err(locate)?;
                 // Only an unindexed blob can be a way blob decoded under a
                 // header that declared the copied way enrichments (with
                 // them, no way ID is removed, so an indexed way blob never
@@ -893,11 +759,6 @@ fn filter_by_id_walker(
                 stats.nodes_written += outcome.nodes;
                 stats.ways_written += outcome.ways;
                 stats.relations_written += outcome.relations;
-                if let Some(found) = stats.found.as_mut() {
-                    for (kind, id) in outcome.found {
-                        found.insert(kind, id);
-                    }
-                }
             }
             _ => {}
         }
@@ -906,14 +767,6 @@ fn filter_by_id_walker(
     let mut writer = writer.ok_or_else(|| crate::error::new_missing_header(input.path()))?;
     host.invocation
         .counter("walk_actual_osmdata_blobs", osmdata_blobs);
-    if blobs_skipped > 0 {
-        crate::host::diag!(
-            host.diagnostics,
-            Note,
-            "getid.blobs_skipped",
-            "{blobs_skipped} blobs skipped by ID range filter"
-        );
-    }
     if blobs_passthrough > 0 {
         crate::host::diag!(
             host.diagnostics,
@@ -927,162 +780,129 @@ fn filter_by_id_walker(
     Ok(stats)
 }
 
-/// Sequential include scan: read frame headers, skip non-matching OSMData
-/// payloads via the indexdata kind + ID-range prescreen, and read + decode
-/// only intersecting blobs. Payload skips retain buffered bytes when possible.
-///
-/// This is the measured high-blob-count arm for getid include mode
-/// (ADR-0006). It deliberately does NOT use the pipelined reader: with a
-/// sparse query nearly every blob is skipped, so the run is bounded by
-/// walking headers and skipping payloads, and per-frame pipeline overhead
-/// (permit accounting, rayon dispatch, channel hops) times millions of
-/// small blobs loses to a plain sequential read loop.
-#[allow(clippy::too_many_lines)]
-fn filter_by_id_streaming(
+/// [`scan_by_id`]'s transform. With `selects`, for an include scan of indexed
+/// input, a data blob whose claim rules out every queried ID is passed over by
+/// its header, before anything of it is fetched; every other one is decoded,
+/// searched and its output framed on a worker.
+struct SelectedIds<'a> {
+    selection: IdSelection<'a>,
+    selects: bool,
+    coords: crate::owned::WayCoords,
+    limits: &'a crate::commands::split::Limits,
+    metrics: &'a crate::write::metrics::WriterMetrics,
+    /// Data blobs passed over.
+    skipped: &'a std::sync::atomic::AtomicU64,
+}
+
+impl crate::read::pipeline::DecodeTransform for SelectedIds<'_> {
+    type Out = (Vec<crate::writer::EncodedFrame>, BlockOutcome);
+    const PARSE_INDEXDATA: bool = true;
+
+    fn selects(&self) -> bool {
+        self.selects
+    }
+
+    fn wants(&self, header: &crate::blob::WireBlobHeader) -> bool {
+        header
+            .index()
+            .is_none_or(|idx| claims_a_queried_id(self.selection.ids, &idx))
+    }
+
+    fn passed_over(&self) {
+        self.skipped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn apply(
+        &self,
+        blob: &crate::blob::Blob,
+        decode: crate::read::pipeline::Decoder<'_>,
+    ) -> Option<Result<Self::Out>> {
+        if blob.get_type() != crate::blob::BlobType::OsmData {
+            return None;
+        }
+        let selected = decode.buffer(|buffer| {
+            let mut bb = None;
+            let mut output = Vec::new();
+            let outcome =
+                process_block(buffer, &mut bb, &mut output, &self.selection, self.coords)?;
+            crate::commands::split::fit_blocks(&mut output, self.limits)?;
+            Ok((output, outcome))
+        });
+        // Framed once the blob's buffer is back in the pool.
+        Some(selected.and_then(|(output, outcome)| {
+            let frames = crate::commands::split::frame_fitted(output, self.limits, self.metrics)?;
+            Ok((frames, outcome))
+        }))
+    }
+}
+
+/// The single-pass scan on the pipelined reader: an include query, whatever
+/// the input, and a removal from unindexed input. `selects` says whether a
+/// blob can be ruled out by its header (an include query on indexed input):
+/// those payloads are then never read and helpers read ahead of the walk
+/// (`read::positional`), and otherwise the whole file is streamed with
+/// read-ahead (`read::stream_ahead`). Frames of unknown type are passed over.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn scan_by_id(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
-    ids: &ElementIds,
+    selection: IdSelection<'_>,
+    selects: bool,
     write: &WriteOptions,
     overrides: &HeaderOverrides,
-    report_found: bool,
     host: &crate::host::Entered<'_>,
 ) -> Result<GetidStats> {
-    use crate::blob::{BlobKind, decode_blob_to_headerblock};
-    use crate::file_reader::FileReader;
-    use crate::read::frame::Frames;
-
-    let limits = crate::commands::split::Limits::new(write.compression);
     host.invocation.marker("GETID_SCAN_START");
-
-    let blob_filter = BlobFilter::new(
-        ids.node_ids.has_any(),
-        ids.way_ids.has_any(),
-        ids.relation_ids.has_any(),
-    );
-    let mut writer: Option<PbfWriter<FileWriter>> = None;
-    let mut coords = crate::owned::WayCoords::Drop;
+    let reader = ElementReader::open_in(input, write.direct_reads, host)?
+        .refusing_kind_claims()
+        .skipping_unknown_frames();
+    let coords = crate::owned::WayCoords::of_input(reader.header());
+    let mut writer = writer_from_header(
+        output,
+        write.compression,
+        reader.header(),
+        &OutputFacts::carry(coords.rewritten()),
+        overrides,
+        write.backend,
+        host,
+    )?;
+    let limits = crate::commands::split::Limits::new(writer.compression());
+    let skipped = std::sync::atomic::AtomicU64::new(0);
     let mut stats = GetidStats {
         nodes_written: 0,
         passthrough_claimed: 0,
         ways_written: 0,
         relations_written: 0,
-        found: report_found.then(ElementIds::empty),
+        found: selection.report_found.then(ElementIds::empty),
     };
-    let selection = IdSelection {
-        ids,
-        pulled: None,
-        include_matches: true,
-        strip_tags: false,
-        report_found,
+    let transform = SelectedIds {
+        selection,
+        selects,
+        coords,
+        limits: &limits,
+        metrics: &host.invocation.metrics().writer,
+        skipped: &skipped,
     };
-    let mut blobs_skipped: u64 = 0;
-    let mut osmdata_blobs: u64 = 0;
-
-    // Positional: a payload whose indexdata rules it out is passed over by
-    // its declared extent, never read (`read::positional_source`).
-    let mut frames = Frames::of_file_input(
-        FileReader::open_in(input, write.direct_reads, &host.invocation)?,
-        input.path(),
-        host,
-    )
-    .into_positional()
-    .unwrap_or_else(|frames| frames);
-    let mut decompress_buf: Vec<u8> = Vec::new();
-    let mut bb = None;
-    let mut output_blocks: Vec<OwnedBlock> = Vec::new();
-    let mut st_scratch: Vec<(u32, u32)> = Vec::new();
-    let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
-
-    // No speculative helpers (`read::positional`): the walk starts the
-    // output writer, whose required threads optional helpers must never
-    // crowd out.
-    while let Some(frame) = frames.next_header()? {
-        // The frame loop owns the provenance of failures on this frame.
-        let id = frame.id;
-        match frame.header.blob_type {
-            // The frame walk refuses a second OSMHeader, so this is the only
-            // one.
-            BlobKind::OsmHeader => {
-                let mut payload = Vec::with_capacity(frame.data_size);
-                frames.read_payload(&mut payload)?;
-                let header =
-                    decode_blob_to_headerblock(&payload).map_err(|e| frames.locate(id, e))?;
-                coords = crate::owned::WayCoords::of_input(&header);
-                let header_bytes = super::output_header::build_one(
-                    &header,
-                    &OutputFacts::carry(coords.rewritten()),
-                    overrides,
-                    host,
-                )?
-                .bytes;
-                writer = Some(super::writer_from_header_bytes(
-                    output,
-                    write.compression,
-                    &header_bytes,
-                    write.backend,
-                    host,
-                )?);
-            }
-            BlobKind::OsmData => {
-                osmdata_blobs += 1;
-                let w = writer
-                    .as_mut()
-                    .ok_or_else(|| crate::error::new_missing_header(input.path()))?;
-                let index = frame
-                    .header
-                    .indexdata
-                    .as_ref()
-                    .and_then(|data| crate::blob_meta::BlobIndex::deserialize(data));
-                if let Some(ref idx) = index
-                    && (!blob_filter.wants_index(idx) || !claims_a_queried_id(ids, idx))
-                {
-                    frames.skip_payload()?;
-                    blobs_skipped += 1;
-                    continue;
-                }
-                // Blob might contain matching IDs, or carries no indexdata
-                // and must be decoded to check.
-                let mut payload = Vec::with_capacity(frame.data_size);
-                frames.read_payload(&mut payload)?;
-                let locate = |e: Error| frames.locate(id, e);
-                decompress_buf.clear();
-                crate::blob::decompress_blob_raw_into(&payload, &mut decompress_buf)
-                    .map_err(locate)?;
-                // Move the decompressed Vec into the block: no Bytes round-trip,
-                // no second whole-buffer copy (the `new_with_scratch(Bytes)` route
-                // paid a `to_vec`). `decompress_buf` is reallocated next blob.
-                // As on the walker, the selection validates the kind claim.
-                let buffer = BlockBuffer::new(
-                    std::mem::take(&mut decompress_buf),
-                    None,
-                    &mut st_scratch,
-                    &mut gr_scratch,
-                    index.as_ref().map(|idx| idx.kind),
-                );
-                output_blocks.clear();
-                let outcome =
-                    process_block(buffer, &mut bb, &mut output_blocks, &selection, coords)
-                        .map_err(locate)?;
-                crate::commands::split::fit_blocks(&mut output_blocks, &limits).map_err(locate)?;
-                for block in output_blocks.drain(..) {
-                    w.write_primitive_block_owned(block)?;
-                }
-                stats.nodes_written += outcome.nodes;
-                stats.ways_written += outcome.ways;
-                stats.relations_written += outcome.relations;
-                if let Some(found) = stats.found.as_mut() {
-                    for (kind, id) in outcome.found {
-                        found.insert(kind, id);
-                    }
-                }
-            }
-            _ => frames.skip_payload()?,
+    let mut blobs_read: u64 = 0;
+    reader.for_each_fused_blob(transform, |(frames, outcome)| {
+        blobs_read += 1;
+        for frame in frames {
+            writer.write_encoded_frame(frame)?;
         }
-    }
-
-    let mut writer = writer.ok_or_else(|| crate::error::new_missing_header(input.path()))?;
+        stats.nodes_written += outcome.nodes;
+        stats.ways_written += outcome.ways;
+        stats.relations_written += outcome.relations;
+        if let Some(found) = stats.found.as_mut() {
+            for (kind, id) in outcome.found {
+                found.insert(kind, id);
+            }
+        }
+        Ok(())
+    })?;
+    let blobs_skipped = skipped.load(std::sync::atomic::Ordering::Relaxed);
     host.invocation
-        .counter("walk_actual_osmdata_blobs", osmdata_blobs);
+        .counter("walk_actual_osmdata_blobs", blobs_read + blobs_skipped);
     if blobs_skipped > 0 {
         crate::host::diag!(
             host.diagnostics,
@@ -1148,7 +968,7 @@ fn getid_with_refs(
     // repeated ID is read. Unindexed input (only on a forced run) is read
     // whole by every phase, and pass 2 reads its one file-order schedule
     // once. A partially indexed file is refused by the walk as on every
-    // getid path (see `getid_dispatched`); a blob whose claim its contents
+    // getid path (see `getid_to`); a blob whose claim its contents
     // contradict is refused when a phase decodes it. Only a request naming
     // a way or a relation comes here: nodes alone pull nothing in, and that
     // request is plain include.
@@ -1977,14 +1797,14 @@ mod tests {
         found
     }
 
-    /// Both include arms select negative IDs exactly, through the signed
+    /// The include scan selects negative IDs exactly, through the signed
     /// numeric range prefilter: in a zero-and-negatives blob, a
     /// negative-only blob, a blob straddling zero and a blob holding both
     /// `i64` extremes (one dense run, so the output's delta wraps). A query
     /// inside a negative-only blob's range that names no element of it, and
     /// one outside every range, select nothing; no magnitude twin leaks in.
     #[test]
-    fn include_arms_select_negative_ids_exactly() {
+    fn include_scans_select_negative_ids_exactly() {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_node_blobs(
@@ -1999,19 +1819,19 @@ mod tests {
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
         assert_eq!(
-            ids_from_both_arms(&input, &["n-7", "n2", "n-1"], &host),
+            ids_from_both_scans(&input, &["n-7", "n2", "n-1"], &host),
             vec![-7, -1, 2]
         );
         assert_eq!(
-            ids_from_both_arms(&input, &["n-6"], &host),
+            ids_from_both_scans(&input, &["n-6"], &host),
             Vec::<i64>::new()
         );
         assert_eq!(
-            ids_from_both_arms(&input, &["n-100"], &host),
+            ids_from_both_scans(&input, &["n-100"], &host),
             Vec::<i64>::new()
         );
         assert_eq!(
-            ids_from_both_arms(
+            ids_from_both_scans(
                 &input,
                 &["n-9223372036854775808", "n9223372036854775807"],
                 &host
@@ -2035,14 +1855,13 @@ mod tests {
         .unwrap()
         .bind(&host.invocation)
         .unwrap();
-        filter_by_id(
+        scan_by_id(
             &PinnedInput::pin(&input, &host).unwrap(),
             &staged,
-            &query,
-            super::Filter::Include(ScanArm::Walker),
+            id_selection(&query),
+            true,
             &WriteOptions::default(),
             &HeaderOverrides::default(),
-            false,
             &host,
         )
         .unwrap();
@@ -2229,7 +2048,7 @@ mod tests {
     /// `--add-referenced`'s pass 1 schedule walk (a way ID requested) and the `-I`
     /// reader, each with the typed partial missing-indexdata error located
     /// at the way blob (ordinal 2: the header is 0, the node blob 1). The
-    /// paths that refuse mid-write (both include arms, the invert walker,
+    /// paths that refuse mid-write (the include scan, the invert walker,
     /// pass 2) are pinned by the CLI input-contract table, in both orders:
     /// this crate's test builds assert on a writer dropped unflushed, which
     /// is what an error return mid-write does.
@@ -2281,9 +2100,10 @@ mod tests {
         refused("-I", parse_ids_from_pbf(&input, false, &host).map(drop));
     }
 
-    /// Run the same include-mode query under both arms, assert they emit
-    /// identical element sets, and return that common (sorted) ID list.
-    fn ids_from_both_arms(
+    /// Run the same include query with blobs ruled out by their headers and
+    /// with every blob read, assert they emit identical element sets, and
+    /// return that common (sorted) ID list.
+    fn ids_from_both_scans(
         input: &Path,
         query: &[&str],
         host: &crate::host::Entered<'_>,
@@ -2291,9 +2111,9 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let query: Vec<String> = query.iter().map(|s| (*s).to_owned()).collect();
         let query = parse_ids(&query).unwrap();
-        let walker = dir.path().join("walker.pbf");
-        let full_scan = dir.path().join("full-scan.pbf");
-        for (output, arm) in [(&walker, ScanArm::Walker), (&full_scan, ScanArm::FullScan)] {
+        let selecting = dir.path().join("selecting.pbf");
+        let reading_all = dir.path().join("reading-all.pbf");
+        for (output, selects) in [(&selecting, true), (&reading_all, false)] {
             let staged = crate::output::Output::new(
                 output,
                 crate::output::Overwrite::Refuse,
@@ -2301,31 +2121,34 @@ mod tests {
             )
             .unwrap();
             let staged = staged.bind(&host.invocation).unwrap();
-            filter_by_id(
+            let selection = IdSelection {
+                report_found: false,
+                ..id_selection(&query)
+            };
+            scan_by_id(
                 &PinnedInput::pin(input, host).unwrap(),
                 &staged,
-                &query,
-                super::Filter::Include(arm),
+                selection,
+                selects,
                 &WriteOptions::default(),
                 &HeaderOverrides::default(),
-                false,
                 host,
             )
             .unwrap();
             staged.publish().unwrap();
         }
-        let walker_ids = read_ids(&walker, host);
-        assert_eq!(walker_ids, read_ids(&full_scan, host));
-        walker_ids
+        let ids = read_ids(&selecting, host);
+        assert_eq!(ids, read_ids(&reading_all, host));
+        ids
     }
 
     #[test]
-    fn walker_and_full_scan_include_arms_emit_the_same_elements() {
+    fn include_scans_emit_the_same_elements_whether_or_not_they_select() {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_blocks(&input, &[1, 2], Some((10, &[1, 2])), true);
         assert_eq!(
-            ids_from_both_arms(
+            ids_from_both_scans(
                 &input,
                 &["n1", "w10"],
                 &crate::host::Host::for_tests().entered()
@@ -2335,7 +2158,7 @@ mod tests {
     }
 
     #[test]
-    fn include_arms_skip_rejected_payloads_before_a_match() {
+    fn include_scans_skip_rejected_payloads_before_a_match() {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_blocks(&input, &[1, 2], Some((10, &[1, 2])), true);
@@ -2344,243 +2167,32 @@ mod tests {
         // Reject the node blob by kind, then by ID range while still asking
         // for nodes. In both cases the following way payload must be read.
         for query in [&["w10"][..], &["n999", "w10"][..]] {
-            assert_eq!(ids_from_both_arms(&input, query, &host), vec![10]);
+            assert_eq!(ids_from_both_scans(&input, query, &host), vec![10]);
         }
         // Also skip the final payload after reading a matching node blob.
-        assert_eq!(ids_from_both_arms(&input, &["n1"], &host), vec![1]);
+        assert_eq!(ids_from_both_scans(&input, &["n1"], &host), vec![1]);
     }
 
     #[test]
-    fn include_arms_agree_on_empty_query_result() {
+    fn include_scans_agree_on_empty_query_result() {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_blocks(&input, &[1, 2], Some((10, &[1, 2])), true);
         assert!(
-            ids_from_both_arms(&input, &["n999"], &crate::host::Host::for_tests().entered())
+            ids_from_both_scans(&input, &["n999"], &crate::host::Host::for_tests().entered())
                 .is_empty()
         );
     }
 
     #[test]
-    fn include_arms_agree_on_single_data_blob_file() {
+    fn include_scans_agree_on_single_data_blob_file() {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_blocks(&input, &[1, 2], None, true);
         assert_eq!(
-            ids_from_both_arms(&input, &["n2"], &crate::host::Host::for_tests().entered()),
+            ids_from_both_scans(&input, &["n2"], &crate::host::Host::for_tests().entered()),
             vec![2]
         );
-    }
-
-    /// The streaming full-scan arm reads only the pinned input. It needs an
-    /// estimate past `FULL_SCAN_ARM_MIN_BLOBS` to dispatch, which no fixture
-    /// reaches through the public `getid`, so this drives `getid_dispatched`
-    /// with the threshold at one; `crates/lib/tests/fault_getid_input.rs` covers every
-    /// other route. Three opens: the probe, the estimate walk and the
-    /// streaming reader. The replacement is armed after each in turn, in
-    /// both reopen modes, buffered and `O_DIRECT`.
-    #[cfg(pbfhogg_test_hooks)]
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn full_scan_arm_reads_only_the_pinned_input() {
-        use std::sync::atomic::Ordering;
-        const OPENS: u64 = 3;
-        let dir = crate::path_guard::tests::scratch();
-        let input = dir.path().join("in.pbf");
-        let replacement = dir.path().join("replacement.pbf");
-        let query = parse_ids(&["n1".to_owned(), "w10".to_owned()]).unwrap();
-        let opts = GetidOptions {
-            add_referenced: None,
-            report_found: false,
-        };
-        let run = |output: &Path, host: &crate::host::Host, direct: bool| {
-            let host = &host.enter()?;
-            let staged = crate::output::Output::new(
-                output,
-                crate::output::Overwrite::Replace,
-                &crate::host::Diagnostics::discard(),
-            )
-            .unwrap();
-            let write = WriteOptions {
-                direct_reads: direct,
-                ..WriteOptions::default()
-            };
-            let staged = staged.bind(&host.invocation).unwrap();
-            let result = getid_dispatched(
-                &input,
-                &staged,
-                &query,
-                &opts,
-                &write,
-                &HeaderOverrides::default(),
-                1,
-                host,
-            );
-            if result.is_ok() {
-                staged.publish().unwrap();
-            }
-            result
-        };
-        // The getid reach row makes the probe and streaming fallback
-        // direct, with the intervening estimate walk buffered.
-        let witness = |report: &crate::test_hooks::InputReplacement,
-                       host: &crate::host::Host,
-                       direct: bool,
-                       cell: &str| {
-            use crate::test_hooks::Transport::{Buffered, Direct};
-            let expected = if direct {
-                [Direct, Buffered, Direct]
-            } else {
-                [Buffered; 3]
-            };
-            assert_eq!(report.transports, expected, "{cell}: transports");
-            let mut direct_opens = None;
-            host.invocation.for_each_counter(|name, value| {
-                if name == "direct_io_read_opens" {
-                    direct_opens = Some(value);
-                }
-            });
-            assert_eq!(
-                direct_opens,
-                Some(if direct { 2 } else { 0 }),
-                "{cell}: O_DIRECT read opens"
-            );
-        };
-        let mut directs = vec![false];
-        if cfg!(feature = "linux-direct-io") {
-            directs.push(true);
-        }
-        for direct in directs {
-            write_blocks(&input, &[1, 2], Some((10, &[1, 2])), true);
-            let reference = dir.path().join("reference.pbf");
-            let host_owner = crate::host::Host::for_tests();
-            let host = host_owner.entered();
-            host.invocation
-                .faults()
-                .arm_input_replacement(&input, &replacement, OPENS + 1);
-            match run(&reference, &host, direct) {
-                Ok((arm, _)) => assert_eq!(arm, Some(ScanArm::FullScan), "direct {direct}"),
-                #[cfg(feature = "linux-direct-io")]
-                Err(e) if direct && crate::test_support::is_direct_io_refusal(&e) => {
-                    crate::test_support::skip(format!(
-                        "the direct transport: O_DIRECT not supported: {e}"
-                    ));
-                    continue;
-                }
-                Err(e) => panic!("direct {direct}: unreplaced run: {e}"),
-            }
-            let counted = host.invocation.faults().input_replacement().unwrap();
-            assert_eq!(
-                (counted.attempts, counted.verified, counted.fired),
-                (OPENS, OPENS, false),
-                "direct {direct}: {counted:?}"
-            );
-            witness(&counted, &host, direct, "unreplaced run");
-            let expected = std::fs::read(&reference).unwrap();
-            assert_eq!(read_ids(&reference, &host), vec![1, 10]);
-
-            for after in 1..=OPENS {
-                for force_path in [true, false] {
-                    write_blocks(&input, &[1, 2], Some((10, &[1, 2])), true);
-                    // Other IDs entirely: a run that read any of it would
-                    // write different bytes.
-                    write_blocks(&replacement, &[1_001, 1_002], Some((1_010, &[1_001])), true);
-                    let host_owner = crate::host::Host::for_tests();
-                    let host = host_owner.entered();
-                    host.invocation
-                        .faults()
-                        .force_pin_path_reopen
-                        .store(force_path, Ordering::Relaxed);
-                    let procfs = PinnedInput::pin(&input, &host)
-                        .unwrap()
-                        .reopens_through_procfs();
-                    host.invocation
-                        .faults()
-                        .arm_input_replacement(&input, &replacement, after);
-                    let output = dir.path().join("out.pbf");
-                    let result = run(&output, &host, direct);
-                    let cell = format!("direct {direct}, after open {after}, procfs {procfs}");
-                    #[cfg(feature = "linux-direct-io")]
-                    if let Err(e) = &result
-                        && direct
-                        && crate::test_support::is_direct_io_refusal(e)
-                    {
-                        crate::test_support::skip(format!("{cell}: O_DIRECT not supported: {e}"));
-                        continue;
-                    }
-                    let report = host.invocation.faults().input_replacement().unwrap();
-                    assert!(report.fired, "{cell}: {report:?}");
-                    if procfs || after == OPENS {
-                        let (arm, _) = result.unwrap_or_else(|e| panic!("{cell}: {e}"));
-                        assert_eq!(arm, Some(ScanArm::FullScan), "{cell}");
-                        assert_eq!(report.attempts, OPENS, "{cell}: {report:?}");
-                        assert_eq!(report.verified, OPENS, "{cell}: {report:?}");
-                        witness(&report, &host, direct, &cell);
-                        assert_eq!(report.refused, 0, "{cell}: {report:?}");
-                        assert_eq!(std::fs::read(&output).unwrap(), expected, "{cell}");
-                        std::fs::remove_file(&output).unwrap();
-                    } else if cfg!(unix) {
-                        let err = result
-                            .err()
-                            .unwrap_or_else(|| panic!("{cell}: must refuse"));
-                        assert!(
-                            matches!(err.kind(), crate::ErrorKind::InputReplaced),
-                            "{cell}: {err:?}"
-                        );
-                        assert_eq!(
-                            (report.attempts, report.refused),
-                            (after + 1, 1),
-                            "{cell}: {report:?}"
-                        );
-                        assert!(!output.exists(), "{cell}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn auto_dispatch_crosses_arms_at_the_injected_threshold() {
-        let dir = crate::path_guard::tests::scratch();
-        let input = dir.path().join("input.pbf");
-        write_blocks(&input, &[1, 2], Some((10, &[1, 2])), true);
-        let query = parse_ids(&["n1".to_owned(), "w10".to_owned()]).unwrap();
-        let opts = GetidOptions {
-            add_referenced: None,
-            report_found: false,
-        };
-        for (min_blobs, expected_arm) in [
-            (1, ScanArm::FullScan),
-            (FULL_SCAN_ARM_MIN_BLOBS, ScanArm::Walker),
-        ] {
-            let output = dir.path().join(format!("out-{min_blobs}.pbf"));
-            let staged = crate::output::Output::new(
-                &output,
-                crate::output::Overwrite::Refuse,
-                &crate::host::Diagnostics::discard(),
-            )
-            .unwrap();
-            let host_owner = crate::host::Host::for_tests();
-            let host = host_owner.entered();
-            let staged = staged.bind(&host.invocation).unwrap();
-            let (arm, _) = getid_dispatched(
-                &input,
-                &staged,
-                &query,
-                &opts,
-                &WriteOptions::default(),
-                &HeaderOverrides::default(),
-                min_blobs,
-                &host,
-            )
-            .unwrap();
-            staged.publish().unwrap();
-            assert_eq!(arm, Some(expected_arm));
-            assert_eq!(
-                read_ids(&output, &crate::host::Host::for_tests().entered()),
-                vec![1, 10]
-            );
-        }
     }
 
     fn run_block(

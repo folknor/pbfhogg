@@ -1043,10 +1043,16 @@ fn deliver_until_error<S: OutputSink>(
 /// leave a partial page of alignment zeros on the end, which is harder to
 /// diagnose, not easier. The thing that must not be lost is the *report*,
 /// and that is the error returned here.
+///
+/// Init success is sent on `init_tx` once the writeback helper is born, or is
+/// not needed: the constructor's return then means every thread this writer
+/// requires exists, so a caller may start optional ones. A refused helper goes
+/// to the constructor as its error.
 #[allow(clippy::needless_pass_by_value)] // Thread entry point owns the receiver moved into std::thread::spawn.
 pub(super) fn writer_thread(
     inbox: Inbox,
     mut sink: FileOutputSink<'_>,
+    init_tx: SyncSender<Result<()>>,
     expected: &SeqTotal,
 ) -> Result<()> {
     use super::pool_failure::FirstFailure;
@@ -1057,21 +1063,35 @@ pub(super) fn writer_thread(
         deliver_in_order(&inbox, &mut sink, expected, &invocation.metrics().writer)?;
         sink.finish()
     };
-    if !range_writeback::enabled(sink.finish) {
-        return deliver(sink);
-    }
-    let Some(buffered) = sink.writer.buffered() else {
+    let buffered = if range_writeback::enabled(sink.finish) {
+        sink.writer.buffered()
+    } else {
+        None
+    };
+    let Some(buffered) = buffered else {
+        init_tx.send(Ok(())).ok();
         return deliver(sink);
     };
     // The helper borrows a duplicate of the writer's descriptor while
     // the sink keeps sole use of the cursor. Range writeback is positional.
-    let file = buffered
-        .get_ref()
-        .try_clone()
-        .map_err(|e| Error::from(e).context("duplicate staged output descriptor for writeback"))?;
+    let file = match buffered.get_ref().try_clone() {
+        Ok(file) => file,
+        Err(e) => {
+            let error = Error::from(e).context("duplicate staged output descriptor for writeback");
+            init_tx.send(Err(error.clone())).ok();
+            return Err(error);
+        }
+    };
     let failure = FirstFailure::new();
     crate::threads::scope(&invocation, |scope| {
-        let (writeback, handle) = RangeWriteback::spawn(scope, &file, &failure, &invocation)?;
+        let (writeback, handle) = match RangeWriteback::spawn(scope, &file, &failure, &invocation) {
+            Ok(started) => started,
+            Err(error) => {
+                init_tx.send(Err(error.clone())).ok();
+                return Err(error);
+            }
+        };
+        init_tx.send(Ok(())).ok();
         sink.writeback = Some(writeback);
         if let Err(e) = deliver(sink) {
             failure.record(e);

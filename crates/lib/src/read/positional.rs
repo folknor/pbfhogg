@@ -649,11 +649,10 @@ impl Drop for FinishOnExit<'_, '_> {
 /// Run `body` with helpers for the walk `seed` came from (none when `seed`
 /// is `None`: a reader that did not enter the positional mode), stopped and
 /// joined when `body` returns or unwinds. For a serial walk that owns no
-/// scope of its own. `warmers` caps the cache warmers.
+/// scope of its own.
 pub(crate) fn with_speculation<T, A>(
     seed: Option<Seed>,
     authorize: Option<&A>,
-    warmers: usize,
     invocation: &crate::host::Recorder,
     body: impl FnOnce() -> T,
 ) -> T
@@ -664,7 +663,7 @@ where
         return body();
     };
     crate::threads::scope(invocation, |scope| {
-        let helpers = speculate_with(scope, seed, authorize, warmers, invocation);
+        let helpers = speculate(scope, seed, authorize, invocation);
         let result = body();
         drop(helpers);
         result
@@ -679,21 +678,6 @@ pub(crate) fn speculate<'w, 'scope, 'env, 'a, A>(
     scope: &'w crate::threads::Scope<'w, 'scope, 'env>,
     seed: Seed,
     authorize: Option<&'a A>,
-    invocation: &'a crate::host::Recorder,
-) -> Helpers<'a>
-where
-    'a: 'scope,
-    A: Fn(&WireBlobHeader) -> bool + Sync,
-{
-    speculate_with(scope, seed, authorize, POSITIONAL_SPECULATORS, invocation)
-}
-
-/// [`speculate`] with at most `max_warmers` cache warmers.
-pub(crate) fn speculate_with<'w, 'scope, 'env, 'a, A>(
-    scope: &'w crate::threads::Scope<'w, 'scope, 'env>,
-    seed: Seed,
-    authorize: Option<&'a A>,
-    max_warmers: usize,
     invocation: &'a crate::host::Recorder,
 ) -> Helpers<'a>
 where
@@ -741,12 +725,14 @@ where
         }
     }
     // At most one warmer per smallest window past the one the walk starts in
-    // (the windows are sized later), and at most `max_warmers`, so a short
-    // input does not spawn the whole set.
+    // (the windows are sized later), and at most `POSITIONAL_SPECULATORS`, so a
+    // short input does not spawn the whole set.
     let windows = size
         .saturating_sub(start.saturating_add(POSITIONAL_WINDOW_MIN_BYTES))
         .div_ceil(POSITIONAL_WINDOW_MIN_BYTES);
-    let warmers = usize::try_from(windows).map_or(max_warmers, |windows| windows.min(max_warmers));
+    let warmers = usize::try_from(windows).map_or(POSITIONAL_SPECULATORS, |windows| {
+        windows.min(POSITIONAL_SPECULATORS)
+    });
     let readers = if reads_bodies {
         POSITIONAL_BODY_READERS - 1
     } else {

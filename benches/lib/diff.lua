@@ -33,6 +33,10 @@ function M.run(params, old, new, output_name)
     end
     local options = profiling.options("diff", params.stop)
     options.measured = true
+    -- Only diff-pair registers --cache.
+    if params.cache and params.cache ~= "none" then
+        options[params.cache] = { old, new }
+    end
     local r = binary_with(options, "diff", old, new, flags)
     record.summary = r.stderr
     if params.verbose == "yes" then print(r.stdout); print(r.stderr) end

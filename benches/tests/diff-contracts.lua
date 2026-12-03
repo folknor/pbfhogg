@@ -49,6 +49,22 @@ for _, format in ipairs({ "default", "osc" }) do
         end)
     end
 end
+test("diff-pair prepares both inputs and restricts the kind", function()
+    local args = { table.unpack(PAIR) }
+    for _, arg in ipairs({ "--type", "relation", "--cache", "cold" }) do args[#args + 1] = arg end
+    local r = invoke("diff-pair", args, { { exit = 1, outputs = { ["diff.txt"] = "abc" } } })
+    assert(r.outcome == "completed", r.reason)
+    local c = r.calls[1]
+    assert(has(c.argv, "--type", "relation"))
+    assert(#c.cold == 2 and c.cold[1] == DATA .. "base.pbf" and c.cold[2] == DATA .. "later.pbf")
+end)
+test("diff-pair refuses --type with OSC output", function()
+    local args = { table.unpack(PAIR) }
+    for _, arg in ipairs({ "--type", "relation", "--format", "osc" }) do args[#args + 1] = arg end
+    local r = invoke("diff-pair", args, {})
+    assert(r.outcome == "refused", r.reason)
+    assert(r.reason:find("text-only", 1, true), r.reason)
+end)
 for _, case in ipairs({
     { exit = 1, trusted = false, reason = "ended with exit 1" },
     { exit = 2, trusted = true, reason = "ended with exit 2" },

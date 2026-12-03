@@ -55,8 +55,7 @@ pub(crate) struct BlobCountEstimate {
 /// bodies selectively via pread) or scan the whole file in one pass.
 ///
 /// The full-scan mechanism is per-command: getparents decodes a large byte
-/// fraction and uses the pipelined reader; getid include streams frames
-/// sequentially and decodes only prescreen survivors.
+/// fraction and uses the pipelined reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScanArm {
     Walker,

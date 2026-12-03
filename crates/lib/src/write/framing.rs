@@ -241,8 +241,8 @@ fn split_into_pieces(parts: &[&[u8]], total: usize, piece: usize, out: &mut Vec<
 ///
 /// A caller that owns its uncompressed block takes [`frame_owned_blob`]
 /// instead, which hands the block on as the frame's body segment rather
-/// than copying it here: the writer's own framing jobs and repack's
-/// workers do. See reference/performance/write-pipeline.md.
+/// than copying it here: the writer's own framing jobs do, and workers that
+/// frame the blocks they own. See reference/performance/write-pipeline.md.
 ///
 /// NOTE: a buffer recycling pool was attempted to eliminate the per-call
 /// allocation via `Arc<Mutex<Vec<Vec<u8>>>>` shared between rayon workers and

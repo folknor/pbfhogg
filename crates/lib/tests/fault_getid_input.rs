@@ -12,10 +12,7 @@
 //!
 //! The opens, in order (see `Route::opens`):
 //!
-//! - include: the indexdata probe, the arm estimate walk (indexed input
-//!   only; an unindexed one always takes the walker) and the walker. The
-//!   streaming full-scan arm needs an estimate no fixture reaches through
-//!   the public entry; a unit test in `crates/lib/src/commands/getid` covers it.
+//! - include: the indexdata probe and the scan's reader.
 //! - `add_referenced`: the probe, pass 1's one schedule walk (only with a
 //!   way or relation ID requested; its descriptor serves every reference
 //!   phase, so the relation reads, the second of which runs only when a
@@ -88,21 +85,20 @@ impl Route {
     fn opens(self) -> u64 {
         match self.mode {
             _ if self.references() => 3,
-            Mode::Include | Mode::AddReferenced => 2 + u64::from(!self.unindexed),
-            Mode::Remove => 2,
+            Mode::Include | Mode::AddReferenced | Mode::Remove => 2,
         }
     }
 
     /// The transport of each open on a direct run, following the getid row
-    /// of `crates/cli/src/io_reach.rs`: the probe direct, the estimate and
-    /// schedule walks buffered (the scheduled preads use the walk's
-    /// descriptor), and `add_referenced`'s front read of the header for
-    /// pass 2 direct.
+    /// of `crates/cli/src/io_reach.rs`: the probe and the single-pass scan
+    /// direct, the schedule and indexed removal walks buffered (the scheduled
+    /// preads use the walk's descriptor), and `add_referenced`'s front read
+    /// of the header for pass 2 direct.
     fn transports(self) -> &'static str {
         match self.mode {
             _ if self.references() => "DBD",
-            Mode::Include | Mode::AddReferenced if self.unindexed => "DB",
-            Mode::Include | Mode::AddReferenced => "DBB",
+            Mode::Include | Mode::AddReferenced => "DD",
+            Mode::Remove if self.unindexed => "DD",
             Mode::Remove => "DB",
         }
     }
@@ -254,8 +250,8 @@ fn check_route(route: Route, expected_opens: u64) {
 
 #[test]
 fn include_reads_only_the_pinned_input() {
-    check_route(Route::INCLUDE, 3);
-    // Forced on an input without indexdata: no arm estimate.
+    check_route(Route::INCLUDE, 2);
+    // Forced on an input without indexdata.
     check_route(
         Route {
             unindexed: true,
@@ -269,13 +265,13 @@ fn include_reads_only_the_pinned_input() {
 fn add_referenced_reads_only_the_pinned_input() {
     check_route(Route::ADD_REFERENCED, 3);
     // No way or relation requested: nothing is pulled in, and the run is
-    // the include route, arm estimate included.
+    // the include route.
     check_route(
         Route {
             ways: false,
             ..Route::ADD_REFERENCED
         },
-        3,
+        2,
     );
     // A relation and no way: one walk serves both relation reads and the
     // way phase, indexed or forced on an input without indexdata.
@@ -295,6 +291,14 @@ fn add_referenced_reads_only_the_pinned_input() {
 #[test]
 fn removeid_reads_only_the_pinned_input() {
     check_route(Route::REMOVE, 2);
+    // Forced on an input without indexdata: the scan, not the walk.
+    check_route(
+        Route {
+            unindexed: true,
+            ..Route::REMOVE
+        },
+        2,
+    );
 }
 
 /// Every mode pins, so a FIFO is refused up front rather than opened (a

@@ -269,19 +269,23 @@ impl<'q> Selection<'q> {
 /// The full scan arm's transform: a data blob [`Selection`] refuses is
 /// passed over by its header, before anything of it is fetched, as the
 /// walker arm passes it over (`DecodeTransform::wants`); every other data
-/// blob goes through [`parents_in`].
+/// blob goes through [`parents_in`], and its output is framed on the worker.
 struct SelectedParents<'q, 'l> {
     selection: Selection<'q>,
     coords: crate::owned::WayCoords,
     limits: &'l crate::commands::split::Limits,
+    metrics: &'l crate::write::metrics::WriterMetrics,
     /// Data blobs this read passed over by the selection.
     skipped: &'l std::sync::atomic::AtomicU64,
 }
 
 impl crate::read::pipeline::DecodeTransform for SelectedParents<'_, '_> {
-    type Out = (Vec<OwnedBlock>, (u64, u64, u64));
+    type Out = (Vec<crate::writer::EncodedFrame>, (u64, u64, u64));
     const PARSE_INDEXDATA: bool = true;
-    const SELECTS: bool = true;
+
+    fn selects(&self) -> bool {
+        true
+    }
 
     fn wants(&self, header: &crate::blob::WireBlobHeader) -> bool {
         self.selection.wants(header.index().as_ref())
@@ -301,7 +305,13 @@ impl crate::read::pipeline::DecodeTransform for SelectedParents<'_, '_> {
             return None;
         }
         let (ids, add_self) = (self.selection.ids, self.selection.add_self);
-        Some(decode.buffer(|buffer| parents_in(buffer, ids, add_self, self.coords, self.limits)))
+        let selected =
+            decode.buffer(|buffer| parents_in(buffer, ids, add_self, self.coords, self.limits));
+        // Framed once the blob's buffer is back in the pool.
+        Some(selected.and_then(|(blocks, counts)| {
+            let frames = crate::commands::split::frame_fitted(blocks, self.limits, self.metrics)?;
+            Ok((frames, counts))
+        }))
     }
 }
 
@@ -478,11 +488,12 @@ fn getparents_pipelined(
         selection: Selection::new(ids, opts),
         coords,
         limits: &limits,
+        metrics: &host.invocation.metrics().writer,
         skipped: &skipped,
     };
-    reader.for_each_fused_blob(transform, |(blocks, (nodes, ways, relations))| {
-        for block in blocks {
-            writer.write_primitive_block_owned(block)?;
+    reader.for_each_fused_blob(transform, |(frames, (nodes, ways, relations))| {
+        for frame in frames {
+            writer.write_encoded_frame(frame)?;
         }
         stats.nodes_written += nodes;
         stats.ways_written += ways;

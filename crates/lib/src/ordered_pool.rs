@@ -1207,6 +1207,7 @@ where
         |local: &mut L, task, (), emitter: &Emitter<'_, T, E>| work(local, task, emitter),
         consumer,
         metrics,
+        None,
     )
 }
 
@@ -1247,6 +1248,42 @@ where
         work,
         consumer,
         &config.cancel.metrics().ordered,
+        None,
+    )
+}
+
+/// [`run_ordered_streams_from`] for a source fed by a thread that starts
+/// optional threads of its own, which must not take one the pool needs: the
+/// workers are spawned first, then `start_source` runs on the calling thread,
+/// then the first task is pulled. A failure of `start_source` is the run's. An
+/// empty run starts the workers too, and a refused worker outranks whatever
+/// the source would have answered.
+pub(crate) fn run_ordered_streams_started<P, L, T, E, I, W, C>(
+    start_source: &mut dyn FnMut() -> crate::Result<()>,
+    source: &mut dyn FnMut() -> crate::Result<Option<P>>,
+    workers: usize,
+    config: StreamConfig<'_>,
+    local: I,
+    work: W,
+    consumer: &mut C,
+) -> crate::Result<()>
+where
+    P: Send,
+    T: Send,
+    E: Send,
+    I: Fn(usize) -> L + Sync,
+    W: Fn(&mut L, usize, P, &Emitter<'_, T, E>) -> crate::Result<E> + Sync,
+    C: StreamConsumer<T, E>,
+{
+    run_streams_core(
+        source,
+        workers,
+        config,
+        local,
+        work,
+        consumer,
+        &config.cancel.metrics().ordered,
+        Some(start_source),
     )
 }
 
@@ -1266,7 +1303,7 @@ enum Issue {
 
 /// The one streamed-run engine behind [`run_ordered_streams`] and
 /// [`run_ordered_streams_from`].
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_streams_core<P, L, T, E, I, W, C>(
     source: &mut dyn FnMut() -> crate::Result<Option<P>>,
     workers: usize,
@@ -1275,6 +1312,7 @@ fn run_streams_core<P, L, T, E, I, W, C>(
     work: W,
     consumer: &mut C,
     metrics: &OrderedPoolMetrics,
+    start_source: Option<&mut dyn FnMut() -> crate::Result<()>>,
 ) -> crate::Result<()>
 where
     P: Send,
@@ -1290,13 +1328,20 @@ where
         start_workers_after_first,
         cancel,
     } = config;
+    // A source started after the workers is pulled only then, so the whole
+    // window is filled beside them.
+    let start_workers_after_first = start_workers_after_first || start_source.is_some();
     cancel.check()?;
-    // The first task is pulled before any thread starts, so an empty run
-    // (and a source failing at once) starts nothing.
-    let first = match source() {
-        Ok(Some(payload)) => payload,
-        Ok(None) => return Ok(()),
-        Err(e) => return Err(e),
+    // Otherwise the first task is pulled before any thread starts, so an
+    // empty run (and a source failing at once) starts nothing.
+    let first = if start_source.is_some() {
+        None
+    } else {
+        match source() {
+            Ok(Some(payload)) => Some(payload),
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(e),
+        }
     };
     if workers == 0 {
         return Err(Error::internal("ordered pool started with no workers"));
@@ -1316,13 +1361,15 @@ where
             std::collections::VecDeque::with_capacity(window.get());
         let mut next_to_issue = 0_usize;
         let mut state = Issue::Open;
-        issue_job(
-            job_tx.as_ref(),
-            first,
-            depth,
-            &mut pending,
-            &mut next_to_issue,
-        );
+        if let Some(first) = first {
+            issue_job(
+                job_tx.as_ref(),
+                first,
+                depth,
+                &mut pending,
+                &mut next_to_issue,
+            );
+        }
         if !start_workers_after_first {
             refill(
                 source,
@@ -1377,6 +1424,9 @@ where
         // Workers hold the only job receivers now, so their exit drops any
         // task sender still queued.
         drop(job_rx);
+        if let Some(start_source) = start_source {
+            start_source()?;
+        }
 
         if start_workers_after_first {
             refill(

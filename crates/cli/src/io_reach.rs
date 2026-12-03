@@ -118,7 +118,7 @@ pub(super) const REACH: &[Reach] = &[
     Reach {
         path: &["getid"],
         direct: RW,
-        reads: "Front reads and sequential fallback direct; scheduled and ID-file preads buffered",
+        reads: "Front reads and single-pass scan direct; indexed --invert, --add-referenced and ID-file preads buffered",
         writes: "All PBF writes direct",
         uring: "-",
     },

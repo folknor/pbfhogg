@@ -1127,7 +1127,6 @@ fn write_type_passthrough(
         crate::read::positional::with_speculation(
             seed,
             Some(&reads),
-            crate::tunables::POSITIONAL_SPECULATORS,
             &host.invocation,
             || -> Result<()> {
                 while let Some(frame) = raw.next_header()? {

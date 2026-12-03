@@ -6,7 +6,7 @@
 //! `--direct-io` and page-cache eviction honoured), and cuts each kind into
 //! work units: an OSM-order key [`Window`] `[start, end)` and the frames of
 //! both inputs that intersect it. Units run on the ordered pool
-//! ([`run_ordered_streams_from`]); each worker merges its unit
+//! ([`run_ordered_streams_started`]); each worker merges its unit
 //! ([`block_pair_merge_phase`]) and streams its output in bounded chunks,
 //! which the calling thread hands to the command in unit order. The engine
 //! writes no scratch (a command's sink may: derive spills a unit's output
@@ -58,10 +58,11 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::ElementKind;
 use crate::error::{Error, Result};
-use crate::ordered_pool::{Emitter, StreamConfig, StreamConsumer, run_ordered_streams_from};
+use crate::ordered_pool::{Emitter, StreamConfig, StreamConsumer, run_ordered_streams_started};
 use crate::osc::merge_join::{
     BlobCursor, BlockDecode, BlockPairMergeStats, BlockPairSide, ElementDetail, Frame,
     MergeDetails, MergeSink, Window, block_pair_merge_phase,
@@ -212,44 +213,111 @@ pub(super) fn run<C: UnitConsumer>(
     let cut = UnitCut::new(&host.invocation, prints_every_element);
     let workers = jobs.max(1);
     let invocation = &host.invocation;
+    let stop = Arc::new(AtomicBool::new(false));
+    let old_cursor = old_cursor.stopping_on(Arc::clone(&stop));
+    let new_cursor = new_cursor.stopping_on(Arc::clone(&stop));
 
     crate::threads::scope(invocation, |scope| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<PlanMsg>(DIFF_UNIT_QUEUE_DEPTH);
-        // The planner is the scope's only thread: a refusal leaves nothing
-        // born, and `rx` drops with this closure.
-        let planner = scope
-            .spawn(move || {
-                let mut cursors = [old_cursor, new_cursor];
-                // No speculative helpers for the cursors (`read::positional`):
-                // the planner runs before the ordered pool spawns its required
-                // workers, which optional helper threads must never crowd out,
-                // and the pair would want one budget across both inputs.
-                let planned = plan(&mut cursors, &kinds, cut, &tx, invocation);
+        // The planner is spawned once the pool's workers exist, so that no
+        // optional thread its reads start (speculative helpers, a direct
+        // stream's read-ahead) takes a thread the pool needs.
+        let mut planner = None;
+        let mut plan_parts = Some(([old_cursor, new_cursor], kinds, tx, Arc::clone(&stop)));
+        let mut start_planner = || -> Result<()> {
+            let Some((mut cursors, kinds, tx, stop)) = plan_parts.take() else {
+                return Err(Error::internal("diff unit planner started twice"));
+            };
+            let spawned = scope.spawn(move || {
+                let planned = plan_with_helpers(&mut cursors, &kinds, cut, &tx, invocation);
+                // The consumer is gone and told the walk to stop: there is
+                // nobody to tell, and the walk's error is only how it ended.
+                if stop.load(Relaxed) {
+                    return;
+                }
                 let msg = match planned {
                     Ok(()) => PlanMsg::Done,
                     Err(e) => PlanMsg::Failed(e),
                 };
                 // A refused send means the consumer is gone; nothing to tell.
                 tx.send(msg).ok();
-            })
-            .map_err(|e| crate::Error::from(e).context("spawn diff unit planner"))?;
+            });
+            planner = Some(spawned.map_err(|e| Error::from(e).context("spawn diff unit planner"))?);
+            Ok(())
+        };
 
-        let result = drive::<C>(
-            rx,
-            phases,
-            workers,
-            skip_equal_blobs,
-            make_sink,
-            consumer,
-            (&old_path, &new_path),
-            invocation,
-        );
+        let result = {
+            // Dropped once `drive` has returned or unwound, before the join.
+            let _end = EndPlanner {
+                stop: &stop,
+                #[cfg(pbfhogg_test_hooks)]
+                faults: invocation.faults(),
+            };
+            drive::<C>(
+                rx,
+                &mut start_planner,
+                phases,
+                workers,
+                skip_equal_blobs,
+                make_sink,
+                consumer,
+                (&old_path, &new_path),
+                invocation,
+            )
+        };
         // `drive` consumed the receiver, so a planner blocked sending has
-        // already been released.
-        match planner.join() {
-            Ok(()) => result,
-            Err(payload) => Err(crate::error::panic_error("diff unit planner", payload)),
+        // already been released; one still walking stops at its next frame.
+        match planner.map(crate::threads::Handle::join) {
+            None | Some(Ok(())) => result,
+            Some(Err(payload)) => Err(crate::error::panic_error("diff unit planner", payload)),
         }
+    })
+}
+
+/// Stops a planner still walking when the calling thread's side ends, on a
+/// return and on an unwind alike.
+struct EndPlanner<'a> {
+    stop: &'a AtomicBool,
+    #[cfg(pbfhogg_test_hooks)]
+    faults: &'a crate::test_hooks::FaultPlan,
+}
+
+impl Drop for EndPlanner<'_> {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        // A planner held by a test waits for the flag.
+        #[cfg(pbfhogg_test_hooks)]
+        self.faults.ring();
+    }
+}
+
+/// [`plan`], with speculative helpers reading ahead of each cursor that reads
+/// by position (`read::positional`): the headers, and the bodies of the
+/// selected kinds. A stream, which reads every body, has none.
+fn plan_with_helpers(
+    cursors: &mut [BlobCursor; 2],
+    kinds: &[ElementKind],
+    cut: UnitCut,
+    tx: &std::sync::mpsc::SyncSender<PlanMsg>,
+    invocation: &crate::host::Recorder,
+) -> Result<()> {
+    let seeds = [cursors[0].speculation_seed(), cursors[1].speculation_seed()];
+    if seeds.iter().all(Option::is_none) {
+        return plan(cursors, kinds, cut, tx, invocation);
+    }
+    let reads = |header: &crate::blob::WireBlobHeader| {
+        header.index().is_some_and(|idx| kinds.contains(&idx.kind))
+    };
+    crate::threads::scope(invocation, |scope| {
+        let helpers = seeds.map(|seed| {
+            seed.map(|seed| {
+                crate::read::positional::speculate(scope, seed, Some(&reads), invocation)
+            })
+        });
+        let planned = plan(cursors, kinds, cut, tx, invocation);
+        // Stopped before the scope joins them.
+        drop(helpers);
+        planned
     })
 }
 
@@ -258,6 +326,7 @@ pub(super) fn run<C: UnitConsumer>(
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 fn drive<C: UnitConsumer>(
     rx: std::sync::mpsc::Receiver<PlanMsg>,
+    start_planner: &mut dyn FnMut() -> Result<()>,
     phases: &[Phase],
     workers: usize,
     skip_equal_blobs: bool,
@@ -347,7 +416,15 @@ fn drive<C: UnitConsumer>(
         }))
         .unwrap_or_else(|payload| Err(crate::error::panic_error(C::WORKER, payload)))
     };
-    run_ordered_streams_from(&mut source, workers, config, |_| (), work, &mut adapter)?;
+    run_ordered_streams_started(
+        start_planner,
+        &mut source,
+        workers,
+        config,
+        |_| (),
+        work,
+        &mut adapter,
+    )?;
     adapter.close_kind();
     Ok(adapter.merge)
 }

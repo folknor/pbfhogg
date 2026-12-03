@@ -2944,7 +2944,7 @@ Where commands use `--direct-io` (O_DIRECT bypass of page cache) and `--io-uring
 | extract | Front reads direct; pread passes buffered | Single output direct; config single-pass outputs buffered | - |
 | tags-filter | Front read and -R read direct (-R by position on a regular file); two-pass preads and dependency scans buffered | All PBF writes direct; OSC refuses flag | - |
 | export | No direct I/O flag | No PBF output | - |
-| getid | Front reads and sequential fallback direct; scheduled and ID-file preads buffered | All PBF writes direct | - |
+| getid | Front reads and single-pass scan direct; indexed --invert, --add-referenced and ID-file preads buffered | All PBF writes direct | - |
 | getparents | Dispatch probe and fallback stream direct; scheduled preads buffered | All PBF writes direct | - |
 | time-filter | Header and history stream direct; snapshot classify preads buffered | All PBF writes direct | - |
 | add-locations-to-ways | Front reads and unindexed fallback stream direct; index, dependency and external-stage preads buffered | All PBF writes direct | - |

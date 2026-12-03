@@ -15,7 +15,7 @@ This document has two parts:
 
 | Stage | Thread | Work | Buffer |
 |-------|--------|------|--------|
-| 1. I/O | Dedicated | Read raw compressed blobs sequentially via `BlobReader`; for a read of a regular file whose blob filter or transform can reject a blob by header, the same walk with the file in `FileReader`'s positional mode (`read/positional_source.rs`: exact header probes, rejected payloads passed by extent, kept ones read by exact `pread`) and speculative helpers reading ahead (`read/positional.rs`) | 16-blob read-ahead channel; the helpers advise or hold bodies ahead of the walk, bounded from its completed prefix |
+| 1. I/O | Dedicated | Read raw compressed blobs sequentially via `BlobReader`; for a read of a regular file whose blob filter or transform can reject a blob by header, the same walk with the file in `FileReader`'s positional mode (`read/positional_source.rs`: exact header probes, rejected payloads passed by extent, kept ones read by exact `pread`) and speculative helpers reading ahead (`read/positional.rs`). A buffered stream that can reject nothing has one thread advising ahead of it (`read/stream_ahead.rs`) | 16-blob read-ahead channel; the helpers advise or hold bodies ahead of the walk, bounded from its completed prefix |
 | 2. Decode | Per-read rayon pool, joined before the read returns (sized below) | Decompress (thread-local zlib and zstd contexts) + parse `PrimitiveBlock` | `DecompressPool` recycles `Vec<u8>` buffers |
 | 3. Reorder | Caller's thread | `ReorderBuffer` restores file order, delivers blocks to consumer | 32-slot decode-ahead |
 
@@ -233,7 +233,7 @@ Applied via `ElementReader::with_blob_filter()`. In the CLI, single-pass
 `tags-filter` is its one user; `cat --type`, `extract` and the schedule
 builders apply the same `BlobFilter` rules through their own walks. A
 transform can carry a selection of its own, judged from each header the same
-way (`DecodeTransform::wants`: `getparents`' full-scan arm, and `export`,
+way (`DecodeTransform::wants`: `getid`, `getparents`' full-scan arm, and `export`,
 which never emits relations and passes over the kinds `--type` leaves out).
 Only the pipelined iteration methods honour it; the sequential `for_each` and
 `par_map_reduce` decode every blob and ignore a configured filter. A reader
@@ -244,22 +244,30 @@ payload is passed by its declared extent, never read, and its envelope never
 checked. Any other reader, or a selection that can reject nothing, streams.
 "Can reject" is a property of the selection's configuration, decided once
 before the walk, not of what it rejects in a given file: a kind filter over
-an unindexed file goes positional and reads every body by position. Its
-helpers keep that read close to the stream
-(`reference/performance/read-pipeline.md`, "Positional helpers sized by
-frames"): on one NVMe host, cold, it was level with the stream on buffered
-Germany (about 75 KB frames), about 0.2 s behind on `O_DIRECT` Germany, and
-ahead on buffered planet (a matched pair one revision back, in the same
-record). Whether it is ahead or behind on `O_DIRECT` planet is unknown.
-Held in the page cache, buffered Germany was level too; slower storage was
-not measured. This
-covers only the pipelined read. Of the serial walks below, those that start no
-helpers (`getid`'s forced scan, the `diff` and `derive-changes` pair
-cursor) read each kept body by one synchronous exact `pread` with
-readahead off, and on input where nothing is rejected that is unmeasured.
-The same mode serves the serial header-first walks (`cat --type`, `getid`'s
-forced scan, `inspect --show-element`, a kind-restricted `diff`, the front
-probes).
+an unindexed file goes positional and reads every body by position. Files that
+did not pass through pbfhogg are unindexed, so this is the ordinary case for a
+library reader with a kind filter; some commands need `--force` for it. On one NVMe
+host, in single exploratory cells, that read was somewhat slower than the
+stream (`reference/performance/read-pipeline.md`, "Read-ahead for the buffered
+stream" and "Positional helpers sized by frames"). `getid` knows from the first
+data blob whether the input is indexed and streams it when it is not; a filter
+on a library reader has no such check. Whether it is
+ahead or behind on `O_DIRECT` planet is unknown, and slower storage was not
+measured. The same mode serves the serial header-first walks (`cat --type`,
+`inspect --show-element`, a kind-restricted `diff`, the front probes).
+
+Under the caller's eviction policy a positional read asks to drop only the runs
+of frames it read whole, so a repeated selective read can find the headers of
+the frames it passed over in the page cache.
+
+A pipelined read of a buffered regular file whose selection can reject nothing
+reads ahead of its stream (`crates/lib/src/read/stream_ahead.rs`): one
+optional thread keeps a bounded range past the walk advised `WILLNEED`, by byte
+range, without parsing; the range grows with what the walk has read. Advice
+cannot be taken back, so the operation that will read whatever it reaches
+starts it, never the reader. A file with no more left to read than the largest
+range gets no thread. The walk's own reads are
+unchanged. Buffered streams outside the pipelined read do not have it.
 
 Speculative helpers read ahead for a positional walk
 (`crates/lib/src/read/positional.rs`): a discovery thread walking the true
@@ -268,10 +276,13 @@ header chain ahead of the walk and prefetching the bodies the selection keeps
 bounded body cache on `O_DIRECT` input), and cache warmers seeding header
 walks further ahead, in windows sized by the frames discovery has walked.
 They never decide or report anything: the walk reads,
-judges and completes every frame itself, in its own order. Stage 1 starts them
-once the decode pool is built, and every one is optional: a refused spawn
-leaves fewer, and a walk with none reads the same frames. This is the one stage
-whose refused spawn is not an error.
+judges and completes every frame itself, in its own order. An operation starts
+them once the threads it requires exist, and every one is optional: a refused
+spawn leaves fewer, and a walk with none reads the same frames. A pipelined read
+builds its decode pool before any of its stages, and an indexed `diff` starts its
+merge workers before the planner that reads its inputs. Each of a kind-restricted
+`diff`'s two walks has its own helpers and byte budgets. `cat --type` creates its writer first, whose constructor
+returns once every thread the writer requires exists.
 
 ### Pipelined Write
 
@@ -518,14 +529,14 @@ Surviving base ways and relations in a rewritten blob are written into a default
 
 Two-pointer merge-join over two sorted PBFs. Three phases per element type (nodes, ways, relations). Each element compared by content equality (coordinates, tags, refs, members).
 
-- Indexed inputs (`diff/units.rs`, `osc/merge_join.rs`): one engine at every `-j`. A planner thread reads each input once as a sequential `BlobReader` stream (`BlobCursor`, honouring `--direct-io` and page-cache eviction, checking each header as it arrives and walking the unread rest before success) and cuts each kind into work units: a half-open OSM-order key window and the blobs of both inputs intersecting it, held in memory, a blob crossing a cut shared by both units and clipped by each. A unit closes at the target size (`DIFF_UNIT_TARGET_BYTES`), or once the blobs it took that share no claimed key with the other input claim `DIFF_UNIT_LONE_ELEMENTS` elements (every element of such a blob is output, so a byte-sized unit there makes far more text than its channel holds; a text diff without `-c` prints every element, so there every blob it took counts, both inputs summed, never a carried one), at the first cut its closure rule allows: the smaller of the two inputs' next claimed first keys, past every first key the unit took. Units run on the ordered pool's streamed runs (`run_ordered_streams_from`), the planner feeding a bounded queue; each worker merges its unit and hands its output over in bounded chunks, which the calling thread writes in unit order, so the text diff writes no scratch and derive writes creates straight into the output and appends modifies and deletes to two deferred action fragments. A text unit formats each action into a worker-local buffer and hands it over in pieces of exactly `DIFF_OUTPUT_CHUNK_BYTES`, each in its own allocation; once its `DIFF_OUTPUT_CHUNK_DEPTH` slots are full it holds further pieces in memory against one run-wide allowance (`DIFF_TEXT_OVERFLOW_BYTES`), strictly in order, and only blocks once the allowance is spent. That absorbs what the element cut cannot bound (verbose details, frames on both inputs too large to cut between) without scratch; it bounds run-ahead, it does not promise parallelism for units that each outrun it. A derive unit instead spills the rest of its output to a per-unit, per-action scratch file once its channel is full (one-way, so each action's members stay in order), which the calling thread places after the unit's queued chunks: a create spill is copied into the output at once; a modify or delete spill stays its own file, recorded between ranges of the deferred fragment and copied once at assembly (past `DIFF_DEFERRED_SPILL_FILES` retained spills, a further one is appended to the fragment instead). The output's writing session opens before the body scan, and `</create>`, the deferred sections and the document's end are written only after the units and planner have finished, so a failed scan leaves the output unfinished and unpublished. Without the spill and the element-count cut, a stretch of units whose output dwarfs the channel (a planet's new-node tail) formats on one core, the head unit's; with the cut, such a stretch is units of about one planet blob each, whose whole text fits the channel, so the window formats them in parallel. Derive polls single-sided blob runs element by element, so a chunk passes `DIFF_OUTPUT_CHUNK_BYTES` by at most one element. For a `.osc.gz` from indexed inputs each chunk is deflated on its worker into one gzip member, creates and the deferred fragments hold members, and only the document framing between them is deflated, the members copied verbatim; the unindexed element stream keeps plain fragments, which assembly deflates through `ParallelGzipWriter`. No header is walked ahead of the merge. One sink per command (`DiffSink`, `ChangeWriters`) at every worker count.
+- Indexed inputs (`diff/units.rs`, `osc/merge_join.rs`): one engine at every `-j`. A planner thread reads each input once, front to back, as a `BlobReader` stream, or by position with helpers reading ahead where the diff is restricted to some kinds (`BlobCursor`, honouring `--direct-io` and page-cache eviction, checking each header as it arrives and walking the unread rest before success) and cuts each kind into work units: a half-open OSM-order key window and the blobs of both inputs intersecting it, held in memory, a blob crossing a cut shared by both units and clipped by each. A unit closes at the target size (`DIFF_UNIT_TARGET_BYTES`), or once the blobs it took that share no claimed key with the other input claim `DIFF_UNIT_LONE_ELEMENTS` elements (every element of such a blob is output, so a byte-sized unit there makes far more text than its channel holds; a text diff without `-c` prints every element, so there every blob it took counts, both inputs summed, never a carried one), at the first cut its closure rule allows: the smaller of the two inputs' next claimed first keys, past every first key the unit took. Units run on the ordered pool's streamed runs (`run_ordered_streams_started`), the planner feeding a bounded queue; each worker merges its unit and hands its output over in bounded chunks, which the calling thread writes in unit order, so the text diff writes no scratch and derive writes creates straight into the output and appends modifies and deletes to two deferred action fragments. A text unit formats each action into a worker-local buffer and hands it over in pieces of exactly `DIFF_OUTPUT_CHUNK_BYTES`, each in its own allocation; once its `DIFF_OUTPUT_CHUNK_DEPTH` slots are full it holds further pieces in memory against one run-wide allowance (`DIFF_TEXT_OVERFLOW_BYTES`), strictly in order, and only blocks once the allowance is spent. That absorbs what the element cut cannot bound (verbose details, frames on both inputs too large to cut between) without scratch; it bounds run-ahead, it does not promise parallelism for units that each outrun it. A derive unit instead spills the rest of its output to a per-unit, per-action scratch file once its channel is full (one-way, so each action's members stay in order), which the calling thread places after the unit's queued chunks: a create spill is copied into the output at once; a modify or delete spill stays its own file, recorded between ranges of the deferred fragment and copied once at assembly (past `DIFF_DEFERRED_SPILL_FILES` retained spills, a further one is appended to the fragment instead). The output's writing session opens before the body scan, and `</create>`, the deferred sections and the document's end are written only after the units and planner have finished, so a failed scan leaves the output unfinished and unpublished. Without the spill and the element-count cut, a stretch of units whose output dwarfs the channel (a planet's new-node tail) formats on one core, the head unit's; with the cut, such a stretch is units of about one planet blob each, whose whole text fits the channel, so the window formats them in parallel. Derive polls single-sided blob runs element by element, so a chunk passes `DIFF_OUTPUT_CHUNK_BYTES` by at most one element. For a `.osc.gz` from indexed inputs each chunk is deflated on its worker into one gzip member, creates and the deferred fragments hold members, and only the document framing between them is deflated, the members copied verbatim; the unindexed element stream keeps plain fragments, which assembly deflates through `ParallelGzipWriter`. One sink per command (`DiffSink`, `ChangeWriters`) at every worker count.
 - For unindexed inputs, two sequential frame readers feed a shared decode pool bounded by `-j` and `DIFF_STREAM_DECODE_WORKERS` (`read/pipeline/pair.rs`). Per-input `DIFF_STREAM_DECODE_BYTES` credits cover the compressed frame and reserve storage for the decoded block, including its inline tables. An oversize reservation can run alone on its input. Each reader can hold one additional frame while waiting for credit. Workers release results without waiting for the merge.
 - With more than one worker, the decode workers also check ID order in single-kind blocks of the selected kinds and record the observed bounds. The planner (`diff/ranges.rs`) closes a half-open range of one kind at the lesser of the last keys it has seen on the open inputs. A crossing block is shared with the next range. Every occurrence of the cut ID goes to the next range. The first block of a later kind is stashed for its phase. Workers on the ordered pool compare the two ranges of borrowed elements. The 16 MiB per-range cap charges retained block capacity and text action storage. The ordered window keeps at most 512 MiB of charged ranges. The read-ahead lanes, one planner range and bounded OSC output channels are additional. A warning, input error or oversized range returns the retained suffix to the element stream. That stream encounters the deferred event in its usual order.
 - Unindexed text drains ordered actions through the caller's writer. For a verbose modification the range worker names both rows where it met them (a dense row's coordinate and ID sums and tag run, a plain record's message, as positions in the retained block), so the caller rebuilds only those two rows, without metadata, beside the versions the worker read; it never walks the range again. Unindexed derive serializes element XML on the workers and drains its writes into the three existing plain scratch fragments. The repeat guard for a range's last ID closes when the next action reaches the sink or the phase ends. Both serializers use the same equality rules and output assembly as the element stream.
 - `diff` → text or summary output
 - `diff --format osc` (derive-changes) → OSC XML output
 
-The indexed pool starts workers after the first unit is ready. The
+The indexed pool starts its workers before the planner reads anything. The
 planner can fill the rest of the same bounded window while they merge.
 Planner errors still follow every earlier unit in the output and error
 order. [Startup measurements](performance/diff.md#indexed-planner-and-ordered-head-waits-bygg-2026-11-29-d272fa86).
@@ -641,18 +652,21 @@ Also supports `--input-kind osc` for filtering OSC change files.
 
 ### getid / getparents
 
-Both commands' include mode (the default query path, not `--invert`)
-dispatch between two scan arms via the shared `dispatch_scan_arm`
+`getid`'s single-pass query runs on the pipelined reader for every input
+(`scan_by_id`): on indexed input a transform passes over each blob whose
+claimed kind and ID range hold no requested ID, and on unindexed input
+(forced) the whole file is streamed and decoded. `getid --invert` (removeid)
+takes the same scan on unindexed input. On indexed input it walks the headers
+(`HeaderWalker`), copies the blobs that hold no requested ID whole and decodes
+the rest on the calling thread.
+
+`getparents` dispatches between two scan arms via `dispatch_scan_arm`
 (ADR-0006): a pread `HeaderWalker` walk (single-threaded, one pread per
 blob header, skips blob bodies it doesn't need) or a full pipelined scan.
 Non-indexed input is pinned to the walker arm. Indexed input estimates
 the OSMData blob count and picks the walker below
-`FULL_SCAN_ARM_MIN_BLOBS` (150,000 blobs), full scan at or above it -
-the walker wins on low-blob-count planet-shaped encodings, the scan
-wins once per-blob pread overhead dominates on high-blob-count
-encodings (see `reference/blob-density.md`). `getid --invert`
-(removeid) is pinned to the walker arm; its streaming full-scan
-counterpart doesn't exist yet.
+`FULL_SCAN_ARM_MIN_BLOBS` (150,000 blobs), full scan at or above it
+(see `reference/blob-density.md`).
 
 Both commands read `--id-osm-file` before dispatching the query. The
 header walk publishes batches to the unordered projection pool, which
@@ -677,7 +691,7 @@ query.
   relation's relation members) and holds each to its exact claim, because
   the later relation reads select by it. Unindexed input (forced) is read
   whole by each phase. A request naming no way or relation pulls nothing
-  in and runs as plain include on the dispatched arms.
+  in and runs as a plain single-pass query.
 - `getparents`: reverse-lookup of ways/relations referencing given IDs.
 
 ### add-locations-to-ways
@@ -1358,7 +1372,7 @@ zstd and uncompressed blobs. Every compressed read decompresses.
 
 **3-stage pipeline** - `crates/lib/src/read/pipeline.rs`
 1. **I/O thread**: reads raw blobs sequentially, sends via channel (READ_AHEAD=16 slots)
-2. **Rayon decode pool**: parallel decompress + parse. A dedicated per-read rayon pool, not the host's `Executor`. Thread count = `host::sized_workers` over the reader's resources, reserving threads for the I/O reader and the consumer. The reader's resources are, in order: those set by `ElementReader::resources`, the host's for a reader opened with a host, else the machine probe. An explicit `ElementReader::decode_threads` count overrides all three here and in `par_map_reduce`, and then no resources are consulted. The setter is lazy and touches nothing but worker sizing. Built as a `joined_pool::JoinedPool` on the dispatcher thread, which joins every worker (thread-local destructors included, so the per-thread decompressor and scratch below are freed) before the read returns
+2. **Rayon decode pool**: parallel decompress + parse. A dedicated per-read rayon pool, not the host's `Executor`. Thread count = `host::sized_workers` over the reader's resources, reserving threads for the I/O reader and the consumer. The reader's resources are, in order: those set by `ElementReader::resources`, the host's for a reader opened with a host, else the machine probe. An explicit `ElementReader::decode_threads` count overrides all three here and in `par_map_reduce`, and then no resources are consulted. The setter is lazy and touches nothing but worker sizing. Built as a `joined_pool::JoinedPool` on the calling thread before any stage starts, which joins every worker (thread-local destructors included, so the per-thread decompressor and scratch below are freed) before the read returns
    - `Blob::decompress_pooled` - zlib through a thread-local `flate2::Decompress` reset per blob, zstd one-shot on a thread-local decompression context
    - `DecompressPool` - returns `Vec<u8>` to pool on drop instead of freeing
    - `PooledBuffer` wrapper - custom Drop via `Bytes::from_owner`

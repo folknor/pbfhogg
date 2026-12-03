@@ -708,9 +708,10 @@ on partial input.
 - `truncated_header_size`, `truncated_header_data` in
   `crates/lib/tests/corrupt_input.rs` - shapes 1 and 3 at the BlobReader
   level.
-- `crates/lib/tests/proptests.rs::blob_reader_truncated_fixture_never_panics` -
-  property-based: arbitrary truncation length is finite Ok/Err,
-  never panics.
+- `crates/lib/tests/proptests.rs::truncated_fixture_terminates_and_refuses_incomplete_frames` -
+  a small file cut at every byte offset: the reader always terminates,
+  tolerates a cut on a frame boundary or inside a length prefix, and
+  refuses every other cut.
 
 **Command layer** (`crates/cli/tests/cli_truncation_sweep.rs`) is a
 representative matrix, not an exhaustive boundary sweep: six routes

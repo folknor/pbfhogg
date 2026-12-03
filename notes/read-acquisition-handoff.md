@@ -20,17 +20,17 @@ tickets hold the full design inputs (`bz show N`), and
 - **#120 is closed**: no slowdown on the unfiltered stream, no code change.
 - **#121 has landed**: whole-file walks outside the pipelined read have read-ahead,
   and `getid --invert` on indexed input reads whole frames.
+- **#122 is closed**: output waits about 0.3 s on planet, no code change.
 - **#113 has landed**, as the first slice of #119: kept buffered payloads are read
   with no zero fill.
-- **Next: #119, the direct header work.** On direct Germany the positional read is
-  0.17 s behind the stream. Merging body reads did not help; slow header discovery is
-  the lead (`read-pipeline.md`, "Where a direct read of small frames waits"). One
-  window read at a missed header was tried and did not help. What is left is several
-  windows in flight ahead of discovery, which needs a change to
-  `truncation-handling.md` and a cap on what may be read in vain. The gain is at most
-  0.17 s, on `--direct-io` reads of unindexed files with small frames. The owned-payload
-  rewrite stays in #119 as its own deliverable; nothing measured so far says it makes a
-  read faster.
+- **Do not build the direct header work.** It is worth at most 0.17 s, on
+  `--direct-io` reads of unindexed files with small frames, and #117 waits for a newer
+  kernel. The details are in `read-pipeline.md`, "Where a direct read of small frames
+  waits".
+- **#119: ask the user before starting.** What is left is one way to own payloads and
+  account for their memory. Its case is simpler code and a firm memory limit; nothing
+  measured says it makes a read faster. The ticket scout has run: the report is
+  `.plans/scout-119.md`, and its laterals are dealt with. Keep it until #119 is settled.
 - #101 stays as decided: a filter that can reject goes positional. With
   #118's read-ahead the stream is 5 to 8 % faster where the filter rejects
   nothing (single cells), but nothing known before the walk identifies such a
@@ -40,17 +40,12 @@ tickets hold the full design inputs (`bz show N`), and
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #117 | Positional read trails the stream on `O_DIRECT` | Direct Germany is still about 0.17 s behind. The lead is header discovery, not body reads. #119 is the likely fix |
+| #117 | Positional read trails the stream on `O_DIRECT` | Direct Germany is still about 0.17 s behind. The lead is header discovery, not body reads. Measure again on a newer kernel first |
+| #124 | Direct positional reads of planet peak about 0.5 GB above the stream | Measured. Most of it comes with the 32 body readers, of which planet needs about four |
 | #119 | One owned-payload acquisition for every pipelined read of a regular file | Holds the run-reading design that was first meant for #101. See "Design inputs for #119" |
-| #122 | A kind-restricted diff can write its first output late | Older than #112, read from the code, not measured |
-| brokkr#243 | Sidecar shows MiB and KiB under MB and kB labels | Convert disk figures until it is fixed |
 
 ## Loose ends
 
-- **Memory is unreported.** Profiled direct Germany runs showed about 220 to
-  250 MB resident, against 72 MB for the stream. The changelog's "about
-  170 MB" predates the 32 body readers. Measure the peak properly before a
-  release.
 - **No matched stream comparison.** The #101 A/B compares old and new code.
   The stream figures are separate runs with the positional branch switched
   off by hand.
@@ -520,3 +515,9 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
   They found a portability hole, and most of the rest was claims in the record.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both
   on the final code.
+
+### Session 9: #122 closed by measurement
+
+- One planet cell settled it. The leftover scout findings were dealt with, and those
+  that matter for #119 are in a comment there.
+- **Verification.** `brokkr check` green. No production code changed.

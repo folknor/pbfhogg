@@ -253,6 +253,28 @@ fn a_failed_stderr_fails_a_negative_answer() {
     assert_eq!(code(&out), EXIT_FAILED);
 }
 
+/// Differences that fit in the stdout buffer meet a failing stdout only at the
+/// final flush. They were not delivered, so the run is a failure, 2, and not
+/// the negative answer, 1.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_diff_whose_final_flush_fails_is_a_failure() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let a = dir.path().join("a.osm.pbf");
+    let c = dir.path().join("c.osm.pbf");
+    write_two_nodes(&a, 110_000_000);
+    write_two_nodes(&c, 999_000_000);
+
+    let out = CliInvoker::new(&invocation_scratch)
+        .stdout_full()
+        .arg("diff")
+        .arg(a.as_os_str())
+        .arg(c.as_os_str())
+        .run();
+    assert_eq!(code(&out), EXIT_FAILED);
+}
+
 /// A failure keeps its status when its `Error:` line cannot be written, and
 /// does not become a panic.
 #[cfg(target_os = "linux")]

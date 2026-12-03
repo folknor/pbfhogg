@@ -825,9 +825,8 @@ name changed premises for follow-up shapes with a remaining workload.
 | **Done.** [080 extract present-member projection](../stashed-perf-080-extract-present-members-projection.patch) | `1129fda0` proved projection from accepted FULL in field-policies. Located extract itself remains within noise. Last-use retirement and the diagnostic-source correction landed separately in `e3646ded`. |
 
 The other eight checked-in patches retain their main premises.
-The [wide transfer](../stashed-perf-001-wide-direct-index-transfers.patch)
-and [concurrent direct read](../stashed-perf-001-concurrent-direct-reads.patch)
-patches still copy bodies. The [apply extents](../stashed-perf-003-apply-copy-extents.patch)
+The wide transfer and concurrent direct read patches (removed; in git at
+`50758125^`) still copy bodies. The [apply extents](../stashed-perf-003-apply-copy-extents.patch)
 and [apply credits](../stashed-perf-011-apply-credit.patch) trials already
 measured their respective post-parallel-writeback baselines. The sort pass-1 retention patch was removed (in git at `318efea5`)
 once a cold Germany measurement closed final-run-during-proof. The

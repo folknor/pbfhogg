@@ -1,5 +1,21 @@
 # Diff
 
+## Output held back by the walk past the last selected kind (bygg, 2026-12-03, `ffe9644a`)
+
+Question (pbfhogg#122): a diff restricted to some kinds still reads the headers
+of the kinds after them, and output that is ready can wait for that. How long?
+`brokkr bench --iterations 1 diff-pair --dataset planet --from base --to 20260411
+--type node --cache cold`, Linux 7.2.14 (xanmod): 53.4 s (`e951a6ba`), sampled
+every 0.1 s.
+
+The first output came within 0.4 s of the start. Near the end, output stood still
+for about 0.3 s while the planner read the way and relation headers of both
+inputs, and then the last units were written.
+
+Verdict: no change. An input with few selected units has its first output held back
+by the same walk. Not run: `--direct-io`, or a host that refuses the helper threads,
+where the walk is slower.
+
 ## Kind-restricted diff reads ahead (bygg, 2026-12-03, against `3b0c1391`)
 
 Question (pbfhogg#112): what does the pair cursor cost without speculative

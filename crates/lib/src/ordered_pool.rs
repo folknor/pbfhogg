@@ -89,7 +89,7 @@
 //!
 //! - Tasks are a count known up front ([`run_ordered_streams`]) or come from
 //!   a source called on the consumer's thread as tasks are issued, each with
-//!   its own payload ([`run_ordered_streams_from`], the diff's work units); a
+//!   its own payload ([`run_ordered_streams_from`] and its variants); a
 //!   source failure is an ordered failure at the position of the task it did
 //!   not produce.
 //! - It issues task `k` by making its channel, keeping the receiver (in task

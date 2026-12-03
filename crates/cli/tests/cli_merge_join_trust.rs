@@ -466,7 +466,8 @@ fn with_garbage_body(bytes: &[u8], idx: usize) -> Vec<u8> {
 }
 
 /// The structure of the tail after the last selected kind is checked at
-/// every `-j`: the header walk reads every header up front. `diff -t node`
+/// every `-j`: the planner walks the rest of both inputs before the run can
+/// succeed. `diff -t node`
 /// used to refuse these files only at `-j` above one, when `-j 1` ran a
 /// streaming merge whose phases stopped at the last selected kind.
 #[test]

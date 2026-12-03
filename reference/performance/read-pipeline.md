@@ -1,5 +1,28 @@
 # Read Pipeline
 
+## Peak memory of the positional read (bygg, 2026-12-03, `ffe9644a`)
+
+Question: how much more memory does the positional read take than the stream? Peak
+resident size (`hwm`) of `tag-select --omit-referenced yes`, three iterations per
+cell, Linux 7.2.14 (xanmod). The stream cells are the same tree with the positional
+branch disabled. The tree was dirty in comments, tests and markdown only.
+
+| Read | Positional | Stream |
+|---|---:|---:|
+| Planet indexed, `w/highway=primary`, `--direct-io yes` | 962 to 1,014 MB (`1544e466`) | 453 to 471 MB (`bcd4b489`) |
+| Planet raw, `r/type=multipolygon --force yes`, `--direct-io yes` | 1,064 to 1,105 MB (`98c0149a`) | 604 to 618 MB (`759b81f6`) |
+| Planet raw, the same, buffered | at most 562 MB (`4e548a20`) | at most 575 MB (`ca364158`) |
+| Germany raw, the same, `--direct-io yes` | at most 203 MB (`39dbf9cc`) | at most 209 MB (`1989cddc`) |
+
+Direct planet reads take about 0.5 GB more than the stream. The other two are level.
+
+Most of it comes with the number of body readers. With `POSITIONAL_BODY_READERS` at 4
+instead of 32, the direct highway read peaked at 612 to 625 MB and took 11.6 s
+(`89d2918f`), the same as with 32. Why the other readers cost memory was not
+measured. Four are too few for small frames ("Positional helpers sized by frames").
+
+Verdict: nothing changed yet (pbfhogg#124).
+
 ## Positional payloads read without a zero fill (bygg, 2026-12-03, against `7942e2ae`)
 
 The positional walk reads a kept buffered payload into spare capacity, where it

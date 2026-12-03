@@ -43,6 +43,10 @@
 //! `reference/truncation-handling.md` in the repository a clean cut at a frame boundary is tolerated. Anything past the prefix is
 //! a committed read: truncation there is a hard error, not EOF.
 //!
+//! A walk held to the size its input had when it was opened
+//! ([`Frames::end_at`]) applies the same rules at that size, and refuses a
+//! source that ends before it.
+//!
 //! # Provenance
 //!
 //! Every error out of a frame is located at the frame: the input's path (when
@@ -59,6 +63,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::blob_wire::{BlobBody, BodySkip};
+use super::stream_ahead::StreamAhead;
 use crate::blob::{
     BlobKind, BlobReaderSource, BlobSite, ByteOffset, MAX_BLOB_HEADER_SIZE, WireBlobHeader,
     warn_unrecognised_indexdata,
@@ -341,10 +346,19 @@ pub(crate) struct Frames<S> {
     /// declared length where it clips a header to the captured size
     /// (`FileReader::append_payload`).
     append_payload: AppendFn<S>,
+    /// The open file of a buffered stream, for read-ahead on it. `None` for
+    /// every source but a `FileReader` ([`Frames::over_file`]).
+    stream_file: StreamFileFn<S>,
+    /// The read-ahead running for this walk, told of every frame it passes
+    /// ([`Self::report_to`]).
+    ahead: Option<Arc<StreamAhead>>,
     /// The source's position: a frame boundary between frames, the payload
     /// start while one is pending. `None` when the source has no position or
     /// a failure left it unknown.
     pos: Option<u64>,
+    /// Where the input ends for this walk ([`Self::end_at`]); `None` for
+    /// wherever the source does.
+    end: Option<u64>,
     /// Where the stream starts: the construction position, fixed across
     /// seeks. An OSMHeader is leading only here.
     stream_start: u64,
@@ -369,6 +383,14 @@ pub(crate) struct Frames<S> {
 /// The append a [`Frames`] reads header and payload bytes with.
 type AppendFn<S> = fn(&mut S, usize, &mut Vec<u8>) -> std::io::Result<usize>;
 
+/// The file behind a buffered stream, shared.
+type StreamFileFn<S> = fn(&S) -> Option<Arc<std::fs::File>>;
+
+/// [`Frames::stream_file`] of a source that has none.
+fn no_stream_file<S>(_: &S) -> Option<Arc<std::fs::File>> {
+    None
+}
+
 impl<S: FrameSource> Frames<S> {
     /// A walk over `src`, whose position is `start` (`None` for a source
     /// with none). The ordinal counts from 0 when the walk starts at the
@@ -390,7 +412,10 @@ impl<S: FrameSource> Frames<S> {
             src,
             append,
             append_payload,
+            stream_file: no_stream_file,
+            ahead: None,
             pos: start,
+            end: None,
             stream_start: start.unwrap_or(0),
             next_ordinal: matches!(start, None | Some(0)).then_some(0),
             path: None,
@@ -423,19 +448,22 @@ impl Frames<FileReader> {
     /// `Frames<FileReader>` the crate builds goes through this or
     /// [`Self::of_file_input`].
     pub(crate) fn over_file(src: FileReader, start: Option<u64>, fields: HeaderFields) -> Self {
-        Self::with_append(
+        let mut frames = Self::with_append(
             src,
             start,
             fields,
             FileReader::append_header,
             FileReader::append_payload,
-        )
+        );
+        frames.stream_file = FileReader::buffered_stream_file;
+        frames
     }
 
     /// This walk with its reader in the positional mode
     /// (`FileReader::into_positional`), when it stands healthy between
     /// frames at a known position and the reader qualifies: from here on a
-    /// skipped payload is not read. The walk back, unchanged, otherwise.
+    /// skipped payload is not read. The walk back otherwise. Either way it
+    /// stops reporting to any read-ahead it had ([`Self::report_to`]).
     #[allow(
         clippy::result_large_err,
         reason = "the refusal hands the walk back whole; taken once per walk"
@@ -504,7 +532,11 @@ impl<S> Frames<S> {
             src,
             append: _,
             append_payload: _,
+            stream_file: _,
+            // Granted for the walk over this source, so it ends with it.
+            ahead: _,
             pos,
+            end,
             stream_start,
             next_ordinal,
             path,
@@ -522,7 +554,10 @@ impl<S> Frames<S> {
             src: Detached,
             append: detached_append,
             append_payload: detached_append,
+            stream_file: no_stream_file,
+            ahead: None,
             pos,
+            end,
             stream_start,
             next_ordinal,
             path,
@@ -549,7 +584,10 @@ impl Frames<Detached> {
             src: Detached,
             append: _,
             append_payload: _,
+            stream_file: _,
+            ahead: _,
             pos,
+            end,
             stream_start,
             next_ordinal,
             path,
@@ -567,7 +605,10 @@ impl Frames<Detached> {
             src,
             append: FileReader::append_header,
             append_payload: FileReader::append_payload,
+            stream_file: FileReader::buffered_stream_file,
+            ahead: None,
             pos,
+            end,
             stream_start,
             next_ordinal,
             path,
@@ -678,6 +719,62 @@ impl<S> Frames<S> {
         self.pos
     }
 
+    /// Hold this walk to an input of `end` bytes, the size it had when it was
+    /// opened: what lies past that is not part of the input, so a frame that
+    /// crosses it is truncated, and a source that ends before it is refused.
+    /// For a walk that knows its position.
+    pub(crate) fn end_at(&mut self, end: u64) {
+        self.end = Some(end);
+    }
+
+    /// Whether a frame part ending at `end` runs past the input's end.
+    fn past_end(&self, end: Option<u64>) -> bool {
+        matches!((end, self.end), (Some(end), Some(limit)) if end > limit)
+    }
+
+    /// Read-ahead for this walk, when it is a buffered stream over a regular
+    /// file with enough left to read. Only for a caller that will read
+    /// whatever it reaches (`read::stream_ahead`).
+    pub(crate) fn stream_ahead(&self) -> Option<StreamAhead> {
+        StreamAhead::of((self.stream_file)(&self.src)?, self.pos?)
+    }
+
+    /// Tell `ahead` of every frame this walk passes from here on, until a seek
+    /// or a change of source. Its thread is stopped by its own guard.
+    pub(crate) fn report_to(&mut self, ahead: Option<Arc<StreamAhead>>) {
+        self.ahead = ahead;
+    }
+
+    /// Run `walk` over these frames, on this thread, with read-ahead where
+    /// the source allows it. `walk` must read whatever it reaches. The
+    /// read-ahead has ended, its thread joined, when this returns, so start
+    /// every thread the operation cannot do without before or after it.
+    pub(crate) fn with_read_ahead<T>(
+        &mut self,
+        host: &crate::host::Entered<'_>,
+        walk: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(ahead) = self.stream_ahead() else {
+            return walk(self);
+        };
+        let ahead = &Arc::new(ahead);
+        // Nothing but the guard stops this one.
+        let shutdown = &std::sync::atomic::AtomicBool::new(false);
+        let walked = crate::threads::scope(&host.invocation, |scope| {
+            let adviser = ahead.start(scope, shutdown, &host.invocation);
+            if adviser.is_some() {
+                self.report_to(Some(Arc::clone(ahead)));
+            }
+            let walked = walk(self);
+            // Stopped before the scope joins it.
+            drop(adviser);
+            walked
+        });
+        self.report_to(None);
+        StreamAhead::emit(&host.invocation);
+        walked
+    }
+
     /// The identity the next frame will have: the current position and
     /// ordinal. Meaningful between frames.
     pub(crate) fn next_id(&self) -> FrameId {
@@ -711,6 +808,7 @@ impl<S> Frames<S> {
     /// and a failed move keeps whatever failure the walk already carried.
     pub(crate) fn reposition(&mut self, pos: Option<u64>) {
         self.pending = None;
+        self.ahead = None;
         // A refusing walk stays refusing, but what it saw before the move is
         // forgotten: a rewind restarts the traversal, and after any other
         // move the guard judges only the frames it walks from there.
@@ -771,6 +869,12 @@ impl<S> Frames<S> {
             .pos
             .map(|payload_start| payload_start + pending.data_size as u64);
         self.next_ordinal = self.next_ordinal.map(|n| n + 1);
+        // Told before the caller evicts what it has read. A payload skipped
+        // counts as passed too: only a walk that reads whatever it reaches
+        // has read-ahead.
+        if let (Some(ahead), Some(pos)) = (&self.ahead, self.pos) {
+            ahead.advance(pos);
+        }
         let completion = FrameCompletion {
             id: pending.id,
             readable_index: pending.readable_index,
@@ -823,7 +927,22 @@ impl<S: FrameSource> Frames<S> {
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     fn read_header(&mut self, id: FrameId) -> Result<Option<FrameHeader>> {
         let mut prefix = [0u8; 4];
-        let got = self.src.fill(&mut prefix)?;
+        // A bounded walk reads no more than the input has left, and all of it:
+        // a source that has less has lost its end.
+        let left = self
+            .end
+            .zip(id.start)
+            .map(|(end, at)| end.saturating_sub(at));
+        let want = left.map_or(prefix.len(), |left| {
+            usize::try_from(left).map_or(prefix.len(), |left| left.min(prefix.len()))
+        });
+        let got = self.src.fill(&mut prefix[..want])?;
+        if left.is_some() && got < want {
+            return Err(Error::io_kind(
+                std::io::ErrorKind::UnexpectedEof,
+                "the input ends before the size it had when it was opened",
+            ));
+        }
         if got < prefix.len() {
             // Clean EOF. A 1-3 byte tail was consumed: keep the position
             // with the source, so a stream that delivers more later is not
@@ -835,6 +954,10 @@ impl<S: FrameSource> Frames<S> {
 
         self.header_buf.clear();
         let header_start = id.start.map(|s| s + 4);
+        let payload_start = header_start.map(|s| s + header_len as u64);
+        if self.past_end(payload_start) {
+            return Err(truncated(TruncatedPart::Header, header_len, header_start));
+        }
         let got = match (self.append)(&mut self.src, header_len, &mut self.header_buf) {
             Ok(got) => got,
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
@@ -851,6 +974,11 @@ impl<S: FrameSource> Frames<S> {
             self.fields.indexdata || refusing,
             self.fields.waymembers,
         )?;
+        // The parse refused an absent, non-positive or oversized datasize.
+        let data_size = header.datasize.len();
+        if self.past_end(payload_start.map(|s| s + data_size as u64)) {
+            return Err(truncated(TruncatedPart::Payload, data_size, payload_start));
+        }
         // The partial-index observation: readable means a claim a consumer
         // could act on (an unknown version or kind, an inverted range or a
         // repeated field read as absent), not merely a present field.
@@ -879,10 +1007,8 @@ impl<S: FrameSource> Frames<S> {
             None => id.ordinal == Some(0),
         };
         check_header_position(&header.blob_type, at_start)?;
-        // The parse refused an absent, non-positive or oversized datasize.
-        let data_size = header.datasize.len();
 
-        self.pos = header_start.map(|s| s + header_len as u64);
+        self.pos = payload_start;
         self.pending = Some(Pending {
             id,
             data_size,
@@ -986,7 +1112,7 @@ impl<S: LeaseSource> Frames<S> {
         self.read_leased(false)
     }
 
-    #[cfg(all(feature = "commands", feature = "linux-direct-io"))]
+    #[cfg(feature = "linux-direct-io")]
     pub(crate) fn next_leased_with_envelope(&mut self) -> Result<Option<LeasedFrame>> {
         self.read_leased(true)
     }
@@ -1222,15 +1348,9 @@ impl RawBlobFrame {
 /// header claims a [`RawBlobFrame`] carries and can retain the original
 /// envelope for indexed passthrough.
 pub(crate) struct LeasedFrame {
-    #[cfg_attr(
-        not(all(feature = "commands", feature = "linux-direct-io")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
     pub(crate) envelope: bytes::Bytes,
-    #[cfg_attr(
-        not(all(feature = "commands", feature = "linux-direct-io")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
     pub(crate) backing_capacity: usize,
     /// The raw Blob protobuf message bytes.
     pub(crate) body: bytes::Bytes,
@@ -1655,5 +1775,52 @@ mod tests {
             walk_all(&mut refusing(bytes), false),
             crate::ErrorKind::MissingIndexdata { partial: true, .. }
         );
+    }
+
+    /// A bounded walk reads its input as it was opened: what is appended later
+    /// is left out, and a file that lost its end, or grew over a frame it ended
+    /// inside, is refused.
+    #[test]
+    fn a_bounded_walk_ends_where_its_input_did() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("input.osm.pbf");
+        let inside_last = crate::test_support::multi_blob_pbf(&path) as u64;
+        let bytes = std::fs::read(&path).unwrap();
+        let size = bytes.len() as u64;
+        let owner = crate::host::Host::for_tests();
+        let host = &owner.entered();
+        let walk = |size: u64| -> crate::error::Result<Vec<u64>> {
+            let reader =
+                crate::file_reader::FileReader::open_in(path.as_path(), false, &host.invocation)?;
+            let mut frames = Frames::of_file_input(reader, &path, host);
+            frames.end_at(size);
+            let mut ends = Vec::new();
+            while frames.next_raw()?.is_some() {
+                ends.push(frames.position().unwrap());
+            }
+            Ok(ends)
+        };
+        let refused = |size: u64, why: &str| {
+            let err = walk(size).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        };
+        let lost = "ends before the size it had";
+
+        let ends = walk(size).unwrap();
+        assert_eq!(ends.last(), Some(&size));
+        let last_frame = usize::try_from(ends[ends.len() - 2]).unwrap();
+        refused(inside_last, "frame truncated");
+
+        let grown = [&bytes[..], &bytes[last_frame..]].concat();
+        std::fs::write(&path, grown).unwrap();
+        assert_eq!(walk(size).unwrap(), ends);
+        // It ended in two stray bytes, which have since become a frame.
+        assert_eq!(walk(size + 2).unwrap(), ends);
+
+        std::fs::write(&path, &bytes[..last_frame]).unwrap();
+        refused(size, lost);
+        // Only the stray bytes it ended in are gone.
+        std::fs::write(&path, &bytes).unwrap();
+        refused(size + 2, lost);
     }
 }

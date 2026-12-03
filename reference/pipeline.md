@@ -260,14 +260,17 @@ Under the caller's eviction policy a positional read asks to drop only the runs
 of frames it read whole, so a repeated selective read can find the headers of
 the frames it passed over in the page cache.
 
-A pipelined read of a buffered regular file whose selection can reject nothing
-reads ahead of its stream (`crates/lib/src/read/stream_ahead.rs`): one
-optional thread keeps a bounded range past the walk advised `WILLNEED`, by byte
-range, without parsing; the range grows with what the walk has read. Advice
-cannot be taken back, so the operation that will read whatever it reaches
-starts it, never the reader. A file with no more left to read than the largest
-range gets no thread. The walk's own reads are
-unchanged. Buffered streams outside the pipelined read do not have it.
+A read of a whole buffered regular file reads ahead of its stream
+(`crates/lib/src/read/stream_ahead.rs`): one optional thread keeps a bounded
+range past the walk advised `WILLNEED`, by byte range, without parsing; the
+range grows with what the walk has read. Advice cannot be taken back, so the
+operation that will read whatever it reaches starts it, never the reader: a
+pipelined read whose selection can reject nothing, the frame pool
+(`crates/lib/src/read/frame_pool.rs`) once its workers have started, and a
+walk on the calling thread run under `Frames::with_read_ahead` (the blobs plain
+`cat` and `getid --invert` copy whole, and `degrade`'s passthrough). A file with
+no more left to read than the largest range gets no thread. The walk's own
+reads are unchanged.
 
 Speculative helpers read ahead for a positional walk
 (`crates/lib/src/read/positional.rs`): a discovery thread walking the true
@@ -656,9 +659,11 @@ Also supports `--input-kind osc` for filtering OSC change files.
 (`scan_by_id`): on indexed input a transform passes over each blob whose
 claimed kind and ID range hold no requested ID, and on unindexed input
 (forced) the whole file is streamed and decoded. `getid --invert` (removeid)
-takes the same scan on unindexed input. On indexed input it walks the headers
-(`HeaderWalker`), copies the blobs that hold no requested ID whole and decodes
-the rest on the calling thread.
+takes the same scan on unindexed input. On indexed input it reads the file front
+to back and copies the blobs that hold no requested ID whole: on the calling
+thread up to the first blob it must decode, and from there through the frame
+pool, whose workers decode the others. That scan ends where the file did when the
+scan opened it, and refuses a file it finds shorter.
 
 `getparents` dispatches between two scan arms via `dispatch_scan_arm`
 (ADR-0006): a pread `HeaderWalker` walk (single-threaded, one pread per

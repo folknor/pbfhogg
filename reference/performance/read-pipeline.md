@@ -1,5 +1,78 @@
 # Read Pipeline
 
+## Read-ahead for whole-file walks outside the pipelined read (bygg, 2026-12-03, against `4aabc0de`)
+
+Question (pbfhogg#121): do the commands that read every byte of a buffered file
+without the pipelined reader wait on the read? They did: `check --index` read
+planet at a flat 3.2 GB/s with at most 4 device requests in flight at a sample and
+14.9 cores busy, and the writers of `cat` and `getid --invert` waited for input for
+most of the run. Host kernel Linux 7.2.14 (xanmod).
+
+Plain `cat`, matched rounds after one trim: `brokkr bench --rounds 4 --commit
+4aabc0de --commit 8bfeaf98 copy-pbf --dataset planet`, invocation `9e61c22a`.
+`8bfeaf98` is the measured variant, an earlier state of the landing commit with the
+same read-ahead, reachable only through the reflog.
+
+| Round | `4aabc0de` | `8bfeaf98` |
+|---|---:|---:|
+| 1 | 43.3 s | 48.3 s |
+| 2 | 59.8 s | 56.2 s |
+| 3 | 58.5 s | 47.7 s |
+| 4 | 58.2 s | 47.7 s |
+
+Medians 58.3 and 48.0 s, faster in 3 of 4, median paired difference -7.0 s. The
+lost round is the first cell after the trim, which the old code had. The copy
+writes 92 GB to the drive it reads. Without read-ahead the writer waits for input
+(48 s of 58 s in `ea3a04fc`); with it the reader waits for the writer
+(`12ac825c`), so the gain follows how fast the drive takes the output. Single cells
+of the change ran from 30.5 s (`936818e5`, a prototype) to 45.4 s (`12ac825c`).
+
+The others are single planet cells on dirty trees, with unequal predecessors, so
+they show that the runs were faster and not by how much:
+
+| Command | `4aabc0de` | With read-ahead | Tree |
+|---|---:|---:|---|
+| `index-integrity` (`check --index`) | 28.8 s (`1c62ab5e`) | 18.2 s (`ae7f985f`) | early |
+| `id-select --invert yes --cache cold` (`getid --invert`) | 85.9 s (`44704de3`) | 30.6 s (`da771383`) | final |
+| the same, snapshot `8k` (1.45 M blobs) | 99.8 s (`179d4119`) | 41.6 s (`85553c0e`) | early |
+| `perturb-pbf --strip-indexdata yes` (`degrade`) | 58.4 s (`c37b9f59`) | 42.0 s (`81fe45e0`) | early |
+
+The `getid --invert` cells also change its walk, from one read at a time behind a
+header walk to whole frames and a decode pool, and do not separate the two. `check
+--index` had 96 requests in flight and 27.6 cores busy with read-ahead.
+
+On a cached file it costs nothing measurable: warm Germany `index-integrity`,
+iterations 2 to 5, 912 to 920 ms (`265da544`) against 919 to 936 ms (`6d3f386f`).
+
+Sampled peak anonymous memory rose by about 180, 100, 42 and 45 MB over the `cat`
+rounds, and in the single pairs by about 240 MB for `getid --invert`, 200 MB for
+`degrade` and 55 MB for `check --index`. Dirty pages peak higher too, since the
+reader now outruns writeback: 0.4 against 5.4 GB in round 3 of `cat`.
+
+Verdict: landed. Not run: matched rounds of the others, `cat --reindex` and
+`--repair`, slower storage, input and output on separate drives.
+
+## Unfiltered buffered stream, no slowdown (bygg, 2026-12-03, `76b125ab` against `2a7bf0f3`)
+
+Question (pbfhogg#120): did the buffered stream get about 5 % slower between
+these commits? The suspicion was one dirty cell of the forced filtered read
+with the positional branch off, 28.2 s (`815a8bd2`), against committed rounds
+of 26.2 to 27.6 s (`a6ccab2e`).
+
+One trim at the suite head, then `brokkr bench --rounds 4 --commit 2a7bf0f3
+--commit 76b125ab file-info --dataset planet --mode extended`, a read that
+streams the whole file at both commits, invocation `efaeaeb5`: medians 28,310
+against 28,261 ms, `76b125ab` faster in 4 of 4, median paired difference
+-56 ms (0.2 %).
+
+Verdict: no slowdown on the unfiltered stream. The suspect cell differed from
+the rounds in more than its code: it was a live-tree build, it started with
+1.8 GB of dirty pages, and the device wrote about 2 GB during it, against
+about 0.26 GB. Which of these cost the time was not isolated. Not run: a
+committed variant of `76b125ab` with the positional branch off, so the
+filtered stream itself has no matched pair. A filtered read of a regular file
+goes positional, so that stream is no longer its route.
+
 ## Read-ahead for the buffered stream (bygg, 2026-12-03, `3b0c1391` against `8c088412`)
 
 `3b0c1391` holds the read-ahead code. `brokkr bench --rounds 4`, planet indexed,
@@ -44,8 +117,8 @@ exploratory cells on the dirty tree, not matched rounds; host kernel Linux
 | Germany raw, the same, cold | 1.3 to 1.4 s (`243ff89a`) | 1.18 to 1.20 s (`8de037af`) |
 
 `9ae272f9` was a clean run of `8c088412`. The planet raw baseline is an older
-commit, and pbfhogg#120 is an open question about the stream up to that commit,
-from `2a7bf0f3`.
+commit, and a cell that ran beside heavy device writes (section "Unfiltered
+buffered stream, no slowdown").
 
 Prototypes, on the same cells, that decided the shape:
 

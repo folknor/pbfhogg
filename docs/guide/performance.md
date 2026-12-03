@@ -163,7 +163,7 @@ Without the page cache there is no kernel read-ahead, so sequential direct input
 
 ### Read-ahead on buffered input
 
-On Linux, a pipelined read of a regular file that cannot pass any blob over (for example `inspect --extended`, or an `ElementReader` opened from a file and read through its pipelined methods without a filter) starts one more thread when more than 64 MiB is left to read. It asks the kernel to load the file up to 64 MiB ahead of the reader. If the thread cannot start, the read goes on without it.
+On Linux, an operation that reads a regular file through the page cache, from front to back, starts one more thread for each input with more than 64 MiB left to read. These are plain `cat`, `cat --reindex` and `--repair`, `check --index`, `degrade` where it copies blobs without decoding them, `getid --invert`, and every pipelined read that cannot pass any blob over (for example `inspect --extended`, or an `ElementReader` opened from a file and read through its pipelined methods without a filter). The thread asks the kernel to load the file up to 64 MiB ahead of the reader. If the thread cannot start, the read goes on without it.
 
 ### io_uring for large writes
 

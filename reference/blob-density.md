@@ -75,8 +75,8 @@ encodings:
 - `getid` include mode (`crates/lib/src/commands/getid/mod.rs`) - **resolved**,
   on the pipelined reader with read-ahead
 - `getparents` (`crates/lib/src/commands/getparents/mod.rs`) - **dispatched**
-- `removeid` raw-frame passthrough - walker-only (unmeasured full-scan;
-  see ADR-0006)
+- `removeid` raw-frame passthrough - **resolved**, it reads the whole file front
+  to back with read-ahead and walks no headers
 - `sort` and `cat --dedupe` pass 1 (`crates/lib/src/commands/blob_merge.rs::index_inputs`) - **not
   dispatched**, separate seek-skip mechanism (see below)
 - `inspect` index-only (`crates/lib/src/commands/inspect/scan.rs::try_index_only_scan`)

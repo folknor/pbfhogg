@@ -482,7 +482,12 @@ fn cat_passthrough(
     })
 }
 
-fn finish_passthrough<T>(mut writer: PbfWriter<FileWriter>, scanned: Result<T>) -> Result<T> {
+/// Flush the writer of a walk that succeeded, or fail the output of one that
+/// did not and return its error.
+pub(super) fn finish_passthrough<T>(
+    mut writer: PbfWriter<FileWriter>,
+    scanned: Result<T>,
+) -> Result<T> {
     match scanned {
         Ok(value) => {
             writer.flush()?;
@@ -506,7 +511,6 @@ fn write_passthrough(
     writer: &mut PbfWriter<FileWriter>,
 ) -> Result<PassthroughTally> {
     let mut tally = PassthroughTally::default();
-    let mut decompress_buf = Vec::new();
     #[cfg(feature = "linux-direct-io")]
     let pool = write
         .direct_reads
@@ -528,7 +532,6 @@ fn write_passthrough(
                 host,
                 writer,
                 &mut tally,
-                &mut decompress_buf,
             );
             frames.src.record(&host.invocation);
             result?;
@@ -547,7 +550,6 @@ fn write_passthrough(
             host,
             writer,
             &mut tally,
-            &mut decompress_buf,
         )?;
     }
 
@@ -559,41 +561,36 @@ fn write_passthrough(
 #[allow(clippy::too_many_arguments)]
 fn walk_passthrough<S>(
     frames: &mut Frames<S>,
-    mut next: impl FnMut(&mut Frames<S>) -> Result<Option<CatFrame>>,
+    next: impl FnMut(&mut Frames<S>) -> Result<Option<CatFrame>>,
     compression: Compression,
     declared: Declared,
     host: &crate::host::Entered<'_>,
     writer: &mut PbfWriter<FileWriter>,
     tally: &mut PassthroughTally,
-    decompress_buf: &mut Vec<u8>,
 ) -> Result<()> {
+    use crate::read::frame_pool::{Routed, walk_ordered};
+
     let metrics = &host.invocation.metrics().writer;
     frames.accept_partial_index();
-    while let Some(frame) = next(frames)? {
-        let (is_data, indexed, id) = frame.claims();
-        if !is_data {
-            continue;
-        }
-        if indexed {
-            frame.write(writer)?;
-            tally.blobs += 1;
-            continue;
-        }
-        let done = reindex_frame(frame, decompress_buf, declared, compression, metrics)
-            .map_err(|e| frames.locate(id, e))?;
-        tally.fold(done, writer)?;
-        return crate::read::frame_pool::map_walk_ordered(
-            frames,
-            next,
-            |frame| frame.claims().2,
-            host,
-            |frame| frame.claims().0.then_some(frame),
-            Vec::new,
-            |buf, frame| reindex_frame(frame, buf, declared, compression, metrics),
-            |done| tally.fold(done, writer),
-        );
-    }
-    Ok(())
+    walk_ordered(
+        frames,
+        next,
+        |frame| frame.claims().2,
+        host,
+        |frame| {
+            let (is_data, indexed, _) = frame.claims();
+            is_data.then(|| {
+                if indexed {
+                    Routed::Ready(Reindexed::Copied(frame))
+                } else {
+                    Routed::Work(frame)
+                }
+            })
+        },
+        Vec::new,
+        |buf, frame| reindex_frame(&frame, buf, declared, compression, metrics),
+        |done| tally.fold(done, writer),
+    )
 }
 
 enum CatFrame {
@@ -646,9 +643,10 @@ enum Reindexed {
     /// Unindexed: its payload under a rebuilt blob header carrying indexdata.
     Reframed(Vec<u8>),
     /// Unindexed, and no single index describes its block: re-encoded into
-    /// these blocks (none when it yielded no elements).
+    /// blocks framed here (none when it yielded no elements), so that the
+    /// writer starts no framing pool beside the frame pool and its read-ahead.
     Rebuilt {
-        blocks: Vec<OwnedBlock>,
+        frames: Vec<crate::writer::EncodedFrame>,
         elements: u64,
     },
 }
@@ -683,10 +681,10 @@ impl PassthroughTally {
                 self.blobs += 1;
                 self.opened += 1;
             }
-            Reindexed::Rebuilt { blocks, elements } => {
-                self.omitted += u64::from(blocks.is_empty());
-                for block in blocks {
-                    writer.write_primitive_block_owned(block)?;
+            Reindexed::Rebuilt { frames, elements } => {
+                self.omitted += u64::from(frames.is_empty());
+                for frame in frames {
+                    writer.write_encoded_frame(frame)?;
                 }
                 self.reencoded += 1;
                 self.opened += 1;
@@ -697,21 +695,17 @@ impl PassthroughTally {
     }
 }
 
-/// Plain cat's work on one data blob, on whichever thread runs it: an
-/// indexed frame is handed back whole; an unindexed one is decompressed into
+/// Plain cat's work on one unindexed data blob: it is decompressed into
 /// `buf`, scanned, and reframed with the indexdata and tagdata the scan
 /// built, or re-encoded when no single index describes its block. Errors are
 /// unlocated; the caller places them at the frame.
 fn reindex_frame(
-    frame: CatFrame,
+    frame: &CatFrame,
     buf: &mut Vec<u8>,
     declared: Declared,
     compression: Compression,
     metrics: &crate::write::metrics::WriterMetrics,
 ) -> Result<Reindexed> {
-    if frame.claims().1 {
-        return Ok(Reindexed::Copied(frame));
-    }
     let blob_bytes = frame.body();
     // Scanned where it lies when raw; owned only for a re-encode.
     let decoded = decompress_blob_raw(blob_bytes, buf)?;
@@ -723,7 +717,9 @@ fn reindex_frame(
         // loop: re-encode it into single-kind indexed blocks instead.
         let (blocks, elements) =
             reencode_unclassifiable(decoded.into_vec(), declared, compression)?;
-        return Ok(Reindexed::Rebuilt { blocks, elements });
+        let limits = crate::commands::split::Limits::new(compression);
+        let frames = crate::commands::split::frame_fitted(blocks, &limits, metrics)?;
+        return Ok(Reindexed::Rebuilt { frames, elements });
     };
     if declared.way_members && index.kind == crate::ElementKind::Way {
         return Err(declared.broken_by_unindexed_way_blob("adding its indexdata"));

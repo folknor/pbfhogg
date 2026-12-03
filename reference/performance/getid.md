@@ -1,5 +1,11 @@
 # Getid
 
+## Removal from indexed input reads whole frames (bygg, 2026-12-03, against `4aabc0de`)
+
+`getid --invert` on indexed planet, cold, single cells: 85.9 to 30.6 s, and 99.8 to 41.6 s on the
+planet of 1.45 million small blobs. The cells and the mechanism are in
+read-pipeline.md, "Read-ahead for whole-file walks outside the pipelined read".
+
 ## Single-pass getid on the pipelined reader (bygg, 2026-12-03, against `3b0c1391`)
 
 Question (pbfhogg#112): what do the walks that start no speculative helpers

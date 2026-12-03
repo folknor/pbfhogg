@@ -249,7 +249,7 @@ should stay that way:
   converted to pread workers when the external-join rewrite landed.
 - ALTW external stages 1-4 (`crates/lib/src/commands/altw/external/`) -
   pread workers
-- `getid --invert` on indexed input - `HeaderWalker` + raw-frame reads (every
+- `getid --invert` on indexed input - a raw-frame walk and the frame pool (every
   other single-pass `getid` run is a fused pipelined caller)
 - `getparents` walker arm - `HeaderWalker` (pread-only). The FullScan
   arm IS a fused pipelined caller (see Callers above); ADR-0006 picks

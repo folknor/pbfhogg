@@ -37,7 +37,7 @@ pub mod header_builder;
 pub(crate) mod parallel_gzip;
 pub(crate) mod parallel_writer;
 mod pipeline;
-#[cfg(all(feature = "commands", feature = "linux-direct-io"))]
+#[cfg(feature = "linux-direct-io")]
 pub(crate) use pipeline::RawSegments;
 mod pool_failure;
 mod range_writeback;

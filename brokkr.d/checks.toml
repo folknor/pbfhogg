@@ -247,6 +247,22 @@ features = ["linux-direct-io"]
 rustflags = ["--cfg", "pbfhogg_test_hooks"]
 when = "gate"
 
+# The library alone with one backend and no `commands`: any sweep that selects
+# the CLI turns `commands` back on (see "minimal").
+[[lint_sweep]]
+name = "library-direct-io"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["linux-direct-io"]
+when = "gate"
+
+[[lint_sweep]]
+name = "library-io-uring"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["linux-io-uring"]
+when = "gate"
+
 [[lint_sweep]]
 name = "io-uring-only"
 packages = ["pbfhogg", "pbfhogg-cli", "pbfhogg-harness", "pbfhogg-test-scratch", "pbfhogg-devkit", "pbfhogg-library", "pbfhogg-datasets", "pbfhogg-verify", "pbfhogg-bench"]

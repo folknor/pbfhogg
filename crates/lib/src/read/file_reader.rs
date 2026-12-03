@@ -349,7 +349,7 @@ impl FileReader {
         )
     }
 
-    #[cfg(all(feature = "commands", feature = "linux-direct-io"))]
+    #[cfg(feature = "linux-direct-io")]
     pub(crate) fn open_direct_extents_in_pool(
         source: InputSource<'_>,
         invocation: &crate::host::Invocation,

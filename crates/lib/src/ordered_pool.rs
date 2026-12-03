@@ -1208,6 +1208,7 @@ where
         consumer,
         metrics,
         None,
+        None,
     )
 }
 
@@ -1249,6 +1250,46 @@ where
         consumer,
         &config.cancel.metrics().ordered,
         None,
+        None,
+    )
+}
+
+/// [`run_ordered_streams_from`] for a source that walks a buffered file, with
+/// that walk's read-ahead: one optional thread, started once every worker
+/// exists, so that it takes no thread they need, and before the window is
+/// filled, and stopped before the workers are joined. With `None` this is
+/// [`run_ordered_streams_from`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_ordered_streams_reading_ahead<P, L, T, E, I, W, C>(
+    source: &mut dyn FnMut() -> crate::Result<Option<P>>,
+    read_ahead: Option<&crate::read::stream_ahead::StreamAhead>,
+    workers: usize,
+    config: StreamConfig<'_>,
+    local: I,
+    work: W,
+    consumer: &mut C,
+) -> crate::Result<()>
+where
+    P: Send,
+    T: Send,
+    E: Send,
+    I: Fn(usize) -> L + Sync,
+    W: Fn(&mut L, usize, P, &Emitter<'_, T, E>) -> crate::Result<E> + Sync,
+    C: StreamConsumer<T, E>,
+{
+    run_streams_core(
+        source,
+        workers,
+        StreamConfig {
+            start_workers_after_first: config.start_workers_after_first || read_ahead.is_some(),
+            ..config
+        },
+        local,
+        work,
+        consumer,
+        &config.cancel.metrics().ordered,
+        None,
+        read_ahead,
     )
 }
 
@@ -1284,6 +1325,7 @@ where
         consumer,
         &config.cancel.metrics().ordered,
         Some(start_source),
+        None,
     )
 }
 
@@ -1313,6 +1355,7 @@ fn run_streams_core<P, L, T, E, I, W, C>(
     consumer: &mut C,
     metrics: &OrderedPoolMetrics,
     start_source: Option<&mut dyn FnMut() -> crate::Result<()>>,
+    read_ahead: Option<&crate::read::stream_ahead::StreamAhead>,
 ) -> crate::Result<()>
 where
     P: Send,
@@ -1424,6 +1467,9 @@ where
         // Workers hold the only job receivers now, so their exit drops any
         // task sender still queued.
         drop(job_rx);
+        // A local of this closure, so any return or unwind stops and wakes
+        // the adviser before the scope joins it.
+        let _adviser = read_ahead.and_then(|ahead| ahead.start(scope, &abandoned.flag, cancel));
         if let Some(start_source) = start_source {
             start_source()?;
         }

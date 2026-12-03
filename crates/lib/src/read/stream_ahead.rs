@@ -12,8 +12,9 @@
 //! Advice cannot be taken back, so only a caller that will read whatever it
 //! reaches may start this: the operation grants it, never the reader
 //! (`FileReader` also serves header probes and walks that pass payloads
-//! over). Today that is the pipelined read whose selection can reject
-//! nothing (`super::pipeline`).
+//! over). Those are the pipelined read whose selection can reject nothing
+//! (`super::pipeline`), the frame pool (`super::frame_pool`) and the walks run
+//! under `Frames::with_read_ahead`.
 //!
 //! The file's size is looked at once, at the start, and only to bound where
 //! advice is issued. It never ends the stream or fails it: a file that grows
@@ -108,6 +109,17 @@ impl StreamAhead {
             .spawn_optional(move || self.run(shutdown, invocation))
             .is_ok()
             .then(|| Adviser(self))
+    }
+
+    /// Emit the invocation's read-ahead totals, once the adviser is joined:
+    /// for a walk outside the pipelined read, which emits them with its own.
+    pub(crate) fn emit(invocation: &crate::host::Recorder) {
+        let metrics = invocation.metrics();
+        invocation.counter(
+            "pipeline_stream_ahead_bytes",
+            metrics.pipeline.stream_ahead_bytes.load(Relaxed),
+        );
+        metrics.fadvise.emit_willneed(invocation);
     }
 
     /// Keep the advised range ahead of the walk until the file's end or a

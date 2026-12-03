@@ -109,7 +109,7 @@ use crate::owned::{
     OwnedElement, OwnedNode, OwnedRelation, OwnedWay, dense_node_metadata, element_metadata,
     read_dense_node, read_node, read_relation, read_way,
 };
-use crate::read::frame::Frames;
+use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::input::InputSource;
 use crate::read::project_ids::{IdScratch, KindIds};
 use crate::scan::classify::{KindSchedules, PhasedRest, parallel_project_phase};
@@ -742,7 +742,7 @@ fn degrade_passthrough(
     let mut blobs_written: u64 = 0;
 
     host.invocation.marker("DEGRADE_PASSTHROUGH_START");
-    while let Some(frame) = frames.next_raw()? {
+    let mut reframe = |frames: &Frames<FileReader>, frame: RawBlobFrame| -> Result<()> {
         match &frame.blob_type {
             BlobKind::OsmHeader => {}
             BlobKind::OsmData => {
@@ -782,7 +782,14 @@ fn degrade_passthrough(
             }
             _ => {}
         }
-    }
+        Ok(())
+    };
+    frames.with_read_ahead(host, |frames| -> Result<()> {
+        while let Some(frame) = frames.next_raw()? {
+            reframe(frames, frame)?;
+        }
+        Ok(())
+    })?;
     host.invocation.marker("DEGRADE_PASSTHROUGH_END");
 
     host.invocation.marker("DEGRADE_FLUSH_START");

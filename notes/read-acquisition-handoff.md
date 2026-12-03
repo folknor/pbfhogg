@@ -17,7 +17,10 @@ tickets hold the full design inputs (`bz show N`), and
   ("Measurement variant", which holds #118's code).
 - **#117 waits for a newer kernel.** bygg still runs 7.2.14, the kernel of every
   earlier cell.
-- **Next: #120, then #121.** #113 lands inside the first slice of #119.
+- **#120 is closed**: no slowdown on the unfiltered stream, no code change.
+- **#121 has landed**: whole-file walks outside the pipelined read have read-ahead,
+  and `getid --invert` on indexed input reads whole frames.
+- **Next: #119.** #113 lands inside the first slice of #119.
 - #101 stays as decided: a filter that can reject goes positional. With
   #118's read-ahead the stream is 5 to 8 % faster where the filter rejects
   nothing (single cells), but nothing known before the walk identifies such a
@@ -27,9 +30,7 @@ tickets hold the full design inputs (`bz show N`), and
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #121 | Buffered whole-file reads outside the pipeline (plain `cat`, `degrade`, `check --index`) have no read-ahead | Unmeasured. First cell: `copy-pbf` on planet |
 | #117 | Positional read trails the stream on `O_DIRECT` | Direct Germany is still about 0.2 s behind. Likely cause, not isolated: each header is read separately from its body. #119 is the likely fix |
-| #120 | Possible buffered stream slowdown, `2a7bf0f3` to `76b125ab` | Unconfirmed; may be predecessor drift |
 | #113 | Zero fill on the positional walk | The cost is a bandwidth estimate, not a measurement; removing the body readers' zero fill did not move Germany. Belongs in #119 |
 | #119 | One owned-payload acquisition for every pipelined read of a regular file | Holds the run-reading design that was first meant for #101. See "Design inputs for #119" |
 | #122 | A kind-restricted diff can write its first output late | Older than #112, read from the code, not measured |
@@ -479,3 +480,22 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - The procedure gained scouts (step 0) and `orchestrate spar`.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25,
   both on the final code.
+
+### Session 6: #120 closed by measurement
+
+- One matched `--rounds` pair of an unfiltered read settled it. The suspect cell
+  had run beside heavy device writes: read a cell's host trace before filing a
+  ticket on it.
+- No spar and no reviews: there was no design and no code change.
+
+### Session 7: #121 implemented and landed
+
+- A prototype in the dirty tree showed the gain in two planet cells, before any
+  design. Later `cat` cells were slower: the drive's write state moves a copy of
+  planet by 15 s, so quote matched rounds for a command that writes.
+- The reviews moved the end-of-input check into the frame decoder and replaced two
+  hand-written handovers with one walk (`frame_pool::walk_ordered`). What they left
+  is in the last two comments on #119.
+- The ticket used over 20 planet cells. Past about ten, ask first.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both
+  on the final code.

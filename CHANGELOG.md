@@ -753,6 +753,16 @@
   64 MiB or less to read, `--direct-io` reads and platforms other than Linux are
   unchanged.
 
+- **Commands that read a whole file keep a fast drive busier too.** Plain
+  `cat`, `cat --reindex` and `--repair`, `check --index`, `degrade` where it
+  copies blobs without decoding them, and `getid --invert` on indexed input now
+  read ahead the same way, and `getid --invert` decodes in parallel. On bygg,
+  plain `cat` over planet takes about 48 s instead of 58 s, depending on how
+  fast the drive takes the output. These runs use up to about 240 MB more memory.
+
+- **The library builds again with `default-features = false` and only
+  `linux-direct-io`.**
+
 - **A filtered pipelined read of a file no longer reads the blobs its
   filter rejects.** An `ElementReader` opened from a regular file
   (`from_path`, `open`, `open_with` and their kin) with `with_blob_filter`

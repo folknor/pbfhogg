@@ -12,9 +12,12 @@ use super::{
 };
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::error::Error;
+use crate::file_reader::FileReader;
 use crate::file_writer::FileWriter;
 use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, Selection, SelectionRefs};
+use crate::read::frame::{Frames, RawBlobFrame};
+use crate::read::frame_pool::{Routed, walk_ordered};
 use crate::read::input::{InputFile, InputSource, PinnedInput};
 use crate::read::project_ids::{RelationSpans, WaySpans};
 use crate::scan::classify::ScheduledBlob;
@@ -594,10 +597,139 @@ pub(crate) fn removeid_to<'a>(
     }
 }
 
-/// Removal from indexed input: one header walk that copies each blob whose
-/// claimed range holds no requested ID whole, and decodes the rest on this
-/// thread (a handful for a narrow removal).
-#[allow(clippy::too_many_lines)]
+/// What a removal did with one data blob.
+enum Removed {
+    /// Its claim holds no requested ID: the frame, whole and never decoded,
+    /// and the elements it claims.
+    Copied { frame: Vec<u8>, claimed: u64 },
+    /// Decoded, and what is left of it framed.
+    Rewritten {
+        frames: Vec<crate::writer::EncodedFrame>,
+        outcome: BlockOutcome,
+    },
+}
+
+/// What a worker reuses between the blocks it decodes.
+#[derive(Default)]
+struct BlockScratch {
+    strings: Vec<(u32, u32)>,
+    groups: Vec<(u32, u32)>,
+    builder: Option<BlockBuilder>,
+}
+
+/// What a removal does with each data blob.
+struct Removal<'a> {
+    selection: &'a IdSelection<'a>,
+    /// No way ID is requested, so every way blob is copied whole.
+    ways_copied: bool,
+    coords: crate::owned::WayCoords,
+    declared: Declared,
+    limits: crate::commands::split::Limits,
+    metrics: &'a crate::write::metrics::WriterMetrics,
+}
+
+impl Removal<'_> {
+    /// A data blob whose claim rules out every requested ID is copied whole;
+    /// any other is decoded.
+    fn route(&self, frame: RawBlobFrame) -> Option<Routed<Removed, RawBlobFrame>> {
+        if !matches!(frame.blob_type, crate::blob::BlobKind::OsmData) {
+            return None;
+        }
+        Some(match frame.index {
+            Some(index) if !claims_a_queried_id(self.selection.ids, &index) => {
+                Routed::Ready(Removed::Copied {
+                    frame: frame.frame_bytes,
+                    claimed: index.count,
+                })
+            }
+            _ => Routed::Work(frame),
+        })
+    }
+
+    /// Decode one data blob and frame what is left of it. Errors are
+    /// unlocated; the caller places them at the frame.
+    fn rewrite(&self, scratch: &mut BlockScratch, frame: &RawBlobFrame) -> Result<Removed> {
+        let mut payload = Vec::new();
+        crate::blob::decompress_blob_raw_into(frame.blob_bytes(), &mut payload)?;
+        // The blob was routed on its claimed kind; a block holding another
+        // kind is a lying claim, refused before anything is written for it.
+        // An unindexed blob claims nothing.
+        let buffer = BlockBuffer::new(
+            payload,
+            None,
+            &mut scratch.strings,
+            &mut scratch.groups,
+            frame.index.as_ref().map(|index| index.kind),
+        );
+        let mut blocks = Vec::new();
+        let outcome = process_block(
+            buffer,
+            &mut scratch.builder,
+            &mut blocks,
+            self.selection,
+            self.coords,
+        )?;
+        // Only an unindexed blob can be a way blob decoded under a header
+        // that declared the copied way enrichments (with them, no way ID is
+        // removed, so an indexed way blob never matches). The walk refuses a
+        // partially indexed file at that blob's frame, before this decode, so
+        // this is a backstop for the declaration: it must hold whatever the
+        // indexing policy becomes. A header for rewritten ways declares only
+        // the coordinates every rewritten way keeps, so it needs none.
+        if self.ways_copied
+            && frame.index.is_none()
+            && self.declared.way_enrichment()
+            && blocks
+                .iter()
+                .any(|block| block.index.kind == ElementKind::Way)
+        {
+            return Err(self.declared.broken_by_unindexed_way_blob("re-encoding it"));
+        }
+        crate::commands::split::fit_blocks(&mut blocks, &self.limits)?;
+        let frames = crate::commands::split::frame_fitted(blocks, &self.limits, self.metrics)?;
+        Ok(Removed::Rewritten { frames, outcome })
+    }
+}
+
+/// A removal's counts, folded in frame order.
+struct RemovalTally {
+    stats: GetidStats,
+    blobs_copied: u64,
+    osmdata_blobs: u64,
+}
+
+impl RemovalTally {
+    fn fold(&mut self, done: Removed, writer: &mut PbfWriter<FileWriter>) -> Result<()> {
+        self.osmdata_blobs += 1;
+        match done {
+            Removed::Copied { frame, claimed } => {
+                // The count is what the file says about itself, not something
+                // this command observed, so it stays apart from `*_written`.
+                // Saturating: a lying count must not panic or wrap.
+                let total = self.stats.passthrough_claimed.saturating_add(claimed);
+                self.stats.passthrough_claimed = total;
+                self.blobs_copied += 1;
+                writer.write_raw_owned(frame)
+            }
+            Removed::Rewritten { frames, outcome } => {
+                self.stats.nodes_written += outcome.nodes;
+                self.stats.ways_written += outcome.ways;
+                self.stats.relations_written += outcome.relations;
+                frames
+                    .into_iter()
+                    .try_for_each(|frame| writer.write_encoded_frame(frame))
+            }
+        }
+    }
+}
+
+/// Removal from indexed input: one walk over the whole file that copies each
+/// blob whose claimed range holds no requested ID, and decodes the rest. The
+/// blobs before the first to decode are copied on this thread; from there the
+/// frame pool decodes, and passes the others through in order.
+///
+/// The input is read through the page cache even when the run asked for
+/// direct reads.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn remove_by_id(
     input: &PinnedInput,
@@ -608,7 +740,6 @@ fn remove_by_id(
     host: &crate::host::Entered<'_>,
 ) -> Result<GetidStats> {
     use crate::blob::{BlobKind, decode_blob_to_headerblock};
-    use crate::read::header_walker::HeaderWalker;
 
     // Every way blob is copied whole when no way ID is requested (an
     // unindexed blob behind an indexed first blob makes the file partially
@@ -619,165 +750,88 @@ fn remove_by_id(
     // the copied ones.
     let ids = selection.ids;
     let ways_copied = !ids.way_ids.has_any();
-    let limits = crate::commands::split::Limits::new(write.compression);
+
+    let mut frames = Frames::of_file_input(
+        FileReader::open_in(input, false, &host.invocation)?,
+        input.path(),
+        host,
+    );
+    // The output is never a removal from part of the input, or from more of it
+    // than there was.
+    let metadata = frames.src.metadata().map_err(|e| {
+        Error::from(e).context(format!("failed to size {}", input.path().display()))
+    })?;
+    frames.end_at(metadata.len());
     host.invocation.marker("GETID_SCAN_START");
 
-    let mut walker = HeaderWalker::open(input, host)?;
-    let mut data_buf = crate::read::read_buf::ReadBuf::default();
-    let mut frame_buf = crate::read::read_buf::ReadBuf::default();
-    let mut decompress_buf: Vec<u8> = Vec::new();
-    let mut st_scratch: Vec<(u32, u32)> = Vec::new();
-    let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
-    let mut bb = None;
-    let mut output_blocks: Vec<crate::block_builder::OwnedBlock> = Vec::new();
-    let mut stats = GetidStats {
-        nodes_written: 0,
-        passthrough_claimed: 0,
-        ways_written: 0,
-        relations_written: 0,
-        found: None,
-    };
-    let mut blobs_passthrough: u64 = 0;
-    let mut osmdata_blobs: u64 = 0;
-
-    // Find and decode the leading OsmHeader blob to build the output header.
-    let mut writer: Option<PbfWriter<FileWriter>> = None;
-    let mut coords = crate::owned::WayCoords::Drop;
-    let mut declared = Declared::default();
-
-    while let Some(meta) = walker.next_header()? {
-        // The walker owns provenance: failures on this blob are located with
-        // the blob index and frame start it handed out.
-        let locate = |e: Error| walker.locate_meta(&meta, e);
-        match meta.blob_type {
-            // The walker refuses a second OSMHeader, so this is the only one.
-            BlobKind::OsmHeader => {
-                let data = walker
-                    .pread_data(meta.data_offset, meta.data_size, &mut data_buf)
-                    .map_err(locate)?;
-                let header = decode_blob_to_headerblock(data).map_err(locate)?;
-                data_buf.release_outlier(&host.invocation);
-                coords = crate::owned::WayCoords::of_input(&header);
-                let facts = OutputFacts::carry(if ways_copied {
-                    Ways::BlobsCopied
-                } else {
-                    coords.rewritten()
-                });
-                let built = super::output_header::build_one(&header, &facts, overrides, host)?;
-                declared = built.declared;
-                let header_bytes = built.bytes;
-                writer = Some(super::writer_from_header_bytes(
-                    output,
-                    write.compression,
-                    &header_bytes,
-                    write.backend,
-                    host,
-                )?);
-            }
-            BlobKind::OsmData => {
-                osmdata_blobs += 1;
-                let w = writer
-                    .as_mut()
-                    .ok_or_else(|| crate::error::new_missing_header(input.path()))?;
-
-                if let Some(ref idx) = meta.index
-                    && !claims_a_queried_id(ids, idx)
-                {
-                    // No ID match: raw passthrough. We need the full frame
-                    // bytes (length prefix + header + data) to write
-                    // verbatim.
-                    walker
-                        .pread_data(meta.frame_start, meta.frame_size, &mut frame_buf)
-                        .map_err(locate)?;
-                    // The blob is copied verbatim and never decoded, so
-                    // `idx.count` is what the file says about itself, not
-                    // something this command observed. It goes in its own
-                    // counter rather than into `*_written`.
-                    stats.passthrough_claimed += idx.count;
-                    // A direct walker lends the frame from this buffer's
-                    // aligned scratch, which `take` copies and leaves
-                    // behind; it follows the retention line like any
-                    // other read buffer, released before the writer
-                    // call so an oversized scratch and its copy are not
-                    // both held while the writer waits.
-                    let frame = frame_buf.take();
-                    frame_buf.release_outlier(&host.invocation);
-                    w.write_raw_owned(frame)?;
-                    blobs_passthrough += 1;
-                    continue;
-                }
-                // The blob may hold an ID to remove: decode it and run the
-                // per-element filter.
-                let data = walker
-                    .pread_data(meta.data_offset, meta.data_size, &mut data_buf)
-                    .map_err(locate)?;
-                decompress_buf.clear();
-                let decoded = crate::blob::decompress_blob_raw_into(data, &mut decompress_buf);
-                // Done with the compressed bytes; the read buffer follows its
-                // retention limit (read/read_buf.rs).
-                data_buf.release_outlier(&host.invocation);
-                decoded.map_err(locate)?;
-                // Move the decompressed Vec into the block: no Bytes round-trip,
-                // no second whole-buffer copy (the `new_with_scratch(Bytes)` route
-                // paid a `to_vec`). `decompress_buf` is reallocated next blob.
-                // The blob was routed (or passed over) on its claimed kind; a
-                // block holding another kind is a lying claim, refused before
-                // anything is written for it. An unindexed blob claims nothing.
-                let buffer = BlockBuffer::new(
-                    std::mem::take(&mut decompress_buf),
-                    None,
-                    &mut st_scratch,
-                    &mut gr_scratch,
-                    meta.index.as_ref().map(|idx| idx.kind),
-                );
-                output_blocks.clear();
-                let outcome = process_block(buffer, &mut bb, &mut output_blocks, selection, coords)
-                    .map_err(locate)?;
-                // Only an unindexed blob can be a way blob decoded under a
-                // header that declared the copied way enrichments (with
-                // them, no way ID is removed, so an indexed way blob never
-                // matches). The walk refuses a partially indexed file at that
-                // blob's frame, before this decode, so this is a backstop for
-                // the declaration: it must hold whatever the indexing policy
-                // becomes. A header for rewritten ways declares only the
-                // coordinates every rewritten way keeps, so it needs none.
-                if ways_copied
-                    && meta.index.is_none()
-                    && declared.way_enrichment()
-                    && output_blocks
-                        .iter()
-                        .any(|b| b.index.kind == crate::ElementKind::Way)
-                {
-                    return Err(locate(
-                        declared.broken_by_unindexed_way_blob("re-encoding it"),
-                    ));
-                }
-                crate::commands::split::fit_blocks(&mut output_blocks, &limits).map_err(locate)?;
-                for block in output_blocks.drain(..) {
-                    w.write_primitive_block_owned(block)?;
-                }
-                stats.nodes_written += outcome.nodes;
-                stats.ways_written += outcome.ways;
-                stats.relations_written += outcome.relations;
-            }
-            _ => {}
+    let header = match frames.next_raw()? {
+        Some(frame) if matches!(frame.blob_type, BlobKind::OsmHeader) => {
+            decode_blob_to_headerblock(frame.blob_bytes())
+                .map_err(|e| frames.locate(frame.id, e))?
         }
-    }
+        _ => return Err(crate::error::new_missing_header(input.path())),
+    };
+    let coords = crate::owned::WayCoords::of_input(&header);
+    let facts = OutputFacts::carry(if ways_copied {
+        Ways::BlobsCopied
+    } else {
+        coords.rewritten()
+    });
+    let built = super::output_header::build_one(&header, &facts, overrides, host)?;
+    let declared: Declared = built.declared;
+    let mut writer = super::writer_from_header_bytes(
+        output,
+        write.compression,
+        &built.bytes,
+        write.backend,
+        host,
+    )?;
 
-    let mut writer = writer.ok_or_else(|| crate::error::new_missing_header(input.path()))?;
+    let removal = Removal {
+        selection,
+        ways_copied,
+        coords,
+        declared,
+        limits: crate::commands::split::Limits::new(write.compression),
+        metrics: &host.invocation.metrics().writer,
+    };
+
+    let mut tally = RemovalTally {
+        stats: GetidStats {
+            nodes_written: 0,
+            passthrough_claimed: 0,
+            ways_written: 0,
+            relations_written: 0,
+            found: None,
+        },
+        blobs_copied: 0,
+        osmdata_blobs: 0,
+    };
+    let walked = walk_ordered(
+        &mut frames,
+        Frames::next_raw,
+        |frame| frame.id,
+        host,
+        |frame| removal.route(frame),
+        BlockScratch::default,
+        |scratch, frame| removal.rewrite(scratch, &frame),
+        |done| tally.fold(done, &mut writer),
+    );
+    super::cat::finish_passthrough(writer, walked)?;
+
     host.invocation
-        .counter("walk_actual_osmdata_blobs", osmdata_blobs);
-    if blobs_passthrough > 0 {
+        .counter("walk_actual_osmdata_blobs", tally.osmdata_blobs);
+    if tally.blobs_copied > 0 {
         crate::host::diag!(
             host.diagnostics,
             Note,
             "getid.invert.passthrough",
-            "{blobs_passthrough} blobs passed through raw"
+            "{} blobs passed through raw",
+            tally.blobs_copied
         );
     }
-    writer.flush()?;
     host.invocation.marker("GETID_SCAN_END");
-    Ok(stats)
+    Ok(tally.stats)
 }
 
 /// [`scan_by_id`]'s transform. With `selects`, for an include scan of indexed
@@ -1400,8 +1454,8 @@ pub(super) fn element_key(element: &Element<'_>) -> (ElementKind, i64) {
     }
 }
 
-/// Re-encode the selection in source order. The builder is reused on the
-/// serial arms and allocated lazily on workers, where most blobs have no hit.
+/// Re-encode the selection in source order. The builder is allocated at the
+/// first element written, since most blobs of a query have none.
 fn process_block(
     buffer: BlockBuffer<'_>,
     bb: &mut Option<BlockBuilder>,
@@ -2436,6 +2490,111 @@ mod tests {
             ),
             "{scoped}"
         );
+    }
+
+    /// Blobs that hold no requested ID are copied byte for byte and in order,
+    /// before and after the first blob the removal decodes.
+    #[test]
+    fn a_removal_copies_untouched_blobs_whole_around_rewritten_ones() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        let output = dir.path().join("output.pbf");
+        write_node_blobs(&input, &[&[1], &[2, 3], &[4], &[5, 6], &[7], &[8]]);
+        let owner = crate::host::Host::for_tests();
+        let host = &owner.entered();
+        let staged = crate::output::Output::new(
+            &output,
+            crate::output::Overwrite::Replace,
+            &crate::host::Diagnostics::discard(),
+        )
+        .unwrap()
+        .bind(&host.invocation)
+        .unwrap();
+        let stats = removeid_to(
+            &input,
+            &staged,
+            &parse_ids(&["n2".to_owned(), "n5".to_owned()]).unwrap(),
+            &WriteOptions::default(),
+            &HeaderOverrides::default(),
+            host,
+        )
+        .unwrap();
+        staged.publish().unwrap();
+
+        assert_eq!(ids_in_file_order(&output), [1, 3, 4, 6, 7, 8]);
+        assert_eq!((stats.nodes_written, stats.passthrough_claimed), (2, 4));
+        let raw = |path: &Path| {
+            let reader = FileReader::open_in(path, false, &host.invocation).unwrap();
+            let mut frames = Frames::of_file_input(reader, path, host);
+            std::iter::from_fn(|| frames.next_raw().unwrap().map(|frame| frame.frame_bytes))
+                .collect::<Vec<_>>()
+        };
+        let (before, after) = (raw(&input), raw(&output));
+        assert_eq!(after.len(), before.len());
+        // Frame 0 is the header; 2 and 4 are the rewritten blobs.
+        for copied in [1, 3, 5, 6] {
+            assert_eq!(after[copied], before[copied], "frame {copied}");
+        }
+    }
+
+    /// Cuts its input short when the removal's scan has opened it.
+    struct CutShort {
+        path: std::path::PathBuf,
+        len: u64,
+    }
+
+    impl crate::debug::InstrumentSink for CutShort {
+        fn marker(&self, name: &str) {
+            if name == "GETID_SCAN_START" {
+                let file = std::fs::OpenOptions::new().write(true).open(&self.path);
+                file.unwrap().set_len(self.len).unwrap();
+            }
+        }
+
+        fn counter(&self, _name: &str, _value: i64) {}
+    }
+
+    /// A removal whose input loses its last blob under it, at a frame
+    /// boundary, is refused and publishes nothing.
+    #[test]
+    fn a_removal_refuses_an_input_that_lost_its_end() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        let output = dir.path().join("output.pbf");
+        write_node_blobs(&input, &[&[1], &[2, 3], &[4]]);
+        let owner = crate::host::Host::for_tests();
+        let host = &owner.entered();
+        let reader = FileReader::open_in(input.as_path(), false, &host.invocation).unwrap();
+        let mut frames = Frames::of_file_input(reader, &input, host);
+        let starts = std::iter::from_fn(|| frames.next_raw().unwrap().map(|f| f.id.start));
+        let sink = CutShort {
+            path: input.clone(),
+            len: starts.last().unwrap().unwrap(),
+        };
+        let cutting = crate::host::Host {
+            invocation: crate::host::Invocation::with_sink(std::sync::Arc::new(sink)),
+            ..crate::host::Host::for_tests()
+        };
+        let err = removeid(
+            &input,
+            crate::output::Output::new(
+                &output,
+                crate::output::Overwrite::Replace,
+                &crate::host::Diagnostics::discard(),
+            )
+            .unwrap(),
+            &parse_ids(&["n2".to_owned()]).unwrap(),
+            &WriteOptions::default(),
+            &HeaderOverrides::default(),
+            &cutting,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("ends before the size it had"),
+            "{err}"
+        );
+        assert!(!output.exists());
     }
 
     #[test]

@@ -500,9 +500,6 @@ pub struct BlobReader<R: Read + Send> {
     /// it. Set only by the file constructors; the generic `Read`
     /// constructors leave it unset and keep the stream.
     file_ops: Option<FileOps<R>>,
-    /// The read-ahead running for this walk, told of every frame it passes
-    /// ([`Self::reading_ahead`]).
-    ahead: Option<Arc<super::stream_ahead::StreamAhead>>,
 }
 
 type SelectBodySkip<R> = fn(&R) -> Option<BodySkip<R>>;
@@ -514,13 +511,10 @@ type EvictPrefix<R> = fn(&R, u64, u64, &crate::host::Invocation) -> bool;
 
 /// What a file reader does that a generic reader cannot: enter the positional
 /// mode, hand its helpers a seed and pass over a rejected payload by its
-/// extent alone; and, as a buffered stream, share its open file for
-/// read-ahead.
+/// extent alone.
 pub(crate) struct FileOps<R: Read + Send> {
     enter: fn(BlobReader<R>) -> BlobReader<R>,
     seed: fn(&R) -> Option<super::positional::Seed>,
-    /// `None` when the reader is not a buffered stream.
-    stream_file: fn(&R) -> Option<Arc<File>>,
     /// `None` when the reader is not in the mode.
     skip_extent: fn(&mut Frames<R>) -> Option<Result<()>>,
 }
@@ -593,7 +587,6 @@ impl<R: Read + Send> BlobReader<R> {
             evict_calls: 0,
             skip_unknown: false,
             file_ops: None,
-            ahead: None,
         }
     }
 
@@ -615,19 +608,15 @@ impl<R: Read + Send> BlobReader<R> {
         self.file_ops.and_then(|ops| (ops.seed)(&self.frames.src))
     }
 
-    /// Read-ahead for this reader's walk, when it is a buffered stream over a
-    /// regular file with enough left to read. Only for a caller that will
-    /// read whatever it reaches (`read::stream_ahead`).
+    /// `Frames::stream_ahead` for this reader's walk.
     pub(crate) fn stream_ahead(&self) -> Option<super::stream_ahead::StreamAhead> {
-        let ops = self.file_ops?;
-        let file = (ops.stream_file)(&self.frames.src)?;
-        super::stream_ahead::StreamAhead::of(file, self.frames.position()?)
+        self.frames.stream_ahead()
     }
 
     /// Tell `ahead`, started for this walk, of every frame it passes.
     #[must_use]
     pub(crate) fn reading_ahead(mut self, ahead: Arc<super::stream_ahead::StreamAhead>) -> Self {
-        self.ahead = Some(ahead);
+        self.frames.report_to(Some(ahead));
         self
     }
 
@@ -967,7 +956,6 @@ impl BlobReader<FileReader> {
     const FILE_OPS: FileOps<FileReader> = FileOps {
         enter: Self::positional,
         seed: FileReader::speculation_seed,
-        stream_file: FileReader::buffered_stream_file,
         skip_extent: |frames| frames.src.is_positional().then(|| frames.skip_payload()),
     };
 }
@@ -1169,15 +1157,9 @@ impl<R: Read + Send> BlobReader<R> {
     }
 
     /// A frame's payload was consumed, whatever its type and whether or not
-    /// its envelope parses. Read-ahead learns of it first, so that it advises
-    /// nothing behind what the eviction then drops. The eviction (see
-    /// [`Self::next_frame`]) is a no-op unless it is on.
+    /// its envelope parses: evict behind it (see [`Self::next_frame`]), a
+    /// no-op unless that is on. The frame walk has told its read-ahead by now.
     fn frame_passed(&mut self) {
-        if let Some(ahead) = &self.ahead
-            && let Some(pos) = self.frames.position()
-        {
-            ahead.advance(pos);
-        }
         #[cfg(target_os = "linux")]
         if let Some(evict) = self.evict_prefix
             && let Some(offset) = self.frames.position()
@@ -1212,7 +1194,6 @@ impl BlobReader<FileReader> {
             evict_calls,
             skip_unknown,
             file_ops,
-            ahead,
         } = self;
         let frames = frames.into_positional().unwrap_or_else(|frames| frames);
         // In the mode, the file reader's operations, so the extent skip
@@ -1233,7 +1214,6 @@ impl BlobReader<FileReader> {
             evict_calls,
             skip_unknown,
             file_ops,
-            ahead,
         }
     }
 

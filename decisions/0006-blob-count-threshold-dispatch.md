@@ -17,8 +17,14 @@ pipelined reader is 0.11 s slower (`reference/performance/getid.md`). One preced
 blob-count estimate no longer reads up to 1,000 frame headers before the scan,
 so a malformed frame there is met in file order.
 
+`removeid` on indexed input no longer walks headers either. It reads the whole
+file front to back with read-ahead, copies the blobs that hold no requested ID
+and decodes the rest on the frame pool, at every blob count. This is the
+body-carrying iterator the record below defers
+(`reference/performance/getid.md`).
+
 The rest of this record is the original decision. It still holds for
-`getparents`, and for `removeid` on indexed input, which walks headers.
+`getparents`.
 
 ## Decision
 

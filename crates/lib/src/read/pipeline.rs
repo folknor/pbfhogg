@@ -855,7 +855,8 @@ where
 ///    regular file the same walk runs with the file in `FileReader`'s
 ///    positional mode (`super::positional_source`: a skipped payload is not
 ///    read, a kept one is read by position), with speculative helpers
-///    reading ahead (`super::positional`).
+///    reading ahead (`super::positional`). A buffered stream that can reject
+///    nothing has one thread advising ahead of it (`super::stream_ahead`).
 /// 2. **Rayon pool**: parallel decompression (zlib) + protobuf parse, then
 ///    the [`DecodeTransform`] on the same worker. The pool is built for this
 ///    run and joined before it returns, thread-local destructors included.
@@ -945,8 +946,8 @@ where
     let scratch_pool = &AtomicU64::new(0);
     let shutdown = &AtomicBool::new(false);
     // Settled once the dispatcher's decode pool is built or failed: optional
-    // stage-1 threads (the positional read's helpers) start only after a
-    // build, so they never take a thread the required startup needs.
+    // stage-1 threads (the positional read's helpers, a stream's adviser)
+    // start only after a build, so they never take a thread the required startup needs.
     let pool_gate = &PoolGate::default();
     // Declared before the scope so it drops after the scope has joined.
     let _emit = EmitOnDrop(metrics, invocation);
@@ -998,6 +999,31 @@ where
                     });
                     return;
                 }
+            } else if let Some(ahead) = blob_reader.stream_ahead() {
+                // The stream reads whatever it reaches of a buffered regular
+                // file, so one optional thread advises ahead of it
+                // (`super::stream_ahead`), started like the helpers above.
+                let ahead = &Arc::new(ahead);
+                crate::threads::scope(invocation, |scope| {
+                    let adviser = pool_gate
+                        .wait()
+                        .then(|| ahead.start(scope, shutdown, invocation))
+                        .flatten();
+                    if adviser.is_some() {
+                        blob_reader = blob_reader.reading_ahead(Arc::clone(ahead));
+                    }
+                    feed_raw(
+                        blob_reader,
+                        selection,
+                        &raw_tx,
+                        &diagnostics,
+                        invocation,
+                        shutdown,
+                    );
+                    // Stopped before the scope joins it.
+                    drop(adviser);
+                });
+                return;
             }
             feed_raw(
                 blob_reader,
@@ -1031,7 +1057,9 @@ where
         //   its own to stage 1, every one optional and started only once this
         //   pool is built: discovery, body readers on `O_DIRECT` input and
         //   cache warmers, mostly blocked on I/O, which this count does not
-        //   reserve for. Refused, they leave the walk on stage 1 unaided.
+        //   reserve for. A buffered stream that can reject nothing adds one
+        //   such thread (`super::stream_ahead`). Refused, they leave the walk
+        //   on stage 1 unaided.
         //
         //   Previously this was hardcoded to 4, which under-utilized machines with
         //   many cores and over-subscribed 2-core machines. Dynamic sizing ensures
@@ -1218,6 +1246,8 @@ struct EmitOnDrop<'a>(&'a PipelineMetrics, &'a crate::host::Recorder);
 impl Drop for EmitOnDrop<'_> {
     fn drop(&mut self) {
         self.0.emit(self.1);
+        // What the read-ahead threads spent in advice calls; they are joined.
+        self.1.metrics().fadvise.emit_willneed(self.1);
     }
 }
 
@@ -2178,6 +2208,81 @@ mod tests {
                 .with_required_tag_keys(vec!["keep".to_owned()])
                 .can_reject()
         );
+    }
+
+    /// A buffered stream that reads every byte of a large regular file starts
+    /// one optional read-ahead thread; refused, the read is the same without
+    /// it. A file with less to read than the thread would keep advised starts
+    /// none.
+    #[cfg(all(pbfhogg_test_hooks, target_os = "linux"))]
+    #[test]
+    fn a_stream_that_rejects_nothing_reads_ahead_on_one_optional_thread() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("large.osm.pbf");
+        let frame = 8 * 1024 * 1024;
+        let frames = 2 + usize::try_from(crate::tunables::STREAM_AHEAD_BYTES).unwrap() / frame;
+        let mut pbf = fused_pbf(0);
+        for id in (1..).take(frames) {
+            let mut builder = BlockBuilder::new();
+            builder.add_way(id, std::iter::empty::<(&str, &str)>(), &[1], None);
+            let block = builder.take_owned().unwrap().unwrap();
+            let mut body = Vec::new();
+            protohoggr::encode_bytes_field(
+                &mut body,
+                crate::read::wire_schema::blob::RAW,
+                &block.bytes,
+            );
+            // Field 15 is not in the Blob schema: skipped as unknown.
+            protohoggr::encode_bytes_field(&mut body, 15, &vec![0; frame]);
+            append_data_frame(&mut pbf, &body, Some(&block.index), None, 0);
+        }
+        std::fs::write(&path, &pbf).unwrap();
+        drop(pbf);
+        let last = i64::try_from(frames).unwrap();
+        for refuse_at in [usize::MAX, 0] {
+            let invocation = crate::host::Invocation::new();
+            let faults = invocation.faults();
+            faults.optional_spawn_refuse_at.store(refuse_at, Relaxed);
+            let advised = || {
+                let call = invocation.call().unwrap();
+                call.metrics().pipeline.stream_ahead_bytes.load(Relaxed)
+            };
+            let reader = ElementReader::from_path(&path)
+                .unwrap()
+                .invocation(invocation.clone())
+                .decode_threads(2)
+                .read_ahead(1)
+                .decode_ahead(1);
+            let mut ids = Vec::new();
+            assert_completes("a stream reading ahead", || {
+                reader.for_each_fused_blob(BlobIds, |item| {
+                    // The first blob is held until advice is issued: more
+                    // frames are left than the queues hold, so the walk
+                    // cannot end, and stop the adviser, before it.
+                    if refuse_at != 0 {
+                        let batches = || faults.stream_ahead_batches.load(Relaxed);
+                        assert!(faults.wait_for(|| batches() > 0), "no advice was issued");
+                    }
+                    ids.push(item);
+                    Ok(())
+                })
+            })
+            .unwrap();
+            assert_eq!(ids, way_ids(1, 1..=last), "refused at {refuse_at}");
+            assert_eq!(faults.optional_spawns.load(Relaxed), 1);
+            assert_eq!(advised() == 0, refuse_at == 0);
+        }
+
+        let small = dir.path().join("small.osm.pbf");
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 1);
+        std::fs::write(&small, &pbf).unwrap();
+        let invocation = crate::host::Invocation::new();
+        let reader = ElementReader::from_path(&small).unwrap();
+        let (result, ids) = filtered_ids(reader, None, &invocation);
+        result.unwrap();
+        assert_eq!(ids, way_ids(1, 1..=1));
+        assert_eq!(invocation.faults().optional_spawns.load(Relaxed), 0);
     }
 
     /// A filter that can reject goes positional even where it rejects

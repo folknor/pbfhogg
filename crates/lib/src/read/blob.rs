@@ -494,32 +494,38 @@ pub struct BlobReader<R: Read + Send> {
     /// (`read::positional_source`), and what a positional walk needs from
     /// it. Set only by the file constructors; the generic `Read`
     /// constructors leave it unset and keep the stream.
-    select_positional: Option<PositionalOps<R>>,
+    file_ops: Option<FileOps<R>>,
+    /// The read-ahead running for this walk, told of every frame it passes
+    /// ([`Self::reading_ahead`]).
+    ahead: Option<Arc<super::stream_ahead::StreamAhead>>,
 }
 
 type SelectBodySkip<R> = fn(&R) -> Option<BodySkip<R>>;
 
-/// What a file reader in the positional mode does that a generic reader
-/// cannot: enter the mode, hand its helpers a seed, and pass over a rejected
-/// payload by its extent alone.
-pub(crate) struct PositionalOps<R: Read + Send> {
+/// What a file reader does that a generic reader cannot: enter the positional
+/// mode, hand its helpers a seed and pass over a rejected payload by its
+/// extent alone; and, as a buffered stream, share its open file for
+/// read-ahead.
+pub(crate) struct FileOps<R: Read + Send> {
     enter: fn(BlobReader<R>) -> BlobReader<R>,
     seed: fn(&R) -> Option<super::positional::Seed>,
+    /// `None` when the reader is not a buffered stream.
+    stream_file: fn(&R) -> Option<Arc<File>>,
     /// `None` when the reader is not in the mode.
     skip_extent: fn(&mut Frames<R>) -> Option<Result<()>>,
 }
 
-impl<R: Read + Send> Clone for PositionalOps<R> {
+impl<R: Read + Send> Clone for FileOps<R> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<R: Read + Send> Copy for PositionalOps<R> {}
+impl<R: Read + Send> Copy for FileOps<R> {}
 
-impl<R: Read + Send> std::fmt::Debug for PositionalOps<R> {
+impl<R: Read + Send> std::fmt::Debug for FileOps<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PositionalOps")
+        f.write_str("FileOps")
     }
 }
 
@@ -574,7 +580,8 @@ impl<R: Read + Send> BlobReader<R> {
             #[cfg(target_os = "linux")]
             evict_calls: 0,
             skip_unknown: false,
-            select_positional: None,
+            file_ops: None,
+            ahead: None,
         }
     }
 
@@ -584,7 +591,7 @@ impl<R: Read + Send> BlobReader<R> {
     /// Unchanged otherwise.
     #[must_use]
     pub(crate) fn into_positional(self) -> Self {
-        match self.select_positional {
+        match self.file_ops {
             Some(ops) => (ops.enter)(self),
             None => self,
         }
@@ -593,8 +600,23 @@ impl<R: Read + Send> BlobReader<R> {
     /// What speculative helpers need for this reader's walk
     /// (`read::positional::speculate`), when it is in the positional mode.
     pub(crate) fn speculation_seed(&self) -> Option<super::positional::Seed> {
-        self.select_positional
-            .and_then(|ops| (ops.seed)(&self.frames.src))
+        self.file_ops.and_then(|ops| (ops.seed)(&self.frames.src))
+    }
+
+    /// Read-ahead for this reader's walk, when it is a buffered stream over a
+    /// regular file with enough left to read. Only for a caller that will
+    /// read whatever it reaches (`read::stream_ahead`).
+    pub(crate) fn stream_ahead(&self) -> Option<super::stream_ahead::StreamAhead> {
+        let ops = self.file_ops?;
+        let file = (ops.stream_file)(&self.frames.src)?;
+        super::stream_ahead::StreamAhead::of(file, self.frames.position()?)
+    }
+
+    /// Tell `ahead`, started for this walk, of every frame it passes.
+    #[must_use]
+    pub(crate) fn reading_ahead(mut self, ahead: Arc<super::stream_ahead::StreamAhead>) -> Self {
+        self.ahead = Some(ahead);
+        self
     }
 
     /// Keep this reader on the stream even for a filtered read: a test's
@@ -603,7 +625,7 @@ impl<R: Read + Send> BlobReader<R> {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn streaming(mut self) -> Self {
-        self.select_positional = None;
+        self.file_ops = None;
         self
     }
 
@@ -910,16 +932,17 @@ impl BlobReader<FileReader> {
                 .is_ok_and(|metadata| metadata.is_file())
                 .then_some(<FileReader as FrameSkip>::skip_bytes as BodySkip<FileReader>)
         });
-        reader.select_positional = Some(Self::FILE_OPS);
+        reader.file_ops = Some(Self::FILE_OPS);
         reader
     }
 
     /// What a file reader does in the positional mode. Whichever way the
     /// reader enters the mode carries these, so a rejected payload is always
     /// passed by its extent there, never drained through the probe source.
-    const FILE_OPS: PositionalOps<FileReader> = PositionalOps {
+    const FILE_OPS: FileOps<FileReader> = FileOps {
         enter: Self::positional,
         seed: FileReader::speculation_seed,
+        stream_file: FileReader::buffered_stream_file,
         skip_extent: |frames| frames.src.is_positional().then(|| frames.skip_payload()),
     };
 }
@@ -1015,7 +1038,7 @@ impl<R: Read + Send> BlobReader<R> {
         // and changing which pages get dropped changes the cache state every
         // later benchmark on the host observes, so it wants a new reason
         // before another planet A/B.
-        self.evict_behind();
+        self.frame_passed();
 
         Ok(RawFrame {
             header: header.header,
@@ -1067,15 +1090,15 @@ impl<R: Read + Send> BlobReader<R> {
         // only: it is passed over unread, its envelope never checked
         // (`read::positional_source`).
         if let Some(skipped) = self
-            .select_positional
+            .file_ops
             .and_then(|ops| (ops.skip_extent)(&mut self.frames))
         {
             skipped?;
-            self.evict_behind();
+            self.frame_passed();
             return Ok(None);
         }
         let envelope = self.frames.validate_payload(seek, scratch)?;
-        self.evict_behind();
+        self.frame_passed();
         envelope.map_err(|err| {
             let err = err.locate(self.frames.location(id));
             self.frames.poison();
@@ -1084,9 +1107,16 @@ impl<R: Read + Send> BlobReader<R> {
         Ok(None)
     }
 
-    /// The page-cache eviction step after a payload was consumed (see
-    /// [`Self::next_frame`]); a no-op unless eviction is on.
-    fn evict_behind(&mut self) {
+    /// A frame's payload was consumed, whatever its type and whether or not
+    /// its envelope parses. Read-ahead learns of it first, so that it advises
+    /// nothing behind what the eviction then drops. The eviction (see
+    /// [`Self::next_frame`]) is a no-op unless it is on.
+    fn frame_passed(&mut self) {
+        if let Some(ahead) = &self.ahead
+            && let Some(pos) = self.frames.position()
+        {
+            ahead.advance(pos);
+        }
         #[cfg(target_os = "linux")]
         if let Some(evict) = self.evict_prefix
             && let Some(offset) = self.frames.position()
@@ -1113,15 +1143,16 @@ impl BlobReader<FileReader> {
             #[cfg(target_os = "linux")]
             evict_calls,
             skip_unknown,
-            select_positional,
+            file_ops,
+            ahead,
         } = self;
         let frames = frames.into_positional().unwrap_or_else(|frames| frames);
         // In the mode, the file reader's operations, so the extent skip
         // holds whichever constructor built this reader.
-        let select_positional = if frames.src.is_positional() {
+        let file_ops = if frames.src.is_positional() {
             Some(Self::FILE_OPS)
         } else {
-            select_positional
+            file_ops
         };
         BlobReader {
             frames,
@@ -1131,7 +1162,8 @@ impl BlobReader<FileReader> {
             #[cfg(target_os = "linux")]
             evict_calls,
             skip_unknown,
-            select_positional,
+            file_ops,
+            ahead,
         }
     }
 
@@ -1148,7 +1180,7 @@ impl BlobReader<FileReader> {
     /// then evict behind the read head as [`Self::next_frame`] does.
     pub(crate) fn read_frame_payload(&mut self, out: &mut Vec<u8>) -> Result<()> {
         self.frames.read_payload(out)?;
-        self.evict_behind();
+        self.frame_passed();
         Ok(())
     }
 

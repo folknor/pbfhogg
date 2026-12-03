@@ -262,6 +262,10 @@ pub struct FaultPlan {
     /// and was about to wait for discovery to move.
     pub positional_claim_waits: Watched<AtomicU64>,
 
+    // --- buffered stream read-ahead (`read::stream_ahead`) ---
+    /// Batches of advice a stream's adviser issued.
+    pub stream_ahead_batches: Watched<AtomicU64>,
+
     // --- library-built rayon pools (`joined_pool::JoinedPool`) ---
     /// Index of the pool thread whose spawn fails with an injected I/O error
     /// (message [`INJECTED_POOL_SPAWN_FAILURE`]), so the build fails with the
@@ -859,6 +863,7 @@ impl FaultPlan {
             positional_hook_timed_out: AtomicBool::new(false),
             positional_warm_steps: Watched::<AtomicU64>::new(0),
             positional_claim_waits: Watched::<AtomicU64>::new(0),
+            stream_ahead_batches: Watched::<AtomicU64>::new(0),
             built_pool_spawn_fail_at: AtomicUsize::new(usize::MAX),
             hold_built_pool_threads: AtomicBool::new(false),
             built_pool_threads_held: Watched::<AtomicU64>::new(0),
@@ -1359,6 +1364,11 @@ impl FaultPlan {
     /// every window in reach is claimed and it is about to wait.
     pub(crate) fn on_positional_claim_wait(&self) {
         self.positional_claim_waits.fetch_add(1, &self.bell);
+    }
+
+    /// Called by a stream's adviser after each batch of advice.
+    pub(crate) fn on_stream_ahead_batch(&self) {
+        self.stream_ahead_batches.fetch_add(1, &self.bell);
     }
 
     // ---- library-built rayon pools ---------------------------------------

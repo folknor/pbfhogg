@@ -353,6 +353,30 @@ pub(crate) const POSITIONAL_PROBE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg_attr(not(feature = "linux-direct-io"), allow(dead_code))]
 pub(crate) const POSITIONAL_PROBE_CACHE_ENTRIES: usize = 96 * 1024;
 
+/// Read-ahead of a buffered stream that rejects nothing
+/// (`read::stream_ahead`): the furthest past the walk its thread keeps the
+/// file advised `WILLNEED`; it starts only when more than this is left to
+/// read. With 64 MiB the node section of a planet read ran at about 6 GB/s
+/// instead of 3.3 (bygg, 2026-12-03,
+/// `reference/performance/read-pipeline.md`); no other distance was measured.
+pub(crate) const STREAM_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How far ahead that thread starts; the distance then grows with what the
+/// walk has read, so a read that ends early leaves little advised behind.
+pub(crate) const STREAM_AHEAD_START_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How far the walk comes between two top-ups of the advice, so it wakes the
+/// advising thread once per this many bytes.
+pub(crate) const STREAM_AHEAD_REFILL_BYTES: u64 = 8 * 1024 * 1024;
+const _: () = assert!(
+    STREAM_AHEAD_REFILL_BYTES < STREAM_AHEAD_START_BYTES
+        && STREAM_AHEAD_START_BYTES <= STREAM_AHEAD_BYTES
+);
+
+/// Bytes advised between two looks at the stop flag: what ending the read can
+/// wait for.
+pub(crate) const STREAM_AHEAD_BATCH_BYTES: u64 = 1024 * 1024;
+
 /// Number of raw blobs the I/O thread can read ahead.
 pub(crate) const DEFAULT_READ_AHEAD: usize = 16;
 

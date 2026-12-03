@@ -74,7 +74,7 @@ pub(crate) struct PositionalSource {
     /// The end of the last frame whose payload was accounted for (read or
     /// passed over): where the walk's completed prefix ends, which bounds
     /// its speculative helpers (`read::positional`).
-    frontier: Arc<super::positional::Frontier>,
+    frontier: Arc<super::frontier::Frontier>,
     /// What the helpers read for this walk on `O_DIRECT` input, consulted
     /// before each exact read there.
     caches: Arc<super::positional::Caches>,
@@ -107,7 +107,7 @@ impl PositionalSource {
             window_at: 0,
             window_len: 0,
             path,
-            frontier: Arc::new(super::positional::Frontier::new(pos)),
+            frontier: Arc::new(super::frontier::Frontier::new(pos)),
             caches: Arc::default(),
             permit,
             ended: false,

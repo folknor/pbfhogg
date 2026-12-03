@@ -12,6 +12,7 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::read::input::InputSource;
@@ -23,8 +24,9 @@ use super::direct_extents::DirectExtents;
 pub struct FileReader(Inner);
 
 enum Inner {
-    /// Standard buffered reader (256 KB buffer).
-    Buffered(BufReader<File>),
+    /// Standard buffered reader (256 KB buffer). The file is shared so that
+    /// read-ahead can advise on the same open file (`read::stream_ahead`).
+    Buffered(BufReader<Arc<File>>),
     /// O_DIRECT copying stream with read-ahead (Linux only).
     #[cfg(feature = "linux-direct-io")]
     Direct(Box<DirectStream>),
@@ -240,17 +242,32 @@ impl FileReader {
     /// and a direct stream's read-ahead is joined as it drops.
     pub(crate) fn into_shared(self) -> (std::sync::Arc<File>, Option<usize>) {
         match self.0 {
-            Inner::Buffered(r) => (std::sync::Arc::new(r.into_inner()), None),
+            Inner::Buffered(r) => (r.into_inner(), None),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => (r.extents.shared_file(), Some(r.extents.align())),
             Inner::Positional(p) => (std::sync::Arc::clone(p.file()), p.direct_align()),
         }
     }
 
-    /// A buffered reader over an already opened file, with no advice.
+    /// The open file of a buffered stream, for read-ahead on it
+    /// (`read::stream_ahead`). `None` for any other reader.
+    pub(crate) fn buffered_stream_file(&self) -> Option<Arc<File>> {
+        match &self.0 {
+            Inner::Buffered(r) => Some(Arc::clone(r.get_ref())),
+            #[cfg(feature = "linux-direct-io")]
+            Inner::Direct(_) => None,
+            Inner::Positional(_) => None,
+        }
+    }
+
+    /// A buffered reader of `capacity` bytes over an already opened file,
+    /// with no advice.
     #[cfg(test)]
-    pub(crate) fn over_buffered(reader: BufReader<File>) -> Self {
-        Self(Inner::Buffered(reader))
+    pub(crate) fn over_buffered(capacity: usize, file: File) -> Self {
+        Self(Inner::Buffered(BufReader::with_capacity(
+            capacity,
+            Arc::new(file),
+        )))
     }
 
     /// Open a file for buffered reading (256 KB `BufReader`) under
@@ -280,7 +297,7 @@ impl FileReader {
         crate::fadvise::advise(&f, 0, 0, crate::fadvise::Hint::Sequential, invocation);
         Ok(Self(Inner::Buffered(BufReader::with_capacity(
             crate::write::IO_BUF_BYTES,
-            f,
+            Arc::new(f),
         ))))
     }
 
@@ -500,7 +517,7 @@ impl FileReader {
 /// directly is sound only with the buffer drained, which the loop
 /// guarantees; it leaves the consumed buffer behind the file position,
 /// harmless because the reader never seeks backward ([`FileReader::skip`]).
-fn append_buffered(r: &mut BufReader<File>, n: usize, out: &mut Vec<u8>) -> io::Result<usize> {
+fn append_buffered(r: &mut BufReader<Arc<File>>, n: usize, out: &mut Vec<u8>) -> io::Result<usize> {
     let mut appended = 0;
     while appended < n {
         let want = n - appended;
@@ -560,7 +577,7 @@ impl Read for FileReader {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use crate::fadvise::{Hint, tests::hint_attempts};
-    use std::io::{BufReader, Read};
+    use std::io::Read;
 
     /// A buffered reader over `len` patterned bytes with a 16-byte buffer, so
     /// every append transition is reachable with small sizes.
@@ -577,7 +594,7 @@ mod tests {
         let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let reader = super::FileReader::over_buffered(BufReader::with_capacity(16, file));
+        let reader = super::FileReader::over_buffered(16, file);
         (reader, bytes, dir)
     }
 
@@ -662,7 +679,7 @@ mod tests {
         let path = dir.path().join("write-only.bin");
         std::fs::write(&path, b"bytes").unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        let r = super::FileReader::over_buffered(BufReader::new(file));
+        let r = super::FileReader::over_buffered(16, file);
         assert_eq!(r.holds_bytes_at(0), None);
         assert_eq!(r.holds_bytes_at(5), None);
     }

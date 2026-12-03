@@ -15,7 +15,8 @@
 //! only the library's own open file descriptions - their readahead window,
 //! their access pattern, or pages of the library's own scratch files - and
 //! changes nothing another descriptor or process sees beyond what the read
-//! itself would.
+//! itself would. Advice ahead of a read is bounded, and is all that a read
+//! which ends early leaves in the page cache past where it stopped.
 //!
 //! # Three entries, each eviction counted by its kind
 //!
@@ -136,8 +137,13 @@ impl WillNeedExtent {
         if len == 0 {
             return None;
         }
-        let meta = file.metadata().ok()?;
-        let room = meta.len().checked_sub(offset)?;
+        Self::within(file.metadata().ok()?.len(), offset, len)
+    }
+
+    /// [`Self::of`] for a file known to hold `size` bytes.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn within(size: u64, offset: u64, len: u64) -> Option<Self> {
+        let room = size.checked_sub(offset)?;
         let off_t_room = off_t_max().checked_sub(offset)?;
         let len = len.min(room).min(off_t_room);
         (len > 0).then_some(Self { offset, len })
@@ -147,6 +153,20 @@ impl WillNeedExtent {
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn of(_file: &File, _offset: u64, _len: u64) -> Option<Self> {
         None
+    }
+
+    /// As [`Self::of`].
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn within(_size: u64, _offset: u64, _len: u64) -> Option<Self> {
+        None
+    }
+
+    /// At most `len` bytes of this range from `offset` on, which must not lie
+    /// before it; `None` when nothing of it is left there.
+    pub(crate) fn part(self, offset: u64, len: u64) -> Option<Self> {
+        let passed = offset.checked_sub(self.offset)?;
+        let len = len.min(self.len.checked_sub(passed)?);
+        (len > 0).then_some(Self { offset, len })
     }
 
     /// Bytes in the range.

@@ -51,12 +51,11 @@
 
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-// The frontier's notification pairs a store with a load on two variables,
-// so both sides use SeqCst (a waiter must not miss an advance).
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use super::blob::WireBlobHeader;
 use super::frame::{Frames, HeaderFields};
+use super::frontier::Frontier;
 use super::header_walker::{Positional, PreadSource};
 use crate::tunables::{
     POSITIONAL_ADVICE_BYTES, POSITIONAL_ADVICE_FRAMES, POSITIONAL_BODY_BYTES,
@@ -80,79 +79,6 @@ pub(crate) struct Seed {
     pub(crate) frontier: Arc<Frontier>,
     pub(crate) direct_align: Option<usize>,
     pub(crate) caches: Arc<Caches>,
-}
-
-/// The end of the walk's completed prefix, which discovery waits on when it
-/// is as far ahead as it may run. The walk advances it after every frame;
-/// it notifies only while discovery waits, so an advance costs the walk an
-/// atomic store and an atomic load otherwise.
-pub(crate) struct Frontier {
-    pos: AtomicU64,
-    waiting: AtomicBool,
-    lock: Mutex<FrontierWait>,
-    moved: Condvar,
-    /// Notified when a waiter parks, for a test to observe.
-    #[cfg(test)]
-    observer: Condvar,
-}
-
-/// What the frontier's lock guards: nothing but, in tests, who waits.
-#[derive(Default)]
-struct FrontierWait {
-    #[cfg(test)]
-    parked: crate::test_support::Parked,
-}
-
-impl Frontier {
-    pub(crate) fn new(pos: u64) -> Self {
-        Self {
-            pos: AtomicU64::new(pos),
-            waiting: AtomicBool::new(false),
-            lock: Mutex::new(FrontierWait::default()),
-            moved: Condvar::new(),
-            #[cfg(test)]
-            observer: Condvar::new(),
-        }
-    }
-
-    pub(crate) fn load(&self) -> u64 {
-        self.pos.load(Relaxed)
-    }
-
-    /// The walk completed a frame ending at `pos`.
-    pub(crate) fn advance(&self, pos: u64) {
-        self.pos.store(pos, std::sync::atomic::Ordering::SeqCst);
-        if self.waiting.load(std::sync::atomic::Ordering::SeqCst) {
-            drop(self.lock.lock().unwrap_or_else(PoisonError::into_inner));
-            self.moved.notify_all();
-        }
-    }
-
-    /// Wait until the frontier is past `from` or `stopped` holds (the
-    /// helpers' stop, which wakes this through [`Self::wake`]).
-    fn wait_past(&self, from: u64, stopped: impl Fn() -> bool) {
-        let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        self.waiting
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        // loop-ends: the walk advancing past `from`, or a stop, notifies
-        while self.pos.load(std::sync::atomic::Ordering::SeqCst) <= from && !stopped() {
-            #[cfg(test)]
-            guard.parked.enter(&self.observer);
-            guard = self
-                .moved
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner);
-            #[cfg(test)]
-            guard.parked.leave();
-        }
-        self.waiting
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn wake(&self) {
-        drop(self.lock.lock().unwrap_or_else(PoisonError::into_inner));
-        self.moved.notify_all();
-    }
 }
 
 /// The bytes helpers read for the walk on `O_DIRECT` input, which bypasses
@@ -1986,63 +1912,6 @@ mod tests {
         assert!(!admitted, "a stopped cache admits nothing");
     }
 
-    /// A discovery waiting for the walk wakes when the walk advances past
-    /// where it waited, not for an advance short of it, and wakes on the
-    /// helpers' stop alone, to give up.
-    #[test]
-    fn the_frontier_wakes_its_waiter_on_an_advance_past_it_and_on_the_stop() {
-        use super::Frontier;
-        use crate::test_support::{wait_parked, with_parked_thread};
-        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-        let frontier = Frontier::new(100);
-        let stopped = AtomicBool::new(false);
-        let ((), ()) = with_parked_thread(
-            "a frontier waiter did not wake on an advance past it",
-            || frontier.wait_past(200, || stopped.load(SeqCst)),
-            || {
-                stopped.store(true, SeqCst);
-                frontier.wake();
-            },
-            || {
-                drop(wait_parked(
-                    &frontier.lock,
-                    &frontier.observer,
-                    |s| &s.parked,
-                    1,
-                ));
-                // Short of it: still waiting.
-                frontier.advance(200);
-                drop(wait_parked(
-                    &frontier.lock,
-                    &frontier.observer,
-                    |s| &s.parked,
-                    1,
-                ));
-                frontier.advance(201);
-            },
-        );
-        assert_eq!(frontier.load(), 201);
-        let ((), ()) = with_parked_thread(
-            "a frontier waiter did not wake on the stop",
-            || frontier.wait_past(500, || stopped.load(SeqCst)),
-            || {
-                stopped.store(true, SeqCst);
-                frontier.wake();
-            },
-            || {
-                drop(wait_parked(
-                    &frontier.lock,
-                    &frontier.observer,
-                    |s| &s.parked,
-                    1,
-                ));
-                stopped.store(true, SeqCst);
-                frontier.wake();
-            },
-        );
-        assert_eq!(frontier.load(), 201, "the stop moved nothing");
-    }
-
     /// Helpers' shared state over a scratch file of `size` bytes, the walk
     /// at `walk`.
     fn test_shared<'a>(
@@ -2115,7 +1984,7 @@ mod tests {
     #[test]
     fn advice_waits_on_its_caps_and_drops_what_the_walk_passed() {
         use super::Advised;
-        use crate::test_support::{wait_parked, with_parked_thread};
+        use crate::test_support::with_parked_thread;
         use crate::tunables::{POSITIONAL_ADVICE_BYTES, POSITIONAL_ADVICE_FRAMES};
         let dir = pbfhogg_test_scratch::scratch();
         let call = crate::host::Call::detached();
@@ -2132,12 +2001,7 @@ mod tests {
             || advised.advise(&shared, big, big + 10),
             || shared.stop(),
             || {
-                drop(wait_parked(
-                    &frontier.lock,
-                    &frontier.observer,
-                    |s| &s.parked,
-                    1,
-                ));
+                frontier.observe_parked();
                 frontier.advance(big);
             },
         );
@@ -2158,12 +2022,7 @@ mod tests {
             || advised.advise(&shared, last, last + 1),
             || shared.stop(),
             || {
-                drop(wait_parked(
-                    &frontier.lock,
-                    &frontier.observer,
-                    |s| &s.parked,
-                    1,
-                ));
+                frontier.observe_parked();
                 shared.stop();
             },
         );

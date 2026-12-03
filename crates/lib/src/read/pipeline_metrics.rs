@@ -159,6 +159,10 @@ crate::counters::counter_set! {
         /// activity.
         pub raw_recv_wait_ns => "pipeline_raw_recv_wait_ns",
         pub raw_recv_end_wait_ns => "pipeline_raw_recv_end_wait_ns",
+        /// Bytes a buffered stream's read-ahead passed to `WILLNEED` calls
+        /// (`read::stream_ahead`), whether or not a call succeeded; 0 when no
+        /// adviser ran.
+        pub stream_ahead_bytes => "pipeline_stream_ahead_bytes",
     }
 }
 

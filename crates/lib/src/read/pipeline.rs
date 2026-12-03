@@ -967,10 +967,9 @@ where
             // cannot reject anything keeps the stream and its sequential
             // readahead. The test is static: one that can reject but rejects
             // nothing in this file (a kind filter without indexdata) still
-            // goes positional. Measured against the stream with the helpers
-            // below, that wins on buffered planet-sized frames and loses on
-            // small frames and on O_DIRECT (reference/pipeline.md, "Blob
-            // Filtering"); no whole-file signal separates those cases.
+            // goes positional and reads every body by position, the helpers
+            // below reading ahead for it. reference/pipeline.md, "Blob
+            // Filtering", says how that measured against the stream.
             if selection.can_reject() {
                 blob_reader = blob_reader.into_positional();
                 if let Some(seed) = blob_reader.speculation_seed() {
@@ -2641,14 +2640,14 @@ mod tests {
         assert_eq!(reads, 2);
     }
 
-    /// The cache warmers at the production window. A sparse file: kept way
-    /// frames, then rejected frames whose payloads are holes, sized so the
-    /// next frames start just inside the second window's seed search, and
-    /// last rejected hole frames reaching into a third window. Discovery
-    /// waits after its first header until a warmer has walked a frame, so
-    /// the second window stays ahead of it. The second warmer's spawn is
-    /// refused (after discovery, and on `O_DIRECT` input the four body
-    /// readers, and the first warmer), and the read is unaffected.
+    /// The cache warmers at the smallest window, which the fixture's tiny
+    /// frames size. A sparse file: kept way frames, then rejected frames
+    /// whose payloads are holes, sized so the next frames start just inside
+    /// the second window's seed search, and last rejected hole frames
+    /// reaching into a third window. Discovery waits once it has sampled the
+    /// frame size until a warmer has walked a frame, so the second window
+    /// stays ahead of it. The second warmer's spawn is refused, and the read
+    /// is unaffected.
     /// Buffered, the warmer's probes go to the page cache; `O_DIRECT`, where
     /// the scratch accepts it, they go to the walk's probe cache, and the
     /// walk takes at least one header from there.
@@ -2668,7 +2667,7 @@ mod tests {
     #[cfg(pbfhogg_test_hooks)]
     #[allow(clippy::too_many_lines, reason = "one fixture, one read, its checks")]
     fn warmer_walks_ahead(direct: bool) {
-        use crate::tunables::{POSITIONAL_SEED_SEARCH_BYTES, POSITIONAL_WINDOW_BYTES};
+        use crate::tunables::POSITIONAL_WINDOW_MIN_BYTES;
         use std::os::unix::fs::FileExt as _;
         const STEP: u64 = 28 * 1024 * 1024;
         let hole_header = |datasize: u64| {
@@ -2711,7 +2710,7 @@ mod tests {
             holes
         };
         // Inside the second window's seed search, past its first chunk.
-        let target = start + POSITIONAL_WINDOW_BYTES + POSITIONAL_SEED_SEARCH_BYTES / 4;
+        let target = start + POSITIONAL_WINDOW_MIN_BYTES + POSITIONAL_WINDOW_MIN_BYTES / 32;
         let holes = holes_to(u64::try_from(head.len()).unwrap(), target);
         let mut tail = Vec::new();
         for id in 1001..=1003 {
@@ -2721,8 +2720,8 @@ mod tests {
         // More holes carry the file past a second speculative window, so a
         // second warmer is attempted.
         let at = target + u64::try_from(tail.len()).unwrap();
-        holes_to(at, at + POSITIONAL_WINDOW_BYTES);
-        file.set_len(at + POSITIONAL_WINDOW_BYTES).unwrap();
+        holes_to(at, at + POSITIONAL_WINDOW_MIN_BYTES);
+        file.set_len(at + POSITIONAL_WINDOW_MIN_BYTES).unwrap();
         drop(file);
 
         let invocation = crate::host::Invocation::new();
@@ -2730,9 +2729,11 @@ mod tests {
         faults
             .positional_discovery_waits_for_warmer
             .store(true, Relaxed);
-        // On O_DIRECT input spawns 0 to 3 are the body readers; then
-        // discovery; then the two warmers, the second refused.
-        let second_warmer = if direct { 6 } else { 2 };
+        // On O_DIRECT input one body reader comes first; then discovery;
+        // then warmers and readers alternate; the second warmer is refused,
+        // which ends the spawning.
+        let second_warmer = if direct { 4 } else { 2 };
+        let spawns = second_warmer + 1;
         faults
             .optional_spawn_refuse_at
             .store(second_warmer, Relaxed);
@@ -2769,7 +2770,7 @@ mod tests {
         let mut expected = way_ids(1, 1..=200);
         expected.extend(way_ids(201 + holes, 1001..=1003));
         assert_eq!(ids, expected);
-        assert_eq!(faults.optional_spawns.load(Relaxed), second_warmer + 1);
+        assert_eq!(faults.optional_spawns.load(Relaxed), spawns);
         let call = invocation.call().unwrap();
         let pipeline = &call.metrics().pipeline;
         assert_eq!(pipeline.positional_body_reads.load(Relaxed), 203);
@@ -2813,8 +2814,8 @@ mod tests {
         expected.extend(way_ids(5, 4..=6));
         // Optional spawn refused: none; spawn 0 (discovery on buffered
         // input, the first body reader on O_DIRECT input, which then runs
-        // discovery on headers alone); spawn 1 (the second body reader, on
-        // O_DIRECT input). The file is under one window: no warmers.
+        // discovery on headers alone); spawn 1 (discovery, on O_DIRECT
+        // input). The file is under one window: no warmers.
         let schedules: &[usize] = &[usize::MAX, 0, 1];
         #[cfg(feature = "linux-direct-io")]
         let modes = if crate::test_support::direct_reads_supported(dir.path(), "the O_DIRECT runs")
@@ -2827,14 +2828,13 @@ mod tests {
         let modes = vec![false];
         for direct in modes {
             for &refuse_at in schedules {
-                // On O_DIRECT input four body readers until the refused one
-                // (a refusal ends them), then discovery; buffered, discovery
-                // alone.
+                // On O_DIRECT input one body reader, then discovery, then the
+                // other readers (none without discovery, or without the
+                // first); buffered, discovery alone.
                 let spawns = match (direct, refuse_at) {
                     (false, _) => 1,
-                    (true, 0) => 2,
-                    (true, 1) => 3,
-                    (true, _) => 5,
+                    (true, 0 | 1) => 2,
+                    (true, _) => crate::tunables::POSITIONAL_BODY_READERS + 1,
                 };
                 let label = format!("direct {direct}, refuse {refuse_at}");
                 let invocation = crate::host::Invocation::new();

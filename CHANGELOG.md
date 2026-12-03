@@ -746,10 +746,11 @@
   memory, since `O_DIRECT` bypasses the page cache);
   `-R w/highway=primary` under `--direct-io` takes 11.8 s instead of
   20.0 s. The cache warmers' threads (up to 32) add about 170 MB to the
-  peak of a planet `--direct-io` highway read. One shape
-  is slower: a kind filter over an unindexed file (`tags-filter --force`)
-  still reads every body, now by position without read-ahead, about 7 %
-  slower (28.0 s instead of 26.2 s). Behavior change:
+  peak of a planet `--direct-io` highway read. A kind filter over an
+  unindexed file (`tags-filter --force`) can reject nothing and still reads
+  every body, by position: buffered it is faster than before on planet
+  (19 s instead of 27 s) and level on Germany, and about 0.2 s slower on Germany under
+  `--direct-io` (1.2 s instead of 1.0 s). Behavior change:
   the payload of a rejected blob is no longer fetched, so a malformed or
   unreadable Blob envelope inside it is no longer reported; its framing and
   declared extent still are, so a truncated file still fails. The file must
@@ -757,9 +758,10 @@
   the start, is refused at the end of the walk. Readers built with
   `ElementReader::new` over any other `Read`, and filters that cannot reject
   any blob, keep streaming and keep validating rejected envelopes. The
-  read's own helper threads (a header walk running ahead, body readers on
-  `--direct-io` input and cache warmers) are optional, started once the
-  decode pool is built: a refused one is one fewer, and with none the read
+  read's own helper threads (a header walk running ahead, up to 32 cache
+  warmers and, on `--direct-io` input, up to 32 body readers) are optional,
+  started once the
+  decode pool is built: a refused one leaves fewer, and with none the read
   runs on its reader thread alone, so a filtered read needs no thread the
   stream did not.
 

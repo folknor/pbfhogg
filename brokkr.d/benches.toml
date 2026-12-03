@@ -927,9 +927,10 @@ params.io-uring = { choices = ["yes", "no"], default = "no", help = "yes: use io
 [bench.tag-select]
 script_file = "../benches/tags-filter/tag-select.lua"
 description = "Filter PBF objects with optional references, or filter OSC changes, on a dataset or snapshot"
-version = 5
-date = 2026-12-02
+version = 6
+date = 2026-12-03
 changelog = [
+  { version = 6, date = 2026-12-03, note = "New cache param puts the input out of the page cache or wholly in it before the child, whose wall is then the result; workload unchanged at the default none" },
   { version = 5, date = 2026-12-02, note = "New force param passes --force, so a PBF filter can run on unindexed input; workload unchanged at the default no" },
   { version = 4, date = 2026-11-14, note = "The refusal-only io-uring param is gone; brokkr refuses it as unknown, and the explicit no-op spelling is refused too; workload unchanged" },
   { date = 2026-11-11, note = "--jobs checked by its typed u64 domain at bind, so a leading + or zero is refused; workload unchanged" },
@@ -946,6 +947,7 @@ params.dataset = { from = "datasets", default = "denmark", help = "the dataset" 
 params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
 params.input-kind = { choices = ["pbf", "osc"], default = "pbf", help = "input file kind" }
 params.input = { from = "datasets.{dataset}.snapshot.{snapshot}.{input-kind}", default = "indexed", help = "PBF variant (typed --variant), default indexed; OSC requires an explicit sequence (typed --osc-seq)" }
+params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave the input's page-cache state as it is; cold or warm: prepare it so before the child" }
 params.filter = { validated = true, split = false, default = "w/highway=primary", help = "one filter expression, commas included" }
 params.omit-referenced = { choices = ["yes", "no"], default = "no", help = "yes: single-pass PBF filter, dropping referenced objects" }
 params.invert-match = { choices = ["yes", "no"], default = "no", help = "yes: keep non-matching PBF objects" }

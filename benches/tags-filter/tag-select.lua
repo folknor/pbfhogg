@@ -1,7 +1,11 @@
 -- tag-select: the typed `brokkr tags-filter` workload, one child per iteration.
 -- PBF defaults to the two-pass reference-preserving path; OSC emits direct
--- matches into .osc.gz, matching the typed runner. No cache preparation.
--- Child wall matches the typed workload; iteration wall includes Lua work.
+-- matches into .osc.gz, matching the typed runner. No cache preparation by
+-- default; --cache cold or warm has brokkr put the input's page cache in that
+-- state before the child and refuse the iteration otherwise (`brokkr man bench
+-- page-cache`), and the result is then the child's wall alone.
+-- Child wall matches the typed workload; with --cache none the result is the
+-- iteration wall, which includes Lua work.
 -- Output is iteration-owned on host scratch under bench-iterations. Compression is omitted
 -- by default so the built revision chooses it. Profiling and stops combine.
 --
@@ -42,8 +46,19 @@ function validate(params)
     stops.resolve(params.stop)
 end
 
+function preflight(params)
+    if params.cache ~= "none" then
+        local why = page_cache(params.input.file, params.cache)
+        if why then fail(why) end
+    end
+end
+
 function bench(params)
     local options = profiling.options("tags-filter", params.stop)
+    if params.cache ~= "none" then
+        options[params.cache] = { params.input.file }
+        options.measured = true
+    end
     local osc = params["input-kind"] == "osc"
     local r = binary_with(options, "tags-filter", params.input.file, params.filter, {
         ["input-kind"] = osc and "osc" or nil,

@@ -9,7 +9,7 @@
 //!
 //! - **Discovery** (one thread) walks the true header chain from the end of
 //!   the walk's completed prefix, ahead of it, never more than
-//!   `POSITIONAL_LOOKAHEAD_BYTES` past it (restarting there if the walk
+//!   the warmers' horizon past it (restarting there if the walk
 //!   overtakes it). Its probes warm the header pages on buffered input and
 //!   are kept in the probe cache on `O_DIRECT` input. For each data frame
 //!   the caller's predicate authorizes, it prefetches the body: `WILLNEED`
@@ -18,16 +18,19 @@
 //!   job for a body reader.
 //! - **Body readers** (`O_DIRECT` input only, `POSITIONAL_BODY_READERS`
 //!   threads) read authorized bodies into the body cache, at most
-//!   `POSITIONAL_BODY_FRAMES` and `POSITIONAL_BODY_BYTES` ahead.
+//!   `POSITIONAL_BODY_FRAMES` and `POSITIONAL_BODY_BYTES` ahead, with at most
+//!   `POSITIONAL_BODY_READ_BYTES` of payload being read at once (one body is
+//!   always read, whatever its size).
 //! - **Warmers** (`POSITIONAL_SPECULATORS` threads) claim windows ahead of
 //!   discovery, find a frame start in each by its header's bytes and walk a
-//!   throwaway chain from there. On buffered input their probes leave the
-//!   header pages in the page cache, where discovery's probes and the
-//!   walk's find them. On `O_DIRECT` input their probes go to the probe
-//!   cache, which only the walk consults: discovery reads the device for
-//!   its own, so there the warmers speed the walk, not discovery.
+//!   throwaway chain from there. A window is sized from the frames discovery
+//!   has walked, so a warmer takes about as long on any file. On buffered
+//!   input their probes leave the header pages in the page cache, on
+//!   `O_DIRECT` input they go to the probe cache; discovery's probes and the
+//!   walk's find them there.
 //!
-//! Every helper is optional: a refused spawn is one fewer, and a walk with
+//! Every helper is optional: a refused spawn ends the spawning, so it leaves
+//! the helpers already started (none, if it was discovery), and a walk with
 //! none reads the same bytes, only later. Nothing a helper reads is trusted
 //! or published. The walk parses and decides every header from bytes of the
 //! same open file; a helper's read of a range stands in only for the walk's
@@ -57,9 +60,10 @@ use super::frame::{Frames, HeaderFields};
 use super::header_walker::{Positional, PreadSource};
 use crate::tunables::{
     POSITIONAL_ADVICE_BYTES, POSITIONAL_ADVICE_FRAMES, POSITIONAL_BODY_BYTES,
-    POSITIONAL_BODY_FRAMES, POSITIONAL_BODY_READERS, POSITIONAL_LOOKAHEAD_BYTES,
-    POSITIONAL_SEED_CHUNK_BYTES, POSITIONAL_SEED_SEARCH_BYTES, POSITIONAL_SPECULATORS,
-    POSITIONAL_WINDOW_BYTES,
+    POSITIONAL_BODY_FRAMES, POSITIONAL_BODY_READ_BYTES, POSITIONAL_BODY_READERS,
+    POSITIONAL_SEED_CHUNK_BYTES, POSITIONAL_SEED_SEARCH_BYTES, POSITIONAL_SEED_SEARCH_SHARE,
+    POSITIONAL_SPECULATORS, POSITIONAL_WINDOW_BYTES, POSITIONAL_WINDOW_FRAMES,
+    POSITIONAL_WINDOW_MIN_BYTES, POSITIONAL_WINDOW_SAMPLE_FRAMES,
 };
 
 // ---------------------------------------------------------------------------
@@ -208,6 +212,19 @@ impl ProbeCache {
         entries.map.insert(offset, bytes.into());
     }
 
+    /// A helper asks for `buf.len()` bytes at `offset`: fill `buf` from a
+    /// read of exactly that range if one is held, leaving it for the walk.
+    pub(crate) fn peek(&self, buf: &mut [u8], offset: u64) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        match entries.map.get(&offset) {
+            Some(bytes) if bytes.len() == buf.len() => {
+                buf.copy_from_slice(bytes);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The walk asks for `buf.len()` bytes at `offset`: fill `buf` from a
     /// helper's read of exactly that range if one is held, and drop every
     /// entry below `offset` either way.
@@ -216,10 +233,14 @@ impl ProbeCache {
         let entries = &mut *entries;
         if offset > entries.cutoff {
             entries.cutoff = offset;
-            let kept = entries.map.split_off(&offset);
-            let passed = std::mem::replace(&mut entries.map, kept);
-            let freed: u64 = passed.values().map(|bytes| bytes.len() as u64).sum();
-            entries.held = entries.held.saturating_sub(freed);
+            // Popped one at a time, which costs only what was passed.
+            while let Some(first) = entries.map.first_entry() {
+                if *first.key() >= offset {
+                    break;
+                }
+                let passed = first.remove();
+                entries.held = entries.held.saturating_sub(passed.len() as u64);
+            }
         }
         match entries.map.get(&offset) {
             Some(bytes) if bytes.len() == buf.len() => {
@@ -242,11 +263,17 @@ impl ProbeCache {
 /// over or passed is never read for it, and the cache is the whole queue,
 /// bounded by `POSITIONAL_BODY_FRAMES` and `POSITIONAL_BODY_BYTES`. A body the
 /// walk passes while it is being read stays charged until its read returns
-/// (and is then dropped), so the byte bound covers every allocation alive.
+/// (and is then dropped), so the byte bound covers every body the cache or a
+/// reader has for it; a reader's aligned scratch and alignment padding are
+/// not in it.
 #[derive(Default)]
 pub(crate) struct BodyCache {
     state: Mutex<BodyMap>,
+    /// Room freed, or a body read: for discovery and the walk.
     changed: Condvar,
+    /// A body to read, or none coming: for the body readers alone, so the
+    /// walk passing a frame does not wake every idle one.
+    work: Condvar,
     /// Notified when a reservation parks, for a test to observe.
     #[cfg(test)]
     observer: Condvar,
@@ -257,10 +284,22 @@ struct BodyMap {
     /// The end of the walk's completed prefix: nothing ending at or below it
     /// is kept or accepted.
     cutoff: u64,
-    /// By payload start. What the cache holds is the sum of its entries'
-    /// lengths, whatever their state ([`Self::held`]); there is no separate
-    /// count to drift, and nothing to release on any path, a drop included.
+    /// By payload start, entries changed only through this type's methods,
+    /// which keep the two sums below. The walk is in here at every frame, so
+    /// nothing it does scans the map.
     map: std::collections::BTreeMap<u64, Body>,
+    /// The bytes of every entry, whatever its state: a body still being read
+    /// for a frame the walk passed included, until its claim settles.
+    held: u64,
+    /// The bytes of the entries being read.
+    reading: u64,
+    /// No entry below this start is queued: bodies are reserved and claimed
+    /// in file order.
+    queued_from: u64,
+    /// Waiters on `changed` and on `work`: a notification nobody waits for
+    /// still costs a system call.
+    waiters: usize,
+    idle_readers: usize,
     /// Discovery will reserve nothing more: idle readers end.
     done: bool,
     /// Reservations parked on a full cache.
@@ -269,6 +308,9 @@ struct BodyMap {
     /// Walk takes parked on a body being read.
     #[cfg(test)]
     taking: crate::test_support::Parked,
+    /// Body readers parked with nothing to read.
+    #[cfg(test)]
+    idle: crate::test_support::Parked,
 }
 
 enum Body {
@@ -293,12 +335,66 @@ impl Body {
 }
 
 impl BodyMap {
-    /// The bytes the cache holds: every entry's length, a body still being
-    /// read for a frame the walk passed included, until its claim settles.
-    /// At most `POSITIONAL_BODY_FRAMES` entries are summed (one more is
-    /// never admitted past that bound).
+    /// Queue the body of `len` bytes at `start`.
+    fn queue(&mut self, start: u64, len: usize) {
+        self.held += len as u64;
+        self.map.insert(start, Body::Queued(len));
+    }
+
+    /// The queued body at `start` is being read now.
+    fn begin(&mut self, start: u64, len: usize) {
+        self.reading += len as u64;
+        self.queued_from = start + 1;
+        self.map.insert(start, Body::Reading { len, passed: false });
+    }
+
+    /// The body at `start`, being read, is ready: `bytes`.
+    fn ready(&mut self, start: u64, bytes: Vec<u8>) {
+        self.reading = self.reading.saturating_sub(bytes.len() as u64);
+        self.map.insert(start, Body::Ready(bytes));
+    }
+
+    fn remove(&mut self, start: u64) -> Option<Body> {
+        let body = self.map.remove(&start)?;
+        let len = body.len() as u64;
+        self.held = self.held.saturating_sub(len);
+        if matches!(body, Body::Reading { .. }) {
+            self.reading = self.reading.saturating_sub(len);
+        }
+        Some(body)
+    }
+
+    /// The bytes the cache holds.
+    #[cfg(test)]
     fn held(&self) -> u64 {
-        self.map.values().map(|body| body.len() as u64).sum()
+        self.held
+    }
+
+    /// The first queued body in file order, its start and length.
+    fn first_queued(&self) -> Option<(u64, usize)> {
+        self.map
+            .range(self.queued_from..)
+            .find_map(|(&start, body)| match body {
+                Body::Queued(len) => Some((start, *len)),
+                Body::Reading { .. } | Body::Ready(_) => None,
+            })
+    }
+
+    /// Whether a read of `len` bytes fits beside those in flight: one always
+    /// does when none is.
+    fn may_read(&self, len: usize) -> bool {
+        self.reading == 0 || self.reading + len as u64 <= POSITIONAL_BODY_READ_BYTES
+    }
+
+    /// Whether a reader is parked and has something to do: the first queued
+    /// body fits (a removed one may have held it back), or none is queued and
+    /// none is coming.
+    fn reader_wanted(&self) -> bool {
+        self.idle_readers > 0
+            && match self.first_queued() {
+                Some((_, len)) => self.may_read(len),
+                None => self.done,
+            }
     }
 
     /// Advance the cutoff to `end` and retire what it passes: a queued or
@@ -308,18 +404,19 @@ impl BodyMap {
             return;
         }
         self.cutoff = end;
-        let passed: Vec<u64> = self
-            .map
-            .iter()
-            .filter(|(start, body)| **start + body.len() as u64 <= end)
-            .map(|(start, _)| *start)
-            .collect();
-        for start in passed {
-            if let Some(Body::Reading { passed, .. }) = self.map.get_mut(&start) {
-                *passed = true;
-                continue;
+        // Bodies do not overlap, so the first one past `end` is the last
+        // looked at; one still being read stays, and is stepped over.
+        let mut from = 0;
+        while let Some((&start, body)) = self.map.range_mut(from..).next() {
+            if start + body.len() as u64 > end {
+                break;
             }
-            self.map.remove(&start);
+            if let Body::Reading { passed, .. } = body {
+                *passed = true;
+                from = start + 1;
+            } else {
+                self.remove(start);
+            }
         }
     }
 }
@@ -332,6 +429,35 @@ impl BodyCache {
     fn wake(&self) {
         drop(self.lock());
         self.changed.notify_all();
+        self.work.notify_all();
+    }
+
+    /// Bodies changed under `state`: wake whoever waits for that, and a
+    /// reader if there is work for one.
+    fn publish(&self, state: std::sync::MutexGuard<'_, BodyMap>) {
+        let waiters = state.waiters > 0;
+        let reader = state.reader_wanted();
+        drop(state);
+        if waiters {
+            self.changed.notify_all();
+        }
+        if reader {
+            self.work.notify_one();
+        }
+    }
+
+    /// Wait for a change to the bodies.
+    fn wait_changed<'a>(
+        &'a self,
+        mut state: std::sync::MutexGuard<'a, BodyMap>,
+    ) -> std::sync::MutexGuard<'a, BodyMap> {
+        state.waiters += 1;
+        state = self
+            .changed
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.waiters -= 1;
+        state
     }
 
     /// Reserve room for the body of `len` bytes at `start` and queue it,
@@ -360,19 +486,19 @@ impl BodyCache {
             );
             let fits = state.map.is_empty()
                 || (state.map.len() < POSITIONAL_BODY_FRAMES
-                    && state.held() + len as u64 <= POSITIONAL_BODY_BYTES);
+                    && state.held + len as u64 <= POSITIONAL_BODY_BYTES);
             if fits {
-                state.map.insert(start, Body::Queued(len));
+                state.queue(start, len);
+                let wake = state.reader_wanted();
                 drop(state);
-                self.changed.notify_all();
+                if wake {
+                    self.work.notify_one();
+                }
                 return true;
             }
             #[cfg(test)]
             state.parked.enter(&self.observer);
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = self.wait_changed(state);
             #[cfg(test)]
             state.parked.leave();
         }
@@ -381,7 +507,7 @@ impl BodyCache {
     /// Discovery reserves nothing more.
     fn finish(&self) {
         self.lock().done = true;
-        self.changed.notify_all();
+        self.work.notify_all();
     }
 
     /// A body reader's next body: the first queued one, now `Reading` and
@@ -389,34 +515,44 @@ impl BodyCache {
     /// done and none is queued, or the helpers stopped.
     fn next_job(&self, caches: &Caches) -> Option<Claim<'_>> {
         let mut state = self.lock();
-        // loop-ends: a reservation, discovery finishing, or a stop notifies
+        // loop-ends: a reservation, a read returning, discovery finishing, or
+        // a stop notifies `work`
         loop {
             if caches.stopped.load(Relaxed) {
                 return None;
             }
-            let queued = state.map.iter_mut().find_map(|(&start, body)| match body {
-                Body::Queued(len) => {
-                    let len = *len;
-                    *body = Body::Reading { len, passed: false };
-                    Some((start, len))
+            if let Some((start, len)) = state.first_queued() {
+                // In file order: one that does not fit yet holds the later
+                // ones, and a read returning wakes a reader for it.
+                if state.may_read(len) {
+                    state.begin(start, len);
+                    // The next one may fit as well: hand on the wake, one
+                    // reader at a time.
+                    if state.reader_wanted() {
+                        self.work.notify_one();
+                    }
+                    return Some(Claim {
+                        bodies: self,
+                        start,
+                        len,
+                        settled: false,
+                    });
                 }
-                _ => None,
-            });
-            if let Some((start, len)) = queued {
-                return Some(Claim {
-                    bodies: self,
-                    start,
-                    len,
-                    settled: false,
-                });
-            }
-            if state.done {
+            } else if state.done {
+                // Pass the end on to any reader still asleep.
+                self.work.notify_one();
                 return None;
             }
+            #[cfg(test)]
+            state.idle.enter(&self.observer);
+            state.idle_readers += 1;
             state = self
-                .changed
+                .work
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+            state.idle_readers -= 1;
+            #[cfg(test)]
+            state.idle.leave();
         }
     }
 
@@ -431,15 +567,12 @@ impl BodyCache {
             return;
         };
         match read {
-            Some(bytes) if !passed && bytes.len() == len => {
-                state.map.insert(start, Body::Ready(bytes));
-            }
+            Some(bytes) if !passed && bytes.len() == len => state.ready(start, bytes),
             _ => {
-                state.map.remove(&start);
+                state.remove(start);
             }
         }
-        drop(state);
-        self.changed.notify_all();
+        self.publish(state);
     }
 
     /// The walk completed a frame ending at `end`: retire what it passed.
@@ -449,8 +582,7 @@ impl BodyCache {
             return;
         }
         state.retire(end);
-        drop(state);
-        self.changed.notify_all();
+        self.publish(state);
     }
 
     /// The walk reads the whole body of `len` bytes at `start`: the body
@@ -470,21 +602,15 @@ impl BodyCache {
                     waited.get_or_insert_with(crate::counters::Stopwatch::start);
                     #[cfg(test)]
                     state.taking.enter(&self.observer);
-                    state = self
-                        .changed
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    state = self.wait_changed(state);
                     #[cfg(test)]
                     state.taking.leave();
                 }
-                Some(_) => match state.map.remove(&start) {
+                // The helpers are stopping with this read in flight: it stays
+                // held until its claim settles, marked passed below.
+                Some(Body::Reading { .. }) => break Taken::Stopped,
+                Some(_) => match state.remove(start) {
                     Some(Body::Ready(bytes)) => break Taken::Body(bytes),
-                    Some(Body::Reading { len, .. }) => {
-                        // The helpers are stopping with this read in
-                        // flight: it stays held until its claim settles.
-                        state.map.insert(start, Body::Reading { len, passed: true });
-                        break Taken::Stopped;
-                    }
                     Some(_) => break Taken::Unclaimed,
                     None => break Taken::Absent,
                 },
@@ -494,8 +620,7 @@ impl BodyCache {
             }
         };
         state.retire(start + len as u64);
-        drop(state);
-        self.changed.notify_all();
+        self.publish(state);
         (taken, waited.map_or(0, |w| w.elapsed_ns()))
     }
 }
@@ -583,13 +708,15 @@ fn shared_finish(helpers: &Helpers<'_>) {
     helpers.shared.seed.caches.bodies.finish();
 }
 
-/// Tells the body readers discovery reserves nothing more, on every way it
-/// ends, unwinding included.
-struct FinishOnExit<'a>(&'a BodyCache);
+/// Tells the body readers discovery reserves nothing more, and warmers still
+/// waiting for a frame size that none is coming, on every way it ends,
+/// unwinding included.
+struct FinishOnExit<'a, 'b>(&'a Shared<'b>);
 
-impl Drop for FinishOnExit<'_> {
+impl Drop for FinishOnExit<'_, '_> {
     fn drop(&mut self) {
-        self.0.finish();
+        self.0.seed.caches.bodies.finish();
+        self.0.windows.finish();
     }
 }
 
@@ -660,23 +787,20 @@ where
     let helpers = Helpers {
         shared: Arc::clone(&shared),
     };
-    // On O_DIRECT input the body readers start first, so discovery knows
+    // On O_DIRECT input one body reader starts first, so discovery knows
     // whether anyone will read the bodies it would reserve: with none it
-    // walks headers only. They take their work from the body cache.
-    let mut readers = 0;
-    if direct && authorize.is_some() {
-        for _ in 0..POSITIONAL_BODY_READERS {
-            let shared = Arc::clone(&shared);
-            if scope.spawn_optional(move || body_reader(&shared)).is_err() {
-                break;
-            }
-            readers += 1;
-        }
-    }
+    // walks headers only. The others start after discovery, alternating with
+    // the warmers, so a host that refuses threads partway keeps some of each.
+    // They take their work from the body cache.
+    let spawn_reader = || {
+        let shared = Arc::clone(&shared);
+        scope.spawn_optional(move || body_reader(&shared)).is_ok()
+    };
+    let reads_bodies = direct && authorize.is_some() && spawn_reader();
     let mode = match (authorize, direct) {
         (None, _) => Prefetch::Headers,
         (Some(_), false) => Prefetch::Advise,
-        (Some(_), true) if readers > 0 => Prefetch::Read,
+        (Some(_), true) if reads_bodies => Prefetch::Read,
         (Some(_), true) => Prefetch::Headers,
     };
     {
@@ -690,15 +814,25 @@ where
             return helpers;
         }
     }
-    // At most one warmer per window past the one the walk starts in, and at
-    // most `max_warmers`, so a short input does not spawn the whole set.
+    // At most one warmer per smallest window past the one the walk starts in
+    // (the windows are sized later), and at most `max_warmers`, so a short
+    // input does not spawn the whole set.
     let windows = size
-        .saturating_sub(start.saturating_add(POSITIONAL_WINDOW_BYTES))
-        .div_ceil(POSITIONAL_WINDOW_BYTES);
+        .saturating_sub(start.saturating_add(POSITIONAL_WINDOW_MIN_BYTES))
+        .div_ceil(POSITIONAL_WINDOW_MIN_BYTES);
     let warmers = usize::try_from(windows).map_or(max_warmers, |windows| windows.min(max_warmers));
-    for _ in 0..warmers {
-        let shared = Arc::clone(&shared);
-        if scope.spawn_optional(move || warm_windows(&shared)).is_err() {
+    let readers = if reads_bodies {
+        POSITIONAL_BODY_READERS - 1
+    } else {
+        0
+    };
+    // Alternately, until one is refused.
+    for i in 0..warmers.max(readers) {
+        let warmer = i >= warmers || {
+            let shared = Arc::clone(&shared);
+            scope.spawn_optional(move || warm_windows(&shared)).is_ok()
+        };
+        if !warmer || (i < readers && !spawn_reader()) {
             break;
         }
     }
@@ -716,7 +850,7 @@ fn discover<A>(shared: &Shared<'_>, authorize: Option<&A>, mode: Prefetch)
 where
     A: Fn(&WireBlobHeader) -> bool + Sync,
 {
-    let _finish = FinishOnExit(&shared.seed.caches.bodies);
+    let _finish = FinishOnExit(shared);
     let authorize = authorize.filter(|_| mode != Prefetch::Headers);
     #[cfg(feature = "linux-direct-io")]
     if let Some(align) = shared.seed.direct_align {
@@ -754,6 +888,7 @@ fn discover_over<P, A>(
     };
     let frontier = &shared.seed.frontier;
     let mut advised = Advised::default();
+    let mut frames = FrameMean::default();
     // loop-ends: each pass walks from the walk's frontier until the walk
     // overtakes it (a restart), or the input ends, a header fails or a stop
     'restart: loop {
@@ -776,12 +911,12 @@ fn discover_over<P, A>(
                 // The walk overtook discovery: go on from where it stands.
                 continue 'restart;
             }
-            if pos >= done.saturating_add(POSITIONAL_LOOKAHEAD_BYTES) {
+            shared.discovery.store(pos, Relaxed);
+            let horizon = shared.windows.advanced(pos, done, None);
+            if pos >= done.saturating_add(horizon) {
                 frontier.wait_past(done, || shared.stopped());
                 continue;
             }
-            shared.discovery.store(pos, Relaxed);
-            shared.windows.advanced(pos);
             let header = match walk.next_header() {
                 Ok(Some(header)) => header,
                 Ok(None) | Err(_) => return,
@@ -790,10 +925,17 @@ fn discover_over<P, A>(
             shared.invocation.faults().on_positional_discovery_step();
             let payload_start = pos + header.payload_offset() as u64;
             let len = header.data_size;
-            let wanted = matches!(header.header.blob_type, super::blob::BlobKind::OsmData)
-                && authorize.is_some_and(|authorize| authorize(&header.header));
+            let data = matches!(header.header.blob_type, super::blob::BlobKind::OsmData);
+            let wanted = data && authorize.is_some_and(|authorize| authorize(&header.header));
             if walk.skip_payload().is_err() {
                 return;
+            }
+            // Before any wait for room to prefetch the body, so a full budget
+            // does not delay the warmers.
+            if data && let Some(mean) = frames.add(payload_start + len as u64 - pos) {
+                shared.windows.advanced(pos, done, Some(mean));
+                #[cfg(pbfhogg_test_hooks)]
+                shared.invocation.faults().on_positional_sized();
             }
             if !wanted {
                 continue;
@@ -976,86 +1118,219 @@ impl Drop for Claim<'_> {
 // Warmers
 // ---------------------------------------------------------------------------
 
+/// A running mean of the data frames discovery walks, in bytes: the plain
+/// mean of the first `POSITIONAL_WINDOW_SAMPLE_FRAMES`, then each later frame
+/// weighted one part in as many.
+#[derive(Default)]
+struct FrameMean {
+    frames: u64,
+    /// The sum of the sample while it fills, the mean afterwards.
+    bytes: u64,
+}
+
+impl FrameMean {
+    /// Add a frame; the mean, once the sample is full.
+    fn add(&mut self, frame: u64) -> Option<u64> {
+        const SAMPLE: u64 = POSITIONAL_WINDOW_SAMPLE_FRAMES;
+        if self.frames < SAMPLE {
+            self.frames += 1;
+            self.bytes += frame;
+            if self.frames < SAMPLE {
+                return None;
+            }
+            self.bytes /= SAMPLE;
+        } else {
+            self.bytes = self.bytes - self.bytes / SAMPLE + frame / SAMPLE;
+        }
+        Some(self.bytes)
+    }
+}
+
 /// The warmers' windows: a monotonic claim cursor, so a window once claimed
 /// is never claimed again, at most `POSITIONAL_SPECULATORS` windows ahead of
-/// discovery.
+/// discovery. Each window is sized when claimed, from the frames discovery
+/// has walked ([`WindowState::width`]).
 struct Windows {
-    next: Mutex<u64>,
-    moved: Condvar,
+    /// Where the walk started.
+    start: u64,
     end: u64,
-    /// The position at which discovery next wakes waiting warmers.
-    notify_at: AtomicU64,
+    state: Mutex<WindowState>,
+    moved: Condvar,
     /// The walk's own invocation, whose fault plan observes claim waits.
     #[cfg(pbfhogg_test_hooks)]
     invocation: crate::host::Invocation,
+}
+
+/// Everything a claim's eligibility depends on but the walk's own frontier,
+/// under the claims' lock, which discovery takes once or twice a frame.
+struct WindowState {
+    /// The next window's start; the walk's start until the first claim moves
+    /// it past the window discovery walks itself.
+    next: u64,
+    /// The mean data frame discovery has walked, in bytes; 0 until sampled.
+    frame_bytes: u64,
+    /// Where discovery stands.
+    frontier: u64,
+    /// The widest window there has been: what the horizon is counted in, so
+    /// it does not fall behind windows claimed before the frames shrank.
+    widest: u64,
+    /// Claims parked on `moved`.
+    parked: usize,
+    /// Discovery ended: no window is claimed after it.
+    done: bool,
+}
+
+impl WindowState {
+    /// The size of a window claimed now, `None` until discovery has sampled
+    /// the frame size.
+    fn width(&self) -> Option<u64> {
+        (self.frame_bytes > 0).then(|| {
+            self.frame_bytes
+                .saturating_mul(POSITIONAL_WINDOW_FRAMES)
+                .clamp(POSITIONAL_WINDOW_MIN_BYTES, POSITIONAL_WINDOW_BYTES)
+        })
+    }
+
+    /// How far past the walk's completed prefix a frame or a window may
+    /// start: the warmers' reach past discovery and the window discovery
+    /// stands in, at the widest width so far, and at the largest until the
+    /// size is known.
+    fn horizon(&self) -> u64 {
+        let width = if self.frame_bytes > 0 {
+            self.widest
+        } else {
+            POSITIONAL_WINDOW_BYTES
+        };
+        width.saturating_mul(POSITIONAL_SPECULATORS as u64 + 1)
+    }
+
+    /// Move the cursor past what is discovery's own: the window the walk
+    /// starts in, and the windows discovery has passed, at `width`.
+    fn skip_passed(&mut self, start: u64, width: u64) {
+        if self.next == start {
+            self.next = start.saturating_add(width);
+        }
+        let passed = self.frontier.saturating_sub(self.next) / width;
+        self.next = self.next.saturating_add(passed * width);
+    }
+
+    /// Whether the next window may be claimed, at `width`: in reach of
+    /// discovery, and within the horizon from the walk's completed prefix,
+    /// which ends at `walk`.
+    fn in_reach(&self, width: u64, walk: u64) -> bool {
+        let lookahead = width.saturating_mul(POSITIONAL_SPECULATORS as u64);
+        self.next < self.frontier.saturating_add(lookahead)
+            && self.next < walk.saturating_add(self.horizon())
+    }
 }
 
 impl Windows {
     fn new(start: u64, end: u64, invocation: &crate::host::Recorder) -> Self {
         #[cfg(not(pbfhogg_test_hooks))]
         let _ = invocation;
-        // The window the walk starts in is discovery's own.
-        let first = start.saturating_add(POSITIONAL_WINDOW_BYTES);
         Self {
-            next: Mutex::new(first),
-            moved: Condvar::new(),
+            start,
             end,
-            notify_at: AtomicU64::new(first),
+            state: Mutex::new(WindowState {
+                next: start,
+                frame_bytes: 0,
+                frontier: start,
+                widest: 0,
+                parked: 0,
+                done: false,
+            }),
+            moved: Condvar::new(),
             #[cfg(pbfhogg_test_hooks)]
             invocation: invocation.handle().clone(),
         }
     }
 
-    /// The next window `[start, end)` for a warmer, waiting while every
-    /// window in reach is claimed; `None` once the file or the helpers are
-    /// done.
+    fn lock(&self) -> std::sync::MutexGuard<'_, WindowState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Discovery ended: waiting warmers give up.
+    fn finish(&self) {
+        self.lock().done = true;
+        self.moved.notify_all();
+    }
+
+    /// The next window `[start, end)` for a warmer, waiting until discovery
+    /// has sampled the frame size and while every window in reach is claimed;
+    /// `None` once the file or the helpers are done.
     fn claim(&self, shared: &Shared<'_>) -> Option<(u64, u64)> {
-        let lookahead = POSITIONAL_WINDOW_BYTES.saturating_mul(POSITIONAL_SPECULATORS as u64);
-        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
-        // loop-ends: discovery crossing a window or a stop notifies `moved`
+        let mut state = self.lock();
+        // loop-ends: the frame size arriving, a window coming in reach,
+        // discovery ending, or a stop notifies `moved`
         loop {
-            if shared.stopped() || *next >= self.end {
+            if shared.stopped() || state.done || state.next >= self.end {
+                // Pass the end on to any claim still parked.
+                self.moved.notify_one();
                 return None;
             }
-            let frontier = shared.discovery.load(Relaxed);
-            // Windows discovery has entered are its own now.
-            while *next < self.end && next.saturating_add(POSITIONAL_WINDOW_BYTES) <= frontier {
-                *next = next.saturating_add(POSITIONAL_WINDOW_BYTES);
-            }
-            if *next >= self.end {
-                return None;
-            }
-            // In reach of discovery, and within the speculation's horizon
-            // from the walk's own completed prefix.
-            let walk = shared.seed.frontier.load();
-            if *next < frontier.saturating_add(lookahead)
-                && *next < walk.saturating_add(POSITIONAL_LOOKAHEAD_BYTES)
-            {
-                let start = *next;
-                *next = start.saturating_add(POSITIONAL_WINDOW_BYTES);
-                return Some((start, (*next).min(self.end)));
+            if let Some(width) = state.width() {
+                state.skip_passed(self.start, width);
+                if state.next >= self.end {
+                    // Pass the end on to any claim still parked.
+                    self.moved.notify_one();
+                    return None;
+                }
+                let walk = shared.seed.frontier.load();
+                if state.in_reach(width, walk) {
+                    let start = state.next;
+                    state.next = start.saturating_add(width);
+                    let claimed = (start, state.next.min(self.end));
+                    // The next one may be in reach too: hand on the wake, one
+                    // claim at a time.
+                    let wake =
+                        state.parked > 0 && (state.next >= self.end || state.in_reach(width, walk));
+                    drop(state);
+                    if wake {
+                        self.moved.notify_one();
+                    }
+                    return Some(claimed);
+                }
             }
             #[cfg(pbfhogg_test_hooks)]
             self.invocation.faults().on_positional_claim_wait();
-            next = self
+            state.parked += 1;
+            state = self
                 .moved
-                .wait(next)
+                .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+            state.parked -= 1;
         }
     }
 
-    /// Discovery moved to `frontier`: wake the warmers when it crossed into
-    /// another window.
-    fn advanced(&self, frontier: u64) {
-        if frontier >= self.notify_at.load(Relaxed) {
-            self.notify_at
-                .store(frontier.saturating_add(POSITIONAL_WINDOW_BYTES), Relaxed);
-            self.wake();
+    /// Discovery stands at `frontier`, the walk's completed prefix ends at
+    /// `walk` and, when `mean` is given, the mean data frame is that many
+    /// bytes: wake the parked claims if the next window is in reach now.
+    /// Discovery says so at every frame, so it relays the walk's progress to
+    /// a claim the horizon holds; while it waits for room itself, that wake
+    /// comes when it goes on. Returns how far past `walk` it may run.
+    fn advanced(&self, frontier: u64, walk: u64, mean: Option<u64>) -> u64 {
+        let mut state = self.lock();
+        state.frontier = frontier;
+        if let Some(mean) = mean {
+            state.frame_bytes = mean.max(1);
         }
+        let mut wake = false;
+        if let Some(width) = state.width() {
+            state.widest = state.widest.max(width);
+            state.skip_passed(self.start, width);
+            wake = state.parked > 0 && (state.next >= self.end || state.in_reach(width, walk));
+        }
+        let horizon = state.horizon();
+        drop(state);
+        if wake {
+            // One: a claim that succeeds wakes the next.
+            self.moved.notify_one();
+        }
+        horizon
     }
 
     fn wake(&self) {
-        drop(self.next.lock().unwrap_or_else(PoisonError::into_inner));
+        drop(self.lock());
         self.moved.notify_all();
     }
 }
@@ -1075,6 +1350,11 @@ struct Recording<'a> {
 #[cfg(feature = "linux-direct-io")]
 impl Positional for Recording<'_> {
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        // What another helper read: discovery walks the headers the warmers
+        // fetched, as it does through the page cache on buffered input.
+        if self.probes.peek(buf, offset) {
+            return Ok(());
+        }
         self.inner.pread_exact(buf, offset)?;
         self.probes.deposit(offset, buf);
         Ok(())
@@ -1147,6 +1427,7 @@ fn warm_windows_over<P: Positional>(shared: &Shared<'_>, transport: &Arc<P>) {
         let window = SeedWindow {
             start,
             end,
+            search: seed_search(end - start),
             file_size: shared.seed.size,
         };
         if let Some(seed) = seed(&**transport, window, &mut chunk, counted, give_up) {
@@ -1155,16 +1436,25 @@ fn warm_windows_over<P: Positional>(shared: &Shared<'_>, transport: &Arc<P>) {
     }
 }
 
+/// How far into a window of `width` bytes a warmer searches for a frame
+/// start.
+fn seed_search(width: u64) -> u64 {
+    POSITIONAL_SEED_SEARCH_BYTES
+        .min((width / POSITIONAL_SEED_SEARCH_SHARE).max(POSITIONAL_SEED_CHUNK_BYTES as u64))
+}
+
 /// The window [`seed`] searches, `[start, end)`, in a file of `file_size`
 /// bytes.
 #[derive(Clone, Copy)]
 struct SeedWindow {
     start: u64,
     end: u64,
+    /// How far into the window to search.
+    search: u64,
     file_size: u64,
 }
 
-/// A plausible frame start in the first `POSITIONAL_SEED_SEARCH_BYTES` of
+/// A plausible frame start in the first `window.search` bytes of
 /// the window: a 4-byte length prefix whose value a header could have,
 /// followed by [`DATA_HEADER_START`]. Candidates start below that limit;
 /// the reads, `chunk`'s length at a time and counted into `counted`, stop at
@@ -1181,9 +1471,10 @@ fn seed<P: Positional + ?Sized>(
     let SeedWindow {
         start,
         end,
+        search,
         file_size,
     } = window;
-    let limit = start.saturating_add(POSITIONAL_SEED_SEARCH_BYTES).min(end);
+    let limit = start.saturating_add(search).min(end);
     let read_end = limit.saturating_add(SEED_LEN as u64).min(file_size);
     let mut at = start;
     // loop-ends: each pass reads one chunk forward, bounded by `read_end`
@@ -1531,6 +1822,116 @@ mod tests {
         assert_eq!(bodies.lock().held(), 0);
     }
 
+    /// Body reads in flight are bounded by their bytes, in file order: small
+    /// bodies are read together, one past the bound waits for a read to
+    /// return, and one read is admitted whatever its size.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn body_reads_in_flight_are_bounded_by_bytes() {
+        use super::Caches;
+        use crate::tunables::POSITIONAL_BODY_READ_BYTES;
+        let half = usize::try_from(POSITIONAL_BODY_READ_BYTES / 2).unwrap();
+        let caches = Caches::default();
+        let bodies = &caches.bodies;
+        let mut at = 0;
+        let mut reserve = |len: usize| {
+            assert!(bodies.reserve(at, len, &caches));
+            let start = at;
+            at += len as u64;
+            start
+        };
+        // Three halves: the third does not fit beside the first two.
+        for _ in 0..3 {
+            reserve(half);
+        }
+        let first = bodies.next_job(&caches).unwrap();
+        let second = bodies.next_job(&caches).unwrap();
+        let state = bodies.lock();
+        assert!(!state.may_read(half), "a third half is over the bound");
+        assert!(state.may_read(0), "nothing more to read is always in");
+        drop(state);
+        // A reader parked on it wakes when a read returns.
+        let (third, ()) = crate::test_support::with_parked_thread(
+            "a reader did not wake when a read returned",
+            || bodies.next_job(&caches),
+            || caches.stop(),
+            || {
+                drop(crate::test_support::wait_parked(
+                    &bodies.state,
+                    &bodies.observer,
+                    |s| &s.idle,
+                    1,
+                ));
+                first.complete(None);
+            },
+        );
+        let third = third.unwrap();
+        assert_eq!(third.start, 2 * half as u64);
+        second.complete(None);
+        third.complete(None);
+        // A body larger than the bound is read alone.
+        reserve(half * 3);
+        let big = bodies.next_job(&caches).unwrap();
+        assert_eq!(big.len, half * 3);
+        big.complete(None);
+    }
+
+    /// A queued body too large for the bytes in flight holds the ones behind
+    /// it; the walk taking it over wakes a reader for the next, which fits.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn taking_over_a_blocked_body_wakes_a_reader_for_the_next() {
+        use super::{Caches, Taken};
+        use crate::test_support::{wait_parked, with_parked_thread};
+        use crate::tunables::POSITIONAL_BODY_READ_BYTES;
+        let bound = usize::try_from(POSITIONAL_BODY_READ_BYTES).unwrap();
+        let caches = Caches::default();
+        let bodies = &caches.bodies;
+        // One read takes three quarters of the bound; the next body does not
+        // fit beside it, the one after would.
+        let (a, b, c) = (bound / 4 * 3, bound / 2, bound / 8);
+        assert!(bodies.reserve(0, a, &caches));
+        let reading = bodies.next_job(&caches).unwrap();
+        assert!(bodies.reserve(a as u64, b, &caches));
+        assert!(bodies.reserve((a + b) as u64, c, &caches));
+        let (claimed, ()) = with_parked_thread(
+            "no reader woke for a body the removed one had held back",
+            || {
+                bodies
+                    .next_job(&caches)
+                    .map(|claim| (claim.start, claim.len))
+            },
+            || caches.stop(),
+            || {
+                drop(wait_parked(&bodies.state, &bodies.observer, |s| &s.idle, 1));
+                // The walk takes the blocked body over: it reads it itself.
+                assert!(matches!(
+                    bodies.take_whole(a as u64, b, &caches).0,
+                    Taken::Unclaimed
+                ));
+            },
+        );
+        assert_eq!(claimed, Some(((a + b) as u64, c)));
+        drop(reading);
+    }
+
+    /// A helper's peek at the probe cache serves exactly the range held and
+    /// leaves it for the walk.
+    #[test]
+    fn a_peek_leaves_the_probe_for_the_walk() {
+        use super::ProbeCache;
+        let cache = ProbeCache::default();
+        cache.deposit(100, &[1, 2, 3, 4]);
+        let mut short = [0_u8; 3];
+        assert!(!cache.peek(&mut short, 100), "not that range");
+        let mut buf = [0_u8; 4];
+        assert!(cache.peek(&mut buf, 100));
+        assert_eq!(buf, [1, 2, 3, 4]);
+        let mut walk = [0_u8; 4];
+        assert!(cache.take(&mut walk, 100), "the walk still takes it");
+        assert!(!cache.peek(&mut buf, 100));
+    }
+
     /// A full body cache parks the next reservation; the walk completing
     /// the frame of a held body (no read of it: a probe served it, or it
     /// was passed over) retires it and wakes the reservation; the helpers'
@@ -1776,16 +2177,16 @@ mod tests {
     #[cfg(pbfhogg_test_hooks)]
     #[test]
     fn a_warmer_claim_stops_at_the_horizon_from_the_walk() {
-        use crate::tunables::{POSITIONAL_LOOKAHEAD_BYTES, POSITIONAL_WINDOW_BYTES as W};
+        use crate::tunables::{POSITIONAL_SPECULATORS, POSITIONAL_WINDOW_BYTES as W};
         use std::sync::atomic::Ordering::Relaxed;
+        let horizon = (POSITIONAL_SPECULATORS as u64 + 1) * W;
         let dir = pbfhogg_test_scratch::scratch();
         let call = crate::host::Call::detached();
-        let shared = test_shared(&call, dir.path(), POSITIONAL_LOOKAHEAD_BYTES * 4, 0);
+        let shared = test_shared(&call, dir.path(), horizon * 4, 0);
         let faults = call.faults();
         // Discovery entered the windows up to the horizon: the window that
         // starts there is in its reach but past the walk's horizon.
-        let horizon = POSITIONAL_LOOKAHEAD_BYTES.div_ceil(W) * W;
-        shared.discovery.store(horizon, Relaxed);
+        assert_eq!(shared.windows.advanced(horizon, 0, Some(W)), horizon);
         let (claimed, ()) = crate::test_support::with_parked_thread(
             "a claim past the horizon did not wake on the stop",
             || shared.windows.claim(&shared),
@@ -1799,6 +2200,153 @@ mod tests {
             },
         );
         assert_eq!(claimed, None);
+    }
+
+    /// A parked claim wakes once its window comes in reach, whatever moved:
+    /// the window width growing with discovery standing still, or the walk
+    /// advancing past the horizon that held it.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_parked_claim_wakes_when_its_window_comes_in_reach() {
+        use crate::tunables::{
+            POSITIONAL_SPECULATORS, POSITIONAL_WINDOW_BYTES as W,
+            POSITIONAL_WINDOW_MIN_BYTES as MIN,
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        const SIZE: u64 = 1 << 40;
+        let dir = pbfhogg_test_scratch::scratch();
+        let wakes = |shared: &super::Shared<'_>,
+                     faults: &crate::test_hooks::FaultPlan,
+                     move_one: &(dyn Fn() + Sync)| {
+            let (claimed, ()) = crate::test_support::with_parked_thread(
+                "a claim whose window came in reach did not wake",
+                || shared.windows.claim(shared),
+                || shared.stop(),
+                || {
+                    assert!(
+                        faults.wait_for(|| faults.positional_claim_waits.load(Relaxed) > 0),
+                        "the claim never parked"
+                    );
+                    // The wait is announced under the claims' lock: taking
+                    // it means the claim is parked.
+                    drop(shared.windows.lock());
+                    move_one();
+                },
+            );
+            claimed
+        };
+
+        // The width: small frames, every window in reach claimed.
+        let call = crate::host::Call::detached();
+        let shared = test_shared(&call, dir.path(), SIZE, 0);
+        shared.windows.advanced(0, 0, Some(1));
+        for i in 1..POSITIONAL_SPECULATORS as u64 {
+            assert_eq!(
+                shared.windows.claim(&shared),
+                Some((i * MIN, (i + 1) * MIN))
+            );
+        }
+        let next = POSITIONAL_SPECULATORS as u64 * MIN;
+        let claimed = wakes(&shared, call.faults(), &|| {
+            shared.windows.advanced(0, 0, Some(W));
+        });
+        assert_eq!(claimed, Some((next, next + W)));
+
+        // The walk: discovery far ahead, the horizon of that width reached.
+        for width in [MIN, W] {
+            let call = crate::host::Call::detached();
+            let shared = test_shared(&call, dir.path(), SIZE, 0);
+            let mean = if width == MIN { 1 } else { W };
+            let horizon = (POSITIONAL_SPECULATORS as u64 + 1) * width;
+            assert_eq!(shared.windows.advanced(horizon, 0, Some(mean)), horizon);
+            let claimed = wakes(&shared, call.faults(), &|| {
+                shared.seed.frontier.advance(width);
+                shared.windows.advanced(horizon, width, None);
+            });
+            assert_eq!(claimed, Some((horizon, horizon + width)));
+        }
+    }
+
+    /// A warmer waiting for a frame size gives up when discovery ends before
+    /// sampling one, and none claims a window after discovery ended.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn discovery_ending_releases_waiting_warmers_and_ends_claims() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = pbfhogg_test_scratch::scratch();
+        // Waiting for a frame size, then (the size known and every window in
+        // reach claimed) for the next window.
+        for mean in [None, Some(1)] {
+            let call = crate::host::Call::detached();
+            let faults = call.faults();
+            let shared = test_shared(&call, dir.path(), 1 << 40, 0);
+            if mean.is_some() {
+                shared.windows.advanced(0, 0, mean);
+                for _ in 1..crate::tunables::POSITIONAL_SPECULATORS {
+                    assert!(shared.windows.claim(&shared).is_some());
+                }
+            }
+            let (claimed, ()) = crate::test_support::with_parked_thread(
+                "a waiting warmer did not wake when discovery ended",
+                || shared.windows.claim(&shared),
+                || shared.stop(),
+                || {
+                    assert!(
+                        faults.wait_for(|| faults.positional_claim_waits.load(Relaxed) > 0),
+                        "the claim never parked"
+                    );
+                    drop(shared.windows.lock());
+                    shared.windows.finish();
+                },
+            );
+            assert_eq!(claimed, None, "mean {mean:?}");
+        }
+    }
+
+    /// A shrink in the frames does not bring the horizon behind the windows
+    /// already claimed: it stays counted in the widest width.
+    #[test]
+    fn the_horizon_does_not_shrink_with_the_frames() {
+        use crate::tunables::POSITIONAL_WINDOW_BYTES as W;
+        let dir = pbfhogg_test_scratch::scratch();
+        let call = crate::host::Call::detached();
+        let shared = test_shared(&call, dir.path(), 1 << 40, 0);
+        let wide = shared.windows.advanced(0, 0, Some(W));
+        assert_eq!(shared.windows.advanced(0, 0, Some(1)), wide);
+    }
+
+    /// The frame mean is the plain mean of the first sample, then follows
+    /// later frames by one part in the sample each.
+    #[test]
+    fn the_frame_mean_samples_then_follows() {
+        use super::FrameMean;
+        use crate::tunables::POSITIONAL_WINDOW_SAMPLE_FRAMES as SAMPLE;
+        let mut mean = FrameMean::default();
+        for _ in 1..SAMPLE {
+            assert_eq!(mean.add(1600), None);
+        }
+        assert_eq!(mean.add(1600), Some(1600));
+        assert_eq!(mean.add(1600 + 16 * SAMPLE), Some(1616));
+    }
+
+    /// A window's seed search: a sixteenth of a small one, never under a
+    /// chunk, and the fixed limit on a large one.
+    #[test]
+    fn the_seed_search_is_a_share_of_the_window() {
+        use super::seed_search;
+        use crate::tunables::{
+            POSITIONAL_SEED_CHUNK_BYTES, POSITIONAL_SEED_SEARCH_BYTES, POSITIONAL_WINDOW_BYTES,
+            POSITIONAL_WINDOW_MIN_BYTES,
+        };
+        assert_eq!(
+            seed_search(POSITIONAL_WINDOW_MIN_BYTES),
+            POSITIONAL_WINDOW_MIN_BYTES / 16
+        );
+        assert_eq!(
+            seed_search(POSITIONAL_WINDOW_BYTES),
+            POSITIONAL_SEED_SEARCH_BYTES
+        );
+        assert_eq!(seed_search(1), POSITIONAL_SEED_CHUNK_BYTES as u64);
     }
 
     /// The seed search reads chunk by chunk and steps back so a candidate
@@ -1822,6 +2370,7 @@ mod tests {
         let window = SeedWindow {
             start: 100,
             end: 100 + 3 * chunk,
+            search: crate::tunables::POSITIONAL_SEED_SEARCH_BYTES,
             file_size: size,
         };
         let search = |planted: u64, give_up: &dyn Fn(u64) -> bool| {

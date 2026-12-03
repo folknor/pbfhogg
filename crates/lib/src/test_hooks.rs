@@ -249,8 +249,8 @@ pub struct FaultPlan {
     /// its payload extent is passed).
     pub positional_discovery_steps: Watched<AtomicU64>,
     /// When set, speculative discovery waits (bounded, setting
-    /// `positional_hook_timed_out` at the bound) after its first header
-    /// until a warmer has completed a step: the schedule in which the
+    /// `positional_hook_timed_out` at the bound) once it has sampled the
+    /// frame size until a warmer has completed a step: the schedule in which the
     /// warmers run ahead of discovery.
     pub positional_discovery_waits_for_warmer: AtomicBool,
     /// Set when that wait reached its bound instead.
@@ -1331,15 +1331,18 @@ impl FaultPlan {
             .then(|| std::io::Error::from_raw_os_error(libc::EIO))
     }
 
-    /// Called by speculative discovery after each header it read; after the
-    /// first, waits for a warmer when armed.
+    /// Called by speculative discovery after each header it read.
     pub(crate) fn on_positional_discovery_step(&self) {
-        let before = self.positional_discovery_steps.load(Ordering::SeqCst);
         self.positional_discovery_steps.fetch_add(1, &self.bell);
-        if before == 0
-            && self
-                .positional_discovery_waits_for_warmer
-                .load(Ordering::SeqCst)
+    }
+
+    /// Called by speculative discovery after each time it published a frame
+    /// size; waits for a warmer when armed (returning at once after the first
+    /// has stepped).
+    pub(crate) fn on_positional_sized(&self) {
+        if self
+            .positional_discovery_waits_for_warmer
+            .load(Ordering::SeqCst)
         {
             self.wait_until(&self.positional_hook_timed_out, || {
                 self.positional_warm_steps.load(Ordering::SeqCst) > 0

@@ -1,5 +1,136 @@
 # Read Pipeline
 
+## Positional helpers sized by frames, direct discovery from the probe cache (bygg, 2026-12-03, `4676930e` against `7d391c62`)
+
+`4676930e` is the code of the landing commit, reachable only through the
+reflog. One trim at the suite head, then `brokkr bench --rounds 4 --commit
+7d391c62 --commit 4676930e tag-select --input raw --force yes --filter
+r/type=multipolygon --omit-referenced yes`, tag-select v6, every read keeping
+everything:
+
+| Read | `7d391c62` | `4676930e` | Faster in | Median paired | Invocation |
+|---|---:|---:|---:|---:|---|
+| Germany, `--cache cold` | 1,674 ms | 1,290 ms | 4 of 4 | -383 ms | `f06f874e` |
+| Germany, `--direct-io yes` | 3,166 ms | 1,214 ms | 4 of 4 | -1,955 ms | `ca177b67` |
+| Planet, buffered | 19,067 ms | 19,396 ms | 0 of 4 | +331 ms | `2648cf73` |
+| Planet, `--direct-io yes` | 18,050 ms | 17,875 ms | 4 of 4 | -184 ms | `2cad1fb4` |
+
+Buffered planet is 1.7 % slower, below the line for chasing. The stream was
+not an arm of these rounds; the exploratory cells below carry it.
+
+Question: why does a positional read that rejects nothing lose to the
+stream on small frames (section "Small frames" below)? Germany raw, 62,461
+frames of about 75 KB, `tag-select --input raw --force yes --filter
+r/type=multipolygon --omit-referenced yes`, `--iterations 3`. Host kernel
+Linux 7.2.14 (xanmod).
+
+Cumulative device reads over time placed the whole buffered loss in the
+first half second (`6d5ebb7b` read 0.72 GB by 0.5 s where the stream,
+`8d71f59c`, read 1.78 GB; afterwards positional was the faster). The first
+256 MiB warmer window had no warmer, so about 3,400 small frames were walked
+at one device latency each. Planet puts about 140 frames there.
+
+Single exploratory cells on the dirty tree, the best of three iterations
+where three ran; not a matched A/B:
+
+| Read | `7d391c62` | Final code | Stream (positional branch off) |
+|---|---:|---:|---:|
+| Germany, buffered | 1,673 ms (`6d5ebb7b`) | 1,255 ms (`9be9f01c`) | 1,324 ms (`f915d3cf`) |
+| Germany, `--direct-io yes` | 3,317 ms (`87b60265`) | 1,206 ms (`8134e498`) | 1,012 ms (`aee8cb79`) |
+| Planet raw, keep-all, buffered | 20.0 s median of four | 19.5 s (`e05e17b4`) | not run on this tree |
+| Planet raw, keep-all, direct | 18.5 s median of four | 18.0 s (`04ec24df`) | not run on this tree |
+| Planet indexed, selective, buffered | about 1.06 s | 1,079 ms (`28c15c23`) | - |
+| Planet indexed, selective, direct | about 1.1 s | 1,037 ms (`ec6a2461`) | - |
+| Denmark raw, keep-all, buffered | 220 ms (`31cf3a6d`) | 153 ms (`2ea85e31`) | - |
+| Denmark indexed, selective, direct | 450 ms (`44290a87`) | 48 ms (`48e1b2f5`) | - |
+
+The planet keep-all medians are the `7d391c62` arms of the A/B below; the
+selective baselines are earlier cells of this file. The direct planet cells
+of the day span 17.5 to 18.2 s, single, so their sign against the stream is
+unknown. Planet with locations on ways, before the direct changes, was
+1,602 ms (`ce300c03`) against 1,637 ms at `7d391c62` (`7655371e`). Every
+Germany iteration read the whole file from the device.
+
+What changed, in the order the cells separated it:
+
+- **Windows sized by frames.** Warmer windows hold about 200 frames of the
+  mean size discovery has walked, instead of a fixed 256 MiB. Buffered
+  Germany 1,264 ms (`62a992c5`). Small windows over the first 1.25 GiB only,
+  coarse ones after, stalled where the coarse ones began (`14b0fbed`,
+  1,491 ms). What a window needs is lead: its warmer takes about one device
+  latency per frame, so the window has to be claimed that much ahead of the
+  walk, and width and reach scale together when the window is sized by
+  frames. The coarse windows of the earlier code were claimed seconds ahead,
+  which is why only the first one, which had no warmer, was cold. Alone,
+  direct Germany was 2,937 ms (`fee2de9c`).
+- **Discovery takes headers from the probe cache on `O_DIRECT` input.** It
+  read each from the device itself, so the walk overtook it and read most
+  bodies itself (53,146 of 62,461 bodies absent in `dd1ad412`).
+  Direct Germany 2,196 ms (`b386444e`).
+- **32 body readers, at most 8 MiB being read at once.** Direct Germany
+  about 1.2 s. Before the discovery change 32 readers alone had changed
+  nothing (`dd1ad412`, 2,964 ms).
+- **Body readers wait apart from the walk.** The 32 readers first cost the
+  selective planet read 0.2 to 0.3 s (`29440c3b`, `f9f78525`): every frame the
+  walk passed woke them all, and kernel CPU in the skipping phase was about
+  ten times higher. With their own condition variable it returned to 1.03 s.
+
+The other cells of the day, all single and on the dirty tree as it then
+stood: 16 MiB windows everywhere, buffered Germany 1,252 ms (`55f8329f`, the
+first sign that windows were the cause); frame-sized windows after the
+wake-up fixes, buffered Germany 1,261 ms (`6d79fe53`) and 1,279 ms
+(`9827fd5c`); direct Germany with 32 readers and 512 frames 1,231 ms
+(`72af41da`), with the byte bound 1,239 ms (`dbc30012`), with the readers'
+own wait queue 1,202 ms (`ad4677d0`) and 1,194 ms (`e4ba45fa`); buffered
+planet keep-all 18,558 ms (`46e38da2`); direct planet keep-all 17,504 ms
+(`2d5ae7c0`) and 18,176 ms (`628f95fa`); selective planet buffered 1,056 ms
+(`41f4b41a`), and direct 1,028 ms (`ffa7744e`), 1,020 ms (`3482cf89`, four
+readers) and 1,032 ms (`f5bf80b4`). Cells later in the day on the same table
+rows, before the scheduler was put under one lock: buffered Germany 1,265 ms
+(`8e7045f2`), direct 1,191 ms (`186ebac4`), planet keep-all buffered 19.4 s
+(`67910655`), direct 17.8 s (`e5376064`), selective buffered 1,064 ms
+(`ea2f13f4`) and direct 1,052 ms (`27cf8671`).
+
+Direct Germany, attributed. Of 62,461 bodies 62,458 came from helpers, the
+walk waited 0.28 s on them in all and 14 headers missed the probe cache
+(`186ebac4`), so warming is not what separates it from the stream. Function
+profiles of both arms show the same decode cost per frame (237 and 244 us of
+decompression, 150 and 149 us of block validation; `f4aadaf8`, `c55ef9e8`),
+so the helper threads do not slow decode. The walk spent 0.52 s in the body
+cache's bookkeeping, which scanned the cache and notified it at every frame
+(`9057902b`); with no scan of the cache, and notifying only parked threads, the
+wall did not move (`f53bd671`, 1,198 ms) though the walk then waited on a full
+decode queue as the stream does. Reading neighbouring queued bodies in one
+request of up to 1 MiB did not help either (`b5684c19` 1,199 ms, with eight
+readers `85d74af1` 1,240 ms) and was removed. What is left is the device
+traffic: 5.3 GB read against the stream's 4.7 GB, the difference being each
+header probed on its own before its body. At the stream's 6 GB/s that is
+about 0.1 s of the gap: inferred from the totals, not isolated. A read that
+takes headers and bodies together is pbfhogg#119.
+
+With the page cache prepared by brokkr (tag-select v6 `--cache`), buffered
+Germany was level both ways: warm, 1,058 ms positional (`9e6eafa1`) against
+1,038 ms stream (`8b05d5c7`); cold, 1,292 ms (`34691876`) against 1,341 ms
+(`487d73d7`).
+
+Verdict: the positional read stays the acquisition for a selection that
+rejects nothing, with no routing to the stream, on one host and unmatched
+cells. On buffered input it is level with the stream on Germany and, from
+the matched pair below, ahead on planet (`76b125ab` against `2a7bf0f3`); on
+direct Germany it is about 0.2 s behind (pbfhogg#117). Reopen it if the
+buffered stream gets a real device queue (pbfhogg#118). Not run: a matched
+stream arm, the stream on planet with this tree, a selective read of a
+small-frame file beyond Denmark's size, files whose frame size shrinks
+sharply between sections, slower storage. The walks that start no helpers
+(pbfhogg#112) gain nothing from it.
+
+The interim change before it, `7d391c62` against `76b125ab`, planet raw,
+`r/type=multipolygon --force yes --omit-referenced yes`, one trim at the
+suite head, `--rounds 4`: direct faster 4 of 4, medians 18,471 against
+18,646 ms, median paired -243 ms (`7b31194d`); buffered slower 4 of 4,
+medians 20,032 against 19,913 ms, median paired +122 ms, 0.6 %
+(`80a90213`), under the line for chasing.
+
 ## Unindexed kind filter, stream against positional with advice (bygg, 2026-12-02, `76b125ab` against `2a7bf0f3`)
 
 The F cell of the committed A/B below, re-measured after the positional
@@ -107,16 +238,9 @@ empty-channel wait 1.07 s against 1.10 s, total CPU about equal (29
 against 28 core-s). The dispatcher's extra time is admission, whose cause
 these totals do not identify.
 
-Verdict for pbfhogg#101 so far, on this host: with selections that reject
-nothing, positional wins on buffered planet-sized frames (median paired
-7.763 s), loses on buffered small frames (Germany, about 0.3 s) and loses
-on direct planet (median paired 0.797 s). A routing switch on a
-whole-file signal is the wrong fix (Germany and planet both reject
-nothing and favour opposite acquisitions); 101 stays open for dense-keep
-acquisition in runs, the buffered slice of pbfhogg#119. The direct
-residual is pbfhogg#117 (newer kernels are reported to change O_DIRECT
-performance substantially, so re-measure there first); the buffered
-stream's shallow device queue is pbfhogg#118.
+Superseded by the section above: the small-frame loss was the helpers
+falling behind, not the acquisition of bodies, and the record's verdict is
+there. The buffered stream's shallow device queue is pbfhogg#118.
 
 ## Positional mode in `FileReader`, speculative helpers (bygg, 2026-12-02, uncommitted against `36d98807`)
 

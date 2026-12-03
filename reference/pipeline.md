@@ -244,15 +244,15 @@ payload is passed by its declared extent, never read, and its envelope never
 checked. Any other reader, or a selection that can reject nothing, streams.
 "Can reject" is a property of the selection's configuration, decided once
 before the walk, not of what it rejects in a given file: a kind filter over
-an unindexed file goes positional and reads every body by position. Which
-acquisition wins such a read depends on the file
-(`reference/performance/read-pipeline.md`, "Unindexed kind filter"): on
-one NVMe host, cold, the pipelined positional read with its helpers was
-faster than the stream on buffered planet-sized frames, slower on buffered
-small frames (Germany, about 75 KB) and slightly slower on `O_DIRECT`
-planet. A whole-file routing signal cannot tell these apart, since all
-three reject nothing; the open fix is acquiring dense keeps in runs.
-A file held in the page cache and slower storage were not measured. This
+an unindexed file goes positional and reads every body by position. Its
+helpers keep that read close to the stream
+(`reference/performance/read-pipeline.md`, "Positional helpers sized by
+frames"): on one NVMe host, cold, it was level with the stream on buffered
+Germany (about 75 KB frames), about 0.2 s behind on `O_DIRECT` Germany, and
+ahead on buffered planet (a matched pair one revision back, in the same
+record). Whether it is ahead or behind on `O_DIRECT` planet is unknown.
+Held in the page cache, buffered Germany was level too; slower storage was
+not measured. This
 covers only the pipelined read. Of the serial walks below, those that start no
 helpers (`getid`'s forced scan, the `diff` and `derive-changes` pair
 cursor) read each kept body by one synchronous exact `pread` with
@@ -266,10 +266,11 @@ Speculative helpers read ahead for a positional walk
 header chain ahead of the walk and prefetching the bodies the selection keeps
 (`WILLNEED` over each body's exact extent on buffered input, reads into a
 bounded body cache on `O_DIRECT` input), and cache warmers seeding header
-walks further ahead. They never decide or report anything: the walk reads,
+walks further ahead, in windows sized by the frames discovery has walked.
+They never decide or report anything: the walk reads,
 judges and completes every frame itself, in its own order. Stage 1 starts them
-once the decode pool is built, and every one is optional: a refused spawn is
-one fewer, and a walk with none reads the same frames. This is the one stage
+once the decode pool is built, and every one is optional: a refused spawn
+leaves fewer, and a walk with none reads the same frames. This is the one stage
 whose refused spawn is not an error.
 
 ### Pipelined Write

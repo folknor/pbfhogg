@@ -1,5 +1,82 @@
 # Geocode
 
+## Header helpers, and the digest with Pass 2 (bygg, 2026-12-04, against `e5c8fae8`)
+
+Question (pbfhogg#108): what does the input digest's own read of the whole file cost
+the build, and can it share the passes' reads? Planet indexed, buffered, matched
+rounds of `geocode-build`, host kernel Linux 7.3.7 (xanmod). `a580d16a` is an earlier
+state of the landing commit. `fedbd3bf` has the header helpers and the old digest. These
+and every prototype named below are reachable only through the reflog; the run IDs last.
+
+| Input | `e5c8fae8` | `fedbd3bf` | `a580d16a` | `a580d16a` against `e5c8fae8` | Invocation |
+|---|---:|---:|---:|---|---|
+| Planet, `--cache cold` | 88.1 s | 82.0 s | 78.8 s | faster in 4 of 4, median paired -9.3 s | `ad99f5f7` |
+
+Two changes:
+
+- **Header helpers.** On a cold file of large frames the schedule walk waits on the device
+  once per header. The positional read's helpers, which seek headers and prefetch no body
+  whole, now run ahead of it: 7.16 s to 0.36 s in one round (`9275a92e`, `75b7d01d`).
+- **The digest starts with Pass 2** and advises `WILLNEED` ahead of itself. It started
+  before Pass 1, and Pass 3 was slower with it than without. On the indexed planet it now
+  ends 7.4 to 7.9 s before Pass 3 begins.
+
+Prototypes, with the same helpers or none, that decided the shape:
+
+| Shape | Result |
+|---|---|
+| No digest read at all (`226bbbc8`, no helpers) | median paired -4.0 s, faster in 3 of 4 (`75b1d2ac`) |
+| Digest delayed to Pass 2, no advice, no helpers (`81aa1ad9`) | -0.8 s, 3 of 4 (`75b1d2ac`) |
+| Digest before the schedule walk, no helpers | the walk took 11.5 s, against 6.6 s (`df3bbdbc`) |
+| Digest before the walk, with helpers (`4c968d47`) | -5.4 s, 4 of 4, against -4.9 s for the helpers alone (`0a4354bb`) |
+| Advice from the start, digest as before, with helpers | Pass 1.5 took 18.8 s, against about 12 s (`3bd821d2`) |
+
+Germany indexed, six rounds each: cold 5.24 s, 4.43 s with the helpers (`fedbd3bf`) and
+4.41 s with the later digest as well (the prototype `f64add75`), both faster in 6 of 6
+(`48b8e526`). The gain is the helpers'. Warm, all three are level at 3.9 s (`b754ec17`).
+
+**Slower where most nodes are missing.** `--variant altw` of planet, which keeps few
+nodes: 32.9 s with the old digest (`fedbd3bf`), 42.1 s with the new, slower in 4 of 4
+(`05d91d48`). The early digest read the ways along with Pass 1.5. Not given a rule: the
+index takes coordinates from node records, and this one held 4.5 M of the 47.7 M streets
+and 323 of the 929,216 admin areas of the full file. A file that is mostly ways and has
+its nodes gains: `--variant altw-keep-untagged` took 111.9 s with the old digest and
+102.6 s with the new, faster in 3 of 4, median paired -7.4 s (`93d6703b`). The digest ran
+0.7 to 3.6 s into Pass 3 there, and on `altw` the build waited 2.4 to 3.7 s for it at the
+end. Both comparisons have the header helpers in both arms, so neither measures the whole
+change.
+
+**What the digest still costs.** The same code without its read and hash (`1c125363`),
+four rounds (`8f5bf229`): 4.65 s slower in the first, then 1.98, 1.12 and 2.77 s faster,
+median paired -1.5 s of 79 s. The process read 47 to 50 GB less from storage in every
+round, scratch included. So the wall cost is small on this drive and the traffic is not.
+
+The first cell of each of `8f5bf229` and `93d6703b` ran roughly 4 to 19 s faster than the
+other cells of its build, cause not known. It was in the one round that went the other way.
+All rounds are kept in the medians.
+
+The page cache serves much of the node section to both readers. In `7fbe2d3e` the process
+read 86 GiB from storage during Pass 2a. Separate reads would have taken about 135 GiB, a
+model and not a measurement: the node section, plus nearly the whole file for the digest,
+which ended 1.6 s after the pass. With the passes in this order the digest comes to the
+ways after the way pass has read them. If the cache has dropped them all by then, the input
+costs about 114 GiB of reads (the file, and the ways and relations once more), against
+about 130 GiB estimated for this run. What the cache keeps lowers that, and so could
+another pass order.
+
+Advice calls took 16.3 s in all by the end of Pass 2a with the new digest (`7fbe2d3e`),
+4.7 s with the old (`f284b51b`). That is elapsed time in the calls, not CPU, and not the
+digest's alone. Advice on and off, with all else equal, was not measured.
+
+The tables above mix cache states. The planet row at the top, `05d91d48`, `93d6703b` and
+`8f5bf229` ran with `--cache cold`. The prototypes ran without it, after another planet build, and
+`df3bbdbc` and `3bd821d2` are single cells of dirty trees. `f3e42172`, also a dirty tree,
+was the first run of the final shape: 71.6 s. The landed library code differs from
+`a580d16a` in how the walker starts its helpers, a counter in place of two markers, and
+comments. Not run: slower storage, less memory, unsorted input.
+
+Verdict: landed. The digest keeps a read of its own.
+
 ## Cell ID prefix directory (bygg, 2026-11-29, against `9550e5f1`)
 
 `geocode-query` on indexed Germany (`a5499f39`), bbox
@@ -630,7 +707,8 @@ variant cells. Through the end of the Pass 2 scan the variant is 44.8 and
 45.8 s against 43.4 to 44.0 s in the four baselines, about 1 to 2 s of
 read contention; Pass 3 swings by 10 s in both arms on identical code.
 Verdict: within noise on the wall; the digest costs no measurable time at
-planet.
+planet. Superseded: on the faster build at `e5c8fae8` it cost about 4 s, and about 1.5 s
+once it started with Pass 2 ("Header helpers, and the digest with Pass 2").
 
 ### G1: way blobs decompressed once, Pass 2b off the PBF (bygg, 2026-11-10, `9d9a2a79` against `0b52650b`)
 

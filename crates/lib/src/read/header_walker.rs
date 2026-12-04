@@ -341,9 +341,10 @@ impl Positional for crate::read::direct_positional::DirectPositional {
 /// Why windows: the walk is a dependency chain - frame N+1's offset comes
 /// from frame N's header - so no number of in-flight exact probes could
 /// overlap it, and on a cold cache each probe is one device latency with
-/// nothing else in flight. Reading ahead is the only way to resolve more than
-/// one header per latency. Two gates keep it from reading payload bytes for
-/// nothing:
+/// nothing else in flight. This source resolves more than one header per
+/// latency only by reading ahead (helpers on threads of their own are the
+/// other way, [`HeaderWalker::with_header_helpers`]). Two gates keep it from
+/// reading payload bytes for nothing:
 ///
 /// - Density: only while the mean of the last [`HEADER_WINDOW_SAMPLE_FRAMES`]
 ///   completed frames is below [`HEADER_WINDOW_DENSE_FRAME_BYTES`]. On sparse
@@ -440,6 +441,9 @@ pub(crate) struct PreadSource<P = std::fs::File> {
     /// (`read::positional_source`).
     #[cfg_attr(not(test), allow(dead_code))]
     read_past_size: bool,
+    /// Told of every completed frame, whatever its type, while helpers read
+    /// ahead of this walk ([`HeaderWalker::with_header_helpers`]).
+    frontier: Option<Arc<super::frontier::Frontier>>,
 }
 
 /// What a walk's refills did, emitted as counters when the walk ends.
@@ -502,6 +506,7 @@ impl<P> PreadSource<P> {
             stats: WindowStats::default(),
             probe_only,
             read_past_size: false,
+            frontier: None,
         }
     }
 
@@ -521,6 +526,9 @@ impl<P> PreadSource<P> {
             self.recent[slot] = self.pos.saturating_sub(self.frame_start);
         }
         self.frames_done += 1;
+        if let Some(frontier) = &self.frontier {
+            frontier.advance(self.pos);
+        }
     }
 
     /// Whether recent frames are dense: false before any data frame has
@@ -815,6 +823,39 @@ impl HeaderWalker {
     pub(crate) fn shared_file(&self) -> &Arc<std::fs::File> {
         &self.file
     }
+
+    /// Run `walk`, the rest of this walk or a part of it, with helpers that
+    /// seek headers ahead of it (`read::positional`), joined before this
+    /// returns. They prefetch no body whole, though their probes and their
+    /// searches for a frame start can read inside one. Every helper is
+    /// optional. The walk decides its own reads by the policy it has without
+    /// any, but what the helpers left in the page cache can change which
+    /// windows that policy reads. An operation calls this where no thread it
+    /// requires is still to be started beside the walk: a helper could take
+    /// its place.
+    pub(crate) fn with_header_helpers<T>(
+        &mut self,
+        invocation: &crate::host::Recorder,
+        walk: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let source = &mut self.frames.src;
+        let frontier = Arc::new(super::frontier::Frontier::new(source.pos));
+        // Put back below, so a call inside another leaves the outer helpers
+        // their reports.
+        let outer = source.frontier.replace(Arc::clone(&frontier));
+        let seed = super::positional::Seed {
+            file: Arc::clone(&self.file),
+            size: self.file_size,
+            frontier,
+            direct_align: None,
+            caches: Arc::default(),
+        };
+        let no_bodies: Option<&fn(&crate::blob::WireBlobHeader) -> bool> = None;
+        let result =
+            super::positional::with_speculation(Some(seed), no_bodies, invocation, || walk(self));
+        self.frames.src.frontier = outer;
+        result
+    }
 }
 
 #[cfg(feature = "linux-direct-io")]
@@ -989,7 +1030,8 @@ impl<P: Positional> HeaderWalker<P> {
     /// current window, or refills it with one `pread` (a [`HEADER_PROBE_SIZE`]
     /// probe, or a [`HEADER_WINDOW_SIZE`] window on dense files; see
     /// [`PreadSource`]). A second `pread` is only needed for a header that
-    /// extends past the window. The payload is not read: the walk
+    /// extends past the window. The payload is never read for itself, though a
+    /// probe or window can cover some of it. The walk
     /// refuses a frame whose declared payload runs past the file, located at
     /// that frame, so a truncated tail blob cannot end the walk silently.
     pub(crate) fn next_header(&mut self) -> Result<Option<BlobHeaderMeta>> {
@@ -1220,6 +1262,94 @@ pub(crate) mod tests {
             bytes.extend(raw_frame("OSMData", payload, pad));
         }
         (bytes, starts)
+    }
+
+    /// A walk with helpers reports where it stood when they started, and the
+    /// end of every frame it completes afterwards, those of unknown type
+    /// included: discovery waits on this, and would park behind a run of
+    /// frames the walk passed unreported.
+    #[test]
+    fn a_walk_with_header_helpers_reports_every_frame_it_completes() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("seeded.pbf");
+        let mut bytes = Vec::new();
+        let mut ends = Vec::new();
+        for (kind, payload) in [
+            ("OSMHeader", 16),
+            ("Extra", 300),
+            ("OSMData", 5000),
+            ("Extra", 1),
+            ("OSMData", 40),
+        ] {
+            bytes.extend(raw_frame(kind, payload, 0));
+            ends.push(bytes.len() as u64);
+        }
+        std::fs::write(&path, &bytes).expect("write");
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        let mut walker = super::HeaderWalker::open(&path, &host)
+            .expect("open")
+            .accepting_partial_index();
+        walker.next_header().expect("walk").expect("header frame");
+        walker.with_header_helpers(&host.invocation, |walker| {
+            let frontier = walker.frames.src.frontier.clone().expect("frontier");
+            assert_eq!(frontier.load(), ends[0], "helpers start at the walk");
+            for &end in &ends[1..] {
+                walker.next_header().expect("walk").expect("frame");
+                assert_eq!(frontier.load(), end);
+            }
+            assert!(walker.next_header().expect("walk").is_none());
+        });
+    }
+
+    /// Header helpers change when a walk's reads are ready, never its frames:
+    /// with all of them, and with discovery or the first warmer refused.
+    #[test]
+    fn a_walk_with_header_helpers_sees_the_same_frames() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("helped.pbf");
+        // Past the smallest warmer window, so warmers start as well.
+        let (bytes, starts) = raw_file(&[(100_000, 0); 100]);
+        std::fs::write(&path, &bytes).expect("write");
+        assert_helped_walk(&path, &starts, None);
+        #[cfg(pbfhogg_test_hooks)]
+        for refuse_at in [0, 1] {
+            assert_helped_walk(&path, &starts, Some(refuse_at));
+        }
+    }
+
+    /// Walk `path` with header helpers, the optional spawn `refuse_at`
+    /// refused, and compare its frame starts.
+    #[cfg_attr(not(pbfhogg_test_hooks), allow(unused_variables))]
+    fn assert_helped_walk(path: &std::path::Path, starts: &[u64], refuse_at: Option<usize>) {
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        #[cfg(pbfhogg_test_hooks)]
+        if let Some(refuse_at) = refuse_at {
+            host.invocation
+                .faults()
+                .optional_spawn_refuse_at
+                .store(refuse_at, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut walker = super::HeaderWalker::open(path, &host)
+            .expect("open")
+            .accepting_partial_index();
+        let seen = walker.with_header_helpers(&host.invocation, |walker| {
+            // Discovery is the first optional thread: it runs unless refused.
+            #[cfg(pbfhogg_test_hooks)]
+            if refuse_at != Some(0) {
+                let faults = host.invocation.faults();
+                let steps = &faults.positional_discovery_steps;
+                let stepped = || steps.load(std::sync::atomic::Ordering::Relaxed) > 0;
+                assert!(faults.wait_for(stepped), "discovery never read a header");
+            }
+            let mut seen = Vec::new();
+            while let Some(meta) = walker.next_header().expect("walk") {
+                seen.push(meta.frame_start);
+            }
+            seen
+        });
+        assert_eq!(seen, starts);
     }
 
     /// Walk a cold `bytes` through the pread source, checking every frame

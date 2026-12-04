@@ -166,7 +166,7 @@ impl StreamAhead {
 /// How far past a walk that has read `read` bytes the advice runs: as far as
 /// the walk has come, within the two bounds, so that a read which ends early
 /// leaves little behind that nobody reads.
-fn lead(read: u64) -> u64 {
+pub(crate) fn lead(read: u64) -> u64 {
     read.clamp(STREAM_AHEAD_START_BYTES, STREAM_AHEAD_BYTES)
 }
 

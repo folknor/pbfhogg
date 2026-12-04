@@ -1696,7 +1696,7 @@ pub(crate) const GEOCODE_MERGE_WINDOW_BLOBS: usize = 256;
 pub(crate) const GEOCODE_DATA_FILE_BUFFER_BYTES: usize = 1 << 20;
 
 /// Read size of the builder's background whole-file input hash, which runs
-/// on its own sequentially advised description beside passes 1 to 2. One
+/// on its own sequentially advised description from pass 2 on. One
 /// fixed buffer, so its memory does not follow the input; 8 MiB keeps the
 /// read count low on a planet-sized input without holding a large
 /// allocation.

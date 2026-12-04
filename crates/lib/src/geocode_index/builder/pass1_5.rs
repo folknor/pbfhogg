@@ -727,30 +727,36 @@ pub(super) fn build_schedules(
     // negative claim through Phase 2a's check, and a file without nodes
     // keeps no ref (none can resolve).
     let mut max_node_id: i64 = i64::MIN;
-    while let Some(meta) = walker.next_header()? {
-        if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
-            continue;
-        }
-        let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Refuse)?;
-        let Some(idx) = meta.index.as_ref() else {
-            unindexed.push(entry);
-            continue;
-        };
-        // Scheduled on the indexdata kind, believed without a decode: a
-        // node in a blob labelled way or relation is never seen by Phase 2a,
-        // so its coordinates are missing from the index and the bound check
-        // there cannot see it either (reference/indexdata-trust.md).
-        match idx.kind {
-            crate::ElementKind::Node => {
-                if idx.max_id > max_node_id {
-                    max_node_id = idx.max_id;
-                }
-                node_schedule.push(entry);
+    // Helpers read the headers ahead of the walk, which on a cold file of
+    // large frames would wait on the device once per frame. They are joined here,
+    // before the classification below and the passes start their workers.
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
+                continue;
             }
-            crate::ElementKind::Way => way_schedule.push(entry),
-            crate::ElementKind::Relation => relation_schedule.push(entry),
+            let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Refuse)?;
+            let Some(idx) = meta.index.as_ref() else {
+                unindexed.push(entry);
+                continue;
+            };
+            // Scheduled on the indexdata kind, believed without a decode: a
+            // node in a blob labelled way or relation is never seen by Phase
+            // 2a, so its coordinates are missing from the index and the bound
+            // check there cannot see it either (reference/indexdata-trust.md).
+            match idx.kind {
+                crate::ElementKind::Node => {
+                    if idx.max_id > max_node_id {
+                        max_node_id = idx.max_id;
+                    }
+                    node_schedule.push(entry);
+                }
+                crate::ElementKind::Way => way_schedule.push(entry),
+                crate::ElementKind::Relation => relation_schedule.push(entry),
+            }
         }
-    }
+        Ok(())
+    })?;
 
     let (shared_file, file_size) = (walker.input(), walker.file_size());
     drop(walker);

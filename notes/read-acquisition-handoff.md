@@ -15,15 +15,18 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#108 is next.** Nothing has been done on it: no scout, no measurement, no spar. Then
-  #105, #103, #111, #114, #115 and #116.
-- **Nothing is in progress**, and the tree is clean. The commits for #109 and #110 are
-  local. The user pushes.
-- **Closed this session:** #106, #107, #109, #110, #117 and #123. #107 closed without a
-  code change. #109 and #110 landed (below).
+- **#105 is next.** Nothing has been done on it. Then #128, #103, #111, #114, #115 and
+  #116. #128 and #103 share the header walker, so read both first.
+- **Nothing is in progress**, and the tree is clean. The commits for #108, #109 and #110
+  are local. The user pushes.
+- **Closed lately:** #106, #107, #108, #109, #110, #117 and #123. #107 closed without a
+  code change. #108, #109 and #110 landed (below).
 - **Parked:** #119. Ask the user before starting. Its case is simpler code and a firm
   memory limit, and nothing measured says it makes a read faster. Keep
   `.plans/scout-119.md` until it is settled.
+- **New from #108, low priority:** #129 (a geocode index from a file that lost its nodes is
+  nearly empty, and only warned about), #130 (one read for the geocode build and its digest)
+  and #131 (what the digest's read-ahead costs by itself).
 - **New, low priority, filed as leftovers:** #125 (a census that can rule out a node-first
   index for add-locations-to-ways), #126 (getid past its memory budget), #127 (blobs
   that multi-region extract still reads again).
@@ -52,20 +55,24 @@ What carried over from one to the other, and may carry further:
 - **Framing twice counts a dropped tag index twice** in a warning the user sees.
 - Prepared output must be written in `before_item`, ahead of a later read that fails.
 
-### Starting #108
+### What #108 landed
 
-The geocode build reads its whole input a second time for the digest
-(`geocode_index/builder/mod.rs`, `input_digest.rs`). It differs from #109 and #110: the
-digest needs the original bytes in file order, some of which nothing else reads, so kept
-output does not help. Measure first how much the digest read costs on planet, beside the
-build's own reads. It may be hidden behind them, or the page cache may serve it.
+The geocode build of a cold indexed planet is 9.3 s faster, in 4 of 4 rounds. The digest
+still reads the whole file itself. Removing that read and the hash saved a median of 1.5 s
+more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md`.
+
+- **Header helpers on a `HeaderWalker` walk** (`HeaderWalker::with_header_helpers`). This
+  gave more than half of the gain, and the ticket did not ask for it. #128 is the same for the other
+  commands.
+- **The digest thread starts with Pass 2 and advises ahead of itself**, so the page cache
+  serves the node section to both readers.
 
 ## Tickets
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #108 | The geocode digest reads the input a second time | Next. See "Starting #108" |
-| #105 | CPU spent decoding fields a consumer never uses | Needs its own audit of which commands do |
+| #105 | CPU spent decoding fields a consumer never uses | Next. Needs its own audit of which commands do |
+| #128 | Header helpers for the other cold `HeaderWalker` walks | The mechanism exists. Each command needs its own place to start them |
 | #103 | Incidental range reads, and the getparents walker against the full scan | The walker question can retire most of ADR-0006 |
 | #111 | Unindexed and forced input is read whole by every pass | Low priority. Simple extract takes unindexed input without `--force`, by design (#106) |
 | #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
@@ -81,8 +88,9 @@ build's own reads. It may be hidden behind them, or the page cache may serve it.
 - **Two stale sentences the scouts found**, both small: `docs/guide/advanced.md` says bodies
   read by a `HeaderWalker` may be reused by later passes, and `reference/indexdata-trust.md`
   says extract keeps no observed node extents, which multi-region extract does.
-- **Scout and review reports of closed tickets** are still in `.plans/`, with the two
-  prototype patches. All can go except `scout-119.md`. `rm` asks for confirmation here.
+- **Scout and review reports of closed tickets** are still in `.plans/`, with the
+  prototype patches. All can go except `scout-119.md`, and `scout-108-walker.md` until
+  #128 and #103 are settled. `rm` asks for confirmation here.
 
 ## Measuring a read
 
@@ -592,5 +600,21 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - The worry that smart would throw most kept blobs away was wrong: it kept 15,254 of 17,529.
 - Codex's first review found the one real defect, on corrupt input: a kept blob skipped a
   check that only the write pass makes.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
+  final code.
+
+### Session 12: #108 landed
+
+- Four single cells said the digest cost nothing much. Matched rounds said 4 s of 82. A
+  build whose Pass 3 drifts by 10 s needs rounds before any conclusion.
+- The header helpers came from asking why an early digest slowed the header walk.
+- The first cell of a `--rounds` invocation often runs seconds faster than the rest.
+- I fixed the findings of both l4 reviews without sparring them, and the user had to ask.
+  The spar then found claims the fixes had made too strong, a test I had skipped, and a
+  flaw in an API I had reshaped after the reviews. **l4 reviews are expensive and none of
+  their findings may be lost** (the user, 2026-12-04): every one gets a disposition and a
+  spar, the ones you agree with too, and ends settled, fixed or in a ticket.
+- `git apply` and `git reset` are not allowlisted. Prototypes were committed, amended over
+  and benchmarked by hash.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code.

@@ -5,12 +5,20 @@
 //! then per-kind blob preads in kind order), so the digest is a read of its
 //! own: a fourth open of the pinned input, advised `SEQUENTIAL` on its own
 //! description so the passes' `RANDOM` description is left alone, read on a
-//! background thread beside passes 1 to 3, and joined only for the header
-//! write: pass 3 reads no input, so its work hides what the hash's read
-//! does not finish inside the reading passes. The digest is of every byte of
-//! the file, frame headers, compressed payloads and frames of unknown type
-//! included, and so equals a plain whole-file XXH3-128 (seed zero) of the
-//! same file.
+//! background thread and joined only for the header write. The digest is of
+//! every byte of the file, frame headers, compressed payloads and frames of
+//! unknown type included, and so equals a plain whole-file XXH3-128 (seed
+//! zero) of the same file.
+//!
+//! The thread starts with pass 2, not before. The node pass then reads the
+//! front of a sorted file at about the same time, so the page cache can serve
+//! one from the other's read; started beside the way pass, the hash competes
+//! with it for the device. The thread advises the kernel ahead of itself, to
+//! leave as little as possible for pass 3, which has scratch traffic of its
+//! own; on the indexed planet it was done before pass 3 began. A file that has
+//! lost most of its nodes builds slower this way than with an early start, and
+//! gets no rule of its own: the index takes every coordinate from the nodes
+//! (`reference/performance/geocode.md`).
 //!
 //! What it proves rests on the pin: it names the file the passes read, but a
 //! pin is not a snapshot (`PinnedInput`). The hashed size is checked against
@@ -29,7 +37,9 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Error, Result};
+use crate::fadvise::{WillNeedExtent, will_need_extent};
 use crate::read::input::PinnedInput;
+use crate::read::stream_ahead;
 use crate::tunables::GEOCODE_INPUT_HASH_CHUNK_BYTES;
 
 /// The recorded identity of an input.
@@ -47,18 +57,22 @@ pub(super) fn open(input: &PinnedInput, invocation: &crate::host::Invocation) ->
     Ok(file)
 }
 
-/// Hash `file` from its start to its end. Stops with a cancellation when the
-/// invocation is cancelled, and returns `Ok(None)` when `stop` is raised (the
-/// build failed and no longer wants the answer).
+/// Hash `file` from its start to its end. `walked_size` (the size the schedule
+/// walk framed) bounds the read-ahead advice and nothing else. Stops with a
+/// cancellation when the invocation is cancelled, and returns `Ok(None)` when
+/// `stop` is raised (the build failed and no longer wants the answer).
 pub(super) fn hash(
     mut file: File,
     input: &PinnedInput,
+    walked_size: u64,
     stop: &AtomicBool,
-    invocation: &crate::host::Invocation,
+    invocation: &crate::host::Recorder,
 ) -> Result<Option<InputDigest>> {
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     let mut buf = vec![0u8; GEOCODE_INPUT_HASH_CHUNK_BYTES];
     let mut bytes: u64 = 0;
+    let whole = WillNeedExtent::within(walked_size, 0, u64::MAX);
+    let mut advised: u64 = 0;
     // loop-ends: each pass reads one chunk; the loop ends at end of file, on
     // a read error, a cancellation, or the stop flag the failed passes raise.
     loop {
@@ -66,6 +80,11 @@ pub(super) fn hash(
             return Ok(None);
         }
         invocation.check()?;
+        // The lead grows with what was read, so no pass advises much at once.
+        let ahead = (bytes + stream_ahead::lead(bytes)).saturating_sub(advised);
+        if let Some(extent) = whole.and_then(|whole| whole.part(advised, ahead)) {
+            advised += will_need_extent(&file, extent, invocation);
+        }
         let n = match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -80,6 +99,9 @@ pub(super) fn hash(
         hasher.update(&buf[..n]);
         bytes += n as u64;
     }
+    // Its time is when the read reached the end of the file. A marker would
+    // cut whichever pass was running into two segments.
+    invocation.counter("geocode_input_digest_bytes", bytes);
     Ok(Some(InputDigest {
         xxh3_128: hasher.digest128(),
         bytes,

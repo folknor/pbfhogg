@@ -285,7 +285,9 @@ spawn leaves fewer, and a walk with none reads the same frames. A pipelined read
 builds its decode pool before any of its stages, and an indexed `diff` starts its
 merge workers before the planner that reads its inputs. Each of a kind-restricted
 `diff`'s two walks has its own helpers and byte budgets. `cat --type` creates its writer first, whose constructor
-returns once every thread the writer requires exists.
+returns once every thread the writer requires exists. The geocode build runs its
+schedule walk, a `HeaderWalker`, with helpers that seek headers and prefetch no body whole, and joins them
+before any of its passes starts workers. The other `HeaderWalker` walks have none.
 
 ### Pipelined Write
 
@@ -1032,11 +1034,13 @@ Pinning (see "One input, one file, across passes"): `verify_ids` pins (header an
 
 ### build-geocode-index
 
-4-pass build pipeline:
-1. Relations (admin boundaries)
-2. Referenced node collection (`IdSet`)
-3. Nodes + ways fused scan (compact rank-indexed coord array, streaming data files)
-4. Bucketed S2 cell assignment (256 temp-file buckets per level)
+One header walk schedules the blobs of each kind, then:
+1. Pass 1: relations (admin boundaries)
+2. Pass 1.5: ways, written to a scratch way store, and the node IDs they reference (`IdSet`)
+3. Pass 2a: nodes (compact rank-indexed coord array), then Pass 2b: the stored ways, resolved against it
+4. Pass 3: bucketed S2 cell assignment (256 temp-file buckets per level)
+
+A thread of its own hashes the whole input from Pass 2 on, for the digest in the index header.
 
 Outputs one binary file per table named in `format.rs`. Self-contained module in `crates/lib/src/geocode_index/`.
 

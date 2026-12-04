@@ -526,59 +526,55 @@ fn build_generation(
     // relation blobs (see `pass1_5::build_schedules`). Consolidating what were
     // two walks saved ~26 s at Europe / ~80 s at planet (2026-04-18 bench
     // `bf8f2038`).
-    // The remaining indexed planet walk on bygg took 6.47 s with cold
-    // headers and little CPU time. Any further overlap has to start during
-    // discovery. See reference/performance/geocode.md.
     // -----------------------------------------------------------------------
     host.invocation.marker("GEOCODE_SCHEDULES_START");
-    let pass1_5::Schedules {
-        relations: relation_schedule,
-        nodes: node_schedule,
-        ways: way_schedule,
-        max_node_id,
-        file: shared_file,
-        file_size: walked_size,
-    } = pass1_5::build_schedules(input, host, validation)?;
+    let schedules = pass1_5::build_schedules(input, host, validation)?;
+    let walked_size = schedules.file_size;
     host.invocation.marker("GEOCODE_SCHEDULES_END");
     host.invocation.check()?;
 
     // The input's whole-file digest for the header, hashed on its own
-    // description on a worker that runs beside passes 1 to 3 and is joined
-    // only for the header write (see `input_digest`). Opened here, on the
-    // calling thread, so the open is counted with the others. The worker
-    // borrows the pin, so `input` lives until the scope has joined it.
+    // description on a worker that starts with pass 2 and is joined only for
+    // the header write (see `input_digest`). Opened here, on the calling
+    // thread, so the open is counted with the others. The worker borrows the
+    // pin, so `input` lives until the scope has joined it.
     let digest_file = input_digest::open(input, &host.invocation)?;
     let digest_stop = std::sync::atomic::AtomicBool::new(false);
     crate::threads::scope(&host.invocation, |s| {
-        // The scope's first thread: a refusal leaves nothing born.
-        let worker = s
-            .spawn(|| input_digest::hash(digest_file, input, &digest_stop, &host.invocation))
-            .map_err(|e| Error::from(e).context("spawn the geocode input digest worker"))?;
-        // Dropped unused (the build failed or unwound before its header),
-        // this stops the hash before the scope joins it.
-        let stop_on_failure = input_digest::StopOnDrop(&digest_stop);
-        let finish_digest = || {
-            stop_on_failure.disarm();
-            host.invocation.marker("GEOCODE_INPUT_DIGEST_JOIN_START");
-            let joined = worker.join();
-            host.invocation.marker("GEOCODE_INPUT_DIGEST_JOIN_END");
-            let digest = match joined {
-                Ok(digest) => digest?,
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-            .ok_or_else(|| Error::internal("the input digest stopped before the header write"))?;
-            input_digest::check_extent(digest, walked_size, input)
+        let start_digest = || {
+            let worker = s
+                .spawn(|| {
+                    input_digest::hash(
+                        digest_file,
+                        input,
+                        walked_size,
+                        &digest_stop,
+                        &host.invocation,
+                    )
+                })
+                .map_err(|e| Error::from(e).context("spawn the geocode input digest worker"))?;
+            // Owned by the closure returned here. Dropped unused (the build
+            // failed or unwound before its header), it stops the hash before
+            // the scope joins it.
+            let stop_on_failure = input_digest::StopOnDrop(&digest_stop);
+            Ok(move || {
+                stop_on_failure.disarm();
+                host.invocation.marker("GEOCODE_INPUT_DIGEST_JOIN_START");
+                let joined = worker.join();
+                host.invocation.marker("GEOCODE_INPUT_DIGEST_JOIN_END");
+                let digest = match joined {
+                    Ok(digest) => digest?,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+                .ok_or_else(|| {
+                    Error::internal("the input digest stopped before the header write")
+                })?;
+                input_digest::check_extent(digest, walked_size, input)
+            })
         };
         build_from_schedules(
-            pass1_5::Schedules {
-                relations: relation_schedule,
-                nodes: node_schedule,
-                ways: way_schedule,
-                max_node_id,
-                file: shared_file,
-                file_size: walked_size,
-            },
-            finish_digest,
+            schedules,
+            start_digest,
             (repl_seq, repl_ts),
             start_time,
             config,
@@ -592,16 +588,17 @@ fn build_generation(
 }
 
 /// Passes 1 to 3 and the header, from the schedule walk's output.
-/// `finish_digest` waits for the input digest; it is called once, just
-/// before the header is written.
+/// `start_digest` starts the input digest, between the way pass and the node
+/// pass. What it returns waits for the digest, and is called just before the
+/// header is written.
 #[allow(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
     clippy::too_many_arguments
 )]
-fn build_from_schedules(
+fn build_from_schedules<F: FnOnce() -> Result<input_digest::InputDigest>>(
     schedules: pass1_5::Schedules,
-    finish_digest: impl FnOnce() -> Result<input_digest::InputDigest>,
+    start_digest: impl FnOnce() -> Result<F>,
     (repl_seq, repl_ts): (Option<i64>, Option<i64>),
     start_time: std::time::Instant,
     config: &BuildConfig,
@@ -688,6 +685,9 @@ fn build_from_schedules(
     )?;
     drop(needed_admin_ways);
     host.invocation.marker("GEOCODE_PASS1_5_END");
+    host.invocation.check()?;
+    // The way pass has joined its workers and the node pass has none yet.
+    let finish_digest = start_digest()?;
 
     // -----------------------------------------------------------------------
     // Pass 2: Nodes, then ways
@@ -1339,13 +1339,22 @@ mod build_tests {
         config: &BuildConfig,
         validation: InputValidation,
     ) -> Result<BuildStats> {
-        let host = Host::for_tests();
+        generation_on(&Host::for_tests(), input, output, config, validation)
+    }
+
+    fn generation_on(
+        host: &Host,
+        input: &Path,
+        output: &Path,
+        config: &BuildConfig,
+        validation: InputValidation,
+    ) -> Result<BuildStats> {
         std::fs::create_dir(output)?;
-        let pinned = PinnedInput::pin(input, &host)?;
+        let pinned = PinnedInput::pin(input, host)?;
         let parent = output
             .parent()
             .ok_or_else(|| Error::internal("generation has no parent directory"))?;
-        let scratch = RunScratch::create(parent, &host)?;
+        let scratch = RunScratch::create(parent, host)?;
         build_generation(
             &pinned,
             config,
@@ -1428,6 +1437,119 @@ mod build_tests {
                     std::fs::read(full.join(&name)).expect("full file"),
                     "{source:?} {name:?}",
                 );
+            }
+        }
+    }
+
+    /// The phase markers of one build, which it can cancel as the way pass ends.
+    #[cfg(pbfhogg_test_hooks)]
+    #[derive(Default)]
+    struct Markers {
+        seen: std::sync::Mutex<Vec<String>>,
+        /// Cancelled, and dropped, at the end of the way pass.
+        cancel: std::sync::Mutex<Option<crate::host::Invocation>>,
+        /// The required threads asked for by then.
+        spawns: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(pbfhogg_test_hooks)]
+    impl crate::debug::InstrumentSink for Markers {
+        fn marker(&self, name: &str) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.seen.lock().expect("markers").push(name.to_owned());
+            if name != "GEOCODE_PASS1_5_END" {
+                return;
+            }
+            if let Some(invocation) = self.cancel.lock().expect("cancel").take() {
+                let spawns = invocation.faults().scoped_spawns.load(SeqCst);
+                self.spawns.store(spawns, SeqCst);
+                invocation.cancel();
+            }
+        }
+
+        fn counter(&self, _: &str, _: i64) {}
+    }
+
+    /// A build cancelled as the way pass ends asks for no thread after that,
+    /// the digest's included.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_build_cancelled_after_the_way_pass_starts_no_digest_thread() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("indexed.pbf");
+        write_fixture(&input, 17, []);
+        let markers = Arc::new(Markers::default());
+        let mut host = Host::for_tests();
+        host.invocation = crate::host::Invocation::with_sink(Arc::<Markers>::clone(&markers));
+        *markers.cancel.lock().expect("cancel") = Some(host.invocation.clone());
+        let error = generation_on(
+            &host,
+            &input,
+            &dir.path().join("index"),
+            &BuildConfig::default(),
+            InputValidation::Scoped,
+        )
+        .expect_err("a cancelled build");
+        assert!(
+            matches!(error.kind(), crate::ErrorKind::Cancelled),
+            "{}",
+            error.report()
+        );
+        let spawns = markers.spawns.load(SeqCst);
+        assert!(spawns > 0, "the way pass never ended");
+        assert_eq!(host.invocation.faults().scoped_spawns.load(SeqCst), spawns);
+    }
+
+    /// The digest's thread is asked for between the way pass and the node
+    /// pass. Every required thread of the build is refused in turn, up to that
+    /// one: a refusal before the way pass has ended is never the digest's, and
+    /// the digest's ends the build before the node pass begins.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_refused_digest_thread_ends_the_build_before_the_node_pass() {
+        use std::sync::Arc;
+
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("indexed.pbf");
+        write_fixture(&input, 17, []);
+        // loop-ends: each pass refuses the next thread, up to the digest's; a
+        // build that asks for no such thread completes, which fails the test
+        for refused in 0.. {
+            let markers = Arc::new(Markers::default());
+            let mut host = Host::for_tests();
+            host.invocation = crate::host::Invocation::with_sink(Arc::<Markers>::clone(&markers));
+            host.invocation
+                .faults()
+                .scoped_spawn_refuse_at
+                .store(refused, std::sync::atomic::Ordering::SeqCst);
+            let report = generation_on(
+                &host,
+                &input,
+                &dir.path().join(format!("index-{refused}")),
+                &BuildConfig::default(),
+                InputValidation::Scoped,
+            )
+            .expect_err("a build that lost a required thread")
+            .report();
+            let faults = host.invocation.faults();
+            let fired = faults
+                .scoped_spawn_refused
+                .load(std::sync::atomic::Ordering::SeqCst);
+            assert!(fired, "{refused}: failed without a refusal: {report}");
+            let markers = markers.seen.lock().expect("markers");
+            let reached = |name: &str| markers.iter().any(|marker| marker == name);
+            let digest = report.contains("spawn the geocode input digest worker");
+            assert_eq!(
+                digest,
+                reached("GEOCODE_PASS1_5_END"),
+                "{refused}: {report}"
+            );
+            if digest {
+                assert!(!reached("GEOCODE_PASS2_START"), "{markers:?}");
+                return;
             }
         }
     }

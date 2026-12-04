@@ -134,6 +134,7 @@ description = "Build a reverse geocoding index from a dataset or snapshot"
 version = 3
 date = 2026-11-14
 changelog = [
+  { date = 2026-12-04, note = "New cache param prepares the input's page cache; workload unchanged at the default" },
   { version = 3, date = 2026-11-14, note = "The refusal-only io-uring and compression params are gone; brokkr refuses them as unknown, and the explicit no-op spellings are refused too; workload unchanged" },
   { version = 2, date = 2026-11-11, note = "GEOCODE_PASS3_END now fires after the admin index, before the header write and the new GEOCODE_SMOKE_TEST pair, so a stop at Pass 3 no longer includes them; full builds stay comparable" },
   { date = 2026-11-09, note = "Use shared stop, profiling helpers; workload unchanged" },
@@ -148,6 +149,7 @@ params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: read with O_DIRECT" }
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END; also works with profiling" }
+params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave the input's page-cache state as it is; cold or warm: prepare it so before the child" }
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }
 
 [bench.geocode-query]

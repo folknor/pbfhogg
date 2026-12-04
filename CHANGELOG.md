@@ -679,10 +679,8 @@
   any whole-file XXH3-128 of the file, as brokkr pins and elivagar's
   `input.xxh3_128` record) and `Reader::input_bytes()`, so a consumer can
   prove an index was built from its PBF; replication sequence and timestamp
-  never could. Index format is now 7 (rebuild existing indexes). The build
-  reads the input once more, sequentially beside its passes (no measurable
-  wall cost at planet), and refuses an input whose size changed during the
-  build.
+  never could. The build reads the input once more, sequentially beside its
+  passes, and refuses an input whose size it finds changed.
 - **`geocode_index::reader::Reader::open_dir(dir: impl AsFd)`** (Unix)
   opens an index from a directory handle the caller holds. On Unix
   `Reader::open` now also opens the directory once and every index file
@@ -731,6 +729,12 @@
   groups.
 
 ### Changed
+
+- **`build-geocode-index` is faster on a cold indexed file.** It reads blob headers
+  ahead, which took cold Germany from 5.2 to 4.4 s (bygg). It also reads for the input's
+  digest beside the node pass. Together they save about 9 s of 88 on cold planet, against
+  the development version before them. On a planet that has lost most of its nodes, the
+  new time for the digest costs 9 s.
 
 - **`extract --config` with complete-ways or smart is faster.** Plans of up to 64
   regions on indexed input keep up to 256 MiB of the ways they will write, instead of

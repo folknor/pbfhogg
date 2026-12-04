@@ -1,7 +1,8 @@
-//! Speculation for a frame walk in `FileReader`'s positional mode
-//! (`read::positional_source`): helper threads that read ahead of the walk
-//! so its exact reads find their bytes ready, without ever deciding,
-//! reporting or completing anything the walk would not.
+//! Speculation for a frame walk that reads by position: `FileReader`'s
+//! positional mode (`read::positional_source`), or a buffered `HeaderWalker`,
+//! headers only. Helper threads read ahead of the walk so its exact reads
+//! find their bytes ready, without ever deciding, reporting or completing
+//! anything the walk would not.
 //!
 //! The walk is a dependency chain - each header gives the next frame's
 //! offset - so on a cold file it runs at one device latency per frame, and a
@@ -69,8 +70,8 @@ use crate::tunables::{
 // What the walk and its helpers share
 // ---------------------------------------------------------------------------
 
-/// What a walk in the positional mode hands its helpers
-/// (`FileReader::speculation_seed`): the open file, its captured size, the
+/// What a walk hands its helpers (`FileReader::speculation_seed`,
+/// `HeaderWalker::with_header_helpers`): the open file, its captured size, the
 /// end of the walk's completed prefix, and the caches the walk consults on
 /// `O_DIRECT` input.
 pub(crate) struct Seed {

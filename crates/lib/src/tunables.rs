@@ -1525,6 +1525,11 @@ pub(crate) const RELATION_EDGE_STORE_FIRST_RECORDS: usize = 1 << 16;
 /// in the in-memory walk of a relation closure.
 pub(crate) const RELATION_CLOSURE_CHECK_EVERY: u32 = 1 << 14;
 
+/// Encoded way output `getid --add-referenced` may keep between reading the
+/// ways for their node references and writing them: enough for every way of
+/// Denmark out of planet (reference/performance/getid.md).
+pub(crate) const GETID_PREPARED_WAY_BYTES: usize = 384 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Check and inspect
 // ---------------------------------------------------------------------------

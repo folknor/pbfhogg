@@ -372,8 +372,9 @@ fn extract_simple_single_pass(
     // classify closure only processes its matching element type, so elements of
     // other types are silently skipped. An unindexed blob also keeps every
     // kind off the fused pass, so it is decompressed twice per kind, a
-    // classify and a write - acceptable since indexed PBFs (production
-    // path) always have kind set and this path is only reachable via --force.
+    // classify and a write. Simple extract accepts unindexed input without
+    // `--force`, so that cost falls on ordinary runs over such files; indexed
+    // input always has the kind set.
     let way_schedule: Vec<&BlobDesc> = full_schedule
         .iter()
         .filter(|d| matches!(d.kind, Some(crate::ElementKind::Way) | None))

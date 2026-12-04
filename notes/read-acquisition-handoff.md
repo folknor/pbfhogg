@@ -15,8 +15,8 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **#118 and #112 have landed**, in one commit on top of `3b0c1391`
   ("Measurement variant", which holds #118's code).
-- **#117 waits for a newer kernel.** bygg still runs 7.2.14, the kernel of every
-  earlier cell.
+- **#117 is closed**: measured again on kernel 7.3.7, the gap is unchanged at about
+  0.18 s on direct Germany. No code change.
 - **#120 is closed**: no slowdown on the unfiltered stream, no code change.
 - **#121 has landed**: whole-file walks outside the pipelined read have read-ahead,
   and `getid --invert` on indexed input reads whole frames.
@@ -25,11 +25,9 @@ tickets hold the full design inputs (`bz show N`), and
   with no zero fill.
 - **#124 has landed**: planet reads with `--direct-io` peak about 0.3 GB lower. They still
   take 0.15 to 0.2 GB more than the stream. That gap is noted on #119.
-- **Nothing is in progress.** What is open below waits for a newer kernel (#117) or for
-  the user (#119).
-- **Do not build the direct header work.** It is worth at most 0.17 s, on
-  `--direct-io` reads of unindexed files with small frames, and #117 waits for a newer
-  kernel. The details are in `read-pipeline.md`, "Where a direct read of small frames
+- **Nothing is in progress.** What is open below waits for the user.
+- **Do not build the direct header work.** It is worth at most 0.18 s, on
+  `--direct-io` reads of unindexed files with small frames. The details are in `read-pipeline.md`, "Where a direct read of small frames
   waits".
 - **#119: ask the user before starting.** What is left is one way to own payloads and
   account for their memory. Its case is simpler code and a firm memory limit; nothing
@@ -45,7 +43,6 @@ tickets hold the full design inputs (`bz show N`), and
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #117 | Positional read trails the stream on `O_DIRECT` | Direct Germany is still about 0.17 s behind. The lead is header discovery, not body reads. Measure again on a newer kernel first |
 | #119 | One owned-payload acquisition for every pipelined read of a regular file | Holds the run-reading design that was first meant for #101. See "Design inputs for #119" |
 
 ## Loose ends
@@ -538,3 +535,8 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
   memory figures of short runs.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both
   on the final code.
+
+### Session 11: #117 measured on kernel 7.3.7
+
+- Four direct cells, Germany and planet, positional against stream: same gap as on
+  7.2.14. No code changed.

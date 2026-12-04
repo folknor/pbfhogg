@@ -133,6 +133,18 @@ Verdict: nothing landed for it. Not run: several windows in flight ahead of disc
 which is what the stream does; 64 warmers without merged requests; 64 warmers on
 planet; where the next frame waits while a decode worker is idle.
 
+Measured again on a newer kernel (bygg, 2026-12-04, `334163bf`, Linux 7.3.7 xanmod;
+the cells above ran on 7.2.14). Same filter and same arms, the stream again with the
+positional branch disabled in the tree. Best of three on Germany, one run on planet:
+
+| Read, everything kept | Positional | Stream |
+|---|---:|---:|
+| Germany, `--direct-io yes` | 1,201 ms (`ad0a0b73`) | 1,022 ms (`cba839f2`) |
+| Planet, `--direct-io yes` | 17.8 s (`89158c78`) | 17.6 s (`4a0ca391`) |
+
+The gap on Germany is the same, and neither arm got noticeably faster. These are
+separate cells, not matched rounds. Buffered reads were not run on this kernel.
+
 ## Read-ahead for whole-file walks outside the pipelined read (bygg, 2026-12-03, against `4aabc0de`)
 
 Question (pbfhogg#121): do the commands that read every byte of a buffered file
@@ -428,7 +440,7 @@ invocation `a6ccab2e`:
 | `76b125ab`, positional | 18.9, 19.2, 19.0, 19.4 s | 19.1 s |
 
 Host kernel Linux 7.2.14 (xanmod). Disk-read figures in this section are
-converted from brokkr's sidecar display, which shows MiB under an MB label
+converted from brokkr's sidecar display, which then showed MiB under an MB label
 (brokkr#243); older sections of this file that quote sidecar disk reads in
 GB divided that display by 1000 and read about 4.6 % low.
 

@@ -1,7 +1,8 @@
 # ADR-0009: Fuse full-scan command transforms in decode workers
 
 Date: 2026-07-12
-Status: Accepted
+Status: Accepted. `getid --add-referenced` left this path on 2026-11-26, when
+its passes began to read only the blobs they need.
 
 ## Decision
 

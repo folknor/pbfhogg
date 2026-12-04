@@ -732,6 +732,10 @@
 
 ### Changed
 
+- **`getid --add-referenced` is faster on broad queries.** On indexed input it keeps
+  up to 384 MiB of the ways it will write, instead of reading their blobs again. Taking
+  everything in the Denmark file out of planet went from 38.7 to 32.2 s (cold, bygg).
+
 - **`getid` reads ahead and decodes in parallel.** This covers a query without
   `--add-referenced`, and `--invert` on unindexed input. From a cold cache on
   bygg, nine IDs out of planet take 0.4 s instead of 7.1 s, and 0.9 s instead of

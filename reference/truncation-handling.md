@@ -358,9 +358,7 @@ error and the byte offset instead.
 
 This holds for consumers that report on fields the failing check
 does not touch. The full-decode modes of `inspect`'s scanning
-report, `inspect --nodes`, `inspect tags`, `check --ids`, `check --refs`,
-`getparents` and `getid`
-(on every blob it decodes) refuse a block with a
+report, `inspect --nodes` and `inspect tags` refuse a block with a
 malformed way `refs` array (or tag arrays, `Info`, string table
 UTF-8) even where nothing they report reads it: after a read
 failure a report has not established complete aggregates, the
@@ -368,15 +366,15 @@ blocks read so far must not be presented as whole-file totals, and
 a check that passed a corrupt file would vouch for it. The
 acceptance set is the chosen boundary, not an artifact of
 `PrimitiveBlock` construction. These commands read through
-projections (`GroupProjection`) that build no block (`getid`
-builds one, from the validated bytes, only for a blob holding an
-element it writes), and stay
+projections (`GroupProjection`) that build no block, and stay
 inside the boundary by construction rather than by care: a
 projection runs through `BlockBuffer::project` (or, on borrowed
 bytes, `validate_in_place`, which is the check `project` runs), the
 same `validate_block` call, in the same order, that block
 construction runs with its empty projection, followed by the same
-kind-claim refusal. Lookups and specialised scanners (`inspect --show`,
+kind-claim refusal. `check --ids`, `check --refs`, `getid` and
+`getparents` check less: the fields they use (DEVIATIONS.md, "ID and
+reference commands"). Lookups and specialised scanners (`inspect --show`,
 `crates/lib/src/scan/node.rs`) are not bound by this paragraph; their own docs
 state what they check.
 

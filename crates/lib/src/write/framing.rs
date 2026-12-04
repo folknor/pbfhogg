@@ -333,6 +333,14 @@ impl EncodedFrame {
         }
     }
 
+    /// The memory the frame holds, spare capacity included.
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Self::Whole(frame) => frame.capacity(),
+            Self::Segments(segments) => segments.backing_capacity,
+        }
+    }
+
     /// The frame's bytes, in wire order.
     pub(crate) fn parts(&self) -> impl Iterator<Item = &[u8]> {
         let (first, rest): (&[u8], &[bytes::Bytes]) = match self {

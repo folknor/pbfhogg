@@ -1462,7 +1462,7 @@ struct ClassifyLocal<S> {
 }
 
 /// The calling thread's side of [`parallel_classify_phase_ordered`]: the
-/// caller's merge, and the window's edge (the furthest position a worker may
+/// caller's consumer, and the window's edge (the furthest position a worker may
 /// be admitted to next), handed to the [`advise_behind`] thread that issues
 /// the sliding `WILLNEED` advice.
 ///
@@ -1476,8 +1476,8 @@ struct ClassifyLocal<S> {
 /// results 0.75 s of 21.7 s and spent 7.2 s of it in the syscall (sidecar
 /// `4dc30ff2`). A worker-side cursor would put the syscall and a shared lock
 /// on threads 80 % busy there, so the advice has its own thread.
-struct ClassifyConsumer<'a, M> {
-    merge: M,
+struct ClassifyConsumer<'a, C> {
+    inner: C,
     advisor: Option<AdvisorLink<'a>>,
 }
 
@@ -1546,14 +1546,23 @@ fn advise_behind(
     }
 }
 
-impl<R, M: FnMut(usize, R) -> Result<()>> crate::ordered_pool::OrderedConsumer<R>
-    for ClassifyConsumer<'_, M>
+impl<R, C: crate::ordered_pool::OrderedConsumer<R>> crate::ordered_pool::OrderedConsumer<R>
+    for ClassifyConsumer<'_, C>
 {
+    fn before_item(&mut self, position: usize) -> crate::Result<()> {
+        self.inner.before_item(position)
+    }
+
     fn consume(&mut self, position: usize, item: R) -> crate::Result<()> {
-        (self.merge)(position, item)
+        self.inner.consume(position, item)
+    }
+
+    fn abandon(&mut self, error: &crate::error::Error) {
+        self.inner.abandon(error);
     }
 
     fn on_advance(&mut self, edge: usize) {
+        self.inner.on_advance(edge);
         if let Some(link) = &mut self.advisor
             && edge > link.last
         {
@@ -1637,6 +1646,32 @@ pub(crate) fn parallel_project_phase_ordered<S, R: Send>(
     merge: impl FnMut(usize, R) -> Result<()>,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
+    parallel_consume_phase_ordered(
+        input,
+        schedule,
+        threads,
+        window,
+        worker_init,
+        project,
+        crate::ordered_pool::ConsumeFn(merge),
+        host,
+    )
+}
+
+/// [`parallel_project_phase_ordered`] for a caller with output of its own to
+/// place between the results
+/// ([`before_item`](crate::ordered_pool::OrderedConsumer::before_item)).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parallel_consume_phase_ordered<S, R: Send>(
+    input: &InputFile,
+    schedule: &[ScheduledBlob],
+    threads: Option<usize>,
+    window: Option<std::num::NonZeroUsize>,
+    worker_init: impl Fn() -> S + Sync,
+    project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Sync,
+    consumer: impl crate::ordered_pool::OrderedConsumer<R>,
+    host: &crate::host::Entered<'_>,
+) -> Result<()> {
     let decode_threads = resolve_thread_count(threads, &*host.resources);
     let window = window.unwrap_or_else(|| crate::ordered_pool::default_window(decode_threads));
     let file = input.file();
@@ -1650,7 +1685,7 @@ pub(crate) fn parallel_project_phase_ordered<S, R: Send>(
             worker_init,
             project,
             ClassifyConsumer {
-                merge,
+                inner: consumer,
                 advisor: None,
             },
             host,
@@ -1683,7 +1718,7 @@ pub(crate) fn parallel_project_phase_ordered<S, R: Send>(
             thread: thread.clone(),
         };
         let consumer = ClassifyConsumer {
-            merge,
+            inner: consumer,
             advisor: Some(AdvisorLink {
                 shared,
                 thread,
@@ -2196,17 +2231,17 @@ impl<R, M: FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>>
     }
 }
 
-/// The pool run behind [`parallel_project_phase_ordered`], given its
+/// The pool run behind [`parallel_consume_phase_ordered`], given its
 /// consumer.
 #[allow(clippy::too_many_arguments)]
-fn run_project_ordered<S, R: Send, M: FnMut(usize, R) -> Result<()>>(
+fn run_project_ordered<S, R: Send, C: crate::ordered_pool::OrderedConsumer<R>>(
     input: &InputFile,
     schedule: &[ScheduledBlob],
     decode_threads: usize,
     window: std::num::NonZeroUsize,
     worker_init: impl Fn() -> S + Sync,
     project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Sync,
-    mut consumer: ClassifyConsumer<'_, M>,
+    mut consumer: ClassifyConsumer<'_, C>,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
     let mut workers = vec![(); decode_threads];

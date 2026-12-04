@@ -1,5 +1,36 @@
 # Getid
 
+## Ways kept between the reference read and the output (bygg, 2026-12-04, against `334163bf`)
+
+Question (pbfhogg#109): `getid --add-referenced` read and inflated the selected way
+blobs twice, once for their node references and once to write them. What does
+encoding them on the first read save? The query is every ID of the Denmark file
+against planet: 17,487 of planet's 17,529 way blobs, 7.6 million ways written. Cold
+page cache, host kernel Linux 7.3.7 (xanmod):
+
+```sh
+brokkr bench --rounds 4 --commit 334163bf --commit VARIANT id-select --dataset planet --add-referenced yes --ids-dataset denmark --id-osm-file indexed --cache cold
+```
+
+| Arm | Rounds | Median |
+|---|---|---:|
+| `334163bf` | 38.7, 38.1, 38.7, 38.7 s | 38.7 s |
+| ways kept | 32.1, 32.2, 31.6, 32.2 s | 32.2 s |
+
+Faster in 4 of 4, median paired difference -6.5 s (invocation `31f78147`). The variant
+is `36019b9c`, an earlier state of the landing commit. The way phase took 7.2 s
+instead of 6.7 and the output pass 16.6 s instead of 23.6. Every way blob was kept.
+
+Sampled peak resident memory was 4.51 to 4.55 GB against 4.22 to 4.38. The kept frames
+held 298 MB in a prototype (`2e7d13c1`). That prototype walked each block twice, for
+the references and then to encode, and saved only 2.4 s, so the two share one walk. A query naming a few ways has nothing to
+gain: its way phase reads a handful of blobs. The landing code writes kept output from
+a different hook of the pool and was timed once, at 31.9 s (brokkr run `ef844127`).
+
+Past the budget the change is neutral. Every ID of the Germany file out of planet, two
+matched rounds, cold: 50.0 and 49.5 s before, 49.8 and 49.7 s after (invocation
+`b1f7f659`, `334163bf` against `cad6d0a3`). 1,162 of 17,526 way blobs fit in the 384 MiB.
+
 ## Removal from indexed input reads whole frames (bygg, 2026-12-03, against `4aabc0de`)
 
 `getid --invert` on indexed planet, cold, single cells: 85.9 to 30.6 s, and 99.8 to 41.6 s on the

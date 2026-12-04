@@ -688,8 +688,10 @@ query.
   walked in memory, and a second relation read collects the node and way
   members of the relations it reached (only when it reached one); then a
   read of the way blobs collects the nodes of every way requested or
-  pulled in. Pass 2 writes the requested and pulled-in objects, in file
-  order on the ordered pread pool (`parallel_project_phase_ordered`). The
+  pulled in. On indexed input that read also encodes those ways and keeps
+  the output in memory, up to a byte budget (`commands/prepared.rs`). Pass 2
+  writes the requested and pulled-in objects in file order, the kept ways
+  from memory and the rest from the ordered pread pool. The
   walk keeps each blob's indexdata claim, and every read but the first
   relation read takes only the blobs whose claimed ID range holds an ID it
   needs; the first relation read takes every relation blob (it needs every

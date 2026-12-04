@@ -1,5 +1,26 @@
 # Add Locations To Ways
 
+### External way bodies read and inflated twice, closed without a change (bygg, 2026-12-04, stored run `ea41f46b` at `6c86e50c`)
+
+Stage 1 reads and inflates every way body to emit reference records, and stage 4
+reads and inflates them again to write the output. The question was whether stage 1
+could keep something stage 4 writes from. Nothing new was measured or built.
+
+Planet, 272.1 s wall: the way bodies are 29.2 GB compressed, and stage 1 spent 108
+summed worker-seconds inflating them. If stage 4 spends as much, that is about 4 s
+spread over its 30 workers. This is a capacity estimate, not a bound on the wall
+saving: stage 4's read and inflate counters mix way and node blobs.
+
+- **Kept on scratch**, the bodies add writes and reads to a drive that already takes
+  72.8 GB of requests and 112.9 GB of replies in the same run.
+- **Kept in memory**, they do not fit a 30 GB host across stage 2, and a small budget
+  covers only a fraction of them.
+- Two earlier trials spooled way node IDs to scratch between two passes of stage 1 and
+  were reverted, with Europe no faster (`44913a5a`; `e8d4f06f` and `b034dc52`).
+
+Verdict: closed. The recorded run does not show enough exposed way reading or
+inflating to pay for the added traffic.
+
 ### Sparse pass 0 on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `c605f280`)
 
 ```sh

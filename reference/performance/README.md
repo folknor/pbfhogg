@@ -95,6 +95,12 @@ usually small.
   `decompress_pooled` 1.54 core-s, in a 0.19 s wall). `decompress_pooled`
   serves every pipelined block decode and includes the pool checkout and
   size checks, so its share is an upper bound on codec cost.
+- **Sidecar disk figures labelled MB before brokkr `a6d74f74` (2026-12-03) are
+  in MiB**, so `86920MB` is 91.1 GB. Those labelled kB are in KiB. A figure
+  quoted in MB from an MB column
+  reads about 4.6 % low, and so does one quoted in GB after dividing by 1000,
+  unless its section says it was converted. Records rarely say which figures
+  came from that display, so they have not been relabelled one by one.
 - **`writer_write_ns` is retired (2026-10-26); it never meant one thing.**
   On the buffered, `O_DIRECT` and io_uring backends it was writer-thread
   wall inside the backend write; on the `pwrite` pool (the default for

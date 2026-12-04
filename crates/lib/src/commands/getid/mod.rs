@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::idset::IdSet;
 
 use super::output_header::{Declared, OutputFacts, Ways};
+use super::prepared::{Admission, Prepared, Slot, write_ordered};
 use super::relation_closure::{EdgeStore, RelationRefs};
 use super::{
     HeaderOverrides, ensure_node_capacity_local, ensure_relation_capacity_local,
@@ -15,11 +16,11 @@ use crate::error::Error;
 use crate::file_reader::FileReader;
 use crate::file_writer::FileWriter;
 use crate::owned::{dense_node_metadata, element_metadata};
-use crate::read::block::{BlockBuffer, Selection, SelectionRefs};
+use crate::read::block::{BlockBuffer, Selection, SelectionBlock, SelectionRefs};
 use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::frame_pool::{Routed, walk_ordered};
 use crate::read::input::{InputFile, InputSource, PinnedInput};
-use crate::read::project_ids::{RelationSpans, WaySpans};
+use crate::read::project_ids::{RelationSpans, WaySpan, WaySpans};
 use crate::scan::classify::ScheduledBlob;
 use crate::write::WriteOptions;
 use crate::writer::PbfWriter;
@@ -986,8 +987,35 @@ fn claims_a_queried_id(ids: &ElementIds, idx: &crate::blob_meta::BlobIndex) -> b
 // Two-pass getid with --add-referenced
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn getid_with_refs(
+    input: &PinnedInput,
+    output: &crate::output::BoundOutput,
+    ids: &ElementIds,
+    add: &AddReferenced,
+    report_found: bool,
+    write: &WriteOptions,
+    overrides: &HeaderOverrides,
+    host: &crate::host::Entered<'_>,
+) -> Result<GetidStats> {
+    getid_with_refs_keeping(
+        crate::tunables::GETID_PREPARED_WAY_BYTES,
+        input,
+        output,
+        ids,
+        add,
+        report_found,
+        write,
+        overrides,
+        host,
+    )
+}
+
+/// [`getid_with_refs`], keeping at most `prepared_bytes` of encoded ways
+/// between the way phase and pass 2.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn getid_with_refs_keeping(
+    prepared_bytes: usize,
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     ids: &ElementIds,
@@ -1060,6 +1088,16 @@ fn getid_with_refs(
     // alike, so the requested ones join the pulled set: selection and
     // tag stripping test `ids` first, so the overlap changes neither.
     pulled.way_ids.merge_from(&ids.way_ids);
+    // The header, from a front read of the pinned input. Pass 2 needs it, and
+    // so does a way phase that encodes ways: indexed input only, as an
+    // unindexed blob can hold other kinds, whose selection is not final yet.
+    // Read early, a failure is still reported by pass 2, and the way phase then
+    // only collects references.
+    let read_header =
+        || ElementReader::open_in(input, write.direct_reads, host).map(|r| r.header().clone());
+    let early_header = (indexed && pulled.way_ids.has_any()).then(read_header);
+    let limits = crate::commands::split::Limits::new(write.compression);
+    let mut prepared = Prepared::default();
     if pulled.way_ids.has_any() {
         host.invocation.marker("GETID_WAYS_START");
         let selected = in_claimed_range(
@@ -1070,7 +1108,27 @@ fn getid_with_refs(
         )?;
         host.invocation
             .counter("getid_way_phase_blobs", selected.len());
-        collect_way_nodes(&shared_file, &selected, &mut pulled, host)?;
+        match &early_header {
+            Some(Ok(header)) => {
+                prepared = prepare_ways(
+                    &shared_file,
+                    &selected,
+                    ids,
+                    &mut pulled,
+                    &WayPreparation {
+                        strip_tags: add.remove_tags,
+                        report_found,
+                        coords: crate::owned::WayCoords::of_input(header),
+                        limits: &limits,
+                        admission: Admission::new(prepared_bytes),
+                    },
+                    host,
+                )?;
+            }
+            _ => collect_way_nodes(&shared_file, &selected, &mut pulled, host)?,
+        }
+        host.invocation
+            .counter("getid_prepared_way_blobs", prepared.len());
         host.invocation.marker("GETID_WAYS_END");
         crate::debug::emit_mallinfo2(&host.invocation, "getid_after_ways");
     }
@@ -1087,8 +1145,9 @@ fn getid_with_refs(
         .counter("getid_dep_relation_ids", pulled.relation_ids.len());
 
     // Pass 2: write the requested and pulled-in elements, in file order,
-    // from the blobs whose claimed range holds one of them. An unindexed
-    // file's blobs are read once each.
+    // from the blobs whose claimed range holds one of them. A way blob the way
+    // phase already encoded is written from memory. An unindexed file's blobs
+    // are read once each.
     host.invocation.marker("GETID_PASS2_START");
     let schedule = if indexed {
         let mut schedule = in_claimed_range(
@@ -1117,10 +1176,7 @@ fn getid_with_refs(
     };
     drop((way_schedule, relation_schedule));
     host.invocation.counter("getid_pass2_blobs", schedule.len());
-    // The header, from a front read of the pinned input.
-    let header = ElementReader::open_in(input, write.direct_reads, host)?
-        .header()
-        .clone();
+    let header = early_header.unwrap_or_else(read_header)?;
     let coords = crate::owned::WayCoords::of_input(&header);
     let mut writer = writer_from_header(
         output,
@@ -1139,24 +1195,32 @@ fn getid_with_refs(
         strip_tags: add.remove_tags,
         report_found,
     };
-    let limits = crate::commands::split::Limits::new(writer.compression());
-    crate::scan::classify::parallel_project_phase_ordered(
+    write_ordered(
         &shared_file,
         &schedule,
-        None,
-        None,
-        || (),
-        |buffer, _| {
+        prepared,
+        |buffer| {
             let mut bb = None;
             let mut output = Vec::new();
             let outcome = process_block(buffer, &mut bb, &mut output, &selection, coords)?;
             crate::commands::split::fit_blocks(&mut output, &limits)?;
             Ok((output, outcome))
         },
-        |_position, (blocks, outcome)| {
-            for block in blocks {
-                writer.write_primitive_block_owned(block)?;
-            }
+        |slot| {
+            let outcome = match slot {
+                Slot::Prepared(PreparedWays { frames, outcome }) => {
+                    for frame in frames {
+                        writer.write_encoded_frame(frame)?;
+                    }
+                    outcome
+                }
+                Slot::Read((blocks, outcome)) => {
+                    for block in blocks {
+                        writer.write_primitive_block_owned(block)?;
+                    }
+                    outcome
+                }
+            };
             stats.nodes_written += outcome.nodes;
             stats.ways_written += outcome.ways;
             stats.relations_written += outcome.relations;
@@ -1400,22 +1464,164 @@ fn collect_way_nodes(
         schedule,
         None,
         Vec::new,
-        |_, buffer, ways| -> Result<Vec<i64>> {
-            let (WaySpans { .. }, accepted) =
-                buffer.project_ids_and_refs(|_, _| WaySpans::new(Some(way_ids), &mut *ways))?;
-            let mut refs: Vec<i64> = Vec::new();
-            for way in ways.iter() {
-                refs.extend(way.refs(&accepted)?);
-            }
-            refs.sort_unstable();
-            refs.dedup();
-            Ok(refs)
-        },
+        |_, buffer, ways| way_refs(buffer, way_ids, ways),
         |_seq, refs| {
             insert_all(node_ids, refs);
         },
         host,
     )
+}
+
+/// The distinct node refs of one blob's ways in `way_ids`.
+fn way_refs(buffer: BlockBuffer<'_>, way_ids: &IdSet, ways: &mut Vec<WaySpan>) -> Result<Vec<i64>> {
+    let (WaySpans { .. }, accepted) =
+        buffer.project_ids_and_refs(|_, _| WaySpans::new(Some(way_ids), &mut *ways))?;
+    let mut refs: Vec<i64> = Vec::new();
+    for way in ways.iter() {
+        refs.extend(way.refs(&accepted)?);
+    }
+    refs.sort_unstable();
+    refs.dedup();
+    Ok(refs)
+}
+
+/// One way blob's share of the output, as pass 2 would write it.
+struct PreparedWays {
+    frames: Vec<crate::writer::EncodedFrame>,
+    outcome: BlockOutcome,
+}
+
+/// What [`prepare_ways`] needs to encode ways as pass 2 does.
+struct WayPreparation<'a> {
+    strip_tags: bool,
+    report_found: bool,
+    coords: crate::owned::WayCoords,
+    limits: &'a crate::commands::split::Limits,
+    admission: Admission,
+}
+
+/// [`collect_way_nodes`] for indexed input, encoding the selected ways in the
+/// same walk. The way selection is final here, so the output is too. Once the
+/// admission closes, the remaining blobs only give their references.
+fn prepare_ways(
+    shared_file: &InputFile,
+    schedule: &[ScheduledBlob],
+    ids: &ElementIds,
+    pulled: &mut ElementIds,
+    preparation: &WayPreparation<'_>,
+    host: &crate::host::Entered<'_>,
+) -> Result<Prepared<PreparedWays>> {
+    // The nodes grow while the workers read the rest of the set.
+    let mut node_ids = std::mem::take(&mut pulled.node_ids);
+    let selection = IdSelection {
+        ids,
+        pulled: Some(pulled),
+        include_matches: true,
+        strip_tags: preparation.strip_tags,
+        report_found: preparation.report_found,
+    };
+    let metrics = &host.invocation.metrics().writer;
+    let mut prepared = Prepared::default();
+    crate::scan::classify::parallel_project_phase(
+        shared_file,
+        schedule,
+        None,
+        Vec::new,
+        |_, buffer, ways| {
+            if preparation.admission.is_open() {
+                prepare_way_blob(buffer, &selection, preparation, metrics)
+            } else {
+                Ok((way_refs(buffer, &pulled.way_ids, ways)?, None))
+            }
+        },
+        |seq, (refs, output)| {
+            insert_all(&mut node_ids, refs);
+            if let Some(output) = output {
+                prepared.insert(schedule[seq].frame_start(), output);
+            }
+        },
+        host,
+    )?;
+    pulled.node_ids = node_ids;
+    Ok(prepared)
+}
+
+/// One way blob's node refs, and its output if that could be encoded and kept.
+///
+/// Only a failure the reference read would meet is reported. Anything else
+/// wrong with a way being written is left for pass 2, which then reads the blob
+/// and fails in its turn.
+fn prepare_way_blob(
+    buffer: BlockBuffer<'_>,
+    selection: &IdSelection<'_>,
+    preparation: &WayPreparation<'_>,
+    metrics: &crate::write::metrics::WriterMetrics,
+) -> Result<(Vec<i64>, Option<PreparedWays>)> {
+    let block = buffer.for_selection()?;
+    let mut refs: Vec<i64> = Vec::new();
+    let mut blocks = Vec::new();
+    let encoded = process_selection(
+        &block,
+        &mut None,
+        &mut blocks,
+        selection,
+        preparation.coords,
+        |way| refs.extend(way.refs()),
+    );
+    if encoded.is_err() {
+        // The same checks as `project_ids_and_refs`, so the same verdict.
+        refs.clear();
+        for way in block.classify()?.ways() {
+            if !matches!(
+                selection.select(ElementKind::Way, way.id()),
+                Selection::Discard
+            ) {
+                refs.extend(way.refs());
+            }
+        }
+    }
+    // Back to the pool before the output is compressed.
+    drop(block);
+    refs.sort_unstable();
+    refs.dedup();
+
+    let framed = encoded.and_then(|outcome| {
+        crate::commands::split::fit_blocks(&mut blocks, preparation.limits)?;
+        if blocks.iter().any(may_lose_tag_index) {
+            return Ok(None);
+        }
+        let frames = crate::commands::split::frame_fitted(blocks, preparation.limits, metrics)?;
+        Ok(Some(PreparedWays { frames, outcome }))
+    });
+    let output = framed
+        .ok()
+        .flatten()
+        .filter(|output| preparation.admission.admit(output.retained_bytes()));
+    Ok((refs, output))
+}
+
+/// Whether framing `block` may drop its tag index for want of room in the blob
+/// header. The run warns with a count of those, so a block that may be framed
+/// twice, here and in pass 2, must not be one.
+fn may_lose_tag_index(block: &OwnedBlock) -> bool {
+    /// More than the header's other fields take.
+    const OTHER_FIELDS: usize = 1024;
+    let tags = block.tagdata.as_ref().map_or(0, Vec::len);
+    let members = block.way_members.as_ref().map_or(0, Vec::len);
+    (tags + members + OTHER_FIELDS) as u64 >= crate::read::blob_wire::MAX_BLOB_HEADER_SIZE
+}
+
+impl PreparedWays {
+    fn retained_bytes(&self) -> usize {
+        size_of::<(u64, Self)>()
+            + self.frames.capacity() * size_of::<crate::writer::EncodedFrame>()
+            + self.outcome.found.capacity() * size_of::<(ElementKind, i64)>()
+            + self
+                .frames
+                .iter()
+                .map(crate::writer::EncodedFrame::capacity)
+                .sum::<usize>()
+    }
 }
 
 struct IdSelection<'a> {
@@ -1463,8 +1669,26 @@ fn process_block(
     selection: &IdSelection<'_>,
     coords: crate::owned::WayCoords,
 ) -> Result<BlockOutcome> {
+    process_selection(
+        &buffer.for_selection()?,
+        bb,
+        output,
+        selection,
+        coords,
+        |_| (),
+    )
+}
+
+/// [`process_block`] on a framed block, also handing over each way written.
+fn process_selection(
+    block: &SelectionBlock,
+    bb: &mut Option<BlockBuilder>,
+    output: &mut Vec<OwnedBlock>,
+    selection: &IdSelection<'_>,
+    coords: crate::owned::WayCoords,
+    mut on_way: impl FnMut(&crate::Way<'_>),
+) -> Result<BlockOutcome> {
     let mut outcome = BlockOutcome::default();
-    let block = buffer.for_selection()?;
     let mut encoder = SelectedEncoder::new(coords);
     block.visit_matching(
         selection.may_select_nodes(),
@@ -1475,6 +1699,9 @@ fn process_block(
             if selection.report_found && selection.include_matches && selection.ids.of(kind).get(id)
             {
                 outcome.found.push((kind, id));
+            }
+            if let Element::Way(way) = &element {
+                on_way(way);
             }
             encoder.write(
                 bb.get_or_insert_with(BlockBuilder::new),
@@ -2097,6 +2324,127 @@ mod tests {
         );
     }
 
+    /// How many way blobs a run kept the output of.
+    #[derive(Default)]
+    struct Kept(std::sync::atomic::AtomicI64);
+
+    impl crate::debug::InstrumentSink for Kept {
+        fn marker(&self, _: &str) {}
+        fn counter(&self, name: &str, value: i64) {
+            if name == "getid_prepared_way_blobs" {
+                self.0.store(value, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Ways kept from the way phase, all or only some of them, give the file
+    /// and the counts that reading every way blob again gives. The last way
+    /// blob repeats a way of the first.
+    #[test]
+    fn prepared_ways_write_what_a_second_read_writes() {
+        use crate::block_builder::HeaderBuilder;
+        use crate::read::wire_fixtures::{Group, block, dense, relation, way};
+
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        let mut writer = PbfWriter::new(std::fs::File::create(&input).unwrap(), Compression::None);
+        writer
+            .write_header(&HeaderBuilder::new().build().unwrap())
+            .unwrap();
+        let strings = ["", "k", "v"];
+        let mut groups = vec![Group {
+            dense: Some(dense(&[(1, 0, 0), (2, 0, 0), (3, 0, 0)], &[])),
+            ..Group::default()
+        }];
+        for ways in [[20, 21], [22, 23], [24, 20]] {
+            groups.push(Group {
+                ways: ways
+                    .iter()
+                    .map(|&id| way(id, &[1 + id % 3], (1, 2)))
+                    .collect(),
+                ..Group::default()
+            });
+        }
+        groups.push(Group {
+            relations: vec![relation(40, &[(0, 22, 1)])],
+            ..Group::default()
+        });
+        for group in groups {
+            writer
+                .write_primitive_block(&block(&strings, &[group]))
+                .unwrap();
+        }
+        writer.flush().unwrap();
+
+        let ids = parse_ids(&["w20".to_owned(), "w24".to_owned(), "r40".to_owned()]).unwrap();
+        let run = |budget: usize, remove_tags: bool, compression: Compression| {
+            let kept = std::sync::Arc::new(Kept::default());
+            let host = crate::host::Host {
+                invocation: crate::host::Invocation::with_sink(std::sync::Arc::clone(&kept) as _),
+                ..crate::host::Host::for_tests()
+            };
+            let entered = host.entered();
+            let output = dir
+                .path()
+                .join(format!("{budget}-{remove_tags}-{compression:?}.pbf"));
+            let staged = crate::output::Output::new(
+                &output,
+                crate::output::Overwrite::Refuse,
+                &crate::host::Diagnostics::discard(),
+            )
+            .unwrap()
+            .bind(&entered.invocation)
+            .unwrap();
+            let stats = getid_with_refs_keeping(
+                budget,
+                &PinnedInput::pin(&input, &entered).unwrap(),
+                &staged,
+                &ids,
+                &AddReferenced { remove_tags },
+                true,
+                &WriteOptions {
+                    compression,
+                    ..WriteOptions::default()
+                },
+                &HeaderOverrides::default(),
+                &entered,
+            )
+            .unwrap();
+            staged.publish().unwrap();
+            let found = stats.found.unwrap();
+            let written = (
+                std::fs::read(output).unwrap(),
+                [
+                    stats.nodes_written,
+                    stats.ways_written,
+                    stats.relations_written,
+                ],
+                [20, 22, 24].map(|id| found.way_ids.get(id)),
+            );
+            (written, kept.0.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        for compression in [WriteOptions::default().compression, Compression::None] {
+            for remove_tags in [false, true] {
+                let (reread, kept) = run(0, remove_tags, compression);
+                assert_eq!(kept, 0);
+                assert_eq!(reread.1, [3, 4, 1]);
+                assert_eq!(reread.2, [true, false, true]);
+                let (all, kept) = run(usize::MAX, remove_tags, compression);
+                assert_eq!(kept, 3);
+                assert!(all == reread);
+                // The three blobs give output of about one size, so a doubling
+                // budget has room for one or two of them at some step.
+                let mut partly = 0;
+                for budget in (6..24).map(|bit| 1 << bit) {
+                    let (written, kept) = run(budget, remove_tags, compression);
+                    assert!(written == reread, "budget {budget}");
+                    partly += usize::from(kept == 1 || kept == 2);
+                }
+                assert!(partly > 0);
+            }
+        }
+    }
+
     /// A file indexed on its node blob and not on its way blob is refused by
     /// the two walks that run before any output is written:
     /// `--add-referenced`'s pass 1 schedule walk (a way ID requested) and the `-I`
@@ -2269,6 +2617,95 @@ mod tests {
             strip_tags: false,
             report_found: true,
         }
+    }
+
+    #[test]
+    fn a_block_whose_tag_index_may_not_fit_is_not_prepared() {
+        use crate::read::wire_fixtures::{Group, block, way};
+
+        let ids = parse_ids(&["w20".to_owned()]).unwrap();
+        let group = Group {
+            ways: vec![way(20, &[1], (1, 2))],
+            ..Group::default()
+        };
+        let (mut strings, mut groups) = (Vec::new(), Vec::new());
+        let bytes = block(&["", "k", "v"], &[group]);
+        let mut output = Vec::new();
+        process_block(
+            BlockBuffer::new(bytes, None, &mut strings, &mut groups, None),
+            &mut None,
+            &mut output,
+            &id_selection(&ids),
+            crate::owned::WayCoords::Drop,
+        )
+        .unwrap();
+        let mut block = output.pop().unwrap();
+        assert!(!may_lose_tag_index(&block));
+        block.tagdata = Some(vec![0; 64 * 1024 - 100]);
+        assert!(may_lose_tag_index(&block));
+    }
+
+    /// Encoding a way blob's output while reading its references neither
+    /// refuses nor accepts anything the reference read alone does not, and a
+    /// blob whose ways cannot be written is left for pass 2.
+    #[test]
+    fn preparing_a_way_blob_keeps_the_reference_reads_verdict() {
+        use crate::read::wire_fixtures::{mutations, projection_fixtures};
+
+        let ids = parse_ids(&["w20".to_owned()]).unwrap();
+        let pulled = parse_ids(&["w20", "w21"].map(str::to_owned)).unwrap();
+        let host = crate::host::Host::for_tests();
+        let entered = host.entered();
+        let preparation = WayPreparation {
+            strip_tags: false,
+            report_found: true,
+            coords: crate::owned::WayCoords::Drop,
+            limits: &crate::commands::split::Limits::new(Compression::None),
+            admission: Admission::new(usize::MAX),
+        };
+        let selection = IdSelection {
+            pulled: Some(&pulled),
+            ..id_selection(&ids)
+        };
+        let (mut kept, mut left) = (0, 0);
+        for (what, bytes) in projection_fixtures() {
+            let corrupted = mutations(&bytes).into_iter().map(|(_, b)| b);
+            for input in std::iter::once(bytes.clone()).chain(corrupted) {
+                for claim in [None, Some(ElementKind::Way)] {
+                    let (mut strings, mut groups) = (Vec::new(), Vec::new());
+                    let references = way_refs(
+                        BlockBuffer::new(input.clone(), None, &mut strings, &mut groups, claim),
+                        &pulled.way_ids,
+                        &mut Vec::new(),
+                    );
+                    let prepared = prepare_way_blob(
+                        BlockBuffer::new(input.clone(), None, &mut strings, &mut groups, claim),
+                        &selection,
+                        &preparation,
+                        &entered.invocation.metrics().writer,
+                    );
+                    match (references, prepared) {
+                        (Ok(references), Ok((refs, output))) => {
+                            assert_eq!(references, refs, "{what}, claim {claim:?}");
+                            if output.is_some() {
+                                kept += 1;
+                            } else {
+                                left += 1;
+                            }
+                        }
+                        (Err(expected), Err(got)) => {
+                            assert_eq!(expected.to_string(), got.to_string(), "{what}");
+                        }
+                        (expected, got) => panic!(
+                            "{what}, claim {claim:?}: {:?} against {:?}",
+                            expected.err(),
+                            got.err()
+                        ),
+                    }
+                }
+            }
+        }
+        assert!(kept > 0 && left > 0, "kept {kept}, left {left}");
     }
 
     #[test]

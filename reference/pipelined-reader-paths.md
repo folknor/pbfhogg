@@ -35,8 +35,9 @@ no 64-block materialization. The earlier shape that batch-dispatched
 decoded blocks to the **global** rayon pool via `par_iter` (~14 threads
 on an 8-core host) is gone; the fused callers below carry
 their transform on the decode workers instead. Measured wins at high
-blob count: getid `--add-referenced` -7.7 %, getparents FullScan
--6.5 %, tags-filter `-R` -7.0 % (planet-8k, 2026-07-12).
+blob count: getid `--add-referenced` -7.7 % (it has since left this path,
+see below), getparents FullScan -6.5 %, tags-filter `-R` -7.0 %
+(planet-8k, 2026-07-12).
 
 Alternative primitives used elsewhere in the codebase:
 
@@ -228,7 +229,8 @@ should stay that way:
 - `getid --add-referenced` pass 1 and `getid -I` -
   `parallel_project_phase`; `--add-referenced` pass 2 -
   `parallel_project_phase_ordered` over the blobs whose claimed ID range
-  holds a selected ID, from pass 1's header walk. It was a fused
+  holds a selected ID, from pass 1's header walk, less the way blobs whose
+  output pass 1 kept. It was a fused
   pipelined caller until the range selection: a pass that reads a
   handful of blobs has nothing to gain from a reader that frames every
   one

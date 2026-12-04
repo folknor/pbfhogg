@@ -41,7 +41,8 @@
 //!    region needs (`common::WriteSpan`: observed extents for way and
 //!    relation blobs, claimed node ranges, every unindexed blob). Plans of
 //!    at most 64 regions can use frames encoded in classification for
-//!    isolated node blobs whose extents cannot hold completion IDs. A node goes to
+//!    isolated node blobs whose extents cannot hold completion IDs, and for
+//!    way blobs whose selection no later phase changes (`way_frames`). A node goes to
 //!    `spatial | way_nodes | relation_nodes`, a way to
 //!    `matched_way | extra_way`, a relation to its closed mask. Each mask
 //!    holds only what an earlier one does not (the single-region sets are
@@ -67,15 +68,15 @@ use crate::{Element, ElementKind};
 
 use super::super::{
     HeaderOverrides, Result, clean_metadata, clean_partial_metadata, ensure_node_capacity_local,
-    ensure_relation_capacity_local, ensure_way_capacity_local, flush_local,
+    ensure_relation_capacity_local, flush_local,
 };
 use crate::read::input::PinnedInput;
 use crate::scan::classify::ScheduledBlob;
 
 use super::common::{
     BboxInt, BlobDesc, Extent, MatchableMember, MayHold, Passthrough, WayOrder, WriteSlot,
-    WriteSpan, any_may_hold, matchable_members, select_by_extent, select_repeat_risky,
-    spatial_blob_filter, widen,
+    WriteSpan, any_may_hold, matchable_members, repeat_risky, select_by_extent,
+    select_repeat_risky, spatial_blob_filter, widen,
 };
 use super::membership::{
     BatchBuilder, Membership, PageBatch, admits, full_mask, mask_words, regions_of, restrict,
@@ -83,9 +84,10 @@ use super::membership::{
 use super::multi::{
     RegionFraming, node_blob_regions, open_region_writers, probe_header, union_bbox,
 };
-use super::node_frames::{self, RegionNodeFrame};
+use super::node_frames::{self, RegionFrame};
 use super::polygon::RegionClassifier;
 use super::smart::{CompletionMember, completion_members, push_parent_edges};
+use super::way_frames::{WayFrameLocal, WayFraming, WayMatcher, WayMatches, add_way};
 use super::{ExtractStats, ExtractStrategy, Region};
 
 use crate::owned::{dense_node_metadata, element_metadata};
@@ -98,7 +100,7 @@ fn has(mask: &[u64], region: usize) -> bool {
 
 /// `out = a & !b`, word by word; returns whether any bit is left.
 #[inline]
-fn and_not(a: &[u64], b: &[u64], out: &mut [u64]) -> bool {
+pub(super) fn and_not(a: &[u64], b: &[u64], out: &mut [u64]) -> bool {
     let mut any = 0;
     for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
         *o = x & !y;
@@ -119,12 +121,16 @@ fn empty_stats(strategy: &'static str) -> ExtractStats {
     }
 }
 
-pub(super) struct RetainedNodeFrames {
+/// One blob's output, encoded by the phase that classified it: the nodes inside
+/// the regions, or the matched ways.
+pub(super) struct RetainedBlob {
+    kind: ElementKind,
     extent: (i64, i64),
-    frames: Vec<RegionNodeFrame>,
+    frames: Vec<RegionFrame>,
 }
 
-pub(super) type RetainedNodes = rustc_hash::FxHashMap<u64, RetainedNodeFrames>;
+/// Retained output by the start of the blob's frame.
+pub(super) type RetainedBlobs = rustc_hash::FxHashMap<u64, RetainedBlob>;
 
 /// Run complete-ways or smart for every region in one run over the input,
 /// sorted or not. `strategy` must be `CompleteWays` or `Smart`.
@@ -299,7 +305,7 @@ pub(super) fn try_extract_multi_dependent(
     let frame_budget = frame_options
         .as_ref()
         .map(|options| std::sync::Mutex::new(node_frames::Budget::new(options.limits)));
-    let mut retained = RetainedNodes::default();
+    let mut retained = RetainedBlobs::default();
     let mut node_extents: Vec<Extent> = if frame_options.is_some() {
         write_schedule
             .iter()
@@ -393,7 +399,8 @@ pub(super) fn try_extract_multi_dependent(
                     frames.as_mut()?,
                     &host.invocation.metrics().writer,
                 )
-                .map(|frames| RetainedNodeFrames {
+                .map(|frames| RetainedBlob {
+                    kind: ElementKind::Node,
                     extent: (lo, hi),
                     frames,
                 })
@@ -421,71 +428,73 @@ pub(super) fn try_extract_multi_dependent(
 
     // --- Way classify: matched_way by ID, way_nodes per record ---
     //
+    // A way blob's output is encoded in the same task, for a plan the node
+    // frames serve too. Indexed blobs only: their enforced claim says they hold
+    // nothing but ways, where an unindexed one can hold elements whose
+    // selection is not known yet.
     host.invocation.marker("MULTI_DEP_WAY_CLASSIFY_START");
+    let coords = crate::owned::WayCoords::of_input(&header);
+    let region_framing = RegionFraming::new(outputs, compression, host);
+    let way_framing = frame_options.as_ref().map(|_| WayFraming {
+        framing: &region_framing,
+        admission: crate::commands::prepared::Admission::new(
+            crate::tunables::EXTRACT_WAY_FRAME_BYTES,
+        ),
+        coords,
+        clean,
+    });
+    let mut way_frames: rustc_hash::FxHashMap<usize, Vec<RegionFrame>> =
+        rustc_hash::FxHashMap::default();
     let mut matched_way = Membership::new(n);
     let mut way_nodes = Membership::new(n);
     {
+        let way_framing = way_framing.as_ref();
+        let way_schedule = &way_schedule;
         let spatial = &spatial;
         let all_regions = &all_regions;
         crate::scan::classify::parallel_project_phase(
             &shared_file,
-            &way_schedule,
+            way_schedule,
             None,
             || {
                 (
-                    BatchBuilder::new(n),
-                    BatchBuilder::new(n),
-                    vec![0u64; mw],
-                    vec![0u64; mw],
-                    vec![0u64; mw],
+                    WayMatcher::new(n, spatial, all_regions),
+                    way_framing.map(|_| WayFrameLocal::new(n)),
                 )
             },
-            |_, buffer, (ways, nodes, record, ref_mask, add)| {
-                let buffer = buffer.for_selection()?;
-                let block = buffer.classify()?;
-                // Every occurrence, matched or not (see the write pass).
-                let mut extent: Extent = None;
-                let mut order = WayOrder::default();
-                for w in block.ways() {
-                    order.observe(w.id());
-                    widen(&mut extent, w.id());
-                    record.fill(0);
-                    for r in w.refs() {
-                        if spatial.or_into(r, record) && record.as_slice() == all_regions.as_slice()
-                        {
-                            break;
-                        }
-                    }
-                    if record.iter().all(|&word| word == 0) {
-                        continue;
-                    }
-                    ways.push_mask(w.id(), record);
-                    // This record's refs join its regions, less those each
-                    // ref is already spatial in (`outside_way_node_ids`'
-                    // rule, per region).
-                    for r in w.refs() {
-                        spatial.mask_into(r, ref_mask);
-                        if and_not(record, ref_mask, add) {
-                            nodes.push_mask(r, add);
-                        }
-                    }
+            |position, buffer, (matcher, frames)| {
+                let block = buffer.for_selection()?;
+                let framing = way_framing
+                    .zip(frames.as_mut())
+                    .filter(|_| way_schedule[position].claim() == Some(ElementKind::Way));
+                match framing {
+                    Some((framing, local)) => framing.classify_block(&block, matcher, local),
+                    None => Ok((matcher.classify_block(&block)?, None)),
                 }
-                Ok((ways.finish(), nodes.finish(), extent, order))
             },
-            |seq, (ways, nodes, extent, order): (PageBatch, PageBatch, Extent, WayOrder)| {
-                matched_way.install(ways);
-                way_nodes.install(nodes);
+            |seq, (matches, frames): (WayMatches, Option<Vec<RegionFrame>>)| {
+                if let Some(frames) = frames {
+                    way_frames.insert(seq, frames);
+                }
+                matched_way.install(matches.ways);
+                way_nodes.install(matches.nodes);
                 if let Some(slot) = way_extents.get_mut(seq) {
-                    *slot = extent;
+                    *slot = matches.extent;
                 }
                 if let Some(slot) = way_orders.get_mut(seq) {
-                    *slot = order;
+                    *slot = matches.order;
                 }
             },
             host,
         )?;
     }
     matched_way.freeze();
+    if !way_frames.is_empty() {
+        // Another record of a way may have matched where this one did not, and
+        // the write pass writes every record of a matched way.
+        let risky = repeat_risky(&way_orders, &way_extents);
+        way_frames.retain(|&at, _| !risky[at]);
+    }
     host.invocation.marker("MULTI_DEP_WAY_CLASSIFY_END");
 
     // --- Way repeats: the refs of every record of a matched way ID ---
@@ -708,10 +717,25 @@ pub(super) fn try_extract_multi_dependent(
         });
     }
     drop(node_extents);
+    // A way blob some region's relations may add a way to is written from a
+    // read: a way goes to its place among the matched ones.
+    for (at, frames) in way_frames {
+        if let Some(extent) = way_extents[at]
+            && !any_may_hold(&[&extra_way], Some(extent))
+        {
+            retained.insert(
+                way_schedule[at].frame_start(),
+                RetainedBlob {
+                    kind: ElementKind::Way,
+                    extent,
+                    frames,
+                },
+            );
+        }
+    }
 
     // --- Write pass ---
     host.invocation.marker("MULTI_DEP_WRITE_START");
-    let coords = crate::owned::WayCoords::of_input(&header);
     let (mut writers, framing) = open_region_writers(
         &header,
         regions,
@@ -1025,7 +1049,7 @@ type RegionWrite = (Vec<Vec<Vec<u8>>>, Vec<ExtractStats>);
 struct WriteConsumer<'a> {
     interleaved: crate::ordered_pool::Interleaved<'a>,
     schedule: &'a [BlobDesc],
-    retained: RetainedNodes,
+    retained: RetainedBlobs,
     cancel: &'a crate::host::Recorder,
     writers: &'a mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
     stats: &'a mut [ExtractStats],
@@ -1040,17 +1064,26 @@ impl WriteConsumer<'_> {
                 .remove(&self.schedule[position].frame_offset)
                 .ok_or_else(|| {
                     crate::Error::internal(
-                        "multi-extract: missing retained node frames for a write position",
+                        "multi-extract: missing retained output for a write position",
                     )
                 })?;
-            for RegionNodeFrame {
+            for RegionFrame {
                 region,
-                nodes,
+                elements,
                 bytes,
             } in retained.frames
             {
                 self.writers[region].write_raw_owned(bytes)?;
-                self.stats[region].nodes_in_bbox += nodes;
+                let stats = &mut self.stats[region];
+                match retained.kind {
+                    ElementKind::Node => stats.nodes_in_bbox += elements,
+                    ElementKind::Way => stats.ways_written += elements,
+                    ElementKind::Relation => {
+                        return Err(crate::Error::internal(
+                            "multi-extract: relation output was retained",
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -1074,7 +1107,7 @@ impl crate::ordered_pool::OrderedConsumer<RegionWrite> for WriteConsumer<'_> {
     }
 }
 
-/// In schedule order, interleave retained node frames with the decoded
+/// In schedule order, interleave retained node and way output with the decoded
 /// blobs. Each decoded element is written to every region in its final
 /// selection mask. Pool workers frame the rebuilt blocks.
 ///
@@ -1085,7 +1118,7 @@ impl crate::ordered_pool::OrderedConsumer<RegionWrite> for WriteConsumer<'_> {
 /// (`node_blob_regions`); the dependency strategies by claimed ID range
 /// (`cut_write_schedule`). The test runs in the selector, so an occurrence
 /// no admitted region takes is not validated either.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn write_pass(
     input: &PinnedInput,
     schedule: &[BlobDesc],
@@ -1094,7 +1127,7 @@ pub(super) fn write_pass(
     framing: &RegionFraming<'_>,
     writers: &mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
     stats: &mut [ExtractStats],
-    retained: RetainedNodes,
+    retained: RetainedBlobs,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
     if schedule.is_empty() && retained.is_empty() {
@@ -1111,6 +1144,10 @@ pub(super) fn write_pass(
         crate::tunables::DECODE_WORKERS_MIN,
         crate::tunables::DECODE_WORKERS_FALLBACK,
     );
+    let way_blobs = retained
+        .values()
+        .filter(|blob| blob.kind == ElementKind::Way)
+        .count();
     let decode_at = crate::ordered_pool::DecodeSchedule::from_items(schedule, |d| {
         !retained.contains_key(&d.frame_offset)
     });
@@ -1190,13 +1227,15 @@ pub(super) fn write_pass(
     consumer.emit_retained(positions)?;
     if !consumer.retained.is_empty() {
         return Err(crate::Error::internal(
-            "multi-extract: retained node frames were absent from the write schedule",
+            "multi-extract: retained output was absent from the write schedule",
         ));
     }
     host.invocation.counter(
         "multi_extract_node_frames_reused_blobs",
-        decode_at.passthrough_count(),
+        decode_at.passthrough_count() - way_blobs,
     );
+    host.invocation
+        .counter("multi_extract_way_frames_reused_blobs", way_blobs);
     Ok(())
 }
 
@@ -1286,14 +1325,8 @@ fn write_block(
                 }
             }
             Element::Way(w) => {
-                way.prepare(w, sets.coords)?;
-                let meta = clean_partial_metadata(
-                    element_metadata(ElementKind::Way, w.id(), &w.info())?,
-                    clean,
-                );
+                add_way(w, union, sets.coords, clean, way, bbs, output)?;
                 for i in regions_of(union) {
-                    ensure_way_capacity_local(&mut bbs[i], &mut output[i])?;
-                    way.write(&mut bbs[i], w.tags(), meta.as_ref());
                     if has(first, i) {
                         counts[i].ways_written += 1;
                     } else {

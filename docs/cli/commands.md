@@ -1886,8 +1886,8 @@ them in a second pass; on unsorted input it classifies every kind once for
 all regions, then writes every region in one pass in file order, copying no
 node blob raw, as its single-region extract does. Complete-ways and `--smart` classify nodes, ways and relations once for
 all regions, resolve way completion, relation parents and (smart) relation
-completion per region in shared membership tables, and write every region in
-one pass over the input. Each region's output and summary line are those of a
+completion per region in shared membership tables, and write every region
+together. Each region's output and summary line are those of a
 single-region extract with the same strategy and flags (on claims that are
 exact; see the indexdata paragraph above). The shared route
 writes every output through a buffered writer, `--direct-io` or not (see

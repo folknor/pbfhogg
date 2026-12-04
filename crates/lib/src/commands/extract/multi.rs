@@ -945,7 +945,7 @@ fn unsorted_write(
         framing,
         writers,
         stats,
-        super::multi_dep::RetainedNodes::default(),
+        super::multi_dep::RetainedBlobs::default(),
         host,
     )
 }
@@ -1073,15 +1073,7 @@ pub(super) fn open_region_writers<'a>(
         w.write_header(&header_bytes)?;
         writers.push(w);
     }
-    let framing = RegionFraming {
-        compression,
-        destinations: outputs
-            .iter()
-            .map(crate::output::BoundOutput::destination)
-            .collect(),
-        invocation: &host.invocation,
-    };
-    Ok((writers, framing))
+    Ok((writers, RegionFraming::new(outputs, compression, host)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1442,7 +1434,22 @@ pub(super) struct RegionFraming<'a> {
     invocation: &'a crate::host::Recorder,
 }
 
-impl RegionFraming<'_> {
+impl<'a> RegionFraming<'a> {
+    pub(super) fn new(
+        outputs: &'a crate::output::BoundOutputSet,
+        compression: Compression,
+        host: &'a crate::host::Entered<'_>,
+    ) -> Self {
+        Self {
+            compression,
+            destinations: outputs
+                .iter()
+                .map(crate::output::BoundOutput::destination)
+                .collect(),
+            invocation: &host.invocation,
+        }
+    }
+
     /// Frame region `region`'s blocks, consuming each as it is framed so a
     /// task never holds the uncompressed and framed copies of all its
     /// blocks at once. Checks cancellation before each frame; a framing

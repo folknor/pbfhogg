@@ -20,6 +20,7 @@ mod node_frames;
 mod polygon;
 mod simple;
 mod smart;
+mod way_frames;
 
 // ---------------------------------------------------------------------------
 // Bounding box

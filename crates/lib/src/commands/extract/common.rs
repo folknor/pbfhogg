@@ -262,6 +262,11 @@ impl WayOrder {
         });
     }
 
+    /// Whether the blob's IDs strictly increase, so that none repeats in it.
+    pub(super) fn is_increasing(self) -> bool {
+        self.increasing
+    }
+
     /// The span of canonical ordinals (`osm_id_ordinal`) the blob's IDs
     /// cover: exact when they increase, otherwise the ordinals of its whole
     /// signed `extent`, a superset (a mixed-sign extent covers 0, every
@@ -321,7 +326,7 @@ pub(super) fn select_repeat_risky(
 /// Per entry of `orders` (with its signed observed extent), whether that
 /// blob may hold a way ID another record also carries (see
 /// [`select_repeat_risky`]).
-fn repeat_risky(orders: &[WayOrder], extents: &[Extent]) -> Vec<bool> {
+pub(super) fn repeat_risky(orders: &[WayOrder], extents: &[Extent]) -> Vec<bool> {
     let mut risky: Vec<bool> = orders.iter().map(|o| !o.increasing).collect();
     let mut by_lo: Vec<(u64, u64, usize)> = orders
         .iter()

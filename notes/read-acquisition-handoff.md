@@ -13,43 +13,76 @@ tickets hold the full design inputs (`bz show N`), and
 
 ## Where we are
 
-- **#118 and #112 have landed**, in one commit on top of `3b0c1391`
-  ("Measurement variant", which holds #118's code).
-- **#117 is closed**: measured again on kernel 7.3.7, the gap is unchanged at about
-  0.18 s on direct Germany. No code change.
-- **#120 is closed**: no slowdown on the unfiltered stream, no code change.
-- **#121 has landed**: whole-file walks outside the pipelined read have read-ahead,
-  and `getid --invert` on indexed input reads whole frames.
-- **#122 is closed**: output waits about 0.3 s on planet, no code change.
-- **#113 has landed**, as the first slice of #119: kept buffered payloads are read
-  with no zero fill.
-- **#124 has landed**: planet reads with `--direct-io` peak about 0.3 GB lower. They still
-  take 0.15 to 0.2 GB more than the stream. That gap is noted on #119.
-- **Nothing is in progress.** What is open below waits for the user.
-- **Do not build the direct header work.** It is worth at most 0.18 s, on
-  `--direct-io` reads of unindexed files with small frames. The details are in `read-pipeline.md`, "Where a direct read of small frames
-  waits".
-- **#119: ask the user before starting.** What is left is one way to own payloads and
-  account for their memory. Its case is simpler code and a firm memory limit; nothing
-  measured says it makes a read faster. Codex recommends starting with direct reads into
-  aligned buffers that decode then holds (last comment on #119). The ticket scout has run: the report is
-  `.plans/scout-119.md`, and its laterals are dealt with. Keep it until #119 is settled.
-- #101 stays as decided: a filter that can reject goes positional. With
-  #118's read-ahead the stream is 5 to 8 % faster where the filter rejects
-  nothing (single cells), but nothing known before the walk identifies such a
-  file. #119 is where that gets fixed.
+- **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
+  with the procedure below, one ticket at a time.
+- **#108 is next.** Nothing has been done on it: no scout, no measurement, no spar. Then
+  #105, #103, #111, #114, #115 and #116.
+- **Nothing is in progress**, and the tree is clean. The commits for #109 and #110 are
+  local. The user pushes.
+- **Closed this session:** #106, #107, #109, #110, #117 and #123. #107 closed without a
+  code change. #109 and #110 landed (below).
+- **Parked:** #119. Ask the user before starting. Its case is simpler code and a firm
+  memory limit, and nothing measured says it makes a read faster. Keep
+  `.plans/scout-119.md` until it is settled.
+- **New, low priority, filed as leftovers:** #125 (a census that can rule out a node-first
+  index for add-locations-to-ways), #126 (getid past its memory budget), #127 (blobs
+  that multi-region extract still reads again).
+- **Do not build the direct header work** (#117). It is worth at most 0.18 s, on
+  `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
+  a direct read of small frames waits".
+- #101 stays as decided: a filter that can reject goes positional.
+
+### What #109 and #110 landed
+
+A phase that reads a blob to classify it also encodes the output, if the selection of the
+blob is final there, and the output pass writes it from memory.
+
+- `commands/prepared.rs`: the byte budget (`Admission`), the ordered delivery
+  (`write_ordered`, used by getid) and `may_lose_tag_index`.
+- `commands/extract/way_frames.rs`: the ways of a multi-region extract.
+- Broad `getid --add-referenced`: 38.7 to 32.2 s. Five regions out of planet: 43.3 to
+  34.4 s (complete-ways) and 47.7 to 39.6 s (smart). Records in
+  `reference/performance/getid.md` and `multi-extract.md`.
+
+What carried over from one to the other, and may carry further:
+
+- **Classify and encode in one walk.** Two walks ate a third to two thirds of the gain.
+- **The merged walk must refuse what the output pass refuses**, since that pass no longer
+  reads the blob. On any failure, drop the result and classify as before.
+- **Framing twice counts a dropped tag index twice** in a warning the user sees.
+- Prepared output must be written in `before_item`, ahead of a later read that fails.
+
+### Starting #108
+
+The geocode build reads its whole input a second time for the digest
+(`geocode_index/builder/mod.rs`, `input_digest.rs`). It differs from #109 and #110: the
+digest needs the original bytes in file order, some of which nothing else reads, so kept
+output does not help. Measure first how much the digest read costs on planet, beside the
+build's own reads. It may be hidden behind them, or the page cache may serve it.
 
 ## Tickets
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #119 | One owned-payload acquisition for every pipelined read of a regular file | Holds the run-reading design that was first meant for #101. See "Design inputs for #119" |
+| #108 | The geocode digest reads the input a second time | Next. See "Starting #108" |
+| #105 | CPU spent decoding fields a consumer never uses | Needs its own audit of which commands do |
+| #103 | Incidental range reads, and the getparents walker against the full scan | The walker question can retire most of ADR-0006 |
+| #111 | Unindexed and forced input is read whole by every pass | Low priority. Simple extract takes unindexed input without `--force`, by design (#106) |
+| #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
+| #115 | `seekable_from_path` still seeks and reads a sentinel | Small |
+| #116 | Test coverage left for the positional mode | Tests only |
+| #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
 
 ## Loose ends
 
 - **No matched stream comparison.** The #101 A/B compares old and new code.
   The stream figures are separate runs with the positional branch switched
   off by hand.
+- **Two stale sentences the scouts found**, both small: `docs/guide/advanced.md` says bodies
+  read by a `HeaderWalker` may be reused by later passes, and `reference/indexdata-trust.md`
+  says extract keeps no observed node extents, which multi-region extract does.
+- **Scout and review reports of closed tickets** are still in `.plans/`, with the two
+  prototype patches. All can go except `scout-119.md`. `rm` asks for confirmation here.
 
 ## Measuring a read
 
@@ -67,6 +100,9 @@ tickets hold the full design inputs (`bz show N`), and
 - Peak memory: `brokkr sidecar UUID --stat hwm`, in KiB. It is sampled every 0.1 s and
   misses a rise after the last sample, so read the last samples too
   (`--samples --tail 5`). Germany and Europe peak at their very end.
+- A planet cell right after `brokkr check` or a build starts with a cold cache and pays
+  about 7 s for the header walk. Compare phases, or use `--cache cold` where the bench
+  has it.
 - A prototype in the dirty tree answers most design questions in one planet
   cell. Revert it before every review launch.
 - `git diff --output=.plans/NAME.patch` keeps a prototype for a reviewer to read.
@@ -540,3 +576,21 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 
 - Four direct cells, Germany and planet, positional against stream: same gap as on
   7.2.14. No code changed.
+
+### Session 11, continued: #107 closed, #109 landed
+
+- #107 closed on arithmetic from a stored run. #109 looked just as empty until a broad
+  query was measured: no earlier cell named more than nine IDs.
+- The first prototype saved a third of what the second did. Walking a block twice ate the
+  rest.
+- A single planet cell after `brokkr check` runs with a cold cache. Use `--cache cold`.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on
+  the final code.
+
+### Session 11, last part: #110 landed
+
+- The worry that smart would throw most kept blobs away was wrong: it kept 15,254 of 17,529.
+- Codex's first review found the one real defect, on corrupt input: a kept blob skipped a
+  check that only the write pass makes.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
+  final code.

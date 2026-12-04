@@ -626,6 +626,13 @@ when the observed ID extent is isolated and completion membership cannot
 contain an ID in that extent for any region. Single-region complete-ways
 and smart apply the same per-blob rule.
 
+The same multi-region plans encode the matched ways of an indexed way blob
+while classifying it and keep the output, under a byte budget of its own
+(`extract/way_frames.rs`). The write pass writes it in blob order. A blob is
+read again when another record of one of its way IDs may exist, when smart
+may add a way to it, when encoding failed or when the budget is spent.
+An extract without `--config` does not do this.
+
 ### tags-filter
 
 Tag expression matching with dependency expansion. The default route

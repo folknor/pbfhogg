@@ -1434,6 +1434,10 @@ pub(crate) const EXTRACT_NODE_FRAME_BYTES: usize = 256 * 1024 * 1024;
 /// compression bound cannot fit falls back to the ordinary write pass.
 pub(crate) const EXTRACT_NODE_FRAME_RESERVATION: usize = 256 * 1024;
 
+/// Encoded way output a multi-region extract may keep between classifying the
+/// ways and writing them, beside the node frames' budget.
+pub(crate) const EXTRACT_WAY_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
 /// Region count from which multi-extract builds a `RegionGrid` to prune
 /// candidates instead of testing every region linearly.
 pub(crate) const GRID_REGION_THRESHOLD: usize = 16;

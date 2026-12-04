@@ -1710,6 +1710,27 @@ impl SelectionBlock {
         )
     }
 
+    /// [`visit_retained`](Self::visit_retained) for ways and relations selected
+    /// by what they reference. `on_id` sees each element's ID ahead of its
+    /// references.
+    #[cfg(feature = "commands")]
+    pub(crate) fn visit_retained_by_refs<'a>(
+        &'a self,
+        on_id: impl Fn(i64),
+        matches_refs: &impl Fn(SelectionRefs<'a>) -> bool,
+        mut visit: impl FnMut(Element<'a>) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_selected(
+            DenseSelection::RetainedTags,
+            |_, id| {
+                on_id(id);
+                Selection::Discard
+            },
+            Some(matches_refs),
+            |element, _| visit(element),
+        )
+    }
+
     /// Walk records selected for re-encoding, in element order. Structural
     /// checks cover the whole block. Metadata and tag values are checked
     /// before a retained record reaches `visit`. A dense column is shared by

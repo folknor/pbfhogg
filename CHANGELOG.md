@@ -732,6 +732,11 @@
 
 ### Changed
 
+- **`extract --config` with complete-ways or smart is faster.** Plans of up to 64
+  regions on indexed input keep up to 256 MiB of the ways they will write, instead of
+  reading their blobs again. Five small regions out of planet went from 43.3 to 34.4 s
+  with complete-ways and from 47.7 to 39.6 s with smart (bygg).
+
 - **`getid --add-referenced` is faster on broad queries.** On indexed input it keeps
   up to 384 MiB of the ways it will write, instead of reading their blobs again. Taking
   everything in the Denmark file out of planet went from 38.7 to 32.2 s (cold, bygg).

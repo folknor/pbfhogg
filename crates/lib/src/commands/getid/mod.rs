@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::idset::IdSet;
 
 use super::output_header::{Declared, OutputFacts, Ways};
-use super::prepared::{Admission, Prepared, Slot, write_ordered};
+use super::prepared::{Admission, Prepared, Slot, may_lose_tag_index, write_ordered};
 use super::relation_closure::{EdgeStore, RelationRefs};
 use super::{
     HeaderOverrides, ensure_node_capacity_local, ensure_relation_capacity_local,
@@ -1598,17 +1598,6 @@ fn prepare_way_blob(
         .flatten()
         .filter(|output| preparation.admission.admit(output.retained_bytes()));
     Ok((refs, output))
-}
-
-/// Whether framing `block` may drop its tag index for want of room in the blob
-/// header. The run warns with a count of those, so a block that may be framed
-/// twice, here and in pass 2, must not be one.
-fn may_lose_tag_index(block: &OwnedBlock) -> bool {
-    /// More than the header's other fields take.
-    const OTHER_FIELDS: usize = 1024;
-    let tags = block.tagdata.as_ref().map_or(0, Vec::len);
-    let members = block.way_members.as_ref().map_or(0, Vec::len);
-    (tags + members + OTHER_FIELDS) as u64 >= crate::read::blob_wire::MAX_BLOB_HEADER_SIZE
 }
 
 impl PreparedWays {

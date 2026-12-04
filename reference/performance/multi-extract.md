@@ -16,6 +16,31 @@ the 256 KiB per-output buffer, the shared region membership (they used one
 `IdSet` per region and kind) and the fused pass. 5 disjoint longitude strips
 per configured bench.
 
+### Ways kept between classification and the write pass (bygg, 2026-12-04, against `3653c03c`)
+
+Question (pbfhogg#110): the write pass read and inflated way blobs that the way phase
+had already read. What does encoding the matched ways in that phase save? Five
+regions, the strips of the dataset's configured box, indexed input, matched rounds
+(`--rounds 4`), Linux 7.3.7 (xanmod). The variant is commit `bb16fa8d`, an earlier state
+of the landing commit with a weaker metadata check. The landed code took 34.5 s on planet
+complete-ways (brokkr run `4194151d`, best of two):
+
+| Workload | Before | After | Invocation |
+|---|---:|---:|---|
+| planet, complete-ways | 43.3 s | 34.4 s | `e79ea273` |
+| planet, smart | 47.7 s | 39.6 s | `ecf95925` |
+| Germany, complete-ways | 3.48 s | 2.83 s | `7268b32d` |
+
+Medians, faster in 4 of 4 each. Of planet's 17,529 way blobs, complete-ways wrote
+17,081 from memory and smart 15,254 (single cells `7e683baf`, `1fdf2853`). Sampled
+peak resident memory, one cell each: planet complete-ways 0.90 to 0.99 GB, Germany
+0.56 to 0.63.
+
+A first version classified a blob and then walked it again to encode. Planet
+complete-ways took 37.5 s in a prototype (`5c6b0669`) and 35.0 s with one walk
+(`7d9b1869`), single cells. A plan whose regions select most of a file was not measured:
+past the byte budget the remaining blobs are read again as before.
+
 ### Exact range tests and per-region node blob admission (bygg, 2026-12-01, variant uncommitted against `1fd53389`)
 
 The dependency engine's `Membership` range test went from 4,096-ID page

@@ -51,9 +51,11 @@ pub(super) struct NodeFrame {
 
 pub(super) type RetainedFrames = FxHashMap<u64, NodeFrame>;
 
-pub(super) struct RegionNodeFrame {
+/// One frame of a region's output and the elements it adds to the region's
+/// count.
+pub(super) struct RegionFrame {
     pub(super) region: usize,
-    pub(super) nodes: u64,
+    pub(super) elements: u64,
     pub(super) bytes: Vec<u8>,
 }
 
@@ -112,7 +114,7 @@ pub(super) fn speculate_multi(
     budget: &Mutex<Budget>,
     local: &mut MultiFrameLocal,
     metrics: &WriterMetrics,
-) -> Option<Vec<RegionNodeFrame>> {
+) -> Option<Vec<RegionFrame>> {
     let hit_limit = options.limits.hits.min(DEFAULT_ELEMENT_CAP.get());
     let mut active = 0u64;
     let mut work = block
@@ -166,7 +168,7 @@ fn frame_multi_nodes(
     options: &Options<'_>,
     local: &mut MultiFrameLocal,
     metrics: &WriterMetrics,
-) -> Result<Option<Vec<RegionNodeFrame>>> {
+) -> Result<Option<Vec<RegionFrame>>> {
     let MultiFrameLocal {
         masks,
         builders,
@@ -221,9 +223,9 @@ fn frame_multi_nodes(
         let Some(bytes) = frame_builder(&mut builders[i], &options.compression, metrics)? else {
             return Ok(None);
         };
-        framed.push(RegionNodeFrame {
+        framed.push(RegionFrame {
             region: i,
-            nodes: counts[i] as u64,
+            elements: counts[i] as u64,
             bytes,
         });
     }
@@ -569,7 +571,7 @@ mod tests {
     const LARGE: &str = "-5,-5,5,5";
 
     #[derive(Default)]
-    struct Counters(Mutex<[i64; 5]>);
+    struct Counters(Mutex<[i64; 6]>);
 
     impl crate::debug::InstrumentSink for Counters {
         fn marker(&self, _: &str) {}
@@ -581,6 +583,7 @@ mod tests {
                 "extract_node_frames_reused" => 2,
                 "multi_extract_node_frames_encoded_blobs" => 3,
                 "multi_extract_node_frames_reused_blobs" => 4,
+                "multi_extract_way_frames_reused_blobs" => 5,
                 _ => return,
             };
             self.0.lock().expect("counter lock")[slot] = value;
@@ -974,13 +977,13 @@ mod tests {
     }
 
     /// Run a multi-extract with frames, check every output against its
-    /// frames-disabled single extract, and return the stats and the
-    /// encoded and reused blob counts.
+    /// frames-disabled single extract, and return the stats and the counts of
+    /// node blobs encoded and reused and of way blobs reused.
     fn multi_parity(
         input: &Path,
         regions: &[Region],
         strategy: ExtractStrategy,
-    ) -> (Vec<super::super::ExtractStats>, (i64, i64)) {
+    ) -> (Vec<super::super::ExtractStats>, (i64, i64, i64)) {
         let dir = crate::path_guard::tests::scratch();
         let clean = CleanAttrs {
             uid: true,
@@ -1013,7 +1016,7 @@ mod tests {
             &owner,
         )
         .expect("multi-extract");
-        let [.., encoded, reused] = *counters.0.lock().expect("counter lock");
+        let [.., encoded, reused, ways] = *counters.0.lock().expect("counter lock");
         for (i, (path, region)) in paths.iter().zip(regions).enumerate() {
             let (baseline, _, _) = run_region(
                 input,
@@ -1027,7 +1030,66 @@ mod tests {
                 "{strategy:?} region {i} output bytes differ"
             );
         }
-        (stats, (encoded, reused))
+        (stats, (encoded, reused, ways))
+    }
+
+    /// A way blob's output is kept unless the selection of one of its ways can
+    /// still change: another record of the way ID, in the blob or elsewhere, or
+    /// a way that smart adds for a relation.
+    #[test]
+    fn multi_extract_keeps_way_output_only_where_the_selection_is_final() {
+        use crate::MemberId;
+
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        let mut writer = PbfWriter::new(
+            std::fs::File::create(&input).expect("create input"),
+            Compression::None,
+        );
+        let header = HeaderBuilder::new().sorted().historical();
+        writer
+            .write_header(&header.build().expect("header"))
+            .expect("write header");
+        let mut bb = BlockBuilder::new();
+        bb.add_node(1, 0, 0, [], None);
+        bb.add_node(2, OUTSIDE, 0, [], None);
+        let nodes = bb.take().expect("encode block").expect("nonempty block");
+        writer.write_primitive_block(nodes).expect("write nodes");
+        // Node 1 is inside both regions and node 2 only inside the large one.
+        for ways in [
+            &[(10, 1), (11, 2)][..],
+            &[(20, 1), (20, 2)],
+            &[(30, 1)],
+            &[(30, 2)],
+            &[(40, 1), (41, 2)],
+        ] {
+            for &(id, node) in ways {
+                bb.add_way(id, [("name", "way")], &[node], None);
+            }
+            let block = bb.take().expect("encode block").expect("nonempty block");
+            writer.write_primitive_block(block).expect("write ways");
+        }
+        let members = [40, 41].map(|id| MemberData {
+            id: MemberId::Way(id),
+            role: "outer",
+        });
+        bb.add_relation(50, [("type", "multipolygon")], &members, None);
+        let relation = bb.take().expect("encode block").expect("nonempty block");
+        writer
+            .write_primitive_block(relation)
+            .expect("write relation");
+        writer.flush().expect("flush fixture");
+
+        let regions = [SMALL, LARGE].map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
+        for (strategy, kept) in [
+            (ExtractStrategy::CompleteWays, 2),
+            (ExtractStrategy::Smart, 1),
+        ] {
+            let (stats, (_, _, ways)) = multi_parity(&input, &regions, strategy);
+            assert_eq!(ways, kept, "{strategy:?}");
+            assert_eq!(stats[0].ways_written, 6, "{strategy:?}");
+            assert_eq!(stats[1].ways_written, 8, "{strategy:?}");
+        }
     }
 
     #[test]
@@ -1055,7 +1117,8 @@ mod tests {
             for regions in [&bboxes, &mixed] {
                 for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
                     let (stats, frames) = multi_parity(&input, regions, strategy);
-                    assert_eq!(frames, (3, 2), "{strategy:?} indexed={indexed}");
+                    let ways = i64::from(indexed);
+                    assert_eq!(frames, (3, 2, ways), "{strategy:?} indexed={indexed}");
                     assert_eq!(stats[0].nodes_from_ways, 1);
                     assert_eq!(stats[1].nodes_from_ways, 0);
                 }
@@ -1116,7 +1179,7 @@ mod tests {
             [SMALL, "-1,1.5,1,2.5"].map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
         for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
             let (stats, frames) = multi_parity(&input, &regions, strategy);
-            assert_eq!(frames, (2, 1), "{strategy:?}");
+            assert_eq!(frames, (2, 1, 0), "{strategy:?}");
             assert_eq!(stats[0].nodes_in_bbox, 3, "{strategy:?}");
             assert_eq!(stats[1].nodes_in_bbox, 2, "{strategy:?}");
         }

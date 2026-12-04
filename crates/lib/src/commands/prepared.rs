@@ -13,6 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use rustc_hash::FxHashMap;
 
 use crate::Result;
+use crate::block_builder::OwnedBlock;
 use crate::error::Error;
 use crate::ordered_pool::{DecodeSchedule, Interleaved, OrderedConsumer};
 use crate::read::block::BlockBuffer;
@@ -55,6 +56,17 @@ impl Admission {
         *left = left.and_then(|left| left.checked_sub(bytes));
         left.is_some()
     }
+}
+
+/// Whether framing `block` may drop its tag index for want of room in the blob
+/// header. The run warns with a count of those, so a block that may be framed
+/// twice, to be kept and again by the output pass, must not be one.
+pub(crate) fn may_lose_tag_index(block: &OwnedBlock) -> bool {
+    /// More than the header's other fields take.
+    const OTHER_FIELDS: usize = 1024;
+    let tags = block.tagdata.as_ref().map_or(0, Vec::len);
+    let members = block.way_members.as_ref().map_or(0, Vec::len);
+    (tags + members + OTHER_FIELDS) as u64 >= crate::read::blob_wire::MAX_BLOB_HEADER_SIZE
 }
 
 /// One schedule entry's output, in schedule order.

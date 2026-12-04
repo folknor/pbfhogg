@@ -35,9 +35,9 @@ osmium's `export` reads a user-supplied JSON config that can override
 per-element geometry type, property inclusion, and area classification.
 pbfhogg's `export` has no config file - the rules are fixed:
 
-- **Area detection** (`crates/lib/src/commands/export/geometry.rs::is_area_way`,
-  `is_area_tags`): a way becomes a `Polygon` only if it is closed
-  (`first ref == last ref`, at least 4 refs) AND its tags pass the area
+- **Area detection** (`is_area_tags` in
+  `crates/lib/src/commands/export/geometry.rs`): a way becomes a `Polygon`
+  only if it is closed (`first ref == last ref`, at least 4 refs) AND its tags pass the area
   heuristic - `area=no` always disqualifies; otherwise `area=yes` or the
   presence of any of `building`, `landuse`, `natural`, `leisure`,
   `amenity`, `boundary`, `waterway` (`AREA_KEYS`) qualifies. Every other
@@ -45,13 +45,13 @@ pbfhogg's `export` has no config file - the rules are fixed:
   Area classification is by node refs; the serialized ring is closed
   geometrically, gaining a closing position when the first and last
   node locations differ. Polygon exterior rings are re-wound
-  counterclockwise (`write_way_geometry`'s signed-area check, computed
+  counterclockwise (`way_shape`'s signed-area check, computed
   exactly on the emitted seven-decimal coordinates). A ring whose
   signed area at emitted precision is zero (collinear, collapsed by
   rounding, or a self-intersecting ring whose lobes cancel exactly) is
   skipped and counted as an invalid way, not emitted as a degenerate
   polygon. Self-intersection is not otherwise checked.
-- **Coordinate domain** (`geometry.rs::emitted_position`): a node or way
+- **Coordinate domain** (`Positions::push` in `geometry.rs`): a node or way
   with any emitted position outside longitude -180..=180 or latitude
   -90..=90 is skipped and counted (invalid nodes, invalid ways), judged on
   the seven-decimal text written. osmium likewise drops and counts an

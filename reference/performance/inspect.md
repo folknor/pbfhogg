@@ -1,5 +1,18 @@
 # Inspect
 
+## inspect --show finds a node without building the others (bygg, 2026-12-04, worktree on `2bf138c7`)
+
+On an unindexed file the lookup decodes every block and built every element, metadata
+included, until one matched. It now walks the node columns and builds only the match,
+and for ways and relations it walks only the requested kind.
+
+```sh
+brokkr run pbfhogg -- inspect --show n999999999999 data/germany-20260224-seq4704.osm.pbf
+```
+
+A miss over the whole file took 29.7 and 29.8 s before and 22.1 s after, single warm
+runs. A way miss took 19.7 s after and was not timed before.
+
 ## Shard lock deferral and partition owners (bygg, 2026-11-30, against `fec263ac`)
 
 ```sh

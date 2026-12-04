@@ -280,33 +280,47 @@ fn format_block(
     cap: usize,
     drained: &mut dyn FnMut(&mut Chunk) -> bool,
 ) -> Result<(), Overflow> {
-    // Dense metadata is decoded only when printed; the block was validated
-    // whole either way.
-    let elements = if opts.metadata {
-        block.elements()
-    } else {
-        block.elements_skip_metadata()
-    };
     let mut seen = SeenKeys::default();
-    for element in elements {
+    let mut untagged = 0;
+    let format = |element| {
         let start = chunk.bytes.len();
         match format_element(&element, opts, positions, &mut seen, escaped, chunk, cap) {
-            Ok(false) => continue,
+            Ok(false) => Ok(()),
             Ok(true) => {
                 chunk.ends.push(chunk.bytes.len());
-                if !drained(chunk) {
-                    return Ok(());
+                if drained(chunk) {
+                    Ok(())
+                } else {
+                    Err(Halt::Done)
                 }
             }
-            Err(Stop::Overflow) => return Err(Overflow),
+            Err(Stop::Overflow) => Err(Halt::Overflow),
             Err(Stop::Refused(error)) => {
                 chunk.bytes.truncate(start);
                 chunk.error = Some(error);
-                return Ok(());
+                Err(Halt::Done)
             }
         }
+    };
+    // Untagged nodes, most of them, are counted and never built.
+    let wants_nodes = admits_nodes(opts.types);
+    let keep = |row: crate::read::dense::NodeRow| {
+        untagged += u64::from(wants_nodes && !row.tagged);
+        Ok(wants_nodes && row.tagged)
+    };
+    let halted = block.visit_elements(opts.metadata, keep, format);
+    chunk.stats.skipped_untagged_nodes += untagged;
+    match halted {
+        Ok(()) | Err(Halt::Done) => Ok(()),
+        Err(Halt::Overflow) => Err(Overflow),
     }
-    Ok(())
+}
+
+/// Why a block's elements stopped early.
+enum Halt {
+    /// The caller stopped it, or a refusal is recorded in the chunk.
+    Done,
+    Overflow,
 }
 
 /// Selects and formats one element, counting it. `Ok(true)` when a feature
@@ -330,7 +344,7 @@ fn format_element<'a>(
     };
     match element {
         Element::Node(node) if admits_nodes(opts.types) => {
-            let point = Point {
+            let point = || Point {
                 lon: Ordinate {
                     nano: node.nano_lon_exact(),
                     deg: node.lon(),
@@ -345,7 +359,7 @@ fn format_element<'a>(
             })
         }
         Element::DenseNode(node) if admits_nodes(opts.types) => {
-            let point = Point {
+            let point = || Point {
                 lon: Ordinate {
                     nano: node.nano_lon_exact(),
                     deg: node.lon(),
@@ -384,12 +398,13 @@ struct Feature<'f, 'a> {
 impl<'a> Feature<'_, 'a> {
     /// A tagged node selected by `--bbox` and the expressions becomes a
     /// Point; an untagged one, or one outside the geographic domain, is
-    /// counted. `meta` is read only under `--metadata`.
+    /// counted. `point` is computed only for a tagged node that a selection
+    /// needs it for, and `meta` is read only under `--metadata`.
     fn node<T>(
         &mut self,
         id: i64,
         tags: T,
-        point: Point,
+        point: impl FnOnce() -> Point,
         meta: impl FnOnce() -> Option<MetaClaims<'a>>,
     ) -> Result<bool, Stop>
     where
@@ -400,14 +415,18 @@ impl<'a> Feature<'_, 'a> {
             self.chunk.stats.skipped_untagged_nodes += 1;
             return Ok(false);
         }
-        if opts
-            .bbox
-            .as_ref()
-            .is_some_and(|bbox| !bbox.contains(point.lat.deg, point.lon.deg))
-            || !matches_expressions(&opts.expressions, &tags, &node_kind())
-        {
+        let selected = || matches_expressions(&opts.expressions, &tags, &node_kind());
+        let point = if let Some(bbox) = &opts.bbox {
+            let point = point();
+            if !bbox.contains(point.lat.deg, point.lon.deg) || !selected() {
+                return Ok(false);
+            }
+            point
+        } else if selected() {
+            point()
+        } else {
             return Ok(false);
-        }
+        };
         if !self.positions.fill_point(point.lon, point.lat) {
             self.chunk.stats.skipped_invalid_nodes += 1;
             return Ok(false);
@@ -802,6 +821,54 @@ mod tests {
         let (got, counts) = run(&garbled_input, &opts, usize::MAX);
         assert_eq!(counts, want_counts);
         assert!(got == want, "output differs");
+    }
+
+    /// A block that mixes kinds is formatted in element order, and a consumer
+    /// that stops on a way leaves the nodes after it uncounted.
+    #[test]
+    fn a_mixed_block_keeps_order_counts_and_early_stops() {
+        use crate::read::wire_fixtures::{Group, block, deltas, dense, field_bytes, way};
+
+        let mut located = way(20, &[1, 2], (1, 2));
+        field_bytes(&mut located, 9, &deltas(&[10, 30]));
+        field_bytes(&mut located, 10, &deltas(&[20, 40]));
+        let nodes = |id| Group {
+            dense: Some(dense(&[(id, 10, 20), (id + 1, 30, 40)], &[1, 2, 0, 0])),
+            ..Group::default()
+        };
+        let ways = Group {
+            ways: vec![located],
+            ..Group::default()
+        };
+        let bytes = block(&["", "k", "v"], &[nodes(1), ways, nodes(5)]);
+        let block = PrimitiveBlock::from_vec(bytes).expect("decode");
+
+        let run = |types, stop_after: usize| {
+            let mut opts = options(ExportFormat::GeoJsonSeq, false);
+            opts.types = types;
+            let mut chunk = Chunk::default();
+            let done = format_block(
+                &block,
+                &opts,
+                &mut Positions::default(),
+                &mut EscapedStrings::default(),
+                &mut chunk,
+                usize::MAX,
+                &mut |chunk| chunk.ends.len() < stop_after,
+            );
+            assert!(done.is_ok());
+            let text = String::from_utf8(chunk.bytes).expect("UTF-8");
+            let order: Vec<_> = text
+                .match_indices("\"@type\":\"")
+                .map(|(at, m)| text[at + m.len()..].chars().next())
+                .collect();
+            (order, chunk.stats.skipped_untagged_nodes)
+        };
+        let (n, w) = (Some('n'), Some('w'));
+        assert_eq!(run(ExportTypes::All, usize::MAX), (vec![n, w, n], 2));
+        assert_eq!(run(ExportTypes::All, 2), (vec![n, w], 1));
+        assert_eq!(run(ExportTypes::WaysOnly, usize::MAX), (vec![w], 0));
+        assert_eq!(run(ExportTypes::NodesOnly, usize::MAX), (vec![n, n], 2));
     }
 
     #[test]

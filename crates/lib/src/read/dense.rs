@@ -122,10 +122,7 @@ pub struct DenseNodeIter<'a> {
     clat: i64,
     dlons: PackedSint64Iter<'a>,
     clon: i64,
-    /// Cursor over the raw packed int32 bytes of keys_vals.
-    /// We scan forward through varints to find 0 delimiters between nodes' tags.
-    kv_data: &'a [u8],
-    kv_pos: usize,
+    tag_runs: TagRuns<'a>,
     info_iter: Option<DenseNodeInfoIter<'a>>,
     granularity: i64,
     lat_offset: i64,
@@ -157,8 +154,7 @@ impl<'a> DenseNodeIter<'a> {
             clat: 0,
             dlons: PackedSint64Iter::new(dense.lon_data),
             clon: 0,
-            kv_data: dense.keys_vals_data,
-            kv_pos: 0,
+            tag_runs: TagRuns::new(dense.keys_vals_data),
             info_iter,
             granularity: i64::from(block.granularity),
             lat_offset: block.lat_offset,
@@ -178,8 +174,7 @@ impl<'a> DenseNodeIter<'a> {
             clat: 0,
             dlons: PackedSint64Iter::new(dense.lon_data),
             clon: 0,
-            kv_data: dense.keys_vals_data,
-            kv_pos: 0,
+            tag_runs: TagRuns::new(dense.keys_vals_data),
             info_iter: None,
             granularity: i64::from(block.granularity),
             lat_offset: block.lat_offset,
@@ -196,8 +191,7 @@ impl<'a> DenseNodeIter<'a> {
             clat: 0,
             dlons: PackedSint64Iter::empty(),
             clon: 0,
-            kv_data: &[],
-            kv_pos: 0,
+            tag_runs: TagRuns::new(&[]),
             info_iter: None,
             granularity: i64::from(block.granularity),
             lat_offset: block.lat_offset,
@@ -206,10 +200,22 @@ impl<'a> DenseNodeIter<'a> {
     }
 }
 
-impl<'a> DenseNodeIter<'a> {
+/// The tag runs of a dense group's rows, one per row, from its validated
+/// `keys_vals` column.
+struct TagRuns<'a> {
+    /// The raw packed int32 bytes of the column, and how far they are read.
+    kv_data: &'a [u8],
+    kv_pos: usize,
+}
+
+impl<'a> TagRuns<'a> {
+    fn new(kv_data: &'a [u8]) -> Self {
+        Self { kv_data, kv_pos: 0 }
+    }
+
     /// The next row's tag run, stepping `kv_pos` past it and its delimiter.
     #[inline(always)]
-    fn tag_run(&mut self) -> &'a [u8] {
+    fn next_run(&mut self) -> &'a [u8] {
         // Scan through packed int32 varints to find the 0 delimiter
         // that separates this node's tags from the next node's.
         //
@@ -253,7 +259,9 @@ impl<'a> DenseNodeIter<'a> {
 
         &self.kv_data[tag_start..tag_end]
     }
+}
 
+impl<'a> DenseNodeIter<'a> {
     /// Pass over up to `n` rows without building them, column by column,
     /// and return how many there were: the state afterwards is what that
     /// many calls to `next` leave. IDs bound the walk; the coordinate
@@ -274,7 +282,7 @@ impl<'a> DenseNodeIter<'a> {
                 }
                 _ => super::block::arrays_end_together(false, "dense id/lat/lon"),
             }
-            self.tag_run();
+            self.tag_runs.next_run();
         }
         if skipped < n {
             super::block::arrays_end_together(
@@ -307,7 +315,7 @@ impl<'a> Iterator for DenseNodeIter<'a> {
                 self.clat = self.clat.wrapping_add(dlat);
                 self.clon = self.clon.wrapping_add(dlon);
 
-                let tag_bytes = self.tag_run();
+                let tag_bytes = self.tag_runs.next_run();
 
                 Some(DenseNode {
                     block: self.block,
@@ -949,6 +957,62 @@ impl<'a> DenseInfoFold<'a> {
         super::block::arrays_end_together(row.is_some(), "dense info column");
         row
     }
+}
+
+/// A node as a selection sees it, before anything is built from it. The
+/// coordinates are the stored ones, unscaled.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NodeRow {
+    pub(crate) id: i64,
+    pub(crate) raw_lat: i64,
+    pub(crate) raw_lon: i64,
+    pub(crate) tagged: bool,
+}
+
+/// Show `keep` every row of a validated dense group and build the rows it
+/// selects for `visit`. The rest are only summed past: building them all for
+/// a filter that drops most of them cost more than the filter's own work
+/// (reference/performance/add-locations-to-ways.md, "Node rebuild from raw
+/// columns").
+pub(super) fn visit_kept<'a, E>(
+    block: &'a WireBlock<'static>,
+    dense: WireDenseNodes<'a>,
+    metadata: bool,
+    keep: &mut impl FnMut(NodeRow) -> std::result::Result<bool, E>,
+    visit: &mut impl FnMut(DenseNode<'a>) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    use protohoggr::zigzag_decode_64;
+
+    let mut ids = Cursor::new(dense.id_data);
+    let mut lats = Cursor::new(dense.lat_data);
+    let mut lons = Cursor::new(dense.lon_data);
+    let (mut id, mut lat, mut lon) = (0_i64, 0_i64, 0_i64);
+    let mut tags = TagRuns::new(dense.keys_vals_data);
+    let mut info = metadata.then(|| DenseInfoFold::new(block, dense));
+    let mut slot = 0;
+    while !ids.is_empty() {
+        let did = validated(ids.read_varint(), "DenseNodes id");
+        let dlat = validated(lats.read_varint(), "DenseNodes lat");
+        let dlon = validated(lons.read_varint(), "DenseNodes lon");
+        // The same modular sums as `DenseNodeIter::next`.
+        id = id.wrapping_add(zigzag_decode_64(did));
+        lat = lat.wrapping_add(zigzag_decode_64(dlat));
+        lon = lon.wrapping_add(zigzag_decode_64(dlon));
+        let tag_bytes = tags.next_run();
+        let row = NodeRow {
+            id,
+            raw_lat: lat,
+            raw_lon: lon,
+            tagged: !tag_bytes.is_empty(),
+        };
+        if keep(row)? {
+            let info = info.as_mut().and_then(|info| info.at(slot));
+            visit(DenseNode::located(block, (id, lat, lon), tag_bytes, info))?;
+        }
+        slot += 1;
+    }
+    super::block::arrays_end_together(lats.is_empty() && lons.is_empty(), "dense id/lat/lon");
+    Ok(())
 }
 
 /// A [`DenseInfoFold`] over whichever group of one block the caller is in,

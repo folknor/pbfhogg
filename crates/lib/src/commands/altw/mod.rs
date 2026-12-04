@@ -1780,7 +1780,7 @@ fn write_output_decode_all(
                 &block,
                 &mut bb,
                 &mut output,
-                Some(&NodeIndex::Sparse(index)),
+                &NodeIndex::Sparse(index),
                 keep_untagged_nodes,
                 relation_member_node_ids,
                 &mut refs_buf,
@@ -1815,19 +1815,103 @@ fn write_output_decode_all(
 use super::flush_local;
 use crate::owned::{dense_node_metadata, element_metadata};
 
-/// Process a single `PrimitiveBlock`, writing elements into the thread-local
-/// `BlockBuilder` and flushing complete blocks into `output`.
+/// Write one retained node.
 ///
-/// `node_index` is `None` in the indexed node pass, which rebuilds node
-/// blobs while the store is still being filled; its caller has refused any
-/// foreign kind first, so a way reaching the node-only rebuild is a broken
-/// invariant.
+/// It keeps its content at the OSM data model's precision, not its source
+/// framing: a rebuilt block is default-framed (docs/cli/commands.md "PBF
+/// rebuild precision"). Both engines write through here, so they stay
+/// digest-equal.
+fn write_node(
+    node: &Element<'_>,
+    bb: &mut BlockBuilder,
+    output: &mut Vec<OwnedBlock>,
+) -> crate::Result<()> {
+    match node {
+        Element::DenseNode(dn) => {
+            ensure_node_capacity_local(bb, output)?;
+            let meta = dense_node_metadata(dn)?;
+            bb.add_node_dense(
+                dn.id(),
+                dn.decimicro_lat()?,
+                dn.decimicro_lon()?,
+                dn.tags(),
+                meta.as_ref(),
+            );
+        }
+        Element::Node(n) => {
+            ensure_node_capacity_local(bb, output)?;
+            let meta = element_metadata(ElementKind::Node, n.id(), &n.info())?;
+            bb.add_node_partial(
+                n.id(),
+                n.decimicro_lat()?,
+                n.decimicro_lon()?,
+                n.tags(),
+                meta.as_ref(),
+            );
+        }
+        Element::Way(_) | Element::Relation(_) => {
+            return Err(Error::internal("a way or relation reached the node writer"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a node stays in the output when untagged nodes are dropped.
+fn is_kept(row: crate::read::dense::NodeRow, relation_member_node_ids: Option<&IdSet>) -> bool {
+    row.tagged || relation_member_node_ids.is_some_and(|ids| ids.get(row.id))
+}
+
+/// Rebuild a block of nodes without the untagged ones no relation holds,
+/// flushing complete blocks into `output`. `seen` is shown every node, the
+/// dropped ones too. A block holding another kind is a broken invariant: the
+/// caller refuses one that contradicts its claim.
 ///
-/// Packed runs have little room to save work in Germany's default sparse
-/// filter. It keeps about 5% of nodes, and retained-node encoding plus
-/// the entire final builder flush accounts for about 3% of command wall
-/// at the measured worker rate. A packed writer would still emit the
-/// compact dictionary and indexdata. See reference/performance/add-locations-to-ways.md.
+/// Only the kept nodes are built, about 5% of Germany's. Packed runs have
+/// little room to save work on those: retained-node encoding plus the entire
+/// final builder flush accounts for about 3% of command wall at the measured
+/// worker rate. A packed writer would still emit the compact dictionary and
+/// indexdata. See reference/performance/add-locations-to-ways.md.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn rebuild_kept_nodes(
+    block: &PrimitiveBlock,
+    bb: &mut BlockBuilder,
+    output: &mut Vec<OwnedBlock>,
+    relation_member_node_ids: Option<&IdSet>,
+    mut seen: impl FnMut(crate::read::dense::NodeRow) -> crate::Result<()>,
+) -> crate::Result<Stats> {
+    if block
+        .element_kinds()
+        .foreign_to(ElementKind::Node)
+        .is_some()
+    {
+        return Err(Error::internal(
+            "a way or relation reached the node rebuild past its blob's kind check",
+        ));
+    }
+    let mut read = 0_u64;
+    let mut written = 0_u64;
+    block.visit_elements(
+        true,
+        |row| {
+            seen(row)?;
+            read += 1;
+            Ok(is_kept(row, relation_member_node_ids))
+        },
+        |node| {
+            written += 1;
+            write_node(&node, bb, output)
+        },
+    )?;
+    Ok(Stats {
+        nodes_read: read,
+        nodes_written: written,
+        nodes_dropped: read - written,
+        ..Stats::default()
+    })
+}
+
+/// Process a single `PrimitiveBlock` of any kinds, writing elements into the
+/// thread-local `BlockBuilder` and flushing complete blocks into `output`.
 ///
 /// Way refs resolve via inline `SparseArrayIndex::get`. The earlier
 /// `resolve_batch_locations` pre-pass that converted random sparse mmap
@@ -1843,7 +1927,7 @@ fn process_block(
     block: &PrimitiveBlock,
     bb: &mut BlockBuilder,
     output: &mut Vec<OwnedBlock>,
-    node_index: Option<&NodeIndex<'_>>,
+    node_index: &NodeIndex<'_>,
     keep_untagged_nodes: bool,
     relation_member_node_ids: Option<&IdSet>,
     refs_buf: &mut Vec<i64>,
@@ -1853,62 +1937,18 @@ fn process_block(
 
     let mut members_buf: Vec<MemberData<'_>> = Vec::new();
 
-    for element in block.elements() {
+    let mut nodes_read = 0;
+    let keep = |row| {
+        nodes_read += 1;
+        Ok(keep_untagged_nodes || is_kept(row, relation_member_node_ids))
+    };
+    block.visit_elements(true, keep, |element| {
         match &element {
-            Element::DenseNode(dn) => {
-                stats.nodes_read += 1;
-                let has_tags = dn.tags().next().is_some();
-                if keep_untagged_nodes
-                    || has_tags
-                    || relation_member_node_ids.is_some_and(|ids| ids.get(dn.id()))
-                {
-                    ensure_node_capacity_local(bb, output)?;
-                    // A retained node keeps its content at the OSM data
-                    // model's precision, not its source framing: a rebuilt
-                    // block is default-framed (docs/cli/commands.md "PBF
-                    // rebuild precision"). The external engine rebuilds
-                    // retained nodes by the same conversion, so the engines
-                    // stay digest-equal.
-                    let meta = dense_node_metadata(dn)?;
-                    bb.add_node_dense(
-                        dn.id(),
-                        dn.decimicro_lat()?,
-                        dn.decimicro_lon()?,
-                        dn.tags(),
-                        meta.as_ref(),
-                    );
-                    stats.nodes_written += 1;
-                } else {
-                    stats.nodes_dropped += 1;
-                }
-            }
-            Element::Node(n) => {
-                stats.nodes_read += 1;
-                let has_tags = n.tags().next().is_some();
-                if keep_untagged_nodes
-                    || has_tags
-                    || relation_member_node_ids.is_some_and(|ids| ids.get(n.id()))
-                {
-                    ensure_node_capacity_local(bb, output)?;
-                    let meta = element_metadata(ElementKind::Node, n.id(), &n.info())?;
-                    bb.add_node_partial(
-                        n.id(),
-                        n.decimicro_lat()?,
-                        n.decimicro_lon()?,
-                        n.tags(),
-                        meta.as_ref(),
-                    );
-                    stats.nodes_written += 1;
-                } else {
-                    stats.nodes_dropped += 1;
-                }
+            Element::DenseNode(_) | Element::Node(_) => {
+                write_node(&element, bb, output)?;
+                stats.nodes_written += 1;
             }
             Element::Way(w) => {
-                let Some(node_index) = node_index else {
-                    return Err(Error::internal(
-                        "a way reached the node-only rebuild past its blob's kind check",
-                    ));
-                };
                 ensure_way_capacity_local(bb, output)?;
                 refs_buf.clear();
                 refs_buf.extend(w.refs());
@@ -1940,7 +1980,10 @@ fn process_block(
                 stats.relations_written += 1;
             }
         }
-    }
+        crate::Result::Ok(())
+    })?;
+    stats.nodes_read = nodes_read;
+    stats.nodes_dropped = nodes_read - stats.nodes_written;
 
     Ok(stats)
 }
@@ -1994,6 +2037,126 @@ mod tests {
         });
         host.invocation = Invocation::with_sink(Arc::clone(&mode) as _);
         (host, mode)
+    }
+
+    /// Several groups, dense and plain nodes, equal-coordinate duplicates
+    /// that differ in their tags and more kept nodes than one output block
+    /// holds.
+    fn wide_node_block() -> Vec<u8> {
+        use crate::read::wire_fixtures::{Group, block, dense, plain_node};
+
+        let mut rows = Vec::new();
+        let mut keys_vals = Vec::new();
+        for i in 0..9_000_i64 {
+            let id = i / 2;
+            rows.push((id, id * 3, -id * 5));
+            if i % 10 != 0 {
+                keys_vals.extend([1, if i % 2 == 0 { 2 } else { 3 }]);
+            }
+            keys_vals.push(0);
+        }
+        block(
+            &["", "k", "v", "w"],
+            &[
+                Group {
+                    nodes: vec![
+                        plain_node(9_001, 4, 4, &[(1, 2)], Some([2, 7, 9, 3, 1])),
+                        plain_node(9_002, 5, 5, &[], Some([3, 8, 9, 3, 1])),
+                    ],
+                    dense: Some(dense(&rows, &keys_vals)),
+                    ..Group::default()
+                },
+                Group {
+                    dense: Some(dense(&[(9_003, 6, 6), (9_004, 7, 7)], &[])),
+                    ..Group::default()
+                },
+            ],
+        )
+    }
+
+    /// The column walk shows the same nodes and writes the same blocks as
+    /// building every element and filtering afterwards.
+    #[test]
+    fn kept_node_rebuild_matches_the_element_walk() {
+        use crate::{Element, PrimitiveBlock};
+
+        let mut members = crate::idset::IdSet::new();
+        for id in [-9, -4, 2, 3, 9, 9_002, 9_004] {
+            members.insert(id);
+        }
+        let mut fixtures = crate::read::wire_fixtures::projection_fixtures();
+        fixtures.push(("more kept nodes than a block holds", wide_node_block()));
+        for (name, bytes) in fixtures {
+            let block = PrimitiveBlock::from_vec(bytes).expect("fixture");
+            let kinds = block.element_kinds();
+            if kinds.foreign_to(crate::ElementKind::Node).is_some() {
+                // A block of another kind never reaches the rebuild.
+                let refused = super::rebuild_kept_nodes(
+                    &block,
+                    &mut BlockBuilder::new(),
+                    &mut Vec::new(),
+                    None,
+                    |_| panic!("{name}: the block was walked"),
+                );
+                assert!(
+                    refused
+                        .err()
+                        .is_some_and(|e| e.to_string().contains("node rebuild")),
+                    "{name}"
+                );
+                continue;
+            }
+            for members in [None, Some(&members)] {
+                let (mut bb, mut expected, mut nodes) = (BlockBuilder::new(), Vec::new(), vec![]);
+                let mut written = 0;
+                for element in block.elements() {
+                    let (id, lat, lon, tagged) = match &element {
+                        Element::DenseNode(n) => (
+                            n.id(),
+                            n.decimicro_lat().unwrap(),
+                            n.decimicro_lon().unwrap(),
+                            n.tags().next().is_some(),
+                        ),
+                        Element::Node(n) => (
+                            n.id(),
+                            n.decimicro_lat().unwrap(),
+                            n.decimicro_lon().unwrap(),
+                            n.tags().next().is_some(),
+                        ),
+                        Element::Way(_) | Element::Relation(_) => continue,
+                    };
+                    nodes.push((id, i64::from(lat), i64::from(lon)));
+                    if tagged || members.is_some_and(|m| m.get(id)) {
+                        super::write_node(&element, &mut bb, &mut expected).unwrap();
+                        written += 1;
+                    }
+                }
+                super::flush_local(&mut bb, &mut expected).unwrap();
+
+                let (mut bb, mut output, mut seen) = (BlockBuilder::new(), Vec::new(), vec![]);
+                let stats =
+                    super::rebuild_kept_nodes(&block, &mut bb, &mut output, members, |row| {
+                        // The fixtures use the default framing, whose stored
+                        // coordinate is the decimicrodegree.
+                        seen.push((row.id, row.raw_lat, row.raw_lon));
+                        Ok(())
+                    })
+                    .unwrap();
+                super::flush_local(&mut bb, &mut output).unwrap();
+
+                assert_eq!(seen, nodes, "{name}");
+                let read = nodes.len() as u64;
+                assert_eq!(
+                    (stats.nodes_read, stats.nodes_written, stats.nodes_dropped),
+                    (read, written, read - written),
+                    "{name}"
+                );
+                let bytes = |blocks: &[super::OwnedBlock]| -> Vec<Vec<u8>> {
+                    blocks.iter().map(|b| b.bytes.clone()).collect()
+                };
+                assert_eq!(bytes(&output), bytes(&expected), "{name}");
+            }
+        }
     }
 
     #[test]
@@ -2127,6 +2290,65 @@ mod tests {
                 std::fs::read(eager).unwrap(),
                 std::fs::read(ranked).unwrap()
             );
+        }
+    }
+
+    /// The walk that rebuilds a node blob also stores its coordinates, the
+    /// dropped nodes' included, scaled by the block's own framing.
+    #[test]
+    fn dropped_nodes_locate_ways_under_a_non_default_framing() {
+        use crate::read::wire_fixtures::{Group, block, dense, field_varint};
+
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("framed.pbf");
+        let mut writer = PbfWriter::to_path_sync(&input, Compression::None).unwrap();
+        writer
+            .write_header(&HeaderBuilder::new().sorted().build().unwrap())
+            .unwrap();
+        let mut nodes = block(
+            &["", "k", "v"],
+            &[Group {
+                dense: Some(dense(
+                    &[(1, 10, -20), (2, 30, 40), (3, -50, 60)],
+                    &[0, 1, 2, 0, 0],
+                )),
+                ..Group::default()
+            }],
+        );
+        // Granularity 1000, latitude offset 500 and longitude offset -300
+        // nanodegrees.
+        field_varint(&mut nodes, 17, 1000);
+        field_varint(&mut nodes, 19, 500);
+        field_varint(&mut nodes, 20, (-300_i64).cast_unsigned());
+        writer.write_primitive_block(&nodes).unwrap();
+        let mut builder = BlockBuilder::new();
+        builder.add_way(100, [("highway", "residential")], &[1, 2, 3], None);
+        writer
+            .write_primitive_block_owned(builder.take_owned().unwrap().unwrap())
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        // The all-node store, then the referenced one.
+        for memory in [Some(8 << 30), None] {
+            let (host, _) = sparse_test_host(memory);
+            let output = dir.path().join(format!("out-{}.pbf", memory.is_some()));
+            let stats = embed_fixture(&host, &input, &output, false, false, false).unwrap();
+            assert_eq!((stats.nodes_written, stats.nodes_dropped), (1, 2));
+            let mut located = Vec::new();
+            crate::ElementReader::open_in(output.as_path(), false, &host.entered())
+                .unwrap()
+                .for_each(|element| {
+                    if let crate::Element::Way(way) = element {
+                        located.extend(
+                            way.node_locations().map(|at| {
+                                (at.decimicro_lat().unwrap(), at.decimicro_lon().unwrap())
+                            }),
+                        );
+                    }
+                })
+                .unwrap();
+            assert_eq!(located, [(105, -203), (305, 397), (-495, 597)]);
         }
     }
 

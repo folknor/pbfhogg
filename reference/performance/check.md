@@ -1,5 +1,12 @@
 # Check
 
+## check --locations scoped to what it reads, not kept (bygg, 2026-12-04, worktree on `1ebe0091`)
+
+The check validates every field of a block and then reads IDs, refs and coordinates.
+Validating only those took Germany `altw-keep-untagged` from 3.4 s (`f9bce5d0`) to 3.3 s
+(`56a3914a`), the best of three iterations each, not interleaved. Its contract is to
+refuse any block the reader refuses, and that gain does not pay for changing it.
+
 ## check --refs, the default pair and --ids --full read on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `c605f280`)
 
 ```sh

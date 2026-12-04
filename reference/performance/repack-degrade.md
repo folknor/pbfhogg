@@ -1,5 +1,24 @@
 # Repack Degrade
 
+## Drop selection checks only what it reads (bygg, 2026-12-04, `a6c043d4` against `1ebe0091`)
+
+`degrade --drop-ids` validated every field of every block to hash its IDs, then read
+every block again to write the output. The selection now checks the IDs and the
+structure around them, and takes the IDs as the check passes them. The output pass
+still validates every block whole.
+
+```sh
+brokkr bench --rounds 4 --commit 1ebe0091 --commit a6c043d4 perturb-pbf --dataset germany --drop-ids 1000:7
+```
+
+The median went from 8,518 to 8,377 ms, faster in 4 of 4 rounds with a median paired
+difference of -150 ms (invocation `2c1be0bc`). The first base cell took 9.6 s, about a
+second more than the other base cells. `a6c043d4` is an earlier state of the commit that
+landed, with the same selection code.
+
+On a corrupt file, an over-large N is now refused as an invalid argument where the run
+could have ended in a data error before.
+
 ## Streamed node phase window (bygg, 2026-12-01, against `5fb8ac7f`)
 
 ```sh

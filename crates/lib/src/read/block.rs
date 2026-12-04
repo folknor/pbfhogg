@@ -552,6 +552,55 @@ impl PrimitiveBlock {
         self
     }
 
+    /// Walk the block in [`elements`](Self::elements) order, building only what
+    /// is wanted. `keep` is shown every node and the ones it selects go to
+    /// `visit`; every way and relation goes to `visit`. Without `metadata`, a
+    /// dense node is built without its `DenseInfo`, as
+    /// [`elements_skip_metadata`](Self::elements_skip_metadata) builds it. An
+    /// error from either closure ends the walk at once and is returned; the
+    /// walk has none of its own.
+    pub(crate) fn visit_elements<'a, E>(
+        &'a self,
+        metadata: bool,
+        mut keep: impl FnMut(super::dense::NodeRow) -> std::result::Result<bool, E>,
+        mut visit: impl FnMut(Element<'a>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let wire = &self.data.wire;
+        for i in 0..wire.group_count() {
+            let group = WireGroup::new(wire.group(i));
+            if let Some(dense) = validated_dense(&group) {
+                super::dense::visit_kept(wire, dense, metadata, &mut keep, &mut |node| {
+                    visit(Element::DenseNode(node))
+                })?;
+            }
+            for data in group.nodes() {
+                let node = validated(WireNode::parse(data), "Node");
+                let row = super::dense::NodeRow {
+                    id: node.id,
+                    raw_lat: node.lat,
+                    raw_lon: node.lon,
+                    tagged: !node.keys_data.is_empty(),
+                };
+                if keep(row)? {
+                    visit(Element::Node(Node::new(wire, node)))?;
+                }
+            }
+            for data in group.ways() {
+                visit(Element::Way(Way::new(
+                    wire,
+                    validated(WireWay::parse(data), "Way"),
+                )))?;
+            }
+            for data in group.relations() {
+                visit(Element::Relation(Relation::new(
+                    wire,
+                    validated(WireRelation::parse(data), "Relation"),
+                )))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse this block when `claim` names a kind and the block holds an
     /// element of another: the run believed the claim to route the blob, so
     /// an off-kind element is one that run would silently drop or never see.
@@ -1462,7 +1511,6 @@ impl<'w> BlockBuffer<'w> {
     /// scope. The sink and group projection must keep their results local
     /// to this block and discard them on error, including late UTF-8 and
     /// kind-claim failures.
-    #[cfg(any(feature = "commands", test))]
     pub(crate) fn project_ids(
         self,
         kinds: crate::element_kind::ElementKindSet,
@@ -2829,14 +2877,12 @@ fn fill_tag_matches<'a>(
 
 /// IDs are delivered as they are checked. The group observer receives each
 /// completed group's kinds, even for kinds the sink skips.
-#[cfg(any(feature = "commands", test))]
 struct StreamingIds<'a, F, G> {
     kinds: crate::element_kind::ElementKindSet,
     sink: F,
     groups: &'a mut G,
 }
 
-#[cfg(any(feature = "commands", test))]
 impl<F, G> GroupProjection for StreamingIds<'_, F, G>
 where
     F: FnMut(crate::ElementKind, i64),
@@ -2882,7 +2928,6 @@ where
     }
 }
 
-#[cfg(any(feature = "commands", test))]
 #[cold]
 fn dense_id_varint_err(err: protohoggr::WireError) -> crate::error::Error {
     match err {
@@ -6171,6 +6216,52 @@ mod positional_row_tests {
     use super::PrimitiveBlock;
     use crate::read::elements::Element;
     use crate::read::wire_fixtures::projection_fixtures;
+
+    /// The selecting walk shows every node and builds what the element walk
+    /// yields for the selected ones, in its order, with and without metadata.
+    #[test]
+    fn selecting_walk_matches_the_element_walk() {
+        fn row(element: &Element<'_>) -> Option<(i64, bool)> {
+            match element {
+                Element::DenseNode(n) => Some((n.id(), n.tags().next().is_some())),
+                Element::Node(n) => Some((n.id(), n.tags().next().is_some())),
+                Element::Way(_) | Element::Relation(_) => None,
+            }
+        }
+        for (name, bytes) in projection_fixtures() {
+            let block = PrimitiveBlock::from_vec(bytes).unwrap();
+            for metadata in [true, false] {
+                let walk: Vec<Element<'_>> = if metadata {
+                    block.elements().collect()
+                } else {
+                    block.elements_skip_metadata().collect()
+                };
+                for tagged_only in [false, true] {
+                    let (mut seen, mut built) = (Vec::new(), Vec::new());
+                    let done = block.visit_elements(
+                        metadata,
+                        |node| {
+                            seen.push((node.id, node.tagged));
+                            Ok::<_, ()>(!tagged_only || node.tagged)
+                        },
+                        |element| {
+                            built.push(format!("{element:?}"));
+                            Ok(())
+                        },
+                    );
+                    assert_eq!(done, Ok(()));
+                    let nodes: Vec<_> = walk.iter().filter_map(row).collect();
+                    assert_eq!(seen, nodes, "{name}");
+                    let expected: Vec<String> = walk
+                        .iter()
+                        .filter(|e| !tagged_only || row(e).is_none_or(|(_, tagged)| tagged))
+                        .map(|e| format!("{e:?}"))
+                        .collect();
+                    assert_eq!(built, expected, "{name}, metadata {metadata}");
+                }
+            }
+        }
+    }
 
     /// Every stride through every group of every fixture, plain and dense
     /// nodes sharing a group and partial metadata columns among them,

@@ -1072,7 +1072,7 @@ fn kind_indexes(block: Vec<u8>, cancel: &crate::host::Invocation) -> Result<Vec<
     cancel.check()?;
     let block = crate::PrimitiveBlock::from_vec(block)?;
     let mut ranges: [Option<(i64, i64, u64)>; 3] = [None; 3];
-    for element in block.elements() {
+    for element in block.elements_skip_metadata() {
         let (kind, id) = match &element {
             Element::DenseNode(dn) => (ElementKind::Node, dn.id()),
             Element::Node(n) => (ElementKind::Node, n.id()),

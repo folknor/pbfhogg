@@ -730,6 +730,11 @@
 
 ### Changed
 
+- **`export`, `inspect --show` and `add-locations-to-ways` no longer build the nodes
+  they skip.** A narrow node export of Germany went from 1.16 to 0.85 s, and a lookup
+  that finds nothing in an unindexed Germany from 30 to 22 s (bygg). Adding locations
+  to ways with the sparse index is 4 % faster on Germany.
+
 - **`build-geocode-index` is faster on a cold indexed file.** It reads blob headers
   ahead, which took cold Germany from 5.2 to 4.4 s (bygg). It also reads for the input's
   digest beside the node pass. Together they save about 9 s of 88 on cold planet, against

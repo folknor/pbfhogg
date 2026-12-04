@@ -1,5 +1,30 @@
 # export
 
+## Untagged nodes counted, not built (bygg, 2026-12-04, against `1ebe0091`)
+
+Export built every node as an element, computed its exact position, and then skipped
+it for having no tags. It now reads the node columns, counts the untagged rows and
+builds only the tagged ones. Without a bbox it tests the expressions before the
+position.
+
+```sh
+brokkr bench --rounds 4 --commit BASE --commit VARIANT geojson-export --dataset germany --type node --expression n/amenity=cafe
+brokkr bench --rounds 4 --commit BASE --commit VARIANT geojson-export --dataset germany
+```
+
+| Export of Germany (`altw-keep-untagged`, 408 million untagged nodes) | Base | Variant | Faster in | Invocation |
+|---|---:|---:|---:|---|
+| Cafes only, 30,236 features | 1,162 ms | 851 ms | 4 of 4 | `195ac63c` |
+| Every tagged element, earlier variant | 11.8 s | 10.3 s | 2 of 4 | `b6f80bf8` |
+
+The full export says nothing either way: its walls went from 8 to 13 s in both arms as
+the drive filled its write cache. The variants are earlier states of the commit that
+landed (`32bf0908` and `a6c043d4`), and what followed `32bf0908` is comments and documents.
+
+Earlier steps took the first row to 1,108 ms by only deferring the position (`7beb3178`),
+to 976 ms by counting untagged nodes (`7179bf0e`) and to 865 ms by also leaving out
+metadata that `--metadata` did not ask for (`0bdc5577`).
+
 ## Direct sparse ALTW sink (bygg, 2026-11-29, worktree at `b3c7f14d`)
 
 `export --type way --resolve-way-locations -o FILE` consumes the ordered

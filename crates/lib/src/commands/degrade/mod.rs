@@ -109,9 +109,9 @@ use crate::owned::{
     OwnedElement, OwnedNode, OwnedRelation, OwnedWay, dense_node_metadata, element_metadata,
     read_dense_node, read_node, read_relation, read_way,
 };
+use crate::read::block::NoProjection;
 use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::input::InputSource;
-use crate::read::project_ids::{IdScratch, KindIds};
 use crate::scan::classify::{KindSchedules, PhasedRest, parallel_project_phase};
 use crate::write::WriteOptions;
 use crate::writer::{Compression, PbfWriter, strip_blob_header_fields};
@@ -1277,6 +1277,11 @@ fn degrade_decode_path(
         // it would overlap (about 1.25 s cold on Germany) buys nothing a
         // user waits on. A port would also have to keep the node, way,
         // relation precedence among payload errors the phased selection has.
+        //
+        // The selection checks IDs and structure only. A fault in a field it
+        // does not read is refused by the output phases instead, so on a file
+        // with several faults an over-large N, or a fault selection does
+        // check, can be reported first.
         let (schedules, file, _max_ids) = crate::scan::classify::build_classify_schedules_split(
             input,
             crate::scan::classify::KindClaims::Refuse,
@@ -1455,8 +1460,8 @@ fn select_drop_sets(
             shared_file,
             schedule,
             None,
-            IdScratch::default,
-            |_, buffer, scratch| select_block_keys(buffer, scratch, spec),
+            || (),
+            |_, buffer, ()| select_block_keys(buffer, spec),
             |_seq, block_drop| {
                 total += block_drop.matched;
                 for key in block_drop.smallest {
@@ -1484,33 +1489,38 @@ fn select_drop_sets(
 
 fn select_block_keys(
     buffer: crate::read::block::BlockBuffer<'_>,
-    scratch: &mut IdScratch,
     spec: DropSpec,
 ) -> Result<BlockDrop> {
     let mut kinds = ElementKindSet::default();
     for kind in [ElementKind::Node, ElementKind::Way, ElementKind::Relation] {
         kinds.add(kind);
     }
-    // The projection validates any indexdata kind claim before exposing IDs.
-    let (KindIds { .. }, accepted) = buffer.project(|_, _| KindIds::new(kinds, &mut *scratch))?;
     let mut matched = 0_u64;
     let mut heap = BTreeSet::new();
+    // The IDs arrive while the block is validated, and a refusal, a false kind
+    // claim included, drops what they gave. Only what selecting an ID needs is
+    // checked: the output phase reads every blob again and validates it whole
+    // before the output is published.
+    //
     // Across all kinds we still need only N candidates from this block:
     // any omitted key already has N distinct keys ahead of it here.
-    scratch.each(accepted.bytes(), |kind, id| {
-        let kind_byte = hash_kind(kind);
-        matched += 1;
-        keep_smallest(
-            &mut heap,
-            spec.n,
-            DropKey {
-                hash: drop_hash(kind_byte, id, spec.seed),
-                kind: kind_byte,
-                id,
-            },
-        );
-        Ok(())
-    })?;
+    buffer.project_ids(
+        kinds,
+        |kind, id| {
+            let kind_byte = hash_kind(kind);
+            matched += 1;
+            keep_smallest(
+                &mut heap,
+                spec.n,
+                DropKey {
+                    hash: drop_hash(kind_byte, id, spec.seed),
+                    kind: kind_byte,
+                    id,
+                },
+            );
+        },
+        &mut NoProjection,
+    )?;
     Ok(BlockDrop {
         matched,
         smallest: heap.into_iter().collect(),
@@ -2226,10 +2236,8 @@ mod tests {
     #[test]
     fn projected_drop_candidates_match_full_element_walk() {
         use crate::read::block::BlockBuffer;
-        use crate::read::project_ids::IdScratch;
         use crate::{Element, PrimitiveBlock};
 
-        let mut scratch = IdScratch::default();
         let (mut strings, mut groups) = (Vec::new(), Vec::new());
         for (name, bytes) in crate::read::wire_fixtures::projection_fixtures() {
             let block = PrimitiveBlock::from_vec(bytes.clone()).expect("fixture");
@@ -2250,7 +2258,7 @@ mod tests {
                 });
             }
             let buffer = BlockBuffer::new(bytes, None, &mut strings, &mut groups, None);
-            let result = super::select_block_keys(buffer, &mut scratch, spec).expect("fixture");
+            let result = super::select_block_keys(buffer, spec).expect("fixture");
             assert_eq!(result.matched, expected.len() as u64, "{name}");
             assert_eq!(result.smallest, oracle(&expected, 3), "{name}");
         }

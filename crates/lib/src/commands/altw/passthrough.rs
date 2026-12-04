@@ -1,8 +1,8 @@
 //! The indexed output path (indexdata present): the node pass and the way
 //! pass, on one schedule and one writer.
 //!
-//! The node pass decompresses each node blob once, fills the sparse
-//! coordinate store and, for node blobs before the first way
+//! The node pass decompresses each node blob once, fills the coordinate
+//! store (of every node, or of the referenced ones) and, for node blobs before the first way
 //! blob (every node blob on sorted input), writes its output from the same
 //! bytes: rebuilt with untagged non-member nodes dropped, or copied raw under
 //! `--keep-untagged-nodes`. Node blobs after the first way blob (unsorted
@@ -29,9 +29,10 @@
 //! workers + compress + write on the writer pool.
 //!
 //! Relation blobs are always passthrough. Node blobs are passthrough
-//! only when `keep_untagged_nodes` is set (otherwise per-element
-//! filtering forces full decode + re-encode). Way blobs always go
-//! through the wire-format reframe in `super::reframe`.
+//! only when `keep_untagged_nodes` is set: otherwise the block is
+//! validated whole, and only the nodes it keeps are built and written.
+//! Way blobs always go through the wire-format reframe in
+//! `super::reframe`.
 
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
@@ -290,14 +291,20 @@ impl NodeSink<'_> {
 /// and, where it is in the output prefix, its output produced from the same
 /// bytes.
 ///
-/// The order inside the blob is the old pass 1's and then the old pass 2's:
-/// the scanner's kinds are judged against the claim before any slot is
-/// written (a way or relation under a node claim would be met by no pass),
-/// the exact range and count are held to the claim while storing, and only
-/// then is the block built, kind-checked again and rebuilt. On bygg at
-/// 7bc83bbd, Germany retained 4.95% of nodes and 64.2% of survivor runs were
-/// singletons. All retained encoding and flush cost 3.1% of wall. Keep the
-/// checked rebuild until a workload with longer runs pays for wire splicing.
+/// The blob's kinds are judged against its claim before any slot is written
+/// (a way or relation under a node claim would be met by no pass), and its
+/// exact range and count are held to the claim while storing, before its
+/// output leaves the worker. A rebuilt blob is validated as a block first,
+/// and one walk of it both encodes the kept nodes and collects the
+/// coordinates to store. The other tasks scan for the coordinates alone.
+///
+/// So a rebuilt blob with several faults reports a fault in the block or in
+/// a kept node before a false range or count.
+///
+/// On bygg at 7bc83bbd, Germany retained 4.95% of nodes and 64.2% of
+/// survivor runs were singletons. All retained encoding and flush cost 3.1%
+/// of wall. Keep the checked rebuild until a workload with longer runs pays
+/// for wire splicing.
 #[allow(clippy::too_many_arguments)]
 fn node_task(
     desc: &BlobDescriptor,
@@ -347,13 +354,15 @@ fn node_task(
     t_dc.record_ns(&counters.decompress_ns);
 
     scratch.tuples.clear();
-    let kinds = crate::scan::node::extract_node_tuples(
-        payload.as_bytes(),
-        &mut scratch.tuples,
-        &mut scratch.group_starts,
-    )?;
-    kinds.refuse_under(desc.kind)?;
-    sink.store(desc, &mut scratch.tuples)?;
+    if task != NodeTask::Rebuild {
+        let kinds = crate::scan::node::extract_node_tuples(
+            payload.as_bytes(),
+            &mut scratch.tuples,
+            &mut scratch.group_starts,
+        )?;
+        kinds.refuse_under(desc.kind)?;
+        sink.store(desc, &mut scratch.tuples)?;
+    }
 
     match task {
         NodeTask::IndexOnly => Ok(NodeOut::IndexOnly),
@@ -381,19 +390,29 @@ fn node_task(
                 &mut scratch.gr_scratch,
             )?;
             block.refuse_foreign_kind(desc.kind)?;
-            let mut block_stats = process_block(
+            let (granularity, lat_offset, lon_offset) = block.coord_framing();
+            let granularity = i64::from(granularity);
+            let tuples = &mut scratch.tuples;
+            // A kept node is scaled again when it is written. That is one in
+            // twenty, and the conversion is the same.
+            let mut block_stats = super::rebuild_kept_nodes(
                 &block,
                 &mut scratch.bb,
                 &mut scratch.output,
-                None,
-                false,
                 relation_member_node_ids,
-                &mut scratch.refs_buf,
-                &mut scratch.locations_buf,
+                |row| {
+                    tuples.push(crate::scan::node::NodeTuple {
+                        id: row.id,
+                        lat: crate::scan::node::decimicro(lat_offset, granularity, row.raw_lat)?,
+                        lon: crate::scan::node::decimicro(lon_offset, granularity, row.raw_lon)?,
+                    });
+                    Ok(())
+                },
             )?;
             flush_local(&mut scratch.bb, &mut scratch.output)?;
             block_stats.blobs_decoded = 1;
             t_nonway.record_ns(&counters.nonway_ns);
+            sink.store(desc, &mut scratch.tuples)?;
             counters.nonway_blobs.fetch_add(1, Relaxed);
             let (blocks, _) = super::fit_output(std::mem::take(&mut scratch.output), limits)?;
             Ok(NodeOut::Blocks(blocks, block_stats))
@@ -576,7 +595,7 @@ fn decode_one(
         &block,
         &mut scratch.bb,
         &mut scratch.output,
-        Some(node_index),
+        node_index,
         keep_untagged_nodes,
         relation_member_node_ids,
         &mut scratch.refs_buf,

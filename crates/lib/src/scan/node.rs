@@ -180,7 +180,7 @@ pub(crate) fn unrepresentable_location_nano_err() -> crate::error::Error {
 
 /// [`scale_to_decimicro`] with this scanner's refusal.
 #[inline]
-fn decimicro(offset: i64, granularity: i64, raw: i64) -> Result<i32> {
+pub(crate) fn decimicro(offset: i64, granularity: i64, raw: i64) -> Result<i32> {
     scale_to_decimicro(offset, granularity, raw).ok_or_else(unrepresentable_coordinate_err)
 }
 

@@ -15,18 +15,23 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#105 is next.** Nothing has been done on it. Then #128, #103, #111, #114, #115 and
-  #116. #128 and #103 share the header walker, so read both first.
-- **Nothing is in progress**, and the tree is clean. The commits for #108, #109 and #110
-  are local. The user pushes.
-- **Closed lately:** #106, #107, #108, #109, #110, #117 and #123. #107 closed without a
-  code change. #108, #109 and #110 landed (below).
+- **#128 is next**, then #103, #111, #114, #115 and #116. #128 and #103 share the header
+  walker, so read both first.
+- **The job also covers the open tickets filed on the way**, low priority and listed
+  below: #125 to #127 and #129 to #134. Start with #130 and #131 together, after #103.
+- **Nothing is in progress**, and the tree is clean. The commits for #105, #108, #109 and
+  #110 are local. The user pushes.
+- **Closed lately:** #105, #106, #107, #108, #109, #110, #117 and #123. #107 closed without
+  a code change. #105, #108, #109 and #110 landed (below).
 - **Parked:** #119. Ask the user before starting. Its case is simpler code and a firm
   memory limit, and nothing measured says it makes a read faster. Keep
   `.plans/scout-119.md` until it is settled.
 - **New from #108, low priority:** #129 (a geocode index from a file that lost its nodes is
   nearly empty, and only warned about), #130 (one read for the geocode build and its digest)
   and #131 (what the digest's read-ahead costs by itself).
+- **New from #105, low priority:** #132 (node output that the located export builds and
+  throws away, and two smaller sites), #133 (dense metadata in the unindexed diff) and #134
+  (`inspect --show` decodes an unindexed file on one thread).
 - **New, low priority, filed as leftovers:** #125 (a census that can rule out a node-first
   index for add-locations-to-ways), #126 (getid past its memory budget), #127 (blobs
   that multi-region extract still reads again).
@@ -34,6 +39,19 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #105 landed
+
+`PrimitiveBlock::visit_elements` walks a validated block in element order, shows every node
+to a selection from the raw columns, and builds only what the selection keeps. It serves
+add-locations-to-ways, export and `inspect --show`. Records are in `reference/performance/`
+(`add-locations-to-ways.md`, `export.md`, `inspect.md`, `repack-degrade.md`), and the audit of
+every command is in the comments on #105.
+
+- **The element iterator is what costs**, not validation. In the Germany sparse node pass,
+  validation took 2.9 worker-seconds and building every node took 26.6.
+- **Fold metadata only for a caller that asks.** The first version of the export change
+  decoded it for every tagged node, and a spar found it.
 
 ### What #109 and #110 landed
 
@@ -71,8 +89,7 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #105 | CPU spent decoding fields a consumer never uses | Next. Needs its own audit of which commands do |
-| #128 | Header helpers for the other cold `HeaderWalker` walks | The mechanism exists. Each command needs its own place to start them |
+| #128 | Header helpers for the other cold `HeaderWalker` walks | Next. The mechanism exists. Each command needs its own place to start them |
 | #103 | Incidental range reads, and the getparents walker against the full scan | The walker question can retire most of ADR-0006 |
 | #111 | Unindexed and forced input is read whole by every pass | Low priority. Simple extract takes unindexed input without `--force`, by design (#106) |
 | #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
@@ -618,3 +635,16 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
   and benchmarked by hash.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code.
+
+### Session 13: #105 landed
+
+- **Prototype before designing.** Deferring metadata looked like the whole idea and saved 3 %
+  of the walk. The gain was in not building the dropped nodes at all.
+- The reviews widened the change each time: the codex l4 review led to the biggest gain
+  (the export), and the claude l4 review to one walk instead of a node-only one beside
+  fallbacks.
+- **Check an audit claim in the code before writing it on a ticket.** Mine was wrong once, about
+  which commands need every field.
+- `bz` comments cannot be edited. Put a correction in a new comment that says what it replaces.
+- **Verification.** `brokkr check` green on the final code. `verify all` on Denmark passed 25
+  of 25 just before the last changes, which were comments and documents.

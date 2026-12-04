@@ -347,6 +347,58 @@ fn forced_drop_ids_matches_indexed_output_with_signed_and_repeated_ids() {
     );
 }
 
+/// Selecting the IDs to drop does not check tags. The output phase reads the
+/// blob again and does, even when every element in it is dropped.
+#[test]
+fn drop_ids_refuses_a_bad_tag_in_a_blob_dropped_whole() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    let header = HeaderBuilder::new().build().expect("fixture");
+    let mut writer = PbfWriter::new(Vec::new(), Compression::None);
+    writer.write_header(&header).expect("fixture");
+    let mut nodes = BlockBuilder::new();
+    nodes.add_node(1, 0, 0, [("n", "v")], None);
+    writer
+        .write_primitive_block(nodes.take().expect("fixture").expect("fixture"))
+        .expect("fixture");
+    let honest = writer.into_inner().expect("fixture");
+    // The dense `keys_vals` column: field 10, three bytes, key 1, value 2 and
+    // the delimiter. The value becomes an index past the string table.
+    let column = [0x52, 3, 1, 2, 0];
+    let mut found = false;
+    let bad = crate::common::adversarial::mutate_blob_payload(&honest, 1, |payload| {
+        if let Some(at) = payload.windows(column.len()).position(|w| w == column) {
+            payload[at + 3] = 99;
+            found = true;
+        }
+    });
+    assert!(found, "the fixture's tag column");
+
+    let flags = reencode(Reencode {
+        drop_ids: Some(pbfhogg::degrade::DropSpec { n: 1, seed: 42 }),
+        ..Reencode::default()
+    });
+    std::fs::write(&input, honest).expect("fixture");
+    let stats = run(&input, &output, flags, false).result.expect("fixture");
+    assert_eq!(stats.elements_written, 0);
+    std::fs::remove_file(&output).expect("fixture");
+
+    std::fs::write(&input, bad).expect("fixture");
+    let err = run(&input, &output, flags, false)
+        .result
+        .err()
+        .expect("a tag index past the string table is refused");
+    assert!(
+        matches!(
+            err.kind(),
+            pbfhogg::ErrorKind::StringtableIndexOutOfBounds { index: 99 }
+        ),
+        "{err:?}"
+    );
+    assert!(!output.exists(), "a refused run publishes nothing");
+}
+
 /// Neither unsort shape exists at a block cap of 1: one element per blob
 /// leaves no room for an intra-blob inversion, and single-element blobs of
 /// distinct IDs never overlap. Both modes refuse before writing anything.

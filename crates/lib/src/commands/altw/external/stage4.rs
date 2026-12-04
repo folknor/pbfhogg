@@ -14,14 +14,10 @@ use crate::{Element, PrimitiveBlock};
 
 use super::super::Stats;
 use super::super::inject_metrics::{InjectMetrics, PinTally};
-use super::super::{
-    HeaderOverrides, Result, ensure_node_capacity_local, flush_local, writer_from_header,
-};
-use crate::ElementKind;
+use super::super::{HeaderOverrides, Result, flush_local, writer_from_header};
 use crate::counters::record_max;
 use crate::error::Error;
 use crate::idset::IdSet;
-use crate::owned::{dense_node_metadata, element_metadata};
 
 use super::COORD_SLOT_SIZE;
 use super::blob_meta::BlobMeta;
@@ -810,7 +806,9 @@ pub(super) fn stage4_assembly(
                         return Ok((frame_blocks(blocks).map_err(at_frame)?, block_stats));
                     }
 
-                    // Non-way blobs: full PrimitiveBlock decode + BlockBuilder.
+                    // Node blobs, filtered: a full PrimitiveBlock and a
+                    // BlockBuilder. Node blobs kept whole and relation blobs
+                    // are copied by the consumer and never get here.
                     // Inflated scratch moves into the block and is not pooled: the
                     // next blob allocates afresh, a cost inside noise
                     // (read/decompress.rs, "Take loops").
@@ -833,13 +831,15 @@ pub(super) fn stage4_assembly(
                         .refuse_foreign_kind(Some(desc.kind))
                         .map_err(at_frame)?;
                     let mut tally = crate::blob_meta::AscendingTally::default();
-                    let mut block_stats = assemble_block(
+                    let mut block_stats = crate::commands::altw::rebuild_kept_nodes(
                         &block,
                         bb,
                         output_blocks,
-                        keep_untagged_nodes,
                         relation_member_node_ids,
-                        &mut tally,
+                        |row| {
+                            tally.add(row.id);
+                            Ok(())
+                        },
                     )
                     .map_err(at_frame)?;
                     crate::blob_meta::hold_claim(
@@ -963,80 +963,6 @@ pub(super) fn stage4_assembly(
     way_reframe_counters.emit(&host.invocation);
 
     Ok(total_stats)
-}
-
-/// Process a single block for assembly.
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn assemble_block(
-    block: &PrimitiveBlock,
-    bb: &mut BlockBuilder,
-    output: &mut Vec<OwnedBlock>,
-    keep_untagged_nodes: bool,
-    relation_member_node_ids: Option<&IdSet>,
-    tally: &mut crate::blob_meta::AscendingTally,
-) -> crate::Result<Stats> {
-    let mut stats = Stats::default();
-
-    for element in block.elements() {
-        match &element {
-            Element::DenseNode(dn) => {
-                tally.add(dn.id());
-                stats.nodes_read += 1;
-                let has_tags = dn.tags().next().is_some();
-                if keep_untagged_nodes
-                    || has_tags
-                    || relation_member_node_ids.is_some_and(|ids| ids.get(dn.id()))
-                {
-                    ensure_node_capacity_local(bb, output)?;
-                    let meta = dense_node_metadata(dn)?;
-                    bb.add_node_dense(
-                        dn.id(),
-                        dn.decimicro_lat()?,
-                        dn.decimicro_lon()?,
-                        dn.tags(),
-                        meta.as_ref(),
-                    );
-                    stats.nodes_written += 1;
-                } else {
-                    stats.nodes_dropped += 1;
-                }
-            }
-            Element::Node(n) => {
-                tally.add(n.id());
-                stats.nodes_read += 1;
-                let has_tags = n.tags().next().is_some();
-                if keep_untagged_nodes
-                    || has_tags
-                    || relation_member_node_ids.is_some_and(|ids| ids.get(n.id()))
-                {
-                    ensure_node_capacity_local(bb, output)?;
-                    let meta = element_metadata(ElementKind::Node, n.id(), &n.info())?;
-                    bb.add_node_partial(
-                        n.id(),
-                        n.decimicro_lat()?,
-                        n.decimicro_lon()?,
-                        n.tags(),
-                        meta.as_ref(),
-                    );
-                    stats.nodes_written += 1;
-                } else {
-                    stats.nodes_dropped += 1;
-                }
-            }
-            // Only node blobs are decoded here (relation blobs pass through,
-            // way blobs are reframed), and the caller refused a block holding
-            // another kind under the node claim.
-            Element::Way(_) | Element::Relation(_) => {
-                return Err(Error::internal(
-                    "altw external stage 4: a decoded node blob holds a way or relation \
-                     its kind check should have refused",
-                ));
-            }
-        }
-    }
-
-    Ok(stats)
 }
 
 // ---------------------------------------------------------------------------

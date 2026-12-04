@@ -1,5 +1,12 @@
 # Digest
 
+## User index read alone for ways and relations, not kept (bygg, 2026-12-04, worktree on `2bf138c7`)
+
+The content form parses the whole `Info` of every way and relation to check one field,
+its user index. Reading that field alone with `WireInfo::user_sid_of` left
+`canonical-digest --dataset germany --form content` at 3.0 s in all three iterations
+(`86f3a06c`) against 3.0 to 3.1 s at `2bf138c7` (`59d60777`). The probe was removed.
+
 ## Dense user_sid cursor for content forms (bygg, 2026-11-26, `1361533e` against `da1f1a55`)
 
 Content forms decode only the dense `user_sid` column instead of full

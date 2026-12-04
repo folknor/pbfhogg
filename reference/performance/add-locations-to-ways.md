@@ -1,5 +1,65 @@
 # Add Locations To Ways
 
+### Node rebuild from raw columns (bygg, 2026-12-04, against `1ebe0091`)
+
+With untagged nodes dropped, both engines built every node of a blob as an
+element, metadata included, and then kept about one in twenty. They now walk the
+ID, coordinate and tag columns and build only the nodes they keep. The sparse
+engine also fills its coordinate store from that walk, where it scanned the blob
+for it first.
+
+```sh
+brokkr bench --rounds 4 --commit BASE --commit VARIANT embed-locations --dataset germany --variant indexed --index-type sparse
+brokkr bench --rounds 4 --commit BASE --commit VARIANT embed-locations --dataset germany --variant indexed --index-type external
+brokkr bench --rounds 4 --commit BASE --commit VARIANT embed-locations --dataset planet --variant indexed --index-type external --fstrim yes
+```
+
+| Cells | Median, base | Median, variant | Paired difference | Faster in | Invocation |
+|---|---:|---:|---:|---:|---|
+| Germany, sparse | 7.48 s | 7.18 s | -0.31 s | 4 of 4 | `b44dddef` |
+| Germany, external, earlier variant | 14.19 s | 14.08 s | -0.03 s | 4 of 4 | `ee945356` |
+| Planet, external | 282.3 s | 281.1 s | -1.5 s | 2 of 4 | `0b30a25a` |
+| Planet, external, earlier variant | 293.8 s | 282.6 s | -13.1 s | 4 of 4 | `4adea311` |
+
+The variants are earlier states of the commit that landed, and the invocations are the
+lasting handle: `32bf0908` in the first and third rows, `4b22f2f6` in the others. What
+landed after `32bf0908` is comments and documents.
+
+- **Planet, external: less CPU, no settled wall gain.** Stage 4's work on node blobs after
+  inflating them (`s4_nonway_assemble_ns`: validation, rebuild, claim check and flush)
+  fell from 544 to 310 worker-seconds (548 to 315 in the earlier set). The phase that runs
+  stages 3 and 4 took 128.7, 127.5, 126.1 and 129.6 s against 132.7, 121.4, 124.3 and
+  123.1 s, in round order. The earlier set's base cells were slower, the first one also in
+  stages 1 and 2, which the change does not touch.
+- **Germany, external** is level. An earlier node filter for stage 4 (`94d5b059`,
+  dropped in `5e98cf8c`) also halved this work, with no reliable wall gain on Europe.
+  Stage 4's workers have since taken over compressing their own output.
+- **No planet cell of the sparse engine** was run.
+
+What the prototypes showed, as worker-seconds in the Germany sparse node walk
+(`--hotpath`, single cells):
+
+| Shape | Worker-seconds | Run |
+|---|---:|---|
+| Base: every node built | 26.6 | `986e07da` |
+| Metadata decoded only for kept nodes | 25.9 | `eed3f78f` |
+| No metadata at all, the bound on the row above (output not equal) | 20.5 | `f134cb22` |
+| A shortcut for the tag run of an untagged node | 26.3 | `bedb6b43` |
+| Column walk, coordinates scanned separately | 17.2 | `84f6618f` |
+| Column walk that also fills the store | 20.1 | `7f02b1c0` |
+
+The last row includes the store's coordinates, which every other row scans
+separately. The node pass took 1.45 s without them and 1.36 s with them, against 1.74 s
+at the base. Reusing the scan's coordinates for the rebuild was as fast (1.36 s,
+`ff059b44`), but the rebuild then depended on two row orders agreeing, and
+the all-node store sorts its rows. `altw_pass2_nonway_ms` now includes scaling every
+coordinate for the store, so it does not compare with earlier runs.
+
+Block validation is not the larger cost. The profile of the last row puts it at 2.9
+worker-seconds beside the walk's 20.1, so a validator that also did the walk was not
+tried. A blob with several faults can now report a different one first: a fault in the
+block or in a kept node comes before a false range or count.
+
 ### External way bodies read and inflated twice, closed without a change (bygg, 2026-12-04, stored run `ea41f46b` at `6c86e50c`)
 
 Stage 1 reads and inflates every way body to emit reference records, and stage 4

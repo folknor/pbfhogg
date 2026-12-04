@@ -164,40 +164,33 @@ fn search<W: Write>(
             &mut gr_scratch,
         )?;
 
-        for element in block.elements() {
-            match (&element, target_kind) {
-                (Element::DenseNode(dn), ElementKind::Node) if dn.id() == target_id => {
-                    write_node_header(out, target_id, dn.lat(), dn.lon())?;
-                    write_dense_node_info(out, dn)?;
-                    write_tags_dense(out, dn)?;
-                    out.flush()?;
-                    return Ok(true);
-                }
-                (Element::Node(n), ElementKind::Node) if n.id() == target_id => {
-                    write_node_header(out, target_id, n.lat(), n.lon())?;
-                    write_info(out, &n.info())?;
-                    write_tags(out, n)?;
-                    out.flush()?;
-                    return Ok(true);
-                }
-                (Element::Way(w), ElementKind::Way) if w.id() == target_id => {
-                    writeln!(out, "way/{target_id}")?;
-                    write_info(out, &w.info())?;
-                    write_tags(out, w)?;
-                    write_way_refs(out, w)?;
-                    out.flush()?;
-                    return Ok(true);
-                }
-                (Element::Relation(r), ElementKind::Relation) if r.id() == target_id => {
-                    writeln!(out, "relation/{target_id}")?;
-                    write_info(out, &r.info())?;
-                    write_tags(out, r)?;
-                    write_relation_members(out, r)?;
-                    out.flush()?;
-                    return Ok(true);
-                }
-                _ => {}
+        // The first match is the answer. Nodes that do not match are not built.
+        let written = if target_kind == ElementKind::Node {
+            // The walk also builds ways and relations, so a block without
+            // nodes is not walked.
+            if block.element_kinds().has(ElementKind::Node) {
+                block
+                    .visit_elements(
+                        true,
+                        |row| Ok(row.id == target_id),
+                        |element| match element {
+                            Element::Way(_) | Element::Relation(_) => Ok(()),
+                            node => Err(write_element(out, target_id, &node)),
+                        },
+                    )
+                    .err()
+            } else {
+                None
             }
+        } else {
+            block
+                .kind_elements(target_kind)
+                .find(|element| crate::osc::merge_join::element_id(element) == target_id)
+                .map(|element| write_element(out, target_id, &element))
+        };
+        if let Some(written) = written {
+            written?;
+            return Ok(true);
         }
         missed();
     }
@@ -206,6 +199,34 @@ fn search<W: Write>(
         return Err(crate::error::new_missing_header(path));
     }
     Ok(false)
+}
+
+fn write_element(out: &mut impl Write, id: i64, element: &Element<'_>) -> io::Result<()> {
+    match element {
+        Element::DenseNode(dn) => {
+            write_node_header(out, id, dn.lat(), dn.lon())?;
+            write_dense_node_info(out, dn)?;
+            write_tags_dense(out, dn)?;
+        }
+        Element::Node(n) => {
+            write_node_header(out, id, n.lat(), n.lon())?;
+            write_info(out, &n.info())?;
+            write_tags(out, n)?;
+        }
+        Element::Way(w) => {
+            writeln!(out, "way/{id}")?;
+            write_info(out, &w.info())?;
+            write_tags(out, w)?;
+            write_way_refs(out, w)?;
+        }
+        Element::Relation(r) => {
+            writeln!(out, "relation/{id}")?;
+            write_info(out, &r.info())?;
+            write_tags(out, r)?;
+            write_relation_members(out, r)?;
+        }
+    }
+    out.flush()
 }
 
 fn write_node_header(out: &mut impl Write, id: i64, lat: f64, lon: f64) -> io::Result<()> {

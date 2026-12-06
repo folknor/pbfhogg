@@ -148,48 +148,51 @@ fn build_schedule(
     let mut header_bytes: Option<Vec<u8>> = None;
     let mut schedule: Vec<BlobDescriptor> = Vec::new();
 
-    while let Some(meta) = walker.next_header()? {
-        match meta.blob_type {
-            BlobKind::OsmHeader => {
-                let mut data_buf: Vec<u8> = vec![0; meta.data_size];
-                walker
-                    .shared_file()
-                    .read_exact_at(&mut data_buf, meta.data_offset)
-                    .map_err(|e| walker.locate_meta(&meta, e.into()))?;
-                let header = crate::blob::decode_blob_to_headerblock(&data_buf)
-                    .map_err(|e| walker.locate_meta(&meta, e))?;
-                let bytes = crate::commands::output_header::build_one(
-                    &header,
-                    &super::altw_output_facts(inject_prepass),
-                    overrides,
-                    host,
-                )?
-                .bytes;
-                header_bytes = Some(bytes);
-            }
-            BlobKind::Unknown(_) => continue,
-            BlobKind::OsmData => {
-                let kind = meta.index.as_ref().map(|idx| idx.kind);
-                let count = meta.index.as_ref().map_or(0, |idx| idx.count);
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            match meta.blob_type {
+                BlobKind::OsmHeader => {
+                    let mut data_buf: Vec<u8> = vec![0; meta.data_size];
+                    walker
+                        .shared_file()
+                        .read_exact_at(&mut data_buf, meta.data_offset)
+                        .map_err(|e| walker.locate_meta(&meta, e.into()))?;
+                    let header = crate::blob::decode_blob_to_headerblock(&data_buf)
+                        .map_err(|e| walker.locate_meta(&meta, e))?;
+                    let bytes = crate::commands::output_header::build_one(
+                        &header,
+                        &super::altw_output_facts(inject_prepass),
+                        overrides,
+                        host,
+                    )?
+                    .bytes;
+                    header_bytes = Some(bytes);
+                }
+                BlobKind::Unknown(_) => continue,
+                BlobKind::OsmData => {
+                    let kind = meta.index.as_ref().map(|idx| idx.kind);
+                    let count = meta.index.as_ref().map_or(0, |idx| idx.count);
 
-                let is_way_blob = matches!(kind, Some(ElementKind::Way));
-                let is_passthrough = super::blob_is_passthrough(kind, keep_untagged_nodes);
+                    let is_way_blob = matches!(kind, Some(ElementKind::Way));
+                    let is_passthrough = super::blob_is_passthrough(kind, keep_untagged_nodes);
 
-                schedule.push(BlobDescriptor {
-                    blob_index: meta.blob_index,
-                    frame_offset: meta.frame_start,
-                    frame_size: meta.frame_size,
-                    data_offset: meta.data_offset,
-                    data_size: meta.data_size,
-                    is_way_blob,
-                    is_passthrough,
-                    kind,
-                    count,
-                    claim: meta.index,
-                });
+                    schedule.push(BlobDescriptor {
+                        blob_index: meta.blob_index,
+                        frame_offset: meta.frame_start,
+                        frame_size: meta.frame_size,
+                        data_offset: meta.data_offset,
+                        data_size: meta.data_size,
+                        is_way_blob,
+                        is_passthrough,
+                        kind,
+                        count,
+                        claim: meta.index,
+                    });
+                }
             }
         }
-    }
+        Ok(())
+    })?;
 
     let header_bytes =
         header_bytes.ok_or_else(|| crate::error::new_missing_header(input.path()))?;

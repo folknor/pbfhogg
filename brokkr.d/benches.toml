@@ -52,9 +52,10 @@ bench_tests = "../benches/tests"
 [bench.embed-locations]
 script_file = "../benches/altw/embed-locations.lua"
 description = "Embed node coordinates in ways using sparse, external or automatic indexing"
-version = 2
-date = 2026-11-09
+version = 3
+date = 2026-12-07
 changelog = [
+  { version = 3, date = 2026-12-07, note = "New cache param puts the input out of the page cache or wholly in it before the child, whose wall is then the result; workload unchanged at the default none" },
   { date = 2026-12-01, note = "Optional --fstrim yes trims scratch before every iteration, outside the wall; trimmed runs pair only with trimmed runs" },
   { date = 2026-12-01, note = "Remove the unsupported io_uring output flag; supported workloads unchanged" },
   { date = 2026-11-29, note = "Optional --nofile pins the inherited hard descriptor cap for external joins" },
@@ -69,6 +70,7 @@ params.dataset = { from = "datasets", default = "denmark", help = "the dataset" 
 params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: use O_DIRECT" }
+params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave the input's page-cache state as it is; cold or warm: prepare it so before the child" }
 params.compression = { validated = true, help = "none, zlib[:0-9] or zstd[:signed 32-bit level]; omitted keeps the binary's default" }
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END; also works with profiling" }
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }
@@ -719,9 +721,10 @@ params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print t
 [bench.parent-select]
 script_file = "../benches/getparents/parent-select.lua"
 description = "Select parent elements of configured IDs from a dataset or snapshot"
-version = 1
-date = 2026-11-26
+version = 2
+date = 2026-12-06
 changelog = [
+  { version = 2, date = 2026-12-06, note = "New cache param puts the input out of the page cache or wholly in it before the child, whose wall is then the result; workload unchanged at the default none" },
   { date = 2026-11-26, note = "Add --add-self; default no keeps the workload unchanged" },
   { date = 2026-11-09, note = "Use shared compression, stop, profiling helpers; workload unchanged" },
   { version = 1, date = 2026-11-09, note = "Ported typed getparents: configured IDs, snapshots, compression, direct I/O and profiling with marker stops" },
@@ -735,6 +738,7 @@ params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: use O_DIRECT" }
 params.add-self = { choices = ["yes", "no"], default = "no", help = "yes: pass --add-self, also emitting the queried objects" }
+params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave the input's page-cache state as it is; cold or warm: prepare it so before the child" }
 params.compression = { validated = true, help = "none, zlib[:0-9] or zstd[:signed 32-bit level]; omitted keeps the binary's default" }
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END; also works with profiling" }
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }
@@ -744,9 +748,10 @@ params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print t
 [bench.file-info]
 script_file = "../benches/inspect/file-info.lua"
 description = "Inspect metadata, extended metadata, node statistics or tag counts on a dataset or snapshot"
-version = 2
-date = 2026-11-09
+version = 3
+date = 2026-12-06
 changelog = [
+  { version = 3, date = 2026-12-06, note = "New cache param puts the input out of the page cache or wholly in it before the child, whose wall is then the result; refuses --warm-inputs yes; workload unchanged at the default none" },
   { date = 2026-11-29, note = "Add --warm-inputs to warm the PBF under the bench lock" },
   { date = 2026-11-29, note = "Add --force-nodes for node statistics on unindexed input" },
   { date = 2026-11-11, note = "--jobs checked by its typed u64 domain at bind, so a leading + or zero is refused; workload unchanged" },
@@ -763,6 +768,7 @@ params.dataset = { from = "datasets", default = "denmark", help = "the dataset" 
 params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
 params.mode = { choices = ["metadata", "extended", "nodes", "tags"], default = "metadata", help = "typed inspect's default, --extended, --nodes or --tags mode" }
+params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave the input's page-cache state as it is; cold or warm: prepare it so before the child" }
 params.type = { choices = ["node", "way", "relation"], help = "restrict tag counts to one object type" }
 params.expr = { validated = true, many = true, split = false, help = "one tag expression per flag, in order, commas included" }
 params.jobs = { integer = "u64", help = "worker threads for nodes or tags; 0 is auto, omitted uses pbfhogg's default" }
@@ -872,9 +878,10 @@ params.force-repack = { choices = ["yes", "no"], default = "no", help = "yes: fo
 [bench.id-remap]
 script_file = "../benches/renumber/id-remap.lua"
 description = "Renumber element IDs and remap references on a dataset or snapshot"
-version = 1
-date = 2026-11-09
+version = 2
+date = 2026-12-06
 changelog = [
+  { version = 2, date = 2026-12-06, note = "New cache param puts the input out of the page cache or wholly in it before the child, whose wall is then the result; workload unchanged at the default none" },
   { date = 2026-11-09, note = "Use shared compression, stop, profiling helpers; workload unchanged" },
   { version = 1, date = 2026-11-09, note = "Ported typed renumber: default ID remapping, snapshots, compression, direct I/O and profiling with marker stops" },
 ]
@@ -886,6 +893,7 @@ params.dataset = { from = "datasets", default = "denmark", help = "the dataset" 
 params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
 params.direct-io = { choices = ["yes", "no"], default = "no", help = "yes: use O_DIRECT" }
+params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave the input's page-cache state as it is; cold or warm: prepare it so before the child" }
 params.compression = { validated = true, help = "none, zlib[:0-9] or zstd[:signed 32-bit level]; omitted keeps the binary's default" }
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO or -FOO_END; also works with profiling" }
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }

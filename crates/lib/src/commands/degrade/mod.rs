@@ -1320,12 +1320,12 @@ fn degrade_decode_path(
             crate::scan::classify::KindClaims::Refuse,
             false,
             host,
-            |file, _, entries| {
+            |file, _, entries, ready| {
                 let bound = prealloc_bound_of(file)?;
                 let mut opened = open_writer()?;
                 let stats = phase(
                     file,
-                    PhaseEntries::Stream(entries),
+                    PhaseEntries::Stream(entries, ready),
                     ElementKind::Node,
                     bound,
                     None,
@@ -1546,7 +1546,12 @@ impl PhaseStats {
 /// publishes while it is still discovering the file.
 enum PhaseEntries<'a> {
     Schedule(&'a [crate::scan::classify::ScheduledBlob]),
-    Stream(&'a mut dyn Iterator<Item = crate::scan::classify::ScheduledBlob>),
+    /// The node entries of the header walk's stream, and its helper
+    /// admission, which the phase's pool opens once its workers exist.
+    Stream(
+        &'a mut dyn Iterator<Item = crate::scan::classify::ScheduledBlob>,
+        &'a crate::read::header_walker::Admission,
+    ),
 }
 
 /// Run one per-kind phase. Without an unsort mode every worker re-encodes
@@ -1565,7 +1570,7 @@ enum PhaseEntries<'a> {
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn run_kind_phase(
     shared_file: &crate::read::input::InputFile,
-    mut entries: PhaseEntries<'_>,
+    entries: PhaseEntries<'_>,
     kind: ElementKind,
     reencode: Reencode,
     prealloc_bound: usize,
@@ -1577,16 +1582,13 @@ fn run_kind_phase(
 ) -> Result<PhaseStats> {
     let cap = reencode.block_cap;
 
-    // An empty phase allocates nothing and writes nothing; a stream is
-    // empty once its first pull ends it.
-    let first = match &mut entries {
-        PhaseEntries::Schedule([]) => return Ok(PhaseStats::EMPTY),
-        PhaseEntries::Schedule(_) => None,
-        PhaseEntries::Stream(stream) => match stream.next() {
-            None => return Ok(PhaseStats::EMPTY),
-            first => first,
-        },
-    };
+    // An empty schedule allocates nothing and writes nothing. A stream is not
+    // pulled before its pool's workers exist (that pull admits the walk's
+    // helpers), so an empty one runs the pool over nothing and writes
+    // nothing either.
+    if let PhaseEntries::Schedule([]) = entries {
+        return Ok(PhaseStats::EMPTY);
+    }
 
     type PhaseResult = crate::Result<WorkerOutput>;
 
@@ -1727,11 +1729,11 @@ fn run_kind_phase(
                 host,
             )?;
         }
-        PhaseEntries::Stream(rest) => {
+        PhaseEntries::Stream(rest, ready) => {
             let mut position = 0_usize;
             crate::scan::classify::run_stream_ordered(
                 shared_file,
-                &mut first.into_iter().chain(rest),
+                rest,
                 None,
                 None,
                 worker_init,
@@ -1742,6 +1744,7 @@ fn run_kind_phase(
                     merge(at, out)
                 },
                 host,
+                Some(ready),
             )?;
         }
     }

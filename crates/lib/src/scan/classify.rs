@@ -571,6 +571,7 @@ fn schedule_walk<'a>(
         false,
         false,
         claims,
+        &crate::read::header_walker::Admission::opened(),
         |entry, index, _| {
             schedule.push(entry);
             if let Some(indexes) = indexes.as_deref_mut() {
@@ -608,7 +609,8 @@ fn open_schedule_walker(
 /// Walk `walker` to its end, handing `visit` each data entry the kind and
 /// blob filters select (`true`), and under `visit_skipped` also each one
 /// they skip (`false`), in file order. The filters, the unindexed note and
-/// the tag-skip count are the same either way.
+/// the tag-skip count are the same either way. Header helpers start once
+/// `admission` opens.
 #[allow(clippy::too_many_arguments)]
 fn visit_schedule(
     mut walker: HeaderWalker,
@@ -617,51 +619,55 @@ fn visit_schedule(
     note_unindexed: bool,
     visit_skipped: bool,
     claims: KindClaims,
+    admission: &crate::read::header_walker::Admission,
     mut visit: impl FnMut(ScheduledBlob, Option<crate::blob_meta::BlobIndex>, bool),
     host: &crate::host::Entered<'_>,
 ) -> Result<(InputFile, u64)> {
     host.invocation.marker("SCHEDULE_SCAN_LOOP_START");
     let mut scheduled = 0_usize;
     let mut blobs_skipped_by_tag: u64 = 0;
-    while let Some(meta) = walker.next_header()? {
-        if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
-            continue;
-        }
-        // A tag-key-only blob filter prunes through tagdata, so missing
-        // indexdata only matters to a kind filter or an index-backed blob
-        // filter (same predicate as the pipelined reader's note).
-        if note_unindexed
-            || kind_filter.is_some()
-            || blob_filter.is_some_and(crate::blob_meta::BlobFilter::uses_index)
-        {
-            walker.observe_filter_index(meta.index.as_ref());
-        }
-        let skip = if let Some(filter_kind) = kind_filter
-            && let Some(idx) = &meta.index
-            && idx.kind != filter_kind
-        {
-            true
-        } else {
-            let (skip, tag_skip) =
-                blob_filter_check(meta.index.as_ref(), meta.tagdata.as_deref(), blob_filter);
-            if skip && tag_skip {
-                blobs_skipped_by_tag += 1;
+    walker.with_header_helpers_when(&host.invocation, admission, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
+                continue;
             }
-            skip
-        };
-        if skip {
-            if visit_skipped {
-                visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index, false);
+            // A tag-key-only blob filter prunes through tagdata, so missing
+            // indexdata only matters to a kind filter or an index-backed blob
+            // filter (same predicate as the pipelined reader's note).
+            if note_unindexed
+                || kind_filter.is_some()
+                || blob_filter.is_some_and(crate::blob_meta::BlobFilter::uses_index)
+            {
+                walker.observe_filter_index(meta.index.as_ref());
             }
-            continue;
+            let skip = if let Some(filter_kind) = kind_filter
+                && let Some(idx) = &meta.index
+                && idx.kind != filter_kind
+            {
+                true
+            } else {
+                let (skip, tag_skip) =
+                    blob_filter_check(meta.index.as_ref(), meta.tagdata.as_deref(), blob_filter);
+                if skip && tag_skip {
+                    blobs_skipped_by_tag += 1;
+                }
+                skip
+            };
+            if skip {
+                if visit_skipped {
+                    visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index, false);
+                }
+                continue;
+            }
+            // No payload-extent check here: `next_header` already refused a
+            // body running past EOF, located at this blob's frame (see
+            // `reference/truncation-handling.md`, shape 4). Every walker-built
+            // schedule inherits that, so no builder repeats it.
+            visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index, true);
+            scheduled += 1;
         }
-        // No payload-extent check here: `next_header` already refused a
-        // body running past EOF, located at this blob's frame (see
-        // `reference/truncation-handling.md`, shape 4). Every walker-built
-        // schedule inherits that, so no builder repeats it.
-        visit(ScheduledBlob::from_meta(&meta, claims)?, meta.index, true);
-        scheduled += 1;
-    }
+        Ok(())
+    })?;
     host.invocation.marker("SCHEDULE_SCAN_LOOP_END");
 
     host.invocation.marker("SCHEDULE_SCANNER_DROP_START");
@@ -783,16 +789,19 @@ fn split_walk<'a>(
 
     host.invocation.marker("SCHEDULE_SCAN_LOOP_START");
     let mut recorder = KindRecorder::new(true, indexes.is_some());
-    while let Some(meta) = walker.next_header()? {
-        if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
-            continue;
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
+                continue;
+            }
+            if meta.index.is_none() {
+                walker.observe_filter_index(None);
+            }
+            let entry = ScheduledBlob::from_meta(&meta, claims)?;
+            recorder.record(entry, meta.index.as_ref());
         }
-        if meta.index.is_none() {
-            walker.observe_filter_index(None);
-        }
-        let entry = ScheduledBlob::from_meta(&meta, claims)?;
-        recorder.record(entry, meta.index.as_ref());
-    }
+        Ok(())
+    })?;
     host.invocation.marker("SCHEDULE_SCAN_LOOP_END");
 
     host.invocation.marker("SCHEDULE_SCANNER_DROP_START");
@@ -1018,16 +1027,11 @@ pub(crate) fn stream_project_phase_unordered<S: Send, R: Send>(
         host,
         publish_selected,
         |input, _, rx| {
-            let Ok(first) = rx.recv() else {
-                return Ok(());
-            };
             host.invocation.check()?;
+            let ready = rx.admission();
             run_unordered_per_blob_from(
                 input,
-                first
-                    .into_iter()
-                    .chain(rx.into_iter().flatten())
-                    .enumerate(),
+                rx.into_iter().flatten().enumerate(),
                 |job| job,
                 None,
                 || DecodeLocal::new(&worker_init, &host.invocation),
@@ -1038,6 +1042,7 @@ pub(crate) fn stream_project_phase_unordered<S: Send, R: Send>(
                 },
                 host,
                 &host.invocation.metrics().unordered,
+                Some(ready),
             )
         },
     )?
@@ -1325,6 +1330,7 @@ fn run_unordered_per_blob<L, R: Send>(
         merge,
         host,
         metrics,
+        None,
     )
 }
 
@@ -1340,6 +1346,7 @@ fn run_unordered_per_blob_from<L, R: Send, D: Send>(
     mut merge: impl FnMut(usize, R) -> std::ops::ControlFlow<()>,
     host: &crate::host::Entered<'_>,
     metrics: &UnorderedPoolMetrics,
+    ready: Option<&crate::read::header_walker::Admission>,
 ) -> Result<()> {
     let decode_threads = resolve_thread_count(threads, &*host.resources);
 
@@ -1354,27 +1361,12 @@ fn run_unordered_per_blob_from<L, R: Send, D: Send>(
     // workers, on a return or an unwind alike.
     let _emit = EmitOnDrop(metrics, &host.invocation);
     crate::threads::scope(&host.invocation, |scope| -> Result<()> {
-        // A refused spawn returns at once: this closure owns `desc_rx` and
-        // `result_rx`, so the return drops them, a born dispatcher's send and
-        // born workers' sends fail, and the join finds every thread leaving.
-        scope
-            .spawn(move || {
-                for descriptor in descriptors {
-                    if crate::counters::send_recording_wait_observing(
-                        &desc_tx,
-                        descriptor,
-                        &metrics.dispatch_send_wait_ns,
-                        || tally_block(&metrics.dispatch_send_blocks, &metrics.blocked),
-                        |watch| watch.elapsed_ns(),
-                    )
-                    .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| crate::error::Error::from(e).context("spawn classify dispatcher"))?;
-
+        // A refused spawn returns at once: this closure owns `desc_tx`,
+        // `desc_rx` and `result_rx`, so the return drops them, born workers'
+        // receives and sends fail, and the join finds every thread leaving.
+        // The workers start first and the dispatcher last, whose first act
+        // opens `ready`, a streamed walk's helper admission: every thread of
+        // the pool exists by then.
         for worker in 0..decode_threads {
             let rx = std::sync::Arc::clone(&desc_rx);
             let tx = result_tx.clone();
@@ -1416,6 +1408,26 @@ fn run_unordered_per_blob_from<L, R: Send, D: Send>(
                 );
             }
         }
+        scope
+            .spawn(move || {
+                if let Some(ready) = ready {
+                    ready.open(&host.invocation);
+                }
+                for descriptor in descriptors {
+                    if crate::counters::send_recording_wait_observing(
+                        &desc_tx,
+                        descriptor,
+                        &metrics.dispatch_send_wait_ns,
+                        || tally_block(&metrics.dispatch_send_blocks, &metrics.blocked),
+                        |watch| watch.elapsed_ns(),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| crate::error::Error::from(e).context("spawn classify dispatcher"))?;
         drop(desc_rx);
         drop(result_tx);
 
@@ -1802,6 +1814,7 @@ pub(crate) fn stream_project_phase_ordered_routed<S, R: Send>(
         route(entry, index)
     };
     let streamed = with_schedule_stream(source, filter, index, host, route, |input, _, rx| {
+        let ready = rx.admission();
         run_stream_ordered(
             input,
             &mut rx.into_iter().flatten(),
@@ -1811,6 +1824,7 @@ pub(crate) fn stream_project_phase_ordered_routed<S, R: Send>(
             project,
             merge,
             host,
+            Some(ready),
         )
         .map(|()| input.clone())
     })?;
@@ -1826,6 +1840,9 @@ pub(crate) fn stream_project_phase_ordered_routed<S, R: Send>(
 /// Without a caller window it is therefore
 /// [`crate::ordered_pool::single_terminal_window`], the counted pool's
 /// ordinary run-ahead, not the deeper `default_window`.
+///
+/// The workers start before the first entry is pulled; `ready`, a streamed
+/// walk's helper admission, opens once they all exist.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_stream_ordered<S, R: Send>(
     input: &InputFile,
@@ -1836,10 +1853,17 @@ pub(crate) fn run_stream_ordered<S, R: Send>(
     project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Sync,
     merge: impl FnMut(&InputFile, &ScheduledBlob, R) -> Result<()>,
     host: &crate::host::Entered<'_>,
+    ready: Option<&crate::read::header_walker::Admission>,
 ) -> Result<()> {
     let workers = resolve_thread_count(threads, &*host.resources);
     let mut consumer = ScheduleConsumer { input, merge };
-    crate::ordered_pool::run_ordered_streams_from(
+    crate::ordered_pool::run_ordered_streams_started(
+        &mut || {
+            if let Some(ready) = ready {
+                ready.open(&host.invocation);
+            }
+            Ok(())
+        },
         &mut || Ok(entries.next()),
         workers,
         crate::ordered_pool::StreamConfig {
@@ -1915,7 +1939,7 @@ fn with_schedule_stream<T>(
     index: StreamIndex,
     host: &crate::host::Entered<'_>,
     mut route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>, bool) -> bool + Send,
-    consume: impl FnOnce(&InputFile, u64, std::sync::mpsc::Receiver<Vec<ScheduledBlob>>) -> Result<T>,
+    consume: impl FnOnce(&InputFile, u64, StreamRx<'_, ScheduledBlob>) -> Result<T>,
 ) -> Result<Streamed<T>> {
     let (accept_partial, claims) = match index {
         StreamIndex::RefusePartial(claims) => (false, claims),
@@ -1933,7 +1957,8 @@ fn with_schedule_stream<T>(
     let size = walker.file_size();
     let (tag_skipped, work) = stream_discovery(
         &host.invocation,
-        move |publisher: &mut Publisher<ScheduledBlob>| {
+        move |publisher: &mut Publisher<'_, ScheduledBlob>| {
+            let admission = publisher.admission();
             let (_, skipped) = visit_schedule(
                 walker,
                 filter.kind,
@@ -1941,6 +1966,7 @@ fn with_schedule_stream<T>(
                 filter.note_unindexed,
                 filter.route_skipped,
                 claims,
+                admission,
                 |entry, index, selected| {
                     if route(&entry, index.as_ref(), selected) && selected {
                         publisher.push(entry);
@@ -1958,13 +1984,20 @@ fn with_schedule_stream<T>(
 /// The producer side of [`stream_discovery`]: entries go out in batches of
 /// [`SCHEDULE_STREAM_BATCH_BLOBS`]. Once the consumer is gone it drops what
 /// it is handed, so a walk keeps validating without anyone to publish to.
-pub(crate) struct Publisher<P> {
+pub(crate) struct Publisher<'a, P> {
     tx: std::sync::mpsc::SyncSender<Vec<P>>,
     batch: Vec<P>,
     sending: bool,
+    admission: &'a crate::read::header_walker::Admission,
 }
 
-impl<P> Publisher<P> {
+impl<'a, P> Publisher<'a, P> {
+    /// The admission for the walk's header helpers, opened by the consumer's
+    /// pool once the threads it requires exist ([`StreamRx::admission`]).
+    pub(crate) fn admission(&self) -> &'a crate::read::header_walker::Admission {
+        self.admission
+    }
+
     pub(crate) fn push(&mut self, entry: P) {
         if !self.sending {
             return;
@@ -2001,11 +2034,20 @@ impl<P> Publisher<P> {
 /// keeps validating framing to the end, as a completed walk would have
 /// before any work ran. A partial-index error can then name a blob earlier
 /// than the one where the walker detected the mixture.
+///
+/// The producer's header helpers wait for an admission
+/// ([`Publisher::admission`]) that `consume`'s pool opens
+/// ([`StreamRx::admission`]) at the point where every thread it requires
+/// exists, so none of them can take the place of one; an early demand for an
+/// entry only delays the helpers. Once `consume` returns, the admission opens
+/// for the rest of the walk whatever the consumer did.
 pub(crate) fn stream_discovery<P: Send, X: Send, T>(
     invocation: &crate::host::Recorder,
-    produce: impl FnOnce(&mut Publisher<P>) -> Result<X> + Send,
-    consume: impl FnOnce(std::sync::mpsc::Receiver<Vec<P>>) -> Result<T>,
+    produce: impl FnOnce(&mut Publisher<'_, P>) -> Result<X> + Send,
+    consume: impl FnOnce(StreamRx<'_, P>) -> Result<T>,
 ) -> Result<(X, Result<T>)> {
+    let admission = crate::read::header_walker::Admission::default();
+    let admission = &admission;
     crate::threads::scope(invocation, |scope| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<P>>(SCHEDULE_STREAM_QUEUE_BATCHES);
         let producer = scope
@@ -2014,6 +2056,7 @@ pub(crate) fn stream_discovery<P: Send, X: Send, T>(
                     tx,
                     batch: Vec::with_capacity(SCHEDULE_STREAM_BATCH_BLOBS),
                     sending: true,
+                    admission,
                 };
                 let found = produce(&mut publisher)?;
                 publisher.flush();
@@ -2021,7 +2064,10 @@ pub(crate) fn stream_discovery<P: Send, X: Send, T>(
             })
             .map_err(|e| Error::from(e).context("spawn schedule scanner"))?;
 
-        let work = consume(rx);
+        let work = consume(StreamRx { rx, admission });
+        // The consumer has returned and starts no thread now: whatever the
+        // walk has left, a validation run included, can be helped.
+        admission.open(invocation);
 
         let discovery: Result<X> = match producer.join() {
             Ok(result) => result,
@@ -2034,6 +2080,49 @@ pub(crate) fn stream_discovery<P: Send, X: Send, T>(
             Ok(found) => Ok((found, work)),
         }
     })
+}
+
+/// The consumer side of [`stream_discovery`]: the batches the walk
+/// publishes, and the admission of the walk's header helpers, which the
+/// consumer's pool opens once every thread it requires exists (or
+/// `stream_discovery` once the consumer has returned).
+pub(crate) struct StreamRx<'a, P> {
+    rx: std::sync::mpsc::Receiver<Vec<P>>,
+    admission: &'a crate::read::header_walker::Admission,
+}
+
+impl<'a, P> StreamRx<'a, P> {
+    /// The next batch, or `Err` once the walk has ended and every batch has
+    /// been received.
+    pub(crate) fn recv(&self) -> std::result::Result<Vec<P>, std::sync::mpsc::RecvError> {
+        self.rx.recv()
+    }
+
+    /// The walk's helper admission, for the consumer's pool to open at its
+    /// ready point.
+    pub(crate) fn admission(&self) -> &'a crate::read::header_walker::Admission {
+        self.admission
+    }
+}
+
+impl<'a, P> IntoIterator for StreamRx<'a, P> {
+    type Item = Vec<P>;
+    type IntoIter = StreamBatches<'a, P>;
+
+    fn into_iter(self) -> StreamBatches<'a, P> {
+        StreamBatches(self)
+    }
+}
+
+/// [`StreamRx`] as an iterator of batches.
+pub(crate) struct StreamBatches<'a, P>(StreamRx<'a, P>);
+
+impl<P> Iterator for StreamBatches<'_, P> {
+    type Item = Vec<P>;
+
+    fn next(&mut self) -> Option<Vec<P>> {
+        self.0.recv().ok()
+    }
 }
 
 /// Publish every entry the walk selects.
@@ -2064,7 +2153,12 @@ pub(crate) fn stream_catalog<T>(
     filter: StreamFilter<'_>,
     index: StreamIndex,
     route: impl FnMut(&ScheduledBlob, Option<&crate::blob_meta::BlobIndex>, bool) -> bool + Send,
-    consume: impl FnOnce(&InputFile, u64, &mut (dyn Iterator<Item = ScheduledBlob> + Send)) -> Result<T>,
+    consume: impl FnOnce(
+        &InputFile,
+        u64,
+        &mut (dyn Iterator<Item = ScheduledBlob> + Send),
+        &crate::read::header_walker::Admission,
+    ) -> Result<T>,
     host: &crate::host::Entered<'_>,
 ) -> Result<Streamed<T>> {
     with_schedule_stream(
@@ -2076,7 +2170,10 @@ pub(crate) fn stream_catalog<T>(
         index,
         host,
         route,
-        |input, size, rx| consume(input, size, &mut rx.into_iter().flatten()),
+        |input, size, rx| {
+            let ready = rx.admission();
+            consume(input, size, &mut rx.into_iter().flatten(), ready)
+        },
     )
 }
 
@@ -2085,9 +2182,12 @@ pub(crate) fn stream_catalog<T>(
 /// completion order with its position in the stream and its descriptor.
 /// The pool [`parallel_project_phase`] runs over a completed schedule, so a
 /// port from it keeps its result channel, its stall counters and its error
-/// rule (the first failure a worker reports). An empty stream spawns
-/// nothing. Streamed passes issue no payload `WILLNEED` (see
+/// rule (the first failure a worker reports). The workers start before the
+/// first entry is asked for, so an empty stream starts them too, and
+/// `ready`, a streamed walk's helper admission, opens once every thread of
+/// the pool exists. Streamed passes issue no payload `WILLNEED` (see
 /// `reference/pipeline.md`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_stream_unordered<S, R: Send>(
     input: &InputFile,
     entries: &mut (dyn Iterator<Item = ScheduledBlob> + Send),
@@ -2096,16 +2196,9 @@ pub(crate) fn run_stream_unordered<S, R: Send>(
     project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R> + Send + Sync,
     mut merge: impl FnMut(usize, &ScheduledBlob, R),
     host: &crate::host::Entered<'_>,
+    ready: Option<&crate::read::header_walker::Admission>,
 ) -> Result<()> {
-    // Checked on both sides of the first wait, so a stream that publishes
-    // nothing still passes a checkpoint.
     host.invocation.check()?;
-    let mut entries = entries.peekable();
-    let empty = entries.peek().is_none();
-    host.invocation.check()?;
-    if empty {
-        return Ok(());
-    }
     run_unordered_per_blob_from(
         input,
         entries.enumerate(),
@@ -2123,6 +2216,7 @@ pub(crate) fn run_stream_unordered<S, R: Send>(
         },
         host,
         &host.invocation.metrics().unordered,
+        ready,
     )
 }
 
@@ -2170,6 +2264,7 @@ pub(crate) fn stream_node_phase<T>(
         &InputFile,
         u64,
         &mut (dyn Iterator<Item = ScheduledBlob> + Send),
+        &crate::read::header_walker::Admission,
     ) -> Result<T>,
 ) -> Result<(T, PhasedRest)> {
     let mut recorder = KindRecorder::new(keep_nodes, false);
@@ -2186,7 +2281,10 @@ pub(crate) fn stream_node_phase<T>(
             recorder.record(*entry, index);
             node
         },
-        |input, size, rx| node_phase(input, size, &mut rx.into_iter().flatten()),
+        |input, size, rx| {
+            let ready = rx.admission();
+            node_phase(input, size, &mut rx.into_iter().flatten(), ready)
+        },
     )?;
     let done = streamed.work?;
     let rest = match recorder.finish(&host.invocation)? {
@@ -2415,38 +2513,31 @@ pub(crate) fn stream_scan_blobs_raw<S: Send, R: Send>(
         },
         |input, size, rx| {
             setup(size)?;
-            // Checked on both sides of the first wait, so a stream that
-            // publishes nothing still passes a checkpoint.
             host.invocation.check()?;
-            let first = rx.recv();
-            host.invocation.check()?;
-            if let Ok(first) = first {
-                run_unordered_per_blob_from(
-                    input,
-                    first
-                        .into_iter()
-                        .chain(rx.into_iter().flatten())
-                        .enumerate(),
-                    |job| job,
-                    None,
-                    || (Vec::<u8>::new(), worker_init()),
-                    |local, position, entry, raw| {
-                        scan_raw_blob(
-                            local,
-                            entry,
-                            raw,
-                            |bytes, state, gate| classify(position, entry, bytes, state, gate),
-                            host,
-                        )
-                    },
-                    |seq, r| {
-                        merge(seq, r);
-                        std::ops::ControlFlow::Continue(())
-                    },
-                    host,
-                    &host.invocation.metrics().unordered,
-                )?;
-            }
+            let ready = rx.admission();
+            run_unordered_per_blob_from(
+                input,
+                rx.into_iter().flatten().enumerate(),
+                |job| job,
+                None,
+                || (Vec::<u8>::new(), worker_init()),
+                |local, position, entry, raw| {
+                    scan_raw_blob(
+                        local,
+                        entry,
+                        raw,
+                        |bytes, state, gate| classify(position, entry, bytes, state, gate),
+                        host,
+                    )
+                },
+                |seq, r| {
+                    merge(seq, r);
+                    std::ops::ControlFlow::Continue(())
+                },
+                host,
+                &host.invocation.metrics().unordered,
+                Some(ready),
+            )?;
             Ok(input.clone())
         },
     )?
@@ -2635,6 +2726,7 @@ pub(crate) fn parallel_project_accumulate<S: Send>(
         project,
         merge,
         host,
+        None,
     )
 }
 
@@ -2660,19 +2752,18 @@ pub(crate) fn stream_project_accumulate<S: Send>(
         host,
         publish_selected,
         |input, _, rx| {
-            let Ok(first) = rx.recv() else {
-                return Ok(());
-            };
             host.invocation.check()?;
+            let ready = rx.admission();
             run_accumulate_decoded(
                 input,
-                first.into_iter().chain(rx.into_iter().flatten()),
+                rx.into_iter().flatten(),
                 |entry| entry,
                 threads,
                 worker_init,
                 project,
                 merge,
                 host,
+                Some(ready),
             )
         },
     )
@@ -2681,7 +2772,7 @@ pub(crate) fn stream_project_accumulate<S: Send>(
 /// The pool behind [`parallel_project_accumulate`] and [`stream_project_accumulate`].
 /// Each worker carries one `S` across all its blobs, hands each blob's
 /// decompressed buffer to `work`, and sends `S` once the schedule is exhausted.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_accumulate_decoded<S: Send, D: Send>(
     input: &InputFile,
     entries: impl Iterator<Item = D> + Send,
@@ -2691,6 +2782,7 @@ fn run_accumulate_decoded<S: Send, D: Send>(
     work: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<()> + Send + Sync,
     mut merge: impl FnMut(S),
     host: &crate::host::Entered<'_>,
+    ready: Option<&crate::read::header_walker::Admission>,
 ) -> Result<()> {
     let decode_threads = resolve_thread_count(threads, &*host.resources);
     let cancel = &host.invocation;
@@ -2716,24 +2808,10 @@ fn run_accumulate_decoded<S: Send, D: Send>(
     // a failure or an unwind too.
     let _emit = EmitOnDrop(metrics, &host.invocation);
     crate::threads::scope(&host.invocation, |scope| -> Result<()> {
-        scope
-            .spawn(move || {
-                for descriptor in entries {
-                    if crate::counters::send_recording_wait_observing(
-                        &desc_tx,
-                        descriptor,
-                        &metrics.dispatch_send_wait_ns,
-                        || tally_block(&metrics.dispatch_send_blocks, &metrics.blocked),
-                        |watch| watch.elapsed_ns(),
-                    )
-                    .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| crate::error::Error::from(e).context("spawn accumulate dispatcher"))?;
-
+        // The workers start first and the dispatcher last, whose first act
+        // opens `ready`, a streamed walk's helper admission: every thread of
+        // the pool exists by then. A refused dispatcher drops `desc_tx` with
+        // it, so born workers find the channel closed and end.
         for worker in 0..decode_threads {
             let rx = std::sync::Arc::clone(&desc_rx);
             let tx = result_tx.clone();
@@ -2807,6 +2885,31 @@ fn run_accumulate_decoded<S: Send, D: Send>(
                     .context(format!("spawn accumulate classify worker {worker}")));
             }
         }
+        scope
+            .spawn(move || {
+                if let Some(ready) = ready {
+                    ready.open(&host.invocation);
+                }
+                for descriptor in entries {
+                    if crate::counters::send_recording_wait_observing(
+                        &desc_tx,
+                        descriptor,
+                        &metrics.dispatch_send_wait_ns,
+                        || tally_block(&metrics.dispatch_send_blocks, &metrics.blocked),
+                        |watch| watch.elapsed_ns(),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| {
+                // Born workers end on the closed channel; a failed run's
+                // states are not merged.
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::error::Error::from(e).context("spawn accumulate dispatcher")
+            })?;
         drop(desc_rx);
         drop(result_tx);
 
@@ -2848,6 +2951,166 @@ mod tests {
         }
         writer.flush().unwrap();
         path
+    }
+
+    /// A streamed walk's header helpers start only once the consumer's pool
+    /// has started its workers and its dispatcher: the run's first optional
+    /// spawn comes after its last required one. They do start while the walk
+    /// has frames left: the producer waits on its full queue until the
+    /// pool's dispatcher, which opens their admission first, pulls.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_streamed_walks_helpers_start_after_its_pool() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const BLOBS: usize = 2_000;
+        let dir = crate::path_guard::tests::scratch();
+        let path = write_many_blob_pbf(dir.path(), BLOBS);
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        let mut blobs = 0_u64;
+        super::stream_project_accumulate(
+            (&path).into(),
+            super::StreamFilter::ALL,
+            Some(2),
+            || 0_u64,
+            |_, seen| {
+                *seen += 1;
+                Ok(())
+            },
+            |seen| blobs += seen,
+            &host,
+        )
+        .unwrap()
+        .work
+        .unwrap();
+        assert_eq!(blobs, BLOBS as u64);
+        let faults = host.invocation.faults();
+        let at_first = faults.scoped_spawns_at_first_optional.load(SeqCst);
+        assert_ne!(at_first, usize::MAX, "the walk started no helper");
+        assert_eq!(
+            at_first,
+            faults.scoped_spawns.load(SeqCst),
+            "a required thread started after a helper"
+        );
+    }
+
+    /// A streamed pool refused a worker or its dispatcher has started part of
+    /// its threads: no helper starts before every required spawn of the run
+    /// was made (the rest of the walk may be helped once the consumer has
+    /// returned), a clean walk leaves the spawn refusal as the run's, and a
+    /// refusal the walk meets outranks it.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_streamed_pool_refused_a_thread_admits_no_helper_before_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = crate::path_guard::tests::scratch();
+        let path = write_many_blob_pbf(dir.path(), 2_000);
+        let run = |refuse_at: usize| {
+            let host_owner = crate::host::Host::for_tests();
+            let host = host_owner.entered();
+            let faults = host.invocation.faults();
+            faults.scoped_spawn_refuse_at.store(refuse_at, SeqCst);
+            let streamed = super::stream_project_accumulate(
+                (&path).into(),
+                super::StreamFilter::ALL,
+                Some(2),
+                || (),
+                |_, ()| Ok(()),
+                |()| {},
+                &host,
+            );
+            assert!(
+                faults.scoped_spawn_refused.load(SeqCst),
+                "no spawn was refused"
+            );
+            let at_first = faults.scoped_spawns_at_first_optional.load(SeqCst);
+            assert!(
+                at_first == usize::MAX || at_first == faults.scoped_spawns.load(SeqCst),
+                "spawn {refuse_at}: a helper started before a required spawn"
+            );
+            match streamed {
+                Ok(super::Streamed { work: Ok(()), .. }) => panic!("the refused pool succeeded"),
+                Ok(super::Streamed { work: Err(e), .. }) | Err(e) => e.to_string(),
+            }
+        };
+        // Spawn ordinals: the producer, two workers, the dispatcher.
+        for refuse_at in [1, 3] {
+            assert!(
+                run(refuse_at).contains(crate::test_hooks::INJECTED_SCOPED_SPAWN_REFUSAL),
+                "spawn {refuse_at}: a clean walk did not leave the spawn refusal"
+            );
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 10);
+        std::fs::write(&path, &bytes).unwrap();
+        let walk_refusal = {
+            let host_owner = crate::host::Host::for_tests();
+            let host = host_owner.entered();
+            let mut walker = crate::read::header_walker::HeaderWalker::open(&path, &host).unwrap();
+            // loop-ends: the truncated file fails the walk at its last frame
+            loop {
+                match walker.next_header() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("the truncated file walked cleanly"),
+                    Err(e) => break e.to_string(),
+                }
+            }
+        };
+        for refuse_at in [1, 3] {
+            assert_eq!(run(refuse_at), walk_refusal, "spawn {refuse_at}");
+        }
+    }
+
+    /// A streamed consumer that fails before starting anything: the walk is
+    /// helped only once the consumer has returned, and the walk's own
+    /// refusal, found on its way to the end, still outranks the consumer's
+    /// failure.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_consumer_failing_setup_is_outranked_by_the_walk_refusal() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = crate::path_guard::tests::scratch();
+        let path = write_many_blob_pbf(dir.path(), 2_000);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 10);
+        std::fs::write(&path, &bytes).unwrap();
+        let walk_refusal = {
+            let host_owner = crate::host::Host::for_tests();
+            let host = host_owner.entered();
+            let mut walker = crate::read::header_walker::HeaderWalker::open(&path, &host).unwrap();
+            // loop-ends: the truncated file fails the walk at its last frame
+            loop {
+                match walker.next_header() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("the truncated file walked cleanly"),
+                    Err(e) => break e.to_string(),
+                }
+            }
+        };
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        let streamed = super::with_schedule_stream(
+            (&path).into(),
+            super::StreamFilter::ALL,
+            super::StreamIndex::RefusePartial(UNCHECKED),
+            &host,
+            super::publish_selected,
+            |_, _, rx| -> crate::Result<()> {
+                drop(rx);
+                Err(crate::Error::internal("the consumer's setup failed"))
+            },
+        );
+        let err = match streamed {
+            Ok(_) => panic!("a truncated walk and a failed setup succeeded"),
+            Err(e) => e,
+        };
+        assert_eq!(err.to_string(), walk_refusal);
+        let faults = host.invocation.faults();
+        let at_first = faults.scoped_spawns_at_first_optional.load(SeqCst);
+        assert!(
+            at_first == usize::MAX || at_first == faults.scoped_spawns.load(SeqCst),
+            "a helper started before a required spawn"
+        );
     }
 
     #[test]

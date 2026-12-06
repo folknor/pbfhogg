@@ -255,68 +255,71 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
     let mut write_schedule: Vec<BlobDesc> = Vec::new();
     let mut write_slots: Vec<WriteSlot> = Vec::new();
     let mut node_positions = Vec::new();
-    while let Some(meta) = walker.next_header()? {
-        if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
-            continue;
-        }
-        walker.observe_filter_index(meta.index.as_ref());
-        let idx = meta.index.as_ref();
-        let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Refuse)?;
-        // The write schedule takes every OsmData blob (no kind or spatial
-        // filter, no input frame passthrough).
-        let bbox = idx.and_then(|i| i.bbox);
-        let kind_for_blob = idx.map(|i| i.kind);
-        let before = (way_schedule.len(), relation_schedule.len());
-        write_schedule.push(BlobDesc {
-            frame_offset: meta.frame_start,
-            frame_size: meta.frame_size,
-            offset: meta.data_offset,
-            size: meta.data_size,
-            kind: kind_for_blob,
-            bbox,
-            index: idx.copied(),
-            passthrough: Passthrough::No,
-        });
-        // Kind and bbox are indexdata claims, believed without a decode: a
-        // mislabelled blob lands in the wrong per-kind schedule and a node
-        // blob whose bbox understates its nodes is skipped by
-        // `filter.wants_index` (reference/indexdata-trust.md).
-        if let Some(idx) = idx {
-            if filter.wants_index(idx) {
-                match idx.kind {
-                    crate::ElementKind::Node => {
-                        node_schedule.push(entry);
-                        if node_frame_options.is_some() {
-                            node_positions.push(write_slots.len());
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
+                continue;
+            }
+            walker.observe_filter_index(meta.index.as_ref());
+            let idx = meta.index.as_ref();
+            let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Refuse)?;
+            // The write schedule takes every OsmData blob (no kind or spatial
+            // filter, no input frame passthrough).
+            let bbox = idx.and_then(|i| i.bbox);
+            let kind_for_blob = idx.map(|i| i.kind);
+            let before = (way_schedule.len(), relation_schedule.len());
+            write_schedule.push(BlobDesc {
+                frame_offset: meta.frame_start,
+                frame_size: meta.frame_size,
+                offset: meta.data_offset,
+                size: meta.data_size,
+                kind: kind_for_blob,
+                bbox,
+                index: idx.copied(),
+                passthrough: Passthrough::No,
+            });
+            // Kind and bbox are indexdata claims, believed without a decode: a
+            // mislabelled blob lands in the wrong per-kind schedule and a node
+            // blob whose bbox understates its nodes is skipped by
+            // `filter.wants_index` (reference/indexdata-trust.md).
+            if let Some(idx) = idx {
+                if filter.wants_index(idx) {
+                    match idx.kind {
+                        crate::ElementKind::Node => {
+                            node_schedule.push(entry);
+                            if node_frame_options.is_some() {
+                                node_positions.push(write_slots.len());
+                            }
                         }
+                        crate::ElementKind::Way => way_schedule.push(entry),
+                        crate::ElementKind::Relation => relation_schedule.push(entry),
                     }
-                    crate::ElementKind::Way => way_schedule.push(entry),
-                    crate::ElementKind::Relation => relation_schedule.push(entry),
                 }
+                write_slots.push(WriteSlot::of(
+                    idx,
+                    (before.0, way_schedule.len()),
+                    (before.1, relation_schedule.len()),
+                )?);
+            } else {
+                // Non-indexed blob (force-flag path). Without indexdata we cannot
+                // determine the blob's kind or bbox up front, so replicate into
+                // every per-kind schedule; classify closures below already
+                // kind-filter via `match element`, so blobs of the wrong kind
+                // no-op at the element level. The same replication repack and
+                // degrade ask for through `scan::classify::KindSchedules::
+                // into_replicated`, and `multi::try_extract_multi_single_pass`
+                // does.
+                node_schedule.push(entry);
+                if node_frame_options.is_some() {
+                    node_positions.push(write_slots.len());
+                }
+                way_schedule.push(entry);
+                relation_schedule.push(entry);
+                write_slots.push(WriteSlot::Unindexed);
             }
-            write_slots.push(WriteSlot::of(
-                idx,
-                (before.0, way_schedule.len()),
-                (before.1, relation_schedule.len()),
-            )?);
-        } else {
-            // Non-indexed blob (force-flag path). Without indexdata we cannot
-            // determine the blob's kind or bbox up front, so replicate into
-            // every per-kind schedule; classify closures below already
-            // kind-filter via `match element`, so blobs of the wrong kind
-            // no-op at the element level. The same replication repack and
-            // degrade ask for through `scan::classify::KindSchedules::
-            // into_replicated`, and `multi::try_extract_multi_single_pass`
-            // does.
-            node_schedule.push(entry);
-            if node_frame_options.is_some() {
-                node_positions.push(write_slots.len());
-            }
-            way_schedule.push(entry);
-            relation_schedule.push(entry);
-            write_slots.push(WriteSlot::Unindexed);
         }
-    }
+        Ok(())
+    })?;
     host.invocation.marker("SMART_PASS1_SCHEDULE_SCAN_END");
 
     host.invocation

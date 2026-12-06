@@ -251,8 +251,8 @@ fn run_streamed_phases(
         KindClaims::Refuse,
         false,
         config.host,
-        |file, _, entries| {
-            plan.scan_entries(file, entries)?;
+        |file, _, entries, ready| {
+            plan.scan_entries(file, entries, ready)?;
             Ok(file.clone())
         },
     )?;

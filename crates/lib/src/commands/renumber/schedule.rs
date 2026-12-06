@@ -96,7 +96,7 @@ pub(super) fn walk_blob_schedules(
     input: &PinnedInput,
     direct: bool,
     start_node_id: i64,
-    publisher: &mut crate::scan::classify::Publisher<NodeTask>,
+    publisher: &mut crate::scan::classify::Publisher<'_, NodeTask>,
     host: &crate::host::Entered<'_>,
 ) -> Result<Discovered> {
     // Its own open, derived from the run's pin, on purpose: this walk's
@@ -112,26 +112,28 @@ pub(super) fn walk_blob_schedules(
     #[cfg(feature = "linux-direct-io")]
     if direct {
         return walk(
-            crate::read::header_walker::HeaderWalker::open_direct(input, host)?,
+            &mut crate::read::header_walker::HeaderWalker::open_direct(input, host)?,
             input,
             start_node_id,
             publisher,
         );
     }
     let _ = direct;
-    walk(
-        crate::read::header_walker::HeaderWalker::open(input, host)?,
-        input,
-        start_node_id,
-        publisher,
+    // Buffered, the walk has header helpers once pass 1's workers exist:
+    // its pool opens the admission then.
+    let admission = publisher.admission();
+    crate::read::header_walker::HeaderWalker::open(input, host)?.with_header_helpers_when(
+        &host.invocation,
+        admission,
+        |walker| walk(walker, input, start_node_id, publisher),
     )
 }
 
-fn walk<P: crate::read::header_walker::Positional>(
-    mut walker: crate::read::header_walker::HeaderWalker<P>,
+fn walk(
+    walker: &mut impl crate::read::header_walker::WalkHeaders,
     input: &PinnedInput,
     start_node_id: i64,
-    publisher: &mut crate::scan::classify::Publisher<NodeTask>,
+    publisher: &mut crate::scan::classify::Publisher<'_, NodeTask>,
 ) -> Result<Discovered> {
     drop(
         walker

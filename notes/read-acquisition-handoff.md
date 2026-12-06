@@ -15,14 +15,15 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#128 is next**, then #103, #111, #114, #115 and #116. #128 and #103 share the header
-  walker, so read both first.
+- **#103 is next**, then #111, #114, #115 and #116. #103's walker question now starts
+  from a walker arm with header helpers (its comment of 2026-12-06).
 - **The job also covers the open tickets filed on the way**, low priority and listed
-  below: #125 to #127 and #129 to #134. Start with #130 and #131 together, after #103.
-- **Nothing is in progress**, and the tree is clean. The commits for #105, #108, #109 and
-  #110 are local. The user pushes.
-- **Closed lately:** #105, #106, #107, #108, #109, #110, #117 and #123. #107 closed without
-  a code change. #105, #108, #109 and #110 landed (below).
+  below: #125 to #127 and #129 to #135. Start with #130 and #131 together, after #103.
+- **Nothing is in progress.** The #128 commit is local. The user pushes.
+- **Closed lately:** #105, #106, #107, #108, #109, #110, #117, #123 and #128. #107 closed
+  without a code change. #105, #108, #109, #110 and #128 landed (below).
+- **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
+  fully cached file; a miss-gated start needs the sparse refill to see the cache first).
 - **Parked:** #119. Ask the user before starting. Its case is simpler code and a firm
   memory limit, and nothing measured says it makes a read faster. Keep
   `.plans/scout-119.md` until it is settled.
@@ -39,6 +40,23 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #128 landed
+
+Every buffered `HeaderWalker` walk has header helpers, in a session on the walking thread
+with a one-shot admission (`HeaderWalker::with_header_helpers_when`, `Admission`,
+`HelpedWalk`). Who opens it: at once for walks that complete before workers start; the
+consumer's pool at its ready point for streamed walks (`StreamRx::admission`); the worker
+pool for the apply-changes scanner; and sort and `cat --dedupe` pass 1 start their pool
+first and join each input's helpers before the next opens. `reference/pipeline.md` has it.
+Record: `read-pipeline.md`, "Header helpers on every buffered header walk".
+
+- **Order by construction, and a latch where it cannot be.** An admission opened by the
+  stream's first demand was agreed, then reversed in the claude l4 round: an early pull would
+  silently break the #112 rule. The pool's ready point fails the safe way, delaying helpers.
+- **Measure the warm case.** Every walk now pays about 10 ms on a cached file (#135).
+- **A cold exploratory cell after a write-heavy one lies.** Renumber's 102 to 74 s was drive
+  state; matched, it is about 1 s.
 
 ### What #105 landed
 
@@ -89,8 +107,7 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #128 | Header helpers for the other cold `HeaderWalker` walks | Next. The mechanism exists. Each command needs its own place to start them |
-| #103 | Incidental range reads, and the getparents walker against the full scan | The walker question can retire most of ADR-0006 |
+| #103 | Incidental range reads, and the getparents walker against the full scan | Next. The walker question can retire most of ADR-0006; the walker arm has helpers now |
 | #111 | Unindexed and forced input is read whole by every pass | Low priority. Simple extract takes unindexed input without `--force`, by design (#106) |
 | #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
 | #115 | `seekable_from_path` still seeks and reads a sentinel | Small |
@@ -107,7 +124,9 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
   says extract keeps no observed node extents, which multi-region extract does.
 - **Scout and review reports of closed tickets** are still in `.plans/`, with the
   prototype patches. All can go except `scout-119.md`, and `scout-108-walker.md` until
-  #128 and #103 are settled. `rm` asks for confirmation here.
+  #103 is settled. The #128 reports (`scout-128*.md`, `review-128-claude.md`) can go: their
+  laterals were absorbed or are the `docs/guide/advanced.md` sentence above. `rm` asks for
+  confirmation here.
 
 ## Measuring a read
 
@@ -180,10 +199,22 @@ Paste verbatim into every review prompt that the procedure below says to:
 
 ## Procedure per ticket
 
+**Only a code change that touches the core library gets the l4 reviews (steps 6
+and 7)** (the user, 2026-12-06). The core is the shared read machinery that
+every command goes through: frame and blob reading, header walking, the
+pipelined reader, acquisition and read-ahead, and their public API. Library code
+that only one command uses, and a command's own use of core machinery, is not
+core. The rule goes by what the change touches, not by the ticket: a ticket that
+looks per-command still gets steps 6 and 7 if its change edits the core. For any
+other change, skip steps 6 and 7. Step 4 still applies. Deciding whether a
+change touches the core, and running or skipping steps 6 and 7 on that basis, is
+yours to do without asking the user, including when a change turns out to touch
+the core partway through a ticket.
+
 **The user has explicitly authorized the `write-l4` profile for steps 6 and 7,
-on both codex and claude, for every ticket in this handoff.** This is the
-"explicit instructions from the user" that the profile's description requires.
-Do not stop to ask for it again.
+on both codex and claude, for every ticket in this handoff that touches the
+core.** This is the "explicit instructions from the user" that the profile's
+description requires. Do not stop to ask for it again.
 
 **Run `orchestrate spar` before the first spar of a session and follow what it
 prints.** It is the procedure for every spar below: the design (step 2) and the
@@ -404,7 +435,7 @@ the findings, and spar any you disagree with.
   Check `git status` before amending: once the variant is on `origin/main`, it
   must not be amended, and the landing commit goes on top.
 
-### 6. l4 review on codex
+### 6. l4 review on codex (core changes only)
 
 Run `hrafnar -p write-l4 --harness codex`. The profile is workspace-write, so
 the first line of the prompt must be the read-only instruction:
@@ -435,7 +466,7 @@ there to consensus, as `orchestrate spar` describes, before acting. On #101 that
 reservation, and charging advice before clipping it. Then fix, run fmt, run
 check, and re-run the affected cells.
 
-### 7. l4 review on claude
+### 7. l4 review on claude (core changes only)
 
 Run `hrafnar -p write-l4 --harness claude`. Same brief, updated to the code as
 it now stands. Add:
@@ -648,3 +679,16 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - `bz` comments cannot be edited. Put a correction in a new comment that says what it replaces.
 - **Verification.** `brokkr check` green on the final code. `verify all` on Denmark passed 25
   of 25 just before the last changes, which were comments and documents.
+
+### Session 14: #128 landed
+
+- The user ruled that only a change touching the core gets the l4 reviews, decided by the
+  agent without asking. This one did.
+- **A prototype answered the scope question in an hour**: six cells showed every completed
+  walk gained, and the streamed one too, before any design.
+- Four review rounds each changed the design: per-input joins in blob merge, the refusal
+  fallback, admission only after a frame, and the admission point moved from first demand to
+  the pool's ready point.
+- **Benchmarks need a `--cache` param** to be matched cold; four benches gained one.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
+  final code.

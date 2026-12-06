@@ -234,7 +234,7 @@ fn pair_inner(
         crate::scan::classify::KindClaims::Refuse,
         true,
         host,
-        |file, size, entries| {
+        |file, size, entries, ready| {
             let mut refs = RefsState::Live {
                 sets: Sets::allocate(size, judge),
                 tally: Tally::default(),
@@ -275,6 +275,7 @@ fn pair_inner(
                         );
                     },
                     host,
+                    Some(ready),
                 )
             };
             match run.phase {

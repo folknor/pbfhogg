@@ -1,5 +1,68 @@
 # Read Pipeline
 
+## Header helpers on every buffered header walk (bygg, 2026-12-06, against `04facd7b`)
+
+Buffered `HeaderWalker` walks now run with helpers that seek headers ahead of
+them. `reference/pipeline.md`, after the positional helpers, names which walks,
+and the one left without by design (the `getparents` arm choice's blob-count
+probe). Matched `brokkr bench --rounds 4 --commit 04facd7b --commit 1c290168`,
+planet, kernel 7.3.7-x64v3-xanmod1, one trim at the head of the suite.
+`1c290168` and the later `7ca1c17e` are successive measurement variants, the
+second amended into the landing commit; `7ca1c17e` moved the streamed routes'
+admission from the stream's first demand to the pool's ready point, and the
+`tag-select` row was measured again on it. `--cache cold` evicts the input
+before each child; the last two rows have no cache preparation, and planet
+does not fit in memory.
+
+| Bench | Base median | Helpers median | Paired median | Faster | Invocation |
+|---|---:|---:|---:|---|---|
+| `file-info` (index-only `inspect`), cold | 7,240 ms | 412 ms | -6,829 ms | 4 of 4 | `df31234e` |
+| `parent-select` (getparents walker arm), cold | 16,088 ms | 10,045 ms | -6,034 ms | 4 of 4 | `393f9418` |
+| `id-select --add-referenced yes`, cold | 6,999 ms | 716 ms | -6,282 ms | 4 of 4 | `3ec6bbf2` |
+| `tag-select` (streamed classify walk), cold | 39,775 ms | 36,075 ms | -3,695 ms | 4 of 4 | `3d008349` |
+| `tag-select`, cold, against `7ca1c17e` | 39,753 ms | 35,940 ms | -3,789 ms | 4 of 4 | `de97635a` |
+| `sort-cold --variant indexed` (pass 1 is the walk) | 68,173 ms | 61,630 ms | -6,600 ms | 4 of 4 | `20d5e949` |
+| `id-remap` (renumber), cold | 64,802 ms | 63,606 ms | -962 ms | 3 of 4 | `2a8f1f77` |
+| `id-remap`, no cache preparation | 64,674 ms | 61,625 ms | -2,542 ms | 3 of 4 | `eb9c83d5` |
+| `apply-diff --osc 4913` | 114,685 ms | 114,146 ms | -525 ms | 3 of 4 | `596d06b2` |
+
+Where a command's wall was its cold walk, the walk is gone from it: the
+getparents schedule span went from 6,537 ms to 340 ms (exploratory cells
+`048aa20f`, `1f2486f1`), decode unchanged. Cold renumber, whose walk feeds
+pass 1 as it goes, and apply-changes with no cache preparation, whose scanner
+walks beside its workers, moved by under 2 % end to end; renumber with no
+cache preparation moved 3.9 % by paired median, 3 of 4 rounds, more than the
+cold rows, which these cells do not explain. Why their cold walk cost so
+little before is not established by these cells. An exploratory renumber pair (`df8b38fd` 102 s,
+`7251e250` 74 s) is not a result: the base cell started 16.4 s after the
+variant cell, during whose run the device wrote 104,537 MB, and ran at a mean
+write wait of 43.4 ms per request, against about 5 to 9 ms in the matched
+cells.
+
+Small frames (Germany, `file-info` cold, exploratory, `74a1362e` against
+`18203de3`): 1,260 ms to 401 ms, device reads 2,606 MiB to 1,478 MiB. The
+walker's dense windows still ran (43 windows and advice episodes against 77);
+whether helpers make them unnecessary is not measured here.
+
+The add-locations-to-ways external join stopped at the end of its metadata
+scan, planet cold, `--rounds 2 --commit 04facd7b --commit 7ca1c17e`
+(`embed-locations --index-type external --cache cold --stop
+EXTJOIN_META_SCAN_END`, invocation `e2e8ab7a`): 8,401 ms to 1,301 ms, faster in
+2 of 2; the `EXTJOIN_META_SCAN` span 8,246 ms to 1,104 ms (`5d595283`,
+`e1ab3965`), what is left being mostly the boundary node blobs it decodes.
+
+Warm, the helpers cost their start: index-only `inspect` of Germany with its
+input fully cached, `--rounds 4 --commit 04facd7b --commit 7ca1c17e --cache
+warm` (invocation `06deec15`), 38.8 ms to 49.6 ms, slower in 4 of 4, +10.5 ms
+paired. A walk that never waits on the device still starts a discovery thread
+and up to 32 warmers. Gating the start on the walk meeting a cache miss does
+not work with the walker's present residency counters, which only see dense
+refills: a cold walk of large frames, the planet case, records no miss.
+
+Not measured: the extract schedule walks, which take the same helpers as the
+completed walks above, and a warm planet cell (planet does not fit in memory
+on bygg).
+
 ## Peak memory of the positional read (bygg, 2026-12-03, `ffe9644a`)
 
 Question: how much more memory does the positional read take than the stream? Peak

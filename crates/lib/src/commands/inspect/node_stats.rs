@@ -490,8 +490,9 @@ fn node_stats_inner(
         global.lat_stats.merge(&worker.lat_stats);
         global.lon_stats.merge(&worker.lon_stats);
     };
-    // Workers start on the first node blob the header walk finds. An
-    // indexed walk delivers the node-claimed blobs, a forced unindexed one
+    // The workers start before the first node blob is asked for, and the
+    // header walk runs with helpers from that demand on. An indexed walk
+    // delivers the node-claimed blobs, a forced unindexed one
     // every blob; either way the full walk's refusal of a later mixed index
     // outranks the workers' errors.
     classify::stream_project_accumulate(

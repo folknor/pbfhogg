@@ -556,41 +556,44 @@ pub(super) fn build_blob_schedule_with_passthrough(
 
     let mut schedule = Vec::new();
     let mut passthrough_candidates: u64 = 0;
-    while let Some(meta) = walker.next_header()? {
-        if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
-            continue;
-        }
-        walker.observe_filter_index(meta.index.as_ref());
-        let idx = meta.index.as_ref();
-        let kind = idx.map(|i| i.kind);
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
+                continue;
+            }
+            walker.observe_filter_index(meta.index.as_ref());
+            let idx = meta.index.as_ref();
+            let kind = idx.map(|i| i.kind);
 
-        // Nominate node blobs whose indexdata bbox claims containment in the
-        // extract bbox. Only a nomination: see `Passthrough`.
-        let candidate = extract_bbox.is_some_and(|ebbox| {
-            idx.is_some_and(|i| {
-                matches!(i.kind, crate::ElementKind::Node)
-                    && i.bbox.as_ref().is_some_and(|bb| ebbox.contains(bb))
-            })
-        });
-        if candidate {
-            passthrough_candidates += 1;
-        }
+            // Nominate node blobs whose indexdata bbox claims containment in the
+            // extract bbox. Only a nomination: see `Passthrough`.
+            let candidate = extract_bbox.is_some_and(|ebbox| {
+                idx.is_some_and(|i| {
+                    matches!(i.kind, crate::ElementKind::Node)
+                        && i.bbox.as_ref().is_some_and(|bb| ebbox.contains(bb))
+                })
+            });
+            if candidate {
+                passthrough_candidates += 1;
+            }
 
-        schedule.push(BlobDesc {
-            frame_offset: meta.frame_start,
-            frame_size: meta.frame_size,
-            offset: meta.data_offset,
-            size: meta.data_size,
-            kind,
-            bbox: idx.and_then(|i| i.bbox),
-            index: idx.copied(),
-            passthrough: if candidate {
-                Passthrough::Candidate
-            } else {
-                Passthrough::No
-            },
-        });
-    }
+            schedule.push(BlobDesc {
+                frame_offset: meta.frame_start,
+                frame_size: meta.frame_size,
+                offset: meta.data_offset,
+                size: meta.data_size,
+                kind,
+                bbox: idx.and_then(|i| i.bbox),
+                index: idx.copied(),
+                passthrough: if candidate {
+                    Passthrough::Candidate
+                } else {
+                    Passthrough::No
+                },
+            });
+        }
+        Ok(())
+    })?;
     host.invocation.marker("EXTRACT_SCHEDULE_SCAN_END");
 
     host.invocation

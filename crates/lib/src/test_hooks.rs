@@ -239,6 +239,21 @@ pub struct FaultPlan {
     pub optional_spawn_refuse_at: AtomicUsize,
     /// Optional spawns attempted so far, the refused one included.
     pub optional_spawns: AtomicUsize,
+    /// [`Self::scoped_spawns`] as it stood at the invocation's first optional
+    /// spawn, `usize::MAX` before one: a run whose total is still this at its
+    /// end started every required thread before any optional one.
+    pub scoped_spawns_at_first_optional: AtomicUsize,
+    /// For each input blob merge's pass 1 opens to walk (aliases excepted),
+    /// how many threads of its helper scope were not yet joined: the
+    /// helpers of the input before are joined, not only stopped, when this
+    /// reads 0 at the second input.
+    pub blob_merge_unjoined_at_input: Mutex<Vec<usize>>,
+    /// The frame, counted from 1 in a header-helper session, at which a walk
+    /// whose helpers' admission is still pending waits (bounded) for it to
+    /// open; 0 never. For a test that must see helpers start.
+    pub helper_walk_hold_at_frame: AtomicU64,
+    /// Helper admissions opened so far; rings, so a held walk wakes.
+    pub helper_admissions_opened: Watched<AtomicU64>,
 
     // --- positional mode and its speculation (`read::positional_source`,
     // `read::positional`) ---
@@ -867,6 +882,10 @@ impl FaultPlan {
             scoped_spawn_refused: AtomicBool::new(false),
             optional_spawn_refuse_at: AtomicUsize::new(usize::MAX),
             optional_spawns: AtomicUsize::new(0),
+            scoped_spawns_at_first_optional: AtomicUsize::new(usize::MAX),
+            blob_merge_unjoined_at_input: Mutex::new(Vec::new()),
+            helper_walk_hold_at_frame: AtomicU64::new(0),
+            helper_admissions_opened: Watched::<AtomicU64>::new(0),
             positional_body_read_fail: AtomicBool::new(false),
             positional_discovery_steps: Watched::<AtomicU64>::new(0),
             positional_discovery_waits_for_warmer: AtomicBool::new(false),
@@ -1331,6 +1350,16 @@ impl FaultPlan {
     /// spawn; the armed ordinal is refused as the OS refusing the thread
     /// would.
     pub(crate) fn on_optional_spawn(&self) -> std::io::Result<()> {
+        // ok-deliberate: only the first optional spawn records; a later one
+        // finds the slot taken
+        self.scoped_spawns_at_first_optional
+            .compare_exchange(
+                usize::MAX,
+                self.scoped_spawns.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .ok();
         let ordinal = self.optional_spawns.fetch_add(1, Ordering::SeqCst);
         if ordinal == self.optional_spawn_refuse_at.load(Ordering::SeqCst) {
             return Err(std::io::Error::new(
@@ -1339,6 +1368,20 @@ impl FaultPlan {
             ));
         }
         Ok(())
+    }
+
+    /// Called by `Admission::open`: rings, so a walk held for it wakes.
+    pub(crate) fn on_helper_admission_open(&self) {
+        self.helper_admissions_opened.fetch_add(1, &self.bell);
+    }
+
+    /// Called by blob merge's pass 1 as it opens an input to walk, with the
+    /// helper scope's unjoined thread count.
+    pub(crate) fn on_blob_merge_input_walk(&self, unjoined: usize) {
+        self.blob_merge_unjoined_at_input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(unjoined);
     }
 
     // ---- positional mode and its speculation ---------------------------------

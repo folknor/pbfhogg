@@ -179,11 +179,13 @@ impl<'p, 'a, 'h, 'w> Planner<'p, 'a, 'h, 'w> {
     }
 
     /// [`Self::scan`] over entries that arrive while the header walk is
-    /// still running: the node phase of an indexed input.
+    /// still running: the node phase of an indexed input. `ready`, the walk's
+    /// helper admission, opens once the pool's workers exist.
     pub fn scan_entries(
         &mut self,
         file: &InputFile,
         entries: &mut dyn Iterator<Item = ScheduledBlob>,
+        ready: &crate::read::header_walker::Admission,
     ) -> Result<()> {
         let config = self.config;
         run_stream_ordered(
@@ -195,6 +197,7 @@ impl<'p, 'a, 'h, 'w> Planner<'p, 'a, 'h, 'w> {
             |buffer, worker| encode::decode(buffer.block()?, worker, config),
             |_, entry, decoded| self.ingest(*entry, decoded),
             config.host,
+            Some(ready),
         )
     }
 

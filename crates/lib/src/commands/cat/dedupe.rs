@@ -446,6 +446,87 @@ mod tests {
         .expect("pass 1")
     }
 
+    /// Pass 1 runs each input's header helpers from that input's walk, and
+    /// joins them, not only stops them, before the next input opens: the
+    /// helper scope holds no unjoined thread when either input opens.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn pass_1_joins_each_inputs_helpers_before_the_next_opens() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = crate::path_guard::tests::scratch();
+        let (a, b) = fixtures(dir.path());
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        plan_merge(&[(&a).into(), (&b).into()], &WriteOptions::default(), &host).expect("pass 1");
+        let faults = host.invocation.faults();
+        assert!(
+            faults.optional_spawns.load(SeqCst) > 0,
+            "no input had helpers"
+        );
+        assert_eq!(
+            *faults
+                .blob_merge_unjoined_at_input
+                .lock()
+                .expect("unjoined counts"),
+            [0, 0],
+            "an input opened beside the helpers of the one before"
+        );
+    }
+
+    /// A worker refused before pass 1's pool starts: the walk still runs to
+    /// its end, helped only after every required spawn was made, and its own
+    /// refusal outranks the spawn refusal; on inputs that walk cleanly the
+    /// spawn refusal is the run's.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_refused_pass_1_worker_yields_to_a_refusal_the_walk_meets() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = crate::path_guard::tests::scratch();
+        let (a, b) = fixtures(dir.path());
+        let refused_run = |a: &Path, b: &Path| {
+            let host_owner = crate::host::Host::for_tests();
+            let host = host_owner.entered();
+            let faults = host.invocation.faults();
+            faults.scoped_spawn_refuse_at.store(0, SeqCst);
+            let err = match plan_merge(&[a.into(), b.into()], &WriteOptions::default(), &host) {
+                Ok(_) => panic!("pass 1 ran with its first worker refused"),
+                Err(e) => e,
+            };
+            assert!(
+                faults.scoped_spawn_refused.load(SeqCst),
+                "no spawn was refused"
+            );
+            let at_first = faults.scoped_spawns_at_first_optional.load(SeqCst);
+            assert!(
+                at_first == usize::MAX || at_first == faults.scoped_spawns.load(SeqCst),
+                "a helper started before a required spawn"
+            );
+            err.to_string()
+        };
+        assert!(
+            refused_run(&a, &b).contains(crate::test_hooks::INJECTED_SCOPED_SPAWN_REFUSAL),
+            "a clean walk did not return the spawn refusal"
+        );
+        let mut bytes = std::fs::read(&b).expect("read b");
+        bytes.truncate(bytes.len() - 10);
+        std::fs::write(&b, &bytes).expect("truncate b");
+        let walk_refusal = {
+            let host_owner = crate::host::Host::for_tests();
+            let host = host_owner.entered();
+            let mut walker =
+                crate::read::header_walker::HeaderWalker::open(&b, &host).expect("open b");
+            // loop-ends: the truncated input fails the walk at its last frame
+            loop {
+                match walker.next_header() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("the truncated input walked cleanly"),
+                    Err(e) => break e.to_string(),
+                }
+            }
+        };
+        assert_eq!(refused_run(&a, &b), walk_refusal);
+    }
+
     fn run_pass2(dir: &Path, plan: MergePlan) -> Result<MergePbfStats> {
         let output = crate::output::Output::new(
             dir.join("merged.osm.pbf"),

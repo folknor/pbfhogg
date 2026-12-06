@@ -575,6 +575,7 @@ pub(crate) fn renumber_external_to<'a>(
             found
         },
         |rx| {
+            let ready = rx.admission();
             pass1_parallel_scan(
                 &mut rx.into_iter().flatten(),
                 &shared_file,
@@ -582,6 +583,7 @@ pub(crate) fn renumber_external_to<'a>(
                 &node_id_set,
                 &mut writer,
                 host_width.max(1),
+                ready,
             )
         },
     )?;

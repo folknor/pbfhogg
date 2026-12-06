@@ -606,6 +606,9 @@ pub(crate) fn merge_to<'a>(
     let worker_counters = Arc::new(WorkerCounters::new());
     let drain_counters = Arc::new(DrainCounters::new());
     let failure = Arc::new(FailureSlot::new(wake.clone()));
+    // Opened by the worker pool once every worker exists; the scanner's
+    // buffered walk starts its header helpers then, never before.
+    let helpers = Arc::new(crate::read::header_walker::Admission::default());
 
     let scanner_cfg = ScannerConfig {
         base: &base,
@@ -617,6 +620,7 @@ pub(crate) fn merge_to<'a>(
             route: scanner_route,
         },
         window: window_admit,
+        helpers: Arc::clone(&helpers),
     };
 
     let streaming_cfg = StreamingConfig {
@@ -630,6 +634,7 @@ pub(crate) fn merge_to<'a>(
         failure: Arc::clone(&failure),
         cancel: host.invocation.permit(),
         rewrite_mode,
+        helpers,
     };
     let streaming_channels = StreamingChannels {
         candidate_rx,

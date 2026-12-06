@@ -118,69 +118,73 @@ pub(super) fn scan_blob_metadata(
     let mut node_blobs: u64 = 0;
     let mut way_blobs: u64 = 0;
     let mut relation_blobs: u64 = 0;
-    while let Some(meta) = walker.next_header()? {
-        if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
-            continue;
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
+                continue;
+            }
+            let idx = meta.index.as_ref().ok_or_else(|| {
+                walker.locate_meta(
+                    &meta,
+                    crate::Error::invalid_data(
+                        "external join metadata scan: OsmData blob missing indexdata",
+                    ),
+                )
+            })?;
+            let split = if matches!(idx.kind, ElementKind::Node) && idx.min_id < 0 && idx.max_id > 0
+            {
+                let (split, first, last) = boundary
+                    .decode(input, meta.data_offset, meta.data_size, idx)
+                    .map_err(|e| walker.locate_meta(&meta, e))?;
+                check_range(idx, Some((first, last)), &mut order)
+                    .map_err(|e| walker.locate_meta(&meta, e))?;
+                Some(split)
+            } else {
+                check_range(idx, None, &mut order).map_err(|e| walker.locate_meta(&meta, e))?;
+                None
+            };
+            let tag_index = if parse_tagdata {
+                meta.tagdata
+                    .as_deref()
+                    .and_then(crate::blob_meta::TagIndex::deserialize)
+            } else {
+                None
+            };
+            let has_tagindex = tag_index.is_some();
+            // An entirely empty stored key set is trusted as "no tagged
+            // elements", and lets stage 4 drop the blob's untagged nodes without
+            // decoding it. Accepted residue: pbfhogg 0.5.0 and earlier dropped an
+            // explicit empty tag key from tagdata, so a legacy node blob whose
+            // only tag key is "" carries this same encoding and loses its
+            // empty-key-tagged nodes here. It cannot be told apart from the
+            // scanner's legitimate zero-key tagdata for an untagged blob without
+            // decoding the payload, which would forfeit the skip on every file;
+            // `check --index` reports the omission and `cat --reindex` repairs it.
+            let has_tags = if parse_tagdata {
+                tag_index.is_none_or(|ti| !ti.keys_empty())
+            } else {
+                false
+            };
+            match idx.kind {
+                ElementKind::Node => node_blobs += 1,
+                ElementKind::Way => way_blobs += 1,
+                ElementKind::Relation => relation_blobs += 1,
+            }
+            metas.push(BlobMeta {
+                frame_offset: meta.frame_start,
+                data_offset: meta.data_offset,
+                data_size: meta.data_size,
+                kind: idx.kind,
+                min_id: idx.min_id,
+                max_id: idx.max_id,
+                count: idx.count,
+                has_tagindex,
+                has_tags,
+                split,
+            });
         }
-        let idx = meta.index.as_ref().ok_or_else(|| {
-            walker.locate_meta(
-                &meta,
-                crate::Error::invalid_data(
-                    "external join metadata scan: OsmData blob missing indexdata",
-                ),
-            )
-        })?;
-        let split = if matches!(idx.kind, ElementKind::Node) && idx.min_id < 0 && idx.max_id > 0 {
-            let (split, first, last) = boundary
-                .decode(input, meta.data_offset, meta.data_size, idx)
-                .map_err(|e| walker.locate_meta(&meta, e))?;
-            check_range(idx, Some((first, last)), &mut order)
-                .map_err(|e| walker.locate_meta(&meta, e))?;
-            Some(split)
-        } else {
-            check_range(idx, None, &mut order).map_err(|e| walker.locate_meta(&meta, e))?;
-            None
-        };
-        let tag_index = if parse_tagdata {
-            meta.tagdata
-                .as_deref()
-                .and_then(crate::blob_meta::TagIndex::deserialize)
-        } else {
-            None
-        };
-        let has_tagindex = tag_index.is_some();
-        // An entirely empty stored key set is trusted as "no tagged
-        // elements", and lets stage 4 drop the blob's untagged nodes without
-        // decoding it. Accepted residue: pbfhogg 0.5.0 and earlier dropped an
-        // explicit empty tag key from tagdata, so a legacy node blob whose
-        // only tag key is "" carries this same encoding and loses its
-        // empty-key-tagged nodes here. It cannot be told apart from the
-        // scanner's legitimate zero-key tagdata for an untagged blob without
-        // decoding the payload, which would forfeit the skip on every file;
-        // `check --index` reports the omission and `cat --reindex` repairs it.
-        let has_tags = if parse_tagdata {
-            tag_index.is_none_or(|ti| !ti.keys_empty())
-        } else {
-            false
-        };
-        match idx.kind {
-            ElementKind::Node => node_blobs += 1,
-            ElementKind::Way => way_blobs += 1,
-            ElementKind::Relation => relation_blobs += 1,
-        }
-        metas.push(BlobMeta {
-            frame_offset: meta.frame_start,
-            data_offset: meta.data_offset,
-            data_size: meta.data_size,
-            kind: idx.kind,
-            min_id: idx.min_id,
-            max_id: idx.max_id,
-            count: idx.count,
-            has_tagindex,
-            has_tags,
-            split,
-        });
-    }
+        Ok(())
+    })?;
     host.invocation.marker("ALTW_BLOB_META_SCAN_END");
 
     host.invocation.counter("altw_meta_node_blobs", node_blobs);

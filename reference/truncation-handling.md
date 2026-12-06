@@ -220,9 +220,14 @@ layer and so differ by reader:
   location, but a helper's successful read can satisfy the walk's read of
   the same range, and a helper's failed one is dropped and the range read
   again, so a transient device fault can be met or missed differently
-  than by a walk without helpers, as under any read-ahead. A `HeaderWalker`
-  probe that comes back short inside the captured extent is never
-  retried: it is how such a walk sees the file shrink.
+  than by a walk without helpers, as under any read-ahead. Buffered
+  `HeaderWalker` walks run beside header helpers too
+  (`reference/pipeline.md`): they prefetch no payload whole, but their
+  probes and frame-start searches read inside payloads, and what they leave
+  in the page cache can change which windows the walk reads, so the same
+  holds for a fault met there. A `HeaderWalker` probe that comes back short
+  inside the captured extent is never retried: it is how such a walk sees
+  the file shrink.
 - The positional mode's size. It captures the input's size when the
   walk enters the mode and checks every extent against it. A kept
   payload is read at its declared length whatever that size says, so a

@@ -593,6 +593,7 @@ impl Tally {
 fn node_phase(
     file: &InputFile,
     entries: &mut (dyn Iterator<Item = ScheduledBlob> + Send),
+    ready: &crate::read::header_walker::Admission,
     sets: &Sets,
     tally: &mut Tally,
     host: &crate::host::Entered<'_>,
@@ -609,6 +610,7 @@ fn node_phase(
         },
         |_, _, (count, overflow_ids)| tally.merge_nodes(count, overflow_ids, host),
         host,
+        Some(ready),
     )
 }
 
@@ -863,9 +865,9 @@ pub(super) fn check_refs_inner(
         crate::scan::classify::KindClaims::Refuse,
         false,
         host,
-        |file, size, entries| {
+        |file, size, entries, ready| {
             let sets = Sets::allocate(size, judge);
-            node_phase(file, entries, &sets, &mut tally, host)?;
+            node_phase(file, entries, ready, &sets, &mut tally, host)?;
             Ok((file.clone(), sets))
         },
     )?;

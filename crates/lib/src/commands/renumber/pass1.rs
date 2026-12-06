@@ -40,6 +40,7 @@ pub(super) fn pass1_parallel_scan(
     node_id_set: &IdSet,
     writer: &mut crate::writer::PbfWriter<crate::write::file_writer::FileWriter>,
     width: usize,
+    ready: &crate::read::header_walker::Admission,
 ) -> Result<StageTotals> {
     let counters = StageCounters::new();
     run_rewrite_stream(
@@ -101,5 +102,6 @@ pub(super) fn pass1_parallel_scan(
             })()
             .map_err(|e| task.locate(source, e))
         },
+        ready,
     )
 }

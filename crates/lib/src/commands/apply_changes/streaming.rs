@@ -163,6 +163,10 @@ pub(super) struct StreamingConfig {
     /// consulted at each dequeue (`FaultPlan::on_apply_changes_dequeue`:
     /// panic, park or hold).
     pub cancel: crate::host::Permit,
+    /// Opened once every worker has started, admitting the scanner walk's
+    /// optional header helpers, which must not take a worker's place. A
+    /// failed start leaves it closed.
+    pub helpers: Arc<crate::read::header_walker::Admission>,
 }
 
 /// Channels owned by the streaming pool.
@@ -302,6 +306,7 @@ pub(super) fn run_workers(
         failure,
         cancel,
         rewrite_mode,
+        helpers,
     } = cfg;
     let StreamingChannels {
         candidate_rx,
@@ -411,9 +416,12 @@ pub(super) fn run_workers(
                     Error::from(e)
                         .context(format!("spawn apply-changes streaming worker {worker_id}")),
                 );
-                break;
+                return;
             }
         }
+        // Every worker exists: the scanner's optional helpers can no longer
+        // take one's place.
+        helpers.open(&cancel);
     });
 
     // Drop our SyncSender clone explicitly so the drain sees end-of-input

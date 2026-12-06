@@ -160,89 +160,92 @@ pub(super) fn try_extract_multi_single_pass(
     // Unsorted only: every blob some region's single extract may write, in
     // file order, with its node admission (`None`: every region).
     let mut file_order: Vec<(BlobDesc, Option<Box<[u64]>>)> = Vec::new();
-    while let Some(meta) = walker.next_header()? {
-        if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
-            continue;
-        }
-        walker.observe_filter_index(meta.index.as_ref());
-        let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Refuse)?;
-        let desc = BlobDesc {
-            frame_offset: meta.frame_start,
-            frame_size: meta.frame_size,
-            offset: meta.data_offset,
-            size: meta.data_size,
-            kind: meta.index.as_ref().map(|i| i.kind),
-            bbox: meta.index.as_ref().and_then(|i| i.bbox),
-            index: meta.index,
-            passthrough: Passthrough::No,
-        };
-        // Both decisions below are taken on indexdata claims, never decoded
-        // to check: a blob claimed as nodes whose bbox misses every region
-        // is skipped unread, and each blob joins the one per-kind schedule
-        // its kind names, so a mislabelled blob's elements are missed or
-        // dropped. Deliberate: claims are believed, not verified
-        // (reference/indexdata-trust.md); `check --index` is the verifier.
-        if let Some(idx) = meta.index.as_ref() {
-            if !spatial_filter.wants_index(idx) {
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
                 continue;
             }
-            match idx.kind {
-                crate::ElementKind::Node => {
-                    let admit = node_blob_regions(&bbox_ints, Some(idx));
-                    if admit
-                        .as_deref()
-                        .is_some_and(|mask| mask.iter().all(|&word| word == 0))
-                    {
-                        // Between regions: only the union box met it.
-                        continue;
+            walker.observe_filter_index(meta.index.as_ref());
+            let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Refuse)?;
+            let desc = BlobDesc {
+                frame_offset: meta.frame_start,
+                frame_size: meta.frame_size,
+                offset: meta.data_offset,
+                size: meta.data_size,
+                kind: meta.index.as_ref().map(|i| i.kind),
+                bbox: meta.index.as_ref().and_then(|i| i.bbox),
+                index: meta.index,
+                passthrough: Passthrough::No,
+            };
+            // Both decisions below are taken on indexdata claims, never decoded
+            // to check: a blob claimed as nodes whose bbox misses every region
+            // is skipped unread, and each blob joins the one per-kind schedule
+            // its kind names, so a mislabelled blob's elements are missed or
+            // dropped. Deliberate: claims are believed, not verified
+            // (reference/indexdata-trust.md); `check --index` is the verifier.
+            if let Some(idx) = meta.index.as_ref() {
+                if !spatial_filter.wants_index(idx) {
+                    continue;
+                }
+                match idx.kind {
+                    crate::ElementKind::Node => {
+                        let admit = node_blob_regions(&bbox_ints, Some(idx));
+                        if admit
+                            .as_deref()
+                            .is_some_and(|mask| mask.iter().all(|&word| word == 0))
+                        {
+                            // Between regions: only the union box met it.
+                            continue;
+                        }
+                        // Nominated per region on the indexdata bbox claim, as
+                        // each single extract nominates; the node pass verifies.
+                        // The unsorted single extract copies nothing raw.
+                        let candidates = if clean.any() || !sorted {
+                            None
+                        } else {
+                            raw_candidates(&inside_bbox_ints, regions, idx)
+                        };
+                        if !sorted {
+                            file_order.push((desc, admit.clone()));
+                        }
+                        node_blobs.push(NodeBlob {
+                            entry,
+                            claim: Some(*idx),
+                            admit,
+                            candidates,
+                            raw: None,
+                        });
                     }
-                    // Nominated per region on the indexdata bbox claim, as
-                    // each single extract nominates; the node pass verifies.
-                    // The unsorted single extract copies nothing raw.
-                    let candidates = if clean.any() || !sorted {
-                        None
-                    } else {
-                        raw_candidates(&inside_bbox_ints, regions, idx)
-                    };
-                    if !sorted {
-                        file_order.push((desc, admit.clone()));
-                    }
-                    node_blobs.push(NodeBlob {
+                    crate::ElementKind::Way => way_blobs.push(KindBlob {
                         entry,
                         claim: Some(*idx),
-                        admit,
-                        candidates,
-                        raw: None,
-                    });
+                    }),
+                    crate::ElementKind::Relation => relation_blobs.push(KindBlob {
+                        entry,
+                        claim: Some(*idx),
+                    }),
                 }
-                crate::ElementKind::Way => way_blobs.push(KindBlob {
+                if !sorted && idx.kind != crate::ElementKind::Node {
+                    file_order.push((desc, None));
+                }
+            } else {
+                if !sorted {
+                    file_order.push((desc, None));
+                }
+                // No indexdata - include in all schedules (conservative).
+                node_blobs.push(NodeBlob {
                     entry,
-                    claim: Some(*idx),
-                }),
-                crate::ElementKind::Relation => relation_blobs.push(KindBlob {
-                    entry,
-                    claim: Some(*idx),
-                }),
+                    claim: None,
+                    admit: None,
+                    candidates: None,
+                    raw: None,
+                });
+                way_blobs.push(KindBlob { entry, claim: None });
+                relation_blobs.push(KindBlob { entry, claim: None });
             }
-            if !sorted && idx.kind != crate::ElementKind::Node {
-                file_order.push((desc, None));
-            }
-        } else {
-            if !sorted {
-                file_order.push((desc, None));
-            }
-            // No indexdata - include in all schedules (conservative).
-            node_blobs.push(NodeBlob {
-                entry,
-                claim: None,
-                admit: None,
-                candidates: None,
-                raw: None,
-            });
-            way_blobs.push(KindBlob { entry, claim: None });
-            relation_blobs.push(KindBlob { entry, claim: None });
         }
-    }
+        Ok(())
+    })?;
     host.invocation.marker("MULTI_SCHEDULE_SCAN_END");
     // The classify pools take a bare schedule; derived, in order, so its
     // positions are `node_blobs`' positions by construction.

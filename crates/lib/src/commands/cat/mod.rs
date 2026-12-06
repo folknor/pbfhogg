@@ -1427,7 +1427,8 @@ fn run_filtered_pass(
 ) -> Result<(u64, u64)> {
     // Cat accepts partial indexdata. A blob without a claim is decoded even
     // with a kind filter, so it can be written under fresh indexdata. The
-    // workers start on the first selected blob the header walk finds.
+    // workers start before the first selected blob is asked for, and the
+    // header walk runs with helpers from that demand on.
     host.invocation.marker("CAT_FILTERED_START");
     let mut blobs_decoded: u64 = 0;
     let mut total_elements: u64 = 0;

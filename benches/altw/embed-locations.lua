@@ -1,4 +1,7 @@
--- embed-locations: typed add-locations-to-ways without cache preparation.
+-- embed-locations: typed add-locations-to-ways. No cache preparation by
+-- default; --cache cold or warm has brokkr put the input's page cache in that
+-- state before the child and refuse the iteration otherwise (`brokkr man
+-- bench page-cache`), and the result is then the child's wall alone.
 -- Omitted index type and compression keep the built revision's defaults.
 -- sparse, external and auto share the same flags; pbfhogg judges unsupported
 -- combinations and input eligibility, just as it does for the typed runner.
@@ -39,6 +42,10 @@ function fstrim(params)
 end
 
 function preflight(params)
+    if params.cache ~= "none" then
+        local why = page_cache(params.variant.file, params.cache)
+        if why then fail(why) end
+    end
     if not params.nofile then return end
     local r = binary_with({program = "sh"}, "-c", "ulimit -Hn"):ok()
     local limit = r.stdout:match("%S+") or "unknown"
@@ -51,6 +58,10 @@ end
 
 function bench(params)
     local options = profiling.options("altw", params.stop)
+    if params.cache ~= "none" then
+        options[params.cache] = { params.variant.file }
+        options.measured = true
+    end
     local out = output("locations.osm.pbf")
     local r = binary_with(options, "add-locations-to-ways", params.variant.file, {
         output = out,

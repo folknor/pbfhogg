@@ -189,17 +189,18 @@ pub fn inspect_header<'a>(
 /// Attempt an index-only scan. Returns `None` if any OsmData blob lacks indexdata,
 /// signalling the caller to fall back to full decode.
 ///
-/// Uses the shared pread-only `HeaderWalker` primitive: headers are read via
-/// small per-blob `pread`s and blob data payloads are skipped by advancing
-/// the file offset, not by pulling bytes through a buffered reader. Avoids
-/// the `BufReader::seek_relative` amplification that pulled ~40-50% of file
-/// size into the page cache on cold-cache planet runs (21 s / 36 GB read
-/// before the migration on a half-cached planet).
+/// Uses the shared pread-only `HeaderWalker` primitive, buffered, with header
+/// helpers reading the chain ahead of it: headers are read by position and
+/// blob data payloads are skipped by advancing the file offset, not pulled
+/// through a buffered reader. Avoids the `BufReader::seek_relative`
+/// amplification that pulled ~40-50% of file size into the page cache on
+/// cold-cache planet runs (21 s / 36 GB read before the migration on a
+/// half-cached planet).
 ///
-/// `direct_io` is intentionally ignored on the fast path - `HeaderWalker`
-/// sets `posix_fadvise(POSIX_FADV_RANDOM)` on the fd, and O_DIRECT's
-/// page-alignment requirements are incompatible with the tiny header
-/// reads. The full-decode fallback still honours `direct_io`.
+/// `direct_io` is deliberately ignored on the fast path, which keeps the
+/// buffered walker (its description has read-ahead advice off) and the
+/// helpers that a direct walker does not have. The full-decode fallback
+/// still honours `direct_io`.
 fn try_index_only_scan(
     input: &PinnedInput,
     show_blocks: bool,
@@ -223,56 +224,63 @@ fn try_index_only_scan(
     let mut state = ScanState::new(show_id_ranges, false, false);
     let mut total_data_blobs = 0u64;
 
-    while let Some(header) = walker.next_header()? {
-        // The walker refuses a second OsmHeader but not a missing first
-        // one; this scan is the file's only reader, so it refuses that.
-        if !saw_header && header.blob_type != BlobKind::OsmHeader {
-            return Err(crate::error::new_missing_header(path));
-        }
-        match header.blob_type {
-            BlobKind::OsmHeader => {
-                // Read once, into a buffer that does not outlive the header.
-                let mut data_buf = crate::read::read_buf::ReadBuf::default();
-                let data = walker
-                    .pread_data(header.data_offset, header.data_size, &mut data_buf)
-                    .map_err(|e| walker.locate_meta(&header, e))?;
-                let block =
-                    decode_blob_to_headerblock(data).map_err(|e| walker.locate_meta(&header, e))?;
-                header_meta = extract_header_metadata(&block);
-                saw_header = true;
-                // Only once the header has decoded, so the note never
-                // precedes a refusal of the file itself.
-                if direct_io {
-                    crate::host::diag!(
-                        host.diagnostics,
-                        Note,
-                        "inspect.direct_io_ignored",
-                        "direct I/O is not used on the index-only fast path; \
-                         HeaderWalker avoids page-cache pollution via \
-                         posix_fadvise(POSIX_FADV_RANDOM). If any blob lacks indexdata \
-                         this scan falls back to full decode and uses direct I/O there."
+    let complete = walker.with_header_helpers(&host.invocation, |walker| -> Result<bool> {
+        while let Some(header) = walker.next_header()? {
+            // The walker refuses a second OsmHeader but not a missing first
+            // one; this scan is the file's only reader, so it refuses that.
+            if !saw_header && header.blob_type != BlobKind::OsmHeader {
+                return Err(crate::error::new_missing_header(path));
+            }
+            match header.blob_type {
+                BlobKind::OsmHeader => {
+                    // Read once, into a buffer that does not outlive the header.
+                    let mut data_buf = crate::read::read_buf::ReadBuf::default();
+                    let data = walker
+                        .pread_data(header.data_offset, header.data_size, &mut data_buf)
+                        .map_err(|e| walker.locate_meta(&header, e))?;
+                    let block = decode_blob_to_headerblock(data)
+                        .map_err(|e| walker.locate_meta(&header, e))?;
+                    header_meta = extract_header_metadata(&block);
+                    saw_header = true;
+                    // Only once the header has decoded, so the note never
+                    // precedes a refusal of the file itself.
+                    if direct_io {
+                        crate::host::diag!(
+                            host.diagnostics,
+                            Note,
+                            "inspect.direct_io_ignored",
+                            "direct I/O is not used on the index-only fast path, \
+                         which reads blob headers buffered, with read-ahead advice \
+                         off and helper threads reading the next headers ahead. \
+                         If any blob lacks indexdata this scan falls back to full \
+                         decode and uses direct I/O there."
+                        );
+                    }
+                }
+                BlobKind::OsmData => {
+                    total_data_blobs += 1;
+                    let Some(index) = header.index else {
+                        return Ok(false); // fallback to full decode
+                    };
+                    block_number += 1;
+                    accumulate_from_index(
+                        &index,
+                        header.data_size,
+                        header.frame_size,
+                        block_number,
+                        &mut state,
+                        &mut accum,
                     );
                 }
-            }
-            BlobKind::OsmData => {
-                total_data_blobs += 1;
-                let Some(index) = header.index else {
-                    return Ok(None); // fallback to full decode
-                };
-                block_number += 1;
-                accumulate_from_index(
-                    &index,
-                    header.data_size,
-                    header.frame_size,
-                    block_number,
-                    &mut state,
-                    &mut accum,
-                );
-            }
-            BlobKind::Unknown(_) => {
-                // Already skipped by the walker's offset advance.
+                BlobKind::Unknown(_) => {
+                    // Already skipped by the walker's offset advance.
+                }
             }
         }
+        Ok(true)
+    })?;
+    if !complete {
+        return Ok(None);
     }
     // A zero-byte file (or one too short for a frame) yields no frame.
     if !saw_header {

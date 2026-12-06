@@ -156,7 +156,9 @@ where
 
 /// [`run_rewrite_stage`] over tasks `tasks` hands out as they are discovered
 /// (pass 1, beside the schedule walk), on the dispatching streamed pool
-/// (`ordered_pool::run_ordered_streams_from`). Each worker builds its state
+/// with its workers started first (`ordered_pool::run_ordered_streams_started`),
+/// after which `ready`, the walk's header-helper admission, opens. Each
+/// worker builds its state
 /// with `local` on its own thread. The order check, the writes and the
 /// failure order are the counted stage's: results are written in task
 /// order, and the lowest failing task's error is the stage's, ahead of a
@@ -187,6 +189,7 @@ pub(super) fn run_rewrite_stream<P, L, I, W>(
     writer: &mut crate::writer::PbfWriter<crate::write::file_writer::FileWriter>,
     local: I,
     work: W,
+    ready: &crate::read::header_walker::Admission,
 ) -> Result<StageTotals>
 where
     P: Send,
@@ -196,7 +199,13 @@ where
 {
     let cancel = writer.cancel_token().permit();
     let mut sink = RewriteSink::new(kind, source, counters, writer);
-    crate::ordered_pool::run_ordered_streams_from(
+    // Workers first; once they exist, the schedule walk's optional helpers
+    // are admitted, then the first task is pulled.
+    crate::ordered_pool::run_ordered_streams_started(
+        &mut || {
+            ready.open(&cancel);
+            Ok(())
+        },
         tasks,
         width,
         crate::ordered_pool::StreamConfig {

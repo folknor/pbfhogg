@@ -9,7 +9,8 @@ single-pass query now runs on the pipelined reader, which reads ahead of the hea
 below): tags-filter is confirmed pure parallel-classify and *gains* on
 dense encodings; check-refs and the rest of the
 `build_classify_schedules_split` family carry a single-threaded schedule
-walk that regresses on high blob count (check-refs +185 % at planet-8k),
+walk that regressed on high blob count (check-refs +185 % at planet-8k,
+measured before the walks had header helpers),
 but with near-zero production bite since the production planet dump is
 50 k blobs. Landing gate measurements, including the cross-day I/O
 environment shift that made this file's absolute 8k walls unusable as
@@ -66,7 +67,13 @@ decision: only the first shape needs blob-count dispatch.
 **Shape 1 - selective header-walk (latency-bound, REGRESSES on
 density).** These walk blob headers with a QD=1 pread per blob and
 decode almost nothing; the walk is pure per-blob NVMe latency
-(~45 µs/blob measured), so wall grows linearly in blob count. On a
+(~45 µs/blob measured), so wall grows linearly in blob count. Since
+2026-12-06 every buffered walk listed here runs with header helpers that read
+the chain ahead of it (`reference/pipeline.md`), so a cold walk no longer waits
+on one device latency per header in turn: on cold planet the index-only
+`inspect` walk went from 7.2 s to 0.4 s (`performance/read-pipeline.md`). How
+this shape scales with blob count since then is not re-measured; the figures
+below are from before. On a
 522 k-blob europe PBF the walk alone is 522 k × ~45-70 µs before any
 payload work; on a 50 k-blob planet PBF it is ~40x cheaper. These are
 the commands that win on planet primary and lose on Geofabrik / 8k
@@ -97,7 +104,8 @@ needed:
 
 **Shape 3 - hybrid (serial schedule walk THEN parallel classify).**
 The `build_classify_schedules_split` family runs a **single-threaded
-`HeaderWalker` loop** (one QD=1 pread per blob, shape-1 latency) to
+`HeaderWalker` loop** (one QD=1 pread per blob, shape-1 latency; header
+helpers now read ahead of it) to
 build the per-kind schedule, then hands it to the parallel classify
 phase (shape-2 throughput). The serial walk is invisible at 50 k blobs
 (~3.5 s) but dominant at 1.45 M (~102 s of a 153 s wall - see the
@@ -111,15 +119,23 @@ shape. The streamed routes (`with_schedule_stream` and
 tags-filter's pass 1, sparse add-locations-to-ways pass 0, `cat --clean`,
 `repack`'s node phase, `degrade`'s node phase and others;
 `reference/pipeline.md` names them) walk the same serial chain, but their
-workers start on the first published batch, so the walk term overlaps the
-payload phase instead of preceding it.
+workers start before the first entry is asked for and run as entries are
+published, so the walk term overlaps the payload phase instead of preceding
+it. Every buffered walk of either kind now has header helpers reading the
+chain ahead of it (`reference/pipeline.md`), so a cold walk no longer pays one
+device latency per header in turn.
 
 The serial walk cannot be trivially parallelized: PBF has no top-level
 blob index, so blob N+1's offset is only known after reading blob N's
 header. On a cold file of small blobs the walk reads ahead in windows
 (see "The walk term" below), which shortens the walk term without
-parallelising it; a header-warm walk and a walk of the planet dump's
-large blobs keep the per-blob probe.
+parallelising it. The walk itself stays serial and judges every frame, but
+header helpers read ahead of it beside it: one thread follows the same chain
+ahead of the walk, and warmers find frame starts further on by searching for
+the frame prefix, which fills the page cache with headers the walk then reads
+without waiting on the device. So a cold walk of the planet dump's large blobs
+no longer pays a device latency per header; a header-warm walk keeps the
+per-blob probe, from cache.
 
 The rest of this note's asymmetry evidence is about shape 1 and the
 shape-3 walk term. Shapes 2/3 are covered by the tags-filter and
@@ -256,9 +272,11 @@ form of batching exact header probes can help - an io_uring walker
 "submitting K header preads in flight", which this document used to
 list as the unbuilt lever, never has more than one known offset to
 submit - and why sharding across threads needs a resync-to-blob-boundary
-primitive that does not exist. The only way to resolve more than one
-header per device latency is to read bytes before knowing they hold a
-header.
+primitive. The only way to resolve more than one header per device latency
+is to read bytes before knowing they hold a header. The header helpers'
+warmers (`crates/lib/src/read/positional.rs`) are such a primitive: each
+searches a window for a plausible frame start and walks a throwaway chain
+from it, only to warm the cache; the walk still judges every frame itself.
 
 That is what the walk does now (`PreadSource` in
 `crates/lib/src/read/header_walker.rs`): it keeps its read window across payload
@@ -275,7 +293,8 @@ buffered-sequential walk dispatched on blob count (measured for sort as
 the "M3" experiment - europe -21 % but planet +11 %, see
 `reference/performance/read-pipeline.md` "Sort"), read-ahead on density alone
 (it read the bodies under cached headers: europe check --refs 8.3 to
-27.6 s), and a worker-sharded resync scan.
+27.6 s), and a worker-sharded resync scan that would itself decide frames
+(the helpers that landed later only warm the cache for the walk).
 
 A window is still one synchronous read, so windows alone walk a cold
 file at queue depth one. A window read past the end of the last prefetch

@@ -3,6 +3,16 @@
 Date: 2026-07-11
 Status: Accepted for `getparents`; withdrawn for `getid` on 2026-12-03
 
+## Amendment, 2026-12-06: the `getparents` walker arm has header helpers
+
+The walker arm now runs with helpers that read the header chain ahead of it
+(`reference/pipeline.md`): on the cold planet dump its schedule walk went from
+6.5 s to 0.34 s (`reference/performance/read-pipeline.md`). The 150,000-blob
+threshold below was set against a walker that paid one device latency per
+header, and has not been measured again since. The blob-count estimate itself
+still reads up to 1,000 headers without helpers. Whether the threshold, the
+estimate or the dispatch should stay is open.
+
 ## Amendment, 2026-12-03: `getid` no longer dispatches
 
 `getid`'s single-pass query runs on the pipelined reader at every blob count,

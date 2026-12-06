@@ -1122,40 +1122,42 @@ fn route_sorted_indexed(store_bytes: Option<u64>, budget_bytes: u64) -> Resolved
 /// or on the recheck, to an engine that then refuses those claims.
 fn route_walk(input: &PinnedInput, host: &crate::host::Entered<'_>) -> Result<RouteWalk> {
     let mut walker = crate::read::header_walker::HeaderWalker::open(input, host)?;
-    let mut node_count: u64 = 0;
-    let mut node_blobs: u64 = 0;
-    let mut saw_way = false;
-    let mut admission = external::HeaderAdmission::new();
-    while let Some(meta) = walker.next_header()? {
-        if meta.blob_type != crate::blob::BlobKind::OsmData {
-            continue;
-        }
-        match meta.index.as_ref() {
-            Some(idx) => {
-                if idx.kind == crate::ElementKind::Node {
-                    node_count = node_count.saturating_add(idx.count);
-                    node_blobs += 1;
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<RouteWalk> {
+        let mut node_count: u64 = 0;
+        let mut node_blobs: u64 = 0;
+        let mut saw_way = false;
+        let mut admission = external::HeaderAdmission::new();
+        while let Some(meta) = walker.next_header()? {
+            if meta.blob_type != crate::blob::BlobKind::OsmData {
+                continue;
+            }
+            match meta.index.as_ref() {
+                Some(idx) => {
+                    if idx.kind == crate::ElementKind::Node {
+                        node_count = node_count.saturating_add(idx.count);
+                        node_blobs += 1;
+                    }
+                    saw_way |= idx.kind == crate::ElementKind::Way;
+                    admission.observe(idx);
                 }
-                saw_way |= idx.kind == crate::ElementKind::Way;
-                admission.observe(idx);
-            }
-            None => {
-                return Ok(RouteWalk {
-                    store_estimate: None,
-                    node_blobs,
-                    saw_way,
-                    external: Err(crate::error::new_missing_indexdata(
-                        "an OsmData blob carries no indexdata",
-                    )),
-                });
+                None => {
+                    return Ok(RouteWalk {
+                        store_estimate: None,
+                        node_blobs,
+                        saw_way,
+                        external: Err(crate::error::new_missing_indexdata(
+                            "an OsmData blob carries no indexdata",
+                        )),
+                    });
+                }
             }
         }
-    }
-    Ok(RouteWalk {
-        store_estimate: Some(store_estimate_bytes(node_count, saw_way)),
-        node_blobs,
-        saw_way,
-        external: admission.finish(),
+        Ok(RouteWalk {
+            store_estimate: Some(store_estimate_bytes(node_count, saw_way)),
+            node_blobs,
+            saw_way,
+            external: admission.finish(),
+        })
     })
 }
 

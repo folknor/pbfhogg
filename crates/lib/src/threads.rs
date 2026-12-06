@@ -145,11 +145,40 @@ impl<'w, 'scope, 'env> Scope<'w, 'scope, 'env> {
         })
     }
 
+    /// Where the next spawn registers, for [`Self::join_from`].
+    pub(crate) fn mark(&self) -> usize {
+        self.registry.borrow().len()
+    }
+
+    /// Join every thread spawned since `mark` and not yet joined, in spawn
+    /// order, all of them before returning, then continue the first panic
+    /// among them on this thread (later ones go to `error::discard_panic`):
+    /// for a group of threads that must be gone before the body goes on,
+    /// in a scope that lives longer than the group. Never call it from
+    /// `Drop`: it can panic.
+    pub(crate) fn join_from(&self, mark: usize) {
+        if let Some(payload) = self.join_since(mark) {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Threads spawned and not yet joined, for a test to see that a group
+    /// was joined early.
+    #[cfg(pbfhogg_test_hooks)]
+    pub(crate) fn unjoined(&self) -> usize {
+        self.registry.borrow().iter().flatten().count()
+    }
+
     /// Join every thread not yet joined, in spawn order. Returns the first
     /// panic payload; later ones go to `error::discard_panic`.
     fn join_all(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.join_since(0)
+    }
+
+    /// [`Self::join_all`] from the thread registered at `start`.
+    fn join_since(&self, start: usize) -> Option<Box<dyn std::any::Any + Send>> {
         let mut first = None;
-        let mut index = 0;
+        let mut index = start;
         loop {
             let native = {
                 let mut registry = self.registry.borrow_mut();

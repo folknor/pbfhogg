@@ -376,11 +376,19 @@ trait PayloadRead: Positional + Sized {
     /// the walk must read it on its own thread: an `O_DIRECT` walker's reads
     /// share one aligned scratch buffer, so its descriptor stays with it.
     fn worker_file(walker: &HeaderWalker<Self>) -> Option<Arc<std::fs::File>>;
+
+    /// The seed of the walk's header helpers, or `None` for a transport
+    /// that has none (`O_DIRECT`).
+    fn helper_seed(walker: &mut HeaderWalker<Self>) -> Option<crate::read::positional::Seed>;
 }
 
 impl PayloadRead for std::fs::File {
     fn worker_file(walker: &HeaderWalker<Self>) -> Option<Arc<std::fs::File>> {
         Some(Arc::clone(walker.shared_file()))
+    }
+
+    fn helper_seed(walker: &mut HeaderWalker<Self>) -> Option<crate::read::positional::Seed> {
+        walker.header_helper_seed()
     }
 }
 
@@ -389,16 +397,97 @@ impl PayloadRead for crate::read::direct_positional::DirectPositional {
     fn worker_file(_walker: &HeaderWalker<Self>) -> Option<Arc<std::fs::File>> {
         None
     }
+
+    fn helper_seed(_walker: &mut HeaderWalker<Self>) -> Option<crate::read::positional::Seed> {
+        None
+    }
+}
+
+/// The scope [`index_over`] opens around its pool, in which [`Walk`] runs
+/// each input's header helpers.
+trait HelperScope<'a> {
+    /// Start helpers from `seed`.
+    fn start(&self, seed: crate::read::positional::Seed) -> InputHelpers<'a>;
+
+    /// Stop `helpers` and join them, before the walk goes on to the next
+    /// input. Continues a helper's panic, so never from `Drop`.
+    fn retire(&self, helpers: InputHelpers<'a>);
+
+    /// Threads of the scope not yet joined.
+    #[cfg(pbfhogg_test_hooks)]
+    fn unjoined(&self) -> usize;
+}
+
+/// One input's helpers: their guard, which stops them when dropped (an
+/// unwind leaves the join to the scope), and where their threads start in
+/// the scope's registry.
+struct InputHelpers<'a> {
+    guard: crate::read::positional::Helpers<'a>,
+    mark: usize,
+}
+
+struct PoolScope<'w, 'scope, 'env, 'a> {
+    scope: &'w crate::threads::Scope<'w, 'scope, 'env>,
+    invocation: &'a crate::host::Recorder,
+}
+
+impl<'a: 'scope, 'scope> HelperScope<'a> for PoolScope<'_, 'scope, '_, 'a> {
+    fn start(&self, seed: crate::read::positional::Seed) -> InputHelpers<'a> {
+        let mark = self.scope.mark();
+        let no_bodies: Option<&fn(&crate::blob::WireBlobHeader) -> bool> = None;
+        InputHelpers {
+            guard: crate::read::positional::speculate(self.scope, seed, no_bodies, self.invocation),
+            mark,
+        }
+    }
+
+    fn retire(&self, helpers: InputHelpers<'a>) {
+        drop(helpers.guard);
+        self.scope.join_from(helpers.mark);
+    }
+
+    #[cfg(pbfhogg_test_hooks)]
+    fn unjoined(&self) -> usize {
+        self.scope.unjoined()
+    }
 }
 
 /// Pass 1 over walkers `open` makes, one per input in order: the walk and
 /// fold on the calling thread, the payload scans on a worker pool.
+///
+/// The pool's workers start before the walk opens its first input, so each
+/// input's buffered walk can have header helpers from its start without one
+/// taking a worker's place. They run in a scope around the pool, on this
+/// thread, and are stopped and joined when that input's walk ends or fails,
+/// before the next input opens. If a worker is refused before the pool
+/// starts, the walk is still run to its end with no helpers, its tasks
+/// discarded: it reads and validates each input's `OSMHeader` and walks the
+/// frame headers, but issues no `OSMData` scan job or explicit `OSMData`
+/// payload read. So a refusal the walk meets anywhere, a malformed header
+/// included, outranks the spawn refusal, as on the streamed routes.
 fn index_over<P: PayloadRead>(
     inputs: &[PinnedInput],
     aliases: &[InputAlias],
     policy: &IndexPolicy,
     host: &crate::host::Entered<'_>,
     open: impl Fn(&PinnedInput) -> Result<HeaderWalker<P>>,
+) -> Result<(Vec<crate::HeaderBlock>, Indexed)> {
+    crate::threads::scope(&host.invocation, |scope| {
+        let helpers = PoolScope {
+            scope,
+            invocation: &host.invocation,
+        };
+        index_with_helpers(inputs, aliases, policy, host, open, &helpers)
+    })
+}
+
+fn index_with_helpers<'a, P: PayloadRead>(
+    inputs: &'a [PinnedInput],
+    aliases: &'a [InputAlias],
+    policy: &'a IndexPolicy,
+    host: &'a crate::host::Entered<'_>,
+    open: impl Fn(&PinnedInput) -> Result<HeaderWalker<P>>,
+    start: &dyn HelperScope<'a>,
 ) -> Result<(Vec<crate::HeaderBlock>, Indexed)> {
     let mut walk = Walk {
         inputs,
@@ -412,6 +501,8 @@ fn index_over<P: PayloadRead>(
         headers: Vec::with_capacity(inputs.len()),
         data_buf: crate::read::read_buf::ReadBuf::default(),
         invocation: &host.invocation,
+        start,
+        validating: false,
     };
     let mut fold = Fold {
         host,
@@ -435,15 +526,22 @@ fn index_over<P: PayloadRead>(
         // Terminal-only tasks: one slot lets a worker deposit its result and
         // take the next task without waiting for the fold.
         depth: 1,
+        // `run_ordered_streams_started` starts the workers first whatever
+        // this says.
         start_workers_after_first: false,
         cancel: &host.invocation,
     };
     let base: &crate::host::Host = host;
     let cancel = &base.invocation;
     let recorder: &crate::host::Recorder = &host.invocation;
-    let mut source = || walk.next_task();
-    crate::ordered_pool::run_ordered_streams_from(
-        &mut source,
+    // Set once every worker exists, before the walk's first task.
+    let mut started = false;
+    let pooled = crate::ordered_pool::run_ordered_streams_started(
+        &mut || {
+            started = true;
+            Ok(())
+        },
+        &mut || walk.next_task(),
         workers,
         config,
         |_| Scratch::default(),
@@ -463,7 +561,13 @@ fn index_over<P: PayloadRead>(
             ))
         },
         &mut fold,
-    )?;
+    );
+    if let Err(e) = pooled {
+        // A pool fails before starting, other than by cancellation, when a
+        // worker is refused (or, never in practice, with no workers).
+        let refused = !started && !matches!(e.kind(), crate::ErrorKind::Cancelled);
+        return Err(if refused { walk.validate_after(e) } else { e });
+    }
     fold.indexed.expand_aliases(aliases);
     Ok((walk.headers, fold.indexed))
 }
@@ -472,15 +576,16 @@ fn index_over<P: PayloadRead>(
 /// [`Task`]s. A failure is the source failure of the task it did not
 /// produce, so every earlier blob is folded first; believed blobs it holds
 /// when one strikes go out as a task of their own before it is returned.
-struct Walk<'a, P, O> {
+struct Walk<'a, 's, P, O> {
     inputs: &'a [PinnedInput],
     aliases: &'a [InputAlias],
     policy: &'a IndexPolicy,
     open: O,
     /// The next input to open.
     input: usize,
-    /// The input being walked: its index, walker and header once read.
-    current: Option<(usize, HeaderWalker<P>, Option<crate::HeaderBlock>)>,
+    /// The input being walked: its index, walker, header once read, and its
+    /// header helpers, stopped when this is replaced or dropped.
+    current: Option<CurrentInput<'a, P>>,
     /// Believed blobs of the current input not yet sent.
     believed: Vec<Believed>,
     /// A failure held back while `believed` went out first.
@@ -490,7 +595,22 @@ struct Walk<'a, P, O> {
     /// are read here, on the walk's thread.
     data_buf: crate::read::read_buf::ReadBuf,
     invocation: &'a crate::host::Recorder,
+    /// Starts and retires each input's header helpers.
+    start: &'s dyn HelperScope<'a>,
+    /// Set once a refused worker has left the walk to validate alone: it
+    /// issues no scan job, so it reads no `OSMData` payload (the `OSMHeader`
+    /// is still read and validated).
+    validating: bool,
 }
+
+/// The input [`Walk`] is on: its index, walker, header once read, and header
+/// helpers.
+type CurrentInput<'a, P> = (
+    usize,
+    HeaderWalker<P>,
+    Option<crate::HeaderBlock>,
+    Option<InputHelpers<'a>>,
+);
 
 /// A believed blob: indexed from its header alone.
 struct Believed {
@@ -565,36 +685,17 @@ enum Outcome {
     Kinds(Vec<BlobIndex>),
 }
 
-impl<P: PayloadRead, O: Fn(&PinnedInput) -> Result<HeaderWalker<P>>> Walk<'_, P, O> {
+impl<P: PayloadRead, O: Fn(&PinnedInput) -> Result<HeaderWalker<P>>> Walk<'_, '_, P, O> {
     /// The next task, `None` after the last input, or the walk's failure.
     fn next_task(&mut self) -> Result<Option<Task>> {
         if let Some(e) = self.deferred.take() {
             return Err(e);
         }
         loop {
-            let Some((source, walker, header)) = self.current.as_mut() else {
-                let Some(input) = self.inputs.get(self.input) else {
+            let Some((source, walker, header, _)) = self.current.as_mut() else {
+                if !self.open_input()? {
                     return Ok(None);
-                };
-                let source = self.input;
-                self.input += 1;
-                let mut walker = (self.open)(input)?;
-                if let Some(alias) = self.aliases.get(source)
-                    && alias.first != source
-                {
-                    // Still reopen through this argument's pin. Path-based
-                    // pin reopening can refuse a replaced name independently.
-                    self.invocation.check()?;
-                    let header = self.headers.get(alias.first).cloned().ok_or_else(|| {
-                        Error::internal("aliased input has no earlier indexed header")
-                    })?;
-                    self.headers.push(header);
-                    continue;
                 }
-                if self.policy.accept_partial_index || self.policy.distrust_metadata {
-                    walker = walker.accepting_partial_index();
-                }
-                self.current = Some((source, walker, None));
                 continue;
             };
             let source = *source;
@@ -603,7 +704,7 @@ impl<P: PayloadRead, O: Fn(&PinnedInput) -> Result<HeaderWalker<P>>> Walk<'_, P,
                 Ok(None) => {
                     let path = Arc::clone(walker.path());
                     let header = header.take();
-                    self.current = None;
+                    self.end_input();
                     let Some(header) = header else {
                         return self.fail(source, crate::error::new_missing_header(&path));
                     };
@@ -648,6 +749,9 @@ impl<P: PayloadRead, O: Fn(&PinnedInput) -> Result<HeaderWalker<P>>> Walk<'_, P,
                                 return Ok(self.flush(source));
                             }
                         }
+                        // Validating alone: framing only, no `OSMData`
+                        // payload read.
+                        _ if self.validating => {}
                         claimed => {
                             let job = scan_job(
                                 walker,
@@ -680,9 +784,75 @@ impl<P: PayloadRead, O: Fn(&PinnedInput) -> Result<HeaderWalker<P>>> Walk<'_, P,
         })
     }
 
+    /// After the pool failed before it started (not by cancellation: a
+    /// refused worker), walk every input to its end, with helpers, issuing no
+    /// scan job and discarding tasks: a refusal the walk meets is the run's
+    /// ahead of `refused`, as a walk refusal outranks a spawn refusal on the
+    /// streamed routes. A cancelled walk yields to it.
+    fn validate_after(&mut self, refused: Error) -> Error {
+        // The pool failed before its first pull, so no input is open yet.
+        // Helpers stay on: no required thread is still to be started.
+        self.validating = true;
+        // loop-ends: every call advances the walk; it ends at the last input
+        // or at its first failure
+        loop {
+            match self.next_task() {
+                Ok(Some(_)) => {}
+                Ok(None) => return refused,
+                Err(e) if matches!(e.kind(), crate::ErrorKind::Cancelled) => return refused,
+                Err(e) => return e,
+            }
+        }
+    }
+
+    /// Open the next input: the walk's current one, or for an alias only its
+    /// header, taken from the first copy. `false` after the last input.
+    fn open_input(&mut self) -> Result<bool> {
+        let Some(input) = self.inputs.get(self.input) else {
+            return Ok(false);
+        };
+        let source = self.input;
+        self.input += 1;
+        let mut walker = (self.open)(input)?;
+        if let Some(alias) = self.aliases.get(source)
+            && alias.first != source
+        {
+            // Still reopen through this argument's pin. Path-based pin
+            // reopening can refuse a replaced name independently.
+            self.invocation.check()?;
+            let header =
+                self.headers.get(alias.first).cloned().ok_or_else(|| {
+                    Error::internal("aliased input has no earlier indexed header")
+                })?;
+            self.headers.push(header);
+            return Ok(true);
+        }
+        if self.policy.accept_partial_index || self.policy.distrust_metadata {
+            walker = walker.accepting_partial_index();
+        }
+        // The pool's workers exist before the first task is asked for, so
+        // the helpers can start with the input's walk. The previous input's
+        // are joined by now.
+        #[cfg(pbfhogg_test_hooks)]
+        self.invocation
+            .faults()
+            .on_blob_merge_input_walk(self.start.unjoined());
+        let helpers = P::helper_seed(&mut walker).map(|seed| self.start.start(seed));
+        self.current = Some((source, walker, None, helpers));
+        Ok(true)
+    }
+
+    /// End the current input's walk: its helpers stopped and joined before
+    /// another input opens.
+    fn end_input(&mut self) {
+        if let Some((_, _, _, Some(helpers))) = self.current.take() {
+            self.start.retire(helpers);
+        }
+    }
+
     /// Fail the walk with `e`, after the believed blobs it holds.
     fn fail(&mut self, source: usize, e: Error) -> Result<Option<Task>> {
-        self.current = None;
+        self.end_input();
         self.input = self.inputs.len();
         match self.flush(source) {
             Some(task) => {

@@ -2,6 +2,9 @@
 -- Metadata, extended metadata, nodes and tags share the typed defaults;
 -- tags always uses --min-count 999999999 to avoid sorting/printing rows.
 -- --warm-inputs yes warms and checks the PBF under the bench lock.
+-- --cache cold or warm has brokkr put the input's page cache in that state
+-- before the child and refuse the iteration otherwise (`brokkr man bench
+-- page-cache`), and the result is then the child's wall alone.
 -- Child wall matches the typed workload; iteration
 -- wall also includes Lua bookkeeping. Profiling and marker stops combine.
 --
@@ -31,7 +34,17 @@ function validate(params)
             fail("expressions must be strings without NUL and must not start with '-'")
         end
     end
+    if params.cache ~= "none" and params["warm-inputs"] == "yes" then
+        fail("--cache refuses --warm-inputs yes")
+    end
     stops.resolve(params.stop)
+end
+
+function preflight(params)
+    if params.cache ~= "none" then
+        local why = page_cache(params.variant.file, params.cache)
+        if why then fail(why) end
+    end
 end
 
 function bench(params)
@@ -66,6 +79,10 @@ function bench(params)
     })
     local options = profiling.options("inspect", params.stop)
     if params["warm-inputs"] == "yes" then options.warm = { params.variant.file } end
+    if params.cache ~= "none" then
+        options[params.cache] = { params.variant.file }
+        options.measured = true
+    end
     local r = binary_with(options, table.unpack(args)):ok()
     record.summary = r.stderr
     if r.stopped_at then

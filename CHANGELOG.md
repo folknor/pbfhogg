@@ -735,6 +735,15 @@
   that finds nothing in an unindexed Germany from 30 to 22 s (bygg). Adding locations
   to ways with the sparse index is 4 % faster on Germany.
 
+- **Commands that walk blob headers are faster on a cold file.** Every buffered header
+  walk now reads the headers ahead of itself with helper threads, as the geocode build
+  below began. On cold planet (bygg): index-only `inspect` 7.2 to 0.4 s, `getid
+  --add-referenced` 7.0 to 0.7 s, `getparents` 16.1 to 10.0 s, `sort` of a sorted
+  indexed file 68.2 to 61.6 s, `tags-filter` 39.8 to 35.9 s, and the external
+  `add-locations-to-ways` join's metadata scan 8.2 to 1.1 s. A walk of a fully cached
+  file costs about 10 ms more for starting the helpers. `--direct-io` walks are
+  unchanged.
+
 - **`build-geocode-index` is faster on a cold indexed file.** It reads blob headers
   ahead, which took cold Germany from 5.2 to 4.4 s (bygg). It also reads for the input's
   digest beside the node pass. Together they save about 9 s of 88 on cold planet, against

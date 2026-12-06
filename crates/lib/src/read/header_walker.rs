@@ -824,37 +824,276 @@ impl HeaderWalker {
         &self.file
     }
 
-    /// Run `walk`, the rest of this walk or a part of it, with helpers that
-    /// seek headers ahead of it (`read::positional`), joined before this
-    /// returns. They prefetch no body whole, though their probes and their
-    /// searches for a frame start can read inside one. Every helper is
-    /// optional. The walk decides its own reads by the policy it has without
-    /// any, but what the helpers left in the page cache can change which
-    /// windows that policy reads. An operation calls this where no thread it
-    /// requires is still to be started beside the walk: a helper could take
-    /// its place.
-    pub(crate) fn with_header_helpers<T>(
-        &mut self,
-        invocation: &crate::host::Recorder,
-        walk: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let source = &mut self.frames.src;
-        let frontier = Arc::new(super::frontier::Frontier::new(source.pos));
-        // Put back below, so a call inside another leaves the outer helpers
-        // their reports.
-        let outer = source.frontier.replace(Arc::clone(&frontier));
-        let seed = super::positional::Seed {
+    /// The seed of header helpers for this walk, its frontier attached where
+    /// the walk stands: for a walk driven across the calls of a pull source,
+    /// which no closure can span. The operation starts the helpers itself
+    /// (`positional::speculate`) in a scope of its own on the walking thread,
+    /// once the threads it requires exist, and drops their guard when it
+    /// stops walking, before that scope ends. `None` when the walk already has
+    /// a helper session.
+    pub(crate) fn header_helper_seed(&mut self) -> Option<super::positional::Seed> {
+        if self.frames.src.frontier.is_some() {
+            return None;
+        }
+        let frontier = Arc::new(super::frontier::Frontier::new(self.frames.src.pos));
+        self.frames.src.frontier = Some(Arc::clone(&frontier));
+        Some(super::positional::Seed {
             file: Arc::clone(&self.file),
             size: self.file_size,
             frontier,
             direct_align: None,
             caches: Arc::default(),
+        })
+    }
+
+    /// [`Self::with_header_helpers_when`] with the helpers admitted at once:
+    /// for an operation that starts no thread it requires beside this walk,
+    /// so a helper cannot take the place of one.
+    pub(crate) fn with_header_helpers<T>(
+        &mut self,
+        invocation: &crate::host::Recorder,
+        walk: impl FnOnce(&mut HelpedWalk<'_>) -> T,
+    ) -> T {
+        self.with_header_helpers_when(invocation, &Admission::opened(), walk)
+    }
+
+    /// Run `walk`, the rest of this walk or a part of it, with helpers that
+    /// seek headers ahead of it (`read::positional`), started on this thread
+    /// the first time the walk finds `admission` open (at the start, or after
+    /// a frame it completes), and stopped and joined before this returns or
+    /// unwinds. The walk never waits for the admission: until it opens, the
+    /// walk reads as it would with no helpers. An operation opens it once the
+    /// threads it requires exist, since a helper could otherwise take the
+    /// place of one.
+    ///
+    /// The helpers prefetch no body whole, though their probes and their
+    /// searches for a frame start can read inside one. Every helper is
+    /// optional. The walk decides its own reads by the policy it has without
+    /// any, but what the helpers left in the page cache can change which
+    /// windows that policy reads. A call inside another (the walk already has
+    /// a session) starts none and leaves the outer session as it is.
+    pub(crate) fn with_header_helpers_when<T>(
+        &mut self,
+        invocation: &crate::host::Recorder,
+        admission: &Admission,
+        walk: impl FnOnce(&mut HelpedWalk<'_>) -> T,
+    ) -> T {
+        if self.frames.src.frontier.is_some() {
+            return walk(&mut HelpedWalk {
+                walker: self,
+                pending: None,
+                helpers: None,
+                owns_session: false,
+                #[cfg(pbfhogg_test_hooks)]
+                invocation,
+                #[cfg(pbfhogg_test_hooks)]
+                frames_walked: 0,
+            });
+        }
+        // Attached before the walk moves, so the frontier is always the end
+        // of the frame the walk last completed; detached by `HelpedWalk`'s
+        // drop, unwinding included.
+        self.frames.src.frontier = Some(Arc::new(super::frontier::Frontier::new(
+            self.frames.src.pos,
+        )));
+        crate::threads::scope(invocation, |scope| {
+            let start = |seed| {
+                let no_bodies: Option<&fn(&crate::blob::WireBlobHeader) -> bool> = None;
+                super::positional::speculate(scope, seed, no_bodies, invocation)
+            };
+            let mut helped = HelpedWalk {
+                walker: self,
+                pending: Some((admission, &start)),
+                helpers: None,
+                owns_session: true,
+                #[cfg(pbfhogg_test_hooks)]
+                invocation,
+                #[cfg(pbfhogg_test_hooks)]
+                frames_walked: 0,
+            };
+            helped.admit();
+            walk(&mut helped)
+        })
+    }
+}
+
+/// Opened once an operation's required threads exist, admitting the header
+/// helpers of a walk run under
+/// [`HeaderWalker::with_header_helpers_when`]. Opening is final.
+#[derive(Default)]
+pub(crate) struct Admission(std::sync::atomic::AtomicBool);
+
+impl Admission {
+    /// One already open.
+    pub(crate) fn opened() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(true))
+    }
+
+    /// Open it, for the run `invocation` records (hook builds ring its plan,
+    /// for a test holding a walk until the admission opens).
+    pub(crate) fn open(&self, invocation: &crate::host::Recorder) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(pbfhogg_test_hooks)]
+        invocation.faults().on_helper_admission_open();
+        #[cfg(not(pbfhogg_test_hooks))]
+        let _ = invocation;
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// How a walk with a helper session starts its helpers: the admission it
+/// waits for, and the start in the session's scope.
+type PendingHelpers<'a> = (
+    &'a Admission,
+    &'a dyn Fn(super::positional::Seed) -> super::positional::Helpers<'a>,
+);
+
+/// A walker inside a helper session ([`HeaderWalker::with_header_helpers_when`]).
+/// It is the walker, with a [`Self::next_header`] that starts the helpers
+/// once their admission is open; dropping it stops them.
+pub(crate) struct HelpedWalk<'a> {
+    walker: &'a mut HeaderWalker,
+    /// `None` once the helpers are started, or in a call inside another.
+    pending: Option<PendingHelpers<'a>>,
+    helpers: Option<super::positional::Helpers<'a>>,
+    /// Whether this session attached the walker's frontier, and so detaches it.
+    owns_session: bool,
+    #[cfg(pbfhogg_test_hooks)]
+    invocation: &'a crate::host::Recorder,
+    #[cfg(pbfhogg_test_hooks)]
+    frames_walked: u64,
+}
+
+impl HelpedWalk<'_> {
+    /// [`HeaderWalker::next_header`], then the helpers' start if their
+    /// admission has opened. Checked only while they are pending, and only
+    /// after a frame: not at the end, a refusal or a cancellation, where the
+    /// walk stops.
+    pub(crate) fn next_header(&mut self) -> Result<Option<BlobHeaderMeta>> {
+        let header = self.walker.next_header();
+        if matches!(header, Ok(Some(_))) {
+            #[cfg(pbfhogg_test_hooks)]
+            self.hold_for_admission();
+            self.admit();
+        }
+        header
+    }
+
+    /// Test hook: with frames still to walk, wait (bounded) at the armed
+    /// frame for a pending admission to open, so a test can see the helpers
+    /// start whatever the scheduling.
+    #[cfg(pbfhogg_test_hooks)]
+    fn hold_for_admission(&mut self) {
+        self.frames_walked += 1;
+        let Some((admission, _)) = self.pending else {
+            return;
         };
-        let no_bodies: Option<&fn(&crate::blob::WireBlobHeader) -> bool> = None;
-        let result =
-            super::positional::with_speculation(Some(seed), no_bodies, invocation, || walk(self));
-        self.frames.src.frontier = outer;
-        result
+        let faults = self.invocation.faults();
+        if faults
+            .helper_walk_hold_at_frame
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == self.frames_walked
+        {
+            assert!(
+                faults.wait_for(|| admission.is_open()),
+                "the helpers' admission never opened"
+            );
+        }
+    }
+
+    fn admit(&mut self) {
+        let Some((admission, start)) = self.pending else {
+            return;
+        };
+        if !admission.is_open() {
+            return;
+        }
+        self.pending = None;
+        let Some(frontier) = self.walker.frames.src.frontier.clone() else {
+            return;
+        };
+        // From the end of the frame the walk last completed: the helpers'
+        // discovery starts there.
+        self.helpers = Some(start(super::positional::Seed {
+            file: Arc::clone(&self.walker.file),
+            size: self.walker.file_size,
+            frontier,
+            direct_align: None,
+            caches: Arc::default(),
+        }));
+    }
+}
+
+/// The header walk a caller drives frame by frame, with or without a helper
+/// session: for a walk generic over its transport, of which only the buffered
+/// one can have helpers.
+pub(crate) trait WalkHeaders {
+    fn next_header(&mut self) -> Result<Option<BlobHeaderMeta>>;
+    fn locate_meta(&self, meta: &BlobHeaderMeta, err: crate::error::Error) -> crate::error::Error;
+}
+
+impl<P: Positional> WalkHeaders for HeaderWalker<P> {
+    fn next_header(&mut self) -> Result<Option<BlobHeaderMeta>> {
+        HeaderWalker::next_header(self)
+    }
+
+    fn locate_meta(&self, meta: &BlobHeaderMeta, err: crate::error::Error) -> crate::error::Error {
+        HeaderWalker::locate_meta(self, meta, err)
+    }
+}
+
+impl WalkHeaders for HelpedWalk<'_> {
+    fn next_header(&mut self) -> Result<Option<BlobHeaderMeta>> {
+        HelpedWalk::next_header(self)
+    }
+
+    fn locate_meta(&self, meta: &BlobHeaderMeta, err: crate::error::Error) -> crate::error::Error {
+        self.walker.locate_meta(meta, err)
+    }
+}
+
+/// The walker's other methods its callers use, forwarded. A session exposes
+/// the walker itself to nothing, so nothing walks past its admission check
+/// and nothing opens a second session inside it.
+impl HelpedWalk<'_> {
+    pub(crate) fn observe_filter_index(&mut self, index: Option<&BlobIndex>) {
+        self.walker.observe_filter_index(index);
+    }
+
+    pub(crate) fn locate_meta(
+        &self,
+        meta: &BlobHeaderMeta,
+        err: crate::error::Error,
+    ) -> crate::error::Error {
+        self.walker.locate_meta(meta, err)
+    }
+
+    pub(crate) fn pread_data<'b>(
+        &self,
+        offset: u64,
+        size: usize,
+        buf: &'b mut crate::read::read_buf::ReadBuf,
+    ) -> Result<&'b [u8]> {
+        self.walker.pread_data(offset, size, buf)
+    }
+
+    pub(crate) fn shared_file(&self) -> &Arc<std::fs::File> {
+        self.walker.shared_file()
+    }
+}
+
+impl Drop for HelpedWalk<'_> {
+    /// Stops the helpers before the session's scope joins them, then
+    /// detaches the frontier this session attached, so the walker can start
+    /// another session later.
+    fn drop(&mut self) {
+        drop(self.helpers.take());
+        if self.owns_session {
+            self.walker.frames.src.frontier = None;
+        }
     }
 }
 
@@ -1292,7 +1531,7 @@ pub(crate) mod tests {
             .accepting_partial_index();
         walker.next_header().expect("walk").expect("header frame");
         walker.with_header_helpers(&host.invocation, |walker| {
-            let frontier = walker.frames.src.frontier.clone().expect("frontier");
+            let frontier = walker.walker.frames.src.frontier.clone().expect("frontier");
             assert_eq!(frontier.load(), ends[0], "helpers start at the walk");
             for &end in &ends[1..] {
                 walker.next_header().expect("walk").expect("frame");
@@ -1315,6 +1554,117 @@ pub(crate) mod tests {
         #[cfg(pbfhogg_test_hooks)]
         for refuse_at in [0, 1] {
             assert_helped_walk(&path, &starts, Some(refuse_at));
+        }
+    }
+
+    /// A session detaches the frontier it attached when it ends, on an unwind
+    /// too, so the walker can start another later. A session on a walker
+    /// that already reports to a frontier (its seed was taken) starts no
+    /// helpers and leaves that frontier attached.
+    #[test]
+    fn a_session_detaches_its_frontier_and_leaves_one_it_did_not_attach() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("sessions.pbf");
+        let (bytes, _) = raw_file(&[(100_000, 0); 20]);
+        std::fs::write(&path, &bytes).expect("write");
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        let mut walker = super::HeaderWalker::open(&path, &host)
+            .expect("open")
+            .accepting_partial_index();
+        walker.with_header_helpers(&host.invocation, |helped| {
+            assert!(helped.walker.frames.src.frontier.is_some(), "no frontier");
+            helped.next_header().expect("walk").expect("frame");
+        });
+        assert!(
+            walker.frames.src.frontier.is_none(),
+            "the session left its frontier"
+        );
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            walker.with_header_helpers(&host.invocation, |helped| {
+                helped.next_header().expect("walk").expect("frame");
+                panic!("the walk failed");
+            });
+        }));
+        let payload = unwound.expect_err("the walk's panic came back");
+        assert_eq!(
+            crate::test_support::panic_text(&*payload).as_deref(),
+            Some("the walk failed")
+        );
+        assert!(
+            walker.frames.src.frontier.is_none(),
+            "an unwind left the frontier"
+        );
+        let seed = walker.header_helper_seed().expect("a seed");
+        #[cfg(pbfhogg_test_hooks)]
+        let spawned = host
+            .invocation
+            .faults()
+            .optional_spawns
+            .load(std::sync::atomic::Ordering::SeqCst);
+        walker.with_header_helpers(&host.invocation, |helped| {
+            helped.next_header().expect("walk").expect("frame");
+        });
+        #[cfg(pbfhogg_test_hooks)]
+        assert_eq!(
+            host.invocation
+                .faults()
+                .optional_spawns
+                .load(std::sync::atomic::Ordering::SeqCst),
+            spawned,
+            "a session on a seeded walker started helpers"
+        );
+        let after = walker.frames.src.frontier.as_ref().expect("still attached");
+        assert!(
+            Arc::ptr_eq(&seed.frontier, after),
+            "the session replaced a frontier it did not attach"
+        );
+    }
+
+    /// A session's helpers start the first time the walk finds their
+    /// admission open, from the frame it last completed, and not before; a
+    /// walk whose admission never opens starts none. The frames are the same.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn helpers_start_when_their_admission_opens_and_never_without_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("admitted.pbf");
+        let (bytes, starts) = raw_file(&[(100_000, 0); 100]);
+        std::fs::write(&path, &bytes).expect("write");
+        for open_after in [None, Some(10)] {
+            let host_owner = crate::host::Host::for_tests();
+            let host = host_owner.entered();
+            let faults = host.invocation.faults();
+            let admission = super::Admission::default();
+            let mut walker = super::HeaderWalker::open(&path, &host)
+                .expect("open")
+                .accepting_partial_index();
+            let seen = walker.with_header_helpers_when(&host.invocation, &admission, |walker| {
+                let mut seen = Vec::new();
+                // loop-ends: the walk reaching the end of the file; the load
+                // only reads a counter
+                while let Some(meta) = walker.next_header().expect("walk") {
+                    seen.push(meta.frame_start);
+                    if open_after.is_none_or(|open| seen.len() <= open) {
+                        assert_eq!(
+                            faults.optional_spawns.load(SeqCst),
+                            0,
+                            "a helper before admission"
+                        );
+                    }
+                    if Some(seen.len()) == open_after {
+                        admission.open(&host.invocation);
+                    }
+                }
+                seen
+            });
+            assert_eq!(seen, starts);
+            let spawned = faults.optional_spawns.load(SeqCst);
+            match open_after {
+                None => assert_eq!(spawned, 0, "a helper without admission"),
+                Some(_) => assert!(spawned > 0, "no helper after admission"),
+            }
         }
     }
 

@@ -217,63 +217,66 @@ pub(super) fn try_extract_multi_dependent(
     // pass reads only blobs whose span may hold an element some region
     // needs.
     let mut write_slots: Vec<WriteSlot> = Vec::new();
-    while let Some(meta) = walker.next_header()? {
-        if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
-            continue;
-        }
-        walker.observe_filter_index(meta.index.as_ref());
-        let idx = meta.index.as_ref();
-        let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Refuse)?;
-        let before = (way_schedule.len(), relation_schedule.len());
-        write_schedule.push(BlobDesc {
-            frame_offset: meta.frame_start,
-            frame_size: meta.frame_size,
-            offset: meta.data_offset,
-            size: meta.data_size,
-            kind: idx.map(|i| i.kind),
-            bbox: idx.and_then(|i| i.bbox),
-            index: idx.copied(),
-            passthrough: Passthrough::No,
-        });
-        // Kind and bbox are indexdata claims, believed without a decode
-        // (reference/indexdata-trust.md), as in the single-region engines.
-        if let Some(idx) = idx {
-            if spatial_filter.wants_index(idx) {
-                match idx.kind {
-                    ElementKind::Node => {
-                        // Classified only for the regions it is read for, as
-                        // in each single extract; one between regions is
-                        // skipped.
-                        let admit = node_blob_regions(&bbox_ints, Some(idx));
-                        if !admit
-                            .as_deref()
-                            .is_some_and(|mask| mask.iter().all(|&word| word == 0))
-                        {
-                            node_schedule.push(entry);
-                            node_admit.push(admit);
-                            node_positions.push(write_schedule.len() - 1);
-                        }
-                    }
-                    ElementKind::Way => way_schedule.push(entry),
-                    ElementKind::Relation => relation_schedule.push(entry),
-                }
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
+                continue;
             }
-            write_slots.push(WriteSlot::of(
-                idx,
-                (before.0, way_schedule.len()),
-                (before.1, relation_schedule.len()),
-            )?);
-        } else {
-            // Non-indexed blob (force path): every phase sees it and acts
-            // on its own kind only.
-            node_schedule.push(entry);
-            node_admit.push(None);
-            node_positions.push(write_schedule.len() - 1);
-            way_schedule.push(entry);
-            relation_schedule.push(entry);
-            write_slots.push(WriteSlot::Unindexed);
+            walker.observe_filter_index(meta.index.as_ref());
+            let idx = meta.index.as_ref();
+            let entry = ScheduledBlob::from_meta(&meta, crate::scan::classify::KindClaims::Refuse)?;
+            let before = (way_schedule.len(), relation_schedule.len());
+            write_schedule.push(BlobDesc {
+                frame_offset: meta.frame_start,
+                frame_size: meta.frame_size,
+                offset: meta.data_offset,
+                size: meta.data_size,
+                kind: idx.map(|i| i.kind),
+                bbox: idx.and_then(|i| i.bbox),
+                index: idx.copied(),
+                passthrough: Passthrough::No,
+            });
+            // Kind and bbox are indexdata claims, believed without a decode
+            // (reference/indexdata-trust.md), as in the single-region engines.
+            if let Some(idx) = idx {
+                if spatial_filter.wants_index(idx) {
+                    match idx.kind {
+                        ElementKind::Node => {
+                            // Classified only for the regions it is read for, as
+                            // in each single extract; one between regions is
+                            // skipped.
+                            let admit = node_blob_regions(&bbox_ints, Some(idx));
+                            if !admit
+                                .as_deref()
+                                .is_some_and(|mask| mask.iter().all(|&word| word == 0))
+                            {
+                                node_schedule.push(entry);
+                                node_admit.push(admit);
+                                node_positions.push(write_schedule.len() - 1);
+                            }
+                        }
+                        ElementKind::Way => way_schedule.push(entry),
+                        ElementKind::Relation => relation_schedule.push(entry),
+                    }
+                }
+                write_slots.push(WriteSlot::of(
+                    idx,
+                    (before.0, way_schedule.len()),
+                    (before.1, relation_schedule.len()),
+                )?);
+            } else {
+                // Non-indexed blob (force path): every phase sees it and acts
+                // on its own kind only.
+                node_schedule.push(entry);
+                node_admit.push(None);
+                node_positions.push(write_schedule.len() - 1);
+                way_schedule.push(entry);
+                relation_schedule.push(entry);
+                write_slots.push(WriteSlot::Unindexed);
+            }
         }
-    }
+        Ok(())
+    })?;
     // Observed extents, one per way and relation classify-schedule position.
     let mut way_extents: Vec<Extent> = vec![None; way_schedule.len()];
     // Each way blob's ID order, for the repeat sweep.

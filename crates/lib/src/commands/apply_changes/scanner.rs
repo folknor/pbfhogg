@@ -41,7 +41,7 @@ use std::sync::mpsc;
 use crate::ElementKind;
 use crate::blob::BlobKind;
 use crate::error::Result;
-use crate::read::header_walker::{HeaderWalker, Positional};
+use crate::read::header_walker::HeaderWalker;
 use crate::read::input::PinnedInput;
 
 use super::descriptor::{BlobDescriptor, DrainItem, DrainMessage, Route, ScannedBlob};
@@ -112,6 +112,9 @@ pub(super) struct ScannerConfig<'a> {
     /// One token per seq, taken before dispatch and returned by the drain
     /// once it has processed that seq (`window.rs`).
     pub window: WindowAdmit,
+    /// Opened by the worker pool once every worker exists: a buffered walk
+    /// starts its header helpers then. Never waited on.
+    pub helpers: std::sync::Arc<crate::read::header_walker::Admission>,
 }
 
 /// Run the scanner to completion. Returns the number of OsmData
@@ -130,19 +133,23 @@ pub(super) fn run_scanner(cfg: ScannerConfig<'_>, host: &crate::host::Entered<'_
     host.invocation.marker("MERGE_SCANNER_START");
     #[cfg(feature = "linux-direct-io")]
     if cfg.direct_reads {
-        let walker = HeaderWalker::open_direct(cfg.base, host)?.skipping_tagdata();
-        return scan(walker, cfg, host);
+        let mut walker = HeaderWalker::open_direct(cfg.base, host)?.skipping_tagdata();
+        return scan(&mut walker, cfg, host);
     }
     // Nothing downstream reads the input's tagdata: a passthrough copies the
     // whole frame (header included) and a rewrite derives its own.
-    let walker = HeaderWalker::open(cfg.base, host)?.skipping_tagdata();
-    scan(walker, cfg, host)
+    let mut walker = HeaderWalker::open(cfg.base, host)?.skipping_tagdata();
+    // Header helpers once the worker pool has opened their admission: this
+    // thread starts before the pool, so a helper started at once could take
+    // a worker's place.
+    let helpers = std::sync::Arc::clone(&cfg.helpers);
+    walker.with_header_helpers_when(&host.invocation, &helpers, |walker| scan(walker, cfg, host))
 }
 
 /// [`run_scanner`]'s walk over an opened walker, whatever its transport.
 #[allow(clippy::too_many_lines)]
-fn scan<P: Positional>(
-    mut walker: HeaderWalker<P>,
+fn scan(
+    walker: &mut impl crate::read::header_walker::WalkHeaders,
     cfg: ScannerConfig<'_>,
     host: &crate::host::Entered<'_>,
 ) -> Result<u64> {
@@ -156,6 +163,7 @@ fn scan<P: Positional>(
         locations,
         channels,
         mut window,
+        helpers: _,
     } = cfg;
     let refresh_ways = locations.as_ref().is_some_and(|l| l.refresh_ways);
     // The fast-path sender, present exactly on the splice route. Borrowed by

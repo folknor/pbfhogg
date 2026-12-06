@@ -126,7 +126,8 @@ read pipeline above keeps its own permit gate.
 Snapshot `time-filter`, `cat --clean` (with or without `--type`, whose
 kind blob filter prunes in the walk) and forced raw `repack` use
 `stream_project_phase_ordered` and the ordered pool's
-`run_ordered_streams_from` entry point. After the leading header
+`run_ordered_streams_started` entry point, which starts the workers before it
+asks the stream for its first entry. After the leading header
 check, a scoped `HeaderWalker` publishes batches of 256 descriptors. Two
 batches fit in the queue. The pool issues individual blob jobs within its
 result window, using the walker's file description for positional reads.
@@ -285,9 +286,45 @@ spawn leaves fewer, and a walk with none reads the same frames. A pipelined read
 builds its decode pool before any of its stages, and an indexed `diff` starts its
 merge workers before the planner that reads its inputs. Each of a kind-restricted
 `diff`'s two walks has its own helpers and byte budgets. `cat --type` creates its writer first, whose constructor
-returns once every thread the writer requires exists. The geocode build runs its
-schedule walk, a `HeaderWalker`, with helpers that seek headers and prefetch no body whole, and joins them
-before any of its passes starts workers. The other `HeaderWalker` walks have none.
+returns once every thread the writer requires exists.
+
+A buffered `HeaderWalker` walk runs with helpers that seek headers and prefetch
+no body whole, in a session on the walking thread
+(`HeaderWalker::with_header_helpers_when`): the helpers start the first time
+the walk, after a frame, finds its admission open, and are stopped and joined
+when the session ends, on an unwind too. Until then the walk reads as it would
+with none. Who opens the admission depends on what runs beside the walk:
+
+- A walk that completes before its caller starts any worker (the classify
+  schedule and split walks, the geocode build, the add-locations-to-ways route,
+  pass 2 and external metadata walks, the extract schedule walks, index-only
+  `inspect`, the `getparents` walker arm) is admitted from its start.
+- A streamed walk (`classify::stream_discovery`: the streamed classify routes
+  and `renumber` pass 1) is admitted by its consumer's pool once every thread
+  of the pool exists (`StreamRx::admission`): the ordered pools at their
+  `start_source`, the unordered and accumulating pools as the dispatcher's
+  first act, after the workers. `degrade` opens its writer before its pool.
+  A consumer that asks for an entry early only delays the helpers. An empty
+  stream starts the workers too. Once the consumer returns, the rest of the
+  walk is admitted whatever the consumer did, since no thread is still to
+  be started.
+- The `apply-changes` scanner is admitted by the worker pool once every worker
+  has started.
+- `sort` and `cat --dedupe` pass 1 start the pool's workers before the walk
+  opens its first input, so each input's helpers start with its walk; they are
+  stopped and joined before the next input opens. If a worker is refused before
+  the pool starts, the walk runs to its end without helpers: it reads and
+  validates each input's leading `OSMHeader` and walks the frame headers, but
+  issues no `OSMData` scan job or explicit `OSMData` payload read, and a
+  refusal it meets outranks the spawn refusal.
+
+`O_DIRECT` walks have none. Neither, by design, has the indexed `getparents`
+arm choice's blob-count probe (`estimate_blob_count`): a sample of at most
+1,000 headers, which belongs to that dispatch (ADR-0006), not to a walk of the
+file. The ordering covers the threads an operation starts
+itself. Under `Executor::Ambient` the library can start rayon's global pool at
+its first job while helpers run, as it can beside a positional read's helpers:
+that pool is the caller's.
 
 ### Pipelined Write
 
@@ -675,8 +712,8 @@ pool, whose workers decode the others. That scan ends where the file did when th
 scan opened it, and refuses a file it finds shorter.
 
 `getparents` dispatches between two scan arms via `dispatch_scan_arm`
-(ADR-0006): a pread `HeaderWalker` walk (single-threaded, one pread per
-blob header, skips blob bodies it doesn't need) or a full pipelined scan.
+(ADR-0006): a pread `HeaderWalker` walk (with header helpers reading ahead
+of it, skipping blob bodies it doesn't need) or a full pipelined scan.
 Non-indexed input is pinned to the walker arm. Indexed input estimates
 the OSMData blob count and picks the walker below
 `FULL_SCAN_ARM_MIN_BLOBS` (150,000 blobs), full scan at or above it
@@ -972,7 +1009,7 @@ Limits of the rule, both accepted with auto as the default:
 ### renumber
 
 Multi-stage parallel rewrite using rank-indexed `IdSet` bitsets (not hashmaps) for old→new ID mapping (`crates/lib/src/commands/renumber/`):
-1. **Pass 1** (`pass1.rs`) - parallel wire-format node rewriter, sized from the host, uncapped, running on the schedule walk's stream (`scan::classify::stream_discovery` with renumber's own walker, `O_DIRECT` under direct reads, opened on the producer thread): each node blob is issued with its base new ID as the walk finds it, on the dispatching ordered pool (`run_ordered_streams_from`). The walk runs to the end of the file whatever pass 1 does; a framing refusal outranks the node range refusal, which outranks pass 1's errors in blob order, and the node output is staged until the run publishes. The partial descriptor batch is flushed at the first way or relation, but pass 1's task source ends only with the walk, so the last node tasks can wait for the walk's tail. Every worker records seen node IDs in one shared `IdSet` pre-allocated from the file size, through atomic inserts; IDs outside the pre-allocation travel with their blob's result and are inserted after the pass.
+1. **Pass 1** (`pass1.rs`) - parallel wire-format node rewriter, sized from the host, uncapped, running on the schedule walk's stream (`scan::classify::stream_discovery` with renumber's own walker, `O_DIRECT` under direct reads, opened on the producer thread): each node blob is issued with its base new ID as the walk finds it, on the dispatching ordered pool, its workers started before the first task is pulled (`run_ordered_streams_started`); that pull admits the buffered walk's header helpers. The walk runs to the end of the file whatever pass 1 does; a framing refusal outranks the node range refusal, which outranks pass 1's errors in blob order, and the node output is staged until the run publishes. The partial descriptor batch is flushed at the first way or relation, but pass 1's task source ends only with the walk, so the last node tasks can wait for the walk's tail. Every worker records seen node IDs in one shared `IdSet` pre-allocated from the file size, through atomic inserts; IDs outside the pre-allocation travel with their blob's result and are inserted after the pass.
 2. **Stage 2** (`stage2.rs`, `wire_rewrite.rs`) - parallel way assembly at host width on the counted ordered pool, over the way schedule the completed walk returned; records way IDs in a second shared, pre-allocated `IdSet` the same way, and remaps node refs via rank-indexed lookup. The set's storage does not grow with the worker count.
 3. **Relations** (`relations.rs`) - sequential collect of relation IDs on its own thread beside the way rewrite (step 2), admitted after it so every earlier refusal outranks the scan's, then parallel rewrite remapping member refs across all three kinds.
 

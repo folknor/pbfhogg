@@ -1854,6 +1854,75 @@ mod apply_changes {
         }
     }
 
+    /// The scanner's header helpers start only once every streaming worker
+    /// exists. On a clean run, with the scanner held until they are
+    /// admitted, they start; on a run whose last worker is refused, the
+    /// scanner walks headers but starts none.
+    #[test]
+    fn the_scanner_starts_helpers_only_after_every_worker() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const JOBS: usize = 2;
+        let dir = crate::common::test_scratch();
+        let base = dir.path().join("base.osm.pbf");
+        let osc = dir.path().join("diff.osc.gz");
+        let output = dir.path().join("output.osm.pbf");
+        write_low_base(
+            &base,
+            &(1..=3_000).collect::<Vec<_>>(),
+            1,
+            &[(100, vec![1, 2])],
+            &[],
+        );
+        write_osc_body(
+            &osc,
+            &format!("<modify>{}</modify>", osc_way(100, 2, &[2, 3])),
+        );
+
+        // Held at its second frame until the pool admits its helpers, so the
+        // scanner has frames left when they start, however it is scheduled.
+        let (result, host) = run_low(&base, &osc, &output, JOBS, false, |f| {
+            f.helper_walk_hold_at_frame.store(2, SeqCst);
+        });
+        result.expect("a clean run");
+        assert!(
+            host.invocation.faults().optional_spawns.load(SeqCst) > 0,
+            "the scanner started no helper on a clean run"
+        );
+        std::fs::remove_file(&output).expect("remove the clean run's output");
+
+        // The ordinal counts every required spawn of the run, the writer's
+        // included, so find the last streaming worker's by its refusal.
+        let last_worker = format!("spawn apply-changes streaming worker {}", JOBS - 1);
+        for refuse_at in 0..64 {
+            let (result, host) = run_low(&base, &osc, &output, JOBS, false, |f| {
+                f.scoped_spawn_refuse_at.store(refuse_at, SeqCst);
+            });
+            let err = match result {
+                Ok(()) => panic!("spawn {refuse_at}: a run with a refused spawn succeeded"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                !output.exists(),
+                "spawn {refuse_at}: a refused run published"
+            );
+            if !err.contains(&last_worker) {
+                continue;
+            }
+            let faults = host.invocation.faults();
+            assert!(
+                faults.apply_changes_scanner_headers_walked.load(SeqCst) > 0,
+                "the scanner walked no header"
+            );
+            assert_eq!(
+                faults.optional_spawns.load(SeqCst),
+                0,
+                "a helper started though a worker was refused"
+            );
+            return;
+        }
+        panic!("no refusal ordinal named the last streaming worker");
+    }
+
     /// A refusal at the barrier finds the scanner in its wait at the first
     /// way, short of end of input: it leaves through the closed channel
     /// without walking another header, and no way blob reaches a worker.

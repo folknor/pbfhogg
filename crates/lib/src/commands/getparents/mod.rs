@@ -340,37 +340,41 @@ fn getparents_walker(
     let mut schedule: Vec<crate::scan::classify::ScheduledBlob> = Vec::new();
     let mut blobs_skipped: u64 = 0;
 
-    while let Some(meta) = walker.next_header()? {
-        match meta.blob_type {
-            BlobKind::OsmHeader if header_block.is_none() => {
-                // Read once, into a buffer that does not outlive the header.
-                let mut header_buf = crate::read::read_buf::ReadBuf::default();
-                let data = walker
-                    .pread_data(meta.data_offset, meta.data_size, &mut header_buf)
-                    .map_err(|e| walker.locate_meta(&meta, e))?;
-                header_block = Some(
-                    decode_blob_to_headerblock(data).map_err(|e| walker.locate_meta(&meta, e))?,
-                );
-            }
-            BlobKind::OsmData => {
-                // The selection prunes indexed blobs for every query (by
-                // kind, or by claimed ID range for `--add-self`), so a
-                // retained unindexed blob is always worth the note.
-                walker.observe_filter_index(meta.index.as_ref());
-                if selection.wants(meta.index.as_ref()) {
-                    // The walk has already refused a payload running past
-                    // EOF, so the schedule's preads stay in the file.
-                    schedule.push(crate::scan::classify::ScheduledBlob::from_meta(
-                        &meta,
-                        crate::scan::classify::KindClaims::Refuse,
-                    )?);
-                } else {
-                    blobs_skipped += 1;
+    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
+        while let Some(meta) = walker.next_header()? {
+            match meta.blob_type {
+                BlobKind::OsmHeader if header_block.is_none() => {
+                    // Read once, into a buffer that does not outlive the header.
+                    let mut header_buf = crate::read::read_buf::ReadBuf::default();
+                    let data = walker
+                        .pread_data(meta.data_offset, meta.data_size, &mut header_buf)
+                        .map_err(|e| walker.locate_meta(&meta, e))?;
+                    header_block = Some(
+                        decode_blob_to_headerblock(data)
+                            .map_err(|e| walker.locate_meta(&meta, e))?,
+                    );
                 }
+                BlobKind::OsmData => {
+                    // The selection prunes indexed blobs for every query (by
+                    // kind, or by claimed ID range for `--add-self`), so a
+                    // retained unindexed blob is always worth the note.
+                    walker.observe_filter_index(meta.index.as_ref());
+                    if selection.wants(meta.index.as_ref()) {
+                        // The walk has already refused a payload running past
+                        // EOF, so the schedule's preads stay in the file.
+                        schedule.push(crate::scan::classify::ScheduledBlob::from_meta(
+                            &meta,
+                            crate::scan::classify::KindClaims::Refuse,
+                        )?);
+                    } else {
+                        blobs_skipped += 1;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
+        Ok(())
+    })?;
 
     host.invocation.counter(
         "walk_actual_osmdata_blobs",

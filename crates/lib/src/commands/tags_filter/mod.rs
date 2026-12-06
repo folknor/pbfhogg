@@ -880,7 +880,7 @@ fn tags_filter_two_pass(
                 scheduled += u64::from(selected);
                 true
             },
-            |file, size, entries| {
+            |file, size, entries, ready| {
                 let reservation = way_ref_reservation(size);
                 reserve_way_refs(way_dep_node_ids, reservation);
                 // Workers insert the reserved range directly in word
@@ -925,6 +925,7 @@ fn tags_filter_two_pass(
                         consumer_busy_ns = consumer_busy_ns.saturating_add(watch.elapsed_ns());
                     },
                     host,
+                    Some(ready),
                 )?;
                 Ok((file.clone(), reservation, spill))
             },

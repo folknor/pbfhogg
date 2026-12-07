@@ -1,25 +1,23 @@
 //! Reverse lookup: find ways/relations referencing given IDs. Equivalent to `osmium getparents`.
 //!
-//! HeaderWalker-driven schedule: pread only the blob kinds whose bodies can
-//! contribute matches. Workers decode and scan; a reorder buffer delivers
-//! owned blocks to the writer in file order.
+//! One pipelined read of the whole file that decides every data blob by its
+//! header and fetches only the blob kinds whose bodies can contribute
+//! matches. Decode workers scan and frame the output; the reorder buffer
+//! delivers it to the writer in file order.
 //!
 //! Node blobs are read only for `--add-self`, and then only those whose
 //! claimed ID range holds a queried node, so the ~75 % of planet bytes that
 //! nodes occupy stay unread. Way blobs are all read when a node is queried
 //! (any way may ref it), otherwise only for `--add-self` of a way whose ID
 //! the blob's claimed range holds; relation blobs when the query is
-//! non-empty. `Selection` is that rule, applied by both arms.
+//! non-empty. `Selection` is that rule.
 
 use super::getid::{ElementIds, SelectedEncoder, element_key};
 use super::{HeaderOverrides, flush_local, writer_from_header_bytes};
 use crate::ElementKind;
-use crate::blob::{BlobKind, decode_blob_to_headerblock};
 use crate::block_builder::{BlockBuilder, OwnedBlock};
 use crate::read::block::{Selection as RecordSelection, SelectionRefs};
-use crate::read::header_walker::{HeaderWalker, ScanArm};
 use crate::read::input::{InputSource, PinnedInput};
-use crate::tunables::FULL_SCAN_ARM_MIN_BLOBS;
 use crate::write::WriteOptions;
 use crate::{ElementReader, MemberId};
 
@@ -53,13 +51,11 @@ impl GetparentsStats {
 
 /// Find parent ways/relations referencing the given IDs.
 ///
-/// Every route opens the input more than once (the indexdata probe, the
-/// arm estimate on indexed input, then the header walker or the streaming
-/// reader), so the input must be a regular file
-/// (`InvalidArgument` otherwise) and is pinned for the run before any of
-/// them (see [`PinnedInput`] and [`InputSource::pin`]); a caller may pin it
-/// first and pass the pin. Where a later open cannot reach the pinned file,
-/// an input replaced mid-run fails with `InputReplaced`.
+/// The input must be a regular file (`InvalidArgument` otherwise) and is
+/// pinned for the run before the read opens it (see [`PinnedInput`] and
+/// [`InputSource::pin`]); a caller may pin it first and pass the pin, as the
+/// CLI does before it reads an ID file. Where an open cannot reach the
+/// pinned file, an input replaced mid-run fails with `InputReplaced`.
 pub fn getparents<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
@@ -88,121 +84,16 @@ pub(crate) fn getparents_to<'a>(
     overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<GetparentsStats> {
-    let (_, stats) = getparents_dispatched(
-        input,
-        output,
-        ids,
-        opts,
-        write,
-        overrides,
-        FULL_SCAN_ARM_MIN_BLOBS,
-        host,
-    )?;
-    Ok(stats)
-}
-
-/// Test instrument for exercising the FullScan arm on small fixtures: runs
-/// [`getparents`] with the blob-count dispatch threshold replaced by
-/// `min_blobs`. The input is pinned as in [`getparents`].
-///
-/// Not part of the supported library surface: it exists for this crate's
-/// own tests and for the CLI's hidden `--full-scan-min-blobs` flag, and may
-/// change or disappear without a deprecation cycle. It is public only
-/// because those callers live in other crates, and compiled only under the
-/// `pbfhogg_test_hooks` compiler cfg, which no Cargo feature enables. The
-/// threshold is otherwise a constant, not a tuning knob (see
-/// `crates/lib/src/tunables.rs`).
-#[cfg(pbfhogg_test_hooks)]
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn getparents_with_min_blobs<'a>(
-    input: impl Into<InputSource<'a>>,
-    output: impl crate::output::BindOutput,
-    ids: &ElementIds,
-    opts: &GetparentsOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    min_blobs: u64,
-    host: &crate::host::Host,
-) -> Result<GetparentsStats> {
-    let host = &host.enter()?;
-    let output = crate::output::bind_unissued(output, &host.invocation)?;
-    host.invocation.check()?;
-    let result =
-        getparents_with_min_blobs_to(input, &output, ids, opts, write, overrides, min_blobs, host)?;
-    output.publish()?;
-    Ok(result)
-}
-
-/// [`getparents_with_min_blobs`] writing to a borrowed output it does not publish.
-#[cfg(pbfhogg_test_hooks)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn getparents_with_min_blobs_to<'a>(
-    input: impl Into<InputSource<'a>>,
-    output: &crate::output::BoundOutput,
-    ids: &ElementIds,
-    opts: &GetparentsOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    min_blobs: u64,
-    host: &crate::host::Entered<'_>,
-) -> Result<GetparentsStats> {
-    getparents_dispatched(input, output, ids, opts, write, overrides, min_blobs, host)
-        .map(|(_, stats)| stats)
-}
-
-/// Pin the input, dispatch on the blob-count estimate, then run the
-/// selected arm. Returns the arm alongside the stats so tests can inject
-/// `min_blobs` and assert which arm auto-dispatch actually executed.
-#[allow(clippy::too_many_arguments)]
-fn getparents_dispatched<'a>(
-    input: impl Into<InputSource<'a>>,
-    output: &crate::output::BoundOutput,
-    ids: &ElementIds,
-    opts: &GetparentsOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    min_blobs: u64,
-    host: &crate::host::Entered<'_>,
-) -> Result<(ScanArm, GetparentsStats)> {
-    // Every route opens the input more than once, each open its own open
-    // file description: the indexdata probe, the arm estimate (indexed
-    // input only), then the header walker (whose descriptor serves the
-    // classify pool) or the streaming reader. Each is derived from this one
-    // pin, so a file renamed over the input mid-run cannot be read partly
-    // from each: where `/proc/self/fd` reopens the pin every open reaches
-    // the pinned file, otherwise on Unix a replaced input fails the run
-    // (`PinnedInput` says what it does off Unix). Taken before any other
-    // open of the input; a caller's pin is used as it is.
+    // Taken before any open of the input, so every open the read makes
+    // reaches the pinned file (`PinnedInput` says how); a caller's pin is
+    // used as it is.
     let pin = input.into().pin(host)?;
-    let input = &pin;
-    let _ = (super::has_indexdata_in(input, write.direct_reads, host)?, min_blobs);
-    let arm = ScanArm::FullScan;
-    let stats = getparents_with_arm(input, output, ids, opts, write, overrides, arm, host)?;
-    Ok((arm, stats))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn getparents_with_arm(
-    input: &PinnedInput,
-    output: &crate::output::BoundOutput,
-    ids: &ElementIds,
-    opts: &GetparentsOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    arm: ScanArm,
-    host: &crate::host::Entered<'_>,
-) -> Result<GetparentsStats> {
-    match arm {
-        ScanArm::Walker => getparents_walker(input, output, ids, opts, write, overrides, host),
-        ScanArm::FullScan => getparents_pipelined(input, output, ids, opts, write, overrides, host),
-    }
+    scan_parents(&pin, output, ids, opts, write, overrides, host)
 }
 
 /// Which data blobs can contribute a match, judged from each blob's
-/// indexdata claim. The one rule both arms select by, from the header,
-/// before a rejected blob's payload is fetched: the walker schedules
-/// through it, the full scan's pipeline passes over through it.
+/// indexdata claim, from the header, before a rejected blob's payload is
+/// fetched.
 ///
 /// - node blob: only a queried node itself (`--add-self`), so only when the
 ///   claimed ID range holds a queried node ID;
@@ -225,8 +116,8 @@ pub(crate) fn getparents_with_arm(
 /// query, is structural: a parent is found through its refs and members,
 /// which no indexdata claim describes. Only a reverse index from referenced
 /// IDs to blobs, bound to the exact file, would narrow it, and that pays
-/// only for repeated queries against one file. On the full-scan arm of a
-/// regular file the blobs this rule rejects are not read at all
+/// only for repeated queries against one file. On a regular file the blobs
+/// this rule rejects are not read at all
 /// (`read::positional_source`), so the wall is the read of the selected
 /// kinds' bytes: for a node query, the way and relation sections.
 struct Selection<'q> {
@@ -262,10 +153,13 @@ impl<'q> Selection<'q> {
     }
 }
 
-/// The full scan arm's transform: a data blob [`Selection`] refuses is
-/// passed over by its header, before anything of it is fetched, as the
-/// walker arm passes it over (`DecodeTransform::wants`); every other data
-/// blob goes through [`parents_in`], and its output is framed on the worker.
+/// The read's transform: a data blob [`Selection`] refuses is passed over by
+/// its header, before anything of it is fetched (`DecodeTransform::wants`);
+/// every other data blob goes through [`parents_in`], and its output is
+/// framed on the worker. A blob it keeps without indexdata gets the
+/// unindexed-input note (`DecodeTransform::notes_unindexed`): the selection
+/// prunes indexed blobs for every query, by kind or by claimed ID range for
+/// `--add-self`, so a kept unindexed blob is always worth it.
 struct SelectedParents<'q, 'l> {
     selection: Selection<'q>,
     coords: crate::owned::WayCoords,
@@ -280,6 +174,10 @@ impl crate::read::pipeline::DecodeTransform for SelectedParents<'_, '_> {
     const PARSE_INDEXDATA: bool = true;
 
     fn selects(&self) -> bool {
+        true
+    }
+
+    fn notes_unindexed(&self) -> bool {
         true
     }
 
@@ -311,142 +209,8 @@ impl crate::read::pipeline::DecodeTransform for SelectedParents<'_, '_> {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn getparents_walker(
-    input: &PinnedInput,
-    output: &crate::output::BoundOutput,
-    ids: &ElementIds,
-    opts: &GetparentsOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    host: &crate::host::Entered<'_>,
-) -> Result<GetparentsStats> {
-    let selection = Selection::new(ids, opts);
-
-    host.invocation.marker("GETPARENTS_SCHEDULE_START");
-    // Windows allowed: on a cold file of dense frames the walker reads
-    // headers a window at a time and advises the stretch after it, which
-    // reads rejected payloads too; probes alone walked a Germany-sized file
-    // at one device round trip per frame (6.0 s cold against 0.64 s warm,
-    // bygg). A rejected payload still owes no readability: a failed window
-    // is retried for the needed bytes alone. Whether helpers that read
-    // headers only should replace the windows here is pbfhogg#103's.
-    let mut walker = HeaderWalker::open(input, host)?;
-    let mut header_block: Option<crate::HeaderBlock> = None;
-    let mut schedule: Vec<crate::scan::classify::ScheduledBlob> = Vec::new();
-    let mut blobs_skipped: u64 = 0;
-
-    walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
-        while let Some(meta) = walker.next_header()? {
-            match meta.blob_type {
-                BlobKind::OsmHeader if header_block.is_none() => {
-                    // Read once, into a buffer that does not outlive the header.
-                    let mut header_buf = crate::read::read_buf::ReadBuf::default();
-                    let data = walker
-                        .pread_data(meta.data_offset, meta.data_size, &mut header_buf)
-                        .map_err(|e| walker.locate_meta(&meta, e))?;
-                    header_block = Some(
-                        decode_blob_to_headerblock(data)
-                            .map_err(|e| walker.locate_meta(&meta, e))?,
-                    );
-                }
-                BlobKind::OsmData => {
-                    // The selection prunes indexed blobs for every query (by
-                    // kind, or by claimed ID range for `--add-self`), so a
-                    // retained unindexed blob is always worth the note.
-                    walker.observe_filter_index(meta.index.as_ref());
-                    if selection.wants(meta.index.as_ref()) {
-                        // The walk has already refused a payload running past
-                        // EOF, so the schedule's preads stay in the file.
-                        schedule.push(crate::scan::classify::ScheduledBlob::from_meta(
-                            &meta,
-                            crate::scan::classify::KindClaims::Refuse,
-                        )?);
-                    } else {
-                        blobs_skipped += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    })?;
-
-    host.invocation.counter(
-        "walk_actual_osmdata_blobs",
-        u64::try_from(schedule.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(blobs_skipped),
-    );
-
-    let shared_file = walker.input();
-    drop(walker);
-
-    let header = header_block.ok_or_else(|| crate::error::new_missing_header(input.path()))?;
-    let coords = crate::owned::WayCoords::of_input(&header);
-
-    host.invocation
-        .counter("getparents_schedule_blobs", schedule.len());
-    host.invocation
-        .counter("getparents_blobs_skipped", blobs_skipped);
-    host.invocation.marker("GETPARENTS_SCHEDULE_END");
-
-    let header_bytes = super::output_header::build_one(
-        &header,
-        &super::output_header::OutputFacts::carry(coords.rewritten()),
-        overrides,
-        host,
-    )?
-    .bytes;
-    let mut writer = writer_from_header_bytes(
-        output,
-        write.compression,
-        &header_bytes,
-        write.backend,
-        host,
-    )?;
-
-    let mut stats = GetparentsStats {
-        nodes_written: 0,
-        ways_written: 0,
-        relations_written: 0,
-    };
-
-    host.invocation.marker("GETPARENTS_DECODE_START");
-    let limits = crate::commands::split::Limits::new(writer.compression());
-    type ClassifyResult = crate::Result<(Vec<OwnedBlock>, (u64, u64, u64))>;
-
-    // Results arrive in schedule order through the ordered pool, whose window
-    // bounds the decoded output in flight. A write error ends the scan at
-    // once (at planet scale, finishing the decode first would cost the whole
-    // run before the error surfaced).
-    crate::scan::classify::parallel_project_phase_ordered(
-        &shared_file,
-        &schedule,
-        None,
-        None,
-        || (),
-        |buffer, _state| -> ClassifyResult {
-            parents_in(buffer, ids, opts.add_self, coords, &limits)
-        },
-        |_position, (blocks, (n, w, r))| {
-            for block in blocks {
-                writer.write_primitive_block_owned(block)?;
-            }
-            stats.nodes_written += n;
-            stats.ways_written += w;
-            stats.relations_written += r;
-            Ok(())
-        },
-        host,
-    )?;
-
-    writer.flush()?;
-    host.invocation.marker("GETPARENTS_DECODE_END");
-    Ok(stats)
-}
-
-fn getparents_pipelined(
+/// The read itself, over a pinned input.
+fn scan_parents(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     ids: &ElementIds,
@@ -458,8 +222,11 @@ fn getparents_pipelined(
     // No `BlobFilter`: the selection needs the query's ID sets, which a
     // filter cannot borrow, so the transform carries it
     // (`DecodeTransform::wants`) and the pipeline applies it to each header,
-    // as it applies a filter: a rejected payload is never fetched.
-    let reader = ElementReader::open_in(input, write.direct_reads, host)?.refusing_kind_claims();
+    // as it applies a filter: a rejected payload is never fetched. A frame
+    // of unknown type is passed over by its extent, its body never parsed.
+    let reader = ElementReader::open_in(input, write.direct_reads, host)?
+        .refusing_kind_claims()
+        .skipping_unknown_frames();
     let coords = crate::owned::WayCoords::of_input(reader.header());
     let header_bytes = super::output_header::build_one(
         reader.header(),
@@ -509,7 +276,7 @@ fn getparents_pipelined(
     Ok(stats)
 }
 
-/// Re-encode matching records in element order on either scan arm. A
+/// Re-encode matching records in element order. A
 /// relation or way is matched by its own refs, since another version of the
 /// same ID can have different refs. Builders are allocated only on a hit.
 fn parents_in(
@@ -569,10 +336,7 @@ mod tests {
     // Each scope owns its host. A run and the publication of its output
     // share that host's invocation (publication refuses another), so a run
     // and its bind take the same local host.
-    use super::{
-        FULL_SCAN_ARM_MIN_BLOBS, GetparentsOptions, ScanArm, getparents_dispatched,
-        getparents_with_arm,
-    };
+    use super::{GetparentsOptions, scan_parents};
     use crate::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
     use crate::commands::getid::parse_ids;
     use crate::write::WriteOptions;
@@ -789,7 +553,7 @@ mod tests {
         }
     }
 
-    /// `path` pinned, for driving an arm directly.
+    /// `path` pinned, for driving the read directly.
     fn pinned(path: &std::path::Path) -> crate::read::input::PinnedInput {
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
@@ -837,121 +601,43 @@ mod tests {
         write_blocks(path, &[1, 2], Some((10, &[1, 2])), true);
     }
 
-    fn ids(path: &std::path::Path) -> Vec<i64> {
-        let mut ids = Vec::new();
-        let host_owner = crate::host::Host::for_tests();
-        let host = host_owner.entered();
-        ElementReader::open_in(path, false, &host)
-            .expect("read output")
-            .for_each(|element| match element {
-                Element::DenseNode(node) => ids.push(node.id()),
-                Element::Node(node) => ids.push(node.id()),
-                Element::Way(way) => ids.push(way.id()),
-                Element::Relation(relation) => ids.push(relation.id()),
-            })
-            .expect("iterate output");
+    /// The (sorted) IDs a query writes.
+    fn parent_ids(input: &std::path::Path, query: &[&str], add_self: bool) -> Vec<i64> {
+        let run = run(input, query, add_self).expect("getparents");
+        let mut ids: Vec<i64> = run.elements.iter().map(|&(_, id)| id).collect();
         ids.sort_unstable();
         ids
     }
 
     #[test]
-    fn full_scan_writes_parents() {
-        let dir = crate::path_guard::tests::scratch();
-        let input = dir.path().join("input.pbf");
-        fixture(&input);
-        let query = parse_ids(&["n1".to_owned()]).expect("ids");
-        let opts = GetparentsOptions { add_self: true };
-        let output = dir.path().join("output.pbf");
-        let staged = crate::output::Output::new(
-            &output,
-            crate::output::Overwrite::Refuse,
-            &crate::host::Diagnostics::discard(),
-        )
-        .expect("stage output");
-        let host_owner = crate::host::Host::for_tests();
-        let host = host_owner.entered();
-        let staged = staged.bind(&host.invocation).expect("open");
-        getparents_with_arm(
-            &pinned(&input),
-            &staged,
-            &query,
-            &opts,
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
-            ScanArm::FullScan,
-            &host,
-        )
-        .expect("getparents");
-        staged.publish().expect("publish");
-        assert_eq!(ids(&output), vec![1, 10]);
-    }
-
-    /// Run the same query under both arms, assert they emit identical element
-    /// sets, and return that common (sorted) ID list.
-    fn ids_from_both_arms(input: &std::path::Path, query: &[&str], add_self: bool) -> Vec<i64> {
-        let dir = crate::path_guard::tests::scratch();
-        let query: Vec<String> = query.iter().map(|s| (*s).to_owned()).collect();
-        let query = parse_ids(&query).expect("ids");
-        let opts = GetparentsOptions { add_self };
-        let walker = dir.path().join("walker.pbf");
-        let pipelined = dir.path().join("pipelined.pbf");
-        for (output, arm) in [(&walker, ScanArm::Walker), (&pipelined, ScanArm::FullScan)] {
-            let staged = crate::output::Output::new(
-                output,
-                crate::output::Overwrite::Refuse,
-                &crate::host::Diagnostics::discard(),
-            )
-            .expect("stage output");
-            let host_owner = crate::host::Host::for_tests();
-            let host = host_owner.entered();
-            let staged = staged.bind(&host.invocation).expect("open");
-            getparents_with_arm(
-                &pinned(input),
-                &staged,
-                &query,
-                &opts,
-                &WriteOptions::default(),
-                &HeaderOverrides::default(),
-                arm,
-                &host,
-            )
-            .expect("getparents");
-            staged.publish().expect("publish");
-        }
-        let walker_ids = ids(&walker);
-        assert_eq!(walker_ids, ids(&pipelined));
-        walker_ids
-    }
-
-    #[test]
-    fn walker_and_pipelined_arms_emit_the_same_elements() {
+    fn getparents_writes_parents_and_the_queried_element_on_add_self() {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         fixture(&input);
         // Plain parent query: the referencing way, not the queried node.
-        assert_eq!(ids_from_both_arms(&input, &["n1"], false), vec![10]);
+        assert_eq!(parent_ids(&input, &["n1"], false), vec![10]);
         // --add-self additionally emits the queried node.
-        assert_eq!(ids_from_both_arms(&input, &["n1"], true), vec![1, 10]);
+        assert_eq!(parent_ids(&input, &["n1"], true), vec![1, 10]);
     }
 
     #[test]
-    fn arms_agree_on_empty_query_result() {
+    fn an_unmatched_query_writes_nothing() {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         fixture(&input);
-        assert!(ids_from_both_arms(&input, &["n999"], true).is_empty());
+        assert!(parent_ids(&input, &["n999"], true).is_empty());
     }
 
     #[test]
-    fn arms_agree_on_single_data_blob_file() {
+    fn a_single_data_blob_file_is_read() {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_blocks(&input, &[1, 2], None, true);
-        assert_eq!(ids_from_both_arms(&input, &["n1"], true), vec![1]);
+        assert_eq!(parent_ids(&input, &["n1"], true), vec![1]);
     }
 
     /// Fixture exercising cross-kind blob skipping. Each kind lands in its
-    /// own indexed blob so the arms' `Selection` skip applies per
+    /// own indexed blob so the `Selection` skip applies per
     /// kind, and the relation-of-relation pins single-level parent semantics:
     ///   node blob:     nodes 1, 2
     ///   way blob:      way 10 -> refs [1, 2]
@@ -1050,9 +736,8 @@ mod tests {
         out
     }
 
-    /// One arm's run: output bytes, ordered elements and stats.
-    struct ArmRun {
-        bytes: Vec<u8>,
+    /// One run: ordered elements and stats.
+    struct Run {
         elements: Vec<(char, i64)>,
         stats: (u64, u64, u64),
     }
@@ -1069,12 +754,7 @@ mod tests {
         reason = "test helper: the command's result is what is under test, the fixture I/O \
                   around it is not"
     )]
-    fn run_arm(
-        input: &std::path::Path,
-        query: &[&str],
-        add_self: bool,
-        arm: ScanArm,
-    ) -> crate::Result<ArmRun> {
+    fn run(input: &std::path::Path, query: &[&str], add_self: bool) -> crate::Result<Run> {
         let dir = crate::path_guard::tests::scratch();
         let query: Vec<String> = query.iter().map(|s| (*s).to_owned()).collect();
         let query = parse_ids(&query).expect("ids");
@@ -1088,19 +768,17 @@ mod tests {
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
         let staged = staged.bind(&host.invocation).expect("open");
-        let stats = getparents_with_arm(
+        let stats = scan_parents(
             &pinned(input),
             &staged,
             &query,
             &GetparentsOptions { add_self },
             &WriteOptions::default(),
             &HeaderOverrides::default(),
-            arm,
             &host,
         )?;
         staged.publish().expect("publish");
-        Ok(ArmRun {
-            bytes: std::fs::read(&output).expect("read output bytes"),
+        Ok(Run {
             elements: ordered(&output),
             stats: (
                 stats.nodes_written,
@@ -1188,8 +866,8 @@ mod tests {
         assert!(wants(&["n5"], true, None));
     }
 
-    /// Both arms agree with the hand-computed answer across two node and
-    /// two way blobs: a way blob is still read whole whenever a node is
+    /// The read matches the hand-computed answer across two node and two
+    /// way blobs: a way blob is still read whole whenever a node is
     /// queried, so a parent way outside the queried ways' ranges survives.
     /// (That a range-missed blob is not read at all is pinned in the
     /// library's `getparents` integration tests with a forged range.)
@@ -1213,21 +891,19 @@ mod tests {
             case(&["w999"], &[]),
         ];
         for case in &cases {
-            for arm in [ScanArm::Walker, ScanArm::FullScan] {
-                let run = run_arm(&input, case.query, case.add_self, arm).expect("getparents");
-                assert_eq!(run.elements, case.expected, "{:?} {arm:?}", case.query);
-            }
+            let run = run(&input, case.query, case.add_self).expect("getparents");
+            assert_eq!(run.elements, case.expected, "{:?}", case.query);
         }
     }
 
-    /// Both arms give every case's output byte for byte alike, with the
-    /// same stats: the queried node itself (`--add-self`), a way parent, a
-    /// relation parent, a relation-of-relation parent. (A partially indexed
-    /// input is refused on both arms mid-write, which this crate's test
-    /// builds assert on as a writer dropped unflushed; the CLI input-contract
-    /// table pins that refusal, in both orders.)
+    /// Every parent kind, in file order, with matching stats: the queried
+    /// node itself (`--add-self`), a way parent, a relation parent, a
+    /// relation-of-relation parent. (A partially indexed input is refused
+    /// mid-write, which this crate's test builds assert on as a writer
+    /// dropped unflushed; the CLI input-contract table pins that refusal, in
+    /// both orders.)
     #[test]
-    fn arms_agree_byte_for_byte_on_every_parent_kind() {
+    fn every_parent_kind_is_written_in_file_order() {
         let dir = crate::path_guard::tests::scratch();
         let whole = dir.path().join("whole.pbf");
         write_rich_fixture_indexed(&whole, [true; 3]);
@@ -1254,30 +930,23 @@ mod tests {
             },
         ];
         for case in &cases {
-            let walker =
-                run_arm(&whole, case.query, case.add_self, ScanArm::Walker).expect("walker");
-            let full =
-                run_arm(&whole, case.query, case.add_self, ScanArm::FullScan).expect("full scan");
+            let run = run(&whole, case.query, case.add_self).expect("getparents");
             let what = format!("{:?}, add_self {}", case.query, case.add_self);
-            assert_eq!(walker.elements, case.expected, "{what}");
+            assert_eq!(run.elements, case.expected, "{what}");
             let count = |kind| {
                 let n = case.expected.iter().filter(|(k, _)| *k == kind).count();
                 u64::try_from(n).expect("count fits")
             };
             assert_eq!(
-                walker.stats,
+                run.stats,
                 (count('n'), count('w'), count('r')),
                 "stats: {what}"
             );
-            assert_eq!(full.stats, walker.stats, "full-scan stats: {what}");
-            assert!(full.bytes == walker.bytes, "arm outputs differ: {what}");
         }
     }
 
-    // The four tests below assert against hand-computed parent sets, NOT just
-    // walker-vs-pipelined agreement: both arms share `Selection`, so a
-    // wrong kind-mapping would drop the same parent in both and cross-arm
-    // equality alone would still pass. The expected literals are the oracle.
+    // The four tests below assert against hand-computed parent sets: the
+    // expected literals are the oracle.
 
     /// A node query must scan relation blobs: relations can hold a node member
     /// directly. Confirms node blobs are skipped without dropping the relation
@@ -1288,7 +957,7 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_rich_fixture(&input);
-        assert_eq!(ids_from_both_arms(&input, &["n1"], false), vec![10, 100]);
+        assert_eq!(parent_ids(&input, &["n1"], false), vec![10, 100]);
     }
 
     /// A way query skips way blobs (nothing references a way from a way) but
@@ -1299,7 +968,7 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_rich_fixture(&input);
-        assert_eq!(ids_from_both_arms(&input, &["w10"], false), vec![100]);
+        assert_eq!(parent_ids(&input, &["w10"], false), vec![100]);
     }
 
     /// A relation query skips node and way blobs (neither can reference a
@@ -1309,7 +978,7 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_rich_fixture(&input);
-        assert_eq!(ids_from_both_arms(&input, &["r100"], false), vec![101]);
+        assert_eq!(parent_ids(&input, &["r100"], false), vec![101]);
     }
 
     /// --add-self on a node query flips node blobs back on: the queried node
@@ -1319,44 +988,6 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("input.pbf");
         write_rich_fixture(&input);
-        assert_eq!(ids_from_both_arms(&input, &["n1"], true), vec![1, 10, 100]);
-    }
-
-    #[test]
-    fn auto_dispatch_crosses_arms_at_the_injected_threshold() {
-        let dir = crate::path_guard::tests::scratch();
-        let input = dir.path().join("input.pbf");
-        fixture(&input);
-        let query = parse_ids(&["n1".to_owned()]).expect("ids");
-        let opts = GetparentsOptions { add_self: true };
-        for (min_blobs, expected_arm) in [
-            (1, ScanArm::FullScan),
-            (FULL_SCAN_ARM_MIN_BLOBS, ScanArm::Walker),
-        ] {
-            let output = dir.path().join(format!("out-{min_blobs}.pbf"));
-            let staged = crate::output::Output::new(
-                &output,
-                crate::output::Overwrite::Refuse,
-                &crate::host::Diagnostics::discard(),
-            )
-            .expect("stage output");
-            let host_owner = crate::host::Host::for_tests();
-            let host = host_owner.entered();
-            let staged = staged.bind(&host.invocation).expect("open");
-            let (arm, _) = getparents_dispatched(
-                &input,
-                &staged,
-                &query,
-                &opts,
-                &WriteOptions::default(),
-                &HeaderOverrides::default(),
-                min_blobs,
-                &host,
-            )
-            .expect("getparents");
-            staged.publish().expect("publish");
-            assert_eq!(arm, expected_arm);
-            assert_eq!(ids(&output), vec![1, 10]);
-        }
+        assert_eq!(parent_ids(&input, &["n1"], true), vec![1, 10, 100]);
     }
 }

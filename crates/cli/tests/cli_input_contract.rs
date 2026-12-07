@@ -573,14 +573,6 @@ fn getparents_add_self(c: &Ctx, input: &Path) -> Invocation {
     getparents(c, input).words(&["--add-self"])
 }
 
-/// getparents with the hidden threshold instrument, which sends a small
-/// indexed file to the full-scan arm. An unindexed first blob keeps the walker.
-/// The flag exists only in builds with the hook cfg.
-#[cfg(pbfhogg_test_hooks)]
-fn getparents_full_scan(c: &Ctx, input: &Path) -> Invocation {
-    getparents(c, input).words(&["--full-scan-min-blobs", "1"])
-}
-
 fn extract_complete(c: &Ctx, input: &Path) -> Invocation {
     Invocation::new(&["extract"])
         .arg(input)
@@ -1566,17 +1558,10 @@ const FIRST_BLOB_ONLY: &[MixedRow] = &[
         getparents_id_osm_file,
         Mixed::RefusesPartial,
     ),
-    // getparents refuses on both arms.
     ("getparents", getparents, Mixed::RefusesPartial),
     (
         "getparents --add-self",
         getparents_add_self,
-        Mixed::RefusesPartial,
-    ),
-    #[cfg(pbfhogg_test_hooks)]
-    (
-        "getparents --full-scan-min-blobs 1",
-        getparents_full_scan,
         Mixed::RefusesPartial,
     ),
     ("apply-changes", apply_changes, Mixed::RefusesPartial),
@@ -1791,13 +1776,6 @@ const FIRST_BLOB_UNINDEXED: &[ForcedMixedRow] = &[
         Mixed::RefusesPartial,
     ),
     ("getparents", getparents, &[], Mixed::RefusesPartial),
-    #[cfg(pbfhogg_test_hooks)]
-    (
-        "getparents --full-scan-min-blobs 1 (walker: first blob unindexed)",
-        getparents_full_scan,
-        &[],
-        Mixed::RefusesPartial,
-    ),
     ("time-filter", time_filter, &[], Mixed::RefusesPartial),
     (
         "time-filter (history)",
@@ -2086,8 +2064,8 @@ fn getid_forced_unindexed_route_refuses_a_second_header() {
 
 /// getid and getparents pin their input before they read any ID file, so a
 /// FIFO input is refused ahead of an `-I` PBF that does not exist, in every
-/// mode (getid's include and invert, getparents' walker and full-scan
-/// arms); and the `-I` PBF is pinned too, so a FIFO there is refused rather
+/// mode (getid's include and invert, getparents); and the `-I` PBF is
+/// pinned too, so a FIFO there is refused rather
 /// than opened (a blocking open would wait for a writer).
 #[cfg(unix)]
 #[test]
@@ -2102,9 +2080,6 @@ fn id_commands_pin_their_input_and_id_pbf_before_reading_either() {
         ("getid", &[]),
         ("getid", &["--invert"]),
         ("getparents", &[]),
-        // The threshold flag exists only in builds with the hook cfg.
-        #[cfg(pbfhogg_test_hooks)]
-        ("getparents", &["--full-scan-min-blobs", "1"]),
     ];
     for &(command, extra) in modes {
         let out = CliInvoker::new(&invocation_scratch)

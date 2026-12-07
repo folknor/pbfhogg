@@ -1434,24 +1434,7 @@ fn show_element_marks_a_timestamp_whose_scaling_overflows() {
     }
 }
 
-/// One raw frame: length prefix, a `BlobHeader` naming `blob_type` and
-/// declaring the body's size, then `body` verbatim.
-fn raw_frame(blob_type: &str, body: &[u8]) -> Vec<u8> {
-    assert!(
-        blob_type.len() < 128 && body.len() < 128,
-        "single-byte varints only"
-    );
-    let mut header = vec![0x0a, u8::try_from(blob_type.len()).expect("len")];
-    header.extend_from_slice(blob_type.as_bytes());
-    header.extend_from_slice(&[0x18, u8::try_from(body.len()).expect("len")]);
-    let mut frame = u32::try_from(header.len())
-        .expect("len")
-        .to_be_bytes()
-        .to_vec();
-    frame.extend_from_slice(&header);
-    frame.extend_from_slice(body);
-    frame
-}
+use crate::common::adversarial::raw_frame;
 
 fn full_decode_opts(extended: bool) -> pbfhogg::inspect::InspectOptions {
     pbfhogg::inspect::InspectOptions {

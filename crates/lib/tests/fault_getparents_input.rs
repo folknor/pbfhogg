@@ -4,29 +4,22 @@
 //! Every open of the input after the run's pin is derived from it. With a
 //! stable scratch reopen name a replaced input does not affect the run,
 //! and where opens go through the path the run fails with
-//! `InputReplaced` and publishes nothing. Each route is checked with the
+//! `InputReplaced` and publishes nothing. Each input is checked with the
 //! replacement armed after each of its opens in turn, the last included.
 //! Every open is taken on the calling thread, one at a time, so the counts
 //! are exact.
 //!
-//! The opens, in order (see `Route::opens`): the indexdata probe, the arm
-//! estimate walk (indexed input only; an unindexed one always takes the
-//! walker), then the header walker (whose descriptor serves the classify
-//! pool) or the full-scan arm's streaming reader.
-//!
-//! The arm is chosen through the public `getparents_with_min_blobs` (a
-//! threshold of one picks the full scan on indexed input, `u64::MAX` the
-//! walker), and each run checks the arm it took on its own token: only the
-//! full scan runs the fused read pipeline, which records its reorder high
-//! water there, so it is positive after a full-scan run that decoded
-//! anything and zero after a walker run or a run refused before the scan.
+//! The read opens the input once (see `Route::opens`), indexed or not, and
+//! runs the fused read pipeline, which records its reorder high water on
+//! the run's token: positive after a run that decoded anything, zero after
+//! one refused before the read.
 
 use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
 use pbfhogg::getid::parse_ids;
-use pbfhogg::getparents::{GetparentsOptions, GetparentsStats, getparents_with_min_blobs};
+use pbfhogg::getparents::{GetparentsOptions, GetparentsStats, getparents};
 use pbfhogg::read::input::InputSource;
 use pbfhogg::write::WriteOptions;
 use pbfhogg::{Element, MemberId};
@@ -36,67 +29,27 @@ use crate::common::{
     write_multi_block_test_pbf,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Arm {
-    Walker,
-    FullScan,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Route {
-    /// The arm asked for; an unindexed input takes the walker regardless.
-    arm: Arm,
     /// The input carries no indexdata.
     unindexed: bool,
     direct: bool,
-    public_default: bool,
 }
 
 impl Route {
-    const WALKER: Self = Self {
-        arm: Arm::Walker,
+    const INDEXED: Self = Self {
         unindexed: false,
         direct: false,
-        public_default: false,
-    };
-
-    const FULL_SCAN: Self = Self {
-        arm: Arm::FullScan,
-        ..Self::WALKER
     };
 
     fn opens(self) -> u64 {
-        2 + u64::from(!self.unindexed)
+        1
     }
 
     /// The transport of each open on a direct run, following the
-    /// getparents row of `crates/cli/src/io_reach.rs`: the dispatch probe
-    /// direct, the
-    /// estimate walk buffered, then the full scan's stream direct or the
-    /// walker's scheduled preads buffered.
+    /// getparents row of `crates/cli/src/io_reach.rs`: the scan direct.
     fn transports(self) -> &'static str {
-        match (self.unindexed, self.taken()) {
-            (false, Arm::FullScan) => "DBD",
-            (false, Arm::Walker) => "DBB",
-            // No estimate walk: the probe, then the walker.
-            (true, _) => "DB",
-        }
-    }
-
-    fn min_blobs(self) -> u64 {
-        match self.arm {
-            Arm::Walker => u64::MAX,
-            Arm::FullScan => 1,
-        }
-    }
-
-    /// The arm the run takes.
-    fn taken(self) -> Arm {
-        if self.unindexed {
-            Arm::Walker
-        } else {
-            self.arm
-        }
+        "D"
     }
 }
 
@@ -182,36 +135,23 @@ fn run<'a>(
     output: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<GetparentsStats> {
-    let write = WriteOptions {
-        direct_reads: route.direct,
-        ..WriteOptions::default()
-    };
-    if route.public_default {
-        return pbfhogg::getparents::getparents(
-            input,
-            crate::common::out(output),
-            &query(),
-            &GetparentsOptions { add_self: true },
-            &write,
-            &pbfhogg::HeaderOverrides::default(),
-            host,
-        );
-    }
-    getparents_with_min_blobs(
+    getparents(
         input,
         crate::common::out(output),
         &query(),
         &GetparentsOptions { add_self: true },
-        &write,
+        &WriteOptions {
+            direct_reads: route.direct,
+            ..WriteOptions::default()
+        },
         &pbfhogg::HeaderOverrides::default(),
-        route.min_blobs(),
         host,
     )
 }
 
-/// Whether the run on `host` ran the full-scan arm's pipeline. Read before
-/// anything else uses the token.
-fn ran_full_scan(host: &pbfhogg::host::Host) -> bool {
+/// Whether the run on `host` ran the read pipeline. Read before anything
+/// else uses the token.
+fn ran_the_read(host: &pbfhogg::host::Host) -> bool {
     let mut high_water = 0;
     host.invocation.for_each_counter(|name, value| {
         if name == "pipeline_reorder_high_water" {
@@ -240,10 +180,10 @@ fn elements(path: &Path) -> Vec<(char, i64)> {
 }
 
 /// Check `route` in every read mode through [`pinned_cell::check`]: the
-/// reference with its exact transports and arm, then the replacement armed
-/// after each open in turn, in both reopen modes. `expected_opens` is
-/// fixed, so an open that stopped deriving from the pin (and so stopped
-/// counting) cannot shrink the arming range unnoticed.
+/// reference with its exact transports, then the replacement armed after
+/// each open in turn, in both reopen modes. `expected_opens` is fixed, so
+/// an open that stopped deriving from the pin (and so stopped counting)
+/// cannot shrink the arming range unnoticed.
 fn check_route(route: Route, expected_opens: u64) {
     assert_eq!(route.opens(), expected_opens, "{route:?}");
     for &direct in pinned_cell::modes() {
@@ -266,11 +206,7 @@ fn check_route(route: Route, expected_opens: u64) {
             &cell,
             |host| {
                 let stats = run(route, &input, &output, host)?;
-                assert_eq!(
-                    ran_full_scan(host),
-                    route.taken() == Arm::FullScan,
-                    "{route:?}: the run took the other arm"
-                );
+                assert!(ran_the_read(host), "{route:?}: the read did not run");
                 Ok(stats)
             },
             |stats| {
@@ -292,10 +228,10 @@ fn check_route(route: Route, expected_opens: u64) {
             },
             |(), step| run(route, step.pin, &output, step.host),
             |expected, (), step, judged| {
-                let full_scan = ran_full_scan(step.host);
+                let ran = ran_the_read(step.host);
                 match judged {
                     Judged::Unaffected(_) => {
-                        assert_eq!(full_scan, route.taken() == Arm::FullScan, "{}", step.what);
+                        assert!(ran, "{}", step.what);
                         assert_eq!(
                             &pinned_cell::take(&output),
                             expected,
@@ -304,8 +240,8 @@ fn check_route(route: Route, expected_opens: u64) {
                         );
                     }
                     Judged::Refused => {
-                        // Refused at an open before the scan's: no pipeline ran.
-                        assert!(!full_scan, "{}", step.what);
+                        // Refused at the read's open: no pipeline ran.
+                        assert!(!ran, "{}", step.what);
                         assert!(
                             !output.exists(),
                             "{}: a refused run must publish nothing",
@@ -319,62 +255,32 @@ fn check_route(route: Route, expected_opens: u64) {
 }
 
 #[test]
-fn walker_reads_only_the_pinned_input() {
-    check_route(Route::WALKER, 3);
-    // An input without indexdata: no arm estimate, and the walker even
-    // where the full scan was asked for.
-    for arm in [Arm::Walker, Arm::FullScan] {
-        check_route(
-            Route {
-                arm,
-                unindexed: true,
-                ..Route::WALKER
-            },
-            2,
-        );
-    }
-}
-
-#[test]
-fn full_scan_reads_only_the_pinned_input() {
-    check_route(Route::FULL_SCAN, 3);
-}
-
-/// The fixture stays below the public entry's default full-scan threshold.
-#[test]
-fn public_entry_reads_only_the_pinned_input() {
+fn getparents_reads_only_the_pinned_input() {
+    check_route(Route::INDEXED, 1);
     check_route(
         Route {
-            public_default: true,
-            ..Route::WALKER
+            unindexed: true,
+            ..Route::INDEXED
         },
-        3,
+        1,
     );
 }
 
-/// Every route pins, so a FIFO is refused up front rather than opened (a
+/// The input is pinned, so a FIFO is refused up front rather than opened (a
 /// blocking open of a FIFO waits for a writer).
 #[cfg(unix)]
 #[test]
-fn a_fifo_input_is_refused_on_both_arms() {
+fn a_fifo_input_is_refused() {
     let dir = crate::common::test_scratch();
     let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
-    for route in [Route::WALKER, Route::FULL_SCAN] {
-        let output = dir.path().join("out.osm.pbf");
-        let err = run(route, &fifo, &output, &crate::common::test_host())
-            .err()
-            .unwrap_or_else(|| panic!("{route:?}: a FIFO must be refused"));
-        assert!(
-            matches!(err.kind(), pbfhogg::ErrorKind::InvalidArgument { .. }),
-            "{route:?}: {err:?}"
-        );
-        assert!(
-            err.to_string().contains("not a regular file"),
-            "{route:?}: {err}"
-        );
-        assert!(
-            !output.exists(),
-            "{route:?}: a refused run publishes nothing"
-        );
-    }
+    let output = dir.path().join("out.osm.pbf");
+    let err = run(Route::INDEXED, &fifo, &output, &crate::common::test_host())
+        .err()
+        .unwrap_or_else(|| panic!("a FIFO must be refused"));
+    assert!(
+        matches!(err.kind(), pbfhogg::ErrorKind::InvalidArgument { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+    assert!(!output.exists(), "a refused run publishes nothing");
 }

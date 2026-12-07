@@ -134,17 +134,14 @@ dropped queue releases a pipeline parked in its send.
 
 ## Callers
 
-### `getparents` FullScan arm
+### `getparents`
 
 - **Surface:** fused (`for_each_fused_blob`: a blob the command's
-  indexdata selection refuses is skipped before decompression, then a
-  projection on the block validator, the block built only for a blob
-  holding a match)
-- **Path:** `crates/lib/src/commands/getparents/mod.rs`, FullScan arm
-- **Scale:** high-blob-count encodings only. ADR-0006 dispatches
-  low-blob-count planet (~50 k blobs) to the `HeaderWalker` arm; the
-  FullScan arm runs at ~150 k+ estimated OSMData blobs (Geofabrik-style
-  8k encodings).
+  indexdata selection refuses is passed over by its header, never read on a
+  regular file, then a projection on the block validator, the block built
+  only for a blob holding a match)
+- **Path:** `crates/lib/src/commands/getparents/mod.rs` (`scan_parents`)
+- **Scale:** every input, at every blob count (ADR-0030).
 - **Per-block work:** light - membership check per element, matched
   parents re-encoded through `BlockBuilder`
 
@@ -253,9 +250,6 @@ should stay that way:
   pread workers
 - `getid --invert` on indexed input - a raw-frame walk and the frame pool (every
   other single-pass `getid` run is a fused pipelined caller)
-- `getparents` walker arm - `HeaderWalker` (pread-only). The FullScan
-  arm IS a fused pipelined caller (see Callers above); ADR-0006 picks
-  the arm by blob count.
 - `time-filter` snapshot path - `stream_project_phase_ordered` (the header
   walk feeds pread workers, and the ordered pool delivers their projected
   results in file order)

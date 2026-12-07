@@ -37,13 +37,10 @@
 //! the private `par_fold_blobs` budget and batch sizes), and crate-private
 //! dispatch functions for thresholds. When a constant blocks a named
 //! small-fixture test, prefer a narrow private parameter at the mechanism that
-//! owns it. A test instrument public only because its callers live in another
-//! crate (`getparents_with_min_blobs`, behind the CLI's hidden
-//! `--full-scan-min-blobs`) is a documented exception, hidden, unsupported and
-//! compiled only under the `pbfhogg_test_hooks` cfg, which no feature reaches;
-//! the fault plan's nonzero threshold overrides (diff units, text chunks,
-//! apply-changes create batches) are the same kind of instrument for the
-//! library's integration tests. One narrow exception to "no per-scope tuning
+//! owns it. The fault plan's nonzero threshold overrides (diff units, text
+//! chunks, apply-changes create batches) are test instruments for the
+//! library's integration tests, compiled only under the `pbfhogg_test_hooks`
+//! cfg, which no feature reaches. One narrow exception to "no per-scope tuning
 //! struct": merge-changes' `stream::Batching` carries the batch size, span
 //! ceiling and in-flight budget below as the streaming mechanism's own parameter;
 //! production callers pass `Batching::PRODUCTION` and only that mechanism's
@@ -435,8 +432,10 @@ pub(crate) const HEADER_PROBE_SIZE: usize = 4096;
 /// resolves many headers per latency. It is still one synchronous read: under
 /// the walk's `fadvise(RANDOM)` Linux fills it in readahead-sized steps, one
 /// after another, so a run of windows alone keeps one request in flight
-/// ([`HEADER_WALK_PREFETCH_BYTES`] is what deepens it). It bounds what a walk
-/// that stops early (the blob-count probe) reads past its last header.
+/// ([`HEADER_WALK_PREFETCH_BYTES`] is what deepens it). It bounds what the
+/// walk's own window read fetches past its last header when the walk stops
+/// early (index-only `inspect` at its first unindexed data blob); its
+/// `WILLNEED` advice and its helpers can reach further.
 pub(crate) const HEADER_WINDOW_SIZE: usize = 1024 * 1024;
 
 /// How far past a cold window a header walk advises `WILLNEED`: one
@@ -479,12 +478,6 @@ pub(crate) const HEADER_WINDOW_SAMPLE_FRAMES: usize = 8;
 /// header among cached ones); a run of them is a cold region. A cold walk
 /// pays this many cold probes before its first window; any hit resets it.
 pub(crate) const HEADER_WINDOW_MISS_STREAK: u32 = 4;
-
-/// Number of leading frames sampled when estimating a file's blob count.
-pub(crate) const SAMPLE_CAP: usize = 1_000;
-
-/// Blob-count policy boundary measured in `reference/blob-density.md`.
-pub(crate) const FULL_SCAN_ARM_MIN_BLOBS: u64 = 150_000;
 
 /// Maximum capacity (bytes) of a buffer retained in a decompression pool.
 /// Larger buffers are dropped on return instead of recycled, so an outlier

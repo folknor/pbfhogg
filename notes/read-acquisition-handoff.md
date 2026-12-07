@@ -15,11 +15,17 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#103 is next**, then #111, #114, #115 and #116. #103's walker question now starts
-  from a walker arm with header helpers (its comment of 2026-12-06).
+- **#103's getparents half landed** (below); its other half, the dense header windows on
+  index-only `inspect` and the schedule walks with helpers on, is still open. Next: that
+  half, then #111, #114, #115 and #116.
+- **#136, p2, new:** the fused pipeline keeps fewer decode workers busy than the ordered
+  pool. It is where getparents' accepted losses would be won back (the user's
+  "performance side-quest"). Its first experiment touches a recorded ruling: ask first.
 - **The job also covers the open tickets filed on the way**, low priority and listed
-  below: #125 to #127 and #129 to #135. Start with #130 and #131 together, after #103.
-- **Nothing is in progress.** The #128 commit is local. The user pushes.
+  below: #125 to #127 and #129 to #135. Start with #130 and #131 together.
+- **Nothing is in progress.** The #128 and #103 commits are local. The user pushes. The
+  #103 history holds one prototype commit (`bf7e8679`, "always takes the full scan arm")
+  under the landing commit, since `git reset` is not allowlisted.
 - **Closed lately:** #105, #106, #107, #108, #109, #110, #117, #123 and #128. #107 closed
   without a code change. #105, #108, #109, #110 and #128 landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
@@ -40,6 +46,23 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #103 landed (the getparents half)
+
+getparents reads in one pipelined pass at every blob count; the walker arm, the
+blob-count estimate and dispatch, the 150,000 threshold, the first-blob indexdata probe
+and the hidden `--full-scan-min-blobs` flag are gone. ADR-0030 supersedes ADR-0006.
+`DecodeTransform::notes_unindexed` keeps the unindexed note; `BlobReader::leading_header`
+judges the first frame from its header. Record: `reference/performance/getparents.md`.
+
+- **The l4 reviews were asked to decide whether it lands** (the user): both said land.
+  Accepted losses: planet cold +1.5 %, warm Germany +9.6 %, unindexed Germany +4 %; the
+  last was measured after both reviews, and the user said go on.
+- **The cause is not acquisition, as first guessed.** The stored sidecars showed stage 1
+  blocked sending while the decode stage ran on fewer cores (#136). Read the counters of
+  the cells already stored before forming a hypothesis.
+- **Prototype numbers are not landing numbers.** The prototypes kept a probe the final
+  code dropped; matched rounds of the final code moved planet from +2.4 to +1.5 %.
 
 ### What #128 landed
 
@@ -107,7 +130,8 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #103 | Incidental range reads, and the getparents walker against the full scan | Next. The walker question can retire most of ADR-0006; the walker arm has helpers now |
+| #103 | Incidental range reads around sparse selections | Next. The getparents half landed (ADR-0030); left: dense windows with helpers on, on index-only `inspect` and schedule walks (no window-off cell exists) |
+| #136 | Fused pipelined reads keep fewer decode workers busy | The performance side-quest; ask before its first experiment |
 | #111 | Unindexed and forced input is read whole by every pass | Low priority. Simple extract takes unindexed input without `--force`, by design (#106) |
 | #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
 | #115 | `seekable_from_path` still seeks and reads a sentinel | Small |
@@ -119,14 +143,13 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 - **No matched stream comparison.** The #101 A/B compares old and new code.
   The stream figures are separate runs with the positional branch switched
   off by hand.
-- **Two stale sentences the scouts found**, both small: `docs/guide/advanced.md` says bodies
-  read by a `HeaderWalker` may be reused by later passes, and `reference/indexdata-trust.md`
-  says extract keeps no observed node extents, which multi-region extract does.
+- **One stale sentence the scouts found**, small: `reference/indexdata-trust.md` says
+  extract keeps no observed node extents, which multi-region extract does.
 - **Scout and review reports of closed tickets** are still in `.plans/`, with the
-  prototype patches. All can go except `scout-119.md`, and `scout-108-walker.md` until
-  #103 is settled. The #128 reports (`scout-128*.md`, `review-128-claude.md`) can go: their
-  laterals were absorbed or are the `docs/guide/advanced.md` sentence above. `rm` asks for
-  confirmation here.
+  prototype patches. All can go except `scout-119.md`, and `scout-103.md` and
+  `scout-108-walker.md` until #103's window half is settled. The #128 reports and
+  `scout-103-getparents.md`, `scout-103-note.md` and `review-103-claude.md` can go: their
+  laterals were absorbed or are in #136. `rm` asks for confirmation here.
 
 ## Measuring a read
 
@@ -690,5 +713,23 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
   fallback, admission only after a frame, and the admission point moved from first demand to
   the pool's ready point.
 - **Benchmarks need a `--cache` param** to be matched cold; four benches gained one.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
+  final code.
+
+### Session 15: #103's getparents half landed
+
+- Two forced-arm prototypes answered the question in five matched invocations, before
+  any design. The user asked whether a planet loss could land at all, and left it to the
+  l4 reviews; both said land.
+- The codex l4 round found a real regression in the shared reader (a wrong-type first
+  frame's body read before refusing); the claude round found the cause the record had
+  wrong, from counters already stored.
+- **Measure every route the change moves.** The unindexed cell, run last, was the
+  largest loss; neither review had it.
+- **An ADR states the rule, never the figures** (the user asked why losses were in
+  ADR-0030). Measurements go in `reference/performance/`, user-visible effects in the
+  CHANGELOG; a review asking an ADR to "accept a loss" means stating the principle.
+- The landing commit is `da57932b`; the ticket comments first named `2169d3bd`, the
+  same change before that ADR trim, and each carries a correction.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code.

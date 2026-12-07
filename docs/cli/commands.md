@@ -1683,17 +1683,6 @@ to lower `--elements-per-blob`, as on `repack`, unless the cap is already
 at its smallest or the oversized blob is the OSMHeader, whose size its
 header fields set.
 
-`getparents --full-scan-min-blobs` is a hidden (`hide = true`) test
-instrument: it overrides an internal threshold so the suite can fire a
-code path without building a full-scale fixture. It is not part of the
-supported surface, and it exists only in builds compiled with the
-`pbfhogg_test_hooks` compiler cfg (`--cfg` in rustflags), which no Cargo
-feature enables, so no feature selection or `cargo install` without that
-cfg produces it; elsewhere the flag is unknown and refused as a usage error. In hook builds it is
-range-checked at the CLI boundary (1 to 1,000,000,000): the library entry
-point behind it takes the value raw, and 0 is not a threshold - it pins
-the FullScan arm unconditionally.
-
 `--recompress` from the design doc remains deferred. The `--unsort` perturbation is the minimum-viable swap that triggers `sort`'s overlap detector; configurable chaos modes (rotate / shuffle / reverse) are deferred. The `--unsort` and `--unsort-intra` shapes are stated for input already in canonical order with IDs of one sign: input that is itself unordered or has overlapping blobs keeps its own disorder on top of the swap, `sort`'s range keys treat a mixed-sign blob conservatively, and on a history input blobs that share an ID only at their ends (including ones the cap packing creates) come on top of the stated overlap.
 
 ### renumber
@@ -2945,7 +2934,7 @@ Where commands use `--direct-io` (O_DIRECT bypass of page cache) and `--io-uring
 | tags-filter | Front read and -R read direct (-R by position on a regular file); two-pass preads and dependency scans buffered | All PBF writes direct; OSC refuses flag | - |
 | export | No direct I/O flag | No PBF output | - |
 | getid | Front reads and single-pass scan direct; indexed --invert, --add-referenced and ID-file preads buffered | All PBF writes direct | - |
-| getparents | Dispatch probe and fallback stream direct; scheduled preads buffered | All PBF writes direct | - |
+| getparents | Single-pass scan direct; ID-file preads buffered | All PBF writes direct | - |
 | time-filter | Header and history stream direct; snapshot classify preads buffered | All PBF writes direct | - |
 | add-locations-to-ways | Front reads and unindexed fallback stream direct; index, dependency and external-stage preads buffered | All PBF writes direct | - |
 | apply-changes | All base PBF reads direct, including copied ranges; OSC read buffered | All PBF writes direct | Yes |

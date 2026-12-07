@@ -145,7 +145,6 @@ macro_rules! declared {
         ];
         ["getparents"] => cases [
             getparents_negative_query,
-            getparents_full_scan,
             getparents_id_osm_file,
             getparents_bare_default_type,
             getparents_negative_parents,
@@ -1909,23 +1908,6 @@ fn getparents_negative_query() -> Case {
         BOTH,
         |w, dir, f| {
             let mut a = in_out(w, dir, f);
-            a.extend(["--".into(), format!("n{}", w.n(-7)).into()]);
-            a
-        },
-        |w, o| pbf_result(o, OUT, &picked(w, &[], &[-7, 7], &[-7]), true),
-    )
-}
-
-/// The same query on the full-scan arm, which an indexed input takes when
-/// the blob-count threshold is forced to one. The forcing flag exists only
-/// in test-hooks builds; elsewhere this case runs the walker arm again.
-fn getparents_full_scan() -> Case {
-    Case::both(
-        INDEXED,
-        |w, dir, f| {
-            let mut a = in_out(w, dir, f);
-            #[cfg(pbfhogg_test_hooks)]
-            a.extend(["--full-scan-min-blobs".into(), "1".into()]);
             a.extend(["--".into(), format!("n{}", w.n(-7)).into()]);
             a
         },

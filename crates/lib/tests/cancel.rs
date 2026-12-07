@@ -1163,7 +1163,7 @@ fn registry_tail() -> Vec<CommandCoverage> {
         tested(
             "getparents",
             vec![light("node and way IDs, add self", getparents)],
-            "Parents without the queried objects and the minimum-blob variant are not exercised.",
+            "Parents without the queried objects are not exercised.",
         ),
         tested(
             "inspect",

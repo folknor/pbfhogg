@@ -66,7 +66,7 @@ episodes run ahead of discovery on a cold dense file.
 Materialized schedules use `ordered_pool::run_ordered`: classify's ordered phase
 (`parallel_classify_phase_ordered`: geocode pass 2, indexed repack's way and
 relation phases, degrade's way and relation phases and every phase under
-`--drop-ids` or forced unindexed input, getparents, tags-filter pass 2,
+`--drop-ids` or forced unindexed input, tags-filter pass 2,
 multi-extract's region writer), renumber's rewrite stages after pass 1, extract's
 `pread_execute`, multi-extract's node pass, and altw's sparse passthrough,
 external stage 1 pass A and external stage 4. Workers claim tasks from an
@@ -234,8 +234,11 @@ Applied via `ElementReader::with_blob_filter()`. In the CLI, single-pass
 `tags-filter` is its one user; `cat --type`, `extract` and the schedule
 builders apply the same `BlobFilter` rules through their own walks. A
 transform can carry a selection of its own, judged from each header the same
-way (`DecodeTransform::wants`: `getid`, `getparents`' full-scan arm, and `export`,
-which never emits relations and passes over the kinds `--type` leaves out).
+way (`DecodeTransform::wants`: `getid`, `getparents`, and `export`, which never
+emits relations and passes over the kinds `--type` leaves out). A transform
+that prunes by indexdata can ask for the unindexed-input note a filter gets
+(`DecodeTransform::notes_unindexed`: `getparents`); `export` does not, and
+proceeds without indexdata silently.
 Only the pipelined iteration methods honour it; the sequential `for_each` and
 `par_map_reduce` decode every blob and ignore a configured filter. A reader
 opened from a regular file reads a selection that can reject a blob in
@@ -298,7 +301,7 @@ with none. Who opens the admission depends on what runs beside the walk:
 - A walk that completes before its caller starts any worker (the classify
   schedule and split walks, the geocode build, the add-locations-to-ways route,
   pass 2 and external metadata walks, the extract schedule walks, index-only
-  `inspect`, the `getparents` walker arm) is admitted from its start.
+  `inspect`) is admitted from its start.
 - A streamed walk (`classify::stream_discovery`: the streamed classify routes
   and `renumber` pass 1) is admitted by its consumer's pool once every thread
   of the pool exists (`StreamRx::admission`): the ordered pools at their
@@ -318,10 +321,7 @@ with none. Who opens the admission depends on what runs beside the walk:
   issues no `OSMData` scan job or explicit `OSMData` payload read, and a
   refusal it meets outranks the spawn refusal.
 
-`O_DIRECT` walks have none. Neither, by design, has the indexed `getparents`
-arm choice's blob-count probe (`estimate_blob_count`): a sample of at most
-1,000 headers, which belongs to that dispatch (ADR-0006), not to a walk of the
-file. The ordering covers the threads an operation starts
+`O_DIRECT` walks have none. The ordering covers the threads an operation starts
 itself. Under `Executor::Ambient` the library can start rayon's global pool at
 its first job while helpers run, as it can beside a positional read's helpers:
 that pool is the caller's.
@@ -711,15 +711,13 @@ thread up to the first blob it must decode, and from there through the frame
 pool, whose workers decode the others. That scan ends where the file did when the
 scan opened it, and refuses a file it finds shorter.
 
-`getparents` dispatches between two scan arms via `dispatch_scan_arm`
-(ADR-0006): a pread `HeaderWalker` walk (with header helpers reading ahead
-of it, skipping blob bodies it doesn't need) or a full pipelined scan.
-Non-indexed input is pinned to the walker arm. Indexed input estimates
-the OSMData blob count and picks the walker below
-`FULL_SCAN_ARM_MIN_BLOBS` (150,000 blobs), full scan at or above it
-(see `reference/blob-density.md`).
+`getparents` takes the same shape at every blob count, indexed or not
+(ADR-0030): one pipelined read whose transform passes over each blob its
+selection rejects by kind or claimed ID range, decodes the rest on the decode
+workers and frames their output there. A frame of unknown type is passed over
+by its extent.
 
-Both commands read `--id-osm-file` before dispatching the query. The
+Both commands read `--id-osm-file` before the query. The
 header walk publishes batches to the unordered projection pool, which
 keeps its 16-descriptor and 32-result queues. Workers project one ID
 batch per blob and the consumer merges those batches into private sets
@@ -1275,7 +1273,7 @@ access pattern, and keeps those opens separate: `posix_fadvise` advice and
 readahead state belong to an open file description, so the header walker's
 `FADV_RANDOM` and a buffered pass's `FADV_SEQUENTIAL` stay on their own
 descriptions. A pool handed the walker's description (the classify
-schedule builders, extract multi and smart pass 1, getparents, geocode
+schedule builders, extract multi and smart pass 1, geocode
 pass 1.5, altw sparse passthrough) reads under `FADV_RANDOM`, and the
 handoff keeps the scheduled file's identity for a path source. Which advice
 a pool wants follows how its readers walk the file: altw external stage 2,

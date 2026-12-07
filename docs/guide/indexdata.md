@@ -103,7 +103,9 @@ The escape, and whether a command refuses at all, is decided per command:
   to assign new IDs without a decode pass, so its header scan refuses the
   input if any data blob lacks indexdata.
 - `getparents` and `check` do not refuse a wholly unindexed input:
-  `getparents` uses indexdata to choose a scan strategy, and `check`
+  `getparents` uses indexdata only to pass over the blobs that cannot hold a
+  match, reads every unindexed blob, and notes that it could not skip them;
+  `check`
   (`--ids` and `--refs`) reads each unindexed blob once and judges every
   element kind it holds in that one read. `check --refs` reads a blob again
   only where a reference missed in that read: its target not yet read (an

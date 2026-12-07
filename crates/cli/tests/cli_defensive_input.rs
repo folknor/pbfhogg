@@ -458,49 +458,6 @@ fn cat_rejects_truncated_node_blob_payload() {
     // "non-zero exit on truncation" contract lives in the sweep.
 }
 
-/// `--full-scan-min-blobs` is a hidden test instrument that reaches a
-/// separate library entry point straight from CLI input. Zero is not a
-/// threshold - it pins the ADR-0006 FullScan arm unconditionally - so the
-/// CLI boundary range-checks it. Rejection must happen in clap, before any
-/// input is opened, which is why this passes a path that does not exist:
-/// if the bound were dropped the command would get as far as the file and
-/// fail with a different message.
-#[cfg(pbfhogg_test_hooks)]
-#[test]
-fn getparents_rejects_zero_full_scan_min_blobs() {
-    let invocation_scratch = pbfhogg_test_scratch::scratch();
-    let dir = crate::common::test_scratch();
-    let output = dir.path().join("out.osm.pbf");
-    // Every other argument is well-formed, so the range check is the only
-    // thing left that can reject this invocation.
-    let out = CliInvoker::new(&invocation_scratch)
-        .args(["getparents", "/nonexistent/never-opened.osm.pbf"])
-        .arg("-o")
-        .arg(&output)
-        .args(["--full-scan-min-blobs", "0", "n1"])
-        .assert_usage("invalid value");
-    let stderr = out.stderr_str();
-    assert!(
-        !stderr.contains("never-opened"),
-        "argument validation must reject before touching the input; stderr:\n{stderr}",
-    );
-}
-
-/// The threshold instrument is in the command tree exactly when the build
-/// has test-hooks: a production build cannot be steered onto a dispatch arm.
-#[test]
-fn full_scan_min_blobs_exists_only_in_test_hooks_builds() {
-    let command = pbfhogg_cli::cli_command();
-    let getparents = command
-        .get_subcommands()
-        .find(|sub| sub.get_name() == "getparents")
-        .expect("getparents subcommand");
-    let present = getparents
-        .get_arguments()
-        .any(|arg| arg.get_long() == Some("full-scan-min-blobs"));
-    assert_eq!(present, cfg!(pbfhogg_test_hooks));
-}
-
 /// Which string reference of the fixture points past its block's string
 /// table.
 #[derive(Clone, Copy)]

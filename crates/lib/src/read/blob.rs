@@ -707,15 +707,22 @@ impl<R: Read + Send> BlobReader<R> {
     /// blob.
     pub fn leading_header(&mut self) -> Result<Blob> {
         let _call = self.frames.cancel_token().call()?;
-        // The frame's type is judged before its body is parsed: a file that
-        // opens with anything else is header-less, whatever that body holds.
-        match self.next_frame() {
-            Some(Ok(frame)) if matches!(frame.header.blob_type, BlobKind::OsmHeader) => {
-                frame.into_blob(self.frames.path()).inspect_err(|_| {
+        // The frame's type is judged from its header, before its body is
+        // requested: a file that opens with anything else is header-less,
+        // whatever that body holds or however much of it is there. The walk
+        // is poisoned then, since it stands at a payload nobody will read.
+        match self.next_header() {
+            Some(Ok(header)) if matches!(header.header.blob_type, BlobKind::OsmHeader) => self
+                .read_frame(header)
+                .and_then(|frame| frame.into_blob(self.frames.path()))
+                .inspect_err(|_| {
                     self.frames.poison();
-                })
+                }),
+            Some(Ok(_)) => {
+                self.frames.poison();
+                Err(crate::error::new_missing_header_in(self.source()))
             }
-            Some(Ok(_)) | None => Err(crate::error::new_missing_header_in(self.source())),
+            None => Err(crate::error::new_missing_header_in(self.source())),
             Some(Err(e)) => Err(e),
         }
     }
@@ -1007,18 +1014,8 @@ impl RawFrame {
 }
 
 impl<R: Read + Send> BlobReader<R> {
-    /// Read the next frame without parsing its body's envelope. The framing
-    /// checks, cancellation, offset and ordinal bookkeeping and page-cache
-    /// eviction are the iterator's, which is this plus
-    /// [`RawFrame::into_blob`]. After any failure iteration ends: this
-    /// returns `None` until a seek resumes it.
-    pub(crate) fn next_frame(&mut self) -> Option<Result<RawFrame>> {
-        Some(
-            self.next_header()?
-                .and_then(|header| self.read_frame(header)),
-        )
-    }
-
+    /// The next frame's header, its payload pending. After any failure
+    /// iteration ends: this returns `None` until a seek resumes it.
     fn next_header(&mut self) -> Option<Result<FrameHeader>> {
         if self.frames.failed() {
             return None;
@@ -1157,7 +1154,7 @@ impl<R: Read + Send> BlobReader<R> {
     }
 
     /// A frame's payload was consumed, whatever its type and whether or not
-    /// its envelope parses: evict behind it (see [`Self::next_frame`]), a
+    /// its envelope parses: evict behind it (see [`Self::read_frame`]), a
     /// no-op unless that is on. The frame walk has told its read-ahead by now.
     fn frame_passed(&mut self) {
         #[cfg(target_os = "linux")]
@@ -1227,7 +1224,7 @@ impl BlobReader<FileReader> {
     }
 
     /// Append the pending payload (the raw `Blob` envelope bytes) to `out`,
-    /// then evict behind the read head as [`Self::next_frame`] does.
+    /// then evict behind the read head as [`Self::read_frame`] does.
     pub(crate) fn read_frame_payload(&mut self, out: &mut Vec<u8>) -> Result<()> {
         self.frames.read_payload(out)?;
         self.frame_passed();
@@ -1790,6 +1787,29 @@ mod tests {
         frame.extend_from_slice(&u32::try_from(header.len()).unwrap().to_be_bytes());
         frame.extend_from_slice(&header);
         frame
+    }
+
+    /// A file that opens with a data frame is header-less, judged from the
+    /// frame's header: its payload is never requested (the source fails any
+    /// read past the header, and here there is no payload at all), and the
+    /// walk stays stopped after the refusal.
+    #[test]
+    fn a_leading_data_frame_is_refused_without_requesting_its_payload() {
+        /// Serves `bytes`, then fails any read asking for more.
+        struct NoPayload(Cursor<Vec<u8>>);
+        impl Read for NoPayload {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                if n == 0 && !buf.is_empty() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+                }
+                Ok(n)
+            }
+        }
+        let mut reader = BlobReader::new(NoPayload(Cursor::new(frame_with_datasize(64))));
+        let err = reader.leading_header().unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::MissingHeader), "{err:?}");
+        assert!(reader.next().is_none());
     }
 
     #[test]

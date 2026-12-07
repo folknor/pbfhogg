@@ -125,7 +125,7 @@ pub(super) const REACH: &[Reach] = &[
     Reach {
         path: &["getparents"],
         direct: RW,
-        reads: "Dispatch probe and fallback stream direct; scheduled preads buffered",
+        reads: "Single-pass scan direct; ID-file preads buffered",
         writes: "All PBF writes direct",
         uring: "-",
     },

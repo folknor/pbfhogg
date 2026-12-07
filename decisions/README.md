@@ -132,11 +132,9 @@ The skeleton has exactly two sections. `Context`, `Consequences`, and
   `debug_assert` + comment / doc-only / drop-from-triage, no
   blanket sweep. Superseded by ADR-0021.
 - [ADR-0006](0006-blob-count-threshold-dispatch.md) - `getparents`
-  dispatches on estimated OSMData blob count (bounded
+  and `getid` dispatched on estimated OSMData blob count (bounded
   header probe): `HeaderWalker` below 150,000 blobs, full scan at or
-  above - resolves the HeaderWalker regression on high-blob-count
-  encodings. Withdrawn for `getid`, whose single-pass query runs on the
-  pipelined reader at every blob count.
+  above. Superseded by ADR-0030.
 - [ADR-0007](0007-injected-prepass-wire-extensions.md) - Private,
   opt-in PBF wire extensions (`pbfhogg.WayMembers-v1` BlobHeader
   field 5, `pbfhogg.SharedNodePins-v1` Way field 20) for
@@ -259,3 +257,9 @@ transient process note retired at the 0.3.0 release (commit `30ca861`);
   means every query assigned the cell is inside), so the reader reads only
   the query's own cell and skips the test for flagged entries; a polygon
   with a ring unwrapped past 1e5 degrees is dropped. Amends ADR-0022.
+- [ADR-0030](0030-selective-id-reads-are-one-pass-at-every-blob-count.md) -
+  `getparents`, like `getid`, reads its input in one pipelined pass at every
+  blob count, a rejected payload unread and an unknown frame passed over by
+  its extent; no command estimates a blob count to choose a read. A slower
+  file calls for a better shared read, not a second read path. Supersedes
+  ADR-0006.

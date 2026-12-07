@@ -730,6 +730,25 @@
 
 ### Changed
 
+- **`getparents` reads every input the same way.** It no longer estimates
+  the file's blob count to choose between a header walk and a full scan:
+  it scans frame headers and reads only selected data bodies on regular PBF
+  files, at every blob count. On bygg (indexed input, buffered, the
+  configured IDs, no `--add-self`): cold Germany went from 1.14 to 0.89 s;
+  cold planet is 1.5 % slower (9.74 to 9.88 s), warm Germany 63 ms
+  slower, and an unindexed Germany about 4 % slower cold. `--direct-io` now reaches the whole
+  input read, which the header walk read buffered. A frame of unknown type
+  is passed over by its extent instead of parsed. A wholly unindexed input
+  still gets the note that its blobs could not be skipped. Where an input
+  has several defects, a different one can be reported first. On buffered
+  positional reads, `getparents` now advises the OS to drop pages for the
+  frames it read in full, so a repeated query may need to fetch those pages
+  again. Every
+  command that reads a file's leading header itself (`getparents`, the
+  extracts, `tags-filter` and others) now refuses a file that opens with
+  another frame from that frame's header, without reading its body, so a
+  first data frame cut short is the missing-header error, not a truncation.
+
 - **`export`, `inspect --show` and `add-locations-to-ways` no longer build the nodes
   they skip.** A narrow node export of Germany went from 1.16 to 0.85 s, and a lookup
   that finds nothing in an unindexed Germany from 30 to 22 s (bygg). Adding locations
@@ -738,7 +757,7 @@
 - **Commands that walk blob headers are faster on a cold file.** Every buffered header
   walk now reads the headers ahead of itself with helper threads, as the geocode build
   below began. On cold planet (bygg): index-only `inspect` 7.2 to 0.4 s, `getid
-  --add-referenced` 7.0 to 0.7 s, `getparents` 16.1 to 10.0 s, `sort` of a sorted
+  --add-referenced` 7.0 to 0.7 s, `sort` of a sorted
   indexed file 68.2 to 61.6 s, `tags-filter` 39.8 to 35.9 s, and the external
   `add-locations-to-ways` join's metadata scan 8.2 to 1.1 s. A walk of a fully cached
   file costs about 10 ms more for starting the helpers. `--direct-io` walks are
@@ -825,12 +844,10 @@
 - **Header-first commands no longer read the blobs they pass over.**
   `cat --type`, a `diff` or `derive-changes` restricted to some kinds,
   `inspect --show-element`, `getid`'s forced scan, `export` (blobs of
-  kinds `--type` leaves out), the indexdata probe every command runs
-  first, and `getparents` on large inputs now walk a regular file's blob
+  kinds `--type` leaves out), the indexdata probe the commands that have
+  one run first, and `getparents` now walk a regular file's blob
   headers by position and read only the bodies they keep, as the filtered
-  read above does (`getparents` on smaller inputs keeps its header walk,
-  which on a file of small blobs reads ahead in windows that can cover
-  blobs it passes over); `cat --type` and `inspect --show-element` with the same helper
+  read above does; `cat --type` and `inspect --show-element` with the same helper
   threads reading ahead. On bygg, `cat --type relation` over planet takes
   0.68 s instead of 12.2 s. Behavior change, the same as the filtered
   read's: on a regular file, a blob any of these passes over by its
@@ -838,8 +855,7 @@
   payload is not read, so an unreadable payload there is no longer
   reported. `export` and `getparents` on large inputs also used to parse
   the envelope of such a blob and refuse a malformed one; they no longer
-  do (`getparents` on smaller inputs never did, so its two routes now
-  agree); the other commands always passed such a payload unparsed. A
+  do; the other commands always passed such a payload unparsed. A
   failed read of header bytes is retried for exactly the bytes needed,
   and read-ahead may satisfy a kept body's read, so a transient device
   error can go unreported where it was reported before. The file must not
@@ -1460,10 +1476,8 @@
   the same way instead of a `&Path`. Passing a path behaves as before.
 
 - **The hidden, unsupported `getparents --full-scan-min-blobs` test flag
-  and `getparents::getparents_with_min_blobs` are gone from ordinary builds.**
-  They now exist only in builds compiled with the `pbfhogg_test_hooks`
-  compiler cfg; elsewhere the flag is refused as unknown. Ordinary
-  `getparents` dispatch is unchanged.
+  and `getparents::getparents_with_min_blobs` are removed**, with the
+  blob-count dispatch they steered; the flag is refused as unknown.
 - **The doc-hidden `test-hooks` Cargo feature is removed** from `pbfhogg`
   and `pbfhogg-cli`. Test fault injection (`pbfhogg::test_hooks`) and the
   CLI's `PBFHOGG_TEST_*` environment hooks now compile only under the

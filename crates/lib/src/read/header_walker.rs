@@ -38,107 +38,8 @@ use crate::error::Result;
 use crate::frame::Frames;
 use crate::tunables::{
     HEADER_PROBE_SIZE, HEADER_WALK_PREFETCH_BYTES, HEADER_WINDOW_DENSE_FRAME_BYTES,
-    HEADER_WINDOW_MISS_STREAK, HEADER_WINDOW_SAMPLE_FRAMES, HEADER_WINDOW_SIZE, SAMPLE_CAP,
+    HEADER_WINDOW_MISS_STREAK, HEADER_WINDOW_SAMPLE_FRAMES, HEADER_WINDOW_SIZE,
 };
-
-/// Estimate of the OSMData blob count of a PBF, from a bounded probe walk of
-/// leading blob headers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BlobCountEstimate {
-    /// OSMData blobs. Exact when [`Self::exact`] is true.
-    pub(crate) osmdata_blobs: u64,
-    /// The probe walk reached EOF before its sample cap.
-    pub(crate) exact: bool,
-}
-
-/// Arm selected for a command that can either walk blob headers (reading
-/// bodies selectively via pread) or scan the whole file in one pass.
-///
-/// The full-scan mechanism is per-command: getparents decodes a large byte
-/// fraction and uses the pipelined reader.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScanArm {
-    Walker,
-    FullScan,
-}
-
-/// Estimate the number of OSMData frames using a bounded header-only probe.
-///
-/// The first header frame and unknown frames are intentionally excluded from
-/// the frame-size mean: only OSMData frame bytes predict OSMData count.
-pub(crate) fn estimate_blob_count<'a>(
-    input: impl Into<crate::read::input::InputSource<'a>>,
-    host: &crate::host::Entered<'_>,
-) -> Result<BlobCountEstimate> {
-    let source = input.into();
-    let path = source.path();
-    // A probe of the leading frames, not a read of the file: exempt from the
-    // partial-index refusal, which the chosen arm's own read makes over the
-    // whole file. Refusing here would judge only the sample, and would keep
-    // the arm that does the work from ever meeting the file.
-    let mut walker = HeaderWalker::open(source, host)?
-        .accepting_partial_index()
-        .probing();
-    let file_size = walker.file_size();
-    if file_size == 0 {
-        return Err(crate::error::new_missing_header(path));
-    }
-    let mut frames = 0_usize;
-    let mut osmdata_blobs = 0_u64;
-    let mut sampled_osmdata_bytes = 0_u64;
-    let mut sampled_end = 0_u64;
-
-    while frames < SAMPLE_CAP {
-        let Some(meta) = walker.next_header()? else {
-            return Ok(BlobCountEstimate {
-                osmdata_blobs,
-                exact: true,
-            });
-        };
-        frames += 1;
-        if frames == 1 && meta.blob_type != BlobKind::OsmHeader {
-            return Err(crate::error::new_missing_header(path));
-        }
-        if meta.blob_type == BlobKind::OsmData {
-            osmdata_blobs += 1;
-            sampled_osmdata_bytes += meta.frame_size as u64;
-            sampled_end = meta.frame_start + meta.frame_size as u64;
-        }
-    }
-
-    if osmdata_blobs == 0 {
-        // A cap of entirely non-data frames cannot provide a useful mean.
-        // Conservatively choose the cheap walker rather than inventing a
-        // high-count estimate.
-        return Ok(BlobCountEstimate {
-            osmdata_blobs: 0,
-            exact: false,
-        });
-    }
-    let mean_frame_bytes = sampled_osmdata_bytes / osmdata_blobs;
-    if mean_frame_bytes == 0 {
-        return Ok(BlobCountEstimate {
-            osmdata_blobs,
-            exact: false,
-        });
-    }
-    let remaining_bytes = file_size.saturating_sub(sampled_end);
-    Ok(BlobCountEstimate {
-        osmdata_blobs: osmdata_blobs + remaining_bytes / mean_frame_bytes,
-        exact: false,
-    })
-}
-
-/// Pure policy: pipelined at or above `min_blobs`, walker below. Callers pass
-/// [`crate::tunables::FULL_SCAN_ARM_MIN_BLOBS`]; tests inject a threshold a small fixture can
-/// cross.
-pub(crate) fn choose_scan_arm_at(estimate: &BlobCountEstimate, min_blobs: u64) -> ScanArm {
-    if estimate.osmdata_blobs >= min_blobs {
-        ScanArm::FullScan
-    } else {
-        ScanArm::Walker
-    }
-}
 
 /// Per-blob metadata produced by [`HeaderWalker::next_header`].
 pub(crate) struct BlobHeaderMeta {
@@ -741,6 +642,23 @@ impl<P: Positional> crate::frame::FrameSkip for PreadSource<P> {
     }
 }
 
+/// The one unindexed-input note, `reader.filter_without_indexdata`, once per
+/// invocation: what a schedule walk and a pipelined read both report when a
+/// blob without indexdata defeats their selection. Each caller counts it
+/// under its own counter.
+pub(crate) fn emit_unindexed_filter_note(
+    diagnostics: &crate::host::Diagnostics,
+    invocation: &crate::host::Recorder,
+) {
+    crate::host::diag_once!(
+        diagnostics,
+        invocation,
+        Note,
+        "reader.filter_without_indexdata",
+        "Input contains blobs without indexdata; blob type, spatial and ID-range filters cannot skip those blobs"
+    );
+}
+
 /// Report, once per invocation, that a blob without indexdata defeats the
 /// kind, spatial and ID-range filters, and count the report under `call`:
 /// what [`HeaderWalker::observe_filter_index`] reports, for a pass that
@@ -750,13 +668,7 @@ pub(crate) fn note_filter_without_indexdata(
     diagnostics: &crate::host::Diagnostics,
     call: &crate::host::Call,
 ) {
-    crate::host::diag_once!(
-        diagnostics,
-        call,
-        Note,
-        "reader.filter_without_indexdata",
-        "Input contains blobs without indexdata; blob type, spatial and ID-range filters cannot skip those blobs"
-    );
+    emit_unindexed_filter_note(diagnostics, call);
     call.counter("schedule_filter_without_indexdata", 1);
 }
 
@@ -1176,24 +1088,13 @@ impl<P: Positional> HeaderWalker<P> {
         }
     }
 
-    /// This walk with probes only: never a dense window or `WILLNEED` advice
-    /// over a span it has not classified, so a payload it rejects by header
-    /// is not read (`read::positional_source` holds the same promise). For a
-    /// walk that selects blobs by header and reads few of them.
-    #[must_use]
-    pub(crate) fn probing(mut self) -> Self {
-        self.frames.src.probe_only = true;
-        self
-    }
-
     /// Exempt this walk from the command-input refusal of a partially
     /// indexed file (`Frames::refuse_partial_index`), which every walk has
     /// by default: without this, [`Self::next_header`] ends the walk with
     /// the typed missing-indexdata error, located at the first data blob
     /// without readable indexdata, once both kinds have been seen. Only for
-    /// `cat` (the remedy), `inspect`'s descriptions and the blob-count
-    /// probe, whose caller's chosen arm judges the file; the call site says
-    /// which.
+    /// a walk whose caller judges the file another way, or not at all (`cat`
+    /// is the remedy, `inspect` describes); the call site says which.
     #[must_use]
     pub(crate) fn accepting_partial_index(mut self) -> Self {
         self.frames.accept_partial_index();
@@ -1342,8 +1243,6 @@ impl<P: Positional> HeaderWalker<P> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{BlobCountEstimate, SAMPLE_CAP, ScanArm, choose_scan_arm_at, estimate_blob_count};
-
     #[cfg(feature = "linux-direct-io")]
     thread_local! {
         /// `O_DIRECT` walks opened on this thread. Thread-local so tests
@@ -2247,7 +2146,6 @@ pub(crate) mod tests {
         assert_eq!(frames, 6);
     }
     use crate::block_builder::{BlockBuilder, HeaderBuilder};
-    use crate::tunables::FULL_SCAN_ARM_MIN_BLOBS;
     use crate::writer::{Compression, PbfWriter};
 
     #[test]
@@ -2477,8 +2375,7 @@ pub(crate) mod tests {
     }
 
     /// A walk over `file` whose size was captured as `size`: probing (the
-    /// speculative helpers', and the selection walks' set `probing`) or
-    /// not.
+    /// speculative helpers') or not.
     fn source_walk<P: super::Positional>(
         file: &std::sync::Arc<P>,
         size: u64,
@@ -2611,123 +2508,6 @@ pub(crate) mod tests {
         crate::test_support::assert_err_kind!(
             walk_skipping(&mut walk),
             crate::ErrorKind::Io(e) if e.raw_os_error() == Some(libc::EIO),
-        );
-    }
-
-    #[test]
-    fn chooser_switches_at_the_policy_boundary() {
-        assert_eq!(
-            choose_scan_arm_at(
-                &BlobCountEstimate {
-                    osmdata_blobs: FULL_SCAN_ARM_MIN_BLOBS - 1,
-                    exact: true,
-                },
-                FULL_SCAN_ARM_MIN_BLOBS
-            ),
-            ScanArm::Walker
-        );
-        assert_eq!(
-            choose_scan_arm_at(
-                &BlobCountEstimate {
-                    osmdata_blobs: FULL_SCAN_ARM_MIN_BLOBS,
-                    exact: false,
-                },
-                FULL_SCAN_ARM_MIN_BLOBS
-            ),
-            ScanArm::FullScan
-        );
-    }
-
-    #[test]
-    fn chooser_is_independent_of_estimate_exactness() {
-        let estimate = BlobCountEstimate {
-            osmdata_blobs: 1,
-            exact: false,
-        };
-        assert_eq!(choose_scan_arm_at(&estimate, 1), ScanArm::FullScan);
-    }
-
-    #[test]
-    fn estimator_is_exact_for_small_and_header_only_files() {
-        let dir = crate::path_guard::tests::scratch();
-        let header_only = dir.path().join("header-only.pbf");
-        write_fixture(&header_only, false);
-        assert_eq!(
-            estimate_blob_count(&header_only, &crate::host::Host::for_tests().entered())
-                .expect("estimate"),
-            BlobCountEstimate {
-                osmdata_blobs: 0,
-                exact: true,
-            }
-        );
-
-        let one_block = dir.path().join("one-block.pbf");
-        write_fixture(&one_block, true);
-        assert_eq!(
-            estimate_blob_count(&one_block, &crate::host::Host::for_tests().entered())
-                .expect("estimate"),
-            BlobCountEstimate {
-                osmdata_blobs: 1,
-                exact: true,
-            }
-        );
-    }
-
-    #[test]
-    fn estimator_rejects_empty_input() {
-        let dir = crate::path_guard::tests::scratch();
-        let empty = dir.path().join("empty.pbf");
-        std::fs::File::create(&empty).expect("create empty file");
-        crate::test_support::assert_err_kind!(
-            estimate_blob_count(&empty, &crate::host::Host::for_tests().entered()),
-            crate::ErrorKind::MissingHeader
-        );
-    }
-
-    #[test]
-    fn estimator_projects_within_tolerance_on_mixed_frame_sizes() {
-        let dir = crate::path_guard::tests::scratch();
-        let mixed = dir.path().join("mixed.pbf");
-        let file = std::fs::File::create(&mixed).expect("create fixture");
-        let mut writer = PbfWriter::new(
-            std::io::BufWriter::with_capacity(crate::write::IO_BUF_BYTES, file),
-            Compression::None,
-        );
-        writer
-            .write_header(&HeaderBuilder::new().build().expect("header"))
-            .expect("write header");
-        // Alternate small and large frames so the projected mean has to
-        // absorb per-frame size variance, and overshoot the sample cap so
-        // the estimation branch (not the exact count) is exercised.
-        let actual_blobs = (SAMPLE_CAP + SAMPLE_CAP / 2) as u64;
-        let mut block = BlockBuilder::new();
-        for blob in 0..actual_blobs {
-            let nodes_in_blob = if blob % 2 == 0 { 1 } else { 40 };
-            for node in 0..nodes_in_blob {
-                #[allow(clippy::cast_possible_wrap)]
-                let id = (blob * 64 + node) as i64;
-                block.add_node(
-                    id,
-                    0,
-                    0,
-                    [("highway", "primary_link")].iter().copied(),
-                    None,
-                );
-            }
-            writer
-                .write_primitive_block(block.take().expect("take").expect("block"))
-                .expect("write block");
-        }
-        writer.flush().expect("flush fixture");
-
-        let estimate = estimate_blob_count(&mixed, &crate::host::Host::for_tests().entered())
-            .expect("estimate");
-        assert!(!estimate.exact);
-        let error = estimate.osmdata_blobs.abs_diff(actual_blobs);
-        assert!(
-            error * 100 < actual_blobs * 30,
-            "estimated {} of {actual_blobs} actual blobs; relative error over 30 %",
-            estimate.osmdata_blobs,
         );
     }
 }

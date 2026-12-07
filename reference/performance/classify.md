@@ -2,9 +2,12 @@
 
 ### Blob-count threshold dispatch landing gates (ADR-0006, plantasjen, 2026-07-11)
 
-getparents and getid include mode dispatch between the pread header
-walker and a full-file scan at an estimated 150,000 OSMData blobs
+As landed on 2026-07-11, getparents and getid include mode dispatched
+between the pread header walker and a full-file scan at an estimated
+150,000 OSMData blobs
 ([`decisions/0006`](../../decisions/0006-blob-count-threshold-dispatch.md)).
+Neither dispatches any more (getid since 2026-12-03, getparents since
+2026-12-07, ADR-0030); the record below is history.
 Landing commits `3adb44c` (getparents), `2306fd9` (getid), `dad28de`
 (batch-parallel classify fix), `19d3a62` (getid streaming-arm fix).
 Gate cells, all measured at HEAD of the day:

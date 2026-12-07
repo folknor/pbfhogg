@@ -1,7 +1,7 @@
 # ADR-0006: Blob-count threshold dispatch for selective scans
 
 Date: 2026-07-11
-Status: Accepted for `getparents`; withdrawn for `getid` on 2026-12-03
+Status: Superseded by 0030 (withdrawn for `getid` on 2026-12-03, for `getparents` on 2026-12-07)
 
 ## Amendment, 2026-12-06: the `getparents` walker arm has header helpers
 

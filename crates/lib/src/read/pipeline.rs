@@ -27,25 +27,26 @@ type RawItem = (usize, crate::error::Result<crate::blob::Blob>);
 
 use crate::tunables::FILTER_DRAIN_BUF_BYTES;
 
-/// Notes, once per run (checked at most once per pipeline), that a blob filter can skip nothing because
-/// the input's first data blob carries no indexdata (the common "why is my
-/// filtered read slow" case). Inert when no filter is set, or when the
-/// filter has no indexdata-backed part (every kind wanted, no bbox: a
+/// Notes, once per run (checked at most once per pipeline), that a selection
+/// can skip nothing because the input's first data blob carries no indexdata
+/// (the common "why is my filtered read slow" case). Pending for a blob
+/// filter with an indexdata-backed part (a kind unwanted or a bbox: a
 /// tag-key-only filter skips through tagdata, which this note does not
-/// cover); costs one branch per blob on the reader thread after the first
-/// data blob.
-pub(super) struct UnindexedFilterNote {
+/// cover), and for a transform that asks for it
+/// ([`DecodeTransform::notes_unindexed`]); inert otherwise. Costs one branch
+/// per blob on the reader thread after the first data blob.
+struct UnindexedFilterNote {
     pending: bool,
 }
 
 impl UnindexedFilterNote {
-    pub(super) fn new(filter: Option<&BlobFilter>) -> Self {
+    fn new(filter: Option<&BlobFilter>, transform_notes: bool) -> Self {
         Self {
-            pending: filter.is_some_and(BlobFilter::uses_index),
+            pending: transform_notes || filter.is_some_and(BlobFilter::uses_index),
         }
     }
 
-    pub(super) fn observe(
+    fn observe(
         &mut self,
         indexed: Option<bool>,
         diagnostics: &crate::host::Diagnostics,
@@ -59,13 +60,7 @@ impl UnindexedFilterNote {
         if !indexed {
             // Once per invocation: multi-pass commands open several
             // filtered pipelines over the same input.
-            crate::host::diag_once!(
-                diagnostics,
-                invocation,
-                Note,
-                "reader.filter_without_indexdata",
-                "Input has no indexdata on its first data blob; blob type and spatial filters cannot skip unindexed blobs"
-            );
+            super::header_walker::emit_unindexed_filter_note(diagnostics, invocation);
             invocation.counter("pipeline_filter_without_indexdata", 1);
         }
     }
@@ -167,7 +162,12 @@ fn feed_raw<R: Read + Send, X: DecodeTransform>(
     shutdown: &AtomicBool,
 ) {
     let metrics = &invocation.metrics().pipeline;
-    let mut unindexed = UnindexedFilterNote::new(selection.filter);
+    let mut unindexed = UnindexedFilterNote::new(
+        selection.filter,
+        selection
+            .transform
+            .is_some_and(DecodeTransform::notes_unindexed),
+    );
     let mut scratch = [0; FILTER_DRAIN_BUF_BYTES];
     let seek = selection.active().then(|| reader.body_skip()).flatten();
     let mut seq = 0;
@@ -378,6 +378,15 @@ pub(crate) trait DecodeTransform: Sync {
     /// a blob filter, before fetching anything.
     /// Asked once per read.
     fn selects(&self) -> bool {
+        false
+    }
+
+    /// Whether a read whose first data blob has no indexdata notes that
+    /// [`Self::wants`] cannot skip unindexed blobs, as a read with a blob
+    /// filter that uses indexdata does. Off by default: a command that
+    /// proceeds without indexdata silently (export) leaves it so. Consulted
+    /// only when [`Self::selects`].
+    fn notes_unindexed(&self) -> bool {
         false
     }
 

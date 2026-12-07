@@ -729,8 +729,8 @@ private budget and batch sizes) or a crate-private dispatch function; a
 constant that blocks a named test gets a narrow private parameter at the
 mechanism that owns it (merge-changes' streaming `Batching`, apply-changes'
 `write_run` batch). A cross-crate test instrument is hidden, unsupported
-and compiled only under the hook cfg: getparents' full-scan threshold, and the fault plan's
-nonzero scheduling overrides (`diff_unit_target_bytes`,
+and compiled only under the hook cfg: the fault plan's nonzero scheduling
+overrides (`diff_unit_target_bytes`,
 `diff_unit_lone_elements`, `diff_text_chunk_bytes`,
 `diff_text_overflow_bytes`, `derive_chunk_bytes`,
 `apply_changes_create_batch_blocks`), which a library integration test sets
@@ -1022,7 +1022,7 @@ exception, not a tier - should not survive across many PRs.
 
 - **`pbfhogg_test_hooks` compiler cfg, not a Cargo feature.** Every
   test hook (the library's fault plans and observers, the CLI's
-  `PBFHOGG_TEST_*` environment hooks, getparents' hidden threshold flag)
+  `PBFHOGG_TEST_*` environment hooks)
   compiles only under `cfg(pbfhogg_test_hooks)`. No member declares a
   feature for it, so no feature selection, dependency edge or feature
   unification, a registry `cargo install` included, can put hooks in an

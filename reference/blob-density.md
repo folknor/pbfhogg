@@ -1,11 +1,12 @@
 # Blob density - scaling signal for PBF workloads
 
-Status: the getparents decision is resolved by
-[`ADR-0006`](../decisions/0006-blob-count-threshold-dispatch.md): a bounded
-blob-count estimate dispatches it between the walker and a pipelined
-full-file scan. getid was dispatched the same way until 2026-12-03; its
-single-pass query now runs on the pipelined reader, which reads ahead of the header walk
-(`performance/getid.md`), so the getid measurements below are history. Other consumers are priced by shape (see "Two command shapes"
+Status: no command dispatches on blob count any more
+([`ADR-0030`](../decisions/0030-selective-id-reads-are-one-pass-at-every-blob-count.md),
+superseding ADR-0006). getid stopped on 2026-12-03 and getparents on
+2026-12-07: each runs one pipelined read at every blob count, which passes
+over rejected payloads and reads ahead of its header walk
+(`performance/getid.md`, `performance/getparents.md`), so the getid and
+getparents measurements and the dispatch rule below are history. Other consumers are priced by shape (see "Two command shapes"
 below): tags-filter is confirmed pure parallel-classify and *gains* on
 dense encodings; check-refs and the rest of the
 `build_classify_schedules_split` family carry a single-threaded schedule
@@ -81,7 +82,9 @@ encodings:
 
 - `getid` include mode (`crates/lib/src/commands/getid/mod.rs`) - **resolved**,
   on the pipelined reader with read-ahead
-- `getparents` (`crates/lib/src/commands/getparents/mod.rs`) - **dispatched**
+- `getparents` (`crates/lib/src/commands/getparents/mod.rs`) - **resolved**,
+  on the pipelined reader at every blob count (ADR-0030); it was dispatched
+  by blob count until 2026-12-07
 - `removeid` raw-frame passthrough - **resolved**, it reads the whole file front
   to back with read-ahead and walks no headers
 - `sort` and `cat --dedupe` pass 1 (`crates/lib/src/commands/blob_merge.rs::index_inputs`) - **not
@@ -213,7 +216,8 @@ parallel-classify commands do not regress on density and are off this
 list. Current status:
 
 - `getid` include mode - **RESOLVED** (pipelined reader at every blob count)
-- `getparents` - **RESOLVED** (ADR-0006, 150 k-blob dispatch)
+- `getparents` - **RESOLVED** (pipelined reader at every blob count,
+  ADR-0030; the 150 k-blob dispatch of ADR-0006 is gone)
 - `sort` pass 1 - **not converted.** Excluded from ADR-0006: pass 1
   uses a third mechanism (seek-skip index build), not the walker vs
   full-scan dichotomy the ADR prices. Its europe +21 % regression is
@@ -224,9 +228,9 @@ list. Current status:
 - `inspect` index-only - separately priced, unmeasured on 8k. Header-
   only by design; low stakes.
 
-The dispatch rule for the resolved commands: `if blob_count >
-150_000 { full_scan } else { header_walk }`, from a bounded head-of-
-file estimate (`estimate_blob_count`, `crates/lib/src/read/header_walker.rs`).
+The two resolved commands once dispatched by `if blob_count >=
+150_000 { full_scan } else { header_walk }`, from a bounded head-of-file
+estimate; both now read one way at every blob count (ADR-0030).
 
 ## Measured evidence (2026-07-10, plantasjen)
 

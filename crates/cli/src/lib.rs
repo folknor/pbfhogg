@@ -1999,9 +1999,6 @@ enum Command {
         /// Also include the queried objects themselves in the output
         #[arg(long = "add-self")]
         add_self: bool,
-        // Test instrument, present only in test-hooks builds.
-        #[command(flatten)]
-        full_scan: FullScanArg,
         /// Read IDs from text file (one per line, e.g. n123 or node/123)
         #[arg(short = 'i', long = "id-file")]
         id_file: Option<PathBuf>,
@@ -3299,7 +3296,6 @@ pub fn run() -> process::ExitCode {
                     file,
                     output,
                     add_self,
-                    full_scan,
                     id_file,
                     id_osm_file,
                     default_type,
@@ -3325,9 +3321,7 @@ pub fn run() -> process::ExitCode {
                     // and as -I is two inputs, each read from one file
                     // throughout.
                     let input = pbfhogg::read::input::PinnedInput::pin(&file, &host)?;
-                    run_getparents(
-                        &input, output, add_self, sources, &write, &overrides, &full_scan, &host,
-                    )
+                    run_getparents(&input, output, add_self, sources, &write, &overrides, &host)
                 }
                 Command::Extract {
                     file,
@@ -4905,33 +4899,6 @@ fn run_getid(
     Ok(())
 }
 
-/// `getparents --full-scan-min-blobs`: overrides the ADR-0006 FullScan
-/// dispatch threshold so the suite can fire that arm on a small fixture.
-/// A test instrument, so it exists only in test-hooks builds (with the
-/// library entry point behind it); a production build has no such flag and
-/// clap refuses it as unknown.
-#[cfg(pbfhogg_test_hooks)]
-#[derive(Args)]
-struct FullScanArg {
-    /// Test instrument: override the ADR-0006 FullScan dispatch threshold.
-    // Bounded at the CLI boundary rather than trusted raw into the
-    // library entry point: 0 is not a threshold, it just pins the
-    // FullScan arm unconditionally, and the upper bound keeps the
-    // instrument inside the range a blob count can actually reach.
-    #[arg(
-        long,
-        hide = true,
-        value_parser = clap::value_parser!(u64).range(1..=1_000_000_000)
-    )]
-    full_scan_min_blobs: Option<u64>,
-}
-
-/// The production build's empty counterpart: no flag, no threshold.
-#[cfg(not(pbfhogg_test_hooks))]
-#[derive(Args)]
-struct FullScanArg {}
-
-#[allow(clippy::too_many_arguments)]
 fn run_getparents(
     input: &pbfhogg::read::input::PinnedInput,
     output: pbfhogg::Output,
@@ -4939,21 +4906,10 @@ fn run_getparents(
     sources: IdSources,
     write: &WriteOptions,
     overrides: &HeaderOverrides,
-    full_scan: &FullScanArg,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let id_set = sources.resolve(write.direct_reads, host)?;
     let opts = pbfhogg::getparents::GetparentsOptions { add_self };
-    #[cfg(pbfhogg_test_hooks)]
-    if let Some(min_blobs) = full_scan.full_scan_min_blobs {
-        let stats = pbfhogg::getparents::getparents_with_min_blobs(
-            input, output, &id_set, &opts, write, overrides, min_blobs, host,
-        )?;
-        stats.write_summary(&mut host.diagnostics.summary_writer("getparents.summary"))?;
-        return Ok(());
-    }
-    #[cfg(not(pbfhogg_test_hooks))]
-    let FullScanArg {} = full_scan;
     let stats =
         pbfhogg::getparents::getparents(input, output, &id_set, &opts, write, overrides, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("getparents.summary"))?;

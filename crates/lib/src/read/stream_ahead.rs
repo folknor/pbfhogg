@@ -85,6 +85,28 @@ impl StreamAhead {
         })
     }
 
+    /// Read-ahead for a range read of `len` bytes of `file` from `pos`, that
+    /// advises nothing past the range: the io_uring writer's reads of a long
+    /// passthrough range, whose admission reports progress through
+    /// [`Self::advance`] (the writer grants it, running the whole range). `None`
+    /// as [`Self::of`], and for a range no longer than one copy chunk
+    /// (`COPY_AHEAD_CHUNK_BYTES`), which the writer advises inline at less
+    /// cost than a thread.
+    #[cfg_attr(not(feature = "linux-io-uring"), allow(dead_code))]
+    pub(crate) fn over(file: Arc<File>, pos: u64, len: u64) -> Option<Self> {
+        let metadata = file.metadata().ok()?; // ok-deliberate: no size, no advice
+        if !metadata.is_file() || len <= crate::tunables::COPY_AHEAD_CHUNK_BYTES {
+            return None;
+        }
+        let rest = WillNeedExtent::within(metadata.len(), pos, len)?;
+        Some(Self {
+            file,
+            rest,
+            frontier: Frontier::new(pos),
+            stop: AtomicBool::new(false),
+        })
+    }
+
     /// The walk completed a frame ending at `pos`.
     pub(crate) fn advance(&self, pos: u64) {
         self.frontier.advance(pos);
@@ -156,6 +178,10 @@ impl StreamAhead {
                 advised.fetch_add(issued, Relaxed);
                 #[cfg(pbfhogg_test_hooks)]
                 invocation.faults().on_stream_ahead_batch();
+            }
+            // Everything that may be advised is: nothing left to wait for.
+            if self.rest.part(next, 1).is_none() {
+                return;
             }
             let refill_at = done.saturating_add(STREAM_AHEAD_REFILL_BYTES);
             self.frontier.wait_past(refill_at - 1, stopped);
@@ -235,6 +261,37 @@ mod tests {
             advised(),
             STREAM_AHEAD_START_BYTES + STREAM_AHEAD_BYTES - STREAM_AHEAD_REFILL_BYTES,
             "the first lead, then the rest of the file from the walk on"
+        );
+    }
+
+    /// A range's adviser advises the range and nothing past it, however far
+    /// the file goes on, and ends there without waiting for the admission;
+    /// a range of one copy chunk or less gets none.
+    #[test]
+    fn a_range_adviser_stops_at_the_range_end() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let file = sparse(dir.path(), STREAM_AHEAD_BYTES * 8);
+        let chunk = crate::tunables::COPY_AHEAD_CHUNK_BYTES;
+        assert!(StreamAhead::over(Arc::clone(&file), 0, chunk).is_none());
+        let (start, len) = (4096, STREAM_AHEAD_BYTES * 2);
+        let ahead = StreamAhead::over(file, start, len).unwrap();
+        let call = crate::host::Call::detached();
+        let advised = || call.metrics().pipeline.stream_ahead_bytes.load(Relaxed);
+        let ((), ()) = with_parked_thread(
+            "the range adviser did not wake on the admission moving",
+            || ahead.run(&AtomicBool::new(false), &call),
+            || drop(Adviser(&ahead)),
+            || {
+                ahead.frontier.observe_parked();
+                assert_eq!(advised(), STREAM_AHEAD_START_BYTES);
+                // One full lead short of the end: the next lead reaches it.
+                ahead.advance(start + len - STREAM_AHEAD_BYTES);
+            },
+        );
+        assert_eq!(
+            advised(),
+            STREAM_AHEAD_START_BYTES + STREAM_AHEAD_BYTES,
+            "the first lead, then from the admission to the range's end and no further"
         );
     }
 

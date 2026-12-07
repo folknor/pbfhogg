@@ -2,15 +2,29 @@
 
 ## Read-ahead inside the passthrough copy (bygg, 2026-12-07, against `046547d3`)
 
-`cat --dedupe` pass 2's passthrough copy, run by the buffered writer, reads
-ahead of itself (`sort.md`, same heading, has the mechanism), and the pass 1
-walk lost the read-ahead grant below. Matched `dedupe-pair --dataset denmark
---with one-relation --cache cold --rounds 4`, variant `a0d7c7f7`: 334 ms to
-255 ms, paired -78 ms, faster in 4 of 4 (invocation `d82eb80c`); on the final
-code `6ff79f0e`, 329 ms to 266 ms, paired -64 ms, faster in 4 of 4
-(`584d4181`). The pair's copy
-is one coalesced range of the 487 MB base. `dedupe-self` never reaches
-passthrough and was not re-run. `--io-uring` output was not measured.
+`cat --dedupe` pass 2's passthrough copy reads ahead of itself (`sort.md`, same
+heading, has the mechanism), and the pass 1 walk lost the read-ahead grant
+below. Matched `dedupe-pair --dataset denmark --with one-relation --rounds 4`
+against `046547d3`; each row names the code it measured, all of them amends no
+ref holds, `a5da65b2` being the final code, which the landing commit ("Every
+buffered range reader shares one read-ahead adviser") carries unchanged:
+
+| Output, cache | Base | Variant | Paired | Code | Invocation |
+|---|---:|---:|---|---|---|
+| buffered, cold | 334 ms | 255 ms | -78 ms, faster 4 of 4 | `a0d7c7f7` | `d82eb80c` |
+| buffered, cold | 344 ms | 286 ms | -58 ms, faster 4 of 4 | `a5da65b2` | `16a9fc6d` |
+| buffered, warm | 187 ms | 189 ms | +2.6 ms, slower 4 of 4 | `a5da65b2` | `46af01fa` |
+| io_uring, cold, no advice on the ring | 191 ms | 203 ms | +9 ms, slower 4 of 4 | `67528886` | `42006988` |
+| io_uring, cold, advice on the ring thread | 196 ms | 199 ms | +5 ms, slower 4 of 4 | `46a1ab3f` | `e7d44257` |
+| io_uring, cold | 198 ms | 195 ms | +1 ms, faster 2 of 4, level | `a5da65b2` | `34683c54` |
+
+The pair's copy is one coalesced range of the 487 MB base. The warm cost (1.4 %)
+is the advice calls over pages already cached. On io_uring the grant's warming
+overlapped pass 1, where the copy's advice can start only with pass 2: a cell
+on `46a1ab3f` (`6d519fa8` against `dba0fb0f`) had pass 1 23 ms faster and the
+copy 26 ms slower. Advice that starts before the copy is left to an
+operation-owned adviser. `dedupe-self` never reaches passthrough and was not
+re-run.
 
 ## Dedupe pass 1 keeps its read-ahead (bygg, 2026-12-07, against `087cadf9`)
 

@@ -76,8 +76,8 @@
 //!   run can span the whole input (sort of an already-sorted planet is one
 //!   range), so this is where a cancelled run stops splicing. A copy that
 //!   reads ahead also checks it before each advice batch and again before
-//!   the call after one. On a direct
-//!   input it is checked before each chunk read and each reservation; the
+//!   the call after one. On a direct input it is checked before each chunk
+//!   read and each reservation; the
 //!   short-transfer and `EINTR` retries inside one chunk's aligned read
 //!   ([`read_aligned_in`]) are not interrupted, so a cancelled direct copy
 //!   stops within one chunk.

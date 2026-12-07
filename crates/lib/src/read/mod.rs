@@ -35,9 +35,9 @@ pub(crate) mod wire_fixtures;
 /// `pipeline_read_buf_*` and `direct_io_*_opens` sidecar counters, and the
 /// final `fadvise_willneed_wait_ns` total, at most once per invocation (the
 /// direct-open pair counts writes too, and the advice total includes the
-/// writers' range copies, which publish no total of their own; they are
-/// emitted here because this is the one end-of-invocation emitter every
-/// command reaches).
+/// writers' range copies, which publish no total of their own, and is
+/// emitted as 0 by a command that advised nothing; they are emitted here
+/// because this is the one end-of-invocation emitter every command reaches).
 ///
 /// The read-side twin of [`crate::write::emit_writer_counters`]: call it once,
 /// on the way out, after every thread of the invocation has joined - the CLI

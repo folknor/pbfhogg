@@ -2,26 +2,44 @@
 
 ## Read-ahead inside the passthrough copy (bygg, 2026-12-07, against `046547d3`)
 
-Pass 2's passthrough copy, run by the buffered writer, now asks
-`copy_file_range` for 8 MiB per call and advises `WILLNEED` over each chunk and
-64 MiB past it first (`write::copy_range::CopyAhead`). The pass 1 walk lost its
-read-ahead grant (the section below) in the same change. Matched
-`sort-cold --variant indexed --rounds 4`, variant `a0d7c7f7`, kernel
-7.3.7-x64v3-xanmod1:
+Pass 2's passthrough copy reads ahead of itself (`write::copy_range::CopyAhead`):
+the buffered writer asks `copy_file_range` for 8 MiB per call and advises
+`WILLNEED` over each chunk and 64 MiB past it first, and the io_uring writer
+advises its range reads from a `StreamAhead` thread paced by its admission.
+The pass 1 walk lost its read-ahead grant (the section below) in the same
+change. Matched `sort-cold --variant indexed --rounds 4`, kernel
+7.3.7-x64v3-xanmod1, against `046547d3` (the grant). Each row names the code
+it measured, all of them amends no ref holds; `a5da65b2` is the final code,
+which the landing commit ("Every buffered range reader shares one read-ahead
+adviser") carries unchanged, adding only comments and documents.
 
-| Input | `046547d3` (grant) | `a0d7c7f7` | Paired | Invocation |
-|---|---:|---:|---|---|
-| Germany, cold | 3,028 ms | 2,241 ms | -784 ms, faster 4 of 4 | `4de34bae` |
-| Planet, cold, after one trim | 61,180 ms | 45,802 ms | -14,570 ms, faster 4 of 4 | `37a16d63` |
-| Germany, cold, final code `6ff79f0e` | 3,173 ms | 2,226 ms | -973 ms, faster 4 of 4 | `900bac18` |
+| Output, input | Base | Variant | Paired | Code | Invocation |
+|---|---:|---:|---|---|---|
+| buffered, Germany | 3,028 ms | 2,241 ms | -784 ms, faster 4 of 4 | `a0d7c7f7` | `4de34bae` |
+| buffered, planet, after one trim | 61,180 ms | 45,802 ms | -14,570 ms, faster 4 of 4 | `a0d7c7f7` | `37a16d63` |
+| buffered, Germany | 3,274 ms | 2,259 ms | -1,026 ms, faster 4 of 4 | `a5da65b2` | `5647c309` |
+| io_uring, Germany, no advice on the ring | 1,832 ms | 1,923 ms | +87 ms, slower 4 of 4 | `67528886` | `66c9d298` |
+| io_uring, Germany, advice on the ring thread | 1,854 ms | 1,842 ms | -12 ms, faster 3 of 4 | `46a1ab3f` | `b83d6895` |
+| io_uring, Germany | 1,848 ms | 1,817 ms | -32 ms, faster 4 of 4 | `a5da65b2` | `a4140a58` |
 
-`6ff79f0e` adds the review fixes (span checks, the pool's shared lead, one
-advice-time emission per run) to `a0d7c7f7`; the planet cell was not re-run on
-it.
+`a0d7c7f7`, `67528886` and `46a1ab3f` are earlier states of the change;
+`a5da65b2` adds the review fixes (span and filesystem checks, the
+pool's divided lead, one advice-time emission per run) and the io_uring
+adviser. The buffered planet cell was not re-run on it; the buffered copy path
+it measured changed only by those checks.
 
 The grant never helped planet: its frames (about 1.8 MB) are above the window
-density gate. The planet gain is pass 2's copy alone, which read at the
-kernel's default readahead depth before.
+density gate. The buffered planet gain is pass 2's copy alone, which read at
+the kernel's default readahead depth before.
+
+io_uring planet sort could not be judged: its walls swing from 31 to 68 s with
+the drive's write state (a 31 s cell came after a nine-minute rest, a 68 s one
+straight after another 88 GB write). Advice issued on the ring's own thread
+took about 7.3 s of a 63 s run (`fadvise_willneed_wait_ns`, `501b0da9`), which
+is why the ring advises long ranges from a thread of its own; on the cells
+that fit the page cache that thread measured against advice on the ring thread
+at Germany -93 ms (`27fb3cc9`) and Denmark `dedupe-pair` -4 ms (`9ab6339c`),
+both faster in 3 of 4.
 
 Exploratory cells on the prototype, same host, before the design, best of three
 each in separate cells: Germany 3.2 s at HEAD (`a9418eec`), 2.2 s with chunking
@@ -31,10 +49,6 @@ them, both with the grant off (the tree is not stored with the cells). They
 suggest chunking alone does not account for the gain. Advising past the chunk
 in hand was not measured apart from advising the chunk itself, and only the
 64 MiB lead was tried.
-
-Not covered: `--io-uring` output, whose range copies read on its own ring and
-get no advice; its pass 2 lost the pass 1 warming without a replacement on
-files of small frames. Not measured (needs a raised `RLIMIT_MEMLOCK`).
 
 ## Pass 1 keeps its read-ahead (bygg, 2026-12-07, against `087cadf9`)
 

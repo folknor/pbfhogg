@@ -60,10 +60,6 @@ later stage reads, and which the grant does not cover. `912ec5ad` has the
 landing commit's production code. `apply-diff` gained its `--cache` param for
 this.
 
-Superseded the same day: the grant is gone, and pass 2's buffered copy reads
-ahead of itself instead (`sort.md` and `cat.md`, "Read-ahead inside the
-passthrough copy", variant `a0d7c7f7`). Every buffered walk now probes only.
-
 A pass 2 that reads ahead of its own demand would let the grant go. It is not
 built here. In an exploratory prototype, the copy loop (`copy_range_with`) copied
 in 8 MiB calls and advised `WILLNEED` up to 64 MiB ahead of each, with the grant
@@ -71,6 +67,12 @@ off. Cold Germany `sort-cold` ran 2,168, 2,138 and 2,272 ms (`6138c8c3`), and
 cold Denmark `dedupe-pair` 274 ms best of three (`d1d0751e`), both below the
 base medians above. Whether that holds as a policy for every writer backend is
 open.
+
+Superseded the same day: the grant is gone, and pass 2's copy reads ahead of
+itself instead, on every writer backend (`sort.md` and `cat.md`, "Read-ahead
+inside the passthrough copy"). Every buffered walk now probes only. The
+symbols this section names (`HeaderWalker::reading_bodies_ahead`, the
+`header_walk_prefetch_*` and `header_walk_cached_*` counters) no longer exist.
 
 The other walks read less from the device. At the last 0.1 s sample, a
 Germany `inspect` round had read 2,017 MB at the base (`291bdab2`, t=0.401 s of

@@ -15,29 +15,27 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#103 is done** (both halves landed, below). Next: #137 (it has a measured win
-  waiting), then #111, #114, #115 and #116.
-- **#137, p2, new from #103:** read-ahead with the consumer, at the writer backend that
-  runs a passthrough copy. A prototype (`.plans/proto-103-copy.patch`: 8 MiB
-  `copy_file_range` calls, `WILLNEED` 64 MiB ahead) took cold Germany sort from about
-  3.35 s to 2.14-2.27 s. Its job also deletes #103's `blob_merge` grant and the residency
-  and episode machinery that exists only for it. Read the codex objections in the ticket
-  first: a global default is the wrong place, `will_need` has no refusal signal,
-  parallel workers multiply the lead, io_uring never reaches that loop, a cloned range
-  reads nothing. Core change: full procedure. The ticket was retitled; its last comment
-  holds the rescope, the prototype cells and the objections in full.
+- **#137 is done** (below). Next: #111, #114, #115 and #116.
+- **New from #137:** #138 (p3, correctness: a same-file range copy can read bytes it has
+  just written; pre-existing, not widened) and #139 (p3, an operation-owned adviser
+  across a pass 2 plan's ranges, with a fragmented cold cell as its entry criterion).
 - **#136, p2:** the fused pipeline keeps fewer decode workers busy than the ordered
   pool. It is where getparents' accepted losses would be won back (the user's
   "performance side-quest"). Its first experiment touches a recorded ruling: ask first.
 - **The job also covers the open tickets filed on the way**, low priority and listed
   below: #125 to #127 and #129 to #135. Start with #130 and #131 together.
-- **Nothing is in progress.** The #128 and both #103 commits are local. The user pushes.
-  The #103 history holds one prototype commit (`bf7e8679`, "always takes the full scan
-  arm") under the getparents landing commit, since `git reset` is not allowlisted.
-- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #117, #123 and #128. #107
-  closed without a code change. The rest landed (below).
+- **Nothing is in progress.** The #128, #103 and #137 commits are local. The user
+  pushes. Prototype commits stay in history under their landing commits, since
+  `git reset` is not allowlisted: `bf7e8679` (#103) and `12d9fec9` (#137).
+- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #117, #123, #128 and #137.
+  #107 closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
-  fully cached file; a miss-gated start needs the sparse refill to see the cache first).
+  fully cached file; a miss-gated start needs the sparse refill to see the cache first,
+  and #137 deleted the cache-only read it would have used).
+- **io_uring benches need `RLIMIT_MEMLOCK` raised** for the registered buffers. A
+  session cannot raise it; the user raises it on the Claude Code process
+  (`sudo prlimit --pid PID --memlock=unlimited:unlimited`), and every later brokkr
+  inherits it. `sort-cold` and `dedupe-pair` now take `--io-uring yes`.
 - **Parked:** #119. Ask the user before starting. Its case is simpler code and a firm
   memory limit, and nothing measured says it makes a read faster. Keep
   `.plans/scout-119.md` until it is settled.
@@ -54,6 +52,29 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #137 landed
+
+Every reader of a buffered input range is driven by one `WILLNEED` adviser
+(`write::copy_range::CopyAhead`, `ReadAhead`): the kernel copy in 8 MiB calls with a
+64 MiB lead (divided among the `pwrite` pool's workers), its userspace fallback
+continuing that frontier, and the io_uring writer through a `StreamAhead` thread
+clipped to the range (`StreamAhead::over`), inline for ranges of one chunk or less.
+The kernel copy advises only on ext4, xfs, btrfs and tmpfs, never across devices or
+over unrepresentable spans, and not on clone-aligned starts. The `blob_merge` pass 1
+grant and everything only it used is gone. Records: `sort.md`, `cat.md`,
+`apply-changes.md`, "Read-ahead inside the passthrough copy".
+
+- **Cold buffered:** planet sort 61.2 to 45.8 s, Germany 3.27 to 2.26 s, Denmark
+  `dedupe-pair` 344 to 286 ms, all 4 of 4. **io_uring:** Germany sort -32 ms 4 of 4,
+  Denmark level. Accepted: warm `dedupe-pair` +2.6 ms (advice over cached pages).
+- **Measure every backend the change moves.** The io_uring arm, unmeasured until the
+  memlock limit was raised, lost 5 % without advice and lost planet time with advice on
+  its own thread (7 s of advice calls on the submit-and-reap thread).
+- **Planet io_uring sort is drive-bound on bygg**: 31 to 68 s walls on identical code,
+  by write state. Judge read changes on cells that fit the page cache.
+- **Name the code each row measured.** Amends orphan hashes; the claude l4 round caught
+  records quoting a "final" commit that was not the final code.
 
 ### What #103 landed (the window half)
 
@@ -158,13 +179,14 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #137 | Read-ahead for passthrough copies, at the writer backend | Next. Prototype and objections in the ticket; deletes #103's grant |
 | #136 | Fused pipelined reads keep fewer decode workers busy | The performance side-quest; ask before its first experiment |
 | #111 | Unindexed and forced input is read whole by every pass | Low priority. Simple extract takes unindexed input without `--force`, by design (#106) |
 | #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
 | #115 | `seekable_from_path` still seeks and reads a sentinel | Small |
 | #116 | Test coverage left for the positional mode | Tests only |
 | #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
+| #138 | A same-file range copy can read bytes it has just written | Correctness, pre-existing; validate whole spans or refuse same-file copies |
+| #139 | Operation-owned read-ahead across a pass 2 plan's ranges | Needs a fragmented cold cell first |
 
 ## Loose ends
 
@@ -173,10 +195,11 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
   off by hand.
 - **One stale sentence the scouts found**, small: `reference/indexdata-trust.md` says
   extract keeps no observed node extents, which multi-region extract does.
-- **Scout and review reports of closed tickets** are still in `.plans/`, with the
-  prototype patches. Keep `scout-119.md`, and `proto-103-copy.patch`,
-  `scout-103-merge.md` and `review-103-windows-claude.md` for #137. The other #103
-  and #128 reports are deleted. `rm` asks for confirmation here; use `rm -f`.
+- **Scout and review reports**: only `.plans/scout-119.md` is kept, until #119 is
+  settled; the #103, #128 and #137 reports are deleted. `rm` asks for confirmation
+  here; use `rm -f`.
+- **New from #137's reviews:** #140 (p3, `InputFile::from_parts` takes an `O_DIRECT`
+  descriptor as buffered).
 - **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
   noted on #119, not built.
 
@@ -772,5 +795,19 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - Both l4 rounds found no code defect, and both changed the outcome: codex found the
   regression my benches could not reach, claude found the right place for its fix.
 - `apply-diff` gained `--cache` (bench version 2).
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
+  final code.
+
+### Session 17: #137 landed
+
+- A two-arm prototype (advice on and off, one toggle) showed before any design that the
+  advice was the whole gain and chunking nothing.
+- Every review round widened the change: codex found the same-file overlap hazard of
+  chunking (#138) and the unrepresentable-span partial write; claude found the
+  fallback and io_uring paths left without advice. The io_uring arm, measured only once
+  the user raised the memlock limit, lost without advice and needed its own thread.
+- The user stepped away mid-ticket and asked for autonomous work; the adviser thread,
+  the final rounds, the records and the landing were done without them.
+- `sort-cold` (version 3) and `dedupe-pair` (version 5) gained `--io-uring`.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code.

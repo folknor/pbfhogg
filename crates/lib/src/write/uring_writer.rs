@@ -46,7 +46,6 @@ const OUT_FD_IDX: u32 = 0;
 /// buffered writer's, since one thread admits one range at a time.
 const RANGE_READ_AHEAD: super::copy_range::CopyAhead =
     super::copy_range::CopyAhead::lead(crate::tunables::COPY_AHEAD_BYTES);
-
 /// Set in the user_data of a range read; clear in a write's, whose upper
 /// bits hold a length of at most `IO_BUF_BYTES << 16`.
 const UD_READ: u64 = 1 << 63;
@@ -969,7 +968,7 @@ impl UringState {
     fn queue_range(
         &mut self,
         input: &InputFile,
-        mut offset: u64,
+        offset: u64,
         len: u64,
         cancel: &crate::host::Recorder,
     ) -> Result<()> {
@@ -1015,28 +1014,67 @@ impl UringState {
             self.scratch = scratch;
             return result;
         }
+        // A long range is advised from a thread of its own, paced by the
+        // admitted position (`read::stream_ahead::StreamAhead::over`): the
+        // advice calls of a long range take seconds (planet sort: about 7 s
+        // of 63 s), which on this thread would stall the ring they feed. A
+        // refused thread leaves the range advised inline instead.
+        if state.is_some()
+            && let Some(ahead) = crate::read::stream_ahead::StreamAhead::over(
+                std::sync::Arc::clone(input.file()),
+                offset,
+                len,
+            )
+        {
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            let advised = crate::threads::scope(cancel.handle(), |scope| {
+                let _adviser = ahead.start(scope, &shutdown, cancel)?;
+                // The guard stops the adviser when admission returns, on an
+                // error too, before the scope joins it.
+                Some(self.admit(input, offset, end, None, cancel, &mut |queued| {
+                    ahead.advance(queued);
+                    Ok(())
+                }))
+            });
+            if let Some(result) = advised {
+                return result;
+            }
+        }
+        // A short range (at most one chunk) advises inline: at most one
+        // chunk of advice, the whole range, after its first read.
+        self.admit(
+            input,
+            offset,
+            end,
+            align,
+            cancel,
+            &mut |queued| match &mut state {
+                Some(state) if queued < end => state.refill(queued, end, cancel, &mut advise),
+                _ => Ok(()),
+            },
+        )
+    }
+
+    /// The admission loop of [`Self::queue_range`]: reserve and publish the
+    /// reads of `offset..end`, telling `progress` where each buffered read
+    /// ends, then submit.
+    fn admit(
+        &mut self,
+        input: &InputFile,
+        mut offset: u64,
+        end: u64,
+        align: Option<usize>,
+        cancel: &crate::host::Recorder,
+        progress: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
         let buf_size = self.pool.buf_size as u64;
-        let mut first = true;
         while offset < end {
             cancel.check()?;
             offset = match align {
                 None => {
                     let want = (end - offset).min(buf_size);
                     let queued = offset + self.queue_buffered(input, offset, want)? as u64;
-                    if let Some(state) = &mut state
-                        && queued < end
-                    {
-                        if first {
-                            // The range's first read goes to the kernel ahead
-                            // of its first advice batches, which take a while
-                            // (`enter` makes a submission attempt; an
-                            // interrupted one leaves the read for the next).
-                            self.enter(0)
-                                .map_err(|e| e.context("io_uring range read submit failed"))?;
-                        }
-                        state.refill(queued, end, cancel, &mut advise)?;
-                    }
-                    first = false;
+                    progress(queued)?;
                     queued
                 }
                 Some(a) => {

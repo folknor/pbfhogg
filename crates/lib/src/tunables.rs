@@ -443,21 +443,24 @@ pub(crate) const HEADER_WINDOW_SIZE: usize = 1024 * 1024;
 /// cap is smaller than this would still drop the tail of each call.
 pub(crate) const WILLNEED_CALL_BYTES: u64 = 128 * 1024;
 
-/// The bytes one `copy_file_range` call asks for when the sink running a
-/// range copy reads ahead of it (`write::copy_range::CopyAhead::Advise`),
-/// and the batch its `WILLNEED` advice goes out in. Each call is the point
-/// where the copy's progress moves the advice forward and the cancellation
-/// token is checked. Chunking alone was measured to buy nothing: cold Germany
-/// `sort` ran 3.7 s with 8 MiB calls and no advice, about what no read-ahead
-/// at all runs (`reference/performance/sort.md`, "Read-ahead inside the
-/// passthrough copy").
+/// The bytes one `copy_file_range` call asks for when the range copy reads
+/// ahead of itself (`write::copy_range::CopyAhead`), the batch its `WILLNEED`
+/// advice goes out in, and the deficit at which a reader refills it. Each
+/// call is the point where the copy's progress moves the advice forward and
+/// the cancellation token is checked. An exploratory pair suggests chunking
+/// alone does not account for the gain: cold Germany `sort` ran 3.7 s with
+/// 8 MiB calls and no advice against 2.2 s with advice
+/// (`reference/performance/sort.md`, "Read-ahead inside the passthrough
+/// copy"). Only this size was tried.
 pub(crate) const COPY_AHEAD_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
-/// How far past the chunk being copied a range copy that reads ahead advises
-/// `WILLNEED`, clipped to the range. The copy's own demand reads get the
-/// kernel's default readahead window and nothing deeper, so a cold range
-/// copied whole reads at shallow queue depth; this keeps the device queue
-/// full ahead of it. Cold `sort` on the bench host, matched against the old
+/// How far past the demand a buffered range read or copy advises `WILLNEED`,
+/// clipped to the range: the lead of a sink that runs one range at a time
+/// (the buffered writer and the io_uring writer's inline advice); the
+/// `pwrite` pool divides it among its workers. The copy's own demand reads
+/// get the kernel's default readahead window and nothing deeper, so a cold
+/// range copied whole reads at shallow queue depth; this keeps the device
+/// queue full ahead of it. Cold `sort` on the bench host, matched against the old
 /// pass 1 warming: Germany 3.0 to 2.2 s, planet 61 to 46 s
 /// (`reference/performance/sort.md`). Only this distance was tried.
 pub(crate) const COPY_AHEAD_BYTES: u64 = 64 * 1024 * 1024;

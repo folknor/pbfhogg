@@ -58,11 +58,13 @@ The streamed routes issue no payload `WILLNEED` advice ahead of the
 workers; the completed-schedule routes do. A buffered walker reads at most
 a probe per refill and advises nothing; its header helpers read ahead of it.
 That includes the `sort` and `cat --dedupe` pass 1 walk: the bodies its pass 2
-copies are read ahead by the copy itself (`write::copy_range::CopyAhead`):
+copies are read ahead by the copy itself (`write::copy_range::CopyAhead`): one
+adviser per buffered range, driven by whoever reads it. The kernel copy makes
 bounded `copy_file_range` calls, each after `WILLNEED` advice over the chunk
-and a lead past it, the full lead on the buffered writer and one split among
-the workers on the `pwrite` pool. The io_uring writer reads its copies on its
-own ring and gives them no such advice.
+and a lead past it (the full lead on the buffered writer, one divided among
+the workers on the `pwrite` pool); its userspace fallback continues that
+advice; the io_uring writer advises a long range from a `StreamAhead` thread
+paced by its admitted reads, and a short one inline.
 
 ### Ordered pread pool
 

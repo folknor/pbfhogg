@@ -58,6 +58,18 @@ pub(crate) fn open(path: &Path) -> Result<File> {
     File::open(path).map_err(|e| named("open", path, e))
 }
 
+/// The refusal of an input that is not a regular file, for a reader that
+/// needs one: a pin ([`PinnedInput::pin`]) and every reader opened from one.
+#[cold]
+fn not_regular(path: &Path) -> Error {
+    Error::invalid_argument(format!(
+        "{} is not a regular file: this read needs a regular file as input (a \
+         FIFO, a socket or a device will not do); write the stream to a file \
+         first and pass that",
+        path.display()
+    ))
+}
+
 /// `fs::read_to_string`, naming `path` in the error. Content that is not
 /// UTF-8 is malformed input, not an I/O failure: every text input read here
 /// (an expressions file, an ID list, an extract config or region file) has
@@ -473,7 +485,7 @@ impl PinnedInput {
         host: &crate::host::Host,
     ) -> Result<Self> {
         let host = host.enter()?;
-        let mut pin = Self::pin_with(path, &host, true)?;
+        let mut pin = Self::pin_with(path, &host.invocation, true)?;
         if let Some(reopen_path) = reopen_path {
             let probe = open_nonblocking(reopen_path, 0).map_err(|e| named("open", path, e))?;
             pin.verify(&probe)?;
@@ -491,17 +503,27 @@ impl PinnedInput {
     /// a regular file; the error names it.
     pub fn pin(path: &Path, host: &crate::host::Host) -> Result<Self> {
         let host = &host.enter()?;
+        Self::pin_in(path, &host.invocation)
+    }
+
+    /// Pin `path` under `invocation`, whose fault plan the pin's opens
+    /// consult (see `crate::test_hooks`).
+    pub(crate) fn pin_in(path: &Path, invocation: &crate::host::Invocation) -> Result<Self> {
         #[cfg(pbfhogg_test_hooks)]
-        let force_path = host.invocation.faults().forces_pin_path_reopen();
+        let force_path = invocation.faults().forces_pin_path_reopen();
         #[cfg(not(pbfhogg_test_hooks))]
         let force_path = false;
-        Self::pin_with(path, host, force_path)
+        Self::pin_with(path, invocation, force_path)
     }
 
     #[cfg(unix)]
-    fn pin_with(path: &Path, host: &crate::host::Entered<'_>, force_path: bool) -> Result<Self> {
+    fn pin_with(
+        path: &Path,
+        invocation: &crate::host::Invocation,
+        force_path: bool,
+    ) -> Result<Self> {
         #[cfg(not(pbfhogg_test_hooks))]
-        let _ = host;
+        let _ = invocation;
         // On Linux the anchor is an `O_PATH` descriptor, which is no reader:
         // judging a FIFO must not become one, or a waiting writer connects
         // to it and what it writes is dropped when the anchor closes. It is
@@ -517,12 +539,7 @@ impl PinnedInput {
         let meta = anchor.metadata().map_err(|e| named("stat", path, e))?;
         let kind = meta.file_type();
         if !kind.is_file() {
-            return Err(Error::invalid_argument(format!(
-                "{} is not a regular file: this command needs a regular file as input \
-                 (a FIFO, /dev/stdin, a socket or a device will not do); write the \
-                 stream to a file first and pass that",
-                path.display()
-            )));
+            return Err(not_regular(path));
         }
         let identity = identity_of(&meta);
         let reopen = if !force_path && procfs_reopens(&anchor, identity) {
@@ -536,27 +553,26 @@ impl PinnedInput {
             identity,
             reopen,
             #[cfg(pbfhogg_test_hooks)]
-            cancel: host.invocation.clone(),
+            cancel: invocation.clone(),
         })))
     }
 
     #[cfg(not(unix))]
-    fn pin_with(path: &Path, host: &crate::host::Entered<'_>, _force_path: bool) -> Result<Self> {
+    fn pin_with(
+        path: &Path,
+        invocation: &crate::host::Invocation,
+        _force_path: bool,
+    ) -> Result<Self> {
         #[cfg(not(pbfhogg_test_hooks))]
-        let _ = host;
+        let _ = invocation;
         let meta = metadata(path)?;
         if !meta.is_file() {
-            return Err(Error::invalid_argument(format!(
-                "{} is not a regular file: this command needs a regular file as input \
-                 (a FIFO, /dev/stdin, a socket or a device will not do); write the \
-                 stream to a file first and pass that",
-                path.display()
-            )));
+            return Err(not_regular(path));
         }
         Ok(Self(Arc::new(Pin {
             path: Arc::from(path),
             #[cfg(pbfhogg_test_hooks)]
-            cancel: host.invocation.clone(),
+            cancel: invocation.clone(),
         })))
     }
 
@@ -1032,7 +1048,7 @@ mod pin_tests {
     fn procfs_reopen_reads_the_pinned_file_after_a_replace_and_an_unlink() {
         let dir = crate::path_guard::tests::scratch();
         let (input, replacement) = fixture(dir.path());
-        let pin = PinnedInput::pin_with(&input, &Host::for_tests().entered(), false).unwrap();
+        let pin = PinnedInput::pin_with(&input, &Host::for_tests().invocation, false).unwrap();
         if !pin.reopens_through_procfs() {
             crate::test_support::skip(
                 "procfs cannot reopen the pinned file; path mode has its own test.",
@@ -1118,7 +1134,7 @@ mod pin_tests {
     fn path_reopen_refuses_a_replaced_input() {
         let dir = crate::path_guard::tests::scratch();
         let (input, replacement) = fixture(dir.path());
-        let pin = PinnedInput::pin_with(&input, &Host::for_tests().entered(), true).unwrap();
+        let pin = PinnedInput::pin_with(&input, &Host::for_tests().invocation, true).unwrap();
         assert!(!pin.reopens_through_procfs());
         assert_eq!(read_all(pin.open().unwrap()), b"original");
 
@@ -1142,7 +1158,7 @@ mod pin_tests {
         use std::os::unix::ffi::OsStrExt as _;
         let dir = crate::path_guard::tests::scratch();
         let (input, _) = fixture(dir.path());
-        let pin = PinnedInput::pin_with(&input, &Host::for_tests().entered(), true).unwrap();
+        let pin = PinnedInput::pin_with(&input, &Host::for_tests().invocation, true).unwrap();
         std::fs::remove_file(&input).unwrap();
         let c_path = std::ffi::CString::new(input.as_os_str().as_bytes()).unwrap();
         // SAFETY: `c_path` is a NUL-terminated path that outlives the call.
@@ -1164,7 +1180,7 @@ mod pin_tests {
         let mut pins: Vec<PinnedInput> = [false, true]
             .into_iter()
             .map(|force_path| {
-                PinnedInput::pin_with(&input, &Host::for_tests().entered(), force_path).unwrap()
+                PinnedInput::pin_with(&input, &Host::for_tests().invocation, force_path).unwrap()
             })
             .collect();
         #[cfg(pbfhogg_test_hooks)]
@@ -1203,7 +1219,7 @@ mod pin_tests {
         use std::os::unix::io::AsRawFd as _;
         let dir = crate::path_guard::tests::scratch();
         let (input, _) = fixture(dir.path());
-        let pin = PinnedInput::pin_with(&input, &Host::for_tests().entered(), true).unwrap();
+        let pin = PinnedInput::pin_with(&input, &Host::for_tests().invocation, true).unwrap();
         // SAFETY: the anchor is open for the call.
         let flags = unsafe { libc::fcntl(pin.0.anchor.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0);

@@ -338,6 +338,26 @@ for blob in &mut reader {
 
 `BlobReader::open(path, true)` opens with O_DIRECT, same as `ElementReader::open`.
 
+For seeking and header walks over a regular file, `BlobReader::seekable_from_path(path)` returns a `SeekableBlobReader` (`SeekableBlobReader::open_with(source, &host)` binds a host, and takes a path or a `PinnedInput`). It iterates like a `BlobReader`, walks headers with `next_header_skip_blob()`, which passes each payload by its extent without a payload read of its own, and seeks with `seek`, `seek_raw` and `blob_from_offset`, in any mix. The file is read by position. Readahead follows the walk: sequential while it reads frames or walks small ones, off during a long run of skipped large payloads. A header window or readahead can still fetch payload bytes a header walk passes over. `position()` says where the next read starts without moving anything. The file's size is captured at open; a seek past it reads as the end. A FIFO, socket or device is refused: read a pipe or socket with `BlobReader::new`. (`BlobReader::new_seekable` takes a reader that implements `BlobReaderSource` and asks it for its position at once, so it is for a seekable stream, not a pipe.)
+
+```rust
+use pbfhogg::{BlobReader, BlobType};
+
+let mut reader = BlobReader::seekable_from_path("crates/lib/tests/test.osm.pbf")?;
+let mut data = Vec::new();
+while let Some(next) = reader.next_header_skip_blob() {
+    let (header, offset) = next?;
+    if header.blob_type() == BlobType::OsmData {
+        data.extend(offset);
+    }
+}
+for offset in data {
+    let blob = reader.blob_from_offset(offset)?;
+    println!("blob at {:?}", blob.offset());
+}
+# Ok::<(), pbfhogg::Error>(())
+```
+
 ### Projecting ways during block construction
 
 Block construction validates every way's ref and inline-location arrays,

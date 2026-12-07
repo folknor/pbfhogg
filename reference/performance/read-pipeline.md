@@ -1,5 +1,87 @@
 # Read Pipeline
 
+## The public seekable reader (bygg, 2026-12-07, `2ccd37f3` against `196c9aac`)
+
+`BlobReader::seekable_from_path` used to return a `BlobReader<BufReader<File>>`
+whose header walk passed each payload by seeking to its last byte and reading
+a sentinel, which refilled the 256 KiB buffer at the far side. It now returns a
+`SeekableBlobReader` in `FileReader`'s positional mode: sequential advice from
+the open, 1 MiB header windows over dense frames with `WILLNEED` two windows
+ahead, and `RANDOM` advice over a run of skipped sparse payloads. The
+instrument is `pbfhogg-bench seekable-walk` (bench `seekable-walk`), which calls
+only `seekable_from_path`, `next_header_skip_blob` and the iterator, so both
+revisions run the same source. Base `196c9aac` is the old reader with the
+instrument. The measured code is `2ccd37f3` (tag `measured/115-final`); the
+landing commit differs from it in documents only. The control `9473edf5` (tag
+`measured/115-control`) is that code with the walk-following advice disabled,
+for the mixed walk, which the base instrument does not have. Matched
+`brokkr bench --rounds 4`, kernel 7.3.7-x64v3-xanmod1, `--cache cold` (the
+input evicted before each child). One trim at the head of the planet rows.
+
+| Walk | Base median | Final median | Paired median | Faster | Invocation |
+|---|---:|---:|---:|---|---|
+| headers, Germany (62,462 frames of about 75 KB) | 1,251 ms | 1,256 ms | +4 ms | 2 of 4 | `7a4ab152` |
+| iteration (`next()`), Germany | 1,243 ms | 1,082 ms | -163 ms | 3 of 4 | `0c8dfa85` |
+| headers, planet (about 1.8 MB frames) | 19,096 ms | 6,645 ms | -12,450 ms | 4 of 4 | `db3f6abd` |
+| mixed, planet: every 50th frame whole, the rest by header (control, then final) | 9,750 ms | 8,364 ms | -1,390 ms | 4 of 4 | `445c8d7c` |
+
+Device reads by the last /proc sample of the first round's cells (sampled
+every 0.1 s, so short of the full total): planet headers, old 23,355,617,280
+bytes at 19.6 s (`fbad0f36`), new 690,921,472 at 6.6 s (`68d1dd0d`); Germany headers, old
+4,576,665,600 at 1.3 s (`1a346970`), new 2,736,361,472 at 1.2 s
+(`f75e078a`). Why the Germany walk is now level is inferred, not observed:
+without the forward advice the windows read the same bytes and the walk took
++285 ms (`1d65e5a1`, the variant before it); with it the gap closed.
+
+Superseded matched rounds, kept for the record: the variant before the
+forward advice, the walk-following advice and the pin-based open (`d4308f27`,
+unreferenced): Germany headers 1,236 to 1,521 ms (`1d65e5a1`), Germany
+iteration 1,240 to 1,244 ms (`d5a87a85`), planet headers 19,243 to 8,387 ms
+(`e6d66072`).
+
+How the design was chosen, from exploratory cells on the same host, cold
+(Germany `--iterations 3`, best of three; planet `--iterations 1`, one
+iteration each, so the planet advice difference rests on one cell per arm;
+prototypes in the dirty tree on `3a66c579`, not kept). The old constructor
+opened with no advice of its own (default kernel readahead); the new one
+advises `POSIX_FADV_SEQUENTIAL`.
+
+| Arm | Germany headers | Germany `next()` | Planet headers |
+|---|---:|---:|---:|
+| old stream | 1,242 ms (`146831cb`) | 1.2 s (`b6148ad9`) | 19.6 s (`9c1f16ed`) |
+| positional, probes, `RANDOM` | 5.4 s (`3782d718`) | | |
+| positional, windows, `RANDOM` | 1.6 s (`2e7f8a73`) | 2.7 s (`4d2bf7dd`) | 7.2 s (`b329d20b`) |
+| positional, windows, sequential | 1.5 s (`2768aff8`) | 1.2 s (`73c0228f`) | 8.9 s (`e41414a1`) |
+
+- **Probes alone** pay one device latency per frame on a cold file of small
+  frames: Germany 5.4 s. Windows close most of that.
+- **`RANDOM` advice** (what the pipeline's positional walks use) more than
+  doubled a whole-file iteration, each kept body a synchronous read at queue
+  depth one. Sequential advice matched the stream. On planet it costs 1.7 s
+  of header walk, the readahead past each probe: 1.39 GB read against 0.68 GB.
+  The planet header walks should read no windows (the frames are above the
+  threshold), so they would differ in advice alone; the instrument counts
+  no windows, so that is inferred from the frame sizes, not observed.
+- **Warm**, Germany headers: the new reader 62 ms (`f18ad086`), the old 108 ms
+  (`f6020aa9`), at the variant before the forward advice.
+- **The cold dense loss** (+285 ms on Germany headers at that variant):
+  bridging each window to the previous one's end changed nothing (1.5 s,
+  `2556285d`); advising `WILLNEED` two windows past each window gave 1,257 ms
+  (`61c65c8f`), and 1.1 s on Germany iteration (`bea5ba27`). Kept, with the
+  matched result above.
+- **Advice that follows the walk**: `RANDOM` after 8 skipped payloads of
+  sparse frames in a row, sequential again at a kept payload, a window or a
+  moving seek. Exploratory single cells: planet headers 7.2 s (`6efb13f1`),
+  planet mixed 8.3 s (`65c44383`) against 9.7 s with it disabled
+  (`465df8f6`). Kept, with the matched mixed result above. A walk that keeps a
+  frame at least every 8 frames stays sequential throughout; that boundary
+  was not measured.
+- Not measured: a walk whose headers are cached and whose payloads are not,
+  where a window can turn a cached probe into a device read across skipped
+  payloads; and a header walk followed by `blob_from_offset` over chosen
+  frames (the guide's pattern), whose cost depends on how many frames it
+  revisits and in what order.
+
 ## Header windows off beside the helpers (bygg, 2026-12-07, against `087cadf9`)
 
 A buffered `HeaderWalker` walk reads at most a 4 KiB probe per refill (a probe

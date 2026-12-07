@@ -15,6 +15,10 @@ pub(crate) enum Walk {
     Headers,
     /// Read every frame whole: the iterator.
     Frames,
+    /// Read every 50th frame whole with the iterator and pass the rest with
+    /// `next_header_skip_blob`: a selective walk that switches between the
+    /// two on one reader.
+    Mixed,
 }
 
 /// Walk `input` from its start to its end and report the frame count and
@@ -48,6 +52,20 @@ pub(crate) fn walk(
                 frames += 1;
             }
         }
+        Walk::Mixed => loop {
+            host.invocation.check()?;
+            if frames % 50 == 0 {
+                let Some(blob) = reader.next() else { break };
+                std::hint::black_box(blob?);
+            } else {
+                let Some(next) = reader.next_header_skip_blob() else {
+                    break;
+                };
+                let (header, _) = next?;
+                payload_bytes += u64::try_from(header.get_blob_size()).unwrap_or(0);
+            }
+            frames += 1;
+        },
     }
     let elapsed_ms = start.elapsed().as_millis();
     eprintln!("frames={frames}");

@@ -4,6 +4,26 @@
 
 ### Breaking
 
+- **`BlobReader::seekable_from_path` returns a `SeekableBlobReader`, which
+  reads the file by position.** A header walk (`next_header_skip_blob`)
+  passes each payload by its extent, without a payload read of its own
+  (readahead and header windows can still fetch some of those bytes). In
+  matched cold rounds on one NVMe host (bygg, at `2ccd37f3`), a planet
+  header walk took 6.6 s against 19.1 s, a header walk of Germany's small
+  frames the same 1.25 s, and a whole-file iteration of Germany 1.08 s
+  against 1.24 s. The new type iterates,
+  walks headers and seeks (`seek`, `seek_raw`, `blob_from_offset`) like the
+  old `BlobReader<BufReader<File>>`, and adds `position()`, which reports
+  where the next read starts without moving anything (use it instead of
+  `seek_raw(SeekFrom::Current(0))`). The file's size is captured at open:
+  `SeekFrom::End` counts from it, and a seek past it reads as the end. A
+  FIFO, socket, device or directory is now refused at open, without
+  connecting to a FIFO's writer; read a pipe or socket with
+  `BlobReader::new`. The open pins the file (`PinnedInput`), so a file
+  replaced at the path between pinning and opening is refused as
+  `InputReplaced`. `SeekableBlobReader::open_with(source, &host)` takes a
+  path or a `PinnedInput` and binds a host's invocation and diagnostics, in
+  place of an `invocation` builder. The reader is `Send` and `Sync`.
 - **`InputFile` no longer adopts or hands out a descriptor.**
   `InputFile::from_parts`, `InputFile::file` and `FileReader::raw_fd` are
   gone from the public API. An `InputFile` adopted from a caller's

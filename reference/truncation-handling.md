@@ -160,10 +160,13 @@ there is no per-command relaxation. The contract sites are:
 
 Shape 4 is detected by whatever the source can do, and reported the
 same way whatever it was: a stream counts the bytes its bounded read
-delivered against the declared `datasize`; a seekable stream skips
-the payload with `BlobReaderSource::skip_relative` (which keeps a
-`BufReader`'s buffer) and reads one sentinel byte, because a seek
-past the end succeeds and only a read can tell; a `FileReader` skips
+delivered against the declared `datasize`; a seekable stream
+(`BlobReader::new_seekable`) skips the payload with
+`BlobReaderSource::skip_relative` (which keeps a `BufReader`'s buffer)
+and reads one sentinel byte, because a seek past the end succeeds and
+only a read can tell; the public seekable reader
+(`BlobReader::seekable_from_path`, `SeekableBlobReader`) reads a regular
+file in `FileReader`'s positional mode, below; a `FileReader` skips
 through `FileReader::skip` (the same for buffered input; for O_DIRECT
 a read of the skipped bytes that discards them, counted against the
 skip as a stream's bounded read is);
@@ -196,22 +199,30 @@ layer and so differ by reader:
     on the probing `HeaderWalker` walks that select by header, its
     framing, its declared extent and its header-level checks at the
     walk's own logical point, and nothing about its payload: the
-    payload is not read, its envelope never checked, so a malformed or
-    unreadable payload there is not reported;
+    payload is skipped by its extent without a payload read of its own,
+    its envelope never checked, so a malformed or unreadable payload
+    there is not reported;
   - on a stream (a pipe, a generic `Read`), which must consume the
     payload to reach the next header, the filtered pipelined read still
     validates the rejected payload's `Blob` envelope, and any read of
     those bytes can fail; a raw-frame or opaque skip consumes them
     without validating.
   The bytes a positional walk does not read can still be touched
-  incidentally: a header probe spanning a small payload, the page or
-  folio granularity of the kernel's reads, `O_DIRECT` alignment, a
-  speculative helper's bounded seed search, and the stream read of the
-  leading header before a pipelined read switches to positional.
+  incidentally: a header probe spanning a small payload, a header
+  window (on an `O_DIRECT` `HeaderWalker` walk or the public seekable
+  reader, over dense frames) spanning many, the seekable reader's forward
+  `WILLNEED` advice past each such window,
+  kernel readahead on the public seekable reader (sequential from its
+  open, advised off only during a long run of skipped sparse payloads,
+  where the other positional walks advise it off throughout), the page or
+  folio granularity of the kernel's reads, `O_DIRECT`
+  alignment, a speculative helper's bounded seed search, and the stream
+  read of the leading header before a pipelined read switches to
+  positional.
 - Reads past what the walk needs. A positional walk's 4 KiB header probe
-  reads bytes past the header it needs; a failed probe (or, on a
-  `HeaderWalker` walk that reads windows, which is an `O_DIRECT` one, a
-  failed window) is retried for exactly the bytes
+  reads bytes past the header it needs; a failed probe (or, on a walk
+  that reads windows, an `O_DIRECT` `HeaderWalker` walk or the public
+  seekable reader, a failed window) is retried for exactly the bytes
   needed, so a fault in bytes the walk passes over is not reported, and
   since an I/O error cannot say which bytes caused it, a transient fault
   in the needed bytes that the retry does not meet goes unreported too.
@@ -237,7 +248,17 @@ layer and so differ by reader:
   shorter than it when the walk reaches its clean end, are refused at
   the input's path (the file changed size; neither is a truncation of
   a frame). A rewrite in place is outside the contract, as everywhere
-  (the Stance).
+  (the Stance). The public seekable reader keeps that size from open
+  across its seeks: `End` counts from it, a target past it reads as the
+  end (after the shrink check, with no read there), and every successful
+  seek forgets a clean end already reached, so a walk that seeks back to
+  the captured end reads there again and is refused if the file grew or
+  shrank since. Every positional walk trusts the size the file reports:
+  the entry checks one byte at that size, which refuses a file whose reads
+  run past it, but nothing proves the bytes before it readable, so a file
+  that overstates its size passes a header walk whose skipped payloads
+  lie in the part it cannot deliver. Such a file is read as a stream
+  (`BlobReader::new`).
 - Shape 5 is invisible to every frame reader; it surfaces when the
   payload is decompressed.
 

@@ -252,8 +252,9 @@ Only the pipelined iteration methods honour it; the sequential `for_each` and
 opened from a regular file reads a selection that can reject a blob in
 `FileReader`'s positional mode (`crates/lib/src/read/positional_source.rs`):
 the stage 1 walk is the stream's, frame for frame, but a rejected data blob's
-payload is passed by its declared extent, never read, and its envelope never
-checked. Any other reader, or a selection that can reject nothing, streams.
+payload is passed by its declared extent, without a payload read of its own,
+and its envelope never checked. Any other reader, or a selection that can
+reject nothing, streams.
 "Can reject" is a property of the selection's configuration, decided once
 before the walk, not of what it rejects in a given file: a kind filter over
 an unindexed file goes positional and reads every body by position. Files that
@@ -266,7 +267,25 @@ data blob whether the input is indexed and streams it when it is not; a filter
 on a library reader has no such check. Whether it is
 ahead or behind on `O_DIRECT` planet is unknown, and slower storage was not
 measured. The same mode serves the serial header-first walks (`cat --type`,
-`inspect --show-element`, a kind-restricted `diff`, the front probes).
+`inspect --show-element`, a kind-restricted `diff`, the front probes). These
+walks advise readahead off and read 4 KiB header probes
+(`positional_source::Acquisition::PROBES_RANDOM`), with or without helpers.
+
+The public seekable reader (`BlobReader::seekable_from_path`,
+`SeekableBlobReader`) is the one positional-mode walk that reads windows
+(`positional_source::Acquisition::WINDOWS_SEQUENTIAL`, the only window-enabled preset of
+`PositionalSource`; the `O_DIRECT` `HeaderWalker` reads windows through its own
+source). It opens with sequential advice, so a whole-file iteration reads
+like a stream; over dense frames it reads 1 MiB header windows instead of
+probes and advises `WILLNEED` two windows ahead, so a header walk of a cold
+file of small frames does not wait one device latency per frame; and over a
+run of skipped payloads of sparse frames it advises `RANDOM`, back to
+sequential at the next payload it reads, window or moving seek, so readahead
+past each probe does not fetch what it skips
+(`reference/performance/read-pipeline.md`, "The public seekable reader").
+It opens through a pin
+(`read::input::PinnedInput`), so a FIFO is refused without connecting to its
+writer.
 
 Under the caller's eviction policy a positional read asks to drop only the runs
 of frames it read whole, so a repeated selective read can find the headers of

@@ -45,9 +45,16 @@ use std::path::Path;
 enum Source {
     /// `BlobReader::from_path`, iterated: reads every payload.
     Read,
-    /// `BlobReader::seekable_from_path` + `next_header_skip_blob`: seeks past
-    /// every payload and probes one sentinel byte.
-    Skip,
+    /// `BlobReader::seekable_from_path` + `next_header_skip_blob`: the public
+    /// seekable reader, positional, passing every payload by its extent.
+    SeekableSkip,
+    /// `BlobReader::seekable_from_path`, iterated: every payload read by
+    /// position at its declared length.
+    SeekableRead,
+    /// `BlobReader::new_seekable` over a `BufReader<File>`, its path set as
+    /// the seekable constructor once set it, + `next_header_skip_blob`: seeks
+    /// past every payload and probes one sentinel byte.
+    StreamSkip,
     /// `Frames::next_raw` over a buffered `FileReader`.
     Raw,
     /// `Frames::next_header` then `skip_payload` over a buffered
@@ -118,7 +125,9 @@ enum Source {
 fn sources(dir: &Path) -> Vec<Source> {
     let all = vec![
         Source::Read,
-        Source::Skip,
+        Source::SeekableSkip,
+        Source::SeekableRead,
+        Source::StreamSkip,
         Source::Raw,
         Source::HeaderThenSkip,
         Source::PositionalRead,
@@ -224,7 +233,18 @@ fn ended(frames: usize) -> Outcome {
 fn run(source: Source, path: &Path) -> Outcome {
     match source {
         Source::Read => run_read(BlobReader::from_path(path).unwrap(), path),
-        Source::Skip => run_skip(path),
+        Source::SeekableSkip => run_seekable_skip(path),
+        Source::SeekableRead => {
+            let mut frames = 0;
+            for item in BlobReader::seekable_from_path(path).unwrap() {
+                match item {
+                    Ok(_) => frames += 1,
+                    Err(e) => return refused(frames, &e, path),
+                }
+            }
+            ended(frames)
+        }
+        Source::StreamSkip => run_stream_skip(path),
         Source::Raw => run_raw(file_frames(path, false), path),
         Source::HeaderThenSkip => run_header_then_skip(file_frames(path, false), path),
         Source::PositionalRead => run_read(positional_reader(path, false), path),
@@ -351,8 +371,23 @@ fn run_read(reader: BlobReader<FileReader>, path: &Path) -> Outcome {
     ended(frames)
 }
 
-fn run_skip(path: &Path) -> Outcome {
+fn run_seekable_skip(path: &Path) -> Outcome {
     let mut reader = BlobReader::seekable_from_path(path).unwrap();
+    let mut frames = 0;
+    while let Some(item) = reader.next_header_skip_blob() {
+        match item {
+            Ok(_) => frames += 1,
+            Err(e) => return refused(frames, &e, path),
+        }
+    }
+    ended(frames)
+}
+
+fn run_stream_skip(path: &Path) -> Outcome {
+    let file = crate::read::input::open(path).unwrap();
+    let stream = std::io::BufReader::with_capacity(crate::write::IO_BUF_BYTES, file);
+    let mut reader = BlobReader::new_seekable(stream).unwrap();
+    reader.frames.set_path(Some(std::sync::Arc::from(path)));
     let mut frames = 0;
     while let Some(item) = reader.next_header_skip_blob() {
         match item {
@@ -1033,7 +1068,7 @@ fn only_the_blob_reader_parses_the_envelope() {
     std::fs::write(&path, &garbage).unwrap();
     for source in sources(fx.dir.path()) {
         let expect = match source {
-            Source::Read | Source::PositionalRead => fx.refusal(Kind::Wire),
+            Source::Read | Source::PositionalRead | Source::SeekableRead => fx.refusal(Kind::Wire),
             #[cfg(feature = "linux-direct-io")]
             Source::DirectRead | Source::DirectPositionalRead => fx.refusal(Kind::Wire),
             _ => Seen::End { frames: 3 },

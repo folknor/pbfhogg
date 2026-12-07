@@ -39,6 +39,9 @@ use crate::blob::BlobKind;
 use crate::blob_meta::BlobIndex;
 use crate::error::Result;
 use crate::frame::Frames;
+#[cfg(all(test, not(doc)))]
+use crate::tunables::HEADER_PROBE_SIZE;
+#[cfg(doc)]
 use crate::tunables::{
     HEADER_PROBE_SIZE, HEADER_WINDOW_DENSE_FRAME_BYTES, HEADER_WINDOW_SAMPLE_FRAMES,
     HEADER_WINDOW_SIZE, HEADER_WINDOW_STREAK,
@@ -84,7 +87,8 @@ pub(crate) trait Positional {
     /// walks have no other way to resolve more than one header per device
     /// latency: the buffered one's walks run beside header helpers
     /// ([`HeaderWalker::with_header_helpers_when`]), which read ahead without
-    /// reading the payloads between headers.
+    /// reading the payloads between headers. `FileReader`'s positional mode
+    /// chooses per walk instead (`positional_source::Acquisition`).
     const WINDOWS: bool;
 
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
@@ -248,11 +252,8 @@ pub(crate) struct PreadSource<P = std::fs::File> {
     frame_start: u64,
     /// Completed frames so far, the OSMHeader included.
     frames_done: u64,
-    /// Sizes of the last [`HEADER_WINDOW_SAMPLE_FRAMES`] completed data
-    /// frames, a ring indexed by the data-frame count.
-    recent: [u64; HEADER_WINDOW_SAMPLE_FRAMES],
-    /// Consecutive dense refills.
-    dense_streak: u32,
+    /// The window decision over the completed data frames.
+    density: super::header_density::HeaderDensity,
     stats: WindowStats,
     /// Whether dense frames read windows: the transport's
     /// [`Positional::WINDOWS`], and never on a helper's walk (`probing_from`),
@@ -306,8 +307,7 @@ impl<P> PreadSource<P> {
             window_len: 0,
             frame_start: 0,
             frames_done: 0,
-            recent: [0; HEADER_WINDOW_SAMPLE_FRAMES],
-            dense_streak: 0,
+            density: super::header_density::HeaderDensity::default(),
             stats: WindowStats::default(),
             windows,
             observed_tail,
@@ -325,35 +325,15 @@ impl<P> PreadSource<P> {
     /// Record a completed frame ending at the current position.
     fn complete_frame(&mut self) {
         if self.windows && self.frames_done > 0 {
-            // A data frame: frames after the first, on a walk whose window
-            // policy reads the ring. The slot is below the ring length, a
-            // usize.
-            #[allow(clippy::cast_possible_truncation)]
-            let slot = ((self.frames_done - 1) % HEADER_WINDOW_SAMPLE_FRAMES as u64) as usize;
-            self.recent[slot] = self.pos.saturating_sub(self.frame_start);
+            // A data frame: frames after the first, on a walk that reads
+            // windows.
+            self.density
+                .sample(self.pos.saturating_sub(self.frame_start));
         }
         self.frames_done += 1;
         if let Some(frontier) = &self.frontier {
             frontier.advance(self.pos);
         }
-    }
-
-    /// Whether recent frames are dense, on a source that reads windows:
-    /// false before any data frame has completed.
-    fn dense(&self) -> bool {
-        if !self.windows {
-            return false;
-        }
-        let samples = self
-            .frames_done
-            .saturating_sub(1)
-            .min(HEADER_WINDOW_SAMPLE_FRAMES as u64);
-        if samples == 0 {
-            return false;
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        let total: u64 = self.recent[..samples as usize].iter().sum();
-        total / samples < HEADER_WINDOW_DENSE_FRAME_BYTES
     }
 
     /// The bytes left in the captured extent from the current position.
@@ -380,21 +360,16 @@ impl<P: Positional> PreadSource<P> {
     /// Refill at the walk's position, which lies inside the captured extent:
     /// one exact read, the [`HEADER_WINDOW_SIZE`] window once
     /// [`HEADER_WINDOW_STREAK`] dense refills in a row have come (see
-    /// [`Self::dense`]), else the probe.
+    /// `read::header_density`; only a walk that reads windows samples
+    /// frames), else the probe.
     /// `need` is how many bytes the caller still wants from the position (a
     /// retry reads exactly those).
     fn refill(&mut self, need: usize) -> std::io::Result<()> {
         let remaining = usize::try_from(self.remaining()).unwrap_or(usize::MAX);
-        let mut size = remaining.min(HEADER_PROBE_SIZE);
-        if self.dense() {
-            self.dense_streak = self.dense_streak.saturating_add(1);
-            if self.dense_streak >= HEADER_WINDOW_STREAK {
-                size = remaining.min(HEADER_WINDOW_SIZE);
-                self.stats.windows += 1;
-                self.stats.window_bytes += size as u64;
-            }
-        } else {
-            self.dense_streak = 0;
+        let (mut size, window) = self.density.next_read(remaining);
+        if window {
+            self.stats.windows += 1;
+            self.stats.window_bytes += size as u64;
         }
         self.window.resize(size, 0);
         if let Err(err) = self.file.pread_exact(&mut self.window, self.pos) {

@@ -417,23 +417,54 @@ pub(crate) const DEFAULT_MAX_WINDOW: usize = 65_536;
 /// Size of the initial header probe `pread` per blob. One page covers the
 /// 4-byte length prefix plus the header bytes for essentially every blob
 /// in real PBFs; the fallback path in `next_header` handles the rare
-/// exception where a blob's header exceeds the probe window. A buffered
-/// header walk reads at most this much at each refill; an `O_DIRECT` walk of
-/// dense frames reads [`HEADER_WINDOW_SIZE`] windows instead.
+/// exception where a blob's header exceeds the probe window. A header walk
+/// reads at most this much at each refill, except the two that read
+/// [`HEADER_WINDOW_SIZE`] windows over dense frames: an `O_DIRECT`
+/// `HeaderWalker` walk and the public seekable reader.
 pub(crate) const HEADER_PROBE_SIZE: usize = 4096;
 
-/// Size of an `O_DIRECT` header walk's read when its recent frames are dense
+/// Size of a window-reading header walk's read (an `O_DIRECT` `HeaderWalker`
+/// walk, the public seekable reader: walks with no helpers to read ahead of
+/// them, though not every walk without helpers reads windows; the
+/// front-of-file probes do not) when its recent frames are dense
 /// ([`HEADER_WINDOW_DENSE_FRAME_BYTES`]) for [`HEADER_WINDOW_STREAK`]
 /// refills: one `pread` covering the next header and the frames after it,
 /// kept across payload skips so the headers inside it cost no syscall. The
 /// walk's frame N+1 offset is only known from frame N's header, so a 4 KiB
 /// probe per frame is one device latency per frame with nothing else in
-/// flight, and a direct walk has no header helpers; a window this size
-/// resolves many headers per latency. It bounds what the walk's own window
-/// read fetches past its last header when the walk stops early. Buffered
-/// walks read no windows, their helpers reading ahead without the payloads
-/// between headers.
+/// flight; a window this size resolves many headers per latency. It bounds
+/// what the walk's own window read fetches past its last header when the
+/// walk stops early. Walks with header helpers read no windows, their
+/// helpers reading ahead without the payloads between headers. On the
+/// seekable reader, cold Germany header walks took 5.4 s on probes and
+/// 1.6 s with windows, both under `RANDOM` advice
+/// (`reference/performance/read-pipeline.md`, "The public seekable
+/// reader").
 pub(crate) const HEADER_WINDOW_SIZE: usize = 1024 * 1024;
+
+/// How far past each header window the public seekable reader advises
+/// `WILLNEED` (`read::positional_source`): two windows. Over a sustained
+/// run of dense frames its walk reads nearly every byte. In exploratory
+/// cold cells on the bench host, Germany's header walk took 1.52 s without
+/// the advice and 1.26 s with it, the old buffered stream 1.24 s; a window
+/// bridged to the previous one's end without advice changed nothing (1.5 s)
+/// (`reference/performance/read-pipeline.md`, "The public seekable
+/// reader"). Successive leads overlap by about a window. Only this lead was
+/// tried.
+pub(crate) const HEADER_WINDOW_LEAD_BYTES: u64 = 2 * HEADER_WINDOW_SIZE as u64;
+
+/// Payloads in a row the public seekable reader passes over sparse frames
+/// (a full density ring above [`HEADER_WINDOW_DENSE_FRAME_BYTES`]) before it
+/// advises its file `POSIX_FADV_RANDOM`; a payload it reads, a window or a
+/// moving seek advises `POSIX_FADV_SEQUENTIAL` again
+/// (`read::positional_source`). Readahead past each header probe otherwise
+/// fetches the payloads the walk skips. In exploratory cold single cells on
+/// the bench host, planet's header walk took 7.2 s with this and 8.4 s
+/// (matched median) without, and a walk that reads every 50th frame whole
+/// and skips the rest 8.3 s against 9.7 s
+/// (`reference/performance/read-pipeline.md`, "The public seekable
+/// reader"). Only this count was tried.
+pub(crate) const SEEKABLE_RANDOM_AFTER_SKIPS: u32 = 8;
 
 /// Block size of every `WILLNEED` call (`fadvise::will_need`). Linux caps
 /// one call at the larger of the device's optimal I/O size and the file's
@@ -466,7 +497,7 @@ pub(crate) const COPY_AHEAD_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const COPY_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Mean frame size (prefix, header and payload) below which a header walk
-/// that reads windows (`O_DIRECT`) reads
+/// that reads windows ([`HEADER_WINDOW_SIZE`] names the two) reads
 /// [`HEADER_WINDOW_SIZE`] windows instead of [`HEADER_PROBE_SIZE`] probes.
 /// Roughly one cold read latency times device bandwidth: above it, the bytes
 /// a window reads between headers cost more than the latency they save. Geofabrik-style 8,000-element files (about 66 KB per frame) fall
@@ -481,8 +512,8 @@ pub(crate) const HEADER_WINDOW_DENSE_FRAME_BYTES: u64 = 128 * 1024;
 pub(crate) const HEADER_WINDOW_SAMPLE_FRAMES: usize = 8;
 
 /// Dense header-walk refills in a row before a refill reads a
-/// [`HEADER_WINDOW_SIZE`] window instead of a probe, on a transport that
-/// reads windows (`O_DIRECT`, where every refill waits on the device). The
+/// [`HEADER_WINDOW_SIZE`] window instead of a probe, on a walk that reads
+/// windows (where every cold refill waits on the device). The
 /// dense refill that completes the streak reads the first window, after one
 /// probe for each dense refill before it; a sparse refill resets it.
 pub(crate) const HEADER_WINDOW_STREAK: u32 = 4;

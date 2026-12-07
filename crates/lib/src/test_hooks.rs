@@ -272,6 +272,12 @@ pub struct FaultPlan {
     pub positional_narrow_probe_fail: AtomicBool,
     /// Each failed wide probe: its offset and the bytes the walk needed.
     pub positional_wide_probes_failed: Mutex<Vec<(u64, usize)>>,
+    /// When set, every header probe or window of a walk in the positional
+    /// mode is recorded in [`Self::positional_probes`] before it is read.
+    pub record_positional_probes: AtomicBool,
+    /// Each header probe or window asked for while
+    /// [`Self::record_positional_probes`] was set: its offset and length.
+    pub positional_probes: Mutex<Vec<(u64, usize)>>,
     /// Each probe made right after a failed wide probe: its offset and
     /// length, which a narrowed retry makes equal to that probe's offset and
     /// needed bytes.
@@ -928,6 +934,8 @@ impl FaultPlan {
             positional_wide_probe_fails_short: AtomicBool::new(false),
             positional_narrow_probe_fail: AtomicBool::new(false),
             positional_wide_probes_failed: Mutex::new(Vec::new()),
+            record_positional_probes: AtomicBool::new(false),
+            positional_probes: Mutex::new(Vec::new()),
             positional_probe_retries: Mutex::new(Vec::new()),
             retry_pending: AtomicBool::new(false),
             positional_lookahead_parks: Watched::<AtomicU64>::new(0),
@@ -1476,6 +1484,12 @@ impl FaultPlan {
         len: usize,
         exact: usize,
     ) -> Option<std::io::Error> {
+        if self.record_positional_probes.load(Ordering::SeqCst) {
+            self.positional_probes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((offset, len));
+        }
         if self.retry_pending.swap(false, Ordering::SeqCst) {
             self.positional_probe_retries
                 .lock()

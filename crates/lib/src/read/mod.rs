@@ -14,6 +14,7 @@ pub mod file_reader;
 pub(crate) mod frame;
 pub(crate) mod frame_pool;
 pub(crate) mod frontier;
+pub(crate) mod header_density;
 pub(crate) mod header_walker;
 pub mod input;
 pub(crate) mod pipeline;

@@ -441,9 +441,9 @@ pub trait BlobReaderSource: Read + Seek {
 impl<R: Read + Seek> BlobReaderSource for BufReader<R> {
     fn skip_relative(&mut self, offset: i64) -> std::io::Result<()> {
         // Preserves the BufReader's internal buffer when the target lies inside
-        // the buffered window; falls back to discard+lseek otherwise. At the
-        // 256 KB buffer used by `seekable_from_path`, this collapses ~10× file-
-        // size amplification on header-walk paths to roughly the file size.
+        // the buffered window; falls back to discard+lseek otherwise. With a
+        // buffer of a few hundred KB, this collapses ~10× file-size
+        // amplification on header-walk paths to roughly the file size.
         BufReader::seek_relative(self, offset)
     }
 }
@@ -1342,7 +1342,8 @@ impl<R: BlobReaderSource + Send> BlobReader<R> {
     /// use pbfhogg::*;
     ///
     /// # fn foo() -> Result<()> {
-    /// let mut reader = BlobReader::seekable_from_path("tests/test.osm.pbf")?;
+    /// let f = std::io::BufReader::new(std::fs::File::open("tests/test.osm.pbf")?);
+    /// let mut reader = BlobReader::new_seekable(f)?;
     /// let first_blob = reader.next().unwrap()?;
     /// let second_blob = reader.next().unwrap()?;
     ///
@@ -1381,7 +1382,8 @@ impl<R: BlobReaderSource + Send> BlobReader<R> {
     /// use pbfhogg::*;
     ///
     /// # fn foo() -> Result<()> {
-    /// let mut reader = BlobReader::seekable_from_path("tests/test.osm.pbf")?;
+    /// let f = std::io::BufReader::new(std::fs::File::open("tests/test.osm.pbf")?);
+    /// let mut reader = BlobReader::new_seekable(f)?;
     /// let first_blob = reader.next().unwrap()?;
     /// let second_blob = reader.next().unwrap()?;
     ///
@@ -1434,66 +1436,352 @@ impl<R: BlobReaderSource + Send> BlobReader<R> {
     /// read can tell that the payload is not all there.
     #[hotpath::measure]
     pub fn next_header_skip_blob(&mut self) -> Option<Result<(BlobHeader, Option<ByteOffset>)>> {
-        if self.frames.failed() {
-            return None;
-        }
-        let _call = match self.frames.cancel_token().call() {
-            Ok(call) => call,
-            Err(sealed) => {
-                self.frames.poison();
-                return Some(Err(sealed));
-            }
-        };
-        let header = match self.frames.next_header() {
-            Ok(Some(header)) => header,
-            Ok(None) => return None,
-            Err(err) => return Some(Err(err)),
-        };
-        if let Err(err) = self.frames.skip_payload() {
-            return Some(Err(err));
-        }
-        Some(Ok((
-            BlobHeader::new(header.header),
-            header.id.start.map(ByteOffset),
-        )))
+        header_skipping_payload(self)
     }
 }
 
-impl BlobReader<BufReader<File>> {
-    /// Creates a new `BlobReader` from the given path that is seekable and will be initialized
-    /// with a valid offset.
+/// The next frame's header with its payload passed over by the source's own
+/// skip (`FrameSkip`): the step of every public header walk.
+fn header_skipping_payload<R: Read + Send + FrameSkip>(
+    reader: &mut BlobReader<R>,
+) -> Option<Result<(BlobHeader, Option<ByteOffset>)>> {
+    let frames = &mut reader.frames;
+    if frames.failed() {
+        return None;
+    }
+    let _call = match frames.cancel_token().call() {
+        Ok(call) => call,
+        Err(sealed) => {
+            frames.poison();
+            return Some(Err(sealed));
+        }
+    };
+    let header = match frames.next_header() {
+        Ok(Some(header)) => header,
+        Ok(None) => return None,
+        Err(err) => return Some(Err(err)),
+    };
+    if let Err(err) = frames.skip_payload() {
+        return Some(Err(err));
+    }
+    Some(Ok((
+        BlobHeader::new(header.header),
+        header.id.start.map(ByteOffset),
+    )))
+}
+
+impl BlobReader<FileReader> {
+    /// Open the regular file at `path` for seeking and header walks:
+    /// [`SeekableBlobReader::open`], under the name the seekable reader has
+    /// always had. It returns a [`SeekableBlobReader`], not a `BlobReader`.
     ///
-    /// # Example
-    /// ```
-    /// use pbfhogg::*;
+    /// # Errors
+    /// As [`SeekableBlobReader::open`].
+    pub fn seekable_from_path<P: AsRef<Path>>(path: P) -> Result<SeekableBlobReader> {
+        SeekableBlobReader::open(path)
+    }
+}
+
+/// A [`BlobReader`] over a regular file, read by position, that can seek:
+/// iteration, header walks ([`Self::next_header_skip_blob`]) and seeks
+/// ([`Self::seek`], [`Self::seek_raw`], [`Self::blob_from_offset`]) in any
+/// mix. Opened by [`BlobReader::seekable_from_path`], [`Self::open`] or
+/// [`Self::open_with`] (a host, and a path or a `PinnedInput`); a pipe or a
+/// socket is read with [`BlobReader::new`] instead.
+///
+/// How it reads. The file is read by `pread` at the walk's position, with
+/// the kernel's sequential readahead advised at open and switched off only
+/// during a long run of skipped payloads of large frames:
+///
+/// - a frame read whole (iteration, [`Self::blob_from_offset`]) reads its
+///   payload at its declared length, so a whole-file iteration reads like a
+///   stream;
+/// - a header walk passes each payload by its extent, without a payload read
+///   of its own, and reads the next header from a probe, or on a file of
+///   small frames from a window covering many frames, advising the kernel
+///   to read ahead of it. Over a sustained run of such frames the windows
+///   read nearly every skipped payload byte, and kernel readahead can fetch
+///   them elsewhere; a failure in bytes the walk does not need never fails
+///   it.
+///
+/// The file's size is captured at open. A header walk checks each skipped
+/// payload's extent against it, and a payload that runs past it is the
+/// frame's truncation. A kept payload is read at its declared length: a
+/// short read is its truncation, and a read that returns bytes past the
+/// captured size is refused (the file grew). At the clean end the file is
+/// checked for a shrink and refused if it is shorter. Where the walk stands
+/// at the captured end, its read there observes growth; a position past
+/// the captured end is the end, after the shrink check, with nothing read
+/// there. A rewrite in place is not detected. See
+/// `reference/truncation-handling.md`.
+///
+/// The reader trusts the size the file reports. The open reads one byte at
+/// that size, which refuses a file whose reads run past it (procfs-like
+/// files), but nothing proves the bytes before it are readable: a file that
+/// reports more than it can deliver passes a header walk whose skipped
+/// payloads lie in the missing part. For such a file, or to consume and
+/// check every skipped byte, read with [`BlobReader::new`].
+///
+/// The reader is `Send` and `Sync` in every build.
+///
+/// The page cache is left as the reads leave it: this reader never evicts.
+///
+/// # Example
+/// ```
+/// use pbfhogg::*;
+///
+/// # fn foo() -> Result<()> {
+/// let mut reader = BlobReader::seekable_from_path("tests/test.osm.pbf")?;
+/// let first_blob = reader.next().unwrap()?;
+/// assert_eq!(first_blob.offset(), Some(ByteOffset(0)));
+///
+/// // Walk the rest by header alone, then go back to the first data blob.
+/// let mut data = None;
+/// while let Some(next) = reader.next_header_skip_blob() {
+///     let (_header, offset) = next?;
+///     data = data.or(offset);
+/// }
+/// if let Some(offset) = data {
+///     let blob = reader.blob_from_offset(offset)?;
+///     assert_eq!(blob.offset(), Some(offset));
+/// }
+/// # Ok(())
+/// # }
+/// # foo().unwrap();
+/// ```
+pub struct SeekableBlobReader {
+    inner: BlobReader<FileReader>,
+    /// The census ticket of this reader, issued to the caller: its source
+    /// holds a permit on the invocation for its whole life, and a seal while
+    /// it lives reports one outstanding session rather than a permit nobody
+    /// owns. Declared after `inner`, so it is dropped after the source.
+    _session: crate::host::Ticket,
+}
+
+// SAFETY: `Sync` means `&SeekableBlobReader` may be used from several
+// threads at once. What blocks the compiler from proving it is in parts of
+// `FileReader` this reader never holds: its one construction (`opened`)
+// builds a buffered `PositionalSource`, never the direct stream (whose
+// read-ahead keeps `mpsc` receivers) nor a `DirectPositional` (whose scratch
+// sits in a `RefCell`), and no method replaces the source. And no
+// shared-reference path reaches interior mutability: the `&self` surface is
+// `position` (copies the source's `u64` cursor) and `Debug` (borrows the
+// path, an `Arc<Path>`); neither hands out a reference into the source,
+// and every other method takes `&mut self` or `self`. The obligations on
+// any change: keep the source buffered, and add no `&self` method or trait
+// impl that uses unsynchronized interior mutability or exposes a reference
+// that would. `Send` stays derived by the compiler. A concrete buffered
+// source type would let the compiler prove `Sync` and retire this.
+unsafe impl Sync for SeekableBlobReader {}
+
+/// The path, never the reader's descriptor.
+impl std::fmt::Debug for SeekableBlobReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeekableBlobReader")
+            .field("path", &self.inner.frames.path())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SeekableBlobReader {
+    /// Open the regular file at `path`. The reader starts at offset 0 under a
+    /// fresh invocation of its own, which its reads count into.
     ///
-    /// # fn foo() -> Result<()> {
-    /// let mut reader = BlobReader::seekable_from_path("tests/test.osm.pbf")?;
-    /// let first_blob = reader.next().unwrap()?;
+    /// The path is pinned first ([`PinnedInput`](crate::read::input::PinnedInput)),
+    /// which classifies it without reading it, so a FIFO is refused without
+    /// connecting to a writer waiting on it, and the file read is the one
+    /// pinned. Where `/proc/self/fd` cannot reopen the pin, the path is
+    /// opened again and checked against the pin; a file put in its place
+    /// meanwhile is refused as `InputReplaced`, after its open (a FIFO
+    /// swapped in then is connected to before it is refused).
     ///
-    /// assert_eq!(first_blob.offset(), Some(ByteOffset(0)));
-    /// # Ok(())
-    /// # }
-    /// # foo().unwrap();
-    /// ```
-    pub fn seekable_from_path<P: AsRef<Path>>(path: P) -> Result<BlobReader<BufReader<File>>> {
-        let path = path.as_ref();
-        let f = crate::read::input::open(path)?;
-        // Use a 256KB BufReader for the same reasons as from_path above:
-        // PBF blobs are 16-32KB compressed, so the default 8KB buffer causes 2-4
-        // syscalls per blob. 256KB fits several blobs per read and dramatically
-        // reduces syscall overhead on sequential iteration.
-        //
-        // Although seekable_from_path supports seeking, this path is mostly used
-        // for sequential iteration with occasional seek-back, where the large
-        // buffer is still beneficial.
-        let buf_reader = BufReader::with_capacity(crate::write::IO_BUF_BYTES, f);
-        let mut reader = Self::new_seekable(buf_reader)
-            .map_err(|e| e.locate(crate::error::Location::in_file(path)))?;
-        // `new_seekable` is generic and cannot know the path; this entry
-        // point does, so it fills the input identity back in.
-        reader.frames.set_path(Some(Arc::from(path)));
-        Ok(reader)
+    /// # Errors
+    /// The path cannot be opened or `stat`ed (the I/O error, naming it); the
+    /// file is not a regular file or its reads run past the size it reports
+    /// ([`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument));
+    /// the file was replaced between the pin and its open
+    /// ([`ErrorKind::InputReplaced`](crate::ErrorKind::InputReplaced)); or the
+    /// one-byte read at the reported size failed (the I/O error).
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_in(
+            crate::read::input::InputSource::Path(path.as_ref()),
+            &crate::host::Invocation::new(),
+        )
+    }
+
+    /// [`Self::open`] under `invocation`, bound to the source and the walk.
+    pub(crate) fn open_in(
+        source: crate::read::input::InputSource<'_>,
+        invocation: &crate::host::Invocation,
+    ) -> Result<Self> {
+        let call = invocation.call()?;
+        Self::opened(source, &call, None)
+    }
+
+    /// The one construction: the source, its reads counted into `call`'s
+    /// invocation, and the reader's census ticket, both under that one
+    /// admitted call, so a seal never sees the source's permit without the
+    /// ticket that says who holds it.
+    fn opened(
+        source: crate::read::input::InputSource<'_>,
+        call: &crate::host::Recorder,
+        diagnostics: Option<crate::host::Diagnostics>,
+    ) -> Result<Self> {
+        let reader = FileReader::seekable(source, call)?;
+        let mut inner =
+            BlobReader::from_reader(reader, source.path()).invocation(call.handle().clone());
+        if let Some(diagnostics) = diagnostics {
+            inner = inner.diagnostics(diagnostics);
+        }
+        Ok(Self {
+            inner,
+            _session: call.ticket(crate::host::Kind::Session),
+        })
+    }
+
+    /// [`Self::open`] of `source` under `host`: a path (pinned here) or a
+    /// [`PinnedInput`](crate::read::input::PinnedInput) the caller holds
+    /// (opened from its pin, so the reader reads the file pinned); the
+    /// host's diagnostics, and its invocation, which the reads count into
+    /// and whose cancellation stops the reader at the next frame (one
+    /// `ErrorKind::Cancelled`, then the end). The host's page-cache policy
+    /// does not apply: this reader never evicts.
+    ///
+    /// # Errors
+    /// As [`Self::open`], or the host's invocation is sealed.
+    pub fn open_with<'a>(
+        source: impl Into<crate::read::input::InputSource<'a>>,
+        host: &crate::host::Host,
+    ) -> Result<Self> {
+        // The entered host's invocation is the admitted call itself.
+        let host = &host.enter()?;
+        Self::opened(
+            source.into(),
+            &host.invocation,
+            Some(host.diagnostics.clone()),
+        )
+    }
+
+    /// Attach per-run diagnostics to this reader.
+    #[must_use]
+    pub fn diagnostics(mut self, diagnostics: crate::host::Diagnostics) -> Self {
+        self.inner.frames.set_diagnostics(diagnostics);
+        self
+    }
+
+    /// Enable or disable way-member bitmap parsing (BlobHeader field 5), as
+    /// [`BlobReader::set_parse_waymembers`].
+    pub fn set_parse_waymembers(&mut self, enable: bool) {
+        self.inner.set_parse_waymembers(enable);
+    }
+
+    /// The first blob, which must be the OsmHeader, as
+    /// [`BlobReader::leading_header`].
+    ///
+    /// # Errors
+    /// As [`BlobReader::leading_header`].
+    pub fn leading_header(&mut self) -> Result<Blob> {
+        self.inner.leading_header()
+    }
+
+    /// Read and return the next [`BlobHeader`], passing its payload by its
+    /// extent: no payload read of its own. Returns the header and the byte
+    /// offset of its frame, which [`Self::blob_from_offset`] reads whole.
+    /// The extent is checked against the size captured at open: a declared
+    /// payload that crosses it is reported here as truncated. Whether the
+    /// skipped bytes are readable is not checked (see the type's doc).
+    pub fn next_header_skip_blob(&mut self) -> Option<Result<(BlobHeader, Option<ByteOffset>)>> {
+        header_skipping_payload(&mut self.inner)
+    }
+
+    /// The reader's position in bytes: where the next read starts, a frame
+    /// boundary after each frame returned. Known in every state, after a
+    /// failure too. It moves nothing, unlike a seek to `Current(0)`.
+    #[must_use]
+    pub fn position(&self) -> ByteOffset {
+        #[expect(
+            clippy::expect_used,
+            reason = "SeekableBlobReader always owns a positional FileReader: its one \
+                      construction builds it so and nothing hands the reader out"
+        )]
+        let at = self
+            .inner
+            .frames
+            .source_position()
+            .expect("the seekable reader's source is positional");
+        ByteOffset(at)
+    }
+
+    /// Seek to an offset in bytes from the start of the file, as
+    /// [`Self::seek_raw`] with `SeekFrom::Start`.
+    ///
+    /// # Errors
+    /// As [`Self::seek_raw`].
+    pub fn seek(&mut self, pos: ByteOffset) -> Result<()> {
+        self.seek_raw(SeekFrom::Start(pos.0)).map(|_| ())
+    }
+
+    /// Seek to an offset in bytes: `Start` from the start of the file, `End`
+    /// from the size captured at open, `Current` from [`Self::position`].
+    /// Returns the new position.
+    ///
+    /// Every successful seek, one to the current position included, starts
+    /// the walk afresh there: it clears the error a failed read left, drops
+    /// a frame whose header was read and payload not, forgets a clean end it
+    /// had reached, and restarts the blob count only at offset 0. So a seek
+    /// to the captured end reads there again, which refuses a file that
+    /// grew or shrank since; a target past the captured size is allowed and
+    /// reads as the end after the shrink check, with nothing read there.
+    /// Bytes the reader already holds (its last header window) are kept and
+    /// served again where a seek lands inside them, so a seek does not
+    /// promise a fresh read of the file. A seek does not resynchronise to a
+    /// frame: after a failure inside a frame, `Current(0)` clears the error
+    /// and leaves the reader where that frame failed. To ask where the
+    /// reader stands, use [`Self::position`]: a seek that moves forgets
+    /// what the reader learnt about frame sizes and starts on small reads
+    /// again.
+    ///
+    /// # Errors
+    /// A target below 0 or above `i64::MAX`, which changes nothing: not the
+    /// position, the error state nor the pending frame.
+    pub fn seek_raw(&mut self, pos: SeekFrom) -> Result<u64> {
+        self.inner.frames.seek_positional(pos)
+    }
+
+    /// Read and return the [`Blob`] whose frame starts at `pos`. If
+    /// successful, the reader stands at the start of the next frame.
+    ///
+    /// # Errors
+    /// The seek's ([`Self::seek_raw`]), the frame's, or
+    /// `UnexpectedEof` when no frame starts at `pos`.
+    pub fn blob_from_offset(&mut self, pos: ByteOffset) -> Result<Blob> {
+        // One admission for the seek and the read: a seal between two would
+        // let an admitted call move the cursor and then be refused. A
+        // refused call ends the walk, as the walk methods' refusal does.
+        let _call = match self.inner.frames.cancel_token().call() {
+            Ok(call) => call,
+            Err(sealed) => {
+                self.inner.frames.poison();
+                return Err(sealed);
+            }
+        };
+        self.seek(pos)?;
+        let at = self.inner.frames.location(self.inner.frames.next_id());
+        self.inner.next_blob().unwrap_or_else(|| {
+            Err(Error::io_kind(
+                ::std::io::ErrorKind::UnexpectedEof,
+                "no blob at this stream position",
+            )
+            .locate(at))
+        })
+    }
+}
+
+impl Iterator for SeekableBlobReader {
+    type Item = Result<Blob>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
     }
 }
 
@@ -2330,6 +2618,292 @@ mod tests {
             data.way_member_count().expect("count"),
             "the encoded-vs-actual count gap is detectable via way_member_count()",
         );
+    }
+
+    /// A file of a header and `frames` small node frames, each well under the
+    /// window threshold, and every frame's offset (its own walk, by the
+    /// stream).
+    fn small_frames(path: &Path, frames: i64) -> Vec<u64> {
+        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::writer::{Compression, PbfWriter};
+        let file = std::fs::File::create(path).expect("create");
+        let mut writer = PbfWriter::new(file, Compression::default());
+        let header = HeaderBuilder::new().build().expect("build header");
+        writer.write_header(&header).expect("write header");
+        let mut bb = BlockBuilder::new();
+        for id in 0..frames {
+            bb.add_node(id + 1, 550_000_000, 120_000_000, [("k", "v")], None);
+            let block = bb.take().expect("take").expect("block");
+            writer.write_primitive_block(block).expect("write block");
+        }
+        writer.flush().expect("flush");
+        drop(writer);
+        let stream = BufReader::new(std::fs::File::open(path).expect("open"));
+        let mut reader = BlobReader::new_seekable(stream).expect("stream");
+        let mut offsets = Vec::new();
+        while let Some(next) = reader.next_header_skip_blob() {
+            offsets.push(next.expect("frame").1.expect("offset").0);
+        }
+        offsets
+    }
+
+    /// Through the public open and the frame walk's completion hook, a
+    /// header walk of small frames reaches windows: no window before the
+    /// streak of dense refills after the first data frame, then windows. The
+    /// OSMHeader is no sample, so the refill after it alone probes. Each
+    /// kept or skipped frame counts the same: iteration reaches windows too.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn small_frames_reach_windows_through_the_frame_walk() {
+        use crate::tunables::{HEADER_PROBE_SIZE, HEADER_WINDOW_STREAK};
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("small.osm.pbf");
+        // Enough frames that refills continue past the streak: each window
+        // after it covers many of them, so the walk must reach one before
+        // its first window can hold the rest of the file.
+        let offsets = small_frames(&path, 400);
+        let size = std::fs::metadata(&path).expect("size").len();
+        for skip in [true, false] {
+            let invocation = crate::host::Invocation::new();
+            let faults = invocation.faults();
+            faults.record_positional_probes.store(true, Relaxed);
+            let mut reader = SeekableBlobReader::open_in(
+                crate::read::input::InputSource::Path(&path),
+                &invocation,
+            )
+            .expect("open");
+            let walked: Vec<u64> = if skip {
+                std::iter::from_fn(|| reader.next_header_skip_blob())
+                    .map(|next| next.expect("frame").1.expect("offset").0)
+                    .collect()
+            } else {
+                reader
+                    .by_ref()
+                    .map(|blob| blob.expect("frame").offset().expect("offset").0)
+                    .collect()
+            };
+            assert_eq!(walked, offsets, "skip {skip}");
+            let probes = faults.positional_probes.lock().expect("probes").clone();
+            let first_window = probes
+                .iter()
+                .position(|&(_, len)| len > HEADER_PROBE_SIZE)
+                .unwrap_or_else(|| panic!("skip {skip}: no window in {probes:?}"));
+            // The header's refill and the first data frame's probe, then the
+            // streak's probes; the streak's last refill is the window.
+            assert!(
+                first_window >= HEADER_WINDOW_STREAK as usize,
+                "skip {skip}: a window before the streak: {probes:?}"
+            );
+            assert!(
+                probes[..first_window]
+                    .iter()
+                    .all(|&(_, len)| len <= HEADER_PROBE_SIZE),
+                "skip {skip}: {probes:?}"
+            );
+            let (at, len) = probes[first_window];
+            assert_eq!(
+                len,
+                usize::try_from(size - at)
+                    .expect("len")
+                    .min(crate::tunables::HEADER_WINDOW_SIZE)
+            );
+        }
+    }
+
+    /// A window that fails, over bytes the walk skips, is retried for
+    /// exactly what the walk needs, and the walk completes: a fault in
+    /// skipped payload bytes never fails it.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_failed_window_is_retried_exactly_and_the_walk_completes() {
+        use crate::tunables::HEADER_PROBE_SIZE;
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("small.osm.pbf");
+        let offsets = small_frames(&path, 400);
+        for short in [false, true] {
+            let invocation = crate::host::Invocation::new();
+            let faults = invocation.faults();
+            faults.record_positional_probes.store(true, Relaxed);
+            faults
+                .positional_wide_probes_to_fail
+                .store(u64::MAX, Relaxed);
+            faults
+                .positional_wide_probe_fails_short
+                .store(short, Relaxed);
+            let mut reader = SeekableBlobReader::open_in(
+                crate::read::input::InputSource::Path(&path),
+                &invocation,
+            )
+            .expect("open");
+            let walked: Vec<_> = std::iter::from_fn(|| reader.next_header_skip_blob())
+                .map(|next| next.expect("frame").1.expect("offset").0)
+                .collect();
+            assert_eq!(walked, offsets, "short {short}");
+            let failed = faults
+                .positional_wide_probes_failed
+                .lock()
+                .expect("failed")
+                .clone();
+            let windows = faults
+                .positional_probes
+                .lock()
+                .expect("probes")
+                .iter()
+                .filter(|&&(_, len)| len > HEADER_PROBE_SIZE)
+                .count();
+            assert!(windows > 0, "short {short}: the walk asked for windows");
+            assert!(!failed.is_empty(), "short {short}: windows failed");
+            assert_eq!(
+                *faults.positional_probe_retries.lock().expect("retries"),
+                failed,
+                "short {short}: each retry reads exactly the needed bytes where it failed"
+            );
+        }
+    }
+
+    /// A FIFO renamed over the input after it was pinned is never read from:
+    /// a second reader opened from the same pin reads the pinned file through
+    /// `/proc/self/fd`, and where the pin reopens the path (no procfs, forced
+    /// here) the FIFO is refused as a replaced input.
+    #[cfg(all(pbfhogg_test_hooks, target_os = "linux"))]
+    #[test]
+    fn a_fifo_swapped_over_a_pinned_input_is_not_read() {
+        use crate::read::input::{InputSource, PinnedInput};
+        for force_path in [false, true] {
+            let dir = pbfhogg_test_scratch::scratch();
+            let path = dir.path().join("in.osm.pbf");
+            let offsets = small_frames(&path, 3);
+            let fifo = dir.path().join("fifo");
+            let c_fifo =
+                std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("fifo path");
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+
+            let invocation = crate::host::Invocation::new();
+            let faults = invocation.faults();
+            faults
+                .force_pin_path_reopen
+                .store(force_path, std::sync::atomic::Ordering::Relaxed);
+            let pin = PinnedInput::pin_in(&path, &invocation).expect("pin");
+            if !force_path && !pin.reopens_through_procfs() {
+                crate::test_support::skip("procfs cannot reopen the pinned file here.");
+                continue;
+            }
+            // The FIFO is renamed over the input once the first open has
+            // returned its verified descriptor.
+            faults.arm_input_replacement(&path, &fifo, 1);
+            let source = InputSource::Pinned(&pin);
+            let first = SeekableBlobReader::open_in(source, &invocation).expect("first open");
+            let replaced = faults.input_replacement().expect("armed");
+            assert_eq!(replaced.verified, 1, "force_path {force_path}");
+            let kind = std::fs::symlink_metadata(&path).expect("stat").file_type();
+            assert!(
+                std::os::unix::fs::FileTypeExt::is_fifo(&kind),
+                "the path names the FIFO now"
+            );
+            drop(first);
+
+            let second = SeekableBlobReader::open_in(source, &invocation);
+            if force_path {
+                let err = second.expect_err("the FIFO is refused");
+                assert!(
+                    matches!(err.kind(), ErrorKind::InputReplaced),
+                    "a replaced input: {err}"
+                );
+            } else {
+                let mut reader = second.expect("the pinned file is opened");
+                let walked: Vec<u64> = std::iter::from_fn(|| reader.next_header_skip_blob())
+                    .map(|next| next.expect("frame").1.expect("offset").0)
+                    .collect();
+                assert_eq!(walked, offsets, "the pinned file is read");
+            }
+        }
+    }
+
+    /// While a reader opened under a host lives, a seal reports it as one
+    /// outstanding session, not a permit nobody owns; once it drops, the
+    /// invocation seals.
+    #[test]
+    fn a_live_seekable_reader_is_an_outstanding_session() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("in.osm.pbf");
+        small_frames(&path, 3);
+        let host = crate::host::Host::for_tests();
+        let mut reader = SeekableBlobReader::open_with(&path, &host).expect("open");
+        while reader.next_header_skip_blob().is_some() {}
+        match host.invocation.seal() {
+            crate::host::SealOutcome::Outstanding(census) => {
+                assert_eq!(census.session, 1, "{census:?}");
+            }
+            other => panic!("a live reader is outstanding: {other:?}"),
+        }
+        drop(reader);
+        assert!(
+            matches!(host.invocation.seal(), crate::host::SealOutcome::Sealed(_)),
+            "the invocation seals once the reader is gone"
+        );
+
+        let invocation = crate::host::Invocation::new();
+        let reader =
+            SeekableBlobReader::open_in(crate::read::input::InputSource::Path(&path), &invocation)
+                .expect("open");
+        assert!(matches!(
+            invocation.seal(),
+            crate::host::SealOutcome::Outstanding(census) if census.session == 1
+        ));
+        drop(reader);
+        assert!(matches!(
+            invocation.seal(),
+            crate::host::SealOutcome::Sealed(_)
+        ));
+    }
+
+    /// The reader moves to another thread and is shared by reference, in
+    /// every build: each feature sweep compiles this.
+    #[test]
+    fn the_seekable_reader_is_send_and_sync() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<SeekableBlobReader>();
+    }
+
+    /// At the frame layer: a refused seek keeps a header's pending payload,
+    /// which the walk then passes as before; an accepted one drops it, and
+    /// the walk reads the frame at the target.
+    #[test]
+    fn a_seek_keeps_or_drops_the_pending_frame_as_it_is_refused_or_taken() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("pending.osm.pbf");
+        small_frames(&path, 3);
+        let mut reader = SeekableBlobReader::open(&path).expect("open");
+        let frames = &mut reader.inner.frames;
+
+        frames.next_header().expect("header").expect("frame");
+        let payload = frames.source_position().expect("in the mode");
+        let refused = frames.seek_positional(SeekFrom::End(i64::MIN)).unwrap_err();
+        assert!(
+            matches!(refused.kind(), ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{refused}"
+        );
+        assert_eq!(frames.source_position(), Some(payload));
+        frames
+            .skip_payload()
+            .expect("the pending payload is still owed");
+        let second = frames.source_position().expect("in the mode");
+
+        frames.next_header().expect("header").expect("frame");
+        frames.seek_positional(SeekFrom::Start(0)).expect("seek");
+        let skipped = frames.skip_payload().unwrap_err();
+        assert!(
+            matches!(skipped.kind(), ErrorKind::Internal { .. }),
+            "no frame is pending after a seek: {skipped}"
+        );
+        frames
+            .seek_positional(SeekFrom::Start(second))
+            .expect("seek");
+        let header = frames.next_header().expect("header").expect("frame");
+        assert_eq!(header.id.start, Some(second));
     }
 }
 

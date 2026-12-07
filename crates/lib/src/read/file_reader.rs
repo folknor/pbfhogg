@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::read::input::InputSource;
+use crate::read::positional_source::Acquisition;
 
 #[cfg(feature = "linux-direct-io")]
 use super::direct_extents::DirectExtents;
@@ -147,10 +148,11 @@ impl FileReader {
     /// stream buffered is dropped and its open file kept, so the same file is
     /// read whatever the path names by now; a buffered file is advised
     /// `POSIX_FADV_RANDOM`, since the mode's reads are exact and readahead
-    /// would pull in the payloads it passes over. The reader back, untouched,
-    /// when a check fails or cannot be made (a pipe or a device stays a
-    /// stream, which reads the same frames and raises any error the file
-    /// has). `path` is what the mode's size refusals name.
+    /// would pull in the payloads it passes over, and its header reads are
+    /// probes ([`Acquisition::PROBES_RANDOM`]). The reader back, untouched, when a
+    /// check fails or cannot be made (a pipe or a device stays a stream,
+    /// which reads the same frames and raises any error the file has).
+    /// `path` is what the mode's size refusals name.
     #[allow(
         clippy::result_large_err,
         reason = "the refusal hands the reader back whole; taken once per walk"
@@ -174,9 +176,95 @@ impl FileReader {
         let Ok(call) = invocation.call() else {
             return Err(self);
         };
+        Ok(self.enter_positional(size, pos, path, &call, Acquisition::PROBES_RANDOM))
+    }
+
+    /// Open `source` for the public seekable reader: a regular file, read
+    /// through a pin ([`PinnedInput`](crate::read::input::PinnedInput); a
+    /// path is pinned here, a pinned source opened from its pin), advised
+    /// `POSIX_FADV_SEQUENTIAL`, in the positional mode from its first byte
+    /// with [`Acquisition::WINDOWS_SEQUENTIAL`], its reads counted into
+    /// `call`'s invocation. The pin classifies the path without becoming a
+    /// reader of it, so a FIFO is refused without connecting to its writer.
+    ///
+    /// # Errors
+    /// The pin's: the path cannot be opened or `stat`ed, or is not a regular
+    /// file ([`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument)),
+    /// or the file opened is not the one pinned
+    /// ([`ErrorKind::InputReplaced`](crate::ErrorKind::InputReplaced)). Then
+    /// the read that checks where the file ends failed (the I/O error), or
+    /// the file's reads run past the size it reports (an invalid argument).
+    pub(crate) fn seekable(source: InputSource<'_>, call: &crate::host::Recorder) -> Result<Self> {
+        use std::os::unix::fs::FileExt as _;
+        let invocation = call.handle();
+        let path = source.path();
+        let pin = match source {
+            InputSource::Path(path) => crate::read::input::PinnedInput::pin_in(path, invocation)?,
+            InputSource::Pinned(pin) => pin.clone(),
+        };
+        let file = pin.open()?;
+        let size = file
+            .metadata()
+            .map_err(|e| Error::from(e).context(format!("failed to stat {}", path.display())))?
+            .len();
+        crate::fadvise::advise(&file, 0, 0, crate::fadvise::Hint::Sequential, invocation);
+        let mut byte = [0_u8; 1];
+        let past_size = loop {
+            match file.read_at(&mut byte, size) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                other => {
+                    break other.map_err(|e| {
+                        Error::from(e).context(format!("failed to read {}", path.display()))
+                    })? > 0;
+                }
+            }
+        };
+        if past_size {
+            return Err(Error::invalid_argument(format!(
+                "{} reads past the size it reports ({size} bytes), so it cannot be \
+                 read by position; read it as a stream with BlobReader::new_seekable",
+                path.display()
+            )));
+        }
+        Ok(Self::positional_over(
+            Arc::new(file),
+            None,
+            size,
+            0,
+            Some(Arc::from(path)),
+            call,
+            Acquisition::WINDOWS_SEQUENTIAL,
+        ))
+    }
+
+    /// The positional mode over this reader's file, of `size` bytes, from
+    /// `pos`, acquired as `acquisition` says. The checks are the caller's.
+    fn enter_positional(
+        self,
+        size: u64,
+        pos: u64,
+        path: Option<std::sync::Arc<Path>>,
+        call: &crate::host::Recorder,
+        acquisition: Acquisition,
+    ) -> Self {
         let (file, align) = self.into_shared();
+        Self::positional_over(file, align, size, pos, path, call, acquisition)
+    }
+
+    /// A reader in the positional mode over `file` (`O_DIRECT` when `align`
+    /// is given), as [`Self::enter_positional`] describes.
+    fn positional_over(
+        file: Arc<File>,
+        align: Option<usize>,
+        size: u64,
+        pos: u64,
+        path: Option<std::sync::Arc<Path>>,
+        call: &crate::host::Recorder,
+        acquisition: Acquisition,
+    ) -> Self {
+        let invocation: &crate::host::Invocation = call;
         #[cfg(target_os = "linux")]
-        if align.is_none() {
+        if align.is_none() && acquisition.random_advice {
             crate::fadvise::advise(&file, 0, 0, crate::fadvise::Hint::Random, invocation);
         }
         #[cfg(feature = "linux-direct-io")]
@@ -184,12 +272,12 @@ impl FileReader {
             super::direct_positional::DirectPositional::shared(
                 std::sync::Arc::clone(&file),
                 align,
-                &call,
+                call,
             )
         });
         #[cfg(not(feature = "linux-direct-io"))]
         let _ = align;
-        Ok(Self(Inner::Positional(Box::new(
+        Self(Inner::Positional(Box::new(
             super::positional_source::PositionalSource::new(
                 file,
                 #[cfg(feature = "linux-direct-io")]
@@ -198,8 +286,36 @@ impl FileReader {
                 pos,
                 path,
                 call.permit(),
+                acquisition.windows,
             ),
-        ))))
+        )))
+    }
+
+    /// The positional source, when this reader is in the mode.
+    pub(crate) fn positional_source(
+        &mut self,
+    ) -> Option<&mut super::positional_source::PositionalSource> {
+        match &mut self.0 {
+            Inner::Positional(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The positional source's position, when this reader is in the mode.
+    pub(crate) fn positional_position(&self) -> Option<u64> {
+        match &self.0 {
+            Inner::Positional(p) => Some(p.position()),
+            _ => None,
+        }
+    }
+
+    /// Tell the positional source a frame of `len` bytes completed
+    /// (`PositionalSource::frame_done`); nothing for a stream. The
+    /// `Frames<FileReader>` completion hook.
+    pub(crate) fn frame_done(&mut self, len: u64, header: bool) {
+        if let Inner::Positional(p) = &mut self.0 {
+            p.frame_done(len, header);
+        }
     }
 
     /// What speculative helpers for this reader's walk need

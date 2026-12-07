@@ -1156,6 +1156,258 @@ fn blobreader_next_header_skip_blob() {
 }
 
 // ---------------------------------------------------------------------------
+// SeekableBlobReader: the seek contract over the positional file reader
+// ---------------------------------------------------------------------------
+
+/// A file of a header and four data frames (two of nodes, one of ways, one
+/// of relations), and every frame's offset.
+fn seekable_fixture(dir: &Path) -> (std::path::PathBuf, Vec<ByteOffset>) {
+    let path = dir.join("seekable.osm.pbf");
+    crate::common::write_many_block_pbf(&path, 2);
+    let mut reader = BlobReader::seekable_from_path(&path).unwrap();
+    let mut offsets = Vec::new();
+    while let Some(next) = reader.next_header_skip_blob() {
+        offsets.push(next.unwrap().1.unwrap());
+    }
+    assert_eq!(offsets.len(), 5, "the fixture's frames");
+    (path, offsets)
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+/// Header skips, whole frames and random access mix on one reader, and
+/// `position` follows each without moving anything.
+#[test]
+fn seekable_reader_mixes_skips_reads_and_random_access() {
+    let dir = crate::common::test_scratch();
+    let (path, offsets) = seekable_fixture(dir.path());
+    let mut reader = BlobReader::seekable_from_path(&path).unwrap();
+
+    let (header, at) = reader.next_header_skip_blob().unwrap().unwrap();
+    assert_eq!(header.blob_type(), BlobType::OsmHeader);
+    assert_eq!(at, Some(offsets[0]));
+    assert_eq!(reader.position(), offsets[1]);
+    let blob = reader.next().unwrap().unwrap();
+    assert_eq!(blob.offset(), Some(offsets[1]));
+    assert_eq!(reader.position(), offsets[2]);
+    assert_eq!(reader.position(), offsets[2], "position moves nothing");
+
+    let header = reader.blob_from_offset(offsets[0]).unwrap();
+    assert_eq!(header.get_type(), BlobType::OsmHeader);
+    let (_, at) = reader.next_header_skip_blob().unwrap().unwrap();
+    assert_eq!(at, Some(offsets[1]));
+    assert_eq!(reader.next().unwrap().unwrap().offset(), Some(offsets[2]));
+}
+
+/// A seek whose target no file offset can take is refused and changes
+/// nothing: the walk goes on from where it stood.
+#[test]
+fn a_refused_seek_leaves_the_reader_as_it_was() {
+    let dir = crate::common::test_scratch();
+    let (path, offsets) = seekable_fixture(dir.path());
+    let mut reader = BlobReader::seekable_from_path(&path).unwrap();
+    reader.next_header_skip_blob().unwrap().unwrap();
+    reader.next_header_skip_blob().unwrap().unwrap();
+
+    let before = i64::try_from(reader.position().0).unwrap();
+    for target in [
+        SeekFrom::Current(-before - 1),
+        SeekFrom::End(i64::MIN),
+        SeekFrom::Start(u64::MAX),
+    ] {
+        let err = reader.seek_raw(target).unwrap_err();
+        assert!(
+            matches!(err.kind(), pbfhogg::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{target:?}: {err}"
+        );
+        assert_eq!(reader.position(), offsets[2]);
+    }
+    let (_, at) = reader.next_header_skip_blob().unwrap().unwrap();
+    assert_eq!(at, Some(offsets[2]));
+}
+
+/// After a clean end, a rewind reads the file again from its header.
+#[test]
+fn a_rewind_after_the_clean_end_reads_the_file_again() {
+    let dir = crate::common::test_scratch();
+    let (path, offsets) = seekable_fixture(dir.path());
+    let mut reader = BlobReader::seekable_from_path(&path).unwrap();
+    assert_eq!(reader.by_ref().count(), offsets.len());
+    assert!(reader.next().is_none());
+
+    reader.seek(ByteOffset(0)).unwrap();
+    let again: Vec<_> = reader.by_ref().map(|blob| blob.unwrap().offset()).collect();
+    assert_eq!(again, offsets.iter().copied().map(Some).collect::<Vec<_>>());
+}
+
+/// A seek past the captured end reads as the end, and `End(0)` lands there.
+#[test]
+fn a_seek_past_the_end_reads_as_the_end() {
+    let dir = crate::common::test_scratch();
+    let (path, _) = seekable_fixture(dir.path());
+    let len = file_len(&path);
+    let mut reader = BlobReader::seekable_from_path(&path).unwrap();
+
+    assert_eq!(
+        reader.seek_raw(SeekFrom::Start(len + 100)).unwrap(),
+        len + 100
+    );
+    assert!(reader.next().is_none());
+    assert!(reader.next_header_skip_blob().is_none());
+    assert_eq!(reader.position(), ByteOffset(len + 100));
+
+    assert_eq!(reader.seek_raw(SeekFrom::End(0)).unwrap(), len);
+    assert!(reader.next().is_none());
+
+    // Bytes appended over a target past the captured size are not read
+    // there: the target reads as the end. (At the captured end itself the
+    // same bytes are the growth refusal, `a_seek_observes_the_end_again`.)
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&[0, 0, 0, 9, 1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap();
+    }
+    reader.seek_raw(SeekFrom::Start(len + 4)).unwrap();
+    assert!(
+        reader.next().is_none(),
+        "nothing past the captured size is read"
+    );
+}
+
+/// A seek observes the end again, so a file that changed size after the
+/// clean end is seen: `End(0)` past a shrink and `Current(0)` before growth
+/// are both refused at the input.
+#[test]
+fn a_seek_observes_the_end_again() {
+    let dir = crate::common::test_scratch();
+    let (path, _) = seekable_fixture(dir.path());
+    let len = file_len(&path);
+
+    let mut reader = BlobReader::seekable_from_path(&path).unwrap();
+    while reader.next_header_skip_blob().is_some() {}
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(len - 10)
+        .unwrap();
+    assert!(reader.next().is_none(), "the end, once latched, is kept");
+    reader.seek_raw(SeekFrom::End(0)).unwrap();
+    let shrank = reader.next().unwrap().unwrap_err();
+    assert!(
+        shrank.to_string().contains("shrank"),
+        "a shrink is refused: {shrank}"
+    );
+
+    let grown = dir.path().join("grown");
+    std::fs::create_dir(&grown).unwrap();
+    let (path, _) = seekable_fixture(&grown);
+    let mut reader = BlobReader::seekable_from_path(&path).unwrap();
+    while reader.next_header_skip_blob().is_some() {}
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&[0, 0, 0, 9, 1, 2, 3, 4]).unwrap();
+    }
+    reader.seek_raw(SeekFrom::Current(0)).unwrap();
+    let grew = reader.next().unwrap().unwrap_err();
+    assert!(
+        grew.to_string().contains("past its reported size"),
+        "growth is refused: {grew}"
+    );
+}
+
+/// A frame whose envelope fails ends the walk; `Current(0)` clears the
+/// failure where the read left the reader, past that frame, and the walk
+/// goes on with the next one.
+#[test]
+fn current_after_a_failed_frame_resumes_after_it() {
+    let dir = crate::common::test_scratch();
+    let (path, offsets) = seekable_fixture(dir.path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The second data frame's payload, garbage from its first byte.
+    let start = usize::try_from(offsets[2].0).unwrap();
+    let header_len = usize::try_from(u32::from_be_bytes(
+        bytes[start..start + 4].try_into().unwrap(),
+    ))
+    .unwrap();
+    let payload = start + 4 + header_len;
+    let end = usize::try_from(offsets[3].0).unwrap();
+    bytes[payload..end].fill(0xFF);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut reader = BlobReader::seekable_from_path(&path).unwrap();
+    reader.next().unwrap().unwrap();
+    reader.next().unwrap().unwrap();
+    let failed = reader.next().unwrap().unwrap_err();
+    assert!(
+        reader.next().is_none(),
+        "the walk stays ended after: {failed}"
+    );
+    assert_eq!(reader.position(), offsets[3]);
+    assert_eq!(reader.seek_raw(SeekFrom::Current(0)).unwrap(), offsets[3].0);
+    assert_eq!(reader.next().unwrap().unwrap().offset(), Some(offsets[3]));
+}
+
+/// Refusing a FIFO never connects to a writer waiting on it: the writer is
+/// still waiting after the refusal, so the feeder reports it was never fed.
+/// (A feeder that had not reached its open yet passes this too, so the test
+/// can miss a regression but never fails spuriously; the deterministic case
+/// is the swap in `blob.rs`, `a_path_swapped_after_anchoring_is_not_read`.)
+#[cfg(target_os = "linux")]
+#[test]
+fn refusing_a_fifo_leaves_its_writer_waiting() {
+    let dir = crate::common::test_scratch();
+    let fifo = crate::common::make_fifo(dir.path(), "fed.pbf");
+    let _bound = pbfhogg_test_scratch::HangBound::arm(
+        pbfhogg::TEST_HANG_BOUND,
+        pbfhogg::TEST_HANG_REPORT_GRACE,
+        "the seekable open waited on a FIFO",
+    );
+    let feeder = crate::common::FifoFeeder::start(&fifo, b"never read".to_vec());
+    let err = BlobReader::seekable_from_path(&fifo).unwrap_err();
+    assert!(
+        matches!(err.kind(), pbfhogg::ErrorKind::InvalidArgument { .. }),
+        "{err}"
+    );
+    assert!(
+        matches!(feeder.finish(), crate::common::Fed::Unfed),
+        "the refusal connected to the FIFO's writer"
+    );
+}
+
+/// The seekable constructor reads only a regular file: a FIFO is refused
+/// without waiting for a writer, and a directory is refused too.
+#[cfg(unix)]
+#[test]
+fn the_seekable_reader_refuses_what_is_not_a_regular_file() {
+    let dir = crate::common::test_scratch();
+    let fifo = crate::common::make_fifo(dir.path(), "in.pbf");
+    let _bound = pbfhogg_test_scratch::HangBound::arm(
+        pbfhogg::TEST_HANG_BOUND,
+        pbfhogg::TEST_HANG_REPORT_GRACE,
+        "the seekable open waited on a FIFO with no writer",
+    );
+    for path in [fifo.as_path(), dir.path()] {
+        let err = BlobReader::seekable_from_path(path).unwrap_err();
+        assert!(
+            matches!(err.kind(), pbfhogg::ErrorKind::InvalidArgument { .. }),
+            "{}: {err}",
+            path.display()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Header accessor tests
 // ---------------------------------------------------------------------------
 

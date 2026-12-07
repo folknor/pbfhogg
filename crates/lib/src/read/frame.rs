@@ -27,7 +27,8 @@
 //! was measured with: `BufReader::seek_relative` plus one sentinel byte for
 //! a seekable stream (a plain `Seek::seek` discards the buffer, see
 //! `reference/performance/read-pipeline.md` "`seek_raw` BufReader-discard fix"),
-//! `FileReader::skip` for the command readers (the same for buffered input,
+//! `FileReader::skip` for the command readers and the public seekable reader
+//! (the same for buffered input,
 //! a discarding read for O_DIRECT, and in the positional mode an extent
 //! check against the size captured on entering it), and an extent check
 //! against the size captured at open for the pread walker. A
@@ -228,6 +229,8 @@ impl FrameHeader {
 struct Pending {
     id: FrameId,
     data_size: usize,
+    /// Whether the frame is an OSMHeader.
+    header: bool,
     /// For a data frame on a walk that refuses a partially indexed input,
     /// whether its header carried readable indexdata; `None` otherwise. Fed
     /// to the guard once the frame is complete.
@@ -347,6 +350,11 @@ pub(crate) struct Frames<S> {
     /// The open file of a buffered stream, for read-ahead on it. `None` for
     /// every source but a `FileReader` ([`Frames::over_file`]).
     stream_file: StreamFileFn<S>,
+    /// Told the extent of every completed frame and whether it was the
+    /// OSMHeader: `FileReader::frame_done` for a `FileReader` (its positional
+    /// source sizes its header reads by frame density), nothing for any
+    /// other source.
+    frame_done: FrameDoneFn<S>,
     /// The read-ahead running for this walk, told of every frame it passes
     /// ([`Self::report_to`]).
     ahead: Option<Arc<StreamAhead>>,
@@ -389,6 +397,13 @@ fn no_stream_file<S>(_: &S) -> Option<Arc<std::fs::File>> {
     None
 }
 
+/// The completion hook ([`Frames::frame_done`]): a frame's length and
+/// whether it was the OSMHeader.
+type FrameDoneFn<S> = fn(&mut S, u64, bool);
+
+/// [`Frames::frame_done`] of a source that wants no word of frames.
+fn no_frame_done<S>(_: &mut S, _: u64, _: bool) {}
+
 impl<S: FrameSource> Frames<S> {
     /// A walk over `src`, whose position is `start` (`None` for a source
     /// with none). The ordinal counts from 0 when the walk starts at the
@@ -411,6 +426,7 @@ impl<S: FrameSource> Frames<S> {
             append,
             append_payload,
             stream_file: no_stream_file,
+            frame_done: no_frame_done,
             ahead: None,
             pos: start,
             end: None,
@@ -453,6 +469,7 @@ impl Frames<FileReader> {
             FileReader::append_payload,
         );
         frames.stream_file = FileReader::buffered_stream_file;
+        frames.frame_done = FileReader::frame_done;
         frames
     }
 
@@ -530,6 +547,7 @@ impl<S> Frames<S> {
             append: _,
             append_payload: _,
             stream_file: _,
+            frame_done: _,
             // Granted for the walk over this source, so it ends with it.
             ahead: _,
             pos,
@@ -552,6 +570,7 @@ impl<S> Frames<S> {
             append: detached_append,
             append_payload: detached_append,
             stream_file: no_stream_file,
+            frame_done: no_frame_done,
             ahead: None,
             pos,
             end,
@@ -582,6 +601,7 @@ impl Frames<Detached> {
             append: _,
             append_payload: _,
             stream_file: _,
+            frame_done: _,
             ahead: _,
             pos,
             end,
@@ -603,6 +623,7 @@ impl Frames<Detached> {
             append: FileReader::append_header,
             append_payload: FileReader::append_payload,
             stream_file: FileReader::buffered_stream_file,
+            frame_done: FileReader::frame_done,
             ahead: None,
             pos,
             end,
@@ -801,7 +822,8 @@ impl<S> Frames<S> {
     /// error would name the wrong frame. A failed move loses both the
     /// position and the count: the walk goes on as a positionless one, which
     /// names no offset and no blob and never takes an OSMHeader as leading.
-    /// A failure is not cleared here: [`Self::seek`] clears it on success,
+    /// A failure is not cleared here: [`Self::seek`] and
+    /// `Frames::seek_positional` clear it on success,
     /// and a failed move keeps whatever failure the walk already carried.
     pub(crate) fn reposition(&mut self, pos: Option<u64>) {
         self.pending = None;
@@ -866,6 +888,9 @@ impl<S> Frames<S> {
             .pos
             .map(|payload_start| payload_start + pending.data_size as u64);
         self.next_ordinal = self.next_ordinal.map(|n| n + 1);
+        if let (Some(start), Some(end)) = (pending.id.start, self.pos) {
+            (self.frame_done)(&mut self.src, end - start, pending.header);
+        }
         // Told before the caller evicts what it has read. A payload skipped
         // counts as passed too: only a walk that reads whatever it reaches
         // has read-ahead.
@@ -1009,6 +1034,7 @@ impl<S: FrameSource> Frames<S> {
         self.pending = Some(Pending {
             id,
             data_size,
+            header: matches!(header.blob_type, BlobKind::OsmHeader),
             readable_index,
         });
         Ok(Some(FrameHeader {
@@ -1195,8 +1221,10 @@ impl<S: Read + std::io::Seek> Frames<S> {
     /// Seek the source to `pos` and reposition the walk there. A successful
     /// seek resumes a walk an earlier failure ended: the source now stands
     /// at a position the caller chose, so what failed before no longer
-    /// governs what is read next. This is the one place a failure is
-    /// cleared, so every public seek of every reader shares it. (A sealed
+    /// governs what is read next. A failure is cleared here and in
+    /// [`Frames::seek_positional`], the seek of a walk in `FileReader`'s
+    /// positional mode, so every public seek of every reader clears it on
+    /// success. (A sealed
     /// invocation is not resurrected: the public iteration methods take
     /// admission before every read, and a sealed one fails again there.)
     /// A failed seek leaves the position unknown, keeps any failure the
@@ -1218,6 +1246,61 @@ impl<S: Read + std::io::Seek> Frames<S> {
                 Err(Error::from(e).locate(Location::new(self.path.as_ref(), None, target)))
             }
         }
+    }
+}
+
+impl Frames<FileReader> {
+    /// The walk's position in the positional mode: the source's cursor,
+    /// known whatever state the walk is in (after a failure too, where
+    /// [`Self::position`] is `None`). `None` outside the mode.
+    pub(crate) fn source_position(&self) -> Option<u64> {
+        self.src.positional_position()
+    }
+
+    /// [`Self::seek`] for a walk in the positional mode, as one validated
+    /// transition: `Start` is the target itself, `End` counts from the size
+    /// captured when the mode was entered and `Current` from the source's
+    /// cursor ([`Self::source_position`]). A target below zero or above
+    /// `i64::MAX` is refused and changes nothing, not the failure, the
+    /// pending frame nor the position. A valid one moves the source
+    /// (`PositionalSource::reposition`: its end latch goes, its window of
+    /// file bytes stays, its density samples go if the position changed),
+    /// forgets the pending frame, clears the failure and restarts the
+    /// ordinal count only at offset 0 of an input that starts there
+    /// ([`Self::reposition`]). Every valid seek does that, one to the
+    /// current position too: a walk latched at its end observes the end
+    /// again. A target past the captured size is allowed, and reads as the
+    /// end (`PositionalSource::fill`). With [`Self::seek`] these are the two
+    /// places a failure is cleared.
+    pub(crate) fn seek_positional(&mut self, pos: std::io::SeekFrom) -> Result<u64> {
+        let Some(source) = self.src.positional_source() else {
+            return Err(Error::internal(
+                "positional seek on a reader outside the mode",
+            ));
+        };
+        let (base, delta) = match pos {
+            std::io::SeekFrom::Start(offset) => (offset, 0),
+            std::io::SeekFrom::End(delta) => (source.captured_size(), delta),
+            std::io::SeekFrom::Current(delta) => (source.position(), delta),
+        };
+        let target = base
+            .checked_add_signed(delta)
+            .filter(|&target| i64::try_from(target).is_ok());
+        let Some(target) = target else {
+            let at = match pos {
+                std::io::SeekFrom::Start(offset) => Some(ByteOffset(offset)),
+                std::io::SeekFrom::End(_) | std::io::SeekFrom::Current(_) => None,
+            };
+            return Err(Error::io_kind(
+                std::io::ErrorKind::InvalidInput,
+                format!("seek target {pos:?} is outside the range a file offset can take"),
+            )
+            .locate(Location::new(self.path.as_ref(), None, at)));
+        };
+        source.reposition(target);
+        self.reposition(Some(target));
+        self.failed = false;
+        Ok(target)
     }
 }
 

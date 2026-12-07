@@ -1268,9 +1268,7 @@ fn assert_complete_pbf_framing(path: &Path) {
     let mut end = 0;
     while let Some(header) = reader.next_header_skip_blob() {
         header.expect("read complete PBF frame");
-        end = reader
-            .seek_raw(std::io::SeekFrom::Current(0))
-            .expect("frame end");
+        end = reader.position().0;
     }
     assert_eq!(
         end,

@@ -785,10 +785,11 @@ params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO o
 
 [bench.seekable-walk]
 script_file = "../benches/library/seekable-walk.lua"
-description = "One start-to-end walk through BlobReader::seekable_from_path, headers only or whole frames"
-version = 1
+description = "One start-to-end walk through BlobReader::seekable_from_path: headers only, whole frames, or a mix"
+version = 2
 date = 2026-12-07
 changelog = [
+  { version = 2, date = 2026-12-07, note = "New walk mixed: every 50th frame whole, the rest by header; headers and frames unchanged. A --commit before this version has no mixed walk" },
   { version = 1, date = 2026-12-07, note = "Added: the pbfhogg-bench seekable-walk instrument, headers or frames, with a cache param" },
 ]
 target = "pbfhogg-bench"
@@ -798,7 +799,7 @@ alloc_features = ["hotpath-alloc"]
 params.dataset = { from = "datasets", default = "denmark", help = "the dataset" }
 params.snapshot = { from = "datasets.{dataset}.snapshot", default = "base", help = "base for primary data, or a named snapshot" }
 params.variant = { from = "datasets.{dataset}.snapshot.{snapshot}.pbf", default = "indexed", help = "the input PBF variant" }
-params.walk = { choices = ["headers", "frames"], default = "headers", help = "headers: next_header_skip_blob; frames: the iterator" }
+params.walk = { choices = ["headers", "frames", "mixed"], default = "headers", help = "headers: next_header_skip_blob; frames: the iterator; mixed: every 50th frame whole, the rest by header" }
 params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave the input's page-cache state as it is; cold or warm: prepare it so before the child" }
 
 [bench.library-scenario]

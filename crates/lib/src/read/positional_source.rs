@@ -12,7 +12,9 @@
 //! - a length prefix and a `BlobHeader` come from a [`HEADER_PROBE_SIZE`]
 //!   probe read by exact `pread` at the walk's position, clipped to the size
 //!   captured when the mode was entered, kept across skips (a later header
-//!   inside it costs no syscall);
+//!   inside it costs no syscall); a source built with windows
+//!   ([`Acquisition::windows`]) reads a [`HEADER_WINDOW_SIZE`] window instead
+//!   while its recent frames are dense;
 //! - a payload skip is the check of the payload's declared extent against
 //!   that size: no read;
 //! - a kept payload is read by exact `pread` at its declared length, whether
@@ -26,11 +28,30 @@
 //!
 //! # What is read
 //!
-//! A rejected payload gets no read and no envelope check, so a malformed or
-//! unreadable payload there is not reported; its framing and declared extent
-//! still are. Its bytes can still be touched incidentally: by a probe that
-//! spans a small payload, by `O_DIRECT` alignment, and by the page or folio
-//! granularity of the kernel's reads.
+//! A rejected payload is skipped by its extent, without a payload read of
+//! its own, and gets no envelope check, so a malformed or unreadable payload
+//! there is not reported; its framing and declared extent still are. Its
+//! bytes can still be touched incidentally: by a probe or window that spans
+//! it, by kernel readahead on a source that keeps the open's advice, by
+//! `O_DIRECT` alignment, and by the page or folio granularity of the
+//! kernel's reads. A probe or window that fails is retried for exactly the
+//! bytes the walk needs, so such incidental reads never fail a walk.
+//!
+//! # Windows
+//!
+//! The walk is a dependency chain: frame N+1's offset comes from frame N's
+//! header, so on a cold file of small frames each probe is one device
+//! latency with nothing else in flight. The pipeline's and the commands' walks
+//! probe ([`Acquisition::PROBES_RANDOM`]); whether their speculative helpers
+//! (`read::positional`) run does not change that. Only the public seekable
+//! reader asks for windows ([`Acquisition::WINDOWS_SEQUENTIAL`]): while
+//! the mean of the last [`HEADER_WINDOW_SAMPLE_FRAMES`] completed frames is
+//! below [`HEADER_WINDOW_DENSE_FRAME_BYTES`], and after
+//! [`HEADER_WINDOW_STREAK`] dense refills in a row, a refill reads one
+//! [`HEADER_WINDOW_SIZE`] window covering many frames. The frame walk reports
+//! each completed frame's extent ([`PositionalSource::frame_done`]), kept or
+//! skipped, so density is measured on the frames themselves; the OSMHeader
+//! does not count. A reposition forgets the samples.
 //!
 //! # The size
 //!
@@ -51,8 +72,49 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use crate::error::{Error, Location};
 use crate::tunables::HEADER_PROBE_SIZE;
+#[cfg(doc)]
+use crate::tunables::{
+    HEADER_WINDOW_DENSE_FRAME_BYTES, HEADER_WINDOW_SAMPLE_FRAMES, HEADER_WINDOW_SIZE,
+    HEADER_WINDOW_STREAK,
+};
+
+use super::header_density::HeaderDensity;
+use crate::tunables::{HEADER_WINDOW_LEAD_BYTES, SEEKABLE_RANDOM_AFTER_SKIPS};
 
 use super::header_walker::Positional as _;
+
+/// How a walk entering the positional mode acquires its bytes
+/// (`FileReader::into_positional`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Acquisition {
+    /// Advise a buffered file `POSIX_FADV_RANDOM` on entry, so kernel
+    /// readahead does not pull in the payloads the walk passes over. Without
+    /// it the open's own advice stands: a reader that reads most of what it
+    /// reaches keeps the kernel's readahead over its runs of kept frames.
+    pub(crate) random_advice: bool,
+    /// Read header windows over dense frames (see the module doc). Ignored
+    /// on `O_DIRECT`.
+    pub(crate) windows: bool,
+}
+
+impl Acquisition {
+    /// Probes, readahead advised off: the walks of the pipeline and the
+    /// commands.
+    pub(crate) const PROBES_RANDOM: Self = Self {
+        random_advice: true,
+        windows: false,
+    };
+
+    /// Windows over dense frames, sequential advice from the open, switched
+    /// to `RANDOM` over long runs of skipped sparse frames
+    /// (`PositionalSource::set_random`): the
+    /// public seekable reader, which serves plain iteration as well as
+    /// header walks.
+    pub(crate) const WINDOWS_SEQUENTIAL: Self = Self {
+        random_advice: false,
+        windows: true,
+    };
+}
 
 /// A regular file read by position (see the module doc).
 pub(crate) struct PositionalSource {
@@ -83,11 +145,23 @@ pub(crate) struct PositionalSource {
     permit: crate::host::Permit,
     /// The clean end was reached and checked: every later fill is empty.
     ended: bool,
+    /// The window decision, when dense frames read windows
+    /// ([`Acquisition::windows`], on a buffered file); `None` for a walk
+    /// that only probes.
+    density: Option<HeaderDensity>,
+    /// The advice the walk last asked for, `POSIX_FADV_RANDOM` when set
+    /// ([`Self::set_random`]): the requested state, attempted once per
+    /// change. A refused advice is counted, not retried, so the kernel's
+    /// advice can differ from it.
+    random: bool,
+    /// Payloads passed over sparse frames in a row.
+    sparse_skips: u32,
 }
 
 impl PositionalSource {
     /// `file`, of `size` bytes, read from `pos`, its reads counted into
-    /// `permit`'s invocation.
+    /// `permit`'s invocation; windows over dense frames when `windows` and
+    /// the file is buffered.
     pub(crate) fn new(
         file: Arc<File>,
         #[cfg(feature = "linux-direct-io")] direct: Option<
@@ -97,7 +171,10 @@ impl PositionalSource {
         pos: u64,
         path: Option<Arc<Path>>,
         permit: crate::host::Permit,
+        windows: bool,
     ) -> Self {
+        #[cfg(feature = "linux-direct-io")]
+        let windows = windows && direct.is_none();
         Self {
             file,
             #[cfg(feature = "linux-direct-io")]
@@ -112,6 +189,55 @@ impl PositionalSource {
             caches: Arc::default(),
             permit,
             ended: false,
+            density: windows.then(HeaderDensity::default),
+            random: false,
+            sparse_skips: 0,
+        }
+    }
+
+    /// The walk's position: where the next read starts. Known whatever
+    /// state the frame walk over this source is in.
+    pub(crate) fn position(&self) -> u64 {
+        self.pos
+    }
+
+    /// The input's size captured when the mode was entered.
+    pub(crate) fn captured_size(&self) -> u64 {
+        self.size
+    }
+
+    /// Move the walk to `pos`, which the caller validated. The clean-end
+    /// latch is dropped, so an end there is observed again; a target past
+    /// the captured size is allowed and reads as the end (see
+    /// [`Self::fill`]). The probe or window is kept: it holds bytes of the
+    /// file read inside the captured size, served at whatever position they
+    /// cover, so a seek back into it reads nothing again (a file changed in
+    /// place meanwhile is outside the contract, and its end is observed by
+    /// `fill`, not by the window). The density samples describe the region
+    /// the walk was in, so a move forgets them; a seek to where the walk
+    /// stands keeps them.
+    pub(crate) fn reposition(&mut self, pos: u64) {
+        let moved = pos != self.pos;
+        self.pos = pos;
+        self.ended = false;
+        if moved && let Some(density) = &mut self.density {
+            density.reset();
+        }
+        if moved {
+            self.sparse_skips = 0;
+            self.set_random(false);
+        }
+    }
+
+    /// A frame of `len` bytes (prefix, header and payload) completed, read
+    /// or passed over; `header` when it was the OSMHeader, which is no
+    /// evidence of the data frames' density. Told by the frame walk, which
+    /// knows each frame's extent.
+    pub(crate) fn frame_done(&mut self, len: u64, header: bool) {
+        if let Some(density) = &mut self.density
+            && !header
+        {
+            density.sample(len);
         }
     }
 
@@ -250,16 +376,38 @@ impl PositionalSource {
     }
 
     /// Probe at the position, which lies inside the captured extent: one
-    /// exact read of up to [`HEADER_PROBE_SIZE`]. The bytes past the `need`
-    /// the caller wants may belong to a payload the walk never reads, and a
-    /// failure there must not become an error a walk reading only what it
-    /// needs would not see, so a failed probe is retried for exactly `need`.
-    /// An I/O error cannot say which bytes caused it, so the narrower read
-    /// is authoritative: a transient error in the needed bytes that the
-    /// retry does not meet goes unreported, as under any read-ahead.
+    /// exact read of up to [`HEADER_PROBE_SIZE`], or of up to
+    /// [`HEADER_WINDOW_SIZE`] on a source with windows once
+    /// [`HEADER_WINDOW_STREAK`] dense refills in a row have come (see
+    /// [`HeaderDensity::dense`]); a sparse refill ends the streak. The bytes
+    /// past the `need` the caller wants may belong to a payload the walk
+    /// never reads, and a failure there must not become an error a walk
+    /// reading only what it needs would not see, so a failed probe is
+    /// retried for exactly `need`. An I/O error cannot say which bytes
+    /// caused it, so the narrower read is authoritative: a transient error in
+    /// the needed bytes that the retry does not meet goes unreported, as
+    /// under any read-ahead.
+    ///
+    /// A window that read whole advises `WILLNEED` over the
+    /// [`HEADER_WINDOW_LEAD_BYTES`] after it, clipped to the captured size:
+    /// a sustained dense walk reads nearly every byte, and the advice put the
+    /// cold dense walk back at the old stream's speed where windows alone
+    /// did not (`reference/performance/read-pipeline.md`, "The public
+    /// seekable reader"). The advice can reach into a large payload that
+    /// follows the dense region, and a seek does not withdraw it; it reads
+    /// nothing the walk reports and a failed one is only counted.
     fn refill(&mut self, need: usize) -> io::Result<()> {
         let remaining = usize::try_from(self.remaining()).unwrap_or(usize::MAX);
-        let mut size = remaining.min(HEADER_PROBE_SIZE);
+        let (mut size, is_window) = match &mut self.density {
+            Some(density) => density.next_read(remaining),
+            None => (remaining.min(HEADER_PROBE_SIZE), false),
+        };
+        if is_window {
+            // Dense frames, read nearly whole: sequential readahead again,
+            // before this window's read.
+            self.sparse_skips = 0;
+            self.set_random(false);
+        }
         self.window.resize(size, 0);
         let window = std::mem::take(&mut self.window);
         let mut window = window;
@@ -285,6 +433,16 @@ impl PositionalSource {
         self.window = window;
         self.window_at = self.pos;
         self.window_len = size;
+        if is_window && size > exact {
+            let after = self.pos + size as u64;
+            let lead = self
+                .size
+                .saturating_sub(after)
+                .min(HEADER_WINDOW_LEAD_BYTES);
+            if lead > 0 {
+                crate::fadvise::will_need(&self.file, after, lead, self.permit.handle());
+            }
+        }
         Ok(())
     }
 
@@ -292,9 +450,17 @@ impl PositionalSource {
     /// up to `buf.len()`, short only at the end of the input. A tail the
     /// captured size calls too short for a prefix is read, so the end is
     /// observed as a stream observes it; there the growth and shrink
-    /// refusals are decided.
+    /// refusals are decided. A position past the captured size (where a
+    /// seek put the walk) reads as the end after the shrink check, with no
+    /// read there: what lies past the size the mode captured is not part of
+    /// the input.
     pub(crate) fn fill(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.ended {
+            return Ok(0);
+        }
+        if self.pos > self.size {
+            self.ended = true;
+            self.check_shrink()?;
             return Ok(0);
         }
         let remaining = self.remaining();
@@ -351,6 +517,8 @@ impl PositionalSource {
     /// walk's payload truncation), and bytes returned past the captured size
     /// are the growth refusal.
     pub(crate) fn append_payload(&mut self, n: usize, out: &mut Vec<u8>) -> io::Result<usize> {
+        self.sparse_skips = 0;
+        self.set_random(false);
         let start = out.len();
         // On O_DIRECT input a body a helper read whole for this frame is
         // moved in (into an empty `out`, the blob read's own buffer) rather
@@ -456,9 +624,47 @@ impl PositionalSource {
         if n > self.remaining() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        if self
+            .density
+            .as_ref()
+            .is_some_and(HeaderDensity::settled_sparse)
+        {
+            self.sparse_skips = self.sparse_skips.saturating_add(1);
+            if self.sparse_skips >= SEEKABLE_RANDOM_AFTER_SKIPS {
+                self.set_random(true);
+            }
+        } else {
+            self.sparse_skips = 0;
+        }
         self.pos += n;
         self.completed();
         Ok(())
+    }
+
+    /// On a walk that reads windows (the public seekable reader), set the
+    /// open file description's advice: `POSIX_FADV_RANDOM` once
+    /// [`SEEKABLE_RANDOM_AFTER_SKIPS`] payloads in a row were passed over
+    /// sparse frames (the walk is passing large payloads it will not read,
+    /// and readahead past each probe would fetch them), and
+    /// `POSIX_FADV_SEQUENTIAL` again at the first payload it reads (before
+    /// its read), at a window (dense frames, read nearly whole; before the
+    /// window's read), and at a seek that moves. A walk that keeps a frame
+    /// more often than every `SEEKABLE_RANDOM_AFTER_SKIPS` frames stays
+    /// sequential throughout.
+    /// The description is this reader's own, so no other reader's readahead
+    /// changes; the page cache keeps what readahead already fetched. Only a
+    /// change is advised, so a walk that stays in one regime advises once.
+    fn set_random(&mut self, on: bool) {
+        if self.random == on || self.density.is_none() {
+            return;
+        }
+        self.random = on;
+        let hint = if on {
+            crate::fadvise::Hint::Random
+        } else {
+            crate::fadvise::Hint::Sequential
+        };
+        crate::fadvise::advise(&self.file, 0, 0, hint, self.permit.handle());
     }
 
     /// The refusal of a read that returned bytes past the captured size,
@@ -582,6 +788,10 @@ fn carried(err: Error) -> io::Error {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::tunables::{
+        HEADER_WINDOW_DENSE_FRAME_BYTES, HEADER_WINDOW_SAMPLE_FRAMES, HEADER_WINDOW_SIZE,
+        HEADER_WINDOW_STREAK,
+    };
 
     /// The bytes asked for land after what the buffer held. A file that ends
     /// inside them, and an offset no read can name, are refused and leave the
@@ -643,5 +853,203 @@ mod tests {
         let short = reader.append_payload(10_001, &mut out).unwrap_err();
         assert_eq!(short.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(out, b"held");
+    }
+
+    /// A seekable source over a scratch file of `len` bytes.
+    fn seekable_source(
+        len: usize,
+    ) -> (
+        pbfhogg_test_scratch::TestScratch,
+        crate::file_reader::FileReader,
+    ) {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("in.bin");
+        std::fs::write(&path, vec![0_u8; len]).unwrap();
+        let call = crate::host::Call::detached();
+        let reader = crate::file_reader::FileReader::seekable(
+            crate::read::input::InputSource::Path(&path),
+            &call,
+        )
+        .unwrap();
+        (dir, reader)
+    }
+
+    /// What each of `n` refills at the start of the file reads.
+    fn refill_sizes(source: &mut PositionalSource, n: usize) -> Vec<usize> {
+        (0..n)
+            .map(|_| {
+                source.refill(4).unwrap();
+                source.window_len
+            })
+            .collect()
+    }
+
+    const FILE: usize = 3 * HEADER_WINDOW_SIZE;
+    const DENSE: u64 = HEADER_WINDOW_DENSE_FRAME_BYTES / 2;
+    const SPARSE: u64 = HEADER_WINDOW_DENSE_FRAME_BYTES * 8;
+
+    /// Dense frames read a window once the streak is complete; the dense
+    /// refills before it probe.
+    #[test]
+    fn dense_frames_read_windows_after_the_streak() {
+        let (_dir, mut reader) = seekable_source(FILE);
+        let source = reader.positional_source().unwrap();
+        for _ in 0..HEADER_WINDOW_SAMPLE_FRAMES {
+            source.frame_done(DENSE, false);
+        }
+        let streak = HEADER_WINDOW_STREAK as usize;
+        let mut want = vec![HEADER_PROBE_SIZE; streak - 1];
+        want.extend([HEADER_WINDOW_SIZE; 2]);
+        assert_eq!(refill_sizes(source, streak + 1), want);
+    }
+
+    /// Sparse frames keep the probe however long the walk; the OSMHeader is
+    /// no evidence of density, so a walk that has seen only it probes too.
+    #[test]
+    fn sparse_frames_and_the_header_alone_stay_on_probes() {
+        let (_dir, mut reader) = seekable_source(FILE);
+        let source = reader.positional_source().unwrap();
+        source.frame_done(DENSE, true);
+        assert_eq!(refill_sizes(source, 8), vec![HEADER_PROBE_SIZE; 8]);
+        for _ in 0..HEADER_WINDOW_SAMPLE_FRAMES {
+            source.frame_done(SPARSE, false);
+        }
+        assert_eq!(refill_sizes(source, 8), vec![HEADER_PROBE_SIZE; 8]);
+    }
+
+    /// A move forgets the streak: with windows open, a reposition elsewhere
+    /// and one dense frame take the whole streak again before the first
+    /// window.
+    #[test]
+    fn a_move_forgets_the_streak() {
+        let (_dir, mut reader) = seekable_source(FILE);
+        let source = reader.positional_source().unwrap();
+        source.frame_done(DENSE, false);
+        let streak = HEADER_WINDOW_STREAK as usize;
+        assert_eq!(refill_sizes(source, streak)[streak - 1], HEADER_WINDOW_SIZE);
+        source.reposition(1);
+        source.frame_done(DENSE, false);
+        let mut want = vec![HEADER_PROBE_SIZE; streak - 1];
+        want.extend([HEADER_WINDOW_SIZE; 2]);
+        assert_eq!(refill_sizes(source, streak + 1), want);
+    }
+
+    /// A move forgets the samples: one frame at twice the threshold after it
+    /// is the whole evidence, where with the seven dense frames before it the
+    /// mean would open windows.
+    #[test]
+    fn a_move_forgets_the_samples() {
+        let (_dir, mut reader) = seekable_source(FILE);
+        let source = reader.positional_source().unwrap();
+        for _ in 0..HEADER_WINDOW_SAMPLE_FRAMES - 1 {
+            source.frame_done(DENSE, false);
+        }
+        source.reposition(1);
+        source.frame_done(HEADER_WINDOW_DENSE_FRAME_BYTES * 2, false);
+        let streak = HEADER_WINDOW_STREAK as usize;
+        assert_eq!(
+            refill_sizes(source, streak + 1),
+            vec![HEADER_PROBE_SIZE; streak + 1]
+        );
+    }
+
+    /// A seek to where the walk stands keeps the density and the window:
+    /// with windows open, the next refill is a window again, and the bytes
+    /// the window holds are served without a read.
+    #[test]
+    fn a_seek_that_does_not_move_keeps_density_and_window() {
+        let (_dir, mut reader) = seekable_source(FILE);
+        let source = reader.positional_source().unwrap();
+        source.frame_done(DENSE, false);
+        let streak = HEADER_WINDOW_STREAK as usize;
+        assert_eq!(refill_sizes(source, streak)[streak - 1], HEADER_WINDOW_SIZE);
+        let at = source.position();
+        source.reposition(at);
+        assert_eq!(source.windowed().len(), HEADER_WINDOW_SIZE);
+        assert_eq!(refill_sizes(source, 1), vec![HEADER_WINDOW_SIZE]);
+        source.reposition(at + 100);
+        assert_eq!(
+            source.windowed().len(),
+            HEADER_WINDOW_SIZE - 100,
+            "a move inside the window serves its bytes"
+        );
+    }
+
+    /// The advice follows the walk: only a full sparse ring and
+    /// `SEEKABLE_RANDOM_AFTER_SKIPS` skips in a row advise `RANDOM`; a
+    /// payload read, a window and a moving seek each advise `SEQUENTIAL`
+    /// again; dense frames never advise `RANDOM`.
+    #[test]
+    fn advice_follows_the_walk() {
+        use crate::tunables::SEEKABLE_RANDOM_AFTER_SKIPS;
+        let (_dir, mut reader) = seekable_source(FILE);
+        let source = reader.positional_source().unwrap();
+        let sparse_run = |source: &mut PositionalSource| {
+            for _ in 0..HEADER_WINDOW_SAMPLE_FRAMES {
+                source.frame_done(SPARSE, false);
+            }
+            for k in 1..=SEEKABLE_RANDOM_AFTER_SKIPS {
+                assert!(!source.random, "random before the run completed");
+                source.skip(1).unwrap();
+                assert_eq!(source.random, k == SEEKABLE_RANDOM_AFTER_SKIPS);
+            }
+        };
+
+        sparse_run(source);
+        let mut out = Vec::new();
+        source.append_payload(1, &mut out).unwrap();
+        assert!(!source.random, "a payload read advises sequential");
+
+        sparse_run(source);
+        let at = source.position();
+        source.reposition(at);
+        assert!(source.random, "a seek that does not move keeps the advice");
+        source.reposition(at + 1);
+        assert!(!source.random, "a moving seek advises sequential");
+
+        sparse_run(source);
+        for _ in 0..HEADER_WINDOW_SAMPLE_FRAMES {
+            source.frame_done(DENSE, false);
+        }
+        let streak = HEADER_WINDOW_STREAK as usize;
+        refill_sizes(source, streak);
+        assert!(!source.random, "a window advises sequential");
+        for _ in 0..2 * SEEKABLE_RANDOM_AFTER_SKIPS {
+            source.skip(1).unwrap();
+        }
+        assert!(!source.random, "dense frames never advise random");
+    }
+
+    /// A walk that entered the mode for helpers never reads windows,
+    /// however dense its frames.
+    #[test]
+    fn a_walk_with_helpers_never_reads_windows() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("in.bin");
+        std::fs::write(&path, vec![0_u8; FILE]).unwrap();
+        let call = crate::host::Call::detached();
+        let reader = crate::file_reader::FileReader::buffered_in(&path, &call).unwrap();
+        let Ok(mut reader) = reader.into_positional(0, None, &crate::host::Invocation::new())
+        else {
+            panic!("a regular file enters the positional mode");
+        };
+        let source = reader.positional_source().unwrap();
+        for _ in 0..HEADER_WINDOW_SAMPLE_FRAMES {
+            source.frame_done(DENSE, false);
+        }
+        assert_eq!(refill_sizes(source, 8), vec![HEADER_PROBE_SIZE; 8]);
+    }
+
+    /// A window never reaches past the size captured at open.
+    #[test]
+    fn a_window_stops_at_the_captured_size() {
+        let len = HEADER_WINDOW_SIZE / 2;
+        let (_dir, mut reader) = seekable_source(len);
+        let source = reader.positional_source().unwrap();
+        for _ in 0..HEADER_WINDOW_SAMPLE_FRAMES {
+            source.frame_done(DENSE, false);
+        }
+        let streak = HEADER_WINDOW_STREAK as usize;
+        assert_eq!(refill_sizes(source, streak)[streak - 1], len);
     }
 }

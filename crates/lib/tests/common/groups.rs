@@ -3,8 +3,9 @@
 //! order across them, several kinds in one group, empty groups and empty
 //! dense messages. Elements carry an ID and the least the validator asks of
 //! their kind (a node at 0,0, a way referencing node 1, a relation without
-//! members), no tags and, except in [`versioned_block`], no metadata, so
-//! the string table is the one empty entry.
+//! members) unless a field gives them coordinates, refs or members, no tags
+//! and, except in [`versioned_block`], no metadata, so the string table is
+//! the one empty entry.
 
 use std::path::Path;
 
@@ -21,6 +22,14 @@ pub enum Field<'a> {
     Ways(&'a [i64]),
     /// `Relation` messages (group field 4), one per ID.
     Relations(&'a [i64]),
+    /// Plain `Node` messages at raw `(id, lat, lon)`: decimicrodegrees under
+    /// the default granularity.
+    NodesAt(&'a [(i64, i64, i64)]),
+    /// `Way` messages, each its ID and its absolute node refs.
+    WaysWithRefs(&'a [(i64, &'a [i64])]),
+    /// `Relation` messages, each its ID and its members as kind (`'n'`,
+    /// `'w'` or `'r'`) and ID, every role the empty string.
+    RelationsWithMembers(&'a [(i64, &'a [(char, i64)])]),
 }
 
 fn zigzag(value: i64) -> u64 {
@@ -89,6 +98,50 @@ fn encode_field(group: &mut Vec<u8>, field: Field<'_>) {
             for &id in ids {
                 let mut relation = Vec::new();
                 varint_field(&mut relation, 1, id.cast_unsigned());
+                bytes_field(group, 4, &relation);
+            }
+        }
+        Field::NodesAt(nodes) => {
+            for &(id, lat, lon) in nodes {
+                let mut node = Vec::new();
+                varint_field(&mut node, 1, zigzag(id));
+                varint_field(&mut node, 8, zigzag(lat));
+                varint_field(&mut node, 9, zigzag(lon));
+                bytes_field(group, 1, &node);
+            }
+        }
+        Field::WaysWithRefs(ways) => {
+            for &(id, refs) in ways {
+                let mut way = Vec::new();
+                varint_field(&mut way, 1, id.cast_unsigned());
+                packed_sint(&mut way, 8, refs, true);
+                bytes_field(group, 3, &way);
+            }
+        }
+        Field::RelationsWithMembers(relations) => {
+            for &(id, members) in relations {
+                let mut relation = Vec::new();
+                varint_field(&mut relation, 1, id.cast_unsigned());
+                if !members.is_empty() {
+                    let mut roles = Vec::new();
+                    let mut types = Vec::new();
+                    for &(kind, _) in members {
+                        write_varint(&mut roles, 0);
+                        write_varint(
+                            &mut types,
+                            match kind {
+                                'n' => 0,
+                                'w' => 1,
+                                'r' => 2,
+                                other => panic!("groups: unknown member kind {other:?}"),
+                            },
+                        );
+                    }
+                    let ids: Vec<i64> = members.iter().map(|&(_, id)| id).collect();
+                    bytes_field(&mut relation, 8, &roles);
+                    packed_sint(&mut relation, 9, &ids, true);
+                    bytes_field(&mut relation, 10, &types);
+                }
                 bytes_field(group, 4, &relation);
             }
         }

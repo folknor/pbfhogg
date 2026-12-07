@@ -15,7 +15,7 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#137, #140, #138, #116 and #115 are done** (below). Next: #111, then #114.
+- **#137, #140, #138, #116, #115 and #111 are done** (below). Next: #114.
 - **#116 landed tests with new fault hooks** (`pbfhogg::test_hooks`): failed wide header
   probes and their narrowed retries (`positional_wide_probes_to_fail` and kin), a pinned
   discovery wait at its horizon with an overridable horizon
@@ -23,8 +23,8 @@ tickets hold the full design inputs (`bz show N`), and
   `Frontier::wait_past_observed`), and a diff planner body fault by path and ordinal
   (`diff_body_read_fail_at`). The production horizon is about 132 MiB past the walk, which
   is why no test had reached it.
-- **#111 has a ticket scout report ready:** `.plans/scout-111.md` (written 2026-12-07, not
-  yet read). The next agent starts #111 from it, at step 1.
+- **New from #111:** #142 (p3, forced `--complete-ways` and `--smart`, single region and
+  `--config`, still classify every unindexed blob per kind).
 - **New from #137:** #138 (p3, correctness: a same-file range copy can read bytes it has
   just written; pre-existing, not widened) and #139 (p3, an operation-owned adviser
   across a pass 2 plan's ranges, with a fragmented cold cell as its entry criterion).
@@ -33,11 +33,14 @@ tickets hold the full design inputs (`bz show N`), and
   "performance side-quest"). Its first experiment touches a recorded ruling: ask first.
 - **The job also covers the open tickets filed on the way**, low priority and listed
   below: #125 to #127 and #129 to #135. Start with #130 and #131 together.
-- **Nothing is in progress.** The #128, #103 and #137 commits are local. The user
-  pushes. Prototype commits stay in history under their landing commits, since
-  `git reset` is not allowlisted: `bf7e8679` (#103) and `12d9fec9` (#137).
-- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #115, #116, #117, #123, #128,
-  #137, #138 and #140.
+- **Nothing is in progress.** Commits not yet on `origin/main` are local
+  (`git status` shows how many); the user pushes. Prototype commits stay in history under
+  their landing commits, since `git reset` is not allowlisted: `bf7e8679` (#103),
+  `12d9fec9` (#137) and `196c9aac` (#115's bench, its matched base). Two local annotated
+  tags, `measured/115-final` and `measured/115-control`, keep #115's measured code
+  reachable; the record cites them.
+- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #111, #115, #116, #117, #123,
+  #128, #137, #138 and #140.
   #107 closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
   fully cached file; a miss-gated start needs the sparse refill to see the cache first,
@@ -62,6 +65,31 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #111 landed
+
+On input without blob indexdata, the first phase that decodes every blob observes each
+blob's kinds and ID extents (`scan::classify::Observing`, `ObservedFile`, `KindExtents`;
+`read::project_ids::KindTally`; `SelectionBlock::classify_observing`, which also gives empty
+dense messages the write pass's checks), and later phases read and plan by it, never as a
+claim. Simple extract (sorted and unsorted, single and `--config`, node frames kept for
+isolated node blobs on both), getid `-r` (way reuse on unindexed input too) and degrade.
+Geocode left unchanged on a measurement. Records: `extract.md`, `getid.md`,
+`repack-degrade.md`, `geocode.md`. The measured commits are kept by local annotated tags
+`measured/111-final` (`d53dfc4c`, the matched rounds; the landing differs only in comments)
+and `measured/111-first` (`55aa6bb7`). Germany raw, matched at `d53dfc4c`: simple 5.8 to 2.6 s,
+`--config` 6.2 to 2.9 s, cold getid `-r` 3.0 to 1.4 s, degrade `--unsort` 32.2 to 29.0 s.
+
+- **Observe in a phase that decodes every blob anyway**, not a discovery pass of its own
+  (geocode has that shape, and the discovery is exactly its remaining cost).
+- **Bind each observation to its entry once.** Both l4 rounds found positional pairing; the
+  claude round made it one carrier for every command.
+- **Standing in for a skipped write's checks belongs in the observing call.** The codex l4
+  round found a malformed empty group no longer refused; now one call does both.
+- **A fault test caught a real bug the design missed:** the way-first getid read prepared a
+  blob pass 2 never schedules. Prepare only where pass 2 will read.
+- Declined: restoring cross-blob error precedence (degrade, extract), and checking rereads
+  against an input rewritten between them.
 
 ### What #115 landed
 
@@ -251,22 +279,19 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 | Ticket | What it is | What to know |
 |---|---|---|
 | #136 | Fused pipelined reads keep fewer decode workers busy | The performance side-quest; ask before its first experiment |
-| #111 | Unindexed and forced input is read whole by every pass | Low priority. Simple extract takes unindexed input without `--force`, by design (#106) |
 | #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
 | #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
 | #139 | Operation-owned read-ahead across a pass 2 plan's ranges | Needs a fragmented cold cell first |
 | #141 | The library cannot build off Unix, yet `input.rs` keeps not-unix arms | Low priority cleanup, from #140's review; keep the non-Linux Unix paths |
+| #142 | Forced unindexed complete-ways and smart classify every blob per kind | Low priority; #111's `Observing` and `classify_observing` are the tools |
 
 ## Loose ends
 
 - **No matched stream comparison.** The #101 A/B compares old and new code.
   The stream figures are separate runs with the positional branch switched
   off by hand.
-- **One stale sentence the scouts found**, small: `reference/indexdata-trust.md` says
-  extract keeps no observed node extents, which multi-region extract does.
-- **Scout and review reports**: `.plans/scout-119.md` is kept until #119 is settled,
-  `.plans/scout-111.md` until #111 lands; the #103, #128, #137, #138 and #140 reports
-  are deleted. `rm` asks for confirmation here; use
+- **Scout and review reports**: `.plans/scout-119.md` is kept until #119 is settled; the
+  #103, #111, #115, #128, #137, #138 and #140 reports are deleted. `rm` asks for confirmation here; use
   `rm -f`.
 - **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
   noted on #119, not built.
@@ -909,3 +934,15 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
   write it to `.plans/` and pipe it with `cat`.
 - **Verification.** `brokkr check` green, the doctests (`--profile doc-twin`) green, and
   `verify all` on Denmark 25 of 25, all on the final code.
+
+### Session 20: #111 landed
+
+- Five spar sessions, a step 4 review and both l4 rounds. Every round widened the change:
+  degrade's element-free blobs, the empty-dense check, the unsorted write, a shared carrier,
+  `--config` node frames and unindexed way reuse in getid all came from reviews.
+- **No baseline existed for three of the four sites**; the first cells set the priorities
+  (simple extract was the one users reach without `--force`).
+- **Each new test was shown to fail without its fix** before it was kept.
+- Records cite the final commit's matched rounds; the first variant's are noted beside them.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
+  final code.

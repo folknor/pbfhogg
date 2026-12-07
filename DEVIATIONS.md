@@ -1108,7 +1108,14 @@ array lengths, since earlier deltas can affect retained nodes. Re-encoding
 also resolves retained metadata indices and relation member roles. It checks
 dense tag run boundaries in that group to associate tags with the right
 IDs and string indices only for retained nodes. Empty dense groups keep
-the full output checks. Raw passthrough still validates the full payload
+the full output checks. On simple extract (sorted or not, single region
+and `--config` alike) over a file without indexdata, a write phase reads
+only the blobs whose observed extent of its kind may hold a selected ID, so
+the node classify, which reads every blob, gives every empty dense message
+those checks itself. Such a defect is then refused at node classify rather than at a
+write: it can win over a defect a write would have reported first, and the
+classify pool is unordered, so among classify-time defects no file order
+is promised. Raw passthrough still validates the full payload
 because every field is copied, including on the fused paths.
 
 Extract can therefore accept malformed inner Info or DenseInfo in

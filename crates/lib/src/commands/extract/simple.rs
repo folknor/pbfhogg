@@ -13,11 +13,12 @@ use super::super::{HeaderOverrides, Result, flush_local, writer_from_header};
 use crate::idset::IdSet;
 
 use super::common::{
-    BboxInt, BlobDesc, ExtractPass2IdSets, Passthrough, build_blob_schedule_with_passthrough,
-    dense_only_payload, extract_block_pass2, pread_execute, pread_write_pass_with_schedule,
-    relation_has_matched_member, spatial_blob_filter, visit_node_coordinates,
-    warn_passthrough_demotions,
+    BboxInt, BlobDesc, ExtractPass2IdSets, KindExtents, Passthrough,
+    build_blob_schedule_with_passthrough, dense_only_payload, extract_block_pass2, pread_execute,
+    pread_write_pass_with_schedule, relation_has_matched_member, spatial_blob_filter,
+    visit_node_coordinates, warn_passthrough_demotions,
 };
+use super::fused::Planned;
 use super::{ExtractStats, Region};
 
 #[allow(clippy::too_many_arguments)]
@@ -29,6 +30,7 @@ pub(super) fn extract_simple(
     clean: &CleanAttrs,
     write: &WriteOptions,
     overrides: &HeaderOverrides,
+    frame_limits: Option<super::node_frames::Limits>,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
     // Check if input is sorted - if so, classify + write in a single file pass.
@@ -41,7 +43,15 @@ pub(super) fn extract_simple(
 
     if is_sorted {
         return extract_simple_single_pass(
-            input, output, region, set_bounds, clean, write, overrides, host,
+            input,
+            output,
+            region,
+            set_bounds,
+            clean,
+            write,
+            overrides,
+            frame_limits,
+            host,
         );
     }
 
@@ -98,21 +108,26 @@ fn extract_simple_two_pass(
     let spatial_filter = spatial_blob_filter(&bbox_int);
 
     let full_schedule = build_blob_schedule_with_passthrough(input, None, host)?;
+    // The walk refuses a partially indexed file, so one blob without
+    // indexdata means none has any.
+    let unindexed = full_schedule.iter().any(|d| d.index.is_none());
     // An indexed blob is classified only in its claimed kind's phase, where
     // the projection checks that claim against the payload; a node blob is
     // skipped on its indexdata bbox without a decode
     // (reference/indexdata-trust.md). Every admitted indexed blob still
     // reaches its own phase, so the claim is checked before the write pass
-    // relies on it. Unindexed blobs are classified in all three phases.
+    // relies on it. An unindexed file's node classify decodes every blob and
+    // observes each one's extent of every kind it holds (and gives its empty
+    // dense messages the write pass's checks, since the write below may skip
+    // the blob); the way and relation classify read only the blobs holding
+    // their kind.
     let admitted = |d: &BlobDesc, kind: ElementKind| match (d.kind, d.index) {
         (None, _) => true,
         (Some(claimed), Some(idx)) => claimed == kind && spatial_filter.wants_index(&idx),
         (Some(claimed), None) => claimed == kind,
     };
-    let schedule_of = |kind: ElementKind| {
-        let descs: Vec<&BlobDesc> = full_schedule.iter().filter(|d| admitted(d, kind)).collect();
-        scheduled(&descs)
-    };
+    let mut observing =
+        unindexed.then(|| crate::scan::classify::Observing::new(full_schedule.clone()));
     let classify_input = crate::read::input::InputFile::open(input)?;
 
     // Each phase skips a block holding none of its kind by the exact kind
@@ -123,31 +138,59 @@ fn extract_simple_two_pass(
     // phase skipping on the label lost those matches.
     host.invocation
         .marker("SIMPLE_UNSORTED_NODE_CLASSIFY_START");
+    // On an unindexed file this schedule is every blob in file order, the
+    // entries `observing` was made of, so a position is an entry's.
+    let node_descs: Vec<&BlobDesc> = full_schedule
+        .iter()
+        .filter(|d| admitted(d, ElementKind::Node))
+        .collect();
     crate::scan::classify::parallel_project_phase(
         &classify_input,
-        &schedule_of(ElementKind::Node)?,
+        &scheduled(&node_descs)?,
         None,
         DenseNodeColumns::new,
         |_, buffer, columns| {
             let buffer = buffer.for_selection()?;
-            let block = buffer.classify()?;
+            let (block, later) = if unindexed {
+                let (block, later) = buffer.classify_observing()?;
+                (block, Some(later))
+            } else {
+                (buffer.classify()?, None)
+            };
             let mut matching = Vec::new();
+            let mut nodes = None;
             if block.has_kind(ElementKind::Node) {
                 visit_node_coordinates(&block, columns, |id, lat, lon| {
+                    crate::scan::classify::widen(&mut nodes, id);
                     if region.contains_decimicro(&exact_bbox, lat, lon) {
                         matching.push(id);
                     }
                 })?;
             }
-            Ok(matching)
+            Ok((matching, later.map(|later| later.with_nodes(nodes))))
         },
-        |_, ids: Vec<i64>| {
+        |position, (ids, seen): (Vec<i64>, Option<KindExtents>)| {
             for id in ids {
                 bbox_node_ids.insert(id);
+            }
+            if let (Some(observing), Some(seen)) = (observing.as_mut(), seen) {
+                observing.install(position, seen);
             }
         },
         host,
     )?;
+    let observed = observing
+        .map(crate::scan::classify::Observing::finish)
+        .transpose()?;
+    let schedule_of = |kind: ElementKind| match &observed {
+        Some(observed) => scheduled(&observed.holding(kind, false).iter().collect::<Vec<_>>()),
+        None => scheduled(
+            &full_schedule
+                .iter()
+                .filter(|d| admitted(d, kind))
+                .collect::<Vec<_>>(),
+        ),
+    };
     host.invocation.marker("SIMPLE_UNSORTED_NODE_CLASSIFY_END");
 
     host.invocation.marker("SIMPLE_UNSORTED_WAY_CLASSIFY_START");
@@ -254,19 +297,44 @@ fn extract_simple_two_pass(
     //   and refused a foreign kind there, so the claim is already checked.
     //   Node output reads only `bbox_node_ids` here, since
     //   `outside_way_node_ids` is empty on this route.
+    // An unindexed blob is written, in its file-order place, when one of its
+    // observed kind extents may hold a member of that kind's final selection
+    // (membership, not the blob's own matches, so an occurrence another
+    // occurrence selected is written). A blob written for none would select
+    // nothing and be checked only as its node classify already checked it,
+    // empty dense messages included.
     let empty_for = |kind: ElementKind| match kind {
         ElementKind::Node => bbox_node_ids.is_empty(),
         ElementKind::Way => matched_way_ids.is_empty(),
         ElementKind::Relation => matched_relation_ids.is_empty(),
     };
-    let write_schedule: Vec<BlobDesc> = full_schedule
-        .iter()
-        .filter(|d| match d.kind {
-            None => true,
-            Some(kind) => admitted(d, kind) && !empty_for(kind),
-        })
-        .copied()
-        .collect();
+    let selection_of = |kind: ElementKind| match kind {
+        ElementKind::Node => &bbox_node_ids,
+        ElementKind::Way => &matched_way_ids,
+        ElementKind::Relation => &matched_relation_ids,
+    };
+    let write_schedule: Vec<BlobDesc> = match &observed {
+        Some(observed) => observed
+            .iter()
+            .filter(|(_, seen)| {
+                [ElementKind::Node, ElementKind::Way, ElementKind::Relation]
+                    .into_iter()
+                    .any(|kind| {
+                        seen.of(kind)
+                            .is_some_and(|(lo, hi)| selection_of(kind).any_in_numeric_range(lo, hi))
+                    })
+            })
+            .map(|(d, _)| *d)
+            .collect(),
+        None => full_schedule
+            .iter()
+            .filter(|d| {
+                d.kind
+                    .is_some_and(|kind| admitted(d, kind) && !empty_for(kind))
+            })
+            .copied()
+            .collect(),
+    };
     pread_write_pass_with_schedule(
         input,
         &write_schedule,
@@ -290,9 +358,12 @@ fn extract_simple_two_pass(
 /// (`fused::fused_pass`): each blob is read, decompressed and decoded once,
 /// selected and framed on its worker, blobs whose ranges overlap (a history
 /// file's versions straddling a blob cut) read together as one component.
-/// A kind the planner refuses (an unindexed blob, an overlap that skips a
-/// blob, too long a run) runs a classify pool that fills the kind's ID set,
-/// then a write pool that rereads and writes by it.
+/// On a file without indexdata the node kind classifies every blob,
+/// observing each one's ID extent of every kind (`simple_nodes_observed`),
+/// and the way and relation kinds are planned by those extents instead.
+/// A kind the planner refuses (an overlap that skips a blob, too long a run)
+/// runs a classify pool that fills the kind's ID set, then a write pool that
+/// rereads and writes by it.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn extract_simple_single_pass(
@@ -303,6 +374,7 @@ fn extract_simple_single_pass(
     clean: &CleanAttrs,
     write: &WriteOptions,
     overrides: &HeaderOverrides,
+    frame_limits: Option<super::node_frames::Limits>,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
     let WriteOptions {
@@ -341,47 +413,29 @@ fn extract_simple_single_pass(
     };
     let full_schedule =
         build_blob_schedule_with_passthrough(input, passthrough_bbox.as_ref(), host)?;
-    // The three schedules split on the indexdata kind, and node blobs are
-    // dropped on the indexdata bbox, both claims never decoded to check: a
-    // mislabelled blob's elements are missed by the phase that needs them,
-    // and a blob whose bbox understates its nodes is skipped unread.
+    // The walk refuses a partially indexed file, so one blob without
+    // indexdata means none has any. No blob's kind is then known before it
+    // is decoded: the node phase decodes every blob and observes the kinds
+    // each holds and their ID extents, and the way and relation phases read
+    // and plan by what it saw (`simple_nodes_observed`). Simple extract
+    // accepts unindexed input without `--force`, so this is an ordinary run.
+    let unindexed = full_schedule.iter().any(|d| d.index.is_none());
+    // An indexed file's schedules split on the indexdata kind, and node
+    // blobs are dropped on the indexdata bbox, both claims never decoded to
+    // check: a blob whose bbox understates its nodes is skipped unread.
     // Deliberate: claims are believed, not verified
     // (reference/indexdata-trust.md); `check --index` is the verifier.
     let node_schedule: Vec<&BlobDesc> = full_schedule
         .iter()
         .filter(|d| {
-            match d.kind {
-                Some(crate::ElementKind::Node) => {
-                    // Apply spatial bbox filter to skip node blobs outside extract region.
-                    if let Some(ref filter_bbox) = spatial_filter.node_bbox {
-                        match d.bbox {
-                            Some(ref bb) => filter_bbox.intersects(bb),
-                            None => true, // no bbox in indexdata - must include
-                        }
-                    } else {
-                        true // no spatial filter configured
-                    }
+            d.kind == Some(crate::ElementKind::Node)
+                && match (&spatial_filter.node_bbox, &d.bbox) {
+                    // Skip node blobs outside the extract region.
+                    (Some(filter_bbox), Some(bb)) => filter_bbox.intersects(bb),
+                    // No bbox in indexdata, or no spatial filter: include.
+                    _ => true,
                 }
-                None => true, // no indexdata - must include
-                _ => false,
-            }
         })
-        .collect();
-    // Non-indexed blobs (kind == None) are included in all three schedules
-    // because we can't determine their type without decompressing. Each phase's
-    // classify closure only processes its matching element type, so elements of
-    // other types are silently skipped. An unindexed blob also keeps every
-    // kind off the fused pass, so it is decompressed twice per kind, a
-    // classify and a write. Simple extract accepts unindexed input without
-    // `--force`, so that cost falls on ordinary runs over such files; indexed
-    // input always has the kind set.
-    let way_schedule: Vec<&BlobDesc> = full_schedule
-        .iter()
-        .filter(|d| matches!(d.kind, Some(crate::ElementKind::Way) | None))
-        .collect();
-    let relation_schedule: Vec<&BlobDesc> = full_schedule
-        .iter()
-        .filter(|d| matches!(d.kind, Some(crate::ElementKind::Relation) | None))
         .collect();
 
     // Open writer.
@@ -407,7 +461,21 @@ fn extract_simple_single_pass(
     // Each kind runs fused (one decode per blob, selecting and framing on
     // the worker) when its schedule's ID ranges plan every ID's occurrences
     // into one component task; otherwise classify, then write (see `fused`).
-    if let Some(components) = super::fused::fusable(&node_schedule) {
+    let planned_nodes: Vec<Planned<'_>> = node_schedule.iter().map(|d| (*d, None)).collect();
+    let observed = if unindexed {
+        Some(simple_nodes_observed(
+            input,
+            full_schedule.clone(),
+            region,
+            &exact_bbox,
+            clean,
+            frame_limits,
+            &mut writer,
+            &mut stats,
+            &mut bbox_node_ids,
+            host,
+        )?)
+    } else if let Some(components) = super::fused::fusable(&planned_nodes) {
         host.invocation.marker("SIMPLE_NODE_FUSED_START");
         super::fused::fused_pass(
             input,
@@ -424,6 +492,7 @@ fn extract_simple_single_pass(
             host,
         )?;
         host.invocation.marker("SIMPLE_NODE_FUSED_END");
+        None
     } else {
         simple_nodes_two_phase(
             input,
@@ -436,14 +505,16 @@ fn extract_simple_single_pass(
             &mut bbox_node_ids,
             host,
         )?;
-    }
+        None
+    };
 
     // --- Phase 2: ways ---
+    let way_schedule = kind_schedule(&full_schedule, observed.as_ref(), ElementKind::Way);
     if let Some(components) = super::fused::fusable(&way_schedule) {
         host.invocation.marker("SIMPLE_WAY_FUSED_START");
         super::fused::fused_pass(
             input,
-            &way_schedule,
+            &descs(&way_schedule),
             &components,
             &super::fused::Select::Ways {
                 nodes: &bbox_node_ids,
@@ -471,12 +542,13 @@ fn extract_simple_single_pass(
     }
 
     // --- Phase 3: relations ---
+    let relation_schedule = kind_schedule(&full_schedule, observed.as_ref(), ElementKind::Relation);
     if let Some(components) = super::fused::fusable(&relation_schedule) {
         host.invocation.marker("SIMPLE_REL_FUSED_START");
         let mut unused = IdSet::new();
         super::fused::fused_pass(
             input,
-            &relation_schedule,
+            &descs(&relation_schedule),
             &components,
             &super::fused::Select::Relations {
                 nodes: &bbox_node_ids,
@@ -505,6 +577,145 @@ fn extract_simple_single_pass(
     writer.flush()?;
     host.invocation.marker("EXTRACT_SCAN_END");
     Ok(stats)
+}
+
+/// An unindexed file's blobs, each with what its node classify observed.
+type Observed = crate::scan::classify::ObservedFile<BlobDesc, KindExtents>;
+
+/// The node kind of an unindexed file: the classify decodes every blob,
+/// selecting nodes, observing each blob's extent of every kind (with the
+/// write pass's checks on empty dense messages, `classify_observing`), and,
+/// with `limits`, encoding the node output of blobs whose node extent no
+/// other blob's meets (`node_frames`). The write then reads only the blobs
+/// whose observed node extent may hold a selected node and that it could not
+/// keep. The observed file schedules and plans the way and relation kinds.
+#[allow(clippy::too_many_arguments)]
+fn simple_nodes_observed(
+    input: &PinnedInput,
+    schedule: Vec<BlobDesc>,
+    region: &Region,
+    exact_bbox: &BboxInt,
+    clean: &CleanAttrs,
+    limits: Option<super::node_frames::Limits>,
+    writer: &mut PbfWriter<crate::file_writer::FileWriter>,
+    stats: &mut ExtractStats,
+    bbox_node_ids: &mut IdSet,
+    host: &crate::host::Entered<'_>,
+) -> Result<Observed> {
+    host.invocation.marker("SIMPLE_NODE_CLASSIFY_START");
+    let mut observing = crate::scan::classify::Observing::new(schedule);
+    let entries = observing.entries().to_vec();
+    let retained = {
+        let refs: Vec<&BlobDesc> = entries.iter().collect();
+        let classify_schedule = scheduled(&refs)?;
+        let classify_input = crate::read::input::InputFile::open(input)?;
+        let positions: Vec<usize> = (0..entries.len()).collect();
+        super::node_frames::classify_nodes(
+            &classify_input,
+            &classify_schedule,
+            &entries,
+            &positions,
+            region,
+            exact_bbox,
+            limits.map(|limits| super::node_frames::Options {
+                limits,
+                clean,
+                compression: writer.compression(),
+            }),
+            bbox_node_ids,
+            Some(&mut observing),
+            host,
+        )?
+    };
+    let observed = observing.finish()?;
+    host.invocation.marker("SIMPLE_NODE_CLASSIFY_END");
+    host.invocation.marker("SIMPLE_NODE_WRITE_START");
+    // A blob whose observed node extent holds no selected node writes nothing
+    // in this phase (a retained frame's blob holds one, so it stays): the
+    // write walk over it would select nothing and check only what the
+    // observing classify already checked.
+    let node_descs: Vec<BlobDesc> = observed
+        .iter()
+        .filter(|(_, seen)| {
+            seen.nodes
+                .is_some_and(|(lo, hi)| bbox_node_ids.any_in_numeric_range(lo, hi))
+        })
+        .map(|(d, _)| BlobDesc {
+            passthrough: Passthrough::No,
+            ..*d
+        })
+        .collect();
+    let ids = ExtractPass2IdSets {
+        bbox_node_ids: &*bbox_node_ids,
+        outside_way_node_ids: &IdSet::new(),
+        matched_way_ids: &IdSet::new(),
+        matched_relation_ids: &IdSet::new(),
+    };
+    pread_execute(
+        input,
+        &node_descs,
+        retained,
+        writer,
+        stats,
+        |block, bb, output| {
+            let s = extract_block_pass2(
+                block,
+                &ids,
+                clean,
+                crate::owned::WayCoords::Drop,
+                Some(crate::ElementKind::Node),
+                bb,
+                output,
+            )?;
+            flush_local(bb, output)?;
+            Ok(s)
+        },
+        host,
+    )?;
+    host.invocation.marker("SIMPLE_NODE_WRITE_END");
+    Ok(observed)
+}
+
+/// One later kind's schedule on the sorted route: the blobs indexdata
+/// claims for `kind`, or, with `observed` (an unindexed file), the blobs the
+/// node phase saw holding `kind`, each with its observed extent of it.
+fn kind_schedule<'a>(
+    full: &'a [BlobDesc],
+    observed: Option<&'a Observed>,
+    kind: ElementKind,
+) -> Vec<Planned<'a>> {
+    match observed {
+        Some(observed) => observed
+            .iter()
+            .filter_map(|(d, seen)| seen.of(kind).map(|extent| (d, Some(extent))))
+            .collect(),
+        None => full
+            .iter()
+            .filter(|d| d.kind == Some(kind))
+            .map(|d| (d, None))
+            .collect(),
+    }
+}
+
+/// The descriptors of a planned schedule, in order.
+fn descs<'a>(schedule: &[Planned<'a>]) -> Vec<&'a BlobDesc> {
+    schedule.iter().map(|(d, _)| *d).collect()
+}
+
+/// The descriptors of a planned schedule a write pass reads once the kind's
+/// selection `set` is final: every entry of an indexed file, and of an
+/// unindexed one the entries whose observed extent may hold a member of the
+/// set (a write over any other would select nothing and check only what the
+/// observing node classify already checked).
+fn write_descs(schedule: &[Planned<'_>], set: &IdSet) -> Vec<BlobDesc> {
+    schedule
+        .iter()
+        .filter(|(_, observed)| observed.is_none_or(|(lo, hi)| set.any_in_numeric_range(lo, hi)))
+        .map(|(d, _)| BlobDesc {
+            passthrough: Passthrough::No,
+            ..**d
+        })
+        .collect()
 }
 
 /// The node kind's classify-then-write form, for a node schedule
@@ -618,7 +829,7 @@ fn simple_nodes_two_phase(
 #[allow(clippy::too_many_arguments)]
 fn simple_ways_two_phase(
     input: &PinnedInput,
-    way_schedule: &[&BlobDesc],
+    way_schedule: &[Planned<'_>],
     bbox_node_ids: &IdSet,
     clean: &CleanAttrs,
     coords: crate::owned::WayCoords,
@@ -631,7 +842,7 @@ fn simple_ways_two_phase(
     let outside_way_node_ids = IdSet::new();
     host.invocation.marker("SIMPLE_WAY_CLASSIFY_START");
     {
-        let classify_schedule = scheduled(way_schedule)?;
+        let classify_schedule = scheduled(&descs(way_schedule))?;
         let classify_input = crate::read::input::InputFile::open(input)?;
         let bbox_ids_ref = bbox_node_ids;
         crate::scan::classify::parallel_project_phase(
@@ -670,13 +881,7 @@ fn simple_ways_two_phase(
     // buffers do not land in them, so the drop moves no peak; do not redo it
     // without a change to how the set's chunks are allocated.
     host.invocation.marker("SIMPLE_WAY_WRITE_START");
-    let way_descs: Vec<BlobDesc> = way_schedule
-        .iter()
-        .map(|d| BlobDesc {
-            passthrough: Passthrough::No,
-            ..**d
-        })
-        .collect();
+    let way_descs = write_descs(way_schedule, matched_way_ids);
     {
         let ids = ExtractPass2IdSets {
             bbox_node_ids,
@@ -715,7 +920,7 @@ fn simple_ways_two_phase(
 #[allow(clippy::too_many_arguments)]
 fn simple_relations_two_phase(
     input: &PinnedInput,
-    relation_schedule: &[&BlobDesc],
+    relation_schedule: &[Planned<'_>],
     bbox_node_ids: &IdSet,
     matched_way_ids: &IdSet,
     clean: &CleanAttrs,
@@ -727,7 +932,7 @@ fn simple_relations_two_phase(
     host.invocation.marker("SIMPLE_REL_CLASSIFY_START");
     let mut matched_relation_ids = IdSet::new();
     {
-        let rel_classify_schedule = scheduled(relation_schedule)?;
+        let rel_classify_schedule = scheduled(&descs(relation_schedule))?;
         let rel_classify_file = crate::read::input::InputFile::open(input)?;
         crate::scan::classify::parallel_project_accumulate(
             &rel_classify_file,
@@ -756,13 +961,7 @@ fn simple_relations_two_phase(
     }
     host.invocation.marker("SIMPLE_REL_CLASSIFY_END");
     host.invocation.marker("SIMPLE_REL_WRITE_START");
-    let rel_descs: Vec<BlobDesc> = relation_schedule
-        .iter()
-        .map(|d| BlobDesc {
-            passthrough: Passthrough::No,
-            ..**d
-        })
-        .collect();
+    let rel_descs = write_descs(relation_schedule, &matched_relation_ids);
     {
         let ids = ExtractPass2IdSets {
             bbox_node_ids,

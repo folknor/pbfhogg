@@ -13,12 +13,20 @@
 //! worker checks every claim it relies on exactly at decode
 //! ([`IdTally::refuse_inexact`]; ADR-0013, a run that relies on a claim
 //! checks it when it decodes), so the plan does not rest on a false range.
+//! A file without indexdata has no claims: its kinds are planned by the
+//! extent of the kind the node classify observed in each blob, over every
+//! occurrence, which covers every occurrence as an exact claim does and is
+//! believed of nothing, so there is no claim to check. On such a file the
+//! node classify has already validated every blob's structure, so the fused
+//! order changes which of two defects is reported only between failures on
+//! the fused reread and output failures, which the classify-then-write form
+//! ordered differently.
 //! A one-blob component emits by the blob's selected IDs. A larger
 //! component emits by the union of its blobs' selected IDs, so every
-//! occurrence of a matching ID is written. A kind that fails the plan (an
-//! unindexed blob, a component that is not a contiguous schedule run or is
-//! larger than `EXTRACT_FUSED_COMPONENT_MAX`) runs the classify-then-write
-//! form instead.
+//! occurrence of a matching ID is written. A kind that fails the plan (a
+//! component that is not a contiguous schedule run or is larger than
+//! `EXTRACT_FUSED_COMPONENT_MAX`) runs the classify-then-write form
+//! instead.
 //!
 //! Each blob is walked twice on its worker, a selection walk and an emission
 //! walk over the same decoded block, so nothing is framed before the claim
@@ -26,7 +34,9 @@
 //! before it frames any. Only frames, the selected IDs and stats cross to
 //! the ordered consumer. Error precedence inside a component follows the
 //! two walks: a later blob's selection error wins over an earlier blob's
-//! emission error.
+//! emission error. And since a worker frames every member of its component
+//! before the consumer writes any, a later member's framing error also wins
+//! over a write failure the consumer would have met at an earlier member.
 
 use std::ops::Range;
 use std::path::Path;
@@ -54,10 +64,22 @@ use super::common::{
 use super::{ExtractStats, Region};
 use crate::owned::{dense_node_metadata, element_metadata};
 
+/// One entry of a sorted simple kind schedule: its descriptor and, on an
+/// unindexed file, the extent of the kind an earlier phase observed in it
+/// (`None` on an indexed file, whose claim plans it).
+pub(super) type Planned<'a> = (&'a BlobDesc, Option<(i64, i64)>);
+
+/// The range an entry is planned by: what was observed in it, else its
+/// indexdata claim's (an observation covers every occurrence, as an exact
+/// claim does).
+pub(super) fn planned_range((desc, observed): &Planned<'_>) -> Option<(i64, i64)> {
+    observed.or(desc.index.map(|i| (i.min_id, i.max_id)))
+}
+
 /// The overlap components of a kind schedule ([`components`]), or `None`
 /// when the kind must classify, then write (module doc).
-pub(super) fn fusable(schedule: &[&BlobDesc]) -> Option<Vec<Range<usize>>> {
-    components(schedule.iter().map(|d| d.index))
+pub(super) fn fusable(schedule: &[Planned<'_>]) -> Option<Vec<Range<usize>>> {
+    components(schedule.iter().map(planned_range))
 }
 
 /// The schedule's overlap components as contiguous position runs, in
@@ -74,13 +96,13 @@ pub(super) fn fusable(schedule: &[&BlobDesc]) -> Option<Vec<Range<usize>>> {
 /// whatever their signs or order. Multi-extract's fused pass
 /// (`multi_fused.rs`) uses the same planner.
 pub(super) fn components(
-    claims: impl ExactSizeIterator<Item = Option<crate::blob_meta::BlobIndex>>,
+    claims: impl ExactSizeIterator<Item = Option<(i64, i64)>>,
 ) -> Option<Vec<Range<usize>>> {
     let mut ranges: Vec<(i64, i64, usize)> = Vec::with_capacity(claims.len());
-    for (position, index) in claims.enumerate() {
-        match index {
-            Some(idx) if idx.min_id <= idx.max_id => {
-                ranges.push((idx.min_id, idx.max_id, position));
+    for (position, range) in claims.enumerate() {
+        match range {
+            Some((min_id, max_id)) if min_id <= max_id => {
+                ranges.push((min_id, max_id, position));
             }
             _ => return None,
         }
@@ -422,11 +444,10 @@ fn prepare(
     select: &Select<'_>,
     local: &mut Local,
 ) -> crate::error::Result<Prepared> {
-    let Some(claim) = d.index else {
-        return Err(crate::error::Error::internal(
-            "extract: an unindexed blob reached a fused kind pass",
-        ));
-    };
+    // An indexed blob is planned by its claim and held to it exactly here.
+    // An unindexed one was planned by the extent an earlier phase observed
+    // in this same blob, so there is no claim to check.
+    let claim = d.index;
     let candidate = d.passthrough == Passthrough::Candidate;
     // A candidate reads its whole frame, so a verified one is copied from
     // the very bytes whose body was verified.
@@ -466,8 +487,11 @@ fn prepare(
             && !holds_deleted_dense_record(&buf)?
         {
             // Under the dense-only shape the scan saw every element, so the
-            // tally is the blob's and the claim is checked exactly.
-            tally.refuse_inexact(&claim)?;
+            // tally is the blob's and the claim is checked exactly. (A
+            // candidate always has one: only an indexdata bbox makes it.)
+            if let Some(claim) = &claim {
+                tally.refuse_inexact(claim)?;
+            }
             // The whole source frame will be published, so classification
             // alone cannot vouch for all its retained fields.
             let (st, groups) = &mut local.validate;
@@ -495,7 +519,9 @@ fn prepare(
     let classified = block.classify()?;
     let mut tally = IdTally::default();
     let ids = select.matching_ids(&classified, &mut local.columns, &mut tally)?;
-    tally.refuse_inexact(&claim)?;
+    if let Some(claim) = &claim {
+        tally.refuse_inexact(claim)?;
+    }
     Ok(Prepared::Block {
         block,
         ids,
@@ -627,20 +653,12 @@ impl Consumer<'_> {
 #[cfg(test)]
 mod tests {
     use super::components;
-    use crate::ElementKind;
-    use crate::blob_meta::BlobIndex;
 
-    fn claim(min_id: i64, max_id: i64) -> Option<BlobIndex> {
-        Some(BlobIndex {
-            kind: ElementKind::Node,
-            min_id,
-            max_id,
-            count: 1,
-            bbox: None,
-        })
+    fn claim(min_id: i64, max_id: i64) -> Option<(i64, i64)> {
+        Some((min_id, max_id))
     }
 
-    fn plan(claims: &[Option<BlobIndex>]) -> Option<Vec<std::ops::Range<usize>>> {
+    fn plan(claims: &[Option<(i64, i64)>]) -> Option<Vec<std::ops::Range<usize>>> {
         components(claims.iter().copied())
     }
 

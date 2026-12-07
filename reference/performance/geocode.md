@@ -1,5 +1,26 @@
 # Geocode
 
+## Input without indexdata on Germany (bygg, 2026-12-07, `e532f89a`)
+
+Question: does the build's unindexed classification, which inflates every
+blob before the per-kind passes inflate them again, cost a second inflation
+worth removing? One cold cell per arm, Germany, not interleaved:
+
+| Input | Wall | Schedule walk | Run |
+|---|---:|---:|---|
+| `--variant raw` | 5.30 s | 1.33 s | `43a5738b` |
+| indexed | 4.32 s | 0.27 s | `673c8197` |
+
+The whole gap is the schedule walk, which reads the file (4.3 GB) and
+classifies every blob on about 18 cores. After it the raw build read nothing
+more from the device, and the later passes took about the same time as on
+the indexed file (Pass 1.5 0.72 s against 0.81 s, Pass 2a 0.81 s against
+0.80 s): with the input in the page cache, inflating again cost nothing
+visible. The build was left unchanged on this. It is a Germany result with
+the input fitting in memory; it does not carry to an input larger than the
+page cache, and it does not price removing the classifying inflation itself,
+which is the measured cost.
+
 ## Header helpers, and the digest with Pass 2 (bygg, 2026-12-04, against `e5c8fae8`)
 
 Question (pbfhogg#108): what does the input digest's own read of the whole file cost

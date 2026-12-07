@@ -995,7 +995,15 @@ fn extract_admitted(
 ) -> Result<ExtractStats> {
     let result = match strategy {
         ExtractStrategy::Simple => simple::extract_simple(
-            input, output, region, set_bounds, clean, write, overrides, host,
+            input,
+            output,
+            region,
+            set_bounds,
+            clean,
+            write,
+            overrides,
+            frame_limits,
+            host,
         ),
         ExtractStrategy::CompleteWays => complete::extract_complete_ways(
             input,

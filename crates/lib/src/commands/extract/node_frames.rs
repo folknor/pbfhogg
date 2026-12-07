@@ -19,8 +19,11 @@ use crate::write::metrics::WriterMetrics;
 use crate::{Element, ElementKind, Result};
 
 use super::Region;
-use super::common::{BboxInt, BlobDesc, Extent, add_dense_node, add_plain_node, widen};
+use super::common::{
+    BboxInt, BlobDesc, Extent, KindExtents, add_dense_node, add_plain_node, widen,
+};
 use super::membership::{admits, regions_of};
+use crate::scan::classify::Observing;
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
@@ -235,7 +238,16 @@ fn frame_multi_nodes(
 /// Collect the region's IDs and retain frames for isolated node blobs.
 /// Eligibility for final reuse also depends on completion IDs, which are
 /// collected after this phase.
-#[allow(clippy::too_many_arguments)]
+///
+/// With `observing` (sorted simple extract over an unindexed file, whose
+/// entries are `write_schedule`'s), the phase decodes every blob and
+/// records each blob's extent of every kind, whatever speculation does with
+/// it or whether speculation runs at all, so the later kinds are scheduled
+/// and planned by what it saw; its classify also gives every dense message
+/// holding no ID the write pass's checks. A retained frame then stands for
+/// the blob's node-phase output only, so a mixed blob qualifies and still
+/// reaches its way and relation phases.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn classify_nodes(
     input: &InputFile,
     schedule: &[ScheduledBlob],
@@ -245,8 +257,15 @@ pub(super) fn classify_nodes(
     bbox: &BboxInt,
     options: Option<Options<'_>>,
     selected: &mut crate::idset::IdSet,
+    mut observing: Option<&mut Observing<BlobDesc, KindExtents>>,
     host: &crate::host::Entered<'_>,
 ) -> Result<Option<RetainedFrames>> {
+    let node_phase_only = observing.is_some();
+    if node_phase_only && schedule.len() != positions.len() {
+        return Err(crate::Error::internal(
+            "extract: node positions do not match the classify schedule",
+        ));
+    }
     let mut extents = Vec::new();
     if options.is_some() {
         if schedule.len() != positions.len() {
@@ -274,17 +293,30 @@ pub(super) fn classify_nodes(
         || (DenseNodeColumns::new(), None),
         |seq, buffer, (columns, builder)| {
             let buffer = buffer.for_selection()?;
-            let block = buffer.classify()?;
+            let (block, later) = if node_phase_only {
+                let (block, later) = buffer.classify_observing()?;
+                (block, Some(later))
+            } else {
+                (buffer.classify()?, None)
+            };
             let Some((options, budget)) = options.as_ref().zip(budget.as_ref()) else {
+                if let Some(later) = later {
+                    let (hits, extent) = node_hits::<true>(&block, columns, region, bbox)?;
+                    return Ok((hits, Some(later.with_nodes(extent)), None));
+                }
                 let (hits, _) = node_hits::<false>(&block, columns, region, bbox)?;
                 return Ok((hits, None, None));
             };
             let (hits, extent) = node_hits::<true>(&block, columns, region, bbox)?;
+            let seen = Some(later.unwrap_or_default().with_nodes(extent));
             let frame = extent.and_then(|(lo, hi)| {
                 let eligible = match write_schedule[positions[seq]].index {
                     // Indexed scheduling still uses the claimed range.
                     // A local hit must select this write slot.
                     Some(claim) => lo >= claim.min_id && hi <= claim.max_id,
+                    // A frame for the node phase alone leaves the blob's
+                    // other kinds to their own phases.
+                    None if node_phase_only => true,
                     // A retained frame replaces the whole write slot. Mixed
                     // blobs still contribute their observed node extents.
                     None => {
@@ -296,14 +328,18 @@ pub(super) fn classify_nodes(
                 }
                 speculate(&buffer, &hits, (lo, hi), options, budget, builder, metrics)
             });
-            Ok((hits, extent, frame))
+            Ok((hits, seen, frame))
         },
-        |seq, (hits, extent, frame)| {
+        |seq, (hits, seen, frame): (Vec<i64>, Option<KindExtents>, Option<NodeFrame>)| {
             for id in hits {
                 selected.insert(id);
             }
+            if let (Some(observing), Some(seen)) = (observing.as_deref_mut(), seen) {
+                observing.install(positions[seq], seen);
+            }
             if options.is_some() {
                 let pos = positions[seq];
+                let extent = seen.and_then(|seen| seen.nodes);
                 extents[pos] = extent;
                 observed += usize::from(extent.is_some());
                 if let Some(frame) = frame {
@@ -763,6 +799,77 @@ mod tests {
             assert_eq!(counts, baseline_counts, "{strategy:?}");
             assert!(bytes == baseline, "{strategy:?} output bytes differ");
         }
+    }
+
+    /// Sorted simple extract over `input` (unindexed: its node classify
+    /// observes and may keep frames) under `route`, against the same run with
+    /// no frames: the same bytes and counts, with `expected` frames encoded,
+    /// kept and reused.
+    fn simple_parity(input: &Path, route: Route, expected: [i64; 3]) {
+        let region = Region::Bbox(parse_bbox(SMALL).expect("bbox"));
+        let dir = crate::path_guard::tests::scratch();
+        let (baseline, baseline_counts, none) = run_region(
+            input,
+            &dir.path().join("baseline.pbf"),
+            &region,
+            ExtractStrategy::Simple,
+            Route::NoFrames,
+        );
+        assert_eq!(none, [0, 0, 0], "no frames without limits");
+        let (bytes, counts, frames) = run_region(
+            input,
+            &dir.path().join("candidate.pbf"),
+            &region,
+            ExtractStrategy::Simple,
+            route,
+        );
+        assert_eq!(frames, expected);
+        assert_eq!(counts, baseline_counts);
+        assert!(bytes == baseline, "simple output bytes differ");
+    }
+
+    #[test]
+    fn unindexed_simple_reuses_isolated_node_frames() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        // The first blob's outside version of node 1 is written with the
+        // inside one; both blobs are isolated, so both frames are reused.
+        fixture(
+            &input,
+            &[&[(1, 0), (1, OUTSIDE), (2, OUTSIDE)], &[(3, 0), (4, 0)]],
+            &[&[1, 3]],
+            &[],
+            false,
+        );
+        simple_parity(&input, Route::Public, [2, 2, 2]);
+    }
+
+    #[test]
+    fn unindexed_simple_rereads_node_blobs_sharing_an_id() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        // Node 3 lies in the first two blobs: neither frame may stand alone,
+        // whatever the second blob selected locally; the third is isolated.
+        fixture(
+            &input,
+            &[&[(1, 0), (3, 0)], &[(3, OUTSIDE), (4, 0)], &[(5, 0)]],
+            &[],
+            &[],
+            false,
+        );
+        simple_parity(&input, Route::Public, [3, 1, 1]);
+    }
+
+    #[test]
+    fn unindexed_simple_under_a_closed_budget_rereads_and_still_observes() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        fixture(&input, &[&[(1, 0)], &[(2, 0)]], &[&[1, 2]], &[], false);
+        let closed = Limits {
+            work: 2,
+            ..Limits::DEFAULT
+        };
+        simple_parity(&input, Route::Limited(closed), [1, 1, 1]);
     }
 
     #[test]

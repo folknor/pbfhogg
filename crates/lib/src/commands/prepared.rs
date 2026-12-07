@@ -218,7 +218,9 @@ mod tests {
         let (schedules, _, file) =
             crate::scan::classify::build_classify_schedules_split_with_claims(&pin, &entered)
                 .unwrap();
-        let (_, schedule, _) = schedules.into_replicated();
+        let crate::scan::classify::KindSchedules::Indexed { ways: schedule, .. } = schedules else {
+            panic!("the fixture writes indexdata");
+        };
         let prepared = |positions: &[usize]| -> Prepared<u64> {
             positions
                 .iter()

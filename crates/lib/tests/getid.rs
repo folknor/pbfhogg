@@ -1743,6 +1743,189 @@ fn getid_add_referenced_reads_every_blob_a_repeated_way_occupies() {
     }
 }
 
+/// Forced unindexed input whose blobs mix kinds: the first full read (the
+/// relation read when a relation is requested, else the way scan) observes
+/// each blob's kinds and ID extents, and the later reads select by them. A
+/// way ID (11) sits in two blobs, one also holding the requested relation,
+/// so that blob is in two kind plans and pass 2 must still read it once:
+/// every occurrence is written, none twice.
+#[test]
+fn getid_add_referenced_routes_mixed_unindexed_blobs_by_their_observed_kinds() {
+    use crate::common::groups::{Field, block};
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("mixed.osm.pbf");
+    crate::common::frame_fixture_blocks(
+        &input,
+        &[
+            block(&[&[Field::Dense(&[1, 2, 3])]]),
+            block(&[&[Field::Dense(&[4]), Field::Ways(&[10, 11])]]),
+            block(&[&[Field::Ways(&[11, 12]), Field::Relations(&[20])]]),
+            block(&[&[Field::Relations(&[21])]]),
+        ],
+        crate::common::FixtureFraming::NON_INDEXED,
+    );
+    for (request, expected) in [
+        (
+            &["w11", "r20"][..],
+            vec![
+                ('n', 1, false),
+                ('w', 11, false),
+                ('w', 11, false),
+                ('r', 20, false),
+            ],
+        ),
+        (
+            &["w11"][..],
+            vec![('n', 1, false), ('w', 11, false), ('w', 11, false)],
+        ),
+    ] {
+        let output = dir.path().join(format!("out-{}.osm.pbf", request.len()));
+        let id_set = parse_ids(&ids(request)).expect("parse");
+        getid(
+            &input,
+            crate::common::out(&output),
+            &id_set,
+            &add_ref_opts(),
+            &forced_write_options(),
+            &pbfhogg::HeaderOverrides::default(),
+            &crate::common::test_host(),
+        )
+        .expect("getid -r");
+        assert_eq!(written(&output), expected, "request {request:?}");
+    }
+}
+
+/// Counters an invocation emitted.
+#[derive(Default)]
+struct CounterSink(std::sync::Mutex<Vec<(String, i64)>>);
+
+impl pbfhogg::debug::InstrumentSink for CounterSink {
+    fn marker(&self, _name: &str) {}
+    fn counter(&self, name: &str, value: i64) {
+        self.0.lock().expect("sink").push((name.to_owned(), value));
+    }
+}
+
+/// On forced unindexed input the way read encodes the selected ways of a
+/// blob holding only ways, as on indexed input, from either first read: the
+/// relation read (a relation requested) or the way read itself (none). A
+/// mixed blob, whose node 3 is pulled in by its own way's reference, is
+/// not prepared (its node selection is not final in the way read) and is
+/// written by pass 2 in its file-order place.
+#[test]
+fn getid_add_referenced_prepares_way_only_blobs_of_unindexed_input() {
+    use crate::common::groups::{Field, block};
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("prepare.osm.pbf");
+    crate::common::frame_fixture_blocks(
+        &input,
+        &[
+            block(&[&[Field::NodesAt(&[(1, 0, 0), (2, 0, 0)])]]),
+            block(&[&[Field::WaysWithRefs(&[(10, &[1])])]]),
+            block(&[&[Field::Dense(&[3]), Field::WaysWithRefs(&[(11, &[3])])]]),
+            block(&[&[Field::RelationsWithMembers(&[(20, &[('w', 10)])])]]),
+        ],
+        crate::common::FixtureFraming::NON_INDEXED,
+    );
+    for (request, expected) in [
+        (
+            &["r20", "w11"][..],
+            vec![
+                ('n', 1, false),
+                ('w', 10, false),
+                ('n', 3, false),
+                ('w', 11, false),
+                ('r', 20, false),
+            ],
+        ),
+        (
+            &["w10", "w11"][..],
+            vec![
+                ('n', 1, false),
+                ('w', 10, false),
+                ('n', 3, false),
+                ('w', 11, false),
+            ],
+        ),
+    ] {
+        let output = dir.path().join(format!("out-{}.osm.pbf", request[0]));
+        let sink = std::sync::Arc::new(CounterSink::default());
+        let mut host = crate::common::test_host();
+        host.invocation = pbfhogg::host::Invocation::with_sink(
+            std::sync::Arc::clone(&sink) as std::sync::Arc<dyn pbfhogg::debug::InstrumentSink>
+        );
+        let id_set = parse_ids(&ids(request)).expect("parse");
+        getid(
+            &input,
+            crate::common::out(&output),
+            &id_set,
+            &add_ref_opts(),
+            &forced_write_options(),
+            &pbfhogg::HeaderOverrides::default(),
+            &host,
+        )
+        .expect("getid -r");
+        assert_eq!(written(&output), expected, "request {request:?}");
+        let prepared = sink
+            .0
+            .lock()
+            .expect("sink")
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "getid_prepared_way_blobs")
+            .map(|(_, value)| *value);
+        assert_eq!(prepared, Some(1), "request {request:?}");
+    }
+}
+
+/// The second relation read on forced unindexed input selects its blobs by
+/// the relation extents the first read observed: relation 30 (requested,
+/// in a blob mixing nodes and relations) holds relation 31, which sits in
+/// another mixed blob beside way 40, its member; way 40 refs node 1. The
+/// closure reaches 31 only through the second read, then 40 and node 1.
+#[test]
+fn getid_add_referenced_reaches_a_nested_relation_in_an_unindexed_mixed_blob() {
+    use crate::common::groups::{Field, block};
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("nested.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    crate::common::frame_fixture_blocks(
+        &input,
+        &[
+            block(&[&[Field::NodesAt(&[(1, 0, 0), (2, 0, 0)])]]),
+            block(&[&[
+                Field::WaysWithRefs(&[(40, &[1])]),
+                Field::RelationsWithMembers(&[(31, &[('w', 40)])]),
+            ]]),
+            block(&[&[
+                Field::Dense(&[5]),
+                Field::RelationsWithMembers(&[(30, &[('r', 31)])]),
+            ]]),
+        ],
+        crate::common::FixtureFraming::NON_INDEXED,
+    );
+    let id_set = parse_ids(&ids(&["r30"])).expect("parse");
+    getid(
+        &input,
+        crate::common::out(&output),
+        &id_set,
+        &add_ref_opts(),
+        &forced_write_options(),
+        &pbfhogg::HeaderOverrides::default(),
+        &crate::common::test_host(),
+    )
+    .expect("getid -r");
+    assert_eq!(
+        written(&output),
+        [
+            ('n', 1, false),
+            ('w', 40, false),
+            ('r', 31, false),
+            ('r', 30, false)
+        ]
+    );
+}
+
 /// Invert mode (`removeid`): the way blob claiming nodes is decoded when a
 /// removed node ID falls in its claimed range, and would be re-encoded
 /// without regard to the way enrichment the output header carries. It is

@@ -1669,7 +1669,7 @@ pbfhogg degrade [OPTIONS] --output <OUTPUT> <FILE>
 | `--strip-bbox` | Clear `HeaderBlock.bbox` (field 1). Header-only change; no OsmData blob is touched. Exercises `inspect`'s bbox handling (`extract_header_metadata`, the `inspect --get header.bbox` fast path) and downstream/external-consumer tolerance of a file with no declared extent. Does not affect `extract --bbox`, which derives its region from the CLI argument and prunes via per-blob `indexdata` bboxes rather than reading the header. |
 | `--drop-ids <N:SEED>` | Deterministically remove exactly N distinct IDs selected globally by kind, ID, and seed, every record of each: on unique-ID input that is N elements, on input repeating an ID (one record per version) more. The summary's `dropped M elements` is the measured number of records removed. N above the input's distinct-ID count is refused before any output is written. Surviving references to removed elements intentionally dangle. |
 | `--elements-per-blob <N>` | Most elements in any output data blob on the decode path [default: 8000]. Output blobs follow the input's blob boundaries, except under `--unsort`, which packs each kind continuously to the cap, so the cap also places the `--unsort` swap. Must be > 0, and at least 2 with `--unsort` or `--unsort-intra`. Requires `--unsort`, `--unsort-intra`, `--strip-locations` or `--drop-ids`; the header-only flags encode no data blob (a usage error otherwise, exit 64). |
-| `--force` | Proceed on unindexed input on the decode path (`--unsort`, `--unsort-intra`, `--strip-locations`, `--drop-ids`), which falls back to scanning every blob for every kind; slower. The header-only flags never refuse, so `--force` without a decode-path flag is an error. |
+| `--force` | Proceed on unindexed input on the decode path (`--unsort`, `--unsort-intra`, `--strip-locations`, `--drop-ids`), which reads every blob in its first phase (the node phase, or the `--drop-ids` selection) to learn the kinds it holds, and then reads each blob again only in the later phases of the kinds it holds; slower. The header-only flags never refuse, so `--force` without a decode-path flag is an error. |
 | `--compression` | Compression of the blobs the run encodes [default: zlib]. The header-only flags encode only the OSMHeader blob; every data blob is copied with the compression it has |
 | `--direct-io` | Use O_DIRECT on the paths listed in the [I/O capability matrix](#io-capability-matrix) |
 | `--io-uring` | Use io_uring for output I/O |
@@ -1857,10 +1857,18 @@ single region or through `--config`, decodes each blob of a kind once when
 every blob of the kind carries indexdata, and then refuses a blob whose ID
 range or count is not exact for what it holds (nothing is published). Blobs
 whose ID ranges overlap, as where a history file's versions of one ID straddle
-a blob boundary, are read together, so each is still decoded once. A kind
-with an unindexed blob, an overlap that skips a blob, or a run of more than 8
-overlapping blobs is read twice, a classify pass and a write pass, and its
-ranges are not consulted. Through `--config` that choice is made per kind over the blobs any
+a blob boundary, are read together, so each is still decoded once. On input
+without indexdata the node pass decodes every blob and records the kinds and
+ID ranges each holds: the way and relation passes then read only the blobs
+holding their kind and are planned by those ranges the same way. The node
+pass also keeps, within a memory budget, the output of node blobs that hold a
+selected node and whose ID range meets no other node blob's (through
+`--config`, for up to 64 bbox regions), and the node write rereads only the
+other blobs whose range may hold a selected node. A kind with an overlap that
+skips a blob, or with a longer run of overlapping blobs than the planner reads
+together, is read in a classify pass and a write pass (on input without
+indexdata after the node pass has read it too), and its claimed ranges are
+not consulted. Through `--config` that choice is made per kind over the blobs any
 region reads, so an inexact node ID range or count that a single-region
 extract would refuse can pass unchecked; `check --index` verifies the claims.
 See
@@ -2199,7 +2207,7 @@ pbfhogg getid [OPTIONS] --output <OUTPUT> <FILE> [IDS]...
 | `-O, --overwrite` | Replace the output if it already exists. Without it an existing output is refused before any work is done; a symlink is refused either way |
 | `--staging-dir <DIR>` | Stage the output in `DIR` instead of beside it (see [Staging directory](#staging-directory)) |
 | `--invert` | Invert selection: remove listed IDs instead of keeping them |
-| `-r, --add-referenced` | Also include every object the listed ones reference, as osmium's `getid -r`: the members of listed relations, recursively through relations in relations, then the nodes of every way listed or pulled in. Reads every relation blob once (when a relation is listed); the second relation read, the way read and the output pass read only the blobs whose indexdata ID range holds an ID they need. On indexed input the output pass does not read a way blob again if its selected ways fit in memory (384 MiB in all). With no way or relation listed nothing is pulled in, and the run is a plain include. Not with `--invert` |
+| `-r, --add-referenced` | Also include every object the listed ones reference, as osmium's `getid -r`: the members of listed relations, recursively through relations in relations, then the nodes of every way listed or pulled in. Reads every relation blob once (when a relation is listed); the second relation read, the way read and the output pass read only the blobs whose indexdata ID range holds an ID they need. On unindexed input (`--force`) the first of those reads takes every blob and records the ID ranges each holds, and the later ones select by those ranges. On indexed input the output pass does not read a way blob again if its selected ways fit in memory (384 MiB in all). With no way or relation listed nothing is pulled in, and the run is a plain include. Not with `--invert` |
 | `--remove-tags` | Remove tags from the referenced objects of every kind that were not themselves listed; a listed object keeps its tags even where another references it. Requires `-r`, which is what emits them (so not with `--invert`). (`-t` used to be its short; `-t` now refuses here, naming `--remove-tags`.) |
 | `-v, --verbose` | Print requested IDs, then report which were not found; only listed IDs are reported, not the objects `-r` reached that the file lacks (not with `--invert`, and not with `-q`, which would drop both lists). Both lists go to stderr. The found set is collected on the write path, so this costs no extra pass over the output. |
 | `-i, --id-file <FILE>` | Read IDs from text file (one per line) |

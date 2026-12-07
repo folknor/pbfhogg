@@ -347,6 +347,98 @@ fn forced_drop_ids_matches_indexed_output_with_signed_and_repeated_ids() {
     );
 }
 
+/// Forced unindexed blobs that mix kinds, on both decode routes: the first
+/// phase that reads every blob (the node phase, or the drop selection)
+/// records the kinds each holds, and each later phase reads the blobs
+/// holding its kind. Every element of every kind is written once, the mixed
+/// blobs' included; a blob holding no element (an empty dense message)
+/// writes nothing.
+#[test]
+fn forced_reencode_routes_mixed_unindexed_blobs_by_their_kinds() {
+    use crate::common::groups::{Field, block};
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("mixed.osm.pbf");
+    crate::common::frame_fixture_blocks(
+        &input,
+        &[
+            block(&[&[Field::Dense(&[])]]),
+            block(&[&[Field::Dense(&[1, 2]), Field::Ways(&[10])]]),
+            block(&[&[Field::Ways(&[11]), Field::Relations(&[20])]]),
+            block(&[&[Field::Dense(&[3])], &[Field::Relations(&[21])]]),
+        ],
+        crate::common::FixtureFraming::NON_INDEXED,
+    );
+    let all = [(0, 1), (0, 2), (0, 3), (1, 10), (1, 11), (2, 20), (2, 21)];
+
+    let output = dir.path().join("reencoded.osm.pbf");
+    let stats = run(&input, &output, reencode(Reencode::default()), true)
+        .result
+        .expect("forced re-encode");
+    assert_eq!(stats.elements_written, 7);
+    assert_eq!(elements(&output).0, all);
+
+    let output = dir.path().join("dropped.osm.pbf");
+    let flags = reencode(Reencode {
+        drop_ids: Some(pbfhogg::degrade::DropSpec { n: 2, seed: 7 }),
+        ..Reencode::default()
+    });
+    let stats = run(&input, &output, flags, true)
+        .result
+        .expect("forced drop-ids");
+    assert_eq!(stats.dropped, 2);
+    assert_eq!(stats.elements_written, 5);
+    let kept = elements(&output).0;
+    assert_eq!(kept.len(), 5);
+    assert!(kept.iter().all(|e| all.contains(e)), "{kept:?}");
+}
+
+/// On a forced unindexed input the drop selection records the kinds each
+/// blob holds and the output phases read only the blobs holding theirs; a
+/// blob holding no element at all still goes through the node phase, which
+/// validates it whole. Here that blob is an empty dense message whose tag
+/// run names a key past the string table: the selection, which checks IDs
+/// and framing only, accepts it, and the rewrite refuses it.
+#[test]
+fn forced_drop_ids_still_validates_a_blob_holding_no_element() {
+    use crate::common::groups::{Field, block};
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    // String table [""], one group whose dense message holds no ID and only
+    // a `keys_vals` run (field 10): key 5, then the delimiter.
+    let empty_dense_bad_tags = vec![
+        0x0a, 2, 0x0a, 0, // stringtable { s: "" }
+        0x12, 6, 0x12, 4, 0x52, 2, 5, 0, // primitivegroup { dense { keys_vals } }
+    ];
+    let flags = reencode(Reencode {
+        drop_ids: Some(pbfhogg::degrade::DropSpec { n: 1, seed: 42 }),
+        ..Reencode::default()
+    });
+    crate::common::frame_fixture_blocks(
+        &input,
+        &[block(&[&[Field::Dense(&[1, 2])]])],
+        crate::common::FixtureFraming::NON_INDEXED,
+    );
+    let stats = run(&input, &output, flags, true).result.expect("fixture");
+    assert_eq!(stats.elements_written, 1);
+    std::fs::remove_file(&output).expect("fixture");
+
+    crate::common::frame_fixture_blocks(
+        &input,
+        &[block(&[&[Field::Dense(&[1, 2])]]), empty_dense_bad_tags],
+        crate::common::FixtureFraming::NON_INDEXED,
+    );
+    let err = run(&input, &output, flags, true)
+        .result
+        .err()
+        .expect("the rewrite validates the element-free blob");
+    assert!(
+        err.to_string().contains("stringtable index out of bounds"),
+        "a tag index past the string table: {err}"
+    );
+    assert!(!output.exists(), "a refused run publishes nothing");
+}
+
 /// Selecting the IDs to drop does not check tags. The output phase reads the
 /// blob again and does, even when every element in it is dropped.
 #[test]

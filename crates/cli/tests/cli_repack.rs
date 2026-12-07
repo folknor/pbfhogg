@@ -916,8 +916,8 @@ fn repack_refuses_a_blob_whose_claimed_kind_is_false() {
 }
 
 /// The passing counterpart: honest claims repack, and a wholly unindexed
-/// input under `--force` (which the schedule replicates into every kind's
-/// phase with no claim) is not refused and keeps every element.
+/// input under `--force` (each blob decoded once and dispatched by the kinds
+/// it holds, with no claim) is not refused and keeps every element.
 #[test]
 fn repack_accepts_honest_claims_and_unindexed_force_input() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();

@@ -305,10 +305,9 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
                 // determine the blob's kind or bbox up front, so replicate into
                 // every per-kind schedule; classify closures below already
                 // kind-filter via `match element`, so blobs of the wrong kind
-                // no-op at the element level. The same replication repack and
-                // degrade ask for through `scan::classify::KindSchedules::
-                // into_replicated`, and `multi::try_extract_multi_single_pass`
-                // does.
+                // no-op at the element level. Simple extract, getid and
+                // degrade instead observe an unindexed blob's kinds in their
+                // first phase and route it to those kinds' phases only.
                 node_schedule.push(entry);
                 if node_frame_options.is_some() {
                     node_positions.push(write_slots.len());
@@ -354,6 +353,7 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         // (Frames::refuse_partial_index), so no input-wide gate is needed.
         node_frame_options,
         &mut bbox_node_ids,
+        None,
         host,
     )?;
     host.invocation.marker("PASS1_NODE_CLASSIFY_END");

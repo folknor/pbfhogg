@@ -133,18 +133,7 @@ pub(super) struct BlobDesc {
 // Sparse dependency schedules
 // ---------------------------------------------------------------------------
 
-/// The signed ID extent of one blob's elements of its kind, `None` when it
-/// holds none.
-pub(super) type Extent = Option<(i64, i64)>;
-
-/// Widen `extent` to hold `id`.
-#[inline]
-pub(super) fn widen(extent: &mut Extent, id: i64) {
-    *extent = Some(match *extent {
-        None => (id, id),
-        Some((lo, hi)) => (lo.min(id), hi.max(id)),
-    });
-}
+pub(super) use crate::scan::classify::{Extent, KindExtents, widen};
 
 /// An ID set a dependency schedule is cut against: whether any member may
 /// lie in the inclusive signed range. A superset answer is safe (the
@@ -956,11 +945,11 @@ pub(super) fn add_plain_node(
 /// `phase_kind` scopes which element kinds this call may emit. `None` emits
 /// every matching element in the block (single-pass write: complete, smart,
 /// simple-unsorted-fallback). `Some(kind)` emits only that kind, needed by
-/// simple's 3-phase sorted single-pass write where the same non-indexed blob
-/// is fed to every phase: without the filter, the monotonically-growing id
-/// sets would cause nodes to be emitted 3x, ways 2x, relations 1x from one
-/// non-indexed blob. For indexed PBFs the filter is a no-op (each blob is
-/// homogeneous by type, pre-routed to its phase).
+/// simple's per-kind sorted write where a non-indexed blob holding several
+/// kinds is fed to the phase of each kind it holds: without the filter, the
+/// growing id sets would emit its nodes again in its way and relation
+/// phases. For indexed PBFs the filter is a no-op (each blob is homogeneous
+/// by type, pre-routed to its phase).
 #[hotpath::measure]
 pub(super) fn extract_block_pass2<O: BlockSink + ?Sized>(
     block: &SelectionBlock,

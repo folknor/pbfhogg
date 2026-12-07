@@ -20,8 +20,8 @@ use crate::read::block::{BlockBuffer, Selection, SelectionBlock, SelectionRefs};
 use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::frame_pool::{Routed, walk_ordered};
 use crate::read::input::{InputFile, InputSource, PinnedInput};
-use crate::read::project_ids::{RelationSpans, WaySpan, WaySpans};
-use crate::scan::classify::ScheduledBlob;
+use crate::read::project_ids::{KindTally, RelationSpans, WaySpan, WaySpans};
+use crate::scan::classify::{KindExtents, ScheduledBlob};
 use crate::write::WriteOptions;
 use crate::writer::PbfWriter;
 use crate::{Element, ElementKind, ElementReader, MemberId};
@@ -470,9 +470,11 @@ pub(crate) fn getid_to<'a>(
     let pin = input.into().pin(host)?;
     let input = &pin;
     // Every element is still matched against the requested IDs on a forced
-    // run; what is lost is the blob skipping. Every path skips on kind and
-    // ID range; `add_referenced`'s first relation read alone reads every
-    // relation blob.
+    // run; what is lost is the blob skipping. On indexed input every path
+    // skips on kind and ID range; `add_referenced`'s first relation read
+    // alone reads every relation blob. On a forced unindexed run the include
+    // scan reads every blob, and `add_referenced`'s first read does, while
+    // its later reads skip by the extents that read observed.
     // `--add-referenced` with no way or relation requested pulls nothing in
     // (only ways and relations reference anything), so it is plain include
     // and runs on the include scan.
@@ -481,8 +483,9 @@ pub(crate) fn getid_to<'a>(
         .as_ref()
         .filter(|_| ids.way_ids.has_any() || ids.relation_ids.has_any());
     let reason = if add_referenced.is_some() {
-        "input PBF has no blob-level indexdata. Without it, blobs cannot be skipped by \
-         element type or ID range, so blobs a pass does not need are decompressed too."
+        "input PBF has no blob-level indexdata. Without it, the first reference pass \
+         decompresses every blob before the later passes can skip blobs by element \
+         type or ID range."
     } else {
         "input PBF has no blob-level indexdata. Without it, blobs cannot be skipped by \
          element type or ID range, so blobs holding none of the requested IDs are \
@@ -1048,8 +1051,9 @@ fn getid_with_refs_keeping(
     // its exact claim, because the later reads select relation blobs by it.
     // A blob is selected by its own frame's claim, so every frame holding a
     // repeated ID is read. Unindexed input (only on a forced run) is read
-    // whole by every phase, and pass 2 reads its one file-order schedule
-    // once. A partially indexed file is refused by the walk as on every
+    // whole by the first phase only, which observes what each blob holds;
+    // the later reads select by those observations. A partially indexed
+    // file is refused by the walk as on every
     // getid path (see `getid_to`); a blob whose claim its contents
     // contradict is refused when a phase decodes it. Only a request naming
     // a way or a relation comes here: nodes alone pull nothing in, and that
@@ -1058,28 +1062,60 @@ fn getid_with_refs_keeping(
     let mut pulled = ElementIds::empty();
     let (schedules, indexes, shared_file) =
         crate::scan::classify::build_classify_schedules_split_with_claims(input, host)?;
-    let indexed = matches!(
-        schedules,
-        crate::scan::classify::KindSchedules::Indexed { .. }
-    );
-    let (node_schedule, way_schedule, relation_schedule) = schedules.into_replicated();
-    fn claims(
-        indexed: bool,
-        of: &[crate::blob_meta::BlobIndex],
-    ) -> Option<&[crate::blob_meta::BlobIndex]> {
-        indexed.then_some(of)
-    }
-
+    // An indexed file's blobs are planned by kind and claimed range. An
+    // unindexed file's are all read by the first phase that runs (the
+    // relation read, or the way scan of a request with no relation), which
+    // observes each blob's extent of every kind it holds; every later read
+    // plans by those observations as an indexed one plans by claims.
+    let (mut catalog, mut unindexed) = match schedules {
+        crate::scan::classify::KindSchedules::Indexed {
+            nodes,
+            ways,
+            relations,
+        } => (
+            Some(Catalog::Indexed([
+                KindPlan::claimed(nodes, &indexes.nodes),
+                KindPlan::claimed(ways, &indexes.ways),
+                KindPlan::claimed(relations, &indexes.relations),
+            ])),
+            Vec::new(),
+        ),
+        crate::scan::classify::KindSchedules::Unindexed(blobs) => (None, blobs),
+    };
     if ids.relation_ids.has_any() {
         host.invocation.marker("GETID_RELATIONS_START");
-        close_relations(
-            &shared_file,
-            &relation_schedule,
-            claims(indexed, &indexes.relations),
-            ids,
-            &mut pulled,
-            host,
-        )?;
+        match &catalog {
+            Some(Catalog::Indexed([_, _, relations])) => {
+                close_relations(
+                    &shared_file,
+                    &relations.schedule,
+                    Some(&indexes.relations),
+                    None,
+                    ids,
+                    &mut pulled,
+                    host,
+                )?;
+            }
+            Some(Catalog::Observed(_)) => {
+                return Err(Error::internal(
+                    "getid: the input was observed before its first read",
+                ));
+            }
+            None => {
+                let blobs = std::mem::take(&mut unindexed);
+                let observed = close_relations(
+                    &shared_file,
+                    &blobs,
+                    None,
+                    Some(Observing::new(blobs.clone())),
+                    ids,
+                    &mut pulled,
+                    host,
+                )?
+                .ok_or_else(|| Error::internal("getid: the relation read observed nothing"))?;
+                catalog = Some(Catalog::Observed(observed));
+            }
+        }
         host.invocation.marker("GETID_RELATIONS_END");
         crate::debug::emit_mallinfo2(&host.invocation, "getid_after_relations");
     }
@@ -1089,43 +1125,64 @@ fn getid_with_refs_keeping(
     // tag stripping test `ids` first, so the overlap changes neither.
     pulled.way_ids.merge_from(&ids.way_ids);
     // The header, from a front read of the pinned input. Pass 2 needs it, and
-    // so does a way phase that encodes ways: indexed input only, as an
-    // unindexed blob can hold other kinds, whose selection is not final yet.
-    // Read early, a failure is still reported by pass 2, and the way phase then
-    // only collects references.
+    // so does a way phase that encodes ways: every blob of an indexed file,
+    // and on an unindexed one only a blob holding no other kind, whose
+    // selection is not final yet. Read early, a failure is still reported by
+    // pass 2, and the way phase then only collects references.
     let read_header =
         || ElementReader::open_in(input, write.direct_reads, host).map(|r| r.header().clone());
-    let early_header = (indexed && pulled.way_ids.has_any()).then(read_header);
+    let early_header = pulled.way_ids.has_any().then(read_header);
     let limits = crate::commands::split::Limits::new(write.compression);
     let mut prepared = Prepared::default();
     if pulled.way_ids.has_any() {
         host.invocation.marker("GETID_WAYS_START");
-        let selected = in_claimed_range(
-            &way_schedule,
-            claims(indexed, &indexes.ways),
-            &pulled.way_ids,
-            None,
-        )?;
-        host.invocation
-            .counter("getid_way_phase_blobs", selected.len());
-        match &early_header {
-            Some(Ok(header)) => {
-                prepared = prepare_ways(
+        let preparation = match &early_header {
+            Some(Ok(header)) => Some(WayPreparation {
+                strip_tags: add.remove_tags,
+                report_found,
+                coords: crate::owned::WayCoords::of_input(header),
+                limits: &limits,
+                admission: Admission::new(prepared_bytes),
+            }),
+            _ => None,
+        };
+        match &catalog {
+            // An unindexed file with no relation requested: this read is the
+            // first, of every blob, and observes them.
+            None => {
+                let blobs = std::mem::take(&mut unindexed);
+                host.invocation
+                    .counter("getid_way_phase_blobs", blobs.len());
+                let (observed, kept) = observing_way_read(
                     &shared_file,
-                    &selected,
+                    Observing::new(blobs),
                     ids,
                     &mut pulled,
-                    &WayPreparation {
-                        strip_tags: add.remove_tags,
-                        report_found,
-                        coords: crate::owned::WayCoords::of_input(header),
-                        limits: &limits,
-                        admission: Admission::new(prepared_bytes),
-                    },
+                    preparation.as_ref(),
                     host,
                 )?;
+                prepared = kept;
+                catalog = Some(Catalog::Observed(observed));
             }
-            _ => collect_way_nodes(&shared_file, &selected, &mut pulled, host)?,
+            Some(catalog) => {
+                let selected = catalog.selecting(crate::ElementKind::Way, &pulled.way_ids, None)?;
+                host.invocation
+                    .counter("getid_way_phase_blobs", selected.len());
+                match &preparation {
+                    Some(preparation) => {
+                        prepared = prepare_ways(
+                            &shared_file,
+                            &selected,
+                            catalog.way_only_frames().as_ref(),
+                            ids,
+                            &mut pulled,
+                            preparation,
+                            host,
+                        )?;
+                    }
+                    None => collect_way_nodes(&shared_file, &selected, &mut pulled, host)?,
+                }
+            }
         }
         host.invocation
             .counter("getid_prepared_way_blobs", prepared.len());
@@ -1145,36 +1202,21 @@ fn getid_with_refs_keeping(
         .counter("getid_dep_relation_ids", pulled.relation_ids.len());
 
     // Pass 2: write the requested and pulled-in elements, in file order,
-    // from the blobs whose claimed range holds one of them. A way blob the way
-    // phase already encoded is written from memory. An unindexed file's blobs
-    // are read once each.
+    // from the blobs whose range holds one of them. A way blob the way
+    // phase already encoded is written from memory. An unindexed file's
+    // catalog lists each frame once, in file order, so a frame holding
+    // several kinds is read once, when any of its kind ranges meets the IDs
+    // of that kind.
     host.invocation.marker("GETID_PASS2_START");
-    let schedule = if indexed {
-        let mut schedule = in_claimed_range(
-            &node_schedule,
-            Some(&indexes.nodes),
-            &ids.node_ids,
-            Some(&pulled.node_ids),
-        )?;
-        schedule.extend(in_claimed_range(
-            &way_schedule,
-            Some(&indexes.ways),
-            &ids.way_ids,
-            Some(&pulled.way_ids),
-        )?);
-        schedule.extend(in_claimed_range(
-            &relation_schedule,
-            Some(&indexes.relations),
-            &ids.relation_ids,
-            Some(&pulled.relation_ids),
-        )?);
-        schedule.sort_unstable_by_key(ScheduledBlob::frame_start);
-        schedule
-    } else {
-        // Replicated, so each kind's schedule is the whole file in order.
-        node_schedule
+    let schedule = match catalog {
+        Some(catalog) => catalog.output(ids, &pulled)?,
+        // Every request here names a way or a relation, so a phase ran.
+        None => {
+            return Err(Error::internal(
+                "getid: no reference phase observed the unindexed input",
+            ));
+        }
     };
-    drop((way_schedule, relation_schedule));
     host.invocation.counter("getid_pass2_blobs", schedule.len());
     let header = early_header.unwrap_or_else(read_header)?;
     let coords = crate::owned::WayCoords::of_input(&header);
@@ -1273,18 +1315,23 @@ fn getid_with_refs_keeping(
 ///
 /// With `claims` (an indexed file, one claim per schedule entry), the first
 /// read holds every relation blob to its exact claim and the second reads
-/// only the blobs whose claimed range holds a reached relation. Both reads
-/// use scoped ID/member validation. The shared tags-filter driver uses
-/// full validation, so sharing the driver would be maintenance work and
-/// would still require a distinct validation policy at each call site.
+/// only the blobs whose claimed range holds a reached relation. With
+/// `observing` (an unindexed file: every blob, `schedule` its entries), the
+/// first read records each blob's extent of every kind it holds, and the
+/// second reads only the blobs whose observed relation extent holds a
+/// reached relation; the observed file is returned. Both reads use scoped
+/// ID/member validation. The shared tags-filter driver uses full
+/// validation, so sharing the driver would be maintenance work and would
+/// still require a distinct validation policy at each call site.
 fn close_relations(
     shared_file: &InputFile,
     schedule: &[ScheduledBlob],
     claims: Option<&[crate::blob_meta::BlobIndex]>,
+    mut observing: Option<Observing>,
     ids: &ElementIds,
     pulled: &mut ElementIds,
     host: &crate::host::Entered<'_>,
-) -> Result<()> {
+) -> Result<Option<Observed>> {
     let mut seeds: Vec<i64> = Vec::new();
     let mut edges = EdgeStore::default();
     let mut store_failed: Option<Error> = None;
@@ -1294,7 +1341,8 @@ fn close_relations(
         claims,
         &ids.relation_ids,
         true,
-        |refs| {
+        observing.is_some(),
+        |position, refs, seen| {
             insert_all(&mut pulled.node_ids, refs.nodes);
             insert_all(&mut pulled.way_ids, refs.ways);
             seeds.extend(refs.relations);
@@ -1303,12 +1351,16 @@ fn close_relations(
             {
                 store_failed = Some(e);
             }
+            if let (Some(observing), Some(seen)) = (observing.as_mut(), seen) {
+                observing.install(position, seen);
+            }
         },
         host,
     )?;
     if let Some(e) = store_failed {
         return Err(e);
     }
+    let observed = observing.map(Observing::finish).transpose()?;
 
     host.invocation.counter("getid_relation_edges", edges.len());
     host.invocation
@@ -1331,7 +1383,19 @@ fn close_relations(
     // already bounds them at two whatever the depth, so a per-level
     // traversal was refused.
     if added {
-        let reached = in_claimed_range(schedule, claims, &pulled.relation_ids, None)?;
+        let reached = match &observed {
+            Some(observed) => observed
+                .iter()
+                .filter(|(_, seen)| meets(seen.relations, &pulled.relation_ids, None))
+                .map(|(entry, _)| *entry)
+                .collect(),
+            None => in_claimed_range(
+                schedule,
+                claims.map(claimed_ranges).as_deref(),
+                &pulled.relation_ids,
+                None,
+            )?,
+        };
         host.invocation
             .counter("getid_reached_relation_blobs", reached.len());
         collect_relation_members(
@@ -1340,24 +1404,30 @@ fn close_relations(
             None,
             &pulled.relation_ids,
             false,
-            |refs| {
+            false,
+            |_, refs, _| {
                 insert_all(&mut pulled.node_ids, refs.nodes);
                 insert_all(&mut pulled.way_ids, refs.ways);
             },
             host,
         )?;
     }
-    Ok(())
+    Ok(observed)
 }
 
 /// Collect relation members and closure edges through the scoped validator.
+/// With `observe`, each blob's extent of every kind it holds goes to
+/// `merge` beside its references (an unindexed file's first full read); the
+/// tally reads only IDs the scoped validator already checks.
+#[allow(clippy::too_many_arguments)]
 fn collect_relation_members(
     shared_file: &InputFile,
     schedule: &[ScheduledBlob],
     claims: Option<&[crate::blob_meta::BlobIndex]>,
     collect: &IdSet,
     seed_edges: bool,
-    mut merge: impl FnMut(RelationRefs),
+    observe: bool,
+    mut merge: impl FnMut(usize, RelationRefs, Option<KindExtents>),
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
     if let Some(claims) = claims
@@ -1372,9 +1442,14 @@ fn collect_relation_members(
         schedule,
         None,
         Vec::new,
-        |position, buffer, relations| -> Result<RelationRefs> {
-            let (RelationSpans { .. }, accepted) =
-                buffer.project_ids_and_refs(|_, _| RelationSpans::new(&mut *relations))?;
+        |position, buffer, relations| -> Result<(RelationRefs, Option<KindExtents>)> {
+            let ((RelationSpans { .. }, tally), accepted) =
+                buffer.project_ids_and_refs(|_, _| {
+                    (
+                        RelationSpans::new(&mut *relations),
+                        observe.then(KindTally::default),
+                    )
+                })?;
             if let Some(claim) = claims.and_then(|c| c.get(position)) {
                 let mut walk =
                     crate::blob_meta::ClaimWalk::new(Some(claim), crate::blob_meta::Order::Free);
@@ -1404,41 +1479,159 @@ fn collect_relation_members(
                     }
                 }
             }
-            Ok(refs)
+            Ok((refs, tally.map(|t| t.seen)))
         },
-        |_seq, refs| merge(refs),
+        |position, (refs, seen)| merge(position, refs, seen),
         host,
     )
 }
 
-/// The entries of `schedule` whose claimed ID range holds an ID of `set`
-/// or of `also`, in schedule order; every entry when `claims` is `None` (an
-/// unindexed file, whose blobs claim nothing). `claims` holds one claim per
-/// entry. Each entry is tested on its own claim, so overlapping ranges and
-/// an ID repeated across blobs select every blob that may hold it.
+/// The entries of `schedule` whose ID range holds an ID of `set` or of
+/// `also`, in schedule order; every entry when `ranges` is `None` (an
+/// unindexed file a phase reads before any observation). `ranges` holds one
+/// range per entry: an indexed blob's claimed range, or the extent of the
+/// kind an earlier phase observed in an unindexed blob. Each entry is
+/// tested on its own range, so overlapping ranges and an ID repeated across
+/// blobs select every blob that may hold it.
 fn in_claimed_range(
     schedule: &[ScheduledBlob],
-    claims: Option<&[crate::blob_meta::BlobIndex]>,
+    ranges: Option<&[(i64, i64)]>,
     set: &IdSet,
     also: Option<&IdSet>,
 ) -> Result<Vec<ScheduledBlob>> {
-    let Some(claims) = claims else {
+    let Some(ranges) = ranges else {
         return Ok(schedule.to_vec());
     };
-    if claims.len() != schedule.len() {
+    if ranges.len() != schedule.len() {
         return Err(Error::internal(
-            "getid: blob claims do not match the schedule entry for entry",
+            "getid: blob ranges do not match the schedule entry for entry",
         ));
     }
     Ok(schedule
         .iter()
-        .zip(claims)
-        .filter(|(_, claim)| {
-            set.any_in_numeric_range(claim.min_id, claim.max_id)
-                || also.is_some_and(|a| a.any_in_numeric_range(claim.min_id, claim.max_id))
+        .zip(ranges)
+        .filter(|&(_, &(lo, hi))| {
+            set.any_in_numeric_range(lo, hi) || also.is_some_and(|a| a.any_in_numeric_range(lo, hi))
         })
         .map(|(entry, _)| *entry)
         .collect())
+}
+
+/// Each claim's ID range, in order.
+fn claimed_ranges(claims: &[crate::blob_meta::BlobIndex]) -> Vec<(i64, i64)> {
+    claims.iter().map(|c| (c.min_id, c.max_id)).collect()
+}
+
+/// The first full read of an unindexed file, collecting what it observes
+/// of each blob.
+type Observing = crate::scan::classify::Observing<ScheduledBlob, KindExtents>;
+
+/// An unindexed file's blobs, each bound to what the first read observed.
+type Observed = crate::scan::classify::ObservedFile<ScheduledBlob, KindExtents>;
+
+/// One kind's blobs and their ID ranges (claimed or observed), one per
+/// entry, for the phases that select blobs by range.
+struct KindPlan {
+    schedule: Vec<ScheduledBlob>,
+    ranges: Vec<(i64, i64)>,
+}
+
+impl KindPlan {
+    fn claimed(schedule: Vec<ScheduledBlob>, claims: &[crate::blob_meta::BlobIndex]) -> Self {
+        Self {
+            ranges: claimed_ranges(claims),
+            schedule,
+        }
+    }
+
+    fn selecting(&self, set: &IdSet, also: Option<&IdSet>) -> Result<Vec<ScheduledBlob>> {
+        in_claimed_range(&self.schedule, Some(&self.ranges), set, also)
+    }
+}
+
+/// Whether an observed `extent` may hold an ID of `set` or of `also`.
+fn meets(extent: crate::scan::classify::Extent, set: &IdSet, also: Option<&IdSet>) -> bool {
+    extent.is_some_and(|(lo, hi)| {
+        set.any_in_numeric_range(lo, hi) || also.is_some_and(|a| a.any_in_numeric_range(lo, hi))
+    })
+}
+
+/// What the reference reads and pass 2 select blobs from: an indexed file's
+/// blobs by kind with their claimed ranges, or an unindexed file's every
+/// blob, in file order, each beside the kinds and ID extents the first read
+/// observed in it (bound once, so no later read pairs them by position).
+enum Catalog {
+    Indexed([KindPlan; 3]),
+    Observed(Observed),
+}
+
+impl Catalog {
+    /// The frames among `kind`'s selected blobs whose output may be encoded
+    /// by the way read: on an unindexed file only those holding no other
+    /// kind (another kind's selection is not final there); `None` for every
+    /// frame (an indexed file holds one kind per blob).
+    fn way_only_frames(&self) -> Option<rustc_hash::FxHashSet<u64>> {
+        match self {
+            Self::Indexed(_) => None,
+            Self::Observed(observed) => Some(
+                observed
+                    .iter()
+                    .filter(|(_, seen)| {
+                        seen.ways.is_some() && seen.nodes.is_none() && seen.relations.is_none()
+                    })
+                    .map(|(entry, _)| entry.frame_start())
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The blobs of `kind` whose range may hold an ID of `set` or `also`,
+    /// in file order.
+    fn selecting(
+        &self,
+        kind: crate::ElementKind,
+        set: &IdSet,
+        also: Option<&IdSet>,
+    ) -> Result<Vec<ScheduledBlob>> {
+        match self {
+            Self::Indexed(plans) => plans[usize::from(kind.ordinal())].selecting(set, also),
+            Self::Observed(catalog) => Ok(catalog
+                .iter()
+                .filter(|(_, seen)| meets(seen.of(kind), set, also))
+                .map(|(entry, _)| *entry)
+                .collect()),
+        }
+    }
+
+    /// Pass 2's schedule: every blob whose range of a kind may hold a
+    /// requested or pulled-in ID of that kind, once, in file order.
+    fn output(&self, ids: &ElementIds, pulled: &ElementIds) -> Result<Vec<ScheduledBlob>> {
+        const KINDS: [crate::ElementKind; 3] = [
+            crate::ElementKind::Node,
+            crate::ElementKind::Way,
+            crate::ElementKind::Relation,
+        ];
+        match self {
+            Self::Indexed(_) => {
+                // One kind per indexed blob, so no blob is in two lists.
+                let mut schedule = Vec::new();
+                for kind in KINDS {
+                    schedule.extend(self.selecting(kind, ids.of(kind), Some(pulled.of(kind)))?);
+                }
+                schedule.sort_unstable_by_key(ScheduledBlob::frame_start);
+                Ok(schedule)
+            }
+            Self::Observed(catalog) => Ok(catalog
+                .iter()
+                .filter(|(_, seen)| {
+                    KINDS
+                        .into_iter()
+                        .any(|kind| meets(seen.of(kind), ids.of(kind), Some(pulled.of(kind))))
+                })
+                .map(|(entry, _)| *entry)
+                .collect()),
+        }
+    }
 }
 
 /// Add the node refs of every way in `pulled.way_ids` to `pulled.node_ids`.
@@ -1472,6 +1665,78 @@ fn collect_way_nodes(
     )
 }
 
+/// The way read of a request naming no relation on an unindexed file, its
+/// first and only full read: each blob is classified once, its kinds and ID
+/// extents observed from that, and then, from the same inflated bytes, a
+/// blob holding only ways has its selected ways encoded (with
+/// `preparation`, while the admission has room; the way selection is final
+/// here), any other its selected ways' references collected. The classify
+/// makes the scoped checks the reference projection makes, so the verdict
+/// on a blob is the same.
+fn observing_way_read(
+    shared_file: &InputFile,
+    mut observing: Observing,
+    ids: &ElementIds,
+    pulled: &mut ElementIds,
+    preparation: Option<&WayPreparation<'_>>,
+    host: &crate::host::Entered<'_>,
+) -> Result<(Observed, Prepared<PreparedWays>)> {
+    let schedule = observing.entries().to_vec();
+    // The nodes grow while the workers read the rest of the set.
+    let mut node_ids = std::mem::take(&mut pulled.node_ids);
+    let selection = IdSelection {
+        ids,
+        pulled: Some(pulled),
+        include_matches: true,
+        strip_tags: preparation.is_some_and(|p| p.strip_tags),
+        report_found: preparation.is_some_and(|p| p.report_found),
+    };
+    let metrics = &host.invocation.metrics().writer;
+    let mut prepared = Prepared::default();
+    crate::scan::classify::parallel_project_phase(
+        shared_file,
+        &schedule,
+        None,
+        || (),
+        |_, buffer, ()| {
+            let block = buffer.for_selection()?;
+            let classified = block.classify()?;
+            let seen = classified.observe_kinds();
+            let only_ways = classified.element_kinds().single() == Some(ElementKind::Way);
+            // Prepared only where pass 2 will read the blob: its way extent
+            // may hold a requested or pulled-in way, the test pass 2 applies.
+            let selected = meets(seen.ways, &pulled.way_ids, None);
+            if let Some(preparation) = preparation
+                && only_ways
+                && selected
+                && preparation.admission.is_open()
+            {
+                let (refs, output) = prepare_way_blob(block, &selection, preparation, metrics)?;
+                return Ok((refs, output, seen));
+            }
+            let mut refs: Vec<i64> = Vec::new();
+            for way in classified.ways() {
+                if pulled.way_ids.get(way.id()) {
+                    refs.extend(way.refs());
+                }
+            }
+            refs.sort_unstable();
+            refs.dedup();
+            Ok((refs, None, seen))
+        },
+        |position, (refs, output, seen)| {
+            insert_all(&mut node_ids, refs);
+            observing.install(position, seen);
+            if let Some(output) = output {
+                prepared.insert(schedule[position].frame_start(), output);
+            }
+        },
+        host,
+    )?;
+    pulled.node_ids = node_ids;
+    Ok((observing.finish()?, prepared))
+}
+
 /// The distinct node refs of one blob's ways in `way_ids`.
 fn way_refs(buffer: BlockBuffer<'_>, way_ids: &IdSet, ways: &mut Vec<WaySpan>) -> Result<Vec<i64>> {
     let (WaySpans { .. }, accepted) =
@@ -1500,12 +1765,15 @@ struct WayPreparation<'a> {
     admission: Admission,
 }
 
-/// [`collect_way_nodes`] for indexed input, encoding the selected ways in the
-/// same walk. The way selection is final here, so the output is too. Once the
-/// admission closes, the remaining blobs only give their references.
+/// [`collect_way_nodes`], encoding the selected ways in the same walk. The
+/// way selection is final here, so the output of a blob holding only ways
+/// is too: every blob of an indexed file, and on an unindexed one the
+/// frames in `only` (the rest only give their references, as every blob
+/// does once the admission closes).
 fn prepare_ways(
     shared_file: &InputFile,
     schedule: &[ScheduledBlob],
+    only: Option<&rustc_hash::FxHashSet<u64>>,
     ids: &ElementIds,
     pulled: &mut ElementIds,
     preparation: &WayPreparation<'_>,
@@ -1527,9 +1795,10 @@ fn prepare_ways(
         schedule,
         None,
         Vec::new,
-        |_, buffer, ways| {
-            if preparation.admission.is_open() {
-                prepare_way_blob(buffer, &selection, preparation, metrics)
+        |position, buffer, ways| {
+            let eligible = only.is_none_or(|only| only.contains(&schedule[position].frame_start()));
+            if eligible && preparation.admission.is_open() {
+                prepare_way_blob(buffer.for_selection()?, &selection, preparation, metrics)
             } else {
                 Ok((way_refs(buffer, &pulled.way_ids, ways)?, None))
             }
@@ -1552,12 +1821,11 @@ fn prepare_ways(
 /// wrong with a way being written is left for pass 2, which then reads the blob
 /// and fails in its turn.
 fn prepare_way_blob(
-    buffer: BlockBuffer<'_>,
+    block: SelectionBlock,
     selection: &IdSelection<'_>,
     preparation: &WayPreparation<'_>,
     metrics: &crate::write::metrics::WriterMetrics,
 ) -> Result<(Vec<i64>, Option<PreparedWays>)> {
-    let block = buffer.for_selection()?;
     let mut refs: Vec<i64> = Vec::new();
     let mut blocks = Vec::new();
     let encoded = process_selection(
@@ -2667,12 +2935,17 @@ mod tests {
                         &pulled.way_ids,
                         &mut Vec::new(),
                     );
-                    let prepared = prepare_way_blob(
-                        BlockBuffer::new(input.clone(), None, &mut strings, &mut groups, claim),
-                        &selection,
-                        &preparation,
-                        &entered.invocation.metrics().writer,
-                    );
+                    let prepared =
+                        BlockBuffer::new(input.clone(), None, &mut strings, &mut groups, claim)
+                            .for_selection()
+                            .and_then(|block| {
+                                prepare_way_blob(
+                                    block,
+                                    &selection,
+                                    &preparation,
+                                    &entered.invocation.metrics().writer,
+                                )
+                            });
                     match (references, prepared) {
                         (Ok(references), Ok((refs, output))) => {
                             assert_eq!(references, refs, "{what}, claim {claim:?}");

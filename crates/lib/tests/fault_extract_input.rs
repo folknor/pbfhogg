@@ -18,15 +18,21 @@
 //!   descriptor (these fixtures carry indexdata ID ranges the fused planner
 //!   admits; a kind it refuses takes a classify and a write descriptor
 //!   instead).
+//!   Without indexdata: the probe, the schedule walk, the header read, the
+//!   node classify (which observes every kind's ID range), the node write
+//!   and the fused way and relation passes.
 //! - simple, unsorted: the probe, the schedule walk, the classify phases'
-//!   shared descriptor, the header read and the write pass.
+//!   shared descriptor, the header read and the write pass, with or without
+//!   indexdata.
 //! - complete and smart, sorted or not: the indexdata front read, pass 1's
 //!   header read, pass 1's schedule walk (its descriptor shared by the
 //!   three classify phases), smart's pass 2 descriptor, the header read and
 //!   the write pass.
 //! - multi-extract, simple (cleaned or not) on a sorted input: the probe
 //!   and the schedule walk, whose descriptor serves every phase; on an
-//!   unsorted input also the file-order write pass. Complete and smart,
+//!   unsorted input also the file-order write pass. Without indexdata, on a
+//!   sorted input also the node write pass (it takes the node frames node
+//!   classify kept), and on an unsorted one the same three as indexed. Complete and smart,
 //!   sorted or not: the indexdata front read, the probe, the schedule walk
 //!   (every classify phase's descriptor) and the write pass.
 
@@ -84,6 +90,10 @@ struct Route {
     sorted: bool,
     /// Whether the input has ways at all.
     ways: bool,
+    /// Whether the blobs carry indexdata; without it, simple extract's
+    /// node classify observes the kinds and ID ranges the later kinds plan
+    /// by.
+    indexed: bool,
     clean: bool,
     direct: bool,
 }
@@ -95,8 +105,17 @@ impl Route {
             strategy,
             sorted,
             ways: true,
+            indexed: true,
             clean: false,
             direct: false,
+        }
+    }
+
+    /// Single-region simple extract over the same blocks without indexdata.
+    const fn raw_simple(sorted: bool) -> Self {
+        Self {
+            indexed: false,
+            ..Self::single(Strategy::Simple, sorted)
         }
     }
 
@@ -113,6 +132,9 @@ impl Route {
     /// probes, the header read) direct; the schedule walks and the classify
     /// and write-pass preads buffered.
     fn transports(self) -> &'static str {
+        if !self.indexed && self.sorted {
+            return if self.multi { "DBB" } else { "DBDBBBB" };
+        }
         match (self.multi, self.strategy, self.sorted) {
             (false, Strategy::Simple, true) => "DBDBBB",
             (false, Strategy::Simple, false) => "DBBDB",
@@ -125,6 +147,15 @@ impl Route {
     }
 
     fn opens(self) -> u64 {
+        if !self.indexed && self.sorted {
+            // Single region: the probe, the schedule walk, the header read,
+            // the observing node classify, the node write (some node blobs
+            // hold a selected node and share no ID, yet one at least is
+            // reread), and the fused way and relation passes. Multi: the
+            // probe, the schedule walk (every classify and fused pass's
+            // descriptor) and the node write pass.
+            return if self.multi { 3 } else { 7 };
+        }
         if !self.multi {
             return self.strategy.opens(self.sorted);
         }
@@ -202,7 +233,18 @@ fn write_input(path: &Path, route: Route) {
             meta: None,
         },
     ];
-    write_test_pbf_impl(path, &nodes, &ways, &relations, route.sorted, Some(25));
+    if route.indexed {
+        write_test_pbf_impl(path, &nodes, &ways, &relations, route.sorted, Some(25));
+    } else {
+        let blocks = crate::common::encode_fixture_blocks(&nodes, &ways, &relations, Some(25));
+        let framing = crate::common::FixtureFraming::NON_INDEXED;
+        let framing = if route.sorted {
+            framing
+        } else {
+            framing.unsorted()
+        };
+        crate::common::frame_fixture_blocks(path, &blocks, framing);
+    }
 }
 
 /// A valid PBF whose nodes sit where the input's do under other IDs: a run
@@ -336,6 +378,20 @@ fn check_route(route: Route) {
 fn simple_reads_only_the_pinned_input() {
     for sorted in [true, false] {
         check_route(Route::single(Strategy::Simple, sorted));
+    }
+}
+
+/// Simple extract over blobs without indexdata: sorted, the node classify
+/// observes what the later kinds plan by, and each of its seven opens is
+/// derived from the pin; unsorted, the same five opens as indexed input.
+#[test]
+fn simple_on_unindexed_input_reads_only_the_pinned_input() {
+    for sorted in [true, false] {
+        check_route(Route::raw_simple(sorted));
+        check_route(Route {
+            multi: true,
+            ..Route::raw_simple(sorted)
+        });
     }
 }
 

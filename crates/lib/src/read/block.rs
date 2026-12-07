@@ -1671,26 +1671,50 @@ impl SelectionBlock {
     /// expose the accepted fields in element order.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn classify(&self) -> Result<ClassificationBlock<'_>> {
-        let kinds = self.validate_scope::<false>()?;
+        let kinds = self.validate_scope::<false>(&mut NoProjection)?;
         Ok(ClassificationBlock {
             wire: &self.data.wire,
             kinds,
         })
     }
 
-    /// Raw copying retains every field, so it needs the full validation.
-    pub(crate) fn validate_passthrough(&self) -> Result<()> {
-        self.validate_scope::<true>().map(drop)
+    /// [`Self::classify`] for extract's observing phase over an unindexed
+    /// file: also the block's way and relation ID extents, every occurrence
+    /// (its node extent comes from the caller's column route), and the write
+    /// pass's full checks on every dense message that holds no ID, since a
+    /// write phase routed by the observation may never read the blob.
+    /// Observing and standing in for those checks are one call, so neither
+    /// can be had without the other.
+    pub(crate) fn classify_observing(
+        &self,
+    ) -> Result<(ClassificationBlock<'_>, crate::scan::classify::LaterKinds)> {
+        let mut projection = ObservingLaterKinds::default();
+        let kinds = self.validate_scope::<false>(&mut projection)?;
+        Ok((
+            ClassificationBlock {
+                wire: &self.data.wire,
+                kinds,
+            },
+            projection.0,
+        ))
     }
 
-    fn validate_scope<const FULL: bool>(&self) -> Result<crate::element_kind::ElementKindSet> {
+    /// Raw copying retains every field, so it needs the full validation.
+    pub(crate) fn validate_passthrough(&self) -> Result<()> {
+        self.validate_scope::<true>(&mut NoProjection).map(drop)
+    }
+
+    fn validate_scope<const FULL: bool>(
+        &self,
+        projection: &mut impl GroupProjection,
+    ) -> Result<crate::element_kind::ElementKindSet> {
         let wire = &self.data.wire;
         let (kinds, _) = validate_groups::<FULL, _>(
             wire.group_count(),
             |i| wire.group(i),
             wire.stringtable.len(),
             [TagScope::Ignore; 3],
-            &mut NoProjection,
+            projection,
         )?;
         self.utf8.as_ref().map_err(Clone::clone)?;
         kinds.refuse_under(self.claim)?;
@@ -1983,6 +2007,11 @@ impl<'a> ClassificationBlock<'a> {
         self.kinds.has(kind)
     }
 
+    /// The exact set of kinds the block holds an element of.
+    pub(crate) fn element_kinds(&self) -> crate::element_kind::ElementKindSet {
+        self.kinds
+    }
+
     /// Every plain `Node` message, in element order, as its ID and its
     /// classification location: the checked stored coordinates of a visible
     /// record, [`UNDEFINED_LOCATION`] on both axes for a deleted one (see
@@ -2031,6 +2060,36 @@ impl<'a> ClassificationBlock<'a> {
                     relation: validated(WireRelation::parse(bytes), "Relation"),
                 })
         })
+    }
+
+    /// The block's [`KindExtents`](crate::scan::classify::KindExtents): the
+    /// numeric minimum and maximum ID of each kind over every occurrence,
+    /// read from the IDs the classify already validated (dense ID arrays,
+    /// plain node, way and relation IDs). No coordinate, tag or metadata is
+    /// read, so observing adds no refusal to the scan.
+    pub(crate) fn observe_kinds(&self) -> crate::scan::classify::KindExtents {
+        use crate::ElementKind::{Node, Relation, Way};
+        let wire = self.wire;
+        let mut seen = crate::scan::classify::KindExtents::default();
+        for group in GroupIter::new(wire) {
+            if let Some(dense) = validated_dense(&group.group) {
+                for id in super::elements::WayRefIter::delta_decoded(dense.id_data) {
+                    seen.widen(Node, id);
+                }
+            }
+        }
+        for i in 0..wire.group_count() {
+            for bytes in WireGroup::new(wire.group(i)).nodes() {
+                seen.widen(Node, validated(WireNode::parse(bytes), "Node").id);
+            }
+        }
+        for way in self.ways() {
+            seen.widen(Way, way.id());
+        }
+        for relation in self.relations() {
+            seen.widen(Relation, relation.id());
+        }
+        seen
     }
 
     /// Fill the scratch columns from all dense groups. Plain nodes are
@@ -2610,6 +2669,12 @@ pub(crate) trait GroupProjection {
     fn dense_ids_first(&self) -> bool {
         false
     }
+    /// Whether a scoped scan gives a dense message with no ID the write
+    /// pass's full checks on its tag run and metadata (they hold nothing a
+    /// retained element reads, so the scoped scan skips them otherwise).
+    fn check_empty_dense(&self) -> bool {
+        false
+    }
     /// Validate and count the dense ID array for early delivery.
     fn read_dense_ids(&mut self, data: &[u8]) -> Result<usize> {
         packed_varint_count(data)
@@ -2650,6 +2715,25 @@ pub(crate) trait GroupProjection {
 pub(crate) struct NoProjection;
 
 impl GroupProjection for NoProjection {}
+
+/// The projection of [`SelectionBlock::classify_observing`]: the way and
+/// relation ID extents, from the IDs the validator has already parsed, and
+/// the full checks on dense messages that hold no ID
+/// ([`GroupProjection::check_empty_dense`]).
+#[derive(Default)]
+struct ObservingLaterKinds(crate::scan::classify::LaterKinds);
+
+impl GroupProjection for ObservingLaterKinds {
+    fn check_empty_dense(&self) -> bool {
+        true
+    }
+    fn way(&mut self, way: &WireWay<'_>, _info: Option<&super::wire::WireInfo>, _: usize) {
+        crate::scan::classify::widen(&mut self.0.ways, way.id);
+    }
+    fn relation(&mut self, relation: &WireRelation<'_>, _info: Option<&super::wire::WireInfo>) {
+        crate::scan::classify::widen(&mut self.0.relations, relation.id);
+    }
+}
 
 /// A per-way hook that runs inside block construction, for
 /// [`PrimitiveBlock::from_vec_projecting`] and
@@ -2774,6 +2858,31 @@ impl<A: GroupProjection, B: GroupProjection> GroupProjection for (A, B) {
         self.0.group_begin();
         self.1.group_begin();
     }
+    fn check_empty_dense(&self) -> bool {
+        self.0.check_empty_dense() || self.1.check_empty_dense()
+    }
+    fn dense_ids_first(&self) -> bool {
+        self.0.dense_ids_first() || self.1.dense_ids_first()
+    }
+    /// Only a member that asked for early delivery reads the IDs; the other
+    /// still gets its `dense` hook with the count. Two that asked read the
+    /// same bytes under the same decoding, so their counts agree.
+    fn read_dense_ids(&mut self, data: &[u8]) -> Result<usize> {
+        match (self.0.dense_ids_first(), self.1.dense_ids_first()) {
+            (true, true) => {
+                let count = self.0.read_dense_ids(data)?;
+                if self.1.read_dense_ids(data)? != count {
+                    return Err(crate::error::Error::internal(
+                        "two projections counted one dense ID array differently",
+                    ));
+                }
+                Ok(count)
+            }
+            (true, false) => self.0.read_dense_ids(data),
+            (false, true) => self.1.read_dense_ids(data),
+            (false, false) => packed_varint_count(data),
+        }
+    }
     fn node(&mut self, node: &WireNode<'_>, info: Option<&super::wire::WireInfo>) {
         self.0.node(node, info);
         self.1.node(node, info);
@@ -2806,6 +2915,19 @@ impl<P: GroupProjection> GroupProjection for Option<P> {
     fn group_begin(&mut self) {
         if let Some(p) = self {
             p.group_begin();
+        }
+    }
+    fn check_empty_dense(&self) -> bool {
+        self.as_ref()
+            .is_some_and(GroupProjection::check_empty_dense)
+    }
+    fn dense_ids_first(&self) -> bool {
+        self.as_ref().is_some_and(GroupProjection::dense_ids_first)
+    }
+    fn read_dense_ids(&mut self, data: &[u8]) -> Result<usize> {
+        match self {
+            Some(p) if p.dense_ids_first() => p.read_dense_ids(data),
+            _ => packed_varint_count(data),
         }
     }
     fn node(&mut self, node: &WireNode<'_>, info: Option<&super::wire::WireInfo>) {
@@ -3025,6 +3147,14 @@ fn validate_groups<'a, const FULL: bool, P: GroupProjection>(
         let dense = early_dense.unwrap_or_else(|| prepare_dense(&group, packed_varint_count))?;
         if let Some((mut dense, ids)) = dense {
             validate_dense_coordinate_counts(&dense, ids)?;
+            // A dense message with no ID has no element to retain, so every
+            // nonempty tag run or metadata array in it is extraneous; a
+            // projection that stands in for the write pass's checks asks
+            // for them here, before the scoped pass clears those fields.
+            if !FULL && ids == 0 && projection.check_empty_dense() {
+                validate_dense_keys_vals(dense.keys_vals_data, 0, strings)?;
+                validate_dense_info(&dense, 0)?;
+            }
             project_dense_tag_scope::<FULL>(&mut dense, node_tags, ids, strings)?;
             let info = if FULL {
                 validate_dense_info(&dense, ids)?
@@ -6538,5 +6668,79 @@ mod header_wire_type_tests {
         // optional_features, field 5.
         let h = WireHeaderBlock::parse(&[0x2a, 0x03, b'a', b'b', b'c']).unwrap();
         assert_eq!(h.optional_features, ["abc"]);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod observing_classify_tests {
+    use super::BlockBuffer;
+    use crate::read::wire_fixtures::{Group, block, field_bytes, packed, way};
+
+    /// A block holding way 10 and, in another group, a dense message with no
+    /// ID whose DenseInfo carries a version column one long (field 5, its
+    /// version column field 1): well framed, and wrong only for a message
+    /// that holds no node.
+    fn empty_dense_with_metadata() -> Vec<u8> {
+        let mut info = Vec::new();
+        field_bytes(&mut info, 1, &packed([1]));
+        let mut dense = Vec::new();
+        field_bytes(&mut dense, 5, &info);
+        block(
+            &[""],
+            &[
+                Group {
+                    ways: vec![way(10, &[1], (0, 0))],
+                    ..Group::default()
+                },
+                Group {
+                    dense: Some(dense),
+                    ..Group::default()
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn the_observing_classify_checks_an_empty_dense_message_the_scoped_one_skips() {
+        let (mut strings, mut groups) = (Vec::new(), Vec::new());
+        let bytes = empty_dense_with_metadata();
+        let selection = BlockBuffer::new(bytes.clone(), None, &mut strings, &mut groups, None)
+            .for_selection()
+            .unwrap();
+        // The scoped classify reads no metadata, so the message holds nothing
+        // it checks.
+        assert!(
+            selection
+                .classify()
+                .unwrap()
+                .has_kind(crate::ElementKind::Way)
+        );
+        // The observing one stands in for the write pass's checks.
+        let refused = selection.classify_observing().map(drop).unwrap_err();
+        let (mut strings, mut groups) = (Vec::new(), Vec::new());
+        let full = BlockBuffer::new(bytes, None, &mut strings, &mut groups, None)
+            .block()
+            .map(drop)
+            .unwrap_err();
+        assert_eq!(refused.report(), full.report());
+    }
+
+    #[test]
+    fn the_observing_classify_reports_the_later_kinds_extents() {
+        let (mut strings, mut groups) = (Vec::new(), Vec::new());
+        let bytes = block(
+            &[""],
+            &[Group {
+                ways: vec![way(-3, &[1], (0, 0)), way(9, &[1], (0, 0))],
+                ..Group::default()
+            }],
+        );
+        let selection = BlockBuffer::new(bytes, None, &mut strings, &mut groups, None)
+            .for_selection()
+            .unwrap();
+        let (_, later) = selection.classify_observing().unwrap();
+        assert_eq!(later.ways, Some((-3, 9)));
+        assert_eq!(later.relations, None);
     }
 }

@@ -431,9 +431,9 @@ fn an_indexed_input_reads_only_the_pinned_input() {
     check_route(Route::PLAIN);
 }
 
-/// Forced on an input without indexdata: every blob is replicated into all
-/// three schedules, and the probe, header read and walk still open once
-/// each.
+/// Forced on an input without indexdata: every blob is decoded once and
+/// dispatched by the kinds it holds, and the probe, header read and walk
+/// still open once each.
 #[test]
 fn a_forced_unindexed_input_reads_only_the_pinned_input() {
     check_route(Route {

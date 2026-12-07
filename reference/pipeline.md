@@ -74,7 +74,9 @@ paced by its admitted reads, and a short one inline.
 Materialized schedules use `ordered_pool::run_ordered`: classify's ordered phase
 (`parallel_classify_phase_ordered`: geocode pass 2, indexed repack's way and
 relation phases, degrade's way and relation phases and every phase under
-`--drop-ids` or forced unindexed input, tags-filter pass 2,
+`--drop-ids` or forced unindexed input (on forced unindexed input the
+blobs that hold the phase's kind, but every blob in a node phase without
+`--drop-ids`, and element-free blobs too in one with it), tags-filter pass 2,
 multi-extract's region writer), renumber's rewrite stages after pass 1, extract's
 `pread_execute`, multi-extract's node pass, and altw's sparse passthrough,
 external stage 1 pass A and external stage 4. Workers claim tasks from an
@@ -206,8 +208,18 @@ framing refusal also outranks their failures. The streamed node phase
 issues no payload `WILLNEED`; the completed way and relation phases do.
 `--drop-ids` keeps the completed walk: its selection needs every blob and
 must finish before the writer opens, and as a fixture-making perturbation
-it has no cold workload that the overlap would pay for. A forced unindexed input publishes nothing to the node phase and
-runs all three phases over the completed schedule.
+it has no cold workload that the overlap would pay for. A forced
+unindexed input publishes nothing to the node phase, which then reads
+every blob of the completed schedule and records the kinds each holds; the
+way and relation phases read only the blobs holding their kind, so a
+node-only or element-free blob is inflated once and a blob of a later kind
+twice. Under `--drop-ids` the selection reads every blob and records the
+kinds, and each phase reads only its own blobs, an element-free blob going
+through the node phase so it is still validated whole: a one-kind blob is
+inflated in the selection and in its rewrite, a mixed blob in each rewrite
+of its kinds. On a corrupt file a full-validation failure is reported by
+the phase of the blob's kind, so of two defects in different blobs the one
+in a node blob can be reported first though it lies later in the file.
 
 The producer returns its framing outcome separately. On a consumer error,
 dropping the descriptor receiver releases the producer from queue waits so
@@ -233,8 +245,9 @@ mechanism detail belongs here: `repack` and `degrade` schedule an indexed
 blob into the per-kind phase its indexdata names. Repack refuses a false
 kind claim and routes unindexed blobs by their decoded kinds in one pass.
 Degrade's classify closure receives only the decoded block and re-encodes
-elements of the current kind. Unindexed blobs are candidates for all three
-phases (`KindSchedules::into_replicated`). `cat --clean` has no
+elements of the current kind. An unindexed blob reaches the phases of the
+kinds its first decoding phase saw in it, and only those (see the
+`degrade` paragraph above). `cat --clean` has no
 per-kind phases: it skips a blob whose indexdata names an unselected kind and
 keeps every decoded element of a selected kind, whatever its blob claims.
 
@@ -648,9 +661,30 @@ an extra way, and the write pass only way and relation blobs whose extent may
 hold a selected one and node blobs whose claimed ID range may hold a selected
 node (every unindexed blob under `--force`). Unsorted simple classifies the
 same way over one header walk, then writes every admitted blob in file order
-through the pread write pool. At a small region the node write
-still reads most node blobs: OSM IDs are chronological, so a city's nodes
-reach nearly every node blob.
+through the pread write pool. On a file without indexdata its node classify
+reads every blob, observes each one's ID extent of every kind it holds and
+gives every dense message holding no ID the write pass's checks; the way and
+relation classify read only the blobs holding their kind, and the
+file-order write (single region and `--config` alike) reads an unindexed
+blob only when one of its kind extents may hold a member of that kind's
+final selection. On an indexed file at a small region the node write still
+reads most node blobs: OSM IDs are chronological, so a city's nodes reach
+nearly every node blob.
+
+Sorted simple extract (single region and `--config`) on a file without
+indexdata decodes every blob in its node classify, which also records each
+blob's observed ID extent of every kind it holds (every occurrence) and
+gives every dense message holding no ID the write pass's checks, since a
+write phase may never read that blob. The way and relation kinds then read
+only the blobs that hold them and plan the fused pass by those observed
+extents as an indexed file's are planned by claimed ranges: a kind the
+planner admits decodes each of its blobs once more, and a kind it declines
+classifies, then writes only the blobs whose extent may hold a selected ID.
+The node classify also encodes, within the speculation budget, the output of
+node blobs that hold a selected node and whose observed extent meets no
+other node blob's (`extract/node_frames.rs`; for `--config`, bbox regions
+and at most 64 of them), which the node write takes from memory; it rereads
+only the other blobs whose extent may hold a selected node.
 
 The membership rules each strategy implements are stated in
 `docs/cli/commands.md` "### extract". Bbox membership is integer: every edge is
@@ -775,9 +809,13 @@ query.
   relation read takes only the blobs whose claimed ID range holds an ID it
   needs; the first relation read takes every relation blob (it needs every
   relation's relation members) and holds each to its exact claim, because
-  the later relation reads select by it. Unindexed input (forced) is read
-  whole by each phase. A request naming no way or relation pulls nothing
-  in and runs as a plain single-pass query.
+  the later relation reads select by it. On unindexed input (forced) the
+  first read (the relation read, or the way read of a request naming no
+  relation) reads every blob and records each one's observed ID extent of
+  every kind it holds; every later read selects by those extents as an
+  indexed one selects by claims, and pass 2 reads a blob holding several
+  kinds once. A request naming no way or relation pulls nothing in and runs
+  as a plain single-pass query.
 - `getparents`: reverse-lookup of ways/relations referencing given IDs.
 
 ### add-locations-to-ways

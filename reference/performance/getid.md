@@ -1,5 +1,28 @@
 # Getid
 
+## `--add-referenced` on input without indexdata (bygg, 2026-12-07, `d53dfc4c` against `e532f89a`)
+
+On a forced unindexed file every reference read and pass 2 read the whole
+file: no blob claims a range to select by. Now the first read (the relation
+read, or the way read when no relation is requested) reads every blob and
+observes each one's ID extent of every kind it holds, and the later reads
+select by those extents as an indexed file's select by claims; the way read
+also encodes the selected ways of a blob that holds only ways, as on
+indexed input. Germany `--variant raw --force yes --add-referenced yes`,
+the configured six IDs, `--cache cold`, matched `--rounds 4`, faster in every
+round:
+
+| Arm | Measured call | Invocation |
+|---|---:|---|
+| `e532f89a` | 3.0 s | `0ad34498` |
+| `d53dfc4c` | 1.4 s | `0ad34498` |
+
+The figures are the measured call; each cell's wall, with the cache
+preparation, was about 3.2 and 1.6 s. In a cell of the first variant
+(`1b8ab356`) the way read took 18 blobs and pass 2 144, where the base
+read 62,461 each (`e23c8370`). The relation read, the one full read left, is
+the remaining cost.
+
 ## Ways kept between the reference read and the output (bygg, 2026-12-04, against `334163bf`)
 
 Question (pbfhogg#109): `getid --add-referenced` read and inflated the selected way

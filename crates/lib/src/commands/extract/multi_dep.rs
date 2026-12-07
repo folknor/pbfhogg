@@ -129,6 +129,17 @@ pub(super) struct RetainedBlob {
     frames: Vec<RegionFrame>,
 }
 
+impl RetainedBlob {
+    /// A node blob's per-region output, `extent` its observed node extent.
+    pub(super) fn nodes(extent: (i64, i64), frames: Vec<RegionFrame>) -> Self {
+        Self {
+            kind: ElementKind::Node,
+            extent,
+            frames,
+        }
+    }
+}
+
 /// Retained output by the start of the blob's frame.
 pub(super) type RetainedBlobs = rustc_hash::FxHashMap<u64, RetainedBlob>;
 

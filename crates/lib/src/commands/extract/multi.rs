@@ -17,8 +17,9 @@ use crate::read::input::{InputFile, PinnedInput};
 use crate::scan::classify::ScheduledBlob;
 
 use super::common::{
-    BboxInt, BlobDesc, MatchableMember, Passthrough, dense_only_payload, matchable_members,
-    spatial_blob_filter, visit_node_coordinates, warn_passthrough_demotions,
+    BboxInt, BlobDesc, KindExtents, MatchableMember, Passthrough, dense_only_payload,
+    matchable_members, spatial_blob_filter, visit_node_coordinates, warn_passthrough_demotions,
+    widen,
 };
 use super::membership::{
     BatchBuilder, Membership, PageBatch, admits, full_mask, mask_words, regions_of, restrict,
@@ -28,13 +29,13 @@ use super::{ExtractStats, Region};
 
 use crate::owned::{dense_node_metadata, element_metadata};
 
-/// Try single-pass multi-extract: one run over the input for all N regions
-/// rather than one extract per region. A kind whose blobs all carry ID
-/// ranges the planner admits (`fused::components`) is read once
+/// Single-pass multi-extract: one run over the input for all N regions
+/// rather than one extract per region, sorted or not. A kind whose blobs all
+/// carry ID ranges the planner admits (`fused::components`; on an unindexed
+/// file the ranges node classify observed) is read once
 /// (`multi_fused::multi_fused_pass`); any other kind is visited twice, a
 /// classify pass into the shared membership and a write pass to the N
-/// outputs. Returns `None` to fall back to sequential if the input isn't
-/// sorted.
+/// outputs.
 ///
 /// Simple strategy only: complete-ways and smart need dependency passes,
 /// which `multi_dep::try_extract_multi_dependent` runs. `clean` is applied
@@ -214,15 +215,18 @@ pub(super) fn try_extract_multi_single_pass(
                             admit,
                             candidates,
                             raw: None,
+                            seen: None,
                         });
                     }
                     crate::ElementKind::Way => way_blobs.push(KindBlob {
                         entry,
                         claim: Some(*idx),
+                        range: None,
                     }),
                     crate::ElementKind::Relation => relation_blobs.push(KindBlob {
                         entry,
                         claim: Some(*idx),
+                        range: None,
                     }),
                 }
                 if !sorted && idx.kind != crate::ElementKind::Node {
@@ -232,27 +236,33 @@ pub(super) fn try_extract_multi_single_pass(
                 if !sorted {
                     file_order.push((desc, None));
                 }
-                // No indexdata - include in all schedules (conservative).
+                // No indexdata: node classify reads every blob and observes
+                // the kinds each holds; the way and relation kinds are built
+                // from those observations after it (`kind_blobs`).
                 node_blobs.push(NodeBlob {
                     entry,
                     claim: None,
                     admit: None,
                     candidates: None,
                     raw: None,
+                    seen: None,
                 });
-                way_blobs.push(KindBlob { entry, claim: None });
-                relation_blobs.push(KindBlob { entry, claim: None });
             }
         }
         Ok(())
     })?;
     host.invocation.marker("MULTI_SCHEDULE_SCAN_END");
+    // The walk refuses a partially indexed file, so one blob without
+    // indexdata means none has any. Node classify then decodes every blob
+    // and observes the kinds each holds and their ID extents (each
+    // `NodeBlob::seen`), and the way and relation kinds are scheduled and
+    // planned by what it saw.
+    let unindexed = node_blobs.iter().any(|blob| blob.claim.is_none());
     // The classify pools take a bare schedule; derived, in order, so its
     // positions are `node_blobs`' positions by construction.
     let node_schedule: Vec<ScheduledBlob> = node_blobs.iter().map(|blob| blob.entry).collect();
-    let way_schedule: Vec<ScheduledBlob> = way_blobs.iter().map(|blob| blob.entry).collect();
-    let relation_schedule: Vec<ScheduledBlob> =
-        relation_blobs.iter().map(|blob| blob.entry).collect();
+    let mut observing =
+        unindexed.then(|| crate::scan::classify::Observing::new(node_schedule.clone()));
 
     // Per-region partial raw passthrough (decode once, write raw to the
     // regions that contain the blob, rebuild for the rest) is here for
@@ -304,23 +314,42 @@ pub(super) fn try_extract_multi_single_pass(
         .iter()
         .all(|region| matches!(region, Region::Bbox(_)));
     let classifier = RegionClassifier::new(regions, &inside_bbox_ints, host);
+    // On a sorted unindexed file node classify also encodes each node blob's
+    // per-region output (`node_frames::speculate_multi`), kept for the blobs
+    // whose observed node extent meets no other node blob's: the node write
+    // takes them from memory. Its region masks are one word, so at most 64
+    // regions, and it is built on the bbox column kernel's per-region hits.
+    let frame_options = (unindexed && sorted && all_bbox && n <= u64::BITS as usize).then_some(
+        super::node_frames::Options {
+            limits: super::node_frames::Limits::DEFAULT,
+            clean,
+            compression,
+        },
+    );
+    let frame_budget = frame_options
+        .as_ref()
+        .map(|options| std::sync::Mutex::new(super::node_frames::Budget::new(options.limits)));
+    let mut retained = super::multi_dep::RetainedBlobs::default();
     // A kind the fused planner admits reads each blob once: selection,
     // emission and the exact claim check on the worker, overlapping blobs
     // read together (multi_fused.rs). Any other kind classifies, freezes,
     // then rereads.
     // Unsorted input never fuses: fusing writes each kind as it reads it.
-    let node_fused = sorted
-        .then(|| {
-            fused_blobs(node_blobs.iter().map(|blob| {
-                (
-                    blob.entry,
-                    blob.claim,
-                    blob.candidates.as_deref(),
-                    blob.admit.as_deref(),
-                )
-            }))
-        })
-        .flatten();
+    // An unindexed node blob has no claim, so the node kind never fuses
+    // there: node classify is what observes it.
+    let node_fused = if sorted {
+        fused_blobs(node_blobs.iter().map(|blob| {
+            (
+                blob.entry,
+                blob.claim,
+                blob.claim.map(|c| (c.min_id, c.max_id)),
+                blob.candidates.as_deref(),
+                blob.admit.as_deref(),
+            )
+        }))
+    } else {
+        None
+    };
     // The regions with a selected node, for the unsorted write schedule.
     let mut node_regions = vec![0u64; mw];
     if let Some(fused) = node_fused {
@@ -356,28 +385,36 @@ pub(super) fn try_extract_multi_single_pass(
             // verification can never change which nodes are selected.
             // Fills `scratch` with each region's matching node ids, occurrences
             // kept (passthrough verification counts them).
-            let classify_columns = |block: &ClassificationBlock<'_>,
-                                    columns: &mut crate::read::columnar::DenseNodeColumns,
-                                    scratch: &mut Vec<Vec<i64>>|
-             -> crate::error::Result<()> {
-                block.decode_dense_columns(columns)?;
-                for v in scratch.iter_mut() {
-                    v.clear();
-                }
-                classifier.collect_bbox_columns(columns, &bboxes, scratch);
-                // Dense columns deliberately exclude plain Node messages. Visit
-                // only those messages here; keep dense classification batched.
-                for located in block.plain_locations() {
-                    let (id, lat, lon) = located?;
-                    classifier.visit(lat, lon, None, |region| scratch[region].push(id));
-                }
-                Ok(())
-            };
+            // Also the block's node extent, every occurrence, for an
+            // observing classify.
+            let classify_columns =
+                |block: &ClassificationBlock<'_>,
+                 columns: &mut crate::read::columnar::DenseNodeColumns,
+                 scratch: &mut Vec<Vec<i64>>|
+                 -> crate::error::Result<crate::scan::classify::Extent> {
+                    block.decode_dense_columns(columns)?;
+                    for v in scratch.iter_mut() {
+                        v.clear();
+                    }
+                    classifier.collect_bbox_columns(columns, &bboxes, scratch);
+                    let mut nodes = super::node_frames::dense_extent(columns);
+                    // Dense columns deliberately exclude plain Node messages. Visit
+                    // only those messages here; keep dense classification batched.
+                    for located in block.plain_locations() {
+                        let (id, lat, lon) = located?;
+                        widen(&mut nodes, id);
+                        classifier.visit(lat, lon, None, |region| scratch[region].push(id));
+                    }
+                    Ok(nodes)
+                };
             let worker_init = || {
                 (
                     crate::read::columnar::DenseNodeColumns::new(),
                     vec![Vec::<i64>::new(); n],
                     BatchBuilder::new(n),
+                    frame_options
+                        .as_ref()
+                        .map(|_| super::node_frames::MultiFrameLocal::new(n)),
                 )
             };
 
@@ -389,12 +426,13 @@ pub(super) fn try_extract_multi_single_pass(
                 &node_schedule,
                 None,
                 worker_init,
-                |position, buffer, (columns, scratch, builder)| {
+                |position, buffer, (columns, scratch, builder, frames)| {
                     let buffer = buffer.for_selection()?;
-                    let block = buffer.classify()?;
+                    let (block, later) = classify_for(&buffer, unindexed)?;
                     let candidates = node_blobs_ref[position].candidates.as_deref();
                     let eligible = candidates.is_some() && dense_only_payload(buffer.payload())?;
-                    classify_columns(&block, columns, scratch)?;
+                    let nodes = classify_columns(&block, columns, scratch)?;
+                    let seen = later.map(|later| later.with_nodes(nodes));
                     let admit = node_blobs_ref[position].admit.as_deref();
                     for (region, ids) in scratch.iter_mut().enumerate() {
                         if !admits(admit, region) {
@@ -416,13 +454,34 @@ pub(super) fn try_extract_multi_single_pass(
                             builder.push(id, region);
                         }
                     }
-                    Ok((builder.finish(), verified, hit))
+                    // The frame stands for the blob's node-phase output only,
+                    // so a mixed blob qualifies (its other kinds have phases
+                    // of their own); isolation is judged after the phase.
+                    let kept = seen.and_then(|seen| seen.nodes).and_then(|extent| {
+                        super::node_frames::speculate_multi(
+                            &buffer,
+                            scratch,
+                            None,
+                            frame_options.as_ref()?,
+                            frame_budget.as_ref()?,
+                            frames.as_mut()?,
+                            &host.invocation.metrics().writer,
+                        )
+                        .map(|frames| super::multi_dep::RetainedBlob::nodes(extent, frames))
+                    });
+                    Ok(((builder.finish(), verified, hit, seen), kept))
                 },
-                |pos, (batch, verified, hit): (PageBatch, Option<Verified>, Vec<u64>)| {
+                |pos, ((batch, verified, hit, seen), kept): (NodeClassified, _)| {
                     node_members.install(batch);
                     verified_nodes[pos] = verified;
                     for (word, h) in node_regions.iter_mut().zip(hit) {
                         *word |= h;
+                    }
+                    if let (Some(observing), Some(seen)) = (observing.as_mut(), seen) {
+                        observing.install(pos, seen);
+                    }
+                    if let Some(kept) = kept {
+                        retained.insert(node_schedule[pos].frame_start(), kept);
                     }
                 },
                 host,
@@ -444,19 +503,22 @@ pub(super) fn try_extract_multi_single_pass(
                 },
                 |position, buffer, (builder, hits, columns)| {
                     let buffer = buffer.for_selection()?;
-                    let block = buffer.classify()?;
+                    let (block, later) = classify_for(&buffer, unindexed)?;
                     let candidates = node_blobs_ref[position].candidates.as_deref();
                     let eligible = candidates.is_some() && dense_only_payload(buffer.payload())?;
                     hits.fill(0);
                     let mut observed = 0usize;
+                    let mut nodes = None;
                     let admit = node_blobs_ref[position].admit.as_deref();
                     visit_node_coordinates(&block, columns, |id, lat, lon| {
                         observed += 1;
+                        widen(&mut nodes, id);
                         classifier.visit(lat, lon, admit, |region| {
                             builder.push(id, region);
                             hits[region] += 1;
                         });
                     })?;
+                    let seen = later.map(|later| later.with_nodes(nodes));
                     let verified = candidates
                         .filter(|_| eligible)
                         .and_then(|c| verified_regions(c, |r| hits[r], observed));
@@ -464,13 +526,16 @@ pub(super) fn try_extract_multi_single_pass(
                         buffer.validate_passthrough()?;
                     }
                     let hit = hit_regions(!sorted, mw, n, |r| hits[r] > 0);
-                    Ok((builder.finish(), verified, hit))
+                    Ok((builder.finish(), verified, hit, seen))
                 },
-                |pos, (batch, verified, hit): (PageBatch, Option<Verified>, Vec<u64>)| {
+                |pos, (batch, verified, hit, seen): NodeClassified| {
                     node_members.install(batch);
                     verified_nodes[pos] = verified;
                     for (word, h) in node_regions.iter_mut().zip(hit) {
                         *word |= h;
+                    }
+                    if let (Some(observing), Some(seen)) = (observing.as_mut(), seen) {
+                        observing.install(pos, seen);
                     }
                 },
                 host,
@@ -500,9 +565,43 @@ pub(super) fn try_extract_multi_single_pass(
         }
         warn_passthrough_demotions(verified_blobs, demoted_blobs, host);
 
+        // Each node blob takes what classify observed of it, bound by its
+        // frame (the observed file is in `node_blobs`' order).
+        if let Some(observing) = observing.take() {
+            let observed = observing.finish()?;
+            if observed.iter().count() != node_blobs.len() {
+                return Err(crate::error::Error::internal(
+                    "multi-extract: observations do not cover the node blobs",
+                ));
+            }
+            for (blob, (entry, seen)) in node_blobs.iter_mut().zip(observed.iter()) {
+                if blob.entry.frame_start() != entry.frame_start() {
+                    return Err(crate::error::Error::internal(
+                        "multi-extract: an observation was bound to another blob",
+                    ));
+                }
+                blob.seen = Some(*seen);
+            }
+        }
+
         // Phase 1 write: parallel decode with raw passthrough for fully-contained node blobs.
         // Unsorted input writes every kind later, in file order.
-        if sorted {
+        if sorted && unindexed {
+            host.invocation.marker("MULTI_NODE_WRITE_START");
+            observed_node_write(
+                input,
+                &node_blobs,
+                &node_members,
+                std::mem::take(&mut retained),
+                clean,
+                coords,
+                &framing,
+                &mut writers,
+                &mut stats,
+                host,
+            )?;
+            host.invocation.marker("MULTI_NODE_WRITE_END");
+        } else if sorted {
             host.invocation.marker("MULTI_NODE_WRITE_START");
             multi_extract_pread_write_nodes(
                 &shared_file,
@@ -572,6 +671,20 @@ pub(super) fn try_extract_multi_single_pass(
         }
     }
 
+    // An unindexed file's way and relation kinds hold the blobs node
+    // classify saw holding them, each with its observed extent for the
+    // fused planner; an indexed file's, the blobs indexdata claims for them.
+    let way_blobs = kind_blobs(way_blobs, &node_blobs, unindexed, ElementKind::Way)?;
+    let relation_blobs = kind_blobs(
+        relation_blobs,
+        &node_blobs,
+        unindexed,
+        ElementKind::Relation,
+    )?;
+    let way_schedule: Vec<ScheduledBlob> = way_blobs.iter().map(|blob| blob.entry).collect();
+    let relation_schedule: Vec<ScheduledBlob> =
+        relation_blobs.iter().map(|blob| blob.entry).collect();
+
     // Phase 2: Parallel way classification → way membership.
     //
     // Per-worker scratch (the batch builder and the way's mask) persists
@@ -582,15 +695,15 @@ pub(super) fn try_extract_multi_single_pass(
     // A way's mask is the OR of its refs' node masks; the walk stops once
     // every region has matched.
     //
-    let way_fused = sorted
-        .then(|| {
-            fused_blobs(
-                way_blobs
-                    .iter()
-                    .map(|blob| (blob.entry, blob.claim, None, None)),
-            )
-        })
-        .flatten();
+    let way_fused = if sorted {
+        fused_blobs(
+            way_blobs
+                .iter()
+                .map(|blob| (blob.entry, blob.claim, blob.planned(), None, None)),
+        )
+    } else {
+        None
+    };
     // Whether any region matched a way, for the unsorted write schedule.
     let mut any_way = false;
     if let Some(fused) = way_fused {
@@ -652,7 +765,7 @@ pub(super) fn try_extract_multi_single_pass(
             host.invocation.marker("MULTI_WAY_WRITE_START");
             multi_extract_pread_write(
                 &shared_file,
-                &way_schedule,
+                &write_entries(&way_blobs, &way_members),
                 n,
                 |block, bbs, output, way| {
                     let mut counts = vec![0u64; n];
@@ -699,15 +812,15 @@ pub(super) fn try_extract_multi_single_pass(
     // region). Streamed per blob like the other kinds: classification reads
     // only the finished node and way memberships.
     //
-    let relation_fused = sorted
-        .then(|| {
-            fused_blobs(
-                relation_blobs
-                    .iter()
-                    .map(|blob| (blob.entry, blob.claim, None, None)),
-            )
-        })
-        .flatten();
+    let relation_fused = if sorted {
+        fused_blobs(
+            relation_blobs
+                .iter()
+                .map(|blob| (blob.entry, blob.claim, blob.planned(), None, None)),
+        )
+    } else {
+        None
+    };
     // Whether any region matched a relation, for the unsorted write schedule.
     let mut any_relation = false;
     if let Some(fused) = relation_fused {
@@ -773,7 +886,7 @@ pub(super) fn try_extract_multi_single_pass(
             host.invocation.marker("MULTI_REL_WRITE_START");
             multi_extract_pread_write(
                 &shared_file,
-                &relation_schedule,
+                &write_entries(&relation_blobs, &relation_members),
                 n,
                 |block, bbs, output, _scratch| {
                     let mut counts = vec![0u64; n];
@@ -821,6 +934,10 @@ pub(super) fn try_extract_multi_single_pass(
 
     if !sorted {
         host.invocation.marker("MULTI_UNSORTED_WRITE_START");
+        let observed: rustc_hash::FxHashMap<u64, KindExtents> = node_blobs
+            .iter()
+            .filter_map(|blob| blob.seen.map(|seen| (blob.entry.frame_start(), seen)))
+            .collect();
         unsorted_write(
             input,
             file_order,
@@ -828,6 +945,7 @@ pub(super) fn try_extract_multi_single_pass(
             any_way,
             any_relation,
             [&node_members, &way_members, &relation_members],
+            &observed,
             clean,
             coords,
             &framing,
@@ -905,6 +1023,7 @@ fn unsorted_write(
     any_way: bool,
     any_relation: bool,
     [nodes, ways, relations]: [&Membership; 3],
+    observed: &rustc_hash::FxHashMap<u64, KindExtents>,
     clean: &crate::cat::CleanAttrs,
     coords: crate::owned::WayCoords,
     framing: &RegionFraming<'_>,
@@ -913,10 +1032,32 @@ fn unsorted_write(
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
     let n = writers.len();
+    // An unindexed blob is written when one of its observed kind extents
+    // may hold a member of that kind's final membership (`observed`, by
+    // frame): one written for none would select nothing and be checked only
+    // as node classify already checked it, empty dense messages included.
+    let may_write = |desc: &BlobDesc| -> Result<bool> {
+        let seen = observed.get(&desc.frame_offset).ok_or_else(|| {
+            crate::error::Error::internal("multi-extract: an unindexed blob was not observed")
+        })?;
+        Ok([
+            (seen.nodes, nodes),
+            (seen.ways, ways),
+            (seen.relations, relations),
+        ]
+        .into_iter()
+        .any(|(extent, members)| {
+            extent.is_some_and(|(lo, hi)| super::common::MayHold::may_hold(members, lo, hi))
+        }))
+    };
+    let mut unobserved = None;
     let (schedule, admit): (Vec<_>, Vec<_>) = file_order
         .into_iter()
         .filter(|(desc, admit)| match desc.kind {
-            None => true,
+            None => may_write(desc).unwrap_or_else(|e| {
+                unobserved.get_or_insert(e);
+                false
+            }),
             Some(ElementKind::Node) => admit.as_deref().map_or_else(
                 || node_regions.iter().any(|&word| word != 0),
                 |admit| admit.iter().zip(node_regions).any(|(a, r)| a & r != 0),
@@ -925,6 +1066,9 @@ fn unsorted_write(
             Some(ElementKind::Relation) => any_relation,
         })
         .unzip();
+    if let Some(e) = unobserved {
+        return Err(e);
+    }
     let empty = Membership::new(n);
     let sets = super::multi_dep::WriteSets {
         spatial: nodes,
@@ -1099,6 +1243,9 @@ struct NodeBlob {
     /// Set after node classify for a candidate that verified for at least
     /// one region.
     raw: Option<RawCopy>,
+    /// On an unindexed file, set after node classify: the kinds the blob
+    /// holds and their ID extents, which route and plan the later kinds.
+    seen: Option<KindExtents>,
 }
 
 impl NodeBlob {
@@ -1177,6 +1324,10 @@ fn raw_candidates(
 /// A candidate's verified regions and its observed node count.
 type Verified = (Box<[u64]>, u64);
 
+/// One node blob's classification: its membership batch, its verified raw
+/// regions, the regions it hit, and (an unindexed file only) what it holds.
+type NodeClassified = (PageBatch, Option<Verified>, Vec<u64>, Option<KindExtents>);
+
 /// The candidate regions holding every one of a blob's `observed` node
 /// occurrences (`hits(region)` counts the region's occurrence hits), with
 /// `observed`; `None` when none does. The caller has proved the payload is
@@ -1197,38 +1348,187 @@ fn verified_regions(
     any.then(|| (mask.into_boxed_slice(), observed as u64))
 }
 
-/// One way or relation blob: its schedule entry and indexdata claim.
+/// One way or relation blob: its schedule entry, its indexdata claim, and
+/// on an unindexed file the extent of its kind node classify observed.
 #[derive(Clone, Copy)]
 struct KindBlob {
     entry: ScheduledBlob,
     claim: Option<crate::blob_meta::BlobIndex>,
+    range: Option<(i64, i64)>,
+}
+
+impl KindBlob {
+    /// The range the fused planner plans the blob by.
+    fn planned(&self) -> Option<(i64, i64)> {
+        self.range.or(self.claim.map(|c| (c.min_id, c.max_id)))
+    }
+}
+
+/// `classify` for a node phase: on an unindexed file the observing classify,
+/// with the later kinds' extents and the write pass's checks on empty dense
+/// messages, since the write phases routed by the observation may never read
+/// a blob.
+fn classify_for(
+    buffer: &SelectionBlock,
+    unindexed: bool,
+) -> Result<(
+    ClassificationBlock<'_>,
+    Option<crate::scan::classify::LaterKinds>,
+)> {
+    if unindexed {
+        let (block, later) = buffer.classify_observing()?;
+        Ok((block, Some(later)))
+    } else {
+        Ok((buffer.classify()?, None))
+    }
 }
 
 /// The fused pass's blobs and overlap components for a kind the planner
 /// admits (`fused::components`), else `None`: the kind then runs the
-/// classify-then-write form.
+/// classify-then-write form. Each item is a blob's entry, claim, planned
+/// range (its claim's, or on an unindexed file the extent of the kind node
+/// classify observed in it), raw-copy candidates and admission.
 fn fused_blobs<'a>(
     blobs: impl ExactSizeIterator<
         Item = (
             ScheduledBlob,
             Option<crate::blob_meta::BlobIndex>,
+            Option<(i64, i64)>,
             Option<&'a [u64]>,
             Option<&'a [u64]>,
         ),
     > + Clone,
 ) -> Option<super::multi_fused::FusedKind<'a>> {
-    let components = super::fused::components(blobs.clone().map(|(_, claim, _, _)| claim))?;
+    let components = super::fused::components(blobs.clone().map(|(_, _, range, _, _)| range))?;
     let blobs = blobs
-        .map(|(entry, claim, candidates, admit)| {
-            Some(super::multi_fused::FusedBlob {
+        .map(
+            |(entry, claim, _, candidates, admit)| super::multi_fused::FusedBlob {
                 entry,
-                claim: claim?,
+                claim,
                 candidates,
                 admit,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
+            },
+        )
+        .collect();
     Some(super::multi_fused::FusedKind { blobs, components })
+}
+
+/// The node write of a sorted unindexed file: the node phase's output, in
+/// file order, from the blobs whose observed node extent may hold a node a
+/// region selected (a walk over any other would select nothing and check
+/// only what the observing classify already checked), with the per-region
+/// frames node classify kept for blobs whose extent meets no other node
+/// blob's taken from memory instead of a reread. Such blobs carry no
+/// admission, raw-copy candidates or raw copy, so the shared write pass
+/// with only the node membership writes exactly the node phase's output.
+#[allow(clippy::too_many_arguments)]
+fn observed_node_write(
+    input: &PinnedInput,
+    node_blobs: &[NodeBlob],
+    node_members: &Membership,
+    mut retained: super::multi_dep::RetainedBlobs,
+    clean: &crate::cat::CleanAttrs,
+    coords: crate::owned::WayCoords,
+    framing: &RegionFraming<'_>,
+    writers: &mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
+    stats: &mut [ExtractStats],
+    host: &crate::host::Entered<'_>,
+) -> Result<()> {
+    let desc_of = |entry: ScheduledBlob| BlobDesc {
+        frame_offset: entry.frame_start(),
+        frame_size: entry.frame_size(),
+        offset: entry.data_offset(),
+        size: entry.data_size(),
+        kind: None,
+        bbox: None,
+        index: None,
+        passthrough: Passthrough::No,
+    };
+    // Isolation against every observed node extent, no-hit and unkept blobs
+    // included: a blob sharing a node ID with another needs the union of
+    // both blobs' selections, which only the write pass has.
+    let all: Vec<BlobDesc> = node_blobs.iter().map(|blob| desc_of(blob.entry)).collect();
+    let extents: Vec<crate::scan::classify::Extent> = node_blobs
+        .iter()
+        .map(|blob| blob.seen.and_then(|seen| seen.nodes))
+        .collect();
+    super::node_frames::retain_isolated(&extents, &all, &mut retained);
+    let schedule: Vec<BlobDesc> = node_blobs
+        .iter()
+        .filter(|blob| {
+            blob.seen
+                .and_then(|seen| seen.nodes)
+                .is_some_and(|(lo, hi)| super::common::MayHold::may_hold(node_members, lo, hi))
+        })
+        .map(|blob| desc_of(blob.entry))
+        .collect();
+    let n = writers.len();
+    let empty = Membership::new(n);
+    let sets = super::multi_dep::WriteSets {
+        spatial: node_members,
+        way_nodes: &empty,
+        relation_nodes: &empty,
+        matched_way: &empty,
+        extra_way: &empty,
+        relations: &empty,
+        mw: mask_words(n),
+        clean,
+        coords,
+        strategy: "simple",
+    };
+    super::multi_dep::write_pass(
+        input, &schedule, None, &sets, framing, writers, stats, retained, host,
+    )
+}
+
+/// The entries a kind's write pass reads once its membership is final:
+/// every blob of an indexed file, and of an unindexed one the blobs whose
+/// observed extent of the kind may hold a member (a write over any other
+/// would select nothing and check only what node classify already checked).
+fn write_entries(blobs: &[KindBlob], members: &Membership) -> Vec<ScheduledBlob> {
+    blobs
+        .iter()
+        .filter(|blob| {
+            blob.range
+                .is_none_or(|(lo, hi)| super::common::MayHold::may_hold(members, lo, hi))
+        })
+        .map(|blob| blob.entry)
+        .collect()
+}
+
+/// One kind's blobs after node classify: the walk's claimed ones on an
+/// indexed file, else the node blobs node classify saw holding `kind`,
+/// claimless, each with its extent of it (the walk listed none for an
+/// unindexed file).
+fn kind_blobs(
+    blobs: Vec<KindBlob>,
+    node_blobs: &[NodeBlob],
+    unindexed: bool,
+    kind: ElementKind,
+) -> Result<Vec<KindBlob>> {
+    if !unindexed {
+        return Ok(blobs);
+    }
+    if !blobs.is_empty() {
+        return Err(crate::error::Error::internal(
+            "multi-extract: an unindexed file's walk listed claimed blobs",
+        ));
+    }
+    node_blobs
+        .iter()
+        .filter_map(|blob| match blob.seen {
+            Some(seen) => seen.of(kind).map(|range| {
+                Ok(KindBlob {
+                    entry: blob.entry,
+                    claim: None,
+                    range: Some(range),
+                })
+            }),
+            None => Some(Err(crate::error::Error::internal(
+                "multi-extract: an unindexed blob was not observed",
+            ))),
+        })
+        .collect()
 }
 
 /// Node write phase with raw passthrough for verified blobs.

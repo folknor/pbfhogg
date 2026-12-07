@@ -1,5 +1,22 @@
 # Repack Degrade
 
+## Forced degrade routes unindexed blobs by kind (bygg, 2026-12-07, `d53dfc4c` against `e532f89a`)
+
+On a forced unindexed file the decode path read every blob in each of its
+three kind phases. Now the first phase that reads every blob (the node phase,
+or the `--drop-ids` selection) records the kinds each holds, and the later
+phases read only the blobs holding theirs (under `--drop-ids` an element-free
+blob stays in the node phase, to be validated whole). Germany
+`--variant raw --force yes --unsort yes`, matched `--rounds 4`, faster in every
+round: 32.2 s to 28.95 s (invocation `ea97046f`). The indexed run took 28.4 s
+in one cell at the base (`0924e43b`). A spool of the later kinds (forced
+repack's shape) would save the remaining second inflation of a way or relation
+blob; not built.
+
+The indexed `--drop-ids` route still reads each selected blob in the
+selection and again in its rewrite: a fixture-making workload, recorded at
+the code.
+
 ## Drop selection checks only what it reads (bygg, 2026-12-04, `a6c043d4` against `1ebe0091`)
 
 `degrade --drop-ids` validated every field of every block to hash its IDs, then read

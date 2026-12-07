@@ -10,7 +10,9 @@
 //! one component, read as one task, so an ID's occurrences all lie in one
 //! task. Each blob's claim is checked exactly at decode
 //! (`IdTally::refuse_inexact`, ADR-0013 consequence 4) before anything of
-//! its component leaves the worker. A kind the planner refuses runs the
+//! its component leaves the worker. A blob of a file without indexdata has
+//! no claim: its range is the extent of the kind node classify observed in
+//! it, which needs no check. A kind the planner refuses runs the
 //! classify-then-write form in `multi.rs`.
 //!
 //! A component of more than one blob selects every blob first, then builds
@@ -42,7 +44,10 @@
 //!
 //! Error precedence differs from the two-phase form across blobs: an
 //! emission error in an earlier blob now wins over a classification error
-//! in a later one. Publication is all-or-nothing either way.
+//! in a later one. Inside a component the worker frames every member before
+//! the consumer writes any, so a later member's framing error also wins over
+//! a write failure at an earlier member. Publication is all-or-nothing
+//! either way.
 
 use crate::blob_meta::{BlobIndex, IdTally};
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
@@ -66,14 +71,16 @@ use super::multi::{RegionFraming, write_regions};
 use super::polygon::RegionClassifier;
 use crate::owned::{dense_node_metadata, element_metadata};
 
-/// One blob of a fused kind: its schedule entry, its (exact-checked) claim,
-/// the regions it is a raw-copy candidate for (`multi::raw_candidates`;
-/// `None` for none), and for a node blob the regions it is read for
+/// One blob of a fused kind: its schedule entry, its (exact-checked) claim
+/// (`None` for a blob of an unindexed file, planned by the extent an
+/// earlier phase observed in it, so with no claim to check), the regions it
+/// is a raw-copy candidate for (`multi::raw_candidates`; `None` for none),
+/// and for a node blob the regions it is read for
 /// (`multi::node_blob_regions`; `None` for every region).
 #[derive(Clone, Copy)]
 pub(super) struct FusedBlob<'a> {
     pub(super) entry: ScheduledBlob,
-    pub(super) claim: BlobIndex,
+    pub(super) claim: Option<BlobIndex>,
     pub(super) candidates: Option<&'a [u64]>,
     pub(super) admit: Option<&'a [u64]>,
 }
@@ -421,7 +428,9 @@ fn prepare(
     for &id in local.dense_ids.iter().chain(&local.plain_ids) {
         tally.add(id);
     }
-    tally.refuse_inexact(&blob.claim)?;
+    if let Some(claim) = &blob.claim {
+        tally.refuse_inexact(claim)?;
+    }
 
     let occurrences = local.dense_ids.len() + local.plain_ids.len();
     // Each occurrence tests each region once, so a region with one hit per

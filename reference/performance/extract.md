@@ -21,6 +21,36 @@ Smart wall time fell about 28 % against the warm A cell. The first A cell
 likely had a colder cache. The Berlin bbox was `13.08,52.33,13.77,52.68`.
 Simple wall time fell about 15 %, with the same direction in both pairs.
 
+### Simple extract on input without indexdata (bygg, 2026-12-07, `d53dfc4c` against `e532f89a`)
+
+On an unindexed file sorted simple extract read and inflated every blob six
+times: a classify and a write per kind, each over every blob, since no blob's
+kind is known before decoding (Denmark raw hotpath `d54562e2`: 44,376
+`decompress_blob_raw` calls for 7,396 blobs). Now the node classify decodes
+every blob once and observes each blob's ID extent of every kind; the way and
+relation kinds read only their blobs and plan the fused pass by those
+extents, and the node write takes kept frames for isolated node blobs and
+rereads only the rest whose extent may hold a selected node. `--config` does
+the same, its frames through the multi-region speculation (bbox regions, at
+most 64). Unsorted simple narrows its later classify sweeps and its
+file-order write the same way. Matched `--rounds 4`, Germany `--variant raw`,
+Berlin box, faster in every round:
+
+| Workload | `e532f89a` | `d53dfc4c` | Invocation |
+|---|---:|---:|---|
+| `--strategy simple` | 5.8 s | 2.6 s | `c355dcfb` |
+| `--mode multi` (five strips) | 6.2 s | 2.9 s | `fd23e500` |
+| indexed `--strategy simple`, guard | 2.2 s | 2.2 s | `89fa672a` |
+
+An earlier variant without kept frames for `--config` and without the extent
+cuts measured 6.25 to 3.3 s (`a6d3289b`, `55aa6bb7`); the kept frames
+account for most of the difference. In an exploratory cell of the single
+region route (`4abd6d42`), node classify took 1.48 s against 0.99 s before
+(observing way and relation IDs and encoding frames), the node write 93 ms
+against 1.27 s (46,863 of 53,654 node blobs' frames kept), and the way and
+relation kinds fused. The gap left to indexed input is the node classify
+inflating the way and relation blobs their own passes inflate again.
+
 ### Node bbox claims that leave deleted records out (bygg, 2026-12-01, variant uncommitted against `9199dba8`)
 
 The variant indexes a node blob under the box of its visible records (v4)
@@ -399,9 +429,12 @@ indexed input each phase is fused: one read, decompression and decode per
 blob, selected and re-encoded on its worker; only node blobs verified
 wholly inside the region are copied raw. Blobs whose ID ranges overlap (a
 history file's versions straddling a blob cut) are read as one component
-task; a kind the planner refuses (an unindexed blob, an overlap skipping a
-blob, more than 8 overlapping blobs in a run) classifies, then rereads and
-writes.
+task; a kind the planner refuses (an overlap skipping a blob, or a run of
+overlapping blobs longer than the planner reads together) classifies, then
+rereads and writes. On input without indexdata the node phase decodes every
+blob and observes the kinds and ID extents each holds, and the way and
+relation kinds are planned by those extents (see "Simple extract on input
+without indexdata" below).
 
 ### Retained node frames for single-region smart and complete-ways extract (bygg)
 
@@ -601,7 +634,10 @@ Denmark raw declares sorted order and has no indexdata, so the simple
 fused planner declines it. The indexed `unsorted` snapshot lacks the
 sort declaration. Its indexdata lets the dependency strategies run with
 normal admission. Unsorted multi-extract delegates to these single-region
-sweeps per destination.
+sweeps per destination. (These cells predate the observed route: raw input
+no longer reaches the two-pass way and relation route the second row names,
+unless the planner declines its observed extents; see "Simple extract on
+input without indexdata".)
 
 Before changing the classifiers, temporary `--hotpath` timers measured
 the existing node selection loops, including coordinate decoding, membership

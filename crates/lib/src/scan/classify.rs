@@ -68,7 +68,7 @@ use crate::read::input::{InputFile, InputSource};
 ///
 /// An entry built with [`KindClaims::Refuse`] carries the kind its blob's
 /// indexdata claims (never the kind the phase wants: an unindexed blob
-/// replicated into every per-kind schedule stays claimless), and every
+/// routed to a kind's phase by an observation stays claimless), and every
 /// block-decoding pool refuses the blob, after validating it, when it holds
 /// an element of another kind: the phase that scheduled it on the claim would drop
 /// that element, and the phase that needed it never sees the blob. One
@@ -688,9 +688,10 @@ fn visit_schedule(
 /// blob is `Indexed` with three empty schedules.
 ///
 /// No kind is assumed for an unindexed blob: each caller says what it does
-/// with blobs whose kind is unknown until they are decoded. A caller that
-/// cannot route them takes [`Self::into_replicated`], which puts every such
-/// blob in all three schedules, so each per-kind phase decodes it again.
+/// with blobs whose kind is unknown until they are decoded. The per-kind
+/// commands read every such blob once in their first phase, observe the
+/// kinds it holds (and, where a later phase selects by ID, their extents:
+/// [`KindExtents`]), and route it to only those kinds' phases ([`routed`]).
 #[derive(Debug)]
 pub(crate) enum KindSchedules {
     /// Every data blob carries indexdata; each schedule holds the blobs
@@ -704,22 +705,193 @@ pub(crate) enum KindSchedules {
     Unindexed(Vec<ScheduledBlob>),
 }
 
-impl KindSchedules {
-    /// The node, way and relation schedules, with an unindexed file's every
-    /// blob in all three: for a per-kind phase that reads only its own
-    /// kind's elements and has no use for knowing which blobs hold them, at
-    /// the price of decoding an unindexed blob once per phase.
-    pub(crate) fn into_replicated(
-        self,
-    ) -> (Vec<ScheduledBlob>, Vec<ScheduledBlob>, Vec<ScheduledBlob>) {
-        match self {
-            Self::Indexed {
-                nodes,
-                ways,
-                relations,
-            } => (nodes, ways, relations),
-            Self::Unindexed(blobs) => (blobs.clone(), blobs.clone(), blobs),
+/// The signed ID extent of one blob's elements of one kind, `None` when it
+/// holds none: the numeric minimum and maximum over every occurrence of the
+/// kind (every version, visible or not, selected or not).
+///
+/// An extent is observed, never claimed: a phase that decoded the blob
+/// tallied it, so a later phase that plans by it relies on nothing it has
+/// not seen. It is kept apart from a blob's indexdata claim
+/// ([`BlobIndex`](crate::blob_meta::BlobIndex)), which a run believes and
+/// checks when it decodes; an observation never stands in for a claim's
+/// exactness check, and never changes how the input's indexing is judged.
+pub(crate) type Extent = Option<(i64, i64)>;
+
+/// Widen `extent` to hold `id`.
+#[inline]
+pub(crate) fn widen(extent: &mut Extent, id: i64) {
+    *extent = Some(match *extent {
+        None => (id, id),
+        Some((lo, hi)) => (lo.min(id), hi.max(id)),
+    });
+}
+
+/// What a phase that decoded every blob of an unindexed file observed of
+/// one blob: the [`Extent`] of each kind it holds. A blob may hold several
+/// kinds (pbfhogg writes one kind per block, other writers need not), so
+/// it is routed to every kind with an extent, and to none of a kind it
+/// does not hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KindExtents {
+    pub(crate) nodes: Extent,
+    pub(crate) ways: Extent,
+    pub(crate) relations: Extent,
+}
+
+impl KindExtents {
+    /// The extent of `kind`.
+    pub(crate) fn of(&self, kind: crate::ElementKind) -> Extent {
+        match kind {
+            crate::ElementKind::Node => self.nodes,
+            crate::ElementKind::Way => self.ways,
+            crate::ElementKind::Relation => self.relations,
         }
+    }
+
+    /// Widen `kind`'s extent to hold `id`.
+    #[inline]
+    pub(crate) fn widen(&mut self, kind: crate::ElementKind, id: i64) {
+        widen(
+            match kind {
+                crate::ElementKind::Node => &mut self.nodes,
+                crate::ElementKind::Way => &mut self.ways,
+                crate::ElementKind::Relation => &mut self.relations,
+            },
+            id,
+        );
+    }
+}
+
+/// The way and relation extents a classify observed, before its node extent
+/// is known: a node phase reduces its node IDs on its own column route and
+/// completes the observation with [`Self::with_nodes`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LaterKinds {
+    pub(crate) ways: Extent,
+    pub(crate) relations: Extent,
+}
+
+impl LaterKinds {
+    pub(crate) fn with_nodes(self, nodes: Extent) -> KindExtents {
+        KindExtents {
+            nodes,
+            ways: self.ways,
+            relations: self.relations,
+        }
+    }
+}
+
+/// What a phase can observe of a blob, at least which kinds it holds:
+/// [`KindExtents`] where a later phase selects by ID range, the cheaper
+/// [`ElementKindSet`](crate::ElementKindSet) where kind presence decides.
+pub(crate) trait Holds: Copy {
+    /// Whether the blob holds an element of `kind`.
+    fn holds(&self, kind: crate::ElementKind) -> bool;
+    /// Whether the blob holds no element at all.
+    fn holds_nothing(&self) -> bool;
+}
+
+impl Holds for KindExtents {
+    fn holds(&self, kind: crate::ElementKind) -> bool {
+        self.of(kind).is_some()
+    }
+    fn holds_nothing(&self) -> bool {
+        self.nodes.is_none() && self.ways.is_none() && self.relations.is_none()
+    }
+}
+
+impl Holds for crate::ElementKindSet {
+    fn holds(&self, kind: crate::ElementKind) -> bool {
+        self.has(kind)
+    }
+    fn holds_nothing(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+/// The slots of a phase that observes every entry of an unindexed file's
+/// schedule (`E`, a schedule entry), one per entry, filled by the phase's
+/// merge by schedule position as results arrive (in any order), then bound
+/// to their entries once by [`Self::finish`]: no later phase pairs an entry
+/// with its observation by position.
+pub(crate) struct Observing<E, T> {
+    entries: Vec<E>,
+    seen: Vec<Option<T>>,
+    /// The first misuse [`Self::install`] met, reported by [`Self::finish`]
+    /// (a phase's merge cannot return an error).
+    broken: Option<&'static str>,
+}
+
+impl<E: Copy, T: Holds> Observing<E, T> {
+    pub(crate) fn new(entries: Vec<E>) -> Self {
+        Self {
+            seen: (0..entries.len()).map(|_| None).collect(),
+            entries,
+            broken: None,
+        }
+    }
+
+    /// The entries the phase reads, in schedule order.
+    pub(crate) fn entries(&self) -> &[E] {
+        &self.entries
+    }
+
+    /// Record what the phase saw of the entry at schedule `position`. A
+    /// position outside the schedule, or one reported twice, is a pbfhogg
+    /// bug, which [`Self::finish`] reports.
+    pub(crate) fn install(&mut self, position: usize, seen: T) {
+        match self.seen.get_mut(position) {
+            Some(slot @ None) => *slot = Some(seen),
+            Some(Some(_)) => {
+                self.broken
+                    .get_or_insert("an observing phase reported one entry twice");
+            }
+            None => {
+                self.broken
+                    .get_or_insert("an observing phase reported an entry outside its schedule");
+            }
+        }
+    }
+
+    /// Each entry bound to what was seen of it, in schedule order; an
+    /// internal error if the phase misreported or left an entry unobserved.
+    pub(crate) fn finish(self) -> Result<ObservedFile<E, T>> {
+        if let Some(broken) = self.broken {
+            return Err(crate::error::Error::internal(broken));
+        }
+        self.entries
+            .into_iter()
+            .zip(self.seen)
+            .map(|(entry, seen)| {
+                seen.map(|seen| (entry, seen)).ok_or_else(|| {
+                    crate::error::Error::internal("an observing phase skipped an entry")
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(ObservedFile)
+    }
+}
+
+/// An unindexed file's entries, each bound to what its first decoding
+/// phase observed of it, in file order: what every later phase routes and
+/// selects by.
+#[derive(Debug)]
+pub(crate) struct ObservedFile<E, T>(Vec<(E, T)>);
+
+impl<E: Copy, T: Holds> ObservedFile<E, T> {
+    /// Every entry with its observation, in file order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &(E, T)> {
+        self.0.iter()
+    }
+
+    /// The entries holding `kind`, in file order, and with `and_empty`
+    /// those that hold no element at all.
+    pub(crate) fn holding(&self, kind: crate::ElementKind, and_empty: bool) -> Vec<E> {
+        self.0
+            .iter()
+            .filter(|(_, seen)| seen.holds(kind) || (and_empty && seen.holds_nothing()))
+            .map(|(entry, _)| *entry)
+            .collect()
     }
 }
 
@@ -3361,8 +3533,9 @@ mod tests {
     }
 
     /// An unindexed blob carries no claim even under `Refuse`: it comes back
-    /// in the one unindexed schedule, in every replicated per-kind schedule
-    /// for a caller that asks for them, and holds every kind it likes.
+    /// in the one unindexed schedule, claimless, and holds every kind it
+    /// likes; it is routed to the kinds an observation saw in it, and only
+    /// those.
     #[test]
     fn an_unindexed_entry_carries_no_claim() {
         use crate::block_builder::{BlockBuilder, HeaderBuilder};
@@ -3391,14 +3564,41 @@ mod tests {
         };
         assert_eq!(blobs.len(), 1);
         assert_eq!(blobs[0].claim(), None);
-        let (nodes, ways, rels) = schedules.into_replicated();
-        for schedule in [&nodes, &ways, &rels] {
-            assert_eq!(schedule.len(), 1);
-            assert_eq!(schedule[0].claim(), None);
+        let mut seen = super::KindExtents::default();
+        seen.widen(crate::ElementKind::Way, 5);
+        let observing = || super::Observing::<_, super::KindExtents>::new(blobs.clone());
+        let unfinished = observing().finish().unwrap_err();
+        assert!(
+            unfinished.to_string().contains("skipped an entry"),
+            "{unfinished}"
+        );
+        let mut twice = observing();
+        twice.install(0, seen);
+        twice.install(0, seen);
+        let twice = twice.finish().unwrap_err();
+        assert!(twice.to_string().contains("one entry twice"), "{twice}");
+        let mut outside = observing();
+        outside.install(0, seen);
+        outside.install(1, seen);
+        let outside = outside.finish().unwrap_err();
+        assert!(
+            outside.to_string().contains("outside its schedule"),
+            "{outside}"
+        );
+        let mut once = observing();
+        once.install(0, seen);
+        let observed = once.finish().unwrap();
+        let bound: Vec<_> = observed.iter().collect();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].0.claim(), None);
+        assert_eq!(bound[0].1.of(crate::ElementKind::Way), Some((5, 5)));
+        for kind in [crate::ElementKind::Node, crate::ElementKind::Relation] {
+            assert!(observed.holding(kind, false).is_empty());
         }
+        assert_eq!(observed.holding(crate::ElementKind::Way, false).len(), 1);
         super::parallel_classify_phase(
             &input,
-            &nodes,
+            blobs,
             Some(1),
             || (),
             |_, ()| Ok(()),

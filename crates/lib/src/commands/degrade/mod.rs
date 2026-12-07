@@ -231,6 +231,8 @@ impl DropSets {
 struct BlockDrop {
     matched: u64,
     smallest: Vec<DropKey>,
+    /// The kinds the blob holds, as the selection saw its elements.
+    kinds: ElementKindSet,
 }
 
 /// Keep the `n` smallest DISTINCT keys seen. Every occurrence of one
@@ -1194,9 +1196,9 @@ fn degrade_decode_path(
         input,
         direct_io,
         force,
-        "input PBF has no blob-level indexdata. degrade's decode path uses the \
-         parallel per-kind classify pipeline, which needs indexdata to build \
-         per-kind blob schedules.",
+        "input PBF has no blob-level indexdata. Without it, degrade's decode path \
+         decompresses every blob in its first phase to learn which kinds each \
+         holds before its per-kind phases can skip any.",
         host,
     )?;
 
@@ -1239,7 +1241,8 @@ fn degrade_decode_path(
                  kind: ElementKind,
                  prealloc_bound: usize,
                  drop: Option<&FxHashSet<i64>>,
-                 writer: &mut PbfWriter<FileWriter>| {
+                 writer: &mut PbfWriter<FileWriter>,
+                 held: Option<&mut dyn FnMut(usize, ElementKindSet)>| {
         run_kind_phase(
             file,
             entries,
@@ -1250,6 +1253,7 @@ fn degrade_decode_path(
             compression,
             drop,
             writer,
+            held,
             host,
         )
     };
@@ -1261,8 +1265,13 @@ fn degrade_decode_path(
     let drop_sets;
     let node_stats;
     // Keep the per-kind rewrite schedules to preserve output order and blob
-    // boundaries. Forcing unindexed input still repeats inflation in the
-    // rewrite because a single pass would need to buffer or spool later kinds.
+    // boundaries. On a forced unindexed input, the first phase that reads
+    // every blob (the drop selection, else the node phase) records the
+    // kinds each holds, and each later phase reads only the blobs holding
+    // its kind, never every blob once per phase. Without `--drop-ids` a
+    // node-only blob is inflated once and a blob of a later kind twice; with
+    // it, a one-kind blob twice (selection, its rewrite). One inflation per
+    // blob would need a spool of the later kinds (forced repack's shape).
     let (way_schedule, rel_schedule) = if let Some(spec) = reencode.drop_ids {
         // Selection needs every blob's candidates, and must finish before the
         // writer opens: an over-large N must not leave a header-only output
@@ -1289,11 +1298,36 @@ fn degrade_decode_path(
         )?;
         let bound = prealloc_bound_of(&file)?;
         host.invocation.marker("DEGRADE_DROP_SELECT_START");
-        let (sets, occurrences) = select_drop_sets(&file, &schedules, spec, host)?;
+        let (sets, occurrences, held) = select_drop_sets(&file, &schedules, spec, host)?;
         host.invocation.marker("DEGRADE_DROP_SELECT_END");
         drop_occurrences = occurrences;
         let mut opened = open_writer()?;
-        let (node_schedule, ways, relations) = schedules.into_replicated();
+        // An unindexed file's selection saw every blob's kinds, so each
+        // output phase reads only the blobs holding its kind.
+        let (node_schedule, ways, relations) = match (schedules, held) {
+            (
+                KindSchedules::Indexed {
+                    nodes,
+                    ways,
+                    relations,
+                },
+                _,
+            ) => (nodes, ways, relations),
+            // The selection checks IDs and framing only, so the rewrite owes
+            // every blob its full validation: a blob holding no element at
+            // all stays in the node phase, where it is validated and
+            // writes nothing, as when every phase read every blob.
+            (KindSchedules::Unindexed(_), Some(observed)) => (
+                observed.holding(ElementKind::Node, true),
+                observed.holding(ElementKind::Way, false),
+                observed.holding(ElementKind::Relation, false),
+            ),
+            (KindSchedules::Unindexed(_), None) => {
+                return Err(Error::internal(
+                    "degrade: the drop selection kept no kinds for an unindexed file",
+                ));
+            }
+        };
         host.invocation.marker("DEGRADE_NODES_START");
         node_stats = phase(
             &file,
@@ -1302,6 +1336,7 @@ fn degrade_decode_path(
             bound,
             Some(sets.for_kind(ElementKind::Node)),
             &mut opened,
+            None,
         )?;
         host.invocation.marker("DEGRADE_NODES_END");
         shared_file = file;
@@ -1330,6 +1365,7 @@ fn degrade_decode_path(
                     bound,
                     None,
                     &mut opened,
+                    None,
                 )?;
                 Ok((file.clone(), bound, opened, stats))
             },
@@ -1342,17 +1378,26 @@ fn degrade_decode_path(
                 (ways, relations)
             }
             // A forced unindexed input published nothing: no blob's kind is
-            // known before it is decoded, so every phase reads every blob.
+            // known before it is decoded. The node phase reads every blob and
+            // records the kinds each holds; the way and relation phases read
+            // only the blobs holding theirs.
             PhasedRest::Unindexed(blobs) => {
+                let mut observing = crate::scan::classify::Observing::new(blobs);
+                let schedule = observing.entries().to_vec();
                 node_stats = phase(
                     &file,
-                    PhaseEntries::Schedule(&blobs),
+                    PhaseEntries::Schedule(&schedule),
                     ElementKind::Node,
                     bound,
                     None,
                     &mut opened,
+                    Some(&mut |position, kinds| observing.install(position, kinds)),
                 )?;
-                (blobs.clone(), blobs)
+                let observed = observing.finish()?;
+                (
+                    observed.holding(ElementKind::Way, false),
+                    observed.holding(ElementKind::Relation, false),
+                )
             }
         };
         host.invocation.marker("DEGRADE_NODES_END");
@@ -1381,6 +1426,7 @@ fn degrade_decode_path(
             .as_ref()
             .map(|sets| sets.for_kind(ElementKind::Way)),
         &mut writer,
+        None,
     )?;
     host.invocation.marker("DEGRADE_WAYS_END");
     blobs_written += s.blobs;
@@ -1397,6 +1443,7 @@ fn degrade_decode_path(
             .as_ref()
             .map(|sets| sets.for_kind(ElementKind::Relation)),
         &mut writer,
+        None,
     )?;
     host.invocation.marker("DEGRADE_RELATIONS_END");
     blobs_written += s.blobs;
@@ -1439,21 +1486,34 @@ fn degrade_decode_path(
     })
 }
 
+/// The drop selection, its occurrence count, and for an unindexed file
+/// every blob bound to the kinds it holds: the selection reads every such
+/// blob once, over all kinds, so the output phases read only the blobs
+/// holding their kind.
+type DropSelection = (DropSets, u64, Option<Observed>);
+
+/// An unindexed file's blobs, each with the kinds its first phase saw in it.
+type Observed =
+    crate::scan::classify::ObservedFile<crate::scan::classify::ScheduledBlob, ElementKindSet>;
+
 fn select_drop_sets(
     shared_file: &crate::read::input::InputFile,
     schedules: &KindSchedules,
     spec: DropSpec,
     host: &crate::host::Entered<'_>,
-) -> Result<(DropSets, u64)> {
+) -> Result<DropSelection> {
     let mut total = 0_u64;
     let mut heap = BTreeSet::new();
-    let phases = match schedules {
+    let (phases, mut held) = match schedules {
         KindSchedules::Indexed {
             nodes,
             ways,
             relations,
-        } => [Some(nodes), Some(ways), Some(relations)],
-        KindSchedules::Unindexed(blobs) => [Some(blobs), None, None],
+        } => ([Some(nodes), Some(ways), Some(relations)], None),
+        KindSchedules::Unindexed(blobs) => (
+            [Some(blobs), None, None],
+            Some(crate::scan::classify::Observing::new(blobs.clone())),
+        ),
     };
     for schedule in phases.into_iter().flatten() {
         parallel_project_phase(
@@ -1462,10 +1522,13 @@ fn select_drop_sets(
             None,
             || (),
             |_, buffer, ()| select_block_keys(buffer, spec),
-            |_seq, block_drop| {
+            |position, block_drop| {
                 total += block_drop.matched;
                 for key in block_drop.smallest {
                     keep_smallest(&mut heap, spec.n, key);
+                }
+                if let Some(held) = held.as_mut() {
+                    held.install(position, block_drop.kinds);
                 }
             },
             host,
@@ -1484,7 +1547,12 @@ fn select_drop_sets(
     for key in heap {
         sets.insert(key);
     }
-    Ok((sets, total))
+    Ok((
+        sets,
+        total,
+        held.map(crate::scan::classify::Observing::finish)
+            .transpose()?,
+    ))
 }
 
 fn select_block_keys(
@@ -1497,6 +1565,7 @@ fn select_block_keys(
     }
     let mut matched = 0_u64;
     let mut heap = BTreeSet::new();
+    let mut held = ElementKindSet::default();
     // The IDs arrive while the block is validated, and a refusal, a false kind
     // claim included, drops what they gave. Only what selecting an ID needs is
     // checked: the output phase reads every blob again and validates it whole
@@ -1509,6 +1578,7 @@ fn select_block_keys(
         |kind, id| {
             let kind_byte = hash_kind(kind);
             matched += 1;
+            held.add(kind);
             keep_smallest(
                 &mut heap,
                 spec.n,
@@ -1524,6 +1594,7 @@ fn select_block_keys(
     Ok(BlockDrop {
         matched,
         smallest: heap.into_iter().collect(),
+        kinds: held,
     })
 }
 
@@ -1578,6 +1649,7 @@ fn run_kind_phase(
     compression: Compression,
     drop: Option<&FxHashSet<i64>>,
     writer: &mut PbfWriter<FileWriter>,
+    mut held: Option<&mut dyn FnMut(usize, ElementKindSet)>,
     host: &crate::host::Entered<'_>,
 ) -> Result<PhaseStats> {
     let cap = reencode.block_cap;
@@ -1589,8 +1661,15 @@ fn run_kind_phase(
     if let PhaseEntries::Schedule([]) = entries {
         return Ok(PhaseStats::EMPTY);
     }
+    // `held` is given the kinds of each blob the phase decodes, by its
+    // position in a completed schedule.
+    if held.is_some() && matches!(entries, PhaseEntries::Stream(..)) {
+        return Err(Error::internal(
+            "degrade: a streamed phase cannot record its blobs' kinds",
+        ));
+    }
 
-    type PhaseResult = crate::Result<WorkerOutput>;
+    type PhaseResult = crate::Result<(WorkerOutput, ElementKindSet)>;
 
     let mut bb = BlockBuilder::with_element_cap_prealloc(cap, prealloc_bound);
     let mut output: Vec<OwnedBlock> = Vec::new();
@@ -1642,10 +1721,14 @@ fn run_kind_phase(
                 !flags.strip_tagdata,
             ),
         )
+        .map(|out| (out, block.element_kinds()))
     };
     // `position` is the blob's ordinal within this phase; the unsort replay
     // restores input-blob boundaries from it.
-    let mut merge = |position: usize, out: WorkerOutput| -> Result<()> {
+    let mut merge = |position: usize, (out, kinds): (WorkerOutput, ElementKindSet)| -> Result<()> {
+        if let Some(held) = held.as_deref_mut() {
+            held(position, kinds);
+        }
         match out {
             WorkerOutput::Framed {
                 frames,

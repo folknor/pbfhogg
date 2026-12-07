@@ -759,6 +759,20 @@
 
 ### Changed
 
+- **Input without blob indexdata is read far less often.** `extract
+  --simple` (single region and `--config`), `getid --add-referenced
+  --force` and forced `degrade` decode paths used to read and decompress
+  every blob of such a file once per element kind, and simple extract twice
+  per kind. Each now reads every blob once, learns the kinds and ID ranges
+  it holds, and reads it again only where a later step needs that kind or
+  ID. On bygg, a Germany file without indexdata: `extract --simple` 5.8 to
+  2.6 s (2.2 s with indexdata), `--config` with five regions 6.2 to 2.9 s,
+  cold `getid -r --force` 3.0 to 1.4 s, `degrade --unsort --force` 32.2 to
+  29.0 s. On such input a malformed empty dense group is refused by the
+  first read instead of a later one, and of two defects in different blobs
+  `degrade` may name a different one first. The refusal message of
+  `degrade`'s decode path without `--force` now says what a missing index
+  costs instead of claiming the path needs one.
 - **Passthrough copies from a cold file are faster.** The copy of
   passthrough blobs in `sort`, `cat --dedupe` and `apply-changes` now asks
   the OS to read ahead of it, with every output backend, and `sort` and

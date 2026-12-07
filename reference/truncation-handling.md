@@ -210,8 +210,8 @@ layer and so differ by reader:
   leading header before a pipelined read switches to positional.
 - Reads past what the walk needs. A positional walk's 4 KiB header probe
   reads bytes past the header it needs; a failed probe (or, on a
-  `HeaderWalker` walk that reads windows, `O_DIRECT` or granted read-ahead,
-  a failed window) is retried for exactly the bytes
+  `HeaderWalker` walk that reads windows, which is an `O_DIRECT` one, a
+  failed window) is retried for exactly the bytes
   needed, so a fault in bytes the walk passes over is not reported, and
   since an I/O error cannot say which bytes caused it, a transient fault
   in the needed bytes that the retry does not meet goes unreported too.

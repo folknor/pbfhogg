@@ -408,11 +408,14 @@ impl OutputSink for FileOutputSink<'_> {
         let out = self.writer.flush_and_file()?.ok_or_else(|| {
             Error::invalid_argument("copy_file_range incompatible with O_DIRECT output")
         })?;
+        // One copy at a time on this thread, so its read-ahead is the only
+        // advice in flight from this writer: the sink grants it.
         super::copy_range::copy_range(
             &in_file,
             super::copy_range::CopyOut::Cursor(out),
             offset,
             len,
+            super::copy_range::CopyAhead::Advise,
             &self.cancel,
         )?;
         self.offset += len;

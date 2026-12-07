@@ -542,12 +542,14 @@ fn worker_loop(
                 // Explicit output offset: the fd's position is never touched,
                 // so the pool's concurrent copies and writes cannot race on
                 // it, and a refused copy falls back to `pwrite`s at the same
-                // offset.
+                // offset. No read-ahead: concurrent workers would each
+                // advise their own lead, and no measurement asks for one.
                 let r = super::copy_range::copy_range(
                     &in_file,
                     super::copy_range::CopyOut::At(file, out_offset),
                     src_offset,
                     len,
+                    super::copy_range::CopyAhead::Off,
                     cancel,
                 );
                 // The Arc is held across the splice, so the input cannot be

@@ -517,13 +517,13 @@ pub(crate) mod tests {
         attempts(Advice::Hint(hint))
     }
 
-    fn attempt_count() -> usize {
+    pub(crate) fn attempt_count() -> usize {
         ATTEMPTS.with(|a| a.borrow().len())
     }
 
     /// The `WILLNEED` ranges attempted on this thread after the first `from`
     /// attempts of any kind, as `(offset, len)`.
-    fn willneed_since(from: usize) -> Vec<(u64, u64)> {
+    pub(crate) fn willneed_since(from: usize) -> Vec<(u64, u64)> {
         ATTEMPTS.with(|a| {
             a.borrow()[from..]
                 .iter()

@@ -21,9 +21,9 @@
 //!   reader.
 //!
 //! A buffered walk does not warm the bodies it passes over. A caller that
-//! walks and then reads most bodies itself either advises its own reads or
-//! is granted read-ahead (`HeaderWalker::reading_bodies_ahead`, today only
-//! `sort` and `cat --dedupe` pass 1).
+//! walks and then reads most bodies itself advises its own reads where it
+//! reads them (the passthrough copy of `sort` and `cat --dedupe` pass 2
+//! reads ahead in `write::copy_range`).
 //!
 //! # When not to use
 //!
@@ -40,8 +40,8 @@ use crate::blob_meta::BlobIndex;
 use crate::error::Result;
 use crate::frame::Frames;
 use crate::tunables::{
-    HEADER_PROBE_SIZE, HEADER_WALK_PREFETCH_BYTES, HEADER_WINDOW_DENSE_FRAME_BYTES,
-    HEADER_WINDOW_SAMPLE_FRAMES, HEADER_WINDOW_SIZE, HEADER_WINDOW_STREAK,
+    HEADER_PROBE_SIZE, HEADER_WINDOW_DENSE_FRAME_BYTES, HEADER_WINDOW_SAMPLE_FRAMES,
+    HEADER_WINDOW_SIZE, HEADER_WINDOW_STREAK,
 };
 
 /// Per-blob metadata produced by [`HeaderWalker::next_header`].
@@ -89,24 +89,6 @@ pub(crate) trait Positional {
 
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
 
-    /// Read into `buf` at `offset` only what can be delivered without
-    /// waiting on the device. Evidence about residency, never about the
-    /// file: a miss says nothing about EOF or errors, which the exact read
-    /// that follows decides. Asked only by a walk granted read-ahead
-    /// ([`HeaderWalker::reading_bodies_ahead`]); a transport that cannot tell
-    /// says so.
-    fn read_cached(&self, _buf: &mut [u8], _offset: u64) -> Cached {
-        Cached::Unsupported
-    }
-
-    /// Advise that `len` (nonzero) bytes at `offset` will be read soon.
-    /// Optional: whatever it does, the exact reads that follow decide every
-    /// byte, EOF and error. Returns the bytes advised, a prefix from
-    /// `offset` (0 when no advice was issued), as `fadvise::will_need`.
-    fn will_need(&self, _offset: u64, _len: u64, _invocation: &crate::host::Invocation) -> u64 {
-        0
-    }
-
     /// Read up to `buf.len()` bytes at `offset`, stopping short only where
     /// the file ends, and return how many: what a probing walk asks at a
     /// tail the captured size calls too short for a frame, so the end is
@@ -137,78 +119,14 @@ pub(crate) trait Positional {
     }
 }
 
-/// A transport whose reads go through the page cache, which can tell
-/// residency and take advice: the only kind a walk may be granted read-ahead
-/// on ([`HeaderWalker::reading_bodies_ahead`]). An `O_DIRECT` transport is not
-/// one: under the grant it would answer every cache-only read `Unsupported`,
-/// and its walk would never read a window again.
-pub(crate) trait PageCached: Positional {}
-
-impl PageCached for std::fs::File {}
-
-/// What [`Positional::read_cached`] found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cached {
-    /// The first `n` (at least one) bytes were delivered.
-    Hit(usize),
-    /// Nothing could be delivered without waiting: not resident, in flight,
-    /// contended, or a zero count (which inside the extent is not EOF).
-    Miss,
-    /// The transport cannot tell: no residency evidence will ever come.
-    Unsupported,
-}
-
 impl Positional for std::fs::File {
     /// Header helpers read ahead of a buffered walk instead: a window reads
-    /// the payloads between the headers it resolves. A walk granted
-    /// read-ahead reads them ([`HeaderWalker::reading_bodies_ahead`]).
+    /// the payloads between the headers it resolves.
     const WINDOWS: bool = false;
 
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt as _;
         self.read_exact_at(buf, offset)
-    }
-
-    /// `preadv2(RWF_NOWAIT)`: a buffered read that returns `EAGAIN` rather
-    /// than wait for the device.
-    #[cfg(target_os = "linux")]
-    fn read_cached(&self, buf: &mut [u8], offset: u64) -> Cached {
-        use std::os::unix::io::AsRawFd as _;
-        let Ok(offset) = libc::off_t::try_from(offset) else {
-            return Cached::Miss;
-        };
-        let iov = libc::iovec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: buf.len(),
-        };
-        // The crate's one `preadv2`.
-        #[allow(clippy::disallowed_methods)]
-        // Safety: the iovec covers `buf`, which the borrow keeps alive and
-        // exclusive for the call, as the borrow of `self` keeps the
-        // descriptor open.
-        let n = unsafe {
-            libc::preadv2(
-                self.as_raw_fd(),
-                &raw const iov,
-                1,
-                offset,
-                libc::RWF_NOWAIT,
-            )
-        };
-        match usize::try_from(n) {
-            Ok(0) => Cached::Miss,
-            Ok(n) => Cached::Hit(n.min(buf.len())),
-            Err(_) => match std::io::Error::last_os_error().raw_os_error() {
-                // No RWF_NOWAIT for buffered reads on this kernel or
-                // filesystem, or no preadv2 at all.
-                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => Cached::Unsupported,
-                _ => Cached::Miss,
-            },
-        }
-    }
-
-    fn will_need(&self, offset: u64, len: u64, invocation: &crate::host::Invocation) -> u64 {
-        crate::fadvise::will_need(self, offset, len, invocation)
     }
 
     fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
@@ -280,31 +198,6 @@ impl Positional for crate::read::direct_positional::DirectPositional {
 /// - A streak: only after [`HEADER_WINDOW_STREAK`] dense refills in a
 ///   row does a refill read a window rather than a probe.
 ///
-/// A buffered walk granted read-ahead ([`HeaderWalker::reading_bodies_ahead`],
-/// for an operation that reads most of the bodies the walk passes over later)
-/// reads windows too, as every buffered walk did before its helpers, under a
-/// residency gate and with prefetch:
-///
-/// - Residency: a dense refill first tries a cache-only read
-///   ([`Positional::read_cached`]); a hit is the window, at no I/O. Only
-///   after [`HEADER_WINDOW_STREAK`] dense refills in a row have missed does
-///   an exact refill read a window rather than a probe. Without this a walk
-///   over headers an earlier walk left cached, bodies not, read the bodies:
-///   europe `check --refs` measured 0.27 s and no disk read for its schedule
-///   walk with probes, 19.8 s and 15.9 GB with density-gated windows alone
-///   (`reference/performance/read-pipeline.md`). A transport that cannot tell
-///   residency then reads no windows.
-/// - Prefetch: a window is still one synchronous read, so windows alone walk
-///   a cold file at queue depth one. A window read at or past the end of the
-///   last prefetch episode opens the next: `WILLNEED` over the
-///   [`HEADER_WALK_PREFETCH_BYTES`] after the window, clipped to the captured
-///   extent, issued before the window's own read. Renewal needs fresh
-///   evidence: when the walk crosses the end of an episode the streak
-///   restarts, so misses on pages the walk's own advice put in flight never
-///   open the next episode, and a region whose headers are cached ends the
-///   prefetch within one episode. The exact reads decide every byte, EOF and
-///   error as before.
-///
 /// A header past the window or probe costs one more `pread` for exactly its
 /// remainder. A payload is never read on purpose: skipping it is a check of
 /// its extent against the captured size.
@@ -344,22 +237,8 @@ pub(crate) struct PreadSource<P = std::fs::File> {
     /// Sizes of the last [`HEADER_WINDOW_SAMPLE_FRAMES`] completed data
     /// frames, a ring indexed by the data-frame count.
     recent: [u64; HEADER_WINDOW_SAMPLE_FRAMES],
-    /// Consecutive dense refills; under read-ahead, consecutive dense
-    /// refills whose cache-only read missed.
+    /// Consecutive dense refills.
     dense_streak: u32,
-    /// The grant of read-ahead ([`HeaderWalker::reading_bodies_ahead`]): the
-    /// invocation advice failures and wait time count into. `None` for every
-    /// walk not granted it.
-    read_ahead: Option<crate::host::Invocation>,
-    /// Under read-ahead, whether the transport can tell residency; once it
-    /// says it cannot, no window is ever read.
-    residency_known: bool,
-    /// End of the last prefetch episode: advice was attempted (issued or
-    /// not, honoured or not) for bytes up to here. Zero before the first.
-    advised_to: u64,
-    /// Whether the walk is inside an episode it has not yet crossed the end
-    /// of.
-    in_episode: bool,
     stats: WindowStats,
     /// Whether dense frames read windows: the transport's
     /// [`Positional::WINDOWS`], and never on a helper's walk (`probing_from`),
@@ -384,19 +263,9 @@ pub(crate) struct PreadSource<P = std::fs::File> {
 /// What a walk's refills did, emitted as counters when the walk ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WindowStats {
-    /// Dense refills of a walk granted read-ahead served by a cache-only read.
-    pub(crate) cached_hits: u64,
-    /// Dense refills of such a walk whose cache-only read could not deliver.
-    pub(crate) cached_misses: u64,
-    /// Cache-only reads the transport refused (at most one per walk).
-    pub(crate) cached_unsupported: u64,
     /// Windows read, and the bytes they asked for.
     pub(crate) windows: u64,
     pub(crate) window_bytes: u64,
-    /// Prefetch episodes opened, and the bytes their `WILLNEED` calls asked
-    /// for (requested, not read: the kernel may ignore advice).
-    pub(crate) prefetch_episodes: u64,
-    pub(crate) prefetch_bytes: u64,
 }
 
 impl<P: Positional> PreadSource<P> {
@@ -425,10 +294,6 @@ impl<P> PreadSource<P> {
             frames_done: 0,
             recent: [0; HEADER_WINDOW_SAMPLE_FRAMES],
             dense_streak: 0,
-            read_ahead: None,
-            residency_known: true,
-            advised_to: 0,
-            in_episode: false,
             stats: WindowStats::default(),
             windows,
             observed_tail,
@@ -501,54 +366,13 @@ impl<P: Positional> PreadSource<P> {
     /// Refill at the walk's position, which lies inside the captured extent:
     /// one exact read, the [`HEADER_WINDOW_SIZE`] window once
     /// [`HEADER_WINDOW_STREAK`] dense refills in a row have come (see
-    /// [`Self::dense`]), else the probe. Under read-ahead a dense refill first
-    /// tries a cache-only read, whose hit (any positive count) is the window,
-    /// and only misses count toward the streak.
+    /// [`Self::dense`]), else the probe.
     /// `need` is how many bytes the caller still wants from the position (a
     /// retry reads exactly those).
     fn refill(&mut self, need: usize) -> std::io::Result<()> {
         let remaining = usize::try_from(self.remaining()).unwrap_or(usize::MAX);
         let mut size = remaining.min(HEADER_PROBE_SIZE);
-        if self.read_ahead.is_some() {
-            if self.in_episode && self.pos >= self.advised_to {
-                // Past the episode: only misses in unadvised bytes count now.
-                self.in_episode = false;
-                self.dense_streak = 0;
-            }
-            if !self.dense() {
-                self.dense_streak = 0;
-            } else if self.residency_known {
-                self.window.resize(size, 0);
-                match self.file.read_cached(&mut self.window, self.pos) {
-                    Cached::Hit(n) => {
-                        self.stats.cached_hits += 1;
-                        self.dense_streak = 0;
-                        self.window_at = self.pos;
-                        self.window_len = n;
-                        return Ok(());
-                    }
-                    Cached::Miss => {
-                        self.stats.cached_misses += 1;
-                        self.dense_streak = self.dense_streak.saturating_add(1);
-                    }
-                    Cached::Unsupported => {
-                        self.stats.cached_unsupported += 1;
-                        self.residency_known = false;
-                        self.dense_streak = 0;
-                    }
-                }
-                if self.residency_known && self.dense_streak >= HEADER_WINDOW_STREAK {
-                    size = remaining.min(HEADER_WINDOW_SIZE);
-                    self.stats.windows += 1;
-                    self.stats.window_bytes += size as u64;
-                    if !self.in_episode {
-                        // Advised before the window's own read, so the device
-                        // works on the episode while the walk waits on it.
-                        self.open_episode(self.pos + size as u64);
-                    }
-                }
-            }
-        } else if self.dense() {
+        if self.dense() {
             self.dense_streak = self.dense_streak.saturating_add(1);
             if self.dense_streak >= HEADER_WINDOW_STREAK {
                 size = remaining.min(HEADER_WINDOW_SIZE);
@@ -582,30 +406,6 @@ impl<P: Positional> PreadSource<P> {
         self.window_at = self.pos;
         self.window_len = size;
         Ok(())
-    }
-
-    /// Advise `WILLNEED` over the episode from `start` (the end of the
-    /// window being read), clipped to the captured extent: only under
-    /// read-ahead.
-    fn open_episode(&mut self, start: u64) {
-        let Some(invocation) = &self.read_ahead else {
-            return;
-        };
-        let end = start
-            .saturating_add(HEADER_WALK_PREFETCH_BYTES)
-            .min(self.file_size);
-        if end <= start {
-            return;
-        }
-        // A transport (or platform) that gives no advice advises 0 bytes: no
-        // episode, so the walk's window policy stays exactly what it was.
-        let issued = self.file.will_need(start, end - start, invocation);
-        if issued > 0 {
-            self.in_episode = true;
-            self.advised_to = start + issued;
-            self.stats.prefetch_episodes += 1;
-            self.stats.prefetch_bytes += issued;
-        }
     }
 }
 
@@ -1103,25 +903,6 @@ impl HeaderWalker<crate::read::direct_positional::DirectPositional> {
     }
 }
 
-impl<P: PageCached> HeaderWalker<P> {
-    /// Grant this walk read-ahead over the bodies it passes over: on dense
-    /// frames, windows behind a residency gate, and `WILLNEED` episodes ahead
-    /// of them ([`PreadSource`]), advice counted into `invocation`. Only for
-    /// an operation that reads most of those bodies itself later and that the
-    /// warming measurably serves (`sort` and `cat --dedupe` pass 1, whose pass
-    /// 2 copies or decodes them, `reference/performance/read-pipeline.md`,
-    /// "Header windows off beside the helpers"). It is speculative: the
-    /// operation need not read every byte it warms, and the walk's own exact
-    /// reads still decide every byte, EOF and error. Only on a transport
-    /// through the page cache ([`PageCached`]).
-    #[must_use]
-    pub(crate) fn reading_bodies_ahead(mut self, invocation: &crate::host::Recorder) -> Self {
-        self.frames.src.windows = true;
-        self.frames.src.read_ahead = Some(invocation.handle().clone());
-        self
-    }
-}
-
 /// The size of `file`, captured once: the one extent the walk checks
 /// against, whatever the transport.
 fn stat_size(file: &std::fs::File, path: &Path) -> Result<u64> {
@@ -1278,13 +1059,8 @@ impl<P: Positional> HeaderWalker<P> {
             return;
         };
         let stats = self.window_stats();
-        call.counter("header_walk_cached_hits", stats.cached_hits);
-        call.counter("header_walk_cached_misses", stats.cached_misses);
-        call.counter("header_walk_cached_unsupported", stats.cached_unsupported);
         call.counter("header_walk_windows", stats.windows);
         call.counter("header_walk_window_bytes", stats.window_bytes);
-        call.counter("header_walk_prefetch_episodes", stats.prefetch_episodes);
-        call.counter("header_walk_prefetch_bytes", stats.prefetch_bytes);
     }
 
     /// `pread` `size` bytes at `offset` (a payload or a whole frame) into
@@ -1334,20 +1110,11 @@ pub(crate) mod tests {
     /// An in-memory file that logs every exact positional read as
     /// `(offset, len)` and can be cut short mid-walk. It reads windows, as
     /// the `O_DIRECT` transport does, so the window policy is pinned here
-    /// without a filesystem that accepts `O_DIRECT`. For a walk granted
-    /// read-ahead it answers cache-only reads from its `resident` ranges
-    /// (none: a cold file), or refuses them all when `no_residency`, and logs
-    /// its advice.
+    /// without a filesystem that accepts `O_DIRECT`.
     #[derive(Default)]
     struct LoggedFile {
         bytes: std::sync::Mutex<Vec<u8>>,
         reads: std::sync::Mutex<Vec<(u64, usize)>>,
-        resident: Vec<std::ops::Range<u64>>,
-        no_residency: bool,
-        /// Every `WILLNEED` asked for, as `(offset, len)`.
-        advised: std::sync::Mutex<Vec<(u64, u64)>>,
-        /// Whether advised bytes become resident (advice that landed).
-        advice_lands: bool,
         /// Bytes whose exact read fails with `EIO`: a read overlapping them
         /// fails whole, as a device error inside the range would.
         failing: Option<std::ops::Range<u64>>,
@@ -1361,10 +1128,6 @@ pub(crate) mod tests {
             }
         }
     }
-
-    /// Stands for a page-cached transport under the grant, with windows of
-    /// its own when ungranted.
-    impl super::PageCached for LoggedFile {}
 
     impl super::Positional for LoggedFile {
         const WINDOWS: bool = true;
@@ -1385,39 +1148,6 @@ pub(crate) mod tests {
             };
             buf.copy_from_slice(src);
             Ok(())
-        }
-
-        fn read_cached(&self, buf: &mut [u8], offset: u64) -> super::Cached {
-            if self.no_residency {
-                return super::Cached::Unsupported;
-            }
-            let landed: Vec<std::ops::Range<u64>> = if self.advice_lands {
-                let advised = self.advised.lock().expect("advised");
-                advised.iter().map(|&(at, len)| at..at + len).collect()
-            } else {
-                Vec::new()
-            };
-            let Some(range) = self
-                .resident
-                .iter()
-                .chain(landed.iter())
-                .find(|r| r.contains(&offset))
-                .cloned()
-            else {
-                return super::Cached::Miss;
-            };
-            let n = buf
-                .len()
-                .min(usize::try_from(range.end - offset).expect("range"));
-            let bytes = self.bytes.lock().expect("bytes");
-            let start = usize::try_from(offset).expect("offset");
-            buf[..n].copy_from_slice(&bytes[start..start + n]);
-            super::Cached::Hit(n)
-        }
-
-        fn will_need(&self, offset: u64, len: u64, _invocation: &crate::host::Invocation) -> u64 {
-            self.advised.lock().expect("advised").push((offset, len));
-            len
         }
     }
 
@@ -1684,8 +1414,7 @@ pub(crate) mod tests {
         (reads, stats)
     }
 
-    /// [`walk_file`] over a file the caller keeps, for its advice log: a
-    /// walk granted read-ahead.
+    /// [`walk_file`] over a file the caller keeps.
     fn walk_shared(file: &Arc<LoggedFile>, starts: &[u64]) -> super::WindowStats {
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
@@ -1696,8 +1425,7 @@ pub(crate) mod tests {
             std::path::Path::new("logged.pbf"),
             &host,
         )
-        .accepting_partial_index()
-        .reading_bodies_ahead(&host.invocation);
+        .accepting_partial_index();
         let mut seen = Vec::new();
         while let Some(meta) = walker.next_header().expect("walk") {
             seen.push(meta.frame_start);
@@ -1707,8 +1435,8 @@ pub(crate) mod tests {
     }
 
     use crate::tunables::{
-        HEADER_PROBE_SIZE, HEADER_WALK_PREFETCH_BYTES, HEADER_WINDOW_DENSE_FRAME_BYTES,
-        HEADER_WINDOW_SAMPLE_FRAMES, HEADER_WINDOW_SIZE, HEADER_WINDOW_STREAK,
+        HEADER_PROBE_SIZE, HEADER_WINDOW_DENSE_FRAME_BYTES, HEADER_WINDOW_SAMPLE_FRAMES,
+        HEADER_WINDOW_SIZE, HEADER_WINDOW_STREAK,
     };
     use std::sync::Arc;
 
@@ -1716,177 +1444,6 @@ pub(crate) mod tests {
     /// window: the OSMHeader's probe, then one probe per dense refill of the
     /// streak but the last.
     const FIRST_WINDOW_READ: usize = HEADER_WINDOW_STREAK as usize;
-
-    /// A cold dense file of `frames` 60 KB frames, enough to span more than
-    /// two prefetch episodes.
-    fn prefetch_file() -> (Vec<u8>, Vec<u64>) {
-        let frames = usize::try_from(3 * HEADER_WALK_PREFETCH_BYTES / 60_000).expect("frames");
-        raw_file(&vec![(60_000, 0); frames])
-    }
-
-    /// The advice a walk gave, as episodes: maximal runs of contiguous calls.
-    fn episodes(advised: &[(u64, u64)]) -> Vec<std::ops::Range<u64>> {
-        let mut out: Vec<std::ops::Range<u64>> = Vec::new();
-        for &(at, len) in advised {
-            match out.last_mut() {
-                Some(last) if last.end == at => last.end = at + len,
-                _ => out.push(at..at + len),
-            }
-        }
-        out
-    }
-
-    /// A cold dense walk granted read-ahead advises ahead of its first
-    /// window, one request per episode within the extent (the split into
-    /// calls the kernel honours is `fadvise::will_need`'s, tested there),
-    /// each byte once, and opens each later episode only from a window past
-    /// the previous one's end: with advice that never lands, every episode is
-    /// reached cold and renews.
-    #[test]
-    fn a_cold_dense_walk_prefetches_in_bounded_renewed_episodes() {
-        let (bytes, starts) = prefetch_file();
-        let size = bytes.len() as u64;
-        let file = Arc::new(LoggedFile::new(bytes));
-        let stats = walk_shared(&file, &starts);
-        let advised = file.advised.lock().expect("advised").clone();
-        assert!(
-            advised
-                .iter()
-                .all(|&(at, len)| len > 0 && len <= HEADER_WALK_PREFETCH_BYTES && at + len <= size),
-            "{advised:?}"
-        );
-        let eps = episodes(&advised);
-        assert!(eps.len() >= 3, "{eps:?}");
-        assert_eq!(eps.len(), advised.len(), "one request per episode");
-        assert_eq!(stats.prefetch_episodes, eps.len() as u64);
-        assert_eq!(
-            stats.prefetch_bytes,
-            advised.iter().map(|&(_, len)| len).sum::<u64>()
-        );
-        // The first starts where the first window ends.
-        let first_window = starts[FIRST_WINDOW_READ + 1];
-        assert_eq!(eps[0].start, first_window + HEADER_WINDOW_SIZE as u64);
-        for pair in eps.windows(2) {
-            assert!(
-                pair[1].start > pair[0].end,
-                "renewed inside its own episode: {eps:?}"
-            );
-        }
-        for ep in &eps[..eps.len() - 1] {
-            assert_eq!(ep.end - ep.start, HEADER_WALK_PREFETCH_BYTES, "{eps:?}");
-        }
-    }
-
-    /// Advice that lands turns the episode's headers into hits, and a tail
-    /// whose headers are cached (bodies cold) gives no fresh misses: the
-    /// prefetch ends after the one episode the cold prefix opened.
-    #[test]
-    fn a_cached_header_tail_ends_the_prefetch_within_one_episode() {
-        let (bytes, starts) = prefetch_file();
-        let mut file = LoggedFile::new(bytes);
-        file.advice_lands = true;
-        let tail_from = HEADER_WALK_PREFETCH_BYTES;
-        file.resident = starts
-            .iter()
-            .filter(|&&s| s >= tail_from)
-            .map(|&s| s..s + 64)
-            .collect();
-        let file = Arc::new(file);
-        let stats = walk_shared(&file, &starts);
-        assert_eq!(stats.prefetch_episodes, 1, "{stats:?}");
-        assert!(
-            stats.prefetch_bytes <= HEADER_WALK_PREFETCH_BYTES,
-            "{stats:?}"
-        );
-    }
-
-    /// Headers an earlier walk left cached, bodies not: under read-ahead
-    /// every dense refill is a cache hit and no window reads a body.
-    #[test]
-    fn cached_headers_over_cold_bodies_read_no_window() {
-        let (bytes, starts) = raw_file(&[(10_000, 0); 300]);
-        let mut file = LoggedFile::new(bytes);
-        file.resident = starts.iter().map(|&s| s..s + 64).collect();
-        let (reads, stats) = walk_file(file, &starts);
-        assert_eq!(stats.windows, 0, "{stats:?}");
-        assert_eq!(stats.cached_misses, 0, "{stats:?}");
-        assert!(
-            reads.iter().all(|&(_, len)| len <= HEADER_PROBE_SIZE),
-            "{reads:?}"
-        );
-    }
-
-    /// Cached headers with scattered cold ones (every third): the misses
-    /// never run to the streak, so no window is read.
-    #[test]
-    fn scattered_cold_headers_read_no_window() {
-        let (bytes, starts) = raw_file(&[(10_000, 0); 300]);
-        let mut file = LoggedFile::new(bytes);
-        file.resident = starts
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i % 3 != 0)
-            .map(|(_, &s)| s..s + 64)
-            .collect();
-        let (_, stats) = walk_file(file, &starts);
-        assert_eq!(stats.windows, 0, "{stats:?}");
-        assert!(stats.cached_misses > 0, "{stats:?}");
-    }
-
-    /// Under read-ahead, a transport that cannot tell residency reads no
-    /// windows, and is asked once.
-    #[test]
-    fn unknowable_residency_reads_no_window() {
-        let (bytes, starts) = raw_file(&[(10_000, 0); 300]);
-        let mut file = LoggedFile::new(bytes);
-        file.no_residency = true;
-        let (_, stats) = walk_file(file, &starts);
-        assert_eq!(stats.windows, 0, "{stats:?}");
-        assert_eq!(stats.cached_unsupported, 1, "{stats:?}");
-    }
-
-    /// The real buffered transport: a page just written is resident, so a
-    /// cache-only read of it delivers (or the platform cannot tell).
-    #[test]
-    fn a_cache_only_read_of_a_fresh_file_delivers() {
-        use super::Positional as _;
-        let dir = crate::path_guard::tests::scratch();
-        let path = dir.path().join("fresh.bin");
-        std::fs::write(&path, [7_u8; 8192]).expect("write");
-        let file = std::fs::File::open(&path).expect("open");
-        let mut buf = [0_u8; 4096];
-        match file.read_cached(&mut buf, 100) {
-            super::Cached::Hit(n) => {
-                assert!(n > 0 && n <= buf.len());
-                assert!(buf[..n].iter().all(|&b| b == 7));
-            }
-            super::Cached::Unsupported => {}
-            super::Cached::Miss => panic!("a page just written read as not resident"),
-        }
-    }
-
-    /// Without the grant, a windowed transport reads its windows after the
-    /// streak with no cache-only read and no advice.
-    #[test]
-    fn a_walk_without_read_ahead_windows_with_no_advice() {
-        let (bytes, _) = raw_file(&[(10_000, 0); 300]);
-        let size = bytes.len() as u64;
-        let file = Arc::new(LoggedFile::new(bytes));
-        let mut walk = source_walk(&file, size, false);
-        assert_eq!(walk_skipping(&mut walk).expect("the walk"), 301);
-        let stats = walk.src.stats;
-        assert!(stats.windows > 0, "{stats:?}");
-        assert_eq!(
-            (
-                stats.cached_hits,
-                stats.cached_misses,
-                stats.prefetch_episodes
-            ),
-            (0, 0, 0),
-            "{stats:?}"
-        );
-        assert!(file.advised.lock().expect("advised").is_empty());
-    }
 
     /// [`LoggedFile`] as a transport that reads no windows, as the buffered
     /// one.

@@ -57,9 +57,11 @@ stages succeed.
 The streamed routes issue no payload `WILLNEED` advice ahead of the
 workers; the completed-schedule routes do. A buffered walker reads at most
 a probe per refill and advises nothing; its header helpers read ahead of it.
-The `sort` and `cat --dedupe` pass 1 walk is the exception, granted windows
-and `WILLNEED` episodes on a cold dense file (`HeaderWalker::reading_bodies_ahead`),
-since its pass 2 copies the bodies they warm.
+That includes the `sort` and `cat --dedupe` pass 1 walk: the bodies its pass 2
+copies are read ahead by the copy itself, where the buffered writer runs it
+(`write::copy_range::CopyAhead`): bounded `copy_file_range` calls, each after
+`WILLNEED` advice over the chunk and a fixed lead past it. The `pwrite` pool
+and the io_uring writer give their copies no such advice.
 
 ### Ordered pread pool
 
@@ -305,7 +307,7 @@ refused, which is correct and only slower; where the warmers' seed search finds
 no frame start, discovery is limited by serial header I/O. The walk reads no windows and advises nothing of its own, since the
 helpers read the headers ahead without the payloads between them
 (`reference/performance/read-pipeline.md`, "Header windows off beside the
-helpers"); only the `sort` and `cat --dedupe` pass 1 walk is granted both. Who opens the admission depends on what runs beside the walk:
+helpers"). Who opens the admission depends on what runs beside the walk:
 
 - A walk that completes before its caller starts any worker (the classify
   schedule and split walks, the geocode build, the add-locations-to-ways route,
@@ -485,8 +487,9 @@ shares (`crates/lib/src/commands/blob_merge.rs`).
    (index built from indexdata, no payload decode) and trust the
    header's claim.
 2. Non-overlapping, intra-sorted blobs: raw passthrough, coalesced into
-   one `copy_file_range` per contiguous stretch of an input where the
-   output can splice. Overlapping or intra-unsorted blobs: decode → k-way
+   one queued range copy per contiguous stretch of an input where the
+   output can splice (the buffered writer runs it as bounded
+   `copy_file_range` calls that read ahead of themselves). Overlapping or intra-unsorted blobs: decode → k-way
    merge over borrowed cursors (one per opened blob, a small heap of
    cursor heads, elements of one ID emitted as a group ordered by version)
    → re-encode → frame on the sweep's worker, one sweep per run: an overlap

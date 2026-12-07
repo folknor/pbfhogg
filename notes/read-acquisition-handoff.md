@@ -24,7 +24,8 @@ tickets hold the full design inputs (`bz show N`), and
   and episode machinery that exists only for it. Read the codex objections in the ticket
   first: a global default is the wrong place, `will_need` has no refusal signal,
   parallel workers multiply the lead, io_uring never reaches that loop, a cloned range
-  reads nothing. Core change: full procedure.
+  reads nothing. Core change: full procedure. The ticket was retitled; its last comment
+  holds the rescope, the prototype cells and the objections in full.
 - **#136, p2:** the fused pipeline keeps fewer decode workers busy than the ordered
   pool. It is where getparents' accepted losses would be won back (the user's
   "performance side-quest"). Its first experiment touches a recorded ruling: ask first.
@@ -56,7 +57,8 @@ tickets hold the full design inputs (`bz show N`), and
 
 ### What #103 landed (the window half)
 
-Buffered `HeaderWalker` walks read at most a 4 KiB probe per refill: no dense windows,
+Landing commit `046547d3` ("Buffered header walks probe only, beside their helpers"),
+local. Buffered `HeaderWalker` walks read at most a 4 KiB probe per refill: no dense windows,
 no `preadv2(RWF_NOWAIT)` residency probes, no `WILLNEED` episodes; helpers do the reading
 ahead. `O_DIRECT` walks keep windows (`Positional::WINDOWS`). The `blob_merge` indexing
 walk (sort, `cat --dedupe` pass 1) keeps the old policy by a type-bounded grant
@@ -173,9 +175,8 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
   extract keeps no observed node extents, which multi-region extract does.
 - **Scout and review reports of closed tickets** are still in `.plans/`, with the
   prototype patches. Keep `scout-119.md`, and `proto-103-copy.patch`,
-  `scout-103-merge.md` and `review-103-windows-claude.md` for #137. The rest can go,
-  every #103 and #128 report included: their laterals were absorbed or are in #119,
-  #136 and #137. `rm` asks for confirmation here.
+  `scout-103-merge.md` and `review-103-windows-claude.md` for #137. The other #103
+  and #128 reports are deleted. `rm` asks for confirmation here; use `rm -f`.
 - **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
   noted on #119, not built.
 

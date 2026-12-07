@@ -740,8 +740,8 @@
   Europe `inspect` from 3.2 to 1.9 s, and a cold Germany `tags-filter
   r/type=multipolygon` from 2.59 to 2.47 s. Fully cached Germany `inspect`
   is level. If the helper threads cannot start, a cold walk of small blobs is
-  slower than before. `sort` and `cat --dedupe` pass 1 keep the windows and
-  the prefetch, since their pass 2 copies the bodies those warm. Walks opened
+  slower than before. `sort` and `cat --dedupe` pass 1 walk the same way; their
+  pass 2 copy reads ahead of itself instead (below). Walks opened
   with `O_DIRECT` keep their windows too; index-only `inspect --direct-io`
   walks buffered, so it gets this change.
 

@@ -282,9 +282,9 @@ from it, only to warm the cache; the walk still judges every frame itself.
 
 A buffered walk now reads at most a 4 KiB probe per refill and leaves the
 reading ahead to its helpers, which read headers without the payloads between
-them. The exception is the `sort` and `cat --dedupe` pass 1 walk, granted the
-old windows and advice described below, because its pass 2 copies the bodies
-they warm and measured slower without them.
+them. That includes the `sort` and `cat --dedupe` pass 1 walk, whose pass 2
+copies most of the bodies: its copy reads ahead of itself instead
+(`reference/pipeline.md`).
 An `O_DIRECT` walk has no helpers; on a file of small frames it reads 1 MiB
 windows covering many frames instead (`PreadSource` in
 `crates/lib/src/read/header_walker.rs`), gated on density (a mean recent
@@ -298,8 +298,10 @@ window alone walks a cold file at queue depth one. Measured in
 dense files" and "Header walk prefetch on cold dense files": denmark cold
 inspect 0.64 to 0.22 s, europe cold inspect 45.6 to 14.4 s and then 9.7 s,
 planet unchanged. Beside the helpers they read the payloads for nothing and
-measured slower on every walk but that pass 1, so they went from the others
-("Header windows off beside the helpers").
+measured slower on every walk but `sort` and `cat --dedupe` pass 1, whose pass
+2 copy they warmed ("Header windows off beside the helpers"); that pass 1 kept
+them until the copy read ahead of itself, which measured faster
+(`reference/performance/sort.md`, "Read-ahead inside the passthrough copy").
 Rejected alternatives: a buffered-sequential walk dispatched on blob count
 (measured for sort as the "M3" experiment - europe -21 % but planet +11 %,
 see `reference/performance/read-pipeline.md` "Sort"), read-ahead on density

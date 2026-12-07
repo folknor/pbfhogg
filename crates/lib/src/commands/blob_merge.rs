@@ -275,13 +275,9 @@ struct ScanRules {
 /// The walk preads headers (`fadvise(RANDOM)`) rather than streaming the
 /// file: `sort`'s planet pass 1 measured 32 GB read through a buffered
 /// reader against 674 MB walked (reference/performance/sort.md, "Sort").
-/// It is granted read-ahead (`HeaderWalker::reading_bodies_ahead`): on a
-/// cold region of small frames it reads windows and prefetches ahead of
-/// them, which leaves those payloads cached for pass 2's copy and sweeps.
-/// Pass 2 gives no advice of its own, and without the grant both `sort` and
-/// a two-input `cat --dedupe` measured slower
-/// (`reference/performance/read-pipeline.md`, "Header windows off beside the
-/// helpers"). An indexed blob under a header claiming
+/// It does not warm the payloads it passes over: pass 2's passthrough copy
+/// reads ahead of itself (`write::copy_range::CopyAhead`), where the demand
+/// is. An indexed blob under a header claiming
 /// `Sort.Type_then_ID` is indexed from its indexdata alone. Every other blob
 /// is preaded, decompressed and scanned, which also checks its intra-blob
 /// order: indexdata alone does not prove it (`cat` attaches indexdata to
@@ -384,14 +380,6 @@ trait PayloadRead: Positional + Sized {
     /// The seed of the walk's header helpers, or `None` for a transport
     /// that has none (`O_DIRECT`).
     fn helper_seed(walker: &mut HeaderWalker<Self>) -> Option<crate::read::positional::Seed>;
-
-    /// The walk granted read-ahead over the bodies it passes over, which
-    /// pass 2 copies or decodes, so its reads warm them for pass 2; the walk
-    /// as it was on a transport whose reads do not fill the page cache.
-    fn reading_bodies_ahead(
-        walker: HeaderWalker<Self>,
-        invocation: &crate::host::Recorder,
-    ) -> HeaderWalker<Self>;
 }
 
 impl PayloadRead for std::fs::File {
@@ -401,13 +389,6 @@ impl PayloadRead for std::fs::File {
 
     fn helper_seed(walker: &mut HeaderWalker<Self>) -> Option<crate::read::positional::Seed> {
         walker.header_helper_seed()
-    }
-
-    fn reading_bodies_ahead(
-        walker: HeaderWalker<Self>,
-        invocation: &crate::host::Recorder,
-    ) -> HeaderWalker<Self> {
-        walker.reading_bodies_ahead(invocation)
     }
 }
 
@@ -419,13 +400,6 @@ impl PayloadRead for crate::read::direct_positional::DirectPositional {
 
     fn helper_seed(_walker: &mut HeaderWalker<Self>) -> Option<crate::read::positional::Seed> {
         None
-    }
-
-    fn reading_bodies_ahead(
-        walker: HeaderWalker<Self>,
-        _invocation: &crate::host::Recorder,
-    ) -> HeaderWalker<Self> {
-        walker
     }
 }
 
@@ -855,11 +829,6 @@ impl<P: PayloadRead, O: Fn(&PinnedInput) -> Result<HeaderWalker<P>>> Walk<'_, '_
         }
         if self.policy.accept_partial_index || self.policy.distrust_metadata {
             walker = walker.accepting_partial_index();
-        }
-        // The indexing walk warms the bodies pass 2 reads; a walk that only
-        // validates after a refused worker has no pass 2, and probes.
-        if !self.validating {
-            walker = P::reading_bodies_ahead(walker, self.invocation);
         }
         // The pool's workers exist before the first task is asked for, so
         // the helpers can start with the input's walk. The previous input's

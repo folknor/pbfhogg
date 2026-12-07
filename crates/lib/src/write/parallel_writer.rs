@@ -549,7 +549,7 @@ fn worker_loop(
                     super::copy_range::CopyOut::At(file, out_offset),
                     src_offset,
                     len,
-                    super::copy_range::CopyAhead::Off,
+                    super::copy_range::CopyAhead::Advise,
                     cancel,
                 );
                 // The Arc is held across the splice, so the input cannot be

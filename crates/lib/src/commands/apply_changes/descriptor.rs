@@ -120,8 +120,8 @@ pub(super) enum ScannedBlob {
 /// and writer submission from this unified stream.
 pub(super) enum DrainItem {
     /// Raw frame bytes at `(frame_start, frame_len)` in the input file.
-    /// Drain extends a contiguous-range coalescer; flushes as a single
-    /// `copy_file_range` call when the next item breaks the run (type
+    /// Drain extends a contiguous-range coalescer; flushes as one queued
+    /// range copy when the next item breaks the run (type
     /// transition, gap create, rewrite, or buffer cap).
     CopyRange {
         seq: u64,

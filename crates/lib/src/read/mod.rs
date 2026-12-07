@@ -32,8 +32,10 @@ pub(crate) mod wire_schema;
 pub(crate) mod wire_fixtures;
 
 /// Emit `invocation`'s `pipeline_decompress_pool_*`,
-/// `pipeline_read_buf_*` and `direct_io_*_opens` sidecar counters, at most
-/// once per invocation (the direct-open pair counts writes too; it is
+/// `pipeline_read_buf_*` and `direct_io_*_opens` sidecar counters, and the
+/// final `fadvise_willneed_wait_ns` total, at most once per invocation (the
+/// direct-open pair counts writes too, and the advice total includes the
+/// writers' range copies, which publish no total of their own; they are
 /// emitted here because this is the one end-of-invocation emitter every
 /// command reaches).
 ///
@@ -56,4 +58,5 @@ pub fn emit_read_counters(invocation: &crate::host::Invocation) {
     }
     pipeline_metrics::emit_decompress_pool_counters(&metrics.decompress, &call);
     crate::direct_io::emit_direct_io_counters(&metrics.direct_io, &call);
+    metrics.fadvise.emit_willneed(&call);
 }

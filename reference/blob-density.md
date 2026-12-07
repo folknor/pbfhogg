@@ -297,11 +297,13 @@ window alone walks a cold file at queue depth one. Measured in
 `reference/performance/read-pipeline.md` "Header walk read-ahead on cold
 dense files" and "Header walk prefetch on cold dense files": denmark cold
 inspect 0.64 to 0.22 s, europe cold inspect 45.6 to 14.4 s and then 9.7 s,
-planet unchanged. Beside the helpers they read the payloads for nothing and
-measured slower on every walk but `sort` and `cat --dedupe` pass 1, whose pass
-2 copy they warmed ("Header windows off beside the helpers"); that pass 1 kept
-them until the copy read ahead of itself, which measured faster
-(`reference/performance/sort.md`, "Read-ahead inside the passthrough copy").
+planet unchanged. With the helpers active, removing the windows and the
+advice made the measured walks outside `sort` and two-input `cat --dedupe`
+faster or left them level ("Header windows off beside the helpers"). Those
+two got slower end to end, though their pass 1 walk got faster, because pass
+2's copy lost the warming; they kept the windows until the copy read ahead of
+itself, which measured faster (`reference/performance/sort.md`, "Read-ahead
+inside the passthrough copy").
 Rejected alternatives: a buffered-sequential walk dispatched on blob count
 (measured for sort as the "M3" experiment - europe -21 % but planet +11 %,
 see `reference/performance/read-pipeline.md` "Sort"), read-ahead on density

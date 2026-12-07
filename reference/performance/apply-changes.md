@@ -1,5 +1,23 @@
 # Apply Changes
 
+## Read-ahead inside the pool's copies (bygg, 2026-12-07)
+
+The passthrough copy reads ahead of itself (`sort.md`, "Read-ahead inside the
+passthrough copy"). apply-changes writes through the `pwrite` pool, whose 16
+workers copy concurrently, so the pool's copies take the lead divided among
+them (`CopyAhead::AdviseShared`: 8 MiB calls, 4 MiB past each). Matched cold
+Germany `apply-diff --osc 4705 --cache cold --rounds 4`:
+
+| Arms | Medians | Paired | Invocation |
+|---|---|---|---|
+| `046547d3` against `a0d7c7f7` (buffered sink advises, pool not) | 3,198 against 3,228 ms | +16 ms, faster 1 of 4, level | `d134318f` |
+| `a0d7c7f7` against `12d9fec9` (pool with the full 64 MiB lead) | 3,210 against 3,072 ms | -136 ms, faster 4 of 4 | `4142440a` |
+| `12d9fec9` against `06783f8d` (pool lead shared, 4 MiB) | 3,097 against 3,082 ms | -14 ms, faster 3 of 4, level | `b40cbc1c` |
+
+The shared lead keeps the gain and bounds the pool's advice windows to 16
+chunks and one serial lead. Its 7,375 ranges average about 430 KB, so most
+copies advise their whole range in the first batch.
+
 ## Scanner walk without windows (bygg, 2026-12-07, against `087cadf9`)
 
 The scanner's buffered header walk no longer reads dense windows or advises

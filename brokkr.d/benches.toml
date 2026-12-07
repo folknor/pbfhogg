@@ -235,9 +235,10 @@ params.cache = { choices = ["cold", "warm"], required = true, help = "the input'
 [bench.dedupe-pair]
 script_file = "../benches/cat/dedupe-pair.lua"
 description = "cat --dedupe of two snapshots of one dataset, inputs cold or warm as the merge starts; the cat child's sidecar counters say what passthrough it reached"
-version = 4
-date = 2026-11-15
+version = 5
+date = 2026-12-07
 changelog = [
+  { version = 5, date = 2026-12-07, note = "New io-uring param writes through the io_uring output, whose range copies read on its own ring; workload unchanged at the default no" },
   { version = 4, date = 2026-11-15, note = "The check param is gone: the bench no longer diffs its output against the base; the cat child wall is unchanged" },
   { version = 3, date = 2026-11-11, note = "Cache state prepared and checked by brokkr's cold or warm on the measured cat call, replacing dd and fincore; the result is the cat child's wall, without the preparation; resident-byte records dropped, brokkr stores the account" },
   { date = 2026-11-09, note = "Use shared cache helpers; workload unchanged" },
@@ -250,6 +251,7 @@ params.base_variant = { from = "datasets.{dataset}.snapshot.{base}.pbf", default
 params.with = { from = "datasets.{dataset}.snapshot", required = true, help = "the second input's snapshot" }
 params.with_variant = { from = "datasets.{dataset}.snapshot.{with}.pbf", default = "indexed", help = "the second input's PBF variant" }
 params.cache = { choices = ["cold", "warm"], required = true, help = "both inputs' page-cache state as the merge starts" }
+params.io-uring = { choices = ["yes", "no"], default = "no", help = "yes: use io_uring output" }
 
 # -- check-ids
 
@@ -905,9 +907,10 @@ params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print t
 [bench.sort-cold]
 script_file = "../benches/sort/sort-cold.lua"
 description = "sort of a dataset's file into scratch, input evicted from the page cache, sort's --force optional"
-version = 2
-date = 2026-11-11
+version = 3
+date = 2026-12-07
 changelog = [
+  { version = 3, date = 2026-12-07, note = "New io-uring param writes through the io_uring output, whose range copies read on its own ring; workload unchanged at the default no" },
   { version = 2, date = 2026-11-11, note = "Input advised out and checked by brokkr's cold on the measured sort call, replacing dd and fincore; the result is the sort child's wall, without the preparation; the resident-byte record dropped, brokkr stores the account" },
   { date = 2026-11-09, note = "Use shared cache helpers; workload unchanged" },
   { date = 2026-11-09, note = "--force checked by its choices before anything is built, its preflight gone; runs unchanged" },
@@ -916,6 +919,7 @@ changelog = [
 params.dataset = { from = "datasets", default = "denmark", help = "the dataset" }
 params.variant = { from = "datasets.{dataset}.pbf", default = "raw", help = "the PBF variant sorted" }
 params.force = { choices = ["yes", "no"], default = "no", help = "yes: pass sort's --force, needed for an input without indexdata" }
+params.io-uring = { choices = ["yes", "no"], default = "no", help = "yes: use io_uring output" }
 
 [bench.sort-pbf]
 script_file = "../benches/sort/sort-pbf.lua"

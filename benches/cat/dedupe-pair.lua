@@ -40,7 +40,8 @@
 -- both inputs, so brokkr prepares and checks both before launch, and the
 -- call is `measured`, so the result is the cat child's wall. --cache is
 -- checked by its choices in brokkr.d/benches.toml. The output is not
--- judged.
+-- judged. `--io-uring yes` writes through the io_uring output, whose range
+-- copies read on its own ring instead of through copy_file_range.
 
 function preflight(params)
     for _, f in ipairs({ params.base_variant.file, params.with_variant.file }) do
@@ -63,6 +64,11 @@ function bench(params)
     record.with_bytes = filesize(with)
     local out = output("out.osm.pbf")
     binary_with({ [params.cache] = { base, with }, measured = true },
-        "cat", base, with, { dedupe = true, output = out, overwrite = true }):ok()
+        "cat", base, with, {
+            dedupe = true,
+            ["io-uring"] = params["io-uring"] == "yes",
+            output = out,
+            overwrite = true,
+        }):ok()
     record.output_bytes = filesize(out)
 end

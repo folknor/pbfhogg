@@ -17,7 +17,9 @@
 -- account with the child. The call is `measured`, so the result is the
 -- sort child's wall, without that preparation. The preflight checks only
 -- what page_cache() can see beforehand. --force is checked by its choices
--- in brokkr.d/benches.toml.
+-- in brokkr.d/benches.toml. `--io-uring yes` writes through the io_uring
+-- output, whose pass 2 range copies read on its own ring instead of
+-- through `copy_file_range`.
 
 function preflight(params)
     local why = page_cache(params.variant.file, "cold")
@@ -29,6 +31,11 @@ function bench(params)
     record.input_bytes = filesize(pbf)
     local out = output("out.osm.pbf")
     binary_with({ cold = { pbf }, measured = true },
-        "sort", pbf, { force = params.force == "yes", output = out, overwrite = true }):ok()
+        "sort", pbf, {
+            force = params.force == "yes",
+            ["io-uring"] = params["io-uring"] == "yes",
+            output = out,
+            overwrite = true,
+        }):ok()
     record.output_bytes = filesize(out)
 end

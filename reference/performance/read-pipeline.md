@@ -60,6 +60,10 @@ later stage reads, and which the grant does not cover. `912ec5ad` has the
 landing commit's production code. `apply-diff` gained its `--cache` param for
 this.
 
+Superseded the same day: the grant is gone, and pass 2's buffered copy reads
+ahead of itself instead (`sort.md` and `cat.md`, "Read-ahead inside the
+passthrough copy", variant `a0d7c7f7`). Every buffered walk now probes only.
+
 A pass 2 that reads ahead of its own demand would let the grant go. It is not
 built here. In an exploratory prototype, the copy loop (`copy_range_with`) copied
 in 8 MiB calls and advised `WILLNEED` up to 64 MiB ahead of each, with the grant

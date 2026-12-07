@@ -1,6 +1,20 @@
 # Cat
 
+## Read-ahead inside the passthrough copy (bygg, 2026-12-07, against `046547d3`)
+
+`cat --dedupe` pass 2's passthrough copy, run by the buffered writer, reads
+ahead of itself (`sort.md`, same heading, has the mechanism), and the pass 1
+walk lost the read-ahead grant below. Matched `dedupe-pair --dataset denmark
+--with one-relation --cache cold --rounds 4`, variant `a0d7c7f7`: 334 ms to
+255 ms, paired -78 ms, faster in 4 of 4 (invocation `d82eb80c`); on the final
+code `6ff79f0e`, 329 ms to 266 ms, paired -64 ms, faster in 4 of 4
+(`584d4181`). The pair's copy
+is one coalesced range of the 487 MB base. `dedupe-self` never reaches
+passthrough and was not re-run. `--io-uring` output was not measured.
+
 ## Dedupe pass 1 keeps its read-ahead (bygg, 2026-12-07, against `087cadf9`)
+
+Superseded the same day by "Read-ahead inside the passthrough copy" above.
 
 With no dense windows or advice in its pass 1 header walk, `cat --dedupe` of
 two inputs got slower, because pass 2's passthrough copy had been reading

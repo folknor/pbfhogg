@@ -542,14 +542,20 @@ fn worker_loop(
                 // Explicit output offset: the fd's position is never touched,
                 // so the pool's concurrent copies and writes cannot race on
                 // it, and a refused copy falls back to `pwrite`s at the same
-                // offset. No read-ahead: concurrent workers would each
-                // advise their own lead, and no measurement asks for one.
+                // offset. The workers copy concurrently, so the lead is the
+                // serial one divided among them: chosen on that bound, since
+                // the measured ranges (about 430 KB) cannot tell the two
+                // apart.
                 let r = super::copy_range::copy_range(
                     &in_file,
                     super::copy_range::CopyOut::At(file, out_offset),
                     src_offset,
                     len,
-                    super::copy_range::CopyAhead::Advise,
+                    const {
+                        super::copy_range::CopyAhead::lead(
+                            crate::tunables::COPY_AHEAD_BYTES / crate::tunables::POOL_SIZE as u64,
+                        )
+                    },
                     cancel,
                 );
                 // The Arc is held across the splice, so the input cannot be

@@ -457,8 +457,9 @@ pub(crate) const COPY_AHEAD_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 /// `WILLNEED`, clipped to the range. The copy's own demand reads get the
 /// kernel's default readahead window and nothing deeper, so a cold range
 /// copied whole reads at shallow queue depth; this keeps the device queue
-/// full ahead of it. One value measured (cold Germany `sort` 3.2 to about
-/// 2.2 s against the old pass 1 warming); no other distance was tried.
+/// full ahead of it. Cold `sort` on the bench host, matched against the old
+/// pass 1 warming: Germany 3.0 to 2.2 s, planet 61 to 46 s
+/// (`reference/performance/sort.md`). Only this distance was tried.
 pub(crate) const COPY_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Mean frame size (prefix, header and payload) below which a header walk

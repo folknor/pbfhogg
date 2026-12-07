@@ -730,6 +730,17 @@
 
 ### Changed
 
+- **Passthrough copies from a cold file are faster.** The copy of
+  passthrough blobs in `sort` and `cat --dedupe` pass 2 and in
+  `apply-changes` now asks the OS to read ahead of it, and `sort` and
+  `cat --dedupe` pass 1 no longer read the blob bodies to warm them for that
+  copy. On bygg, cold planet `sort` went from 61 to 46 s, cold Germany `sort`
+  from 3.0 to 2.2 s, a cold two-input Denmark `cat --dedupe` from 334 to
+  255 ms, and a cold Germany `apply-changes` of one daily diff from 3.2 to
+  3.1 s. `--io-uring` output reads its copies on its own ring and gets no
+  such advice; with it, `sort` and `cat --dedupe` of files of small blobs
+  lose the pass 1 warming and were not measured.
+
 - **Cold header walks of files of small blobs read less.** A buffered
   header walk (index-only `inspect`, the `tags-filter`, `getid` and
   `extract` schedules and others) no longer reads 1 MiB windows across the
@@ -741,7 +752,7 @@
   r/type=multipolygon` from 2.59 to 2.47 s. Fully cached Germany `inspect`
   is level. If the helper threads cannot start, a cold walk of small blobs is
   slower than before. `sort` and `cat --dedupe` pass 1 walk the same way; their
-  pass 2 copy reads ahead of itself instead (below). Walks opened
+  pass 2 copy reads ahead of itself instead (above). Walks opened
   with `O_DIRECT` keep their windows too; index-only `inspect --direct-io`
   walks buffered, so it gets this change.
 

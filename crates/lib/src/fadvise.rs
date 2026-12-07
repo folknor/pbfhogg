@@ -456,9 +456,17 @@ crate::counters::counter_set! {
 
 impl FadviseMetrics {
     /// Emit the invocation's `fadvise_willneed_wait_ns` total to its sidecar
-    /// stream. Called once per advising pass, not per call: the advice runs
-    /// once per consumed blob, and a line per call would flood the FIFO.
+    /// stream. Called at the end of an advising pass and once at the end of
+    /// the run, never per call: the advice runs once per consumed blob or
+    /// copy chunk, and a line per call would flood the FIFO. The load and the
+    /// emission happen under the lock [`Self::record_failure`] takes, so two
+    /// passes ending together cannot publish an older total after a newer
+    /// one; accumulating stays lock-free.
     pub(crate) fn emit_willneed(&self, invocation: &crate::host::Recorder) {
+        let _order = self
+            .emit_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         invocation.counter(
             "fadvise_willneed_wait_ns",
             self.willneed_wait_ns

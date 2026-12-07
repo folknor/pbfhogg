@@ -84,10 +84,10 @@
 //! - **Lengths convert with [`len_to_usize`]**, saturating. The kernel and
 //!   every sink cap the per-call size anyway, so a saturated request is only
 //!   ever a smaller first call. The kernel copy asks for the whole remaining
-//!   range every call (the kernel caps it at about 2 GiB), except where the
-//!   sink grants read-ahead ([`CopyAhead`]) and the two files differ: then
-//!   it asks for one bounded chunk per call, so the copy's progress paces its
-//!   advice and the token is checked between chunks.
+//!   range every call (the kernel caps it at about 2 GiB), except where it
+//!   reads ahead ([`CopyAhead`], two different regular files): then it asks
+//!   for one bounded chunk per call, so the copy's progress paces its advice
+//!   and the token is checked between chunks.
 //!
 //! `clippy.toml` bans the raw byte-moving libc calls (`copy_file_range`,
 //! `pread`, `pwrite`, `read`, `write` and their kin) everywhere in the
@@ -164,58 +164,77 @@ impl CopyOut<'_> {
     }
 }
 
-/// Whether a kernel range copy reads ahead of itself. The sink that runs the
-/// copy chooses: read-ahead is policy for the executor that knows how many
-/// copies run at once and how they read, never a default of the copy loop.
+/// How far a range read or copy of a buffered input reads ahead of itself:
+/// the lead, in bytes past the demand. The sink that runs the range chooses
+/// it, since only the executor knows how many ranges it runs at once; the
+/// loops here never default it. A zero lead cannot be built.
 ///
-/// Under [`CopyAhead::Advise`] a kernel copy between two different files asks
-/// for [`COPY_AHEAD_CHUNK_BYTES`](crate::tunables::COPY_AHEAD_CHUNK_BYTES) per
-/// call and, before each call, advises `WILLNEED` over the chunk it is about
-/// to copy and [`COPY_AHEAD_BYTES`](crate::tunables::COPY_AHEAD_BYTES) past
-/// it, clipped to the range, so the device queue stays full ahead of the
-/// copy's own shallow demand reads. Advice is best effort: the frontier moves
-/// by the bytes submitted, and a failed call is counted (`fadvise_failures`),
-/// never handled. Everything else, and every copy where the two descriptors
-/// are one file, either is not a regular file, or either cannot be stat-ed,
-/// asks for the whole remaining range per call as [`CopyAhead::Off`] does: the
-/// kernel checks a same-file copy for overlap only within one call, so
-/// chunking one would narrow that check.
+/// Every reader of a buffered input range is driven by the same adviser
+/// ([`ReadAhead`]), which advises `WILLNEED` in batches of
+/// [`COPY_AHEAD_CHUNK_BYTES`](crate::tunables::COPY_AHEAD_CHUNK_BYTES) up to
+/// the lead past the demand, clipped to the range, so the device queue stays
+/// full ahead of demand reads the kernel would otherwise serve at its default
+/// readahead depth:
 ///
-/// Advice is speculation, bounded by one chunk and the lead. Its first batch
-/// goes out before the first call, so where the kernel then refuses the copy
-/// (`EXDEV`, `ENOSYS`, a seccomp `EPERM`), up to that much was advised for a
-/// userspace fallback that reads the same bytes next but may fail or be
-/// cancelled first, and finds them resident only if they still are. The
-/// refusal is a property of the host, rare, and costs this once per range;
-/// an unadvised first call would cost every range of every run its
-/// cold-start read instead.
+/// - the kernel copy asks for one chunk per `copy_file_range` call and
+///   advises up to the end of that chunk plus the lead before each call;
+/// - the userspace copy after a kernel refusal continues the kernel copy's
+///   advice, and [`read_range`] over any buffered input (the io_uring
+///   writer's synchronous reads too) refills it whenever it has fallen a
+///   chunk behind, on the `WILLNEED` call grid;
+/// - the io_uring writer advises the same way as it admits its asynchronous
+///   reads, after its first read of the range is submitted.
 ///
-/// A filesystem that clones the range (a reflink) reads nothing, and the
-/// advice then warms the source for no reader; cloning needs block-aligned
-/// offsets on both sides, which frame offsets rarely are.
+/// The kernel copy takes advice only between two different regular files on
+/// one device, over spans the kernel's offsets express, on a filesystem
+/// known to copy through the page cache (ext4, xfs, btrfs, tmpfs: a
+/// heuristic for ordinary buffered mounts, which a DAX mount defeats), and
+/// not where both starts sit on the destination's block size on a filesystem
+/// that clones (xfs, btrfs), since a clone reads nothing. Anything else keeps
+/// one request for the whole remaining range per call and no advice: the
+/// kernel checks a same-file copy for overlap only within one call, refuses
+/// an unrepresentable span whole before moving a byte, and on a stacked,
+/// remote or unknown filesystem may copy without reading here at all.
+/// Direct inputs take no advice anywhere.
+///
+/// Advice is speculation, bounded by one chunk plus the lead past the bytes
+/// read. Up to that much goes out before the first kernel call, so where the
+/// kernel then refuses the copy (`EXDEV`, `ENOSYS`, a seccomp `EPERM`), it
+/// was advised for the userspace copy that reads the same bytes next, which
+/// may fail or be cancelled first, and finds them resident only if they still
+/// are. Advice is best effort: the frontier moves by the bytes submitted, and
+/// a failed call is counted (`fadvise_failures`), never handled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CopyAhead {
-    /// One request for the whole remaining range per call, and no advice.
-    Off,
-    /// Bounded calls, each advised ahead (see the type docs).
-    Advise,
+pub(crate) struct CopyAhead(std::num::NonZeroU64);
+
+impl CopyAhead {
+    /// A lead of `bytes`, which must not be zero (checked at compile time
+    /// where it is a constant).
+    pub(crate) const fn lead(bytes: u64) -> Self {
+        match std::num::NonZeroU64::new(bytes) {
+            Some(lead) => Self(lead),
+            None => panic!("a read-ahead lead of zero"),
+        }
+    }
 }
 
-/// The chunk and lead of an advised copy: the tunables in production, small
-/// values in tests, which cannot build ranges of many megabytes per case.
-#[cfg(target_os = "linux")]
+/// The chunk and lead of an advised range: the chunk tunable and the sink's
+/// lead in production, small values in tests, which cannot build ranges of
+/// many megabytes per case.
 #[derive(Clone, Copy, Debug)]
-struct Ahead {
+pub(crate) struct Ahead {
     chunk: u64,
     lead: u64,
 }
 
-#[cfg(target_os = "linux")]
 impl Ahead {
-    const TUNED: Self = Self {
-        chunk: crate::tunables::COPY_AHEAD_CHUNK_BYTES,
-        lead: crate::tunables::COPY_AHEAD_BYTES,
-    };
+    /// The sink's lead with the tuned chunk.
+    pub(crate) const fn of(ahead: CopyAhead) -> Self {
+        Self {
+            chunk: crate::tunables::COPY_AHEAD_CHUNK_BYTES,
+            lead: ahead.0.get(),
+        }
+    }
 }
 
 /// A raw `ssize_t` syscall return as a result: the count, or the thread's
@@ -435,9 +454,9 @@ pub(crate) fn copy_range(
         if !bounce_safe(in_fd, out_fd, offset, out.offset(), len) {
             return Err(unsafe_pair(input, offset, len));
         }
-        return copy_range_fallback(input, out, offset, len, cancel);
+        return copy_range_fallback(input, out, offset, len, cancel, None);
     }
-    let ahead = (ahead == CopyAhead::Advise).then_some(Ahead::TUNED);
+    let ahead = Some(Ahead::of(ahead));
     copy_range_with(
         input,
         out,
@@ -445,6 +464,9 @@ pub(crate) fn copy_range(
         len,
         ahead,
         cancel,
+        |part| {
+            crate::fadvise::will_need_extent(input.file(), part, cancel.handle());
+        },
         |off_in, off_out, chunk| {
             let off_out = off_out.map_or(std::ptr::null_mut(), std::ptr::from_mut);
             // The crate's one `copy_file_range`: std has no wrapper for it.
@@ -475,7 +497,8 @@ pub(crate) fn copy_range(
     if !bounce_safe(in_fd, out_fd, offset, out.offset(), len) {
         return Err(unsafe_pair(input, offset, len));
     }
-    copy_range_fallback(input, out, offset, len, cancel)
+    // There is no advice off Linux.
+    copy_range_fallback(input, out, offset, len, cancel, None)
 }
 
 /// The refusal of a userspace copy [`bounce_safe`] could not clear.
@@ -496,53 +519,37 @@ fn unsafe_pair(input: &InputFile, offset: u64, len: u64) -> Error {
 /// The [`copy_range`] loop over one `copy_file_range` attempt,
 /// `cfr(off_in, off_out, len)` (`off_out` is `None` for a cursor copy).
 /// Production passes the syscall; tests pass a fake that scripts the
-/// kernel's answers. `ahead` is `Some` where the sink granted read-ahead
-/// ([`CopyAhead::Advise`]); it takes effect only between two different files.
+/// kernel's answers. `ahead` is the sink's read-ahead ([`CopyAhead`]), or
+/// `None` in the tests of the unadvised loop; it takes effect only between
+/// two different regular files over representable spans. `advise` issues one
+/// batch of `WILLNEED` advice, as the kernel call is passed: production
+/// passes `fadvise::will_need_extent`, tests a recorder that can cancel.
+/// Advice time accumulates in the invocation's metrics and is published once
+/// at the end of the run (`read::emit_read_counters`), never per copy: the
+/// pool's workers copy concurrently.
 #[cfg(target_os = "linux")]
+#[allow(clippy::cast_possible_wrap, clippy::too_many_arguments)]
 #[inline(always)]
 fn copy_range_with(
     input: &InputFile,
     out: CopyOut<'_>,
-    offset: u64,
-    len: u64,
-    ahead: Option<Ahead>,
-    cancel: &crate::host::Recorder,
-    cfr: impl FnMut(&mut i64, Option<&mut i64>, usize) -> io::Result<usize>,
-) -> Result<()> {
-    let mut advice = ahead.and_then(|ahead| ReadAhead::of(input, out, offset, len, ahead));
-    let result = copy_kernel(input, out, offset, len, &mut advice, cancel, cfr);
-    if advice.is_some_and(|advice| advice.issued) {
-        // One emission per advised copy, on every exit (an error, a
-        // cancellation or a fallback too), not per call: the FIFO takes the
-        // running total.
-        cancel.metrics().fadvise.emit_willneed(cancel);
-    }
-    result
-}
-
-/// The loop of [`copy_range_with`], advising through `advice` where it is
-/// `Some`.
-#[cfg(target_os = "linux")]
-#[allow(clippy::cast_possible_wrap)]
-#[inline(always)]
-fn copy_kernel(
-    input: &InputFile,
-    out: CopyOut<'_>,
     mut offset: u64,
     mut len: u64,
-    advice: &mut Option<ReadAhead>,
+    ahead: Option<Ahead>,
     cancel: &crate::host::Recorder,
+    mut advise: impl FnMut(crate::fadvise::WillNeedExtent),
     mut cfr: impl FnMut(&mut i64, Option<&mut i64>, usize) -> io::Result<usize>,
 ) -> Result<()> {
+    let mut advice = ahead.and_then(|ahead| ReadAhead::for_copy(input, out, offset, len, ahead));
     let (start, end) = (offset, offset.saturating_add(len));
     let mut out_at = out.offset();
     while len > 0 {
         cancel.check()?;
-        let ask = match advice {
+        let ask = match &mut advice {
             Some(advice) => {
                 let ask = len.min(advice.ahead.chunk);
                 // Cancellation during the advice returns before the copy call.
-                advice.advise_through(input, offset.saturating_add(ask), end, cancel)?;
+                advice.advise_through(offset.saturating_add(ask), end, cancel, &mut advise)?;
                 ask
             }
             None => len,
@@ -567,7 +574,17 @@ fn copy_kernel(
                     )
                 {
                     record_fallback(len, &err, cancel);
-                    return copy_range_fallback(input, out, offset, len, cancel);
+                    // The userspace copy reads the same bytes through the
+                    // page cache: it continues the kernel copy's advice, or
+                    // starts its own where that copy could take none.
+                    let state = advice.or_else(|| {
+                        ahead.and_then(|ahead| ReadAhead::for_reads(input, offset, len, ahead))
+                    });
+                    let advising = state.map(|state| Advising {
+                        state,
+                        advise: &mut advise,
+                    });
+                    return copy_range_fallback(input, out, offset, len, cancel, advising);
                 }
                 return Err(copy_error(err, input, start, end));
             }
@@ -596,58 +613,172 @@ fn copy_kernel(
     Ok(())
 }
 
-/// The advice state of one copy under [`CopyAhead::Advise`].
-#[cfg(target_os = "linux")]
+/// The advice state of one range of a buffered input (see [`CopyAhead`]).
 #[derive(Clone, Copy, Debug)]
-struct ReadAhead {
+pub(crate) struct ReadAhead {
     ahead: Ahead,
     /// The range's bytes advice can be issued over, checked once.
     extent: crate::fadvise::WillNeedExtent,
     /// Where advice ends: nothing at or past it is advised. Set to the end
     /// of the range once the extent runs out, which stops the advice.
     advised_to: u64,
-    /// Whether any advice was submitted, so the copy emits its time.
-    issued: bool,
 }
 
-#[cfg(target_os = "linux")]
+/// Whether `len` bytes from `from` lie within what the kernel's `loff_t`
+/// offsets express.
+fn representable(from: u64, len: u64) -> bool {
+    from.checked_add(len)
+        .is_some_and(|end| end <= i64::MAX.cast_unsigned())
+}
+
 impl ReadAhead {
-    /// Advice for copying `len` bytes of `input` from `start` to `out`, or
-    /// `None` where the copy keeps the whole-range request: either end is
-    /// not a regular file (an output such as `/dev/null` or a FIFO, which
-    /// the kernel refuses to the userspace copy), the two are one file, or
-    /// either cannot be stat-ed (see [`CopyAhead`]); or nothing of the range
-    /// can be advised.
-    fn of(input: &InputFile, out: CopyOut<'_>, start: u64, len: u64, ahead: Ahead) -> Option<Self> {
-        let regular = |stat: &libc::stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG;
-        let src = fstat(input.file().as_raw_fd()).filter(regular)?;
-        let dst = fstat(out.file().as_raw_fd()).filter(regular)?;
-        if (src.st_dev, src.st_ino) == (dst.st_dev, dst.st_ino) || ahead.chunk == 0 {
+    /// Advice for reading `len` bytes of `input` from `start` through the
+    /// page cache, or `None` where none applies: a direct input, a source
+    /// that is not a regular file or cannot be stat-ed, a span the kernel's
+    /// offsets cannot express, or nothing of the range to advise (it lies
+    /// past the file's end).
+    pub(crate) fn for_reads(input: &InputFile, start: u64, len: u64, ahead: Ahead) -> Option<Self> {
+        Self::reading(input, start, len, ahead).map(|(advice, _)| advice)
+    }
+
+    /// [`Self::for_reads`], with the source's `fstat`.
+    fn reading(
+        input: &InputFile,
+        start: u64,
+        len: u64,
+        ahead: Ahead,
+    ) -> Option<(Self, libc::stat)> {
+        #[cfg(feature = "linux-direct-io")]
+        if input.direct_align().is_some() {
+            return None;
+        }
+        let src = fstat(input.file().as_raw_fd()).filter(is_regular)?;
+        if ahead.chunk == 0 || !representable(start, len) {
             return None;
         }
         let size = u64::try_from(src.st_size).ok()?;
         let extent = crate::fadvise::WillNeedExtent::within(size, start, len)?;
-        Some(Self {
+        let advice = Self {
             ahead,
             extent,
             advised_to: start,
-            issued: false,
-        })
+        };
+        Some((advice, src))
+    }
+
+    /// Advice for a kernel copy of `len` bytes of `input` from `start` to
+    /// `out`, or `None` where the copy keeps the whole-range request (see
+    /// [`CopyAhead`]): [`Self::for_reads`] refuses it; the destination is not
+    /// a regular file (`/dev/null`, a FIFO), sits on another device (which
+    /// the kernel refuses to the userspace copy, whose reads are advised on
+    /// their own) or is the source itself; either end cannot be stat-ed; the
+    /// destination span is unrepresentable; the filesystem is not known to
+    /// copy through the page cache; or both starts sit on the block size of
+    /// a filesystem that clones.
+    #[cfg(target_os = "linux")]
+    fn for_copy(
+        input: &InputFile,
+        out: CopyOut<'_>,
+        start: u64,
+        len: u64,
+        ahead: Ahead,
+    ) -> Option<Self> {
+        let (advice, src) = Self::reading(input, start, len, ahead)?;
+        let dst = fstat(out.file().as_raw_fd()).filter(is_regular)?;
+        if src.st_dev != dst.st_dev || src.st_ino == dst.st_ino {
+            return None;
+        }
+        let dst_start = match out {
+            CopyOut::At(_, at) => at,
+            // The cursor the kernel writes at; the caller owns it for the
+            // copy (see `CopyOut::Cursor`).
+            CopyOut::Cursor(mut file) => {
+                use std::io::Seek as _;
+                file.stream_position().ok()?
+            }
+        };
+        if !representable(dst_start, len) {
+            return None;
+        }
+        match copy_route(out.file().as_raw_fd())? {
+            CopyRoute::Splices => Some(advice),
+            CopyRoute::MayClone { block } => {
+                let aligned = |at: u64| at.is_multiple_of(block);
+                (!(aligned(start) && aligned(dst_start))).then_some(advice)
+            }
+        }
     }
 
     /// Advise up to `copied_to` (the end of the chunk about to be copied)
-    /// plus the lead, clipped to `end`, in batches of one chunk with the
-    /// token checked before each. A batch the extent no longer covers (the
-    /// file was shorter than the range when checked) ends the advice for
-    /// good; the copy itself finds the short input.
+    /// plus the lead, clipped to `end`: the kernel copy's exact target before
+    /// each call. The token is checked before each batch and once after.
     fn advise_through(
         &mut self,
-        input: &InputFile,
         copied_to: u64,
         end: u64,
         cancel: &crate::host::Recorder,
+        advise: &mut dyn FnMut(crate::fadvise::WillNeedExtent),
     ) -> Result<()> {
         let want = copied_to.saturating_add(self.ahead.lead).min(end);
+        self.advise_to(want, end, cancel, advise)?;
+        // Advice can take a while; a token tripped during it stops the copy
+        // before its next call.
+        cancel.check()
+    }
+
+    /// Keep advice up to the lead past `pos` (the next byte a reader will
+    /// ask for), clipped to `end`, for readers that move by less than a
+    /// chunk at a time: on the first call it advises the whole first window;
+    /// after that it refills only once the frontier has fallen a chunk behind
+    /// its target (or the demand has caught up with it), ending each refill
+    /// on the `WILLNEED` call grid so consecutive refills split no call, and
+    /// advises the range's tail whole once the target reaches the end. The
+    /// frontier never advises bytes the reader has already passed.
+    pub(crate) fn refill(
+        &mut self,
+        pos: u64,
+        end: u64,
+        cancel: &crate::host::Recorder,
+        advise: &mut dyn FnMut(crate::fadvise::WillNeedExtent),
+    ) -> Result<()> {
+        // Bytes the reader has passed are not worth advising: a reader whose
+        // reservations outrun the lead moves the frontier up to it.
+        if self.advised_to < pos {
+            self.advised_to = pos.min(end);
+        }
+        let target = pos.saturating_add(self.ahead.lead).min(end);
+        if target <= self.advised_to {
+            return Ok(());
+        }
+        let covered = self.advised_to > pos;
+        if covered && target < end && target - self.advised_to < self.ahead.chunk {
+            return Ok(());
+        }
+        let grid = crate::tunables::WILLNEED_CALL_BYTES;
+        let to = if target == end {
+            end
+        } else {
+            let on_grid = target - target % grid;
+            if on_grid > self.advised_to {
+                on_grid
+            } else {
+                target
+            }
+        };
+        self.advise_to(to, end, cancel, advise)
+    }
+
+    /// Advise from the frontier to `want` in batches of one chunk, the token
+    /// checked before each. A batch the extent no longer covers (the file
+    /// was shorter than the range when checked) ends the advice for good;
+    /// the read itself finds the short input.
+    fn advise_to(
+        &mut self,
+        want: u64,
+        end: u64,
+        cancel: &crate::host::Recorder,
+        advise: &mut dyn FnMut(crate::fadvise::WillNeedExtent),
+    ) -> Result<()> {
         // loop-ends: `advised_to` grows by each nonempty batch, or the loop
         // breaks; it is bounded by `want`.
         while self.advised_to < want {
@@ -657,14 +788,67 @@ impl ReadAhead {
                 self.advised_to = end;
                 break;
             };
-            crate::fadvise::will_need_extent(input.file(), part, cancel.handle());
+            // One batch: many `WILLNEED` calls (`fadvise::will_need_extent`
+            // splits it), with the token checked only between batches.
+            advise(part);
             // Submitted, whatever the calls returned: advice is a hint.
             self.advised_to += part.len();
-            self.issued = true;
         }
-        // Advice can take a while; a token tripped during it stops the copy
-        // before its next call.
-        cancel.check()
+        Ok(())
+    }
+}
+
+/// A buffered range's advice and the call that issues it, as [`read_range`]
+/// takes them.
+pub(crate) struct Advising<'a> {
+    pub(crate) state: ReadAhead,
+    pub(crate) advise: &'a mut dyn FnMut(crate::fadvise::WillNeedExtent),
+}
+
+/// Whether an `fstat` result is a regular file.
+fn is_regular(stat: &libc::stat) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFREG
+}
+
+/// How a filesystem's own `copy_file_range` treats a copy within it.
+#[cfg(target_os = "linux")]
+enum CopyRoute {
+    /// Splices through the page cache: advice serves it.
+    Splices,
+    /// May clone ranges whose starts sit on `block` on both sides, reading
+    /// nothing, and splices otherwise.
+    MayClone { block: u64 },
+}
+
+/// The copy route of the filesystem holding `fd`, by its type: only the
+/// local filesystems known to copy through the page cache, the rest (remote,
+/// stacked, unknown, or a failed `fstatfs`) `None`. A heuristic for ordinary
+/// buffered mounts: a DAX mount of ext4 or xfs bypasses the page cache.
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::unnecessary_cast
+)]
+fn copy_route(fd: RawFd) -> Option<CopyRoute> {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // Safety: `stat` is a valid out pointer for one `struct statfs`.
+    if unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // Safety: `fstatfs` returned 0, so it initialised `stat`.
+    let stat = unsafe { stat.assume_init() };
+    // `f_type` and the magics differ in signedness between C libraries.
+    let kind = stat.f_type as u64;
+    // `f_bsize` is signed on glibc and unsigned on musl.
+    #[allow(clippy::useless_conversion)]
+    let block = u64::try_from(stat.f_bsize).ok().filter(|&b| b > 0);
+    if kind == libc::EXT4_SUPER_MAGIC as u64 || kind == libc::TMPFS_MAGIC as u64 {
+        Some(CopyRoute::Splices)
+    } else if kind == libc::XFS_SUPER_MAGIC as u64 || kind == libc::BTRFS_SUPER_MAGIC as u64 {
+        Some(CopyRoute::MayClone { block: block? })
+    } else {
+        None
     }
 }
 
@@ -694,7 +878,9 @@ pub(crate) trait ReadSink {
 /// buffers; nothing here flushes a partial one).
 ///
 /// A direct input is read in aligned chunks through `scratch` (see the
-/// module docs); a buffered one never touches it.
+/// module docs); a buffered one never touches it. A buffered read with
+/// `advice` refills it before each reservation ([`ReadAhead::refill`]); a
+/// direct one takes none.
 pub(crate) fn read_range(
     input: &InputFile,
     mut offset: u64,
@@ -702,6 +888,7 @@ pub(crate) fn read_range(
     cancel: &crate::host::Recorder,
     sink: &mut impl ReadSink,
     scratch: &mut DirectScratch,
+    mut advice: Option<Advising<'_>>,
 ) -> Result<()> {
     #[cfg(feature = "linux-direct-io")]
     if let Some(align) = input.direct_align() {
@@ -709,8 +896,12 @@ pub(crate) fn read_range(
     }
     let _ = scratch;
     let file = input.file();
+    let end = offset.saturating_add(len);
     while len > 0 {
         cancel.check()?;
+        if let Some(Advising { state, advise }) = &mut advice {
+            state.refill(offset, end, cancel, *advise)?;
+        }
         let want = len_to_usize(len);
         let dst = sink.space(want)?;
         if dst.is_empty() || dst.len() > want {
@@ -830,13 +1021,15 @@ impl ReadSink for Bounce<'_> {
 /// Userspace fallback when the kernel refuses the copy: [`read_range`] into
 /// a bounce buffer that writes `out` at its cursor or its explicit offset,
 /// as the kernel copy would have. An `At` fallback is as safe under
-/// concurrent pool workers as the kernel copy it replaces.
+/// concurrent pool workers as the kernel copy it replaces. `advice` reads a
+/// buffered input ahead (see [`CopyAhead`]).
 fn copy_range_fallback(
     input: &InputFile,
     out: CopyOut<'_>,
     offset: u64,
     len: u64,
     cancel: &crate::host::Recorder,
+    advice: Option<Advising<'_>>,
 ) -> Result<()> {
     let mut sink = Bounce {
         buf: vec![0u8; crate::write::IO_BUF_BYTES],
@@ -849,6 +1042,7 @@ fn copy_range_fallback(
         cancel,
         &mut sink,
         &mut DirectScratch::default(),
+        advice,
     )
 }
 
@@ -969,6 +1163,9 @@ mod tests {
             len,
             ahead,
             invocation,
+            |part| {
+                crate::fadvise::will_need_extent(input.file(), part, invocation.handle());
+            },
             |off_in, off_out, asked| {
                 let advised_to = crate::fadvise::tests::willneed_since(advice_from)
                     .iter()
@@ -1162,12 +1359,14 @@ mod tests {
     }
 
     /// A refusal on the first call under read-ahead falls back as it does
-    /// without, counted once, the data exact.
+    /// without, counted once, the data exact; what was advised before that
+    /// call is exactly one chunk and the lead, and nothing after it.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_advised_copy_refused_at_once_falls_back() {
         for explicit in [false, true] {
             let invocation = crate::host::Call::detached();
+            let advice_from = crate::fadvise::tests::attempt_count();
             let (result, written, bytes, asks) = run_in(
                 &[Step::Errno(libc::EXDEV)],
                 5_000,
@@ -1185,14 +1384,122 @@ mod tests {
                 1,
                 "explicit {explicit}: no kernel call after it"
             );
+            let frontier = SMALL.chunk + SMALL.lead;
+            assert_eq!(asks[0].advised_to, frontier, "explicit {explicit}");
+            assert_advised_once(advice_from, 0..frontier);
             let metrics = &invocation.metrics().writer;
             assert_eq!(metrics.copy_range_fallback_ranges.load(Relaxed), 1);
         }
     }
 
+    /// After a refused first call on a range longer than the first advice
+    /// window, the userspace copy continues the kernel copy's advice from
+    /// where it stopped (never from the range's start again) and keeps it
+    /// moving through the range. The lead exceeds the bounce copy's
+    /// reservation, so the reader never passes the frontier and the advice
+    /// stays contiguous.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fallback_continues_the_kernel_copys_advice() {
+        let ahead = Ahead {
+            chunk: 128 * 1024,
+            lead: 2 * crate::write::IO_BUF_BYTES as u64,
+        };
+        let len = 8 * crate::write::IO_BUF_BYTES;
+        let frontier = ahead.chunk + ahead.lead;
+        let invocation = crate::host::Call::detached();
+        let advice_from = crate::fadvise::tests::attempt_count();
+        let (result, written, bytes, asks) = run_in(
+            &[Step::Errno(libc::EXDEV)],
+            len,
+            0,
+            len as u64,
+            0,
+            true,
+            Some(ahead),
+            &invocation,
+        );
+        result.unwrap();
+        assert_eq!(written, bytes);
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].advised_to, frontier, "the kernel copy's frontier");
+        let spans = crate::fadvise::tests::willneed_since(advice_from);
+        let mut at = 0;
+        for &(offset, span) in &spans {
+            assert_eq!(offset, at, "a gap or a restart in {spans:?}");
+            at += span;
+        }
+        assert!(
+            spans.iter().any(|&(offset, _)| offset == frontier),
+            "the fallback's first advice starts at the frontier: {spans:?}"
+        );
+        assert!(
+            at > frontier && at <= len as u64,
+            "the fallback moved the advice on: {spans:?}"
+        );
+    }
+
+    /// A reader of small reservations refills its advice in chunk batches,
+    /// not per reservation: the first window whole, then a batch each time
+    /// the frontier falls a chunk behind, and the range's tail at the end,
+    /// tiling the range once.
+    #[test]
+    fn a_reader_refills_its_advice_a_chunk_at_a_time() {
+        let dir = crate::path_guard::tests::scratch();
+        let (input, bytes) = patterned_input(dir.path(), 100_000);
+        let ahead = Ahead {
+            chunk: 8_000,
+            lead: 24_000,
+        };
+        let invocation = crate::host::Call::detached();
+        let mut batches: Vec<(u64, u64)> = Vec::new();
+        let mut advise = |part: crate::fadvise::WillNeedExtent| {
+            let at = batches.last().map_or(0, |&(at, len)| at + len);
+            batches.push((at, part.len()));
+        };
+        let Some(state) = ReadAhead::for_reads(&input, 0, 100_000, ahead) else {
+            // Off Linux there is no advice to drive.
+            return;
+        };
+        let mut sink = Scripted {
+            sizes: VecDeque::from(vec![1_000; 100]),
+            buf: Vec::new(),
+            got: Vec::new(),
+        };
+        read_range(
+            &input,
+            0,
+            100_000,
+            &invocation,
+            &mut sink,
+            &mut DirectScratch::default(),
+            Some(Advising {
+                state,
+                advise: &mut advise,
+            }),
+        )
+        .unwrap();
+        assert_eq!(sink.got, bytes);
+        let total: u64 = batches.iter().map(|&(_, len)| len).sum();
+        assert_eq!(
+            total, 100_000,
+            "the advice covers the range once: {batches:?}"
+        );
+        assert!(
+            batches.iter().all(|&(_, len)| len <= ahead.chunk),
+            "{batches:?}"
+        );
+        assert!(
+            batches.len() < 20,
+            "refilled per chunk, not per reservation: {batches:?}"
+        );
+    }
+
     /// The production loop under the tuned read-ahead, between two real
-    /// files over more than two chunks: the kernel copies it (no fallback),
-    /// the bytes are exact, and the advice tiles the range once.
+    /// files over more than two chunks: the bytes are exact and the advice
+    /// tiles the range once, whichever transport ran. Where the scratch
+    /// filesystem or a sandbox refuses the kernel copy, the fallback copies
+    /// it, and the kept errno must be one of the refusals.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_tuned_advised_copy_crosses_chunks_in_the_kernel() {
@@ -1209,19 +1516,123 @@ mod tests {
             CopyOut::Cursor(&out),
             77,
             len,
-            CopyAhead::Advise,
+            CopyAhead::lead(crate::tunables::COPY_AHEAD_BYTES),
             &invocation,
         )
         .unwrap();
         drop(out);
         let metrics = &invocation.metrics().writer;
-        assert_eq!(
-            metrics.copy_range_fallback_ranges.load(Relaxed),
-            0,
-            "the scratch filesystem copies within itself in the kernel"
-        );
+        if metrics.copy_range_fallback_ranges.load(Relaxed) > 0 {
+            let errno = metrics.copy_range_fallback_errno.load(Relaxed);
+            assert!(refusal_name(errno).is_some(), "errno {errno}");
+        }
         assert_eq!(std::fs::read(&out_path).unwrap(), bytes[77..]);
         assert_advised_once(advice_from, 77..77 + len);
+    }
+
+    /// A span the kernel's offsets cannot express keeps the whole-range
+    /// request, which the kernel refuses before moving a byte, and advises
+    /// nothing: on the source side, the explicit destination side and the
+    /// cursor side, each case failing exactly one of the checks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unrepresentable_span_is_asked_whole_and_unadvised() {
+        use std::io::{Seek as _, SeekFrom};
+        let len = i64::MAX.cast_unsigned();
+        for (case, start, out_at, explicit) in [
+            ("source", 1, 0, true),
+            ("explicit destination", 0, 1, true),
+            ("cursor", 0, 1, false),
+        ] {
+            let dir = crate::path_guard::tests::scratch();
+            let (input, _) = patterned_input(dir.path(), 10_000);
+            let mut out = std::fs::File::create(dir.path().join("out.bin")).unwrap();
+            out.seek(SeekFrom::Start(out_at)).unwrap();
+            let target = if explicit {
+                CopyOut::At(&out, out_at)
+            } else {
+                CopyOut::Cursor(&out)
+            };
+            let (mut advised, mut asked) = (0, Vec::new());
+            let err = copy_range_with(
+                &input,
+                target,
+                start,
+                len,
+                Some(SMALL),
+                &crate::host::Call::detached(),
+                |_| advised += 1,
+                |_, _, n| {
+                    asked.push(n);
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(errno_of(&err), Some(libc::EIO), "{case}: {err}");
+            assert_eq!(asked, [len_to_usize(len)], "{case}: one whole request");
+            assert_eq!(advised, 0, "{case}: no advice");
+        }
+    }
+
+    /// The token is checked between advice batches: tripped in the first of
+    /// the four initial batches, no further batch is issued and the kernel
+    /// is never asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancellation_during_the_first_advice_batch_stops_the_advice() {
+        let (batches, calls, err) = cancel_in_batch(1);
+        assert!(matches!(err.kind(), ErrorKind::Cancelled), "{err}");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(calls, 0);
+    }
+
+    /// And once more after the advice: tripped in the last initial batch,
+    /// every batch has run to the first call's frontier, and the kernel is
+    /// still never asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancellation_during_the_last_advice_batch_stops_before_the_copy() {
+        let (batches, calls, err) = cancel_in_batch(4);
+        assert!(matches!(err.kind(), ErrorKind::Cancelled), "{err}");
+        assert_eq!(batches.len(), 4);
+        assert_eq!(
+            batches.iter().sum::<u64>(),
+            SMALL.chunk + SMALL.lead,
+            "the advice reached the first call's frontier"
+        );
+        assert_eq!(calls, 0);
+    }
+
+    /// Copy 9,000 bytes under [`SMALL`], cancelling inside advice batch
+    /// `at` (counted from 1): the batch lengths issued, the kernel calls
+    /// made, and the error.
+    #[cfg(target_os = "linux")]
+    fn cancel_in_batch(at: usize) -> (Vec<u64>, usize, Error) {
+        let dir = crate::path_guard::tests::scratch();
+        let (input, _) = patterned_input(dir.path(), 10_000);
+        let out = std::fs::File::create(dir.path().join("out.bin")).unwrap();
+        let invocation = crate::host::Call::detached();
+        let (mut batches, mut calls) = (Vec::new(), 0);
+        let err = copy_range_with(
+            &input,
+            CopyOut::At(&out, 0),
+            0,
+            9_000,
+            Some(SMALL),
+            &invocation,
+            |part| {
+                batches.push(part.len());
+                if batches.len() == at {
+                    invocation.handle().cancel();
+                }
+            },
+            |_, _, n| {
+                calls += 1;
+                Ok(n)
+            },
+        )
+        .unwrap_err();
+        (batches, calls, err)
     }
 
     /// A short call under read-ahead is progress: the next call asks for at
@@ -1284,8 +1695,7 @@ mod tests {
             .write(true)
             .open(dir.path().join("in.bin"))
             .unwrap();
-        let advice_from = crate::fadvise::tests::attempt_count();
-        let mut asked = Vec::new();
+        let (mut advised, mut asked) = (0, Vec::new());
         copy_range_with(
             &input,
             CopyOut::At(&same, 6_000),
@@ -1293,6 +1703,7 @@ mod tests {
             3_000,
             Some(SMALL),
             &crate::host::Call::detached(),
+            |_| advised += 1,
             |off_in, off_out, n| {
                 // Moves nothing for real: the request shape is the claim.
                 asked.push(n);
@@ -1305,7 +1716,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(asked, [3_000]);
-        assert!(crate::fadvise::tests::willneed_since(advice_from).is_empty());
+        assert_eq!(advised, 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -1381,6 +1792,7 @@ mod tests {
             &crate::host::Call::detached(),
             &mut sink,
             &mut DirectScratch::default(),
+            None,
         )
         .unwrap();
         assert_eq!(sink.got, bytes[10..910]);
@@ -1431,6 +1843,7 @@ mod tests {
                 &crate::host::Call::detached(),
                 &mut sink,
                 &mut scratch,
+                None,
             )
             .unwrap();
             assert_eq!(sink.got, bytes[offset..], "offset {offset}");
@@ -1448,6 +1861,7 @@ mod tests {
             &crate::host::Call::detached(),
             &mut sink,
             &mut scratch,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -1479,6 +1893,7 @@ mod tests {
                 &crate::host::Call::detached(),
                 &mut sink,
                 &mut DirectScratch::default(),
+                None,
             )
             .unwrap_err();
             assert!(
@@ -1509,7 +1924,7 @@ mod tests {
             CopyOut::At(&out, 5),
             33,
             (len - 33) as u64,
-            CopyAhead::Advise,
+            CopyAhead::lead(crate::tunables::COPY_AHEAD_BYTES),
             &invocation,
         )
         .unwrap();
@@ -1527,7 +1942,7 @@ mod tests {
             CopyOut::At(&same, 0),
             10,
             10,
-            CopyAhead::Advise,
+            CopyAhead::lead(crate::tunables::COPY_AHEAD_BYTES),
             &invocation,
         )
         .unwrap_err();
@@ -1554,6 +1969,7 @@ mod tests {
                 &crate::host::Call::detached(),
                 &mut sink,
                 &mut DirectScratch::default(),
+                None,
             )
             .unwrap_err();
             assert!(

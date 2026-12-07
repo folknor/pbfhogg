@@ -42,6 +42,11 @@ use crate::direct_io::{alloc_aligned_zeroed, round_up};
 /// Registered file descriptor index for the output file.
 const OUT_FD_IDX: u32 = 0;
 
+/// The read-ahead lead of the ring's range reads of a buffered input: the
+/// buffered writer's, since one thread admits one range at a time.
+const RANGE_READ_AHEAD: super::copy_range::CopyAhead =
+    super::copy_range::CopyAhead::lead(crate::tunables::COPY_AHEAD_BYTES);
+
 /// Set in the user_data of a range read; clear in a write's, whose upper
 /// bits hold a length of at most `IO_BUF_BYTES << 16`.
 const UD_READ: u64 = 1 << 63;
@@ -979,20 +984,60 @@ impl UringState {
             )
         })?;
         let align = input.direct_align();
+        // A buffered input is read ahead of the ring's demand, as every
+        // buffered range read is (`copy_range::CopyAhead`); this writer runs
+        // one range's admission at a time on one thread, so it takes the full
+        // lead. A direct input takes none (`for_reads` refuses it).
+        let mut state = super::copy_range::ReadAhead::for_reads(
+            input,
+            offset,
+            len,
+            super::copy_range::Ahead::of(RANGE_READ_AHEAD),
+        );
+        let mut advise = |part| {
+            crate::fadvise::will_need_extent(input.file(), part, cancel.handle());
+        };
         if !self.async_reads || align.is_some_and(|a| a > self.pool.base_align) {
             let mut scratch = std::mem::take(&mut self.scratch);
-            let result =
-                super::copy_range::read_range(input, offset, len, cancel, self, &mut scratch);
+            let advising = state.map(|state| super::copy_range::Advising {
+                state,
+                advise: &mut advise,
+            });
+            let result = super::copy_range::read_range(
+                input,
+                offset,
+                len,
+                cancel,
+                self,
+                &mut scratch,
+                advising,
+            );
             self.scratch = scratch;
             return result;
         }
         let buf_size = self.pool.buf_size as u64;
+        let mut first = true;
         while offset < end {
             cancel.check()?;
             offset = match align {
                 None => {
                     let want = (end - offset).min(buf_size);
-                    offset + self.queue_buffered(input, offset, want)? as u64
+                    let queued = offset + self.queue_buffered(input, offset, want)? as u64;
+                    if let Some(state) = &mut state
+                        && queued < end
+                    {
+                        if first {
+                            // The range's first read goes to the kernel ahead
+                            // of its first advice batches, which take a while
+                            // (`enter` makes a submission attempt; an
+                            // interrupted one leaves the read for the next).
+                            self.enter(0)
+                                .map_err(|e| e.context("io_uring range read submit failed"))?;
+                        }
+                        state.refill(queued, end, cancel, &mut advise)?;
+                    }
+                    first = false;
+                    queued
                 }
                 Some(a) => {
                     // As `copy_range::read_range` chunks a direct input: each
@@ -1360,6 +1405,8 @@ impl UringState {
             &self.invocation,
             &mut sink,
             &mut self.scratch,
+            // Demand only: its bytes were asked for when the read was queued.
+            None,
         );
         match read_result {
             Ok(()) => read

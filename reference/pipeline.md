@@ -58,10 +58,11 @@ The streamed routes issue no payload `WILLNEED` advice ahead of the
 workers; the completed-schedule routes do. A buffered walker reads at most
 a probe per refill and advises nothing; its header helpers read ahead of it.
 That includes the `sort` and `cat --dedupe` pass 1 walk: the bodies its pass 2
-copies are read ahead by the copy itself, where the buffered writer runs it
-(`write::copy_range::CopyAhead`): bounded `copy_file_range` calls, each after
-`WILLNEED` advice over the chunk and a fixed lead past it. The `pwrite` pool
-and the io_uring writer give their copies no such advice.
+copies are read ahead by the copy itself (`write::copy_range::CopyAhead`):
+bounded `copy_file_range` calls, each after `WILLNEED` advice over the chunk
+and a lead past it, the full lead on the buffered writer and one split among
+the workers on the `pwrite` pool. The io_uring writer reads its copies on its
+own ring and gives them no such advice.
 
 ### Ordered pread pool
 
@@ -488,8 +489,8 @@ shares (`crates/lib/src/commands/blob_merge.rs`).
    header's claim.
 2. Non-overlapping, intra-sorted blobs: raw passthrough, coalesced into
    one queued range copy per contiguous stretch of an input where the
-   output can splice (the buffered writer runs it as bounded
-   `copy_file_range` calls that read ahead of themselves). Overlapping or intra-unsorted blobs: decode → k-way
+   output can splice (run as bounded `copy_file_range` calls that read
+   ahead of themselves). Overlapping or intra-unsorted blobs: decode → k-way
    merge over borrowed cursors (one per opened blob, a small heap of
    cursor heads, elements of one ID emitted as a group ordered by version)
    → re-encode → frame on the sweep's worker, one sweep per run: an overlap

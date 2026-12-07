@@ -11,7 +11,7 @@
 //! their range (internally out of order, or a block no single index
 //! describes), and groups the flagged ones into kind-bounded overlap runs.
 //! Pass 2 ([`write_sort_plan`] or [`write_dedupe_plan`]) writes the entries in order: a frame outside every
-//! run is copied through (coalesced into one `copy_file_range` per contiguous
+//! run is copied through (coalesced into one queued range copy per contiguous
 //! stretch of one input where the output can splice, or reframed with a
 //! scanned index where its own is missing or false), and each overlap run is
 //! decoded, merged by a k-way merge over borrowed cursors (`sweep.rs`) and
@@ -1932,9 +1932,10 @@ struct PlanWriter<'a> {
     use_copy_range: bool,
     counts: WriteCounts,
     /// Passthrough coalescer: adjacent blobs contiguous in one input collapse
-    /// into one `copy_file_range`. On already-sorted input this is the entire
-    /// file, cutting the syscall count from O(blobs) to O(1). Mirrors the
-    /// contiguous-range coalescer in apply_changes.
+    /// into one queued range copy. On already-sorted input this is the entire
+    /// file, cutting the writer jobs from O(blobs) to O(1); the writer runs
+    /// each as bounded `copy_file_range` calls (`write::copy_range`). Mirrors
+    /// the contiguous-range coalescer in apply_changes.
     copy: CopyRun,
     frame_buf: FrameBuf,
     /// The next plan entry to write.
@@ -2066,7 +2067,7 @@ fn run_window(workers: usize) -> std::num::NonZeroUsize {
     .unwrap_or(std::num::NonZeroUsize::MIN)
 }
 
-/// The in-flight `copy_file_range` stretch: (source, start, end).
+/// The in-flight stretch of one queued range copy: (source, start, end).
 #[derive(Default)]
 struct CopyRun(Option<(usize, u64, u64)>);
 

@@ -240,6 +240,8 @@ mod tests {
     struct Pattern(usize);
 
     impl crate::read::header_walker::Positional for Pattern {
+        const WINDOWS: bool = false;
+
         fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
             let start = usize::try_from(offset).unwrap_or(usize::MAX);
             if start.saturating_add(buf.len()) > self.0 {
@@ -249,14 +251,6 @@ mod tests {
                 *b = byte(start + i);
             }
             Ok(())
-        }
-
-        fn read_cached(&self, _buf: &mut [u8], _offset: u64) -> crate::read::header_walker::Cached {
-            crate::read::header_walker::Cached::Unsupported
-        }
-
-        fn will_need(&self, _offset: u64, _len: u64, _invocation: &crate::host::Invocation) -> u64 {
-            0
         }
     }
 

@@ -730,6 +730,21 @@
 
 ### Changed
 
+- **Cold header walks of files of small blobs read less.** A buffered
+  header walk (index-only `inspect`, the `tags-filter`, `getid` and
+  `extract` schedules and others) no longer reads 1 MiB windows across the
+  blob bodies it skips, or advises the OS to prefetch 32 MiB past them. Its
+  helper threads read the headers ahead instead. On bygg, cold Germany
+  `inspect` went from 429 to 294 ms with substantially fewer sampled device
+  reads, cold
+  Europe `inspect` from 3.2 to 1.9 s, and a cold Germany `tags-filter
+  r/type=multipolygon` from 2.59 to 2.47 s. Fully cached Germany `inspect`
+  is level. If the helper threads cannot start, a cold walk of small blobs is
+  slower than before. `sort` and `cat --dedupe` pass 1 keep the windows and
+  the prefetch, since their pass 2 copies the bodies those warm. Walks opened
+  with `O_DIRECT` keep their windows too; index-only `inspect --direct-io`
+  walks buffered, so it gets this change.
+
 - **`getparents` reads every input the same way.** It no longer estimates
   the file's blob count to choose between a header walk and a full scan:
   it scans frame headers and reads only selected data bodies on regular PBF

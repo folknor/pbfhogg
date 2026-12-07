@@ -1,5 +1,15 @@
 # Sort
 
+## Pass 1 keeps its read-ahead (bygg, 2026-12-07, against `087cadf9`)
+
+With no dense windows or advice in its pass 1 header walk, cold Germany sort
+was slower: `sort-cold --variant indexed --rounds 4`, 3,421 ms to 3,661 ms,
+slower in 4 of 4 (invocation `053f1d78`). Pass 1 got faster and pass 2's copy
+slower, since pass 2 gives no advice of its own and had been copying bodies
+the walk warmed. The pass 1 walk is granted the old policy, which brings it
+back to 3,350 ms against 3,298 ms, paired -10 ms (`029e5ecb`). See
+`read-pipeline.md`, "Header windows off beside the helpers".
+
 ## Pass-1 decode share on cold unsorted Germany (bygg, 2026-11-30, `318efea5`)
 
 ```sh
@@ -614,8 +624,8 @@ the cargo `target/` dir, not the sort scratch path).
   correct for the two-pass shape.
 
 The walk term behind the europe pass-1 regression, why batched exact
-probes cannot flatten it, and the cold read-ahead the walker now does on
-files of small blobs are in `reference/blob-density.md` "The walk term";
+probes cannot flatten it, and the cold read-ahead the pass 1 walk is granted
+on files of small blobs are in `reference/blob-density.md` "The walk term";
 sort pass 1 on europe has not been re-measured since.
 
 #### Correctness: intra-blob disorder (fixed 2026-07-11)

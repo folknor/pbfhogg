@@ -1,5 +1,17 @@
 # Cat
 
+## Dedupe pass 1 keeps its read-ahead (bygg, 2026-12-07, against `087cadf9`)
+
+With no dense windows or advice in its pass 1 header walk, `cat --dedupe` of
+two inputs got slower, because pass 2's passthrough copy had been reading
+bodies the walk warmed. Matched `dedupe-pair --dataset denmark --with
+one-relation --cache cold --rounds 4`: 335 ms to 433 ms, slower in 4 of 4
+(invocation `7e5ac9e3`). The self-merge (`dedupe-self`, Germany), which never
+reaches passthrough, was level (`9fd165e3`). The pass 1 walk is therefore
+granted the old windows and advice, which brings `dedupe-pair` back to 321 ms
+against 325 ms (`dbd064ac`) and `dedupe-self` to 8,141 ms against 8,166 ms
+(`d7c0b5d1`). See `read-pipeline.md`, "Header windows off beside the helpers".
+
 ## Direct type-filtered cat reads ahead (bygg, 2026-12-01, against `4a3df15d`)
 
 `cat --type way --direct-io` walks raw frames over a direct `FileReader`

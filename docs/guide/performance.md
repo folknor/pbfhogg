@@ -92,7 +92,7 @@ only on such a dataset.
 | add-locations-to-ways (sparse) | **1401 ms** | 7486 ms | **5.3x** |
 | add-locations-to-ways (external) | **1938 ms** | 7479 ms | **3.9x** |
 
-The largest speedups come from blob passthrough (sort, apply-changes, cat --type) where pbfhogg avoids decompressing and re-compressing unmodified blobs entirely. The commands that answer from indexdata (inspect, inspect tags --type way, getid) spend most of their cold time walking the blob headers. Each header's position comes from the one before it, so on a cold cache the walk reads ahead in 1 MiB windows on files of small blobs like this one, rather than paying one device latency per blob; a walk whose headers are already cached reads them alone.
+The largest speedups come from blob passthrough (sort, apply-changes, cat --type) where pbfhogg avoids decompressing and re-compressing unmodified blobs entirely. The commands that answer from indexdata (inspect, inspect tags --type way, getid) spend most of their cold time walking the blob headers. Each header's position comes from the one before it, so on a cold cache a walk that reads one header at a time pays one device latency per blob. When the figures above were taken, the walk read ahead in 1 MiB windows on files of small blobs like this one. Since then, helper threads read the headers ahead of the walk instead, without reading the blob bodies between them.
 
 ## Extract benchmarks
 

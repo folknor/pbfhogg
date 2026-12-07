@@ -417,37 +417,26 @@ pub(crate) const DEFAULT_MAX_WINDOW: usize = 65_536;
 /// Size of the initial header probe `pread` per blob. One page covers the
 /// 4-byte length prefix plus the header bytes for essentially every blob
 /// in real PBFs; the fallback path in `next_header` handles the rare
-/// exception where a blob's header exceeds the probe window. The walk uses
-/// it where recent frames are large; dense files read
+/// exception where a blob's header exceeds the probe window. A buffered
+/// header walk reads at most this much at each refill; an `O_DIRECT` walk of
+/// dense frames, and a buffered walk granted read-ahead, read
 /// [`HEADER_WINDOW_SIZE`] windows instead.
 pub(crate) const HEADER_PROBE_SIZE: usize = 4096;
 
-/// Size of a header walk's read when its recent frames are dense
-/// ([`HEADER_WINDOW_DENSE_FRAME_BYTES`]) and its recent cache-only reads
-/// missed ([`HEADER_WINDOW_MISS_STREAK`]): one `pread` covering the next
-/// header and the frames after it, kept across payload skips so the headers
-/// inside it cost no syscall. The walk's frame N+1 offset is only known from
-/// frame N's header, so on a cold cache a 4 KiB probe per frame is one
-/// device latency per frame with nothing else in flight; a window this size
-/// resolves many headers per latency. It is still one synchronous read: under
-/// the walk's `fadvise(RANDOM)` Linux fills it in readahead-sized steps, one
-/// after another, so a run of windows alone keeps one request in flight
-/// ([`HEADER_WALK_PREFETCH_BYTES`] is what deepens it). It bounds what the
-/// walk's own window read fetches past its last header when the walk stops
-/// early (index-only `inspect` at its first unindexed data blob); its
-/// `WILLNEED` advice and its helpers can reach further.
+/// Size of an `O_DIRECT` header walk's read when its recent frames are dense
+/// ([`HEADER_WINDOW_DENSE_FRAME_BYTES`]) for [`HEADER_WINDOW_STREAK`]
+/// refills: one `pread` covering the next header and the frames after it,
+/// kept across payload skips so the headers inside it cost no syscall. The
+/// walk's frame N+1 offset is only known from frame N's header, so a 4 KiB
+/// probe per frame is one device latency per frame with nothing else in
+/// flight, and a direct walk has no header helpers; a window this size
+/// resolves many headers per latency. It bounds what the walk's own window
+/// read fetches past its last header when the walk stops early. Buffered
+/// walks read no windows, their helpers reading ahead without the payloads
+/// between headers, except a walk granted read-ahead over those payloads
+/// (`HeaderWalker::reading_bodies_ahead`), which reads them behind a
+/// residency gate.
 pub(crate) const HEADER_WINDOW_SIZE: usize = 1024 * 1024;
-
-/// How far past a cold window a header walk advises `WILLNEED`: one
-/// prefetch episode. A window read at or past the end of the previous
-/// episode (a fresh miss streak in unadvised bytes, never misses on pages
-/// the walk's own advice put in flight) opens the next one, so the advice
-/// renews only on new evidence of a cold region and stops within one
-/// episode of a region whose headers are cached. Without it a cold dense
-/// walk reads at queue depth one: denmark `cat --dedupe` pass 1 read 306 MB
-/// in 1 MiB windows at about 1.7 GB/s (`reference/performance/read-pipeline.md`, "Header
-/// walk prefetch on cold dense files").
-pub(crate) const HEADER_WALK_PREFETCH_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Block size of every `WILLNEED` call (`fadvise::will_need`). Linux caps
 /// one call at the larger of the device's optimal I/O size and the file's
@@ -457,11 +446,23 @@ pub(crate) const HEADER_WALK_PREFETCH_BYTES: u64 = 32 * 1024 * 1024;
 /// cap is smaller than this would still drop the tail of each call.
 pub(crate) const WILLNEED_CALL_BYTES: u64 = 128 * 1024;
 
+/// How far past a cold window a header walk granted read-ahead (`sort` and
+/// `cat --dedupe` pass 1, `HeaderWalker::reading_bodies_ahead`) advises
+/// `WILLNEED`: one prefetch episode. A window read at or past the end of the
+/// previous episode (a fresh miss streak in unadvised bytes, never misses on
+/// pages the walk's own advice put in flight) opens the next one, so the
+/// advice renews only on new evidence of a cold region and stops within one
+/// episode of a region whose headers are cached. Without it a cold dense
+/// walk reads at queue depth one: denmark `cat --dedupe` pass 1 read 306 MB
+/// in 1 MiB windows at about 1.7 GB/s (`reference/performance/read-pipeline.md`,
+/// "Header walk prefetch on cold dense files").
+pub(crate) const HEADER_WALK_PREFETCH_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Mean frame size (prefix, header and payload) below which a header walk
-/// reads [`HEADER_WINDOW_SIZE`] windows instead of [`HEADER_PROBE_SIZE`]
-/// probes. Roughly one cold read latency times device bandwidth: above it,
-/// the bytes a window reads between headers cost more than the latency they
-/// save. Geofabrik-style 8,000-element files (about 66 KB per frame) fall
+/// that reads windows (`O_DIRECT`, or buffered and granted read-ahead) reads
+/// [`HEADER_WINDOW_SIZE`] windows instead of [`HEADER_PROBE_SIZE`] probes.
+/// Roughly one cold read latency times device bandwidth: above it, the bytes
+/// a window reads between headers cost more than the latency they save. Geofabrik-style 8,000-element files (about 66 KB per frame) fall
 /// below it, the official planet dump (about 1.8 MB per frame) above it, so
 /// its walk keeps the per-frame probe.
 pub(crate) const HEADER_WINDOW_DENSE_FRAME_BYTES: u64 = 128 * 1024;
@@ -472,12 +473,17 @@ pub(crate) const HEADER_WINDOW_DENSE_FRAME_BYTES: u64 = 128 * 1024;
 /// mean rather than as whichever frame came last.
 pub(crate) const HEADER_WINDOW_SAMPLE_FRAMES: usize = 8;
 
-/// Dense header-walk refills in a row whose cache-only read must miss before
-/// an exact refill reads a [`HEADER_WINDOW_SIZE`] window instead of a probe.
-/// A single miss is weak evidence (an in-flight page, contention, one evicted
-/// header among cached ones); a run of them is a cold region. A cold walk
-/// pays this many cold probes before its first window; any hit resets it.
-pub(crate) const HEADER_WINDOW_MISS_STREAK: u32 = 4;
+/// Dense header-walk refills in a row before a refill reads a
+/// [`HEADER_WINDOW_SIZE`] window instead of a probe, on a transport that
+/// reads windows (`O_DIRECT`, where every refill waits on the device, or
+/// buffered and granted read-ahead). The
+/// dense refill that completes the streak reads the first window, after one
+/// probe for each dense refill before it; a sparse refill resets it. On a
+/// walk granted read-ahead only dense refills whose cache-only read missed
+/// count, and any hit resets it: a single miss is weak evidence (an
+/// in-flight page, contention, one evicted header among cached ones), a run
+/// of them is a cold region.
+pub(crate) const HEADER_WINDOW_STREAK: u32 = 4;
 
 /// Maximum capacity (bytes) of a buffer retained in a decompression pool.
 /// Larger buffers are dropped on return instead of recycled, so an outlier

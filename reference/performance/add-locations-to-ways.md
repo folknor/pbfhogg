@@ -1,5 +1,13 @@
 # Add Locations To Ways
 
+### Walks without windows (bygg, 2026-12-07, against `087cadf9`)
+
+The buffered header walks no longer read dense windows or advise `WILLNEED`
+past them. Cold Germany `embed-locations --index-type sparse --cache cold
+--rounds 4` against `912ec5ad`: 7,765 ms to 7,646 ms, paired -123 ms, faster
+in 4 of 4 (invocation `0908aaa6`). See `read-pipeline.md`, "Header windows off
+beside the helpers".
+
 ### Node rebuild from raw columns (bygg, 2026-12-04, against `1ebe0091`)
 
 With untagged nodes dropped, both engines built every node of a blob as an

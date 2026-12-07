@@ -874,12 +874,7 @@ fn discover_over<P, A>(
     // overtakes it (a restart), or the input ends, a header fails or a stop
     'restart: loop {
         let start = frontier.load();
-        let source = PreadSource::probing_from(
-            Arc::clone(transport),
-            shared.seed.size,
-            start,
-            crate::host::Invocation::new(),
-        );
+        let source = PreadSource::probing_from(Arc::clone(transport), shared.seed.size, start);
         let mut walk = Frames::new(source, Some(start), fields);
         // loop-ends: each pass takes one header step; as above
         loop {
@@ -1308,6 +1303,10 @@ struct Recording<'a> {
 
 #[cfg(feature = "linux-direct-io")]
 impl Positional for Recording<'_> {
+    /// Only helpers' walks run over it, and they only probe
+    /// (`PreadSource::probing_from`).
+    const WINDOWS: bool = false;
+
     fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         // What another helper read: discovery walks the headers the warmers
         // fetched, as it does through the page cache on buffered input.
@@ -1319,16 +1318,8 @@ impl Positional for Recording<'_> {
         Ok(())
     }
 
-    fn read_cached(&self, buf: &mut [u8], offset: u64) -> super::header_walker::Cached {
-        self.inner.read_cached(buf, offset)
-    }
-
     fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
         self.inner.read_upto(buf, offset)
-    }
-
-    fn will_need(&self, offset: u64, len: u64, invocation: &crate::host::Invocation) -> u64 {
-        self.inner.will_need(offset, len, invocation)
     }
 
     fn read_into<'b>(
@@ -1486,12 +1477,7 @@ fn find_seed(buf: &[u8]) -> Option<usize> {
 /// on `O_DIRECT` input) when discovery reaches them. Every failure only
 /// ends the warming.
 fn warm<P: Positional>(shared: &Shared<'_>, transport: &Arc<P>, seed: u64, end: u64) {
-    let source = PreadSource::probing_from(
-        Arc::clone(transport),
-        shared.seed.size,
-        seed,
-        crate::host::Invocation::new(),
-    );
+    let source = PreadSource::probing_from(Arc::clone(transport), shared.seed.size, seed);
     let fields = HeaderFields {
         tagdata: false,
         indexdata: false,

@@ -1,5 +1,105 @@
 # Read Pipeline
 
+## Header windows off beside the helpers (bygg, 2026-12-07, against `087cadf9`)
+
+A buffered `HeaderWalker` walk reads at most a 4 KiB probe per refill (a probe
+can hold several small frames, and a long header takes one more exact read).
+Three mechanisms are gone from it together: the dense 1 MiB windows, the
+cache-only residency probes (`preadv2(RWF_NOWAIT)`) that gated them, and the
+32 MiB forward `WILLNEED` episodes after them. The buffered open's
+`FADV_RANDOM` stays. The cells below compare that bundle. They do not price any
+one of the three alone. Two walks keep them: `O_DIRECT` walks, which have no
+helpers, keep their windows, and the `sort` and `cat --dedupe` pass 1 indexing
+walk keeps all three (below).
+
+Matched `brokkr bench --rounds 4`, kernel 7.3.7-x64v3-xanmod1, no trim (no
+planet cell), base `087cadf9` in every row. `--cache cold` evicts the input
+before each child, and `--cache warm` reads it whole first. The measured
+variants are local commits that later amends replaced. In the first table the
+variant is `a56582cb`, or `25d8939a` where named: both have no exception for
+`sort` and `cat --dedupe`. On the walks the first four rows measure, the
+landing commit differs from them only in no longer recording frame sizes on
+walks that never read windows.
+
+| Bench | Base median | Variant median | Paired median | Faster | Invocation |
+|---|---:|---:|---:|---|---|
+| `file-info` (index-only `inspect`), Germany, cold | 429 ms | 294 ms | -158 ms | 4 of 4 | `236b68cd` |
+| `file-info`, Europe, cold | 3,222 ms | 1,861 ms | -1,343 ms | 4 of 4 | `3b2ee230` |
+| `tag-select --filter r/type=multipolygon`, Germany, cold | 2,588 ms | 2,466 ms | -118 ms | 4 of 4 | `c94cc05e` |
+| `file-info`, Germany, fully cached | 55.8 ms | 54.7 ms | -0.9 ms | 3 of 4 | `1c99c1db` |
+| `dedupe-self` (`cat --dedupe`, self-merge), Germany, cold | 8,278 ms | 8,271 ms | +42 ms | 2 of 4 | `9fd165e3` |
+| `dedupe-pair --with one-relation`, Denmark, cold, variant `25d8939a` | 336 ms | 433 ms | slower | 0 of 4 | `7e5ac9e3` |
+| `sort-cold --variant indexed`, Germany, variant `25d8939a` | 3,421 ms | 3,661 ms | +224 ms | 0 of 4 | `053f1d78` |
+
+`25d8939a` has the same window policy as `a56582cb`. The self-merge sends every
+blob through an overlap sweep. The two-input `dedupe-pair` and `sort` also copy
+long stretches through passthrough, and there both lost. Pass 1 got faster
+(sort's index build 448 ms to 272 ms, `e5a83dfa` against `5194710a`) and pass 2
+slower (2,797 ms to 3,368 ms, device reads in it 2,750 MiB to 4,001 MiB). Pass
+2 gives the kernel no advice of its own. The walk's windows and episodes had
+been warming the bodies it then copies.
+
+So the `blob_merge` pass 1 indexing walk is granted the old policy
+(`HeaderWalker::reading_bodies_ahead`). The walk that only validates after a
+refused worker is not. This is a scoped exception: the grant is speculative
+warming, not a promise that pass 2 reads every byte it warms. Its benefit was
+measured only on inputs that fit in the page cache, on one host. With the
+variant `c8b3375e`, which has the grant (the landing commit adds only the type
+bound that keeps the grant off `O_DIRECT` walks):
+
+| Bench | Base median | Variant median | Paired median | Faster | Invocation |
+|---|---:|---:|---:|---|---|
+| `dedupe-pair --with one-relation`, Denmark, cold | 321 ms | 325 ms | +2 ms | 2 of 4 | `dbd064ac` |
+| `sort-cold --variant indexed`, Germany | 3,350 ms | 3,298 ms | -10 ms | 2 of 4 | `029e5ecb` |
+| `dedupe-self`, Germany, cold | 8,141 ms | 8,166 ms | +28 ms | 1 of 4 | `d7c0b5d1` |
+| `apply-diff --osc 4705`, Germany, cold, variant `912ec5ad` | 3,211 ms | 3,208 ms | -1.5 ms | 3 of 4 | `aa06b2d3` |
+| `embed-locations --index-type sparse`, Germany, cold, variant `912ec5ad` | 7,765 ms | 7,646 ms | -123 ms | 4 of 4 | `0908aaa6` |
+
+The last two rows are commands whose buffered walks pass over bodies that a
+later stage reads, and which the grant does not cover. `912ec5ad` has the
+landing commit's production code. `apply-diff` gained its `--cache` param for
+this.
+
+A pass 2 that reads ahead of its own demand would let the grant go. It is not
+built here. In an exploratory prototype, the copy loop (`copy_range_with`) copied
+in 8 MiB calls and advised `WILLNEED` up to 64 MiB ahead of each, with the grant
+off. Cold Germany `sort-cold` ran 2,168, 2,138 and 2,272 ms (`6138c8c3`), and
+cold Denmark `dedupe-pair` 274 ms best of three (`d1d0751e`), both below the
+base medians above. Whether that holds as a policy for every writer backend is
+open.
+
+The other walks read less from the device. At the last 0.1 s sample, a
+Germany `inspect` round had read 2,017 MB at the base (`291bdab2`, t=0.401 s of
+0.421 s) and 473 MB in the variant (`2d338e8a`, t=0.201 s of 0.256 s). The
+sampler misses what each read after its last sample, so the totals are not
+established, only that sampled reads fell substantially. In the exploratory
+HEAD cell (`80957186`), the base walk opened 49 windows and advised 1,644 MB.
+
+In an exploratory pair, the sparse filter's schedule walk went from 380 ms to
+263 ms and read 223 MiB instead of 876 MiB (`51cc59b8` against `3a296b7b`). Its
+later pass took about 60 ms longer there, plausibly because the walk's advice
+had warmed bodies that pass reads. The matched rounds above show no net loss.
+The recorded planet helper cells below had zero window and episode activity.
+Planet was not measured against this change.
+
+A walk without helpers reads one frame per device latency on a cold file of
+small frames, where it would have read windows before. That covers a walk
+whose discovery helper is refused or not yet admitted. A refused warmer leaves
+discovery running, and the walk still gains from it. The seed search recognises
+`OSMData` only as the first header field, which the framing parser does not
+require. On a file written otherwise no warmer starts, and discovery is
+limited by serial header I/O. Not measured.
+
+The ticket's third part, the schedule adviser's coalescing
+(`coalesce_willneed_ranges`), is declined without a change. It joins two
+selected body ranges whose gap is at most 4 KiB, whatever the gap holds, a
+whole rejected tiny frame included. The extra advised span is the sum of the
+bridged gaps, at most 4 KiB per join. That bounds the logical span, not the
+device reads the advice causes, which were not measured.
+
+Not measured: the geocode build's schedule walk, the extract schedule walks
+and the `O_DIRECT` walks, whose window policy did not change.
+
 ## Header helpers on every buffered header walk (bygg, 2026-12-06, against `04facd7b`)
 
 Buffered `HeaderWalker` walks now run with helpers that seek headers ahead of
@@ -40,9 +140,10 @@ write wait of 43.4 ms per request, against about 5 to 9 ms in the matched
 cells.
 
 Small frames (Germany, `file-info` cold, exploratory, `74a1362e` against
-`18203de3`): 1,260 ms to 401 ms, device reads 2,606 MiB to 1,478 MiB. The
-walker's dense windows still ran (43 windows and advice episodes against 77);
-whether helpers make them unnecessary is not measured here.
+`18203de3`): 1,260 ms to 401 ms. Device reads at each run's last sample were
+2,606 MiB and 1,693 MiB. The walker's dense windows still ran (43 windows and
+advice episodes against 77). Turning them off beside the helpers is measured
+in "Header windows off beside the helpers".
 
 The add-locations-to-ways external join stopped at the end of its metadata
 scan, planet cold, `--rounds 2 --commit 04facd7b --commit 7ca1c17e`
@@ -55,9 +156,10 @@ Warm, the helpers cost their start: index-only `inspect` of Germany with its
 input fully cached, `--rounds 4 --commit 04facd7b --commit 7ca1c17e --cache
 warm` (invocation `06deec15`), 38.8 ms to 49.6 ms, slower in 4 of 4, +10.5 ms
 paired. A walk that never waits on the device still starts a discovery thread
-and up to 32 warmers. Gating the start on the walk meeting a cache miss does
-not work with the walker's present residency counters, which only see dense
-refills: a cold walk of large frames, the planet case, records no miss.
+and up to 32 warmers. A start gated on the walk meeting a cache miss could
+not use the walker's residency counters, which only saw dense refills and now
+count only on the walk granted read-ahead ("Header windows off beside the
+helpers"). Such a gate needs its own signal on the reads the walk needs.
 
 Not measured: the extract schedule walks, which take the same helpers as the
 completed walks above, and a warm planet cell (planet does not fit in memory

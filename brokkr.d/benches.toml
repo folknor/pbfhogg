@@ -87,9 +87,10 @@ params.ignore-missing-nodes = { choices = ["yes", "no"], default = "no", help = 
 [bench.apply-diff]
 script_file = "../benches/apply-changes/apply-diff.lua"
 description = "Apply one OSC to a dataset or snapshot, optionally maintaining inline way locations"
-version = 1
-date = 2026-11-09
+version = 2
+date = 2026-12-07
 changelog = [
+  { version = 2, date = 2026-12-07, note = "New cache param puts the base PBF out of the page cache or wholly in it before the child, whose wall is then the result; workload unchanged at the default none" },
   { date = 2026-11-11, note = "--jobs checked by its typed u64 domain at bind, so a leading + or zero is refused; workload unchanged" },
   { version = 1, date = 2026-11-09, note = "Ported typed apply-changes: scoped OSC selection, locations-on-ways, jobs, compression, I/O and profiling with marker stops" },
 ]
@@ -108,6 +109,7 @@ params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO o
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }
 params.locations-on-ways = { choices = ["yes", "no"], default = "no", help = "yes: maintain inline way coordinates; select a suitable base explicitly with variant" }
 params.jobs = { integer = "u64", help = "unsigned 64-bit worker count; 0 is auto, omitted keeps the binary's default" }
+params.cache = { choices = ["none", "cold", "warm"], default = "none", help = "none: leave the base PBF's page-cache state as it is; cold or warm: prepare it so before the child" }
 
 [bench.apply-backlog]
 script_file = "../benches/apply-changes/apply-backlog.lua"

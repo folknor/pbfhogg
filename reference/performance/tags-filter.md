@@ -2,6 +2,14 @@
 
 ## Current baselines
 
+### A sparse filter's walk probes beside its helpers (bygg, 2026-12-07, against `087cadf9`)
+
+`tag-select --filter r/type=multipolygon --dataset germany --cache cold`,
+matched `--rounds 4`: 2,588 ms to 2,466 ms, paired median -118 ms, faster in 4
+of 4 (invocation `c94cc05e`). The schedule walk no longer reads dense windows
+or advises ahead. See `read-pipeline.md`, "Header windows off beside the
+helpers".
+
 ### Two-pass pass 1 on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `c605f280`)
 
 ```sh

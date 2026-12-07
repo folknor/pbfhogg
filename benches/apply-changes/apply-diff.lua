@@ -1,4 +1,7 @@
--- apply-diff: typed apply-changes without cache preparation.
+-- apply-diff: typed apply-changes. --cache cold or warm has brokkr put the
+-- base PBF's page cache in that state before the child and refuse the
+-- iteration otherwise (`brokkr man bench page-cache`), and the result is then
+-- the child's wall alone; the default none prepares nothing.
 -- --osc selects one sequence from the selected snapshot's own OSC table.
 -- Omitted --osc binds the sole entry via default_only; zero or multiple
 -- entries refuse before hashing or building. No primary-table fallback.
@@ -22,8 +25,19 @@ function validate(params)
     stops.resolve(params.stop)
 end
 
+function preflight(params)
+    if params.cache ~= "none" then
+        local why = page_cache(params.variant.file, params.cache)
+        if why then fail(why) end
+    end
+end
+
 function bench(params)
     local options = profiling.options("apply", params.stop)
+    if params.cache ~= "none" then
+        options[params.cache] = { params.variant.file }
+        options.measured = true
+    end
     local out = output("applied.osm.pbf")
     local r = binary_with(options, "apply-changes", params.variant.file, params.osc.file, {
         output = out,

@@ -55,8 +55,11 @@ partial index takes precedence and the report is returned only after both
 stages succeed.
 
 The streamed routes issue no payload `WILLNEED` advice ahead of the
-workers; the completed-schedule routes do. The walker's own prefetch
-episodes run ahead of discovery on a cold dense file.
+workers; the completed-schedule routes do. A buffered walker reads at most
+a probe per refill and advises nothing; its header helpers read ahead of it.
+The `sort` and `cat --dedupe` pass 1 walk is the exception, granted windows
+and `WILLNEED` episodes on a cold dense file (`HeaderWalker::reading_bodies_ahead`),
+since its pass 2 copies the bodies they warm.
 
 ### Ordered pread pool
 
@@ -296,7 +299,13 @@ no body whole, in a session on the walking thread
 (`HeaderWalker::with_header_helpers_when`): the helpers start the first time
 the walk, after a frame, finds its admission open, and are stopped and joined
 when the session ends, on an unwind too. Until then the walk reads as it would
-with none. Who opens the admission depends on what runs beside the walk:
+with none: at most a 4 KiB probe per refill, so on a cold file each frame
+waits one device latency. The same holds for a walk whose discovery helper is
+refused, which is correct and only slower; where the warmers' seed search finds
+no frame start, discovery is limited by serial header I/O. The walk reads no windows and advises nothing of its own, since the
+helpers read the headers ahead without the payloads between them
+(`reference/performance/read-pipeline.md`, "Header windows off beside the
+helpers"); only the `sort` and `cat --dedupe` pass 1 walk is granted both. Who opens the admission depends on what runs beside the walk:
 
 - A walk that completes before its caller starts any worker (the classify
   schedule and split walks, the geocode build, the add-locations-to-ways route,
@@ -321,7 +330,8 @@ with none. Who opens the admission depends on what runs beside the walk:
   issues no `OSMData` scan job or explicit `OSMData` payload read, and a
   refusal it meets outranks the spawn refusal.
 
-`O_DIRECT` walks have none. The ordering covers the threads an operation starts
+`O_DIRECT` walks have none, and read 1 MiB windows on files of small frames
+instead. The ordering covers the threads an operation starts
 itself. Under `Executor::Ambient` the library can start rayon's global pool at
 its first job while helpers run, as it can beside a positional read's helpers:
 that pool is the caller's.

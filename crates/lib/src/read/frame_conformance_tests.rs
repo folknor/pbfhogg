@@ -301,7 +301,6 @@ fn run_probe(path: &Path, direct: bool) -> Outcome {
     let (file, align) = reader.into_shared();
     assert_eq!(align.is_some(), direct, "the reader's transport");
     let size = file.metadata().unwrap().len();
-    let invocation = host.invocation.handle().clone();
     #[cfg(feature = "linux-direct-io")]
     if let Some(align) = align {
         #[expect(
@@ -313,10 +312,10 @@ fn run_probe(path: &Path, direct: bool) -> Outcome {
             align,
             &host.invocation,
         ));
-        let source = PreadSource::probing_from(direct, size, 0, invocation);
+        let source = PreadSource::probing_from(direct, size, 0);
         return probe_all(Frames::of_input(source, path, &host), path);
     }
-    let source = PreadSource::probing_from(file, size, 0, invocation);
+    let source = PreadSource::probing_from(file, size, 0);
     probe_all(Frames::of_input(source, path, &host), path)
 }
 

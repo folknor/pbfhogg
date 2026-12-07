@@ -130,9 +130,7 @@ device latency per header in turn.
 
 The serial walk cannot be trivially parallelized: PBF has no top-level
 blob index, so blob N+1's offset is only known after reading blob N's
-header. On a cold file of small blobs the walk reads ahead in windows
-(see "The walk term" below), which shortens the walk term without
-parallelising it. The walk itself stays serial and judges every frame, but
+header. The walk itself stays serial and judges every frame, but
 header helpers read ahead of it beside it: one thread follows the same chain
 ahead of the walk, and warmers find frame starts further on by searching for
 the frame prefix, which fills the page cache with headers the walk then reads
@@ -282,34 +280,32 @@ warmers (`crates/lib/src/read/positional.rs`) are such a primitive: each
 searches a window for a plausible frame start and walks a throwaway chain
 from it, only to warm the cache; the walk still judges every frame itself.
 
-That is what the walk does now (`PreadSource` in
-`crates/lib/src/read/header_walker.rs`): it keeps its read window across payload
-skips and, on a cold file of small frames, reads 1 MiB windows covering
-many frames instead of a 4 KiB probe per frame. Two gates keep it from
-reading payloads for nothing: density (a mean recent frame size below
-128 KiB; the planet dump's ~1.8 MB frames keep the probe) and residency
-(a cache-only probe first; only a run of misses authorises a window, so
-a walk whose headers an earlier walk left cached reads the headers
-alone). Measured in `reference/performance/read-pipeline.md` "Header walk read-ahead
-on cold dense files": denmark cold inspect 0.64 to 0.22 s, europe cold
-inspect 45.6 to 14.4 s, planet unchanged. Rejected alternatives: a
-buffered-sequential walk dispatched on blob count (measured for sort as
-the "M3" experiment - europe -21 % but planet +11 %, see
-`reference/performance/read-pipeline.md` "Sort"), read-ahead on density alone
-(it read the bodies under cached headers: europe check --refs 8.3 to
+A buffered walk now reads at most a 4 KiB probe per refill and leaves the
+reading ahead to its helpers, which read headers without the payloads between
+them. The exception is the `sort` and `cat --dedupe` pass 1 walk, granted the
+old windows and advice described below, because its pass 2 copies the bodies
+they warm and measured slower without them.
+An `O_DIRECT` walk has no helpers; on a file of small frames it reads 1 MiB
+windows covering many frames instead (`PreadSource` in
+`crates/lib/src/read/header_walker.rs`), gated on density (a mean recent
+frame size below 128 KiB; the planet dump's ~1.8 MB frames keep the probe).
+
+Before the helpers, buffered walks read those windows too, gated also on
+residency (a cache-only probe first; only a run of misses authorised a
+window), and advised `WILLNEED` over 32 MiB episodes after them, since a
+window alone walks a cold file at queue depth one. Measured in
+`reference/performance/read-pipeline.md` "Header walk read-ahead on cold
+dense files" and "Header walk prefetch on cold dense files": denmark cold
+inspect 0.64 to 0.22 s, europe cold inspect 45.6 to 14.4 s and then 9.7 s,
+planet unchanged. Beside the helpers they read the payloads for nothing and
+measured slower on every walk but that pass 1, so they went from the others
+("Header windows off beside the helpers").
+Rejected alternatives: a buffered-sequential walk dispatched on blob count
+(measured for sort as the "M3" experiment - europe -21 % but planet +11 %,
+see `reference/performance/read-pipeline.md` "Sort"), read-ahead on density
+alone (it read the bodies under cached headers: europe check --refs 8.3 to
 27.6 s), and a worker-sharded resync scan that would itself decide frames
 (the helpers that landed later only warm the cache for the walk).
-
-A window is still one synchronous read, so windows alone walk a cold
-file at queue depth one. A window read past the end of the last prefetch
-episode therefore also advises `WILLNEED` over a bounded distance after
-it, in calls no longer than the kernel's per-call cap; crossing an
-episode's end restarts the miss streak, so the walk's own in-flight
-advice never renews it and a header-warm region ends it within one
-episode. Measured in `reference/performance/read-pipeline.md` "Header walk prefetch on
-cold dense files": europe cold inspect 14.2 to 9.7 s, cold denmark
-`cat --dedupe` passthrough back at the old engine's wall, planet
-unchanged.
 
 Estimating a walk's cost requires the eviction pattern, never the sum of
 per-phase walk durations: a walk is only expensive if something evicted

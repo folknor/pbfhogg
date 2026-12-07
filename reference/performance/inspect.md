@@ -1,5 +1,15 @@
 # Inspect
 
+## Index-only inspect probes beside its helpers (bygg, 2026-12-07, against `087cadf9`)
+
+Index-only `inspect` with no dense windows or advice in its header walk, and
+helpers reading ahead. Matched `--rounds 4`, cold: Germany 429 ms to 294 ms
+(invocation `236b68cd`), Europe 3,222 ms to 1,861 ms (`3b2ee230`), both faster
+in 4 of 4. Fully cached Germany is level, at 55.8 ms against 54.7 ms
+(`1c99c1db`). The
+full record and the device reads are in `read-pipeline.md`, "Header windows
+off beside the helpers".
+
 ## inspect --show finds a node without building the others (bygg, 2026-12-04, worktree on `2bf138c7`)
 
 On an unindexed file the lookup decodes every block and built every element, metadata

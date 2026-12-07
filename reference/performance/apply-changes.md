@@ -1,5 +1,14 @@
 # Apply Changes
 
+## Scanner walk without windows (bygg, 2026-12-07, against `087cadf9`)
+
+The scanner's buffered header walk no longer reads dense windows or advises
+`WILLNEED` past them. Cold Germany `apply-diff --osc 4705 --cache cold
+--rounds 4` against `912ec5ad`: 3,211 ms against 3,208 ms, paired -1.5 ms,
+faster in 3 of 4 (invocation `aa06b2d3`), so the passthrough copy did not miss
+the walk's warming. See `read-pipeline.md`, "Header windows off beside the
+helpers".
+
 ## Wire rewrites of indexed blobs (bygg, baseline `a01df138`)
 
 On bygg, A is HEAD `a01df138` (PERF-008 step 1) and B is the working tree

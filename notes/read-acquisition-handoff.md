@@ -15,19 +15,26 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#103's getparents half landed** (below); its other half, the dense header windows on
-  index-only `inspect` and the schedule walks with helpers on, is still open. Next: that
-  half, then #111, #114, #115 and #116.
-- **#136, p2, new:** the fused pipeline keeps fewer decode workers busy than the ordered
+- **#103 is done** (both halves landed, below). Next: #137 (it has a measured win
+  waiting), then #111, #114, #115 and #116.
+- **#137, p2, new from #103:** read-ahead with the consumer, at the writer backend that
+  runs a passthrough copy. A prototype (`.plans/proto-103-copy.patch`: 8 MiB
+  `copy_file_range` calls, `WILLNEED` 64 MiB ahead) took cold Germany sort from about
+  3.35 s to 2.14-2.27 s. Its job also deletes #103's `blob_merge` grant and the residency
+  and episode machinery that exists only for it. Read the codex objections in the ticket
+  first: a global default is the wrong place, `will_need` has no refusal signal,
+  parallel workers multiply the lead, io_uring never reaches that loop, a cloned range
+  reads nothing. Core change: full procedure.
+- **#136, p2:** the fused pipeline keeps fewer decode workers busy than the ordered
   pool. It is where getparents' accepted losses would be won back (the user's
   "performance side-quest"). Its first experiment touches a recorded ruling: ask first.
 - **The job also covers the open tickets filed on the way**, low priority and listed
   below: #125 to #127 and #129 to #135. Start with #130 and #131 together.
-- **Nothing is in progress.** The #128 and #103 commits are local. The user pushes. The
-  #103 history holds one prototype commit (`bf7e8679`, "always takes the full scan arm")
-  under the landing commit, since `git reset` is not allowlisted.
-- **Closed lately:** #105, #106, #107, #108, #109, #110, #117, #123 and #128. #107 closed
-  without a code change. #105, #108, #109, #110 and #128 landed (below).
+- **Nothing is in progress.** The #128 and both #103 commits are local. The user pushes.
+  The #103 history holds one prototype commit (`bf7e8679`, "always takes the full scan
+  arm") under the getparents landing commit, since `git reset` is not allowlisted.
+- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #117, #123 and #128. #107
+  closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
   fully cached file; a miss-gated start needs the sparse refill to see the cache first).
 - **Parked:** #119. Ask the user before starting. Its case is simpler code and a firm
@@ -46,6 +53,25 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #103 landed (the window half)
+
+Buffered `HeaderWalker` walks read at most a 4 KiB probe per refill: no dense windows,
+no `preadv2(RWF_NOWAIT)` residency probes, no `WILLNEED` episodes; helpers do the reading
+ahead. `O_DIRECT` walks keep windows (`Positional::WINDOWS`). The `blob_merge` indexing
+walk (sort, `cat --dedupe` pass 1) keeps the old policy by a type-bounded grant
+(`HeaderWalker::reading_bodies_ahead`, `PageCached`), until #137. Record:
+`read-pipeline.md`, "Header windows off beside the helpers". Cold Germany index-only
+`inspect` 429 to 294 ms, Europe 3.2 to 1.9 s, sparse altw -123 ms; sort, dedupe and
+apply-changes level.
+
+- **A bench that cannot reach the path proves nothing about it.** `dedupe-self` was level
+  and I called `cat --dedupe` safe; it never reaches passthrough. Codex's l4 round named
+  `dedupe-pair`, and it lost 29 % (sort 7 %). Read a bench's header for what it exercises
+  before quoting it for a command.
+- **The fix went where the demand is, twice.** My first fix (a write-cursor adviser in pass
+  2) was wrong; the claude l4 round found the real place (the copy loop), and a prototype
+  beat the old walls. It is big enough to be its own ticket (#137).
 
 ### What #103 landed (the getparents half)
 
@@ -130,7 +156,7 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 
 | Ticket | What it is | What to know |
 |---|---|---|
-| #103 | Incidental range reads around sparse selections | Next. The getparents half landed (ADR-0030); left: dense windows with helpers on, on index-only `inspect` and schedule walks (no window-off cell exists) |
+| #137 | Read-ahead for passthrough copies, at the writer backend | Next. Prototype and objections in the ticket; deletes #103's grant |
 | #136 | Fused pipelined reads keep fewer decode workers busy | The performance side-quest; ask before its first experiment |
 | #111 | Unindexed and forced input is read whole by every pass | Low priority. Simple extract takes unindexed input without `--force`, by design (#106) |
 | #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
@@ -146,10 +172,12 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 - **One stale sentence the scouts found**, small: `reference/indexdata-trust.md` says
   extract keeps no observed node extents, which multi-region extract does.
 - **Scout and review reports of closed tickets** are still in `.plans/`, with the
-  prototype patches. All can go except `scout-119.md`, and `scout-103.md` and
-  `scout-108-walker.md` until #103's window half is settled. The #128 reports and
-  `scout-103-getparents.md`, `scout-103-note.md` and `review-103-claude.md` can go: their
-  laterals were absorbed or are in #136. `rm` asks for confirmation here.
+  prototype patches. Keep `scout-119.md`, and `proto-103-copy.patch`,
+  `scout-103-merge.md` and `review-103-windows-claude.md` for #137. The rest can go,
+  every #103 and #128 report included: their laterals were absorbed or are in #119,
+  #136 and #137. `rm` asks for confirmation here.
+- **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
+  noted on #119, not built.
 
 ## Measuring a read
 
@@ -729,7 +757,19 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - **An ADR states the rule, never the figures** (the user asked why losses were in
   ADR-0030). Measurements go in `reference/performance/`, user-visible effects in the
   CHANGELOG; a review asking an ADR to "accept a loss" means stating the principle.
-- The landing commit is `da57932b`; the ticket comments first named `2169d3bd`, the
-  same change before that ADR trim, and each carries a correction.
+- The landing commit is `087cadf9` ("Read getparents in one pass at every blob count").
+  The ticket comments on #103, #114 and #119 first named `2169d3bd`, then `da57932b`,
+  both the same change before later amends; the last comment on each names `087cadf9`.
+  Amending changes the hash: post commit hashes to bz only after the final amend.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
+  final code.
+
+### Session 16: #103's window half landed
+
+- A prototype that turned the windows off answered the question in two cells; the
+  matched rounds then said the same on five benches.
+- Both l4 rounds found no code defect, and both changed the outcome: codex found the
+  regression my benches could not reach, claude found the right place for its fix.
+- `apply-diff` gained `--cache` (bench version 2).
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code.

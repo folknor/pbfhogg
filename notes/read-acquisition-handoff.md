@@ -15,17 +15,8 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#137 and #140 are done** (below). This session (2026-12-07): #140, #138, #116 and #115,
-  the small ones first, so we close more than we file. Then #111 and #114.
-- **#138 is designed, not built.** Consensus with codex: `write_raw_copy` refuses, before
-  queueing and on every backend, an input whose device and inode equal the output's. The
-  output's identity is taken once from the descriptor each backend writes (buffered and
-  direct on the caller's thread; the pool and io_uring through their init handshake,
-  which carries `Result<()>` today); the input is `fstat`ed at queue time (an `fstat` per
-  copy is already paid by `ReadAhead::for_copy`). The doc drops the disjoint-ranges
-  promise and says aliases the check cannot see (overlayfs views) give incorrect output.
-  Its area scout report is `.plans/scout-138-writer.md` (read; 12 L findings, L7 and L8
-  are doc staleness on the footprint).
+- **#137, #140 and #138 are done** (below). This session (2026-12-07): #140, #138, #116 and
+  #115, the small ones first, so we close more than we file. Then #111 and #114.
 - **#111 has a ticket scout report ready:** `.plans/scout-111.md` (written 2026-12-07, not
   yet read). The next agent starts #111 from it, at step 1.
 - **New from #137:** #138 (p3, correctness: a same-file range copy can read bytes it has
@@ -39,8 +30,8 @@ tickets hold the full design inputs (`bz show N`), and
 - **Nothing is in progress.** The #128, #103 and #137 commits are local. The user
   pushes. Prototype commits stay in history under their landing commits, since
   `git reset` is not allowlisted: `bf7e8679` (#103) and `12d9fec9` (#137).
-- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #117, #123, #128, #137 and
-  #140.
+- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #117, #123, #128, #137, #138
+  and #140.
   #107 closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
   fully cached file; a miss-gated start needs the sparse refill to see the cache first,
@@ -65,6 +56,19 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #138 landed
+
+`PbfWriter::write_raw_copy` refuses, before queueing, a copy whose input has the output's
+device and inode, and any copy into a direct I/O output. Each writer thread's init now
+reports `RangeCopies` (`Unsupported`, or `Supported(FileId)` from the descriptor the
+backend writes), so no writer admits a copy by default. Not a core change: no l4 reviews.
+
+- **Validate whole spans** to keep disjoint same-file copies was rejected: no caller needs
+  them, and the cursor position and EOF are known only on the writer thread.
+- **Binding inputs before the staging output exists** was rejected as a public API
+  redesign for a case no caller reaches.
+- The io_uring cell of the new test skips without a raised memlock limit.
 
 ### What #140 landed
 
@@ -214,7 +218,6 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 | #115 | `seekable_from_path` still seeks and reads a sentinel | Small |
 | #116 | Test coverage left for the positional mode | Tests only |
 | #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
-| #138 | A same-file range copy can read bytes it has just written | Designed (see "Where we are"); refuse at `write_raw_copy` |
 | #139 | Operation-owned read-ahead across a pass 2 plan's ranges | Needs a fragmented cold cell first |
 | #141 | The library cannot build off Unix, yet `input.rs` keeps not-unix arms | Low priority cleanup, from #140's review; keep the non-Linux Unix paths |
 
@@ -226,8 +229,8 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 - **One stale sentence the scouts found**, small: `reference/indexdata-trust.md` says
   extract keeps no observed node extents, which multi-region extract does.
 - **Scout and review reports**: `.plans/scout-119.md` is kept until #119 is settled,
-  `.plans/scout-111.md` and `.plans/scout-138-writer.md` until their tickets land; the
-  #103, #128, #137 and #140 reports are deleted. `rm` asks for confirmation here; use
+  `.plans/scout-111.md` until #111 lands; the #103, #128, #137, #138 and #140 reports
+  are deleted. `rm` asks for confirmation here; use
   `rm -f`.
 - **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
   noted on #119, not built.
@@ -841,13 +844,16 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code.
 
-### Session 18: #140 landed, #138 designed
+### Session 18: #140 and #138 landed
 
 - The user noted we file more tickets than we close, and set this session to the four
   small ones (#140, #138, #116, #115); #111 waits for the next agent.
 - Every review of #140 narrowed what the API exposes: the spar killed the flag check, step 4
   found the fd in `Debug` and `raw_fd`, and the claude l4 round moved the invariant into
   the type. One ticket filed (#141), against one closed.
-- No benchmarks: no hot path changed beyond one pointer dereference in the walker.
+- No benchmarks: no hot path changed beyond one pointer dereference in the walker and one
+  `fstat` per queued range copy.
+- #138's step-4 review found the direct backend still queued a copy it would refuse later;
+  init now states copy support explicitly instead of a `None` that admitted by default.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
-  final code.
+  final code of each ticket.

@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use crate::error::{Error, Result};
 use crate::read::input::InputFile;
 use crate::tunables::NUM_BUFS;
-use crate::write::pipeline::{Inbox, OutputSink, SeqTotal, deliver_in_order};
+use crate::write::pipeline::{Inbox, InitTx, OutputSink, SeqTotal, deliver_in_order};
 use io_uring::IoUring;
 use io_uring::opcode;
 use io_uring::types::Fixed;
@@ -34,7 +34,6 @@ use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::SyncSender;
 
 use super::metrics::WriterMetrics;
 use crate::direct_io::{alloc_aligned_zeroed, round_up};
@@ -1587,14 +1586,16 @@ impl super::copy_range::ReadSink for UringState {
 /// to disk using io_uring `WriteFixed` with registered aligned buffers.
 ///
 /// Opens the output file with `O_DIRECT`, creates an io_uring instance,
-/// registers the fd and buffer pool. Init errors are sent back via `init_tx`
-/// so the constructor can propagate them immediately.
+/// registers the fd and buffer pool, writes the header, and then reports on
+/// `init_tx` that the output takes range copies, with its identity. A
+/// failure before that returns without sending, and the constructor
+/// recovers it by joining this thread.
 #[allow(clippy::needless_pass_by_value)] // Thread entry point - owned values required for move closure.
 pub(crate) fn uring_writer_thread(
     rx: Inbox,
     path: PathBuf,
     framed_header: Vec<u8>,
-    init_tx: SyncSender<Result<()>>,
+    init_tx: InitTx,
     expected: &SeqTotal,
     finish: super::Finish,
     cancel: &crate::host::Recorder,
@@ -1700,12 +1701,17 @@ fn uring_init_and_run(
     rx: &Inbox,
     path: &std::path::Path,
     framed_header: &[u8],
-    init_tx: &SyncSender<Result<()>>,
+    init_tx: &InitTx,
     expected: &SeqTotal,
     finish: super::Finish,
     cancel: &crate::host::Recorder,
 ) -> Result<()> {
     let (mut state, file) = open_ring(path, cancel)?;
+    // The output's identity, from the descriptor the ring writes, for
+    // `write_raw_copy`'s same-file refusal. A failure returns without
+    // signalling, as the steps below do.
+    let output = super::copy_range::FileId::of(&file)
+        .map_err(|e| Error::from(e).context(format!("stat {}", path.display())))?;
 
     // Step 6: Write header, a handoff like any chunk. Before the init
     // signal, as the pwrite backend writes its header before signalling: a
@@ -1720,7 +1726,7 @@ fn uring_init_and_run(
 
     // Step 7: Signal successful init.
     init_tx
-        .send(Ok(()))
+        .send(Ok(super::pipeline::RangeCopies::Supported(output)))
         .map_err(|_| Error::internal("constructor dropped before init completed"))?;
 
     // Step 8: The shared ordered-delivery loop, into the ring's buffers. It

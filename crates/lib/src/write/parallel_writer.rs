@@ -54,7 +54,7 @@ use crate::error::{Error, Result};
 use crate::tunables::{PER_WORKER_CAPACITY, POOL_SIZE};
 #[cfg(test)]
 use crate::write::pipeline::PipelineItem;
-use crate::write::pipeline::{Inbox, OutputSink, SeqTotal, deliver_in_order};
+use crate::write::pipeline::{Inbox, InitTx, OutputSink, SeqTotal, deliver_in_order};
 use crate::write::pool_failure::FirstFailure;
 
 use super::range_writeback::{self, RangeWriteback};
@@ -137,7 +137,7 @@ pub(crate) fn parallel_writer_thread(
     rx: Inbox,
     path: PathBuf,
     framed_header: Vec<u8>,
-    init_tx: SyncSender<Result<()>>,
+    init_tx: InitTx,
     expected: &SeqTotal,
     finish: super::Finish,
     cancel: &crate::host::Recorder,
@@ -153,20 +153,26 @@ fn parallel_writer_thread_inner(
     rx: Inbox,
     path: PathBuf,
     framed_header: Vec<u8>,
-    init_tx: SyncSender<Result<()>>,
+    init_tx: InitTx,
     expected: &SeqTotal,
     finish: super::Finish,
     cancel: &crate::host::Recorder,
 ) -> Result<()> {
+    // The same typed error goes to the constructor waiting on init and out
+    // as the thread's result.
+    let fail = |error: Error| {
+        init_tx.send(Err(error.clone())).ok();
+        Err(error)
+    };
     let file = match super::create_backend_file(&path) {
         Ok(f) => f,
-        Err(e) => {
-            // The same typed error goes to the constructor waiting on init
-            // and out as the thread's result.
-            let error = Error::from(e).context(format!("create {}", path.display()));
-            init_tx.send(Err(error.clone())).ok();
-            return Err(error);
-        }
+        Err(e) => return fail(Error::from(e).context(format!("create {}", path.display()))),
+    };
+    // The output's identity, from the descriptor the workers write, for
+    // `write_raw_copy`'s same-file refusal.
+    let output = match super::copy_range::FileId::of(&file) {
+        Ok(id) => id,
+        Err(e) => return fail(Error::from(e).context(format!("stat {}", path.display()))),
     };
 
     // Write the header at offset 0. Everything after grows from
@@ -174,9 +180,7 @@ fn parallel_writer_thread_inner(
     // A handoff like any chunk, though this thread writes it itself.
     let metrics = &cancel.metrics().writer;
     if let Err(e) = metrics.time_handoff(|| file.write_all_at(&framed_header, 0)) {
-        let error = Error::from(e).context("header write");
-        init_tx.send(Err(error.clone())).ok();
-        return Err(error);
+        return fail(Error::from(e).context("header write"));
     }
     metrics.record_accepted(framed_header.len() as u64);
 
@@ -194,7 +198,7 @@ fn parallel_writer_thread_inner(
             &failure,
             header_len,
             expected,
-            init_tx,
+            (init_tx, output),
             cancel,
             progress.as_ref(),
         );
@@ -237,7 +241,7 @@ fn run_pool<'w, 'scope, 'env>(
     failure: &'scope FirstFailure,
     header_len: u64,
     expected: &SeqTotal,
-    init_tx: SyncSender<Result<()>>,
+    (init_tx, output): (InitTx, super::copy_range::FileId),
     cancel: &'scope crate::host::Recorder,
     progress: Option<&'scope [AtomicU64; POOL_SIZE]>,
 ) {
@@ -275,7 +279,9 @@ fn run_pool<'w, 'scope, 'env>(
     };
 
     if !failure.stopped() {
-        init_tx.send(Ok(())).ok();
+        init_tx
+            .send(Ok(super::pipeline::RangeCopies::Supported(output)))
+            .ok();
         // A dispatcher panic is caught so its payload is recorded (and the
         // workers stopped) before the join loop, instead of unwinding past
         // it: `scope` would still join the workers, but only after they had
@@ -678,7 +684,7 @@ mod tests {
         let out = dir.path().join("out.bin");
 
         let (tx, rx) = sync_channel::<PipelineItem>(WRITE_AHEAD);
-        let (init_tx, init_rx) = sync_channel::<Result<()>>(1);
+        let (init_tx, init_rx) = sync_channel(1);
         let header = b"HDR".to_vec();
 
         let path = out.clone();

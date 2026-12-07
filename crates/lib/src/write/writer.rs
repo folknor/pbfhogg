@@ -682,7 +682,8 @@ impl PbfWriter<FileWriter> {
     ) -> Result<Self> {
         use crate::write::uring_writer;
 
-        // The writer thread reports nothing; its error is its return value.
+        // The writer thread writes no diagnostics: its init reports whether
+        // the output takes range copies, and its error is its return value.
         drop(diagnostics);
         let framed_header = frame_blob(
             "OSMHeader",
@@ -756,7 +757,8 @@ impl PbfWriter<FileWriter> {
     ) -> Result<Self> {
         use crate::write::parallel_writer;
 
-        // The writer thread reports nothing; its error is its return value.
+        // The writer thread writes no diagnostics: its init reports whether
+        // the output takes range copies, and its error is its return value.
         drop(diagnostics);
         let framed_header = frame_blob(
             "OSMHeader",
@@ -802,13 +804,23 @@ impl PbfWriter<FileWriter> {
             frame_blob("OSMHeader", header_block_bytes, &compression, None, metrics)?;
         metrics.time_handoff(|| write_accepted(&mut writer, &framed_header, metrics))?;
 
+        // Whether `write_raw_copy` may queue a copy here: a buffered output
+        // takes them, with the identity of the file this writer writes for
+        // the same-file refusal; a direct output takes none.
+        let copies = match writer.buffered() {
+            Some(buffered) => super::pipeline::RangeCopies::Supported(
+                super::copy_range::FileId::of(buffered.get_ref())
+                    .map_err(|e| Error::from(e).context("stat the output file"))?,
+            ),
+            None => super::pipeline::RangeCopies::Unsupported,
+        };
         // Spawn the writer thread and hand it the writer wrapped in a sink.
         let sink = FileOutputSink::new(writer, finish, framed_header.len() as u64, cancel.clone());
         let pipeline = WritePipeline::spawn_with_init(
             "writer thread",
             executor,
             cancel.clone(),
-            move |rx, init_tx, expected| writer_thread(rx, sink, init_tx, expected),
+            move |rx, init_tx, expected| writer_thread(rx, sink, copies, init_tx, expected),
         )?;
         Ok(Self::from_pipeline(compression, pipeline, cancel))
     }
@@ -1592,12 +1604,21 @@ impl PbfWriter<FileWriter> {
     ///
     /// On Linux, the buffered and parallel sinks try `copy_file_range` for
     /// non-direct inputs. The filesystem may implement the copy as a reflink.
-    /// If the kernel refuses the copy, these sinks fall back to userspace.
+    /// Where the kernel refuses the copy in a way the userspace copy may
+    /// take over (no byte moved yet, and the guards in
+    /// `crate::write::copy_range` hold), these sinks fall back to userspace.
     /// Off Linux, these sinks always copy in userspace and refuse a copy
-    /// with the input and output being the same file, an
-    /// append-mode output, or a range past `i64::MAX`, which Linux would
-    /// first offer to the kernel (and accept for disjoint ranges of one
-    /// file).
+    /// onto an append-mode output or a range past `i64::MAX`, which Linux
+    /// would first offer to the kernel.
+    ///
+    /// The caller must supply an input file distinct from the output. A
+    /// copy whose input has the output's device and inode (the output's own
+    /// path, a hard link to it, a bind mount) is refused here, before
+    /// anything is queued, on every backend: a copy within one file can read
+    /// bytes it has just written. The check compares the descriptors'
+    /// `fstat` identities, so an alias a filesystem reports under another
+    /// identity (two overlayfs views of one backing file) can escape it and
+    /// corrupt the output.
     ///
     /// `in_file` is the open input PBF and its path, shared rather than
     /// borrowed: the pipelined path queues this request into the writer
@@ -1616,12 +1637,13 @@ impl PbfWriter<FileWriter> {
     /// range's output bytes are reserved in.
     /// `offset` and `len` describe the framed blob's position in the input file.
     ///
-    /// Callers must not use this when the output writer is O_DIRECT - use
-    /// [`write_raw`](Self::write_raw) instead. Every library caller decides
-    /// the route once, from `OutputBackend::supports_copy_range`, before any
-    /// output is written, so `--direct-io` never reaches the sink's own
-    /// refusal of a splice into an O_DIRECT file: that refusal is a backstop
-    /// for a direct library caller, not where a flag combination is checked.
+    /// An O_DIRECT output takes no range copy: this refuses one at
+    /// submission, as an invalid argument; use [`write_raw`](Self::write_raw)
+    /// there instead. Every library caller decides the route once, from
+    /// `OutputBackend::supports_copy_range`, before any output is written,
+    /// so `--direct-io` never reaches this refusal (nor the sink's own, its
+    /// backstop): they are for a direct library caller, not where a flag
+    /// combination is checked.
     ///
     /// This queues a whole range. Scheduling depends on the backend.
     /// Buffered cat's serial range trial lost its read/write overlap
@@ -1646,6 +1668,22 @@ impl PbfWriter<FileWriter> {
         len: u64,
     ) -> Result<()> {
         if let Some(ref mut pipeline) = self.pipeline {
+            let super::pipeline::RangeCopies::Supported(output) = pipeline.copies else {
+                return Err(Error::invalid_argument(
+                    "a range copy cannot be written into a direct I/O output; write the \
+                     blob's bytes instead",
+                ));
+            };
+            let input = super::copy_range::FileId::of(in_file.file())
+                .map_err(|e| in_file.locate_at(offset, Error::from(e)))?;
+            if input == output {
+                return Err(Error::invalid_argument(format!(
+                    "cannot copy a range of {} into this writer's output: it is the output \
+                     file itself, and a copy within one file can read bytes it has just \
+                     written",
+                    in_file.path().display()
+                )));
+            }
             send_raw(
                 pipeline,
                 RawPayload::CopyRange {
@@ -2039,6 +2077,128 @@ mod tests {
             "the splice must copy the input the caller named, not whatever \
              later took its descriptor number"
         );
+    }
+
+    type OpenWriter = fn(
+        &std::path::Path,
+        Compression,
+        &[u8],
+        Executor,
+    ) -> Result<PbfWriter<crate::write::file_writer::FileWriter>>;
+
+    /// The backends that take range copies, each with the platform labels
+    /// whose refusal skips it.
+    fn copying_backends() -> Vec<(&'static str, OpenWriter, &'static [&'static str])> {
+        #[cfg_attr(not(feature = "linux-io-uring"), allow(unused_mut))]
+        let mut backends: Vec<(&'static str, OpenWriter, &'static [&'static str])> = vec![
+            ("buffered", PbfWriter::to_path, &[]),
+            ("parallel", PbfWriter::to_path_parallel, &[]),
+        ];
+        #[cfg(feature = "linux-io-uring")]
+        backends.push((
+            "io_uring",
+            PbfWriter::to_path_uring,
+            &["io-uring", "direct-io"],
+        ));
+        backends
+    }
+
+    /// A range copy whose input is the writer's own output is refused
+    /// before anything is queued, on every backend that takes copies,
+    /// whether the input names the output by its path, by a hard link, or
+    /// by a descriptor whose path now names another file: the identity is
+    /// the descriptor's. The writer still flushes.
+    #[test]
+    fn a_copy_from_the_output_itself_is_refused_before_queueing() {
+        use std::sync::Arc;
+
+        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        for (backend, open, refusals) in copying_backends() {
+            for how in ["path", "hard link", "rebound path"] {
+                let dir = crate::path_guard::tests::scratch();
+                let out_path = dir.path().join("out.osm.pbf");
+                let mut w = match open(&out_path, Compression::None, &header, Executor::for_tests())
+                {
+                    Ok(w) => w,
+                    #[cfg(feature = "linux-io-uring")]
+                    Err(e)
+                        if crate::test_support::refused(
+                            crate::test_support::Backend::IoUring,
+                            &e,
+                            refusals,
+                        ) =>
+                    {
+                        crate::test_support::skip(format!("{backend}: {e}"));
+                        break;
+                    }
+                    Err(e) => panic!("{backend}: {e}"),
+                };
+                let named = match how {
+                    "hard link" => {
+                        let link = dir.path().join("link.osm.pbf");
+                        std::fs::hard_link(&out_path, &link).unwrap();
+                        link
+                    }
+                    _ => out_path.clone(),
+                };
+                let file = std::fs::File::open(&named).unwrap();
+                if how == "rebound path" {
+                    std::fs::rename(&out_path, dir.path().join("moved.osm.pbf")).unwrap();
+                    std::fs::write(&out_path, b"another file").unwrap();
+                }
+                let input = crate::read::input::InputFile::buffered_for_tests(
+                    Arc::new(file),
+                    Arc::from(named.as_path()),
+                );
+                let err = w.write_raw_copy(&input, 0, 16).unwrap_err();
+                assert!(
+                    matches!(err.kind(), crate::ErrorKind::InvalidArgument { .. }),
+                    "{backend}, {how}: {err:?}"
+                );
+                assert!(err.to_string().contains("output file itself"), "{err}");
+                w.flush().unwrap();
+            }
+            // Read only where a backend can be refused (io_uring).
+            #[cfg(not(feature = "linux-io-uring"))]
+            let _: &[&str] = refusals;
+        }
+    }
+
+    /// An O_DIRECT output takes no range copy: it is refused at submission,
+    /// not queued for the sink to refuse later.
+    #[cfg(feature = "linux-direct-io")]
+    #[test]
+    fn a_direct_output_refuses_a_copy_at_submission() {
+        use std::sync::Arc;
+
+        let dir = crate::path_guard::tests::scratch();
+        let input_path = dir.path().join("input.bin");
+        std::fs::write(&input_path, [7u8; 64]).unwrap();
+        let header = crate::block_builder::HeaderBuilder::new().build().unwrap();
+        let mut w = match PbfWriter::to_path_direct(
+            &dir.path().join("out.osm.pbf"),
+            Compression::None,
+            &header,
+            Executor::for_tests(),
+        ) {
+            Ok(w) => w,
+            Err(e) if crate::test_support::is_direct_io_refusal(&e) => {
+                crate::test_support::skip(format!("direct output: {e}"));
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let input = crate::read::input::InputFile::buffered_for_tests(
+            Arc::new(std::fs::File::open(&input_path).unwrap()),
+            Arc::from(input_path.as_path()),
+        );
+        let err = w.write_raw_copy(&input, 0, 16).unwrap_err();
+        assert!(
+            matches!(err.kind(), crate::ErrorKind::InvalidArgument { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("direct I/O output"), "{err}");
+        w.flush().unwrap();
     }
 
     /// End-of-stream finalization must still `fsync`.

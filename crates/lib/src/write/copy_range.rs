@@ -191,8 +191,10 @@ impl CopyOut<'_> {
 /// heuristic for ordinary buffered mounts, which a DAX mount defeats), and
 /// not where both starts sit on the destination's block size on a filesystem
 /// that clones (xfs, btrfs), since a clone reads nothing. Anything else keeps
-/// one request for the whole remaining range per call and no advice: the
-/// kernel checks a same-file copy for overlap only within one call, refuses
+/// one request for the whole remaining range per call and no advice: a
+/// same-file copy does not reach here from `PbfWriter::write_raw_copy`,
+/// which refuses one, but the kernel checks one for overlap only within one
+/// call, so chunking would narrow even that; the kernel refuses
 /// an unrepresentable span whole before moving a byte, and on a stacked,
 /// remote or unknown filesystem may copy without reading here at all.
 /// Direct inputs take no advice anywhere.
@@ -360,6 +362,29 @@ fn bounce_safe(
     // Safety: F_GETFL takes no argument and only reads the fd's flags.
     let flags = unsafe { libc::fcntl(out_fd, libc::F_GETFL) };
     flags >= 0 && flags & libc::O_APPEND == 0
+}
+
+/// The device and inode of an open file, as `fstat` reports them for the
+/// descriptor: what `PbfWriter::write_raw_copy` compares to refuse a copy
+/// whose input is its output. A match proves one file; a mismatch does not
+/// prove two, since a filesystem can show one file under two identities
+/// (overlayfs views of one backing file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileId {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileId {
+    /// `fstat` of `file`'s descriptor.
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata()?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
 }
 
 /// `(st_dev, st_ino)` of an open fd, or `None` if `fstat` fails.

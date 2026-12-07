@@ -385,7 +385,7 @@ with `fsync` before install and syncs the changed directories after install.
 [Parallel measurements](performance/write-pipeline.md#staged-parallel-writeback-during-streaming-bygg-2026-11-29-against-0111fd6f),
 [single buffered measurements](performance/write-pipeline.md#staged-single-buffered-writeback-bygg-2026-11-29-against-42be8325).
 
-Special: raw passthrough for unmodified blobs via `write_raw()` / `write_raw_chunks()` - zero decompression/recompression, uses `copy_file_range` on Linux.
+Special: raw passthrough for unmodified blobs, with no decompression or recompression: `write_raw()` / `write_raw_chunks()` write bytes already in memory, and `write_raw_copy()` queues an input range, which the buffered and pool sinks copy with `copy_file_range` on Linux. `write_raw_copy()` refuses an input that is the output file itself (same device and inode) and any copy into a direct I/O output, both before queueing.
 
 ### io_uring Writer
 

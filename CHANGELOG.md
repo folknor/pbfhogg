@@ -1645,6 +1645,17 @@
 
 ### Fixed
 
+- **`PbfWriter::write_raw_copy` refuses an input that is its own output.**
+  A range copy from the output file into itself, through its path, a hard
+  link or a bind mount, could read bytes it had just written: Linux checks
+  such a copy for overlap only per call, after shortening the request to
+  the end of the file. Every backend that takes range copies now compares
+  the input's device and inode with the output's before queueing the copy
+  and refuses a match, and a direct I/O output refuses every copy at
+  submission rather than when the writer reaches it. No pbfhogg command
+  reaches either, since each writes a fresh staging file through a backend
+  it chose; the previous documentation that Linux accepts disjoint ranges
+  of one file no longer applies.
 - **`extract` never places a deleted node record inside a region.** A
   record with `visible` false was tested at whatever coordinates its writer
   stored, so on history input that keeps a deleted node's last position

@@ -489,7 +489,26 @@ pub(super) struct WritePipeline {
     pub(super) completion: Option<crate::output::Completion>,
     /// The invocation whose writer counters the producer side records into.
     pub(super) invocation: crate::host::Permit,
+    /// Whether this writer's output takes range copies, and its identity if
+    /// it does, as its writer thread's init reported it.
+    pub(super) copies: RangeCopies,
 }
+
+/// Whether an output backend takes range copies (`write_raw_copy`), as its
+/// writer thread's init reports it: every successful init says one or the
+/// other, so nothing admits a copy by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RangeCopies {
+    /// An `O_DIRECT` output: every copy is refused at submission.
+    Unsupported,
+    /// The output's identity, from the descriptor the backend writes, which
+    /// a copy's input must not share.
+    Supported(super::copy_range::FileId),
+}
+
+/// What a writer thread's init reports: whether its output takes range
+/// copies ([`WritePipeline::copies`]), or the error that stopped it.
+pub(crate) type InitTx = SyncSender<Result<RangeCopies>>;
 
 impl WritePipeline {
     /// A pipeline over a freshly spawned writer thread, with a full permit
@@ -516,6 +535,8 @@ impl WritePipeline {
             executor,
             completion: None,
             invocation,
+            // Until an init reports otherwise (`spawn_with_init`).
+            copies: RangeCopies::Unsupported,
         }
     }
 
@@ -561,7 +582,9 @@ impl WritePipeline {
 
     /// [`spawn`](Self::spawn) for a thread that does its own setup (opening
     /// the file, registering buffers) and reports the outcome through the
-    /// `init_tx` it is handed before entering its loop. An init failure is
+    /// `init_tx` it is handed before entering its loop: whether its output
+    /// takes range copies, kept as [`Self::copies`], or its error. An init
+    /// failure is
     /// returned here, before the caller gets a writer; `label` names the
     /// thread in the errors for a thread that died without reporting.
     ///
@@ -574,14 +597,17 @@ impl WritePipeline {
         body: F,
     ) -> Result<Self>
     where
-        F: FnOnce(Inbox, SyncSender<Result<()>>, &SeqTotal) -> Result<()> + Send + 'static,
+        F: FnOnce(Inbox, InitTx, &SeqTotal) -> Result<()> + Send + 'static,
     {
         let (init_tx, init_rx) = sync_channel(1);
         let mut pipeline = Self::spawn(executor, invocation, move |rx, expected| {
             body(rx, init_tx, expected)
         })?;
         match init_rx.recv() {
-            Ok(Ok(())) => Ok(pipeline),
+            Ok(Ok(copies)) => {
+                pipeline.copies = copies;
+                Ok(pipeline)
+            }
             Ok(Err(e)) => {
                 // Init failed. Join the thread to clean up.
                 let handle = pipeline.join_handle.take();
@@ -1050,12 +1076,14 @@ fn deliver_until_error<S: OutputSink>(
 /// Init success is sent on `init_tx` once the writeback helper is born, or is
 /// not needed: the constructor's return then means every thread this writer
 /// requires exists, so a caller may start optional ones. A refused helper goes
-/// to the constructor as its error.
+/// to the constructor as its error. The success carries `copies`, which the
+/// constructor took from the sink's file on its own thread.
 #[allow(clippy::needless_pass_by_value)] // Thread entry point owns the receiver moved into std::thread::spawn.
 pub(super) fn writer_thread(
     inbox: Inbox,
     mut sink: FileOutputSink<'_>,
-    init_tx: SyncSender<Result<()>>,
+    copies: RangeCopies,
+    init_tx: InitTx,
     expected: &SeqTotal,
 ) -> Result<()> {
     use super::pool_failure::FirstFailure;
@@ -1072,7 +1100,7 @@ pub(super) fn writer_thread(
         None
     };
     let Some(buffered) = buffered else {
-        init_tx.send(Ok(())).ok();
+        init_tx.send(Ok(copies)).ok();
         return deliver(sink);
     };
     // The helper borrows a duplicate of the writer's descriptor while
@@ -1094,7 +1122,7 @@ pub(super) fn writer_thread(
                 return Err(error);
             }
         };
-        init_tx.send(Ok(())).ok();
+        init_tx.send(Ok(copies)).ok();
         sink.writeback = Some(writeback);
         if let Err(e) = deliver(sink) {
             failure.record(e);

@@ -22,6 +22,17 @@ pub(crate) struct Frontier {
     observer: Condvar,
 }
 
+/// What a waiter on the frontier is doing ([`Frontier::wait_past_observed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitEvent {
+    /// About to block.
+    Blocking,
+    /// The wait ended: the walk passed what it waited for.
+    Passed,
+    /// The wait ended on the stop.
+    Stopped,
+}
+
 /// What the lock guards: nothing but, in tests, who waits.
 #[derive(Default)]
 struct Waiting {
@@ -57,6 +68,18 @@ impl Frontier {
     /// wakes this through [`Self::wake`]). One thread waits at a time: a
     /// second would replace what the first waits for, and panics instead.
     pub(crate) fn wait_past(&self, from: u64, stopped: impl Fn() -> bool) {
+        self.wait_past_observed(from, stopped, |_| {});
+    }
+
+    /// [`Self::wait_past`], telling `observe` each time the waiter is about
+    /// to block (under the lock, so before any advance can wake it) and how
+    /// the wait ended, as the loop decided it: for a test's fault plan.
+    pub(crate) fn wait_past_observed(
+        &self,
+        from: u64,
+        stopped: impl Fn() -> bool,
+        observe: impl Fn(WaitEvent),
+    ) {
         let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(
             self.wanted.load(SeqCst) == u64::MAX,
@@ -64,7 +87,14 @@ impl Frontier {
         );
         self.wanted.store(from, SeqCst);
         // loop-ends: the walk advancing past `from`, or a stop, notifies
-        while self.pos.load(SeqCst) <= from && !stopped() {
+        let ended = loop {
+            if self.pos.load(SeqCst) > from {
+                break WaitEvent::Passed;
+            }
+            if stopped() {
+                break WaitEvent::Stopped;
+            }
+            observe(WaitEvent::Blocking);
             #[cfg(test)]
             guard.parked.enter(&self.observer);
             guard = self
@@ -73,8 +103,10 @@ impl Frontier {
                 .unwrap_or_else(PoisonError::into_inner);
             #[cfg(test)]
             guard.parked.leave();
-        }
+        };
         self.wanted.store(u64::MAX, SeqCst);
+        drop(guard);
+        observe(ended);
     }
 
     /// Have the waiter look at its stop again.

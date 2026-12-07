@@ -889,8 +889,39 @@ fn discover_over<P, A>(
             }
             shared.discovery.store(pos, Relaxed);
             let horizon = shared.windows.advanced(pos, done, None);
+            // A test's override of how far discovery runs past the walk, so
+            // a small input can park it there.
+            #[cfg(pbfhogg_test_hooks)]
+            let horizon = match shared
+                .invocation
+                .faults()
+                .positional_discovery_horizon_bytes
+                .load(Relaxed)
+            {
+                0 => horizon,
+                forced => forced,
+            };
             if pos >= done.saturating_add(horizon) {
-                frontier.wait_past(done, || shared.stopped());
+                // A test can pin this wait past any advance of the walk, so
+                // only the stop ends it, and observes it block and end.
+                #[cfg(pbfhogg_test_hooks)]
+                let faults = shared.invocation.faults();
+                #[cfg(pbfhogg_test_hooks)]
+                let until = if faults.positional_lookahead_pinned.load(Relaxed) {
+                    u64::MAX - 1
+                } else {
+                    done
+                };
+                #[cfg(not(pbfhogg_test_hooks))]
+                let until = done;
+                frontier.wait_past_observed(
+                    until,
+                    || shared.stopped(),
+                    |_event| {
+                        #[cfg(pbfhogg_test_hooks)]
+                        faults.on_positional_lookahead_wait(_event);
+                    },
+                );
                 continue;
             }
             let header = match walk.next_header() {

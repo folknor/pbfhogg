@@ -260,6 +260,38 @@ pub struct FaultPlan {
     /// When set, every kept payload read of a walk in the positional mode
     /// fails with `EIO`, as a device error inside the body would.
     pub positional_body_read_fail: AtomicBool,
+    /// How many more wide header probes of a walk in the positional mode
+    /// fail: a probe longer than the bytes the walk needs, which the walk
+    /// retries for exactly those. Each fails with `EIO`, or as a short read
+    /// when [`Self::positional_wide_probe_fails_short`] is set.
+    pub positional_wide_probes_to_fail: AtomicU64,
+    /// Fail the armed wide probes as short reads (`UnexpectedEof`).
+    pub positional_wide_probe_fails_short: AtomicBool,
+    /// When set, the probe after a failed wide probe (the walk's retry)
+    /// fails too, with `ETIMEDOUT`, an error no other fault gives.
+    pub positional_narrow_probe_fail: AtomicBool,
+    /// Each failed wide probe: its offset and the bytes the walk needed.
+    pub positional_wide_probes_failed: Mutex<Vec<(u64, usize)>>,
+    /// Each probe made right after a failed wide probe: its offset and
+    /// length, which a narrowed retry makes equal to that probe's offset and
+    /// needed bytes.
+    pub positional_probe_retries: Mutex<Vec<(u64, usize)>>,
+    retry_pending: AtomicBool,
+    /// Times speculative discovery's wait at its horizon past the walk was
+    /// about to block, counted inside the wait under its lock.
+    pub positional_lookahead_parks: Watched<AtomicU64>,
+    /// When set, discovery's wait at its horizon is pinned: no advance of the
+    /// walk ends it, only the helpers' stop, so a walk completes while
+    /// discovery still waits.
+    pub positional_lookahead_pinned: AtomicBool,
+    /// Waits at the horizon that ended.
+    pub positional_lookahead_unpinned: AtomicU64,
+    /// Of those, the ones the stop ended, as the wait decided it.
+    pub positional_lookahead_unpinned_by_stop: AtomicU64,
+    /// How far, in bytes, speculative discovery runs past the walk before
+    /// it waits; 0 keeps the production horizon (tens of megabytes, which no
+    /// test input reaches).
+    pub positional_discovery_horizon_bytes: AtomicU64,
     /// Header steps speculative discovery completed (a header read, before
     /// its payload extent is passed).
     pub positional_discovery_steps: Watched<AtomicU64>,
@@ -479,6 +511,11 @@ pub struct FaultPlan {
     pub diff_planner_held: Watched<AtomicBool>,
     /// The planner's walk ended because its consumer had.
     pub diff_planner_stopped: AtomicBool,
+    /// The input path and blob ordinal whose body the diff planner's cursor
+    /// fails to read with `EIO`; `None` none.
+    pub diff_body_read_fail_at: Mutex<Option<(std::path::PathBuf, u64)>>,
+    /// Reads of that body attempted (and failed).
+    pub diff_body_read_fail_reached: AtomicU64,
     /// The planner's hold passed its bound without the consumer ending.
     pub diff_planner_hook_timed_out: AtomicBool,
 
@@ -887,6 +924,17 @@ impl FaultPlan {
             helper_walk_hold_at_frame: AtomicU64::new(0),
             helper_admissions_opened: Watched::<AtomicU64>::new(0),
             positional_body_read_fail: AtomicBool::new(false),
+            positional_wide_probes_to_fail: AtomicU64::new(0),
+            positional_wide_probe_fails_short: AtomicBool::new(false),
+            positional_narrow_probe_fail: AtomicBool::new(false),
+            positional_wide_probes_failed: Mutex::new(Vec::new()),
+            positional_probe_retries: Mutex::new(Vec::new()),
+            retry_pending: AtomicBool::new(false),
+            positional_lookahead_parks: Watched::<AtomicU64>::new(0),
+            positional_lookahead_pinned: AtomicBool::new(false),
+            positional_lookahead_unpinned: AtomicU64::new(0),
+            positional_lookahead_unpinned_by_stop: AtomicU64::new(0),
+            positional_discovery_horizon_bytes: AtomicU64::new(0),
             positional_discovery_steps: Watched::<AtomicU64>::new(0),
             positional_discovery_waits_for_warmer: AtomicBool::new(false),
             positional_hook_timed_out: AtomicBool::new(false),
@@ -948,6 +996,8 @@ impl FaultPlan {
             diff_planner_ways: AtomicU64::new(0),
             diff_planner_held: Watched::<AtomicBool>::new(false),
             diff_planner_stopped: AtomicBool::new(false),
+            diff_body_read_fail_at: Mutex::new(None),
+            diff_body_read_fail_reached: AtomicU64::new(0),
             diff_planner_hook_timed_out: AtomicBool::new(false),
             apply_changes_create_batch_blocks: AtomicUsize::new(0),
             merge_changes_spill_first: AtomicUsize::new(usize::MAX),
@@ -1392,6 +1442,95 @@ impl FaultPlan {
         self.positional_body_read_fail
             .load(Ordering::SeqCst)
             .then(|| std::io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    /// Called by the diff planner's cursor before it reads the body of the
+    /// blob at `blob_index` of the input at `path`: the device error to
+    /// report instead, when armed for that blob.
+    pub(crate) fn on_diff_body_read(
+        &self,
+        path: &std::path::Path,
+        blob_index: u64,
+    ) -> Option<std::io::Error> {
+        let armed = self
+            .diff_body_read_fail_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(p, b)| p == path && *b == blob_index);
+        if !armed {
+            return None;
+        }
+        self.diff_body_read_fail_reached
+            .fetch_add(1, Ordering::SeqCst);
+        Some(std::io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    /// Called by a walk in the positional mode before each header probe of
+    /// `len` bytes at `offset`, of which it needs `exact`: the error to
+    /// report instead, when armed. Judges a probe wide from its length, not
+    /// from what the walk thinks it is doing.
+    pub(crate) fn on_positional_probe(
+        &self,
+        offset: u64,
+        len: usize,
+        exact: usize,
+    ) -> Option<std::io::Error> {
+        if self.retry_pending.swap(false, Ordering::SeqCst) {
+            self.positional_probe_retries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((offset, len));
+            return self
+                .positional_narrow_probe_fail
+                .load(Ordering::SeqCst)
+                .then(|| std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        }
+        if len <= exact {
+            return None;
+        }
+        self.positional_wide_probes_to_fail
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .ok()?;
+        self.positional_wide_probes_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((offset, exact));
+        self.retry_pending.store(true, Ordering::SeqCst);
+        Some(
+            if self
+                .positional_wide_probe_fails_short
+                .load(Ordering::SeqCst)
+            {
+                std::io::ErrorKind::UnexpectedEof.into()
+            } else {
+                std::io::Error::from_raw_os_error(libc::EIO)
+            },
+        )
+    }
+
+    /// Called by speculative discovery's wait at its horizon, as the wait
+    /// itself sees it: about to block, under the frontier's lock, or ended,
+    /// and why.
+    pub(crate) fn on_positional_lookahead_wait(&self, event: crate::read::frontier::WaitEvent) {
+        use crate::read::frontier::WaitEvent;
+        match event {
+            WaitEvent::Blocking => {
+                self.positional_lookahead_parks.fetch_add(1, &self.bell);
+            }
+            WaitEvent::Passed => {
+                self.positional_lookahead_unpinned
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            WaitEvent::Stopped => {
+                self.positional_lookahead_unpinned
+                    .fetch_add(1, Ordering::SeqCst);
+                self.positional_lookahead_unpinned_by_stop
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     /// Called by speculative discovery after each header it read.

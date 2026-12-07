@@ -180,6 +180,21 @@ impl PositionalSource {
         self.file.pread_exact(buf, offset)
     }
 
+    /// A header probe of `buf.len()` bytes at the position, of which the
+    /// walk needs `exact` (the fault plan sees both, and can fail it).
+    fn probe(&self, buf: &mut [u8], exact: usize) -> io::Result<()> {
+        #[cfg(pbfhogg_test_hooks)]
+        if let Some(e) = self
+            .permit
+            .faults()
+            .on_positional_probe(self.pos, buf.len(), exact)
+        {
+            return Err(e);
+        }
+        let _ = exact;
+        self.pread_exact(buf, self.pos)
+    }
+
     /// The walk's own exact read of `n` payload bytes at `offset`, appended
     /// to `out`, which a failure leaves as it was.
     fn pread_body(&self, n: usize, offset: u64, out: &mut Vec<u8>) -> io::Result<()> {
@@ -248,12 +263,12 @@ impl PositionalSource {
         self.window.resize(size, 0);
         let window = std::mem::take(&mut self.window);
         let mut window = window;
-        if let Err(err) = self.pread_exact(&mut window, self.pos) {
+        let exact = need.min(remaining);
+        if let Err(err) = self.probe(&mut window, exact) {
             // An exact read reports its own error. A short probe is retried
             // like any other failure: a shrink it may show is refused at the
             // walk's clean end (`check_shrink`), at the input, if no exact
             // read meets it first.
-            let exact = need.min(remaining);
             if size <= exact {
                 self.window = window;
                 self.window_len = 0;
@@ -261,7 +276,7 @@ impl PositionalSource {
             }
             size = exact;
             window.truncate(size);
-            if let Err(err) = self.pread_exact(&mut window, self.pos) {
+            if let Err(err) = self.probe(&mut window, exact) {
                 self.window = window;
                 self.window_len = 0;
                 return Err(err);

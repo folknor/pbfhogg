@@ -589,6 +589,85 @@ fn a_failed_output_stops_a_planner_still_walking() {
     assert!(faults.diff_planner_stopped.load(Ordering::SeqCst));
 }
 
+/// The planner peeks both inputs before it reads a body, so a new-side peek
+/// failure outranks an old-side body failure behind it: with the old
+/// input's second way body armed to fail and the new input's second way
+/// header truncated, the run fails at the new input's frame, located at its
+/// input, ordinal and offset, and the old body is never read. With the new
+/// input whole, the same armed body does fail the run, at the old input.
+#[test]
+fn a_new_side_peek_failure_outranks_an_old_side_body_failure() {
+    use crate::common::adversarial::locate_blobs;
+
+    let dir = crate::common::test_scratch();
+    let way = |id: i64| TestWay {
+        id,
+        refs: vec![1, 2],
+        tags: vec![],
+        meta: None,
+    };
+    let old = dir.path().join("old.osm.pbf");
+    let whole = dir.path().join("new-whole.osm.pbf");
+    let truncated = dir.path().join("new-truncated.osm.pbf");
+    // One way per blob: old ways 1 and 10, new ways 2 and 20, so the
+    // planner takes old 1, then new 2, then peeks old 10 and new 20.
+    write_multi_block_test_pbf(&old, &[], &[way(1), way(10)], &[], 1);
+    write_multi_block_test_pbf(&whole, &[], &[way(2), way(20)], &[], 1);
+    let bytes = std::fs::read(&whole).unwrap();
+    let frames = locate_blobs(&bytes);
+    assert_eq!(frames.len(), 3, "the header and two way blobs");
+    let cut = frames[2].header_start + 2;
+    std::fs::write(&truncated, &bytes[..cut]).unwrap();
+
+    let run = |new: &Path| {
+        let host = crate::common::test_host();
+        let faults = host.invocation.faults();
+        *faults.diff_body_read_fail_at.lock().unwrap() = Some((old.clone(), 2));
+        let options = DiffOptions {
+            suppress_common: false,
+            verbose: false,
+            // Ways only: the cursors read by position.
+            type_filter: Some(pbfhogg::TypeFilter {
+                nodes: false,
+                ways: true,
+                relations: false,
+            }),
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+            locations: false,
+        };
+        let err = diff(&old, new, &mut Vec::new(), &options, false, &host)
+            .expect_err("an armed body or a truncated frame fails the run");
+        (
+            err,
+            faults.diff_body_read_fail_reached.load(Ordering::SeqCst),
+        )
+    };
+
+    let (err, reached) = run(&whole);
+    assert_eq!(reached, 1, "the armed old body is read: {}", err.report());
+    let pbfhogg::ErrorKind::Io(source) = err.kind() else {
+        panic!("{}", err.report());
+    };
+    assert_eq!(source.raw_os_error(), Some(libc::EIO));
+    assert_eq!(err.source_path(), Some(old.as_path()));
+    assert_eq!(err.blob_index(), Some(2));
+    let old_frames = locate_blobs(&std::fs::read(&old).unwrap());
+    assert_eq!(
+        err.byte_offset(),
+        Some(pbfhogg::ByteOffset(old_frames[2].frame_start as u64))
+    );
+
+    let (err, reached) = run(&truncated);
+    assert_eq!(reached, 0, "the old body is never read: {}", err.report());
+    assert!(err.to_string().contains("truncated"), "{}", err.report());
+    assert_eq!(err.source_path(), Some(truncated.as_path()));
+    assert_eq!(err.blob_index(), Some(2));
+    assert_eq!(
+        err.byte_offset(),
+        Some(pbfhogg::ByteOffset(frames[2].frame_start as u64))
+    );
+}
+
 /// A panic in a unit worker surfaces as that unit's error, not an unwind,
 /// and leaves nothing on disk; the count-only driver runs the same workers.
 #[test]

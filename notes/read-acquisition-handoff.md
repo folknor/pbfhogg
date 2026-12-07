@@ -15,8 +15,15 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#137, #140 and #138 are done** (below). This session (2026-12-07): #140, #138, #116 and
-  #115, the small ones first, so we close more than we file. Then #111 and #114.
+- **#137, #140, #138 and #116 are done** (below). This session (2026-12-07): #140, #138,
+  #116 and #115, the small ones first, so we close more than we file. Then #111 and #114.
+- **#116 landed tests with new fault hooks** (`pbfhogg::test_hooks`): failed wide header
+  probes and their narrowed retries (`positional_wide_probes_to_fail` and kin), a pinned
+  discovery wait at its horizon with an overridable horizon
+  (`positional_lookahead_pinned`, `positional_discovery_horizon_bytes`, observed through
+  `Frontier::wait_past_observed`), and a diff planner body fault by path and ordinal
+  (`diff_body_read_fail_at`). The production horizon is about 132 MiB past the walk, which
+  is why no test had reached it.
 - **#111 has a ticket scout report ready:** `.plans/scout-111.md` (written 2026-12-07, not
   yet read). The next agent starts #111 from it, at step 1.
 - **New from #137:** #138 (p3, correctness: a same-file range copy can read bytes it has
@@ -30,8 +37,8 @@ tickets hold the full design inputs (`bz show N`), and
 - **Nothing is in progress.** The #128, #103 and #137 commits are local. The user
   pushes. Prototype commits stay in history under their landing commits, since
   `git reset` is not allowlisted: `bf7e8679` (#103) and `12d9fec9` (#137).
-- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #117, #123, #128, #137, #138
-  and #140.
+- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #116, #117, #123, #128, #137,
+  #138 and #140.
   #107 closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
   fully cached file; a miss-gated start needs the sparse refill to see the cache first,
@@ -216,7 +223,6 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 | #111 | Unindexed and forced input is read whole by every pass | Low priority. Simple extract takes unindexed input without `--force`, by design (#106) |
 | #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
 | #115 | `seekable_from_path` still seeks and reads a sentinel | Small |
-| #116 | Test coverage left for the positional mode | Tests only |
 | #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
 | #139 | Operation-owned read-ahead across a pass 2 plan's ranges | Needs a fragmented cold cell first |
 | #141 | The library cannot build off Unix, yet `input.rs` keeps not-unix arms | Low priority cleanup, from #140's review; keep the non-Linux Unix paths |
@@ -844,7 +850,7 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code.
 
-### Session 18: #140 and #138 landed
+### Session 18: #140, #138 and #116 landed
 
 - The user noted we file more tickets than we close, and set this session to the four
   small ones (#140, #138, #116, #115); #111 waits for the next agent.
@@ -855,5 +861,8 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
   `fstat` per queued range copy.
 - #138's step-4 review found the direct backend still queued a copy it would refuse later;
   init now states copy support explicitly instead of a `None` that admitted by default.
+- **A test of a wait must observe the wait itself.** #116's first parked-discovery test
+  counted the decision to wait and would have passed with the wait deleted; it took two
+  review rounds to move the observation inside `wait_past`, under its lock.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code of each ticket.

@@ -2290,6 +2290,138 @@ mod tests {
         assert!(err.to_string().contains("consumer stop"), "{err}");
     }
 
+    /// A failed wide header probe, by a device error or a short read, is
+    /// retried for exactly the bytes the walk needs, and the walk reads
+    /// every frame as with no fault; a failure of that narrowed read too is
+    /// the walk's error.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_failed_wide_probe_is_retried_for_exactly_what_the_walk_needs() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("probes.osm.pbf");
+        let mut pbf = fused_pbf(0);
+        for id in 1..=8 {
+            append_way(&mut pbf, id);
+        }
+        std::fs::write(&path, &pbf).unwrap();
+        let ways = || BlobFilter::new(false, true, false);
+        let read = |invocation: &crate::host::Invocation| {
+            filtered_ids(
+                ElementReader::from_path(&path).unwrap(),
+                Some(ways()),
+                invocation,
+            )
+        };
+        let (control, expected) = read(&crate::host::Invocation::new());
+        control.unwrap();
+        assert_eq!(expected.len(), 8);
+
+        for short in [false, true] {
+            let invocation = crate::host::Invocation::new();
+            let faults = invocation.faults();
+            faults.positional_wide_probes_to_fail.store(3, Relaxed);
+            faults
+                .positional_wide_probe_fails_short
+                .store(short, Relaxed);
+            let (result, ids) = assert_completes("failed wide probes", || read(&invocation));
+            result.unwrap();
+            assert_eq!(ids, expected, "short {short}");
+            let failed = faults.positional_wide_probes_failed.lock().unwrap().clone();
+            assert_eq!(
+                failed.len(),
+                3,
+                "short {short}: the walk met every armed probe"
+            );
+            assert_eq!(
+                *faults.positional_probe_retries.lock().unwrap(),
+                failed,
+                "short {short}: each retry reads exactly the needed bytes where it failed"
+            );
+        }
+
+        let invocation = crate::host::Invocation::new();
+        let faults = invocation.faults();
+        faults.positional_wide_probes_to_fail.store(1, Relaxed);
+        faults.positional_narrow_probe_fail.store(true, Relaxed);
+        let (result, _) = assert_completes("failed narrow probe", || read(&invocation));
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                crate::ErrorKind::Io(e) if e.raw_os_error() == Some(libc::ETIMEDOUT)
+            ),
+            "the retry's own error is the walk's: {err}"
+        );
+        let failed = faults.positional_wide_probes_failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(*faults.positional_probe_retries.lock().unwrap(), failed);
+    }
+
+    /// A walk completes while speculative discovery is parked at its
+    /// lookahead: the consumer holds the first blob until discovery's wait at
+    /// its horizon blocks, in a wait pinned so that no advance of the walk
+    /// ends it, then lets the walk read to the end of the input. Discovery
+    /// waited there once, and the helpers' shutdown at the walk's end ended
+    /// that wait; the read returns after the helpers are joined.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_walk_completes_while_discovery_is_parked_at_its_lookahead() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("parked.osm.pbf");
+        let mut pbf = fused_pbf(0);
+        let frames: i64 = 200;
+        for id in 1..=frames {
+            append_way(&mut pbf, id);
+        }
+        std::fs::write(&path, &pbf).unwrap();
+        let invocation = crate::host::Invocation::new();
+        let faults = invocation.faults();
+        // A few frames past the walk, where production runs megabytes.
+        faults
+            .positional_discovery_horizon_bytes
+            .store(512, Relaxed);
+        faults.positional_lookahead_pinned.store(true, Relaxed);
+        let reader = ElementReader::from_path(&path)
+            .unwrap()
+            .invocation(invocation.clone())
+            .decode_threads(2)
+            .read_ahead(1)
+            .decode_ahead(1)
+            .with_blob_filter(BlobFilter::new(false, true, false));
+        let mut delivered = 0_i64;
+        let mut parked_first = None;
+        let result = assert_completes("a walk past a parked discovery", || {
+            reader.for_each_fused_blob(BlobIds, |_| {
+                if parked_first.is_none() {
+                    parked_first = Some(
+                        faults.wait_for(|| faults.positional_lookahead_parks.load(Relaxed) > 0),
+                    );
+                }
+                delivered += 1;
+                Ok(())
+            })
+        });
+        result.unwrap();
+        assert_eq!(
+            parked_first,
+            Some(true),
+            "discovery parked at its lookahead while the walk was held"
+        );
+        assert_eq!(delivered, frames, "the walk read every frame");
+        // A spurious wake blocks again, so at least once.
+        assert!(faults.positional_lookahead_parks.load(Relaxed) >= 1);
+        assert_eq!(
+            faults.positional_lookahead_unpinned.load(Relaxed),
+            1,
+            "discovery waited at its horizon once and never moved again"
+        );
+        assert_eq!(
+            faults.positional_lookahead_unpinned_by_stop.load(Relaxed),
+            1,
+            "only the helpers' stop ended the wait"
+        );
+    }
+
     /// One way blob per id, numbered from blob `first`.
     #[cfg(pbfhogg_test_hooks)]
     fn way_ids(first: u64, ids: std::ops::RangeInclusive<i64>) -> DeliveredIds {

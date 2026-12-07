@@ -1163,6 +1163,14 @@ impl BlobCursor {
             ));
         };
         let mut body = Vec::new();
+        #[cfg(pbfhogg_test_hooks)]
+        if let Some(e) = self
+            .reader
+            .faults()
+            .on_diff_body_read(&self.path, desc.blob_index)
+        {
+            return Err(self.locate(desc.blob_index, desc.frame_offset, e.into()));
+        }
         self.reader.read_frame_payload(&mut body)?;
         Ok(Some(Frame {
             desc,

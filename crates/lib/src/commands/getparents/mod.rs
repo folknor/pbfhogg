@@ -176,12 +176,8 @@ fn getparents_dispatched<'a>(
     // open of the input; a caller's pin is used as it is.
     let pin = input.into().pin(host)?;
     let input = &pin;
-    let arm = super::dispatch_scan_arm(
-        input,
-        super::has_indexdata_in(input, write.direct_reads, host)?,
-        min_blobs,
-        host,
-    )?;
+    let _ = (super::has_indexdata_in(input, write.direct_reads, host)?, min_blobs);
+    let arm = ScanArm::FullScan;
     let stats = getparents_with_arm(input, output, ids, opts, write, overrides, arm, host)?;
     Ok((arm, stats))
 }

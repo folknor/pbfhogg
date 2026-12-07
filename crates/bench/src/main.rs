@@ -1,6 +1,7 @@
 //! pbfhogg's benchmark instruments, over the library's public API, kept out
 //! of the user-facing `pbfhogg` binary. The script benches drive them
-//! (`geocode-query`, `merge-workload` in `brokkr.d/benches.toml`); each
+//! (`geocode-query`, `merge-workload`, `seekable-walk` in
+//! `brokkr.d/benches.toml`); each
 //! prints a key=value block on stderr for its script to parse.
 //!
 //! The lifecycle, in order: SIGINT and SIGTERM become a cancellation
@@ -15,6 +16,7 @@
 mod geocode;
 mod host;
 mod merge;
+mod seekable;
 mod signals;
 
 use clap::{Parser, Subcommand};
@@ -90,6 +92,14 @@ enum Instrument {
         /// Output backend
         #[arg(long, value_enum, default_value = "buffered")]
         io_mode: merge::IoMode,
+    },
+    /// Walk a file from start to end through `BlobReader::seekable_from_path`
+    SeekableWalk {
+        /// Input PBF file
+        input: PathBuf,
+        /// headers: `next_header_skip_blob`; frames: the iterator
+        #[arg(long, value_enum)]
+        walk: seekable::Walk,
     },
 }
 
@@ -210,5 +220,6 @@ fn run(
             },
             host,
         ),
+        Instrument::SeekableWalk { input, walk } => seekable::walk(&input, walk, host),
     }
 }

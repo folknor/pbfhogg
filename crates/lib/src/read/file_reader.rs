@@ -554,23 +554,6 @@ fn append_buffered(r: &mut BufReader<Arc<File>>, n: usize, out: &mut Vec<u8>) ->
     Ok(appended)
 }
 
-#[cfg(feature = "linux-direct-io")]
-impl FileReader {
-    /// Return the raw file descriptor for `copy_file_range`.
-    ///
-    /// The fd remains valid as long as the `FileReader` is alive. Used with
-    /// explicit offsets, so it does not interfere with buffered/direct read
-    /// position tracking.
-    pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
-        use std::os::unix::io::AsRawFd;
-        match &self.0 {
-            Inner::Buffered(r) => r.get_ref().as_raw_fd(),
-            Inner::Direct(r) => r.extents.file().as_raw_fd(),
-            Inner::Positional(p) => p.file().as_raw_fd(),
-        }
-    }
-}
-
 /// A `Frames` walk reads only length prefixes through this (the blanket
 /// `FrameSource::fill`); in the positional mode that is the probe read.
 impl Read for FileReader {

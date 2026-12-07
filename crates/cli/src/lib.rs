@@ -2620,7 +2620,6 @@ fn sniff_input_kind(
     path: &std::path::Path,
     host: &pbfhogg::host::Host,
 ) -> std::io::Result<InputKind> {
-    use std::io::Read;
     if !cfg!(target_os = "linux") {
         // The pin's anchor itself is a read open there.
         return Err(std::io::Error::other("no anchored reopen"));
@@ -2630,15 +2629,15 @@ fn sniff_input_kind(
         return Err(std::io::Error::other("no anchored reopen"));
     }
     let open = pbfhogg::read::input::InputFile::open(&pin).map_err(std::io::Error::other)?;
-    let mut file: &std::fs::File = open.file();
     let mut buf = [0u8; 4];
-    match file.read_exact(&mut buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(std::io::Error::other("too small"));
-        }
-        Err(e) => return Err(e),
-    }
+    // A file shorter than four bytes fails the read like any other error,
+    // and every error leaves the kind to the extension rule. The read is
+    // positional, so a regular file that refuses one (a FUSE file opened
+    // non-seekable, `ESPIPE`) also goes to the extension rule: an
+    // extensionless OSC there is taken as PBF and refused by the PBF
+    // reader, and `--input-kind osc` routes it.
+    open.read_exact_at(&mut buf, 0)
+        .map_err(std::io::Error::other)?;
     // Gzip magic (1f 8b) - PBF is never gzip-wrapped, so this is OSC (.osc.gz)
     if buf[0] == 0x1f && buf[1] == 0x8b {
         return Ok(InputKind::Osc);

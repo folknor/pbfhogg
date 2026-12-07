@@ -48,8 +48,9 @@ disallowed-methods = [
     # of durability that the sidecar cannot see.
     { path = "std::fs::File::sync_all", reason = "outputs are synced by crate::output at publication, through the writer-metrics funnel" },
     { path = "std::fs::File::sync_data", reason = "outputs are synced by crate::output at publication, through the writer-metrics funnel" },
-    # An input is opened or read through `crate::read::input` (the CLI: its
-    # own `open_input`), which names the path in a failure. A bare `open(2)`
+    # An input is opened or read through `crate::read::input`, which names
+    # the path in a failure. The CLI's few direct reads of its own name the
+    # path themselves. A bare `open(2)`
     # error says "No such file or directory" and not which of a command's
     # inputs it was.
     { path = "std::fs::File::open", reason = "inputs open through crate::read::input, which names the path" },

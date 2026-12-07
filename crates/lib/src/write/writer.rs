@@ -2019,7 +2019,7 @@ mod tests {
             PbfWriter::to_path(&out_path, Compression::None, &header, Executor::for_tests())
                 .unwrap();
 
-        let input = crate::read::input::InputFile::from_parts(
+        let input = crate::read::input::InputFile::buffered_for_tests(
             Arc::new(std::fs::File::open(&input_path).unwrap()),
             Arc::from(input_path.as_path()),
         );

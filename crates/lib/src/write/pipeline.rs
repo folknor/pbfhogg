@@ -1155,7 +1155,7 @@ mod tests {
 
         let input_path = dir.path().join("input");
         std::fs::write(&input_path, b"ef").unwrap();
-        let input = InputFile::from_parts(
+        let input = InputFile::buffered_for_tests(
             Arc::new(std::fs::File::open(&input_path).unwrap()),
             Arc::from(input_path.as_path()),
         );

@@ -6,9 +6,10 @@
 //! operator as a bare "Permission denied" or "No such file or directory" on
 //! a command with several inputs (a config naming thirty region files, an ID
 //! list, an expressions file, a geocode index's dozen data files) it says
-//! nothing usable. Every open of a caller-named input goes through here
-//! (`clippy.toml` refuses the bare `std` calls across the library and the
-//! CLI, which has its own path-naming opens), and
+//! nothing usable. Every library open of a caller-named input goes through
+//! here (`clippy.toml` refuses the bare `std` calls across the library and
+//! the CLI; the CLI's few direct reads of its own name the path in their
+//! errors themselves), and
 //! every pool that preads blobs a schedule names holds an [`InputFile`], so a
 //! failure is located with the file, the blob ordinal and the byte offset.
 //!
@@ -242,10 +243,17 @@ impl<'a> InputSource<'a> {
     /// pools keep a plain [`Self::open`]. Per-blob dispatched pools measured
     /// indifferent (reference/performance/read-pipeline.md, "Scheduled-read advice:
     /// RANDOM against plain").
-    pub(crate) fn open_random_access(&self, invocation: &crate::host::Invocation) -> Result<File> {
+    pub(crate) fn open_random_access(
+        &self,
+        invocation: &crate::host::Invocation,
+    ) -> Result<BufferedInput> {
         let file = self.open()?;
         crate::fadvise::advise(&file, 0, 0, crate::fadvise::Hint::Random, invocation);
-        Ok(file)
+        Ok(BufferedInput(InputFile {
+            file: Arc::new(file),
+            path: Arc::from(self.path()),
+            direct_align: None,
+        }))
     }
 
     /// A new `O_DIRECT` open file description of the input and the
@@ -343,7 +351,11 @@ impl<'a> InputSource<'a> {
 /// (an in-place rewrite or truncation), and a replacement before the pin was taken. A pin
 /// identifies a file; it is not a snapshot of one. Where `std` reports no
 /// device and inode (not Unix) nothing is verified: every open is a plain
-/// open of the path.
+/// open of the path. And a new description per open is what Linux gives:
+/// where opening a path duplicates a description the caller already holds
+/// (FreeBSD's `/dev/fd/N`, or a symlink to it), the pin and its opens alias
+/// that description, and clearing `O_NONBLOCK` clears it on the caller's
+/// too. Such a path is outside this contract.
 ///
 /// Only a regular file can be pinned: a command that pins reads its input
 /// more than once, and a FIFO, socket or character device does not serve
@@ -359,7 +371,6 @@ impl<'a> InputSource<'a> {
 #[derive(Clone, Debug)]
 pub struct PinnedInput(Arc<Pin>);
 
-#[derive(Debug)]
 struct Pin {
     path: Arc<Path>,
     #[cfg(unix)]
@@ -371,6 +382,15 @@ struct Pin {
     /// Where the fault plan lives (see `crate::test_hooks`).
     #[cfg(pbfhogg_test_hooks)]
     cancel: crate::host::Invocation,
+}
+
+/// The path, never the anchor's descriptor (as `InputFile`'s `Debug`).
+impl std::fmt::Debug for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pin")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `(st_dev, st_ino)`.
@@ -777,17 +797,58 @@ pub(crate) fn pin_sources(
 /// An open input and the path it was opened from, so a failure reading it
 /// can name the file. Cloning shares both.
 ///
+/// Every `InputFile` holds an open file description the crate opened
+/// itself, in a transport it chose, and the library API never hands the
+/// descriptor out (not even its number, through `Debug`): a caller reads
+/// through [`Self::read_exact_at`]. The transport is a property of the
+/// description (`O_DIRECT` is a status flag of it, which anyone holding the
+/// descriptor could change), so adopting a caller's descriptor, or handing
+/// ours out, would let it differ from what the readers below were told.
+/// The boundary is the API: code in the same process can still find a
+/// descriptor through the operating system, and changing its flags is
+/// outside the contract. So is a path whose open duplicates a description
+/// the caller holds (see [`PinnedInput`]; Linux opens never do).
+///
 /// Inside the crate an input can also be opened `O_DIRECT`
 /// (`InputFile::direct`); it then carries the file's direct I/O alignment,
 /// and every reader that takes an `InputFile` by this type (pass 2's frame
 /// reads, the range copies in `crate::write::copy_range`) reads it in
-/// aligned spans. The constructor's one caller hands it only to those.
-#[derive(Clone, Debug)]
+/// aligned spans.
+#[derive(Clone)]
 pub struct InputFile {
     file: Arc<File>,
     path: Arc<Path>,
     /// The direct I/O alignment when the file was opened `O_DIRECT`.
     direct_align: Option<usize>,
+}
+
+/// An [`InputFile`] this module opened buffered, as a type: only
+/// [`InputSource::open_random_access`] mints one, so a reader that takes a
+/// `BufferedInput` (the buffered header walker, and the pools it hands
+/// [`Self::input`] to) cannot be given a direct description, nor one the
+/// crate did not open.
+pub(crate) struct BufferedInput(InputFile);
+
+impl BufferedInput {
+    /// The input, for the pools that pread the blobs a walk scheduled.
+    pub(crate) fn input(&self) -> InputFile {
+        self.0.clone()
+    }
+
+    /// The buffered description itself.
+    pub(crate) fn file(&self) -> &Arc<File> {
+        &self.0.file
+    }
+}
+
+/// The path and the transport, never the descriptor (see the type's doc).
+impl std::fmt::Debug for InputFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputFile")
+            .field("path", &self.path)
+            .field("direct_align", &self.direct_align)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InputFile {
@@ -805,8 +866,9 @@ impl InputFile {
         })
     }
 
-    /// An input already opened from `path`, read buffered.
-    pub fn from_parts(file: Arc<File>, path: Arc<Path>) -> Self {
+    /// A buffered input over a file a unit test opened.
+    #[cfg(test)]
+    pub(crate) fn buffered_for_tests(file: Arc<File>, path: Arc<Path>) -> Self {
         Self {
             file,
             path,
@@ -865,10 +927,44 @@ impl InputFile {
         self.direct_align
     }
 
-    /// The open file.
+    /// The open file, for the crate's readers only (see the type's doc).
     #[must_use]
-    pub fn file(&self) -> &Arc<File> {
+    pub(crate) fn file(&self) -> &Arc<File> {
         &self.file
+    }
+
+    /// Fill `buf` from the input at `offset`, without moving any file
+    /// position.
+    ///
+    /// # Errors
+    /// The read failed, or the input ends before `buf` is full; the error
+    /// is located in the input at `offset`.
+    pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        // Every public InputFile is buffered (`open`); a direct one exists
+        // only inside the crate, whose aligned readers read it.
+        if self.direct_align.is_some() {
+            return Err(Error::internal(
+                "an O_DIRECT input read through the unaligned public read",
+            ));
+        }
+        self.file
+            .read_exact_at(buf, offset)
+            .map_err(|e| self.locate_at(offset, Error::from(e)))
+    }
+
+    /// The input's size in bytes, as the open file reports it now: an
+    /// `fstat` of this description, so it is the size of the file this
+    /// input reads even after its path has been replaced, where a `stat`
+    /// of the path would resolve it again.
+    ///
+    /// # Errors
+    /// The `fstat` failed; the error names the input.
+    pub fn size(&self) -> Result<u64> {
+        self.file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| Error::from(e).locate_blob(Location::new(Some(&self.path), None, None)))
     }
 
     /// The path the file was opened from.
@@ -965,6 +1061,56 @@ mod pin_tests {
         );
     }
 
+    /// The public read is positional: it reads where it is asked and leaves
+    /// the description's position where it was, and it does not print the
+    /// descriptor through `Debug`.
+    #[test]
+    fn the_public_read_is_positional_and_debug_shows_no_descriptor() {
+        use std::io::{Seek as _, SeekFrom};
+        let dir = crate::path_guard::tests::scratch();
+        let (input, _) = fixture(dir.path());
+        let open = super::InputFile::open(input.as_path()).unwrap();
+        let mut cursor: &std::fs::File = open.file();
+        assert_eq!(cursor.seek(SeekFrom::Start(2)).unwrap(), 2);
+        let mut at = [0u8; 3];
+        open.read_exact_at(&mut at, 5).unwrap();
+        assert_eq!(at, *b"nal");
+        assert_eq!(
+            cursor.stream_position().unwrap(),
+            2,
+            "the position stays put"
+        );
+        assert_eq!(open.size().unwrap(), 8);
+        let mut past = [0u8; 4];
+        let err = open.read_exact_at(&mut past, 6).unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof),
+            "{err:?}"
+        );
+        assert_eq!(err.source_path(), Some(input.as_path()));
+        assert_eq!(err.byte_offset(), Some(crate::ByteOffset(6)));
+        let shown = format!("{open:?}");
+        assert!(shown.contains("path"), "{shown}");
+        // std prints a File as `File { fd: N, .. }`.
+        assert!(!shown.contains("fd:"), "{shown}");
+    }
+
+    /// The unaligned public read refuses a direct input as an internal
+    /// error, before any read reaches the `O_DIRECT` description.
+    #[cfg(feature = "linux-direct-io")]
+    #[test]
+    fn the_public_read_refuses_a_direct_input() {
+        let dir = crate::path_guard::tests::scratch();
+        let (input, _) = fixture(dir.path());
+        if !crate::test_support::direct_reads_supported(dir.path(), "the direct refusal") {
+            return;
+        }
+        let direct = super::InputFile::direct_for_tests(&input).unwrap();
+        let mut byte = [0u8; 1];
+        let err = direct.read_exact_at(&mut byte, 1).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Internal { .. }), "{err:?}");
+    }
+
     /// Reopening through the path refuses a file renamed over the input,
     /// with the typed error naming it, and keeps working while the path
     /// names the pinned file.
@@ -1007,15 +1153,29 @@ mod pin_tests {
     }
 
     /// Every later open is a description of its own (own offset), and none
-    /// is left non-blocking.
+    /// is left non-blocking: through procfs or the path, and, where test
+    /// hooks are built, through an injected reopen name (a hard link).
     #[test]
     fn derived_opens_are_separate_blocking_descriptions() {
         use std::os::unix::io::AsRawFd as _;
         let dir = crate::path_guard::tests::scratch();
         let (input, _) = fixture(dir.path());
-        for force_path in [false, true] {
-            let pin =
-                PinnedInput::pin_with(&input, &Host::for_tests().entered(), force_path).unwrap();
+        #[cfg_attr(not(pbfhogg_test_hooks), allow(unused_mut))]
+        let mut pins: Vec<PinnedInput> = [false, true]
+            .into_iter()
+            .map(|force_path| {
+                PinnedInput::pin_with(&input, &Host::for_tests().entered(), force_path).unwrap()
+            })
+            .collect();
+        #[cfg(pbfhogg_test_hooks)]
+        {
+            let link = dir.path().join("reopen-link");
+            std::fs::hard_link(&input, &link).unwrap();
+            pins.push(
+                PinnedInput::pin_with_reopen_path(&input, Some(&link), &Host::for_tests()).unwrap(),
+            );
+        }
+        for pin in pins {
             let mut first = pin.open().unwrap();
             let mut second = pin.open().unwrap();
             let mut byte = [0u8; 1];

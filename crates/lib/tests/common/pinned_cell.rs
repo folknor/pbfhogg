@@ -563,7 +563,6 @@ fn judge<O>(
 mod tests {
     use super::{Cell, Judged, Ran, Step, check};
     use crate::reopen_cell::Scenario;
-    use std::io::Read as _;
     use std::path::Path;
 
     fn toy<'a>(
@@ -573,10 +572,11 @@ mod tests {
         let mut bytes = Vec::new();
         for _ in 0..n {
             let file = pbfhogg::read::input::InputFile::open(source)?;
-            bytes.clear();
-            (&**file.file())
-                .read_to_end(&mut bytes)
-                .map_err(pbfhogg::Error::from)?;
+            // A test file of a few bytes: its size fits usize on any target.
+            #[allow(clippy::cast_possible_truncation)]
+            let size = file.size()? as usize;
+            bytes = vec![0; size];
+            file.read_exact_at(&mut bytes, 0)?;
         }
         Ok(bytes)
     }

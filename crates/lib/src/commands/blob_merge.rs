@@ -382,7 +382,7 @@ trait PayloadRead: Positional + Sized {
     fn helper_seed(walker: &mut HeaderWalker<Self>) -> Option<crate::read::positional::Seed>;
 }
 
-impl PayloadRead for std::fs::File {
+impl PayloadRead for crate::read::input::BufferedInput {
     fn worker_file(walker: &HeaderWalker<Self>) -> Option<Arc<std::fs::File>> {
         Some(Arc::clone(walker.shared_file()))
     }

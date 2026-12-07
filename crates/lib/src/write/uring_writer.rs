@@ -2124,7 +2124,7 @@ mod tests {
             .map(|i| u8::try_from(i % 241 + 3).expect("pattern fits u8"))
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let buffered = InputFile::from_parts(
+        let buffered = InputFile::buffered_for_tests(
             std::sync::Arc::new(File::open(&path).unwrap()),
             std::sync::Arc::from(path.as_path()),
         );

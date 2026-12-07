@@ -15,7 +15,19 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#137 is done** (below). Next: #111, #114, #115 and #116.
+- **#137 and #140 are done** (below). This session (2026-12-07): #140, #138, #116 and #115,
+  the small ones first, so we close more than we file. Then #111 and #114.
+- **#138 is designed, not built.** Consensus with codex: `write_raw_copy` refuses, before
+  queueing and on every backend, an input whose device and inode equal the output's. The
+  output's identity is taken once from the descriptor each backend writes (buffered and
+  direct on the caller's thread; the pool and io_uring through their init handshake,
+  which carries `Result<()>` today); the input is `fstat`ed at queue time (an `fstat` per
+  copy is already paid by `ReadAhead::for_copy`). The doc drops the disjoint-ranges
+  promise and says aliases the check cannot see (overlayfs views) give incorrect output.
+  Its area scout report is `.plans/scout-138-writer.md` (read; 12 L findings, L7 and L8
+  are doc staleness on the footprint).
+- **#111 has a ticket scout report ready:** `.plans/scout-111.md` (written 2026-12-07, not
+  yet read). The next agent starts #111 from it, at step 1.
 - **New from #137:** #138 (p3, correctness: a same-file range copy can read bytes it has
   just written; pre-existing, not widened) and #139 (p3, an operation-owned adviser
   across a pass 2 plan's ranges, with a fragmented cold cell as its entry criterion).
@@ -27,7 +39,8 @@ tickets hold the full design inputs (`bz show N`), and
 - **Nothing is in progress.** The #128, #103 and #137 commits are local. The user
   pushes. Prototype commits stay in history under their landing commits, since
   `git reset` is not allowlisted: `bf7e8679` (#103) and `12d9fec9` (#137).
-- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #117, #123, #128 and #137.
+- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #117, #123, #128, #137 and
+  #140.
   #107 closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
   fully cached file; a miss-gated start needs the sparse refill to see the cache first,
@@ -52,6 +65,22 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #140 landed
+
+The library API neither adopts a caller's descriptor into an `InputFile` nor hands one out:
+`InputFile::from_parts`, `InputFile::file` and `FileReader::raw_fd` are gone, and
+`InputFile::read_exact_at` and `InputFile::size` replace the uses outside the crate. The
+buffered header walker reads through `BufferedInput`, which only `crate::read::input`
+mints, so what it hands its pools is buffered by construction. `Debug` on `InputFile` and
+`Pin` prints no descriptor.
+
+- **A flag check at construction proves nothing.** `F_SETFL` can toggle `O_DIRECT` on a
+  shared open file description after any check, even under a queued copy.
+- **"Rename it and document the precondition" was the wrong answer.** The claude l4 round
+  showed the description is created inside `input.rs`, so the type could carry it.
+- Rejected, with a comment at the sniff: the tags-filter sniff reads by position, so a FUSE
+  file opened non-seekable goes to the extension rule (a refusal, not a wrong answer).
 
 ### What #137 landed
 
@@ -185,8 +214,9 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 | #115 | `seekable_from_path` still seeks and reads a sentinel | Small |
 | #116 | Test coverage left for the positional mode | Tests only |
 | #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
-| #138 | A same-file range copy can read bytes it has just written | Correctness, pre-existing; validate whole spans or refuse same-file copies |
+| #138 | A same-file range copy can read bytes it has just written | Designed (see "Where we are"); refuse at `write_raw_copy` |
 | #139 | Operation-owned read-ahead across a pass 2 plan's ranges | Needs a fragmented cold cell first |
+| #141 | The library cannot build off Unix, yet `input.rs` keeps not-unix arms | Low priority cleanup, from #140's review; keep the non-Linux Unix paths |
 
 ## Loose ends
 
@@ -195,11 +225,10 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
   off by hand.
 - **One stale sentence the scouts found**, small: `reference/indexdata-trust.md` says
   extract keeps no observed node extents, which multi-region extract does.
-- **Scout and review reports**: only `.plans/scout-119.md` is kept, until #119 is
-  settled; the #103, #128 and #137 reports are deleted. `rm` asks for confirmation
-  here; use `rm -f`.
-- **New from #137's reviews:** #140 (p3, `InputFile::from_parts` takes an `O_DIRECT`
-  descriptor as buffered).
+- **Scout and review reports**: `.plans/scout-119.md` is kept until #119 is settled,
+  `.plans/scout-111.md` and `.plans/scout-138-writer.md` until their tickets land; the
+  #103, #128, #137 and #140 reports are deleted. `rm` asks for confirmation here; use
+  `rm -f`.
 - **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
   noted on #119, not built.
 
@@ -809,5 +838,16 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - The user stepped away mid-ticket and asked for autonomous work; the adviser thread,
   the final rounds, the records and the landing were done without them.
 - `sort-cold` (version 3) and `dedupe-pair` (version 5) gained `--io-uring`.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
+  final code.
+
+### Session 18: #140 landed, #138 designed
+
+- The user noted we file more tickets than we close, and set this session to the four
+  small ones (#140, #138, #116, #115); #111 waits for the next agent.
+- Every review of #140 narrowed what the API exposes: the spar killed the flag check, step 4
+  found the fd in `Debug` and `raw_fd`, and the claude l4 round moved the invariant into
+  the type. One ticket filed (#141), against one closed.
+- No benchmarks: no hot path changed beyond one pointer dereference in the walker.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code.

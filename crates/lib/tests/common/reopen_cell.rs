@@ -55,8 +55,6 @@ impl Scenario {
 #[test]
 fn injected_reopen_scenarios_verify_replacement_without_procfs() {
     use pbfhogg::read::input::InputFile;
-    use std::io::Read as _;
-
     for scenario in [Scenario::Pinned, Scenario::Path] {
         let scratch = crate::common::test_scratch();
         let input = scratch.child("input");
@@ -69,19 +67,19 @@ fn injected_reopen_scenarios_verify_replacement_without_procfs() {
             let first = InputFile::open(pin).expect("first open");
             let second = InputFile::open(pin).expect("second open");
             let mut byte = [0];
-            (&**first.file()).read_exact(&mut byte).expect("read first");
-            (&**second.file())
-                .read_exact(&mut byte)
-                .expect("read second");
-            assert_eq!(byte, *b"o", "each open has its own offset");
+            first.read_exact_at(&mut byte, 0).expect("read first");
+            assert_eq!(byte, *b"o");
+            second.read_exact_at(&mut byte, 1).expect("read second");
+            assert_eq!(byte, *b"r", "each open reads the pinned file");
             std::fs::rename(&replacement, &input).expect("replace input");
             match expected {
                 Scenario::Pinned => {
                     std::fs::remove_file(&input).expect("unlink replacement");
                     let reopened = InputFile::open(pin).expect("reopen original inode");
-                    let mut bytes = Vec::new();
-                    (&**reopened.file())
-                        .read_to_end(&mut bytes)
+                    let size = reopened.size().expect("size original");
+                    let mut bytes = vec![0; usize::try_from(size).expect("small file")];
+                    reopened
+                        .read_exact_at(&mut bytes, 0)
                         .expect("read original");
                     assert_eq!(bytes, b"original");
                 }

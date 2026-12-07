@@ -1516,7 +1516,7 @@ mod tests {
         let file = dir.anonymous_file();
         let bytes: Vec<u8> = (0..len).map(byte).collect();
         file.write_all_at(&bytes, 0).expect("write input");
-        let input = crate::read::input::InputFile::from_parts(
+        let input = crate::read::input::InputFile::buffered_for_tests(
             std::sync::Arc::new(file),
             std::sync::Arc::from(std::path::Path::new("anonymous")),
         );

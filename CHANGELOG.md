@@ -4,6 +4,15 @@
 
 ### Breaking
 
+- **`InputFile` no longer adopts or hands out a descriptor.**
+  `InputFile::from_parts`, `InputFile::file` and `FileReader::raw_fd` are
+  gone from the public API. An `InputFile` adopted from a caller's
+  descriptor was always read as buffered, so one opened `O_DIRECT` could
+  be spliced, advised or read unaligned by `write_raw_copy`; and a
+  descriptor handed out could have its status flags changed under a
+  queued copy. Build an `InputFile` with `InputFile::open` from a path or
+  a `PinnedInput`, and read it with the new `InputFile::read_exact_at` and
+  `InputFile::size`.
 - **A node blob's indexdata bbox leaves deleted nodes out, as indexdata
   v4.** A deleted node (`visible` false) has no location, and osmium writes
   one it read from a PBF at its undefined location, 214.7 degrees on both

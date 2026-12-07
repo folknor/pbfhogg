@@ -144,6 +144,20 @@ impl Positional for std::fs::File {
     }
 }
 
+/// The buffered walker's transport: the plain [`File`](std::fs::File) reads,
+/// over a description `crate::read::input` opened buffered itself.
+impl Positional for crate::read::input::BufferedInput {
+    const WINDOWS: bool = <std::fs::File as Positional>::WINDOWS;
+
+    fn pread_exact(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        Positional::pread_exact(&**self.file(), buf, offset)
+    }
+
+    fn read_upto(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        Positional::read_upto(&**self.file(), buf, offset)
+    }
+}
+
 #[cfg(feature = "linux-direct-io")]
 impl Positional for crate::read::direct_positional::DirectPositional {
     /// An `O_DIRECT` walk has no helpers, and every read waits on the device
@@ -523,8 +537,11 @@ pub(crate) fn note_filter_without_indexdata(
 /// walker hands its file to other threads ([`Self::input`],
 /// [`Self::shared_file`]): the pools that take it pread unaligned ranges,
 /// which an `O_DIRECT` descriptor refuses, so a direct walker offering its
-/// descriptor is a compile error rather than a run-time `EINVAL`.
-pub(crate) struct HeaderWalker<P = std::fs::File> {
+/// descriptor is a compile error rather than a run-time `EINVAL`. The
+/// buffered transport is a `BufferedInput`, which only
+/// `crate::read::input` can mint, so what the walker hands out is a
+/// description the crate opened buffered by construction.
+pub(crate) struct HeaderWalker<P = crate::read::input::BufferedInput> {
     /// The frame walk over the file. It owns the frame policy and locates
     /// every error it raises at the frame, naming this walker's file: a byte
     /// offset on a multi-input command does not say which input it indexes,
@@ -559,15 +576,15 @@ impl HeaderWalker {
         let path = source.path();
         // RANDOM (`InputSource::open_random_access` says why, and which
         // pools that take this description over read under it).
-        let file = source.open_random_access(&host.invocation)?;
-        let file_size = stat_size(&file, path)?;
-        Ok(Self::over(Arc::new(file), file_size, path, host))
+        let input = source.open_random_access(&host.invocation)?;
+        let file_size = stat_size(input.file(), path)?;
+        Ok(Self::over(Arc::new(input), file_size, path, host))
     }
 
     /// The walker's file handle and path, for the pools that pread the blobs
     /// this walk scheduled and locate their failures in this input.
     pub(crate) fn input(&self) -> crate::read::input::InputFile {
-        crate::read::input::InputFile::from_parts(Arc::clone(&self.file), Arc::clone(&self.path))
+        self.file.input()
     }
 
     /// Shared `Arc<File>` for worker threads to `pread` data bodies.
@@ -575,7 +592,7 @@ impl HeaderWalker {
     /// actual body reads happen on worker threads (e.g. altw sparse's
     /// passthrough pool). Single-threaded callers ignore this.
     pub(crate) fn shared_file(&self) -> &Arc<std::fs::File> {
-        &self.file
+        self.file.file()
     }
 
     /// The seed of header helpers for this walk, its frontier attached where
@@ -592,7 +609,7 @@ impl HeaderWalker {
         let frontier = Arc::new(super::frontier::Frontier::new(self.frames.src.pos));
         self.frames.src.frontier = Some(Arc::clone(&frontier));
         Some(super::positional::Seed {
-            file: Arc::clone(&self.file),
+            file: Arc::clone(self.shared_file()),
             size: self.file_size,
             frontier,
             direct_align: None,
@@ -773,7 +790,7 @@ impl HelpedWalk<'_> {
         // From the end of the frame the walk last completed: the helpers'
         // discovery starts there.
         self.helpers = Some(start(super::positional::Seed {
-            file: Arc::clone(&self.walker.file),
+            file: Arc::clone(self.walker.shared_file()),
             size: self.walker.file_size,
             frontier,
             direct_align: None,

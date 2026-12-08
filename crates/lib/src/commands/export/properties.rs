@@ -96,9 +96,9 @@ fn push_name(buf: &mut Vec<u8>, first: &mut bool, name: &str, cap: usize) -> Res
     Ok(())
 }
 
-/// Whether a tag of this key would collide with an emitted reserved name.
+/// Whether a tag of this key is suppressed as a reserved name (ADR-0010).
 /// The metadata names are reserved under `--metadata` whether or not the
-/// element carries the claim.
+/// element carries the claim, so a tag never passes for metadata.
 fn is_reserved(key: &str, metadata: bool) -> bool {
     matches!(key, "@id" | "@type")
         || (metadata
@@ -298,6 +298,45 @@ mod tests {
             String::from_utf8(buf).expect("JSON is UTF-8"),
             "{\"@id\":7,\"@type\":\"node\",\"name\":\"a \\\"quote\\\" and \\\\ slash\"}"
         );
+    }
+
+    /// Under `--metadata` the six metadata names are reserved on a feature
+    /// whose element carries no metadata at all; other `@` keys are kept,
+    /// and without `--metadata` the metadata names are ordinary tags.
+    #[test]
+    fn metadata_names_are_reserved_without_the_claim() {
+        for (metadata, expected) in [
+            (true, "{\"@id\":7,\"@type\":\"node\",\"@foo\":\"x\"}"),
+            (
+                false,
+                "{\"@id\":7,\"@type\":\"node\",\"@user\":\"survey\",\"@foo\":\"x\"}",
+            ),
+        ] {
+            let options = ExportOptions::new(
+                ExportFormat::GeoJsonSeq,
+                ExportTypes::All,
+                &[],
+                None,
+                None,
+                metadata,
+            )
+            .expect("options");
+            let tags = [("@user", "survey"), ("@foo", "x")];
+            let mut buf = Vec::new();
+            write_properties(
+                &mut buf,
+                &mut SeenKeys::default(),
+                &mut EscapedStrings::default(),
+                7,
+                "node",
+                tags.into_iter(),
+                None,
+                &options,
+                usize::MAX,
+            )
+            .expect("properties");
+            assert_eq!(String::from_utf8(buf).expect("JSON is UTF-8"), expected);
+        }
     }
 
     /// The first occurrence of a key wins past the linear scan's reach too.

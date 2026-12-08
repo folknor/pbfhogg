@@ -7,20 +7,25 @@ command count.
 
 ## Quick reference
 
-| osmium | pbfhogg | What changed |
+The table maps each osmium command to its pbfhogg counterpart and notes
+what to expect when migrating. An empty note does not mean identical
+behaviour: deliberate behavioural differences, for these commands too, are
+recorded in [DEVIATIONS.md](../DEVIATIONS.md).
+
+| osmium | pbfhogg | Migration notes |
 |--------|---------|--------------|
-| `cat` | `cat` | Same |
-| `sort` | `sort` | Same |
+| `cat` | `cat` | |
+| `sort` | `sort` | |
 | `extract` | `extract` | `--strategy` replaced by `--simple` / `--smart` flags; membership per strategy in [DEVIATIONS](../DEVIATIONS.md#extract-per-strategy-membership-against-osmium) |
 | `tags-filter` | `tags-filter` | Also handles OSC input (see below) |
-| `getid` | `getid` | Same command. Use `inspect --show <TYPE_ID>` to display one element by ID. |
-| `getparents` | `getparents` | Same |
-| `renumber` | `renumber` | Same |
-| `add-locations-to-ways` | `add-locations-to-ways` | Same |
-| `time-filter` | `time-filter` | Same |
+| `getid` | `getid` | pbfhogg also accepts named type/ID forms; bare IDs need `--default-type`. Use `inspect --show <TYPE_ID>` to display one element by ID. |
+| `getparents` | `getparents` | Bare IDs need `--default-type` in pbfhogg |
+| `renumber` | `renumber` | |
+| `add-locations-to-ways` | `add-locations-to-ways` | |
+| `time-filter` | `time-filter` | |
 | `diff` | `diff` | Content equality instead of version ordering (see [DEVIATIONS](../DEVIATIONS.md#diff-content-equality-vs-version-ordering)) |
-| `apply-changes` | `apply-changes` | Same |
-| `merge-changes` | `merge-changes` | Same |
+| `apply-changes` | `apply-changes` | |
+| `merge-changes` | `merge-changes` | Delete locations ([DEVIATIONS](../DEVIATIONS.md#merge-changes-and-tags-filter-osc-a-deleted-nodes-location-is-both-coordinates-or-neither)) and empty metadata attributes ([DEVIATIONS](../DEVIATIONS.md#merge-changes-and-tags-filter-osc-an-explicit-empty-metadata-attribute-is-written-back)) are written differently; OSC input is read more strictly ([OSC input entries](../DEVIATIONS.md#osc-input-the-root-level-is-stricter-than-libosmium) and the other "OSC input" entries) |
 | `export` | `export` | Fixed area rule and property model, not osmium's configurable export rules - see `export: area detection and property model` below |
 | `fileinfo` | `inspect` | Different name, more capabilities |
 | `check-refs` | `check --refs` | Consolidated into `check` |
@@ -65,8 +70,12 @@ pbfhogg's `export` has no config file - the rules are fixed:
   when present on the source element. Remaining OSM tags are emitted as
   properties in source order, first-occurrence-wins on a duplicate key,
   filtered by `--properties` (whitelist) when given, and skipped
-  entirely if the key collides with a reserved `@`-prefixed name (the
-  tag is dropped, not renamed or errored).
+  entirely if the key is a reserved name (the tag is dropped, not renamed
+  or errored): `@id` and `@type` always, and the six metadata names under
+  `--metadata` whether or not the element carries the field. Other
+  `@`-prefixed keys are not reserved. osmium likewise drops, on every
+  object, a tag named like any attribute property it is configured to
+  write.
 
 There is no equivalent to osmium's config-driven per-element overrides;
 every input is classified by the same fixed rule.

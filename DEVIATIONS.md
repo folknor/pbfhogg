@@ -9,8 +9,9 @@ choices, not bugs.
 rules, and property emission depends on its attributes configuration.
 
 **pbfhogg behavior:** `export` always emits `@id` and `@type`, with the
-remaining OSM metadata behind `--metadata`. Tags colliding with emitted
-reserved names are suppressed. Closed ways become polygons only through the
+remaining OSM metadata behind `--metadata`. Tags named `@id` or `@type`
+are suppressed, and under `--metadata` so are tags named like any of the six
+metadata properties, whether or not the element carries that field. Closed ways become polygons only through the
 fixed area-key list and `area=yes` or `area=no` overrides defined by
 [ADR-0010](decisions/0010-geojson-export-format-and-area-heuristic.md).
 
@@ -1631,7 +1632,10 @@ and only when its run is smaller dense; otherwise it is written as a plain
 DenseInfo columns their group carried (a group with all five core columns
 is written with all six); the Osmosis `-1` version and changeset are
 written as 0, which is how libosmium reads them and how pbfhogg's metadata
-outputs read them.
+outputs read them. The exception is a versionless dense node whose claimed
+timestamp rounds down to 0 s on conversion from another `date_granularity`:
+it is written plain with an explicit 0, since a versionless dense slot
+holding 0 reads back as no timestamp.
 
 ## PBF decoding: a short DenseInfo column is refused
 
@@ -1643,4 +1647,44 @@ reads any such subset as libosmium does: an absent column reads as 0, absent
 present column shorter or longer than the id array: libosmium tests each
 column for emptiness per node, so it reads the missing tail as absent, while
 pbfhogg refuses the block. Re-encoding keeps a partial-column group's
-columns, dense, without adding any.
+columns, dense, without adding any (apart from the rounded-timestamp
+exception in the entry above). The other parallel arrays follow the same
+rule; see the next entry.
+
+## PBF decoding: parallel element arrays of unequal length are refused
+
+Several PBF fields are parallel arrays that only mean something together.
+libosmium's handling depends on the field, and for most of them a short array
+silently shortens the element; pbfhogg's block construction counts
+them and refuses the block (a wire-format error naming the arrays) unless they
+agree:
+
+- **Way `refs`, `lat` and `lon`.** pbfhogg accepts both coordinate arrays
+  empty, or both exactly as long as `refs`. libosmium decodes refs and
+  coordinates while all three have entries, so a short `lon` drops trailing
+  nodes (possibly all of them, and a closed way becomes an open one); with
+  `lat` empty it keeps every ref and ignores `lon`; with `refs` empty it
+  reads no coordinates.
+- **Plain `keys` and `vals`** on nodes, ways and relations: libosmium stops
+  at the shorter, dropping the unpaired tail.
+- **Relation `roles_sid`, `memids` and `types`:** libosmium stops at the
+  shortest, dropping trailing members. Member types outside the three known
+  kinds are a separate rule: libosmium refuses one it reads, pbfhogg
+  represents it as unknown.
+- **`DenseNodes` `id`, `lat` and `lon`:** libosmium refuses coordinates that
+  run out before the ids, as pbfhogg does, but ignores surplus coordinates,
+  which pbfhogg refuses.
+- **`DenseNodes` `keys_vals`**, one stream of zero-terminated runs: both
+  accept an empty stream and a final run without its terminator, and both
+  refuse a key without a value (libosmium only one it reaches). libosmium also accepts a stream that ends
+  before the last node (those nodes get no tags) and ignores runs past the
+  last node; pbfhogg's full validation requires exactly one run per id.
+
+A command whose validation is scoped to the fields it uses still counts the
+countable arrays (see the validation entries above), though a path that
+discards dense tags checks only the framing of `keys_vals`; a blob a command
+copies whole without decoding is not examined. The refusal is
+deliberate: a short array turns into a silent change of geometry, tags or
+members, which is worse than refusing the block, and no known writer emits
+unequal arrays. The zipping iterators rely on it and treat a mismatch that
+gets past construction as a broken invariant.

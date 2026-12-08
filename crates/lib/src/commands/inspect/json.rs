@@ -61,6 +61,10 @@ impl InspectReport {
             })
             .collect();
 
+        // Bumped by the rule docs/cli/commands.md states beside the JSON
+        // escaping paragraph: removing or renaming a key, making an existing
+        // key conditional, changing a value's type (nullable included) or
+        // its meaning bumps it; adding a key does not.
         let mut json = serde_json::json!({
             "schema_version": 5,
             "file": self.file_name,

@@ -3644,6 +3644,9 @@ fn validate_dense_info_arrays<'a>(
 /// both must be, and both must run parallel to `refs` - libosmium and this
 /// crate's own writer emit one coordinate per node reference in a single loop,
 /// so a partial coordinate run is not a shape any writer produces.
+/// libosmium's reader instead stops at the shortest array; DEVIATIONS.md
+/// "PBF decoding: parallel element arrays of unequal length are refused"
+/// records the difference.
 ///
 /// Returns the `refs` count, which projections receive with the way.
 #[inline]

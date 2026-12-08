@@ -315,9 +315,11 @@ budget according to the inputs it finds.
 - **diff** (text and `--format osc`): with both inputs indexed, `N` workers
   merge the work units both inputs are streamed into, at any `N`. When the
   initial probe finds an unindexed input, up to eight workers decode
-  ahead on a shared pool. With `N > 1`, selected nodes compare in parallel
-  over validated ID ranges within the same worker budget. Ways, relations
-  and any node suffix the planner cannot safely cut use the element stream.
+  ahead on a shared pool. With `N > 1`, every selected kind is planned for
+  comparison over validated ID ranges, the budget split between decode and
+  compare workers; a kind, or the rest of one, that the planner cannot
+  safely cut (an unusable boundary, a warning, an input error, an oversized
+  range) uses the element stream, and the next kind is planned afresh.
   The unindexed-route note retains its spelling,
   `Note: Using sequential comparison: missing indexdata`, and is printed
   when the resolved worker count exceeds one. Automatic sizing uses the
@@ -972,6 +974,16 @@ recover the original strings. Raw JSON is therefore not a terminal-safe
 display of untrusted strings; use a viewer that escapes display controls
 when reading it interactively.
 
+`schema_version` names the shape a reader of `inspect --json` can rely on.
+It increases when a change could make a reader written for the previous
+version misread the output: a key removed, renamed or made conditional; a
+value whose JSON type changes, a number that can now be `null` included; or
+an existing key whose meaning or accepted values change (its unit, the
+predicate it reports, what a sentinel stands for, the grammar of a string).
+Adding a key does not change it, so readers should ignore keys they do not
+know. A fix that brings a value back to what this page already documents does
+not change it either.
+
 #### inspect tags
 
 Count tag keys, or key=value pairs for expressions with `=` (subcommand of
@@ -1538,11 +1550,15 @@ exception is an unindexed blob whose block no single index can describe (no
 elements, a group carrying more than one element field, kinds changing
 across groups); an indexed blob is never scanned, so it passes through
 whatever its block holds. Such an unindexed block is rebuilt into
-single-kind blocks by the same rules `--type` and `--clean` re-encode with:
-nodes written dense, coordinates and timestamps converted as
-[PBF rebuild precision](#pbf-rebuild-precision) describes, metadata with an absent or sentinel
-version discarded, missing fields of retained metadata written as defaults,
-unknown fields discarded. Elements keep their input order, except inside a
+single-kind blocks by the same rules `--clean` and the decoded blobs of
+`--type` re-encode with, except that inline way locations are kept:
+coordinates and timestamps converted as
+[PBF rebuild precision](#pbf-rebuild-precision) describes, metadata
+re-encoded with each field's presence kept (DEVIATIONS.md "Re-encoding:
+absent metadata fields stay absent", which also says when a node is written
+dense or plain), unknown fields discarded.
+A block is split at a change of kind, at the 8000-element cap and where it
+would exceed the blob size limit, not where node metadata presence changes. Elements keep their input order, except inside a
 group carrying several element fields, which is written dense nodes, then
 plain nodes, ways and relations, whatever its field order (libosmium follows
 the field order; see DEVIATIONS.md). One that yields no elements is omitted, with any
@@ -2057,7 +2073,11 @@ timestamp (possible only under a non-default `date_granularity`) prints the
 second holding it followed by its exact milliseconds as `.SSS` (-1 ms is
 `1969-12-31T23:59:59.999Z`). Under `--metadata`, a timestamp whose
 scaling by the block's `date_granularity` overflows 64-bit milliseconds, or
-whose second lies outside years 0000 to 9999, is refused, naming the element. Tags that collide with emitted reserved property names are omitted.
+whose second lies outside years 0000 to 9999, is refused, naming the element. A tag named `@id` or `@type` is omitted, and under
+`--metadata` so is a tag named `@version`, `@timestamp`, `@changeset`, `@uid`,
+`@user` or `@visible`, whether or not the element carries that field (so a
+tag never passes for metadata). No other key is reserved, `@`-prefixed ones
+included.
 Polygon exterior rings are closed and counterclockwise. Nodes and ways with
 invalid geometry are skipped and reported in the stderr summary, after
 `--bbox`, expression and type selection. A node or way is invalid when any

@@ -842,11 +842,10 @@ fn note_reencoded(host: &crate::host::Entered<'_>, rebuilt: u64, omitted: u64) {
             Note,
             "cat.reencoded_unclassifiable",
             "{rebuilt} blobs held blocks no single index describes and were rebuilt into \
-             single-kind blocks by the full re-encode rules: nodes written dense, \
-             coordinates truncated toward zero to decimicrodegrees, retained timestamps \
-             rounded down to whole seconds, metadata with an absent or sentinel version \
-             discarded, missing fields of retained metadata written as defaults, unknown \
-             fields discarded{omitted_clause}"
+             single-kind blocks by the full re-encode rules: coordinates truncated toward \
+             zero to decimicrodegrees, timestamps rounded down to whole seconds, metadata \
+             re-encoded by the usual rebuild rules, unknown fields \
+             discarded{omitted_clause}"
         );
     } else if omitted > 0 {
         crate::host::diag!(
@@ -867,37 +866,43 @@ fn note_reencoded(host: &crate::host::Entered<'_>, rebuilt: u64, omitted: u64) {
 /// dense nodes, nodes, ways, relations - protobuf gives the interleaving of
 /// distinct fields in one message no meaning). A new block starts at every
 /// change of kind and at the builder's element cap; a block with no elements
-/// yields nothing. Adjacent groups of one kind share a block.
+/// yields nothing. Adjacent groups of one kind share a block, whatever the
+/// metadata of their nodes: the builder gives each `DenseInfo` column set
+/// its own group and keeps plain nodes in plain groups, so a node without
+/// metadata never takes a zeroed slot beside nodes that carry it. A block
+/// the writer would refuse as too large is cut afterwards (`fit_blocks`).
 ///
-/// Content is what the builder normally writes, the node and metadata
-/// normalisation `cat --type` and `--clean` also apply, except that this
-/// rebuild keeps inline way locations and theirs drops them. Kept: ids,
-/// the decoded decimicrodegree coordinates of nodes and of inline way
-/// locations, tags, refs, members and roles, element order as above, and
-/// the presence of retained metadata
-/// (no metadata is backfilled onto a node that had none).
-/// Normalised or lost (`cat_passthrough` announces both in one note):
+/// Content follows the metadata conversions every re-encoding command
+/// shares (`element_metadata` and `dense_node_metadata` in `owned.rs`, the
+/// builder's node routes), as `cat --clean` and the decoded path of
+/// `cat --type` apply them, except that this rebuild keeps inline way
+/// locations, which those re-encodes drop. Kept: ids, the decoded
+/// decimicrodegree coordinates of nodes and of inline way locations, tags,
+/// refs, members and roles, element order as above, and each metadata field
+/// as a claim exactly when the input claimed it (DEVIATIONS.md
+/// "Re-encoding: absent metadata fields stay absent"). Normalised or lost
+/// (`cat_passthrough` announces them in one note):
 ///
-/// - Every node is written dense, on the default granularity with zero
-///   offsets. The decoder truncates each coordinate toward zero to
-///   decimicrodegrees before the builder sees it, so a finer granularity or
-///   a non-zero offset can move a value, even at the default granularity.
-/// - Timestamps are truncated toward zero to whole seconds, whatever the
-///   input's date granularity.
-/// - Metadata is discarded when its version is absent or the `-1` sentinel
-///   (plain `Info` and dense alike; version 0 keeps it). Retained metadata
-///   gets explicit defaults for its absent fields, and a `-1` changeset, the
-///   sentinel for "none", is written as 0.
+/// - Nodes are written on the default granularity with zero offsets. The
+///   decoder truncates each coordinate toward zero to decimicrodegrees
+///   before the builder sees it, so a finer granularity or a non-zero
+///   offset can move a value, even at the default granularity.
+/// - A dense input node stays dense with its group's columns. A plain one
+///   goes dense with complete versioned metadata (absent `visible` becoming
+///   the explicit default), or with a partial field set where the slot
+///   claims what its plain `Info` would and the run is smaller dense;
+///   otherwise it stays plain. A dense slot's `-1` version or changeset is
+///   written as 0, which claims the same.
+/// - Timestamps are rounded down to whole seconds, whatever the input's
+///   date granularity; a versionless dense node whose timestamp rounds to
+///   0 is written plain so the claim survives.
 /// - Unknown fields of the block, its groups and its elements are dropped,
 ///   and so are pins the header does not declare (below). A block that
 ///   yields no elements writes nothing at all, so whatever unknown fields it
 ///   carried are gone with it.
 ///
-/// Nothing is invented beyond those defaults:
+/// Nothing else is invented or dropped:
 ///
-/// - A node run is also split where metadata presence flips. One builder
-///   block holding nodes with and without metadata would backfill zeroed
-///   metadata onto the ones that had none.
 /// - Relation roles and the user of re-encoded metadata are resolved through
 ///   the fallible accessors, so a bad string index is refused rather than
 ///   read as an empty string. Tags need no check here: their string indices
@@ -921,8 +926,8 @@ fn note_reencoded(host: &crate::host::Entered<'_>, rebuilt: u64, omitted: u64) {
 /// command is the indexing recipe every indexdata refusal points at, so a
 /// refusal here loops the advice. Refusing only when the re-encode would
 /// change a value was also rejected: plain `cat` would then disagree with
-/// `--type` and `--clean`, which re-encode every block and so apply the node
-/// and metadata normalisation above to all of them.
+/// `--clean`, which re-encodes every block, and with `--type` on the blobs it
+/// decodes, both of which apply the normalisation above.
 ///
 /// A split that keeps more is possible without the builder, and is worth
 /// building only if a producer writing these shapes turns up and the
@@ -954,16 +959,13 @@ fn reencode_unclassifiable(
     let mut refs_buf: Vec<i64> = Vec::new();
     let mut locations_buf: Vec<(i32, i32)> = Vec::new();
     let mut members_buf: Vec<MemberData<'_>> = Vec::new();
-    // Whether the nodes in the builder carry metadata; read only while the
-    // builder holds nodes.
-    let mut node_run_has_meta = false;
     let mut count: u64 = 0;
 
     for element in block.elements() {
         match &element {
             Element::DenseNode(dn) => {
                 let meta = dense_node_metadata(dn)?;
-                start_node(&mut bb, &mut output, &mut node_run_has_meta, meta.is_some())?;
+                ensure_node_capacity_local(&mut bb, &mut output)?;
                 bb.add_node_dense(
                     dn.id(),
                     dn.decimicro_lat()?,
@@ -974,7 +976,7 @@ fn reencode_unclassifiable(
             }
             Element::Node(n) => {
                 let meta = element_metadata(ElementKind::Node, n.id(), &n.info())?;
-                start_node(&mut bb, &mut output, &mut node_run_has_meta, meta.is_some())?;
+                ensure_node_capacity_local(&mut bb, &mut output)?;
                 bb.add_node_partial(
                     n.id(),
                     n.decimicro_lat()?,
@@ -1032,21 +1034,6 @@ fn reencode_unclassifiable(
     // the caller locates it at the input blob.
     super::split::fit_blocks(&mut output, &super::split::Limits::new(compression))?;
     Ok((output, count))
-}
-
-/// Make room for a node whose metadata presence is `has_meta`: flush at the
-/// cap, on a change of kind, and where the run's metadata presence flips.
-fn start_node(
-    bb: &mut BlockBuilder,
-    output: &mut Vec<OwnedBlock>,
-    node_run_has_meta: &mut bool,
-    has_meta: bool,
-) -> crate::Result<()> {
-    if !bb.can_add_node() || (!bb.is_empty() && *node_run_has_meta != has_meta) {
-        flush_local(bb, output)?;
-    }
-    *node_run_has_meta = has_meta;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

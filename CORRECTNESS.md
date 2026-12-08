@@ -143,14 +143,17 @@ hot to add branches for a single producer's non-standard encoding.
 
 ### Version 0 is not a version claim either
 
-OSM versions start at 1, and the writers spell "no version" as 0. pbfhogg's
-`BlockBuilder` stores version 0 with zeroed fields in the `DenseInfo` slot of a
-node added without metadata to a block whose other nodes carry it (the arrays
-must stay aligned), and writes version 0 for a versionless element that carries
-other metadata (an apply-changes OSC element with a timestamp but no version).
-libosmium does the same: it writes 0 for any versionless object, reads both 0 and
--1 back as its own "no version", and its XML writer omits a zero version. The
-encoding is left alone; outputs that print metadata read it instead:
+OSM versions start at 1, and other writers spell "no version" as 0. libosmium
+writes 0 for any versionless object, and its enabled `DenseInfo` columns carry
+its object model's defaults for a node without metadata; it reads both 0 and
+-1 back as its own "no version", and its XML writer omits a zero version.
+pbfhogg's `BlockBuilder` adds no such slots of its own: a newly built node
+without metadata goes in a `DenseNodes` group with no `DenseInfo` columns
+rather than a defaulted slot, and an element with no version field that
+carries other metadata (an apply-changes OSC element with a timestamp but no
+version) is written without one. Re-encoding can still carry an input's
+explicit zero, or write a dense `-1` as 0 (below). Outputs that print
+metadata read the input encoding as it is:
 
 - **A version is printed only when it is 1 or more**, on `Info` and `DenseInfo`
   alike: OSC from `diff --format osc` (creates, modifies and deletes, so a

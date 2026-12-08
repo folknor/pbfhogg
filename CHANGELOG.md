@@ -773,6 +773,15 @@
 
 ### Changed
 
+- **`inspect --json` states when `schema_version` changes.** It increases
+  when a key is removed, renamed or made conditional, or an existing value
+  changes type (becoming nullable included) or meaning; adding a key does
+  not, so readers should ignore keys they do not know.
+- **Plain `cat` no longer starts a new block where node metadata presence
+  changes** when it rebuilds a block no single index describes. Nodes with
+  and without metadata share a block in separate groups, so such a rebuild
+  can write fewer blocks; no metadata is invented either way.
+
 - **A frame of unknown type is passed over everywhere elements are read.**
   A PBF frame whose type is neither `OSMHeader` nor `OSMData` (an extension
   frame) is now skipped by its declared length by every element and block

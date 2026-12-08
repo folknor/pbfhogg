@@ -2,14 +2,19 @@
 
 Date: 2026-07-13
 Status: Accepted
+Amended: 2026-12-08 - the reserved names are a fixed namespace, not the
+names a feature happens to emit (the code always worked this way)
 
 ## Decision
 
 `pbfhogg export` defaults to newline-delimited GeoJSON Feature objects with
 no record-separator byte, while `--format geojson` emits a wrapped
 FeatureCollection. Every feature carries numeric `@id` and string `@type`
-properties. OSM tags that collide with emitted identity or metadata names
-are suppressed, and the first occurrence of a duplicate source tag wins.
+properties. OSM tags named exactly `@id` or `@type` are always suppressed,
+and under `--metadata` so are tags named exactly `@version`, `@timestamp`,
+`@changeset`, `@uid`, `@user` or `@visible`, on every feature, whether or
+not the element carries that metadata field. No other key is reserved
+(`@`-prefixed ones included; the ordinary tag filters still apply), and the first occurrence of a duplicate source tag wins.
 
 A closed way is a Polygon only when it has at least four references, is not
 tagged `area=no`, and is tagged either `area=yes` or with one of these keys:
@@ -30,5 +35,9 @@ as recorded in `DEVIATIONS.md`.
   is needed for joining and round-tripping exported data.
 - Preserving colliding source tags was rejected because duplicate JSON object
   names have ambiguous consumer behavior.
+- Reserving only the names a feature actually emits was rejected: whether a
+  key such as `@user` came from the source tags or from the metadata would
+  then change from feature to feature, and a source tag could pass for
+  metadata on an element that carries none.
 - Emitting malformed or clockwise polygon rings was rejected because RFC 7946
   gives downstream consumers clear validity and winding expectations.

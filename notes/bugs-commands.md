@@ -76,20 +76,6 @@ RFC 7946 asks for two or more positions, which such a line has, so whether it
 is invalid is a policy question; libosmium's `use_nodes::unique` would
 collapse it and refuse it. Polygons are already judged on emitted area.
 
-## CMD-038 - export --metadata removes tags that collide with no emitted property
-
-Reported by: export [P2].
-
-`export/properties.rs` reserves all six metadata names whenever `--metadata`
-is on, whichever metadata fields exist. For a node without metadata but with
-the OSM tag `@user=survey`, plain export keeps the tag, while `--metadata`
-removes it and emits no replacement `@user`. The code now states this is
-intended (`is_reserved`: "reserved under `--metadata` whether or not the
-element carries the claim"). What remains is the documents: ADR-0010 ("tags
-that collide with emitted identity or metadata names are suppressed") and
-`docs/cli/commands.md` (export, "collide with emitted reserved property
-names") still say "emitted" and must say the whole namespace is reserved.
-
 ## CMD-050 - Cut workloads peak at twice the control, and the doubling is unattributed
 
 Reported by: the CMD-049 implementer (2026-11-19); narrowed by spars

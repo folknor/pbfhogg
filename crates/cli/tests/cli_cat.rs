@@ -2146,9 +2146,9 @@ fn data_blob_header_field(path: &Path, wanted: u64) -> Vec<bool> {
 /// copying it through unindexed - otherwise the command that refused the
 /// input refuses the recipe's output again. Plain cat re-encodes such a
 /// block into single-kind blocks, in element order, splitting at a change of
-/// kind, at the block cap and where node metadata presence flips (one
-/// builder block cannot hold both without inventing metadata), and drops an
-/// element-less block.
+/// kind and at the block cap but not where node metadata presence flips (the
+/// builder gives such nodes their own group, inventing no metadata), and
+/// drops an element-less block.
 #[test]
 fn passthrough_reencodes_unclassifiable_blocks_into_indexed_ones() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
@@ -2252,12 +2252,11 @@ fn passthrough_reencodes_unclassifiable_blocks_into_indexed_ones() {
 
     // Every data blob is indexed, and the splits are the expected ones. The
     // empty block is gone.
-    assert_eq!(data_blob_indexdata(&output), [true; 9]);
+    assert_eq!(data_blob_indexdata(&output), [true; 8]);
     assert_eq!(
         block_layout(&output),
         [
-            ("node", 1, 2, 2),
-            ("node", 3, 3, 1),
+            ("node", 1, 3, 3),
             ("node", 4, 5, 2),
             ("node", 6, 8097, 8000),
             ("node", 8098, 8099, 2),
@@ -2313,12 +2312,9 @@ fn passthrough_reencode_writes_a_plain_before_dense_group_dense_first() {
         .arg(&output)
         .assert_success();
 
-    // Dense nodes 3 and 4 first, then plain nodes 1 and 2, split where node
-    // metadata presence flips.
-    assert_eq!(
-        block_layout(&output),
-        [("node", 3, 4, 2), ("node", 1, 2, 2)]
-    );
+    // Dense nodes 3 and 4 first, then plain nodes 1 and 2, in one block: the
+    // flip in metadata presence starts a group, not a block.
+    assert_eq!(block_layout(&output), [("node", 3, 2, 4)]);
     let wire = ordered_elements(&input);
     assert_eq!(wire.len(), 4);
     let expected = vec![

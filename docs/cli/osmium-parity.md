@@ -7,21 +7,26 @@ command count.
 
 ## Quick reference
 
-| osmium | pbfhogg | What changed |
+The table maps each osmium command to its pbfhogg counterpart and notes
+what to expect when migrating. An empty note does not mean identical
+behaviour: deliberate behavioural differences, for these commands too, are
+recorded in [DEVIATIONS.md](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md).
+
+| osmium | pbfhogg | Migration notes |
 |--------|---------|--------------|
-| `cat` | `cat` | Same |
-| `sort` | `sort` | Same |
+| `cat` | `cat` | |
+| `sort` | `sort` | |
 | `extract` | `extract` | `--strategy` replaced by `--simple` / `--smart` flags; membership per strategy in [DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#extract-per-strategy-membership-against-osmium) |
 | `tags-filter` | `tags-filter` | Also handles OSC input (see below) |
 | `export` | `export` | GeoJSON/GeoJSONSeq only; nodes and ways only (see below) |
 | `getid` | `getid` | pbfhogg also accepts named type/ID forms; bare IDs need `--default-type`. Use `inspect --show <TYPE_ID>` to display one element by ID. |
 | `getparents` | `getparents` | Bare IDs need `--default-type` in pbfhogg |
-| `renumber` | `renumber` | Same |
-| `add-locations-to-ways` | `add-locations-to-ways` | Same |
-| `time-filter` | `time-filter` | Same |
+| `renumber` | `renumber` | |
+| `add-locations-to-ways` | `add-locations-to-ways` | |
+| `time-filter` | `time-filter` | |
 | `diff` | `diff` | Content equality instead of version ordering (see [DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#diff-content-equality-vs-version-ordering)) |
-| `apply-changes` | `apply-changes` | Same |
-| `merge-changes` | `merge-changes` | Same |
+| `apply-changes` | `apply-changes` | |
+| `merge-changes` | `merge-changes` | Delete locations ([DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#merge-changes-and-tags-filter-osc-a-deleted-nodes-location-is-both-coordinates-or-neither)) and empty metadata attributes ([DEVIATIONS](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#merge-changes-and-tags-filter-osc-an-explicit-empty-metadata-attribute-is-written-back)) are written differently; OSC input is read more strictly ([OSC input entries](https://github.com/folknor/pbfhogg/blob/main/DEVIATIONS.md#osc-input-the-root-level-is-stricter-than-libosmium) and the other "OSC input" entries) |
 | `fileinfo` | `inspect` | Different name, more capabilities |
 | `check-refs` | `check --refs` | Consolidated into `check` |
 | `merge` | `cat --dedupe` | Consolidated into `cat` |

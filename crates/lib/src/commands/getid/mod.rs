@@ -295,24 +295,26 @@ pub fn parse_ids_from_pbf<'a>(
         crate::scan::classify::StreamFilter::ALL,
         crate::read::project_ids::IdScratch::default,
         |buffer, scratch| {
-            let (crate::read::project_ids::KindIds { .. }, accepted) = buffer
-                .project_ids_and_refs(|_, _| {
-                    crate::read::project_ids::KindIds::new(all_kinds, &mut *scratch)
+            scratch.lend(|scratch| {
+                let (crate::read::project_ids::KindIds { .. }, accepted) = buffer
+                    .project_ids_and_refs(|_, _| {
+                        crate::read::project_ids::KindIds::new(all_kinds, &mut *scratch)
+                    })?;
+                let mut batch = IdBatch {
+                    node_ids: Vec::new(),
+                    way_ids: Vec::new(),
+                    relation_ids: Vec::new(),
+                };
+                scratch.each(&accepted, |kind, id| {
+                    match kind {
+                        ElementKind::Node => batch.node_ids.push(id),
+                        ElementKind::Way => batch.way_ids.push(id),
+                        ElementKind::Relation => batch.relation_ids.push(id),
+                    }
+                    Ok(())
                 })?;
-            let mut batch = IdBatch {
-                node_ids: Vec::new(),
-                way_ids: Vec::new(),
-                relation_ids: Vec::new(),
-            };
-            scratch.each(&accepted, |kind, id| {
-                match kind {
-                    ElementKind::Node => batch.node_ids.push(id),
-                    ElementKind::Way => batch.way_ids.push(id),
-                    ElementKind::Relation => batch.relation_ids.push(id),
-                }
-                Ok(())
-            })?;
-            Ok(batch)
+                Ok(batch)
+            })
         },
         |batch| {
             insert_all(&mut set.node_ids, batch.node_ids);

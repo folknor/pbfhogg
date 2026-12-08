@@ -353,6 +353,24 @@ pub(super) struct Repaired {
 /// Validate one OSMData frame and send it where `cat --repair` sends it
 /// (the module doc says where). Runs on a frame-pool worker.
 pub(super) fn repair_frame(
+    frame: RawBlobFrame,
+    scratch: &mut RepairScratch,
+    declared: Declared,
+    compression: Compression,
+    invocation: &crate::host::Recorder,
+) -> Result<Repaired> {
+    let result = repair_decoded_frame(
+        frame,
+        scratch,
+        declared,
+        compression,
+        &invocation.metrics().writer,
+    );
+    crate::blob::release_decode_outlier(&mut scratch.payload, invocation);
+    result
+}
+
+fn repair_decoded_frame(
     mut frame: RawBlobFrame,
     scratch: &mut RepairScratch,
     declared: Declared,

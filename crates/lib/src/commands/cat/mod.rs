@@ -766,8 +766,6 @@ fn repair_passthrough(
         host,
     )?;
     let compression = write.compression;
-    let metrics = &host.invocation.metrics().writer;
-
     // Every data blob is opened to validate it, so the opened count is the
     // sum of the three fates.
     let mut copied: u64 = 0;
@@ -789,7 +787,9 @@ fn repair_passthrough(
             host,
             |frame| matches!(frame.blob_type, BlobKind::OsmData).then_some(frame),
             repair::RepairScratch::default,
-            |scratch, frame| repair::repair_frame(frame, scratch, declared, compression, metrics),
+            |scratch, frame| {
+                repair::repair_frame(frame, scratch, declared, compression, &host.invocation)
+            },
             |repaired: repair::Repaired| {
                 for frame in repaired.frames {
                     writer.write_raw_owned(frame)?;

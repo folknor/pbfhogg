@@ -321,7 +321,24 @@ pub(crate) struct IdScratch {
     plain: Vec<i64>,
 }
 
+struct LentIds<'a>(&'a mut IdScratch);
+
+impl Drop for LentIds<'_> {
+    fn drop(&mut self) {
+        crate::retention::release_scratch(&mut self.0.runs);
+        crate::retention::release_scratch(&mut self.0.ids);
+        crate::retention::release_scratch(&mut self.0.plain);
+    }
+}
+
 impl IdScratch {
+    /// Lend the lists for one block's projection and replay, then clear them
+    /// and release any outlier capacity when the scope ends.
+    pub(crate) fn lend<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let lent = LentIds(self);
+        f(lent.0)
+    }
+
     /// Hand the recorded IDs with their kinds to `f`, read from the
     /// accepted blob the dense runs point into; within a kind in
     /// element-walk order (see [`KindIds`]). Stops at `f`'s first error.
@@ -351,6 +368,25 @@ mod tests {
     use super::{IdScratch, KindIds};
     use crate::element_kind::ElementKindSet;
     use crate::{Element, ElementKind};
+
+    #[test]
+    fn id_scratch_releases_outliers_on_projection_error() {
+        let limit = crate::tunables::MAX_RETAINED_SCRATCH_CAPACITY;
+        let mut scratch = IdScratch::default();
+        let result = scratch.lend(|scratch| {
+            scratch
+                .runs
+                .reserve_exact(limit / size_of::<super::IdRun>() + 1);
+            scratch.ids.reserve_exact(limit / size_of::<i64>() + 1);
+            scratch.plain.push(1);
+            Err::<(), _>("projection refused")
+        });
+        assert_eq!(result, Err("projection refused"));
+        assert_eq!(scratch.runs.capacity(), 0);
+        assert_eq!(scratch.ids.capacity(), 0);
+        assert!(scratch.plain.is_empty());
+        assert!(scratch.plain.capacity() > 0);
+    }
 
     #[test]
     fn id_and_ref_scope_keeps_framing_counts_utf8_and_kind_claims() {

@@ -14,10 +14,10 @@ use super::super::{
 use crate::idset::IdSet;
 
 use super::common::{
-    BboxInt, BlobDesc, Extent, MayHold, Passthrough, WayOrder, WriteSlot, WriteSpan,
+    BboxInt, BlobDesc, Extent, MayHold, Passthrough, Placed, WayOrder, WriteSlot, WriteSpan,
     add_dense_node, add_plain_node, any_may_hold, pread_write_pass_with_schedule,
-    relation_has_matched_member, select_by_extent, select_repeat_risky, select_write_schedule,
-    spatial_blob_filter, widen,
+    relation_has_matched_member, route_observed, select_by_extent, select_repeat_risky,
+    select_write_schedule, spatial_blob_filter, widen,
 };
 use super::node_frames::{self, RetainedFrames};
 use super::{ExtractStats, Region};
@@ -185,8 +185,9 @@ pub(super) fn completion_members<'a>(
 /// Collect pass 1 ID sets with strategy-specific relation handling.
 ///
 /// One header walk routes every blob to its claimed kind's schedule (an
-/// unindexed blob to all three), then three parallel classify phases run in
-/// kind order: matching a way needs `bbox_node_ids` complete, and matching a
+/// unindexed blob to node classify, which observes its kinds and routes it
+/// to the later phases of those kinds only), then three parallel classify
+/// phases run in kind order: matching a way needs `bbox_node_ids` complete, and matching a
 /// relation needs `matched_way_ids` complete, which the phase order supplies
 /// whatever order the file stores its blobs in. So the same route serves
 /// sorted and unsorted input; nothing below reads the header's sort flag.
@@ -255,6 +256,8 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
     let mut write_schedule: Vec<BlobDesc> = Vec::new();
     let mut write_slots: Vec<WriteSlot> = Vec::new();
     let mut node_positions = Vec::new();
+    // Every blob without indexdata, for node classify to observe.
+    let mut unindexed: Vec<Placed> = Vec::new();
     walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
         while let Some(meta) = walker.next_header()? {
             if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
@@ -301,39 +304,37 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
                     (before.1, relation_schedule.len()),
                 )?);
             } else {
-                // Non-indexed blob (force-flag path). Without indexdata we cannot
-                // determine the blob's kind or bbox up front, so replicate into
-                // every per-kind schedule; classify closures below already
-                // kind-filter via `match element`, so blobs of the wrong kind
-                // no-op at the element level. Simple extract, getid and
-                // degrade instead observe an unindexed blob's kinds in their
-                // first phase and route it to those kinds' phases only.
+                // A blob without indexdata (the --force path) may hold any
+                // kind: node classify decodes it, observes the kinds it holds
+                // and their extents, and routes it to only those kinds'
+                // phases and to the write pass only where an extent may hold
+                // a selected element.
                 node_schedule.push(entry);
                 if node_frame_options.is_some() {
                     node_positions.push(write_slots.len());
                 }
-                way_schedule.push(entry);
-                relation_schedule.push(entry);
-                write_slots.push(WriteSlot::Unindexed);
+                unindexed.push(Placed {
+                    blob: entry,
+                    write: write_slots.len(),
+                });
+                write_slots.push(WriteSlot::Unobserved);
             }
         }
         Ok(())
     })?;
     host.invocation.marker("SMART_PASS1_SCHEDULE_SCAN_END");
-
-    host.invocation
-        .counter("smart_pass1_node_blobs", node_schedule.len());
-    host.invocation
-        .counter("smart_pass1_way_blobs", way_schedule.len());
-    host.invocation
-        .counter("smart_pass1_relation_blobs", relation_schedule.len());
-    host.invocation
-        .counter("smart_pass1_pass3_blobs", write_schedule.len());
-    // Observed extents, one per way and relation classify-schedule position.
-    let mut way_extents: Vec<Extent> = vec![None; way_schedule.len()];
-    // Each way blob's ID order, for the repeat sweep.
-    let mut way_orders: Vec<WayOrder> = vec![WayOrder::default(); way_schedule.len()];
-    let mut relation_extents: Vec<Extent> = vec![None; relation_schedule.len()];
+    // The header walk refuses a partially indexed file, so a file with one
+    // unindexed blob has no indexed one, and its node schedule is exactly
+    // the observed entries, position for position.
+    let mut observing = if unindexed.is_empty() {
+        None
+    } else if unindexed.len() == node_schedule.len() {
+        Some(crate::scan::classify::Observing::new(unindexed))
+    } else {
+        return Err(crate::Error::internal(
+            "extract: a file with blobs without indexdata scheduled indexed node blobs",
+        ));
+    };
 
     let shared_file = walker.input();
     drop(walker);
@@ -352,11 +353,31 @@ pub(super) fn collect_pass1_generic<H: RelationHandler>(
         // file, which the header walk refuses before this point
         // (Frames::refuse_partial_index), so no input-wide gate is needed.
         node_frame_options,
+        node_frames::FrameScope::WholeSlot,
         &mut bbox_node_ids,
-        None,
+        observing.as_mut(),
         host,
     )?;
+    if let Some(observing) = observing {
+        let routes = route_observed(&observing.finish()?, &mut write_slots)?;
+        way_schedule = routes.ways;
+        relation_schedule = routes.relations;
+    }
     host.invocation.marker("PASS1_NODE_CLASSIFY_END");
+
+    host.invocation
+        .counter("smart_pass1_node_blobs", node_schedule.len());
+    host.invocation
+        .counter("smart_pass1_way_blobs", way_schedule.len());
+    host.invocation
+        .counter("smart_pass1_relation_blobs", relation_schedule.len());
+    host.invocation
+        .counter("smart_pass1_pass3_blobs", write_schedule.len());
+    // Observed extents, one per way and relation classify-schedule position.
+    let mut way_extents: Vec<Extent> = vec![None; way_schedule.len()];
+    // Each way blob's ID order, for the repeat sweep.
+    let mut way_orders: Vec<WayOrder> = vec![WayOrder::default(); way_schedule.len()];
+    let mut relation_extents: Vec<Extent> = vec![None; relation_schedule.len()];
 
     // Phase 2: Classify ways by ref intersection with bbox nodes.
     host.invocation.marker("PASS1_WAY_CLASSIFY_START");

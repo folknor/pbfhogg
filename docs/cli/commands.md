@@ -1849,7 +1849,11 @@ region applies its own filter even if another region needs the same blob.
 Complete-ways and `--smart` restrict way and relation writes to blobs whose
 observed ID ranges contain a selected ID of the corresponding kind.
 Smart reads a relation-pulled way's nodes only from way blobs whose
-observed range can hold that way.
+observed range can hold that way. On input without indexdata (with
+`--force`), complete-ways and `--smart` decode every blob in the node pass
+and record the kinds and ID ranges each holds: the way and relation passes
+read only the blobs holding their kind, and the write reads a blob only
+when one of its recorded ranges can hold a selected element.
 
 A node blob copied raw is first decoded to prove every node lies in
 the region, but keeps its input `BlobHeader`. `--simple` on sorted input,

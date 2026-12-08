@@ -51,6 +51,37 @@ against 1.27 s (46,863 of 53,654 node blobs' frames kept), and the way and
 relation kinds fused. The gap left to indexed input is the node classify
 inflating the way and relation blobs their own passes inflate again.
 
+### Forced complete-ways and smart on input without indexdata (bygg, 2026-12-08, `e429d425` against `076b1285`)
+
+Under `--force` on an unindexed file, complete-ways and smart put every blob
+in all three classify schedules, so the way and relation classify each
+inflated every blob, and the write pass read every unindexed blob but the
+retained node frames. Now node classify observes each blob's kinds and ID
+extents; the way and relation classify read only the blobs holding their
+kind, and the write reads a blob only where an observed extent may hold a
+selected element. Multi-region way frames also cover unindexed blobs observed
+to hold only ways. The measured commit is kept by the local annotated tag
+`measured/142-final`; the landing commit adds only documents. Matched
+`--rounds 4`, Germany `--variant raw`, `--force-extract yes`, faster in every
+round:
+
+| Workload | `076b1285` | `e429d425` | Invocation |
+|---|---:|---:|---|
+| single `--strategy smart`, Berlin box | 4.28 s | 3.16 s | `46c0eeee` |
+| `--mode multi --strategy smart` (five strips) | 4.87 s | 3.37 s | `c9d8bcfe` |
+| `--mode multi --strategy complete` (five strips) | 4.52 s | 2.87 s | `81447d4b` |
+| indexed `--mode multi --strategy smart`, guard | 2.87 s | 2.82 s | `5efbafb3` |
+
+Exploratory cells on the uncommitted variant: single smart (`c00b811e`
+against `a0e10368`) read 8,696 blobs in way classify and 111 in relation
+classify against 62,461 each, took 709 and 40 ms against 1,029 and 791 ms,
+and decoded 17,997 blobs in the write against 22,892; node classify, which
+now also observes kinds, was level (1,401 against 1,387 ms). Multi smart
+(`11dc06d0`, 3.32 s, against `33584f64`, 5.02 s) reused 6,943 way frames and
+wrote in 755 against 1,446 ms; with the way-frame extension switched off by
+hand it ran 3.7 s (`5555cc68`), so the extension is about 0.4 s of the gain.
+No single-region complete-ways cell was run.
+
 ### Node bbox claims that leave deleted records out (bygg, 2026-12-01, variant uncommitted against `9199dba8`)
 
 The variant indexes a node blob under the box of its visible records (v4)

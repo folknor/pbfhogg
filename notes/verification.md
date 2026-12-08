@@ -39,6 +39,24 @@ for it in the `pinned_cell::check` driver, single and multi.
 
 Kind: coverage gap.
 
+## VER-176 - No pinned-input fault cell drives forced complete-ways or smart extract
+
+Reported by: the scouts of the forced unindexed complete-ways and smart
+routing item (2026-12-08); read from source.
+
+`crates/lib/tests/fault_extract_input.rs` has one route without indexdata,
+`Route::raw_simple`, and `Route::opens` and `Route::transports` branch on
+`!indexed && sorted` whatever the strategy, so a forced complete-ways or
+smart route added there would be held to simple's expected opens and
+transports. Those routes now observe every blob in node classify and cut
+the later phases and the write by the observation, covered by the parity
+tests in `crates/lib/tests/non_indexed_parity.rs` and `node_frames.rs` and
+by `verify extract` and `verify multi-extract` on `--variant raw`, but by no
+pinned-input or cancellation cell. Make the expected lists strategy-aware
+and declare forced complete-ways and smart routes, single and multi.
+
+Kind: coverage gap.
+
 ## VER-166 - No cancellation cell runs merge-changes --simplify
 
 Reported by: the spar accounting of the merge-changes simplify item, from a

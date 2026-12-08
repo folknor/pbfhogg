@@ -438,20 +438,6 @@ week cells put simplify at about 4.4 s against about 3.0 to 3.7 s for the
 default merge, with a 12.0 GB peak against about 123 MB. Move the bullet to
 history or drop the "still hold" claim for it.
 
-## DOC-075 - extract.md opens with a baseline table that predates the current engines
-
-Reported by: the spar accounting of the complete-ways and smart extract item,
-from a scout lateral (2026-11-26); read from the document.
-
-`reference/performance/extract.md` starts with a per-strategy table (Denmark,
-Japan, Europe, planet; host Plantasjen; commits `aacbe80`, `cadc3e6`) in the
-position the performance-record convention gives current baselines. It
-predates fused simple extract, the shared multi-region dependency engine,
-exact coordinates, parent closure and the dependency-pass blob selection, and
-its rows are not matched against anything current; the dated sections below
-it hold the current evidence. Move the table under History or label it as the
-2026-04 state.
-
 ## DOC-077 - verify.md's check table says OSC tags-filter keeps grouped input order
 
 Reported by: the spar accounting of the OSC tags-filter rendering item, from

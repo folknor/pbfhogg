@@ -789,6 +789,15 @@
   `degrade` may name a different one first. The refusal message of
   `degrade`'s decode path without `--force` now says what a missing index
   costs instead of claiming the path needs one.
+- **Forced `extract --complete-ways` and `--smart` read input without
+  indexdata far less.** Single region and `--config` alike, each blob of
+  such a file is read once to learn its kinds and ID ranges, then only by
+  the later steps of the kinds it holds, and written only where it may hold
+  a selected element; `--config` also keeps the output of blobs holding
+  only ways instead of reading them again. On bygg, a Germany file without
+  indexdata: single-region smart 4.3 to 3.2 s, five regions smart 4.9 to
+  3.4 s and complete-ways 4.5 to 2.9 s. On such input a malformed empty
+  dense group is refused by the first read instead of the write.
 - **Passthrough copies from a cold file are faster.** The copy of
   passthrough blobs in `sort`, `cat --dedupe` and `apply-changes` now asks
   the OS to read ahead of it, with every output backend, and `sort` and

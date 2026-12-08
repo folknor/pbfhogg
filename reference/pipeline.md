@@ -653,17 +653,22 @@ Geographic extraction with three strategies:
 
 Complete-ways and smart take one route whatever the header's sort flag:
 pass 1 walks the headers once, routing each blob to its claimed kind's
-schedule (an unindexed blob to all three), and runs the node, way and
-relation classify phases on the worker pool in that order. The phase order,
-not file order, supplies the kind order matching needs, so a file whose
-blobs are not kind-ordered classifies the same way. The passes after
-classification read only the blobs that may
+schedule, and runs the node, way and relation classify phases on the worker
+pool in that order. On a file without indexdata (under `--force`) the node
+classify reads every blob, observes each one's ID extent of every kind it
+holds and gives every dense message holding no ID the write pass's checks,
+and the way and relation classify read only the blobs holding their kind.
+The phase order, not file order, supplies the kind order matching needs, so
+a file whose blobs are not kind-ordered classifies the same way. The passes
+after classification read only the blobs that may
 hold an ID they need (`extract/common.rs` `WriteSpan`): the way and relation
 classify phases record each blob's observed ID extent, every occurrence
 included, so smart's extra-way pass reads only way blobs whose extent may hold
 an extra way, and the write pass only way and relation blobs whose extent may
 hold a selected one and node blobs whose claimed ID range may hold a selected
-node (every unindexed blob under `--force`). Unsorted simple classifies the
+node; a blob without indexdata only when one of its observed kind extents may
+hold a member of that kind's sets (for `--config`, of any region's, and it is
+then read for every region). Unsorted simple classifies the
 same way over one header walk, then writes every admitted blob in file order
 through the pread write pool. On a file without indexdata its node classify
 reads every blob, observes each one's ID extent of every kind it holds and
@@ -738,8 +743,9 @@ when the observed ID extent is isolated and completion membership cannot
 contain an ID in that extent for any region. Single-region complete-ways
 and smart apply the same per-blob rule.
 
-The same multi-region plans encode the matched ways of an indexed way blob
-while classifying it and keep the output, under a byte budget of its own
+The same multi-region plans encode the matched ways of a blob holding only
+ways (an indexed way blob, or one without indexdata that node classify saw
+holding nothing else) while classifying it and keep the output, under a byte budget of its own
 (`extract/way_frames.rs`). The write pass writes it in blob order. A blob is
 read again when another record of one of its way IDs may exist, when smart
 may add a way to it, when encoding failed or when the budget is spent.

@@ -622,6 +622,7 @@ fn simple_nodes_observed(
                 clean,
                 compression: writer.compression(),
             }),
+            super::node_frames::FrameScope::NodePhase,
             bbox_node_ids,
             Some(&mut observing),
             host,

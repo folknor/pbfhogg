@@ -166,9 +166,84 @@ pub(super) enum WriteSpan {
     Nodes(Extent),
     Ways(Extent),
     Relations(Extent),
-    /// An unindexed blob may hold any kind, so keep it on the write schedule.
-    /// An isolated node frame can fill its slot without a reread.
-    Unindexed,
+    /// A blob of a file without indexdata, by what node classify, which
+    /// decodes every such blob, observed of every kind it holds: it is read
+    /// when any kind's extent may hold a member of that kind's sets. One
+    /// holding no element is never read; the observing classify gave its
+    /// empty dense messages the write pass's checks.
+    Observed(KindExtents),
+}
+
+impl WriteSpan {
+    /// Whether an observed blob may hold a member of the node, way or
+    /// relation sets: the union over its kinds, so a mixed blob is read
+    /// when any one of them may be selected.
+    pub(super) fn observed_may_hold(
+        seen: &KindExtents,
+        nodes: &[&dyn MayHold],
+        ways: &[&dyn MayHold],
+        relations: &[&dyn MayHold],
+    ) -> bool {
+        any_may_hold(nodes, seen.nodes)
+            || any_may_hold(ways, seen.ways)
+            || any_may_hold(relations, seen.relations)
+    }
+}
+
+/// A blob of a file without indexdata as a dependency engine's header walk
+/// scheduled it: the node classify entry that observes it and its
+/// write-schedule position, bound together so the observation reaches the
+/// later phases and the write slot of that blob and no other.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Placed {
+    pub(super) blob: crate::scan::classify::ScheduledBlob,
+    pub(super) write: usize,
+}
+
+/// The later classify schedules of a file without indexdata, from what node
+/// classify observed: the blobs holding ways (each with whether it holds
+/// ways only) and the blobs holding relations, in file order.
+pub(super) struct ObservedRoutes {
+    pub(super) ways: Vec<crate::scan::classify::ScheduledBlob>,
+    /// Per `ways` entry: the blob holds ways and no other element, so its
+    /// write slot holds nothing a way classify does not see.
+    pub(super) ways_only: Vec<bool>,
+    pub(super) relations: Vec<crate::scan::classify::ScheduledBlob>,
+}
+
+/// Route each observed blob to the way and relation phases of the kinds it
+/// holds, and resolve its write slot to its observation. A blob that holds
+/// neither reaches neither phase; `slots` must hold
+/// [`WriteSlot::Unobserved`] at every observed blob's write position.
+pub(super) fn route_observed(
+    observed: &crate::scan::classify::ObservedFile<Placed, KindExtents>,
+    slots: &mut [WriteSlot],
+) -> Result<ObservedRoutes> {
+    let mut routes = ObservedRoutes {
+        ways: Vec::new(),
+        ways_only: Vec::new(),
+        relations: Vec::new(),
+    };
+    for (placed, seen) in observed.iter() {
+        match slots.get_mut(placed.write) {
+            Some(slot @ WriteSlot::Unobserved) => *slot = WriteSlot::Observed(*seen),
+            _ => {
+                return Err(crate::error::Error::internal(
+                    "extract: an observed blob names no unobserved write slot",
+                ));
+            }
+        }
+        if seen.ways.is_some() {
+            routes.ways.push(placed.blob);
+            routes
+                .ways_only
+                .push(seen.nodes.is_none() && seen.relations.is_none());
+        }
+        if seen.relations.is_some() {
+            routes.relations.push(placed.blob);
+        }
+    }
+    Ok(routes)
 }
 
 /// The entries of `schedule` (frame order kept) whose span may hold a
@@ -194,7 +269,9 @@ pub(super) fn select_write_schedule(
             WriteSpan::Nodes(e) => any_may_hold(nodes, e),
             WriteSpan::Ways(e) => any_may_hold(ways, e),
             WriteSpan::Relations(e) => any_may_hold(relations, e),
-            WriteSpan::Unindexed => true,
+            WriteSpan::Observed(seen) => {
+                WriteSpan::observed_may_hold(&seen, nodes, ways, relations)
+            }
         })
         .map(|(d, _)| *d)
         .collect())
@@ -340,14 +417,17 @@ pub(super) fn repeat_risky(orders: &[WayOrder], extents: &[Extent]) -> Vec<bool>
 }
 
 /// Where a write-schedule blob's span comes from once the classify phases
-/// have run: a node blob's claim, or a way or relation blob's
-/// classify-schedule position.
+/// have run: a node blob's claim, a way or relation blob's
+/// classify-schedule position, or, on a file without indexdata, what node
+/// classify observed of the blob.
 #[derive(Clone, Copy)]
 pub(super) enum WriteSlot {
     Node((i64, i64)),
     Way(usize),
     Relation(usize),
-    Unindexed,
+    /// A blob without indexdata, until [`route_observed`] resolves it.
+    Unobserved,
+    Observed(KindExtents),
 }
 
 impl WriteSlot {
@@ -387,7 +467,12 @@ impl WriteSlot {
             Self::Node(claim) => WriteSpan::Nodes(Some(claim)),
             Self::Way(i) => WriteSpan::Ways(at(ways, i)?),
             Self::Relation(i) => WriteSpan::Relations(at(relations, i)?),
-            Self::Unindexed => WriteSpan::Unindexed,
+            Self::Observed(seen) => WriteSpan::Observed(seen),
+            Self::Unobserved => {
+                return Err(crate::error::Error::internal(
+                    "extract: a write slot without indexdata was never observed",
+                ));
+            }
         })
     }
 }

@@ -792,6 +792,320 @@ fn extract_simple_routes_mixed_unindexed_blobs_by_their_observed_kinds() {
     }
 }
 
+/// The last value of each counter an extract emitted.
+#[cfg(feature = "commands")]
+#[derive(Default)]
+struct Counters(std::sync::Mutex<std::collections::HashMap<String, i64>>);
+
+#[cfg(feature = "commands")]
+impl pbfhogg::debug::InstrumentSink for Counters {
+    fn marker(&self, _name: &str) {}
+    fn counter(&self, name: &str, value: i64) {
+        self.0.lock().expect("sink").insert(name.to_owned(), value);
+    }
+}
+
+#[cfg(feature = "commands")]
+impl Counters {
+    fn get(&self, name: &str) -> i64 {
+        *self
+            .0
+            .lock()
+            .expect("sink")
+            .get(name)
+            .unwrap_or_else(|| panic!("counter {name} was not emitted"))
+    }
+
+    /// A test host whose invocation reports its counters here.
+    fn host(self: &std::sync::Arc<Self>) -> pbfhogg::host::Host {
+        let mut host = crate::common::test_host();
+        host.invocation = pbfhogg::host::Invocation::with_sink(
+            std::sync::Arc::clone(self) as std::sync::Arc<dyn pbfhogg::debug::InstrumentSink>
+        );
+        host
+    }
+}
+
+/// Forced complete-ways and smart over unindexed blobs the node phase must
+/// observe before routing: a blob holding no element, a node blob, a blob
+/// mixing an outside node with an unmatched way, a way-only blob holding the
+/// matched way, and a blob mixing an unmatched way with the relations. Only
+/// the three blobs holding ways reach way classify and only the last reaches
+/// relation classify; the multi-region write schedule holds only the three
+/// blobs whose observed extents may hold a selected element (the node blob,
+/// the matched way's and the relations'), whether a retained frame or a
+/// read then fills each slot. Output is node 1, way 11 and relation 20,
+/// sorted and unsorted, single region and `--config` alike.
+#[cfg(feature = "commands")]
+#[test]
+fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
+    use crate::common::groups::{Field, block};
+    use crate::common::{
+        node_ids_id_only, read_all_elements_id_only, relation_ids_id_only, way_ids_id_only,
+    };
+    use pbfhogg::commands::extract::ExtractStrategy;
+    const OUT: i64 = 50_000_000;
+    let empty = block(&[&[Field::Dense(&[])]]);
+    let nodes = block(&[&[Field::NodesAt(&[(1, 0, 0), (2, OUT, OUT)])]]);
+    let mixed_nodes = block(&[&[
+        Field::NodesAt(&[(3, OUT, OUT)]),
+        Field::WaysWithRefs(&[(10, &[2])]),
+    ]]);
+    let ways = block(&[&[Field::WaysWithRefs(&[(11, &[1])])]]);
+    let mixed_relations = block(&[&[
+        Field::WaysWithRefs(&[(12, &[2])]),
+        Field::RelationsWithMembers(&[(20, &[('w', 11)]), (21, &[('w', 12)])]),
+    ]]);
+    let region = || {
+        pbfhogg::commands::extract::Region::Bbox(
+            pbfhogg::commands::extract::parse_bbox("-1,-1,1,1").expect("parse bbox"),
+        )
+    };
+    let check = |path: &Path, what: &str| {
+        let contents = read_all_elements_id_only(path);
+        assert_eq!(node_ids_id_only(&contents), [1], "{what}");
+        assert_eq!(way_ids_id_only(&contents), [11], "{what}");
+        assert_eq!(relation_ids_id_only(&contents), [20], "{what}");
+    };
+
+    let dir = crate::common::test_scratch();
+    for (name, framing, blocks) in [
+        (
+            "sorted",
+            crate::common::FixtureFraming::NON_INDEXED,
+            vec![
+                empty.clone(),
+                nodes.clone(),
+                mixed_nodes.clone(),
+                ways.clone(),
+                mixed_relations.clone(),
+            ],
+        ),
+        (
+            "unsorted",
+            crate::common::FixtureFraming::NON_INDEXED.unsorted(),
+            vec![mixed_relations, ways, empty, mixed_nodes, nodes],
+        ),
+    ] {
+        let input = dir.path().join(format!("{name}.osm.pbf"));
+        crate::common::frame_fixture_blocks(&input, &blocks, framing);
+        for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
+            let what = format!("{name} {strategy:?}");
+            let single = dir
+                .path()
+                .join(format!("{name}-{strategy:?}-single.osm.pbf"));
+            let counters = std::sync::Arc::new(Counters::default());
+            pbfhogg::commands::extract::extract(
+                &input,
+                crate::common::out(&single),
+                &region(),
+                strategy,
+                true,
+                &pbfhogg::cat::CleanAttrs::default(),
+                &forced(),
+                &pbfhogg::HeaderOverrides::default(),
+                &counters.host(),
+            )
+            .expect("extract");
+            assert_eq!(counters.get("smart_pass1_node_blobs"), 5, "{what}");
+            assert_eq!(counters.get("smart_pass1_way_blobs"), 3, "{what}");
+            assert_eq!(counters.get("smart_pass1_relation_blobs"), 1, "{what}");
+            check(&single, &format!("{what} single"));
+
+            let multi = [
+                dir.path()
+                    .join(format!("{name}-{strategy:?}-multi_a.osm.pbf")),
+                dir.path()
+                    .join(format!("{name}-{strategy:?}-multi_b.osm.pbf")),
+            ];
+            let counters = std::sync::Arc::new(Counters::default());
+            pbfhogg::commands::extract::extract_multi(
+                &input,
+                &[region(), region()],
+                pbfhogg::OutputSet::files(
+                    &multi,
+                    pbfhogg::Overwrite::Refuse,
+                    &pbfhogg::host::Diagnostics::discard(),
+                )
+                .expect("stage outputs"),
+                strategy,
+                true,
+                &pbfhogg::cat::CleanAttrs::default(),
+                &forced(),
+                &pbfhogg::HeaderOverrides::default(),
+                &counters.host(),
+            )
+            .expect("extract_multi");
+            assert_eq!(counters.get("multi_extract_way_blobs"), 3, "{what}");
+            assert_eq!(counters.get("multi_extract_relation_blobs"), 1, "{what}");
+            assert_eq!(counters.get("multi_extract_write_blobs"), 3, "{what}");
+            for path in &multi {
+                check(path, &format!("{what} multi"));
+            }
+        }
+    }
+}
+
+/// A forced complete-ways or smart multi-extract over an unindexed blob
+/// mixing a node only the first region selects with a way only the second
+/// selects (through a node in another blob): the blob is read for both
+/// regions, so a node-only region admission would drop the way from the
+/// second.
+#[cfg(feature = "commands")]
+#[test]
+fn extract_dependency_reads_a_mixed_unindexed_blob_for_every_region_it_serves() {
+    use crate::common::groups::{Field, block};
+    use crate::common::{node_ids_id_only, read_all_elements_id_only, way_ids_id_only};
+    use pbfhogg::commands::extract::ExtractStrategy;
+    const FAR: i64 = 50_000_000;
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("mixed.osm.pbf");
+    crate::common::frame_fixture_blocks(
+        &input,
+        &[
+            block(&[&[Field::NodesAt(&[(1, 0, 0), (2, FAR, FAR)])]]),
+            block(&[&[
+                Field::NodesAt(&[(3, 0, 0)]),
+                Field::WaysWithRefs(&[(10, &[2])]),
+            ]]),
+        ],
+        crate::common::FixtureFraming::NON_INDEXED,
+    );
+    let region = |bbox: &str| {
+        pbfhogg::commands::extract::Region::Bbox(
+            pbfhogg::commands::extract::parse_bbox(bbox).expect("parse bbox"),
+        )
+    };
+    // Two regions, and 65 with the far one at index 64: past one mask word
+    // and past the 64-region frame limit, where node classify observes
+    // with frames off. The regions between select nothing.
+    let plans = [
+        vec![region("-1,-1,1,1"), region("4,4,6,6")],
+        std::iter::once(region("-1,-1,1,1"))
+            .chain((0..63).map(|_| region("10,10,11,11")))
+            .chain(std::iter::once(region("4,4,6,6")))
+            .collect(),
+    ];
+    for (strategy, regions) in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart]
+        .into_iter()
+        .flat_map(|s| plans.iter().map(move |p| (s, p)))
+    {
+        let n = regions.len();
+        let outputs: Vec<_> = (0..n)
+            .map(|i| dir.path().join(format!("{strategy:?}-{n}-{i}.osm.pbf")))
+            .collect();
+        let strategy_label = format!("{strategy:?} with {n} regions");
+        pbfhogg::commands::extract::extract_multi(
+            &input,
+            regions,
+            pbfhogg::OutputSet::files(
+                &outputs,
+                pbfhogg::Overwrite::Refuse,
+                &pbfhogg::host::Diagnostics::discard(),
+            )
+            .expect("stage outputs"),
+            strategy,
+            true,
+            &pbfhogg::cat::CleanAttrs::default(),
+            &forced(),
+            &pbfhogg::HeaderOverrides::default(),
+            &crate::common::test_host(),
+        )
+        .expect("extract_multi");
+        let near = read_all_elements_id_only(&outputs[0]);
+        assert_eq!(node_ids_id_only(&near), [1, 3], "{strategy_label} near");
+        assert!(way_ids_id_only(&near).is_empty(), "{strategy_label} near");
+        let far = read_all_elements_id_only(&outputs[n - 1]);
+        assert_eq!(node_ids_id_only(&far), [2], "{strategy_label} far");
+        assert_eq!(way_ids_id_only(&far), [10], "{strategy_label} far");
+        for path in &outputs[1..n - 1] {
+            let empty = read_all_elements_id_only(path);
+            assert!(node_ids_id_only(&empty).is_empty(), "{strategy_label}");
+            assert!(way_ids_id_only(&empty).is_empty(), "{strategy_label}");
+        }
+    }
+}
+
+/// Forced complete-ways and smart over unindexed input read no blob holding
+/// no element in any later phase, so the node classify gives its empty
+/// dense messages the write pass's checks: a tag run naming a key past the
+/// string table is refused, single region and `--config` alike, and
+/// nothing is published.
+#[cfg(feature = "commands")]
+#[test]
+fn extract_dependency_refuses_a_bad_empty_dense_message_no_later_phase_reads() {
+    use crate::common::groups::{Field, block};
+    use pbfhogg::commands::extract::ExtractStrategy;
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("bad-empty.osm.pbf");
+    // String table [""], one group whose dense message holds no ID and only
+    // a `keys_vals` run (field 10): key 5, then the delimiter.
+    let empty_dense_bad_tags = vec![0x0a, 2, 0x0a, 0, 0x12, 6, 0x12, 4, 0x52, 2, 5, 0];
+    crate::common::frame_fixture_blocks(
+        &input,
+        &[block(&[&[Field::Dense(&[1, 2])]]), empty_dense_bad_tags],
+        crate::common::FixtureFraming::NON_INDEXED,
+    );
+    let region = || {
+        pbfhogg::commands::extract::Region::Bbox(
+            pbfhogg::commands::extract::parse_bbox("-1,-1,1,1").expect("parse bbox"),
+        )
+    };
+    let refused = |err: pbfhogg::Error| {
+        assert!(
+            err.to_string().contains("stringtable index out of bounds"),
+            "{err}"
+        );
+    };
+    for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
+        let single = dir.path().join(format!("{strategy:?}-single.osm.pbf"));
+        refused(
+            pbfhogg::commands::extract::extract(
+                &input,
+                crate::common::out(&single),
+                &region(),
+                strategy,
+                true,
+                &pbfhogg::cat::CleanAttrs::default(),
+                &forced(),
+                &pbfhogg::HeaderOverrides::default(),
+                &crate::common::test_host(),
+            )
+            .err()
+            .expect("single region refuses"),
+        );
+        assert!(!single.exists(), "a refused run publishes nothing");
+
+        let multi = [
+            dir.path().join(format!("{strategy:?}-multi_a.osm.pbf")),
+            dir.path().join(format!("{strategy:?}-multi_b.osm.pbf")),
+        ];
+        refused(
+            pbfhogg::commands::extract::extract_multi(
+                &input,
+                &[region(), region()],
+                pbfhogg::OutputSet::files(
+                    &multi,
+                    pbfhogg::Overwrite::Refuse,
+                    &pbfhogg::host::Diagnostics::discard(),
+                )
+                .expect("stage outputs"),
+                strategy,
+                true,
+                &pbfhogg::cat::CleanAttrs::default(),
+                &forced(),
+                &pbfhogg::HeaderOverrides::default(),
+                &crate::common::test_host(),
+            )
+            .err()
+            .expect("--config refuses"),
+        );
+        for path in &multi {
+            assert!(!path.exists(), "a refused run publishes nothing");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // getid (include mode)
 // ---------------------------------------------------------------------------
@@ -1538,11 +1852,10 @@ fn renumber_external_rejects_non_indexed() {
 // empty file because `collect_pass1_generic`'s sorted path only
 // populated per-kind schedules from blobs with indexdata, so on
 // a fully non-indexed input all three schedules stayed empty and
-// the pass-2 writer emitted nothing. Fixed 2026-04-23 by
-// replicating non-indexed blobs into every per-kind schedule
-// (see `smart.rs::collect_pass1_generic`); the classify closures
-// already kind-filter at the element level, so mismatched blobs
-// safely no-op.
+// the pass-2 writer emitted nothing. Non-indexed blobs now reach
+// node classify, which observes the kinds each holds and routes it
+// to the later phases of those kinds (see
+// `smart.rs::collect_pass1_generic`).
 
 #[cfg(feature = "commands")] // uses pbfhogg::extract, gated behind `commands`
 #[test]

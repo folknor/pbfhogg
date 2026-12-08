@@ -1108,9 +1108,9 @@ array lengths, since earlier deltas can affect retained nodes. Re-encoding
 also resolves retained metadata indices and relation member roles. It checks
 dense tag run boundaries in that group to associate tags with the right
 IDs and string indices only for retained nodes. Empty dense groups keep
-the full output checks. On simple extract (sorted or not, single region
-and `--config` alike) over a file without indexdata, a write phase reads
-only the blobs whose observed extent of its kind may hold a selected ID, so
+the full output checks. On every strategy (sorted or not, single region
+and `--config` alike) over a file without indexdata, a write reads only the
+blobs whose observed extent of a kind may hold a selected ID of that kind, so
 the node classify, which reads every blob, gives every empty dense message
 those checks itself. Such a defect is then refused at node classify rather than at a
 write: it can win over a defect a write would have reported first, and the

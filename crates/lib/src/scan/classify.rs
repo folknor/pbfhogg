@@ -691,7 +691,8 @@ fn visit_schedule(
 /// with blobs whose kind is unknown until they are decoded. The per-kind
 /// commands read every such blob once in their first phase, observe the
 /// kinds it holds (and, where a later phase selects by ID, their extents:
-/// [`KindExtents`]), and route it to only those kinds' phases ([`routed`]).
+/// [`KindExtents`]), and route it to only those kinds' phases
+/// ([`ObservedFile`]).
 #[derive(Debug)]
 pub(crate) enum KindSchedules {
     /// Every data blob carries indexdata; each schedule holds the blobs

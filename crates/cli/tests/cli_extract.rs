@@ -3522,8 +3522,9 @@ fn multi_extract_reads_a_node_blob_only_for_the_regions_its_claim_serves() {
     }
 }
 
-/// The same parity on an input without indexdata (`--force`): its blobs
-/// join every classify schedule and the write pass reads each once.
+/// The same parity on an input without indexdata (`--force`): node classify
+/// routes each blob to the phases of the kinds it holds, and the write pass
+/// reads each blob it needs once.
 #[test]
 fn extract_multi_complete_ways_non_indexed_parity() {
     let dir = crate::common::test_scratch();

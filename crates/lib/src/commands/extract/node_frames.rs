@@ -235,20 +235,31 @@ fn frame_multi_nodes(
     Ok(Some(framed))
 }
 
+/// What a retained frame of an unindexed blob replaces, and so which such
+/// blobs may have one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FrameScope {
+    /// The blob's node-phase output only (simple extract writes each kind
+    /// in its own phase): any blob holding nodes qualifies.
+    NodePhase,
+    /// The blob's whole write slot (complete-ways and smart write every
+    /// kind of a blob from one read): only a blob holding nodes alone.
+    WholeSlot,
+}
+
 /// Collect the region's IDs and retain frames for isolated node blobs.
 /// Eligibility for final reuse also depends on completion IDs, which are
 /// collected after this phase.
 ///
-/// With `observing` (sorted simple extract over an unindexed file, whose
-/// entries are `write_schedule`'s), the phase decodes every blob and
-/// records each blob's extent of every kind, whatever speculation does with
-/// it or whether speculation runs at all, so the later kinds are scheduled
-/// and planned by what it saw; its classify also gives every dense message
-/// holding no ID the write pass's checks. A retained frame then stands for
-/// the blob's node-phase output only, so a mixed blob qualifies and still
-/// reaches its way and relation phases.
+/// With `observing` (an unindexed file, whose entries are `schedule`'s, one
+/// per position), the phase decodes every blob and records each blob's
+/// extent of every kind, whatever speculation does with it or whether
+/// speculation runs at all, so the later kinds are scheduled and planned by
+/// what it saw; its classify also gives every dense message holding no ID
+/// the write pass's checks. What an unindexed blob's retained frame stands
+/// for is `scope`'s.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(super) fn classify_nodes(
+pub(super) fn classify_nodes<E: Copy>(
     input: &InputFile,
     schedule: &[ScheduledBlob],
     write_schedule: &[BlobDesc],
@@ -256,14 +267,18 @@ pub(super) fn classify_nodes(
     region: &Region,
     bbox: &BboxInt,
     options: Option<Options<'_>>,
+    scope: FrameScope,
     selected: &mut crate::idset::IdSet,
-    mut observing: Option<&mut Observing<BlobDesc, KindExtents>>,
+    mut observing: Option<&mut Observing<E, KindExtents>>,
     host: &crate::host::Entered<'_>,
 ) -> Result<Option<RetainedFrames>> {
-    let node_phase_only = observing.is_some();
-    if node_phase_only && schedule.len() != positions.len() {
+    let observes = observing.is_some();
+    if observing
+        .as_ref()
+        .is_some_and(|o| o.entries().len() != schedule.len())
+    {
         return Err(crate::Error::internal(
-            "extract: node positions do not match the classify schedule",
+            "extract: the observed entries do not match the classify schedule",
         ));
     }
     let mut extents = Vec::new();
@@ -293,7 +308,7 @@ pub(super) fn classify_nodes(
         || (DenseNodeColumns::new(), None),
         |seq, buffer, (columns, builder)| {
             let buffer = buffer.for_selection()?;
-            let (block, later) = if node_phase_only {
+            let (block, later) = if observes {
                 let (block, later) = buffer.classify_observing()?;
                 (block, Some(later))
             } else {
@@ -314,14 +329,18 @@ pub(super) fn classify_nodes(
                     // Indexed scheduling still uses the claimed range.
                     // A local hit must select this write slot.
                     Some(claim) => lo >= claim.min_id && hi <= claim.max_id,
-                    // A frame for the node phase alone leaves the blob's
-                    // other kinds to their own phases.
-                    None if node_phase_only => true,
-                    // A retained frame replaces the whole write slot. Mixed
-                    // blobs still contribute their observed node extents.
-                    None => {
-                        !block.has_kind(ElementKind::Way) && !block.has_kind(ElementKind::Relation)
-                    }
+                    None => match scope {
+                        // A frame for the node phase alone leaves the
+                        // blob's other kinds to their own phases.
+                        FrameScope::NodePhase => true,
+                        // A retained frame replaces the whole write slot.
+                        // Mixed blobs still contribute their observed node
+                        // extents.
+                        FrameScope::WholeSlot => {
+                            !block.has_kind(ElementKind::Way)
+                                && !block.has_kind(ElementKind::Relation)
+                        }
+                    },
                 };
                 if !eligible {
                     return None;
@@ -335,7 +354,7 @@ pub(super) fn classify_nodes(
                 selected.insert(id);
             }
             if let (Some(observing), Some(seen)) = (observing.as_deref_mut(), seen) {
-                observing.install(positions[seq], seen);
+                observing.install(seq, seen);
             }
             if options.is_some() {
                 let pos = positions[seq];
@@ -1147,55 +1166,67 @@ mod tests {
     fn multi_extract_keeps_way_output_only_where_the_selection_is_final() {
         use crate::MemberId;
 
+        // Indexed and unindexed alike: an unindexed way-only blob is framed
+        // by what node classify observed of it, and its frame meets the same
+        // repeat and extra-way vetoes.
         let dir = crate::path_guard::tests::scratch();
-        let input = dir.path().join("input.pbf");
-        let mut writer = PbfWriter::new(
-            std::fs::File::create(&input).expect("create input"),
-            Compression::None,
-        );
-        let header = HeaderBuilder::new().sorted().historical();
-        writer
-            .write_header(&header.build().expect("header"))
-            .expect("write header");
-        let mut bb = BlockBuilder::new();
-        bb.add_node(1, 0, 0, [], None);
-        bb.add_node(2, OUTSIDE, 0, [], None);
-        let nodes = bb.take().expect("encode block").expect("nonempty block");
-        writer.write_primitive_block(nodes).expect("write nodes");
-        // Node 1 is inside both regions and node 2 only inside the large one.
-        for ways in [
-            &[(10, 1), (11, 2)][..],
-            &[(20, 1), (20, 2)],
-            &[(30, 1)],
-            &[(30, 2)],
-            &[(40, 1), (41, 2)],
-        ] {
-            for &(id, node) in ways {
-                bb.add_way(id, [("name", "way")], &[node], None);
+        for indexed in [true, false] {
+            let input = dir.path().join(format!("input-{indexed}.pbf"));
+            let mut writer = PbfWriter::new(
+                std::fs::File::create(&input).expect("create input"),
+                Compression::None,
+            );
+            let header = HeaderBuilder::new().sorted().historical();
+            writer
+                .write_header(&header.build().expect("header"))
+                .expect("write header");
+            let mut write_block = |bb: &mut BlockBuilder| {
+                let bytes = bb.take().expect("encode block").expect("nonempty block");
+                if indexed {
+                    writer.write_primitive_block(bytes).expect("write block");
+                } else {
+                    writer
+                        .write_primitive_block_no_indexdata(bytes)
+                        .expect("write unindexed block");
+                }
+            };
+            let mut bb = BlockBuilder::new();
+            bb.add_node(1, 0, 0, [], None);
+            bb.add_node(2, OUTSIDE, 0, [], None);
+            write_block(&mut bb);
+            // Node 1 is inside both regions and node 2 only inside the large one.
+            for ways in [
+                &[(10, 1), (11, 2)][..],
+                &[(20, 1), (20, 2)],
+                &[(30, 1)],
+                &[(30, 2)],
+                &[(40, 1), (41, 2)],
+            ] {
+                for &(id, node) in ways {
+                    bb.add_way(id, [("name", "way")], &[node], None);
+                }
+                write_block(&mut bb);
             }
-            let block = bb.take().expect("encode block").expect("nonempty block");
-            writer.write_primitive_block(block).expect("write ways");
-        }
-        let members = [40, 41].map(|id| MemberData {
-            id: MemberId::Way(id),
-            role: "outer",
-        });
-        bb.add_relation(50, [("type", "multipolygon")], &members, None);
-        let relation = bb.take().expect("encode block").expect("nonempty block");
-        writer
-            .write_primitive_block(relation)
-            .expect("write relation");
-        writer.flush().expect("flush fixture");
+            let members = [40, 41].map(|id| MemberData {
+                id: MemberId::Way(id),
+                role: "outer",
+            });
+            bb.add_relation(50, [("type", "multipolygon")], &members, None);
+            write_block(&mut bb);
+            drop(write_block);
+            writer.flush().expect("flush fixture");
 
-        let regions = [SMALL, LARGE].map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
-        for (strategy, kept) in [
-            (ExtractStrategy::CompleteWays, 2),
-            (ExtractStrategy::Smart, 1),
-        ] {
-            let (stats, (_, _, ways)) = multi_parity(&input, &regions, strategy);
-            assert_eq!(ways, kept, "{strategy:?}");
-            assert_eq!(stats[0].ways_written, 6, "{strategy:?}");
-            assert_eq!(stats[1].ways_written, 8, "{strategy:?}");
+            let regions = [SMALL, LARGE].map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
+            for (strategy, kept) in [
+                (ExtractStrategy::CompleteWays, 2),
+                (ExtractStrategy::Smart, 1),
+            ] {
+                let what = format!("{strategy:?} indexed={indexed}");
+                let (stats, (_, _, ways)) = multi_parity(&input, &regions, strategy);
+                assert_eq!(ways, kept, "{what}");
+                assert_eq!(stats[0].ways_written, 6, "{what}");
+                assert_eq!(stats[1].ways_written, 8, "{what}");
+            }
         }
     }
 
@@ -1224,8 +1255,9 @@ mod tests {
             for regions in [&bboxes, &mixed] {
                 for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
                     let (stats, frames) = multi_parity(&input, regions, strategy);
-                    let ways = i64::from(indexed);
-                    assert_eq!(frames, (3, 2, ways), "{strategy:?} indexed={indexed}");
+                    // The way blob holds ways only, by its claim or by what
+                    // node classify observed, so its output is reused either way.
+                    assert_eq!(frames, (3, 2, 1), "{strategy:?} indexed={indexed}");
                     assert_eq!(stats[0].nodes_from_ways, 1);
                     assert_eq!(stats[1].nodes_from_ways, 0);
                 }

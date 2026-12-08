@@ -15,7 +15,7 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#137, #140, #138, #116, #115, #111 and #114 are done** (below). Next: #142, then #139
+- **#137, #140, #138, #116, #115, #111, #114 and #142 are done** (below). Next: #139
   (needs its fragmented cold cell first), then the low-priority leftovers.
 - **New from #114:** #143 (p3, whether `cat` keeps frames of unknown type across its modes:
   `--reindex` copies them, every other raw-frame mode drops them).
@@ -26,8 +26,6 @@ tickets hold the full design inputs (`bz show N`), and
   `Frontier::wait_past_observed`), and a diff planner body fault by path and ordinal
   (`diff_body_read_fail_at`). The production horizon is about 132 MiB past the walk, which
   is why no test had reached it.
-- **New from #111:** #142 (p3, forced `--complete-ways` and `--smart`, single region and
-  `--config`, still classify every unindexed blob per kind).
 - **New from #137:** #138 (p3, correctness: a same-file range copy can read bytes it has
   just written; pre-existing, not widened) and #139 (p3, an operation-owned adviser
   across a pass 2 plan's ranges, with a fragmented cold cell as its entry criterion).
@@ -39,11 +37,11 @@ tickets hold the full design inputs (`bz show N`), and
 - **Nothing is in progress.** Commits not yet on `origin/main` are local
   (`git status` shows how many); the user pushes. Prototype commits stay in history under
   their landing commits, since `git reset` is not allowlisted: `bf7e8679` (#103),
-  `12d9fec9` (#137) and `196c9aac` (#115's bench, its matched base). Two local annotated
-  tags, `measured/115-final` and `measured/115-control`, keep #115's measured code
-  reachable; the record cites them.
+  `12d9fec9` (#137) and `196c9aac` (#115's bench, its matched base). Local annotated
+  tags (`git tag -l "measured/*"`) keep measured code reachable where the landing commit
+  differs from it; the records cite them.
 - **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #111, #114, #115, #116, #117,
-  #123, #128, #137, #138 and #140.
+  #123, #128, #137, #138, #140 and #142.
   #107 closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
   fully cached file; a miss-gated start needs the sparse refill to see the cache first,
@@ -68,6 +66,27 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #142 landed
+
+On input without indexdata under `--force`, the node classify of both dependency engines
+(`smart.rs` `collect_pass1_generic`, `multi_dep.rs`) observes each blob with
+`classify_observing`, carried as a `Placed` (entry plus write position). `route_observed`
+(`extract/common.rs`) builds the way and relation schedules from the blobs holding those
+kinds and resolves each write slot to `WriteSlot::Observed`; the write reads a blob only
+where an observed extent may hold a selected element, under `--config` for every region
+(never a node-only mask). `classify_nodes` takes a `FrameScope` (`WholeSlot` keeps node
+frames to node-only blobs). Multi-region way frames extend to unindexed way-only blobs.
+Matched rounds, Germany raw, every round faster: single smart 4.28 to 3.16 s, five-region
+smart 4.87 to 3.37 s, five-region complete-ways 4.52 to 2.87 s; indexed level. Record:
+`extract.md`; measured commit tagged `measured/142-final`. Not core: no l4 reviews.
+
+- **The spar found the two traps before any code:** frames that replace a whole write
+  slot, and a node-only region mask applied to every kind of a mixed blob. Each has a
+  test shown to fail with the trap put back.
+- **The way-frame extension was measured as its own arm** (about 0.4 s of 1.7 s), as
+  the spar asked, before it was kept.
+- Filed VER-176 (no pinned-input cell for the forced routes) instead of a ticket.
 
 ### What #114 landed
 
@@ -307,7 +326,6 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 | #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
 | #139 | Operation-owned read-ahead across a pass 2 plan's ranges | Needs a fragmented cold cell first |
 | #141 | The library cannot build off Unix, yet `input.rs` keeps not-unix arms | Low priority cleanup, from #140's review; keep the non-Linux Unix paths |
-| #142 | Forced unindexed complete-ways and smart classify every blob per kind | Low priority; #111's `Observing` and `classify_observing` are the tools |
 
 ## Loose ends
 
@@ -315,7 +333,7 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
   The stream figures are separate runs with the positional branch switched
   off by hand.
 - **Scout and review reports**: `.plans/scout-119.md` is kept until #119 is settled; the
-  #103, #111, #114, #115, #128, #137, #138 and #140 reports are deleted. `rm` asks for confirmation here; use
+  #103, #111, #114, #115, #128, #137, #138, #140 and #142 reports are deleted. `rm` asks for confirmation here; use
   `rm -f`.
 - **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
   noted on #119, not built.
@@ -979,3 +997,13 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
   without its fix. A pre-existing bug fell out: any skip past the buffer failed on a pipe.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code (the last edits after verify were comments and documents).
+
+### Session 22: #142 landed
+
+- Two spar rounds reached consensus; codex's first answer already named both traps, each
+  verified in the code before replying. One step-4 review, no defect; its four
+  dispositions all landed as tests or wording.
+- **`verify all` runs the indexed variant.** For a change on the unindexed path, also run
+  `verify extract` and `verify multi-extract` with `--variant raw` (both passed).
+- **Verification.** `brokkr check` green, `verify all` on Denmark 25 of 25, and the two
+  raw-variant extract checks, all on the measured code; after them only documents changed.

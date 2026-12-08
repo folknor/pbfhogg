@@ -56,9 +56,11 @@
 //! re-encodes, so a mask built from way or relation order keyed by node or
 //! way ID is the same whatever order the blobs finish in.
 //!
-//! Non-indexed (`--force`) input: a blob with no indexdata joins every
-//! classify schedule, each phase acting only on its own kind, and the write
-//! pass reads each physical blob once, as the single-region engines do.
+//! Non-indexed (`--force`) input: node classify decodes every blob and
+//! observes the kinds each holds and their ID extents; the way and relation
+//! classify read only the blobs holding their kind, and the write pass reads
+//! a blob once, for every region, only where one of its observed extents may
+//! hold a member of some region's sets, as the single-region engines do.
 
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::read::block::{BlockBuffer, SelectionBlock};
@@ -74,8 +76,8 @@ use crate::read::input::PinnedInput;
 use crate::scan::classify::ScheduledBlob;
 
 use super::common::{
-    BboxInt, BlobDesc, Extent, MatchableMember, MayHold, Passthrough, WayOrder, WriteSlot,
-    WriteSpan, any_may_hold, matchable_members, repeat_risky, select_by_extent,
+    BboxInt, BlobDesc, Extent, MatchableMember, MayHold, Passthrough, Placed, WayOrder, WriteSlot,
+    WriteSpan, any_may_hold, matchable_members, repeat_risky, route_observed, select_by_extent,
     select_repeat_risky, spatial_blob_filter, widen,
 };
 use super::membership::{
@@ -228,6 +230,8 @@ pub(super) fn try_extract_multi_dependent(
     // pass reads only blobs whose span may hold an element some region
     // needs.
     let mut write_slots: Vec<WriteSlot> = Vec::new();
+    // Every blob without indexdata, for node classify to observe.
+    let mut unindexed: Vec<Placed> = Vec::new();
     walker.with_header_helpers(&host.invocation, |walker| -> Result<()> {
         while let Some(meta) = walker.next_header()? {
             if !matches!(meta.blob_type, crate::blob::BlobKind::OsmData) {
@@ -276,24 +280,35 @@ pub(super) fn try_extract_multi_dependent(
                     (before.1, relation_schedule.len()),
                 )?);
             } else {
-                // Non-indexed blob (force path): every phase sees it and acts
-                // on its own kind only.
+                // A blob without indexdata (the --force path): node classify
+                // observes the kinds it holds and their extents, and routes
+                // it to only those kinds' phases.
                 node_schedule.push(entry);
                 node_admit.push(None);
                 node_positions.push(write_schedule.len() - 1);
-                way_schedule.push(entry);
-                relation_schedule.push(entry);
-                write_slots.push(WriteSlot::Unindexed);
+                unindexed.push(Placed {
+                    blob: entry,
+                    write: write_schedule.len() - 1,
+                });
+                write_slots.push(WriteSlot::Unobserved);
             }
         }
         Ok(())
     })?;
-    // Observed extents, one per way and relation classify-schedule position.
-    let mut way_extents: Vec<Extent> = vec![None; way_schedule.len()];
-    // Each way blob's ID order, for the repeat sweep.
-    let mut way_orders: Vec<WayOrder> = vec![WayOrder::default(); way_schedule.len()];
-    let mut relation_extents: Vec<Extent> = vec![None; relation_schedule.len()];
     host.invocation.marker("MULTI_DEP_SCHEDULE_SCAN_END");
+    // The header walk refuses a partially indexed file, so a file with one
+    // unindexed blob has no indexed one, and its node schedule is exactly
+    // the observed entries, position for position.
+    let mut observing = if unindexed.is_empty() {
+        None
+    } else if unindexed.len() == node_schedule.len() {
+        Some(crate::scan::classify::Observing::new(unindexed))
+    } else {
+        return Err(crate::error::Error::internal(
+            "multi-extract: a file with blobs without indexdata scheduled indexed node blobs",
+        ));
+    };
+    let observes = observing.is_some();
     let shared_file = walker.input();
     drop(walker);
 
@@ -353,12 +368,22 @@ pub(super) fn try_extract_multi_dependent(
         },
         |position, buffer, (columns, scratch, builder, frames)| {
             let buffer = buffer.for_selection()?;
-            let block = buffer.classify()?;
+            let (block, later) = if observes {
+                let (block, later) = buffer.classify_observing()?;
+                (block, Some(later))
+            } else {
+                (buffer.classify()?, None)
+            };
             let admit = node_admit[position].as_deref();
             block.decode_dense_columns(columns)?;
-            let mut extent = frames
-                .as_ref()
-                .and_then(|_| node_frames::dense_extent(columns));
+            // The node extent, wherever frames or the observation need it:
+            // every record counted, deleted ones included.
+            let tally = frames.is_some() || observes;
+            let mut extent = if tally {
+                node_frames::dense_extent(columns)
+            } else {
+                None
+            };
             for v in scratch.iter_mut() {
                 v.clear();
             }
@@ -376,7 +401,7 @@ pub(super) fn try_extract_multi_dependent(
             // Dense columns deliberately exclude plain Node messages.
             for located in block.plain_locations() {
                 let (id, lat, lon) = located?;
-                if frames.is_some() {
+                if tally {
                     widen(&mut extent, id);
                 }
                 classifier.visit(lat, lon, admit, |region| scratch[region].push(id));
@@ -419,10 +444,14 @@ pub(super) fn try_extract_multi_dependent(
                     frames,
                 })
             });
-            Ok((builder.finish(), extent, retained))
+            let seen = later.map(|later| later.with_nodes(extent));
+            Ok((builder.finish(), extent, retained, seen))
         },
-        |seq, (batch, extent, frames)| {
+        |seq, (batch, extent, frames, seen)| {
             spatial.install(batch);
+            if let (Some(observing), Some(seen)) = (observing.as_mut(), seen) {
+                observing.install(seq, seen);
+            }
             if frame_options.is_some() {
                 // Every classified blob's observed extent, eligible or not,
                 // vetoes overlapping frames: a mixed blob can hold another
@@ -438,14 +467,30 @@ pub(super) fn try_extract_multi_dependent(
     )?;
     drop(classifier);
     spatial.freeze();
+    // Per way-schedule position: the blob holds ways and nothing else, so a
+    // way frame may stand for its whole write slot. An indexed way blob's
+    // enforced claim says the same; an observed one says it of its own.
+    let mut ways_only = Vec::new();
+    if let Some(observing) = observing {
+        let routes = route_observed(&observing.finish()?, &mut write_slots)?;
+        way_schedule = routes.ways;
+        ways_only = routes.ways_only;
+        relation_schedule = routes.relations;
+    }
+    // Observed extents, one per way and relation classify-schedule position.
+    let mut way_extents: Vec<Extent> = vec![None; way_schedule.len()];
+    // Each way blob's ID order, for the repeat sweep.
+    let mut way_orders: Vec<WayOrder> = vec![WayOrder::default(); way_schedule.len()];
+    let mut relation_extents: Vec<Extent> = vec![None; relation_schedule.len()];
     host.invocation.marker("MULTI_DEP_NODE_CLASSIFY_END");
 
     // --- Way classify: matched_way by ID, way_nodes per record ---
     //
     // A way blob's output is encoded in the same task, for a plan the node
-    // frames serve too. Indexed blobs only: their enforced claim says they hold
-    // nothing but ways, where an unindexed one can hold elements whose
-    // selection is not known yet.
+    // frames serve too, for a blob known to hold nothing but ways: an indexed
+    // one by its enforced claim, one without indexdata by what node classify
+    // observed of it. A mixed blob can hold elements whose selection is not
+    // known yet, so it is written from a read.
     host.invocation.marker("MULTI_DEP_WAY_CLASSIFY_START");
     let coords = crate::owned::WayCoords::of_input(&header);
     let region_framing = RegionFraming::new(outputs, compression, host);
@@ -464,6 +509,7 @@ pub(super) fn try_extract_multi_dependent(
     {
         let way_framing = way_framing.as_ref();
         let way_schedule = &way_schedule;
+        let ways_only = &ways_only;
         let spatial = &spatial;
         let all_regions = &all_regions;
         crate::scan::classify::parallel_project_phase(
@@ -478,9 +524,10 @@ pub(super) fn try_extract_multi_dependent(
             },
             |position, buffer, (matcher, frames)| {
                 let block = buffer.for_selection()?;
-                let framing = way_framing
-                    .zip(frames.as_mut())
-                    .filter(|_| way_schedule[position].claim() == Some(ElementKind::Way));
+                let framing = way_framing.zip(frames.as_mut()).filter(|_| {
+                    way_schedule[position].claim() == Some(ElementKind::Way)
+                        || ways_only.get(position).copied().unwrap_or(false)
+                });
                 match framing {
                     Some((framing, local)) => framing.classify_block(&block, matcher, local),
                     None => Ok((matcher.classify_block(&block)?, None)),
@@ -837,6 +884,11 @@ pub(super) fn try_extract_multi_dependent(
     Ok(stats)
 }
 
+/// The regions that may take records from one write slot, `None` for every
+/// region. The slot is read once whatever it names; the mask only bars the
+/// other regions from its records.
+type SlotAdmit = Option<Box<[u64]>>;
+
 /// The write schedule entries (frame order kept) a region's single extract
 /// reads, each with the regions whose single extract reads it (`None` for
 /// every region): what `common::select_write_schedule` keeps for one region, per
@@ -847,11 +899,9 @@ pub(super) fn try_extract_multi_dependent(
 /// or a blob whose body is not the kind it claims, reaches a region only as
 /// that region's single extract would read it. Way and relation extents are
 /// observed over every occurrence, so a region selecting an occurrence there
-/// has its own reason to read the blob and the union test suffices; an
-/// unindexed blob is read by every single.
-/// The regions one write slot may write to; `None` for every region.
-type SlotAdmit = Option<Box<[u64]>>;
-
+/// has its own reason to read the blob and the union test suffices. A blob
+/// without indexdata is read, for every region, when any of the extents node
+/// classify observed of its kinds may hold a member of that kind's sets.
 fn cut_write_schedule(
     schedule: &[BlobDesc],
     spans: &[WriteSpan],
@@ -883,7 +933,19 @@ fn cut_write_schedule(
             }
             WriteSpan::Ways(e) if !any_may_hold(ways, e) => continue,
             WriteSpan::Relations(e) if !any_may_hold(&[relations], e) => continue,
-            WriteSpan::Ways(_) | WriteSpan::Relations(_) | WriteSpan::Unindexed => None,
+            // A node-only region mask would be applied to the blob's ways
+            // and relations too, so an observed blob is read for every
+            // region when any of its kinds may hold a member of any region's
+            // sets, and the write pass's per-ID masks decide.
+            WriteSpan::Observed(seen) => {
+                let [spatial, way_nodes, relation_nodes] = nodes;
+                let node_sets: [&dyn MayHold; 3] = [spatial, way_nodes, relation_nodes];
+                if !WriteSpan::observed_may_hold(&seen, &node_sets, ways, &[relations]) {
+                    continue;
+                }
+                None
+            }
+            WriteSpan::Ways(_) | WriteSpan::Relations(_) => None,
         };
         kept.push(*d);
         admit.push(slot);

@@ -52,17 +52,3 @@ command is gone and the read path has been rewritten since, so the first
 step is a current parallel read cell on the 8k snapshot (a timing control
 whose sorted claim is false, which a plain read does not depend on); then
 either attribute the peak or retire the paragraph.
-
-## FMT-053 - Reference span projections retain outlier capacity
-
-Reported by: check ID projection scratch implementer (lateral).
-
-The reusable way and relation span vectors in
-`crates/lib/src/commands/check/refs.rs` and
-`crates/lib/src/commands/check/pair.rs` can retain oversized capacity for
-the rest of a scan. Their projections clear the lists for reuse but do
-not apply the byte-based scratch retention limit. Scope the lists through
-the last ID or reference replay of each blob, then apply the existing
-retention rule on success and error. This applies to the standalone
-indexed reference phases and the combined indexed and unindexed workers.
-Found by reading, not measured.

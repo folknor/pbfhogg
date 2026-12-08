@@ -10,6 +10,7 @@ use crate::read::input::{InputFile, InputSource};
 use crate::read::project_ids::{
     IdScratch, KindIds, RelationSpan, RelationSpans, SpanSource, WaySpan, WaySpans,
 };
+use crate::retention::ScratchRetention;
 use crate::scan::classify::{
     PhasedRest, ScheduledBlob, parallel_project_phase, run_stream_unordered,
 };
@@ -632,6 +633,8 @@ fn way_phase(
         None,
         Vec::new,
         |_, buffer, ways| -> Result<WayBlobResult> {
+            let ways = ScratchRetention(ways);
+            let ways = &mut *ways.0;
             let (WaySpans { .. }, accepted) =
                 buffer.project_ids_and_refs(|_, _| WaySpans::new(None, &mut *ways))?;
             judge_ways(ways, &accepted, sets, judge)
@@ -658,6 +661,8 @@ fn relation_phase(
         None,
         Vec::new,
         |_, buffer, relations| -> Result<RelBlobResult> {
+            let relations = ScratchRetention(relations);
+            let relations = &mut *relations.0;
             let (RelationSpans { .. }, accepted) =
                 buffer.project_ids_and_refs(|_, _| RelationSpans::new(&mut *relations))?;
             judge_relations(relations, &accepted, sets, judge)
@@ -808,7 +813,10 @@ fn unindexed_phase(
                 ways,
                 relations,
             } = scratch;
-            relations.clear();
+            let ways = ScratchRetention(ways);
+            let relations = ScratchRetention(relations);
+            let ways = &mut *ways.0;
+            let relations = &mut *relations.0;
             ids.lend(|ids| {
                 let (_, accepted) = buffer.project_ids_and_refs(|_, _| {
                     (

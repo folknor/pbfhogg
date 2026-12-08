@@ -19,6 +19,15 @@ pub(crate) fn release_scratch<T>(v: &mut Vec<T>) {
     }
 }
 
+/// Apply scratch retention when the scope holding the last replay ends.
+pub(crate) struct ScratchRetention<'a, T>(pub(crate) &'a mut Vec<T>);
+
+impl<T> Drop for ScratchRetention<'_, T> {
+    fn drop(&mut self) {
+        release_scratch(self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::release_scratch;

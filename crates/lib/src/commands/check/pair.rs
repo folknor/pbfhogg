@@ -98,6 +98,7 @@ use crate::read::input::{InputSource, PinnedInput};
 use crate::read::project_ids::{
     IdScratch, KindIds, RelationSpan, RelationSpans, WaySpan, WaySpans,
 };
+use crate::retention::ScratchRetention;
 use crate::scan::classify::{
     KindSchedules, PhasedRest, ScheduledBlob, parallel_project_phase, run_stream_unordered,
 };
@@ -707,27 +708,28 @@ fn judge_blob(
             }))
         })?,
         (ElementKind::Way, Some(sets)) => {
+            let ways = ScratchRetention(&mut scratch.ways);
+            let ways = &mut *ways.0;
             let (WaySpans { .. }, accepted) =
-                buffer.project_ids_and_refs(|_, _| WaySpans::new(None, &mut scratch.ways))?;
+                buffer.project_ids_and_refs(|_, _| WaySpans::new(None, &mut *ways))?;
             if let Some(j) = ids_judge.as_mut() {
-                for way in &scratch.ways {
+                for way in ways.iter() {
                     j.push(way.id, None);
                 }
             }
-            Some(refs::judge_ways(&scratch.ways, &accepted, sets, judge).map(RefsBlob::Ways))
+            Some(refs::judge_ways(ways, &accepted, sets, judge).map(RefsBlob::Ways))
         }
         (ElementKind::Relation, Some(sets)) => {
+            let relations = ScratchRetention(&mut scratch.relations);
+            let relations = &mut *relations.0;
             let (RelationSpans { .. }, accepted) =
-                buffer.project_ids_and_refs(|_, _| RelationSpans::new(&mut scratch.relations))?;
+                buffer.project_ids_and_refs(|_, _| RelationSpans::new(&mut *relations))?;
             if let Some(j) = ids_judge.as_mut() {
-                for relation in &scratch.relations {
+                for relation in relations.iter() {
                     j.push(relation.id, None);
                 }
             }
-            Some(
-                refs::judge_relations(&scratch.relations, &accepted, sets, judge)
-                    .map(RefsBlob::Relations),
-            )
+            Some(refs::judge_relations(relations, &accepted, sets, judge).map(RefsBlob::Relations))
         }
         (kind, None) => scratch.ids.lend(|ids| {
             let (KindIds { .. }, accepted) =
@@ -835,8 +837,10 @@ fn unindexed_pass(
                     ways,
                     relations,
                 } = scratch;
-                ways.clear();
-                relations.clear();
+                let ways = ScratchRetention(ways);
+                let relations = ScratchRetention(relations);
+                let ways = &mut *ways.0;
+                let relations = &mut *relations.0;
                 ids.lend(|ids| {
                     let (((KindIds { .. }, _), (_, groups)), accepted) = buffer
                         .project_ids_and_refs(|_, _| {

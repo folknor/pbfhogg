@@ -603,8 +603,8 @@ discard. A malformed numeric reference is refused the same way.
 Reference-looking text that is not a reference stays legal: `&amp;#1;`, and
 `&#1;` inside a comment, CDATA or processing instruction. A DOCTYPE carrying an
 internal subset is refused outright (see DEVIATIONS.md); an external
-identifier is never loaded. Input is decoded as UTF-8 whatever its
-declaration says, and the check is on those scalars.
+identifier is never loaded. Input is decoded as UTF-8, and the check is on
+those scalars; a declaration naming another encoding is refused (below).
 
 The same driver also holds the lexical rules quick-xml leaves unchecked and
 Expat enforces. A reference in an attribute value (read or not) or in text
@@ -617,10 +617,15 @@ must be an XML `Name` (Fifth Edition tables, a little wider than Expat's). A
 DOCTYPE must be spelled `<!DOCTYPE`, come before the root, appear once, and
 be a `Name` with an optional well-formed external identifier; its name need
 not match the root. The XML declaration must be the first thing in the
-document (after a BOM). Outside the root only whitespace, comments and
-processing instructions may appear; `--` inside a comment, `]]>` in text and
-a processing-instruction target that is not a `Name` or is `xml` in any case
-are refused. Not checked: the declaration's own pseudo-attributes.
+document (after a BOM, which is stripped even when a gzip stream delivers it
+across several short reads), and its body follows XML 1.0's `XMLDecl`:
+whitespace before each pseudo-attribute, `version` first with a `1.` digits
+value, then an optional `encoding` (an `EncName`), then an optional
+`standalone` of `yes` or `no`, names and keywords case-sensitive. The only
+encoding accepted is UTF-8, in any case (see DEVIATIONS.md). Outside the root
+only whitespace, comments and processing instructions may appear; `--`
+inside a comment, `]]>` in text and a processing-instruction target that is
+not a `Name` or is `xml` in any case are refused.
 
 The re-emitting OSC paths (`merge-changes`, with or without `--simplify`, and
 `tags-filter --input-kind osc`) deliberately parse version but pass timestamp,
@@ -655,7 +660,10 @@ a create or modify the filter does not keep) takes its unvalidated attribute
 text with it. Every
 `tag`, `nd` and `member` is read by one parser per child kind, whatever the
 command: a missing role reads as empty, and a malformed role, an unknown member
-type, or a missing `k`, `v` or `ref` is refused. Each child's attribute list is
+type, or a missing `k`, `v` or `ref` is refused (libosmium reads the last
+three as empty or 0; see DEVIATIONS.md). An `nd`'s `lat` and `lon` are held
+only to the attribute rules below, never interpreted, and not re-emitted.
+Each child's attribute list is
 read to its end, so an attribute quick-xml's checked iterator reports malformed
 (no `=`, an unquoted or unterminated value) or duplicated is refused wherever it
 sits, after the attributes read included; so is one on a start tag no sink reads

@@ -470,6 +470,42 @@ than the five predefined entities, in attributes and text alike, whether or
 not a DOCTYPE names an external identifier. A value with a silently dropped
 part is a wrong answer; OSC writers never produce such references.
 
+## OSC input: a declared encoding other than UTF-8 is refused
+
+**osmium behavior:** Expat honours the XML declaration's `encoding`: it
+decodes a document declared `ISO-8859-1` as Latin-1, refuses a non-ASCII byte
+in one declared `US-ASCII`, and refuses an encoding name it does not know.
+
+**pbfhogg behavior:** every OSC consumer decodes its input as UTF-8 and
+refuses a declaration naming any encoding other than `UTF-8` (in any case).
+Reading a Latin-1 document as UTF-8 would turn its accented characters into
+other characters, and reading a `US-ASCII` one as UTF-8 would accept bytes
+its declaration forbids; refusing the label costs nothing on the normal path,
+where checking every byte against the label would not. The rest of the
+declaration is held to XML 1.0's grammar as Expat holds it: `version` first
+with a `1.` digits value, then `encoding`, then `standalone` of `yes` or `no`.
+
+## OSC input: child elements are read strictly, and an `nd` location is ignored
+
+**osmium behavior:** libosmium reads a `<tag>` without `k` or `v` as the
+empty string and an `<nd>` without `ref` as reference 0. It parses `lat` and
+`lon` on an `<nd>` as that node's location, refusing a malformed value, and
+`osmium apply-changes --locations-on-ways` falls back to that location for a
+way node it finds in neither the change file nor the base. (osmium
+merge-changes does not write such locations back out.)
+
+**pbfhogg behavior:** every OSC consumer refuses a `<tag>` missing `k` or `v`
+and an `<nd>` missing `ref`: an empty key or value is a different tag, and
+reference 0 a different node, from what the input failed to say. An `nd`'s
+`lat` and `lon` are held to the XML rules every attribute is (syntax,
+duplicates, characters, references) but never interpreted: no value is
+refused, half a location is not refused, and `merge-changes` and
+`tags-filter --input-kind osc` write the `nd` back with its `ref` only. A
+change passed through either re-emitter therefore loses the fallback
+locations `osmium apply-changes --locations-on-ways` could have used; pbfhogg's
+own `apply-changes --locations-on-ways` never uses them (see the
+apply-changes sections above).
+
 ## diff text: indexed metadata is checked when a version is printed
 
 Indexed text diff checks block, group and element framing, string-table

@@ -950,6 +950,82 @@ fn every_consumer_refuses_what_xml_forbids_around_the_root() {
     }
 }
 
+/// The XML declaration's body, held to XML 1.0's `XMLDecl` as Expat holds
+/// it, except that every encoding label but UTF-8 is refused: input is read
+/// as UTF-8 only (DEVIATIONS.md).
+#[test]
+fn every_consumer_refuses_a_malformed_xml_declaration() {
+    let dir = crate::common::test_scratch();
+    let doc = chars_doc;
+    let refused = [
+        (
+            "declaration with no pseudo-attributes",
+            format!("<?xml?>{}", doc("", "", "")),
+            "does not begin with 'version'",
+        ),
+        (
+            "declaration without a version",
+            format!("<?xml encoding=\"UTF-8\"?>{}", doc("", "", "")),
+            "does not begin with 'version'",
+        ),
+        (
+            "declaration with misordered pseudo-attributes",
+            format!(
+                "<?xml version=\"1.0\" standalone=\"yes\" encoding=\"UTF-8\"?>{}",
+                doc("", "", "")
+            ),
+            "in that order",
+        ),
+        (
+            "declaration with an unknown pseudo-attribute",
+            format!("<?xml version=\"1.0\" foo=\"1\"?>{}", doc("", "", "")),
+            "in that order",
+        ),
+        (
+            "declaration with standalone maybe",
+            format!(
+                "<?xml version=\"1.0\" standalone=\"maybe\"?>{}",
+                doc("", "", "")
+            ),
+            "standalone value",
+        ),
+        (
+            "declaration with version 2.0",
+            format!("<?xml version=\"2.0\"?>{}", doc("", "", "")),
+            "'1.' followed by digits",
+        ),
+        (
+            "declaration with no space between pseudo-attributes",
+            format!(
+                "<?xml version=\"1.0\"encoding=\"UTF-8\"?>{}",
+                doc("", "", "")
+            ),
+            "lacks whitespace",
+        ),
+        (
+            "declaration naming Latin-1",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>{}",
+                doc("", "", "")
+            ),
+            "other than UTF-8",
+        ),
+        (
+            "declaration naming US-ASCII",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"US-ASCII\"?>{}",
+                doc("", "", "")
+            ),
+            "other than UTF-8",
+        ),
+    ];
+    for (case, xml, needle) in refused {
+        let input = dir.path().join("declaration.osc.gz");
+        write_gz(&input, &xml);
+        assert_all_refuse(dir.path(), &input, needle, case);
+    }
+}
+
 /// The counterpart: the legal spellings next to each lexical refusal.
 #[test]
 fn every_consumer_admits_what_xml_lexically_allows() {
@@ -980,6 +1056,13 @@ fn every_consumer_admits_what_xml_lexically_allows() {
         (
             "declaration first after a BOM",
             format!("\u{FEFF}<?xml version=\"1.0\"?>{}", doc("", "", "")),
+        ),
+        (
+            "full declaration with single quotes, spaces around = and a trailing space",
+            format!(
+                "<?xml version = '1.1'\tencoding='utf-8' standalone=\"no\" ?>{}",
+                doc("", "", "")
+            ),
         ),
         (
             "public identifier and whitespace around the DOCTYPE",
@@ -1288,7 +1371,9 @@ fn every_consumer_refuses_a_malformed_trailing_attribute() {
 /// accepted by others. Every child is now interpreted with the parsers live
 /// children get, whether the sink keeps it (merge-changes, tags-filter) or
 /// drops it (apply-changes' overlay), so every consumer refuses each the
-/// same way, as libosmium does.
+/// same way. libosmium refuses the member cases too, but reads a `tag`
+/// without `k` or `v` as empty and an `nd` without `ref` as reference 0;
+/// pbfhogg refuses those (DEVIATIONS.md).
 #[test]
 fn every_consumer_refuses_a_malformed_child_of_a_deleted_object() {
     let dir = crate::common::test_scratch();

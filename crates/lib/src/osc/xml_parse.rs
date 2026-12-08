@@ -17,8 +17,8 @@
 //! no data, but every event is held to XML 1.0's `Char` production and its
 //! references to the predefined entities ([`check_event_chars`]), the
 //! document grammar around the root ([`check_markup`]), and the attribute
-//! separators and names quick-xml skips ([`LexAttrs`]). What is still not
-//! checked: the XML declaration's own pseudo-attribute grammar, and
+//! separators and names quick-xml skips ([`LexAttrs`]), and the XML
+//! declaration's body ([`check_xml_decl`]). What is still not checked:
 //! element names that matched a literal OSC name. An
 //! [`OscSink`] owns the *data*:
 //! what an element turns into once the driver has identified it.
@@ -519,7 +519,9 @@ fn push_str_value(attr: Option<&Attribute<'_>>, name: &str, out: &mut String) ->
 // Object children - ONE interpretation, shared by every sink and the driver
 // ---------------------------------------------------------------------------
 
-/// A `<tag>`: its required `k` and `v`.
+/// A `<tag>`: its required `k` and `v`. libosmium reads an absent one as
+/// empty; that would make a tag the input never stated, so it is refused
+/// (DEVIATIONS.md).
 pub(crate) fn parse_tag(e: &quick_xml::events::BytesStart<'_>) -> ParseResult<(String, String)> {
     let [k_attr, v_attr] = child_attrs(e, ["k", "v"])?;
     let (mut k, mut v) = (String::new(), String::new());
@@ -547,6 +549,11 @@ pub(crate) fn append_tag(
 /// refused first). Not [`child_attrs`]: an `nd` is the most numerous child
 /// and that generic form measured about 4 % slower on planet tags-filter
 /// OSC; this one is in the noise.
+///
+/// Deliberately not libosmium's reading (DEVIATIONS.md): an absent `ref` is
+/// refused rather than read as 0, and `lat` / `lon` are only name-checked,
+/// never interpreted, so the re-emitters write an `nd` back with its `ref`
+/// alone. No OSC consumer has a use for an inline way-node location.
 pub(crate) fn parse_nd(e: &quick_xml::events::BytesStart<'_>) -> ParseResult<i64> {
     let mut attrs = lex_attrs(e);
     let mut ref_id = None;
@@ -794,6 +801,58 @@ impl<R: io::Read> io::Read for TimedRead<R> {
     }
 }
 
+/// quick-xml strips a UTF-8 BOM only if its first buffer fill holds all
+/// three bytes. Plain input gets that from the replayed sniff prefix and a
+/// regular gzip file from its filled inflate chunks, but a gzip stream's
+/// decoder can return a byte or two first when its writer trickles. This
+/// makes the first nonempty read keep reading while what it has is a proper
+/// prefix of the BOM (`EF` or `EF BB`), and only then, so no other first
+/// read waits for more bytes. A failure after part of the prefix is
+/// returned by the next read, after the bytes.
+struct WholeBom<R: io::Read> {
+    inner: R,
+    first: bool,
+    pending: Option<io::Error>,
+}
+
+impl<R: io::Read> WholeBom<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            first: true,
+            pending: None,
+        }
+    }
+}
+
+impl<R: io::Read> io::Read for WholeBom<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(e) = self.pending.take() {
+            return Err(e);
+        }
+        if !self.first || buf.len() < 3 {
+            return self.inner.read(buf);
+        }
+        let mut got = self.inner.read(buf)?;
+        if got == 0 {
+            return Ok(0);
+        }
+        self.first = false;
+        while got < 3 && buf[..got] == [0xEF, 0xBB, 0xBF][..got] {
+            match self.inner.read(&mut buf[got..3]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    self.pending = Some(e);
+                    break;
+                }
+            }
+        }
+        Ok(got)
+    }
+}
+
 /// The opened input with its sniffed prefix replayed ahead of the rest.
 type Sniffed = io::Chain<io::Take<io::Cursor<[u8; 3]>>, std::fs::File>;
 
@@ -858,11 +917,11 @@ fn open_osc_input(
         return Ok(OscInput::InflateAhead { file, bytes });
     }
     let inner: Box<dyn io::Read> = if gzip {
-        Box::new(TimedRead {
+        Box::new(WholeBom::new(TimedRead {
             inner: MultiGzDecoder::new(file),
             total: Rc::clone(total),
             cancel: cancel.handle().clone(),
-        })
+        }))
     } else {
         Box::new(TimedRead {
             inner: file,
@@ -1658,6 +1717,111 @@ fn check_markup(ev: &Event<'_>, state: &mut DriveState) -> ParseResult<RawCheck>
     Ok(RawCheck::None)
 }
 
+/// Hold an XML declaration's markup (`<?xml ... ?>`, delimiters included) to
+/// XML 1.0's `XMLDecl` production, as Expat does: `version` first and
+/// required with a `1.` digits value, then an optional `encoding`, then an
+/// optional `standalone` of `yes` or `no`, each preceded by whitespace, with
+/// optional whitespace around `=` and before `?>`. Names and keywords are
+/// case-sensitive. Runs only on the declaration, once per document.
+///
+/// Every input is decoded as UTF-8, so the only encoding accepted is UTF-8
+/// (any case). Expat honours others - it decodes a document declared
+/// `ISO-8859-1` as Latin-1, where this reader would see different
+/// characters, and refuses a non-ASCII byte under `US-ASCII`, where this
+/// reader would accept it - so any other label is refused rather than read
+/// as something its author did not write.
+fn check_xml_decl(markup: &[u8]) -> Result<(), &'static str> {
+    const NAMES: [&[u8]; 3] = [b"version", b"encoding", b"standalone"];
+    let body = markup
+        .strip_prefix(b"<?xml")
+        .and_then(|b| b.strip_suffix(b"?>"))
+        .ok_or("is not delimited by '<?xml' and '?>'")?;
+    let mut rest = body;
+    let mut seen = 0usize;
+    loop {
+        let trimmed = trim_xml_space_start(rest);
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed.len() == rest.len() {
+            return Err("lacks whitespace before a pseudo-attribute");
+        }
+        let name_end = trimmed
+            .iter()
+            .position(|&b| b == b'=' || is_xml_space(b))
+            .ok_or("has a pseudo-attribute with no value")?;
+        let name = &trimmed[..name_end];
+        let at = NAMES[seen..].iter().position(|&n| n == name).ok_or(
+            "has a pseudo-attribute other than version, encoding and standalone in that order",
+        )?;
+        let index = seen + at;
+        if index != 0 && seen == 0 {
+            return Err("does not begin with 'version'");
+        }
+        let after = trim_xml_space_start(&trimmed[name_end..]);
+        let after = after
+            .strip_prefix(b"=")
+            .ok_or("has a pseudo-attribute with no '='")?;
+        let after = trim_xml_space_start(after);
+        let (&quote, after) = after
+            .split_first()
+            .ok_or("has a pseudo-attribute with no value")?;
+        if quote != b'"' && quote != b'\'' {
+            return Err("has an unquoted pseudo-attribute value");
+        }
+        let close = after
+            .iter()
+            .position(|&b| b == quote)
+            .ok_or("has an unterminated pseudo-attribute value")?;
+        check_xml_decl_value(index, &after[..close])?;
+        seen = index + 1;
+        rest = &after[close + 1..];
+    }
+    if seen == 0 {
+        return Err("does not begin with 'version'");
+    }
+    Ok(())
+}
+
+/// One declaration pseudo-attribute's value, by its index in
+/// [`check_xml_decl`]'s order (version, encoding, standalone).
+fn check_xml_decl_value(index: usize, value: &[u8]) -> Result<(), &'static str> {
+    match index {
+        0 => {
+            let digits = value.strip_prefix(b"1.").unwrap_or(b"");
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                return Err("has a version that is not '1.' followed by digits");
+            }
+        }
+        1 => {
+            let enc_name = value.split_first().is_some_and(|(f, t)| {
+                f.is_ascii_alphabetic()
+                    && t.iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            });
+            if !enc_name {
+                return Err("has a malformed encoding name");
+            }
+            if !value.eq_ignore_ascii_case(b"UTF-8") {
+                return Err(
+                    "declares an encoding other than UTF-8; OSC input is read as UTF-8 only",
+                );
+            }
+        }
+        _ => {
+            if value != b"yes" && value != b"no" {
+                return Err("has a standalone value other than 'yes' or 'no'");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn trim_xml_space_start(b: &[u8]) -> &[u8] {
+    let n = b.iter().position(|&c| !is_xml_space(c)).unwrap_or(b.len());
+    &b[n..]
+}
+
 /// Hold one event to XML 1.0's `Char` production. The driver ignores most
 /// events, but a document carrying a forbidden character is not XML, and
 /// libosmium's Expat refuses all of it before any OSM interpretation; so
@@ -1843,7 +2007,18 @@ fn drive_osc_from<R: io::BufRead, S: OscSink>(
             // First means nothing consumed before it: the reader's position
             // counts skipped whitespace but not a UTF-8 BOM. A later piece
             // of the document is past its start whatever its reader read.
-            RawCheck::Decl => part.first && buf.len() as u64 == reader.buffer_position(),
+            RawCheck::Decl => {
+                let first = part.first && buf.len() as u64 == reader.buffer_position();
+                if first && let Err(what) = check_xml_decl(&buf) {
+                    return Err(input_fault(
+                        path,
+                        Error::invalid_data(format!(
+                            "malformed OSC XML: the XML declaration {what}"
+                        )),
+                    ));
+                }
+                first
+            }
             RawCheck::DocType => {
                 buf.starts_with(b"<!DOCTYPE") && buf.get(9).is_some_and(|&b| is_xml_space(b))
             }
@@ -2738,6 +2913,99 @@ impl<T: CompactTarget> OscSink for CompactSink<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves `data` `sizes` bytes per read in turn, then the rest at once.
+    struct Trickle {
+        data: Vec<u8>,
+        pos: usize,
+        sizes: Vec<usize>,
+    }
+
+    impl io::Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let want = if self.sizes.is_empty() {
+                usize::MAX
+            } else {
+                self.sizes.remove(0)
+            };
+            let n = want.min(buf.len()).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    fn drive_trickled(sizes: &[usize], whole_bom: bool) -> ParseResult<()> {
+        let doc = "\u{FEFF}<?xml version=\"1.0\"?><osmChange version=\"0.6\"></osmChange>";
+        let trickle = Trickle {
+            data: doc.as_bytes().to_vec(),
+            pos: 0,
+            sizes: sizes.to_vec(),
+        };
+        let read: Box<dyn io::Read> = if whole_bom {
+            Box::new(WholeBom::new(trickle))
+        } else {
+            Box::new(trickle)
+        };
+        let mut reader = xml_reader(BufReader::new(read));
+        let mut sink = LexSink::new(usize::MAX, |_| Ok(()), || false);
+        drive_osc(&mut reader, &mut sink, Path::new("trickle.osc"))
+    }
+
+    #[test]
+    fn a_bom_split_across_first_reads_is_still_stripped() {
+        for sizes in [&[1, 1, 1][..], &[2, 1], &[1, 2]] {
+            assert!(drive_trickled(sizes, true).is_ok(), "{sizes:?}");
+            // any-error-deliberate: the control shows the split defeats quick-xml alone
+            assert!(drive_trickled(sizes, false).is_err(), "{sizes:?}");
+        }
+        assert!(drive_trickled(&[], true).is_ok());
+    }
+
+    #[test]
+    fn whole_bom_waits_only_on_a_bom_prefix() -> io::Result<()> {
+        let mut r = WholeBom::new(Trickle {
+            data: b"<a/>".to_vec(),
+            pos: 0,
+            sizes: vec![1, 1],
+        });
+        let mut buf = [0u8; 8];
+        assert_eq!(io::Read::read(&mut r, &mut buf)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn declaration_grammar() {
+        let ok = [
+            "<?xml version=\"1.0\"?>",
+            "<?xml version='1.42' ?>",
+            "<?xml version = \"1.0\" encoding=\"Utf-8\"?>",
+            "<?xml version=\"1.0\" standalone='yes'?>",
+            "<?xml version=\"1.0\"\nencoding=\"UTF-8\"\tstandalone=\"no\"?>",
+        ];
+        for d in ok {
+            assert!(check_xml_decl(d.as_bytes()).is_ok(), "{d}");
+        }
+        let bad = [
+            "<?xml?>",
+            "<?xml ?>",
+            "<?xml Version=\"1.0\"?>",
+            "<?xml version=\"1.\"?>",
+            "<?xml version=\"1.0\" version=\"1.0\"?>",
+            "<?xml version=\"1.0\"?",
+            "<?xml version=1.0?>",
+            "<?xml version=\"1.0'?>",
+            "<?xml version=\"1.0\" encoding=\"\"?>",
+            "<?xml version=\"1.0\" encoding=\"-x\"?>",
+            "<?xml version=\"1.0\" encoding=\"latin1\"?>",
+            "<?xml version=\"1.0\" standalone=\"YES\"?>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" encoding=\"UTF-8\"?>",
+        ];
+        for d in bad {
+            // any-error-deliberate: the reason text is a static str, not an error kind
+            assert!(check_xml_decl(d.as_bytes()).is_err(), "{d}");
+        }
+    }
 
     fn coord(attrs: &str, name: &str) -> crate::Result<i32> {
         let element = quick_xml::events::BytesStart::from_content(format!("node {attrs}"), 4);

@@ -691,21 +691,21 @@ fn judge_blob(
 ) -> Result<PairBlob> {
     let mut ids_judge = ids.map(|limit| KindJudge::new(kind, limit));
     let refs = match (kind, sets) {
-        (ElementKind::Node, sets) => {
-            let (KindIds { .. }, accepted) = buffer
-                .project_ids_and_refs(|_, _| KindIds::of(ElementKind::Node, &mut scratch.ids))?;
+        (ElementKind::Node, sets) => scratch.ids.lend(|ids| {
+            let (KindIds { .. }, accepted) =
+                buffer.project_ids_and_refs(|_, _| KindIds::of(ElementKind::Node, &mut *ids))?;
             let source = &accepted;
             if let Some(j) = ids_judge.as_mut() {
-                scratch.ids.each(source, |_, id| {
+                ids.each(source, |_, id| {
                     j.push(id, None);
                     Ok(())
                 })?;
             }
-            sets.map(|sets| {
-                refs::replay_nodes(&scratch.ids, source, &sets.nodes)
+            Ok::<_, crate::Error>(sets.map(|sets| {
+                refs::replay_nodes(ids, source, &sets.nodes)
                     .map(|(count, overflow)| RefsBlob::Nodes(count, overflow))
-            })
-        }
+            }))
+        })?,
         (ElementKind::Way, Some(sets)) => {
             let (WaySpans { .. }, accepted) =
                 buffer.project_ids_and_refs(|_, _| WaySpans::new(None, &mut scratch.ways))?;
@@ -729,17 +729,17 @@ fn judge_blob(
                     .map(RefsBlob::Relations),
             )
         }
-        (kind, None) => {
+        (kind, None) => scratch.ids.lend(|ids| {
             let (KindIds { .. }, accepted) =
-                buffer.project_ids_and_refs(|_, _| KindIds::of(kind, &mut scratch.ids))?;
+                buffer.project_ids_and_refs(|_, _| KindIds::of(kind, &mut *ids))?;
             if let Some(j) = ids_judge.as_mut() {
-                scratch.ids.each(&accepted, |_, id| {
+                ids.each(&accepted, |_, id| {
                     j.push(id, None);
                     Ok(())
                 })?;
             }
-            None
-        }
+            Ok::<_, crate::Error>(None)
+        })?,
     };
     Ok(PairBlob {
         ids: ids_judge.map(|j| j.r),
@@ -837,42 +837,47 @@ fn unindexed_pass(
                 } = scratch;
                 ways.clear();
                 relations.clear();
-                let (((KindIds { .. }, _), (_, groups)), accepted) =
-                    buffer.project_ids_and_refs(|_, _| {
-                        let ids = KindIds::new(id_kinds, &mut *ids);
-                        let ways = way_spans.then(|| WaySpans::new(None, &mut *ways));
-                        let relations = relation_spans.then(|| RelationSpans::new(&mut *relations));
-                        ((ids, ways), (relations, GroupKinds::default()))
-                    })?;
-                let source = &accepted;
-                let ids_blob = if ids_reads {
-                    let mut judges = KINDS.map(|kind| KindJudge::new(kind, limit));
-                    ids.each(source, |kind, id| {
-                        if ids_selects(kind) {
-                            judges[usize::from(kind.ordinal())].push(id, None);
+                ids.lend(|ids| {
+                    let (((KindIds { .. }, _), (_, groups)), accepted) = buffer
+                        .project_ids_and_refs(|_, _| {
+                            let ids = KindIds::new(id_kinds, &mut *ids);
+                            let ways = way_spans.then(|| WaySpans::new(None, &mut *ways));
+                            let relations =
+                                relation_spans.then(|| RelationSpans::new(&mut *relations));
+                            ((ids, ways), (relations, GroupKinds::default()))
+                        })?;
+                    let source = &accepted;
+                    let ids_blob = if ids_reads {
+                        let mut judges = KINDS.map(|kind| KindJudge::new(kind, limit));
+                        ids.each(source, |kind, id| {
+                            if ids_selects(kind) {
+                                judges[usize::from(kind.ordinal())].push(id, None);
+                            }
+                            Ok(())
+                        })?;
+                        if ids_selects(ElementKind::Way) {
+                            for way in ways.iter() {
+                                judges[1].push(way.id, None);
+                            }
                         }
-                        Ok(())
-                    })?;
-                    if ids_selects(ElementKind::Way) {
-                        for way in ways.iter() {
-                            judges[1].push(way.id, None);
+                        if ids_selects(ElementKind::Relation) && relation_spans {
+                            for relation in relations.iter() {
+                                judges[2].push(relation.id, None);
+                            }
                         }
-                    }
-                    if ids_selects(ElementKind::Relation) && relation_spans {
-                        for relation in relations.iter() {
-                            judges[2].push(relation.id, None);
-                        }
-                    }
-                    Some((judges.map(|j| j.r), groups.spans))
-                } else {
-                    None
-                };
-                let refs_blob = sets
-                    .filter(|_| !refs_dead.load(Ordering::Relaxed))
-                    .map(|sets| refs::judge_unindexed(ids, ways, relations, source, sets, judge));
-                Ok(UnindexedPairBlob {
-                    ids: ids_blob,
-                    refs: refs_blob,
+                        Some((judges.map(|j| j.r), groups.spans))
+                    } else {
+                        None
+                    };
+                    let refs_blob =
+                        sets.filter(|_| !refs_dead.load(Ordering::Relaxed))
+                            .map(|sets| {
+                                refs::judge_unindexed(ids, ways, relations, source, sets, judge)
+                            });
+                    Ok(UnindexedPairBlob {
+                        ids: ids_blob,
+                        refs: refs_blob,
+                    })
                 })
             },
             |seq, blob| {

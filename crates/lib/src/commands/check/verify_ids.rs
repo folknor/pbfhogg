@@ -852,10 +852,13 @@ fn verify_blob(
 ) -> Result<BlobVerifyResult> {
     let mut judge = KindJudge::new(kind, limit);
     if let Some(atomic_ids) = atomic_ids {
-        let (_, accepted) = buffer.project_ids_and_refs(|_, _| KindIds::of(kind, &mut *scratch))?;
-        scratch.each(&accepted, |_, id| {
-            judge.push(id, Some(atomic_ids));
-            Ok(())
+        scratch.lend(|scratch| {
+            let (_, accepted) =
+                buffer.project_ids_and_refs(|_, _| KindIds::of(kind, &mut *scratch))?;
+            scratch.each(&accepted, |_, id| {
+                judge.push(id, Some(atomic_ids));
+                Ok(())
+            })
         })?;
     } else {
         let mut kinds = ElementKindSet::default();
@@ -933,15 +936,18 @@ fn unindexed_pass(
             let mut judges = KINDS.map(|kind| KindJudge::new(kind, limit));
             let mut groups = GroupKinds::default();
             if replay {
-                let ((_, projected_groups), accepted) = buffer.project_ids_and_refs(|_, _| {
-                    (KindIds::new(kinds, &mut *scratch), GroupKinds::default())
+                groups = scratch.lend(|scratch| {
+                    let ((_, projected_groups), accepted) =
+                        buffer.project_ids_and_refs(|_, _| {
+                            (KindIds::new(kinds, &mut *scratch), GroupKinds::default())
+                        })?;
+                    scratch.each(&accepted, |kind, id| {
+                        let index = usize::from(kind.ordinal());
+                        judges[index].push(id, sets[index]);
+                        Ok(())
+                    })?;
+                    Ok::<_, crate::Error>(projected_groups)
                 })?;
-                scratch.each(&accepted, |kind, id| {
-                    let index = usize::from(kind.ordinal());
-                    judges[index].push(id, sets[index]);
-                    Ok(())
-                })?;
-                groups = projected_groups;
             } else {
                 buffer.project_ids(
                     kinds,

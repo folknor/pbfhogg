@@ -86,3 +86,17 @@ becomes ENVIRONMENT and `all` continues. Decide which wins; the contract
 reads as if the verifier error should, so `Tool` probably belongs in the
 pass-through arm beside `Interrupted` and `Unsettled`. Left for the user
 because it changes which outcomes stop a suite.
+
+## TOOL-114 - Verifier-written listings and osmium OPL refusals still read as FAIL
+
+Reported by: the TOOL-111 implementer (2026-12-08), lateral; read from source.
+
+`ListingReader::next_record` and `ListingFile::at` in
+`crates/verify/src/verify_change_listing.rs` return `Error::Failed` for a
+listing record they cannot parse, though every listing is a file the
+verifier itself wrote; and `opl_lines` in
+`crates/verify/src/checks/apply_changes.rs` returns `Error::Failed` when it
+cannot open, or finds truncated, an OPL that osmium wrote from inputs only.
+Neither is a fact about pbfhogg. The error.rs doc says malformed tool
+reports are `Failed`, which may be the intended reading for these; decide
+and either reclassify as `Error::Tool` or state the rule there.

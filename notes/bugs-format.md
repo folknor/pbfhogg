@@ -38,15 +38,31 @@ path, where a stricter line already cost wall once, so a fix wants the
 release at the scan boundary and a planet cell. Not measured.
 
 
-## FMT-042 - Other ID projection workers retain outlier lists
+## FMT-048 - A parallel planet read of the 8k snapshot was killed, never investigated
 
-Reported by: ID-file scratch retention implementer (lateral).
+Reported by: the CMD-091 scout (2026-12-08), lateral; not rerun.
 
-The reusable `IdScratch` in `commands/check/verify_ids.rs`,
-`commands/check/refs.rs`, `commands/check/pair.rs`, and
-`geocode_index/builder/pass1_5.rs` clears its runs and copied IDs on the
-next projection without releasing oversized capacity. Use the scratch
-lending scope around projection and replay. The cursor in
-`osc/merge_join.rs` also reuses `IdScratch` but keeps the projection for
-later replay, so its release belongs at the end of that blob's use.
+reference/blob-density.md ("New encoding-sensitive finding: `read`
+parallel variant OOM") records that a 2026-07 `brokkr read --dataset planet
+--snapshot 8k` run had its parallel variant killed by a signal while the
+other variants completed, survived on primary planet, and is
+"Uninvestigated", with per-blob memory at 28.6 times the blob count
+suspected. No findings entry or ticket carried it. The legacy `brokkr read`
+command is gone and the read path has been rewritten since, so the first
+step is a current parallel read cell on the 8k snapshot (a timing control
+whose sorted claim is false, which a plain read does not depend on); then
+either attribute the peak or retire the paragraph.
+
+## FMT-053 - Reference span projections retain outlier capacity
+
+Reported by: check ID projection scratch implementer (lateral).
+
+The reusable way and relation span vectors in
+`crates/lib/src/commands/check/refs.rs` and
+`crates/lib/src/commands/check/pair.rs` can retain oversized capacity for
+the rest of a scan. Their projections clear the lists for reuse but do
+not apply the byte-based scratch retention limit. Scope the lists through
+the last ID or reference replay of each blob, then apply the existing
+retention rule on success and error. This applies to the standalone
+indexed reference phases and the combined indexed and unindexed workers.
 Found by reading, not measured.

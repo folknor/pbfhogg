@@ -603,10 +603,12 @@ fn node_phase(
         entries,
         None,
         IdScratch::default,
-        |buffer, scratch| -> Result<(u64, Vec<i64>)> {
-            let (KindIds { .. }, accepted) = buffer
-                .project_ids_and_refs(|_, _| KindIds::of(ElementKind::Node, &mut *scratch))?;
-            replay_nodes(scratch, &accepted, &sets.nodes)
+        |buffer, scratch| {
+            scratch.lend(|scratch| {
+                let (KindIds { .. }, accepted) = buffer
+                    .project_ids_and_refs(|_, _| KindIds::of(ElementKind::Node, &mut *scratch))?;
+                replay_nodes(scratch, &accepted, &sets.nodes)
+            })
         },
         |_, _, (count, overflow_ids)| tally.merge_nodes(count, overflow_ids, host),
         host,
@@ -807,18 +809,20 @@ fn unindexed_phase(
                 relations,
             } = scratch;
             relations.clear();
-            let (_, accepted) = buffer.project_ids_and_refs(|_, _| {
-                (
+            ids.lend(|ids| {
+                let (_, accepted) = buffer.project_ids_and_refs(|_, _| {
                     (
-                        KindIds::of(ElementKind::Node, &mut *ids),
-                        WaySpans::new(None, &mut *ways),
-                    ),
-                    judge
-                        .check_relations
-                        .then(|| RelationSpans::new(&mut *relations)),
-                )
-            })?;
-            judge_unindexed(ids, ways, relations, &accepted, sets, judge)
+                        (
+                            KindIds::of(ElementKind::Node, &mut *ids),
+                            WaySpans::new(None, &mut *ways),
+                        ),
+                        judge
+                            .check_relations
+                            .then(|| RelationSpans::new(&mut *relations)),
+                    )
+                })?;
+                judge_unindexed(ids, ways, relations, &accepted, sets, judge)
+            })
         },
         |seq, r| again.merge(seq, r, tally, judge, host),
         host,

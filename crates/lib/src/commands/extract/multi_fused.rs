@@ -143,8 +143,7 @@ struct RawPart {
 struct Local {
     read_buf: crate::read::read_buf::ReadBuf,
     pool: std::sync::Arc<crate::blob::DecompressPool>,
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
+    parse: crate::read::parse_scratch::ParseScratch,
     bbs: Vec<BlockBuilder>,
     output: Vec<Vec<OwnedBlock>>,
     columns: DenseNodeColumns,
@@ -214,8 +213,7 @@ pub(super) fn multi_fused_pass(
         |_| Local {
             read_buf: crate::read::read_buf::ReadBuf::default(),
             pool: crate::blob::DecompressPool::new(&host.invocation),
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
+            parse: crate::read::parse_scratch::ParseScratch::default(),
             bbs: (0..n).map(|_| BlockBuilder::new()).collect(),
             output: (0..n).map(|_| Vec::new()).collect(),
             columns: DenseNodeColumns::new(),
@@ -341,14 +339,9 @@ fn prepare(
         )?;
         crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
     }
-    let buffer = crate::read::block::BlockBuffer::new(
-        buf,
-        Some(&local.pool),
-        &mut local.st_scratch,
-        &mut local.gr_scratch,
-        entry.claim(),
-    );
-    let block = buffer.for_selection()?;
+    let block = local
+        .parse
+        .selection(buf, Some(&local.pool), entry.claim())?;
     let classified = block.classify()?;
     let eligible = candidate && dense_only_payload(block.payload())?;
 

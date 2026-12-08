@@ -7,10 +7,10 @@
 
 use std::path::Path;
 
+use crate::Element;
 use crate::block_builder::{BlockBuilder, OwnedBlock};
 use crate::write::WriteOptions;
 use crate::writer::EncodedFrame;
-use crate::{Element, PrimitiveBlock};
 
 use super::super::Stats;
 use super::super::inject_metrics::{InjectMetrics, PinTally};
@@ -164,9 +164,9 @@ struct S4Local {
     /// A way blob decodes into it and reframes from it in place; a non-way
     /// blob moves it into its block, which drops before the task returns.
     decompress_buf: Vec<u8>,
-    /// Block-parse scratch for the non-way blocks.
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
+    /// Block-parse scratch for the non-way blocks, held to the retention
+    /// rule as each block is built.
+    parse: crate::read::parse_scratch::ParseScratch,
     bb: BlockBuilder,
     output_blocks: Vec<OwnedBlock>,
     way_reframe_scratch: WayReframeScratch,
@@ -605,8 +605,7 @@ pub(super) fn stage4_assembly(
             let local = S4Local {
                 read_buf: crate::read::read_buf::ReadBuf::default(),
                 decompress_buf: Vec::new(),
-                st_scratch: Vec::new(),
-                gr_scratch: Vec::new(),
+                parse: crate::read::parse_scratch::ParseScratch::default(),
                 bb: BlockBuilder::new(),
                 output_blocks: Vec::new(),
                 way_reframe_scratch: WayReframeScratch::new(),
@@ -646,8 +645,7 @@ pub(super) fn stage4_assembly(
             let S4Local {
                 read_buf,
                 decompress_buf,
-                st_scratch,
-                gr_scratch,
+                parse,
                 bb,
                 output_blocks,
                 way_reframe_scratch,
@@ -812,12 +810,9 @@ pub(super) fn stage4_assembly(
                     // Inflated scratch moves into the block and is not pooled: the
                     // next blob allocates afresh, a cost inside noise
                     // (read/decompress.rs, "Take loops").
-                    let block = PrimitiveBlock::from_vec_with_scratch(
-                        payload.into_vec(),
-                        st_scratch,
-                        gr_scratch,
-                    )
-                    .map_err(at_frame)?;
+                    let block = parse
+                        .block(payload.into_vec(), None, None)
+                        .map_err(at_frame)?;
                     // A way or relation under the node claim would be
                     // re-encoded among the nodes with no coordinate source
                     // and outside the member scan: refused, as the sparse
@@ -880,8 +875,6 @@ pub(super) fn stage4_assembly(
             // After the sample above, so the peak still sees the outlier.
             read_buf.release_outlier(&host.invocation);
             crate::blob::release_decode_outlier(decompress_buf, &host.invocation);
-            crate::retention::release_scratch(st_scratch);
-            crate::retention::release_scratch(gr_scratch);
 
             guard.disarm();
             // The pool times the send (`s4_result_send_ns`), opens the

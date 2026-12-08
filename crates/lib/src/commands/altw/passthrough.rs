@@ -212,11 +212,9 @@ struct WorkerScratch {
     way_scratch: WayReframeScratch,
     reframe_output: Vec<u8>,
     output: Vec<OwnedBlock>,
-    /// String-table and group-range scratch for block construction
-    /// on the non-way decode path. Retained across descriptors so the per-block
-    /// `Vec<(u32, u32)>` allocation is eliminated.
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
+    /// Block-parse scratch for the non-way decode path, reused across
+    /// descriptors and held to the retention rule.
+    parse: crate::read::parse_scratch::ParseScratch,
     /// The node pass's coordinate tuples and dense-group scratch.
     tuples: Vec<crate::scan::node::NodeTuple>,
     group_starts: Vec<(usize, usize)>,
@@ -234,8 +232,7 @@ impl WorkerScratch {
             way_scratch: WayReframeScratch::default(),
             reframe_output: Vec::new(),
             output: Vec::new(),
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
+            parse: crate::read::parse_scratch::ParseScratch::default(),
             tuples: Vec::new(),
             group_starts: Vec::new(),
         }
@@ -386,12 +383,9 @@ fn node_task(
             let decompressed = payload.into_vec();
             let t_nonway = crate::counters::Stopwatch::start();
             scratch.output.clear();
-            let block = crate::block::PrimitiveBlock::from_vec_pooled_with_scratch(
-                decompressed,
-                &scratch.pool,
-                &mut scratch.st_scratch,
-                &mut scratch.gr_scratch,
-            )?;
+            let block = scratch
+                .parse
+                .block(decompressed, Some(&scratch.pool), None)?;
             block.refuse_foreign_kind(desc.kind)?;
             let (granularity, lat_offset, lon_offset) = block.coord_framing();
             let granularity = i64::from(granularity);
@@ -580,12 +574,9 @@ fn decode_one(
     decompress_blob_raw_into(scratch.read_buf.bytes(), &mut decompressed)?;
     t_dc.record_ns(&counters.decompress_ns);
     let t_nonway = crate::counters::Stopwatch::start();
-    let block = crate::block::PrimitiveBlock::from_vec_pooled_with_scratch(
-        decompressed,
-        &scratch.pool,
-        &mut scratch.st_scratch,
-        &mut scratch.gr_scratch,
-    )?;
+    let block = scratch
+        .parse
+        .block(decompressed, Some(&scratch.pool), None)?;
     // A way in a blob claiming nodes would be written without locations (its
     // refs were never collected in pass 0) and outside every field-5
     // payload; a relation would have missed the member scan. Pass 1 refused

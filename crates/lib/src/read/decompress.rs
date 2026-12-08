@@ -48,7 +48,7 @@ thread_local! {
 // `release_decode_outlier`, both counted in the same oversize-drop counter.
 //
 // Take loops: a sequential loop that decompresses into a loop-local buffer
-// and moves it into the block (`PrimitiveBlock::from_vec_with_scratch(take(..))`)
+// and moves it into the block (`ParseScratch::block(take(..), ..)`)
 // keeps no decode buffer between blobs, so it has nothing to retain; what it
 // pays instead is one exact-sized allocation per blob and, when the inline
 // tables are appended, possibly a moving realloc. That is deliberately not
@@ -61,7 +61,7 @@ thread_local! {
 // blocks this way at planet, each assembled in about 19 ms (bygg,
 // `8ccb3a2e5`). A pool would add idle retention to save a part of that
 // small cost. The block-parse scratch is the part worth reusing, and those
-// loops keep it.
+// loops keep it (`read::parse_scratch`, which holds it to the retention rule).
 
 /// Thread-safe pool of decompression buffers for reuse across pipeline blobs.
 ///

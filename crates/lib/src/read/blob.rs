@@ -286,7 +286,7 @@ impl Blob {
     /// Decompress into a caller-owned buffer, avoiding the Bytes→Vec copy.
     ///
     /// The buffer is cleared and refilled. Callers typically pass ownership
-    /// to `PrimitiveBlock::from_vec_with_scratch(std::mem::take(&mut buf))`
+    /// to `ParseScratch::block(std::mem::take(&mut buf), ..)`
     /// which leaves `buf` empty - the next call will re-allocate. This trades
     /// per-blob allocation (~220 KB) for eliminating the 1.5 MB Bytes→Vec copy
     /// that the old `decompress_pooled()` + `new_with_scratch()` path incurred.
@@ -352,17 +352,15 @@ impl Blob {
     }
 
     /// Decompress and construct PrimitiveBlock with inline string table entries,
-    /// reusing caller-provided scratch buffers
-    /// for the block's string table and group ranges. Used with thread-local scratch
-    /// to avoid per-blob `Vec<(u32, u32)>` allocations in rayon decode tasks.
+    /// parsed through the worker's reusable scratch (held to the retention
+    /// rule), so a decode task allocates no per-blob `Vec<(u32, u32)>`.
     pub(crate) fn to_primitiveblock_inline_with_scratch(
         &self,
         pool: &Arc<DecompressPool>,
-        st_scratch: &mut Vec<(u32, u32)>,
-        gr_scratch: &mut Vec<(u32, u32)>,
+        parse: &mut super::parse_scratch::ParseScratch,
     ) -> Result<PrimitiveBlock> {
         let buf = self.decompress_pooled(pool)?;
-        PrimitiveBlock::from_vec_pooled_with_scratch(buf, pool, st_scratch, gr_scratch)
+        parse.block(buf, Some(pool), None)
     }
 
     /// Decompress into a buffer from `pool`, which the caller hands back

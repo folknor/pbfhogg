@@ -616,8 +616,7 @@ enum Removed {
 /// What a worker reuses between the blocks it decodes.
 #[derive(Default)]
 struct BlockScratch {
-    strings: Vec<(u32, u32)>,
-    groups: Vec<(u32, u32)>,
+    parse: crate::read::parse_scratch::ParseScratch,
     builder: Option<BlockBuilder>,
 }
 
@@ -658,20 +657,18 @@ impl Removal<'_> {
         // The blob was routed on its claimed kind; a block holding another
         // kind is a lying claim, refused before anything is written for it.
         // An unindexed blob claims nothing.
-        let buffer = BlockBuffer::new(
-            payload,
-            None,
-            &mut scratch.strings,
-            &mut scratch.groups,
-            frame.index.as_ref().map(|index| index.kind),
-        );
+        let block =
+            scratch
+                .parse
+                .selection(payload, None, frame.index.as_ref().map(|index| index.kind))?;
         let mut blocks = Vec::new();
-        let outcome = process_block(
-            buffer,
+        let outcome = process_selection(
+            &block,
             &mut scratch.builder,
             &mut blocks,
             self.selection,
             self.coords,
+            |_| (),
         )?;
         // Only an unindexed blob can be a way blob decoded under a header
         // that declared the copied way enrichments (with them, no way ID is

@@ -107,8 +107,7 @@ fn search<W: Write>(
         id: target_id,
     } = target;
     let mut decompress_buf: Vec<u8> = Vec::new();
-    let mut st_scratch: Vec<(u32, u32)> = Vec::new();
-    let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
+    let mut parse = crate::read::parse_scratch::ParseScratch::default();
 
     // A header-first walk: each frame's indexdata (in its `BlobHeader`) can
     // rule that one blob out, and its payload is then skipped unread. Only
@@ -158,11 +157,7 @@ fn search<W: Write>(
         let blob = reader.read_frame_blob(frame)?;
 
         blob.decompress_into(&mut decompress_buf)?;
-        let block = crate::block::PrimitiveBlock::from_vec_with_scratch(
-            std::mem::take(&mut decompress_buf),
-            &mut st_scratch,
-            &mut gr_scratch,
-        )?;
+        let block = parse.block(std::mem::take(&mut decompress_buf), None, None)?;
 
         // The first match is the answer. Nodes that do not match are not built.
         let written = if target_kind == ElementKind::Node {

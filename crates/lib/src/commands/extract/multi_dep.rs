@@ -63,7 +63,7 @@
 //! hold a member of some region's sets, as the single-region engines do.
 
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
-use crate::read::block::{BlockBuffer, SelectionBlock};
+use crate::read::block::SelectionBlock;
 use crate::read::columnar::DenseNodeColumns;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind};
@@ -1102,8 +1102,7 @@ struct WriteLocal {
     bbs: Vec<BlockBuilder>,
     output: Vec<Vec<OwnedBlock>>,
     pool: std::sync::Arc<crate::blob::DecompressPool>,
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
+    parse: crate::read::parse_scratch::ParseScratch,
     way: crate::owned::WayScratch,
     /// Three masks: two per-set lookups and their union.
     masks: [Vec<u64>; 3],
@@ -1249,8 +1248,7 @@ pub(super) fn write_pass(
             bbs: (0..n).map(|_| BlockBuilder::new()).collect(),
             output: (0..n).map(|_| Vec::new()).collect(),
             pool: crate::blob::DecompressPool::new(&host.invocation),
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
+            parse: crate::read::parse_scratch::ParseScratch::default(),
             way: crate::owned::WayScratch::default(),
             masks: [
                 vec![0u64; sets.mw],
@@ -1266,14 +1264,7 @@ pub(super) fn write_pass(
                 let raw = local.read_buf.read_exact_at(file, d.offset, d.size)?;
                 let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
                 crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
-                let block = BlockBuffer::new(
-                    buf,
-                    Some(&local.pool),
-                    &mut local.st_scratch,
-                    &mut local.gr_scratch,
-                    None,
-                )
-                .for_selection()?;
+                let block = local.parse.selection(buf, Some(&local.pool), None)?;
                 for v in &mut local.output {
                     v.clear();
                 }

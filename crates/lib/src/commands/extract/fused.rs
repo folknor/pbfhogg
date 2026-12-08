@@ -45,7 +45,7 @@ use crate::blob_meta::IdTally;
 use crate::block_builder::{BlockBuilder, MemberData};
 use crate::cat::CleanAttrs;
 use crate::idset::IdSet;
-use crate::read::block::{BlockBuffer, ClassificationBlock, SelectionBlock};
+use crate::read::block::{ClassificationBlock, SelectionBlock};
 use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
 use crate::writer::PbfWriter;
@@ -227,16 +227,13 @@ struct Local {
     read_buf: crate::read::read_buf::ReadBuf,
     bb: BlockBuilder,
     pool: std::sync::Arc<crate::blob::DecompressPool>,
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
+    /// Block-parse scratch, for a candidate's validation and for a decoded
+    /// block alike (one blob uses it once or the other).
+    parse: crate::read::parse_scratch::ParseScratch,
     columns: DenseNodeColumns,
     tuples: Vec<crate::scan::node::NodeTuple>,
     group_starts: Vec<(usize, usize)>,
-    validate: ValidateScratch,
 }
-
-/// String-table and group-range scratch for a candidate's validation.
-type ValidateScratch = (Vec<(u32, u32)>, Vec<(u32, u32)>);
 
 /// Run one kind's fused pass over `schedule` in the `components` [`fusable`]
 /// planned, writing in schedule order and inserting the selected IDs into
@@ -294,12 +291,10 @@ pub(super) fn fused_pass(
             read_buf: crate::read::read_buf::ReadBuf::default(),
             bb: BlockBuilder::new(),
             pool: crate::blob::DecompressPool::new(&host.invocation),
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
+            parse: crate::read::parse_scratch::ParseScratch::default(),
             columns: DenseNodeColumns::new(),
             tuples: Vec::new(),
             group_starts: Vec::new(),
-            validate: Default::default(),
         },
         |(), local: &mut Local, task| {
             let blobs = &schedule[components[task].clone()];
@@ -494,10 +489,7 @@ fn prepare(
             }
             // The whole source frame will be published, so classification
             // alone cannot vouch for all its retained fields.
-            let (st, groups) = &mut local.validate;
-            crate::read::block::validate_in_place(&buf, st, groups, None, |_, _| {
-                crate::read::block::NoProjection
-            })?;
+            local.parse.validate(&buf, None)?;
             let ids = local.tuples.iter().map(|t| t.id).collect();
             return Ok(Prepared::Raw {
                 frame: raw.to_vec(),
@@ -508,14 +500,7 @@ fn prepare(
         demoted = true;
     }
 
-    let block = BlockBuffer::new(
-        buf,
-        Some(&local.pool),
-        &mut local.st_scratch,
-        &mut local.gr_scratch,
-        d.kind,
-    )
-    .for_selection()?;
+    let block = local.parse.selection(buf, Some(&local.pool), d.kind)?;
     let classified = block.classify()?;
     let mut tally = IdTally::default();
     let ids = select.matching_ids(&classified, &mut local.columns, &mut tally)?;

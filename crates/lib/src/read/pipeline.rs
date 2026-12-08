@@ -450,9 +450,10 @@ thread_local! {
     //
     // They follow the retention rule (`retention::release_scratch` against
     // `MAX_RETAINED_SCRATCH_CAPACITY`) after every blob (`ScratchGrowth`), as
-    // `ElementReader`'s sequential and `par_map_reduce` loops and
-    // apply-changes, extract and altw stage 4 do with their copies of the
-    // same two lists. On the measured planet file the largest any worker
+    // every other worker that reuses the same two lists does, through
+    // `read::parse_scratch::ParseScratch` or, in apply-changes, by hand. They
+    // stay raw here because `ScratchGrowth` counts growth before it releases
+    // (`parse_scratch` says why). On the measured planet file the largest any worker
     // reached was 2 MiB for the string table and 4 KiB for the groups
     // (`pipeline_scratch_*_capacity_peak_bytes` of a planet pipelined read,
     // bygg, 30 decode workers, at 82be10a4; table sizes are the data's),

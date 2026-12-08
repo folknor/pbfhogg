@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::ElementKind;
-use crate::block::PrimitiveBlock;
 
 use super::super::Result;
 use super::blob_meta::BlobMeta;
@@ -43,8 +42,7 @@ pub(super) fn collect_relation_member_ids_indexed(
     let mut way_ids = want_ways.then(IdSet::new);
     let mut read_buf = crate::read::read_buf::ReadBuf::default();
     let mut decompress_buf: Vec<u8> = Vec::new();
-    let mut st_scratch: Vec<(u32, u32)> = Vec::new();
-    let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
+    let mut parse = crate::read::parse_scratch::ParseScratch::default();
     let mut order = crate::osm_id::OrderWatermark::default();
 
     for meta in blob_meta
@@ -69,12 +67,9 @@ pub(super) fn collect_relation_member_ids_indexed(
         // Done with the compressed bytes; the read buffer follows its
         // retention limit (read/read_buf.rs).
         read_buf.release_outlier(cancel);
-        let block = PrimitiveBlock::from_vec_with_scratch(
-            std::mem::take(&mut decompress_buf),
-            &mut st_scratch,
-            &mut gr_scratch,
-        )
-        .map_err(locate)?;
+        let block = parse
+            .block(std::mem::take(&mut decompress_buf), None, None)
+            .map_err(locate)?;
         // Every relation blob is decoded here, so its claim is held to what
         // it holds: no foreign kind, the exact range and count, and the
         // header's order, which the join writes under.

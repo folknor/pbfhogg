@@ -308,8 +308,8 @@ The other contract sites are:
   finds equal to another is believed.
 - `validate_block` (`crates/lib/src/read/block.rs`) for the
   block-layer contract below. Every `PrimitiveBlock` constructor -
-  `from_vec`, `from_vec_with_scratch`,
-  `from_vec_pooled_with_scratch` and the decode pools - funnels
+  `from_vec`, `ParseScratch::block` (`crates/lib/src/read/parse_scratch.rs`)
+  and the decode pools - funnels
   through `BlockBuffer::project` and so through this check, as do
   the projection scanners that build no block and the callers that
   validate a borrowed payload in place (`validate_in_place`, the

@@ -1106,8 +1106,7 @@ fn write_type_passthrough(
     let mut decompress_buf: Vec<u8> = Vec::new();
     let mut bb = BlockBuilder::new();
     let mut output_blocks: Vec<OwnedBlock> = Vec::new();
-    let mut st_scratch: Vec<(u32, u32)> = Vec::new();
-    let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
+    let mut parse = crate::read::parse_scratch::ParseScratch::default();
     let mut refs_buf: Vec<i64> = Vec::new();
 
     // What the walk will read of a data frame, from its header: an indexed
@@ -1151,12 +1150,9 @@ fn write_type_passthrough(
                     decompress_blob_raw_into(&blob_bytes, &mut decompress_buf).map_err(locate)?;
                     // Give the block the decompressed Vec directly, without
                     // copying it.
-                    let block = PrimitiveBlock::from_vec_with_scratch(
-                        std::mem::take(&mut decompress_buf),
-                        &mut st_scratch,
-                        &mut gr_scratch,
-                    )
-                    .map_err(locate)?;
+                    let block = parse
+                        .block(std::mem::take(&mut decompress_buf), None, None)
+                        .map_err(locate)?;
                     output_blocks.clear();
                     let count = process_block(
                         &block,

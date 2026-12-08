@@ -4,7 +4,7 @@
 //! planner refuses classifies, then writes.
 
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
-use crate::read::block::{BlockBuffer, ClassificationBlock, SelectionBlock};
+use crate::read::block::{ClassificationBlock, SelectionBlock};
 use crate::read::columnar::DenseNodeColumns;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind};
@@ -1631,8 +1631,7 @@ struct MultiLocal {
     bbs: Vec<BlockBuilder>,
     output: Vec<Vec<OwnedBlock>>,
     pool: std::sync::Arc<crate::blob::DecompressPool>,
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
+    parse: crate::read::parse_scratch::ParseScratch,
     way: crate::owned::WayScratch,
 }
 
@@ -1643,8 +1642,7 @@ impl MultiLocal {
             bbs: (0..n).map(|_| BlockBuilder::new()).collect(),
             output: (0..n).map(|_| Vec::new()).collect(),
             pool: crate::blob::DecompressPool::new(invocation),
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
+            parse: crate::read::parse_scratch::ParseScratch::default(),
             way: crate::owned::WayScratch::default(),
         }
     }
@@ -1666,14 +1664,7 @@ impl MultiLocal {
             )?;
             let mut buf = crate::blob::pool_get(Some(&self.pool), 0);
             crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
-            BlockBuffer::new(
-                buf,
-                Some(&self.pool),
-                &mut self.st_scratch,
-                &mut self.gr_scratch,
-                None,
-            )
-            .for_selection()
+            self.parse.selection(buf, Some(&self.pool), None)
         })()
         .map_err(|e| input.locate_blob(entry, e));
         self.read_buf.release_outlier(invocation);

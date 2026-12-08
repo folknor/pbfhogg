@@ -36,7 +36,6 @@ use std::borrow::Cow;
 use crate::blob::decompress_blob_raw;
 use crate::block_builder::OwnedBlock;
 use crate::error::{Error, Result};
-use crate::read::block::{NoProjection, validate_in_place};
 use crate::read::frame::RawBlobFrame;
 use crate::read::wire::{Cursor, WIRE_LEN, WIRE_VARINT};
 use crate::writer::Compression;
@@ -327,8 +326,7 @@ fn put_len_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
 #[derive(Default)]
 pub(super) struct RepairScratch {
     payload: Vec<u8>,
-    st: Vec<(u32, u32)>,
-    groups: Vec<(u32, u32)>,
+    parse: crate::read::parse_scratch::ParseScratch,
     header_buf: Vec<u8>,
 }
 
@@ -364,14 +362,7 @@ pub(super) fn repair_frame(
     // A raw payload is validated and scanned where it lies in the frame; a
     // compressed one is decoded into the worker's scratch, as before.
     let decoded = decompress_blob_raw(frame.blob_bytes(), &mut scratch.payload)?;
-    let refused = validate_in_place(
-        decoded.as_bytes(),
-        &mut scratch.st,
-        &mut scratch.groups,
-        None,
-        |_, _| NoProjection,
-    )
-    .err();
+    let refused = scratch.parse.validate(decoded.as_bytes(), None).err();
     let Some(err) = refused else {
         if frame.index.is_some() {
             return Ok(Repaired {
@@ -394,14 +385,10 @@ pub(super) fn repair_frame(
     let Some((payload, merged)) = rescue(&err, decoded.as_bytes())? else {
         return Err(err);
     };
-    validate_in_place(
-        &payload,
-        &mut scratch.st,
-        &mut scratch.groups,
-        None,
-        |_, _| NoProjection,
-    )
-    .map_err(|e| e.context(MERGED_CONTEXT))?;
+    scratch
+        .parse
+        .validate(&payload, None)
+        .map_err(|e| e.context(MERGED_CONTEXT))?;
     unindexed(
         &frame,
         Cow::Owned(payload),

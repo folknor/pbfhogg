@@ -7,7 +7,6 @@ use super::file_reader::FileReader;
 use super::pipeline::PipelineConfig;
 use crate::blob_meta::BlobFilter;
 use crate::error::{Error, Result, new_missing_header_in};
-use crate::retention::release_scratch;
 use crate::tunables::{
     BLOCK_QUEUE, PAR_BATCH_MAX_BLOBS, PAR_BATCH_MAX_BYTES, PAR_INFLIGHT_BUDGET,
     PAR_READER_WORKERS_FALLBACK, PAR_READER_WORKERS_MIN, PAR_READER_WORKERS_RESERVED,
@@ -279,15 +278,14 @@ impl<R: Read + Send> ElementReader<R> {
         // whole-buffer copy the old `decode()` -> `PrimitiveBlock::new` path paid
         // via `to_vec()` - hundreds of GB of pure memcpy on a planet pass.
         //
-        // The genuinely reused buffers are `st_scratch` and `gr_scratch`: the
-        // `from_vec_with_scratch` route borrows them per block and hands
-        // back their retained capacity, eliminating the per-block
-        // `Vec<(u32, u32)>` allocation, up to the retention line, past which
-        // an outlier block's list is released. `buf` deliberately is not pooled here
+        // The genuinely reused buffer is the block-parse scratch, which
+        // eliminates the per-block `Vec<(u32, u32)>` allocation up to the
+        // retention line; the block owns copies of both tables, so an
+        // outlier list is released as the block is built, before the
+        // caller's closure runs. `buf` deliberately is not pooled here
         // because the block takes ownership of it.
         let mut buf: Vec<u8> = Vec::new();
-        let mut st_scratch: Vec<(u32, u32)> = Vec::new();
-        let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
+        let mut parse = super::parse_scratch::ParseScratch::default();
         let source = blob_iter.source().cloned();
 
         while let Some(blob) = blob_iter.next_blob() {
@@ -302,16 +300,9 @@ impl<R: Read + Send> ElementReader<R> {
             }
             blob.decompress_into(&mut buf)
                 .map_err(|e| blob.locate_error(source.as_ref(), e))?;
-            let block = PrimitiveBlock::from_vec_with_scratch(
-                std::mem::take(&mut buf),
-                &mut st_scratch,
-                &mut gr_scratch,
-            )
-            .map_err(|e| blob.locate_error(source.as_ref(), e))?;
-            // The block owns copies of both tables, so an outlier list is
-            // released before the caller's closure runs, not after.
-            release_scratch(&mut st_scratch);
-            release_scratch(&mut gr_scratch);
+            let block = parse
+                .block(std::mem::take(&mut buf), None, None)
+                .map_err(|e| blob.locate_error(source.as_ref(), e))?;
             block.for_each_element(&mut f);
         }
 
@@ -1018,8 +1009,7 @@ where
     // `par_map_reduce` instead. The scratch follows the retention rule after
     // every block, which bounds what an idle worker keeps, not the peak of
     // workers decoding outlier blocks at once.
-    let mut st_scratch: Vec<(u32, u32)> = Vec::new();
-    let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
+    let mut parse = super::parse_scratch::ParseScratch::default();
     // `identity` runs once per worker, but only once the worker holds a batch
     // or the queue has closed: never while the pump may not have started. A
     // refused peer spawn returns before the pump runs, so caller code that
@@ -1036,14 +1026,10 @@ where
         // panic it frees the compressed storage before returning capacity.
         let mut decode_err: Option<crate::error::Error> = None;
         for blob in &batch.blobs {
-            match blob.to_primitiveblock_inline_with_scratch(pool, &mut st_scratch, &mut gr_scratch)
-            {
+            // The block owns copies of both tables, so an outlier list is
+            // released as it is built, held only while its block decodes.
+            match blob.to_primitiveblock_inline_with_scratch(pool, &mut parse) {
                 Ok(block) => {
-                    // The block owns copies of both tables: release an
-                    // outlier list before the fold, so it is held only
-                    // while its block decodes.
-                    release_scratch(&mut st_scratch);
-                    release_scratch(&mut gr_scratch);
                     for element in block.elements() {
                         folded = reduce_op(folded, map_op(element));
                     }

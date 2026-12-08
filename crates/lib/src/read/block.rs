@@ -692,28 +692,6 @@ impl PrimitiveBlock {
         Ok((adapter.inner, validated.into_block()))
     }
 
-    /// Like [`from_vec`] but reuses caller-provided scratch buffers.
-    /// Sequential loops call this to avoid per-block scratch allocation.
-    #[hotpath::measure]
-    pub(crate) fn from_vec_with_scratch(
-        buffer: Vec<u8>,
-        st_scratch: &mut Vec<(u32, u32)>,
-        gr_scratch: &mut Vec<(u32, u32)>,
-    ) -> Result<PrimitiveBlock> {
-        BlockBuffer::new(buffer, None, st_scratch, gr_scratch, None).block()
-    }
-
-    /// Like [`from_vec`] but wraps the buffer with pool recycling.
-    #[hotpath::measure]
-    pub(crate) fn from_vec_pooled_with_scratch(
-        buffer: Vec<u8>,
-        pool: &std::sync::Arc<crate::blob::DecompressPool>,
-        st_scratch: &mut Vec<(u32, u32)>,
-        gr_scratch: &mut Vec<(u32, u32)>,
-    ) -> Result<PrimitiveBlock> {
-        BlockBuffer::new(buffer, Some(pool), st_scratch, gr_scratch, None).block()
-    }
-
     /// Returns the size of the decompressed protobuf payload in bytes.
     ///
     /// This is the raw decompressed data backing this block - useful for

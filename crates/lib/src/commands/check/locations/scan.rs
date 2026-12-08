@@ -85,8 +85,9 @@ impl Framing {
 /// here by the raw scanners under the same rule.
 pub(super) type Kinds = crate::element_kind::ElementKindSet;
 
-/// Reusable string-table and group-range scratch for [`validate_block`].
-pub(super) type ValidateScratch = (Vec<(u32, u32)>, Vec<(u32, u32)>);
+/// Reusable block-parse scratch for [`validate_block`], held to the
+/// retention rule.
+pub(super) type ValidateScratch = crate::read::parse_scratch::ParseScratch;
 
 /// Validate a block exactly as the reader does when it builds a
 /// [`PrimitiveBlock`](crate::PrimitiveBlock): group and element framing,
@@ -104,11 +105,7 @@ pub(super) type ValidateScratch = (Vec<(u32, u32)>, Vec<(u32, u32)>);
 /// is faster. Fusing it with [`scan_nodes`] was priced and declined at
 /// [`validate_scan_ways`].
 pub(super) fn validate_block(block: &[u8], scratch: &mut ValidateScratch) -> Result<()> {
-    let (st, gr) = scratch;
-    crate::read::block::validate_in_place(block, st, gr, None, |_, _| {
-        crate::read::block::NoProjection
-    })
-    .map(drop)
+    scratch.validate(block, None).map(drop)
 }
 
 /// Caller-owned scratch for a block's group positions, `(offset, len)` in
@@ -466,18 +463,16 @@ pub(super) fn validate_scan_ways(
     claim: Option<ElementKind>,
     sink: impl FnMut(&WayEvent) -> Result<()>,
 ) -> Result<Kinds> {
-    let (st, gr) = scratch;
-    let (ways, scan) =
-        crate::read::block::validate_in_place(block, st, gr, None, |fields, _| ValidatedWays {
-            framing: Framing {
-                granularity: i128::from(fields.granularity),
-                lat_offset: i128::from(fields.lat_offset),
-                lon_offset: i128::from(fields.lon_offset),
-            },
-            ordinal: 0,
-            sink,
-            held: None,
-        })?;
+    let (ways, scan) = scratch.validate_projected(block, None, |fields, _| ValidatedWays {
+        framing: Framing {
+            granularity: i128::from(fields.granularity),
+            lat_offset: i128::from(fields.lat_offset),
+            lon_offset: i128::from(fields.lon_offset),
+        },
+        ordinal: 0,
+        sink,
+        held: None,
+    })?;
     if let Some(error) = ways.held {
         return Err(error);
     }

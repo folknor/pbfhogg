@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::block_builder::{BlockBuilder, MemberData};
 use crate::cat::CleanAttrs;
-use crate::read::block::{BlockBuffer, ClassificationBlock, SelectionBlock};
+use crate::read::block::{ClassificationBlock, SelectionBlock};
 use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
 use crate::read::wire::{Cursor, WIRE_LEN};
@@ -786,8 +786,7 @@ where
             read_buf: crate::read::read_buf::ReadBuf::default(),
             bb: BlockBuilder::new(),
             pool: crate::blob::DecompressPool::new(&host.invocation),
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
+            parse: crate::read::parse_scratch::ParseScratch::default(),
         },
         |(), local: &mut PreadLocal, ordinal| {
             let d = &schedule[decode_at.position(ordinal)];
@@ -798,14 +797,7 @@ where
                     .read_exact_at(&*shared_file, d.offset, d.size)?;
                 let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
                 crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
-                let block = BlockBuffer::new(
-                    buf,
-                    Some(&local.pool),
-                    &mut local.st_scratch,
-                    &mut local.gr_scratch,
-                    None,
-                )
-                .for_selection()?;
+                let block = local.parse.selection(buf, Some(&local.pool), None)?;
                 let mut output = FramedBlocks::new(compression, metrics).cutting();
                 let block_stats = block_fn(&block, &mut local.bb, &mut output)?;
                 flush_local(&mut local.bb, &mut output)?;
@@ -858,8 +850,7 @@ struct PreadLocal {
     read_buf: crate::read::read_buf::ReadBuf,
     bb: BlockBuilder,
     pool: std::sync::Arc<crate::blob::DecompressPool>,
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
+    parse: crate::read::parse_scratch::ParseScratch,
 }
 
 /// `pread_execute`'s consumer: the workers' framed blocks and passthrough raw

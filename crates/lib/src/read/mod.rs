@@ -17,6 +17,7 @@ pub(crate) mod frontier;
 pub(crate) mod header_density;
 pub(crate) mod header_walker;
 pub mod input;
+pub(crate) mod parse_scratch;
 pub(crate) mod pipeline;
 pub(crate) mod pipeline_metrics;
 pub(crate) mod positional;

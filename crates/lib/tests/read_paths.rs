@@ -358,7 +358,7 @@ fn pipelined_matches_sequential() {
 }
 
 /// The sequential `for_each` decode route (`decompress_into` +
-/// `from_vec_with_scratch`) must yield elements identical to the pipelined
+/// a block built through the reused parse scratch) must yield elements identical to the pipelined
 /// route for every blob compression kind. Raw, Zlib, and Zstd exercise the
 /// three `BlobData` variants the copy-free decode path handles. The comparison
 /// is over the FULL materialization of each element - kind, ID, coordinates,

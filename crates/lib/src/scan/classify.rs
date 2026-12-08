@@ -188,15 +188,17 @@ impl ScheduledBlob {
     /// this, so the kind claim applies to both full and selective reads.
     ///
     /// [`BlockBuffer`]: crate::read::block::BlockBuffer
+    /// The worker's parse scratch is lent for `f` alone and held to the
+    /// retention rule when it returns.
     #[inline]
-    fn buffer<'w>(
+    fn buffer<R>(
         &self,
         buf: Vec<u8>,
-        pool: &'w std::sync::Arc<crate::blob::DecompressPool>,
-        st: &'w mut Vec<(u32, u32)>,
-        groups: &'w mut Vec<(u32, u32)>,
-    ) -> crate::read::block::BlockBuffer<'w> {
-        crate::read::block::BlockBuffer::new(buf, Some(pool), st, groups, self.claim())
+        pool: &std::sync::Arc<crate::blob::DecompressPool>,
+        scratch: &mut crate::read::parse_scratch::ParseScratch,
+        f: impl FnOnce(crate::read::block::BlockBuffer<'_>) -> R,
+    ) -> R {
+        scratch.buffer(buf, Some(pool), self.claim(), f)
     }
 
     /// The ordinal of an entry built without one.
@@ -1417,8 +1419,7 @@ fn run_unordered_decoded<S: Send, R: Send>(
 /// and block-parse scratch, beside the caller's state.
 struct DecodeLocal<S> {
     pool: std::sync::Arc<crate::blob::DecompressPool>,
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
+    parse: crate::read::parse_scratch::ParseScratch,
     state: S,
 }
 
@@ -1426,8 +1427,7 @@ impl<S> DecodeLocal<S> {
     fn new(worker_init: impl FnOnce() -> S, invocation: &crate::host::Recorder) -> Self {
         Self {
             pool: crate::blob::DecompressPool::new(invocation),
-            st_scratch: Vec::new(),
-            gr_scratch: Vec::new(),
+            parse: crate::read::parse_scratch::ParseScratch::default(),
             state: worker_init(),
         }
     }
@@ -1440,8 +1440,10 @@ impl<S> DecodeLocal<S> {
     ) -> Result<R> {
         let mut buf = crate::blob::pool_get(Some(&self.pool), 0);
         crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
-        let buffer = entry.buffer(buf, &self.pool, &mut self.st_scratch, &mut self.gr_scratch);
-        project(buffer, &mut self.state)
+        let state = &mut self.state;
+        entry.buffer(buf, &self.pool, &mut self.parse, |buffer| {
+            project(buffer, state)
+        })
     }
 }
 
@@ -1641,8 +1643,7 @@ impl Drop for EmitOnDrop<'_> {
 struct ClassifyLocal<S> {
     read_buf: crate::read::read_buf::ReadBuf,
     pool: std::sync::Arc<crate::blob::DecompressPool>,
-    st_scratch: Vec<(u32, u32)>,
-    gr_scratch: Vec<(u32, u32)>,
+    parse: crate::read::parse_scratch::ParseScratch,
     state: S,
 }
 
@@ -2542,8 +2543,7 @@ fn project_local<S>(state: S, invocation: &crate::host::Recorder) -> ClassifyLoc
     ClassifyLocal {
         read_buf: crate::read::read_buf::ReadBuf::default(),
         pool: crate::blob::DecompressPool::new(invocation),
-        st_scratch: Vec::new(),
-        gr_scratch: Vec::new(),
+        parse: crate::read::parse_scratch::ParseScratch::default(),
         state,
     }
 }
@@ -2563,13 +2563,10 @@ fn project_entry<S, R>(
         )?;
         let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
         crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
-        let buffer = entry.buffer(
-            buf,
-            &local.pool,
-            &mut local.st_scratch,
-            &mut local.gr_scratch,
-        );
-        project(buffer, &mut local.state)
+        let state = &mut local.state;
+        entry.buffer(buf, &local.pool, &mut local.parse, |buffer| {
+            project(buffer, state)
+        })
     })()
     .map_err(|e| input.locate_blob(entry, e));
     // The read buffer follows the retention limit once the blob is done with it.
@@ -2995,8 +2992,7 @@ fn run_accumulate_decoded<S: Send, D: Send>(
             let spawned = scope.spawn(move || {
                 let mut read_buf = crate::read::read_buf::ReadBuf::default();
                 let worker_pool = crate::blob::DecompressPool::new(cancel);
-                let mut st_scratch: Vec<(u32, u32)> = Vec::new();
-                let mut gr_scratch: Vec<(u32, u32)> = Vec::new();
+                let mut parse = crate::read::parse_scratch::ParseScratch::default();
                 let unwind_stops_peers = StopOnUnwind(stop);
                 let mut state = worker_init_ref();
 
@@ -3027,9 +3023,9 @@ fn run_accumulate_decoded<S: Send, D: Send>(
                             )?;
                             let mut buf = crate::blob::pool_get(Some(&worker_pool), 0);
                             crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
-                            let buffer =
-                                entry.buffer(buf, &worker_pool, &mut st_scratch, &mut gr_scratch);
-                            work_ref(buffer, &mut state)
+                            entry.buffer(buf, &worker_pool, &mut parse, |buffer| {
+                                work_ref(buffer, &mut state)
+                            })
                         })()
                         .map_err(|e| input.locate_blob(&entry, e));
                         read_buf.release_outlier(cancel);

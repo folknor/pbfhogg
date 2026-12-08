@@ -2061,7 +2061,6 @@ fn write_owned_to_central(
 /// Hand every central block in `output` to the pipelined writer, which
 /// frames it on its executor and writes it in submission order, under the
 /// same strip flags as the workers' frames; returns how many there were.
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn write_central(
     output: &mut Vec<OwnedBlock>,
     writer: &mut PbfWriter<FileWriter>,

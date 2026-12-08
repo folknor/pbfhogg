@@ -15,10 +15,11 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#137, #140, #138, #116, #115, #111, #114 and #142 are done** (below). Next: #139
-  (needs its fragmented cold cell first), then the low-priority leftovers.
-- **New from #114:** #143 (p3, whether `cat` keeps frames of unknown type across its modes:
-  `--reindex` copies them, every other raw-frame mode drops them).
+- **#137, #140, #138, #116, #115, #111, #114, #142 and #143 are done** (below).
+- **Before the next release** (the user asked which leftovers matter, 2026-12-08): #129
+  (a nearly empty geocode index only warned about; should refuse) is next, then check
+  whether #126 (getid past its memory budget) can fail on real input. The rest can follow
+  the release; #139 needs its fragmented cold cell first.
 - **#116 landed tests with new fault hooks** (`pbfhogg::test_hooks`): failed wide header
   probes and their narrowed retries (`positional_wide_probes_to_fail` and kin), a pinned
   discovery wait at its horizon with an overridable horizon
@@ -41,7 +42,7 @@ tickets hold the full design inputs (`bz show N`), and
   tags (`git tag -l "measured/*"`) keep measured code reachable where the landing commit
   differs from it; the records cite them.
 - **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #111, #114, #115, #116, #117,
-  #123, #128, #137, #138, #140 and #142.
+  #123, #128, #137, #138, #140, #142 and #143.
   #107 closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
   fully cached file; a miss-gated start needs the sparse refill to see the cache first,
@@ -66,6 +67,21 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #143 landed
+
+No code change: the split stays. Every `cat` mode but `--reindex` writes only `OSMHeader`
+and `OSMData` frames, which makes `cat` the remedy for a file osmium or `digest` refuses
+for its extension frames (the user: "cat is our remedy for input PBFs that other commands
+refuse"); `--reindex` copies them as a lossless repair. `docs/cli/commands.md` now says
+so, DEVIATIONS.md says which modes read the body and which step over it, and
+`only_reindex_keeps_a_frame_of_unknown_type` pins six modes (shown to fail with
+`--reindex` dropping the frame). Not core: no spar, no l4 reviews; one step-4 review.
+
+- **Read the standing documents before proposing a rule.** DEVIATIONS.md already stated
+  the split; it landed six minutes after the ticket was filed.
+- **A ticket's "keep" question turns on what the command is for.** Keeping everywhere would
+  have left no way to strip the frames a refusing tool rejects.
 
 ### What #142 landed
 
@@ -322,7 +338,6 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 | Ticket | What it is | What to know |
 |---|---|---|
 | #136 | Fused pipelined reads keep fewer decode workers busy | The performance side-quest; ask before its first experiment |
-| #143 | Whether `cat` keeps frames of unknown type across its modes | Low priority; a policy decision, either direction changes output |
 | #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
 | #139 | Operation-owned read-ahead across a pass 2 plan's ranges | Needs a fragmented cold cell first |
 | #141 | The library cannot build off Unix, yet `input.rs` keeps not-unix arms | Low priority cleanup, from #140's review; keep the non-Linux Unix paths |
@@ -333,7 +348,10 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
   The stream figures are separate runs with the positional branch switched
   off by hand.
 - **Scout and review reports**: `.plans/scout-119.md` is kept until #119 is settled; the
-  #103, #111, #114, #115, #128, #137, #138, #140 and #142 reports are deleted. `rm` asks for confirmation here; use
+  #103, #111, #114, #115, #128, #137, #138, #140, #142 and #143 reports are deleted.
+- **`pipeline_decode_tasks` counts extension frames it never decodes** (FMT-012, removed
+  from `notes/bugs-format.md` by #114's landing without a code change; the #143 scout's
+  L8). A counter only; fix it when that code is next touched. `rm` asks for confirmation here; use
   `rm -f`.
 - **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
   noted on #119, not built.
@@ -1005,5 +1023,16 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
   dispositions all landed as tests or wording.
 - **`verify all` runs the indexed variant.** For a change on the unindexed path, also run
   `verify extract` and `verify multi-extract` with `--variant raw` (both passed).
-- **Verification.** `brokkr check` green, `verify all` on Denmark 25 of 25, and the two
-  raw-variant extract checks, all on the measured code; after them only documents changed.
+- **Verification.** `verify all` on Denmark 25 of 25 and the two raw-variant extract checks
+  passed on the measured code. The claim that `brokkr check` was green was false: the new
+  parity test was 103 lines and failed clippy `too_many_lines`; fixed in session 23.
+
+### Session 23: #143 closed by documentation and a test
+
+- The scout and two greps showed the rule was already in DEVIATIONS.md; the user's point
+  that `cat` is the remedy settled which way the split should go.
+- **Run `brokkr check` after the last edit before calling a landing green.** HEAD failed
+  clippy from session 22.
+- **Step 8 means commit and close.** I stopped at "ready" and the user had to ask.
+- **Verification.** `brokkr check` green on the final code. No `verify` run: no read path
+  changed.

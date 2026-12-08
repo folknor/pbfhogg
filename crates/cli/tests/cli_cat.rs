@@ -3046,6 +3046,98 @@ fn reindex_repairs_false_kind_claims_losslessly() {
     assert_eq!(data_payloads(&again), data_payloads(&honest));
 }
 
+/// A frame of unknown type between two data frames is left out by every
+/// mode but `--reindex`, which copies it byte for byte in place; the data
+/// payloads come through either way. Its body is no `Blob` message, so a
+/// mode that tried to decode it would fail.
+#[test]
+fn only_reindex_keeps_a_frame_of_unknown_type() {
+    use pbfhogg::block_builder::BlockBuilder;
+
+    let dir = crate::common::test_scratch();
+    let plain = dir.path().join("plain.osm.pbf");
+    let mut bb = BlockBuilder::new();
+    bb.add_node(1, 10, 10, [("name", "a")], None);
+    bb.add_node(2, 20, 20, [], None);
+    let nodes = bb.take().expect("take").expect("block").to_vec();
+    bb.add_way(10, [("highway", "path")], &[1, 2], None);
+    let ways = bb.take().expect("take").expect("block").to_vec();
+    write_raw_block_pbf(&plain, true, &[], &[(true, nodes), (true, ways)]);
+
+    let bytes = std::fs::read(&plain).expect("read plain");
+    let frames = crate::common::adversarial::locate_blobs(&bytes);
+    let extension = crate::common::adversarial::raw_frame("x-vendor", b"not a Blob message");
+    let mut with_extension = bytes[..frames[2].frame_start].to_vec();
+    with_extension.extend_from_slice(&extension);
+    with_extension.extend_from_slice(&bytes[frames[2].frame_start..]);
+    let input = dir.path().join("extended.osm.pbf");
+    std::fs::write(&input, &with_extension).expect("write extended");
+
+    // Every frame of a strictly framed output, as (type, whole frame bytes).
+    let frames_of = |path: &Path| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let out = std::fs::read(path).expect("read output");
+        crate::common::adversarial::locate_blobs_strict(&out)
+            .expect("strict framing")
+            .frames
+            .into_iter()
+            .map(|(at, kind)| (kind, out[at.frame_start..at.blob_end].to_vec()))
+            .collect()
+    };
+    let types =
+        |path: &Path| -> Vec<Vec<u8>> { frames_of(path).into_iter().map(|f| f.0).collect() };
+
+    // Each dropping mode gives the data it gives on the file without the
+    // extension frame: `--clean` re-encodes, so it is compared mode to mode.
+    let modes: [&[&str]; 5] = [
+        &[],
+        &["--repair"],
+        &["--type", "node,way"],
+        &["--clean", "version"],
+        &["--dedupe"],
+    ];
+    for flags in modes {
+        let output = dir.path().join("dropped.osm.pbf");
+        let reference = dir.path().join("reference.osm.pbf");
+        for (from, to) in [(&input, &output), (&plain, &reference)] {
+            let out = run_cat_args(from, to, flags);
+            assert!(out.status.success(), "{flags:?}: {}", out.stderr_str());
+        }
+        assert_eq!(types(&output), types(&reference), "{flags:?}");
+        assert_eq!(
+            data_payloads(&output),
+            data_payloads(&reference),
+            "{flags:?}"
+        );
+        assert!(
+            !types(&output).iter().any(|t| t == b"x-vendor"),
+            "{flags:?}"
+        );
+        std::fs::remove_file(&output).expect("remove output");
+        std::fs::remove_file(&reference).expect("remove reference");
+    }
+
+    let output = dir.path().join("reindexed.osm.pbf");
+    let out = run_reindex(&input, &output);
+    assert!(out.status.success(), "{}", out.stderr_str());
+    let frames = frames_of(&output);
+    let kinds: Vec<&[u8]> = frames.iter().map(|f| f.0.as_slice()).collect();
+    assert_eq!(
+        kinds,
+        [&b"OSMHeader"[..], b"OSMData", b"x-vendor", b"OSMData"]
+    );
+    assert_eq!(
+        frames[2].1, extension,
+        "the extension frame must be copied in place, byte for byte"
+    );
+    let payloads = data_payloads(&output);
+    let plain_payloads = data_payloads(&plain);
+    assert_eq!(
+        [&payloads[0], &payloads[2]],
+        [&plain_payloads[0], &plain_payloads[1]],
+        "the data payloads must come through in order, unchanged"
+    );
+}
+
 /// False tagdata alone is counted: `degrade --corrupt-tagdata` replaces
 /// every blob's key set and leaves indexdata true, so the reindex summary
 /// reports every blob's tagdata changed and no indexdata, and the result

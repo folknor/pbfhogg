@@ -1440,6 +1440,11 @@ of writable space, the streaming sweep handles the run. Ranges cut
 between IDs, so every version and copy of an ID is judged together.
 Way range cuts also align with the sweep's output block boundaries.
 
+Every mode but `--reindex` writes only `OSMHeader` and `OSMData` frames: a
+frame of any other type (an extension frame) is left out, so `cat` removes
+such frames for a tool that refuses them, osmium and `digest` among them.
+`--reindex` copies such a frame as it is (see DEVIATIONS.md).
+
 A blob that already carries indexdata is passed through with it, unchecked,
 so plain `cat` cannot repair false indexdata; `--reindex` (below) does.
 `--type` copies a blob raw on its indexdata kind and `--dedupe` passes blobs

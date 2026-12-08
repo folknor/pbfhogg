@@ -1363,8 +1363,9 @@ A PBF file is a sequence of frames, each a `BlobHeader` naming its type
 followed by its payload. The format defines `OSMHeader` and `OSMData` and
 leaves room for other types, which a reader that does not know them is to
 ignore. libosmium refuses them instead: after the leading `OSMHeader` its data
-loop expects `OSMData` and throws "blob does not have expected type" at any
-other type (`pbf_input_format.hpp`, `decode_blob_header`).
+loop expects `OSMData` and throws "blob does not have expected type" at
+another type (`pbf_input_format.hpp`, `decode_blob_header`), short of the
+names its comparison lets through, below.
 
 pbfhogg passes a frame of unknown type over by its framing and declared
 extent, after the leading `OSMHeader`, in every command that reads elements
@@ -1377,9 +1378,13 @@ the end of the input is refused as truncated, and an absent or zero
 body, since its answer must be a function of element content; the library's
 low-level `BlobReader` iterator yields it to the caller, as a blob of unknown
 type, or as an error when its body is not a `Blob` message; and the
-raw-frame walks (`cat`, `degrade`, `check --index`, `getid --invert` on
-indexed input) read it whole and do not decode it, and those that write a
-file leave it out, except `cat --reindex`, which copies it.
+commands that copy frames by their framing (`cat` in every mode, `degrade`,
+`check --index`, `getid --invert` on indexed input) never decode it, though
+some read its body before passing it (plain `cat`, `cat --repair`,
+`--reindex`) where others step over it by its extent (`cat --type`, `cat
+--dedupe`). Those that write a file leave it out, except `cat --reindex`,
+which copies it, so plain `cat` removes such frames for a tool that refuses
+them.
 
 libosmium's type check compares only as many bytes as the received type
 holds (`strncmp` with the received length), so it takes some other names for

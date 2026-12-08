@@ -3,7 +3,7 @@
 -- yes adds duplicate detection and its per-type ID sets. --direct-io yes
 -- selects O_DIRECT reads. Dataset, snapshot and variant bind the input so
 -- brokkr reserves, hashes and pairs the same file the typed runner uses.
--- No cache preparation is added: the typed command does none either.
+-- --cache cold or warm prepares the input before the measured child.
 --
 -- Exit 0 (clean) and exit 1 (violations) both complete the iteration
 -- (benches/lib/answer.lua); the answer is not judged. The child wall is
@@ -15,10 +15,15 @@
 --   brokkr bench --iterations 1 id-order --dataset denmark --full yes
 --   brokkr bench --dry-run id-order --full yes,no --direct-io yes,no
 
+local cache = require("input_cache")
 local answer = require("answer")
 
+preflight = cache.preflight
+
 function bench(params)
-    local r = binary_with({ hotpath = "check-ids" }, "check", "--ids", params.variant.file, {
+    local options = { hotpath = "check-ids" }
+    cache.prepare(params, options)
+    local r = binary_with(options, "check", "--ids", params.variant.file, {
         full = params.full == "yes",
         ["direct-io"] = params["direct-io"] == "yes",
     })

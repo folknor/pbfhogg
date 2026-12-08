@@ -59,6 +59,8 @@ file = "polygons/aarhus-admin.geojson"
 [bygg.datasets.denmark.polygon.copenhagen-admin]
 file = "polygons/copenhagen-admin.geojson"
 
+# Legacy name for a byte-for-byte copy of unsorted, regenerated on 2026-07-11.
+# The registered download date records the original fixture.
 [bygg.datasets.denmark.snapshot.test-unsorted]
 download_date = "2026-04-28"
 
@@ -66,6 +68,7 @@ download_date = "2026-04-28"
 file = "denmark-test-unsorted-with-indexdata.osm.pbf"
 xxhash = "bc689783cd03289cfb173072dbe1df82"
 
+# Parsed by brokkr for compatibility only. Verify derives check-ids from osmium.
 [bygg.datasets.denmark.snapshot.test-unsorted.pbf.indexed.expect]
 check-ids = "violations"
 
@@ -115,6 +118,7 @@ download_date = "2026-07-11"
 file = "denmark-unsorted-with-indexdata.osm.pbf"
 xxhash = "bc689783cd03289cfb173072dbe1df82"
 
+# Parsed by brokkr for compatibility only. Verify derives check-ids from osmium.
 [bygg.datasets.denmark.snapshot.unsorted.pbf.indexed.expect]
 check-ids = "violations"
 
@@ -140,6 +144,7 @@ download_date = "2026-11-26"
 file = "denmark-unsorted-intra-with-indexdata.osm.pbf"
 xxhash = "d8e40c1d13222c555ec336a2853a6e0b"
 
+# Parsed by brokkr for compatibility only. Verify derives check-ids from osmium.
 [bygg.datasets.denmark.snapshot.unsorted-intra.pbf.indexed.expect]
 check-ids = "violations"
 
@@ -180,12 +185,14 @@ download_date = "2026-11-08"
 
 [bygg.datasets.denmark.snapshot.chained.pbf.indexed]
 file = "denmark-chained-with-indexdata.osm.pbf"
+xxhash = "515495e8e89a1d97cf9399cbcb147ccb"
 
 [bygg.datasets.denmark.snapshot.twin]
 download_date = "2026-11-08"
 
 [bygg.datasets.denmark.snapshot.twin.pbf.indexed]
 file = "denmark-twin-with-indexdata.osm.pbf"
+xxhash = "9b2fb99021bd9e6fc3bd75dc63a6ca3f"
 
 [bygg.datasets.denmark.snapshot.zstd3]
 download_date = "2026-11-26"

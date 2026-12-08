@@ -1,7 +1,8 @@
 -- ref-integrity: the typed `brokkr check-refs` workload, one `check --refs`
 -- child per iteration, with optional relation-member checks.
 -- Bind dataset, snapshot and variant for input reservation, hashing and
--- pairing. No cache preparation: the typed runner does none either.
+-- pairing.
+-- --cache cold or warm prepares the input before the measured child.
 -- The child wall matches that workload; iteration wall includes Lua work.
 --
 -- Exit 0 (clean) and exit 1 (violations) both complete the iteration
@@ -15,6 +16,7 @@
 --   brokkr bench --dry-run ref-integrity --check-relations yes,no
 --   brokkr bench --hotpath ref-integrity
 
+local cache = require("input_cache")
 local answer = require("answer")
 local stops = require("stop")
 local profiling = require("profiling")
@@ -23,8 +25,11 @@ function validate(params)
     stops.resolve(params.stop)
 end
 
+preflight = cache.preflight
+
 function bench(params)
     local options = profiling.options("check-refs", params.stop)
+    cache.prepare(params, options)
     local r = binary_with(options, "check", "--refs", params.variant.file, {
         ["check-relations"] = params["check-relations"] == "yes",
     })

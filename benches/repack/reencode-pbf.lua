@@ -6,8 +6,9 @@
 -- Outputs live under the host scratch's bench-iterations, one per iteration.
 -- Profiling and marker stops combine; stopped output is not a complete PBF.
 -- Build overrides, commits and iteration counts belong to the bench runner.
--- Snapshot promotion (--as-snapshot and --replace-snapshot) is omitted:
--- it needs the output-promotion API tracked by brokkr 145.
+-- Bench outputs belong to their iteration. To promote a snapshot, produce
+-- a separate output with `brokkr run pbfhogg -- ...` and register it with
+-- `brokkr run datasets promote` (reference/dataset-promotion.md).
 --
 --   brokkr bench --dry-run reencode-pbf --elements-per-blob 1000 --force-repack yes
 --   brokkr bench --alloc reencode-pbf --stop REPACK_WAYS --compression zstd:1

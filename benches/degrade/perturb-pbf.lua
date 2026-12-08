@@ -1,4 +1,5 @@
--- perturb-pbf: the typed degrade workload, without cache preparation.
+-- perturb-pbf: the typed degrade workload.
+-- --cache cold or warm prepares the input before the measured child.
 -- Dataset, snapshot and variant select the input. --strip-indexdata,
 -- --strip-locations and --drop-ids compose with either unsort mode.
 -- --unsort and --unsort-intra are mutually exclusive. At least one
@@ -9,13 +10,15 @@
 -- Outputs live under the host scratch's bench-iterations, one per iteration.
 -- Profiling and marker stops combine; stopped output is not a complete PBF.
 -- Build overrides, commits and iteration counts belong to the bench runner.
--- Snapshot promotion (--as-snapshot and --replace-snapshot) is omitted:
--- it needs the output-promotion API tracked by brokkr 145.
+-- Bench outputs belong to their iteration. To promote a snapshot, produce
+-- a separate output with `brokkr run pbfhogg -- ...` and register it with
+-- `brokkr run datasets promote` (reference/dataset-promotion.md).
 --
 --   brokkr bench --dry-run perturb-pbf --strip-indexdata yes --unsort yes
 --   brokkr bench --dry-run perturb-pbf --dataset denmark --unsort-intra yes
 --   brokkr bench --hotpath perturb-pbf --strip-locations yes --stop DEGRADE_WAYS
 
+local cache = require("input_cache")
 local compression = require("compression")
 local stops = require("stop")
 local profiling = require("profiling")
@@ -33,8 +36,11 @@ function validate(params)
     stops.resolve(params.stop)
 end
 
+preflight = cache.preflight
+
 function bench(params)
     local options = profiling.options("degrade", params.stop)
+    cache.prepare(params, options)
     local out = output("degrade.pbf")
     local r = binary_with(options, "degrade", params.variant.file, {
         output = out,

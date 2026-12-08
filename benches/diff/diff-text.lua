@@ -43,9 +43,20 @@ function validate(params)
     end
 end
 
+-- Inspect uses the same first data blob probe as diff dispatch.
+local function require_indexed_front(input, side)
+    local r = binary("inspect", input, { indexed = true, quiet = true })
+    if r.exit ~= 0 then
+        fail("diff-text requires indexdata on the first data blob of the " .. side .. " input"
+            .. "; inspect exit " .. tostring(r.exit) .. ": " .. r.stderr)
+    end
+end
+
 function bench(params)
     local old = params.old_variant.file
     local new = params.new_variant.file
+    require_indexed_front(old, "old")
+    require_indexed_front(new, "new")
     local out = output("diff.txt")
     local flags = { output = out, overwrite = true }
     if params.verbose == "yes" then flags.verbose = true end

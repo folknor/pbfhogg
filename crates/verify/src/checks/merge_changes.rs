@@ -436,7 +436,6 @@ fn model(concatenated: &Path, dir: &Path) -> Result<Model, Error> {
 fn argv(
     inputs: &[PathBuf],
     out: &Path,
-    _dir: &Path,
     simplify: bool,
     allow_regression: bool,
     jobs: Option<usize>,
@@ -492,7 +491,7 @@ fn judge(
 
     // Default mode: the inputs concatenated.
     let default_out = dir.join("default.osc.gz");
-    let captured = harness.pbfhogg_discard(argv(inputs, &default_out, dir, false, false, None)?)?;
+    let captured = harness.pbfhogg_discard(argv(inputs, &default_out, false, false, None)?)?;
     harness.require_success(&captured, "pbfhogg merge-changes")?;
     let actual = listing::listing(harness, (&default_out, Origin::Pbfhogg), dir, "default")?;
     let cmp = harness.timed("osc listing compare", || {
@@ -508,8 +507,7 @@ fn judge(
     );
 
     let serial_out = dir.join("default-j1.osc");
-    let captured =
-        harness.pbfhogg_discard(argv(inputs, &serial_out, dir, false, false, Some(1))?)?;
+    let captured = harness.pbfhogg_discard(argv(inputs, &serial_out, false, false, Some(1))?)?;
     harness.require_success(&captured, "pbfhogg merge-changes --jobs 1")?;
     match harness.timed("osc byte parity", || {
         listing::same_content(&default_out, &serial_out)
@@ -533,7 +531,7 @@ fn judge(
         };
         let out = dir.join(format!("{name}.osc.gz"));
         let what = format!("{label}: merge-changes --simplify{}", jobs_flag(jobs));
-        let args = argv(inputs, &out, dir, true, false, jobs)?;
+        let args = argv(inputs, &out, true, false, jobs)?;
         match &model.regression {
             Some(regression) => {
                 expect_regression(harness, args, &out, regression, &what)?;
@@ -548,7 +546,7 @@ fn judge(
     if model.regression.is_some() {
         let out = dir.join("simplify-allow.osc.gz");
         let what = format!("{label}: merge-changes --simplify --allow-version-regression");
-        let captured = harness.pbfhogg_discard(argv(inputs, &out, dir, true, true, None)?)?;
+        let captured = harness.pbfhogg_discard(argv(inputs, &out, true, true, None)?)?;
         harness.require_success(&captured, &what)?;
         simplified_as_modelled(harness, &model, &out, dir, "simplify-allow", &what)?;
     }
@@ -1009,7 +1007,6 @@ mod tests {
             let (args, dirs) = argv(
                 &inputs[..count],
                 Path::new("out.osc"),
-                dir,
                 simplify,
                 false,
                 jobs,

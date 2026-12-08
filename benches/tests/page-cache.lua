@@ -1,7 +1,7 @@
 -- The page-cache benches put brokkr's cold or warm on their one measured
 -- call, over exactly the inputs that call reads, and check page_cache() in
--- the preflight. Every case gives responses for the workload calls only, so
--- a leftover dd or fincore child fails the case as a call with no response.
+-- the preflight. The fixtures allow only expected children, so a leftover
+-- dd or fincore child fails the case.
 
 local DATA = project_root .. "/data/"
 
@@ -136,10 +136,16 @@ for _, f in ipairs(RAW_PAIR) do
 end
 
 test("diff-text diffs both inputs warm, measured", function()
-    local r = bench("diff-text", { "--dataset", "denmark", "--new", "later" }, PAIR, { diffed() })
+    local r = bench("diff-text", { "--dataset", "denmark", "--new", "later" }, PAIR, { { exit = 0 }, { exit = 0 }, diffed() })
     assert(r.outcome == "completed", r.reason)
-    assert(#r.calls == 1, #r.calls)
-    prepared(r.calls[1], "warm", PAIR)
+    assert(#r.calls == 3, #r.calls)
+    for i, f in ipairs(PAIR) do
+        local call = r.calls[i]
+        assert(call.argv[1] == "inspect", call.argv[1])
+        assert(call.argv[2] == DATA .. f, call.argv[2])
+        unmeasured(call)
+    end
+    prepared(r.calls[3], "warm", PAIR)
 end)
 
 for _, f in ipairs(PAIR) do
@@ -147,6 +153,52 @@ for _, f in ipairs(PAIR) do
         local r = bench("diff-text", { "--dataset", "denmark", "--new", "later" }, PAIR, nil,
             { [DATA .. f] = "refused " .. f })
         refused_by(r, "refused " .. f)
+    end)
+end
+
+for side, variant in ipairs({ "--old_variant", "--new_variant" }) do
+    test("diff-text refuses an unindexed front on " .. variant, function()
+        local names = side == 1 and { RAW_PAIR[1], PAIR[2] } or { PAIR[1], RAW_PAIR[2] }
+        local calls = side == 1 and { { exit = 1 } } or { { exit = 0 }, { exit = 1 } }
+        local r = bench("diff-text", { "--new", "later", variant, "raw" }, names, calls)
+        assert(r.outcome == "failed", r.reason)
+        assert(string.find(r.reason, "requires indexdata", 1, true), r.reason)
+        assert(#r.calls == side, #r.calls)
+    end)
+end
+
+for _, name in ipairs({ "ref-integrity", "default-integrity", "id-order", "perturb-pbf" }) do
+    for _, mode in ipairs({ "none", "cold", "warm" }) do
+        test(name .. " runs with cache " .. mode, function()
+            local args = mode == "none" and {} or { "--cache", mode }
+            local output = {}
+            local command = "check"
+            if name == "perturb-pbf" then
+                args[#args + 1] = "--strip-indexdata"
+                args[#args + 1] = "yes"
+                output["degrade.pbf"] = ""
+                command = "degrade"
+            end
+            local r = bench(name, args, { "dk.pbf" }, { { outputs = output } })
+            assert(r.outcome == "completed", r.reason)
+            assert(#r.calls == 1, #r.calls)
+            assert(r.calls[1].argv[1] == command, r.calls[1].argv[1])
+            if mode == "none" then
+                unmeasured(r.calls[1])
+            else
+                prepared(r.calls[1], mode, { "dk.pbf" })
+            end
+        end)
+    end
+
+    test(name .. " refuses cache preparation on an unsupported input", function()
+        local args = { "--cache", "cold" }
+        if name == "perturb-pbf" then
+            args[#args + 1] = "--strip-indexdata"
+            args[#args + 1] = "yes"
+        end
+        local r = bench(name, args, { "dk.pbf" }, nil, { [DATA .. "dk.pbf"] = "on tmpfs" })
+        refused_by(r, "on tmpfs")
     end)
 end
 

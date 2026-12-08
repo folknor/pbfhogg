@@ -21,8 +21,10 @@
 //! - **R2d**: parallel wire-format splice rewriter for relations.
 //!   Resolves node/way/relation member refs inline.
 //!
-//! The three parallel stages run on one ordered pool (`pool.rs`), which ends
-//! the run promptly on any error and bounds the results in flight.
+//! Pass 1 uses `ordered_pool::run_ordered_streams_from` alongside the
+//! schedule walk. Stage 2d and R2d use the counted `ordered_pool::run_ordered`.
+//! Both entry points bound the results in flight and end the run promptly
+//! on error.
 //!
 //! ## Position and rank must agree
 //!
@@ -542,9 +544,10 @@ pub(crate) fn renumber_external_to<'a>(
     // 1 about 13 % faster in matched cells, with the writer only becoming
     // the constraint there (renumber.md, "Pass 1 at host width"). Do not
     // reintroduce a fixed cap without a matched planet A/B showing one pays.
-    // In-flight memory grows with width through the ordered pool's
-    // task-count window, the same as for stage 2d; a bound on that belongs
-    // to byte-aware admission, not to a worker count.
+    // Pass 1's `single_terminal_window` allows one task per worker plus
+    // the result channel depth. Stage 2d uses `default_window`. Both bound
+    // the number of tasks in flight. Bounding memory would require
+    // byte-aware admission.
     let host_width = crate::host::sized_workers(
         &*host.resources,
         crate::tunables::DECODE_WORKERS_RESERVED,

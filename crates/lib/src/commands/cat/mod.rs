@@ -871,9 +871,10 @@ fn note_reencoded(host: &crate::host::Entered<'_>, rebuilt: u64, omitted: u64) {
 ///
 /// Content is what the builder normally writes, the node and metadata
 /// normalisation `cat --type` and `--clean` also apply, except that this
-/// rebuild keeps inline way locations and theirs drops them. Kept: ids, the decoded decimicrodegree
-/// coordinates of nodes and of inline way locations, tags, refs, members
-/// and roles, element order as above, and the presence of retained metadata
+/// rebuild keeps inline way locations and theirs drops them. Kept: ids,
+/// the decoded decimicrodegree coordinates of nodes and of inline way
+/// locations, tags, refs, members and roles, element order as above, and
+/// the presence of retained metadata
 /// (no metadata is backfilled onto a node that had none).
 /// Normalised or lost (`cat_passthrough` announces both in one note):
 ///
@@ -1264,6 +1265,9 @@ fn process_block(
                     element_meta(clean, ElementKind::Way, w.id(), &w.info())?,
                     clean,
                 );
+                // cat is the recovery command for PBFs other commands refuse.
+                // The clean path drops the LocationsOnWays declaration for the
+                // output so it can write ways with refs but no coordinates.
                 bb.add_way_partial(w.id(), w.tags(), refs_buf, meta.as_ref());
                 count += 1;
             }

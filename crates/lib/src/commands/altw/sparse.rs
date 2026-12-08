@@ -141,9 +141,9 @@ use crate::coord_pack::{pack, unpack};
 
 /// Rank-indexed flat node coordinate store.
 pub(super) struct SparseArrayIndex {
-    /// Carries the `referenced` set with its rank index. `get` does
-    /// `rank_if_set(node_id) -> Some(rank)` then an `AtomicU64::load`
-    /// at `rank * 8`.
+    /// Carries the referenced IDs and their rank index. `get` uses
+    /// `numeric_rank_if_set(node_id)` to find the slot in numeric ID order
+    /// (negative IDs first), then loads the atomic value at `rank * 8`.
     referenced: RankedIdSet,
     mmap: memmap2::MmapMut,
     /// The unlinked store, kept as the scratch file it was created as.
@@ -159,9 +159,8 @@ impl SparseArrayIndex {
         // of keeping a per-worker cache.
         let rank = self.referenced.numeric_rank_if_set(node_id)?;
         let byte_offset = (rank * 8) as usize;
-        // Not a "node absent" case: `rank_if_set` just said the id is in the
-        // IdSet the store was sized from, so a rank past the end is a broken
-        // invariant, not a miss. Reporting `None` here made a store/IdSet
+        // `numeric_rank_if_set` found the ID in the set that sized the
+        // store, so a rank past the end is a broken invariant. Reporting `None` here made a store/IdSet
         // mismatch indistinguishable from an unreferenced node - it became a
         // missing location and then a (0, 0) coordinate in the output.
         assert!(
@@ -185,7 +184,7 @@ impl SparseArrayIndex {
 ///
 /// Borrows the `SparseArrayIndex` mmap as atomic slots for the duration of
 /// pass 1. Each referenced node id maps to an 8-byte slot
-/// (`rank_if_set(id) * 8`). All writes use `AtomicU64::swap(Relaxed)`,
+/// (`numeric_rank_if_set(id) * 8`). All writes use `AtomicU64::swap(Relaxed)`,
 /// which keeps duplicate node IDs free of data races and lets `insert`
 /// refuse a duplicate whose coordinates disagree.
 struct SharedSparseWriter<'a> {

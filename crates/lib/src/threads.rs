@@ -47,7 +47,8 @@ pub(crate) struct Scope<'w, 'scope, 'env: 'scope> {
 }
 
 /// A thread spawned into a [`Scope`]. Dropping it unjoined leaves the thread
-/// to the scope's join pass; its result is dropped on its own thread.
+/// to the scope's join pass. The unclaimed result is dropped on whichever
+/// thread last releases the shared result slot.
 pub(crate) struct Handle<'w, 'scope, 'env: 'scope, T> {
     scope: &'w Scope<'w, 'scope, 'env>,
     index: usize,

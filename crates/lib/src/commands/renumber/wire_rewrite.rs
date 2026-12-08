@@ -7,12 +7,9 @@
 //! validated, so a block the index scanner accepts but the full reader
 //! refuses is carried through as it came.
 //!
-//! These are the renumber-specific fast path: renumber only changes IDs,
-//! so we avoid the full decode -> BlockBuilder -> re-encode cycle.
-//! Per-node / per-way / per-relation cost drops from ~113 ns (HashMap
-//! lookups, delta arrays, metadata) to ~10-15 ns (varint decode of old
-//! ID + varint encode of new delta) plus verbatim byte-range copies for
-//! all other fields.
+//! Renumber rewrites element IDs and references directly in the wire
+//! format and copies the other element fields as byte ranges. This avoids
+//! a full decode and re-encode through `BlockBuilder`.
 //!
 //! # Every integer here comes off the wire
 //!
@@ -323,9 +320,6 @@ pub(super) struct Scratch {
     group: Vec<u8>,
 }
 
-// Deliberately copy key string indices without bounds checks or key lists.
-// Corrupt indices pass through as on the read side; per-key validation adds work
-// to this measured rewrite loop and changes which inputs it accepts.
 /// What a rewrite saw in one block.
 pub(super) struct Outcome {
     /// Elements rewritten.
@@ -575,6 +569,8 @@ fn reframe_plain_node(
         id.ok_or_else(|| Error::invalid_data("reframe: plain Node without an id field"))?;
     let new_id = sink.push(old_id)?;
     out.clear();
+    // Copy tag indices with their original string table. Checking each key
+    // here would add decoding work and reject inputs this splice accepts.
     out.extend_from_slice(&node[..start]);
     protohoggr::encode_tag(out, 1, WIRE_VARINT);
     protohoggr::encode_varint(out, protohoggr::zigzag_encode_64(new_id));
@@ -652,6 +648,8 @@ pub(super) fn reframe_dense_with_new_ids(
                     id_field = Some(seg);
                 }
             } else {
+                // Copy keys_vals with the original string table. Checking
+                // each key would add work and reject inputs this rewrite accepts.
                 copy_field(&mut dn_cursor, field, wire_type, &mut s.other_fields)?;
             }
         }
@@ -889,6 +887,8 @@ fn reframe_way(
     } else {
         refs_range.unwrap_or((id_r.1, id_r.1))
     };
+    // Copy tag indices with their original string table. Per-key validation
+    // would add decoding work and reject inputs this splice accepts.
     splice_two(
         way_bytes,
         id_r,
@@ -1195,6 +1195,8 @@ fn reframe_relation(
         }
     }
 
+    // Both paths copy tag indices with their original string table. Checking
+    // each key would add decoding work and reject inputs this splice accepts.
     if let Some(memids_r) = memids_range {
         splice_two(
             rel_bytes,

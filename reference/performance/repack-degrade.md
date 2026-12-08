@@ -1,5 +1,25 @@
 # Repack Degrade
 
+## Planet degrade --unsort baseline (bygg, 2026-12-08, at `d17a98e0`)
+
+The first planet `--unsort` cell to complete. `perturb-pbf --dataset planet
+--unsort yes`, indexed base, `--iterations 1`: 24m08s (`145a6174`), peak
+anon 7.55 GB in the node phase, output 98.4 GB, all three
+`degrade_unsort_fired_*` counters 1.
+
+| Phase | Wall | Avg cores |
+|---|---|---|
+| `DEGRADE_NODES` | 1161.3 s | 4.3 |
+| `DEGRADE_WAYS` | 279.5 s | 7.8 |
+| `DEGRADE_RELATIONS` | 7.7 s | 6.8 |
+
+The earlier planet attempt (`1498adb2`, plantasjen, at `3ce0176a`, before
+the encoder batches) was stopped in its node phase after 751 s and gives no
+completion time to compare with. Against Germany indexed `--unsort yes`
+(27.6 s, "Cross-blob unsort encoder batches" below) the planet node phase
+is far out of proportion to the way phase; its low core use is not yet
+attributed to a waiting side.
+
 ## Forced degrade routes unindexed blobs by kind (bygg, 2026-12-07, `d53dfc4c` against `e532f89a`)
 
 On a forced unindexed file the decode path read every blob in each of its

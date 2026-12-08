@@ -249,6 +249,25 @@ download_date = "2026-11-29"
 file = "denmark-scattered-refs-indexed-7d80572342bb0a6440e1493fe393e598.osm.pbf"
 xxhash = "7d80572342bb0a6440e1493fe393e598"
 
+# Synthetic, not Denmark data: written by the `oversize_ways` example
+# (`brokkr run oversize_ways -- FILE 300 8000 REFS 200`), 300 way blobs of
+# 8000 ways whose refs alternate between two corner nodes. REFS 361 makes
+# add-locations-to-ways cut every rebuilt way block past the blob limit;
+# REFS 358 is the control that stays one block per input blob.
+[bygg.datasets.denmark.snapshot.oversize-ways-361]
+download_date = "2026-12-08"
+
+[bygg.datasets.denmark.snapshot.oversize-ways-361.pbf.indexed]
+file = "oversize-ways-361.osm.pbf"
+xxhash = "ffcdf28d7ed33620cc56796da782878c"
+
+[bygg.datasets.denmark.snapshot.oversize-ways-358]
+download_date = "2026-12-08"
+
+[bygg.datasets.denmark.snapshot.oversize-ways-358.pbf.indexed]
+file = "oversize-ways-358.osm.pbf"
+xxhash = "036a96bb34ae5645adbf32300b4c493e"
+
 [bygg.datasets.denmark.expect.diff-snapshots]
 "41e60ca3c5fdcf3593f9e86bfbefd755+55760485369644887ae34df411b8034e" = "same"
 "55760485369644887ae34df411b8034e+821b40d87bd637a45c07fde6b42f6f27" = "same"
@@ -655,6 +674,10 @@ file = "planet-20260411-with-indexdata.osm.pbf"
 xxhash = "7facb6386ff18bba38b176ee720fec62"
 seq = 4954
 
+# Written by a repack that predates the fix of its relation-blob ordering:
+# 7 relations are out of ID order although the header claims sorting
+# (check --ids fails). A timing control, not a correctly sorted file; see
+# reference/blob-density.md.
 [bygg.datasets.planet.snapshot.8k]
 download_date = "2026-07-10"
 

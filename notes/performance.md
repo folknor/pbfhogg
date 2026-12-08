@@ -353,9 +353,10 @@ Kind: high-conviction full rewrite.
 
 The Denmark `sort-wide-overlap` snapshot activates both range spans and has
 an independent canonical oracle. Use it for further sort work. The
-historical planet `8k` repack order remains unverified. [Denmark sort
-measurements](../reference/performance/sort.md#wide-node-overlap-on-denmark-bygg-2026-11-29-against-5a554654),
-[command defect ledger](bugs-commands.md#cmd-091---the-planet-8k-snapshot-had-relations-out-of-id-order-after-repack).
+planet `8k` snapshot predates repack's relation-order fix and has 7
+relations out of order; current repack at cap 8000 is clean
+([blob-density](../reference/blob-density.md)). [Denmark sort
+measurements](../reference/performance/sort.md#wide-node-overlap-on-denmark-bygg-2026-11-29-against-5a554654).
 
 Building sort's final range representation during pass 1 is closed as
 unfunded: pass 2 rereads and inflates only rewritten frames. Cold unsorted

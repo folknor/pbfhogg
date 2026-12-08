@@ -459,9 +459,17 @@ where they are. If the walker primitive is ever built, prioritise it for
 the read-only pair; do not expect it to rescue the write-heavy four.
 
 Side finding (`check --ids` run): the 8k snapshot has 7 non-monotonic
-relation violations (repack relation-blob ordering; nodes/ways clean).
-Timing-neutral - the walk is ID-order-independent - so the sweep numbers
-stand. Open as a repack work item.
+relation violations (nodes/ways clean), although its header claims
+`Sort.Type_then_ID`. The file was written by repack on 2026-07-10, two
+days before `777ade8d` fixed repack's relation-blob ordering, and it still
+fails the same way (bygg, 2026-12-08, at `d17a98e0`: `id-order --snapshot
+8k`, `d4b1489d`, the same 7 relation pairs). Current repack does not: a
+fresh `repack --elements-per-blob 8000` of the planet base (snapshot
+`base`, variant `indexed`, 1,453,673 blobs) passes `check --ids` for all
+kinds. The snapshot is kept as the timing control the sweep used; the
+schedule walk is ID-order-independent, so the walk column stands, but the
+other timings are observations on a file whose sorted claim is false, not
+on a correctly sorted 8k planet.
 
 ### Correctness across the encoding axis
 

@@ -740,10 +740,40 @@ on the writer's refusal. Owned-block routes walk their output once per
 blob and compare each block's length with the sure limit
 (`split::fit_blocks`); a block between the sure and the raw limit, which
 planet blocks never approach, is trial-compressed before the writer
-compresses it. The limits are computed once per run or pass. Not measured
-either: peak memory on oversized input, where a first cut repeats the
-block's string table in every piece and a queued task holds all its
-pieces.
+compresses it. The limits are computed once per run or pass. Peak memory
+on input that forces the cut is measured for sparse add-locations-to-ways
+only, in the section below; the worker-framed routes above have no cell.
+
+## Oversize cut peak memory, sparse add-locations-to-ways (bygg, 2026-12-08, at `d17a98e0`)
+
+No real dataset reaches the cut, so the input is synthetic: the
+`oversize_ways` example (`crates/lib/examples/oversize_ways.rs`) writes
+300 way blobs of 8,000 ways, each way alternating between two nodes at
+opposite corners of the world (about ten bytes per ref once locations are
+embedded) and carrying a unique 200-byte tag value, so each block's string
+table is about 1.6 MiB. Two variants differ only in refs per way: 358
+keeps every rebuilt way block one output block; 361 makes every one of
+the 300 cut, into pieces of about 939 and 7,061 ways (600 output blocks,
+2,400,000 ways, checked with `inspect --blocks`). They are registered on
+bygg as the hand-made `denmark` snapshots `oversize-ways-358` and
+`oversize-ways-361`. Bench `embed-locations --index-type sparse`, one
+`--rounds 4 --versus snapshot` invocation `bd705487`:
+
+| Arm | Cells | Peak RSS (hwm) | Wall |
+|---|---|---|---|
+| 358 refs, no cut | `bf8b72d4`, `be435549`, `e3386194`, `2ebdf7e2` | 2.61, 2.81, 2.80, 2.89 GB | 1.25 to 1.34 s |
+| 361 refs, every block cut | `70cf66db`, `587f4934`, `a3ce902c`, `3012b6a4` | 6.05, 5.55, 5.67, 5.57 GB | 2.05 to 2.24 s |
+
+Every round points the same way: the workload whose blocks are cut peaks
+at about twice the control's RSS and runs about 70 % longer, for under
+1 % more rebuilt bytes. This is the observed difference between the two
+workloads at the pipeline's natural pacing, not the cost of the cut
+alone: ref count, output block shape and pacing change together, and
+neither queue occupancy nor the bytes of the pieces each task holds was
+measured, and no longer input was run to show how the peak scales with
+the blob count. Which part of the doubling is the whole block alive
+beside its pieces, the repeated string table, or the writer's backlog is
+unattributed.
 
 ## The cut refuses an uncuttable block where it is built (bygg, 2026-11-25, against `27cb909f`)
 

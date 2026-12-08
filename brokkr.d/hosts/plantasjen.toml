@@ -348,6 +348,10 @@ download_date = "2026-04-28"
 file = "denmark-test-packed-4k-with-indexdata.osm.pbf"
 xxhash = "a46218737b7046299ff2e2fce77e8591"
 
+# Written by a repack that predates the fix of its relation-blob ordering:
+# 7 relations are out of ID order although the header claims sorting
+# (check --ids fails). A timing control, not a correctly sorted file; see
+# reference/blob-density.md.
 [plantasjen.datasets.planet.snapshot.8k]
 download_date = "2026-07-10"
 

@@ -175,9 +175,10 @@ dropped queue releases a pipeline parked in its send.
 - **Surface:** fused (`for_each_fused_blob`, with `DigestTransform`)
 - **Path:** `crates/lib/src/commands/digest.rs`
 - **Scale:** every blob; the transform sees every blob, not only
-  element blocks, and returns a per-blob summary
-- **Per-block work:** the summary is computed on the decode worker;
-  only the summary crosses to the ordered consumer, which absorbs it
+  element blocks
+- **Per-block work:** the decode worker serializes each block's canonical
+  records and returns them with counts and ID bounds. The ordered consumer
+  hashes the records in file order.
 
 ### `time-filter` history path
 

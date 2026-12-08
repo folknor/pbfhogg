@@ -400,14 +400,16 @@ refusal is the caller's to discard. The pin bitmap is unchecked, as on
 `Way`: judging its length against `ref_count()` belongs to a reader of a
 file that declares `pbfhogg.SharedNodePins-v1`.
 
-### WayMembers-v1 / SharedNodePins-v1 (opt-in)
+### WayMembers-v1 / SharedNodePins-v1
 
 `add-locations-to-ways --inject-prepass` writes two private wire extensions
 for downstream reuse: a per-way-blob bitmap in BlobHeader field 5
 (`pbfhogg.WayMembers-v1`) and a per-way bitmap in `Way` field 20
-(`pbfhogg.SharedNodePins-v1`). Reading them back requires opting in - way-member
-parsing is disabled by default to avoid allocating metadata unused by normal
-reads:
+(`pbfhogg.SharedNodePins-v1`). Call `set_parse_waymembers(true)` to parse
+BlobHeader field 5. `Way::shared_node_pins()` exposes field 20 whenever it is
+present, including in files whose writers carried it through without the
+declaration. Check `HeaderBlock::has_shared_node_pins_v1()` before relying
+on the bitmap. This example reads both raw payloads.
 
 ```rust
 use pbfhogg::{BlobReader, BlobDecode, Element};

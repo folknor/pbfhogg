@@ -2325,8 +2325,7 @@ enum Command {
         #[arg(long, requires = "simplify")]
         allow_version_regression: bool,
         // Sizes the encoding pool and the concurrent reader cap (capped by
-        // input count), and the simplify path's `write_simplified` chunk
-        // fan-out.
+        // input count), and the per-action chunk fan-out in `simplify::run`.
         #[arg(
             short = 'j',
             long = "jobs",

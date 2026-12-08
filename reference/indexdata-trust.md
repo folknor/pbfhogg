@@ -19,9 +19,10 @@ acts on these claims cites it.
   indexed at all. This is an inference, not a claim (below).
 
 Out of scope: the header's feature declarations (`LocationsOnWays`,
-`pbfhogg.WayMembers-v1`, `pbfhogg.SharedNodePins-v1`). They are believed too
-and no command verifies what they claim; their meaning is owned by the "Output
-header" section of the [CLI reference](../docs/cli/commands.md#output-header).
+`pbfhogg.WayMembers-v1`, `pbfhogg.SharedNodePins-v1`). The "Output header"
+section of the [CLI reference](../docs/cli/commands.md#output-header) defines
+these declarations. [`check --locations`](../docs/cli/commands.md#inline-location-verification)
+verifies the `LocationsOnWays` claim within its documented limits.
 `digest --form full` checks only the shape of the two prepass payloads a
 header declares (one well-formed payload per way blob, one bit per ref) and
 refuses a malformed one, since it hashes them.

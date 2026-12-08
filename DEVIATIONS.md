@@ -603,7 +603,7 @@ osmium's with `types=multipolygon,boundary`.
 the early return it already fixed for ways. Boundary completion is pbfhogg's
 smart contract since the strategy was added: an administrative area cut at the
 extract edge is as broken a polygon as a multipolygon is, and pbfhogg's own
-`build-geocode-index` and `export` assemble `type=boundary` relations as areas.
+`build-geocode-index` assembles `type=boundary` relations as areas.
 
 **Repeated way IDs (complete-ways and smart).** osmium's complete_ways and
 smart refuse a way ID that occurs twice: an adjacent repeat as "Way ID
@@ -975,9 +975,10 @@ what the inputs collectively support:
   state.
 - **optional features**: not sorted (a concatenation of several inputs is
   not in type-then-ID order, however each input is ordered);
-  `LocationsOnWays` when every input declares it, since every way blob is
-  copied with its coordinates; never the two `pbfhogg.*` prepass features,
-  which a second input can falsify.
+  `LocationsOnWays` when every input declares it. Copied way blobs keep their
+  coordinates, and `--dedupe` also preserves coordinates when re-encoding ways
+  under that declaration. Multi-input output drops the two `pbfhogg.*` prepass
+  features, which a second input can falsify.
 - **`HistoricalInformation`**: the logical OR, since it declares that history
   metadata *may* be present.
 

@@ -528,22 +528,24 @@ shares (`crates/lib/src/commands/blob_merge.rs`).
 2. Non-overlapping, intra-sorted blobs: raw passthrough, coalesced into
    one queued range copy per contiguous stretch of an input where the
    output can splice (run as bounded `copy_file_range` calls that read
-   ahead of themselves). Overlapping or intra-unsorted blobs: decode → k-way
-   merge over borrowed cursors (one per opened blob, a small heap of
-   cursor heads, elements of one ID emitted as a group ordered by version)
+   ahead of themselves). Overlapping, internally unsorted or restructured
+   blobs: decode → k-way merge over borrowed cursors (one per opened blob,
+   a small heap of cursor heads, elements of one ID emitted as a group ordered
+   by version)
    → re-encode → frame on the sweep's worker, one sweep per run: an overlap
    component (a kind-bounded group of blobs whose ranges chain together),
-   or one internally unsorted blob that overlaps nothing. Runs are swept on
-   worker threads and stream framed chunks to the write loop in run order
+   or one non-overlapping entry for a kind in an internally unsorted or
+   restructured block. Workers sweep the runs and stream framed chunks to
+   the write loop in run order
    through a bounded channel per run, with an admission window of
    `OVERLAP_RUN_WINDOW_PER_WORKER` runs per worker, so the output buffered
    is bounded whatever the input. A sweep's open cursors are not: they pin
    the decoded blocks of whatever overlaps the current position, which one
    blob spanning a kind's whole ID range makes the whole kind, and a cursor
-   over an internally unsorted blob also holds one view per element, which
-   at planet density outweighs the block. Both are charged against
-   `SWEEP_PINNED_BYTES`; past it mostly consumed cursors are demoted to owned
-   tails. What the sweeps held is reported in the `overlap_run_*` counters
+   over an internally unsorted or restructured block also holds one sorted
+   view per element of its kind. Both are charged against
+   `SWEEP_PINNED_BYTES`. Past that limit, mostly consumed cursors are demoted
+   to owned tails. What the sweeps held is reported in the `overlap_run_*` counters
    (`crates/lib/src/commands/blob_merge/sweep.rs`, "Resource counters").
    A component of at least `SORT_RANGE_MIN_RECORDS` records skips the
    sweep: its records are prepared in parallel, spilled to scratch beside
@@ -835,11 +837,11 @@ Embeds node coordinates in ways. Index strategies (`--index-type`, default
 [performance/add-locations-to-ways.md](performance/add-locations-to-ways.md) for measured comparisons):
 
 **Sparse**: rank-indexed flat mmap. Builds an `IdSet` of
-way-referenced nodes (pass 0: workers insert each admitted way blob's refs
-word-batched and atomically into a set reserved from the node blobs'
-claimed `max_id`, capped by the input size; refs outside the reservation,
-and every ref of an unindexed input, are unioned serially on the calling
-thread). The relation-member scan runs next, before any node is read,
+way-referenced nodes. In pass 0, workers on the header walk's stream insert
+each admitted way blob's refs word-batched and atomically into sets reserved
+from the captured input size via `IdSet::lazy_file_bound`, including on
+unindexed input. Signed-chunk spill owners collect refs outside the
+reservation. The relation-member scan runs next, before any node is read,
 because retention needs its member set. On indexed input pass 1 is the
 node pass of the output: one ordered pool over the output schedule's node
 blobs decompresses each once, stores its coordinates, and writes the node

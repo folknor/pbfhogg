@@ -183,7 +183,7 @@ pub(crate) fn parse_i64_attr(
     name: &str,
 ) -> ParseResult<i64> {
     for attr_result in e.attributes() {
-        let attr = attr_result.map_err(xml_err)?;
+        let attr = attr_result.map_err(|err| malformed_attr(e, err))?;
         if attr.key.as_ref() == name {
             return i64_value(&attr, name);
         }
@@ -234,7 +234,7 @@ fn parse_coord_attr(
         Ok::<_, std::num::ParseFloatError>((deg, exact))
     };
     for attr_result in e.attributes() {
-        let attr = attr_result.map_err(xml_err)?;
+        let attr = attr_result.map_err(|err| malformed_attr(e, err))?;
         if attr.key.as_ref() == name {
             return parse_decoded(&attr, parse)?.map_err(|(text, err)| {
                 Error::invalid_data_with(
@@ -703,7 +703,7 @@ where
 {
     let mut any = false;
     for attr_result in lex_attrs(e) {
-        let attr = attr_result.map_err(xml_err)?;
+        let attr = attr_result.map_err(|err| malformed_attr(e, err))?;
         let field = match attr.key.as_ref() {
             // Read elsewhere (geometry, identity); listed so their names
             // are known without a `Name` check.
@@ -725,7 +725,7 @@ where
             "visible" if attr.value.is_empty() => continue,
             "visible" => MetaField::Visible,
             other => {
-                check_name(other).map_err(xml_err)?;
+                check_name(other).map_err(|err| malformed_attr(e, err))?;
                 continue;
             }
         };
@@ -2308,7 +2308,7 @@ pub(crate) fn delete_coords(
     let mut lat = false;
     let mut lon = false;
     for attr_result in e.attributes() {
-        let attr = attr_result.map_err(xml_err)?;
+        let attr = attr_result.map_err(|err| malformed_attr(e, err))?;
         match attr.key.as_ref() {
             "lat" => lat = true,
             "lon" => lon = true,

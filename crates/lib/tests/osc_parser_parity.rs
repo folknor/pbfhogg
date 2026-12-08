@@ -816,9 +816,19 @@ fn every_consumer_refuses_what_xml_lexically_forbids() {
             "malformed attribute on <tag>",
         ),
         (
-            "attributes run together on an object",
+            "attributes run together on a node",
             doc("", r#"<node id="3"lat="1" lon="2"/>"#, ""),
-            "malformed OSC XML",
+            "malformed attribute on <node>",
+        ),
+        (
+            "malformed attribute before the way ID",
+            doc("", r#"<way broken=unquoted id="3"/>"#, ""),
+            "malformed attribute on <way>",
+        ),
+        (
+            "malformed attribute after the relation ID",
+            doc("", r#"<relation id="3" broken=unquoted/>"#, ""),
+            "malformed attribute on <relation>",
         ),
         (
             "attributes run together on an nd",

@@ -334,6 +334,9 @@
   start tags no command reads: the root, the section tags, `<bbox>` and
   `<bounds>`, and unrecognised root-level elements. The error reads
   "malformed attribute on <ELEMENT>".
+- **Malformed OSC object attributes now name their element.** An attribute
+  syntax error on a `node`, `way` or `relation` start tag reports
+  "malformed attribute on <ELEMENT>".
 
 - **A BlobHeader with an absent or zero `datasize` is refused.** The
   header parse used to read an omitted `datasize` as zero and accept an

@@ -1357,6 +1357,44 @@ libosmium, and an occurrence carrying only unknown fields (non-empty body, no
 entries) followed by a populated one is refused here and accepted by
 libosmium. `cat --repair` has no rewrite for this shape.
 
+## PBF decoding: a frame of unknown type is passed over, not refused
+
+A PBF file is a sequence of frames, each a `BlobHeader` naming its type
+followed by its payload. The format defines `OSMHeader` and `OSMData` and
+leaves room for other types, which a reader that does not know them is to
+ignore. libosmium refuses them instead: after the leading `OSMHeader` its data
+loop expects `OSMData` and throws "blob does not have expected type" at any
+other type (`pbf_input_format.hpp`, `decode_blob_header`).
+
+pbfhogg passes a frame of unknown type over by its framing and declared
+extent, after the leading `OSMHeader`, in every command that reads elements
+or blocks and in the header walks: its body is never delivered or parsed, so
+a body that is no `Blob` message fails nothing, while a frame cut short by
+the end of the input is refused as truncated, and an absent or zero
+`datasize` is refused as for every type. The leading frame must still be the
+`OSMHeader`, and a later `OSMHeader` is still refused. The exceptions:
+`digest` refuses a frame of unknown type at its header, without reading its
+body, since its answer must be a function of element content; the library's
+low-level `BlobReader` iterator yields it to the caller, as a blob of unknown
+type, or as an error when its body is not a `Blob` message; and the
+raw-frame walks (`cat`, `degrade`, `check --index`, `getid --invert` on
+indexed input) read it whole and do not decode it, and those that write a
+file leave it out, except `cat --reindex`, which copies it.
+
+libosmium's type check compares only as many bytes as the received type
+holds (`strncmp` with the received length), so it takes some other names for
+the expected one: a strict prefix of it (`OSM`, `OSMDat`) and a name that
+carries it followed by a NUL byte (`OSMData\0vendor`). After the header,
+libosmium decodes such a frame as data, where pbfhogg matches the type
+exactly and passes it over, so on such a file pbfhogg delivers fewer elements
+than osmium. That is accepted: the format names the type `OSMData`, and a
+frame typed otherwise is not one. For the leading frame, a prefix of
+`OSMHeader` satisfies libosmium and is the missing-header error in pbfhogg.
+
+**Cross-validation:** `brokkr run verify`'s own frame walker refuses a frame
+of unknown type, as osmium does, when it reaches one, so a check that walks
+such a file fails there.
+
 ## PBF decoding: a Blob with more than one payload field is refused
 
 `Blob` carries its payload in one of `raw`, `zlib_data`, `lzma_data`,

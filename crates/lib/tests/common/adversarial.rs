@@ -339,13 +339,18 @@ pub fn truncate_to(pbf: &[u8], len: usize) -> Vec<u8> {
 /// `OSMHeader` and `OSMData` makes the extension frame a newer producer
 /// could write; a `body` that is not a `Blob` message makes it opaque.
 pub fn raw_frame(blob_type: &str, body: &[u8]) -> Vec<u8> {
-    assert!(
-        blob_type.len() < 128 && body.len() < 128,
-        "single-byte varints only"
-    );
-    let mut header = vec![0x0a, u8::try_from(blob_type.len()).expect("len")];
+    fn varint(out: &mut Vec<u8>, mut value: usize) {
+        while value >= 0x80 {
+            out.push(u8::try_from(value & 0x7f).expect("seven bits") | 0x80);
+            value >>= 7;
+        }
+        out.push(u8::try_from(value).expect("seven bits"));
+    }
+    let mut header = vec![0x0a];
+    varint(&mut header, blob_type.len());
     header.extend_from_slice(blob_type.as_bytes());
-    header.extend_from_slice(&[0x18, u8::try_from(body.len()).expect("len")]);
+    header.push(0x18);
+    varint(&mut header, body.len());
     let mut frame = u32::try_from(header.len())
         .expect("len")
         .to_be_bytes()

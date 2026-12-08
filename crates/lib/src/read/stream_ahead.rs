@@ -9,12 +9,15 @@
 //! nothing itself, and the walk's reads, errors and order are those of the
 //! stream without it.
 //!
-//! Advice cannot be taken back, so only a caller that will read whatever it
-//! reaches may start this: the operation grants it, never the reader
-//! (`FileReader` also serves header probes and walks that pass payloads
-//! over). Those are the pipelined read whose selection can reject nothing
-//! (`super::pipeline`), the frame pool (`super::frame_pool`) and the walks run
-//! under `Frames::with_read_ahead`.
+//! Advice cannot be taken back, so only a caller that will read nearly
+//! everything it reaches may start this: the operation grants it, never the
+//! reader (`FileReader` also serves header probes and walks that pass
+//! payloads over). Those are the pipelined read whose selection can reject
+//! nothing (`super::pipeline`), the frame pool (`super::frame_pool`) and the
+//! walks run under `Frames::with_read_ahead`. The grant covers the bytes of
+//! the payloads such a walk still passes over unread, frames of unknown type:
+//! advice by byte range can read them from the device and leave them cached,
+//! a cost accepted because no real file carries enough of them to matter.
 //!
 //! The file's size is looked at once, at the start, and only to bound where
 //! advice is issued. It never ends the stream or fails it: a file that grows

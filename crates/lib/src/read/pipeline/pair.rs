@@ -6,7 +6,7 @@
 //! from submitting and receiving its head, including with one worker.
 
 use super::{BlobReader, BlobType, Decoder, EmitOnDrop, PipelineMetrics, PrimitiveBlock};
-use crate::blob::{Blob, BlobSite, ByteOffset, warn_unrecognised_indexdata};
+use crate::blob::{Blob, BlobSite, ByteOffset, Step, warn_unrecognised_indexdata};
 use crate::error::{Error, Result};
 use crate::host::{Diagnostics, Entered, Recorder};
 use crate::owned::TypeFilter;
@@ -217,13 +217,15 @@ impl<'a> Feeder<'a> {
         let mut seq = 0;
         let mut warned = false;
         while !self.budget.is_shutdown() {
-            let (blob, frame_warning) = reader.next_blob_deferred_warning();
+            // One frame per turn, so a skipped frame's warning stays at that
+            // frame and the shutdown check runs between skipped frames.
+            let (step, frame_warning) = reader.step_deferred_warning();
             // The invocation only reports the first warning, so a stream
             // of unknown frames can contribute at most one uncharged item.
             let warning = if warned { None } else { frame_warning };
             warned |= warning.is_some();
-            let blob = match blob {
-                Some(Ok(blob)) if blob.get_type() == BlobType::OsmData => blob,
+            let blob = match step {
+                Some(Ok(Step::Blob(blob))) if blob.get_type() == BlobType::OsmData => blob,
                 skipped_or_terminal => {
                     let terminal = !matches!(skipped_or_terminal, Some(Ok(_)));
                     let result = skipped_or_terminal.transpose().map(|_| None);

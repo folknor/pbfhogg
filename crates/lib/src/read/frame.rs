@@ -3,7 +3,7 @@
 //! Every PBF read path starts at the same envelope:
 //! `[4-byte BE header_len][BlobHeader protobuf][Blob protobuf]`. [`Frames`]
 //! is the one state machine that walks it, generic over where the bytes come
-//! from. `BlobReader` (streaming, and its seek-and-sentinel header walk),
+//! from. `BlobReader` (streaming or by position, and its header walks),
 //! `HeaderWalker` (`pread` at an offset), the raw-frame walks that pass
 //! frames through undecoded ([`Frames::next_raw`]) and the input-front probes
 //! all hold a `Frames` over their own source and nothing else of the frame
@@ -860,6 +860,15 @@ impl<S> Frames<S> {
         err
     }
 
+    /// Refuse the pending frame by its header, its payload never demanded:
+    /// `err` located at the frame, and the walk ends there.
+    pub(crate) fn refuse_pending(&mut self, err: Error) -> Error {
+        match self.take_pending() {
+            Ok(pending) => self.fail(pending.id, err),
+            Err(misuse) => misuse,
+        }
+    }
+
     /// The pending frame, or the error for asking without one (which, as a
     /// misuse of the walk, ends it like any other failure).
     fn take_pending(&mut self) -> Result<Pending> {
@@ -892,8 +901,9 @@ impl<S> Frames<S> {
             (self.frame_done)(&mut self.src, end - start, pending.header);
         }
         // Told before the caller evicts what it has read. A payload skipped
-        // counts as passed too: only a walk that reads whatever it reaches
-        // has read-ahead.
+        // counts as passed too: only a walk that reads nearly everything it
+        // reaches has read-ahead, and what it skips (frames of unknown type)
+        // is behind the frontier like what it read.
         if let (Some(ahead), Some(pos)) = (&self.ahead, self.pos) {
             ahead.advance(pos);
         }
@@ -1076,6 +1086,13 @@ impl<S: FrameSource> Frames<S> {
         self.finish(pending).map(|_| ())
     }
 
+    /// [`Self::complete_payload`] for a pass over the payload that reports
+    /// only whether the input held all of it.
+    fn complete_skip(&mut self, pending: Pending, passed: std::io::Result<bool>) -> Result<()> {
+        let size = pending.data_size;
+        self.complete_payload(pending, passed.map(|whole| if whole { size } else { 0 }))
+    }
+
     fn append_envelope(&self, header: &FrameHeader, bytes: &mut Vec<u8>) {
         // The length was parsed from a u32 prefix and checked against the
         // header size limit before the buffer was filled.
@@ -1194,26 +1211,34 @@ impl<S: Read> Frames<S> {
         self.finish(pending)?;
         Ok(envelope)
     }
+
+    /// Pass over the pending payload without delivering it or looking
+    /// inside it: by `skip` where the source has one (a seek, or a read and
+    /// discard on a source that cannot seek), else by a bounded copy into a
+    /// sink, for a source that can only be read. This code allocates nothing
+    /// for the payload either way, and a payload the input ends inside is the
+    /// truncation error located at this frame.
+    pub(crate) fn pass_payload(&mut self, skip: Option<BodySkip<S>>) -> Result<()> {
+        let pending = self.take_pending()?;
+        let n = pending.data_size as u64;
+        let passed = match skip {
+            Some(skip) => skip(&mut self.src, n),
+            None => std::io::copy(&mut (&mut self.src).take(n), &mut std::io::sink())
+                .map(|copied| copied == n),
+        };
+        self.complete_skip(pending, passed)
+    }
 }
 
 impl<S: FrameSkip> Frames<S> {
-    /// Pass over the pending payload without reading it. On a positional
-    /// source the skip is the check of the payload's declared extent against
-    /// the input's size.
+    /// Pass over the pending payload without delivering it: by the source's
+    /// skip, which on a positional source is the check of the payload's
+    /// declared extent against the input's size, and on a stream a seek or a
+    /// read and discard.
     pub(crate) fn skip_payload(&mut self) -> Result<()> {
         let pending = self.take_pending()?;
-        match self.src.skip_bytes(pending.data_size as u64) {
-            Ok(true) => self.finish(pending).map(|_| ()),
-            Ok(false) => {
-                let err = truncated(TruncatedPart::Payload, pending.data_size, self.pos);
-                Err(self.fail(pending.id, err))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                let err = truncated(TruncatedPart::Payload, pending.data_size, self.pos);
-                Err(self.fail(pending.id, err))
-            }
-            Err(e) => Err(self.fail(pending.id, e.into())),
-        }
+        let passed = self.src.skip_bytes(pending.data_size as u64);
+        self.complete_skip(pending, passed)
     }
 }
 
@@ -1362,8 +1387,10 @@ fn check_header_len(header_len: u32) -> Result<usize> {
 /// OSMHeader is allowed only at the start of a PBF stream. Ignoring a later
 /// header discards its feature requirements and metadata while interpreting
 /// its data under the first header. libosmium likewise expects OSMData after
-/// the leading OSMHeader (pbf_input_format.hpp). Unknown extension blobs keep
-/// their existing skip policy; low-level readers may still read data alone.
+/// the leading OSMHeader (pbf_input_format.hpp). A frame of unknown type is
+/// not judged here: each reader passes it over or yields it
+/// (`BlobReader::set_skip_unknown`); low-level readers may still read data
+/// alone.
 /// For a seekable BlobReader, the stream starts at its construction position,
 /// which can be nonzero for an embedded PBF; later seeks keep that origin.
 fn check_header_position(blob_type: &BlobKind, at_start: bool) -> Result<()> {

@@ -75,6 +75,10 @@ impl StreamingBlocks<'_> {
             let mut reader = crate::blob::BlobReader::open_in(source, direct_io, host)?;
             reader.set_parse_indexdata(true);
             reader.leading_header()?;
+            // After the leading header, frames of unknown type carry no
+            // elements: passed by their extent, as the indexed arm's cursor
+            // passes them.
+            reader.set_unknown_frames(crate::blob::UnknownFrames::Pass);
             Ok::<_, crate::Error>(reader)
         };
         let readers = [open(old)?, open(new)?];

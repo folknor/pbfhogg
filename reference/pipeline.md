@@ -268,6 +268,10 @@ the stage 1 walk is the stream's, frame for frame, but a rejected data blob's
 payload is passed by its declared extent, without a payload read of its own,
 and its envelope never checked. Any other reader, or a selection that can
 reject nothing, streams.
+A frame of unknown type takes no part in this: every element reader passes it
+by its declared extent, its body never delivered or parsed, on the stream as
+in the positional mode (`reference/truncation-handling.md`), so it moves no
+read to the positional mode. `digest` alone asks to see it, to refuse it.
 "Can reject" is a property of the selection's configuration, decided once
 before the walk, not of what it rejects in a given file: a kind filter over
 an unindexed file goes positional and reads every body by position. Files that
@@ -1484,11 +1488,12 @@ the scan; the `check` CLI does, when more than one check
 runs).
 
 A pass whose reads a later pass repeats can be folded into that pass
-instead of pinned. `digest` checks the blob envelope (unknown blob types,
-each blob's indexdata claims, the partial-index refusal) in its one
-decoding pass rather than in a header walk ahead of it, through
-`ElementReader::for_each_fused_blob`, whose transform sees each blob's
-kind, indexdata and provenance as well as its block. It takes no pin of
+instead of pinned. `digest` checks the blob envelope (each blob's
+indexdata claims, the partial-index refusal) in its one decoding pass
+rather than in a header walk ahead of it, through
+`ElementReader::for_each_fused_blob`, whose transform sees each data
+blob's indexdata and provenance as well as its block; its reader refuses a
+frame of unknown type at that frame's header, in the same walk. It takes no pin of
 its own, reads a FIFO, and opens a caller's pin as it is.
 
 ## Read-path internals (both consumers)

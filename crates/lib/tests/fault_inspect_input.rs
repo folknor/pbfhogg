@@ -307,6 +307,152 @@ fn fifo_bound() -> pbfhogg_test_scratch::HangBound {
     )
 }
 
+/// `inspect --show` over a FIFO reads past a frame of unknown type larger
+/// than the reader's buffer, whose body is no `Blob` message, and finds the
+/// element after it: the pass over the frame reads through it, never seeks.
+#[cfg(unix)]
+#[test]
+fn show_element_reads_past_a_large_unknown_frame_in_a_fifo() {
+    let _bound = fifo_bound();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_input(&input, true);
+    let bytes = std::fs::read(&input).expect("read input");
+    let at = crate::common::adversarial::locate_blobs(&bytes)[0].blob_end;
+    let frame = crate::common::adversarial::raw_frame("x-vendor", &vec![0xff; 1 << 20]);
+    let mut spliced = bytes[..at].to_vec();
+    spliced.extend_from_slice(&frame);
+    spliced.extend_from_slice(&bytes[at..]);
+
+    let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
+    let feeder = feed_fifo(&fifo, spliced);
+    let mut out = Vec::new();
+    let found = pbfhogg::inspect::show_element_to(
+        &fifo,
+        pbfhogg::ElementKind::Relation,
+        100,
+        false,
+        &mut out,
+        &crate::common::test_host(),
+    );
+    drop(feeder.finish());
+    assert!(
+        found.expect("the FIFO lookup runs"),
+        "relation 100 is found"
+    );
+    let out = String::from_utf8(out).expect("UTF-8");
+    assert!(out.contains("route"), "{out}");
+}
+
+/// An indexed input whose way blob is larger than a reader's 256 KiB buffer
+/// (tag values that barely compress), between tagged nodes and relation 100.
+/// Returns the bytes.
+fn write_large_way_blob_input(path: &Path) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let values: Vec<String> = (0..6000)
+        .map(|_| {
+            (0..12)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    format!("{state:016x}")
+                })
+                .collect()
+        })
+        .collect();
+    let ways: Vec<TestWay> = values
+        .iter()
+        .zip(1..)
+        .map(|(value, id)| TestWay {
+            id,
+            refs: vec![1, 2],
+            tags: vec![("note", value.as_str())],
+            meta: None,
+        })
+        .collect();
+    let mut nodes = generate_nodes(30, 1);
+    for node in &mut nodes {
+        node.tags.push(("amenity", "bench"));
+    }
+    crate::common::write_indexed_pbf(path, &nodes, &ways, &relations());
+    let bytes = std::fs::read(path).expect("read input");
+    let blobs = crate::common::adversarial::locate_blobs(&bytes);
+    assert!(
+        blobs.iter().any(|b| b.blob_end - b.blob_start > 256 * 1024),
+        "the fixture needs a blob larger than the reader's buffer"
+    );
+    bytes
+}
+
+/// `inspect --show` over a FIFO passes a data blob its indexdata rules out,
+/// larger than the reader's buffer, by reading through it: a seek there
+/// fails on a pipe.
+#[cfg(unix)]
+#[test]
+fn show_element_passes_a_large_ruled_out_blob_in_a_fifo() {
+    let _bound = fifo_bound();
+    let dir = crate::common::test_scratch();
+    let bytes = write_large_way_blob_input(&dir.path().join("in.osm.pbf"));
+    let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
+    let feeder = feed_fifo(&fifo, bytes);
+    let mut out = Vec::new();
+    let found = pbfhogg::inspect::show_element_to(
+        &fifo,
+        pbfhogg::ElementKind::Relation,
+        100,
+        false,
+        &mut out,
+        &crate::common::test_host(),
+    );
+    drop(feeder.finish());
+    assert!(
+        found.expect("the FIFO lookup runs"),
+        "relation 100 is found"
+    );
+}
+
+/// `export` of nodes over a FIFO rejects the large way blob by its
+/// indexdata, and the stream passes it (validating its envelope, as a
+/// stream does) by reading through it, never seeking: the export is the
+/// file's.
+#[cfg(unix)]
+#[test]
+fn export_passes_a_large_rejected_blob_in_a_fifo() {
+    let _bound = fifo_bound();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let bytes = write_large_way_blob_input(&input);
+    let options = || {
+        pbfhogg::export::ExportOptions::new(
+            Default::default(),
+            pbfhogg::export::ExportTypes::NodesOnly,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .expect("export options")
+    };
+    let mut expected = Vec::new();
+    pbfhogg::export::export(
+        &input,
+        &mut expected,
+        &options(),
+        &crate::common::test_host(),
+    )
+    .expect("export of the file");
+    assert!(!expected.is_empty(), "the file exports its tagged nodes");
+
+    let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
+    let feeder = feed_fifo(&fifo, bytes);
+    let mut got = Vec::new();
+    let result = pbfhogg::export::export(&fifo, &mut got, &options(), &crate::common::test_host());
+    drop(feeder.finish());
+    result.expect("the FIFO export runs");
+    assert_eq!(got, expected);
+}
+
 /// The decode-only route reads its input once, so a FIFO serves it. Its
 /// file size is the FIFO's `st_size`, zero, as a stat of the path gave.
 #[cfg(unix)]

@@ -15,7 +15,10 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#137, #140, #138, #116, #115 and #111 are done** (below). Next: #114.
+- **#137, #140, #138, #116, #115, #111 and #114 are done** (below). Next: #142, then #139
+  (needs its fragmented cold cell first), then the low-priority leftovers.
+- **New from #114:** #143 (p3, whether `cat` keeps frames of unknown type across its modes:
+  `--reindex` copies them, every other raw-frame mode drops them).
 - **#116 landed tests with new fault hooks** (`pbfhogg::test_hooks`): failed wide header
   probes and their narrowed retries (`positional_wide_probes_to_fail` and kin), a pinned
   discovery wait at its horizon with an overridable horizon
@@ -39,8 +42,8 @@ tickets hold the full design inputs (`bz show N`), and
   `12d9fec9` (#137) and `196c9aac` (#115's bench, its matched base). Two local annotated
   tags, `measured/115-final` and `measured/115-control`, keep #115's measured code
   reachable; the record cites them.
-- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #111, #115, #116, #117, #123,
-  #128, #137, #138 and #140.
+- **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #111, #114, #115, #116, #117,
+  #123, #128, #137, #138 and #140.
   #107 closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
   fully cached file; a miss-gated start needs the sparse refill to see the cache first,
@@ -65,6 +68,27 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #114 landed
+
+A frame of unknown type is decided by its header, by a reader policy (`UnknownFrames`:
+`Yield` for the public `BlobReader` iterator, `Pass` for every element reader and the diff
+feeder, `Refuse` for digest, at the header). A passed frame goes by its extent on every
+transport (`Frames::pass_payload`), never buffered or parsed. Routing is unchanged: the
+ticket asked for `can_reject`, which would have moved every keep-all read positional; that
+is #119's question, recorded on both tickets. Transforms take a `DataBlob`; a buffered
+`FileReader` decides at open whether it can seek and otherwise reads through a skip (a pipe
+failed with "Illegal seek" on any skip past its buffer, `inspect --show` and `export`
+included); the pump, the diff feeder and the block iterator's drop stop between skipped
+frames. DEVIATIONS.md has the entry, prefix and NUL-suffix type names included. No
+benchmark: no real file carries such frames.
+
+- **Every review round widened it**, and each new test was shown to fail without its fix:
+  step 4 found the parallel pump draining extension tails after a worker failed; the codex
+  l4 round the FIFO seek failure and the iterator drop; the claude l4 round the wider FIFO
+  bug, the vestigial skip selector and digest's late refusal.
+- **A spar can push past a disposition you thought generous.** Codex turned "file a ticket"
+  into a fix for the drop, and "fix the docs" into a data-only transform type.
 
 ### What #111 landed
 
@@ -279,7 +303,7 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
 | Ticket | What it is | What to know |
 |---|---|---|
 | #136 | Fused pipelined reads keep fewer decode workers busy | The performance side-quest; ask before its first experiment |
-| #114 | Frames of unknown type are read, then discarded | Settle the policy in DEVIATIONS.md too |
+| #143 | Whether `cat` keeps frames of unknown type across its modes | Low priority; a policy decision, either direction changes output |
 | #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
 | #139 | Operation-owned read-ahead across a pass 2 plan's ranges | Needs a fragmented cold cell first |
 | #141 | The library cannot build off Unix, yet `input.rs` keeps not-unix arms | Low priority cleanup, from #140's review; keep the non-Linux Unix paths |
@@ -291,7 +315,7 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
   The stream figures are separate runs with the positional branch switched
   off by hand.
 - **Scout and review reports**: `.plans/scout-119.md` is kept until #119 is settled; the
-  #103, #111, #115, #128, #137, #138 and #140 reports are deleted. `rm` asks for confirmation here; use
+  #103, #111, #114, #115, #128, #137, #138 and #140 reports are deleted. `rm` asks for confirmation here; use
   `rm -f`.
 - **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
   noted on #119, not built.
@@ -946,3 +970,12 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - Records cite the final commit's matched rounds; the first variant's are noted beside them.
 - **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
   final code.
+
+### Session 21: #114 landed
+
+- The ticket's mechanism (routing through `can_reject`) was wrong for its goal; the first
+  spar settled that before any code, and every later round agreed.
+- Two spars and three reviews (step 4, both l4); eight new tests, each shown to fail
+  without its fix. A pre-existing bug fell out: any skip past the buffer failed on a pipe.
+- **Verification.** `brokkr check` green and `verify all` on Denmark 25 of 25, both on the
+  final code (the last edits after verify were comments and documents).

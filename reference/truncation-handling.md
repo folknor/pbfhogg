@@ -71,9 +71,36 @@ that policy is not implemented. Pass separately framed PBF files as
 separate command inputs instead of concatenating their bytes.
 
 Low-level blob APIs still permit reading a data frame alone, including by
-seeking to it, and retain their existing handling of unknown extension
-blobs. An OSMHeader is accepted again after rewinding to the stream start
-(offset zero for readers opened from a path).
+seeking to it. An OSMHeader is accepted again after rewinding to the stream
+start (offset zero for readers opened from a path).
+
+A frame of unknown type, after the leading header, departs from libosmium,
+which refuses it (`DEVIATIONS.md`, "a frame of unknown type is passed over,
+not refused"). A reader that skips it (every element reader, and the header
+walks) owes it what a header-rejected data frame owes in the positional
+mode, on every transport: its framing, its declared extent and its
+header-level checks, never its envelope. The positional mode checks the
+extent against the captured size and issues no read for it (a header probe
+or an aligned direct read can still touch its bytes); a stream passes it by
+the source's skip where the reader has one (the seek and sentinel below on
+a seekable file or source, the discarding read on an O_DIRECT stream, a read
+and discard on a buffered descriptor that cannot seek: a pipe, a FIFO, a
+non-seekable FUSE file), and otherwise drains it through a bounded copy;
+none of them allocates for or parses its body. A frame the input ends inside
+is the payload truncation, located at that frame. The stream routes still
+read some or all of the skipped bytes (the sentinel, the discarding read, the
+drain), and the device may read all of them anyway, by the kernel's
+sequential readahead and by the stream adviser's byte-range advice
+(`read::stream_ahead`), which parses nothing and so advises extension frames
+too; on a stream an I/O error inside the frame can therefore fail the walk
+where the positional mode, which issues no read for it, would pass it. This
+is accepted, and routing does not count frames of unknown type as a selection
+to avoid it. The public `BlobReader` iterator yields the frame instead, its
+envelope parsed like any blob's. `digest` refuses it at its header, after the
+header's own checks and before its body is demanded, so a frame of unknown
+type in digest is that refusal even when its body is cut short or is no
+`Blob` message. libosmium matches types by a prefix comparison, which
+`DEVIATIONS.md` records with its consequence.
 
 `WireBlobHeader::parse` checks `datasize` as a signed int32 before narrowing.
 Out-of-range varints cannot alias a smaller frame length (for example,
@@ -307,6 +334,11 @@ reading. `FileReader::skip` over an O_DIRECT file does not use a
 sentinel: it reads every skipped byte and discards it, and a skip the
 input ends before is `UnexpectedEof`. Its read-ahead reads those bytes
 anyway; a seek past them would save nothing on a whole-file stream.
+A buffered `FileReader` whose descriptor cannot seek (decided once at
+open: not a regular file, or one whose descriptor refuses a position
+query, as a FUSE file opened non-seekable does) reads the skipped bytes
+through its buffer and discards them instead, with the same
+`UnexpectedEof` for a short input.
 
 Commands that consume `BlobReader` / `ElementReader` inherit the contract
 automatically: an `Err` from

@@ -27,7 +27,7 @@ pub struct FileReader(Inner);
 enum Inner {
     /// Standard buffered reader (256 KB buffer). The file is shared so that
     /// read-ahead can advise on the same open file (`read::stream_ahead`).
-    Buffered(BufReader<Arc<File>>),
+    Buffered(BufReader<Arc<File>>, Seeks),
     /// O_DIRECT copying stream with read-ahead (Linux only).
     #[cfg(feature = "linux-direct-io")]
     Direct(Box<DirectStream>),
@@ -35,6 +35,25 @@ enum Inner {
     /// walk that must not fetch the payloads it rejects
     /// ([`FileReader::into_positional`], `read::positional_source`).
     Positional(Box<super::positional_source::PositionalSource>),
+}
+
+/// Whether a buffered reader skips by seeking, decided once at open: only a
+/// regular file whose descriptor answers a position query does. A pipe, a
+/// FIFO, a device (even a seekable one), or a regular file opened
+/// non-seekable (a FUSE handle, which the kernel answers with `ESPIPE`)
+/// does not, and [`FileReader::skip`] reads through what it passes instead.
+/// The tests reach the FIFO case; the non-seekable regular file needs FUSE
+/// and is not covered.
+#[derive(Clone, Copy)]
+struct Seeks(bool);
+
+impl Seeks {
+    fn of(file: &File) -> Self {
+        use std::io::Seek as _;
+        // `Seek for &File` queries the descriptor without moving it.
+        let mut handle = file;
+        Self(file.metadata().is_ok_and(|m| m.is_file()) && handle.stream_position().is_ok())
+    }
 }
 
 #[cfg(feature = "linux-direct-io")]
@@ -101,7 +120,7 @@ impl FileReader {
         match &self.0 {
             // An empty prefix is not advised: length zero would mean the
             // whole file.
-            Inner::Buffered(reader) => {
+            Inner::Buffered(reader, _) => {
                 offset != 0 && crate::fadvise::evict_input(reader.get_ref(), 0, offset, invocation)
             }
             #[cfg(feature = "linux-direct-io")]
@@ -117,7 +136,7 @@ impl FileReader {
     /// Whether this reads through the page cache (not `O_DIRECT`).
     pub(crate) fn is_buffered(&self) -> bool {
         match &self.0 {
-            Inner::Buffered(_) => true,
+            Inner::Buffered(..) => true,
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(_) => false,
             Inner::Positional(p) => p.is_buffered(),
@@ -130,7 +149,7 @@ impl FileReader {
         match &mut self.0 {
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => r.extents.hold_read_ahead(held),
-            Inner::Buffered(_) | Inner::Positional(_) => {
+            Inner::Buffered(..) | Inner::Positional(_) => {
                 let _ = held;
             }
         }
@@ -335,7 +354,7 @@ impl FileReader {
         use std::os::unix::fs::FileExt as _;
         let mut byte = [0_u8; 1];
         let read = match &self.0 {
-            Inner::Buffered(r) => loop {
+            Inner::Buffered(r, _) => loop {
                 match r.get_ref().read_at(&mut byte, size) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     other => break other,
@@ -369,7 +388,7 @@ impl FileReader {
     /// and a direct stream's read-ahead is joined as it drops.
     pub(crate) fn into_shared(self) -> (std::sync::Arc<File>, Option<usize>) {
         match self.0 {
-            Inner::Buffered(r) => (r.into_inner(), None),
+            Inner::Buffered(r, _) => (r.into_inner(), None),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => (r.extents.shared_file(), Some(r.extents.align())),
             Inner::Positional(p) => (std::sync::Arc::clone(p.file()), p.direct_align()),
@@ -380,7 +399,7 @@ impl FileReader {
     /// (`read::stream_ahead`). `None` for any other reader.
     pub(crate) fn buffered_stream_file(&self) -> Option<Arc<File>> {
         match &self.0 {
-            Inner::Buffered(r) => Some(Arc::clone(r.get_ref())),
+            Inner::Buffered(r, _) => Some(Arc::clone(r.get_ref())),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(_) => None,
             Inner::Positional(_) => None,
@@ -391,10 +410,11 @@ impl FileReader {
     /// with no advice.
     #[cfg(test)]
     pub(crate) fn over_buffered(capacity: usize, file: File) -> Self {
-        Self(Inner::Buffered(BufReader::with_capacity(
-            capacity,
-            Arc::new(file),
-        )))
+        let seeks = Seeks::of(&file);
+        Self(Inner::Buffered(
+            BufReader::with_capacity(capacity, Arc::new(file)),
+            seeks,
+        ))
     }
 
     /// Open a file for buffered reading (256 KB `BufReader`) under
@@ -422,10 +442,11 @@ impl FileReader {
     ) -> Result<Self> {
         let f = source.open()?;
         crate::fadvise::advise(&f, 0, 0, crate::fadvise::Hint::Sequential, invocation);
-        Ok(Self(Inner::Buffered(BufReader::with_capacity(
-            crate::write::IO_BUF_BYTES,
-            Arc::new(f),
-        ))))
+        let seeks = Seeks::of(&f);
+        Ok(Self(Inner::Buffered(
+            BufReader::with_capacity(crate::write::IO_BUF_BYTES, Arc::new(f)),
+            seeks,
+        )))
     }
 
     /// Open a file for O_DIRECT reading with buffers aligned to the file's
@@ -542,7 +563,7 @@ impl FileReader {
     /// serves, whatever the input's path names by now.
     pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
         match &self.0 {
-            Inner::Buffered(r) => r.get_ref().metadata(),
+            Inner::Buffered(r, _) => r.get_ref().metadata(),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => r.extents.file().metadata(),
             Inner::Positional(p) => p.file().metadata(),
@@ -551,7 +572,10 @@ impl FileReader {
 
     /// Skip `n` bytes without materializing data into a destination buffer.
     ///
-    /// For `BufReader`: skips `n-1` bytes via `seek_relative` (advances
+    /// For a `BufReader` that does not skip by seeking (a pipe, a FIFO, a
+    /// device, a non-seekable regular file), the bytes are read through its
+    /// buffer and discarded, and a short read is `UnexpectedEof`. For one
+    /// that does, it skips `n-1` bytes via `seek_relative` (advances
     /// within internal buffer when possible, otherwise seeks the underlying
     /// fd) and then reads exactly one byte to validate the file actually
     /// contains `n` bytes from the current position. Without the post-skip
@@ -580,12 +604,32 @@ impl FileReader {
             return Ok(());
         }
         match &mut self.0 {
-            Inner::Buffered(r) => {
+            Inner::Buffered(r, Seeks(true)) => {
                 #[allow(clippy::cast_possible_wrap)]
                 let signed = (n - 1) as i64;
                 r.seek_relative(signed)?;
                 let mut sentinel = [0u8; 1];
                 r.read_exact(&mut sentinel)
+            }
+            // A descriptor that cannot seek reads through what it passes, in
+            // the reader's own buffer, copying nothing out of it.
+            Inner::Buffered(r, Seeks(false)) => {
+                let mut left = n;
+                // loop-ends: each pass consumes buffered bytes or ends at EOF or an error
+                while left > 0 {
+                    let available = match r.fill_buf() {
+                        Ok(available) => available.len(),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    };
+                    if available == 0 {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    let take = usize::try_from(left).map_or(available, |left| left.min(available));
+                    r.consume(take);
+                    left -= take as u64;
+                }
+                Ok(())
             }
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => r.extents.skip(n),
@@ -624,7 +668,7 @@ impl FileReader {
     /// declared length (`PositionalSource::append_payload`).
     pub(crate) fn append_payload(&mut self, n: usize, out: &mut Vec<u8>) -> io::Result<usize> {
         match &mut self.0 {
-            Inner::Buffered(r) => {
+            Inner::Buffered(r, _) => {
                 out.reserve(n);
                 append_buffered(r, n, out)
             }
@@ -675,7 +719,7 @@ fn append_buffered(r: &mut BufReader<Arc<File>>, n: usize, out: &mut Vec<u8>) ->
 impl Read for FileReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match &mut self.0 {
-            Inner::Buffered(r) => r.read(buf),
+            Inner::Buffered(r, _) => r.read(buf),
             #[cfg(feature = "linux-direct-io")]
             Inner::Direct(r) => r.extents.read(buf),
             Inner::Positional(p) => p.fill(buf),
@@ -767,7 +811,7 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(r.append_payload(5, &mut out).unwrap(), 5);
         let fd_offset = |r: &super::FileReader| match &r.0 {
-            super::Inner::Buffered(b) => {
+            super::Inner::Buffered(b, _) => {
                 let mut file: &std::fs::File = b.get_ref();
                 file.stream_position().unwrap()
             }

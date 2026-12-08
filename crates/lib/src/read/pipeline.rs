@@ -5,7 +5,7 @@
 
 pub(crate) mod pair;
 
-use super::blob::{BlobReader, BlobType, DecompressPool, Step, WireBlobHeader};
+use super::blob::{BlobReader, BlobType, DecompressPool, Step, UnknownFrames, WireBlobHeader};
 use super::block::PrimitiveBlock;
 use super::pipeline_metrics::PipelineMetrics;
 use crate::blob_meta::{BlobFilter, BlobIndex};
@@ -169,7 +169,6 @@ fn feed_raw<R: Read + Send, X: DecodeTransform>(
             .is_some_and(DecodeTransform::notes_unindexed),
     );
     let mut scratch = [0; FILTER_DRAIN_BUF_BYTES];
-    let seek = selection.active().then(|| reader.body_skip()).flatten();
     let mut seq = 0;
     // loop-ends: each pass takes one frame; EOF, an error or a closed channel breaks out
     while !shutdown.load(Relaxed) {
@@ -185,7 +184,6 @@ fn feed_raw<R: Read + Send, X: DecodeTransform>(
                 rejection = selection.rejection(header, index.as_ref());
                 rejection.is_some()
             },
-            seek,
             &mut scratch,
         );
         let Some(step) = step else { break };
@@ -354,9 +352,10 @@ impl Default for PipelineConfig {
 
 /// What the engine runs on a decode worker for each blob.
 ///
-/// [`apply`](Self::apply) is called for every blob the reader yields after
-/// the leading header, concurrently and in unspecified order (the consumer
-/// still sees the results in file order), except a data blob the blob filter
+/// [`apply`](Self::apply) is called for every data blob the reader yields
+/// after the leading header ([`DataBlob`]), concurrently and in unspecified
+/// order (the consumer still sees the results in file order), except one the
+/// blob filter
 /// or [`wants`](Self::wants) passes over, which never reaches it. It runs inside the engine's
 /// `catch_unwind`, and an error it returns is located at the blob by the
 /// engine.
@@ -407,9 +406,37 @@ pub(crate) trait DecodeTransform: Sync {
 
     /// The slot's result: `None` delivers nothing for this blob. `decode`
     /// decodes the blob as a data block, or runs a projection over its
-    /// decompressed bytes (both on the worker's reused scratch), and may be
-    /// used only for an `OsmData` blob.
-    fn apply(&self, blob: &crate::blob::Blob, decode: Decoder<'_>) -> Option<Result<Self::Out>>;
+    /// decompressed bytes (both on the worker's reused scratch).
+    fn apply(&self, blob: DataBlob<'_>, decode: Decoder<'_>) -> Option<Result<Self::Out>>;
+}
+
+/// A blob the engine hands a transform: always an `OsmData` blob, which is
+/// all a pipelined read delivers (a later `OSMHeader` is refused by the frame
+/// walk, and a frame of unknown type is passed over or refused by the
+/// reader before it is read). Its indexdata and provenance are the blob's.
+#[derive(Clone, Copy)]
+pub(crate) struct DataBlob<'a>(&'a crate::blob::Blob);
+
+impl<'a> DataBlob<'a> {
+    /// `blob` as a data blob; any other type reaching a transform is a
+    /// breach of the engine's own invariant.
+    fn of(blob: &'a crate::blob::Blob) -> Result<Self> {
+        if blob.get_type() == BlobType::OsmData {
+            Ok(Self(blob))
+        } else {
+            Err(crate::Error::internal(
+                "a pipelined read handed a transform a blob that is not OSMData",
+            ))
+        }
+    }
+}
+
+impl std::ops::Deref for DataBlob<'_> {
+    type Target = crate::blob::Blob;
+
+    fn deref(&self) -> &crate::blob::Blob {
+        self.0
+    }
 }
 
 thread_local! {
@@ -602,9 +629,9 @@ impl Decoder<'_> {
     }
 }
 
-/// The identity transform: data blobs decode and the block itself is
-/// delivered, every other blob is skipped. What the plain pipelined surfaces
-/// (`for_each_block_pipelined`, `into_blocks_pipelined`) run.
+/// The identity transform: each data blob decodes and the block itself is
+/// delivered. What the plain pipelined surfaces (`for_each_block_pipelined`,
+/// `into_blocks_pipelined`) run.
 pub(crate) struct Blocks;
 
 impl DecodeTransform for Blocks {
@@ -612,21 +639,13 @@ impl DecodeTransform for Blocks {
     const PARSE_INDEXDATA: bool = false;
 
     #[inline]
-    fn apply(
-        &self,
-        blob: &crate::blob::Blob,
-        decode: Decoder<'_>,
-    ) -> Option<Result<PrimitiveBlock>> {
-        if blob.get_type() != BlobType::OsmData {
-            return None;
-        }
+    fn apply(&self, _blob: DataBlob<'_>, decode: Decoder<'_>) -> Option<Result<PrimitiveBlock>> {
         Some(decode.block())
     }
 }
 
-/// The block-only command transform: data blobs decode and go through the
-/// closure, every other blob is skipped. What
-/// `ElementReader::for_each_fused_block` runs.
+/// The block-only command transform: each data blob decodes and goes
+/// through the closure. What `ElementReader::for_each_fused_block` runs.
 pub(crate) struct BlockOnly<X>(pub(crate) X);
 
 impl<T, X> DecodeTransform for BlockOnly<X>
@@ -638,10 +657,7 @@ where
     const PARSE_INDEXDATA: bool = false;
 
     #[inline]
-    fn apply(&self, blob: &crate::blob::Blob, decode: Decoder<'_>) -> Option<Result<T>> {
-        if blob.get_type() != BlobType::OsmData {
-            return None;
-        }
+    fn apply(&self, _blob: DataBlob<'_>, decode: Decoder<'_>) -> Option<Result<T>> {
         Some(decode.block().and_then(&self.0))
     }
 }
@@ -719,7 +735,10 @@ fn spawn_decode_task<'scope, X: DecodeTransform>(
                 metrics,
                 scratch_pool,
             };
-            transform.apply(&blob, decode)
+            match DataBlob::of(&blob) {
+                Ok(data) => transform.apply(data, decode),
+                Err(breach) => Some(Err(breach)),
+            }
         }));
         let item = match item {
             Ok(item) => item,
@@ -871,6 +890,7 @@ pub(crate) fn run_pipeline<R, X, F>(
     rec: &crate::host::Recorder,
     decode_thread_count: Option<usize>,
     pipeline_config: PipelineConfig,
+    stop: Option<&AtomicBool>,
     blob_filter: Option<BlobFilter>,
     resources: Option<crate::host::ResourcesHandle>,
     diagnostics: crate::host::Diagnostics,
@@ -888,6 +908,12 @@ where
     // Retain indexdata for filtering and transforms that read it.
     let has_tag_filter = blob_filter.as_ref().is_some_and(BlobFilter::has_tag_filter);
     blob_reader.set_parse_tagdata(has_tag_filter);
+    // A pipelined read hands its transform data blobs only ([`DataBlob`]): a
+    // reader that would yield frames of unknown type passes them instead,
+    // and one that refuses them keeps refusing.
+    if blob_reader.unknown_frames() == UnknownFrames::Yield {
+        blob_reader.set_unknown_frames(UnknownFrames::Pass);
+    }
     let refuse_kinds = pipeline_config.kind_claims == crate::scan::classify::KindClaims::Refuse;
     let selects = transform.selects();
     blob_reader.set_parse_indexdata(
@@ -914,7 +940,11 @@ where
     // (`PipelineMetrics::record_scratch_growth`); per read, because each
     // read has its own decode pool.
     let scratch_pool = &AtomicU64::new(0);
-    let shutdown = &AtomicBool::new(false);
+    // Every stage's stop flag. A caller that must stop the read from outside
+    // it (a block iterator dropped early) supplies its own, which stage 1
+    // then sees between frames, those that deliver nothing included.
+    let own_shutdown = AtomicBool::new(false);
+    let shutdown = stop.unwrap_or(&own_shutdown);
     // Declared before the pool and the scope so it drops after both have
     // joined their threads.
     let _emit = EmitOnDrop(metrics, invocation);
@@ -1017,9 +1047,9 @@ where
                     return;
                 }
             } else if let Some(ahead) = blob_reader.stream_ahead() {
-                // The stream reads whatever it reaches of a buffered regular
-                // file, so one optional thread advises ahead of it
-                // (`super::stream_ahead`).
+                // The stream reads everything it reaches of a buffered
+                // regular file but frames of unknown type, so one optional
+                // thread advises ahead of it (`super::stream_ahead`).
                 let ahead = &Arc::new(ahead);
                 crate::threads::scope(invocation, |scope| {
                     let adviser = ahead.start(scope, shutdown, invocation);
@@ -1867,7 +1897,7 @@ mod tests {
         type Out = (Option<u64>, Vec<i64>);
         const PARSE_INDEXDATA: bool = false;
 
-        fn apply(&self, blob: &crate::Blob, decode: Decoder<'_>) -> Option<Result<Self::Out>> {
+        fn apply(&self, blob: DataBlob<'_>, decode: Decoder<'_>) -> Option<Result<Self::Out>> {
             Some(decode.block().map(|block| {
                 let ids = block
                     .elements()
@@ -2726,6 +2756,7 @@ mod tests {
             call,
             Some(1),
             PipelineConfig::default(),
+            None,
             Some(BlobFilter::new(false, true, false)),
             None,
             crate::host::Diagnostics::discard(),
@@ -3056,85 +3087,171 @@ mod tests {
         pbf.extend_from_slice(body);
     }
 
-    /// Unknown frames on the positional read: read and parsed unless the
-    /// reader skips them. Parsing refuses a malformed envelope as the stream
-    /// does; skipping passes over it unread and delivers what follows; a
-    /// truncated one fails either way.
+    /// Every element reader passes a frame of unknown type by its extent,
+    /// whatever its route: positional (a filter that can reject), a
+    /// buffered file stream (no filter), a stream that can only be read, the
+    /// sequential and parallel element reads and an O_DIRECT stream.
+    /// A body that is not a `Blob` message fails none of them, the way after
+    /// it is delivered, and a truncated one is refused by all of them at
+    /// that frame. The public blob iterator still yields the frame, and so
+    /// parses its body.
     #[test]
-    fn positional_unknown_frames_are_read_and_parsed_unless_skipped() {
+    fn element_readers_pass_unknown_frames_by_extent() {
         let dir = pbfhogg_test_scratch::scratch();
         let path = dir.path().join("unknown.osm.pbf");
-        let host = crate::host::Host::for_tests();
-        let entered = host.enter().unwrap();
-        let ways = || BlobFilter::new(false, true, false);
-        let skipping = || {
-            ElementReader::with_blobs(
-                crate::BlobReader::open_in(&path, false, &entered)
-                    .unwrap()
-                    .skipping_unknown_frames(),
-                &entered,
-            )
-            .unwrap()
-        };
+        let ways = || Some(BlobFilter::new(false, true, false));
 
         let mut pbf = fused_pbf(0);
         append_way(&mut pbf, 12);
-        append_unknown_frame(&mut pbf, &[0x00], 0);
+        append_unknown_frame(&mut pbf, &[0x00; 4096], 0);
         append_way(&mut pbf, 34);
         std::fs::write(&path, &pbf).unwrap();
 
-        // Parsed: the envelope error, as on the stream.
-        let parsed = crate::host::Invocation::new();
-        let (file, file_ids) = filtered_ids(
-            ElementReader::from_path(&path).unwrap(),
-            Some(ways()),
-            &parsed,
-        );
-        // Positional: the way's body and the unknown frame's were read, and
-        // the walk stopped at the unknown frame's envelope, before the way
-        // after it.
-        let call = parsed.call().unwrap();
-        assert_eq!(
-            call.metrics().pipeline.positional_body_reads.load(Relaxed),
-            2
-        );
-        drop(call);
-        let (stream, stream_ids) = filtered_ids(
-            ElementReader::for_tests(Cursor::new(&pbf)).unwrap(),
-            Some(ways()),
-            &crate::host::Invocation::new(),
-        );
-        // The file names its path and offset, the cursor neither.
-        let (file, stream) = (file.unwrap_err(), stream.unwrap_err());
-        for err in [&file, &stream] {
-            assert!(err.to_string().contains("tag has field number 0"), "{err}");
-            assert_eq!(err.blob_index(), Some(2));
+        let positional = crate::host::Invocation::new();
+        let routes = [
+            filtered_ids(
+                ElementReader::from_path(&path).unwrap(),
+                ways(),
+                &positional,
+            ),
+            filtered_ids(
+                ElementReader::from_path(&path).unwrap(),
+                None,
+                &crate::host::Invocation::new(),
+            ),
+            filtered_ids(
+                ElementReader::for_tests(Cursor::new(&pbf)).unwrap(),
+                ways(),
+                &crate::host::Invocation::new(),
+            ),
+        ];
+        for (result, ids) in routes {
+            result.unwrap();
+            assert_eq!(ids, [(Some(1), vec![12]), (Some(3), vec![34])]);
         }
-        assert_eq!(file_ids, stream_ids);
-
-        // Skipped: not read, and the way after it is delivered.
-        let invocation = crate::host::Invocation::new();
-        let (skipped, skipped_ids) = filtered_ids(skipping(), Some(ways()), &invocation);
-        skipped.unwrap();
-        assert_eq!(skipped_ids, [(Some(1), vec![12]), (Some(3), vec![34])]);
-        let call = invocation.call().unwrap();
+        // Positional: the two ways' bodies were read, the unknown one not.
+        let call = positional.call().unwrap();
         assert_eq!(
             call.metrics().pipeline.positional_body_reads.load(Relaxed),
             2
         );
         drop(call);
+        // The sequential and parallel element reads skip it too.
+        let mut elements = 0;
+        ElementReader::from_path(&path)
+            .unwrap()
+            .for_each(|_| elements += 1)
+            .unwrap();
+        assert_eq!(elements, 2);
+        let parallel = ElementReader::from_path(&path)
+            .unwrap()
+            .decode_threads(2)
+            .par_map_reduce(|_| 1_usize, || 0, |a, b| a + b)
+            .unwrap();
+        assert_eq!(parallel, 2);
+        // An O_DIRECT stream passes it by its discarding read.
+        #[cfg(feature = "linux-direct-io")]
+        if crate::test_support::direct_reads_supported(dir.path(), "the O_DIRECT stream") {
+            let (result, ids) = filtered_ids(
+                ElementReader::from_path_direct(&path).unwrap(),
+                None,
+                &crate::host::Invocation::new(),
+            );
+            result.unwrap();
+            assert_eq!(ids, [(Some(1), vec![12]), (Some(3), vec![34])]);
+        }
 
-        // Truncated: refused whether parsed or skipped.
+        // The public iterator yields the third frame, and its body is not a
+        // `Blob` message.
+        let err = crate::BlobReader::new(Cursor::new(&pbf))
+            .nth(2)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("tag has field number 0"), "{err}");
+        assert_eq!(err.blob_index(), Some(2));
+    }
+
+    /// A frame of unknown type the input ends inside is refused at that
+    /// frame by every element reader, on every route.
+    #[test]
+    fn a_truncated_unknown_frame_is_refused_on_every_route() {
+        let dir = pbfhogg_test_scratch::scratch();
+        let path = dir.path().join("unknown.osm.pbf");
+        let ways = || Some(BlobFilter::new(false, true, false));
         let mut pbf = fused_pbf(0);
         append_way(&mut pbf, 12);
-        append_unknown_frame(&mut pbf, &[0x00], 1);
+        append_unknown_frame(&mut pbf, &[0x00; 4096], 1);
         std::fs::write(&path, &pbf).unwrap();
-        for reader in [ElementReader::from_path(&path).unwrap(), skipping()] {
-            let (result, _) = filtered_ids(reader, Some(ways()), &crate::host::Invocation::new());
+        let routes = [
+            filtered_ids(
+                ElementReader::from_path(&path).unwrap(),
+                ways(),
+                &crate::host::Invocation::new(),
+            ),
+            filtered_ids(
+                ElementReader::from_path(&path).unwrap(),
+                None,
+                &crate::host::Invocation::new(),
+            ),
+            filtered_ids(
+                ElementReader::for_tests(Cursor::new(&pbf)).unwrap(),
+                ways(),
+                &crate::host::Invocation::new(),
+            ),
+        ];
+        let sequential = ElementReader::from_path(&path).unwrap().for_each(|_| {});
+        let parallel = ElementReader::from_path(&path)
+            .unwrap()
+            .decode_threads(2)
+            .par_map_reduce(|_| 1_usize, || 0, |a, b| a + b)
+            .map(|_| ());
+        let mut errors: Vec<_> = routes.into_iter().map(|(result, _)| result).collect();
+        errors.extend([sequential, parallel]);
+        #[cfg(feature = "linux-direct-io")]
+        if crate::test_support::direct_reads_supported(dir.path(), "the O_DIRECT stream") {
+            let (direct, _) = filtered_ids(
+                ElementReader::from_path_direct(&path).unwrap(),
+                None,
+                &crate::host::Invocation::new(),
+            );
+            errors.push(direct);
+        }
+        for result in errors {
             let err = result.unwrap_err();
             assert!(err.to_string().contains("frame truncated"), "{err}");
             assert_eq!(err.blob_index(), Some(2));
         }
+    }
+
+    /// A seekable stream passes a frame of unknown type by seeking past it:
+    /// its body is not read through the source, unlike a source that can
+    /// only be read, which drains it.
+    #[test]
+    fn a_seekable_stream_seeks_past_an_unknown_frame() {
+        let body = vec![0x00; 64 * 1024];
+        let mut pbf = fused_pbf(0);
+        append_way(&mut pbf, 12);
+        append_unknown_frame(&mut pbf, &body, 0);
+        append_way(&mut pbf, 34);
+
+        let count = |seekable: bool| {
+            let bytes_read = Arc::new(AtomicUsize::new(0));
+            let source = CountingRead::new(pbf.clone(), Arc::clone(&bytes_read));
+            let mut reader = if seekable {
+                crate::BlobReader::new_seekable(source).unwrap()
+            } else {
+                crate::BlobReader::new(source)
+            }
+            .skipping_unknown_frames();
+            let kinds: Vec<_> = std::iter::from_fn(|| reader.next_blob())
+                .map(|blob| blob.unwrap().get_type() == crate::BlobType::OsmData)
+                .collect();
+            assert_eq!(kinds, [false, true, true]);
+            bytes_read.load(Ordering::Relaxed)
+        };
+        let (sought, drained) = (count(true), count(false));
+        assert_eq!(drained, pbf.len());
+        assert!(sought + body.len() <= drained + 1, "{sought} of {drained}");
     }
 
     /// An `O_DIRECT` reader goes positional too, reading kept bodies through
@@ -3313,6 +3430,7 @@ mod tests {
             &crate::host::Call::detached(),
             Some(1),
             PipelineConfig::default(),
+            None,
             Some(BlobFilter::new(false, true, false)),
             None,
             crate::host::Diagnostics::discard(),

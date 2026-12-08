@@ -145,6 +145,44 @@ fn a_blob_of_unknown_type_is_refused_at_that_blob() {
     }
 }
 
+/// A frame of unknown type is refused at its header, its body never
+/// demanded: one whose body is not a `Blob` message, or is cut short by the
+/// end of the file, is the unknown-type refusal at that frame, not an
+/// envelope or truncation error.
+#[test]
+fn a_blob_of_unknown_type_is_refused_by_its_header() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_fixture(&input);
+    let bytes = std::fs::read(&input).expect("read fixture");
+    let offset = locate_blobs(&bytes)[1].frame_start;
+    let opaque = crate::common::adversarial::raw_frame("x-vendor", &[0xff; 64]);
+    let path = dir.path().join("unknown.osm.pbf");
+    let shapes = [
+        (
+            "not a Blob",
+            [&bytes[..offset], &opaque, &bytes[offset..]].concat(),
+        ),
+        (
+            "cut short",
+            [&bytes[..offset], &opaque[..opaque.len() - 8]].concat(),
+        ),
+    ];
+    for (label, with) in shapes {
+        std::fs::write(&path, with).expect("write");
+        let err = digest(&path)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: must be refused"));
+        assert!(err.to_string().contains("unknown type"), "{label}: {err}");
+        assert_eq!(err.blob_index(), Some(1), "{label}: {err:?}");
+        assert_eq!(
+            err.byte_offset().map(|o| o.0),
+            Some(offset as u64),
+            "{label}: {err:?}"
+        );
+    }
+}
+
 /// One open, read front to back: a FIFO carrying the file gets the file's
 /// digest, and a FIFO carrying a partially indexed file is refused, as the
 /// file is.

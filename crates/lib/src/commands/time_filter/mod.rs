@@ -298,12 +298,9 @@ impl crate::read::pipeline::DecodeTransform for HistoryBlobs<'_> {
 
     fn apply(
         &self,
-        blob: &crate::blob::Blob,
+        blob: crate::read::pipeline::DataBlob<'_>,
         decode: crate::read::pipeline::Decoder<'_>,
     ) -> Option<crate::Result<HistorySlice>> {
-        if blob.get_type() != crate::blob::BlobType::OsmData {
-            return None;
-        }
         let at = (blob.blob_index(), blob.offset());
         Some(decode.buffer(|buffer| select_blob(buffer, self.cutoff, self.limits, at)))
     }

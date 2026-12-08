@@ -41,18 +41,6 @@ sites), `osc/merge_join.rs`, `commands/altw/external/relation_scan.rs`,
 Not measured; inventory from a grep of the pair names, not re-verified
 site by site.
 
-## FMT-012 - pipeline_decode_tasks counts blobs that are never decompressed
-
-Reported by: read-pipeline [P3].
-
-The dispatcher (`read/pipeline.rs`) increments `pipeline_decode_tasks` for
-every blob, unknown extension blobs included, even though the ordinary
-transform skips those without decompressing. `pipeline_metrics.rs` defines the
-count as one per OSMData blob and says that subtracting filter skips gives the
-number of real decompressions. A file holding only extension blobs after its
-header yields a positive inferred decompression count with none performed. The
-counter and its documented interpretation disagree.
-
 ## FMT-025 - ParallelGzipWriter writes nothing for an empty stream
 
 Reported by: write-encoding (flagged as a surprise).

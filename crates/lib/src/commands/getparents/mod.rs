@@ -192,12 +192,9 @@ impl crate::read::pipeline::DecodeTransform for SelectedParents<'_, '_> {
 
     fn apply(
         &self,
-        blob: &crate::blob::Blob,
+        _blob: crate::read::pipeline::DataBlob<'_>,
         decode: crate::read::pipeline::Decoder<'_>,
     ) -> Option<crate::Result<Self::Out>> {
-        if blob.get_type() != crate::blob::BlobType::OsmData {
-            return None;
-        }
         let (ids, add_self) = (self.selection.ids, self.selection.add_self);
         let selected =
             decode.buffer(|buffer| parents_in(buffer, ids, add_self, self.coords, self.limits));
@@ -223,10 +220,9 @@ fn scan_parents(
     // filter cannot borrow, so the transform carries it
     // (`DecodeTransform::wants`) and the pipeline applies it to each header,
     // as it applies a filter: a rejected payload is never fetched. A frame
-    // of unknown type is passed over by its extent, its body never parsed.
-    let reader = ElementReader::open_in(input, write.direct_reads, host)?
-        .refusing_kind_claims()
-        .skipping_unknown_frames();
+    // of unknown type is passed over by its extent, its body never parsed,
+    // as by every element reader.
+    let reader = ElementReader::open_in(input, write.direct_reads, host)?.refusing_kind_claims();
     let coords = crate::owned::WayCoords::of_input(reader.header());
     let header_bytes = super::output_header::build_one(
         reader.header(),

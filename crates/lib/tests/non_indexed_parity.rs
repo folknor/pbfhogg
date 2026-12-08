@@ -1441,6 +1441,37 @@ fn diff_non_indexed_parity() {
     }
 }
 
+/// A frame of unknown type whose body is no `Blob` message, spliced after
+/// the first data blob, changes no diff: both arms pass it by its extent,
+/// the unindexed element stream as the indexed cursor does.
+#[test]
+fn diff_passes_an_unknown_frame_on_both_arms() {
+    let dir = crate::common::test_scratch();
+    let [old_idx, old_non, new_idx, new_non] = write_derive_pair(dir.path());
+    let indexed = diff_text(&old_idx, &new_idx);
+
+    let frame = crate::common::adversarial::raw_frame("x-vendor", &[0xff; 16]);
+    let spliced = |path: &Path| {
+        let bytes = std::fs::read(path).expect("read the fixture");
+        let blobs = crate::common::adversarial::locate_blobs(&bytes);
+        let at = blobs[1].blob_end;
+        let mut out = bytes[..at].to_vec();
+        out.extend_from_slice(&frame);
+        out.extend_from_slice(&bytes[at..]);
+        let name = path.file_name().expect("a file name").to_string_lossy();
+        let spliced = path.with_file_name(format!("vendor-{name}"));
+        std::fs::write(&spliced, out).expect("write the spliced file");
+        spliced
+    };
+    for (old, new) in [
+        (&old_non, &new_non),
+        (&old_idx, &new_idx),
+        (&old_idx, &new_non),
+    ] {
+        assert_eq!(diff_text(&spliced(old), &spliced(new)), indexed);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // renumber (external)
 // ---------------------------------------------------------------------------

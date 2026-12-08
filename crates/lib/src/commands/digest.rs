@@ -101,13 +101,12 @@ use std::sync::Arc;
 
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::blob::{Blob, BlobType};
 use crate::blob_meta::BlobIndex;
 use crate::content::{Prepass, Relation, write_full_record, write_header_record, write_record};
 use crate::error::{Error, Location};
 use crate::read::block::GroupProjection;
 use crate::read::input::InputSource;
-use crate::read::pipeline::{DecodeTransform, Decoder};
+use crate::read::pipeline::{DataBlob, DecodeTransform, Decoder};
 use crate::read::wire::{PackedSint32Iter, WireDenseInfo, WireDenseNodes};
 use crate::tunables::DIGEST_RECORD_BUFFERS_KEPT;
 use crate::{ByteOffset, Element, ElementKind, ElementReader, PrimitiveBlock};
@@ -240,8 +239,9 @@ fn digest_inner(
     let path = input.path();
     // The one open of the input. The leading-header rule (domain rule 1) is
     // the reader's: it refuses a file whose first blob is not an OsmHeader,
-    // and any later OsmHeader blob.
-    let reader = ElementReader::open_in(input, direct_io, host)?;
+    // and any later OsmHeader blob, and a frame of unknown type at its
+    // header (domain rule 1).
+    let reader = ElementReader::open_in(input, direct_io, host)?.refusing_unknown_frames();
     let header = reader.header();
     if !header.is_sorted() {
         return Err(crate::error::new_unsorted(
@@ -350,23 +350,13 @@ impl DecodeTransform for DigestTransform {
     type Out = BlockSummary;
     const PARSE_INDEXDATA: bool = true;
 
-    fn apply(&self, blob: &Blob, decode: Decoder<'_>) -> Option<crate::Result<BlockSummary>> {
-        match blob.get_type() {
-            BlobType::OsmData => {}
-            // The reader refuses a misplaced header before it gets here;
-            // refused again rather than skipped, so the domain does not
-            // hang on that.
-            BlobType::OsmHeader => {
-                return Some(Err(Error::invalid_data(
-                    "a second OsmHeader blob; digest refuses it",
-                )));
-            }
-            BlobType::Unknown(name) => {
-                return Some(Err(Error::invalid_data(format!(
-                    "blob of unknown type {name:?}; digest refuses it"
-                ))));
-            }
-        }
+    fn apply(
+        &self,
+        blob: DataBlob<'_>,
+        decode: Decoder<'_>,
+    ) -> Option<crate::Result<BlockSummary>> {
+        // Only data blobs get here: the frame walk refuses a later OSMHeader
+        // and the reader refuses a frame of unknown type at its header.
         let records = match self.full {
             None => Records::Content(self.relation),
             Some((prepass, declared)) => Records::Full {

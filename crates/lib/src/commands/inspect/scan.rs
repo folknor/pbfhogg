@@ -397,13 +397,12 @@ fn full_decode_scan(
     let file_name = file_name_of(path);
 
     // One open, one sequential read (a FIFO works). A description: exempt
-    // from the partial-index refusal (it counts the indexed blobs instead),
-    // and unknown frames are skipped without parsing their body. The leading
-    // header is required, judged by frame type before any body is parsed;
-    // a later header is refused by the frame walk.
-    let blobs = crate::blob::BlobReader::open_in(input, direct_io, host)?
-        .accepting_partial_index()
-        .skipping_unknown_frames();
+    // from the partial-index refusal (it counts the indexed blobs instead);
+    // like every element reader it passes frames of unknown type by their
+    // extent, unparsed. The leading header is required, judged by frame
+    // type before any body is parsed; a later header is refused by the
+    // frame walk.
+    let blobs = crate::blob::BlobReader::open_in(input, direct_io, host)?.accepting_partial_index();
     let reader = crate::ElementReader::with_blobs(blobs, host)?;
     // The size of the file this reader opened, not of whatever the path
     // names by now: a stat of the path is a second resolution of it.
@@ -530,14 +529,9 @@ impl crate::read::pipeline::DecodeTransform for SummarizeBlob {
 
     fn apply(
         &self,
-        blob: &crate::blob::Blob,
+        blob: crate::read::pipeline::DataBlob<'_>,
         decode: crate::read::pipeline::Decoder<'_>,
     ) -> Option<Result<BlobSummary>> {
-        if blob.get_type() != crate::blob::BlobType::OsmData {
-            // Unknown frames never get here (the reader skips them) and a
-            // later header is refused by the frame walk.
-            return None;
-        }
         let indexed = blob.index().is_some();
         // The block is validated as construction validates it and scanned
         // in the same pass, without building it (see `project`).

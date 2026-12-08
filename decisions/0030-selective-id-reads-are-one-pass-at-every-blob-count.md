@@ -12,7 +12,8 @@ the reader can read positionally (its size is known and its reads end there;
 `reference/pipeline.md`, "Blob Filtering"), and there no read is issued for a
 rejected payload or an unknown frame's body, though a header probe or direct
 alignment can cover some of their bytes. A read the positional entry declines
-streams, which reads those bytes and checks a rejected blob's envelope;
+streams: there the filtered pipelined read reads a rejected blob's payload and
+checks its envelope, and passes an unknown frame by the stream's skip;
 `getparents` pins a regular file, so it streams only where that entry declines
 the file. No command estimates a
 file's blob count to choose a read.

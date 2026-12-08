@@ -759,6 +759,22 @@
 
 ### Changed
 
+- **A frame of unknown type is passed over everywhere elements are read.**
+  A PBF frame whose type is neither `OSMHeader` nor `OSMData` (an extension
+  frame) is now skipped by its declared length by every element and block
+  reader: `ElementReader` (sequential, parallel and pipelined),
+  `time-filter`, `export`, `diff`, `tags-filter` and the rest. Its body is
+  never parsed or held in a buffer of its own; a read by position issues no
+  read for it, while a stream still passes its bytes by seeking or reading
+  through them. Before, such a frame was read whole and parsed, so one whose
+  body was not a valid `Blob` failed the command; `inspect`, `getid` and
+  `getparents` already skipped it unparsed. A frame cut short by the end of
+  the file is still refused. `digest` now refuses any such frame at its
+  header, without reading its body. `BlobReader` iteration still yields it:
+  as a blob of unknown type, or as an error when its body is not a valid
+  `Blob`. The commands that copy frames whole (`cat`, `degrade`, `getid
+  --invert` on indexed input) are unchanged. osmium refuses these frames;
+  see `DEVIATIONS.md`.
 - **Input without blob indexdata is read far less often.** `extract
   --simple` (single region and `--config`), `getid --add-referenced
   --force` and forced `degrade` decode paths used to read and decompress
@@ -1679,6 +1695,13 @@
 
 ### Fixed
 
+- **Skipping a large blob no longer fails on a pipe.** A read that passed
+  over a frame larger than its 256 KiB buffer seeked past it, which fails
+  with "Illegal seek" on a pipe, a FIFO or a file opened non-seekable: for
+  example `inspect --show` over a FIFO failed at the first blob its
+  indexdata ruled out. Such an input is now read through and discarded
+  instead; the reader decides once, when it opens the input, whether it can
+  seek.
 - **`PbfWriter::write_raw_copy` refuses an input that is its own output.**
   A range copy from the output file into itself, through its path, a hard
   link or a bind mount, could read bytes it had just written: Linux checks

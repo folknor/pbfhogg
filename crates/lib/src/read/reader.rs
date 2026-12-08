@@ -1,6 +1,6 @@
 //! High level reader interface
 
-use super::blob::{Blob, BlobDecode, BlobReader, BlobType, DecompressPool};
+use super::blob::{Blob, BlobDecode, BlobReader, BlobType, DecompressPool, Step, UnknownFrames};
 use super::block::{HeaderBlock, PrimitiveBlock};
 use super::elements::Element;
 use super::file_reader::FileReader;
@@ -204,11 +204,13 @@ impl<R: Read + Send> ElementReader<R> {
         self
     }
 
-    /// Skip frames of unknown type without parsing their body
-    /// ([`BlobReader::skipping_unknown_frames`]).
+    /// Refuse a frame of unknown type at its header, its body never
+    /// demanded, instead of passing it by its extent as every element reader
+    /// does by default ([`UnknownFrames`]). For a read whose answer must be a
+    /// function of element content (`digest`).
     #[must_use]
-    pub(crate) fn skipping_unknown_frames(mut self) -> Self {
-        self.blob_iter = self.blob_iter.skipping_unknown_frames();
+    pub(crate) fn refusing_unknown_frames(mut self) -> Self {
+        self.blob_iter.set_unknown_frames(UnknownFrames::Refuse);
         self
     }
 
@@ -290,10 +292,11 @@ impl<R: Read + Send> ElementReader<R> {
 
         while let Some(blob) = blob_iter.next_blob() {
             let blob = blob?;
-            // Only OsmData carries elements. Unknown extension blobs are
-            // skipped without decompression, matching the pipeline pump.
-            // BlobReader rejects non-leading OSMHeader frames before either
-            // path sees them, so later feature claims cannot be discarded.
+            // Only OsmData carries elements. The reader passes frames of
+            // unknown type by their extent, so none arrives here unless a
+            // caller asked to see them. BlobReader rejects non-leading
+            // OSMHeader frames before either path sees them, so later
+            // feature claims cannot be discarded.
             if blob.get_type() != BlobType::OsmData {
                 continue;
             }
@@ -341,6 +344,7 @@ impl<R: Read + Send> ElementReader<R> {
             &call,
             this.decode_threads,
             this.pipeline_config,
+            None,
             this.blob_filter,
             this.resources,
             this.diagnostics,
@@ -377,6 +381,7 @@ impl<R: Read + Send> ElementReader<R> {
             &call,
             this.decode_threads,
             this.pipeline_config,
+            None,
             this.blob_filter,
             this.resources,
             this.diagnostics,
@@ -399,9 +404,11 @@ impl<R: Read + Send> ElementReader<R> {
     }
 
     /// [`Self::for_each_fused_block`] with a transform that sees every blob
-    /// after the leading header, not only the decoded data blocks: its kind,
-    /// indexdata and provenance, for a consumer that checks the envelope in
-    /// the same pass that decodes it. See
+    /// the reader yields after the leading header, not only the decoded data
+    /// blocks: its kind, indexdata and provenance, for a consumer that checks
+    /// the envelope in the same pass that decodes it. Frames of unknown type
+    /// reach it only from a reader that yields them
+    /// ([`Self::yielding_unknown_frames`]). See
     /// [`DecodeTransform`](super::pipeline::DecodeTransform).
     pub(crate) fn for_each_fused_blob<X, F>(self, transform: X, consume: F) -> Result<()>
     where
@@ -415,6 +422,7 @@ impl<R: Read + Send> ElementReader<R> {
             &call,
             self.decode_threads,
             self.pipeline_config,
+            None,
             self.blob_filter,
             self.resources,
             self.diagnostics,
@@ -470,6 +478,11 @@ impl<R: Read + Send> ElementReader<R> {
         // the consumer must not read that as end-of-file.
         let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_completed = std::sync::Arc::clone(&completed);
+        // The pipeline's stop flag, set by the iterator's drop: stage 1 sees
+        // it between frames, so a run of frames that deliver nothing (passed
+        // or rejected) cannot keep the drop's join waiting.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = std::sync::Arc::clone(&stop);
         let blob_iter = self.blob_iter;
         let decode_threads = self.decode_threads;
         let pipeline_config = self.pipeline_config;
@@ -499,6 +512,7 @@ impl<R: Read + Send> ElementReader<R> {
                 &permit,
                 decode_threads,
                 pipeline_config,
+                Some(&thread_stop),
                 blob_filter,
                 resources,
                 diagnostics,
@@ -523,6 +537,7 @@ impl<R: Read + Send> ElementReader<R> {
             rx: Some(rx),
             handle: Some(handle),
             completed,
+            stop,
             invocation,
             _ticket: ticket,
         })
@@ -921,15 +936,19 @@ fn pump_blobs<'b, R: Read + Send>(
     batch_max_bytes: u64,
 ) -> Result<()> {
     let mut batch = Batch::new(budget);
-    // Under the method's call; no admission per blob.
-    while let Some(blob_result) = blob_iter.next_blob() {
+    // Under the method's call; no admission per blob. One frame per turn, a
+    // skipped one included, so shutdown is seen between skipped frames too.
+    while let Some(step) = blob_iter.step(|_| false, &mut []) {
         // Resolve the read result before consulting shutdown: an obtained
         // read/framing error must propagate and win over any worker decode
         // error, even if a worker signaled shutdown while this blob was read.
-        let blob = blob_result?;
+        let step = step?;
         if budget.is_shutdown() {
             break;
         }
+        let Step::Blob(blob) = step else {
+            continue;
+        };
         if blob.get_type() != BlobType::OsmData {
             continue; // non-OsmData blobs carry no elements
         }
@@ -1444,6 +1463,10 @@ fn read_header_blob<R: Read + Send>(blob_iter: &mut BlobReader<R>) -> Result<Hea
     // body, so a file opening with a data blob is header-less even when
     // that blob is corrupt.
     let blob = blob_iter.leading_header()?;
+    // Only data frames carry elements, so an element reader passes every
+    // later frame of unknown type by its extent, unparsed. Judged after the
+    // leading header, which must be the OSMHeader whatever else is skipped.
+    blob_iter.set_unknown_frames(UnknownFrames::Pass);
     match blob
         .decode()
         .map_err(|e| blob.locate_error(blob_iter.source(), e))?
@@ -1471,6 +1494,8 @@ pub struct PipelinedBlocks {
     /// "the sender was dropped because the work finished" from "the sender was
     /// dropped because the thread unwound".
     completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The pipeline's stop flag, set on drop before the channel closes.
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The invocation the pipeline runs under: the handle that admits each
     /// `next` and issues each block it returns.
     invocation: crate::host::Invocation,
@@ -1547,7 +1572,9 @@ impl Iterator for PipelinedBlocks {
 
 impl Drop for PipelinedBlocks {
     fn drop(&mut self) {
-        // Close the channel first - signals the pipeline to shut down.
+        // Stop the walk between frames, then close the channel, which wakes
+        // a stage blocked on delivering to it.
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         drop(self.rx.take());
         // Join the background thread (waits for pipeline cleanup). An early
         // iterator drop has no error return channel. Do not resume its panic:
@@ -2032,6 +2059,122 @@ mod tests {
         );
     }
 
+    /// A frame of an unknown type declaring `len` bytes of payload, which
+    /// follow it as zeros: no `Blob` message.
+    fn unknown_frame(len: usize) -> Vec<u8> {
+        use crate::read::wire_schema::blob_header;
+        use protohoggr::{encode_bytes_field, encode_int32_field};
+
+        let mut header = Vec::new();
+        encode_bytes_field(&mut header, blob_header::TYPE, b"x-vendor");
+        encode_int32_field(
+            &mut header,
+            blob_header::DATASIZE,
+            i32::try_from(len).unwrap(),
+        );
+        let mut frame = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&header);
+        frame.resize(frame.len() + len, 0);
+        frame
+    }
+
+    /// Trips the pump's shutdown once a read lands inside `trip`, and
+    /// records whether any read started at or past `end`.
+    struct TripInside {
+        inner: Cursor<Vec<u8>>,
+        trip: std::ops::Range<u64>,
+        end: u64,
+        budget: std::sync::Arc<ByteBudget>,
+        read_past: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Read for TripInside {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let at = self.inner.position();
+            if at >= self.end {
+                self.read_past
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let n = self.inner.read(buf)?;
+            if n > 0 && self.trip.contains(&at) {
+                self.budget.shutdown();
+            }
+            Ok(n)
+        }
+    }
+
+    /// The pump sees a worker's shutdown between frames, a skipped frame of
+    /// unknown type included: tripped while it passes such a frame, it reads
+    /// no further header, though a data blob follows.
+    #[test]
+    fn the_pump_stops_after_a_skipped_frame_on_shutdown() {
+        let header = build_pbf(0);
+        let whole = build_pbf(1);
+        let frame = unknown_frame(64 * 1024);
+        let start = header.len() as u64;
+        let end = start + frame.len() as u64;
+        let mut bytes = header;
+        bytes.extend_from_slice(&frame);
+        bytes.extend_from_slice(&whole[bytes.len() - frame.len()..]);
+
+        let budget = std::sync::Arc::new(ByteBudget::new(super::PAR_INFLIGHT_BUDGET));
+        let read_past = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let source = TripInside {
+            inner: Cursor::new(bytes),
+            trip: start..end,
+            end,
+            budget: std::sync::Arc::clone(&budget),
+            read_past: std::sync::Arc::clone(&read_past),
+        };
+        let ElementReader { blob_iter, .. } = ElementReader::for_tests(source).unwrap();
+        let queue = BatchQueue::new();
+        super::pump_blobs(blob_iter, &queue, &budget, 1, super::PAR_BATCH_MAX_BYTES).unwrap();
+        assert!(budget.is_shutdown());
+        assert!(
+            !read_past.load(std::sync::atomic::Ordering::Relaxed),
+            "the pump read past the skipped frame after shutdown"
+        );
+    }
+
+    /// A source that, after a header, supplies frames of unknown type
+    /// without end.
+    struct EndlessUnknown {
+        head: Cursor<Vec<u8>>,
+        frame: Vec<u8>,
+        at: usize,
+    }
+
+    impl Read for EndlessUnknown {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.head.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            let n = buf.len().min(self.frame.len() - self.at);
+            buf[..n].copy_from_slice(&self.frame[self.at..self.at + n]);
+            self.at = (self.at + n) % self.frame.len();
+            Ok(n)
+        }
+    }
+
+    /// Dropping the block iterator stops the walk between frames: a stream
+    /// of skipped frames, which never delivers a block, does not keep the
+    /// drop waiting.
+    #[test]
+    fn dropping_the_block_iterator_stops_a_walk_of_skipped_frames() {
+        let source = EndlessUnknown {
+            head: Cursor::new(build_pbf(0)),
+            frame: unknown_frame(4096),
+            at: 0,
+        };
+        let blocks = ElementReader::for_tests(source)
+            .unwrap()
+            .into_blocks_pipelined()
+            .unwrap();
+        assert_completes("drop over endless skipped frames", move || drop(blocks))
+            .expect("the drop does not panic");
+    }
+
     #[test]
     fn read_error_wins_over_simultaneous_decode_error() {
         // Corrupt the sole data blob's zlib trailer (a decode error once a
@@ -2110,6 +2253,7 @@ mod tests {
                 rx: Some(rx),
                 handle: Some(handle),
                 completed,
+                stop: std::sync::Arc::default(),
                 _ticket: call.ticket(crate::host::Kind::Session),
                 invocation: call.handle().clone(),
             }
@@ -2244,6 +2388,7 @@ mod tests {
                 rx: Some(rx),
                 handle: None,
                 completed: Arc::new(AtomicBool::new(true)),
+                stop: Arc::default(),
                 _ticket: call.ticket(crate::host::Kind::Session),
                 invocation: invocation.clone(),
             }
@@ -2295,6 +2440,7 @@ mod tests {
                 rx: Some(rx),
                 handle: Some(handle),
                 completed: Arc::new(AtomicBool::new(false)),
+                stop: Arc::default(),
                 _ticket: call.ticket(crate::host::Kind::Session),
                 invocation: call.handle().clone(),
             }

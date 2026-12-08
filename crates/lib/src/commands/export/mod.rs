@@ -223,12 +223,9 @@ impl DecodeTransform for ExportBlocks<'_> {
 
     fn apply(
         &self,
-        blob: &crate::blob::Blob,
+        _blob: crate::read::pipeline::DataBlob<'_>,
         decode: Decoder<'_>,
     ) -> Option<crate::Result<Formatted>> {
-        if blob.get_type() != crate::blob::BlobType::OsmData {
-            return None;
-        }
         Some(
             decode
                 .block()

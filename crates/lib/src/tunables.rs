@@ -240,8 +240,8 @@ pub(crate) const REPACK_RETAINED_SOURCE_BYTES: usize = 128 * 1024 * 1024;
 // Read path
 // ---------------------------------------------------------------------------
 
-/// Pipelined reader: streams that cannot seek drain a filtered blob's body
-/// in chunks of this size through one reused buffer per pipeline.
+/// Pipelined reader: streams that can only be read drain a filtered blob's
+/// body in chunks of this size through one buffer per stage 1 walk.
 pub(crate) const FILTER_DRAIN_BUF_BYTES: usize = 8 * 1024;
 
 /// Speculation for a walk in the positional mode (`read::positional`), on

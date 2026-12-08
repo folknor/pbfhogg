@@ -873,12 +873,9 @@ impl crate::read::pipeline::DecodeTransform for SelectedIds<'_> {
 
     fn apply(
         &self,
-        blob: &crate::blob::Blob,
+        _blob: crate::read::pipeline::DataBlob<'_>,
         decode: crate::read::pipeline::Decoder<'_>,
     ) -> Option<Result<Self::Out>> {
-        if blob.get_type() != crate::blob::BlobType::OsmData {
-            return None;
-        }
         let selected = decode.buffer(|buffer| {
             let mut bb = None;
             let mut output = Vec::new();
@@ -912,9 +909,7 @@ fn scan_by_id(
     host: &crate::host::Entered<'_>,
 ) -> Result<GetidStats> {
     host.invocation.marker("GETID_SCAN_START");
-    let reader = ElementReader::open_in(input, write.direct_reads, host)?
-        .refusing_kind_claims()
-        .skipping_unknown_frames();
+    let reader = ElementReader::open_in(input, write.direct_reads, host)?.refusing_kind_claims();
     let coords = crate::owned::WayCoords::of_input(reader.header());
     let mut writer = writer_from_header(
         output,

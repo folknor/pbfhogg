@@ -899,9 +899,9 @@ impl BlobOrderGuard {
 // Block-pair merge engine - blob-level comparison with borrowed elements
 // ---------------------------------------------------------------------------
 
-/// Shadow-mode counters for block-pair merge classification.
+/// Counters for block-pair merge classification.
 ///
-/// Accumulated per shard and summed over every shard and phase of a run.
+/// Accumulated per work unit and summed across the run.
 /// What fraction of blobs hit the byte-equal fast path, how many get
 /// element-merged after decoding both sides, and how many are emitted as
 /// entirely single-sided.
@@ -918,7 +918,7 @@ pub(crate) struct BlockPairMergeStats {
     /// Sum of both sides' element counts for overlapping pairs.
     pub elements_overlapping_decoded: u64,
     /// Runs emitted as BlobOldOnly (entirely single-sided, all code paths).
-    /// Covers fast-path non-overlap, end-of-shard drain, and residuals.
+    /// Covers fast-path non-overlap, end-of-unit drain, and residuals.
     pub blobs_old_only: u64,
     pub elements_old_only: u64,
     /// Runs emitted as BlobNewOnly (entirely single-sided, all code paths).
@@ -927,7 +927,7 @@ pub(crate) struct BlockPairMergeStats {
 }
 
 impl BlockPairMergeStats {
-    /// Fold another shard's counters into these.
+    /// Fold another unit's counters into these.
     pub(crate) fn add(&mut self, other: &Self) {
         self.pairs_byte_equal += other.pairs_byte_equal;
         self.elements_byte_equal += other.elements_byte_equal;
@@ -940,8 +940,8 @@ impl BlockPairMergeStats {
     }
 }
 
-/// The refusal of an OsmData blob without readable indexdata, on every
-/// block-pair route (the header walk and the one-shard stream). Unlocated.
+/// The refusal used by the planner's blob cursor when an OsmData header
+/// lacks readable indexdata. The cursor adds the blob location.
 pub(crate) fn missing_index_error() -> crate::Error {
     crate::error::new_missing_indexdata(
         "block-pair merge requires readable indexdata on every data blob \
@@ -1302,7 +1302,8 @@ impl<'a> BlockPairSide<'a> {
         // is refused by validation itself.
         let (mut strings, mut groups) = (Vec::new(), Vec::new());
         let path = self.path;
-        let ids = &mut self.ids;
+        let window = self.window;
+        let decode = self.decode;
         let kind = desc.index.kind;
         let comparison = |bytes| BlockPayload::Comparison {
             bytes,
@@ -1311,65 +1312,82 @@ impl<'a> BlockPairSide<'a> {
         // Both formats validate content and exact claims before clipping.
         // Text defers metadata to the printed version. OSC uses full
         // validation for visibility comparisons and full new-side output.
-        let (payload, scan, (skip, end, clip_last), scoped) = match self.decode {
-            BlockDecode::Text => {
-                let scan = validate_diff_content(
-                    &decompressed,
-                    &mut strings,
-                    &mut groups,
-                    kind,
-                    |_, _| crate::read::project_ids::KindIds::of(kind, ids),
-                )
-                .map_err(|e| locate_in(path, &desc, e))?;
-                let window = self.checked_window(&desc, &decompressed, scan.element_count)?;
-                (
-                    comparison(decompressed),
-                    scan,
-                    window,
-                    Some(blob_location(path, &desc)),
-                )
-            }
-            BlockDecode::Osc | BlockDecode::OscShared => {
-                let buffer =
-                    BlockBuffer::new(decompressed, None, &mut strings, &mut groups, Some(kind));
-                let (_, accepted) = buffer
-                    .project(|_, _| crate::read::project_ids::KindIds::of(kind, ids))
+        self.ids.lend(|ids| {
+            let (payload, scan, (skip, end, clip_last), scoped) = match decode {
+                BlockDecode::Text => {
+                    let scan = validate_diff_content(
+                        &decompressed,
+                        &mut strings,
+                        &mut groups,
+                        kind,
+                        |_, _| crate::read::project_ids::KindIds::of(kind, ids),
+                    )
                     .map_err(|e| locate_in(path, &desc, e))?;
-                let scan = *accepted.scan();
-                let window @ (skip, end, _) =
-                    self.checked_window(&desc, accepted.bytes(), scan.element_count)?;
-                let payload = if matches!(self.decode, BlockDecode::OscShared) && skip < end {
-                    BlockPayload::Shared(accepted.into_block())
-                } else {
-                    comparison(accepted.into_payload())
-                };
-                (payload, scan, window, None)
-            }
-        };
-        Ok(BlockState {
-            payload,
-            scoped,
-            strings,
-            groups,
-            scan,
-            skip,
-            end,
-            clip_last,
-            index: desc.index,
+                    let window = Self::checked_window(
+                        ids,
+                        path,
+                        window,
+                        &desc,
+                        &decompressed,
+                        scan.element_count,
+                    )?;
+                    (
+                        comparison(decompressed),
+                        scan,
+                        window,
+                        Some(blob_location(path, &desc)),
+                    )
+                }
+                BlockDecode::Osc | BlockDecode::OscShared => {
+                    let buffer =
+                        BlockBuffer::new(decompressed, None, &mut strings, &mut groups, Some(kind));
+                    let (_, accepted) = buffer
+                        .project(|_, _| crate::read::project_ids::KindIds::of(kind, ids))
+                        .map_err(|e| locate_in(path, &desc, e))?;
+                    let scan = *accepted.scan();
+                    let window @ (skip, end, _) = Self::checked_window(
+                        ids,
+                        path,
+                        window,
+                        &desc,
+                        accepted.bytes(),
+                        scan.element_count,
+                    )?;
+                    let payload = if matches!(decode, BlockDecode::OscShared) && skip < end {
+                        BlockPayload::Shared(accepted.into_block())
+                    } else {
+                        comparison(accepted.into_payload())
+                    };
+                    (payload, scan, window, None)
+                }
+            };
+            Ok(BlockState {
+                payload,
+                scoped,
+                strings,
+                groups,
+                scan,
+                skip,
+                end,
+                clip_last,
+                index: desc.index,
+            })
         })
     }
 
     fn checked_window(
-        &self,
+        ids: &crate::read::project_ids::IdScratch,
+        path: &Arc<std::path::Path>,
+        window: Window,
         desc: &BlobDesc,
         bytes: &[u8],
         count: u64,
     ) -> Result<(usize, usize, Option<i64>)> {
-        hold_decoded_claim(&self.ids, bytes, desc).map_err(|e| self.locate(desc, e))?;
+        hold_decoded_claim(ids, bytes, desc).map_err(|e| locate_in(path, desc, e))?;
         let count = usize::try_from(count)
             .map_err(|_| crate::Error::internal("diff block count does not fit in usize"))?;
-        if self.window.crosses(desc) {
-            clip(&self.ids, bytes, self.window, count).map_err(|e| self.locate(desc, e))
+        if window.crosses(desc) {
+            clip(ids, bytes, window, count).map_err(|e| locate_in(path, desc, e))
         } else {
             Ok((0, count, None))
         }
@@ -1519,7 +1537,7 @@ fn hold_decoded_claim(
     Ok(())
 }
 
-/// Drain the rest of one side's shard as single-sided runs.
+/// Drain the rest of one side of the unit as single-sided runs.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn drain_remaining<S: MergeSink>(
     side: &mut BlockPairSide<'_>,

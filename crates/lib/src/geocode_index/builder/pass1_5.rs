@@ -912,7 +912,7 @@ fn classify_unindexed(
 
     let mut kinds = UnindexedBlobKinds::default();
     match validation {
-        super::InputValidation::Scoped => {
+        super::InputValidation::Scoped => ids.lend(|ids| {
             let (_, block) =
                 buffer.project_ids_and_refs(|_, _| KindIds::of(ElementKind::Node, ids))?;
             let present = block.kinds();
@@ -922,8 +922,8 @@ fn classify_unindexed(
             ids.each(&block, |_, id| {
                 kinds.max_node_id = kinds.max_node_id.max(id);
                 Ok(())
-            })?;
-        }
+            })
+        })?,
         #[cfg(test)]
         super::InputValidation::Full => {
             let block = buffer.block()?;

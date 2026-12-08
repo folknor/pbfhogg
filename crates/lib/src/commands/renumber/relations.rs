@@ -257,6 +257,13 @@ pub(super) fn relation_r2d_assembly(
                 t.record_ns(&counters.reframe_ns);
                 counters.bump_blobs();
 
+                // Deliberately no compare of `outcome.count` with the claimed
+                // `task.element_count`, unlike the node and way stages: those
+                // reserve ID spans from the claim, while a relation's new ID is
+                // computed from the start ID and its rank among the IDs R1
+                // observed, and the index written
+                // below carries the decoded count and range. A false relation
+                // count claim therefore changes no output.
                 let block = match outcome.new_range {
                     Some((min_id, max_id)) if outcome.count > 0 => {
                         let bytes = std::mem::take(&mut w.reframe_buf);

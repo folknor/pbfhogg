@@ -112,7 +112,7 @@ there the comparison costs nothing, which is why consequence 4 makes it.
 At the same time, the fields are claims a file makes about itself, and several
 consumers act on them destructively: `cat --type` copies a blob through raw on
 the declared kind (a mislabelled blob leaks off-kind elements or vanishes),
-`renumber` assigns ID blocks from the declared count, and `tags-filter` /
+`renumber` assigns node and way ID blocks from the declared count, and `tags-filter` /
 `tags-count` skip whole blobs on the tag index - which turns an index omitting a
 key its elements carry into a *wrong answer*, not a slow one.
 

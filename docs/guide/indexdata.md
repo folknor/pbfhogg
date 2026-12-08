@@ -93,15 +93,16 @@ These commands will error if the input PBF lacks indexdata:
 - `inspect tags` with `--type`, or with expressions that together leave some element type out - skips blobs of the other types
 - `inspect --nodes` - node coordinate analysis
 - `build-geocode-index` - multi-pass pipeline with type filtering (escape differs, see below)
-- `renumber` - per-blob element counts for ID assignment (no escape, see below)
+- `renumber` - per-blob kinds for routing, and node and way blob element counts for ID assignment (no escape, see below)
 
 The escape, and whether a command refuses at all, is decided per command:
 
 - `build-geocode-index` refuses unindexed input unless `--allow-unindexed` is
   passed. Its `--force` is a legacy shorthand that grants both
   `--allow-unindexed` and `--overwrite`.
-- `renumber` has no escape. It reads each blob's element count from indexdata
-  to assign new IDs without a decode pass, so its header scan refuses the
+- `renumber` has no escape. It routes each blob by its indexdata kind and
+  reads each node and way blob's element count from indexdata to assign new
+  IDs without a decode pass, so its header scan refuses the
   input if any data blob lacks indexdata.
 - `getparents` and `check` do not refuse a wholly unindexed input:
   `getparents` uses indexdata only to pass over the blobs that cannot hold a

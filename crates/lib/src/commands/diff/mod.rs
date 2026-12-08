@@ -345,10 +345,11 @@ fn finish_scan(stats: DiffStats, invocation: &crate::host::Recorder) -> DiffStat
 /// streamed from both inputs (see `units`). Zero String allocation for
 /// unchanged elements.
 ///
-/// `output` is `None` for a count-only run: every selected block is still
-/// read, decoded and merged exactly as for text (the byte-equal fast path
-/// follows `suppress_common`, not the absence of text, and `diff_stats`
-/// sets it), only nothing is formatted. A text run's workers hand their text
+/// `output` is `None` for a count-only run: blocks are read, decoded and
+/// merged as for a text run with `suppress_common` (the byte-equal fast path
+/// follows `suppress_common`, not the absence of text, and `diff_stats` sets
+/// it, so a byte-identical pair is eligible to be skipped undecoded), only nothing is
+/// formatted and no version is read for printing. A text run's workers hand their text
 /// over in chunks, written to `output` in unit order as the run goes.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]

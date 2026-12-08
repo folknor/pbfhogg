@@ -1658,9 +1658,9 @@ fn blob_entirely_before(a: &crate::blob_meta::BlobIndex, b: &crate::blob_meta::B
 /// When `skip_equal_blobs` is true, a fresh overlapping blob pair (neither
 /// side partly consumed, neither crossing the window) with identical claims
 /// and identical compressed payload emits `BlobEqual` without
-/// decompression. Callers that need per-element output for unchanged
-/// elements (diff with `!suppress_common`, and its count-only twin) pass
-/// `false`.
+/// decompression. Text diff with `!suppress_common` prints unchanged
+/// elements and passes `false`; text diff with `suppress_common`, the
+/// count-only `diff_stats` and derive pass `true`.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn block_pair_merge_phase<S: MergeSink>(

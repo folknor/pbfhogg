@@ -8,6 +8,7 @@ use crate::error::Error;
 use crate::harness::{Harness, Role, Verdict};
 use crate::opl_compare::{self, DeriveRoundtrips, Policy};
 use crate::osc;
+use crate::pbf_frames::{self, Framing};
 use crate::process::Ended;
 use crate::reference::{Origin, ToolRun};
 use crate::verify_input_order;
@@ -32,16 +33,16 @@ fn osc_diff(old: &Path, new: &Path, out: &Path, direct_io: bool) -> PbfArgv {
 
 /// Cross-validate `pbfhogg diff --format osc` against `osmium derive-changes`.
 ///
-/// Creates a "new" PBF by applying changes, derives changes from old->new with
-/// both tools, then roundtrips each derived OSC back through apply-changes and compares.
-/// Finally derives again from the pair stripped of indexdata and requires the
-/// indexed OSC's content.
+/// Creates a "new" PBF by applying changes with osmium (pbfhogg derives from
+/// an indexed `cat` copy of it), derives changes from old->new with both
+/// tools, then roundtrips each derived OSC back through apply-changes and
+/// compares. Finally derives again from the pair stripped of indexdata and
+/// requires the indexed OSC's content.
 ///
-/// `direct_io` reaches both derives, the command under test. The
-/// apply-changes runs build the fixture and the roundtrip oracle, so they run
-/// buffered: "new" is judged only through roundtrips downstream of itself,
-/// so an O_DIRECT fault in building it would pass, and one in the roundtrip
-/// would fail the derive for a fault that is not its own. `verify merge`
+/// `direct_io` reaches both derives, the command under test. The pbfhogg
+/// cat and apply-changes runs build the indexed operand and a roundtrip, so
+/// they run buffered: an O_DIRECT fault in the roundtrip would fail the
+/// derive for a fault that is not its own. `verify merge`
 /// holds apply-changes under `--direct-io` to osmium instead.
 ///
 /// Input without the sorted claim takes [`refused`] instead.
@@ -65,13 +66,76 @@ pub fn run(
         return refused(harness, &outdir, pbf, direct_io);
     }
 
-    // Step 1: Create "new" PBF by applying the OSC.
-    let new_pbf = outdir.join("new.osm.pbf");
+    // The indexed derive's fallback-note claim and pbfhogg's own roundtrip
+    // apply both need indexdata on the base, so an unindexed base is outside
+    // this check's domain (a base mixing the two is refused by the framing
+    // reader itself).
+    if pbf_frames::framing(pbf, Origin::Other)? == Framing::Unindexed {
+        return Err(Error::Tool(format!(
+            "{} carries no indexdata; the diff --format osc check needs an indexed base for \
+             its indexed derive and pbfhogg's roundtrip apply",
+            pbf.display()
+        )));
+    }
 
-    harness.msg("--- creating 'new' PBF via apply-changes ---");
-    let captured = harness
-        .pbfhogg_discard(crate::argv::apply_changes(pbf, osc, &new_pbf).memoized_output())?;
-    harness.require_output(&captured, "pbfhogg apply-changes", &new_pbf)?;
+    // Step 1: Create "new" by applying the OSC with osmium, so new is a
+    // snapshot osmium's own apply precedence chose (highest version, then
+    // later valid timestamp; the base kept only where it strictly beats the
+    // change). A derived upsert carries new's record, which the base then
+    // never strictly beats, so osmium's application of pbfhogg's OSC keeps
+    // it; built by pbfhogg's apply-changes (last change by position), new
+    // could hold an equal-version, earlier-timestamp or claimless change that
+    // osmium's roundtrip drops, a failure blamed on pbfhogg. It also makes
+    // osmium's first read of the base a run reading no pbfhogg output. The
+    // base's uniqueness stays a precondition: osmium collapses a repeated
+    // base ID that pbfhogg's apply would carry, and pbfhogg's derive then
+    // refuses the pair, a failure this check still charges to pbfhogg.
+    let new_osm = outdir.join("new.osm.pbf");
+    harness.msg("--- creating 'new' PBF via osmium apply-changes ---");
+    let captured = harness.reference(
+        &ToolRun::osmium("derive-changes-new.1")
+            .arg("apply-changes")
+            .input(pbf, Origin::Other)
+            .input(osc, Origin::Other)
+            .args(&["--output-header", "sorting=Type_then_ID", "-o"])
+            .output(&new_osm)
+            .arg("--overwrite"),
+        &outdir.join("osmium-new.stdout"),
+    )?;
+    harness.require_success(&captured, "osmium apply-changes (new)")?;
+    // pbfhogg reads new through its header claim, so the claim and the body
+    // order are settled before pbfhogg runs: either failing is the
+    // reference's, not a pbfhogg verdict.
+    if !pbf_frames::header(&new_osm, Origin::Other)?.optional_sorted() {
+        return Err(Error::Tool(format!(
+            "osmium apply-changes was asked for --output-header sorting=Type_then_ID, but {} \
+             does not declare {}",
+            new_osm.display(),
+            pbf_frames::SORT_TYPE_THEN_ID
+        )));
+    }
+    let (ordered, _) = opl_compare::order_as(harness, (&new_osm, Origin::Other), Policy::CONTENT)?;
+    if !ordered {
+        return Err(Error::Tool(format!(
+            "osmium apply-changes wrote {} out of strict kind and ID order, so it cannot be the \
+             derive's NEW",
+            new_osm.display()
+        )));
+    }
+
+    // osmium writes no indexdata; pbfhogg cat indexes every blob of an
+    // unindexed input, giving the indexed derive its indexed pair. The copy
+    // is a pbfhogg artifact read only by pbfhogg; every comparison and every
+    // osmium run reads osmium's new.
+    let new_pbf = outdir.join("new-indexed.osm.pbf");
+    harness.msg("--- indexing 'new' with pbfhogg cat ---");
+    let captured = harness.pbfhogg_discard(
+        PbfArgv::new("cat")
+            .input(&new_osm)
+            .output(&new_pbf)
+            .memoized_output(),
+    )?;
+    harness.require_output(&captured, "pbfhogg cat (indexing new)", &new_pbf)?;
 
     // Step 2: Derive changes with both tools. The two pbfhogg derives, the
     // indexed one and its rerun on the pair stripped of indexdata, take
@@ -150,7 +214,7 @@ pub fn run(
         &ToolRun::osmium("derive-changes.1")
             .arg("derive-changes")
             .input(pbf, Origin::Other)
-            .input(&new_pbf, Origin::Pbfhogg)
+            .input(&new_osm, Origin::Other)
             .arg("-o")
             .output(&osmium_osc)
             .arg("--overwrite"),
@@ -220,7 +284,7 @@ pub fn run(
     // strict comparisons could only pass.
     let operands = [
         (rt_pbfhogg.as_path(), Origin::Pbfhogg),
-        (new_pbf.as_path(), Origin::Pbfhogg),
+        (new_osm.as_path(), Origin::Other),
         (rt_cross.as_path(), Origin::Other),
         (rt_osmium.as_path(), Origin::Other),
     ];
@@ -252,10 +316,7 @@ pub fn run(
                     label: "roundtrip-pbfhogg",
                     record: "roundtrip-pbfhogg order",
                 },
-                Role::Judged {
-                    label: "new",
-                    record: "new order",
-                },
+                Role::Reference { label: "new" },
             )
         } else {
             (Role::Required, Role::Required)
@@ -293,7 +354,7 @@ pub fn run(
     if !verdicts[2].1.is_pass() {
         let pbfhogg_ok = verdicts[0].1.is_pass();
         if let Some(osmium_ok) =
-            osmium_omission_explains(harness, &outdir, pbf, &new_pbf, &rt_osmium)?
+            osmium_omission_explains(harness, &outdir, pbf, &new_osm, &rt_osmium)?
         {
             verdicts[2].1 = Verdict::from_pass(osmium_ok);
             verdicts[3].1 = Verdict::from_pass(osmium_ok && pbfhogg_ok);
@@ -330,7 +391,7 @@ fn osmium_omission_explains(
     let retained = opl_compare::osmium_derive_roundtrip(
         harness,
         (old, Origin::Other),
-        (new, Origin::Pbfhogg),
+        (new, Origin::Other),
         &expected,
     )?;
     if retained == 0 {
@@ -400,8 +461,8 @@ fn refused(
 /// the indexed run's OSC exactly.
 ///
 /// pbfhogg diff has a separate code path for inputs without indexdata, meant
-/// to write the same OSC, full metadata included. apply-changes refuses an
-/// unindexed base, so a raw variant cannot drive this check; stripping both
+/// to write the same OSC, full metadata included. The check refuses an
+/// unindexed base, so a raw variant cannot drive it; stripping both
 /// sides of the pair verified above can. The indexed OSC is cross-checked
 /// against osmium by the roundtrips, so matching it holds the unindexed path
 /// to osmium too.

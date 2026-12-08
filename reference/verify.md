@@ -202,7 +202,10 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
   their arrays is not judged, since an undeclared output may carry them. The sort
   check holds its input to its domain of one object per kind and ID before
   judging anything pbfhogg did. A `HistoricalInformation` header is
-  refused. If the input decoding does not establish strict order, the
+  refused. pbfhogg sort gets `--force` on a wholly unindexed input, so a
+  raw variant exercises its supported fallback rather than its refusal; an
+  input mixing indexed and unindexed blobs is a verifier error. If the
+  input decoding does not establish strict order, the
   reference sort runs first and its output is scanned. A repeated object
   anywhere in the input (across blobs included) is a verifier error. A
   snapshot header can accompany `visible=false` records, which also keep
@@ -217,7 +220,7 @@ on the pbfhogg CLI judging its own output, except at the residues listed in
   none repeated. Where the output is a side of a strict element comparison
   and nothing that can fail comes between, the verdict is read from that
   comparison's own decodings (`opl_compare::compare_judged`): sort's output,
-  derive-changes' new and pbfhogg roundtrip, pbfhogg's side of the
+  derive-changes' pbfhogg roundtrip, pbfhogg's side of the
   input-order family's comparison (cat, tags-filter, getid, getparents,
   add-locations-to-ways), both sides of each extract strategy, and each
   multi-extract region on input that repeats no ID. At the first step-down the merge stops pairing,
@@ -488,9 +491,8 @@ directory retains its files for diagnosis, and later runs always launch
 their own producers.
 
 The shared producers are the initial `apply-changes` in apply-changes and
-both diff checks, `degrade --strip-indexdata` of the base in check-ids,
-repack and both diff checks, the same strip of the applied PBF in both diff
-checks, and the simple polygon extract in extract and multi-extract's
+the text diff check, `degrade --strip-indexdata` of the base in check-ids,
+repack and both diff checks, and the simple polygon extract in extract and multi-extract's
 sequential baseline. The buffered baselines and the judged direct runs
 use distinct entries. The `--locations-on-ways` apply has distinct argv.
 Check-ids' fixed indexed fixture for `append_empty_claim` is produced
@@ -800,10 +802,12 @@ pbfhogg output (only the dataset input, osmium outputs or verifier-made
 files) is a verifier error, whatever osmium printed: libosmium refusing a
 dataset with zstd blobs is the comparison's limit, not a pbfhogg verdict.
 A run that read a pbfhogg output fails the check, as in brokkr. That is a
-presumption, not a proof: osmium names no file in its refusal, so a run
-over the dataset and a pbfhogg output together (derive-changes reads the
-base and pbfhogg's new PBF) cannot say which it rejected, and an exit
-independent of every input still reads as pbfhogg's. An accepted exit that
+presumption, not a proof: osmium names no file in its refusal, and an
+exit independent of every input still reads as pbfhogg's. Where a run
+reads the dataset beside a pbfhogg output (osmium applying pbfhogg's OSC
+to the base in diff --format osc), osmium has already read that dataset
+in an earlier run of the same check that read no pbfhogg output, so a
+dataset osmium refuses is a verifier error there first. An accepted exit that
 leaves a declared output missing is a verifier error whatever the run read,
 since nothing inspects the output's contents there.
 
@@ -1431,10 +1435,13 @@ both versions in stderr, and no publication. Allow-version-regression must
 instead match positional survivors. The model separately predicts osmium's
 highest-version, latest-timestamp, latest-position survivors, and checks
 osmium against that prediction. This cross-check is omitted, and named in
-the claim, for input objects mixing present and absent timestamps. The
+the claim, for input objects mixing present and absent timestamps. Neither
+side of the cross-check is pbfhogg's (osmium reads only the inputs and the
+verifier's fixtures), so a disagreement is a verifier error, not a FAIL. The
 inputs, their replay and fixed precedence/regression/delete-body fixtures
 run through the production check; each fixture must demonstrate its intended
-property before judging. Scratch is declared only for multiple-input,
+property, a timestamp on every change included, before judging, and one
+that does not is a verifier error. Scratch is declared only for multiple-input,
 non-simplifying runs with jobs other than 1.
 
 OSC tags-filter runs four cases: `highway=primary`, `amenity=restaurant`,
@@ -1447,8 +1454,10 @@ section-boundary identity.
 
 
 Diff accepts `--format text|osc` (default text), `--osc-seq` or one fixture
-`--osc`. Both formats build the second PBF with buffered apply-changes;
-the selected OSC uses the snapshot fallback and is watched. Direct IO
+`--osc`. Text diff builds the second PBF with buffered pbfhogg
+apply-changes; OSC diff builds it with `osmium apply-changes
+--output-header sorting=Type_then_ID` and indexes it with buffered pbfhogg
+`cat` for its derives (see below); the selected OSC uses the snapshot fallback and is watched. Direct IO
 reaches only the diff under test. Without the optional sort feature, both
 formats must refuse the input as OLD and as NEW against an osmium-sorted
 copy: exit 2, advice naming the input and no publication or text listing.
@@ -1483,6 +1492,21 @@ stripped verbose listing must match byte for byte, plain listings must
 match its headers, and all summaries and exits must match independent
 content counts. Which equally short edit script is chosen is not judged.
 
+OSC diff refuses an unindexed base as a verifier error (its indexed
+derive and pbfhogg's roundtrip apply need indexdata). Its new is osmium's
+application of the OSC to the base, a run reading no pbfhogg output, held
+to its sort declaration and to strict order (either missing is a verifier
+error) before pbfhogg reads it. Every new record is then one osmium's own
+precedence chose over the base, so an upsert carrying it is never dropped
+when osmium applies a derived OSC; built by pbfhogg's apply, new could hold
+an equal-version, earlier-timestamp or claimless change osmium's roundtrip
+drops, a failure that read as pbfhogg's. The replay argument assumes an
+OSC on which osmium's comparator is a strict weak order (no object mixing
+an invalid timestamp with two distinct valid ones at one version) and a
+base holding each object once: osmium collapses a repeated base ID while
+building new, and pbfhogg's derive then refuses the pair, which this check
+still records as pbfhogg's failure. pbfhogg derives from an indexed `cat`
+copy of new; every comparison and osmium run reads osmium's new.
 OSC diff derives with both tools and applies each result with its
 producing tool; osmium also applies pbfhogg's OSC, so what that OSC means
 is decided by a tool other than pbfhogg. All three roundtrips are compared
@@ -1497,8 +1521,10 @@ retains any old object, osmium's roundtrip must instead equal new plus
 exactly those old records, unchanged, and pbfhogg's roundtrip against
 osmium's passes only when that holds and pbfhogg's equals new. The residue
 is reported as consistent with the omission (the snapshots cannot tell an
-omitted delete from an ignored one). Every other difference, the
-same-version content change osmium's derive misses included, still fails.
+omitted delete from an ignored one). Every other difference still fails,
+including a content change osmium's derive misses because it compares
+versions and treats the records as equal (same version, timestamps equal or
+not both valid), which an OSC change tying the base can put into new.
 The four ordinary PBF pairs can use decoding summaries for strict
 equality. With no stored summary hit, the verifier tries one shared pass
 if the distinct pinned CONTENT decodings fit the 16 GiB decoding budget
@@ -1516,7 +1542,7 @@ check immediately.
 
 When the osmium roundtrip differs from new and the model retains old
 records, its verifier-written expected OPL is checked by an independent
-merge. New and pbfhogg's roundtrip must be strictly ordered. The unindexed
+merge. pbfhogg's roundtrip must be strictly ordered. The unindexed
 pair must produce the indexed OSC's exact decompressed bytes, including
 metadata.
 
@@ -1578,8 +1604,8 @@ except these, each kept because nothing independent covers it:
   single-pass/sequential parity; `extract` holds extraction to osmium.
 - Inputs pbfhogg builds rather than judges: `degrade --strip-indexdata`
   copies (diff, diff --format osc, check-ids, repack), `apply-changes`
-  building the diff checks' second PBF, and `cat`/`degrade` deriving
-  check-ids fixtures. A defect there changes what is compared, never how.
+  building the text diff's second PBF, `cat` indexing osmium's second PBF
+  for diff --format osc, and `cat`/`degrade` deriving check-ids fixtures. A defect there changes what is compared, never how.
 - Informational lines, which carry no verdict.
 
 ## Migration evidence and ownership

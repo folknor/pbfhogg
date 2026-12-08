@@ -591,10 +591,15 @@ fn judge_osmium(
         harness,
         &format!("{label}: osmium merge-changes -s as modelled"),
     );
+    // Neither side is pbfhogg's: osmium read only the dataset OSCs and the
+    // verifier's fixtures, and the model is the verifier's. A disagreement
+    // means the verifier cannot trust its own reading, not that pbfhogg is
+    // wrong, so it is a verifier error; verdicts already recorded stay in
+    // the check's line.
     if !cmp.is_equal() {
-        return Err(Error::Failed(format!(
-            "{label}: osmium merge-changes -s keeps other changes than brokkr's model of \
-             it predicts, so the reading of the inputs cannot be trusted"
+        return Err(Error::Tool(format!(
+            "{label}: osmium merge-changes -s keeps other changes than the verifier's model \
+             of it predicts, so the reading of the inputs cannot be trusted"
         )));
     }
     Ok(())
@@ -633,8 +638,10 @@ fn expect_regression(
     regression: &Regression,
     what: &str,
 ) -> Result<(), Error> {
+    // `out` is in a directory the verifier made for this case; a file there
+    // before the run is the verifier's own state, not a pbfhogg verdict.
     if listing::exists(out)? {
-        return Err(Error::Failed(format!(
+        return Err(Error::Tool(format!(
             "{} exists before the run that must not publish it",
             out.display()
         )));
@@ -777,10 +784,20 @@ fn fixture_shows(fixture: &Fixture, model: &Model) -> Result<(), Error> {
             lacks.push("no surviving node delete without a location".to_owned());
         }
     }
+    // A fixture mixing changes with and without a timestamp would skip the
+    // osmium cross-check it exists to feed.
+    if model.unordered > 0 {
+        lacks.push(format!(
+            "{} objects mix changes with and without a timestamp",
+            model.unordered
+        ));
+    }
+    // The fixtures are the verifier's own files: one that lost its property
+    // is a verifier error, never a pbfhogg verdict.
     if lacks.is_empty() {
         Ok(())
     } else {
-        Err(Error::Failed(format!(
+        Err(Error::Tool(format!(
             "fixture {} does not show what it exists for: {}",
             fixture.name,
             lacks.join("; ")
@@ -818,19 +835,13 @@ fn judge_fixture(harness: &mut Harness, outdir: &Path, fixture: &Fixture) -> Res
     let probe_dir = dir.join("probe");
     std::fs::create_dir(&probe_dir)?;
     fixture_shows(fixture, &model(&concatenated, &probe_dir)?)?;
-    let model = judge(
+    judge(
         harness,
         &dir_case,
         &format!("fixture {}", fixture.name),
         &files,
         &fixture_paths,
     )?;
-    if model.unordered > 0 {
-        return Err(Error::Failed(format!(
-            "fixture {} mixes changes with and without a timestamp",
-            fixture.name
-        )));
-    }
     Ok(())
 }
 
@@ -842,7 +853,7 @@ fn judge_fixture(harness: &mut Harness, outdir: &Path, fixture: &Fixture) -> Res
 /// (`reference/verify.md`, "Decoding summaries").
 pub fn run(harness: &mut Harness, oscs: &[PathBuf]) -> Result<Option<String>, Error> {
     if oscs.is_empty() {
-        return Err(Error::Failed(
+        return Err(Error::Tool(
             "merge-changes needs at least one change file".into(),
         ));
     }
@@ -881,7 +892,7 @@ pub fn run(harness: &mut Harness, oscs: &[PathBuf]) -> Result<Option<String>, Er
 
     let cross = if once_model.unordered == 0 {
         format!(
-            "osmium merge-changes -s keeps exactly the changes brokkr's model of it predicts, \
+            "osmium merge-changes -s keeps exactly the changes the verifier's model of it predicts, \
              on the inputs, their replay and every fixture, its highest-version-then-timestamp \
              rule picking another change than pbfhogg's for {} of the inputs' {} objects",
             once_model.divergent, once_model.objects

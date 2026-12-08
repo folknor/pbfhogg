@@ -312,7 +312,8 @@ fn assert_derive_refusal(h: &mut harness::Harness, fault: &str, judged: &super::
     let check = h.run.dir.join("checks/derive-changes");
     let decodings = h.run.dir.join("decodings");
     h.run.decodings.discard();
-    assert!(decodings.join("2.opl").is_file(), "new OPL must be kept");
+    // new is decoded first, by its order check before pbfhogg reads it.
+    assert!(decodings.join("1.opl").is_file(), "new OPL must be kept");
     let first = std::fs::read_to_string(check.join("roundtrip-pbfhogg-vs-new.diff.txt")).unwrap();
     assert!(
         !check
@@ -329,7 +330,7 @@ fn assert_derive_refusal(h: &mut harness::Harness, fault: &str, judged: &super::
                 .unwrap()
                 .contains("line 2: an object at or below")
         );
-        assert!(decodings.join("1.opl").is_file());
+        assert!(decodings.join("2.opl").is_file());
         assert_eq!(first, "+n1 Tm=sorted x1 y1\n-n2 T x1 y1\n");
     } else {
         assert_eq!(judged.status, harness::CheckStatus::Environment);
@@ -341,7 +342,7 @@ fn assert_derive_refusal(h: &mut harness::Harness, fault: &str, judged: &super::
                 .unwrap()
                 .contains("osmium could not allocate memory")
         );
-        assert!(!decodings.join("1.opl").exists());
+        assert!(!decodings.join("2.opl").exists());
         assert!(first.is_empty());
     }
 }
@@ -430,6 +431,13 @@ pub fn tool(args: &[OsString]) -> i32 {
     match args[0] {
         "fileinfo" => print!("{}", fake_pbf::fileinfo(1, 0, 10)),
         "diff" => return diff_tool(&args, &fault, &check),
+        // pbfhogg cat indexing osmium's new for the derive: a byte copy, so
+        // the copy decodes as the new it came from.
+        "cat" => {
+            assert!(ours, "only pbfhogg cats here: {args:?}");
+            let input = args.iter().find(|a| a.ends_with("/new.osm.pbf")).unwrap();
+            std::fs::copy(input, value("--output")).unwrap();
+        }
         "renumber" | "apply-changes" | "sort" | "degrade" | "derive-changes" => {
             let output = value(if args.contains(&"--output") {
                 "--output"

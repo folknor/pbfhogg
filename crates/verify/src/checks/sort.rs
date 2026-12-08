@@ -116,11 +116,18 @@ pub(crate) fn run(h: &mut Harness, pbf: &Path, direct_io: bool) -> Result<Option
     }
     let theirs = expected(h, pbf, &outdir, header.optional_feature("LocationsOnWays"))?;
 
+    // sort refuses a wholly unindexed input unless `--force` asks for its
+    // supported fallback, which is what an unindexed variant exists to test
+    // here. A file mixing indexed and unindexed blobs is refused by the
+    // framing reader as a verifier error.
+    let unindexed =
+        crate::pbf_frames::framing(pbf, Origin::Other)? == crate::pbf_frames::Framing::Unindexed;
     let ours = outdir.join("pbfhogg.osm.pbf");
     let ended = h.pbfhogg(
         PbfArgv::new("sort")
             .input(pbf)
             .output(&ours)
+            .arg_if(unindexed, "--force")
             .arg_if(direct_io, "--direct-io"),
         &outdir.join("pbfhogg.stdout"),
     )?;

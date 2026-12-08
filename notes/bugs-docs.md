@@ -56,3 +56,18 @@ encodings also differ on re-encode: plain Info maps only -1 to absent
 dense re-encode (`reencoded_version` in `owned.rs`) writes -2 as decoded.
 Either the deviation is recorded, or the input is refused as libosmium does.
 
+## DOC-144 - A read-pipeline rerun command names an unreachable commit
+
+Reported by: the DOC-007 scout (2026-12-08), lateral; verified at
+`ded3e9fc`.
+
+`reference/performance/read-pipeline.md`, section "Way hook carries the
+validator's ref count", names `24a1b3c6` as the measured variant and gives
+the rerun command `brokkr bench --rounds 4 --commit 87606898 --commit
+24a1b3c6 ...`. `24a1b3c6` is not an ancestor of HEAD; the change landed as
+`6e3224dc` ("Expose a validated per-way projection from block
+construction"). Under the standing rule for these records (rerun commands
+cite reachable commits, measured hashes stay for provenance), the command
+should name `6e3224dc` and the text keep `24a1b3c6` only as the hash that
+was measured.
+

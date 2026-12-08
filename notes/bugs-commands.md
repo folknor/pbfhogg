@@ -118,3 +118,20 @@ representation without per-record heap allocations (one string arena or
 borrowed decoded block per worker result, encoded by the batch), then
 a matched planet cell. The way phase (280 s at 7.8 cores) likely has the
 same shape and was not attributed.
+
+## CMD-121 - Export writes a feature whose every tag was a reserved name
+
+Reported by: the CMD-038 scout (2026-12-08), lateral; verified at
+`ded3e9fc`.
+
+`export` decides whether a node or way is tagged from its raw tag iterator
+(`node` and `way` in `crates/lib/src/commands/export/mod.rs` test
+`tags.clone().next()`), before reserved-name suppression in
+`properties.rs`. A node whose only tag is `@id=x` (or, under
+`--metadata`, `@user=x`) is therefore exported as a feature carrying only
+identity properties. osmium export's `add_tags` reports no tags when every
+tag was dropped and skips the feature unless `keep_untagged` is set
+(`export_format_json.cpp`). No test, DEVIATIONS.md entry or CLI reference
+text covers the case. Either judge "tagged" after suppression, as osmium
+does, or record the difference in DEVIATIONS.md and the export section of
+`docs/cli/commands.md`.

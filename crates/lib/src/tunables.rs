@@ -1808,6 +1808,16 @@ pub(crate) const PATH_COVER_UV_SLACK: f64 = 1e-9;
 /// near it; the builder refuses one past it as a broken invariant.
 pub(crate) const ADMIN_FRAME_MAX_ABS_LONGITUDE_DEG: f64 = 1e5;
 
+/// Edge midpoints of one ring lying on the boundary of another that ring
+/// assembly (`geo::assemble_rings`) will pass over before taking two rings
+/// of one connected graph as not provably disjoint, and refusing them. Each
+/// such midpoint costs an exact scan of the other ring, so without a cap a
+/// ring touching another at every one of its edge midpoints costs time
+/// quadratic in the rings' length. Rings that touch at shared nodes never
+/// reach it (edges at a shared node are not witnesses); only rings that
+/// touch, through distinct nodes, at more midpoints than this are refused.
+pub(crate) const RING_DISJOINTNESS_MAX_BOUNDARY_WITNESSES: usize = 64;
+
 /// Longest piece, in radians of the path's own (lat, lon) parameter
 /// (`sqrt(dlat^2 + dlon^2)`), the path cover turns into one chord. It keeps
 /// every chord far from antipodal and short enough that the cube faces it can

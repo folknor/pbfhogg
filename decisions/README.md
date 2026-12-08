@@ -256,7 +256,8 @@ transient process note retired at the 0.3.0 release (commit `30ca861`);
   cell a query is assigned (every containing polygon listed, once; a flag
   means every query assigned the cell is inside), so the reader reads only
   the query's own cell and skips the test for flagged entries; a polygon
-  with a ring unwrapped past 1e5 degrees is dropped. Amends ADR-0022.
+  with a ring unwrapped past 1e5 degrees fails the build as a broken
+  invariant. Amends ADR-0022.
 - [ADR-0030](0030-selective-id-reads-are-one-pass-at-every-blob-count.md) -
   `getparents`, like `getid`, reads its input in one pipelined pass at every
   blob count, a rejected payload unread and an unknown frame passed over by

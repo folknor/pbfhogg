@@ -396,28 +396,18 @@ fn assemble_one_relation(
 /// (`geo::pip_ring_frame`): a ring the unwrapping rule applies to is measured
 /// with its longitudes unwrapped, so a narrow ring across the antimeridian
 /// scores its own width, not the width of the rest of the world. Assembly
-/// has withheld every ring whose lift does not close
-/// (`geo::frame_is_start_invariant`), so the lifted ring is a closed polygon
-/// and its area does not depend on the vertex it starts at beyond f64
-/// rounding. A ring left as given is measured by `geo::signed_area`. `outer_f64` is the same closed
-/// ring as `(lon, lat)` degrees.
-fn ranking_area(outer_ring: &[(i32, i32)], outer_f64: &[(f64, f64)]) -> f64 {
-    let std::borrow::Cow::Owned(frame) = crate::geo::pip_ring_frame(outer_f64) else {
-        return crate::geo::signed_area(outer_ring).abs();
-    };
-    let Some(&(first_lon, first_lat)) = frame.first() else {
-        return 0.0;
-    };
-    // Shoelace about the first vertex (cancellation stays local), then from
-    // square degrees to square decimicrodegrees.
-    let local = |&(lon, lat): &(f64, f64)| (lon - first_lon, lat - first_lat);
-    let twice: f64 = frame
-        .iter()
-        .map(local)
-        .zip(frame.iter().cycle().skip(1).map(local))
-        .map(|((xi, yi), (xj, yj))| xi * yj - xj * yi)
-        .sum();
-    (twice / 2.0).abs() * 1e14
+/// has withheld every ring whose lift does not close or has an edge of
+/// exactly half a turn (`geo::frame_is_start_invariant`), so the lifted ring
+/// is a closed polygon. Its shoelace is summed exactly in integers
+/// (`geo::lifted_doubled_area`) and rounded once to `f32`, so the stored
+/// score does not depend on the vertex the ring starts at or the way it
+/// runs, and equal areas tie exactly.
+fn ranking_area(outer_ring: &[(i32, i32)]) -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let doubled = crate::geo::lifted_doubled_area(outer_ring).unsigned_abs() as f32;
+    // Halving is exact: no area of an E7 ring is small enough to be
+    // subnormal in f32.
+    doubled / 2.0
 }
 
 /// Assemble a relation from its decoded member ways, outer and inner
@@ -476,8 +466,7 @@ fn assemble_decoded(
             continue;
         };
 
-        #[allow(clippy::cast_possible_truncation)]
-        let area = ranking_area(outer_ring, &outer_f64) as f32;
+        let area = ranking_area(outer_ring);
 
         // Add inner rings (holes) that fall inside this outer ring.
         //
@@ -1118,19 +1107,52 @@ mod tests {
     /// from the seam. A non-crossing ring keeps the exact raw shoelace.
     #[test]
     fn ranking_area_is_taken_in_the_containment_frame() {
-        let score = |lon0, lat0, lon1, lat1| {
-            ranking_area(
-                &rect_ring_e7(lon0, lat0, lon1, lat1),
-                &rect_lonlat(lon0, lat0, lon1, lat1),
-            )
-        };
+        let score = |lon0, lat0, lon1, lat1| ranking_area(&rect_ring_e7(lon0, lat0, lon1, lat1));
         let narrow = score(179.0, -1.0, -179.0, 1.0);
         let wide = score(175.0, -1.0, -175.0, 1.0);
         let twin = score(10.0, -1.0, 12.0, 1.0);
         assert!(narrow < wide, "{narrow} !< {wide}");
-        assert!((narrow - twin).abs() <= twin * 1e-9, "{narrow} != {twin}");
-        let ring = rect_ring_e7(10.0, -1.0, 12.0, 1.0);
-        assert_eq!(twin, crate::geo::signed_area(&ring).abs());
+        // Two degrees by two, in square decimicrodegrees, exactly.
+        assert_eq!(narrow, twin);
+        assert_eq!(twin, 4e14_f32);
+    }
+
+    /// The stored score is exact, so no rotation or direction of a ring
+    /// across the antimeridian can move it, even at f64 roundoff scale: a
+    /// bow tie across the seam, whose shoelace is exactly zero, scores zero
+    /// from every start, where a floating sum about the first vertex left
+    /// a few units of roundoff from some.
+    #[test]
+    fn ranking_area_does_not_depend_on_ring_start() {
+        let (west, east) = (1_791_234_567, -1_787_654_321);
+        let (south, north) = (123_456_789, 987_654_321);
+        let bow_tie: Vec<(i32, i32)> = vec![
+            (south, west),
+            (north, east),
+            (south, east),
+            (north, west),
+            (south, west),
+        ];
+        for ring in rotations(&bow_tie) {
+            assert_eq!(ranking_area(&ring), 0.0, "{ring:?}");
+        }
+        // The direct cast rounds the exact area once: 2^60 + 2^36 + 1
+        // square E7 rounds up to f32's next value above 2^60, where a
+        // cast through f64 would drop the 1 and round down to 2^60.
+        let (w, h) = (1_i32 << 30, (1_i32 << 30) + 64);
+        let notched = vec![
+            (0, 0),
+            (0, w),
+            (h, w),
+            (h, 1),
+            (h + 1, 1),
+            (h + 1, 0),
+            (0, 0),
+        ];
+        let expected = (1_u64 << 60) + (1_u64 << 37);
+        #[allow(clippy::cast_precision_loss)]
+        let expected = expected as f32;
+        assert_eq!(ranking_area(&notched), expected);
     }
 
     /// Whether `outer` owns `hole`, both closed assembled rings.

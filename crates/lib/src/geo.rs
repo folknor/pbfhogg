@@ -368,6 +368,15 @@ pub fn point_in_ring(px: f64, py: f64, ring: &[(f64, f64)]) -> bool {
 
 /// One crossing of the ray cast by [`point_in_ring`]. The edge ends at
 /// `current`, which anchors the interpolation in the crossing expression.
+///
+/// The anchor follows the ring's direction, so two rings sharing an edge
+/// but running it opposite ways (two holes splitting one area) round its
+/// intercept differently, and a point within that rounding of the shared
+/// edge can fall in neither. Anchoring at the lower-latitude end would make
+/// the two intercepts identical, but this expression, rounding included, is
+/// the predicate a geocode index's admin cover is stated over (ADR-0029), so
+/// changing it is a format change; the difference stays inside the
+/// rounding every edge's intercept already has.
 #[inline]
 pub(crate) fn ray_crosses_ring_edge(
     px: f64,
@@ -469,26 +478,32 @@ pub fn ring_crosses_antimeridian(ring: &[(f64, f64)]) -> bool {
 /// Largest absolute longitude, in degrees, for which a ring is unwrapped by
 /// the shift-by-a-turn loops. It covers every longitude an `i32`
 /// decimicrodegree value can spell (about 214.75 degrees), so every ring a
-/// geocode index stores, corrupt ones included, keeps the exact frame it has
-/// always had: the builder's cover was computed in that frame (ADR-0022).
+/// geocode index stores is eligible for them; each ring the builder
+/// publishes keeps the exact frame its cover was computed in (ADR-0022),
+/// as `unwrap_ring_longitudes` explains.
 const UNWRAP_LOOP_LON_LIMIT_DEG: f64 = 215.0;
 
 /// Unwrap longitudes into a continuous sequence to avoid the ±180° discontinuity.
 ///
-/// Two paths, chosen per ring. When every longitude is within
-/// [`UNWRAP_LOOP_LON_LIMIT_DEG`] the loops below shift each vertex a turn at
-/// a time, re-testing the rounded difference after every shift. That exact
-/// rounding sequence is the frame stored indexes were built against, and a
-/// closed form does not reproduce it (a difference that rounds to exactly
-/// -540 takes one closed-form turn but two loop turns), so it is kept
-/// verbatim. It terminates: with the first longitude in range every shift
-/// below 2^62 makes strict progress and none can step past it. Work is
-/// proportional to how far the ring winds, as it always was.
+/// Two paths. When every longitude of the ring is within
+/// [`UNWRAP_LOOP_LON_LIMIT_DEG`], and while the previous unwrapped longitude
+/// is within `tunables::ADMIN_FRAME_MAX_ABS_LONGITUDE_DEG`, the loops below
+/// shift each vertex a turn at a time, re-testing the rounded difference
+/// after every shift. That exact rounding sequence is the frame stored
+/// indexes were built against, and a closed form does not reproduce it (a
+/// difference that rounds to exactly -540 takes one closed-form turn but two
+/// loop turns), so it is kept verbatim. Every ring the geocode builder
+/// publishes stays inside that frame bound (it fails the build otherwise),
+/// so by induction from the first vertex each such ring takes the loops at
+/// every vertex and keeps its exact frame. The bound also caps the loops at
+/// a few hundred shifts per vertex, so a ring winding round a pole many
+/// times costs time linear in its length, not in its winding.
 ///
-/// Any other ring (a non-finite or far out-of-range longitude, reachable only
-/// through the public `geo` functions, whose results are unspecified there)
-/// takes a closed-form turn count instead. The loops would never finish on it:
-/// subtracting 360 leaves infinity, or `1e308`, unchanged.
+/// Past the bound, and for any ring with a non-finite or far out-of-range
+/// longitude (reachable only through the public `geo` functions, whose
+/// results are unspecified there), each vertex takes a closed-form turn
+/// count instead. The loops would never finish on such a ring: subtracting
+/// 360 leaves infinity, or `1e308`, unchanged.
 fn unwrap_ring_longitudes(ring: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut out = Vec::with_capacity(ring.len());
     if ring.is_empty() {
@@ -503,7 +518,9 @@ fn unwrap_ring_longitudes(ring: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut prev_unwrapped_lon = first_lon;
 
     for &(lon, lat) in &ring[1..] {
-        let adjusted = if looped {
+        let adjusted = if looped
+            && prev_unwrapped_lon.abs() <= crate::tunables::ADMIN_FRAME_MAX_ABS_LONGITUDE_DEG
+        {
             let mut adjusted = lon;
             while adjusted - prev_unwrapped_lon > 180.0 {
                 adjusted -= 360.0;
@@ -978,36 +995,32 @@ fn dp_split(pts: &[(f64, f64)], start: usize, end: usize, tolerance_sq: f64) -> 
 
 mod rings;
 #[cfg(feature = "commands")]
-pub(crate) use rings::{OuterFrame, frame_is_start_invariant, ring_is_collinear};
+pub(crate) use rings::{
+    OuterFrame, frame_is_start_invariant, lifted_doubled_area, ring_is_collinear,
+};
 pub use rings::{Ring, RingMember, RingRefusal, assemble_rings};
 
 /// Compute the signed area of a ring in decimicrodegree² units.
 ///
 /// Tuples are `(lat_e7, lon_e7)`, matching [`assemble_rings`]. Positive means
 /// counter-clockwise on the map (exterior), negative means clockwise (hole).
-/// Uses a ring-local origin to avoid cancellation of world-scale coordinates.
+/// The shoelace sum is exact (integer), so the area is the same whatever
+/// vertex the ring starts at, rounded once to `f64`.
 pub fn signed_area(ring: &[(i32, i32)]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
-    let mut area = 0.0_f64;
-    let origin_lat = f64::from(ring[0].0);
-    let origin_lon = f64::from(ring[0].1);
     let n = ring.len();
-    for i in 0..n {
-        let j = (i + 1) % n;
-        let (xi, yi) = (
-            f64::from(ring[i].1) - origin_lon,
-            f64::from(ring[i].0) - origin_lat,
-        );
-        let (xj, yj) = (
-            f64::from(ring[j].1) - origin_lon,
-            f64::from(ring[j].0) - origin_lat,
-        );
-        area += xi * yj;
-        area -= xj * yi;
-    }
-    area / 2.0
+    let doubled: i128 = (0..n)
+        .map(|i| {
+            let (yi, xi) = ring[i];
+            let (yj, xj) = ring[(i + 1) % n];
+            i128::from(xi) * i128::from(yj) - i128::from(xj) * i128::from(yi)
+        })
+        .sum();
+    #[allow(clippy::cast_precision_loss)]
+    let doubled = doubled as f64;
+    doubled / 2.0
 }
 
 // ---------------------------------------------------------------------------
@@ -1181,6 +1194,35 @@ mod tests {
         let a = 2f64.powi(63);
         let ring = [(a, 0.0), (a + 2048.0, 0.0), (a, 1.0), (a, 0.0)];
         let _ = point_in_ring_with_antimeridian(0.0, 0.5, &ring);
+    }
+
+    /// A ring winding round a pole many times costs time linear in its
+    /// length: past the frame bound the unwrap stops shifting a turn at a
+    /// time. Below the bound it keeps the turn-at-a-time frame exactly.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn unwrapping_a_winding_ring_is_linear_in_its_length() {
+        let turns = 200_000;
+        let ring: Vec<(f64, f64)> = (0..turns)
+            .flat_map(|_| [(120.0, 80.0), (-120.0, 80.0), (0.0, 80.0)])
+            .collect();
+        let unwrapped = unwrap_ring_longitudes(&ring);
+        assert_eq!(unwrapped.len(), ring.len());
+        let bound = crate::tunables::ADMIN_FRAME_MAX_ABS_LONGITUDE_DEG;
+        // Up to the bound every step is the turn-at-a-time step: 120 east.
+        let within = unwrapped
+            .windows(2)
+            .take_while(|w| w[0].0.abs() <= bound)
+            .count();
+        assert!(within > 100);
+        assert!(
+            unwrapped[..=within]
+                .windows(2)
+                .all(|w| w[1].0 - w[0].0 == 120.0)
+        );
+        // Past it the closed form keeps the same 120-degree steps.
+        let last = unwrapped[unwrapped.len() - 1].0;
+        assert!(last > 120.0 * f64::from(turns) * 2.0, "{last}");
     }
 
     #[test]

@@ -181,7 +181,9 @@ impl RayEdge {
 
     fn crossing_lon(&self, lat: f64) -> f64 {
         // Match geo::point_in_ring's edge direction and operation order.
-        // A precomputed slope would change rounding near an edge.
+        // A precomputed slope would change rounding near an edge, and so
+        // would anchoring at a direction-independent end (see
+        // geo::ray_crosses_ring_edge for why the anchor stays).
         self.d_lon * (lat - self.lat) / self.d_lat + self.lon
     }
 

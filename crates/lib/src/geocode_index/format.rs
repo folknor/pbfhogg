@@ -679,12 +679,14 @@ record! {
     #[derive(Debug, Clone, Copy)]
     pub struct AdminPolygon {
         /// The outer ring's planar area in square decimicrodegrees, holes not
-        /// subtracted (for smallest-polygon selection). The builder takes it
-        /// in the containment frame (`geo::pip_ring_frame`) for a ring that
-        /// frame unwraps with zero net winding, raw otherwise. The current
-        /// builder publishes no ring that winds, but an index built before
-        /// it stopped may hold one, and a reader cannot tell which rule
-        /// built a stored value.
+        /// subtracted (for smallest-polygon selection), taken in the
+        /// containment frame (`geo::pip_ring_frame`): a ring across the
+        /// antimeridian is measured unwrapped. Every format-10 index a
+        /// pbfhogg builder wrote was built after it stopped publishing rings
+        /// that wind round a pole, so no such ring has a stored area. Older
+        /// builders summed the shoelace in floating point, so rotations of
+        /// one ring could store areas a few units apart; the current builder
+        /// sums it exactly and rounds once.
         pub area: f32,
         /// Byte offset into admin_vertices.bin.
         /// Builder-produced exterior and hole rings repeat their first vertex at

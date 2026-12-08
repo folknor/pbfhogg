@@ -24,7 +24,12 @@
 //! as one point, and two
 //! rings of one connected graph whose interiors are not provably disjoint
 //! (splitting a nested lobe off its walk would turn the walk's even-odd hole
-//! into an area of its own).
+//! into an area of its own). Disjointness is judged by edge-midpoint
+//! witnesses in an order fixed by coordinates and node IDs, so for rings
+//! with a start-invariant frame neither member order nor walk start can
+//! change it; two rings that cross get the verdict of their first strict
+//! witness, and a ring meeting another at many edge midpoints through
+//! distinct nodes is refused (see `outside`).
 //!
 //! Geometric validity beyond that is not checked: rings that cross, or touch
 //! other than at a shared node, are returned as walked, and rings of
@@ -488,19 +493,34 @@ fn frame(ring: &[(i32, i32)]) -> (Vec<(i64, i64)>, bool) {
     let mut out = Vec::with_capacity(raw.len());
     let mut previous: Option<i64> = None;
     for (lon, lat) in raw {
-        let mut adjusted = lon;
-        if let Some(p) = previous {
-            while adjusted - p > HALF_TURN_E7 {
-                adjusted -= FULL_TURN_E7;
-            }
-            while adjusted - p < -HALF_TURN_E7 {
-                adjusted += FULL_TURN_E7;
-            }
-        }
+        let adjusted = match previous {
+            Some(p) => lift_near(lon, p),
+            None => lon,
+        };
         out.push((adjusted, lat));
         previous = Some(adjusted);
     }
     (out, true)
+}
+
+/// `lon` shifted by whole turns to within half a turn of `previous`: the
+/// result of shifting it a turn at a time while it lies more than half a turn
+/// above `previous`, then while it lies more than half a turn below, computed
+/// in one step. Integer arithmetic makes the one step exact, so the frame is
+/// the turn-at-a-time frame, but a ring winding round a pole costs time
+/// linear in its length rather than in its winding. Exactly half a turn
+/// either way is left as is, as the loops left it.
+fn lift_near(lon: i64, previous: i64) -> i64 {
+    // Whole turns needed to bring a positive excess within the half turn.
+    let turns = |excess: i64| (excess + FULL_TURN_E7 - 1) / FULL_TURN_E7;
+    let d = lon - previous;
+    if d > HALF_TURN_E7 {
+        lon - FULL_TURN_E7 * turns(d - HALF_TURN_E7)
+    } else if d < -HALF_TURN_E7 {
+        lon + FULL_TURN_E7 * turns(-HALF_TURN_E7 - d)
+    } else {
+        lon
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -542,43 +562,70 @@ fn classify(px: i64, py: i64, ring: &[(i64, i64)]) -> Side {
     if inside { Side::Inside } else { Side::Outside }
 }
 
-/// True when `a` is provably outside `b`: an edge midpoint of `a` whose
-/// endpoints are not nodes of `b` is strictly outside `b` in the predicate's
-/// frame. Two rings that share only cut vertices have each boundary, minus
-/// those vertices, on one side of the other, so one witness decides. No
-/// witness, or a witness on the boundary, is not a proof.
+/// True when `a` is provably outside `b`, judged by witnesses: the midpoints
+/// of `a`'s edges with neither node a node of `b`, in doubled E7 with the
+/// seam spelled +180, sorted by (latitude, longitude) and deduplicated, so
+/// the order depends on the rings' coordinates and node IDs alone, never on
+/// member order or where a walk starts. A witness on `b`'s boundary
+/// abstains; the first strict one decides, strictly outside being the proof.
+/// No strict witness is no proof. Two rings that share only cut vertices
+/// have each boundary, minus those vertices, on one side of the other, so
+/// every strict witness agrees; two rings that cross get the answer of the
+/// first.
+///
+/// Each abstention costs a scan of `b`, so a pair whose first
+/// `tunables::RING_DISJOINTNESS_MAX_BOUNDARY_WITNESSES + 1` distinct
+/// witnesses in that order are all on the boundary is taken as unproven and
+/// refused, rather than scanned once per contact.
+///
+/// The answer is a property of the two rings as point sets only for rings
+/// whose frame is start-invariant (`frame_is_start_invariant`); the geocode
+/// builder withholds the others after assembly anyway.
 fn outside(a: &WalkedRing, b: &WalkedRing) -> bool {
-    let (a_frame, _wraps) = frame(&a.coords);
-    let (b_frame, b_wraps) = frame(&b.coords);
-    let doubled: Vec<(i64, i64)> = b_frame.iter().map(|&(x, y)| (2 * x, 2 * y)).collect();
+    let b_frame = OuterFrame::new(&b.coords);
     let ids = &a.nodes;
-    for i in 0..a_frame.len().saturating_sub(1) {
-        if b.node_set.contains(&ids[i]) || b.node_set.contains(&ids[(i + 1) % ids.len()]) {
-            continue;
-        }
-        // Back to the [-180, 180] longitude a query would carry.
-        let mut px = a_frame[i].0 + a_frame[i + 1].0;
-        while px > 2 * HALF_TURN_E7 {
-            px -= 2 * FULL_TURN_E7;
-        }
-        while px < -2 * HALF_TURN_E7 {
-            px += 2 * FULL_TURN_E7;
-        }
-        let py = a_frame[i].1 + a_frame[i + 1].1;
-        let shifts: &[i64] = if b_wraps {
-            &[0, 2 * FULL_TURN_E7, -2 * FULL_TURN_E7]
-        } else {
-            &[0]
-        };
-        let mut all_outside = true;
-        for &shift in shifts {
-            if classify(px + shift, py, &doubled) != Side::Outside {
-                all_outside = false;
+    let mut witnesses: Vec<(i64, i64)> = a
+        .coords
+        .windows(2)
+        .enumerate()
+        .filter(|&(i, _)| {
+            !b.node_set.contains(&ids[i]) && !b.node_set.contains(&ids[(i + 1) % ids.len()])
+        })
+        .map(|(_, w)| doubled_midpoint(w[0], w[1]))
+        .collect();
+    witnesses.sort_unstable();
+    witnesses.dedup();
+    let mut abstained = 0;
+    for &(py, px) in &witnesses {
+        match b_frame.side(px, py) {
+            Side::Inside => return false,
+            Side::Outside => return true,
+            Side::Boundary => {
+                abstained += 1;
+                if abstained > crate::tunables::RING_DISJOINTNESS_MAX_BOUNDARY_WITNESSES {
+                    return false;
+                }
             }
         }
-        return all_outside;
     }
     false
+}
+
+/// A doubled E7 longitude folded into the seam-spelled-+180 domain
+/// `(-2 * 180, 2 * 180]`.
+fn canonical_doubled_lon(x: i64) -> i64 {
+    let seam = 2 * HALF_TURN_E7;
+    let folded = (x + seam).rem_euclid(2 * FULL_TURN_E7) - seam;
+    if folded == -seam { seam } else { folded }
+}
+
+/// The midpoint of the edge from `a` to `b` (closed-ring `(lat_e7, lon_e7)`
+/// vertices) as doubled E7 `(lat, lon)`, the edge lifted across the seam as
+/// the antimeridian-aware frame lifts it and the longitude folded back to
+/// the domain a query carries.
+fn doubled_midpoint(a: (i32, i32), b: (i32, i32)) -> (i64, i64) {
+    let x = 2 * i64::from(a.1) + lifted_delta(i64::from(a.1), i64::from(b.1));
+    (i64::from(a.0) + i64::from(b.0), canonical_doubled_lon(x))
 }
 
 /// Longitude change along the edge from `a` to `b` (E7): the raw difference,
@@ -586,7 +633,6 @@ fn outside(a: &WalkedRing, b: &WalkedRing) -> bool {
 /// turn, as the antimeridian-aware frame lifts it. Antisymmetric in `a` and
 /// `b`. An exact half turn comes back as is, and is ambiguous: which way
 /// round it runs depends on how the vertex before it was lifted.
-#[cfg(feature = "commands")]
 fn lifted_delta(a: i64, b: i64) -> i64 {
     let d = b - a;
     if d > HALF_TURN_E7 {
@@ -643,15 +689,41 @@ pub(crate) fn frame_is_start_invariant(ring: &[(i32, i32)]) -> bool {
     at == 0 && hi - lo < FULL_TURN_E7
 }
 
-/// An outer ring prepared for [`OuterFrame::owns`]: its antimeridian-aware
-/// frame in doubled E7 `(lon, lat)`, built once per outer.
+/// Twice the signed shoelace area of the closed `(lat_e7, lon_e7)` ring, in
+/// square E7, exactly, taken over its lift relative to the first vertex:
+/// each step's longitude change is [`lifted_delta`], so a ring across the
+/// antimeridian is measured unwrapped and a ring that does not cross it is
+/// measured as given. For a ring [`frame_is_start_invariant`] accepts, the
+/// lift of every rotation is the same closed path translated, so the exact
+/// result is the same for every rotation, and only its sign follows the
+/// direction.
 #[cfg(feature = "commands")]
+pub(crate) fn lifted_doubled_area(ring: &[(i32, i32)]) -> i128 {
+    let Some(&(first_lat, first_lon)) = ring.first() else {
+        return 0;
+    };
+    let mut raw_lon = i64::from(first_lon);
+    let (mut x, mut y) = (0_i64, 0_i64);
+    let mut doubled = 0_i128;
+    // The ring is closed, so the last step returns to the first vertex.
+    for &(lat, lon) in &ring[1..] {
+        let lon = i64::from(lon);
+        let next_x = x + lifted_delta(raw_lon, lon);
+        let next_y = i64::from(lat) - i64::from(first_lat);
+        doubled += i128::from(x) * i128::from(next_y) - i128::from(next_x) * i128::from(y);
+        (raw_lon, x, y) = (lon, next_x, next_y);
+    }
+    doubled
+}
+
+/// A ring prepared for exact side tests ([`OuterFrame::owns`], and the
+/// disjointness check in assembly): its antimeridian-aware frame in doubled
+/// E7 `(lon, lat)`, built once per ring.
 pub(crate) struct OuterFrame {
     doubled: Vec<(i64, i64)>,
     wraps: bool,
 }
 
-#[cfg(feature = "commands")]
 impl OuterFrame {
     /// `ring` is closed `(lat_e7, lon_e7)`, as [`assemble_rings`] returns it.
     pub(crate) fn new(ring: &[(i32, i32)]) -> Self {
@@ -708,37 +780,30 @@ impl OuterFrame {
     /// right. One whose every vertex and midpoint is on the outer has no
     /// witness and is not owned; one that crosses the outer gets the answer
     /// of its first witness. The CLI contract promises neither case.
+    #[cfg(feature = "commands")]
     pub(crate) fn owns(&self, hole: &[(i32, i32)]) -> bool {
-        let seam = 2 * HALF_TURN_E7;
-        let canonical = |mut x: i64| {
-            while x > seam {
-                x -= 2 * FULL_TURN_E7;
-            }
-            while x <= -seam {
-                x += 2 * FULL_TURN_E7;
-            }
-            x
-        };
         let mut vertices: Vec<(i64, i64)> = hole
             .iter()
-            .map(|&(lat, lon)| (2 * i64::from(lat), canonical(2 * i64::from(lon))))
+            .map(|&(lat, lon)| {
+                (
+                    2 * i64::from(lat),
+                    canonical_doubled_lon(2 * i64::from(lon)),
+                )
+            })
             .collect();
         if let Some(decided) = self.first_strict(&mut vertices) {
             return decided;
         }
         let mut midpoints: Vec<(i64, i64)> = hole
             .windows(2)
-            .map(|w| {
-                let (a, b) = (w[0], w[1]);
-                let x = 2 * i64::from(a.1) + lifted_delta(i64::from(a.1), i64::from(b.1));
-                (i64::from(a.0) + i64::from(b.0), canonical(x))
-            })
+            .map(|w| doubled_midpoint(w[0], w[1]))
             .collect();
         self.first_strict(&mut midpoints).unwrap_or(false)
     }
 
     /// The answer of the first strict witness among `points` (doubled
     /// `(lat, lon)`) in sorted order.
+    #[cfg(feature = "commands")]
     fn first_strict(&self, points: &mut Vec<(i64, i64)>) -> Option<bool> {
         points.sort_unstable();
         points.dedup();
@@ -1128,6 +1193,184 @@ mod tests {
             run(&[way(&[1, 2, 3, 4, 5, 6, 7, 8, 1, 9, 10, 1], at)]),
             Err(RingRefusal::NestedRings)
         );
+    }
+
+    /// Every rotation of the member list, each also reversed member by
+    /// member and in list order.
+    fn member_orders(ways: &[Member]) -> Vec<Vec<Member>> {
+        let mut out = Vec::new();
+        for reversed in [false, true] {
+            let mut base: Vec<Member> = ways.to_vec();
+            if reversed {
+                base.reverse();
+                for (nodes, coords) in &mut base {
+                    nodes.reverse();
+                    coords.reverse();
+                }
+            }
+            for _ in 0..base.len() {
+                out.push(base.clone());
+                base.rotate_left(1);
+            }
+        }
+        out
+    }
+
+    /// Two rings sharing one node, where one ring's edge midpoint lies on
+    /// a corner of the other, are accepted whatever order the members come
+    /// in: the walk's start no longer picks the witness.
+    #[test]
+    fn a_boundary_witness_abstains_in_any_member_order() {
+        // (lat, lon) of the (lon, lat) square (0,0)-(4,4) and a ring through
+        // (0,4), (-1,1), (1,-1), (-3,-1), (-3,4).
+        let at = |id: i64| match id {
+            1 => (4, 0),
+            2 => (0, 0),
+            3 => (0, 4),
+            4 => (4, 4),
+            5 => (1, -1),
+            6 => (-1, 1),
+            7 => (-1, -3),
+            8 => (4, -3),
+            _ => unreachable!(),
+        };
+        let ways = [
+            way(&[1, 2, 3], at),
+            way(&[3, 4, 1], at),
+            way(&[1, 5, 6, 7], at),
+            way(&[7, 8, 1], at),
+        ];
+        for order in member_orders(&ways) {
+            assert_eq!(run(&order).map(|rings| rings.len()), Ok(2), "{order:?}");
+        }
+    }
+
+    /// Two crossing rectangles of one graph (joined by a bridge) get one
+    /// verdict whatever order the members come in.
+    #[test]
+    fn crossing_rings_get_one_verdict_in_any_member_order() {
+        let at = |id: i64| match id {
+            11 => (0, 0),
+            12 => (0, 10),
+            13 => (10, 10),
+            14 => (10, 0),
+            21 => (2, 5),
+            22 => (2, 15),
+            23 => (8, 15),
+            24 => (8, 5),
+            _ => unreachable!(),
+        };
+        let ways = [
+            way(&[11, 12, 13], at),
+            way(&[13, 14, 11], at),
+            way(&[21, 22, 23], at),
+            way(&[23, 24, 21], at),
+            way(&[13, 23], at),
+        ];
+        let verdicts: Vec<bool> = member_orders(&ways)
+            .iter()
+            .map(|order| run(order).is_ok())
+            .collect();
+        assert!(verdicts.iter().all(|&v| v == verdicts[0]), "{verdicts:?}");
+    }
+
+    /// Boundary witnesses abstain up to the cap, whatever the member order:
+    /// a ring whose first `cap` witnesses lie on the other ring is still
+    /// judged by the strict one after them, and one more boundary witness
+    /// refuses the pair without a scan per contact.
+    #[test]
+    fn boundary_witnesses_abstain_up_to_the_cap() {
+        let cap = i64::try_from(crate::tunables::RING_DISJOINTNESS_MAX_BOUNDARY_WITNESSES).unwrap();
+        for order in member_orders(&sawtooth(cap)) {
+            assert_eq!(run(&order).map(|rings| rings.len()), Ok(2), "{order:?}");
+        }
+        for order in member_orders(&sawtooth(cap + 1)) {
+            assert_eq!(run(&order), Err(RingRefusal::NestedRings), "{order:?}");
+        }
+    }
+
+    /// Two disjoint lobes of one graph, joined by a bridge, where `teeth`
+    /// edge midpoints of the upper lobe touch tooth tips of the lower one
+    /// through distinct nodes. Those midpoints sort before every other
+    /// witness of the upper lobe.
+    fn sawtooth(teeth: i64) -> Vec<Member> {
+        // Upper lobe: a base along latitude 0 from lon 0 to 2 * teeth in
+        // steps of 2, closed above. Lower lobe: a sawtooth below it whose
+        // tips touch the base's segment midpoints (odd longitudes), joined
+        // to the upper lobe by a bridge.
+        let base: Vec<i64> = (0..=teeth).map(|k| 1000 + k).collect();
+        let mut upper = base;
+        upper.extend([3000, 3001, 1000]);
+        let tooth_count = teeth;
+        let at = move |id: i64| -> (i32, i32) {
+            let v: (i64, i64) = match id {
+                1000..2000 => (0, 2 * (id - 1000)),
+                2000..3000 => (0, 2 * (id - 2000) + 1),
+                3000 => (10, 2 * tooth_count),
+                3001 => (10, 0),
+                4000..5000 => (-1, 2 * (id - 4000) + 2),
+                5000 => (-1, 0),
+                6000 => (-10, 0),
+                _ => unreachable!(),
+            };
+            (i32::try_from(v.0).unwrap(), i32::try_from(v.1).unwrap())
+        };
+        let lower_ring: Vec<i64> = {
+            let mut ids = vec![5000];
+            for k in 0..teeth {
+                ids.extend([2000 + k, 4000 + k]);
+            }
+            ids.extend([6000, 5000]);
+            ids
+        };
+        vec![
+            way(&upper[..upper.len() - 2], at),
+            way(&upper[upper.len() - 3..], at),
+            way(&lower_ring[..3], at),
+            way(&lower_ring[2..], at),
+            way(&[3001, 6000], at),
+        ]
+    }
+
+    /// One-step lifting matches the turn-at-a-time loops it replaced.
+    #[test]
+    fn lift_near_matches_the_turn_at_a_time_loops() {
+        use super::{FULL_TURN_E7, HALF_TURN_E7, lift_near};
+        let looped = |lon: i64, p: i64| {
+            let mut adjusted = lon;
+            while adjusted - p > HALF_TURN_E7 {
+                adjusted -= FULL_TURN_E7;
+            }
+            while adjusted - p < -HALF_TURN_E7 {
+                adjusted += FULL_TURN_E7;
+            }
+            adjusted
+        };
+        let lons = [
+            -1_800_000_000,
+            -1_799_999_999,
+            -1,
+            0,
+            1,
+            1_799_999_999,
+            1_800_000_000,
+        ];
+        for &lon in &lons {
+            for turns in -5_i64..=5 {
+                for &offset in &[
+                    0,
+                    1,
+                    -1,
+                    HALF_TURN_E7,
+                    -HALF_TURN_E7,
+                    HALF_TURN_E7 + 1,
+                    -HALF_TURN_E7 - 1,
+                ] {
+                    let p = lon + turns * FULL_TURN_E7 + offset;
+                    assert_eq!(lift_near(lon, p), looped(lon, p), "{lon} {p}");
+                }
+            }
+        }
     }
 
     #[test]

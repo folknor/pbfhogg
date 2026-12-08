@@ -610,6 +610,19 @@ is in admin cell assignment.
 
 Denmark `geocode` verify passed on the working tree on 0d1e05fb on bygg.
 
+### Disjointness by sorted witnesses, exact ranking area, one-step integer lift (bygg, 2026-12-08, against `0e956994`)
+
+Planet, `brokkr bench --rounds 4 --commit 0e956994 --commit e8029f5f
+geocode-build --dataset planet --stop GEOCODE_PASS2_ADMIN_ASSEMBLY_END`
+(invocation `870518a8`). The variant `e8029f5f` is a commit object built
+from `0e956994` plus only this change's source files, on no branch, so
+other work in the tree stayed out of it. `GEOCODE_PASS2_ADMIN_ASSEMBLY`:
+baseline 2133, 2184, 2148, 2165 ms; variant 2147, 2161, 2149, 2155 ms.
+The first baseline cell's whole wall (50.7 s against about 40 s) is Pass
+2a after the previous workload (29.5 s against 19 s), outside the change.
+The stopped cells kill the build at the span's end, so the refusal
+counts were not read. Verdict: no measured cost.
+
 ### Rings on one line refused, flattened rings stored whole (bygg, 2026-11-24, variant uncommitted against `3b534693`)
 
 Planet, one `--commit HEAD` baseline cell and one variant cell with

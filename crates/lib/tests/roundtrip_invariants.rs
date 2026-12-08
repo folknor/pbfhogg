@@ -593,8 +593,9 @@ fn diff_blob_layout_independence() {
     }
 }
 
-/// `diff_stats` is `diff` without the text: on every path (one shard or
-/// several, the unindexed element stream, mixed-sign inputs) and
+/// `diff_stats` is `diff` without the text: on every path (the indexed
+/// block-pair merge at one worker or several, the unindexed serial stream at
+/// `-j 1` and its key-range planner above it, mixed-sign inputs) and
 /// every type filter, it either returns the same four counts as a text diff
 /// with `suppress_common` of the same inputs (both may skip byte-equal blobs,
 /// so `common` is the claimed count there), or fails with the same error.
@@ -668,16 +669,18 @@ fn diff_stats_matches_text_diff_on_every_path() {
 
 /// A comparison that may skip equal blobs (`-c`, and derive) does not decode
 /// a fresh blob pair with identical claims and compressed bytes, at every
-/// shard count: two identical files whose one corrupt blob sits mid-way
-/// through a multi-shard kind compare clean there, and are refused by a diff
-/// that must print every common element, which decodes the pair. Only `-j 1`
-/// used to skip the pair; the sharded merge decoded every blob.
+/// worker count: two identical files whose one corrupt blob sits mid-way
+/// through the node blobs compare clean there, and are refused by a diff
+/// that must print every common element, which decodes the pair. At these
+/// sizes the whole kind is one work unit at every `-j`; the skip after a
+/// real cut, and its refusal where a cut clips the pair, are pinned by the
+/// forced-cut fault tests (`fault_diff_parallel.rs`).
 #[test]
 fn an_identical_corrupt_pair_is_skipped_wherever_equal_blobs_may_be() {
     let dir = crate::common::test_scratch();
     let clean = dir.path().join("clean.osm.pbf");
     let corrupt = dir.path().join("corrupt.osm.pbf");
-    // Eight node blobs, so `-j 4` plans four node shards.
+    // Eight node blobs.
     write_multi_block_test_pbf(&clean, &generate_nodes(40, 1), &[], &[], 5);
     let bytes = std::fs::read(&clean).expect("read");
     // Blob 0 is the header; blob 4 is the fourth node blob.
@@ -798,12 +801,12 @@ fn write_diff_stats_fixtures(dir: &Path) {
 }
 
 /// A type filter that excludes a kind ahead of an enabled one answers the
-/// same on every path: the block-pair merge never reads the excluded kind's
-/// blobs at any shard count, and the unindexed stream decodes them to
-/// classify them and drops them unconverted.
-/// The streaming merge `-j 1` once ran used to start the later phase on the
-/// excluded kind's first blob and refuse every such run as unsorted. The answer is
-/// also pinned to the single-kind runs, which skip nothing.
+/// same on every path: the block-pair merge never decodes the excluded
+/// kind's blobs at any worker count, and the unindexed routes decode them to
+/// classify them and drop them unconverted. A merge that started the later
+/// kind on the excluded kind's first blob once refused every such run as
+/// unsorted. The answer is also pinned to the single-kind runs, which skip
+/// nothing.
 #[test]
 fn diff_type_filter_excluding_an_earlier_kind_agrees_on_every_path() {
     let dir = crate::common::test_scratch();

@@ -1934,13 +1934,13 @@ fn diff_block_pair_parallel_matches_sequential_on_multi_blob() {
     );
 }
 
-/// `-v/--verbose` details come from the one diff sink every shard writes
-/// through, so a sharded verbose diff prints exactly the one-shard text,
-/// detail lines included, each under its modification line.
+/// `-v/--verbose` details come from the one diff sink every merge worker
+/// writes through, so a verbose diff at eight workers prints exactly the
+/// one-worker text, detail lines included, each under its modification line.
 #[test]
-fn diff_verbose_sharded_matches_one_shard() {
+fn diff_verbose_parallel_matches_one_worker() {
     let dir = crate::common::test_scratch();
-    let (old, new) = write_shard_pair(dir.path());
+    let (old, new) = write_layout_pair(dir.path());
 
     let opts = |jobs| DiffOpts {
         verbose: true,
@@ -1995,32 +1995,32 @@ fn diff_single_job_needs_no_writable_current_directory() {
 }
 
 // ---------------------------------------------------------------------------
-// Sequential vs parallel sharded equivalence
+// Sequential vs parallel equivalence
 // ---------------------------------------------------------------------------
 //
-// `-j 1` runs the block-pair merge as one shard; `-j 8` runs it per
-// ID-range shard, clipping blobs that straddle a shard's window and
-// concatenating the shards' output. The two must produce the same bytes. The fixture is laid out blob by blob so the
-// shard planner really splits every kind and the interesting cases sit on
-// shard boundaries.
+// `-j 1` runs the block-pair merge on one worker; `-j 8` on up to eight,
+// which must produce the same bytes. The fixture is laid out blob by blob,
+// old and new cut at different places, so the merge pairs blobs that
+// overlap only partly, carries blobs across their neighbours' boundaries,
+// and meets creates, deletes and modifies at and beside every blob edge.
 //
-// Shard count: the planner takes `n = min(-j, old blobs of the kind)` and
-// cuts after old blobs `k * len / n` for k in 1..n, at those blobs' maximum
-// IDs. 16 old node blobs and 16 old way blobs cut after blobs 2, 4, ..., 14
-// (1-based); 12 old relation blobs cut after blobs 2, 4, 5, 7, 8, 10, 11.
-// All maxima are distinct, so `-j 8` runs eight shards per kind:
-//   nodes      at 30, 50, 70, 90, 110, 130, 150
-//   ways       at 10, 20, 30, 40, 50, 60, 70
-//   relations  at 6, 12, 15, 21, 24, 30, 33
+// The fixture was built for the ID-range shard planner this engine
+// replaced, which cut every kind at old blob boundaries. The work-unit
+// planner cuts by size (`DIFF_UNIT_TARGET_BYTES`, `DIFF_UNIT_LONE_ELEMENTS`),
+// far above these few kilobytes, so here every kind is one unit at both
+// `-j`: these tests pin worker-count parity over an awkward blob layout,
+// not unit boundaries. Forced cuts at every blob are exercised by the
+// library's fault tests (`crates/lib/tests/fault_diff_parallel.rs`,
+// `fault_derive_parallel.rs`).
 
 /// One element kind's layout: every inner vector becomes one data blob.
-struct ShardFixture {
+struct LayoutFixture {
     nodes: Vec<Vec<TestNode<'static>>>,
     ways: Vec<Vec<TestWay<'static>>>,
     relations: Vec<Vec<TestRelation<'static>>>,
 }
 
-fn shard_meta(version: i32) -> TestMeta {
+fn layout_meta(version: i32) -> TestMeta {
     TestMeta {
         version,
         ..TestMeta::default()
@@ -2029,7 +2029,7 @@ fn shard_meta(version: i32) -> TestMeta {
 
 /// Node `id`, version 1 or (when `modified`) a moved version 2. Every 13th
 /// id carries no metadata, so deletes without a version are covered.
-fn shard_node(id: i64, modified: bool) -> TestNode<'static> {
+fn layout_node(id: i64, modified: bool) -> TestNode<'static> {
     let base = 1000 * i32::try_from(id % 10_000).unwrap();
     TestNode {
         id,
@@ -2040,12 +2040,12 @@ fn shard_node(id: i64, modified: bool) -> TestNode<'static> {
         } else {
             vec![]
         },
-        meta: (id % 13 != 0).then(|| shard_meta(if modified { 2 } else { 1 })),
+        meta: (id % 13 != 0).then(|| layout_meta(if modified { 2 } else { 1 })),
     }
 }
 
 /// Way `id`; every 11th carries no metadata.
-fn shard_way(id: i64, modified: bool) -> TestWay<'static> {
+fn layout_way(id: i64, modified: bool) -> TestWay<'static> {
     TestWay {
         id,
         refs: if modified {
@@ -2060,11 +2060,11 @@ fn shard_way(id: i64, modified: bool) -> TestWay<'static> {
         } else {
             vec![]
         },
-        meta: (id % 11 != 0).then(|| shard_meta(if modified { 2 } else { 1 })),
+        meta: (id % 11 != 0).then(|| layout_meta(if modified { 2 } else { 1 })),
     }
 }
 
-fn shard_relation(id: i64, modified: bool) -> TestRelation<'static> {
+fn layout_relation(id: i64, modified: bool) -> TestRelation<'static> {
     let mut members = vec![
         TestMember {
             id: MemberId::Way(id),
@@ -2085,12 +2085,12 @@ fn shard_relation(id: i64, modified: bool) -> TestRelation<'static> {
         id,
         members,
         tags: vec![("type", "multipolygon")],
-        meta: Some(shard_meta(if modified { 2 } else { 1 })),
+        meta: Some(layout_meta(if modified { 2 } else { 1 })),
     }
 }
 
 /// A blob of `ids`, with `modified` ids at version 2 and changed content.
-fn shard_blob<T>(
+fn layout_blob<T>(
     ids: impl IntoIterator<Item = i64>,
     modified: &[i64],
     make: fn(i64, bool) -> T,
@@ -2106,26 +2106,26 @@ fn without(range: std::ops::RangeInclusive<i64>, gone: &[i64]) -> Vec<i64> {
 
 /// Old side: 16 node blobs of ids 11..=170 (51 and 105 absent), 16 way
 /// blobs of 1..=80 (33 absent), 12 relation blobs of 1..=36.
-fn shard_fixture_old() -> ShardFixture {
+fn layout_fixture_old() -> LayoutFixture {
     let nodes = (0..16)
         .map(|b| {
             let lo = 11 + 10 * b;
-            shard_blob(without(lo..=lo + 9, &[51, 105]), &[], shard_node)
+            layout_blob(without(lo..=lo + 9, &[51, 105]), &[], layout_node)
         })
         .collect();
     let ways = (0..16)
         .map(|b| {
             let lo = 1 + 5 * b;
-            shard_blob(without(lo..=lo + 4, &[33]), &[], shard_way)
+            layout_blob(without(lo..=lo + 4, &[33]), &[], layout_way)
         })
         .collect();
     let relations = (0..12)
         .map(|b| {
             let lo = 1 + 3 * b;
-            shard_blob(lo..=lo + 2, &[], shard_relation)
+            layout_blob(lo..=lo + 2, &[], layout_relation)
         })
         .collect();
-    ShardFixture {
+    LayoutFixture {
         nodes,
         ways,
         relations,
@@ -2133,56 +2133,56 @@ fn shard_fixture_old() -> ShardFixture {
 }
 
 /// New side. Per kind: untouched blobs, a lone interior delete in a blob
-/// whose neighbours are untouched, changes on and just above shard
-/// thresholds, a whole old blob gone, creates before the old minimum, in
+/// whose neighbours are untouched, changes on and just above old blob
+/// boundaries, a whole old blob gone, creates before the old minimum, in
 /// ID gaps and past the old maximum, and one re-chunked blob that spans
-/// several thresholds with changed and unchanged elements on both sides.
-fn shard_fixture_new() -> ShardFixture {
+/// several old blobs with changed and unchanged elements on both sides.
+fn layout_fixture_new() -> LayoutFixture {
     let nodes = vec![
-        shard_blob([5, 6].into_iter().chain(11..=20), &[], shard_node),
-        shard_blob(21..=30, &[], shard_node),
-        shard_blob(without(31..=40, &[35]), &[], shard_node),
-        shard_blob(41..=50, &[50], shard_node),
-        shard_blob(51..=60, &[], shard_node),
-        shard_blob(without(61..=70, &[65, 70]), &[], shard_node),
+        layout_blob([5, 6].into_iter().chain(11..=20), &[], layout_node),
+        layout_blob(21..=30, &[], layout_node),
+        layout_blob(without(31..=40, &[35]), &[], layout_node),
+        layout_blob(41..=50, &[50], layout_node),
+        layout_blob(51..=60, &[], layout_node),
+        layout_blob(without(61..=70, &[65, 70]), &[], layout_node),
         // Old 71..=80 is gone. 81..=130 spans thresholds 90, 110 and 130.
-        shard_blob(without(81..=130, &[100]), &[90, 111], shard_node),
-        shard_blob(131..=140, &[], shard_node),
-        shard_blob(141..=150, &[], shard_node),
-        shard_blob(151..=160, &[], shard_node),
-        shard_blob(161..=170, &[165], shard_node),
-        shard_blob((171..=175).chain([1000]), &[], shard_node),
+        layout_blob(without(81..=130, &[100]), &[90, 111], layout_node),
+        layout_blob(131..=140, &[], layout_node),
+        layout_blob(141..=150, &[], layout_node),
+        layout_blob(151..=160, &[], layout_node),
+        layout_blob(161..=170, &[165], layout_node),
+        layout_blob((171..=175).chain([1000]), &[], layout_node),
     ];
     let ways = vec![
-        shard_blob(1..=5, &[], shard_way),
-        shard_blob(without(6..=10, &[8]), &[], shard_way),
-        shard_blob(11..=15, &[11], shard_way),
-        shard_blob(16..=19, &[], shard_way),
+        layout_blob(1..=5, &[], layout_way),
+        layout_blob(without(6..=10, &[8]), &[], layout_way),
+        layout_blob(11..=15, &[11], layout_way),
+        layout_blob(16..=19, &[], layout_way),
         // Old 21..=25 is gone. 26..=45 spans thresholds 30 and 40.
-        shard_blob(26..=45, &[30], shard_way),
-        shard_blob(46..=50, &[], shard_way),
-        shard_blob(51..=55, &[], shard_way),
-        shard_blob(56..=60, &[], shard_way),
-        shard_blob(61..=65, &[63], shard_way),
-        shard_blob(66..=70, &[], shard_way),
-        shard_blob(71..=75, &[], shard_way),
-        shard_blob(76..=80, &[], shard_way),
-        shard_blob(81..=82, &[], shard_way),
+        layout_blob(26..=45, &[30], layout_way),
+        layout_blob(46..=50, &[], layout_way),
+        layout_blob(51..=55, &[], layout_way),
+        layout_blob(56..=60, &[], layout_way),
+        layout_blob(61..=65, &[63], layout_way),
+        layout_blob(66..=70, &[], layout_way),
+        layout_blob(71..=75, &[], layout_way),
+        layout_blob(76..=80, &[], layout_way),
+        layout_blob(81..=82, &[], layout_way),
     ];
     let relations = vec![
-        shard_blob(1..=3, &[], shard_relation),
-        shard_blob(4..=5, &[], shard_relation),
-        shard_blob(7..=9, &[8], shard_relation),
-        shard_blob(10..=12, &[], shard_relation),
+        layout_blob(1..=3, &[], layout_relation),
+        layout_blob(4..=5, &[], layout_relation),
+        layout_blob(7..=9, &[8], layout_relation),
+        layout_blob(10..=12, &[], layout_relation),
         // Old 13..=15 is gone. 16..=24 spans threshold 21 and ends on 24.
-        shard_blob(without(16..=24, &[18]), &[22], shard_relation),
-        shard_blob(25..=27, &[], shard_relation),
-        shard_blob(28..=30, &[], shard_relation),
-        shard_blob(31..=33, &[], shard_relation),
-        shard_blob(34..=36, &[], shard_relation),
-        shard_blob(37..=37, &[], shard_relation),
+        layout_blob(without(16..=24, &[18]), &[22], layout_relation),
+        layout_blob(25..=27, &[], layout_relation),
+        layout_blob(28..=30, &[], layout_relation),
+        layout_blob(31..=33, &[], layout_relation),
+        layout_blob(34..=36, &[], layout_relation),
+        layout_blob(37..=37, &[], layout_relation),
     ];
-    ShardFixture {
+    LayoutFixture {
         nodes,
         ways,
         relations,
@@ -2199,7 +2199,7 @@ struct ExpectedChanges {
 
 /// The changes the two fixtures differ by, written out independently of
 /// either code path.
-fn shard_expected() -> [ExpectedChanges; 3] {
+fn layout_expected() -> [ExpectedChanges; 3] {
     let mut node_deletes = vec![35, 65, 70];
     node_deletes.extend(71..=80);
     node_deletes.push(100);
@@ -2227,7 +2227,7 @@ fn shard_expected() -> [ExpectedChanges; 3] {
     ]
 }
 
-fn write_shard_fixture(path: &Path, fixture: &ShardFixture) {
+fn write_layout_fixture(path: &Path, fixture: &LayoutFixture) {
     use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
     use pbfhogg::writer::{Compression, PbfWriter};
 
@@ -2304,18 +2304,18 @@ fn data_blobs_per_kind(path: &Path) -> (usize, usize, usize) {
     counts
 }
 
-/// Build the fixture pair and pin that it is shaped to shard.
-fn write_shard_pair(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+/// Build the fixture pair and pin its blob layout.
+fn write_layout_pair(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let old = dir.join("old.osm.pbf");
     let new = dir.join("new.osm.pbf");
-    write_shard_fixture(&old, &shard_fixture_old());
-    write_shard_fixture(&new, &shard_fixture_new());
+    write_layout_fixture(&old, &layout_fixture_old());
+    write_layout_fixture(&new, &layout_fixture_new());
     assert_indexed(&old);
     assert_indexed(&new);
     assert_eq!(
         data_blobs_per_kind(&old),
         (16, 16, 12),
-        "old fixture lost the blob layout the eight-shard plan relies on"
+        "old fixture lost its blob layout"
     );
     assert_eq!(data_blobs_per_kind(&new), (12, 13, 10));
     (old, new)
@@ -2337,9 +2337,9 @@ fn diff_line_ids(text: &str, prefix: char, type_char: char) -> Vec<i64> {
 }
 
 #[test]
-fn diff_sequential_and_sharded_output_byte_identical() {
+fn diff_sequential_and_parallel_output_byte_identical() {
     let dir = crate::common::test_scratch();
-    let (old, new) = write_shard_pair(dir.path());
+    let (old, new) = write_layout_pair(dir.path());
 
     for suppress_common in [false, true] {
         let opts = |jobs| DiffOpts {
@@ -2356,7 +2356,7 @@ fn diff_sequential_and_sharded_output_byte_identical() {
             created,
             modified,
             deleted,
-        } in shard_expected()
+        } in layout_expected()
         {
             assert_eq!(
                 diff_line_ids(&text_seq, '+', kind),
@@ -2401,12 +2401,12 @@ fn diff_sequential_and_sharded_output_byte_identical() {
 }
 
 #[test]
-fn derive_sequential_and_sharded_output_byte_identical() {
+fn derive_sequential_and_parallel_output_byte_identical() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     use std::io::Read as _;
 
     let dir = crate::common::test_scratch();
-    let (old, new) = write_shard_pair(dir.path());
+    let (old, new) = write_layout_pair(dir.path());
 
     let derive = |jobs: usize, increment_version: bool| {
         let osc = dir
@@ -2481,7 +2481,7 @@ fn derive_sequential_and_sharded_output_byte_identical() {
 
 /// A single-sided blob is decoded, so its claim is checked: a new blob
 /// claiming 10 nodes while holding 3 once reported 10 created, and is now
-/// refused as a false claim, with and without `-c` and `-q`, sharded or not.
+/// refused as a false claim, with and without `-c` and `-q`, at one worker or several.
 #[test]
 fn a_single_sided_blob_with_a_false_count_is_refused() {
     let dir = crate::common::test_scratch();

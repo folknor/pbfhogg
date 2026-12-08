@@ -11,13 +11,18 @@
 //! the merge cannot take the stamp as proof.
 //!
 //! Indexed inputs are compared by one block-pair engine at every `-j`: a
-//! header walk of both whole files runs `BlobOrderGuard` in file order
-//! before bucketing blobs by kind, and `-j` only changes how many ID-range
-//! shards the merge runs. The unindexed element stream, which has no blob
-//! ranges, classifies every block by its elements and checks element order
-//! as it converts.
+//! planner reads each input once, in file order, checking every blob header
+//! with `BlobOrderGuard` as it arrives, and cuts each kind into work units
+//! the merge workers take; `-j` changes only how many workers run them. No
+//! header is walked ahead of the merge. These fixtures are a few blobs each,
+//! far below the planner's unit thresholds, so every kind here is one unit
+//! at every `-j`; forced multi-unit cuts are exercised by the library's
+//! fault tests (`crates/lib/tests/fault_diff_parallel.rs`). Unindexed
+//! inputs, which have no blob ranges, run a serial element stream at `-j 1`
+//! and a key-range planner above it; both classify every block by its
+//! elements and check element order as they convert.
 //!
-//! Every rejection test here still runs at BOTH `-j 1` and a sharded `-j`.
+//! Every rejection test here still runs at BOTH `-j 1` and a parallel `-j`.
 //! That is history, not thoroughness: `-j 1` used to run a separate
 //! streaming engine, and that divergence is how this bug hid. Before the
 //! guard, `pbfhogg diff` returned exit 2 with "not in canonical order" at
@@ -68,7 +73,7 @@ fn write_blobs(path: &Path, blobs: &[Blob]) {
 }
 
 /// [`write_blobs`] without indexdata on any data blob, so `diff` takes the
-/// unindexed element stream.
+/// unindexed route.
 fn write_blobs_unindexed(path: &Path, blobs: &[Blob]) {
     let header = HeaderBuilder::new().sorted().build().expect("build header");
     let file = std::fs::File::create(path).expect("create fixture");
@@ -146,8 +151,9 @@ fn run_diff_args(old: &Path, new: &Path, jobs: &str, args: &[&str]) -> (Option<i
 }
 
 /// Assert `diff` with `args` exits `code` at `-j 1` and `-j 4`, one merge
-/// worker and up to four (an unindexed input runs the element stream at
-/// both), with `needle` in stderr when given.
+/// worker and up to four (an unindexed input runs the serial element stream
+/// at `-j 1` and the key-range planner at `-j 4`), with `needle` in stderr
+/// when given.
 fn assert_both_paths(old: &Path, new: &Path, args: &[&str], code: i32, needle: Option<&str>) {
     for jobs in ["1", "4"] {
         let (got, stderr) = run_diff_args(old, new, jobs, args);
@@ -165,7 +171,7 @@ fn assert_both_paths(old: &Path, new: &Path, args: &[&str], code: i32, needle: O
     }
 }
 
-/// One shard only, for the assertions that check a message in detail.
+/// One worker only, for the assertions that check a message in detail.
 fn run_diff(old: &Path, new: &Path) -> (Option<i32>, String) {
     run_diff_jobs(old, new, "1")
 }
@@ -226,7 +232,7 @@ fn node_blob_after_way_blobs_is_rejected_not_dropped() {
         "error should name which kind turned up after which; got:\n{stderr}"
     );
 
-    // And the same verdict at the default shard count. Before
+    // And the same verdict at four workers. Before
     // `BlobOrderGuard` the parallel arm returned exit 0 and "Files are
     // identical" on exactly this input.
     assert_both_paths_refuse(&honest, &liar);
@@ -312,13 +318,14 @@ fn understated_max_id_is_rejected_not_silently_truncated() {
     );
 }
 
-/// The same refusal inside a sharded run: the understated blob sits in the
-/// middle of a multi-shard kind, with its claim inside its shard's window,
-/// so the shard sees what the block holds past the claim. The sharded merge
-/// used to decide a block's tail from the claim alone and silently report
-/// node 6 as deleted here.
+/// The same refusal with the understated blob in the middle of its kind, at
+/// one worker and at four. The ID-range sharded merge this engine replaced
+/// decided a block's tail from the claim alone and silently reported node 6
+/// as deleted here. At this size the kind is one work unit at every `-j`;
+/// the claim against real unit cuts is pinned by the library's forced-cut
+/// fault test (`an_understated_claim_cannot_hide_elements_behind_a_cut`).
 #[test]
-fn understated_max_id_is_rejected_at_every_shard_count() {
+fn understated_max_id_is_rejected_at_every_worker_count() {
     let dir = crate::common::test_scratch();
     let old = dir.path().join("old.osm.pbf");
     let honest_new = dir.path().join("new.osm.pbf");
@@ -356,8 +363,8 @@ fn understated_max_id_is_rejected_at_every_shard_count() {
 /// The sequential merge used to see only kind transitions and answered
 /// wrongly here - against a correctly ordered file with the same elements it
 /// reported the backwards blob's elements as created and deleted - while the
-/// parallel planner refused the file. The one header walk every `-j` runs
-/// applies the blob order guard now.
+/// parallel planner refused the file. The planner every `-j` runs applies
+/// the blob order guard to each header as it reads it now.
 #[test]
 fn backwards_id_spans_within_one_kind_are_rejected() {
     let dir = crate::common::test_scratch();
@@ -372,8 +379,8 @@ fn backwards_id_spans_within_one_kind_are_rejected() {
     assert_both_paths_refuse(&liar, &honest);
 }
 
-/// The same regression inside a kind the type filter excludes: the header
-/// walk checks every blob's order, whatever the filter selects.
+/// The same regression inside a kind the type filter excludes: the planner
+/// checks every blob header's order, whatever the filter selects.
 #[test]
 fn backwards_id_spans_in_an_excluded_kind_are_rejected() {
     let dir = crate::common::test_scratch();
@@ -523,8 +530,8 @@ fn tail_after_the_last_selected_kind_is_checked_on_both_paths() {
     );
 }
 
-/// No `-j` interprets the body of an excluded kind's blob: the header walk
-/// never reads it. The streaming merge `-j 1` once ran read the first blob
+/// No `-j` interprets the body of an excluded kind's blob: the planner
+/// reads its header and never decodes it. The streaming merge `-j 1` once ran read the first blob
 /// after the last selected kind to find where that kind ended and parsed
 /// it, so `-j 1` refused a malformed envelope there that `-j 4` never saw.
 #[test]
@@ -810,7 +817,7 @@ fn way_blob_claiming(
 
 /// The way blob claiming node was merged in the node phase against the
 /// other file's node blobs, reporting its ways created and the old file's
-/// deleted. It is now refused, at every shard count, in both argument
+/// deleted. It is now refused, at every worker count, in both argument
 /// orders, with and without `-c`.
 #[test]
 fn diff_refuses_a_way_blob_claiming_another_kind() {
@@ -899,7 +906,7 @@ fn assert_derive(dir: &Path, old: &Path, new: &Path, code: i32, needle: Option<&
 /// into one on the other, are two common pairs on every route. The block
 /// merge used to pair the first, call the second new `n1` created once the
 /// old block ran out, and then the old side's second blob deleted - while
-/// the element stream, without indexdata, said identical. Derive turned that
+/// the unindexed element stream said identical. Derive turned that
 /// into a create and a delete of `n1`, which applied removes the node.
 #[test]
 fn repeated_ids_pair_in_order_whatever_the_blob_layout() {

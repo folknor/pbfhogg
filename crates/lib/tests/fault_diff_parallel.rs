@@ -260,6 +260,133 @@ fn an_understated_claim_cannot_hide_elements_behind_a_cut() {
     }
 }
 
+/// The three answers on a pair of one file with itself, whose node blob
+/// `corrupt` has its payload replaced by bytes no decoder accepts, its frame
+/// and claims intact: `-c` (may skip an equal pair), derive (may too), and a
+/// plain diff (prints every common element, so decodes every pair).
+fn equal_pair_answers(
+    dir: &Path,
+    path: &Path,
+    corrupt: usize,
+    jobs: usize,
+    unit_bytes: usize,
+) -> [Result<(), pbfhogg::Error>; 3] {
+    let bytes = std::fs::read(path).unwrap();
+    let mangled = crate::common::adversarial::mutate_blob_payload(&bytes, corrupt, |payload| {
+        *payload = vec![0xff; 16];
+    });
+    let target = dir.join(format!("corrupt-{corrupt}-{jobs}-{unit_bytes}.osm.pbf"));
+    std::fs::write(&target, mangled).unwrap();
+    let host = crate::common::test_host();
+    host.invocation
+        .faults()
+        .diff_unit_target_bytes
+        .store(unit_bytes, Ordering::Relaxed);
+    let run = |suppress_common| {
+        let options = DiffOptions {
+            suppress_common,
+            verbose: false,
+            type_filter: None,
+            parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+            locations: false,
+        };
+        diff(&target, &target, &mut Vec::new(), &options, false, &host).map(|_| ())
+    };
+    let osc = dir.join(format!("corrupt-{corrupt}-{jobs}-{unit_bytes}.osc"));
+    let derived = pbfhogg::diff::derive::derive_changes(
+        &target,
+        &target,
+        crate::common::out(&osc),
+        false,
+        false,
+        None,
+        pbfhogg::Parallelism::from_jobs(jobs),
+        &host,
+        crate::common::scratch_in(dir),
+    )
+    .map(|_| ());
+    [run(true), derived, run(false)]
+}
+
+/// Whether `result` is the decode refusal of blob `index`, not merely an
+/// error (a unit worker's panic also comes back as an error).
+fn refused_at(result: &Result<(), pbfhogg::Error>, index: u64) -> bool {
+    match result {
+        Err(e) => {
+            matches!(e.kind(), pbfhogg::ErrorKind::WireFormat { .. })
+                && e.blob_index() == Some(index)
+        }
+        Ok(()) => false,
+    }
+}
+
+/// An equal pair a cut leaves whole is still skipped undecoded: eight node
+/// blobs cut into a unit each, the corrupt pair in a later unit, compare
+/// clean under `-c` and derive, and a plain diff refuses that blob.
+#[test]
+fn an_equal_pair_in_a_later_unit_is_still_skipped() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("clean.osm.pbf");
+    let ids: Vec<i64> = (1..=40).collect();
+    write_ids(&path, &ids, 5);
+    // The cuts are real: the clean file at a one-byte target runs a unit
+    // per node blob.
+    let (_, counters) = diff_run(
+        &path,
+        &path,
+        1,
+        Knobs {
+            unit_bytes: 1,
+            ..Knobs::default()
+        },
+        false,
+        true,
+    );
+    assert!(node_units(&counters) > 1, "{counters:?}");
+    for jobs in [1, 3] {
+        // Blob 0 is the header; blob 5 is the fifth node blob.
+        let [skip, derive, plain] = equal_pair_answers(dir.path(), &path, 5, jobs, 1);
+        assert!(skip.is_ok(), "-j {jobs} -c: {skip:?}");
+        assert!(derive.is_ok(), "-j {jobs} derive: {derive:?}");
+        assert!(refused_at(&plain, 5), "-j {jobs}: {plain:?}");
+    }
+}
+
+/// A cut inside an equal pair's claimed range makes it ineligible for the
+/// skip: `[1, 2, 3] | [3, 4]`, its first node blob corrupt, compares clean
+/// as one unit, but cut at the repeated 3 the first pair is clipped by its
+/// window and decoded, and every answer refuses it.
+#[test]
+fn an_equal_pair_a_cut_clips_is_decoded() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("clean.osm.pbf");
+    write_ids(&path, &[1, 2, 3, 3, 4], 3);
+    let (_, counters) = diff_run(
+        &path,
+        &path,
+        1,
+        Knobs {
+            unit_bytes: 1,
+            ..Knobs::default()
+        },
+        false,
+        true,
+    );
+    assert!(node_units(&counters) > 1, "{counters:?}");
+    for jobs in [1, 3] {
+        let [skip, derive, plain] = equal_pair_answers(dir.path(), &path, 1, jobs, 0);
+        assert!(skip.is_ok(), "-j {jobs} -c, one unit: {skip:?}");
+        assert!(derive.is_ok(), "-j {jobs} derive, one unit: {derive:?}");
+        assert!(refused_at(&plain, 1), "-j {jobs}, one unit: {plain:?}");
+        for (label, answer) in ["-c", "derive", "plain"]
+            .into_iter()
+            .zip(equal_pair_answers(dir.path(), &path, 1, jobs, 1))
+        {
+            assert!(refused_at(&answer, 1), "-j {jobs} {label}, cut: {answer:?}");
+        }
+    }
+}
+
 /// The fault plan's planner and text settings for one run; zero keeps the
 /// production value.
 #[derive(Clone, Copy, Default)]

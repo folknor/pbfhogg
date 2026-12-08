@@ -32,24 +32,6 @@ Admin lookup still works, so refusing the pair at option validation would also
 reject useful admin-only builds. Policy question: refuse the pair, refuse it
 only when the output has no admin polygons, or document it.
 
-## GEO-039 - The geocode verifier does not bound interpolation admission at the minimum length
-
-Reported by: the GEO-036 spar (codex, 2026-12-08); not reproduced.
-
-`pbfhogg-verify geocode` numbers interpolation within a derived bound on the
-floating-point drift between its position and the reader's
-(`crates/verify/src/checks/geocode/interp.rs`), but `Section::measurable`
-admits a section by the model's own total length against
-`GEOCODE_INTERP_MIN_TOTAL_LEN`, with no bound. A total within rounding of
-the minimum could be admitted on one side and not the other, which changes
-which candidate answers, not just the number, so widening the number
-interval cannot cover it. The module doc and the `reference/verify.md`
-geocode row state the limit. A section that short has constant E7 latitude,
-so its ideal length is the sum of absolute wrapped integer longitude deltas
-times one latitude scale; proving both sides agree on that discrete cutoff
-(including at exactly +-90 degrees), or marking such sections unjudged,
-would close it. No reachable disagreement is known.
-
 ## GEO-018 - Open ways sharing a side between two holes are refused as a theta
 
 Reported by: the ring-assembly rewrite.

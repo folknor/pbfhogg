@@ -191,8 +191,14 @@ struct Model {
     extent: Option<Extent>,
     interp_ways: Vec<interp::RawWay>,
     interp: interp::Resolved,
+    /// The segments of admitted sections, the only interpolation
+    /// candidates and draw anchors.
     interp_segments: Vec<interp::InterpSegment>,
     interp_cells: Cells,
+    /// The segments of sections whose admission the model cannot decide:
+    /// consulted only to leave a query they could answer unjudged.
+    undecided_segments: Vec<interp::InterpSegment>,
+    undecided_cells: Cells,
 }
 
 /// A street candidate's answer: its name and nearest point.
@@ -424,18 +430,41 @@ impl Model {
     /// Resolve the interpolation ways once every address point is known.
     fn finish(&mut self) -> Result<(), String> {
         self.interp = interp::resolve(&self.interp_ways, &self.addresses);
-        let (segments, cells) = interp::grid(&self.interp.sections)?;
+        let (segments, cells) = interp::grid(&self.interp.sections, interp::Admission::Admitted)?;
         self.interp_segments = segments;
         self.interp_cells = cells;
+        let (segments, cells) = interp::grid(&self.interp.sections, interp::Admission::Undecided)?;
+        self.undecided_segments = segments;
+        self.undecided_cells = cells;
         Ok(())
     }
 
     /// The interpolation expectation, and whether every tied candidate came
     /// from a crossing segment or a query image a turn away. Numbering that
     /// depends on an earlier crossing segment or an anchor joined across the
-    /// two spellings of the antimeridian is not counted.
+    /// two spellings of the antimeridian is not counted. A section whose
+    /// admission is undecided, with a candidate inside the coarse radius
+    /// and no farther than the tie distance behind the nearest admitted
+    /// one, leaves the query unjudged: admitted or not, it decides the
+    /// answer. Farther, it changes neither the nearest nor the tie set.
     fn expect_interp(&self, lat: f64, lon: f64) -> (Expect<interp::InterpAnswer>, bool) {
         let (qlat, qlon, cos) = (lat.to_radians(), lon.to_radians(), lat.to_radians().cos());
+        let mut undecided = f64::INFINITY;
+        let mut seen = std::collections::HashSet::new();
+        for key in Self::cells_near(lat, lon) {
+            for &i in self.undecided_cells.get(&key).into_iter().flatten() {
+                if !seen.insert(i) {
+                    continue;
+                }
+                let s = self.undecided_segments[i as usize];
+                let section = &self.interp.sections[s.section as usize];
+                let index = usize::from(s.index);
+                let (a, b) = (section.nodes[index], section.nodes[index + 1]);
+                for p in framed_projections(qlat, qlon, cos, a, b.0, s.dlon) {
+                    undecided = undecided.min(p.distance_m);
+                }
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         let mut found: Vec<(f64, interp::InterpAnswer, bool)> = Vec::new();
         for key in Self::cells_near(lat, lon) {
@@ -452,6 +481,10 @@ impl Model {
                     found.push((p.distance_m, section.answer(index, &p), crosses || p.turned));
                 }
             }
+        }
+        let nearest = found.iter().map(|f| f.0).fold(f64::INFINITY, f64::min);
+        if undecided < GEOCODE_COARSE_RADIUS_M + TOL && undecided <= nearest + TOL {
+            return (Expect::Unjudged, false);
         }
         let indexed: Vec<(f64, usize)> = found.iter().enumerate().map(|(i, f)| (f.0, i)).collect();
         expectation(&indexed, |i| found[i].1.clone(), |i| found[i].2)
@@ -1399,8 +1432,11 @@ fn judge_classes(
             wrong.len(),
             seam[class],
             SEAM_LABELS[class],
-            if class == 2 && absence_only {
+            if class == 2 && absence_only && model.undecided_segments.is_empty() {
                 "; the input holds no answering range, so only absence was judged"
+            } else if class == 2 && absence_only {
+                "; the input holds no range the model can certify as answering, so only \
+                 absence was judged, away from the undecided ones"
             } else {
                 ""
             }
@@ -1672,22 +1708,7 @@ fn judge_input(
         true,
     )?;
     let admin = harness.timed("admin model", || admin_model(&admin_opl))?;
-    harness.msg(&format!(
-        "  model: {} address points, {} street segments, {} interpolation ranges from {} \
-         resolved ways ({} refused), {} admin polygons from {} boundary relations ({} \
-         withheld as incomplete, listing a way in both roles or refused as topology, {} \
-         unjudged boxes of \
-         unmodelled relations and undecided holes)",
-        model.addresses.len(),
-        model.segments.len(),
-        model.interp.sections.len(),
-        model.interp.resolved_ways,
-        model.interp.refused_ways,
-        admin.polygons.len(),
-        admin.relations,
-        admin.withheld,
-        admin.unmodelled.len(),
-    ));
+    harness.msg(&model_summary(&model, &admin));
     report_unmodelled(harness, &admin);
     let (queries, overlap, seam_found) =
         harness.timed("query draw", || queries(&model, &admin, named))?;
@@ -1787,6 +1808,27 @@ impl Candidate for StreetAnswer {
             && self.snap_lat.abs_diff(other.snap_lat) <= 2
             && lon::wrap_e7(self.snap_lon - other.snap_lon).abs() <= 2
     }
+}
+
+/// The one-line account of what the models hold.
+fn model_summary(model: &Model, admin: &admin::AdminModel) -> String {
+    let undecided = model.interp.undecided();
+    format!(
+        "  model: {} address points, {} street segments, {} interpolation ranges from {} \
+         resolved ways ({} refused; {undecided} undecided by the minimum length), {} admin \
+         polygons from {} boundary relations ({} withheld as incomplete, listing a way in both \
+         roles or refused as topology, {} unjudged boxes of unmodelled relations and undecided \
+         holes)",
+        model.addresses.len(),
+        model.segments.len(),
+        model.interp.sections.len(),
+        model.interp.resolved_ways,
+        model.interp.refused_ways,
+        admin.polygons.len(),
+        admin.relations,
+        admin.withheld,
+        admin.unmodelled.len(),
+    )
 }
 
 /// An interpolation answer as printed.
@@ -1969,6 +2011,33 @@ mod tests {
         );
         assert_eq!(m.names, [""]);
         assert_eq!(m.segments.len(), 1);
+    }
+
+    /// A range within rounding of the minimum length leaves a query it could
+    /// answer unjudged, and changes nothing elsewhere.
+    #[test]
+    fn an_undecided_range_leaves_only_the_queries_it_could_answer_unjudged() {
+        let mut m = model(&[
+            "n1 v1 Taddr:housenumber=1,addr:street=P x0.0 y89.9999",
+            "n2 v1 Taddr:housenumber=9,addr:street=P x0.0000001 y89.9999",
+            "w3 v1 Taddr:interpolation=all,addr:street=P Nn1x0.0y89.9999,n2x0.0000001y89.9999",
+            "n4 v1 Taddr:housenumber=1,addr:street=E x10.0 y0.0",
+            "n5 v1 Taddr:housenumber=9,addr:street=E x10.001 y0.0",
+            "w6 v1 Taddr:interpolation=all,addr:street=E Nn4x10.0y0.0,n5x10.001y0.0",
+        ]);
+        m.finish().unwrap();
+        assert_eq!(m.interp.sections.len(), 2);
+        assert_eq!(m.interp_segments.len(), 1);
+        assert_eq!(m.undecided_segments.len(), 1);
+        assert!(matches!(
+            m.expect_interp(89.9999, 0.0),
+            (Expect::Unjudged, false)
+        ));
+        assert!(matches!(
+            m.expect_interp(0.0, 10.0005).0,
+            Expect::Some(true, _)
+        ));
+        assert!(matches!(m.expect_interp(-45.0, -100.0).0, Expect::None));
     }
 
     #[test]

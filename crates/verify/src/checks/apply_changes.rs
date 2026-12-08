@@ -254,7 +254,7 @@ fn read_model(
 ) -> Result<Model, Error> {
     harness.msg("=== change model ===");
     let mut changes = Vec::new();
-    osc::scan_osc_changes(osc, |change| changes.push(change))?;
+    osc::scan_osc_changes_as(osc, Origin::Other, |change| changes.push(change))?;
     let mut model = opl_compare::decoded(harness, (osc, Origin::Other), POLICY, |_, opl| {
         Model::build(&changes, opl_lines(opl)?)
     })?;
@@ -386,8 +386,12 @@ fn stale_summary(report: &str) -> String {
 /// Judge pbfhogg's output, as osmium decodes it, against the expected
 /// stream: osmium's output for the untouched identities with the model's
 /// records for the touched ones. Then judge osmium's touched records
-/// against its own model. `Err(Error::Failed(...))` if pbfhogg differs; an
-/// osmium departure from its model is recorded as a failed comparison.
+/// against its own model. An osmium departure from its model is a verifier
+/// error (`Error::Tool`), as in merge-changes: neither side is pbfhogg's,
+/// and the departure impeaches the reading of the inputs every touched
+/// expectation is built from, so it outranks pbfhogg's differences, which
+/// it counts and which the printed report still lists by class. Otherwise
+/// `Err(Error::Failed(...))` if pbfhogg differs.
 ///
 /// The expected stream is never written. One pass over osmium's decoding
 /// ([`Projection`]) validates it, collects osmium's touched records and
@@ -440,14 +444,15 @@ fn judge_elements(
     )?;
 
     report.print(harness);
-    if report.osmium_off_model.total() > 0 {
-        harness.fail(format!(
-            "osmium apply-changes departs from the verifier's precedence model on {} \
-             identities",
-            report.osmium_off_model.total()
-        ));
-    }
     let failures = report.pbfhogg_failures();
+    if report.osmium_off_model.total() > 0 {
+        return Err(Error::Tool(format!(
+            "osmium apply-changes departs from the verifier's precedence model on {} \
+             identities, so the reading of the inputs cannot be trusted; pbfhogg's output \
+             differs from the expected stream in {failures} entries, not judged",
+            report.osmium_off_model.total()
+        )));
+    }
     if failures > 0 {
         return Err(Error::Failed(format!(
             "pbfhogg apply-changes: {failures} unexplained difference entries (see element \

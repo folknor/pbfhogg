@@ -127,6 +127,21 @@ pub fn scan_osc_changes(path: &Path, mut each: impl FnMut(OscChange)) -> Result<
     })
 }
 
+/// [`scan_osc_changes`] on a file written by `origin`: the scanner's own
+/// refusal of the file, I/O included, fails the check only for a file a
+/// pbfhogg run wrote; on a dataset OSC or a verifier fixture it is an
+/// unsupported comparison domain ([`crate::pbf_frames::Origin::refuse`]).
+pub(crate) fn scan_osc_changes_as(
+    path: &Path,
+    origin: crate::pbf_frames::Origin,
+    each: impl FnMut(OscChange),
+) -> Result<(), Error> {
+    scan_osc_changes(path, each).map_err(|e| match e {
+        Error::Failed(why) => origin.refuse(why),
+        other => other,
+    })
+}
+
 /// The [`OscMeta`] of an entry's attribute text.
 fn parse_meta(attrs: &str) -> Result<OscMeta, String> {
     let mut meta = OscMeta::default();

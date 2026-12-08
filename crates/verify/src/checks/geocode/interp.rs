@@ -43,9 +43,22 @@
 //! position could move, so a reader measuring to the truncated snap is
 //! caught where a query falls between the two. It is not caught where
 //! another candidate tied in distance allows the same number, since any
-//! tied candidate's answer is accepted. A section whose total length lies
-//! within rounding of the minimum pbfhogg measures is judged on the model's
-//! side of that minimum; that admission is not bounded.
+//! tied candidate's answer is accepted.
+//!
+//! pbfhogg leaves a section shorter than a minimum total length unusable,
+//! and the two computations of the total can fall either side of that
+//! minimum when it lies within their rounding, which changes which
+//! candidate answers, not only the number. Such a section is undecided: a
+//! query it could answer, at or within the tie distance of the nearest
+//! admitted candidate inside the coarse radius, leaves interpolation
+//! unjudged ([`Admission`]). Only a segment between identical coordinates
+//! is exact (both sides compute zero), so it adds no rounding; every other
+//! segment adds its bound. A nonzero segment short enough to matter lies
+//! within about 15000 decimicrodegrees of a pole, but the bound also grows
+//! with segments that add almost no length (a run alternating +180 and
+//! -180 at one latitude), so the rule is conservative: it can leave
+//! queries unjudged that pbfhogg answers as the model would, never judge
+//! one wrongly.
 
 use std::collections::HashMap;
 
@@ -190,6 +203,16 @@ pub(super) struct Resolved {
     pub(super) sections: Vec<Section>,
     pub(super) resolved_ways: usize,
     pub(super) refused_ways: usize,
+}
+
+impl Resolved {
+    /// How many sections the model cannot decide pbfhogg admits.
+    pub(super) fn undecided(&self) -> usize {
+        self.sections
+            .iter()
+            .filter(|s| s.admission() == Admission::Undecided)
+            .count()
+    }
 }
 
 /// Resolve every way against the address points.
@@ -387,9 +410,29 @@ impl Section {
     }
 
     /// Whether this section can answer: pbfhogg leaves a range shorter than
-    /// a minimum total length unusable.
-    pub(super) fn measurable(&self) -> bool {
-        self.total() >= GEOCODE_INTERP_MIN_TOTAL_LEN
+    /// a minimum total length unusable, and where the two computations of
+    /// the total may fall either side of it, the model cannot say.
+    pub(super) fn admission(&self) -> Admission {
+        let error = self
+            .nodes
+            .windows(2)
+            .zip(self.along.windows(2))
+            .filter(|(pair, _)| pair[0] != pair[1])
+            .map(|(_, along)| segment_error(along[1] - along[0]))
+            .sum::<f64>();
+        if error == 0.0 {
+            // Every segment is between identical coordinates: both sides
+            // compute a total of exactly zero.
+            return Admission::Refused;
+        }
+        let total = self.total();
+        if (total - GEOCODE_INTERP_MIN_TOTAL_LEN).abs() <= error + self.sum_error() {
+            Admission::Undecided
+        } else if total >= GEOCODE_INTERP_MIN_TOTAL_LEN {
+            Admission::Admitted
+        } else {
+            Admission::Refused
+        }
     }
 
     /// The answer of segment `index` for a query image projected onto it:
@@ -455,6 +498,15 @@ impl InterpAnswer {
     }
 }
 
+/// Whether pbfhogg admits a section by its total length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    Admitted,
+    Refused,
+    /// Within the rounding of the minimum on either side.
+    Undecided,
+}
+
 /// A candidate segment for the grid.
 #[derive(Clone, Copy)]
 pub(super) struct InterpSegment {
@@ -464,11 +516,15 @@ pub(super) struct InterpSegment {
     pub(super) dlon: i64,
 }
 
-pub(super) fn grid(sections: &[Section]) -> Result<(Vec<InterpSegment>, super::Cells), String> {
+/// The grid of the sections whose admission is `admission`.
+pub(super) fn grid(
+    sections: &[Section],
+    admission: Admission,
+) -> Result<(Vec<InterpSegment>, super::Cells), String> {
     let mut segments = Vec::new();
     let mut cells = super::Cells::new();
     for (s, section) in sections.iter().enumerate() {
-        if !section.measurable() {
+        if section.admission() != admission {
             continue;
         }
         for (i, pair) in section.nodes.windows(2).enumerate() {
@@ -493,6 +549,27 @@ pub(super) fn grid(sections: &[Section]) -> Result<(Vec<InterpSegment>, super::C
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn admission_is_undecided_only_within_rounding_of_the_minimum() {
+        let section = |span: &[(i32, i32)]| {
+            Section::new(&Parent::Street("S".into()), Mode::All, 1, 9, span).admission()
+        };
+        // Identical coordinates: exactly zero on both sides.
+        assert_eq!(section(&[(10, 10), (10, 10)]), Admission::Refused);
+        // One decimicrodegree at the equator is far above the minimum.
+        assert_eq!(section(&[(0, 0), (0, 1)]), Admission::Admitted);
+        assert_eq!(section(&[(0, 0), (0, 0), (1, 0)]), Admission::Admitted);
+        // Near and at a pole a longitude step is within rounding of it.
+        assert_eq!(
+            section(&[(899_999_000, 0), (899_999_000, 1)]),
+            Admission::Undecided
+        );
+        assert_eq!(
+            section(&[(900_000_000, 0), (900_000_000, 5)]),
+            Admission::Undecided
+        );
+    }
 
     #[test]
     fn the_documented_steps_answer_on_their_grid() {

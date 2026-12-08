@@ -7,7 +7,7 @@
 //!
 //! Every change file, input or output, is read as a change listing
 //! ([`crate::verify_change_listing`]): osmium's OPL of each change joined by
-//! position with brokkr's XML scan, which keeps what osmium drops (the
+//! position with the verifier's XML scan, which keeps what osmium drops (the
 //! create or modify label, which libosmium's writer derives from the
 //! version, and the metadata attributes as written). osmium's own
 //! `merge-changes` cannot be the oracle: it sorts every change by type, ID,
@@ -45,8 +45,8 @@
 //! pbfhogg's exit, and no case here asserts the refusal, which pbfhogg's
 //! own tests cover.
 //! Section boundaries are not compared. Cases: the inputs, the inputs
-//! twice over (several inputs, the run that can spill), and fixtures brokkr
-//! writes that make the precedence rules observable, each required to show
+//! twice over (several inputs, the run that can spill), and fixtures the
+//! verifier writes that make the precedence rules observable, each required to show
 //! the property it exists for.
 
 use std::path::{Path, PathBuf};
@@ -676,7 +676,7 @@ fn expect_regression(
     Ok(())
 }
 
-/// A fixture: change files brokkr writes, and the property its model must
+/// A fixture: change files the verifier writes, and the property its model must
 /// show for the fixture to test what it exists for.
 struct Fixture {
     name: &'static str,

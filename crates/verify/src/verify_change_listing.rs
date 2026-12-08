@@ -5,8 +5,8 @@
 //! A record joins two independent readings of the same change by position:
 //! osmium's (`osmium cat -f opl`, one declared reference run, so it is
 //! cached by the file's content), which decodes the object - tags,
-//! coordinates, refs, members and the metadata OPL holds - and brokkr's
-//! strict XML scan ([`crate::osc::scan_osc_changes`]), which gives what OPL
+//! coordinates, refs, members and the metadata OPL holds - and the
+//! verifier's strict XML scan ([`crate::osc::scan_osc_changes`]), which gives what OPL
 //! cannot: the action of the container the change sits in (osmium derives
 //! create or modify from the version when it writes), and the metadata
 //! attributes as written, absence apart from an empty or zero value. At
@@ -14,6 +14,12 @@
 //! must be the OPL one (`v0` for none); a count mismatch or a trailing OPL
 //! line is an error too, so neither reading can drop a change the other
 //! sees.
+//!
+//! Who is charged for a disagreement depends on who wrote the change file:
+//! for a pbfhogg output it fails the check, for a dataset OSC or a verifier
+//! fixture it is a verifier error ([`crate::reference::Origin`]), and so is
+//! the scanner's refusal of such a file. A failure to read or parse osmium's
+//! OPL, or to write the listing, is the verifier's whatever the origin.
 //!
 //! Record format, one line each: the action letter (`c`, `m`, `d`), the
 //! XML version (`-` when absent), the timestamp, changeset, uid, user and
@@ -83,8 +89,8 @@ impl Change {
         match opl_field(&self.opl, 't') {
             None | Some("") => Ok(None),
             Some(t) => parse_iso_seconds(t).map(Some).ok_or_else(|| {
-                Error::Failed(format!(
-                    "OPL record {:?} has a timestamp brokkr cannot read",
+                Error::Tool(format!(
+                    "OPL record {:?} has a timestamp the verifier cannot read",
                     self.opl
                 ))
             }),
@@ -212,7 +218,7 @@ fn opl_field(opl: &str, letter: char) -> Option<&str> {
 fn opl_version(opl: &str) -> Result<i64, Error> {
     opl_field(opl, 'v')
         .map_or(Ok(0), str::parse)
-        .map_err(|_| Error::Failed(format!("OPL record {opl:?} has no integer version")))
+        .map_err(|_| Error::Tool(format!("OPL record {opl:?} has no integer version")))
 }
 
 /// The kind and ID of an OPL object line.
@@ -326,70 +332,87 @@ pub(crate) fn listing(
     )?;
     harness.require_success(&captured, "osmium cat -f opl")?;
     let path = outdir.join(format!("{stem}.changes"));
-    let changes = harness.timed("osc listing", || zip(osc, &opl, &path))?;
+    let changes = harness.timed("osc listing", || zip((osc, origin), &opl, &path))?;
     harness.msg(&format!("  {}: {changes} changes", osc.display()));
     Ok(Listing { path, opl })
 }
 
 /// Join the XML scan of `osc` with its OPL `opl` into the listing `out`;
-/// returns the change count.
-fn zip(osc: &Path, opl: &Path, out: &Path) -> Result<u64, Error> {
+/// returns the change count. A disagreement between the two readings, and
+/// the scanner's refusal, are charged by `origin`; anything else is a
+/// verifier error.
+fn zip(
+    (osc, origin): (&Path, crate::reference::Origin),
+    opl: &Path,
+    out: &Path,
+) -> Result<u64, Error> {
     let mut lines = BufReader::with_capacity(crate::tunables::OPL_READ_BUFFER, File::open(opl)?);
     let mut writer = BufWriter::new(File::create(out)?);
     let mut count: u64 = 0;
-    let mut failure: Option<String> = None;
+    // A disagreement of the two readings, or a verifier-side failure.
+    let mut failure: Option<Error> = None;
     let mut line = String::new();
     let mut record = String::new();
-    osc::scan_osc_changes(osc, |change| {
+    osc::scan_osc_changes_as(osc, origin, |change| {
         if failure.is_some() {
             return;
         }
         count += 1;
         line.clear();
-        let step = (|| -> Result<(), String> {
-            let read = lines.read_line(&mut line).map_err(|e| e.to_string())?;
-            let opl_line = line.strip_suffix('\n').ok_or_else(|| {
-                if read == 0 {
-                    "osmium's OPL ends early".to_owned()
-                } else {
-                    "OPL line without its newline".to_owned()
-                }
-            })?;
-            let (kind, id) = opl_identity(opl_line)?;
+        let disagree = |why: String| {
+            origin.refuse(format!(
+                "{} and {} disagree: change {count}: {why}",
+                osc.display(),
+                opl.display()
+            ))
+        };
+        let tool = |why: String| {
+            Error::Tool(format!(
+                "{} change {count} against {}: {why}",
+                osc.display(),
+                opl.display()
+            ))
+        };
+        let step = (|| -> Result<(), Error> {
+            let read = lines
+                .read_line(&mut line)
+                .map_err(|e| tool(e.to_string()))?;
+            let opl_line = match line.strip_suffix('\n') {
+                Some(l) => l,
+                None if read == 0 => return Err(disagree("osmium's OPL ends early".into())),
+                None => return Err(tool("OPL line without its newline".into())),
+            };
+            let (kind, id) = opl_identity(opl_line).map_err(tool)?;
             if (kind, id) != (change.kind, change.id) {
-                return Err(format!(
+                return Err(disagree(format!(
                     "the XML names {:?} {} where osmium's OPL has {opl_line:?}",
                     change.kind, change.id
-                ));
+                )));
             }
-            let version = opl_version(opl_line).map_err(|e| e.to_string())?;
+            let version = opl_version(opl_line)?;
             if change.meta.version.unwrap_or(0) != version {
-                return Err(format!(
+                return Err(disagree(format!(
                     "the XML version {:?} is not osmium's v{version} in {opl_line:?}",
                     change.meta.version
-                ));
+                )));
             }
             record.clear();
             append_record(&mut record, change.action, &change.meta, opl_line);
             writer
                 .write_all(record.as_bytes())
-                .map_err(|e| e.to_string())
+                .map_err(|e| tool(e.to_string()))
         })();
-        if let Err(why) = step {
-            failure = Some(format!("change {count}: {why}"));
+        if let Err(e) = step {
+            failure = Some(e);
         }
     })?;
-    if let Some(why) = failure {
-        return Err(Error::Failed(format!(
-            "{} and {} disagree: {why}",
-            osc.display(),
-            opl.display()
-        )));
+    if let Some(e) = failure {
+        return Err(e);
     }
     line.clear();
     if lines.read_line(&mut line)? > 0 {
-        return Err(Error::Failed(format!(
-            "{} holds more objects than the {count} changes brokkr reads in {}",
+        return Err(origin.refuse(format!(
+            "{} holds more objects than the {count} changes the verifier reads in {}",
             opl.display(),
             osc.display()
         )));
@@ -661,13 +684,69 @@ mod tests {
         let delete = "w-7 v0 dD c0 t i0 u T Nn3";
         let modify = "w-7 v0 dV c0 t2020-01-01T00:00:00Z i0 u T N";
         std::fs::write(&opl, format!("{delete}\n{modify}\n")).unwrap();
-        assert_eq!(zip(&osc, &opl, &listing).unwrap(), 2);
+        let other = crate::reference::Origin::Other;
+        assert_eq!(zip((&osc, other), &opl, &listing).unwrap(), 2);
         assert_eq!(
             std::fs::read_to_string(&listing).unwrap(),
             format!(
                 "d\t-\t-\t=\t-\t=a%09b%25\t=\t{delete}\nm\t0\t=2020-01-01T00:00:00Z\t-\t-\t-\t-\t{modify}\n"
             )
         );
+    }
+
+    #[test]
+    fn a_disagreement_is_charged_by_who_wrote_the_change_file() {
+        use crate::reference::Origin;
+        let scratch = pbfhogg_test_scratch::scratch();
+        let osc = scratch.path().join("input.osc");
+        let opl = scratch.path().join("input.opl");
+        let listing = scratch.path().join("input.changes");
+        std::fs::write(
+            &osc,
+            r#"<osmChange><modify><node id="1" version="2"/></modify></osmChange>"#,
+        )
+        .unwrap();
+        for (body, what) in [
+            ("n2 v2 dV c0 t i0 u T x y\n", "names another object"),
+            ("n1 v3 dV c0 t i0 u T x y\n", "another version"),
+            ("", "OPL ends early"),
+            (
+                "n1 v2 dV c0 t i0 u T x y\nn2 v1 dV c0 t i0 u T x y\n",
+                "trailing",
+            ),
+        ] {
+            std::fs::write(&opl, body).unwrap();
+            assert!(
+                matches!(
+                    zip((&osc, Origin::Pbfhogg), &opl, &listing),
+                    Err(Error::Failed(_))
+                ),
+                "{what}"
+            );
+            assert!(
+                matches!(
+                    zip((&osc, Origin::Other), &opl, &listing),
+                    Err(Error::Tool(_))
+                ),
+                "{what}"
+            );
+        }
+        // An OPL the verifier cannot read is its own failure either way.
+        std::fs::write(&opl, "n1 v2 dV c0 t i0 u T x y").unwrap();
+        assert!(matches!(
+            zip((&osc, Origin::Pbfhogg), &opl, &listing),
+            Err(Error::Tool(_))
+        ));
+        // The scanner's refusal follows the origin too.
+        std::fs::write(&osc, "<osmChange><modify><node id=\"1\"></way>").unwrap();
+        assert!(matches!(
+            zip((&osc, Origin::Pbfhogg), &opl, &listing),
+            Err(Error::Failed(_))
+        ));
+        assert!(matches!(
+            zip((&osc, Origin::Other), &opl, &listing),
+            Err(Error::Tool(_))
+        ));
     }
 
     #[test]

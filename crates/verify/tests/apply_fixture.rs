@@ -168,11 +168,33 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path, fault: &str) {
         h.run = run::Run::create(&dir, exe, true).unwrap();
         h.run.watch(&input).unwrap();
         h.run.watch(&osc).unwrap();
-        let judged = super::judge(&mut h, "apply", |h| {
+        let (outcome, judged) = super::judge_outcome(&mut h, "apply", |h| {
             checks::apply_changes::run(h, &input, &osc, true, locations)
         });
         // Under -l osmium keeps or drops a base that does not lose by
-        // its cursor, so the model leaves it undecided there.
+        // its cursor, so the model leaves it undecided there. In plain mode
+        // osmium departing from its own model is a verifier error.
+        if fault == "osmium-off-model" && !locations {
+            assert!(
+                matches!(outcome, Err(crate::error::Error::Tool(_))),
+                "fault={fault}: {outcome:?}"
+            );
+            assert!(judged.failed.is_empty(), "fault={fault}: {judged:?}");
+            assert_eq!(
+                judged.error.as_deref(),
+                Some(
+                    "osmium apply-changes departs from the verifier's precedence model on 1 \
+                     identities, so the reading of the inputs cannot be trusted; pbfhogg's \
+                     output differs from the expected stream in 0 entries, not judged"
+                ),
+                "fault={fault}"
+            );
+            continue;
+        }
+        let judged = super::Judged {
+            status: outcome.unwrap(),
+            ..judged
+        };
         let pass = expected
             || (fault == "stale" && !locations)
             || (fault == "osmium-off-model" && locations);
@@ -215,11 +237,6 @@ fn assert_apply(fault: &str, locations: bool, judged: &super::Judged) {
         "silent-drop" => assert_eq!(
             judged.failed,
             ["pbfhogg apply-changes output declares LocationsOnWays as its command documents"],
-            "{case}"
-        ),
-        "osmium-off-model" if !locations => assert_eq!(
-            judged.failed,
-            ["osmium apply-changes departs from the verifier's precedence model on 1 identities"],
             "{case}"
         ),
         "regression-accepted" => assert!(

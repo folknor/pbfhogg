@@ -102,23 +102,41 @@ pub(crate) fn judge(
     name: &str,
     check: impl FnOnce(&mut harness::Harness) -> Result<Option<String>, error::Error>,
 ) -> Judged {
+    let (status, judged) = judge_outcome(h, name, check);
+    Judged {
+        status: status.unwrap(),
+        ..judged
+    }
+}
+
+/// [`judge`] for a check that may end in a verifier error: the run's own
+/// result, which is `Err` for an interrupt or a verifier error, beside what
+/// was recorded (whose `status` is then meaningless and set to `Failed`).
+pub(crate) fn judge_outcome(
+    h: &mut harness::Harness,
+    name: &str,
+    check: impl FnOnce(&mut harness::Harness) -> Result<Option<String>, error::Error>,
+) -> (Result<harness::CheckStatus, error::Error>, Judged) {
     let mut failed = Vec::new();
     let mut error = None;
-    let status = h
-        .run_check(name, |h| {
-            let result = check(h);
-            failed = h.failures().to_vec();
-            if let Err(e) = &result {
-                error = Some(e.to_string());
-            }
-            result
-        })
-        .unwrap();
-    Judged {
+    let status = h.run_check(name, |h| {
+        let result = check(h);
+        failed = h.failures().to_vec();
+        if let Err(e) = &result {
+            error = Some(e.to_string());
+        }
+        result
+    });
+    // Callers hold the returned `status` to the error they promise.
+    let recorded = status.as_ref().map_or(harness::CheckStatus::Failed, |s| *s);
+    (
         status,
-        failed,
-        error,
-    }
+        Judged {
+            status: recorded,
+            failed,
+            error,
+        },
+    )
 }
 
 fn main() {

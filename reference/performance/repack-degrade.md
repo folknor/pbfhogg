@@ -17,8 +17,41 @@ The earlier planet attempt (`1498adb2`, plantasjen, at `3ce0176a`, before
 the encoder batches) was stopped in its node phase after 751 s and gives no
 completion time to compare with. Against Germany indexed `--unsort yes`
 (27.6 s, "Cross-blob unsort encoder batches" below) the planet node phase
-is far out of proportion to the way phase; its low core use is not yet
-attributed to a waiting side.
+is far out of proportion to the way phase.
+
+### Attribution: the consumer drops the owned batch (bygg, 2026-12-08)
+
+The planet input packs about 318,000 nodes per blob, so each decoder
+result is one vector of about 318,000 `OwnedNode`s, each with its own
+user and tag strings. Germany's 8,000-node blobs do not show this regime.
+A hotpath cell stopped at the node phase end (`9b93e060`, at `a84347cf`
+plus hotpath annotations on `cross_blob::Batch`, 1173.5 s): `Batch::push`
+1172.5 s, the whole phase, on the single ordered consumer;
+`Batch::flush` 984.3 s over 15,499 calls, of which `Batch::encode` is
+72.4 s. The remaining ~912 s is the serial drop of each flushed batch's
+records, and push outside flush (~188 s) is `Vec::append` copying each
+decoder vector into the batch. `worker_decode_kind` sums to 1675.7 s
+over all workers, so the decoders have headroom. The `job_lock` stall
+(about 27 workers parked through the node phase) is the workers waiting
+on that consumer. A Denmark 320k-blob control (`73133f11`, dirty tree,
+4.2 s) holds the whole node stream in the pool window and does not
+reach the steady state.
+
+### Rejected: free the batch on the encoding threads (bygg, 2026-12-08, `9caebcbe` against `0b7fe9ba`)
+
+The batch kept decoder vectors unappended, cut the stream into cap-sized
+partitions by a cursor that could span vectors, and each encoding thread
+freed the heap parts of the records it encoded. Germany indexed
+`--unsort yes`, `--rounds 4` (invocation `43eca984`): base 28.0, 28.2,
+28.0, 28.4 s; variant 16.4, 16.5, 16.3, 16.2 s. Planet (`4dcc89df`,
+interrupted by the session at 2698 s): still in the node phase, at 23.4
+cores of which 19.8 were kernel, 205 M minor faults, 8.3 GB peak anon.
+Thirty threads freeing the decoders' small allocations at once turned
+into kernel work (heap trimming and refaults), against 0.5 kernel cores
+for the serial drop. Reverted. A fix needs records that carry no
+per-record heap allocations (for example one string arena per decoder
+result), so a drop frees a handful of buffers. Spreading the same frees
+across threads does not work.
 
 ## Forced degrade routes unindexed blobs by kind (bygg, 2026-12-07, `d53dfc4c` against `e532f89a`)
 

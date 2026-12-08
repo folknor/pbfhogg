@@ -1141,6 +1141,17 @@ pub(crate) const RENUMBER_PREALLOC_IDS_PER_BYTE: u64 = 64;
 /// Large enough that no honest count could coincide with it.
 pub(crate) const CORRUPT_INDEXDATA_INFLATION: i64 = 1_000_000;
 
+/// Maximum full blocks per cross-blob unsort encoder group. A group gives
+/// the executor a backlog of block-sized tasks while bounding the finished
+/// blocks held before the writer drains them.
+pub(crate) const DEGRADE_UNSORT_BATCH_BLOCKS: usize = 64;
+
+/// Owned-record byte budget for a cross-blob unsort batch, which can fill
+/// before the block-based limit when records or the element cap are large.
+/// An oversized tail is encoded on its own because the decoder already
+/// owns the whole tail.
+pub(crate) const DEGRADE_UNSORT_BATCH_BYTES: usize = 128 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Blob-level merge (sort, cat --dedupe)
 // ---------------------------------------------------------------------------

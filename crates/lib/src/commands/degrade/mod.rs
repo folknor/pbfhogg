@@ -1847,8 +1847,8 @@ fn run_kind_phase(
     // job, after the phase's pool has ended, and the pool started there idles
     // through the next phase holding the exited workers' arenas
     // (`reference/performance/memory.md`, "Idle executor threads take exited
-    // workers' arenas"). Left as is on purpose: the unsort modes generate
-    // adversarial test inputs, where a few hundred MB of peak is no cost.
+    // workers' arenas"). That retention can raise peak anonymous memory
+    // while the next phase allocates its own buffers.
     blobs += write_central(&mut output, writer, flags)?;
 
     if reencode.unsort == Some(Unsort::IntraBlob) {

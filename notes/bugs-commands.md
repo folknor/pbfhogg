@@ -100,19 +100,21 @@ header is not cut (comment in `cat/repair.rs`); `flush_or_overflow` stays
 strict on an opted-in sink; the cut's search is sized by a monotone upper
 bound and may miss a partition, ending in the same typed refusal.
 
-## CMD-110 - Planet degrade --unsort spends 19 minutes in a node phase at 4.3 cores
+## CMD-110 - Planet degrade --unsort drops ten billion owned records on one thread
 
-Reported by: the planet unsort baseline (2026-12-08, bygg, `145a6174`).
+Reported by: the planet unsort baseline (2026-12-08, bygg, `145a6174`);
+attributed 2026-12-08.
 
-Planet `perturb-pbf --unsort yes` completes in 24m08s: `DEGRADE_NODES`
-1161 s at 4.3 average cores (119 M voluntary context switches), ways
-280 s at 7.8 cores, peak anon 7.55 GB in the node phase
-(`reference/performance/repack-degrade.md`, "Planet degrade --unsort
-baseline"). Germany's whole indexed run is 27.6 s, so the planet node
-phase is far out of proportion to its way phase. Whole-run `--stalls`
-(not split by phase): `ordered_pool_job_lock` 21.9 average threads parked,
-`ordered_pool_result_send` 5.4, `writer_recv` 1.0, so decode workers sit
-idle or blocked handing results to the ordered consumer while the writer
-waits for input. That points at the unsort merge consumer
-(`UnsortKindState` in `degrade/mod.rs`, run on the ordered consumer) but does not say where inside it. Next: a hotpath cell on
-a dataset that shows the same node-to-way ratio, before any change.
+The planet node phase (1161 s at 4.3 cores) is bound by the ordered
+consumer in `degrade/cross_blob.rs`: of its 1172 s in `Batch::push`,
+about 912 s is the serial drop of each flushed batch's `OwnedNode`
+records, each with its own user and tag strings, and about 188 s is
+`Vec::append` into the batch. Encode is 72 s (hotpath `9b93e060`;
+`reference/performance/repack-degrade.md`, "Attribution"). Freeing those
+records on the 30 encoding threads won Germany by 42 % but ran planet
+past 2698 s at 19.8 kernel cores (`4dcc89df`; reverted), so the frees
+cannot just be spread across threads. Still open: give the decoder result a
+representation without per-record heap allocations (one string arena or
+borrowed decoded block per worker result, encoded by the batch), then
+a matched planet cell. The way phase (280 s at 7.8 cores) likely has the
+same shape and was not attributed.

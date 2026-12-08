@@ -482,12 +482,16 @@ three re-encodes and on primary. The four suite failures reproduce
 bit-identically on primary - harness-side or pre-existing, none
 encoding-sensitive.
 
-### New encoding-sensitive finding: `read` parallel variant OOM
+### `par_map_reduce` on the 8k snapshot: not encoding-sensitive
 
-`brokkr read --dataset planet --snapshot 8k --bench 1`: 3 of 4 variants
-completed; the **parallel variant was killed by signal** on the 8k
-encoding. It survives primary planet (50.8 k blobs), so per-blob memory
-accumulation at 28.6x blob count is implicated. Uninvestigated.
+A 2026-07-10 parallel read of the 8k snapshot was killed by signal while
+the other read variants completed. Blob count was not the cause: the
+parallel reader then collected every compressed blob body before decoding,
+and it was killed on primary planet the same way. `7532021b` made it
+stream under a byte budget. A current cell (bygg, `49ca6e16`, 2026-12-08,
+`brokkr bench library-scenario --scenario decode-parallel --dataset planet
+--snapshot 8k --inputs indexed`, run `2108e37f`) completes in 31.0 s at
+449 MB peak anon.
 
 ## Cross-references
 

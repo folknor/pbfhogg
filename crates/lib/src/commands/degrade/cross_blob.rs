@@ -9,17 +9,12 @@ use crate::host::Entered;
 use crate::owned::{
     OwnedMetadata, write_single_node_local, write_single_relation_local, write_single_way_local,
 };
+use crate::tunables::{DEGRADE_UNSORT_BATCH_BLOCKS, DEGRADE_UNSORT_BATCH_BYTES};
 
 use super::{
     BlockBuilder, DegradeFlags, ElementKind, Error, FileWriter, KindPayload, OwnedBlock, PbfWriter,
     Result, flush_local, write_central,
 };
-
-// Two tasks per core on a 32-core host, with a separate budget for batches
-// of large records or large user caps. One oversized input tail is allowed
-// through on its own, since the decoder already owns the whole tail.
-const BATCH_BLOCKS: usize = 64;
-const BATCH_BYTES: usize = 128 * 1024 * 1024;
 
 type AddRecord<T> = fn(&T, &mut BlockBuilder, &mut Vec<OwnedBlock>) -> Result<()>;
 
@@ -60,7 +55,7 @@ impl<'a, 'h> Batch<'a, 'h> {
         writer: &mut PbfWriter<FileWriter>,
     ) -> Result<u64> {
         let mut blobs = 0;
-        if self.bytes.saturating_add(bytes) > BATCH_BYTES {
+        if self.bytes.saturating_add(bytes) > DEGRADE_UNSORT_BATCH_BYTES {
             blobs += self.flush(boundary, writer)?;
         }
         self.bytes += bytes;
@@ -76,7 +71,7 @@ impl<'a, 'h> Batch<'a, 'h> {
             }
             _ => return Err(Error::internal("cross-blob unsort batch mixed kinds")),
         }
-        if self.records.len() >= self.batch_elements() || self.bytes >= BATCH_BYTES {
+        if self.records.len() >= self.batch_elements() || self.bytes >= DEGRADE_UNSORT_BATCH_BYTES {
             blobs += self.flush(boundary, writer)?;
         }
         Ok(blobs)
@@ -100,7 +95,7 @@ impl<'a, 'h> Batch<'a, 'h> {
     }
 
     fn batch_elements(&self) -> usize {
-        self.cap.get().saturating_mul(BATCH_BLOCKS)
+        self.cap.get().saturating_mul(DEGRADE_UNSORT_BATCH_BLOCKS)
     }
 
     fn encode<T: Sync>(

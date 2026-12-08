@@ -36,19 +36,3 @@ run. The parse tables beside it now follow the retention rule through
 `ParseScratch`; this list does not. The scan is `check --locations`'s hot
 path, where a stricter line already cost wall once, so a fix wants the
 release at the scan boundary and a planet cell. Not measured.
-
-
-## FMT-048 - A parallel planet read of the 8k snapshot was killed, never investigated
-
-Reported by: the CMD-091 scout (2026-12-08), lateral; not rerun.
-
-reference/blob-density.md ("New encoding-sensitive finding: `read`
-parallel variant OOM") records that a 2026-07 `brokkr read --dataset planet
---snapshot 8k` run had its parallel variant killed by a signal while the
-other variants completed, survived on primary planet, and is
-"Uninvestigated", with per-blob memory at 28.6 times the blob count
-suspected. No findings entry or ticket carried it. The legacy `brokkr read`
-command is gone and the read path has been rewritten since, so the first
-step is a current parallel read cell on the 8k snapshot (a timing control
-whose sorted claim is false, which a plain read does not depend on); then
-either attribute the peak or retire the paragraph.

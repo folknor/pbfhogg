@@ -89,7 +89,8 @@ pub fn run(
     // osmium's first read of the base a run reading no pbfhogg output. The
     // base's uniqueness stays a precondition: osmium collapses a repeated
     // base ID that pbfhogg's apply would carry, and pbfhogg's derive then
-    // refuses the pair, a failure this check still charges to pbfhogg.
+    // refuses the pair, which `outside_domain` turns into a verifier error
+    // once the base is shown out of strict order.
     let new_osm = outdir.join("new.osm.pbf");
     harness.msg("--- creating 'new' PBF via osmium apply-changes ---");
     let captured = harness.reference(
@@ -196,8 +197,11 @@ pub fn run(
         .ok_or_else(|| Error::tool("a pbfhogg launch group ended short"))?;
     let raw_derive = strips.map(|()| ended.next());
     // Like a text diff, it exits 1 when the inputs differ - the normal case
-    // here - and still writes its OSC; 2 and above are real failures.
-    harness.require_codes(&captured, "pbfhogg diff --format osc", &[0, 1])?;
+    // here - and still writes its OSC; 2 and above are real failures, except
+    // where the base itself is outside the domain.
+    if let Err(failed) = harness.require_codes(&captured, "pbfhogg diff --format osc", &[0, 1]) {
+        return Err(outside_domain(harness, &captured, pbf, &pbfhogg_osc)?.unwrap_or(failed));
+    }
     // The unindexed rerun matches this OSC whichever engine either run
     // took, so each run's route is judged from its own diagnostics.
     diff_summary::record_fallback_note(
@@ -351,13 +355,22 @@ pub fn run(
     // new plus exactly the old records that omission retains, unchanged;
     // pbfhogg's roundtrip against it then passes only where pbfhogg's equals
     // new. An osmium roundtrip equal to new is never re-judged.
+    // Held to the model, the comparison of the two roundtrips no longer
+    // claims their equality: it is derived from the other two (pbfhogg's
+    // equals new, osmium's is the model), and its label says so.
     if !verdicts[2].1.is_pass() {
         let pbfhogg_ok = verdicts[0].1.is_pass();
         if let Some(osmium_ok) =
             osmium_omission_explains(harness, &outdir, pbf, &new_osm, &rt_osmium)?
         {
-            verdicts[2].1 = Verdict::from_pass(osmium_ok);
-            verdicts[3].1 = Verdict::from_pass(osmium_ok && pbfhogg_ok);
+            verdicts[2] = (
+                "osmium roundtrip vs new, held to osmium's derive model",
+                Verdict::from_pass(osmium_ok),
+            );
+            verdicts[3] = (
+                "pbfhogg roundtrip vs osmium roundtrip, differing only by osmium's derive model",
+                Verdict::from_pass(osmium_ok && pbfhogg_ok),
+            );
         }
     }
     for (label, verdict) in verdicts {
@@ -372,9 +385,11 @@ pub fn run(
     Ok(Some("element-content roundtrips against new and osmium, pbfhogg's OSC applied by both tools; indexed/unindexed OSC decompressed bytes identical; the fallback note confirms which engine the indexdata predicate selects, not engine entry; metadata, visibility and inline coordinates not judged".into()))
 }
 
-/// Whether osmium's roundtrip is new plus the old records its derive keeps
-/// by comparing IDs without kinds, each unchanged; `None` when that model
-/// retains nothing, so the failure stands as found. A pass is reported as a
+/// Whether osmium's roundtrip is new with the old records its derive leaves
+/// in place, each unchanged: an old-only record whose delete it skips by
+/// comparing IDs without kinds, and old's record where new changed content
+/// under a tying version and timestamp (`opl_compare::osmium_derive_roundtrip`);
+/// `None` when that model retains nothing, so the failure stands as found. A pass is reported as a
 /// residue consistent with the omission: the snapshots alone cannot tell an
 /// omitted delete from an ignored one. This model runs only on a
 /// discrepancy in osmium's roundtrip and is outside normal passing-pair
@@ -386,7 +401,7 @@ fn osmium_omission_explains(
     new: &Path,
     rt_osmium: &Path,
 ) -> Result<Option<bool>, Error> {
-    harness.msg("=== osmium derive-changes same-ID omission model ===");
+    harness.msg("=== osmium derive-changes model: same-ID omission and version ties ===");
     let expected = outdir.join("osmium-derive-model.opl");
     let retained = opl_compare::osmium_derive_roundtrip(
         harness,
@@ -410,15 +425,50 @@ fn osmium_omission_explains(
     let ok = merged.identical();
     if ok {
         harness.msg(&format!(
-            "  osmium roundtrip is new plus {retained} unchanged old object(s) osmium writes no \
-             delete for (an old-only object whose ID the next new object holds under a later \
-             kind; DEVIATIONS.md derive-changes): attributed to osmium"
+            "  osmium roundtrip is new with {retained} old record(s) kept unchanged, each one \
+             osmium's derive writes nothing for (an old-only object whose ID the next new object \
+             holds under a later kind, or a content change whose record ties old's version and \
+             timestamp; DEVIATIONS.md derive-changes): attributed to osmium"
         ));
     } else {
-        harness.msg("  FAIL: osmium roundtrip is not new plus the retained old objects");
+        harness.msg("  FAIL: osmium roundtrip is not new with the retained old records");
         harness.replay_listing(&outdir.join("roundtrip-osmium-vs-model.diff.txt"))?;
     }
     Ok(Some(ok))
+}
+
+/// The verifier error that replaces a failed indexed derive when the base is
+/// outside this check's domain, `None` when it is not. The domain holds each
+/// base object once, in strict order: osmium collapses a repeated base ID
+/// while building new, and pbfhogg's derive must then refuse the pair
+/// (exit 2, nothing published), the refusal the CLI contract requires. The
+/// base's order is not proven on every run, which would cost a full decode
+/// of the input: only this outcome, a clean exit 2 with no OSC published,
+/// asks for it. The error says only what is established, that the base is
+/// not in strict object order, and carries the derive's own diagnostic, not
+/// a claim that the order caused it. A signal, another exit, or an OSC
+/// published on a refusal stays pbfhogg's failure.
+fn outside_domain(
+    harness: &mut Harness,
+    captured: &Ended,
+    pbf: &Path,
+    published: &Path,
+) -> Result<Option<Error>, Error> {
+    if captured.code() != Some(2) || published.exists() {
+        return Ok(None);
+    }
+    harness.msg("--- the derive exited 2: checking the base's strict order ---");
+    let (ordered, _) = opl_compare::order_as(harness, (pbf, Origin::Other), Policy::CONTENT)?;
+    if ordered {
+        return Ok(None);
+    }
+    Ok(Some(Error::Tool(format!(
+        "{} is not in strict object order (it repeats or descends), outside the diff --format \
+         osc check's domain of a base holding each object once; pbfhogg diff --format osc \
+         exited 2: {}",
+        pbf.display(),
+        captured.stderr_text().trim()
+    ))))
 }
 
 /// The check on input whose header lacks `Sort.Type_then_ID` among its

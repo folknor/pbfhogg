@@ -19,14 +19,7 @@ Defects from the 2026-11-17 defect hunt in the geocode index builder, the
 index format and reader, and `geo.rs`. Every finding was made by one codex
 hunter per scope reading source at `63d4ec1d`. None was built, run or
 reproduced. "Reported by" names the scope or scopes, and the bracketed
-priority is the hunter's own label. Findings that match an existing mechanism
-were added to `notes/bugs.md` instead of being filed here: builder tag
-truncation (since fixed: block validation refuses a tag string index past
-the table), candidate
-ranking ties (since fixed: candidates rank by the query's total order) and
-building placement at the antimeridian (since fixed: the mean is taken on the
-shorter longitude arc).
-Entries are in no order of importance.
+priority is the hunter's own label. Entries are in no order of importance.
 
 ## GEO-027 - Zero search radii disable every distance match
 
@@ -39,63 +32,23 @@ Admin lookup still works, so refusing the pair at option validation would also
 reject useful admin-only builds. Policy question: refuse the pair, refuse it
 only when the output has no admin polygons, or document it.
 
-## GEO-028 - Unwrapping a winding ring is quadratic in its winding
+## GEO-039 - The geocode verifier does not bound interpolation admission at the minimum length
 
-Reported by: spar on the longitude-unwrap termination fix (lateral).
+Reported by: the GEO-036 spar (codex, 2026-12-08); not reproduced.
 
-`unwrap_ring_longitudes` (`geo.rs`) keeps its shift-a-turn-at-a-time loops
-for in-range rings, because stored indexes were covered in exactly that
-rounding sequence (a closed-form turn count differs at rounding boundaries).
-Each vertex costs one iteration per turn the ring has drifted, so a ring
-repeating `[120, -120, 0]` 100,000 times costs about 15 billion shifts. The
-geocode builder no longer reaches it: ring assembly withholds any relation
-with a winding ring before anything unwraps it. What remains is the public
-`geo` functions given such a ring, and the reader on an index built before
-that refusal; a fix must keep the legacy frame bit-identical for those
-indexes.
-
-## GEO-029 - Interpolated house numbers are measured to the quantized snap
-
-Reported by: the GEO-009/GEO-010 spar.
-
-`reader.rs` computes an interpolation way's partial length up to the snap
-point after it has been truncated to decimicrodegrees, in both the ranked
-and the candidate paths, rather than as prefix length plus `t` times the
-segment length. The truncation can move a result across a house-number
-threshold. Passing `t` through would number the projected point itself.
-
-## GEO-031 - Ring assembly's disjointness check depends on ring start
-
-Reported by: the GEO-019/GEO-020 spar (codex, source inspection, not run).
-
-`outside()` in `geo/rings.rs`, which decides whether two rings of one
-connected graph are disjoint or refused as nested, returns on the first
-eligible edge midpoint of the walk, even when that midpoint is on the other
-ring's boundary. The walk starts at the earliest source edge, so member
-order can choose between a boundary witness (refusal) and a strict one
-(acceptance). Example: a square `(0,0)-(4,4)` and a ring through `(0,4),
-(-1,1), (1,-1), (-3,-1), (-3,4)` sharing node `(0,4)`, split into open
-members. The hole-ownership witness rule (sorted witnesses, boundary
-abstains) would fix it the same way.
-
-Crossing rings flip it too, with no boundary witness at all (found while building the geocode verifier's topology oracle):
-rectangles `[0,10] x [0,10]` and `[5,15] x [2,8]` drawn by open ways and
-joined by a bridge publish when each walk starts on an edge outside the
-other and are withheld when one starts on an edge inside it. Sorted
-witnesses alone would not settle that case; the rule has to say what two
-crossing rings of one graph are. Until it does, `pbfhogg-verify geocode`
-leaves a relation whose ring pairs have disagreeing midpoints unjudged over
-its box (germany at the time of filing: none).
-
-## GEO-032 - Ranking area of a crossing ring varies with its start at roundoff
-
-Reported by: the GEO-019/GEO-020 spar (codex, reproduced arithmetic).
-
-`ranking_area` takes an unwrapped ring's shoelace in f64 degrees about its
-first vertex, so rotations of one ring can store areas a few square
-decimicrodegrees apart (a zero-area wrapped bow tie scored 2.84 or 0 by
-start), surviving the f32 cast. Equal-area ties then fall to polygon index.
-An i128 shoelace on the integer lift, rounded once, would make it exact.
+`pbfhogg-verify geocode` numbers interpolation within a derived bound on the
+floating-point drift between its position and the reader's
+(`crates/verify/src/checks/geocode/interp.rs`), but `Section::measurable`
+admits a section by the model's own total length against
+`GEOCODE_INTERP_MIN_TOTAL_LEN`, with no bound. A total within rounding of
+the minimum could be admitted on one side and not the other, which changes
+which candidate answers, not just the number, so widening the number
+interval cannot cover it. The module doc and the `reference/verify.md`
+geocode row state the limit. A section that short has constant E7 latitude,
+so its ideal length is the sum of absolute wrapped integer longitude deltas
+times one latitude scale; proving both sides agree on that discrete cutoff
+(including at exactly +-90 degrees), or marking such sections unjudged,
+would close it. No reachable disagreement is known.
 
 ## GEO-018 - Open ways sharing a side between two holes are refused as a theta
 
@@ -149,3 +102,33 @@ ray intercept differs between the two directions. A point strictly inside
 one hole, within about one ulp of the seam, can miss both, so the shell
 matches. Within the tolerance contract but not exact; an exact or
 direction-normalised edge intercept would close it.
+
+Deferred to the next geocode format bump (spar, 2026-12-08). Anchoring the
+intercept at the lower-latitude end makes the two traversals bit-identical,
+but the crossing expression, rounding included, is the predicate format
+10's binding admin cover is stated over (ADR-0029), so a format-10 producer
+covering the old predicate could be answered by a different one; the change
+needs a version bump. The difference lies inside the rounding every edge's
+intercept already has, and holes simplified independently rarely keep a
+shared seam bit-identical except at `--admin-tolerance 0`. When it lands,
+`PreparedRing::new` (`builder/pass3_admin.rs`) must bound the rounded
+intercept by evaluating `crossing_lon` at both endpoint latitudes: with the
+anchor no longer the current vertex, the raw anchor longitude plus one
+evaluation can miss the rounded high end (codex found a triangle where the
+early-out then answers outside for an inside point). The reasons are
+recorded at `geo::ray_crosses_ring_edge`.
+
+## GEO-033 - Hole ownership scans the outer once per boundary witness
+
+Reported by: the GEO-031 spar (codex), lateral.
+
+`OuterFrame::owns` (`geo/rings.rs`) tries the hole's sorted vertices and
+then midpoints until one is strictly inside or outside the outer, each try
+an exact scan of the outer. A witness equal to an outer vertex or outer
+edge midpoint now abstains from a hash set without a scan (answer
+unchanged, for start-invariant outers), so a hole sharing a stretch of
+nodes with its outer is linear. What remains: a hole lying along an outer
+edge at points that are neither (the two sides subdivided differently)
+still costs one scan per such witness, quadratic in that stretch.
+Ownership cannot refuse past a cap as `outside` does without changing
+which holes are owned. Not measured; no planet profile shows it.

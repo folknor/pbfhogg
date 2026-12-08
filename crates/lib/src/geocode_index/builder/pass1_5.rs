@@ -578,8 +578,7 @@ pub(super) fn run_pass1_5(
                 let spawned = scope.spawn(move || {
                     let mut read_buf = crate::read::read_buf::ReadBuf::default();
                     let mut decompress_buf: Vec<u8> = Vec::new();
-                    let mut st: Vec<(u32, u32)> = Vec::new();
-                    let mut groups: Vec<(u32, u32)> = Vec::new();
+                    let mut parse = crate::read::parse_scratch::ParseScratch::default();
                     let mut out = std::io::BufWriter::with_capacity(
                         crate::tunables::GEOCODE_DATA_FILE_BUFFER_BYTES,
                         store_file,
@@ -623,16 +622,24 @@ pub(super) fn run_pass1_5(
                             let bytes = payload.as_bytes();
                             // A blob claiming ways but holding other kinds is
                             // refused by the validator's claim check.
-                            project_way_blob(
-                                validation,
-                                bytes,
-                                &mut st,
-                                &mut groups,
-                                entry.claim(),
-                                &mut w,
-                            )?;
-                            let strings = BlobStrings { bytes, table: &st };
-                            extract_blob_ways(bytes, &strings, &mut w, shared_ref)?;
+                            // The string table is read until extraction ends,
+                            // so both share one lending scope; an outlier
+                            // block's lists are released when it closes.
+                            parse.lend(|st, groups| -> Result<()> {
+                                project_way_blob(
+                                    validation,
+                                    bytes,
+                                    st,
+                                    groups,
+                                    entry.claim(),
+                                    &mut w,
+                                )?;
+                                let strings = BlobStrings {
+                                    bytes,
+                                    table: &st[..],
+                                };
+                                extract_blob_ways(bytes, &strings, &mut w, shared_ref)
+                            })?;
                             if !w.segment.is_empty() {
                                 out.write_all(&w.segment)?;
                                 let len = w.segment.len() as u64;

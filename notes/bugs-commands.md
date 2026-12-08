@@ -19,29 +19,7 @@ Defects from the 2026-11-17 defect hunt in the library commands
 (`crates/lib/src/commands/`) and the OSC module. Every finding was made by one
 codex hunter per scope reading source at `63d4ec1d`. None was built, run or
 reproduced. "Reported by" names the scope or scopes, and the bracketed
-priority is the hunter's own label. Findings that match an existing mechanism
-were added to `notes/bugs.md` instead of being filed here: tag truncation
-(since fixed: block validation refuses a tag string index past the table),
-apply-changes base version precedence (since fixed: a change set older
-than the base element is refused), plain nodes in
-renumber (since fixed: renumber rewrites plain node groups), degrade drop
-counting (BUG-022) and cat decode counters (since fixed: cat counts
-each blob's fate and the payloads it opened). Entries are in no
-order of importance.
-
-## CMD-068 - OSC readers do not check the XML declaration's pseudo-attributes
-
-Reported by: the OSC lexical-checks item (spar with codex).
-
-The driver (`check_markup` and `drive_osc` in `osc/xml_parse.rs`) refuses an
-XML declaration that is not first, but never reads its body:
-`<?xml?>`, `<?xml encoding="x"?>` (no `version`), a misordered or
-unknown pseudo-attribute, or `standalone="maybe"` are read, where Expat
-refuses them. Parity only: input is decoded as UTF-8 whatever the
-declaration says. quick-xml's `BytesDecl` offers `version()`,
-`encoding()` and `standalone()`; a fix on the rare `Decl` event costs
-nothing on normal input. A BOM split across short first reads is also
-missed by quick-xml's BOM detection before this check runs.
+priority is the hunter's own label. Entries are in no order of importance.
 
 ## CMD-069 - OSC readers ignore the root's version, which libosmium requires
 
@@ -53,17 +31,6 @@ Root attributes are only lexically checked, so `<osmChange>` with no
 is `0.6`. DEVIATIONS.md "OSC input: the root level is stricter than
 libosmium" does not record this. Either refuse a missing or other version
 or record the deviation.
-
-## CMD-070 - A malformed object-tag attribute is reported without its element
-
-Reported by: the OSC lexical-checks item (scout lateral).
-
-On `tag`, `nd`, `member`, the root, a section and `bbox`/`bounds` a
-malformed attribute reads "malformed attribute on <ELEMENT>"
-(`malformed_attr`), while on a `node`, `way` or `relation` start tag it is
-reported through `scan_meta_attrs` / `delete_coords` as a bare "malformed
-OSC XML" (`xml_err`), naming neither element nor attribute. The CHANGELOG
-entry for the trailing-attribute fix promises the first wording generally.
 
 ## CMD-074 - renumber could keep SharedNodePins-v1 it already carries
 
@@ -80,8 +47,10 @@ and no node is dropped. `WayMembers-v1` must still go (field 5 is not
 written). Keeping pins needs an amendment to ADR-0007's producer rule
 (prepass features only on whole-blob copies from one input) and a header
 test that tracks pins through the way-ID mapping and expects pins and
-members separately. Maintainer decision: is a renumbered prepass file
-worth declaring pins on?
+members separately. The reasoning for today's behaviour is now commented in
+`renumber/mod.rs` (`59784554`: field 20 rides along undeclared because
+ADR-0007 declares prepass features only on whole-blob copies). Maintainer
+decision, still open: is a renumbered prepass file worth declaring pins on?
 
 ## CMD-024 - Polygon ring-area validation runs before antimeridian unwrapping
 
@@ -92,14 +61,16 @@ unwrapping. `[(179,0),(-179,2),(180,1),(179,0)]` passes validation although
 its unwrapped geometry is collinear. Conversely, some unwrapped triangles with
 nonzero area are refused because their wrapped coordinates have zero area. The
 recorded raw-ring refusal policy explains the second case, and the hunter did
-not count widening the accepted set as a defect.
+not count widening the accepted set as a defect. DEVIATIONS.md ("extract:
+polygon input beyond osmium") records the zero-area refusal but not that it
+is judged on the wrapped coordinates.
 
 ## CMD-058 - Export writes LineStrings whose emitted positions all coincide
 
 Reported by: export polygon-degeneracy work [P3].
 
-`write_way_geometry` (`export/geometry.rs`) rejects a LineString only below two
-input positions. A way `[(0,0),(0,0)]`, or one whose distinct positions all
+`way_shape` (`export/geometry.rs`, formerly `write_way_geometry`) rejects a
+LineString only below two emitted positions, counted without de-duplication. A way `[(0,0),(0,0)]`, or one whose distinct positions all
 round to one seven-decimal position, is written and counted as exported.
 RFC 7946 asks for two or more positions, which such a line has, so whether it
 is invalid is a policy question; libosmium's `use_nodes::unique` would
@@ -112,22 +83,29 @@ Reported by: export [P2].
 `export/properties.rs` reserves all six metadata names whenever `--metadata`
 is on, whichever metadata fields exist. For a node without metadata but with
 the OSM tag `@user=survey`, plain export keeps the tag, while `--metadata`
-removes it and emits no replacement `@user`. This contradicts ADR-0010's
-emitted-name rule. If reserving the whole namespace is intended, the
-documented rule should say so.
+removes it and emits no replacement `@user`. The code now states this is
+intended (`is_reserved`: "reserved under `--metadata` whether or not the
+element carries the claim"). What remains is the documents: ADR-0010 ("tags
+that collide with emitted identity or metadata names are suppressed") and
+`docs/cli/commands.md` (export, "collide with emitted reserved property
+names") still say "emitted" and must say the whole namespace is reserved.
 
-## CMD-050 - Peak memory of the oversize cut on oversized input is unmeasured
+## CMD-050 - Cut workloads peak at twice the control, and the doubling is unattributed
 
 Reported by: the CMD-049 implementer (2026-11-19); narrowed by spars
-(2026-11-24, 2026-11-25); the last made the cut refuse a block it finds no
-plan for on the spot, located at its input.
+(2026-11-24, 2026-11-25); narrowed by measurement (2026-12-08, bygg).
 
-Every re-encoder cuts an oversized block (`commands/split.rs`), but no run
-has measured peak memory on input that triggers the cut: a first cut repeats
-the block's string table in every piece, and a queued worker task holds all
-of its pieces until the consumer writes them. Next: an input that forces the
-cut on many blobs, and the peak recorded in
-`reference/performance/cross-command.md`.
+Sparse add-locations-to-ways on synthetic input that cuts every way block
+peaks at about twice the RSS of a control that cuts none (5.6 to 6.1 GB
+against 2.6 to 2.9 GB) and runs about 70 % longer, for under 1 % more
+rebuilt bytes (`reference/performance/cross-command.md`, "Oversize cut
+peak memory"; inputs from `crates/lib/examples/oversize_ways.rs`). Open:
+which part is the whole block alive beside its pieces (`split::fit_scanned`
+via `altw::fit_output`), the repeated string table, or the writer's
+backlog; that needs piece bytes and queue occupancy, not another RSS
+pair. Also unmeasured: the worker-framed routes (`FramedBlocks::cutting`
+in cat, extract and time-filter; `frame_fitted` in getid and getparents),
+whose tasks hold frames rather than owned pieces.
 
 Ruled, not open: no byte threshold in `can_add_*` or the
 `ensure_*_capacity_local` funnel; repack and degrade refuse an over-limit
@@ -136,38 +114,19 @@ header is not cut (comment in `cat/repair.rs`); `flush_or_overflow` stays
 strict on an opted-in sink; the cut's search is sized by a monotone upper
 bound and may miss a partition, ending in the same typed refusal.
 
-## CMD-060 - degrade --unsort may have slowed down, and is slow on planet
+## CMD-110 - Planet degrade --unsort spends 19 minutes in a node phase at 4.3 cores
 
-Reported by: the CMD-056 follow-up measurement (2026-11-21, plantasjen).
+Reported by: the planet unsort baseline (2026-12-08, bygg, `145a6174`).
 
-`3ce0176a` changed `degrade --unsort` and `--unsort-intra` to move whole ID
-runs (`degrade/mod.rs`). Its denmark A/B was noise, but germany
-`perturb-pbf --unsort yes`, interleaved `--iterations 1`, was slower in both
-pairs: `9bbd64df` 60.6 s (`7f54472a`) and 63.9 s (`f6699714`) against
-`3ce0176a` 65.1 s (`5898d9cf`) and 65.8 s (`b41d44ae`), +8 % and +3 %. In
-the second pair the node phase was equal (25.0 s) and the whole gap sat in
-the way phase (36.4 s against 38.2 s at 4.6 cores both, the change cell
-writing about 110 MB more), so drive state is not ruled out. Separately, a
-planet `--unsort yes` cell on `3ce0176a` ran past 12 minutes before it was
-stopped, where planet `degrade --strip-locations` and repack run 150 to 165
-s (`reference/performance/repack-degrade.md`). No planet `--unsort` baseline
-has ever been recorded, so whether that wall is the change, the mode, or the
-host is unknown. Next: one planet cell at `9bbd64df` to establish the mode's
-baseline, then a matched pair; if the change is the cost, it comes out or
-is made cheaper.
-
-## CMD-091 - The planet 8k snapshot had relations out of ID order after repack
-
-Reported by: the spar accounting of the full ID check item, from a scout
-lateral (2026-11-26); not reproduced.
-
-`reference/blob-density.md`, the side finding under the blob-density sweep
-(2026-07-12), records that `check --ids` on the planet 8k snapshot
-(`snapshot.8k`, built with `repack`) found 7 non-monotonic relation
-violations, nodes and ways clean, attributed to "repack relation-blob
-ordering", and says "Open as a repack work item". No entry or ticket ever
-carried it. Repack and the read path have changed much since July, so
-whether current `repack` still writes relations out of canonical order is
-unknown. Next: rerun `check --ids` on the 8k snapshot (or on a fresh repack
-at a small blob cap); if clean, record that and drop the side finding's
-"open" wording; if not, find where repack orders relation blobs.
+Planet `perturb-pbf --unsort yes` completes in 24m08s: `DEGRADE_NODES`
+1161 s at 4.3 average cores (119 M voluntary context switches), ways
+280 s at 7.8 cores, peak anon 7.55 GB in the node phase
+(`reference/performance/repack-degrade.md`, "Planet degrade --unsort
+baseline"). Germany's whole indexed run is 27.6 s, so the planet node
+phase is far out of proportion to its way phase. Whole-run `--stalls`
+(not split by phase): `ordered_pool_job_lock` 21.9 average threads parked,
+`ordered_pool_result_send` 5.4, `writer_recv` 1.0, so decode workers sit
+idle or blocked handing results to the ordered consumer while the writer
+waits for input. That points at the unsort merge consumer
+(`UnsortKindState` in `degrade/mod.rs`, run on the ordered consumer) but does not say where inside it. Next: a hotpath cell on
+a dataset that shows the same node-to-way ratio, before any change.

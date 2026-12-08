@@ -17,7 +17,9 @@
 //! them keep raw lists and apply `retention::release_scratch` themselves at
 //! the boundary their counter measures: the pipelined reader's thread-local
 //! pair (`read/pipeline.rs`, `ScratchGrowth`) and apply-changes' worker
-//! scratch. Tables a decoded block keeps reading after its scan (the OSC
+//! scratch. A caller that keeps reading the table after validating (geocode
+//! pass 1.5) holds a `ParseScratch` and does both inside one
+//! [`ParseScratch::lend`] scope. Tables a decoded block keeps reading after its scan (the OSC
 //! merge-join cursor's `BlockState`) are per-block storage, not reused
 //! scratch, and are not held here either.
 
@@ -48,7 +50,13 @@ impl Drop for Lent<'_> {
 
 impl ParseScratch {
     /// Lend both lists to `f`, then release whichever grew past the line.
-    fn lend<R>(&mut self, f: impl FnOnce(&mut Vec<(u32, u32)>, &mut Vec<(u32, u32)>) -> R) -> R {
+    /// For a caller that validates a block and then keeps reading its string
+    /// table (geocode pass 1.5): the whole use sits inside one scope, and the
+    /// lists are cleared when it ends.
+    pub(crate) fn lend<R>(
+        &mut self,
+        f: impl FnOnce(&mut Vec<(u32, u32)>, &mut Vec<(u32, u32)>) -> R,
+    ) -> R {
         let lent = Lent(self);
         let ParseScratch { strings, groups } = &mut *lent.0;
         f(strings, groups)

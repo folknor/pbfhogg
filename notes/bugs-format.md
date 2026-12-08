@@ -23,29 +23,30 @@ the scope or scopes, and the bracketed priority is the hunter's own label.
 Findings that match an existing mechanism were added to `notes/bugs.md`
 instead of being filed here. Entries are in no order of importance.
 
-## FMT-032 - Block-decode loops outside ElementReader keep scratch peaks
+## FMT-036 - check --locations keeps its group-position list past the line
 
-Reported by: spar on the reader scratch retention rule (lateral).
+Reported by: spar on the parse-scratch retention fix (lateral).
 
-The three `ElementReader` engines and apply-changes, extract simple/smart
-and altw stage 4 release a string-table or group list grown past
-`MAX_RETAINED_SCRATCH_CAPACITY` after each block
-(`crate::retention::release_scratch`). Other loops that reuse the same
-pair across blocks keep their largest capacity until the loop ends, so one
-outlier block (a legal 32 MiB block of empty strings grows the table list
-to about 128 MiB) stays pinned on that worker: `scan/classify.rs` (three
-sites), `osc/merge_join.rs`, `commands/altw/external/relation_scan.rs`,
-`commands/altw/passthrough.rs`, `commands/extract/common.rs` and
-`extract/multi.rs`, `commands/getid/mod.rs`,
-`commands/inspect/show_element.rs` and one loop in `commands/cat/mod.rs`.
-Not measured; inventory from a grep of the pair names, not re-verified
-site by site.
+`commands/check/locations/scan.rs` `block_top` fills the worker's
+`Groups` (`Vec<(usize, usize)>`, `KeyWorker.groups` in `mod.rs`) with one
+entry per primitive group, empty groups included, and nothing releases it.
+A legal block near 32 MiB of mostly empty groups (two wire bytes each)
+grows it to about 256 MiB on a 64-bit host, pinned on that worker for the
+run. The parse tables beside it now follow the retention rule through
+`ParseScratch`; this list does not. The scan is `check --locations`'s hot
+path, where a stricter line already cost wall once, so a fix wants the
+release at the scan boundary and a planet cell. Not measured.
 
-## FMT-025 - ParallelGzipWriter writes nothing for an empty stream
 
-Reported by: write-encoding (flagged as a surprise).
+## FMT-042 - Other ID projection workers retain outlier lists
 
-The empty-stream test in `write/parallel_gzip.rs` deliberately requires zero
-output bytes, with not even an empty gzip member. The current OSC caller
-always writes document framing, so the hunter found no CLI trigger.
+Reported by: ID-file scratch retention implementer (lateral).
 
+The reusable `IdScratch` in `commands/check/verify_ids.rs`,
+`commands/check/refs.rs`, `commands/check/pair.rs`, and
+`geocode_index/builder/pass1_5.rs` clears its runs and copied IDs on the
+next projection without releasing oversized capacity. Use the scratch
+lending scope around projection and replay. The cursor in
+`osc/merge_join.rs` also reuses `IdScratch` but keeps the projection for
+later replay, so its release belongs at the end of that blob's use.
+Found by reading, not measured.

@@ -722,6 +722,15 @@ pub(crate) fn lifted_doubled_area(ring: &[(i32, i32)]) -> i128 {
 pub(crate) struct OuterFrame {
     doubled: Vec<(i64, i64)>,
     wraps: bool,
+    /// Whether the ring passed [`frame_is_start_invariant`], which the
+    /// boundary-point shortcut in [`OuterFrame::owns`] rests on.
+    #[cfg(feature = "commands")]
+    start_invariant: bool,
+    /// Built on the first [`OuterFrame::owns`] call: `None` for a ring that
+    /// is not start-invariant, otherwise its points known to lie on its
+    /// boundary ([`OuterFrame::boundary_points`]).
+    #[cfg(feature = "commands")]
+    boundary: std::cell::OnceCell<Option<FxHashSet<(i64, i64)>>>,
 }
 
 impl OuterFrame {
@@ -731,7 +740,42 @@ impl OuterFrame {
         Self {
             doubled: frame.iter().map(|&(x, y)| (2 * x, 2 * y)).collect(),
             wraps,
+            #[cfg(feature = "commands")]
+            start_invariant: frame_is_start_invariant(ring),
+            #[cfg(feature = "commands")]
+            boundary: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Every vertex of the ring and every edge midpoint, as doubled
+    /// `(lat, lon)` with the seam spelled +180: the form [`OuterFrame::owns`]
+    /// gives its witnesses. Each lies on a framed edge, so [`Self::side`]
+    /// calls it `Boundary` unless another image of it is strictly inside.
+    /// For a start-invariant ring none can be: the lift spans less than a
+    /// full turn, so an image a turn away falls outside its longitude range,
+    /// and a ring that does not wrap meets a seam point's other spelling
+    /// only at the extreme of its range. A witness in this set therefore
+    /// abstains without a scan, and the answer is the one the scan gives.
+    #[cfg(feature = "commands")]
+    fn boundary_points(&self) -> Option<&FxHashSet<(i64, i64)>> {
+        self.boundary
+            .get_or_init(|| {
+                if !self.start_invariant {
+                    return None;
+                }
+                let mut set =
+                    FxHashSet::with_capacity_and_hasher(2 * self.doubled.len(), Default::default());
+                for &(x, y) in &self.doubled {
+                    set.insert((y, canonical_doubled_lon(x)));
+                }
+                // Doubled coordinates are even, so the halved sums are exact.
+                for w in self.doubled.windows(2) {
+                    let (x, y) = ((w[0].0 + w[1].0) / 2, (w[0].1 + w[1].1) / 2);
+                    set.insert((y, canonical_doubled_lon(x)));
+                }
+                Some(set)
+            })
+            .as_ref()
     }
 
     /// Exact side of one doubled point: strictly inside if any image a turn
@@ -780,6 +824,12 @@ impl OuterFrame {
     /// right. One whose every vertex and midpoint is on the outer has no
     /// witness and is not owned; one that crosses the outer gets the answer
     /// of its first witness. The CLI contract promises neither case.
+    ///
+    /// A witness that is a vertex or edge midpoint of the outer abstains
+    /// without a scan ([`Self::boundary_points`]), so a hole sharing a long
+    /// stretch of nodes with its outer costs one scan per strict witness
+    /// tried, not one per contact. A hole lying along an outer edge at
+    /// points that are neither still costs a scan per such witness.
     #[cfg(feature = "commands")]
     pub(crate) fn owns(&self, hole: &[(i32, i32)]) -> bool {
         let mut vertices: Vec<(i64, i64)> = hole
@@ -807,11 +857,22 @@ impl OuterFrame {
     fn first_strict(&self, points: &mut Vec<(i64, i64)>) -> Option<bool> {
         points.sort_unstable();
         points.dedup();
-        points.iter().find_map(|&(py, px)| match self.side(px, py) {
+        let boundary = self.boundary_points();
+        points.iter().find_map(|&(py, px)| {
+            if boundary.is_some_and(|set| set.contains(&(py, px))) {
+                return None;
+            }
+            self.strict_answer(px, py)
+        })
+    }
+
+    #[cfg(feature = "commands")]
+    fn strict_answer(&self, px: i64, py: i64) -> Option<bool> {
+        match self.side(px, py) {
             Side::Inside => Some(true),
             Side::Outside => Some(false),
             Side::Boundary => None,
-        })
+        }
     }
 }
 

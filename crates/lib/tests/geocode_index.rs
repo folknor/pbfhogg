@@ -3973,9 +3973,11 @@ fn fallback_recovers_interpolation_outside_fine_radius() {
 /// around the segment start, so the snap point has to be interpolated in that
 /// same frame. Interpolating the raw E7 values instead put the midpoint of a
 /// 179.9E -> 179.9W segment at longitude 0 rather than 180 - a snap point on
-/// the far side of the planet, which the interpolation path then fed into
-/// `accumulated_length_radians` as a ~180 degree partial length against a 0.2
-/// degree total. The assertion that bites is therefore the HOUSE NUMBER, not
+/// the far side of the planet, which the interpolation path then measured as a
+/// ~180 degree partial length against a 0.2 degree total. Numbering now
+/// measures by the projection parameter, not the snap, but the snap and the
+/// number must still agree on the short arc. The assertion that bites is
+/// therefore the HOUSE NUMBER, not
 /// the snap coordinate: a snap-point check alone would not show how wrong the
 /// user-visible answer got.
 #[test]

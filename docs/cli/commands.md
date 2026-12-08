@@ -624,7 +624,14 @@ Every output a command writes - PBF, OSC, diff text, GeoJSON, every file of
   repeated, misspelled (`<!doctype`) or with a malformed external identifier,
   an XML declaration that is not first, text, CDATA or a reference outside the
   root, `--` inside a comment, `]]>` in text, and a processing instruction
-  targeting `xml`.
+  targeting `xml`. The XML declaration must be well formed: `version` first
+  (`1.` and digits), then an optional `encoding`, then an optional
+  `standalone` of `yes` or `no`. Input is read as UTF-8 only, so an
+  `encoding` other than `UTF-8` (any case) is refused, where osmium would
+  decode a Latin-1 document as Latin-1.
+- **A child element must carry what it names.** A `<tag>` without `k` or
+  `v` and an `<nd>` without `ref` are refused (exit `2`); osmium reads them
+  as empty and as reference 0. `lat`/`lon` on an `<nd>` are never read.
 - **An OSC input may be a stream** (a FIFO, `/dev/stdin`) for
   `apply-changes`, `merge-changes` and `tags-filter --input-kind osc`: each
   is read front to back once, and the gzip sniff replays the bytes it took
@@ -2622,7 +2629,7 @@ pbfhogg merge-changes [OPTIONS] --output <OUTPUT> <CHANGES>...
 
 Without `--simplify`, each input is read once, in order of the command line, and cut into batches of whole changes that are encoded in parallel. Every batch becomes its own gzip member (or plain fragment) with its own `<create>`/`<modify>`/`<delete>` sections, so a section can be split into adjacent sections of the same action; the changes and their order are unchanged, and the bytes do not depend on `-j` or the host.
 
-Every change is re-written, not copied: each element is read, checked and written in one normal form (attribute order, coordinate spelling, escaping; an element's `nd`/`member` children are written before its tags). Nothing the element carries is dropped. A delete keeps the body its input gave - tags, way node refs, relation members, and a deleted node's `lat`/`lon` - as osmium does; Geofabrik diffs give every delete the object's last state. A deleted node's location is both coordinates or neither: one without the other, or a value a created node would be refused for (unparsable, out of range), is refused, where apply-changes, which keeps nothing of a delete but its identity and version, accepts it. A `<create>` or `<modify>` node with `visible="false"` is the object's deleted state and follows the same location rule (it needs no coordinates); it stays in its section with its `visible` attribute. An empty metadata attribute is written back as it was read (`user=""` names a blank user, which apply-changes records as distinct from no user; osmium omits it), except an empty `visible`, which every command reads as absent. `uid`, `changeset` and `timestamp` are passed through unvalidated, so an empty one is written back and apply-changes refuses it, as it does applied directly.
+Every change is re-written, not copied: each element is read, checked and written in one normal form (attribute order, coordinate spelling, escaping; an element's `nd`/`member` children are written before its tags). What is written is the element's OSM content: its identity, coordinates and metadata attributes, its tags, way node refs and relation members. Anything else is dropped: attributes no command reads, `<bbox>`/`<bounds>` children, and `lat`/`lon` on an `<nd>`, which osmium's `apply-changes --locations-on-ways` could otherwise fall back to (osmium merge-changes drops them too). A delete keeps the body its input gave - tags, way node refs, relation members, and a deleted node's `lat`/`lon` - as osmium does; Geofabrik diffs give every delete the object's last state. A deleted node's location is both coordinates or neither: one without the other, or a value a created node would be refused for (unparsable, out of range), is refused, where apply-changes, which keeps nothing of a delete but its identity and version, accepts it. A `<create>` or `<modify>` node with `visible="false"` is the object's deleted state and follows the same location rule (it needs no coordinates); it stays in its section with its `visible` attribute. An empty metadata attribute is written back as it was read (`user=""` names a blank user, which apply-changes records as distinct from no user; osmium omits it), except an empty `visible`, which every command reads as absent. `uid`, `changeset` and `timestamp` are passed through unvalidated, so an empty one is written back and apply-changes refuses it, as it does applied directly.
 
 ### build-geocode-index
 
@@ -2788,8 +2795,9 @@ nearest its position along the range, a tie going to the lower number,
 whichever way the way runs. The position is the length along the range to
 the query's nearest point over the range's whole length, each segment
 measured as a flat distance with longitude scaled by the cosine of its
-first node's latitude; the nearest point is taken to whole
-decimicrodegrees first. An interior node with a non-numeric number
+first node's latitude; the length is measured to the nearest point
+itself, as the fraction of its segment it lies along, not to that point
+rounded to whole decimicrodegrees. An interior node with a non-numeric number
 (`12b`) is passed over. The way is kept but never answers a query when its
 ends share no single street or place, an end has no address on it, the
 addresses at a node carry different house numbers, an end's number is not
@@ -2938,10 +2946,12 @@ degrees; the `_e7` coordinates are decimicrodegrees (degrees times 1e7),
 `distance_m` is the reader's flat distance in meters and `area` the
 polygon's stored ranking area: its outer ring's planar area in square
 decimicrodegrees, holes not subtracted. A ring across the antimeridian is
-measured with its longitudes unwrapped, as containment tests it. An index
-built before that rule keeps the raw-frame area of such a ring, and one
-built before rings winding round a pole were refused keeps their
-raw-frame area too, until it is rebuilt. When the street segment spans
+measured with its longitudes unwrapped, as containment tests it. The
+builder sums the area exactly and rounds it once to a 32-bit float, so
+the stored area does not depend on where the ring's walk starts, and
+equal areas tie exactly and rank to the lower polygon index. An index
+of the same format from an older builder summed the area in floating
+point, so its areas can differ from a rebuild's by a few units. When the street segment spans
 exactly 180 degrees of longitude, the snap is the nearest point on either
 half-world path. Both paths are measured from the segment's lesser
 endpoint by (longitude, latitude), -180 ordered as +180, so the answer is

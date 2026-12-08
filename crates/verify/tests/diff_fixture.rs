@@ -1,5 +1,5 @@
 //! Generated protocols for the production diff and renumber checks.
-use crate::{checks, fake_pbf, harness, process, reference, reference_cache, run};
+use crate::{checks, error, fake_pbf, harness, process, reference, reference_cache, run};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -75,6 +75,8 @@ fn derive_opl(side: &str) -> String {
     let way = "w7 v1 dV c1 t2020-01-01T00:00:00Z i1 ua T Nn1\n";
     match side {
         "old" => [node(1, 1), node(5, 1), node(7, 1)].concat(),
+        // A base holding n1 twice, outside the check's domain.
+        "repeated" => [node(1, 1), node(1, 1)].concat(),
         "new" => [node(1, 1), way.into()].concat(),
         "osmium-kind-change" => [node(1, 1), node(7, 1), way.into()].concat(),
         "osmium-kind-change-extra" => [node(1, 1), node(5, 1), node(7, 1), way.into()].concat(),
@@ -142,6 +144,8 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
                 "kind-change-extra",
                 "kind-change-altered",
                 "kind-change-pbfhogg",
+                "repeated-base",
+                "refusal",
                 "route",
                 "unsorted",
                 "publish",
@@ -164,22 +168,14 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
         std::fs::write(dir.join("check"), check).unwrap();
         for fault in faults {
             std::fs::write(dir.join("fault"), fault).unwrap();
-            // An input without the optional sort feature takes the refusal
-            // route. (As a required feature it is a header pbfhogg cannot
-            // read, which the verifier's header reader refuses.)
-            if ["unsorted", "publish"].contains(&fault) {
-                fake_pbf::write_with(&input, &[], &[], "unsorted");
-            } else if check == "text" {
-                // The text pair's decodings key on content alone.
-                fake_pbf::write_with(&input, &[], &[SORTED], "text-old");
-            } else if fault.starts_with("kind-change") {
-                fake_pbf::write_with(&input, &[], &[SORTED], "derive-old");
-            } else {
-                fake_pbf::write_with(&input, &[], &[SORTED], "sorted");
-            }
+            write_input(&input, check, fault);
             h.run = run::Run::create(&dir, exe, true).unwrap();
             h.run.watch(&input).unwrap();
             h.run.watch(&osc).unwrap();
+            if fault == "repeated-base" {
+                assert_outside_domain(&mut h, &input, &osc);
+                continue;
+            }
             let judged = super::judge(&mut h, check, |h| match check {
                 "text" => checks::diff::run(h, &input, &osc, true),
                 "osc" => checks::derive_changes::run(h, &input, &osc, true),
@@ -191,6 +187,73 @@ pub fn driver(life: process::Lifecycle, exe: &Path, dir: &Path) {
                 assert_judged(check, fault, &judged);
             }
         }
+    }
+}
+
+/// The input one check and fault reads.
+fn write_input(input: &Path, check: &str, fault: &str) {
+    // An input without the optional sort feature takes the refusal route.
+    // (As a required feature it is a header pbfhogg cannot read, which the
+    // verifier's header reader refuses.)
+    if ["unsorted", "publish"].contains(&fault) {
+        fake_pbf::write_with(input, &[], &[], "unsorted");
+        return;
+    }
+    let marker = if check == "text" {
+        // The text pair's decodings key on content alone.
+        "text-old"
+    } else if fault.starts_with("kind-change") {
+        "derive-old"
+    } else if fault == "repeated-base" {
+        "derive-repeated"
+    } else {
+        "sorted"
+    };
+    fake_pbf::write_with(input, &[], &[SORTED], marker);
+}
+
+/// A derive refusal over a base shown out of strict order is the verifier's
+/// domain error (exit 2, ending the run), carrying the derive's diagnostic.
+fn assert_outside_domain(h: &mut harness::Harness, input: &Path, osc: &Path) {
+    let outcome = h.run_check("osc", |h| checks::derive_changes::run(h, input, osc, true));
+    assert!(
+        matches!(&outcome, Err(error::Error::Tool(why))
+            if why.contains("is not in strict object order")
+                && why.contains("refused a change to a repeated ID")),
+        "{outcome:?}"
+    );
+}
+
+/// Over an ordered base the same derive refusal stays pbfhogg's failure.
+fn assert_refusal_attributed(judged: &super::Judged) {
+    let error = judged.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("refused a change to a repeated ID")
+            && !error.contains("is not in strict object order"),
+        "{judged:?}"
+    );
+}
+
+/// The roundtrip comparisons a derive fault fails. Held to the derive model,
+/// the comparisons judging osmium's roundtrip are labelled as the model's.
+fn roundtrip_failures(fault: &str) -> [&'static str; 2] {
+    const MODEL_PAIR: &str =
+        "diff pbfhogg roundtrip vs osmium roundtrip, differing only by osmium's derive model";
+    match fault {
+        // pbfhogg's roundtrip wrong, osmium's equal to new.
+        "roundtrip" => [
+            "diff pbfhogg roundtrip vs new",
+            "diff pbfhogg roundtrip vs osmium roundtrip",
+        ],
+        // pbfhogg's roundtrip equal to osmium's attributed one is still
+        // held to new.
+        "kind-change-pbfhogg" => ["diff pbfhogg roundtrip vs new", MODEL_PAIR],
+        // osmium keeping more than its same-ID omission explains, or keeping
+        // it changed, fails both arms judging osmium's roundtrip.
+        _ => [
+            "diff osmium roundtrip vs new, held to osmium's derive model",
+            MODEL_PAIR,
+        ],
     }
 }
 
@@ -256,30 +319,16 @@ fn assert_judged(check: &str, fault: &str, judged: &super::Judged) {
         ("osc", "roundtrip-strip" | "roundtrip-raw-exit") => {
             assert_unindexed_failure_after_roundtrips(fault, judged);
         }
+        ("osc", "refusal") => assert_refusal_attributed(judged),
         ("osc", _) => {
             assert_eq!(judged.error, None, "{judged:?}");
             match fault {
-                // pbfhogg's roundtrip equal to osmium's attributed one is
-                // still held to new.
-                "roundtrip" | "kind-change-pbfhogg" => assert_eq!(
-                    judged.failed,
-                    [
-                        "diff pbfhogg roundtrip vs new",
-                        "diff pbfhogg roundtrip vs osmium roundtrip"
-                    ],
-                    "{judged:?}"
-                ),
-                // osmium keeping more than its same-ID omission explains,
-                // or keeping it changed, fails both arms judging osmium's
-                // roundtrip.
-                "kind-change-extra" | "kind-change-altered" => assert_eq!(
-                    judged.failed,
-                    [
-                        "diff osmium roundtrip vs new",
-                        "diff pbfhogg roundtrip vs osmium roundtrip"
-                    ],
-                    "{judged:?}"
-                ),
+                "roundtrip"
+                | "kind-change-pbfhogg"
+                | "kind-change-extra"
+                | "kind-change-altered" => {
+                    assert_eq!(judged.failed, roundtrip_failures(fault), "{judged:?}");
+                }
                 "route" => assert_eq!(
                     judged.failed,
                     [
@@ -565,6 +614,12 @@ fn diff_tool(args: &[&str], fault: &str, check: &str) -> i32 {
     assert!(!(raw && fault == "roundtrip-strip"), "{args:?}");
     if osc && raw && fault == "roundtrip-raw-exit" {
         eprintln!("raw derive failed");
+        return 2;
+    }
+    // The indexed derive refusing the pair, nothing published: over a base
+    // repeating an object, or over an ordered one.
+    if osc && !raw && ["repeated-base", "refusal"].contains(&fault) {
+        eprintln!("Error: refused a change to a repeated ID");
         return 2;
     }
     if raw != (fault == "route") {

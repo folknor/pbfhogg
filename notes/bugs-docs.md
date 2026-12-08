@@ -24,154 +24,49 @@ order of importance.
 
 ## DOC-007 - Rebuild metadata docs describe behaviour the encoder dropped
 
-Reported by: write-encoding, sort-renumber, passthrough-rewrite.
+Reported by: write-encoding, sort-renumber, passthrough-rewrite; narrowed by
+a liveness check at `0e956994` (CORRECTNESS.md is already corrected).
 
-`docs/cli/commands.md` (the block-rebuilding description) says rebuilt nodes
-become dense, versionless metadata is discarded and missing fields become
-defaults. `CORRECTNESS.md` says metadata-less nodes get zero-filled DenseInfo
-padding next to other nodes. cat's emitted normalization note
-(`cat/mod.rs`), and the fallback's comments, repeat these claims. The current
-rebuild path uses `element_metadata` and `add_node_partial`, keeps partial
-fields, and can emit plain nodes: a versionless node carrying only a
-timestamp keeps that timestamp. `begin_dense_node` (`write/block_builder.rs`)
-seals the run when metadata presence changes. The code agrees with the newer
-"absent metadata fields stay absent" deviation, so the older passages are
-wrong.
+`docs/cli/commands.md` (cat, "Such an unindexed block is rebuilt ...") says
+"metadata with an absent or sentinel version discarded, missing fields of
+retained metadata written as defaults". cat's `cat.reencoded_unclassifiable`
+note text and the doc comment on the rebuild function in `cat/mod.rs` say
+the same. The rebuild path uses `element_metadata` (`owned.rs`), which keeps
+exactly the fields the `Info` carries, and `dense_node_metadata`, which keeps
+the dense columns; a versionless node carrying only a timestamp keeps that
+timestamp, and the builder splits runs where metadata presence flips. The
+code agrees with the newer "absent metadata fields stay absent" deviation,
+so the three passages are wrong. The same doc comment contradicts itself
+(it also says no metadata is backfilled) and has a stray unwrapped line
+("... this rebuild keeps inline way locations and theirs drops them. Kept:
+ids, ..."), where "theirs" means the `--clean` pass.
 
-## DOC-008 - The copy_range transport is described as kernel-space for io_uring
+## DOC-131 - merge_join.rs comments still name shards and a header walk
 
-Reported by: write-backends.
+Reported by: the DOC-024 scout (2026-12-08); read from source.
 
-`supports_copy_range` (`write/options.rs`) describes kernel-space splicing and
-includes `Uring`, but `UringSink::copy_range` (`write/uring_writer.rs`) reads
-through userspace into registered buffers. `reference/pipeline.md` also
-wrongly attributes `copy_file_range` to `write_raw` and `write_raw_chunks`.
-The implementations preserve bytes, so the descriptions should change.
+In `crates/lib/src/osc/merge_join.rs`, the `BlockPairMergeStats` doc says
+"Accumulated per shard and summed over every shard and phase of a run", and
+the doc of `missing_index_error` names "the header walk and the one-shard
+stream" as the block-pair routes, while the same file's `BlobCursor` doc
+says there is no up-front walk: the engine streams each input once and cuts
+work units (`crates/lib/src/commands/diff/units.rs`). Reword both to units
+and the planner's cursor. Not done with DOC-024 because the file was another
+agent's at the time.
 
-## DOC-009 - threads.rs promises an unjoined result is destroyed on its worker
+## DOC-132 - The -j section says unindexed ways and relations use the element stream
 
-Reported by: concurrency-host.
+Reported by: the DOC-024 scout (2026-12-08); verified against
+`crates/lib/src/commands/diff/mod.rs`.
 
-The doc in `threads.rs` promises that an unjoined result is destroyed on its
-worker thread. The result lives in an `Arc<Mutex<Option<T>>>`, so if the
-worker finishes before the caller drops its handle, the caller destroys it.
-The implementation gives no guarantee about which thread does the destroying.
-
-## DOC-010 - IdSet promises an exact pre_allocate bound it does not enforce
-
-Reported by: shared-primitives.
-
-The doc in `idset.rs` says every ID above `pre_allocate(max_id)` panics, and
-that the checked variants reject such IDs. `dense_for_atomic` checks only
-whether the ID's dense chunk exists: after `pre_allocate(1)`,
-`set_atomic_checked(2)` succeeds and `set_atomic(2)` does not panic, and
-automatic promotion through ordinary inserts makes a chunk atomically
-writable without preallocation. These methods check available dense storage,
-not the original bound. The hunter found no caller that depends on the
-stronger promise.
-
-## DOC-011 - pipeline.md says decoded kind claims cannot be checked
-
-Reported by: shared-primitives.
-
-`reference/pipeline.md` says `repack` and `degrade` cannot tell indexed blobs
-from replicated unindexed blobs at the worker boundary. The schedule now keeps
-that distinction, and `ScheduledBlob::buffer` (`scan/classify.rs`) passes the
-claim into block validation, which refuses foreign kinds. The explanation is
-obsolete and contradicts `reference/indexdata-trust.md`.
-
-## DOC-013 - CORRECTNESS.md says every OSC consumer drops delete children
-
-Reported by: osc-parsing, apply-merge.
-
-merge-changes and OSC tags-filter deliberately preserve delete bodies,
-consistent with the CLI contract in `docs/cli/commands.md`. `CORRECTNESS.md`
-should distinguish overlay consumption from OSC re-emission.
-
-## DOC-014 - merge-changes "nothing the element carries is dropped" overstates re-emission
-
-Reported by: osc-parsing.
-
-`parse_nd` (`osc/xml_parse.rs`) keeps only `ref`, so the emitter
-(`merge_changes/emit.rs`) strips any supplied `<nd lat="..." lon="...">`
-locations. The preservation claim in `docs/cli/commands.md` needs narrowing,
-unless preserving those fields is intended.
-
-## DOC-015 - diff quiet-mode documentation
-
-Reported by: diff.
-
-`docs/cli/commands.md` says quiet diff makes the same refusals as text mode
-without `-c`, but quiet mode enables byte-equal skipping and can accept
-corrupt bodies, and believe false claims on a skipped pair, that the
-ordinary text diff rejects.
-
-## DOC-016 - The indexdata trust table says renumber refuses relation count mismatches
-
-Reported by: sort-renumber.
-
-`reference/indexdata-trust.md` promises that renumber refuses a decoded count
-mismatch. The node and way stages do, but relation assembly
-(`renumber/relations.rs`) never compares `outcome.count` with
-`task.element_count`, so a relation blob that claims zero while containing
-one relation succeeds. The hunter says the documentation is wrong here,
-because relation numbering uses observed ranks and the claimed count does not
-control the IDs.
-
-## DOC-017 - The overlap trust description describes the retired algorithm
-
-Reported by: sort-renumber.
-
-`reference/indexdata-trust.md` says intra-entry order is unchecked and
-repaired by the heap, with claims verified before later output. The current
-sweep refuses lazy-cursor descents and checks the final count and range when a
-cursor is exhausted. The page should describe the current streaming
-validation.
-
-## DOC-019 - DEVIATIONS.md says export assembles boundary relations
-
-Reported by: export.
-
-Export's element dispatch (`export/mod.rs`) ignores every relation, which
-matches the CLI documentation and the deferred-work notes. The deviation
-rationale is wrong, and missing relation support is not an implementation
-defect.
-
-## DOC-021 - check --index partial-index exceptions are documented as passing
-
-Reported by: check-inspect.
-
-`docs/cli/commands.md` and `reference/indexdata-trust.md` say `check --index`
-passes an unindexed empty or mixed blob among indexed blobs. The code reports
-a coverage violation (`check/index.rs`), and `crates/cli/tests/cli_check_index.rs`
-explicitly pins that behaviour.
-
-## DOC-022 - indexdata-trust.md says no command verifies header feature claims
-
-Reported by: check-inspect.
-
-`check --locations` now verifies the LocationsOnWays claim within its
-documented limits. `docs/guide/indexdata.md` repeats the same stale claim
-("the header's feature flags ... are not checked at all").
-
-## DOC-024 - diff test comments still describe a header walk and ID-range shards
-
-Reported by: the negative-ID documents commit's spar (codex).
-
-`crates/lib/src/commands/diff/units.rs` describes one engine at every `-j`:
-a planner streams each input once through a blob cursor and cuts work units
-in canonical key windows; no header is walked ahead of the merge, and `-j`
-is a worker limit, not a shard count. Test comments still describe the
-older shape, sign-neutrally: the module doc of
-`crates/cli/tests/cli_merge_join_trust.rs` (a header walk running
-`BlobOrderGuard` over both whole files, then shards) and its comments on
-the one header walk every `-j` runs, on reading every header up front and
-on the excluded kind's blob; and the shard vocabulary of
-`crates/lib/tests/roundtrip_invariants.rs` (one shard or several, `-j 4`
-planning four node shards). The negative-ID fallback wording in these files
-is already corrected; the rest needs checking against the planner's actual
-cuts before rewording, since some assertions may depend on how many units a
-fixture is cut into.
+`docs/cli/commands.md`, `-j` section, diff bullet: "With `N > 1`, selected
+nodes compare in parallel over validated ID ranges ... Ways, relations and
+any node suffix the planner cannot safely cut use the element stream."
+Since the key-range planner was extended to ways and relations, an
+unindexed diff at `N > 1` sends every selected kind to it (`range_kinds` is
+the whole filter when `jobs > 1`). The diff section and
+`reference/pipeline.md` were updated then; this bullet was not. Not done
+with DOC-024 because the file held another agent's uncommitted work.
 
 ## DOC-031 - Undeclared way coordinate arrays have no documented behaviour
 
@@ -194,23 +89,14 @@ arrays are unspecified and may be kept or dropped; or make the commands
 treat them uniformly (always drop, as repack does). The first two are doc
 edits; the third changes passthrough output and needs measuring.
 
-## DOC-033 - OSC child-read differences from libosmium are not in DEVIATIONS.md
-
-Reported by: the OSC trailing-attribute fix (scout).
-
-pbfhogg refuses a `<tag>` without `k` or `v` ("missing attribute 'k'");
-libosmium's `get_tag` (`xml_input_format.hpp`) reads an absent `k` or `v` as
-the empty string. pbfhogg ignores `lat`/`lon` on an `<nd>`, while libosmium
-parses and validates them as a location (DOC-014 covers the re-emission
-drop). Neither difference is recorded in DEVIATIONS.md.
-
 ## DOC-034 - No durable document says when inspect JSON bumps schema_version
 
 Reported by: the spar accounting of the inspect tagged_nodes null change
 (window 2).
 
-`inspect --json` carries `schema_version` (3 at the time of filing, hard-coded
-in `crates/lib/src/commands/inspect/json.rs`). Its history follows an unwritten
+`inspect --json` carries `schema_version` (hard-coded in
+`crates/lib/src/commands/inspect/json.rs`; `docs/cli/commands.md` now lists
+what each bump changed, but not the rule). Its history follows an unwritten
 policy: removing `ordering.sequence` bumped it, adding the key
 `data.has_negative_ids` did not, and turning `elements.tagged_nodes` from a
 number into a nullable number bumped it. The rule applied in that last change
@@ -220,19 +106,6 @@ session ledger. Neither `docs/cli/commands.md` (the `--json` row names only
 the current version), the doc comment in `json.rs`, nor CHANGELOG states it,
 so a JSON consumer cannot tell what a version change promises, and the next
 schema edit has nothing to follow.
-
-## DOC-040 - Decide how to account for renumber copying invalid key indices
-
-The rationale above `Outcome` in
-`crates/lib/src/commands/renumber/wire_rewrite.rs` says corrupt key indices
-pass through as on the read side. Renumber copies the fields without checking
-their indices, while `validate_tag_arrays` and `validate_dense_keys_vals`
-in `crates/lib/src/read/block.rs` reject out-of-range indices during block
-construction.
-
-Decide whether to document this difference as intentional at the copy sites
-or to align renumber with the reader. Moving the existing rationale would
-carry its stale claim to the copy sites.
 
 ## DOC-041 - Versions below -1 are accepted with no DEVIATIONS.md entry
 
@@ -258,246 +131,14 @@ list. pbfhogg refuses such a block at construction
 (`validate_way_geometry_arrays`, `read/block.rs`). DEVIATIONS.md has no
 entry for this difference.
 
-## DOC-043 - The reading guide implies field 20 needs an opt-in
+## DOC-126 - osmium-parity tables call merge-changes "Same"
 
-Reported by: the renumber LocationsOnWays item (2026-11-24), spar
-session 01a20ea3-2302-7893-b81b-e3d577f46209.
+Reported by: the OSC declaration and child-read deviations item (scout
+lateral), 2026-12-08.
 
-`docs/guide/reading.md` "WayMembers-v1 / SharedNodePins-v1 (opt-in)" says
-reading the two extensions back requires opting in. `set_parse_waymembers`
-gates only BlobHeader field 5; `Way::shared_node_pins()` returns field 20
-whenever the bytes are present, whatever the header declares. ADR-0007
-makes field 20 authoritative only where `pbfhogg.SharedNodePins-v1` is
-declared, and splice outputs (apply-changes, renumber) carry it
-undeclared, so the guide should tell a caller to check
-`HeaderBlock::has_shared_node_pins_v1()` before using the bitmap.
-
-## DOC-060 - DEVIATIONS.md justifies cat's LocationsOnWays rule by copying alone
-
-Reported by: the spar accounting of the cat --dedupe mixed-declaration
-item, from a scout lateral (2026-11-26); read from source.
-
-DEVIATIONS.md's cat header-reconciliation entry declares `LocationsOnWays`
-"when every input declares it, since every way blob is copied with its
-coordinates", then says "This holds for every cat path, `--dedupe`
-included". `cat --dedupe` re-encodes the way blobs in its overlap runs
-(with their coordinates when every input declares, from refs alone
-otherwise), so the stated reason covers only copied blobs. The rule is
-right; the justification should name the re-encode too.
-
-## DOC-061 - pipeline.md's sort run list omits restructured blocks
-
-Reported by: the spar accounting of the restructured way witness item,
-from a scout lateral (2026-11-26); read from source.
-
-`reference/pipeline.md`'s sort section lists one sweep per run as "an
-overlap component ... or one internally unsorted blob that overlaps
-nothing", and says sorted views are held by "a cursor over an internally
-unsorted blob". A block no single index describes also becomes a
-one-entry run per kind when it overlaps nothing, and `Sweep::open` reads
-it through the same sorted views (`entry.intra_unsorted ||
-entry.restructured` in `crates/lib/src/commands/blob_merge/sweep.rs`),
-so the list reads as complete and is not. Name restructured entries in
-both places.
-
-## DOC-062 - The performance README names one host for every baseline
-
-Reported by: the spar accounting of the zstd decoder item, from a scout
-lateral (2026-11-26); read from source.
-
-`reference/performance/README.md` opens with "## Host: plantasjen" and a
-hardware block, presented as the host of the file set's current baselines.
-Current cells across `reference/performance/` (read-pipeline.md,
-cross-command.md and the README itself) are measured on bygg, and each
-recorded cell already carries its own hostname per the conventions. The
-header reads as true of every number and is not. Reword it so no single
-host is claimed for the set, for example as a per-host hardware list
-with each cell's own label deciding, rather than renaming it to today's
-host.
-
-## DOC-063 - The sparse coordinate store's field doc names a retired rank call
-
-Reported by: the spar accounting of the sparse ALTW rank item, from a scout
-lateral (2026-11-26); read from source.
-
-The `referenced` field doc on `SparseArrayIndex` in
-`crates/lib/src/commands/altw/sparse.rs` says `get` does
-"`rank_if_set(node_id) -> Some(rank)`". The signed set renamed that call:
-`get` uses `RankedIdSet::numeric_rank_if_set`, and the module header and
-`reference/pipeline.md` were already corrected to say so. Name the numeric
-rank, since the store's slot order is numeric (negatives first), not
-canonical.
-
-## DOC-064 - The wire rewriter's module doc hard-codes per-element costs
-
-Reported by: the spar accounting of the renumber lookup item, from a scout
-lateral (2026-11-26); read from source.
-
-The module doc of `crates/lib/src/commands/renumber/wire_rewrite.rs` says
-per-element cost "drops from ~113 ns ... to ~10-15 ns", with no commit,
-host or recorded cell behind either figure, and the rewrite stages have
-since changed width and lookup structure. Reword it to the mechanism (IDs
-rewritten in place, other fields copied as byte ranges, no full decode)
-without the drifting numbers, or cite a recorded cell in
-`reference/performance/renumber.md`.
-
-## DOC-066 - classify.md states an unmeasured verdict on sorted batch insertion
-
-Reported by: the spar accounting of the reference membership item, from a
-scout lateral (2026-11-26); read from source.
-
-`reference/performance/classify.md`, under "IdSetDense accumulation:
-Vec-push-then-drain wins", says a `set_sorted_batch()` "would amortize the
-chunk lookup but still loses to push on cold-line read-modify-write". No
-cell behind it is recorded; the measured cell is the per-ID direct `set()`
-(29x). Word-batched atomic insertion has since measured as a win in
-renumber pass 1 and sparse ALTW pass 0 (`reference/performance/renumber.md`,
-`reference/performance/add-locations-to-ways.md`). Mark the sentence as an
-unmeasured judgement scoped to the `&mut` classify hot loop, or drop it.
-
-## DOC-067 - renumber.md cites whole-run writer waits as pass 1 evidence
-
-Reported by: the spar accounting of the renumber pass 1 width item, from a
-scout lateral (2026-11-26); read from source and the stored cells.
-
-`reference/performance/renumber.md` "Pass 1 at host width" says that at 30
-workers "the writer becomes the constraint: consumer write time 21-23 s of
-the span, `ordered_pool_result_send` 84 s, `writer_pipeline_send` 198 s".
-The consumer write time is the per-stage `pass1_consumer_write_ns`, but the
-other two are engine-wide counters, cumulative across pass 1, stage 2d and
-R2D of the run (`--stalls` takes their maximum, i.e. the run total), and
-stage 2d also runs at host width. Either read the two at the
-`RENUMBER_EXT_PASS1_END` snapshot or say they are whole-run figures. The
-per-stage `pass1_*` counters do not have this property; the engine-wide
-`ordered_pool_*_wait_ns` do, which any per-stage reading of a multi-stage
-command has to account for.
-
-## DOC-068 - apply-changes.md says 18.8 GB exceeds a 30 GB page cache
-
-Reported by: the spar accounting of the write-side local changes item, from
-a scout lateral (2026-11-26); read from source.
-
-`reference/performance/apply-changes.md`, the io_uring crossover paragraph,
-says "At NA scale (18.8 GB exceeds 30 GB page cache), O_DIRECT + async I/O
-delivers 12-20% improvement." 18.8 GB does not exceed 30 GB. Whatever the
-original reasoning was (input plus output plus scratch, or a smaller cache
-on the host of the day), the parenthesis as written is false; reword it to
-the working set that actually exceeded the cache, or drop the parenthesis.
-
-## DOC-070 - pipelined-reader-paths.md says only a summary of each digest blob crosses
-
-Reported by: the spar accounting of the digest item, from a scout lateral
-(2026-11-26); read from source.
-
-`reference/pipelined-reader-paths.md`, the `digest` entry, says the
-transform "returns a per-blob summary" and that "only the summary crosses to
-the ordered consumer, which absorbs it". In
-`crates/lib/src/commands/digest.rs` the value each blob returns carries the
-block's whole canonical record stream (`BlockContent.records`, about 14 MB
-for a planet full-form block), which the consumer hashes; only counts and
-ID bounds are a summary. Reword the entry to say the worker serializes the
-block's canonical records and the consumer hashes them in file order.
-
-## DOC-072 - The CLI's merge-changes -j comment names the test-only simplify oracle
-
-Reported by: the spar accounting of the merge-changes simplify item, from a
-scout lateral (2026-11-26); read from source.
-
-The comment on the merge-changes `-j` argument in `crates/cli/src/lib.rs` says
-`-j` sizes "the simplify path's `write_simplified` chunk fan-out".
-`write_simplified` exists only under `#[cfg(test)]` in
-`crates/lib/src/commands/merge_changes/mod.rs`, as the owned oracle the
-production path is held to; production simplify is `simplify::run`, whose
-`par_chunks` per action group is what `-j` sizes. Name the production path.
-
-## DOC-073 - commands.md does not say merge-changes --simplify bytes depend on -j
-
-Reported by: the spar accounting of the merge-changes simplify item, from a
-scout lateral (2026-11-26); read from docs and source.
-
-`docs/cli/commands.md` says of the default merge-changes path that "the bytes
-do not depend on `-j` or the host", and of `-j` only that it sizes "the
-simplify path's chunk fan-out". The `simplify.rs` module doc and the
-`tunables.rs` header state that simplify's gzip member layout (one chunk per
-worker per action) makes its output bytes depend on the worker count, and
-through `-j 0` on the host's core count, while the changes and their order do
-not. A user comparing simplified outputs byte for byte across hosts cannot
-learn that from the CLI reference. Say it in the `--simplify` text.
-
-## DOC-074 - merge-changes.md keeps "near-zero overhead" for simplify as still holding
-
-Reported by: the spar accounting of the merge-changes simplify item, from a
-scout lateral (2026-11-26); read from the document and its recorded cells.
-
-`reference/performance/merge-changes.md`, under "Pre-parallel observations
-from the matrix that still hold", says `--simplify` "is a near-zero overhead at
-every scale measured" and that "the `BTreeMap` dedupe is cheap relative to the
-parse cost". Production simplify no longer uses a `BTreeMap` (it renders
-batches and dedupes by a parallel key sort), and the same file's current planet
-week cells put simplify at about 4.4 s against about 3.0 to 3.7 s for the
-default merge, with a 12.0 GB peak against about 123 MB. Move the bullet to
-history or drop the "still hold" claim for it.
-
-## DOC-077 - verify.md's check table says OSC tags-filter keeps grouped input order
-
-Reported by: the spar accounting of the OSC tags-filter rendering item, from
-a scout lateral (2026-11-26); read from the documents.
-
-The `reference/verify.md` check table row for `tags-filter --input-kind osc`
-lists "grouped input order" among the claims, while the same file's OSC
-tags-filter case text says the output keeps the kept changes in input order,
-each under its input action, and CORRECTNESS.md says the same (only
-`merge-changes --simplify` regroups). Since the streamed tags-filter landed,
-output is not grouped. Reword the row to "input order" after confirming the
-verifier's check claims no grouping.
-
-## DOC-099 - renumber's module doc and width comment say every stage shares one pool and window
-
-Reported by: the spar accounting of the renumber pass-1 worker framing item,
-from a scout lateral (2026-12-01); read from source.
-
-Since pass 1 moved onto the streamed pool (`run_rewrite_stream`, beside the
-schedule walk), two comments in `crates/lib/src/commands/renumber/mod.rs`
-are stale. The module doc says "The three parallel stages run on one ordered
-pool (`pool.rs`)"; pass 1 runs on `ordered_pool::run_ordered_streams_from`,
-stage 2d and R2d on the counted `run_ordered`. The host-width comment says
-pass 1's in-flight memory grows "through the ordered pool's task-count
-window, the same as for stage 2d"; pass 1 uses `single_terminal_window`
-(workers plus the result channel depth), stage 2d `default_window`, so the
-windows differ. `renumber/pool.rs`'s module doc was corrected for the same
-move; reword these two to match it.
-
-## DOC-100 - pipeline.md describes sparse pass 0's reservation and spill as they were
-
-Reported by: the spar accounting of the discovery-overlap residue, from a
-scout lateral (2026-12-01); read from source.
-
-The add-locations-to-ways "Sparse" paragraph in `reference/pipeline.md`
-says pass 0 inserts into "a set reserved from the node blobs' claimed
-`max_id`, capped by the input size; refs outside the reservation, and every
-ref of an unindexed input, are unioned serially on the calling thread". Both
-halves are stale. Pass 0 now runs on the walk's stream and reserves from the
-walker's captured input size alone (`IdSet::lazy_file_bound`), unindexed
-input included, and refs outside the reservation go to the signed-chunk
-spill owners (`spill::Owners::collect` in
-`crates/lib/src/commands/altw/mod.rs`), not a serial union.
-`reference/indexdata-trust.md` "Allocation from claims" already states the
-current behaviour; reword the pipeline paragraph to match it.
-
-## DOC-101 - read-pipeline.md cites measured variants that only the reflog keeps
-
-Reported by: the spar accounting of PERF-102r, from a scout lateral
-(2026-12-02); read from source.
-
-Three sections of `reference/performance/read-pipeline.md` name their
-measured variant by a commit that was amended away and survives only in the
-reflog: `0b12ea47` (landed as `36d98807`), `cc8214b0` (landed as `54e6b83e`)
-and `7450cc02` (landed as `4d42163b`). Each section says so, and each gives
-the `brokkr bench --rounds ... --commit VARIANT` command that produced it.
-Once the reflog expires and `git gc` prunes the objects, those SHAs no longer
-resolve, so the recorded commands cannot be re-run and the variant code
-cannot be inspected. The landed commits differ from the variants only in
-markdown and test gating, per the sections themselves. Either cite the
-landed commit as the reproducible arm, noting that the measured object was
-its pre-amend twin, or stop amending measured variants so the measured SHA
-stays on the branch.
+`docs/cli/osmium-parity.md` and `reference/osmium-parity.md` both list
+`merge-changes` as "Same" as osmium's, while DEVIATIONS.md carries several
+merge-changes and OSC-input entries (delete locations, empty metadata,
+strict child reads, the dropped `nd` locations, the declaration and
+encoding rules). The row should point at those entries rather than claim
+sameness.

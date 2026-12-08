@@ -18,7 +18,10 @@ tickets hold the full design inputs (`bz show N`), and
 - **#137, #140, #138, #116, #115, #111, #114, #142, #143 and #129 are done** (below).
 - **Before the next release** (the user asked which leftovers matter, 2026-12-08): #129
   and #143 are landed; #126 turned out to be performance only (getid stays inside its
-  budget). Nothing else is release-bound; #139 needs its fragmented cold cell first.
+  budget). Nothing else is release-bound.
+- **Next:** the low-priority leftovers, starting with #130 and #131 together (both on
+  the geocode build's digest read). #139 needs its fragmented cold cell first; #136 and
+  #119 need the user's go-ahead.
 - **#116 landed tests with new fault hooks** (`pbfhogg::test_hooks`): failed wide header
   probes and their narrowed retries (`positional_wide_probes_to_fail` and kin), a pinned
   discovery wait at its horizon with an overridable horizon
@@ -26,20 +29,17 @@ tickets hold the full design inputs (`bz show N`), and
   `Frontier::wait_past_observed`), and a diff planner body fault by path and ordinal
   (`diff_body_read_fail_at`). The production horizon is about 132 MiB past the walk, which
   is why no test had reached it.
-- **New from #137:** #138 (p3, correctness: a same-file range copy can read bytes it has
-  just written; pre-existing, not widened) and #139 (p3, an operation-owned adviser
-  across a pass 2 plan's ranges, with a fragmented cold cell as its entry criterion).
+- **New from #137:** #139 (p3, an operation-owned adviser across a pass 2 plan's ranges,
+  with a fragmented cold cell as its entry criterion).
 - **#136, p2:** the fused pipeline keeps fewer decode workers busy than the ordered
   pool. It is where getparents' accepted losses would be won back (the user's
   "performance side-quest"). Its first experiment touches a recorded ruling: ask first.
 - **The job also covers the open tickets filed on the way**, low priority and listed
-  below: #125 to #127 and #129 to #135. Start with #130 and #131 together.
+  below: #125 to #127 and #130 to #135. Start with #130 and #131 together.
 - **Nothing is in progress.** Commits not yet on `origin/main` are local
   (`git status` shows how many); the user pushes. Prototype commits stay in history under
   their landing commits, since `git reset` is not allowlisted: `bf7e8679` (#103),
-  `12d9fec9` (#137) and `196c9aac` (#115's bench, its matched base). Local annotated
-  tags (`git tag -l "measured/*"`) keep measured code reachable where the landing commit
-  differs from it; the records cite them.
+  `12d9fec9` (#137) and `196c9aac` (#115's bench, its matched base).
 - **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #111, #114, #115, #116, #117,
   #123, #128, #129, #137, #138, #140, #142 and #143.
   #107 closed without a code change. The rest landed (below).
@@ -53,14 +53,15 @@ tickets hold the full design inputs (`bz show N`), and
 - **Parked:** #119. Ask the user before starting. Its case is simpler code and a firm
   memory limit, and nothing measured says it makes a read faster. Keep
   `.plans/scout-119.md` until it is settled.
-- **New from #108, low priority:** #129 (a geocode index from a file that lost its nodes is
-  nearly empty, and only warned about), #130 (one read for the geocode build and its digest)
-  and #131 (what the digest's read-ahead costs by itself).
+- **New from #108, low priority:** #130 (one read for the geocode build and its digest)
+  and #131 (what the digest's read-ahead costs by itself). #129 now reads inline way
+  coordinates, so the build reads more of the way blobs than when #130 was filed.
 - **New from #105, low priority:** #132 (node output that the located export builds and
   throws away, and two smaller sites), #133 (dense metadata in the unindexed diff) and #134
   (`inspect --show` decodes an unindexed file on one thread).
 - **New, low priority, filed as leftovers:** #125 (a census that can rule out a node-first
-  index for add-locations-to-ways), #126 (getid past its memory budget), #127 (blobs
+  index for add-locations-to-ways), #126 (getid re-reads way output past its memory
+  budget; performance only), #127 (blobs
   that multi-region extract still reads again).
 - **Do not build the direct header work** (#117). It is worth at most 0.18 s, on
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
@@ -113,7 +114,7 @@ where an observed extent may hold a selected element, under `--config` for every
 frames to node-only blobs). Multi-region way frames extend to unindexed way-only blobs.
 Matched rounds, Germany raw, every round faster: single smart 4.28 to 3.16 s, five-region
 smart 4.87 to 3.37 s, five-region complete-ways 4.52 to 2.87 s; indexed level. Record:
-`extract.md`; measured commit tagged `measured/142-final`. Not core: no l4 reviews.
+`extract.md`. Not core: no l4 reviews.
 
 - **The spar found the two traps before any code:** frames that replace a whole write
   slot, and a node-only region mask applied to every kind of a mixed blob. Each has a
@@ -152,9 +153,7 @@ dense messages the write pass's checks), and later phases read and plan by it, n
 claim. Simple extract (sorted and unsorted, single and `--config`, node frames kept for
 isolated node blobs on both), getid `-r` (way reuse on unindexed input too) and degrade.
 Geocode left unchanged on a measurement. Records: `extract.md`, `getid.md`,
-`repack-degrade.md`, `geocode.md`. The measured commits are kept by local annotated tags
-`measured/111-final` (`d53dfc4c`, the matched rounds; the landing differs only in comments)
-and `measured/111-first` (`55aa6bb7`). Germany raw, matched at `d53dfc4c`: simple 5.8 to 2.6 s,
+`repack-degrade.md`, `geocode.md`. Germany raw, matched at `d53dfc4c`: simple 5.8 to 2.6 s,
 `--config` 6.2 to 2.9 s, cold getid `-r` 3.0 to 1.4 s, degrade `--unsort` 32.2 to 29.0 s.
 
 - **Observe in a phase that decodes every blob anyway**, not a discovery pass of its own
@@ -182,10 +181,9 @@ Seeks are one validated transition (`Frames::seek_positional`); the window survi
 seeks, density survives a seek that does not move. `position()` replaces
 `seek_raw(Current(0))`. A narrow `unsafe impl Sync` on the wrapper. Bench
 `seekable-walk` (version 2, walks `headers`, `frames`, `mixed`). Record:
-`read-pipeline.md`, "The public seekable reader"; matched cold rounds at `2ccd37f3`
-(tag `measured/115-final`): planet headers 19.1 to 6.6 s, Germany iteration -163 ms,
-Germany headers level, planet mixed -1.39 s against the control (tag
-`measured/115-control`).
+`read-pipeline.md`, "The public seekable reader"; matched cold rounds at `2ccd37f3`:
+planet headers 19.1 to 6.6 s, Germany iteration -163 ms, Germany headers level, planet
+mixed -1.39 s against the control.
 
 - **Measure the advice, not just the transport.** The first prototype lost 2.7 s against
   1.2 s on iteration; codex asked whether `RANDOM` caused it, and one cell said yes.
@@ -366,11 +364,11 @@ more, and 47 to 50 GB of reads (#130). Record: `reference/performance/geocode.md
   The stream figures are separate runs with the positional branch switched
   off by hand.
 - **Scout and review reports**: `.plans/scout-119.md` is kept until #119 is settled; the
-  #103, #111, #114, #115, #128, #137, #138, #140, #142 and #143 reports are deleted.
+  #103, #111, #114, #115, #128, #129, #137, #138, #140, #142 and #143 reports are deleted.
+  `rm` asks for confirmation here; use `rm -f`.
 - **`pipeline_decode_tasks` counts extension frames it never decodes** (FMT-012, removed
   from `notes/bugs-format.md` by #114's landing without a code change; the #143 scout's
-  L8). A counter only; fix it when that code is next touched. `rm` asks for confirmation here; use
-  `rm -f`.
+  L8). A counter only; fix it when that code is next touched.
 - **A "walk ran without helpers" counter** was suggested by the claude l4 round on #103;
   noted on #119, not built.
 
@@ -1007,7 +1005,7 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - Five spar sessions and both l4 rounds; the design changed four times (advice, windows,
   the pin-based open, the forward and walk-following advice), each from a measurement.
 - **A matched control without a throwaway commit**: a `git stash` entry is a commit; pass
-  its hash to `--commit`, tag it, then drop the stash.
+  its hash to `--commit`.
 - **A long inline hrafnar prompt can be refused by the permission check without a reason**;
   write it to `.plans/` and pipe it with `cat`.
 - **Verification.** `brokkr check` green, the doctests (`--profile doc-twin`) green, and

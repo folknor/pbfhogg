@@ -448,12 +448,8 @@ impl Model {
                 let index = usize::from(s.index);
                 let (a, b) = (section.nodes[index], section.nodes[index + 1]);
                 let crosses = across(i64::from(a.1), i64::from(b.1));
-                for (t, distance_m, turned) in projections(qlat, qlon, cos, a, b.0, s.dlon) {
-                    found.push((
-                        distance_m,
-                        section.answer(index, t, s.dlon),
-                        crosses || turned,
-                    ));
+                for p in framed_projections(qlat, qlon, cos, a, b.0, s.dlon) {
+                    found.push((p.distance_m, section.answer(index, &p), crosses || p.turned));
                 }
             }
         }
@@ -479,6 +475,30 @@ fn projections(
     b_lat: i32,
     dlon: i64,
 ) -> [(f64, f64, bool); 3] {
+    framed_projections(qlat, qlon, cos, a, b_lat, dlon).map(|p| (p.t, p.distance_m, p.turned))
+}
+
+/// One image's projection onto a path, in the frame of [`projections`].
+pub(super) struct Projection {
+    pub(super) t: f64,
+    pub(super) distance_m: f64,
+    pub(super) turned: bool,
+    /// The query image's distance from the path's start, frame radians.
+    pub(super) from_start: f64,
+    /// The path's length, frame radians.
+    pub(super) length: f64,
+}
+
+/// [`projections`] with the frame lengths an interpolation position's
+/// rounding bound needs.
+fn framed_projections(
+    qlat: f64,
+    qlon: f64,
+    cos: f64,
+    a: (i32, i32),
+    b_lat: i32,
+    dlon: i64,
+) -> [Projection; 3] {
     use std::f64::consts::TAU;
     let ax = rad(i64::from(a.1));
     let near = ax + lon::wrap_rad(qlon - ax);
@@ -496,7 +516,13 @@ fn projections(
             (-(ax * dx + ay * dy) / len_sq).clamp(0.0, 1.0)
         };
         let (x, y) = (ax + t * dx, ay + t * dy);
-        (t, (x * x + y * y).sqrt() * EARTH_RADIUS_M, turn != 0)
+        Projection {
+            t,
+            distance_m: (x * x + y * y).sqrt() * EARTH_RADIUS_M,
+            turned: turn != 0,
+            from_start: (ax * ax + ay * ay).sqrt(),
+            length: len_sq.sqrt(),
+        }
     })
 }
 

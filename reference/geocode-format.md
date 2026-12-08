@@ -30,8 +30,11 @@ followed by an i32 longitude, both in decimicrodegrees. Each section has
 entry is the length in radians from the section's first node to the start
 of that segment. The first prefix is zero. Prefixes and the total are built
 by adding segment lengths in section traversal order, using the same f64
-distance calculation that the reader uses for the partial segment between
-its start and the snap point. Accumulation restarts at every section.
+distance calculation that the reader scales by the query's projection
+parameter along the segment for the partial segment (so a parameter of 1
+reproduces the next prefix exactly). The partial length is measured to the
+projected point itself, not to the snap rounded to decimicrodegrees.
+Accumulation restarts at every section.
 
 Fine and coarse interpolation cell entries still reference an interpolation
 record and a segment index within it. The reader adds the stored prefix to

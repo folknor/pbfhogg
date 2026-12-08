@@ -1178,6 +1178,35 @@ mod tests {
         out
     }
 
+    /// A hole sharing a long stretch of nodes with its outer is judged by
+    /// its first strict witness off that stretch, on either side, and in
+    /// every rotation; the shared vertices and edge midpoints abstain
+    /// without a scan of the outer, across the antimeridian too.
+    #[test]
+    fn hole_sharing_a_long_stretch_with_its_outer_is_judged_off_it() {
+        const DEG: i32 = 10_000_000;
+        for base in [0, 170] {
+            let lon = |step: i32| {
+                let raw = i64::from(base * DEG) + i64::from(step) * i64::from(DEG / 10);
+                i32::try_from(crate::geo::normalize_longitude_e7(raw)).unwrap()
+            };
+            // Bottom edge along latitude 0 in 0.1-degree steps over 20 degrees.
+            let mut outer: Vec<(i32, i32)> = (0..=200).map(|s| (0, lon(s))).collect();
+            outer.push((5 * DEG, lon(200)));
+            outer.push((5 * DEG, lon(0)));
+            outer.push(outer[0]);
+            let stretch: Vec<(i32, i32)> = (20..=180).map(|s| (0, lon(s))).collect();
+            for (apex, owned) in [(DEG, true), (-DEG, false)] {
+                let mut hole = stretch.clone();
+                hole.push((apex, lon(100)));
+                hole.push(hole[0]);
+                for rotated in rotations(&hole) {
+                    assert_eq!(owns(&outer, &rotated), owned, "base {base} apex {apex}");
+                }
+            }
+        }
+    }
+
     /// An outer ring crossing the antimeridian has discontinuous
     /// longitudes, so the plain ray cast puts its holes outside it.
     #[test]

@@ -162,6 +162,9 @@ pub struct InterpolationCandidate<'a> {
     key: DistanceKey<(u32, u16)>,
     snap_lat_e7: i32,
     snap_lon_e7: i32,
+    /// The snap's unrounded parameter along its segment, which numbering
+    /// measures by.
+    t: f64,
     /// The way length the search admitted the hit with.
     total_len: f64,
 }
@@ -200,14 +203,15 @@ impl<'a> InterpolationCandidate<'a> {
         radians_sq_to_meters(self.key.dist_sq)
     }
 
-    /// The interpolated house number at the snap point, computed from the
-    /// record this candidate was found in.
+    /// The interpolated house number at the nearest point on the segment,
+    /// measured to that point itself rather than to the snap rounded to
+    /// decimicrodegrees, computed from the record this candidate was found
+    /// in.
     pub fn house_number(&self) -> Option<u32> {
         self.reader.interpolated_number_at_length(
             self.way,
             self.segment_index(),
-            self.snap_lat_e7,
-            self.snap_lon_e7,
+            self.t,
             self.total_len,
         )
     }
@@ -1202,18 +1206,9 @@ impl Reader {
                 distance_m: radians_sq_to_meters(key.dist_sq),
             });
 
-        let interpolation = best
-            .interp
-            .and_then(|(way, snap_lat, snap_lon, key, total_len)| {
-                self.resolve_interpolation(
-                    way,
-                    key.id.1,
-                    snap_lat,
-                    snap_lon,
-                    key.dist_sq,
-                    total_len,
-                )
-            });
+        let interpolation = best.interp.and_then(|(way, t, key, total_len)| {
+            self.resolve_interpolation(way, key.id.1, t, key.dist_sq, total_len)
+        });
 
         Ok(ReverseResult {
             address,
@@ -1301,8 +1296,7 @@ impl Reader {
         &self,
         iw: InterpWay,
         segment_index: u16,
-        snap_lat_e7: i32,
-        snap_lon_e7: i32,
+        t: f64,
         total_len: f64,
     ) -> Option<u32> {
         // The search resolved this segment's endpoints before admitting the
@@ -1314,8 +1308,7 @@ impl Reader {
         if total_len < crate::tunables::INTERP_MIN_TOTAL_LEN {
             return None;
         }
-        let acc_len =
-            self.accumulated_length_radians(&iw, segment_index, snap_lat_e7, snap_lon_e7)?;
+        let acc_len = self.accumulated_length_radians(&iw, segment_index, t)?;
         // number_at refuses a range its mode does not answer, the zero
         // sentinel included, and a non-finite fraction.
         InterpolationType::try_from(iw.interpolation_type)
@@ -1442,8 +1435,8 @@ struct BestTracker {
     addr: Option<(AddrPoint, DistanceKey<u32>)>,
     // (way, snap_lat, snap_lon, key)
     street: Option<(StreetWay, i32, i32, SegmentKey)>,
-    // (way, snap_lat, snap_lon, key, total way length)
-    interp: Option<(InterpWay, i32, i32, SegmentKey, f64)>,
+    // (way, projection parameter, key, total way length)
+    interp: Option<(InterpWay, f64, SegmentKey, f64)>,
 }
 
 /// The rank of a segment hit: its distance, then its way and segment index.
@@ -1498,23 +1491,13 @@ trait SearchSink<'a> {
     // the search: a sink never re-reads, so it has no missing record to
     // handle.
     fn address(&mut self, reader: &'a Reader, index: u32, point: AddrPoint, dist_sq: f64);
-    fn street(
-        &mut self,
-        reader: &'a Reader,
-        way: StreetWay,
-        segment: SegmentRef,
-        snap_lat: i32,
-        snap_lon: i32,
-        dist_sq: f64,
-    );
+    fn street(&mut self, reader: &'a Reader, way: StreetWay, segment: SegmentRef, hit: SegmentHit);
     fn interpolation(
         &mut self,
         reader: &'a Reader,
         way: InterpWay,
         segment: SegmentRef,
-        snap_lat: i32,
-        snap_lon: i32,
-        dist_sq: f64,
+        hit: SegmentHit,
     );
 }
 
@@ -1535,7 +1518,7 @@ impl SearchSink<'_> for BestTracker {
         Winners {
             addr: self.addr.map(|best| best.1.dist_sq),
             street: self.street.map(|best| best.3.dist_sq),
-            interp: self.interp.map(|best| best.3.dist_sq),
+            interp: self.interp.map(|best| best.2.dist_sq),
         }
     }
 
@@ -1554,18 +1537,10 @@ impl SearchSink<'_> for BestTracker {
         }
     }
 
-    fn street(
-        &mut self,
-        _reader: &Reader,
-        way: StreetWay,
-        segment: SegmentRef,
-        snap_lat: i32,
-        snap_lon: i32,
-        dist_sq: f64,
-    ) {
-        let key = segment_key(segment, dist_sq);
+    fn street(&mut self, _reader: &Reader, way: StreetWay, segment: SegmentRef, hit: SegmentHit) {
+        let key = segment_key(segment, hit.dist_sq);
         if key.beats(self.street.as_ref().map(|best| &best.3)) {
-            self.street = Some((way, snap_lat, snap_lon, key));
+            self.street = Some((way, hit.snap_lat, hit.snap_lon, key));
         }
     }
 
@@ -1574,16 +1549,14 @@ impl SearchSink<'_> for BestTracker {
         reader: &Reader,
         way: InterpWay,
         segment: SegmentRef,
-        snap_lat: i32,
-        snap_lon: i32,
-        dist_sq: f64,
+        hit: SegmentHit,
     ) {
-        let key = segment_key(segment, dist_sq);
-        if key.beats(self.interp.as_ref().map(|best| &best.3)) {
+        let key = segment_key(segment, hit.dist_sq);
+        if key.beats(self.interp.as_ref().map(|best| &best.2)) {
             let Some(total_len) = reader.interpolation_total_length(way) else {
                 return;
             };
-            self.interp = Some((way, snap_lat, snap_lon, key, total_len));
+            self.interp = Some((way, hit.t, key, total_len));
         }
     }
 }
@@ -1620,23 +1593,15 @@ impl<'a> SearchSink<'a> for CandidateCollector<'a> {
         });
     }
 
-    fn street(
-        &mut self,
-        reader: &'a Reader,
-        way: StreetWay,
-        segment: SegmentRef,
-        snap_lat: i32,
-        snap_lon: i32,
-        dist_sq: f64,
-    ) {
+    fn street(&mut self, reader: &'a Reader, way: StreetWay, segment: SegmentRef, hit: SegmentHit) {
         self.streets.push(StreetCandidate {
             hit: StreetMatch {
                 name: reader.read_string(way.name_offset),
-                snap_lat_e7: snap_lat,
-                snap_lon_e7: snap_lon,
-                distance_m: radians_sq_to_meters(dist_sq),
+                snap_lat_e7: hit.snap_lat,
+                snap_lon_e7: hit.snap_lon,
+                distance_m: radians_sq_to_meters(hit.dist_sq),
             },
-            key: segment_key(segment, dist_sq),
+            key: segment_key(segment, hit.dist_sq),
         });
     }
 
@@ -1645,9 +1610,7 @@ impl<'a> SearchSink<'a> for CandidateCollector<'a> {
         reader: &'a Reader,
         way: InterpWay,
         segment: SegmentRef,
-        snap_lat: i32,
-        snap_lon: i32,
-        dist_sq: f64,
+        hit: SegmentHit,
     ) {
         // This API returns every viable segment hit, so validate each one
         // before it can make the fine-level candidate list nonempty.
@@ -1660,9 +1623,10 @@ impl<'a> SearchSink<'a> for CandidateCollector<'a> {
             street,
             place,
             way,
-            key: segment_key(segment, dist_sq),
-            snap_lat_e7: snap_lat,
-            snap_lon_e7: snap_lon,
+            key: segment_key(segment, hit.dist_sq),
+            snap_lat_e7: hit.snap_lat,
+            snap_lon_e7: hit.snap_lon,
+            t: hit.t,
             total_len,
         });
     }
@@ -2248,9 +2212,9 @@ impl Reader {
                     way.node_offset,
                     way.node_count,
                 )?;
-                let (snap_lat, snap_lon, dist_sq) = segment_distance(ctx, ends);
-                if dist_sq < max_dist_sq {
-                    sink.street(self, way, seg_ref, snap_lat, snap_lon, dist_sq);
+                let hit = segment_distance(ctx, ends);
+                if hit.dist_sq < max_dist_sq {
+                    sink.street(self, way, seg_ref, hit);
                 }
             }
         }
@@ -2264,9 +2228,9 @@ impl Reader {
                     way.node_offset,
                     way.node_count,
                 )?;
-                let (snap_lat, snap_lon, dist_sq) = segment_distance(ctx, ends);
-                if dist_sq < max_dist_sq {
-                    sink.interpolation(self, way, seg_ref, snap_lat, snap_lon, dist_sq);
+                let hit = segment_distance(ctx, ends);
+                if hit.dist_sq < max_dist_sq {
+                    sink.interpolation(self, way, seg_ref, hit);
                 }
             }
         }
@@ -2486,13 +2450,11 @@ impl Reader {
         &self,
         iw: InterpWay,
         seg_idx: u16,
-        snap_lat: i32,
-        snap_lon: i32,
+        t: f64,
         dist_sq: f64,
         total_len: f64,
     ) -> Option<InterpolationMatch<'_>> {
-        let house_number =
-            self.interpolated_number_at_length(iw, seg_idx, snap_lat, snap_lon, total_len)?;
+        let house_number = self.interpolated_number_at_length(iw, seg_idx, t, total_len)?;
         let (street, place) = self.interp_parent(iw);
         Some(InterpolationMatch {
             street,
@@ -2502,30 +2464,25 @@ impl Reader {
         })
     }
 
-    /// Length along the section from its first node to the snap point.
-    fn accumulated_length_radians(
-        &self,
-        iw: &InterpWay,
-        seg_idx: u16,
-        snap_lat: i32,
-        snap_lon: i32,
-    ) -> Option<f64> {
+    /// Length along the section from its first node to the point at
+    /// parameter `t` along segment `seg_idx`: the segment's prefix plus `t`
+    /// times its length. The segment metric is linear along the segment, so
+    /// this is the length to that point, and `t = 1` reproduces the next
+    /// prefix the builder summed with the same function, bit for bit.
+    fn accumulated_length_radians(&self, iw: &InterpWay, seg_idx: u16, t: f64) -> Option<f64> {
         let index = usize::from(seg_idx);
-        let start = self
+        let nodes = self
             .interp_nodes
             .span(iw.node_offset, u64::from(iw.node_count))
-            .ok()?
-            .get(index)?;
+            .ok()?;
+        let start = nodes.get(index)?;
+        let end = nodes.get(index + 1)?;
         let prefix = self
             .interp_prefixes
             .span(iw.prefix_offset, u64::from(iw.node_count.saturating_sub(1)))
             .ok()?
             .get(index)?;
-        let snap = NodeCoord {
-            lat_e7: snap_lat,
-            lon_e7: snap_lon,
-        };
-        Some(prefix.length + segment_length_radians(&start, &snap))
+        Some(prefix.length + t * segment_length_radians(&start, &end))
     }
 }
 
@@ -2599,17 +2556,20 @@ fn segment_endpoints_in_span(
 /// way's nodes run and whichever spelling an antimeridian endpoint carries;
 /// on an exact tie of the squared distances the path running east from that
 /// endpoint wins.
-fn segment_distance(ctx: &QueryContext, [a, b]: [NodeCoord; 2]) -> (i32, i32, f64) {
+///
+/// Also returns the snap's projection parameter along the segment as stored,
+/// from `a` (0) to `b` (1), before the snap is truncated to whole
+/// decimicrodegrees: interpolation measures its position with it.
+fn segment_distance(ctx: &QueryContext, [a, b]: [NodeCoord; 2]) -> SegmentHit {
     const HALF_TURN_E7: i64 = geo::LON_FULL_TURN_E7 / 2;
     let dlon = geo::wrapped_longitude_delta_e7(i64::from(b.lon_e7) - i64::from(a.lon_e7));
-    let (a, b) = if dlon == -HALF_TURN_E7 {
+    let swapped = dlon == -HALF_TURN_E7 && {
         // A half-turn pair has distinct folded longitudes, so latitude only
         // completes the key; the far end's longitude is spent on `dlon`.
         let key = |c: &NodeCoord| (geo::normalize_longitude_e7(i64::from(c.lon_e7)), c.lat_e7);
-        if key(&b) < key(&a) { (b, a) } else { (a, b) }
-    } else {
-        (a, b)
+        key(&b) < key(&a)
     };
+    let (a, b) = if swapped { (b, a) } else { (a, b) };
     let project = |dlon: i64| {
         let ax = geo::e7_to_rad(a.lon_e7);
         #[allow(clippy::cast_precision_loss)]
@@ -2636,7 +2596,25 @@ fn segment_distance(ctx: &QueryContext, [a, b]: [NodeCoord; 2]) -> (i32, i32, f6
         (dlon, project(dlon))
     };
     let (snap_lat, snap_lon) = interpolate_coord(&a, &b, dlon, t);
-    (snap_lat, snap_lon, dist_sq)
+    SegmentHit {
+        snap_lat,
+        snap_lon,
+        dist_sq,
+        // Reversing the projected path reverses its parameter.
+        t: if swapped { 1.0 - t } else { t },
+    }
+}
+
+/// A query's nearest point on one segment ([`segment_distance`]).
+#[derive(Clone, Copy, Debug)]
+struct SegmentHit {
+    /// The nearest point, truncated to whole decimicrodegrees.
+    snap_lat: i32,
+    snap_lon: i32,
+    /// Squared distance in radians.
+    dist_sq: f64,
+    /// The nearest point's parameter along the segment as stored, unrounded.
+    t: f64,
 }
 
 /// Interpolate a point at parameter `t` along the segment `a` -> `b`, whose
@@ -2959,15 +2937,12 @@ mod tests {
         for ends in [[zero, half], [half, zero]] {
             for lon in [90.0, -90.0] {
                 let ctx = QueryContext::new(0.0, lon).expect("legal query");
-                let (snap_lat, snap_lon, dist_sq) = segment_distance(&ctx, ends);
-                assert!(dist_sq < 1e-20, "query {lon}: distance {dist_sq}");
-                assert_eq!(snap_lat, 0);
+                let hit = segment_distance(&ctx, ends);
+                assert!(hit.dist_sq < 1e-20, "query {lon}: {hit:?}");
+                assert_eq!(hit.snap_lat, 0);
                 #[allow(clippy::cast_possible_truncation)]
                 let expected = (lon * 1e7) as i32;
-                assert!(
-                    (snap_lon - expected).abs() <= 1,
-                    "query {lon}: snap {snap_lon}"
-                );
+                assert!((hit.snap_lon - expected).abs() <= 1, "query {lon}: {hit:?}");
             }
         }
     }
@@ -2996,16 +2971,25 @@ mod tests {
         .into_iter()
         .map(|ends| segment_distance(&ctx, ends))
         .collect();
-        assert!(answers[0].1 > 0, "snap {:?}", answers[0]);
-        for answer in &answers {
-            assert_eq!(answer.0, answers[0].0);
-            assert_eq!(answer.1, answers[0].1);
-            assert_eq!(answer.2.to_bits(), answers[0].2.to_bits());
+        assert!(answers[0].snap_lon > 0, "snap {:?}", answers[0]);
+        assert!(answers[0].t > 0.0 && answers[0].t < 1.0, "{:?}", answers[0]);
+        for (i, answer) in answers.iter().enumerate() {
+            assert_eq!(answer.snap_lat, answers[0].snap_lat);
+            assert_eq!(answer.snap_lon, answers[0].snap_lon);
+            assert_eq!(answer.dist_sq.to_bits(), answers[0].dist_sq.to_bits());
+            // The parameter runs along the segment as stored: from the far
+            // end when the far end comes first.
+            let along = if i % 2 == 0 {
+                answers[0].t
+            } else {
+                1.0 - answers[0].t
+            };
+            assert_eq!(answer.t.to_bits(), along.to_bits(), "ends {i}");
         }
         // Just west of the meridian the west path is strictly nearer.
         let ctx = QueryContext::new(30.005, -0.000_000_1).expect("legal query");
-        let (_, snap_lon, _) = segment_distance(&ctx, [zero, far(1_800_000_000)]);
-        assert!(snap_lon < 0, "snap {snap_lon}");
+        let hit = segment_distance(&ctx, [zero, far(1_800_000_000)]);
+        assert!(hit.snap_lon < 0, "snap {hit:?}");
     }
 
     /// Equal-area candidates resolve to the lower polygon index whichever is

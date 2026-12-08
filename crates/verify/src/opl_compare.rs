@@ -1451,40 +1451,137 @@ pub(crate) fn observe_scan(
 
 /// What `osmium derive-changes` from `old` to `new` gives once applied back
 /// to `old`, under [`Policy::CONTENT`], written to `expected` as OPL: new's
-/// records plus every old record osmium writes no delete for. Its merge
-/// (`command_derive_changes.cpp`) skips the delete of an old-only object
-/// when the new stream's current object has the same ID, comparing IDs
-/// without kinds, so an old-only identity is retained, unchanged, exactly
-/// when the next new identity in object order (paired or new-only, none at
-/// the end of new) has its ID and a later kind. Every old-only identity
-/// before that new one is tested on its own: old `n7 n8 w7` against a next
-/// new `r7` retains `n7` and `w7` and deletes `n8`. Version and timestamp
-/// cannot move the cursor for an old-only identity, since every new identity
-/// below it is consumed first and every one above sorts after it whatever
-/// its version. Returns how many records were retained; the decodings come
-/// from the run's store and are kept there on failure. This cursor is
-/// used only after the osmium roundtrip differs from new, so sharing it
-/// with the ordinary pair walks would add machinery to the passing path.
+/// records, except where osmium's derive writes nothing for a change, plus
+/// every old record osmium writes no delete for. Its merge
+/// (`command_derive_changes.cpp`) walks both inputs in libosmium's object
+/// order, which compares kind, ID, version and then timestamp only when both
+/// are valid (nonzero), and treats two records neither of which is below the
+/// other as unchanged. So:
+///
+/// - An identity in both whose records tie (same version, timestamps equal
+///   or not both valid) is written nowhere, so the roundtrip keeps old's
+///   record whatever new's content: retained.
+/// - An identity in both where new is above old is written as new's record.
+/// - An identity in both where old is above new (a lower version, or an
+///   earlier valid timestamp at the same version) is outside the domain:
+///   new is osmium's own application of a change to old, and osmium's apply
+///   keeps the base wherever it strictly beats the change. That is a
+///   verifier error, not a guess at what osmium's apply makes of the
+///   update-then-delete its derive writes there.
+/// - An old-only identity's delete is skipped when the new stream's current
+///   object has the same ID, comparing IDs without kinds, so it is retained,
+///   unchanged, exactly when the next new identity in object order (paired
+///   or new-only, a tie included, none at the end of new) has its ID and a
+///   later kind. Every old-only identity before that new one is tested on
+///   its own: old `n7 n8 w7` against a next new `r7` retains `n7` and `w7`
+///   and deletes `n8`. Version and timestamp cannot move the cursor for an
+///   old-only identity, since every new identity below it is consumed first
+///   and every one above sorts after it whatever its version.
+///
+/// The branch is decided from decodings with metadata, the record written
+/// from the content decodings, so the roundtrip is still compared without
+/// metadata. Returns how many old records were retained; the decodings come
+/// from the run's store and are kept there on failure. This model is used
+/// only after the osmium roundtrip differs from new, so the extra decodings
+/// and the cursor stay off the passing path.
 pub(crate) fn osmium_derive_roundtrip(
     harness: &mut Harness,
     old: Operand<'_>,
     new: Operand<'_>,
     expected: &Path,
 ) -> Result<u64, Error> {
-    let sides = [(old, Policy::CONTENT), (new, Policy::CONTENT)];
+    let sides = [
+        (old, Policy::CONTENT),
+        (new, Policy::CONTENT),
+        (old, Policy::NO_LOCATIONS),
+        (new, Policy::NO_LOCATIONS),
+    ];
     with_decodings(harness, &sides, |harness, held| {
         let retained = harness.timed("opl derive model", || {
-            retained_by_osmium_derive(&held[0], &held[1], expected)
+            retained_by_osmium_derive([&held[0], &held[1]], [&held[2], &held[3]], expected)
         })?;
         Ok((retained, false))
     })
 }
 
-/// The walk of [`osmium_derive_roundtrip`] over two strictly ordered OPL
-/// files.
-fn retained_by_osmium_derive(old: &Path, new: &Path, expected: &Path) -> Result<u64, Error> {
-    let mut a = Stream::open(old)?;
-    let mut b = Stream::open(new)?;
+/// A content stream with its metadata decoding advanced in lockstep: both
+/// must hold the same identities in the same strict order.
+struct Paired {
+    content: Stream,
+    meta: Stream,
+}
+
+impl Paired {
+    fn open(content: &Path, meta: &Path) -> Result<Self, Error> {
+        Ok(Self {
+            content: Stream::open(content)?,
+            meta: Stream::open(meta)?,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<(usize, i64)>, Error> {
+        let key = self.content.next()?;
+        if self.meta.next()? != key {
+            return Err(Error::tool(format!(
+                "the metadata decoding of {} does not hold the identities its content decoding \
+                 holds",
+                self.content.path.display()
+            )));
+        }
+        Ok(key)
+    }
+
+    /// The version and timestamp osmium's object order compares, from the
+    /// current metadata record: the version `0` when OPL prints none, the
+    /// timestamp text (fixed-width ISO, so bytewise order is time order)
+    /// `None` when OPL prints none, libosmium's invalid timestamp.
+    fn stamp(&self) -> Result<(u64, Option<&[u8]>), Error> {
+        let mut version = None;
+        let mut timestamp = None;
+        // Metadata fields precede the tags, whose spaces OPL escapes.
+        for field in self.meta.line.split(|&b| b == b' ').skip(1) {
+            match field.split_first() {
+                Some((b'v', v)) if version.is_none() => version = Some(v),
+                Some((b't', t)) if timestamp.is_none() => timestamp = Some(t),
+                Some((b'T' | b'x' | b'y' | b'N' | b'M', _)) => break,
+                _ => {}
+            }
+        }
+        let version = match version {
+            None => 0,
+            Some(v) => std::str::from_utf8(v)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| {
+                    Error::tool(format!(
+                        "{}: a version that is not a decimal",
+                        self.meta.path.display()
+                    ))
+                })?,
+        };
+        Ok((version, timestamp.filter(|t| !t.is_empty())))
+    }
+}
+
+/// libosmium's `operator<` between two records of one identity: version,
+/// then timestamp only when both are valid.
+fn osmium_order(old: (u64, Option<&[u8]>), new: (u64, Option<&[u8]>)) -> std::cmp::Ordering {
+    old.0.cmp(&new.0).then_with(|| match (old.1, new.1) {
+        (Some(a), Some(b)) => a.cmp(b),
+        _ => std::cmp::Ordering::Equal,
+    })
+}
+
+/// The walk of [`osmium_derive_roundtrip`] over strictly ordered OPL files:
+/// content decodings for the records written, metadata decodings of the
+/// same files for the branch taken.
+fn retained_by_osmium_derive(
+    [old, new]: [&Path; 2],
+    [old_meta, new_meta]: [&Path; 2],
+    expected: &Path,
+) -> Result<u64, Error> {
+    let mut a = Paired::open(old, old_meta)?;
+    let mut b = Paired::open(new, new_meta)?;
     let mut out = BufWriter::new(File::create(expected)?);
     // An old-only record is decided by the new record current beside it,
     // the next new one in object order, which is written after it.
@@ -1496,14 +1593,39 @@ fn retained_by_osmium_derive(old: &Path, new: &Path, expected: &Path) -> Result<
             (None, None) => break,
             (Some(x), y) if y.is_none_or(|y| rank(x) < rank(y)) => {
                 if y.is_some_and(|y| y.1 == x.1) {
-                    out.write_all(&a.line)?;
+                    out.write_all(&a.content.line)?;
                     out.write_all(b"\n")?;
                     retained += 1;
                 }
                 ka = a.next()?;
             }
             (_, Some(y)) => {
-                out.write_all(&b.line)?;
+                let mut line = &b.content.line;
+                if ka == Some(y) {
+                    match osmium_order(a.stamp()?, b.stamp()?) {
+                        std::cmp::Ordering::Less => {}
+                        // Retained only where it differs from new's: an
+                        // unchanged tie is what any derive leaves alone.
+                        std::cmp::Ordering::Equal if a.content.line != b.content.line => {
+                            line = &a.content.line;
+                            retained += 1;
+                        }
+                        std::cmp::Ordering::Equal => {}
+                        std::cmp::Ordering::Greater => {
+                            return Err(Error::tool(format!(
+                                "{} holds {}{} below its record in {} (a lower version, or an \
+                                 earlier valid timestamp at the same version): osmium's apply \
+                                 keeps a base that strictly beats a change, so this new is \
+                                 outside the derive model",
+                                new.display(),
+                                ["n", "w", "r"][y.0],
+                                y.1,
+                                old.display()
+                            )));
+                        }
+                    }
+                }
+                out.write_all(line)?;
                 out.write_all(b"\n")?;
                 if ka == Some(y) {
                     ka = a.next()?;
@@ -2795,14 +2917,83 @@ mod tests {
         assert_eq!(merged.differs, 1);
     }
 
+    /// The model over content OPL whose metadata decodings give every old
+    /// record version 1 and every new one version 2, so a paired identity
+    /// is a change osmium writes.
     fn derive_model(old: &str, new: &str) -> (u64, String) {
+        let meta = |opl: &str, v: &str| -> String {
+            opl.lines()
+                .map(|l| format!("{} v{v}\n", l.split(' ').next().unwrap()))
+                .collect()
+        };
+        derive_model_with(old, new, &meta(old, "1"), &meta(new, "2")).unwrap()
+    }
+
+    fn derive_model_with(
+        old: &str,
+        new: &str,
+        old_meta: &str,
+        new_meta: &str,
+    ) -> Result<(u64, String), Error> {
         let scratch = pbfhogg_test_scratch::scratch();
         let dir = scratch.path();
-        let (pa, pb, pe) = (dir.join("a.opl"), dir.join("b.opl"), dir.join("e.opl"));
-        std::fs::write(&pa, old).unwrap();
-        std::fs::write(&pb, new).unwrap();
-        let retained = retained_by_osmium_derive(&pa, &pb, &pe).unwrap();
-        (retained, std::fs::read_to_string(&pe).unwrap())
+        let p = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (pa, pb) = (p("a.opl", old), p("b.opl", new));
+        let (ma, mb) = (p("a-meta.opl", old_meta), p("b-meta.opl", new_meta));
+        let pe = dir.join("e.opl");
+        let retained = retained_by_osmium_derive([&pa, &pb], [&ma, &mb], &pe)?;
+        Ok((retained, std::fs::read_to_string(&pe).unwrap()))
+    }
+
+    #[test]
+    fn osmium_derive_keeps_the_old_record_of_a_tie_and_refuses_a_regression() {
+        let ts = |t: &str| format!("t2020-01-01T00:00:0{t}Z");
+        // Same version, equal timestamps: a tie, old's content retained.
+        let tie = format!("n1 v3 {}\n", ts("1"));
+        assert_eq!(
+            derive_model_with("n1 Ta=1\n", "n1 Ta=2\n", &tie, &tie).unwrap(),
+            (1, "n1 Ta=1\n".into())
+        );
+        // Same version, one timestamp invalid: still a tie.
+        assert_eq!(
+            derive_model_with("n1 Ta=1\n", "n1 Ta=2\n", "n1 v3 t\n", &tie).unwrap(),
+            (1, "n1 Ta=1\n".into())
+        );
+        // A later valid timestamp at the same version: new written.
+        assert_eq!(
+            derive_model_with(
+                "n1 Ta=1\n",
+                "n1 Ta=2\n",
+                &tie,
+                &format!("n1 v3 {}\n", ts("2"))
+            )
+            .unwrap(),
+            (0, "n1 Ta=2\n".into())
+        );
+        // A tie is still the cursor an old-only object is decided by.
+        assert_eq!(
+            derive_model_with("n7 x1\nw7 N\n", "w7 Nn1\n", "n7 v1\nw7 v1\n", "w7 v1\n").unwrap(),
+            (2, "n7 x1\nw7 N\n".into())
+        );
+        // An unchanged tie is written as either side and not counted.
+        assert_eq!(
+            derive_model_with("n1 x1\n", "n1 x1\n", &tie, &tie).unwrap(),
+            (0, "n1 x1\n".into())
+        );
+        // Old above new, by version or by valid timestamp: outside the model.
+        for new_meta in ["n1 v2\n".to_owned(), format!("n1 v3 {}\n", ts("0"))] {
+            let refused = derive_model_with("n1 Ta=1\n", "n1 Ta=2\n", &tie, &new_meta);
+            assert!(matches!(refused, Err(Error::Tool(_))), "{new_meta}");
+        }
+        // Decodings that disagree on identities are the verifier's error.
+        assert!(matches!(
+            derive_model_with("n1 x1\n", "n2 x1\n", "n1 v1\n", "n3 v1\n"),
+            Err(Error::Tool(_))
+        ));
     }
 
     #[test]

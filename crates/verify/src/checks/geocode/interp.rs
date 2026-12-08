@@ -29,14 +29,27 @@
 //! section is the length from the section's first node to the nearest point
 //! over the section's total length, each segment's length taken in the flat
 //! metric scaled by the cosine of its first node's latitude, as the
-//! contract states. pbfhogg truncates the nearest point to decimicrodegrees
-//! before measuring, so every number the rule gives over the fractions
-//! within that truncation's reach of the model's position is accepted; a
-//! query far from a rounding threshold has one answer.
+//! contract states. The nearest point is taken at its unrounded projection
+//! parameter, as the contract measures it, not at the snap pbfhogg reports
+//! truncated to decimicrodegrees.
+//!
+//! The model and pbfhogg compute that position independently, in floating
+//! point, so a candidate accepts every number the rule gives within a bound
+//! on how far their two computations can drift apart: coordinate rounding
+//! carried through the projection (which grows as the query sits far from a
+//! short segment), each segment length's rounding summed along the prefix
+//! and the total, and the sums' own rounding. For an ordinary segment the
+//! bound is micrometres, far inside the decimicrodegree a snap-measured
+//! position could move, so a reader measuring to the truncated snap is
+//! caught where a query falls between the two. It is not caught where
+//! another candidate tied in distance allows the same number, since any
+//! tied candidate's answer is accepted. A section whose total length lies
+//! within rounding of the minimum pbfhogg measures is judged on the model's
+//! side of that minimum; that admission is not bounded.
 
 use std::collections::HashMap;
 
-use super::{Address, lon, path_cells, paths, rad, snap};
+use super::{Address, Projection, lon, path_cells, paths, rad};
 use crate::tunables::GEOCODE_INTERP_MIN_TOTAL_LEN;
 
 /// How a way steps between its anchors.
@@ -138,6 +151,9 @@ pub(super) struct Section {
     pub(super) nodes: Vec<(i32, i32)>,
     /// Length from the first node to node `i`, radians.
     along: Vec<f64>,
+    /// The rounding bound of the segment lengths summed into `along[i]`
+    /// ([`segment_error`]), radians.
+    along_error: Vec<f64>,
 }
 
 /// The parent a way numbers along.
@@ -307,8 +323,8 @@ pub(super) struct InterpAnswer {
     pub(super) place: Option<String>,
     /// The numbers allowed are those of the range's grid (`lo`, `lo +
     /// step`, ... and `hi`) within `least..=most`, every one the rule gives
-    /// within the reach of the truncated nearest point; kept as bounds, not
-    /// listed, since a range can span most of u32.
+    /// within the rounding bound of the model's position; kept as bounds,
+    /// not listed, since a range can span most of u32.
     least: u32,
     most: u32,
     lo: u32,
@@ -316,18 +332,31 @@ pub(super) struct InterpAnswer {
     step: u32,
 }
 
-/// How far the truncated nearest point can move along the section,
-/// radians: under 1e-7 degrees on each axis.
-const TRUNCATION_REACH_DEG: f64 = 3e-7;
+/// How far one coordinate, in radians, can differ between the model's
+/// computation and pbfhogg's: their degree-to-radian spellings, pbfhogg's
+/// longitude wrap (which quantizes a short delta at the scale of pi) and the
+/// cosine scaling each round at the scale of pi, a few units in the last
+/// place. Sixteen such units is a generous cover of every one of them.
+const COORD_ERROR: f64 = 16.0 * f64::EPSILON * std::f64::consts::PI;
 
-/// Relative float slack of the fraction itself.
+/// Relative float slack of the fraction itself, covering the rule's own
+/// arithmetic on it.
 const FRACTION_SLACK: f64 = 1e-12;
+
+/// The rounding bound of one segment length of `length` radians: two
+/// endpoints on two axes, and the length's own arithmetic.
+fn segment_error(length: f64) -> f64 {
+    4.0 * COORD_ERROR + 8.0 * f64::EPSILON * length
+}
 
 impl Section {
     fn new(parent: &Parent, mode: Mode, start: u32, end: u32, span: &[(i32, i32)]) -> Self {
         let mut along = vec![0.0];
+        let mut along_error = vec![0.0];
         for pair in span.windows(2) {
-            along.push(along[along.len() - 1] + segment_length(pair[0], widen(pair[1])));
+            let length = segment_length(pair[0], widen(pair[1]));
+            along.push(along[along.len() - 1] + length);
+            along_error.push(along_error[along_error.len() - 1] + segment_error(length));
         }
         let (street, place) = match parent {
             Parent::Street(s) => (Some(s.clone()), None),
@@ -341,7 +370,16 @@ impl Section {
             end,
             nodes: span.to_vec(),
             along,
+            along_error,
         }
+    }
+
+    /// The rounding of the length sums themselves, on either side: each
+    /// addition rounds by at most an epsilon of the total.
+    fn sum_error(&self) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let additions = self.along.len() as f64;
+        2.0 * additions * f64::EPSILON * self.total()
     }
 
     fn total(&self) -> f64 {
@@ -354,18 +392,47 @@ impl Section {
         self.total() >= GEOCODE_INTERP_MIN_TOTAL_LEN
     }
 
-    /// The answer of segment `index` at parameter `t` along its path `dlon`:
-    /// the position is measured to the snap as the reader reports it
-    /// (truncated and folded), from the segment's start, in the metric.
-    pub(super) fn answer(&self, index: usize, t: f64, dlon: i64) -> InterpAnswer {
+    /// The answer of segment `index` for a query image projected onto it:
+    /// the position is the segment's prefix plus the unrounded parameter
+    /// times its length, in the metric, and every number within the
+    /// rounding bound of that position is allowed.
+    pub(super) fn answer(&self, index: usize, p: &Projection) -> InterpAnswer {
+        let eps = f64::EPSILON;
         let (a, b) = (self.nodes[index], self.nodes[index + 1]);
-        let snapped = snap(a, b.0, dlon, t);
+        let segment = segment_length(a, widen(b));
         let total = self.total();
-        let f = (self.along[index] + segment_length(a, snapped)) / total;
-        let reach = TRUNCATION_REACH_DEG.to_radians() / total + FRACTION_SLACK;
+        let along = self.along[index] + p.t * segment;
+        // The parameter's drift, as a length along the segment. With the
+        // segment and the query offset each off by `e` in the frame,
+        // `t * L` moves by at most `(L e + |q| e) / (L - e)`, plus the dot
+        // product's and division's rounding; the frame length converts to
+        // the metric by the segment's own ratio. A segment the rounding
+        // could collapse allows its whole length.
+        let e = 4.0 * COORD_ERROR;
+        let projection = if p.length <= 2.0 * e {
+            segment
+        } else {
+            ((p.length * e + p.from_start * e) / (p.length - e) + 8.0 * eps * p.from_start)
+                * (segment / p.length)
+                + 2.0 * eps * segment
+        };
+        let sums = self.sum_error();
+        let numerator = self.along_error[index]
+            + p.t * segment_error(segment)
+            + projection
+            + sums
+            + 4.0 * eps * along;
+        let total_error = self.along_error[self.along_error.len() - 1] + sums;
+        let (from, to) = if total <= total_error {
+            (0.0, 1.0)
+        } else {
+            let f = along / total;
+            let slack = (numerator + f * total_error) / (total - total_error) + FRACTION_SLACK;
+            (f - slack, f + slack)
+        };
         let (x, y) = (
-            self.mode.number_at(self.start, self.end, f - reach),
-            self.mode.number_at(self.start, self.end, f + reach),
+            self.mode.number_at(self.start, self.end, from),
+            self.mode.number_at(self.start, self.end, to),
         );
         InterpAnswer {
             street: self.street.clone(),
@@ -511,22 +578,47 @@ mod tests {
         assert_eq!(resolve(&[w], &d).refused_ways, 1);
     }
 
-    #[test]
-    fn a_position_near_a_threshold_allows_both_numbers() {
+    /// The numbers a query beside the vertical way `0..=top` (decimicrodegrees
+    /// north of the origin), numbered 10 to 20, is allowed at parameter `t`.
+    fn allowed_on_vertical(top: i32, t: f64) -> Vec<u32> {
         let a = [
             address(0, "10", Some("S"), None),
-            address(1_000, "20", Some("S"), None),
+            address(top, "20", Some("S"), None),
         ];
-        let r = resolve(&[way("all", &[0, 1_000])], &a);
+        let r = resolve(&[way("all", &[0, top])], &a);
         let s = &r.sections[0];
-        let allowed = |t: f64| {
-            (10..=20)
-                .filter(|&n| s.answer(0, t, 0).allows(n))
-                .collect::<Vec<_>>()
+        let length = rad(i64::from(top));
+        // A query 10 m east of the point at `t`.
+        let offset = 10.0 / 6_371_000.0;
+        let p = Projection {
+            t,
+            distance_m: 10.0,
+            turned: false,
+            from_start: (t * length).hypot(offset),
+            length,
         };
-        assert_eq!(allowed(0.31), [13]);
-        assert_eq!(allowed(0.35), [13, 14]);
-        // The far end of a range reaching u32::MAX.
+        (10..=20).filter(|&n| s.answer(0, &p).allows(n)).collect()
+    }
+
+    #[test]
+    fn a_position_near_a_threshold_allows_both_numbers() {
+        assert_eq!(allowed_on_vertical(1_000, 0.31), [13]);
+        assert_eq!(allowed_on_vertical(1_000, 0.35), [13, 14]);
+        // Within a decimicrodegree of the threshold but far beyond rounding:
+        // one number.
+        assert_eq!(allowed_on_vertical(1_000, 0.348), [13]);
+    }
+
+    #[test]
+    fn numbering_measures_the_unrounded_point_not_the_truncated_snap() {
+        // At t = 0.3501 of 1001 decimicrodegrees the point lies at 350.45,
+        // numbered 14 (3.5045 of the 10 steps); the snap truncated to 350
+        // would number 13. Only 14 is allowed.
+        assert_eq!(allowed_on_vertical(1_001, 0.3501), [14]);
+    }
+
+    #[test]
+    fn the_far_end_of_a_range_reaching_u32_max_answers() {
         assert_eq!(Mode::All.number_at(u32::MAX - 2, u32::MAX, 1.0), u32::MAX);
     }
 }

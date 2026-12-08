@@ -4,6 +4,17 @@
 
 ### Breaking
 
+- **OSC readers hold the XML declaration to its grammar and refuse any
+  encoding but UTF-8.** `apply-changes`, `merge-changes` and `tags-filter
+  --input-kind osc` now refuse (exit `2`) a declaration without a leading
+  `version`, with a version other than `1.` and digits, with misordered,
+  repeated or unknown pseudo-attributes, or with a `standalone` other than
+  `yes`/`no`, as osmium does. A declared `encoding` other than `UTF-8` (for
+  example `ISO-8859-1` or `US-ASCII`) is refused too: input was always read
+  as UTF-8, so a Latin-1 document was silently read as different characters.
+  A UTF-8 BOM on a gzip stream is now stripped even when the stream delivers
+  it across short reads, where such a valid document used to be refused.
+
 - **`BlobReader::seekable_from_path` returns a `SeekableBlobReader`, which
   reads the file by position.** A header walk (`next_header_skip_blob`)
   passes each payload by its extent, without a payload read of its own
@@ -1707,6 +1718,25 @@
 
 ### Fixed
 
+- **Interpolated house numbers are measured to the nearest point itself.**
+  `geocode-query` (and `Reader::query` / `InterpolationCandidate::house_number`)
+  measured the position along an interpolation range to the nearest point
+  after rounding it to whole decimicrodegrees, so the rounding could move an
+  answer across a house-number threshold. The position is now the segment's
+  prefix plus the unrounded fraction along it. Snap coordinates reported are
+  unchanged.
+
+- **`build-geocode-index` no longer lets member order decide whether two
+  rings of one boundary are disjoint.** Two rings joined through open member
+  ways were judged by the first edge midpoint their walk reached, so
+  reordering a relation's members could publish or withhold it. They are
+  now judged by edge midpoints in coordinate order, a midpoint on the other
+  ring abstaining; a ring touching another at more than 64 leading midpoints
+  through distinct nodes is withheld. The stored ranking area is now the
+  exact shoelace rounded once, so equal areas tie exactly whatever vertex a
+  ring starts at. Rebuild to get the new answers; the format is unchanged.
+  The public `geo::signed_area` is now exact too, and the `geo` ring
+  functions take linear time on a ring winding round a pole.
 - **`build-geocode-index` builds the whole index from
   `add-locations-to-ways` output.** It took every coordinate from node
   records, and default `add-locations-to-ways` output keeps few of them, so

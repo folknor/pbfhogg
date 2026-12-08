@@ -826,6 +826,18 @@ impl Counters {
     }
 }
 
+/// The output every extract in the test below must give.
+#[cfg(feature = "commands")]
+fn assert_node_1_way_11_relation_20(path: &Path, what: &str) {
+    use crate::common::{
+        node_ids_id_only, read_all_elements_id_only, relation_ids_id_only, way_ids_id_only,
+    };
+    let contents = read_all_elements_id_only(path);
+    assert_eq!(node_ids_id_only(&contents), [1], "{what}");
+    assert_eq!(way_ids_id_only(&contents), [11], "{what}");
+    assert_eq!(relation_ids_id_only(&contents), [20], "{what}");
+}
+
 /// Forced complete-ways and smart over unindexed blobs the node phase must
 /// observe before routing: a blob holding no element, a node blob, a blob
 /// mixing an outside node with an unmatched way, a way-only blob holding the
@@ -840,9 +852,6 @@ impl Counters {
 #[test]
 fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
     use crate::common::groups::{Field, block};
-    use crate::common::{
-        node_ids_id_only, read_all_elements_id_only, relation_ids_id_only, way_ids_id_only,
-    };
     use pbfhogg::commands::extract::ExtractStrategy;
     const OUT: i64 = 50_000_000;
     let empty = block(&[&[Field::Dense(&[])]]);
@@ -861,13 +870,6 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
             pbfhogg::commands::extract::parse_bbox("-1,-1,1,1").expect("parse bbox"),
         )
     };
-    let check = |path: &Path, what: &str| {
-        let contents = read_all_elements_id_only(path);
-        assert_eq!(node_ids_id_only(&contents), [1], "{what}");
-        assert_eq!(way_ids_id_only(&contents), [11], "{what}");
-        assert_eq!(relation_ids_id_only(&contents), [20], "{what}");
-    };
-
     let dir = crate::common::test_scratch();
     for (name, framing, blocks) in [
         (
@@ -910,14 +912,12 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
             assert_eq!(counters.get("smart_pass1_node_blobs"), 5, "{what}");
             assert_eq!(counters.get("smart_pass1_way_blobs"), 3, "{what}");
             assert_eq!(counters.get("smart_pass1_relation_blobs"), 1, "{what}");
-            check(&single, &format!("{what} single"));
+            assert_node_1_way_11_relation_20(&single, &format!("{what} single"));
 
-            let multi = [
+            let multi = ["a", "b"].map(|r| {
                 dir.path()
-                    .join(format!("{name}-{strategy:?}-multi_a.osm.pbf")),
-                dir.path()
-                    .join(format!("{name}-{strategy:?}-multi_b.osm.pbf")),
-            ];
+                    .join(format!("{name}-{strategy:?}-multi_{r}.osm.pbf"))
+            });
             let counters = std::sync::Arc::new(Counters::default());
             pbfhogg::commands::extract::extract_multi(
                 &input,
@@ -940,7 +940,7 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
             assert_eq!(counters.get("multi_extract_relation_blobs"), 1, "{what}");
             assert_eq!(counters.get("multi_extract_write_blobs"), 3, "{what}");
             for path in &multi {
-                check(path, &format!("{what} multi"));
+                assert_node_1_way_11_relation_20(path, &format!("{what} multi"));
             }
         }
     }

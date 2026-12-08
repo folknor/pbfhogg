@@ -56,21 +56,25 @@ fn record_way_refs(
     overflow_nodes: &mut Vec<i64>,
     overflow: &Mutex<BTreeSet<i64>>,
     prealloc_max: i64,
-    max_node_id: i64,
+    ref_bound: i64,
     refs: &[i64],
 ) {
     for &r in refs {
-        // Only refs up to `max_node_id`, the numeric maximum over every
-        // node, can name a node Phase 2a will see; refs of either sign
-        // below it are collected. A ref above the bound is a dangling ref
-        // on honest input (a simple-strategy extract keeps ways whose nodes
-        // lie outside it, with IDs that can exceed every node present): no
+        // Without inline coordinates, `ref_bound` is `max_node_id`, the
+        // numeric maximum over every node: only refs up to it can name a
+        // node Phase 2a will see, and refs of either sign below it are
+        // collected. A ref above the bound is a dangling ref on honest
+        // input (a simple-strategy extract keeps ways whose nodes lie
+        // outside it, with IDs that can exceed every node present): no
         // coordinate can ever be written for it, so dropping it here
         // changes nothing downstream. That holds only while the bound is
         // true, which is why Phase 2a errors on any decoded node above it.
-        // Accepted refs the size-bounded dense range does not cover go to
-        // this worker's overflow list instead of extending `pre_allocate`.
-        if r > max_node_id {
+        // On an input whose ways carry their coordinates, a node above every
+        // node record can still have a coordinate, so nothing is cut
+        // (`ref_bound` is `i64::MAX`). Accepted refs the size-bounded dense
+        // range does not cover go to this worker's overflow list instead of
+        // extending `pre_allocate`.
+        if r > ref_bound {
             continue;
         }
         record_referenced_node(referenced, overflow_nodes, prealloc_max, r);
@@ -156,6 +160,10 @@ struct WayTags {
     keys: Span,
     vals: Span,
     refs: Span,
+    /// The inline coordinate arrays, which the validator holds both absent
+    /// or both parallel to `refs`.
+    lat: Span,
+    lon: Span,
 }
 
 /// The projection riding on the block validator: every way's spans, in the
@@ -176,6 +184,8 @@ impl crate::read::block::GroupProjection for WayTagSpans<'_> {
             keys: Span::of(way.keys_data),
             vals: Span::of(way.vals_data),
             refs: Span::of(way.refs_data),
+            lat: Span::of(way.lat_data),
+            lon: Span::of(way.lon_data),
         });
     }
 }
@@ -266,6 +276,9 @@ fn string_index_err() -> Error {
 /// Per-worker state of the way extraction.
 struct ExtractWorker {
     spans: Vec<WayTags>,
+    /// The accepted blob's granularity and offsets, which scale its ways'
+    /// inline coordinates.
+    framing: Option<crate::read::wire::BlockFields>,
     matches: Vec<bool>,
     classes: Vec<u8>,
     refs_buf: Vec<i64>,
@@ -279,7 +292,11 @@ struct ExtractShared<'a> {
     overflow: Mutex<BTreeSet<i64>>,
     needed_admin_ways: &'a crate::idset::IdSet,
     prealloc_max: i64,
-    max_node_id: i64,
+    /// The largest ref recorded (see `record_way_refs`).
+    ref_bound: i64,
+    /// The input declares `LocationsOnWays`: keep each way's inline
+    /// coordinates in the store.
+    located: bool,
     /// Running [`AdminWayTotals`] over every admin way occurrence.
     admin_ref_bytes: AtomicU64,
     admin_refs: AtomicU64,
@@ -383,7 +400,7 @@ fn extract_blob_ways(
             &mut w.overflow_nodes,
             &shared.overflow,
             shared.prealloc_max,
-            shared.max_node_id,
+            shared.ref_bound,
             &w.refs_buf,
         );
         if roles & ROLE_ADMIN != 0 {
@@ -400,9 +417,34 @@ fn extract_blob_ways(
                 *value = Some(strings.get(index)?);
             }
         }
-        super::way_store::encode(&mut w.segment, way.id, roles, &values, refs);
+        let locations = inline_locations(way, bytes, w.framing, shared.located)?;
+        super::way_store::encode(&mut w.segment, way.id, roles, &values, refs, locations);
     }
     Ok(())
+}
+
+/// The inline coordinates a kept way carries, on an input that declares
+/// them; `None` for a way without them, which the validator allows.
+fn inline_locations<'b>(
+    way: &WayTags,
+    bytes: &'b [u8],
+    framing: Option<crate::read::wire::BlockFields>,
+    located: bool,
+) -> Result<Option<super::way_store::InlineLocations<'b>>> {
+    let Some(f) = framing.filter(|_| located) else {
+        return Ok(None);
+    };
+    let lat = way.lat.in_blob(bytes)?;
+    if lat.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(super::way_store::InlineLocations {
+        granularity: f.granularity,
+        lat_offset: f.lat_offset,
+        lon_offset: f.lon_offset,
+        lat,
+        lon: way.lon.in_blob(bytes)?,
+    }))
 }
 
 fn project_way_blob(
@@ -414,6 +456,13 @@ fn project_way_blob(
     w: &mut ExtractWorker,
 ) -> Result<()> {
     w.spans.clear();
+    w.framing = None;
+    let (spans, framing) = (&mut w.spans, &mut w.framing);
+    let make = move |fields: &crate::read::wire::BlockFields, _: &[(u32, u32)]| {
+        *framing = Some(*fields);
+        let ways = spans;
+        WayTagSpans { ways }
+    };
     match validation {
         super::InputValidation::Scoped => crate::read::block::validate_selected_tags_in_place(
             bytes,
@@ -421,25 +470,23 @@ fn project_way_blob(
             groups,
             claim,
             (crate::ElementKind::Way, uses_tag, &mut w.matches),
-            |_, _| WayTagSpans { ways: &mut w.spans },
+            make,
         ),
         #[cfg(test)]
         super::InputValidation::Full => {
-            crate::read::block::validate_in_place(bytes, st, groups, claim, |_, _| WayTagSpans {
-                ways: &mut w.spans,
-            })
-            .map(drop)
+            crate::read::block::validate_in_place(bytes, st, groups, claim, make).map(drop)
         }
     }
 }
 
 /// Pass 1.5: validate the fields the way scan uses and build the geocode-relevant way store
 /// (`super::way_store`) while filling the referenced-node set.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 #[hotpath::measure]
 pub(super) fn run_pass1_5(
     way_schedule: &[ScheduledBlob],
     max_node_id: i64,
+    located: bool,
     input: &InputFile,
     needed_admin_ways: &crate::idset::IdSet,
     scratch: &crate::scratch::RunScratch,
@@ -452,8 +499,14 @@ pub(super) fn run_pass1_5(
 )> {
     let shared_file = input.file();
     let file_len = shared_file.metadata()?.len();
-    let prealloc_max =
-        crate::idset::IdSet::file_bounded_max_id(max_node_id, file_len, NODE_PREALLOC_IDS_PER_BYTE);
+    // A located input records refs above every node record too, and may hold
+    // few node records at all, so its bound comes from the file alone: the
+    // lazy reservation materialises a chunk only where a ref lands.
+    let prealloc_max = if located {
+        crate::idset::IdSet::lazy_file_bound(file_len, NODE_PREALLOC_IDS_PER_BYTE)
+    } else {
+        crate::idset::IdSet::file_bounded_max_id(max_node_id, file_len, NODE_PREALLOC_IDS_PER_BYTE)
+    };
 
     // One shared pre-allocated IdSet; workers write concurrently via
     // `set_atomic`. Replaces the previous per-worker `IdSet`
@@ -496,7 +549,8 @@ pub(super) fn run_pass1_5(
             overflow: Mutex::default(),
             needed_admin_ways,
             prealloc_max,
-            max_node_id,
+            ref_bound: if located { i64::MAX } else { max_node_id },
+            located,
             admin_ref_bytes: AtomicU64::new(0),
             admin_refs: AtomicU64::new(0),
         };
@@ -534,6 +588,7 @@ pub(super) fn run_pass1_5(
                     let mut my_segments: Vec<(usize, super::way_store::Segment)> = Vec::new();
                     let mut w = ExtractWorker {
                         spans: Vec::new(),
+                        framing: None,
                         matches: Vec::new(),
                         classes: Vec::new(),
                         refs_buf: Vec::new(),
@@ -935,6 +990,7 @@ mod tests {
         referenced.pre_allocate(1000);
         let mut w = super::ExtractWorker {
             spans: Vec::new(),
+            framing: None,
             matches: Vec::new(),
             classes: Vec::new(),
             refs_buf: Vec::new(),
@@ -955,7 +1011,8 @@ mod tests {
             overflow: Mutex::default(),
             needed_admin_ways: admin,
             prealloc_max: 1000,
-            max_node_id: 1000,
+            ref_bound: 1000,
+            located: false,
             admin_ref_bytes: std::sync::atomic::AtomicU64::new(0),
             admin_refs: std::sync::atomic::AtomicU64::new(0),
         };
@@ -1171,6 +1228,7 @@ mod tests {
             );
             let mut w = super::ExtractWorker {
                 spans: Vec::new(),
+                framing: None,
                 matches: Vec::new(),
                 classes: Vec::new(),
                 refs_buf: Vec::new(),

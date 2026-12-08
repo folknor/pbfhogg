@@ -1154,8 +1154,8 @@ Pinning (see "One input, one file, across passes"): `verify_ids` pins (header an
 
 One header walk schedules the blobs of each kind, then:
 1. Pass 1: relations (admin boundaries)
-2. Pass 1.5: ways, written to a scratch way store, and the node IDs they reference (`IdSet`)
-3. Pass 2a: nodes (compact rank-indexed coord array), then Pass 2b: the stored ways, resolved against it
+2. Pass 1.5: ways, written to a scratch way store (with their inline coordinates when the header declares `LocationsOnWays`), and the node IDs they reference (`IdSet`)
+3. Pass 2a: nodes (compact rank-indexed coord array); on a `LocationsOnWays` input the stored inline coordinates are then installed into the same array, every source of a node agreeing; then Pass 2b: the stored ways, resolved against it
 4. Pass 3: bucketed S2 cell assignment (256 temp-file buckets per level)
 
 A thread of its own hashes the whole input from Pass 2 on, for the digest in the index header.

@@ -15,11 +15,10 @@ tickets hold the full design inputs (`bz show N`), and
 
 - **The job: every open ticket from #103 up that is not parked** (the user, 2026-12-04),
   with the procedure below, one ticket at a time.
-- **#137, #140, #138, #116, #115, #111, #114, #142 and #143 are done** (below).
+- **#137, #140, #138, #116, #115, #111, #114, #142, #143 and #129 are done** (below).
 - **Before the next release** (the user asked which leftovers matter, 2026-12-08): #129
-  (a nearly empty geocode index only warned about; should refuse) is next, then check
-  whether #126 (getid past its memory budget) can fail on real input. The rest can follow
-  the release; #139 needs its fragmented cold cell first.
+  and #143 are landed; #126 turned out to be performance only (getid stays inside its
+  budget). Nothing else is release-bound; #139 needs its fragmented cold cell first.
 - **#116 landed tests with new fault hooks** (`pbfhogg::test_hooks`): failed wide header
   probes and their narrowed retries (`positional_wide_probes_to_fail` and kin), a pinned
   discovery wait at its horizon with an overridable horizon
@@ -42,7 +41,7 @@ tickets hold the full design inputs (`bz show N`), and
   tags (`git tag -l "measured/*"`) keep measured code reachable where the landing commit
   differs from it; the records cite them.
 - **Closed lately:** #103, #105, #106, #107, #108, #109, #110, #111, #114, #115, #116, #117,
-  #123, #128, #137, #138, #140, #142 and #143.
+  #123, #128, #129, #137, #138, #140, #142 and #143.
   #107 closed without a code change. The rest landed (below).
 - **New from #128, low priority:** #135 (header helpers cost about 10 ms on a walk of a
   fully cached file; a miss-gated start needs the sparse refill to see the cache first,
@@ -67,6 +66,25 @@ tickets hold the full design inputs (`bz show N`), and
   `--direct-io` reads of unindexed files with small frames. See `read-pipeline.md`, "Where
   a direct read of small frames waits".
 - #101 stays as decided: a filter that can reject goes positional.
+
+### What #129 landed
+
+On input whose header declares `LocationsOnWays`, `build-geocode-index` reads the
+inline coordinates of the ways it uses: Pass 1.5 keeps the packed arrays and block
+framing in the way store, and a phase after the node pass installs them into the
+per-node slots through the same compare-and-swap, so every source of a node agrees or
+the build refuses. An inline exact 0,0 needs a node record that packs to 0,0. The
+default altw planet indexes the full counts (`e0c8b9e5`); altw-keep-untagged pays
++8.9 s for the agreement (`91a1d9e1`), accepted. Record: `geocode.md`. Not core: no
+l4 reviews.
+
+- **The ticket offered refuse or read; the scout showed the coordinates were in the
+  file**, which made reading the answer and refusing the fallback for disagreement.
+- **The spar killed the first design**: per-way inline copies let ring assembly keep
+  whichever copy it met first. One store, one coordinate per node, fixed it.
+- **An area scout corrected an agreed rule**: altw writes truncated e7, so a node at
+  99 nanodegrees has an inline 0,0 that is correct. The witness is a record that packs
+  to 0,0, not an exact-zero one.
 
 ### What #143 landed
 
@@ -1036,3 +1054,13 @@ it far worse (2.9 s). Filed #117, #118, #119, #120 and brokkr#243; commented on
 - **Step 8 means commit and close.** I stopped at "ready" and the user had to ask.
 - **Verification.** `brokkr check` green on the final code. No `verify` run: no read path
   changed.
+
+### Session 23, continued: #129 landed
+
+- Two scouts, a four-exchange design spar, a step-4 review and its spar; twelve new
+  tests, eleven shown to fail with the install phase skipped.
+- **The step-4 review found a scaling cliff no fixture could show**: refs past every node
+  record went through one locked set. `IdSet::lazy_file_bound` already existed for it.
+- **Verification.** `brokkr check` green on the final code; `verify geocode` on Denmark
+  passed on the indexed and the altw-keep-untagged variants. No default-altw Denmark or
+  Germany dataset exists; the planet cell is the real-data check for that shape.

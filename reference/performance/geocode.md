@@ -1,5 +1,38 @@
 # Geocode
 
+## Inline way coordinates on located input (bygg, 2026-12-08, against `da697de8`)
+
+Measured as `bb627fb0`, the code of the commit that adds this record before the
+record was amended in; that hash is not kept.
+
+The build reads the coordinates a way carries inline when the header declares
+`LocationsOnWays`, beside the node records, every source of a node agreeing.
+Planet, cold, host kernel Linux 7.3.7 (xanmod).
+
+| Input | Before | After | Run |
+|---|---:|---:|---|
+| `--variant altw` (few node records), index counts | 4.5 M streets, 323 admin | 47,744,669 streets, 929,216 admin | `25c5f9d0`, `e0c8b9e5` |
+| `--variant altw`, wall | 41.6 s | 79.0 s | `25c5f9d0`, `e0c8b9e5` |
+| `--variant altw-keep-untagged`, matched rounds | 92.1 s | 101.4 s | `91a1d9e1` |
+
+**Default altw output now builds the whole index.** Its counts are the indexed
+planet's exactly (167,816,443 addresses, 47,744,669 streets, 2,226,021
+interpolation records, 929,216 admin; `13ca6228`). The wall rose with the work:
+the indexed planet takes 78.7 s (`13ca6228`). Single cells, not interleaved: the
+before cell ran at `a580d16a` and built the near-empty index, the after cell on the
+dirty tree of `da697de8` holding the same code.
+
+**Where every node record is kept, the agreement costs 8.9 s.** Slower in 4 of 4
+paired rounds, median paired +8.88 s (`91a1d9e1`). In one round (`3eab4447`
+against `0302d64c`) the inline install phase took 6.9 s at about 10 cores, and
+Pass 1.5 4.0 s more, writing 12.7 GB of way store against 6.5 GB; later phases
+gave about 2 s back. The way store holds the inline arrays on every located
+input (13.9 GB on this planet, 7.2 GB without them). On this input the check
+changes no answer, but it is the rule for every located file: skipped where
+every node has a record, a stale inline copy would pass or fail on whether
+some unrelated record elsewhere is missing. Accepted for that. Peak memory is
+level (34.3 GB in `d94f54dd` and in `7136c749`).
+
 ## Input without indexdata on Germany (bygg, 2026-12-07, `e532f89a`)
 
 Question: does the build's unindexed classification, which inflates every
@@ -59,8 +92,9 @@ Germany indexed, six rounds each: cold 5.24 s, 4.43 s with the helpers (`fedbd3b
 **Slower where most nodes are missing.** `--variant altw` of planet, which keeps few
 nodes: 32.9 s with the old digest (`fedbd3bf`), 42.1 s with the new, slower in 4 of 4
 (`05d91d48`). The early digest read the ways along with Pass 1.5. Not given a rule: the
-index takes coordinates from node records, and this one held 4.5 M of the 47.7 M streets
-and 323 of the 929,216 admin areas of the full file. A file that is mostly ways and has
+index then took coordinates from node records only, and this one held 4.5 M of the
+47.7 M streets and 323 of the 929,216 admin areas of the full file (the build has read
+inline way coordinates since; see the first section). A file that is mostly ways and has
 its nodes gains: `--variant altw-keep-untagged` took 111.9 s with the old digest and
 102.6 s with the new, faster in 3 of 4, median paired -7.4 s (`93d6703b`). The digest ran
 0.7 to 3.6 s into Pass 3 there, and on `altw` the build waited 2.4 to 3.7 s for it at the

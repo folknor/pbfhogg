@@ -515,6 +515,11 @@ fn build_generation(
     // them, so there is no value to refuse and none to narrow.
     let repl_seq = pbf_header.osmosis_replication_sequence_number();
     let repl_ts = pbf_header.osmosis_replication_timestamp();
+    // A file that declares `LocationsOnWays` carries each way's node
+    // coordinates inline, and add-locations-to-ways leaves out most node
+    // records by default. The build then takes coordinates from both
+    // sources, which must agree (`pass2::install_inline_coords`).
+    let located = pbf_header.has_locations_on_ways();
     drop(reader);
 
     // -----------------------------------------------------------------------
@@ -574,6 +579,7 @@ fn build_generation(
         };
         build_from_schedules(
             schedules,
+            located,
             start_digest,
             (repl_seq, repl_ts),
             start_time,
@@ -598,6 +604,7 @@ fn build_generation(
 )]
 fn build_from_schedules<F: FnOnce() -> Result<input_digest::InputDigest>>(
     schedules: pass1_5::Schedules,
+    located: bool,
     start_digest: impl FnOnce() -> Result<F>,
     (repl_seq, repl_ts): (Option<i64>, Option<i64>),
     start_time: std::time::Instant,
@@ -677,6 +684,7 @@ fn build_from_schedules<F: FnOnce() -> Result<input_digest::InputDigest>>(
     let (referenced_nodes, way_store, admin_totals) = pass1_5::run_pass1_5(
         &way_schedule,
         max_node_id,
+        located,
         &shared_file,
         &needed_admin_ways,
         scratch,
@@ -728,6 +736,7 @@ fn build_from_schedules<F: FnOnce() -> Result<input_digest::InputDigest>>(
         &way_store,
         &shared_file,
         max_node_id,
+        located,
         referenced_nodes,
         admin_totals,
         &mut strings,

@@ -97,6 +97,9 @@ pub(super) struct SlimInterpWay {
 struct NodeBlobOut {
     text: String,
     addr_points: Vec<FlatAddrPoint>,
+    /// Referenced nodes whose record packs to `(0, 0)`: the witnesses an
+    /// inline coordinate of exactly `0,0` needs (`install_inline_coords`).
+    zero_nodes: Vec<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -288,6 +291,139 @@ fn install_coord(slot: &AtomicU64, packed: u64) -> bool {
 }
 
 use crate::tunables::GEOCODE_MERGE_WINDOW_BLOBS;
+
+/// Install every inline coordinate the way store holds into the slots
+/// Phase 2a filled from node records, once Phase 2a has joined and before
+/// any way is resolved.
+///
+/// A file that declares `LocationsOnWays` carries a coordinate for each ref
+/// of a way, and add-locations-to-ways leaves out most node records by
+/// default, so these are often the only coordinates of a node. Each is one
+/// more observation of the node: through `install_coord`, a node record and
+/// an inline copy, two ways sharing a node, and two refs of one way must all
+/// agree at e7 or the build refuses. Phase 2b and the admin ring assembly
+/// then see one coordinate per node, whichever source supplied it, and the
+/// gap rules apply only where no source did. Only ways Pass 1.5 kept are
+/// read: a way the index does not use is no source of coordinates.
+///
+/// Each value is judged on its exact nanodegree value, as node records are.
+/// A value of exactly `0,0` is accepted only for a node whose record packs
+/// to `(0, 0)` (`zero_nodes`, collected by Phase 2a): without a record it
+/// cannot be told from the placeholder written for a node that could not be
+/// located. A record anywhere else then conflicts as usual.
+fn install_inline_coords(
+    way_schedule: &[crate::scan::classify::ScheduledBlob],
+    way_store: &super::way_store::WayStore,
+    referenced_nodes: &crate::idset::RankedIdSet,
+    coord_store: &[AtomicU64],
+    zero_nodes: &[i64],
+    shared_file: &crate::read::input::InputFile,
+    host: &crate::host::Entered<'_>,
+) -> Result<()> {
+    let install_blob = |position: usize| -> Result<()> {
+        let mut records = super::way_store::SegmentRecords::new(way_store.segment(position)?);
+        while let Some(way) = records.next_way()? {
+            if let Some(loc) = way.locations {
+                install_way(&way, loc, referenced_nodes, coord_store, zero_nodes)?;
+            }
+        }
+        Ok(())
+    };
+    let workers = crate::host::sized_workers(
+        &*host.resources,
+        crate::tunables::DECODE_WORKERS_RESERVED,
+        crate::tunables::DECODE_WORKERS_MIN,
+        crate::tunables::DECODE_WORKERS_FALLBACK,
+    );
+    let window = std::num::NonZeroUsize::new(GEOCODE_MERGE_WINDOW_BLOBS)
+        .unwrap_or_else(|| crate::ordered_pool::default_window(workers));
+    let mut shards = vec![(); workers];
+    crate::ordered_pool::run_ordered(
+        way_schedule.len(),
+        &mut shards,
+        crate::ordered_pool::PoolConfig {
+            window,
+            cancel: &host.invocation,
+            waits: crate::ordered_pool::Waits::default(),
+        },
+        |_| (),
+        |(), _: &mut (), position| {
+            install_blob(position).map_err(|e| match way_schedule.get(position) {
+                Some(entry) => shared_file.locate_blob(entry, e),
+                None => e,
+            })
+        },
+        &mut crate::ordered_pool::ConsumeFn(|_seq: usize, (): ()| -> Result<()> { Ok(()) }),
+    )
+}
+
+/// One way's inline coordinates into the slots (see `install_inline_coords`).
+fn install_way(
+    way: &super::way_store::ExtractedWay<'_>,
+    loc: super::way_store::InlineLocations<'_>,
+    referenced_nodes: &crate::idset::RankedIdSet,
+    coord_store: &[AtomicU64],
+    zero_nodes: &[i64],
+) -> Result<()> {
+    use crate::read::elements::{WayNodeLocationsIter, WayRefIter};
+    let way_id = way.way_id;
+    let mut locations = WayNodeLocationsIter::framed(
+        loc.lat,
+        loc.lon,
+        i64::from(loc.granularity),
+        loc.lat_offset,
+        loc.lon_offset,
+    );
+    for node_id in WayRefIter::delta_decoded(way.refs) {
+        let Some(location) = locations.next() else {
+            return Err(Error::internal(format!(
+                "geocode way store: way {way_id} holds fewer coordinates than refs"
+            )));
+        };
+        let (lat_nano, lon_nano) = (location.nano_lat_exact(), location.nano_lon_exact());
+        let Some((packed, (lat_e7, lon_e7))) =
+            crate::coord_pack::decimicro_in_domain(lat_nano, lon_nano)
+                .and_then(|c| Some((pack_coord(c.0, c.1)?, c)))
+        else {
+            return Err(Error::invalid_data(format!(
+                "way {way_id} carries a coordinate for node {node_id} outside the geographic \
+                 domain (lat {lat_nano}, lon {lon_nano} in nanodegrees)"
+            )));
+        };
+        if lat_nano == 0 && lon_nano == 0 && zero_nodes.binary_search(&node_id).is_err() {
+            return Err(Error::invalid_data(format!(
+                "way {way_id} carries node {node_id} at exactly 0,0 and the input holds no \
+                 record of that node there, so it cannot be told from the placeholder written \
+                 for a node that could not be located"
+            )));
+        }
+        let Some(rank) = referenced_nodes.numeric_rank_if_set(node_id) else {
+            return Err(Error::internal(format!(
+                "way {way_id} ref {node_id} is missing from the referenced-node set of a \
+                 located input"
+            )));
+        };
+        let Some(slot) = coord_slot(coord_store, rank) else {
+            return Err(Error::internal(format!(
+                "node {node_id} has coordinate rank {rank}, outside the {}-slot store built \
+                 from the same referenced-node set",
+                coord_store.len()
+            )));
+        };
+        if !install_coord(slot, packed) {
+            let (held_lat, held_lon) =
+                unpack_coord(slot.load(Ordering::Relaxed)).ok_or_else(|| {
+                    Error::internal("a refused coordinate install left no coordinate")
+                })?;
+            return Err(Error::invalid_data(format!(
+                "node {node_id} has conflicting coordinates: way {way_id} carries \
+                 ({lat_e7}, {lon_e7}) where another occurrence holds ({held_lat}, {held_lon}), \
+                 in 1e-7 degrees"
+            )));
+        }
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Phase 2b: parallel way scan
@@ -665,6 +801,7 @@ pub(super) fn run_pass2(
     way_store: &super::way_store::WayStore,
     shared_file: &crate::read::input::InputFile,
     max_node_id: i64,
+    located: bool,
     referenced_nodes: crate::idset::IdSet,
     admin_totals: super::pass1_5::AdminWayTotals,
     strings: &mut StringPool,
@@ -724,6 +861,8 @@ pub(super) fn run_pass2(
     // See module docs. Coord writes land in `coord_slots` directly from
     // workers; pending addr points flow to main-thread merge for string
     // interning + `addr_points.bin` write.
+    let mut zero_nodes: Vec<i64> = Vec::new();
+    let null_island = pack_coord(0, 0);
     host.invocation.marker("GEOCODE_PASS2A_START");
     {
         let referenced_ref = &referenced_nodes;
@@ -786,6 +925,9 @@ pub(super) fn run_pass2(
                                 "node {node_id} has conflicting coordinates across occurrences"
                             )));
                         }
+                        if Some(packed) == null_island {
+                            state.zero_nodes.push(node_id);
+                        }
                     }
                     let names = hn.and_then(|h| Some((h, address_names(st, place)?)));
                     if let Some((h, (st, place))) = names {
@@ -845,12 +987,28 @@ pub(super) fn run_pass2(
                     &mut addr_points_out,
                     &mut addr_point_count,
                 )?;
+                zero_nodes.extend_from_slice(&out.zero_nodes);
                 Ok(())
             },
             host,
         )?;
     }
     host.invocation.marker("GEOCODE_PASS2A_END");
+    if located {
+        zero_nodes.sort_unstable();
+        zero_nodes.dedup();
+        host.invocation.marker("GEOCODE_PASS2_INLINE_START");
+        install_inline_coords(
+            way_schedule,
+            way_store,
+            &referenced_nodes,
+            coord_store,
+            &zero_nodes,
+            shared_file,
+            host,
+        )?;
+        host.invocation.marker("GEOCODE_PASS2_INLINE_END");
+    }
 
     // ---------------- Phase 2b: parallel way resolve ----------------
     //

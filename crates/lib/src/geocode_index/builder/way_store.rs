@@ -28,12 +28,18 @@
 //! value*     varint length + bytes, in VALUE_* bit order
 //! refs       varint length + the way's validated packed `refs` bytes,
 //!            unchanged (zigzag deltas, decoded with wrapping arithmetic)
+//! located    only when `flags` has `LOCATED`: the block's granularity and
+//!            latitude and longitude offsets as zigzag varints, then the
+//!            way's validated packed `lat` and `lon` bytes, each with its
+//!            varint length, unchanged
 //! ```
 //!
 //! Every ref of the way is kept, including negative refs, refs above the
 //! node-ID bound, repeats and a closing vertex, so missing-ref accounting,
 //! interpolation completeness and building centroids are computed exactly
-//! as from the block.
+//! as from the block. A way of an input that declares `LocationsOnWays` and
+//! carries its coordinate arrays keeps them, so Pass 2 can install them
+//! beside the node records (`pass2::install_inline_coords`).
 
 use super::Result;
 use crate::error::Error;
@@ -42,6 +48,19 @@ pub(super) const ROLE_STREET: u8 = 1;
 pub(super) const ROLE_BUILDING_ADDR: u8 = 1 << 1;
 pub(super) const ROLE_INTERP: u8 = 1 << 2;
 pub(super) const ROLE_ADMIN: u8 = 1 << 3;
+/// Not a role: the record carries the way's inline coordinates.
+const LOCATED: u8 = 1 << 4;
+
+/// A way's inline coordinate arrays as its block holds them: packed
+/// `sint64` deltas, scaled by the block's framing to nanodegrees.
+#[derive(Clone, Copy)]
+pub(super) struct InlineLocations<'a> {
+    pub(super) granularity: i32,
+    pub(super) lat_offset: i64,
+    pub(super) lon_offset: i64,
+    pub(super) lat: &'a [u8],
+    pub(super) lon: &'a [u8],
+}
 
 /// Tag value slots, in record order.
 pub(super) const VALUE_NAME: usize = 0;
@@ -84,6 +103,7 @@ pub(super) fn encode(
     roles: u8,
     values: &[Option<&[u8]>; VALUE_SLOTS],
     refs: &[u8],
+    locations: Option<InlineLocations<'_>>,
 ) {
     let needed = needed_values(roles);
     let mut present = 0_u8;
@@ -92,7 +112,11 @@ pub(super) fn encode(
             present |= 1 << slot;
         }
     }
-    out.push(roles);
+    out.push(if locations.is_some() {
+        roles | LOCATED
+    } else {
+        roles
+    });
     out.push(present);
     protohoggr::encode_varint(out, protohoggr::zigzag_encode_64(way_id));
     for (slot, value) in values.iter().enumerate() {
@@ -103,15 +127,29 @@ pub(super) fn encode(
         }
     }
     put_bytes(out, refs);
+    if let Some(loc) = locations {
+        protohoggr::encode_varint(
+            out,
+            protohoggr::zigzag_encode_64(i64::from(loc.granularity)),
+        );
+        protohoggr::encode_varint(out, protohoggr::zigzag_encode_64(loc.lat_offset));
+        protohoggr::encode_varint(out, protohoggr::zigzag_encode_64(loc.lon_offset));
+        put_bytes(out, loc.lat);
+        put_bytes(out, loc.lon);
+    }
 }
 
 /// One record read back.
 pub(super) struct ExtractedWay<'a> {
     pub(super) way_id: i64,
+    /// `ROLE_*` bits only.
     pub(super) roles: u8,
     pub(super) values: [Option<&'a str>; VALUE_SLOTS],
     /// The way's packed `refs` bytes, as validated in its blob.
     pub(super) refs: &'a [u8],
+    /// The way's inline coordinates, kept only on an input that declares
+    /// `LocationsOnWays` and only where the way carries them.
+    pub(super) locations: Option<InlineLocations<'a>>,
 }
 
 impl ExtractedWay<'_> {
@@ -158,7 +196,8 @@ impl<'a> SegmentRecords<'a> {
         if self.cursor.is_empty() {
             return Ok(None);
         }
-        let roles = self.byte()?;
+        let flags = self.byte()?;
+        let roles = flags & !LOCATED;
         let present = self.byte()?;
         let way_id =
             protohoggr::zigzag_decode_64(self.cursor.read_varint().map_err(|_| corrupt())?);
@@ -173,11 +212,32 @@ impl<'a> SegmentRecords<'a> {
             }
         }
         let refs = self.bytes()?;
+        let locations = if flags & LOCATED == 0 {
+            None
+        } else {
+            let mut signed = || {
+                self.cursor
+                    .read_varint()
+                    .map(protohoggr::zigzag_decode_64)
+                    .map_err(|_| corrupt())
+            };
+            let granularity = i32::try_from(signed()?).map_err(|_| corrupt())?;
+            let lat_offset = signed()?;
+            let lon_offset = signed()?;
+            Some(InlineLocations {
+                granularity,
+                lat_offset,
+                lon_offset,
+                lat: self.bytes()?,
+                lon: self.bytes()?,
+            })
+        };
         Ok(Some(ExtractedWay {
             way_id,
             roles,
             values,
             refs,
+            locations,
         }))
     }
 }
@@ -276,8 +336,15 @@ mod tests {
         values[VALUE_NAME] = Some(b"Main St");
         values[VALUE_HOUSENUMBER] = Some(b"");
         values[VALUE_INTERPOLATION] = Some(b"even");
-        encode(&mut out, -5, ROLE_STREET | ROLE_ADMIN, &values, &[2, 4]);
-        encode(&mut out, i64::MAX, ROLE_ADMIN, &values, &[]);
+        encode(
+            &mut out,
+            -5,
+            ROLE_STREET | ROLE_ADMIN,
+            &values,
+            &[2, 4],
+            None,
+        );
+        encode(&mut out, i64::MAX, ROLE_ADMIN, &values, &[], None);
         let mut records = SegmentRecords::new(&out);
         let first = records.next_way().unwrap().unwrap();
         assert_eq!(first.way_id, -5);
@@ -288,6 +355,7 @@ mod tests {
         assert_eq!(first.values[VALUE_HOUSENUMBER], None);
         assert_eq!(first.values[VALUE_INTERPOLATION], None);
         assert_eq!(first.refs, [2, 4]);
+        assert!(first.locations.is_none());
         let second = records.next_way().unwrap().unwrap();
         assert_eq!(second.way_id, i64::MAX);
         assert_eq!(second.values, [None; VALUE_SLOTS]);
@@ -301,7 +369,7 @@ mod tests {
         let mut values: [Option<&[u8]>; VALUE_SLOTS] = [None; VALUE_SLOTS];
         values[VALUE_HOUSENUMBER] = Some(b"");
         values[VALUE_STREET] = Some(b"High St");
-        encode(&mut out, 1, ROLE_BUILDING_ADDR, &values, &[2]);
+        encode(&mut out, 1, ROLE_BUILDING_ADDR, &values, &[2], None);
         let way = SegmentRecords::new(&out).next_way().unwrap().unwrap();
         assert_eq!(way.values[VALUE_HOUSENUMBER], Some(""));
         assert_eq!(way.values[VALUE_STREET], Some("High St"));
@@ -309,9 +377,50 @@ mod tests {
     }
 
     #[test]
+    fn inline_locations_round_trip_beside_the_roles() {
+        let mut out = Vec::new();
+        let located = InlineLocations {
+            granularity: 1000,
+            lat_offset: -7,
+            lon_offset: i64::MIN,
+            lat: &[1, 3],
+            lon: &[5, 7],
+        };
+        encode(
+            &mut out,
+            9,
+            ROLE_ADMIN,
+            &[None; VALUE_SLOTS],
+            &[2, 4],
+            Some(located),
+        );
+        encode(&mut out, 10, ROLE_STREET, &[None; VALUE_SLOTS], &[2], None);
+        let mut records = SegmentRecords::new(&out);
+        let way = records.next_way().unwrap().unwrap();
+        assert_eq!(way.roles, ROLE_ADMIN, "the located flag is not a role");
+        let loc = way.locations.unwrap();
+        assert_eq!(
+            (loc.granularity, loc.lat_offset, loc.lon_offset),
+            (1000, -7, i64::MIN)
+        );
+        assert_eq!((loc.lat, loc.lon), (&[1_u8, 3][..], &[5_u8, 7][..]));
+        assert_eq!(way.refs, [2, 4]);
+        let next = records.next_way().unwrap().unwrap();
+        assert_eq!((next.way_id, next.roles), (10, ROLE_STREET));
+        assert!(next.locations.is_none());
+    }
+
+    #[test]
     fn a_truncated_record_is_an_internal_error() {
         let mut out = Vec::new();
-        encode(&mut out, 1, ROLE_STREET, &[None; VALUE_SLOTS], &[2, 4, 6]);
+        encode(
+            &mut out,
+            1,
+            ROLE_STREET,
+            &[None; VALUE_SLOTS],
+            &[2, 4, 6],
+            None,
+        );
         out.pop();
         crate::test_support::assert_err_kind!(
             SegmentRecords::new(&out).next_way(),

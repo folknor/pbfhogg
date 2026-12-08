@@ -1704,6 +1704,17 @@
 
 ### Fixed
 
+- **`build-geocode-index` builds the whole index from
+  `add-locations-to-ways` output.** It took every coordinate from node
+  records, and default `add-locations-to-ways` output keeps few of them, so
+  a planet in that form indexed 4.5 M of 47.7 M streets and 323 of 929,216
+  admin areas, warned and published. On an input whose header declares
+  `LocationsOnWays` it now also reads the coordinates the ways it uses carry,
+  and that planet indexes the full file's counts. Every source of a node's
+  coordinate must agree: a node record and a way's copy, or two ways sharing
+  the node, that disagree now fail the build, naming the node, and so does
+  an inline coordinate of exactly 0,0 with no node record there, which
+  cannot be told from the placeholder `--ignore-missing-nodes` writes.
 - **Skipping a large blob no longer fails on a pipe.** A read that passed
   over a frame larger than its 256 KiB buffer seeked past it, which fails
   with "Illegal seek" on a pipe, a FIFO or a file opened non-seekable: for

@@ -2634,6 +2634,29 @@ The node phase schedules blobs on their indexdata kind, so a node in a blob
 labelled way or relation is never indexed; a node above the largest claimed
 node `max_id` is refused. See [indexdata-trust.md](https://github.com/folknor/pbfhogg/blob/main/reference/indexdata-trust.md).
 
+**Input whose ways carry their coordinates.** When the header declares
+`LocationsOnWays`, as `add-locations-to-ways` output does, the coordinates
+the ways the index uses carry inline are read beside the node records, so
+default `add-locations-to-ways` output, which leaves out most node records,
+indexes the same geometry and answers queries as the file it came from does
+(the index files differ, since the header records the input's digest), with
+one exception given below for a node at 0,0. Every source of a node's
+coordinate must agree at 1e-7 degrees: a node record and a way's copy, two
+ways sharing the node, and repeats within one way. Any disagreement fails the
+build, naming the node. Each ref of a used way then takes its node's one
+coordinate, whichever source gave it, so a way without coordinate arrays in
+such a file can take a coordinate another used way carries; a ref no source
+locates is a missing node as below. An inline coordinate of exactly 0,0 is
+accepted only where the input holds a record of that node at a coordinate
+that comes to 0,0 at 1e-7 degrees, since without one it cannot be told from
+the placeholder `--ignore-missing-nodes` writes. That is the exception: an
+untagged node at 0,0, or within 100 nanodegrees of it, whose record
+`add-locations-to-ways` left out, fails the build, where the file it came
+from builds. Ways the index does not use are neither read for coordinates nor
+checked against them. A node the input holds no record of takes the
+coordinate its ways carry, 0,0 excepted as above; `apply-changes
+--locations-on-ways` keeps that coordinate for a node the change deletes.
+
 ```
 pbfhogg build-geocode-index [OPTIONS] --output-dir <DIR> <FILE>
 ```

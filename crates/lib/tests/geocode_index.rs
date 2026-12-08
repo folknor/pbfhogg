@@ -1426,6 +1426,675 @@ fn a_boundary_with_a_missing_ring_node_contributes_no_area() {
     assert!(inside.admin.is_empty(), "{:?}", inside.admin);
 }
 
+/// One way of [`write_located_input`]: ID, tags, refs and its inline
+/// coordinates in decimicrodegrees (empty for a way without coordinate
+/// arrays).
+type LocatedTestWay<'a> = (i64, &'a [(&'a str, &'a str)], &'a [i64], &'a [(i32, i32)]);
+
+/// One node of [`write_located_input`]: ID, latitude, longitude, tags.
+type LocatedTestNode<'a> = (i64, i32, i32, &'a [(&'a str, &'a str)]);
+
+type LocatedWriter = pbfhogg::writer::PbfWriter<std::io::BufWriter<std::fs::File>>;
+
+/// A writer of a sorted input, its header written, declaring
+/// `LocationsOnWays` when `declare` is set.
+fn located_writer(path: &Path, declare: bool) -> LocatedWriter {
+    use pbfhogg::block_builder::HeaderBuilder;
+    let mut writer = pbfhogg::writer::PbfWriter::new(
+        std::io::BufWriter::new(std::fs::File::create(path).expect("create input")),
+        pbfhogg::writer::Compression::None,
+    );
+    let mut header = HeaderBuilder::new().sorted();
+    if declare {
+        header = header.optional_feature("LocationsOnWays");
+    }
+    writer
+        .write_header(&header.build().expect("header"))
+        .expect("write header");
+    writer
+}
+
+/// Write the ways (ID, tags, refs, inline coordinates) as one indexed block.
+fn write_way_block(writer: &mut LocatedWriter, ways: &[LocatedTestWay<'_>]) {
+    let mut block = pbfhogg::block_builder::BlockBuilder::new();
+    for &(id, tags, refs, locations) in ways {
+        if locations.is_empty() {
+            block.add_way(id, tags.iter().copied(), refs, None);
+        } else {
+            block.add_way_with_locations(id, tags.iter().copied(), refs, locations, None);
+        }
+    }
+    let bytes = block.take().expect("way block").expect("ways");
+    writer.write_primitive_block(bytes).expect("write ways");
+}
+
+/// Write one admin level 2 boundary named `name` over the outer `ways`.
+fn write_boundary_block(
+    writer: &mut LocatedWriter,
+    id: i64,
+    name: &str,
+    ways: &[i64],
+    indexed: bool,
+) {
+    use pbfhogg::block_builder::{BlockBuilder, MemberData};
+    let members: Vec<MemberData> = ways
+        .iter()
+        .map(|&way| MemberData {
+            id: MemberId::Way(way),
+            role: "outer",
+        })
+        .collect();
+    let mut block = BlockBuilder::new();
+    block.add_relation(
+        id,
+        [
+            ("type", "boundary"),
+            ("boundary", "administrative"),
+            ("admin_level", "2"),
+            ("name", name),
+        ],
+        &members,
+        None,
+    );
+    let bytes = block.take().expect("relation block").expect("relation");
+    if indexed {
+        writer.write_primitive_block(bytes).expect("write relation");
+    } else {
+        writer
+            .write_primitive_block_no_indexdata(bytes)
+            .expect("write relation");
+    }
+}
+
+/// A sorted, indexed input declaring `LocationsOnWays`, as add-locations-to-
+/// ways writes it: `nodes` (ID, latitude, longitude, tags) in one block,
+/// then any `raw_node_blocks` as they are, then the ways, then one boundary
+/// relation per entry of `boundaries` (ID, name, outer way IDs).
+fn write_located_input(
+    path: &Path,
+    nodes: &[LocatedTestNode<'_>],
+    raw_node_blocks: &[Vec<u8>],
+    ways: &[LocatedTestWay<'_>],
+    boundaries: &[(i64, &str, &[i64])],
+) {
+    use pbfhogg::block_builder::{BlockBuilder, MemberData};
+
+    let mut writer = located_writer(path, true);
+    let mut block = BlockBuilder::new();
+    for &(id, lat, lon, tags) in nodes {
+        block.add_node(id, lat, lon, tags.iter().copied(), None);
+    }
+    if let Some(bytes) = block.take().expect("node block") {
+        writer.write_primitive_block(bytes).expect("write nodes");
+    }
+    for bytes in raw_node_blocks {
+        writer
+            .write_primitive_block(bytes)
+            .expect("write raw nodes");
+    }
+    for &(id, tags, refs, locations) in ways {
+        if locations.is_empty() {
+            block.add_way(id, tags.iter().copied(), refs, None);
+        } else {
+            block.add_way_with_locations(id, tags.iter().copied(), refs, locations, None);
+        }
+    }
+    if let Some(bytes) = block.take().expect("way block") {
+        writer.write_primitive_block(bytes).expect("write ways");
+    }
+    for &(id, name, outers) in boundaries {
+        let members: Vec<MemberData> = outers
+            .iter()
+            .map(|&way| MemberData {
+                id: MemberId::Way(way),
+                role: "outer",
+            })
+            .collect();
+        block.add_relation(
+            id,
+            [
+                ("type", "boundary"),
+                ("boundary", "administrative"),
+                ("admin_level", "2"),
+                ("name", name),
+            ],
+            &members,
+            None,
+        );
+    }
+    if let Some(bytes) = block.take().expect("relation block") {
+        writer
+            .write_primitive_block(bytes)
+            .expect("write relations");
+    }
+    writer.flush().expect("flush input");
+}
+
+const MAIN_STREET: &[(&str, &str)] = &[("highway", "residential"), ("name", "Main Street")];
+/// A street, a building address and a boundary ring around them, in
+/// decimicrodegrees near (55.7, 12.5).
+const STREET_COORDS: [(i32, i32); 3] = [
+    (557_000_000, 125_000_000),
+    (557_000_000, 125_005_000),
+    (557_000_000, 125_010_000),
+];
+const BUILDING_COORDS: [(i32, i32); 5] = [
+    (557_000_500, 125_004_000),
+    (557_000_500, 125_006_000),
+    (557_000_800, 125_006_000),
+    (557_000_800, 125_004_000),
+    (557_000_500, 125_004_000),
+];
+const RING_COORDS: [(i32, i32); 5] = [
+    (556_990_000, 124_990_000),
+    (556_990_000, 125_020_000),
+    (557_010_000, 125_020_000),
+    (557_010_000, 124_990_000),
+    (556_990_000, 124_990_000),
+];
+
+/// The street, building and boundary of the located fixtures, every
+/// coordinate inline.
+fn located_ways() -> Vec<LocatedTestWay<'static>> {
+    const BUILDING: &[(&str, &str)] = &[
+        ("building", "yes"),
+        ("addr:housenumber", "7"),
+        ("addr:street", "Main Street"),
+    ];
+    vec![
+        (10, MAIN_STREET, &[1, 2, 3], &STREET_COORDS),
+        (11, BUILDING, &[4, 5, 6, 7, 4], &BUILDING_COORDS),
+        (20, &[], &[10, 11, 12, 13, 10], &RING_COORDS),
+    ]
+}
+
+fn build_located(
+    dir: &Path,
+    name: &str,
+) -> pbfhogg::Result<pbfhogg::geocode_index::builder::BuildStats> {
+    build_index(
+        &dir.join(format!("{name}.osm.pbf")),
+        &pbfhogg::geocode_index::builder::BuildConfig::default(),
+        &dir.join(format!("{name}-index")),
+        false,
+        &crate::common::test_host(),
+    )
+}
+
+/// add-locations-to-ways keeps only tagged nodes by default, so a way's node
+/// coordinates are often in the way alone. A file that declares
+/// `LocationsOnWays` builds the whole index from them, node records or not,
+/// and the same file with every node record builds the same index.
+#[test]
+fn a_located_input_builds_from_its_way_coordinates_without_node_records() {
+    let dir = crate::common::test_scratch();
+    let ways = located_ways();
+    write_located_input(
+        &dir.path().join("bare.osm.pbf"),
+        &[],
+        &[],
+        &ways,
+        &[(30, "Inlineland", &[20])],
+    );
+    let bare = build_located(dir.path(), "bare").expect("a located input builds");
+    assert_eq!(
+        (bare.street_ways, bare.addr_points, bare.admin_polygons),
+        (1, 1, 1),
+        "{bare:?}"
+    );
+    let reader =
+        pbfhogg::geocode_index::reader::Reader::open(&dir.path().join("bare-index")).expect("open");
+    let answer = reader.query(55.70006, 12.5005).expect("valid query");
+    assert_eq!(answer.street.expect("street").name, "Main Street");
+    assert_eq!(answer.address.expect("building address").house_number, "7");
+    assert_eq!(answer.admin.first().map(|a| a.name), Some("Inlineland"));
+
+    // The same file holding every node record, at the coordinates its ways
+    // carry, as add-locations-to-ways writes under --keep-untagged-nodes.
+    let mut nodes: Vec<LocatedTestNode<'_>> = Vec::new();
+    for &(_, _, refs, coords) in &ways {
+        for (&id, &(lat, lon)) in refs.iter().zip(coords) {
+            if !nodes.iter().any(|&(n, ..)| n == id) {
+                nodes.push((id, lat, lon, &[][..]));
+            }
+        }
+    }
+    nodes.sort_unstable_by_key(|n| n.0);
+    write_located_input(
+        &dir.path().join("full.osm.pbf"),
+        &nodes,
+        &[],
+        &ways,
+        &[(30, "Inlineland", &[20])],
+    );
+    let full = build_located(dir.path(), "full").expect("agreeing sources build");
+    assert_eq!(
+        (full.street_ways, full.addr_points, full.admin_polygons),
+        (bare.street_ways, bare.addr_points, bare.admin_polygons)
+    );
+}
+
+/// Two ways carrying different coordinates for one node the input holds no
+/// record of: the ring graph would keep whichever it met first, so the
+/// build refuses.
+#[test]
+fn ways_disagreeing_on_a_shared_node_refuse_the_build() {
+    let dir = crate::common::test_scratch();
+    let moved = [(557_000_000, 125_000_000), (557_000_100, 125_005_000)];
+    write_located_input(
+        &dir.path().join("split.osm.pbf"),
+        &[],
+        &[],
+        &[
+            (10, MAIN_STREET, &[1, 2, 3], &STREET_COORDS),
+            (12, MAIN_STREET, &[1, 2], &moved),
+        ],
+        &[],
+    );
+    let err = build_located(dir.path(), "split").expect_err("a disagreement refuses");
+    let text = err.to_string();
+    assert!(
+        text.contains("node 2 has conflicting coordinates"),
+        "{text}"
+    );
+}
+
+/// A way whose inline copy of a node differs from that node's own record.
+#[test]
+fn an_inline_coordinate_disagreeing_with_its_node_record_refuses_the_build() {
+    let dir = crate::common::test_scratch();
+    write_located_input(
+        &dir.path().join("stale.osm.pbf"),
+        &[(2, 557_000_100, 125_005_000, &[])],
+        &[],
+        &[(10, MAIN_STREET, &[1, 2, 3], &STREET_COORDS)],
+        &[],
+    );
+    let err = build_located(dir.path(), "stale").expect_err("a stale copy refuses");
+    let text = err.to_string();
+    assert!(
+        text.contains("node 2 has conflicting coordinates"),
+        "{text}"
+    );
+}
+
+/// An inline coordinate of exactly 0,0 for a node with no record there
+/// cannot be told from the placeholder written for an unlocated node, and
+/// refuses. A node record that truncates to 0,0 (99 nanodegrees north)
+/// witnesses it: add-locations-to-ways writes that node's copy as 0,0.
+#[test]
+fn an_inline_zero_needs_a_node_record_there() {
+    let dir = crate::common::test_scratch();
+    let ways: [LocatedTestWay<'_>; 1] = [(10, MAIN_STREET, &[1, 2], &[(0, 0), (0, 10_000)])];
+    write_located_input(&dir.path().join("zero.osm.pbf"), &[], &[], &ways, &[]);
+    let err = build_located(dir.path(), "zero").expect_err("an unwitnessed zero refuses");
+    let text = err.to_string();
+    assert!(text.contains("node 1 at exactly 0,0"), "{text}");
+
+    let witness = crate::common::groups::framed_node_block(1, false, 99, Some(1), 0);
+    write_located_input(
+        &dir.path().join("witnessed.osm.pbf"),
+        &[],
+        &[witness],
+        &ways,
+        &[],
+    );
+    let stats = build_located(dir.path(), "witnessed").expect("a witnessed zero builds");
+    assert_eq!(stats.street_ways, 1);
+}
+
+/// A street without coordinate arrays in a located file resolves each ref
+/// from the one agreed coordinate of its node, wherever that came from: node
+/// 2 has no record, and another kept way carries it.
+#[test]
+fn a_way_without_arrays_takes_a_coordinate_another_way_carries() {
+    let dir = crate::common::test_scratch();
+    let [first, middle, last] = STREET_COORDS;
+    write_located_input(
+        &dir.path().join("mixed.osm.pbf"),
+        &[(1, first.0, first.1, &[]), (3, last.0, last.1, &[])],
+        &[],
+        &[
+            (10, MAIN_STREET, &[1, 2, 3], &[]),
+            (
+                12,
+                MAIN_STREET,
+                &[2, 5],
+                &[middle, (557_000_000, 125_020_000)],
+            ),
+        ],
+        &[],
+    );
+    let stats = build_located(dir.path(), "mixed").expect("a mixed file builds");
+    assert_eq!(stats.street_ways, 2);
+    assert_eq!(
+        street_vertex_count(&dir.path().join("mixed-index")),
+        5,
+        "the street without arrays is whole, not split at node 2"
+    );
+}
+
+/// Two refs of one way naming the same node at different coordinates.
+#[test]
+fn a_way_repeating_a_node_at_another_coordinate_refuses_the_build() {
+    let dir = crate::common::test_scratch();
+    let [first, middle, _] = STREET_COORDS;
+    write_located_input(
+        &dir.path().join("repeat.osm.pbf"),
+        &[],
+        &[],
+        &[(
+            10,
+            MAIN_STREET,
+            &[1, 2, 1],
+            &[first, middle, (first.0 + 1, first.1)],
+        )],
+        &[],
+    );
+    let err = build_located(dir.path(), "repeat").expect_err("a disagreement refuses");
+    let text = err.to_string();
+    assert!(
+        text.contains("node 1 has conflicting coordinates"),
+        "{text}"
+    );
+}
+
+/// Two occurrences of one admin way in separate blobs, disagreeing on a
+/// node: the later occurrence is the one the ring uses, but every selected
+/// occurrence is a source, so the superseded one still refuses the build.
+#[test]
+fn a_superseded_admin_way_occurrence_still_has_to_agree() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("twice.osm.pbf");
+    let mut writer = located_writer(&path, true);
+    let mut moved = RING_COORDS;
+    moved[2].0 += 50;
+    write_way_block(&mut writer, &[(20, &[], &[10, 11, 12, 13, 10], &moved)]);
+    write_way_block(
+        &mut writer,
+        &[
+            (10, MAIN_STREET, &[1, 2, 3], &STREET_COORDS),
+            (20, &[], &[10, 11, 12, 13, 10], &RING_COORDS),
+        ],
+    );
+    write_boundary_block(&mut writer, 30, "Twiceland", &[20], true);
+    writer.flush().expect("flush input");
+    drop(writer);
+    let err = build_located(dir.path(), "twice").expect_err("a disagreement refuses");
+    let text = err.to_string();
+    assert!(
+        text.contains("node 12 has conflicting coordinates"),
+        "{text}"
+    );
+}
+
+/// A way the index does not use is no source of coordinates: its copy of a
+/// node, however it disagrees, is neither read nor checked.
+#[test]
+fn a_way_the_index_does_not_use_is_not_a_source() {
+    let dir = crate::common::test_scratch();
+    write_located_input(
+        &dir.path().join("unused.osm.pbf"),
+        &[],
+        &[],
+        &[
+            (10, MAIN_STREET, &[1, 2, 3], &STREET_COORDS),
+            (
+                50,
+                &[("barrier", "fence")],
+                &[2, 3],
+                &[(100_000_000, 100_000_000), (100_000_010, 100_000_000)],
+            ),
+        ],
+        &[],
+    );
+    let stats = build_located(dir.path(), "unused").expect("an unused way is ignored");
+    assert_eq!(stats.street_ways, 1);
+    assert_eq!(street_vertex_count(&dir.path().join("unused-index")), 3);
+}
+
+/// Without the `LocationsOnWays` declaration, inline arrays are not read: a
+/// street with no node records indexes nothing, beside one that has them.
+#[test]
+fn inline_arrays_are_read_only_under_the_header_declaration() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("undeclared.osm.pbf");
+    let mut writer = located_writer(&path, false);
+    let mut nodes = pbfhogg::block_builder::BlockBuilder::new();
+    for (id, &(lat, lon)) in (1..).zip(&STREET_COORDS) {
+        nodes.add_node(id, lat, lon, [], None);
+    }
+    writer
+        .write_primitive_block(nodes.take().expect("node block").expect("nodes"))
+        .expect("write nodes");
+    write_way_block(
+        &mut writer,
+        &[
+            (10, MAIN_STREET, &[1, 2, 3], &[]),
+            (
+                12,
+                MAIN_STREET,
+                &[7, 8],
+                &[(557_000_000, 125_030_000), (557_000_000, 125_040_000)],
+            ),
+        ],
+    );
+    writer.flush().expect("flush input");
+    drop(writer);
+    let stats = build_located(dir.path(), "undeclared").expect("build");
+    assert_eq!(stats.street_ways, 1, "only the node-backed street");
+    assert_eq!(street_vertex_count(&dir.path().join("undeclared-index")), 3);
+}
+
+/// Inline coordinates are scaled by their own block's framing (granularity
+/// 1000, offsets 7 and -3 nanodegrees here), in an unindexed blob mixing a
+/// dense node with the ways, over negative node IDs; a value outside the
+/// domain under that framing refuses the build.
+#[test]
+fn inline_coordinates_take_their_blocks_framing() {
+    let dir = crate::common::test_scratch();
+    let refs = [-10, -11, -12, -13, -10];
+    let raw: Vec<(i64, i64)> = RING_COORDS
+        .iter()
+        .map(|&(lat, lon)| (i64::from(lat) / 10, i64::from(lon) / 10))
+        .collect();
+    let write = |name: &str, raw: &[(i64, i64)]| {
+        let path = dir.path().join(format!("{name}.osm.pbf"));
+        let mut writer = located_writer(&path, true);
+        writer
+            .write_primitive_block_no_indexdata(&crate::common::groups::located_ways_block(
+                &[&[(20, &refs, raw, None)]],
+                false,
+            ))
+            .expect("write ways");
+        write_boundary_block(&mut writer, 30, "Framedland", &[20], false);
+        writer.flush().expect("flush input");
+    };
+    let build = |name: &str| {
+        build_index(
+            &dir.path().join(format!("{name}.osm.pbf")),
+            &pbfhogg::geocode_index::builder::BuildConfig {
+                allow_unindexed: true,
+                ..Default::default()
+            },
+            &dir.path().join(format!("{name}-index")),
+            false,
+            &crate::common::test_host(),
+        )
+    };
+    write("framed", &raw);
+    let stats = build("framed").expect("a framed ring builds");
+    assert_eq!(stats.admin_polygons, 1);
+    let reader = pbfhogg::geocode_index::reader::Reader::open(&dir.path().join("framed-index"))
+        .expect("open");
+    let answer = reader.query(55.7, 12.5005).expect("valid query");
+    assert_eq!(answer.admin.first().map(|a| a.name), Some("Framedland"));
+
+    let mut outside = raw.clone();
+    outside[1].0 = 90_000_000;
+    write("outside", &outside);
+    let err = build("outside").expect_err("an out-of-domain coordinate refuses");
+    let text = err.to_string();
+    assert!(
+        text.contains("way 20 carries a coordinate for node -11 outside the geographic domain"),
+        "{text}"
+    );
+}
+
+/// Only a node record witnesses an inline exact 0,0: an earlier inline value
+/// of the same node that comes to 0,0 at 1e-7 degrees does not.
+#[test]
+fn an_inline_value_near_zero_does_not_witness_an_exact_zero() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("near.osm.pbf");
+    let mut writer = located_writer(&path, true);
+    // Granularity 1000 with offsets 7 and -3: raw (0, 0) is (7, -3)
+    // nanodegrees, which comes to 0,0, on way 40, a boundary member so the
+    // index uses it; then street 10 puts node 5 at exactly 0,0 under the
+    // default framing. Node 5 has no record. The block's leading dense node
+    // is node 1, which no way names.
+    writer
+        .write_primitive_block_no_indexdata(&crate::common::groups::located_ways_block(
+            &[&[(40, &[5, 6], &[(0, 0), (0, 10)], None)]],
+            false,
+        ))
+        .expect("write framed ways");
+    let mut street = pbfhogg::block_builder::BlockBuilder::new();
+    street.add_way_with_locations(
+        10,
+        MAIN_STREET.iter().copied(),
+        &[5, 6],
+        &[(0, 0), (0, 10_000)],
+        None,
+    );
+    writer
+        .write_primitive_block_no_indexdata(street.take().expect("way block").expect("way"))
+        .expect("write street");
+    write_boundary_block(&mut writer, 31, "Nearland", &[40], false);
+    writer.flush().expect("flush input");
+    drop(writer);
+    let err = build_index(
+        &path,
+        &pbfhogg::geocode_index::builder::BuildConfig {
+            allow_unindexed: true,
+            ..Default::default()
+        },
+        &dir.path().join("near-index"),
+        false,
+        &crate::common::test_host(),
+    )
+    .expect_err("no record witnesses the zero");
+    let text = err.to_string();
+    assert!(text.contains("node 5 at exactly 0,0"), "{text}");
+}
+
+/// End to end: a node-backed file, then default add-locations-to-ways
+/// output from it, which keeps only the tagged nodes, answer every query
+/// alike.
+#[test]
+fn default_add_locations_output_answers_as_its_source_does() {
+    let dir = crate::common::test_scratch();
+    let source = dir.path().join("source.osm.pbf");
+    let mut nodes: Vec<TestNode> = Vec::new();
+    for &(_, _, refs, coords) in &located_ways() {
+        for (&id, &(lat, lon)) in refs.iter().zip(coords) {
+            if !nodes.iter().any(|n| n.id == id) {
+                nodes.push(TestNode {
+                    id,
+                    lat,
+                    lon,
+                    tags: vec![],
+                    meta: None,
+                });
+            }
+        }
+    }
+    nodes.push(TestNode {
+        id: 100,
+        lat: 557_001_000,
+        lon: 125_008_000,
+        tags: vec![("addr:housenumber", "9"), ("addr:street", "Main Street")],
+        meta: None,
+    });
+    nodes.sort_unstable_by_key(|n| n.id);
+    let ways: Vec<TestWay> = located_ways()
+        .iter()
+        .map(|&(id, tags, refs, _)| TestWay {
+            id,
+            refs: refs.to_vec(),
+            tags: tags.to_vec(),
+            meta: None,
+        })
+        .collect();
+    write_test_pbf_sorted(
+        &source,
+        &nodes,
+        &ways,
+        &[TestRelation {
+            id: 30,
+            members: vec![TestMember {
+                id: MemberId::Way(20),
+                role: "outer",
+            }],
+            tags: vec![
+                ("type", "boundary"),
+                ("boundary", "administrative"),
+                ("admin_level", "2"),
+                ("name", "Inlineland"),
+            ],
+            meta: None,
+        }],
+    );
+    let located = dir.path().join("located.osm.pbf");
+    pbfhogg::altw::add_locations_to_ways(
+        &source,
+        crate::common::out(&located),
+        &pbfhogg::altw::AltwOptions {
+            keep_untagged_nodes: false,
+            write: pbfhogg::write::WriteOptions::default(),
+            index_type: pbfhogg::altw::IndexType::Sparse,
+            inject_prepass: false,
+            ignore_missing_nodes: false,
+        },
+        &pbfhogg::HeaderOverrides::default(),
+        &crate::common::test_host(),
+        crate::common::scratch_in(dir.path()),
+    )
+    .expect("add locations");
+    let kept = crate::common::node_ids_id_only(&crate::common::read_all_elements_id_only(&located));
+    assert_eq!(kept, [100], "default output keeps only the tagged node");
+
+    let source_stats = build_located(dir.path(), "source").expect("source builds");
+    let located_stats = build_located(dir.path(), "located").expect("located output builds");
+    assert_eq!(
+        (
+            located_stats.street_ways,
+            located_stats.addr_points,
+            located_stats.admin_polygons
+        ),
+        (
+            source_stats.street_ways,
+            source_stats.addr_points,
+            source_stats.admin_polygons
+        )
+    );
+    let open = |name: &str| {
+        pbfhogg::geocode_index::reader::Reader::open(&dir.path().join(format!("{name}-index")))
+            .expect("open index")
+    };
+    let (from_source, from_located) = (open("source"), open("located"));
+    for (lat, lon) in [
+        (55.70006, 12.5005),
+        (55.70009, 12.5008),
+        (55.7, 12.5),
+        (55.6995, 12.5015),
+    ] {
+        let a = from_source.query(lat, lon).expect("query source");
+        let b = from_located.query(lat, lon).expect("query located");
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "at {lat}, {lon}");
+    }
+}
+
 /// `--force` on input without indexdata: there is no `max_id` to read, so
 /// the builder must learn the node-ID range from the blobs themselves. It
 /// used to take 0 as the bound and panic on the first ref past the first

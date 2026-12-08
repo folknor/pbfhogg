@@ -1190,7 +1190,10 @@ no node scan can have an incorrect run count or an unpaired key.
 No index record comes from those unchecked fields. Geocode writes derived
 records, copies no PBF payload or metadata, and resolves only the tag
 values used for classification and index strings. Embedded way locations
-are not used; their framing and counts still agree with refs. On an
+are read only when the header declares `LocationsOnWays`, and then only on
+the ways the index uses, each judged in exact nanodegrees as node
+coordinates are; on other ways, and on any other input, their framing and
+counts still agree with refs and nothing else is read from them. On an
 unindexed blob with several defects the split between schedule discovery
 and the kind-specific passes can change which error is reported first.
 A tag corruption involving more than one defect can also report a

@@ -386,9 +386,7 @@ randomness is in the chunk access pattern, not ID order. Verdict (2
 perf reviewers): hybrid is correct - Vec push in the hot loop, drain once
 into IdSetDense; direct `set()` is fine only for sparse paths (polygon,
 relation, way deps) where filter work dominates and match counts are low.
-A `set_sorted_batch()` would amortize the chunk lookup but still loses to
-push on cold-line read-modify-write. Do not re-attempt direct set() in a
-dense classify hot loop.
+Do not re-attempt per-ID direct `set()` in a dense classify hot loop.
 
 #### Accumulation is not planet-safe for dense paths (2026-04-09 design review)
 

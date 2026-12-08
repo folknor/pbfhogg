@@ -477,6 +477,9 @@ Pre-parallel baselines, retained for cross-dataset shape:
 | Planet | 1 (`--osc-seq 4913`) | **43.1 s** | - | 43.1 s | `76f78e8b` / - |
 | Planet | 7 (`--osc-range 4914..4920`) | **267.2 s (4m27s)** | 262.2 s (4m22s) | 38.2 s/OSC | `bef0f1fa` / `c0d140b6` |
 
+In this pre-parallel matrix, per-OSC time rose with daily diff size,
+from 2.6 s/OSC on Germany to 38.2 s/OSC on planet.
+
 Planet 7-OSC walls have dropped substantially at `abd1d9e`: default
 to **54.7 s** (UUID `b6e964cc` at `99057fa`), `--simplify` to
 **73.7 s** (UUID `3e3ef119` at `abd1d9e`). The germany/europe rows
@@ -514,19 +517,6 @@ At `abd1d9e` the simplify wall was 19 s slower than the streaming wall
 on the same input: the dedupe phase (6.9 s) plus a less efficient parse
 fan-out (workers parsed to a separate owned buffer in simplify, vs the
 streaming path's fused parse and emit of that time).
-
-Pre-parallel observations from the matrix that still hold:
-
-- **`--simplify` is a near-zero overhead** at every scale measured
-  (planet −5.0 s / −1.9 %; europe −0.3 s; germany −1.8 s / −10 %
-  inside single-shot variance). The `BTreeMap` dedupe is cheap
-  relative to the parse cost; the simplify path's win comes when
-  multiple OSCs touch the same object IDs (which dailies on planet
-  do at low percentages).
-- **Per-OSC rate scales with input size, not OSC count**. Germany
-  2.6 s/OSC, europe 21.9 s/OSC, planet 38.2 s/OSC. Each OSC is
-  roughly proportional to the dataset's daily-diff size; planet's
-  ~140 MB/OSC takes ~38 s of gzip + XML parse on the main thread.
 
 ### Pre-flight measurements that locked in the implementation choice
 

@@ -598,10 +598,12 @@ Pass 1 medians 36.4 s against 31.6 s, about -13 %, same sign in both
 pairs (-2.0 s and -7.7 s). The walls carry a 0.2-7 s pre-pass-1 setup
 spread unrelated to the arm, so the pass 1 span is the reading. At 30
 the pass 1 cores rise from 18 to 29, per-blob worker time roughly
-doubles (SMT sharing with the writer's framing pool), and the writer
-becomes the constraint: consumer write time 21-23 s of the span,
-`ordered_pool_result_send` 84 s, `writer_pipeline_send` 198 s
-(`26bfcf75`). Peak RSS about +0.3 GB. Verdict: cap removed; pass 1
+doubles (SMT sharing with the writer's framing pool). The pass 1
+consumer spends 21-23 s writing, as measured by `pass1_consumer_write_ns`.
+For cell `26bfcf75`, `ordered_pool_result_send` (84 s) and
+`writer_pipeline_send` (198 s) are cumulative wait totals across the
+whole run. Use counter deltas across the pass 1 markers for stage attribution.
+Peak RSS about +0.3 GB. Verdict: cap removed; pass 1
 takes the host width like stage 2d. No intermediate cap was measured,
 and none has a basis here.
 

@@ -5,7 +5,11 @@ across the active architecture. Optimization arcs, retired phase
 breakdowns, and old commit-pinned cross-dataset tables live in
 [History](#history).
 
-## Host: plantasjen
+## Benchmark hosts
+
+Use the hostname recorded with each measurement to identify its host.
+
+### Historical configuration for plantasjen
 
 - CPU: AMD (details via `brokkr env`)
 - RAM: 30 GB

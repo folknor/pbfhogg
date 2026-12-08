@@ -722,9 +722,9 @@ diff. The rows still time apply-changes over a real OSC of that size, but
 not a daily update of that base. Those OSC registrations have since been
 removed from the host configs; a real chain needs a fresh base.
 
-io_uring crossover at ~4-5 GB input. Below that, page cache absorbs everything.
-At NA scale (18.8 GB exceeds 30 GB page cache), O_DIRECT + async I/O delivers
-12-20% improvement. sqpoll adds no measurable benefit (<1%).
+In this table, direct asynchronous I/O was faster than buffered I/O for
+both North America configurations and slower for both Germany
+configurations.
 
 #### Deferred blobs streamed, replay budget removed (bygg, 2026-11-25, `67bcd55c` + change)
 

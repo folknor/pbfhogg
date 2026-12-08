@@ -827,7 +827,7 @@ the full-scan arm's change does not show there. No bench restricts the
 indexed `diff` pair to some kinds. A committed matched A/B replaces these
 cells.
 
-## Positional read keeps header continuations, 32 warmers (bygg, 2026-12-02, `0b12ea47` against `54e6b83e`)
+## Positional read keeps header continuations, 32 warmers (bygg, 2026-12-02, `36d98807` against `54e6b83e`)
 
 New counters split the direct relation read's 3.3 s: the header walk
 missed the probe cache 29,829 times against 69,310 hits and spent 2.81 s
@@ -850,11 +850,12 @@ kept, so the walk read it itself on every such frame. With those kept, the
 walk outran eight latency-bound warmers; 32 keep ahead. The cache budget
 was not a limit.
 
-`0b12ea47` (the code of the landing commit, reachable only through the
-reflog) keeps every successful warmer exact read, raises
+The measured variant `0b12ea47` landed as `36d98807` with comment and
+documentation edits. It keeps every successful warmer exact read, raises
 `POSITIONAL_SPECULATORS` to 32 for both transports and spawns at most one
-warmer per window past the read's first. One trim at the suite head, then
-`brokkr bench --rounds 4 --commit 54e6b83e --commit 0b12ea47 tag-select
+warmer per window past the read's first. The suite used one trim at its
+head. To rerun with the landed variant:
+`brokkr bench --rounds 4 --commit 54e6b83e --commit 36d98807 tag-select
 --dataset planet --omit-referenced yes`, tag-select v5:
 
 | Shape | Base | Variant | Faster in | Invocation |
@@ -873,15 +874,16 @@ bounded at 64 MiB of data, and the extra warmers' buffers are a few MiB.
 Verdict: landed. Direct input is now level with buffered on the relation
 read.
 
-## Positional read warmers on direct input (bygg, 2026-12-02, `cc8214b0` against `adb4ed93`)
+## Positional read warmers on direct input (bygg, 2026-12-02, `54e6b83e` against `adb4ed93`)
 
-`cc8214b0` (the code of the landing commit, reachable only through the
-reflog) runs the positional read's warmers on `O_DIRECT` input too: their
-reads stay `O_DIRECT`, and their header probes are held in a bounded
-in-memory cache keyed by exact offset and length, which the header walk
-consults before reading a range itself. Before, the direct walk was about
-50,000 serial 4 KiB device round trips. One trim at the suite head, then
-`brokkr bench --rounds 4 --commit adb4ed93 --commit cc8214b0 tag-select
+The measured variant `cc8214b0` landed as `54e6b83e` with test feature
+gating, comment and documentation edits. The positional warmers use
+`O_DIRECT` on direct input and store their header probes in a bounded
+in-memory cache keyed by exact offset and length. The header walk checks
+that cache before reading a range itself. Before, the direct walk was about
+50,000 serial 4 KiB device round trips. The suite used one trim at its
+head. To rerun with the landed variant:
+`brokkr bench --rounds 4 --commit adb4ed93 --commit 54e6b83e tag-select
 --dataset planet --omit-referenced yes`, tag-select v5:
 
 | Shape | Base | Variant | Faster in | Invocation |
@@ -899,15 +901,17 @@ Verdict: landed. The buffered path is unchanged within noise. The direct
 read was still twice the buffered one (3.3 s against 1.6 s); the section
 above closes that.
 
-## Positional read starts serially, threads optional (bygg, 2026-12-02, `7450cc02` against `7aa6b16b`)
+## Positional read starts serially, threads optional (bygg, 2026-12-02, `4d42163b` against `7aa6b16b`)
 
-`7450cc02` (landed, differing only in this file, as `4d42163b`; `7450cc02`
-itself is reachable only through the reflog) starts the positional filtered read serially on stage 1 and
+The measured variant `7450cc02` landed as `4d42163b` with this performance
+record added. It starts the positional filtered read serially on stage 1 and
 moves it to the threaded shape at the first frame boundary after the decode
 pool is built, every positional thread spawned as optional. The normal path
-changes only at startup. `brokkr bench --rounds 4`, `tag-select --dataset
-planet --filter r/type=multipolygon --omit-referenced yes`, after one trim,
-invocation `773d2f5d`: base median 1640.2 ms, variant 1640.1 ms, 2 faster
+changes only at startup. The suite used one trim at its head. To rerun
+with the landed variant:
+`brokkr bench --rounds 4 --commit 7aa6b16b --commit 4d42163b tag-select
+--dataset planet --filter r/type=multipolygon --omit-referenced yes`.
+Invocation `773d2f5d`: base median 1640.2 ms, variant 1640.1 ms, 2 faster
 and 2 slower of 4 paired rounds, median paired difference +3.2 ms. The
 phase split (`6e79da4b` against `e5582920`) is flat. The variant's warmers
 ran (47,937 speculative steps, 452 body reads), so the read did move to the

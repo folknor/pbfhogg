@@ -1638,6 +1638,30 @@ timestamp rounds down to 0 s on conversion from another `date_granularity`:
 it is written plain with an explicit 0, since a versionless dense slot
 holding 0 reads back as no timestamp.
 
+## PBF decoding: versions and changesets libosmium refuses are accepted
+
+**osmium behavior:** libosmium's PBF decoder refuses an element whose
+version is below -1 ("object version must not be negative") and one whose
+changeset is below -1 or at least 2^32-1, in plain `Info` and `DenseInfo`
+alike.
+
+**pbfhogg behavior:** Both are accepted. A version below 1 is no version
+claim wherever a claim is read (`claimed_version`), so no metadata output
+prints it as a version; sorting and deduplication
+order by the raw value, so a version of -2 sorts below -1 and 0. Re-encoding
+keeps it as decoded, except that the two encodings differ on the Osmosis
+`-1` alone: a plain `Info` reads only `-1` as absent and writes any other
+value raw, and a dense node writes only `-1` as 0 and any other value as
+decoded. The `inspect --extended` census judges these values as libosmium
+would count them (see "inspect --extended: metadata coverage at the edges of
+fileinfo").
+
+**Rationale:** No answer depends on such a value: every claim reads it as
+no version. Refusing it would put a value test on the per-node metadata
+path of every dense block to reject only malformed input, the trade
+`reference/truncation-handling.md` already declined for the 32-bit width
+check.
+
 ## PBF decoding: a short DenseInfo column is refused
 
 libosmium's PBF writer emits each DenseInfo column independently under

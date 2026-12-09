@@ -126,10 +126,10 @@ pub(crate) fn repack_to(
         host,
     )?;
 
-    // Unlike tags-filter / extract, repack round-trips way payloads with
-    // their inline coordinates, so an input declaring LocationsOnWays keeps
-    // it: the workers thread the coordinates through both packing paths.
-    // With no LocationsOnWays declaration they build plain ways. The
+    // Repack round-trips way payloads with their inline coordinates, so an
+    // input declaring LocationsOnWays keeps it: the workers thread the
+    // coordinates through both packing paths. With no LocationsOnWays
+    // declaration they build plain ways, dropping any undeclared arrays. The
     // prepass fields are not rewritten, so their declarations go, with
     // the shared warning.
     let (header, preserve_locations) = {

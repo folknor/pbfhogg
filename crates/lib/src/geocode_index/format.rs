@@ -1311,6 +1311,13 @@ pub(crate) fn validate_radius(name: &str, radius: f32, level: u8) -> Result<(), 
             radius,
         });
     }
+    // The reader answers the nearest record strictly closer than the
+    // radius (ADR-0023), so a zero radius can never answer.
+    if radius == 0.0 {
+        return Err(RadiusError::Zero {
+            name: name.to_owned(),
+        });
+    }
     let max = crate::tunables::GEOCODE_MAX_RADIUS_CELL_WIDTHS * min_cell_width_m(level);
     if f64::from(radius) > max {
         return Err(RadiusError::PastReach {
@@ -1343,6 +1350,8 @@ pub(crate) fn validate_admin_tolerance(tolerance_m: f32) -> Result<(), RadiusErr
 pub(crate) enum RadiusError {
     /// Not a finite non-negative number.
     NotFinite { name: String, radius: f32 },
+    /// A search radius of zero, within which nothing is ever closer.
+    Zero { name: String },
     /// Wider than the reader searches at the radius's cell level.
     PastReach {
         name: String,
@@ -1361,6 +1370,11 @@ impl std::fmt::Display for RadiusError {
                     "{name} must be a finite non-negative number, got {radius}"
                 )
             }
+            Self::Zero { name } => write!(
+                f,
+                "{name} must be positive: a query answers only records closer than \
+                 the radius, so a zero radius never answers"
+            ),
             Self::PastReach {
                 name,
                 radius,
@@ -1598,12 +1612,16 @@ mod tests {
             "the baseline header must parse, or every case below is vacuous"
         );
         for byte in [16usize, 20] {
-            let mut header = valid_header_bytes();
-            header[byte..byte + 4].copy_from_slice(&0.0f32.to_le_bytes());
-            assert!(
-                Header::from_bytes(&header).is_ok(),
-                "zero is a valid non-negative search radius"
-            );
+            for zero in [0.0f32, -0.0] {
+                let mut header = valid_header_bytes();
+                header[byte..byte + 4].copy_from_slice(&zero.to_le_bytes());
+                let err = Header::from_bytes(&header)
+                    .expect_err("a zero search radius can never answer and must be rejected");
+                assert!(
+                    err.to_string().contains("must be positive"),
+                    "radius {zero} at {byte}: unexpected error: {err}"
+                );
+            }
         }
         for (name, byte) in [("fine", 16usize), ("coarse", 20)] {
             for radius in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {

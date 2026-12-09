@@ -1045,8 +1045,8 @@ fn build_from_schedules<F: FnOnce() -> Result<input_digest::InputDigest>>(
     // under, each level judged on its own. It used to be a query at that
     // point that passed on any address or street and only warned on a miss,
     // so a broken address list could hide behind a nearby street and still
-    // publish. A membership check needs no radius (a zero radius is valid
-    // and would make a distance-based probe miss its own point) and no
+    // publish. A membership check needs no radius (a distance-based probe
+    // would also depend on the radius and its rounding) and no
     // ranking (a colocated address cannot shadow record 0). Every address
     // record gets one entry per level unconditionally, so no input can make
     // it miss: a miss is a builder bug and refuses publication. Public query
@@ -1868,6 +1868,20 @@ mod config_tests {
                     ..BuildConfig::default()
                 },
                 "coarse search radius must be a finite non-negative number",
+            ),
+            (
+                BuildConfig {
+                    fine_search_radius_m: 0.0,
+                    ..BuildConfig::default()
+                },
+                "search radius must be positive",
+            ),
+            (
+                BuildConfig {
+                    coarse_search_radius_m: 0.0,
+                    ..BuildConfig::default()
+                },
+                "coarse search radius must be positive",
             ),
             // An explicit 1 km radius exceeds the reach at street level 19.
             (

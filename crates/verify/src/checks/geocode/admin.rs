@@ -26,8 +26,8 @@
 //! relation, which is then withheld like an incomplete one. A way listed
 //! twice in one role counts once. The one verdict left unmodelled is
 //! two rings of one graph whose edge midpoints disagree on disjointness:
-//! the builder decides by the first such midpoint of its walk, so member
-//! order picks the answer. A member node whose record carries no location
+//! the builder decides by the first midpoint strictly inside or outside in
+//! coordinate order, which this model does not reproduce. A member node whose record carries no location
 //! leaves the relation's whole level unjudged, since its known coordinates
 //! do not bound where the builder's rings run.
 //!

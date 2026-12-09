@@ -1008,7 +1008,9 @@ came from another commit; the committed A/B above replaces their numbers.
 `24a1b3c6` makes `validate_way_geometry_arrays` return the `refs` count it
 already computed and passes it through every `GroupProjection::way` hook,
 so the public `WayProjection` can hand it out; block construction's
-`NoProjection` ignores it. Matched planet A/B after one suite-head trim,
+`NoProjection` ignores it. It landed as `6e3224dc`; `24a1b3c6`, the
+measured hash, is not reachable from the branch, so a rerun names the
+landing commit. Matched planet A/B after one suite-head trim, measured as
 `brokkr bench --rounds 4 --commit 87606898 --commit 24a1b3c6
 library-scenario --scenario decode-pipelined --dataset planet --inputs
 indexed`, invocation `a461986c`: medians 183,243 ms against 184,140 ms,

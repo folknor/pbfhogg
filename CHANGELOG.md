@@ -1727,6 +1727,13 @@
 
 ### Fixed
 
+- **`build-geocode-index` refuses a search radius of zero.**
+  `--search-radius 0` or `--coarse-search-radius 0` built an index whose
+  street, address and interpolation lookups could never answer, since a query
+  answers only records closer than the radius. Either is now refused before
+  any input is read (exit 2), and a reader refuses to open an index whose
+  header carries one.
+
 - **`extract` judges an antimeridian polygon's area once unwrapped.** The
   zero-area refusal ran on the ring as written, so a crossing ring that is a
   line once unwrapped was accepted and selected nothing, a silent empty

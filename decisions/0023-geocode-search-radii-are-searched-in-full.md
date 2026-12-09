@@ -2,6 +2,7 @@
 
 Date: 2026-11-03
 Status: Accepted
+Amended: 2026-12-09 - a zero radius is refused like one past reach
 
 ## Decision
 
@@ -42,7 +43,8 @@ The reader keeps the index format and finds the cells itself:
 
 Because the work a query does grows with the square of radius over cell
 width, a radius over `GEOCODE_MAX_RADIUS_CELL_WIDTHS` smallest cell widths at
-its level is refused by the build and by `Reader::open`.
+its level is refused by the build and by `Reader::open`. So is a radius of
+zero: nothing is closer than it, so the promise would be empty.
 
 ## Alternatives considered
 

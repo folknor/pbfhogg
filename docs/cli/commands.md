@@ -436,7 +436,12 @@ header follows from them.
   prepass fields are authoritative only in a file that declares them. When
   the input declares a feature the output does not, the command warns
   (`header.way_metadata_loss`); the warning means the declaration is gone,
-  not necessarily the bytes.
+  not necessarily the bytes. Coordinate arrays a way carries in an input that
+  does not declare `LocationsOnWays` are not content any command promises:
+  an output may keep them as bytes (a blob copied whole, cat's rebuild of a
+  blob it cannot classify) or drop them (a re-encoded way), and never
+  declares them. osmium writes them only when asked with
+  `-f pbf,locations_on_ways=true`, and then declares them.
 - **bbox**: the input's, or the union of every input's when all declare one
   (an input without a box makes the extent unknown, and the box is omitted),
   widened onto the decimicrodegree grid so a re-encoded node on its edge
@@ -2742,7 +2747,10 @@ outer rings of one relation that overlap are separate areas whose union
 matches; and a hole subtracts from each outer ring that owns it, wherever it
 touches or crosses that ring. For a given set of assembled rings, which
 outer owns an inner ring does not depend on where the rings start or which
-way they run. A relation is also refused, with a warning, when any of its
+way they run. An inner ring whose every vertex and edge midpoint lies on an
+outer ring's boundary is owned by none, since nothing places it inside or
+outside. This even-odd reading is deliberate: osmium's area assembler
+refuses a relation with crossing segments instead. A relation is also refused, with a warning, when any of its
 rings (outer or inner) is of a shape whose interior can depend on where
 its walk starts: a ring that winds round a pole, one whose longitudes,
 unwrapped across the antimeridian, span a full turn, or one with an edge
@@ -2868,7 +2876,10 @@ square of the radius over the cell width, so a radius wider than a fixed
 number of smallest cell widths at its own level is refused before any input
 is read, with a message naming the most that level allows, and a reader
 refuses to open an index whose header carries one. A longer reach belongs at
-a coarser level.
+a coarser level. A radius of zero is refused the same way, by the build and
+by a reader: nothing is closer than zero, so such an index could never answer
+a street, address or interpolation. Admin lookup takes no radius, so an
+admin-only build keeps the defaults.
 
 #### Overwriting an existing index
 

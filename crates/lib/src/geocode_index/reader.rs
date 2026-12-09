@@ -1901,8 +1901,8 @@ impl Reader {
     /// fine cell `fine_cell` and of the coarse cell `coarse_cell`, judged per
     /// level. This is the builder's post-write membership check: the cell
     /// keys come from the same formula Pass 3 filed the record under, so no
-    /// radius, distance or ranking takes part, and a zero search radius or a
-    /// colocated address cannot change the answer. It proves placement in the
+    /// radius, distance or ranking takes part, and neither the radius nor a
+    /// colocated address can change the answer. It proves placement in the
     /// written lists, not public query behaviour, which tests own.
     #[cfg(feature = "commands")]
     pub(crate) fn address_listed_in(

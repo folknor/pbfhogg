@@ -1727,6 +1727,12 @@
 
 ### Fixed
 
+- **OSC input must declare `version="0.6"` on its root.** `apply-changes`,
+  `merge-changes` and `tags-filter --input-kind osc` read an `<osmChange>`
+  root with no `version`, an empty one or another value. They now refuse it
+  (exit 2), as osmium does. Every OSC writer, pbfhogg's and osmium's
+  included, states the version.
+
 - **`export` no longer writes features whose every tag was dropped.** A node
   or way whose only tags were reserved names (`@id`, `@type`, and under
   `--metadata` the six metadata names) or fell outside the `--properties`

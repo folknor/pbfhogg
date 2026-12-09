@@ -719,7 +719,7 @@ mod tests {
         let refs = "&amp;".repeat(64);
         let note = format!("<note>{}</note>", "<!--x-->".repeat(32));
         format!(
-            "<osmChange><create>{}{}{refs}{}</create>{note}</osmChange>",
+            "<osmChange version='0.6'><create>{}{}{refs}{}</create>{note}</osmChange>",
             node(1),
             node(2),
             node(3)
@@ -749,8 +749,7 @@ mod tests {
     /// fallback (the empty comment) as in a span.
     #[test]
     fn a_fault_in_an_object_is_reported_before_a_later_lexical_fault() {
-        let xml =
-            r#"<osmChange><!----><create><node id="1" lat="north" lon="2"/></modify></osmChange>"#;
+        let xml = r#"<osmChange version='0.6'><!----><create><node id="1" lat="north" lon="2"/></modify></osmChange>"#;
         let refused = assert_parity(xml);
         assert!(
             matches!(&refused, Reading::Refused(e) if e.contains("unparsable latitude")),
@@ -768,7 +767,7 @@ mod tests {
     /// fault is reported, as a serial parse reports it.
     #[test]
     fn a_fault_before_a_read_failure_is_reported_first() {
-        let xml = r#"<osmChange><create><node id="1" lat="1" lon="2"></way>"#;
+        let xml = r#"<osmChange version='0.6'><create><node id="1" lat="1" lon="2"></way>"#;
         let source = || {
             io::Read::chain(
                 io::Cursor::new(xml.as_bytes().to_vec()),
@@ -843,26 +842,26 @@ mod tests {
     fn every_framing_refuses_what_the_serial_reader_refuses() {
         let node = r#"<node id="1" lat="1" lon="2"/>"#;
         for xml in [
-            format!(r#"<osmChange><create>{node}<?xml version="1.0"?></create></osmChange>"#),
-            format!("<osmChange><create>{node}<!-- a--b --></create></osmChange>"),
-            r#"<osmChange><create><node id="1" lat="1" lon="2"></way></create></osmChange>"#
+            format!(r#"<osmChange version='0.6'><create>{node}<?xml version="1.0"?></create></osmChange>"#),
+            format!("<osmChange version='0.6'><create>{node}<!-- a--b --></create></osmChange>"),
+            r#"<osmChange version='0.6'><create><node id="1" lat="1" lon="2"></way></create></osmChange>"#
                 .to_owned(),
-            format!("<osmChange><create>{node}</modify></osmChange>"),
-            format!("<osmChange><create>{node}{node}"),
+            format!("<osmChange version='0.6'><create>{node}</modify></osmChange>"),
+            format!("<osmChange version='0.6'><create>{node}{node}"),
             format!(
-                r#"<osmChange><create>{node}<node id="2 lat="1" lon="2"/></create></osmChange>"#
+                r#"<osmChange version='0.6'><create>{node}<node id="2 lat="1" lon="2"/></create></osmChange>"#
             ),
             format!(
-                r#"<osmChange><create>{node}<node id="2" lat="<" lon="2"/></create></osmChange>"#
+                r#"<osmChange version='0.6'><create>{node}<node id="2" lat="<" lon="2"/></create></osmChange>"#
             ),
-            format!("<osmChange><create>{node}</node></create></osmChange>"),
-            format!("<osmChange><create>{node}<!x></create></osmChange>"),
-            format!("<osmChange><create>{node}</create></osmChange><create/>"),
-            format!("<osmChange><create>{node}</create></osmChange>x"),
-            format!("<osmChange><create>{node}<create/></create></osmChange>"),
-            format!("<osmChange><create>{node}</create><node id=\"2\"/></osmChange>"),
-            format!("<osmChange><create>{node}<![CDATA[ x </create></osmChange>"),
-            format!("<osmChange><create>{node}<"),
+            format!("<osmChange version='0.6'><create>{node}</node></create></osmChange>"),
+            format!("<osmChange version='0.6'><create>{node}<!x></create></osmChange>"),
+            format!("<osmChange version='0.6'><create>{node}</create></osmChange><create/>"),
+            format!("<osmChange version='0.6'><create>{node}</create></osmChange>x"),
+            format!("<osmChange version='0.6'><create>{node}<create/></create></osmChange>"),
+            format!("<osmChange version='0.6'><create>{node}</create><node id=\"2\"/></osmChange>"),
+            format!("<osmChange version='0.6'><create>{node}<![CDATA[ x </create></osmChange>"),
+            format!("<osmChange version='0.6'><create>{node}<"),
         ] {
             let refused = assert_parity(&xml);
             assert!(refused.is_refused(), "accepted:\n{xml}");

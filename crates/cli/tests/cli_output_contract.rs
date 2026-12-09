@@ -152,7 +152,7 @@ impl Fx {
               <tag k=\"amenity\" v=\"cafe\"/></node></create></osmChange>",
         )
         .unwrap();
-        std::fs::write(p.join("corrupt.osc"), b"<osmChange><create>").unwrap();
+        std::fs::write(p.join("corrupt.osc"), b"<osmChange version='0.6'><create>").unwrap();
         Self {
             dir,
             counter: Cell::new(0),

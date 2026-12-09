@@ -631,6 +631,9 @@ Every output a command writes - PBF, OSC, diff text, GeoJSON, every file of
   `standalone` of `yes` or `no`. Input is read as UTF-8 only, so an
   `encoding` other than `UTF-8` (any case) is refused, where osmium would
   decode a Latin-1 document as Latin-1.
+- **The root must be `<osmChange version="0.6">`.** A root with no
+  `version`, an empty one or any other value is refused (exit `2`), as
+  osmium refuses it.
 - **A child element must carry what it names.** A `<tag>` without `k` or
   `v` and an `<nd>` without `ref` are refused (exit `2`); osmium reads them
   as empty and as reference 0. `lat`/`lon` on an `<nd>` are never read.

@@ -1,5 +1,15 @@
 # export
 
+## Tagged judged on the tags it would emit (bygg, 2026-12-09, `ee9e0f61` against `a920b973`)
+
+The tagged test asks whether any tag survives reserved-name suppression
+and the `--properties` whitelist, stopping at the first that does, instead
+of whether the raw iterator has one. Germany `altw-keep-untagged`,
+`geojson-export --bbox 9.0,50.0,11.0,52.0`, `--rounds 4` (invocation
+`a0b3bdb5`): base median 3356.5 ms, variant 3351.0 ms, faster in 2 of 4,
+median paired difference -0.6 ms. Level, as expected for a test that reads
+one tag of a normal element either way.
+
 ## Untagged nodes counted, not built (bygg, 2026-12-04, against `1ebe0091`)
 
 Export built every node as an element, computed its exact position, and then skipped

@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn upserts_and_deletes_are_disjoint_and_in_osm_order() {
         let diff = overlay(
-            r#"<osmChange>
+            r#"<osmChange version="0.6">
 <create><node id="5" lat="1" lon="1" version="1"/><node id="-2" lat="2" lon="2"/></create>
 <modify><node id="-1" lat="3" lon="3"/><node id="0" lat="4" lon="4"/></modify>
 <delete><node id="7" version="2"/><node id="-3"/></delete>
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn range_overlaps_sees_deletes_and_upserts() {
         let diff = overlay(
-            r#"<osmChange>
+            r#"<osmChange version="0.6">
 <create><way id="10"><nd ref="1"/></way></create>
 <delete><way id="20"/></delete>
 </osmChange>"#,

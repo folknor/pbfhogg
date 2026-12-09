@@ -556,7 +556,9 @@ decoding. No BOM or whitespace skipping, or new ambiguous-format refusal, is
 part of this contract. The help text retains the extension-default description.
 
 Every OSC consumer enforces one element hierarchy, in one driver: the root is
-`<osmChange>`; under it, `<create>` / `<modify>` / `<delete>` sections and
+`<osmChange>` with `version="0.6"` (missing, empty or other refused, as
+libosmium's `top_level_element` refuses them; checked on the first framed
+span, since later spans are primed with a bare root); under it, `<create>` / `<modify>` / `<delete>` sections and
 unrecognised leaf elements (ignored; any element inside one is refused);
 sections contain only `node`, `way` and `relation`; an object contains only
 `tag`, `nd` (ways), `member` (relations) and `bbox` / `bounds` (ways and

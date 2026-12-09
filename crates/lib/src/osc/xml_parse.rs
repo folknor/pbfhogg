@@ -505,6 +505,23 @@ fn child_attrs<'a, const N: usize>(
     Ok(found)
 }
 
+/// The root's attributes: every one lexically checked, and `version`
+/// required to be `0.6`, as libosmium's `top_level_element` requires
+/// (it throws `format_version_error` for a missing, empty or other value).
+/// Every OSC writer, pbfhogg's included, states it.
+fn check_root(e: &quick_xml::events::BytesStart<'_>) -> ParseResult<()> {
+    let [version] = child_attrs(e, ["version"])?;
+    let mut value = String::new();
+    push_str_value(version.as_ref(), "version", &mut value)
+        .map_err(|err| err.context("<osmChange>"))?;
+    if value != "0.6" {
+        return Err(Error::invalid_data(format!(
+            "unsupported <osmChange> version '{value}' (expected 0.6)"
+        )));
+    }
+    Ok(())
+}
+
 /// A required string attribute's normalized value, appended to `out`.
 fn push_str_value(attr: Option<&Attribute<'_>>, name: &str, out: &mut String) -> ParseResult<()> {
     let attr = attr.ok_or_else(|| missing_attr(name))?;
@@ -1368,7 +1385,7 @@ fn handle_open<S: OscSink>(
                     misplaced(name, "as the document root (expected <osmChange>)"),
                 ));
             }
-            check_attrs(e).map_err(|err| input_fault(path, err))?;
+            check_root(e).map_err(|err| input_fault(path, err))?;
             // `<osmChange version="0.6"/>` is a complete, valid, empty
             // change document.
             state.level = if is_empty { Level::Done } else { Level::Root };

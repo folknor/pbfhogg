@@ -862,7 +862,9 @@ mod tests {
         };
 
         let mut writer = Writer::new(Vec::new());
-        writer.write_event(Event::Start(BytesStart::new("osmChange")))?;
+        writer.write_event(Event::Start(
+            BytesStart::new("osmChange").with_attributes([("version", "0.6")]),
+        ))?;
         writer.write_event(Event::Start(BytesStart::new("modify")))?;
         write_node_xml(&mut writer, &node)?;
         writer.write_event(Event::End(BytesEnd::new("modify")))?;
@@ -908,7 +910,9 @@ mod tests {
         };
 
         let mut writer = Writer::new(Vec::new());
-        writer.write_event(Event::Start(BytesStart::new("osmChange")))?;
+        writer.write_event(Event::Start(
+            BytesStart::new("osmChange").with_attributes([("version", "0.6")]),
+        ))?;
         writer.write_event(Event::Start(BytesStart::new("create")))?;
         write_relation_xml(&mut writer, &rel)?;
         writer.write_event(Event::End(BytesEnd::new("create")))?;

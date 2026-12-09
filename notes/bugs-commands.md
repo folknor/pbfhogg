@@ -21,59 +21,6 @@ codex hunter per scope reading source at `63d4ec1d`. None was built, run or
 reproduced. "Reported by" names the scope or scopes, and the bracketed
 priority is the hunter's own label. Entries are in no order of importance.
 
-## CMD-069 - OSC readers ignore the root's version, which libosmium requires
-
-Reported by: the OSC lexical-checks item (scout lateral, not reproduced).
-
-Root attributes are only lexically checked, so `<osmChange>` with no
-`version` or `version="0.7"` is read. libosmium's `top_level_element`
-(`xml_input_format.hpp`) throws `format_version_error` unless `version`
-is `0.6`. DEVIATIONS.md "OSC input: the root level is stricter than
-libosmium" does not record this. Either refuse a missing or other version
-or record the deviation.
-
-Scouted 2026-12-09 (`.plans/scout-versions.md`), verified at `a920b973`:
-
-- Filed by `0a986fbc` (2026-11-24) as a lateral of the lexical-checks
-  work; text unchanged since. No scout report, reproduction or user ruling
-  behind it.
-- libosmium (`xml_input_format.hpp` `top_level_element`) applies the
-  check to both `<osm>` and `<osmChange>`, and an empty `version=""`
-  throws too (`strcmp("", "0.6") != 0`). Messages: "Can not read file
-  without version (missing version attribute on osm element)." and "Can
-  not read file with version " + v. Its tests are `101-missing_version`,
-  `102-wrong_version`, `103-old_version` in `testdata-xml.cpp`.
-  osmium-tool adds nothing of its own. Every osmium-tool OSC fixture
-  carries `version="0.6"`.
-- The reader has never validated the root version. The `Level::Doc` arm
-  of `handle_open` (`osc/xml_parse.rs`) checks the root name and runs
-  `check_attrs` (lexical only, since `fa235757`). Every pbfhogg OSC
-  writer emits `version="0.6"` (`merge_changes/mod.rs`,
-  `tags_filter/osc.rs`, `diff/derive.rs`).
-- Framed parallel parsing: `Continuation::prefix` primes later spans with
-  a bare `<osmChange>` and starts them at `Level::Root`, so only the first
-  span reaches the Doc arm. That is where a check belongs; later spans
-  never see the root.
-- Test churn if refused: about 30 library unit tests build a root with no
-  version (`osc/xml_parse/apply.rs`, `xml_parse/framer.rs` about 20 cases,
-  `osc/sorted.rs`, the two `osc/write.rs` round-trip tests,
-  `cli_output_contract.rs` truncated `<osmChange><create>`).
-  `crates/lib/tests/osc_parser_parity.rs` already uses `version="0.6"`
-  everywhere and is the natural home of a cross-consumer refusal test
-  (`assert_all_refuse`). The verifier's own parser (`crates/verify/src/osc.rs`)
-  links no pbfhogg code and is unaffected.
-- Precedent for the change shape: `0a986fbc`, `b6dff3df`, `d32febb0`
-  landed reader refusals with CORRECTNESS.md, DEVIATIONS.md,
-  `docs/cli/commands.md` (OSC input contract) and CHANGELOG together.
-  The lexical checks cost +1.8 % on planet merge-changes
-  (`reference/performance/merge-changes.md` "XML lexical checks"); a root
-  check runs once per document.
-- If the DEVIATIONS heading is renamed, the anchor linked from
-  `reference/osmium-parity.md` and `docs/cli/osmium-parity.md` breaks.
-
-Recommendation (2026-12-09): refuse a missing, empty or non-`0.6` root
-version, as libosmium does; the reader is already stricter at the root.
-
 ## CMD-074 - renumber could keep SharedNodePins-v1 it already carries
 
 Reported by: the renumber LocationsOnWays item (2026-11-24), spar

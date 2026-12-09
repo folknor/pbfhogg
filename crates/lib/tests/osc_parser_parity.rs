@@ -866,6 +866,37 @@ fn every_consumer_refuses_what_xml_lexically_forbids() {
 /// content outside the root, comments, character data and processing
 /// instructions.
 #[test]
+fn every_consumer_refuses_a_root_version_other_than_0_6() {
+    let dir = crate::common::test_scratch();
+    let body = r#"<create><node id="1" lat="1.0" lon="2.0" version="1"><tag k="highway" v="primary"/></node></create>"#;
+    let refused = [
+        ("no version", "<osmChange>", "missing attribute 'version'"),
+        (
+            "empty version",
+            "<osmChange version=\"\">",
+            "unsupported <osmChange> version ''",
+        ),
+        (
+            "other version",
+            "<osmChange version=\"0.7\">",
+            "unsupported <osmChange> version '0.7'",
+        ),
+    ];
+    for (case, root, needle) in refused {
+        let input = dir.path().join("version.osc.gz");
+        write_gz(&input, &format!("{root}{body}</osmChange>"));
+        assert_all_refuse(dir.path(), &input, needle, case);
+    }
+    // A character reference reads as the character it names.
+    let input = dir.path().join("version.osc.gz");
+    write_gz(
+        &input,
+        &format!("<osmChange generator=\"x\" version=\"0&#46;6\">{body}</osmChange>"),
+    );
+    assert_all_accept(dir.path(), &input, "version by reference");
+}
+
+#[test]
 fn every_consumer_refuses_what_xml_forbids_around_the_root() {
     let dir = crate::common::test_scratch();
     let doc = chars_doc;

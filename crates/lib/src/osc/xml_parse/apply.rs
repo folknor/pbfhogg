@@ -367,7 +367,7 @@ mod tests {
         // The next span can only begin after that node, so the later edits
         // of node 7 have to resolve across a span boundary.
         let xml = format!(
-            r#"<osmChange><modify>
+            r#"<osmChange version='0.6'><modify>
             <node id="7" version="9" lat="1" lon="2" user="one">
                 <tag k="name" v="{text}"/>
             </node>
@@ -410,7 +410,7 @@ mod tests {
         let path = scratch.path().join("bad.osc");
         let text = "x".repeat(256);
         let head = format!(
-            r#"<osmChange><modify><node id="7" version="8" lat="1" lon="2">
+            r#"<osmChange version='0.6'><modify><node id="7" version="8" lat="1" lon="2">
             <tag k="name" v="{text}"/></node>"#,
         );
         for (tail, version_wins) in [
@@ -479,7 +479,7 @@ mod tests {
         let path = scratch.path().join("bad.osc.gz");
         let text = "x".repeat(256);
         let xml = format!(
-            r#"<osmChange><modify>
+            r#"<osmChange version='0.6'><modify>
             <node id="1" lat="1" lon="2"><tag k="name" v="{text}"/></node>
             <node id="2" lat="1" lon="2"><tag k="missing"/><tag k="name" v="{text}"/></node>
             <node id="3" lat="1" lon="2"></way></modify></osmChange>"#,

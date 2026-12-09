@@ -32,49 +32,51 @@ Built with LLMs. See [LLM.md](LLM.md).
 
 ## Planet scale
 
-Every command listed below runs on the full planet on normal hardware, within 28 GB of RAM. Measured on bygg: AMD Ryzen 9 9950X3D2 (16c/32t), 30.5 GiB RAM, one NVMe SSD for input, output and scratch. Input: the 2026-02-23 indexed planet PBF (87 GB, 11.6B elements). Each row is one stored brokkr cell; the commit is on the row.
+Every command listed below runs on the full planet on normal hardware, within 28 GB of RAM. Measured on bygg: AMD Ryzen 9 9950X3D2 (16c/32t), 30.5 GiB RAM, one NVMe SSD for input, output and scratch. Input: the 2026-02-23 indexed planet PBF (87 GB, 11.6B elements). Each row is one stored brokkr cell, run one after another in table-measurement order by `scripts/readme-planet-cells.sh`; the commit is on the row. The cells are stored as `0fcba49c-dirty`: the tree differed from that commit only in documentation and the bench scripts.
 
 | Command | Wall | Peak anon RSS | Commit |
 |---------|------|---------------|--------|
-| `add-locations-to-ways --index-type external` ² | 294 s | 11.1 GiB | `53360af4` |
-| `apply-changes` (OSC-only daily diff, `zstd:1`) | 97.9 s | 1.79 GiB | `53360af4` |
-| `apply-changes --locations-on-ways` (daily diff, base keeps untagged nodes) ¹ | 256 s | 2.77 GiB | `53360af4` |
-| `build-geocode-index` | 176 s | 13.0 GiB | `53360af4` |
-| `cat` (indexdata generation) | 42.4 s | 72 MiB | `53360af4` |
-| `cat --clean version` | 140 s | 823 MiB | `53360af4` |
-| `cat --dedupe` (the planet merged with itself) | 206 s | 945 MiB | `53360af4` |
-| `cat --type way` (raw passthrough) | 31.8 s | 10 MiB | `53360af4` |
-| `check --ids` (streaming, default) | 17.3 s | 432 MiB | `53360af4` |
-| `check --ids --full` | 17.2 s | 451 MiB | `53360af4` |
-| `check --refs` | 19.8 s | 2.06 GiB | `53360af4` |
-| `diff -j 16` (two independent 47-day-apart planets, text) | 139 s | 1.20 GiB | `53360af4` |
-| `diff --format osc -j 16` (two independent 47-day-apart planets) | 151 s | 1.17 GiB | `53360af4` |
-| `extract --complete` (Europe bbox) | 115 s | 2.62 GiB | `53360af4` |
-| `extract --simple` (Europe bbox) | 108 s | 2.49 GiB | `53360af4` |
-| `extract --smart` (Europe bbox) | 128 s | 2.74 GiB | `53360af4` |
-| `getid` ³ | 0.10 s | not sampled | `53360af4` |
-| `getid --invert` | 61.8 s | 43 MiB | `53360af4` |
-| `getparents` | 16.4 s | 298 MiB | `53360af4` |
-| `inspect` (cold header walk) | 6.6 s | not sampled | `53360af4` |
-| `inspect --extended` | 27.8 s | 314 MiB | `53360af4` |
-| `inspect --nodes` | 18.7 s | 303 MiB | `53360af4` |
-| `inspect tags` (key counts, as `osmium tags-count`) | 24.3 s | 472 MiB | `53360af4` |
-| `merge-changes` (1-OSC daily) | 2.3 s | 21 MiB | `53360af4` |
-| `merge-changes` (7-OSC, ~1 week of dailies) | 3.5 s | 141 MiB | `53360af4` |
-| `multi-extract --simple -c` (5 regions, Europe bbox) | 119 s | 3.77 GiB | `53360af4` |
-| `multi-extract --smart -c` (5 regions, Europe bbox) | 432 s | 3.05 GiB | `53360af4` |
-| `renumber` | 135 s | 3.09 GiB | `53360af4` |
-| `sort` (already-sorted input) | 52.8 s | 9 MiB | `53360af4` |
-| `tags-filter` (default two-pass, `w/highway=primary`) | 56.1 s | 2.23 GiB | `53360af4` |
-| `tags-filter -i w/highway=primary` (invert-match) | 298 s | 6.76 GiB | `53360af4` |
-| `tags-filter -R highway=primary` | 34.4 s | 404 MiB | `53360af4` |
-| `time-filter` (snapshot, cutoff 2024-01-01) | 120 s | 688 MiB | `53360af4` |
+| `add-locations-to-ways --index-type external` ² | 319 s | 5.98 GiB | `0fcba49c` |
+| `apply-changes` (OSC-only daily diff, `zstd:1`) | 89.4 s | 1.54 GiB | `0fcba49c` |
+| `apply-changes --locations-on-ways` (daily diff, base keeps untagged nodes) ¹ | 194 s | 2.37 GiB | `0fcba49c` |
+| `build-geocode-index` | 85.0 s | 13.5 GiB | `0fcba49c` |
+| `cat` (indexdata generation) ⁴ | 85.0 s | 191 MiB | `0fcba49c` |
+| `cat --clean version` | 147 s | 768 MiB | `0fcba49c` |
+| `cat --dedupe` (the planet merged with itself) | 163 s | 787 MiB | `0fcba49c` |
+| `cat --type way` (raw passthrough) | 28.0 s | 154 MiB | `0fcba49c` |
+| `check --ids` (streaming, default) | 20.2 s | 330 MiB | `0fcba49c` |
+| `check --ids --full` | 20.1 s | 327 MiB | `0fcba49c` |
+| `check --refs` | 21.4 s | 2.08 GiB | `0fcba49c` |
+| `diff -j 16` (two independent 47-day-apart planets, text) | 113 s | 1.36 GiB | `0fcba49c` |
+| `diff --format osc -j 16` (two independent 47-day-apart planets) | 127 s | 1.29 GiB | `0fcba49c` |
+| `extract --complete` (Europe bbox) | 113 s | 2.64 GiB | `0fcba49c` |
+| `extract --simple` (Europe bbox) | 104 s | 2.45 GiB | `0fcba49c` |
+| `extract --smart` (Europe bbox) | 118 s | 2.74 GiB | `0fcba49c` |
+| `getid` ³ | 0.10 s | not sampled | `0fcba49c` |
+| `getid --invert` | 47.2 s | 291 MiB | `0fcba49c` |
+| `getparents` | 10.0 s | 356 MiB | `0fcba49c` |
+| `inspect` (cold header walk) | 0.40 s | not sampled | `0fcba49c` |
+| `inspect --extended` | 25.7 s | 336 MiB | `0fcba49c` |
+| `inspect --nodes` | 15.4 s | 300 MiB | `0fcba49c` |
+| `inspect tags` (key counts, as `osmium tags-count`) | 23.4 s | 460 MiB | `0fcba49c` |
+| `merge-changes` (1-OSC daily) | 0.85 s | 48 MiB | `0fcba49c` |
+| `merge-changes` (7-OSC, ~1 week of dailies) | 3.1 s | 204 MiB | `0fcba49c` |
+| `multi-extract --simple -c` (5 regions, Europe bbox) | 125 s | 3.71 GiB | `0fcba49c` |
+| `multi-extract --smart -c` (5 regions, Europe bbox) | 140 s | 4.22 GiB | `0fcba49c` |
+| `renumber` | 90.0 s | 4.14 GiB | `0fcba49c` |
+| `sort` (already-sorted input) ⁴ | 81.2 s | 15 MiB | `0fcba49c` |
+| `tags-filter` (default two-pass, `w/highway=primary`) | 35.3 s | 2.23 GiB | `0fcba49c` |
+| `tags-filter -i w/highway=primary` (invert-match) | 180 s | 6.90 GiB | `0fcba49c` |
+| `tags-filter -R highway=primary` | 32.2 s | 424 MiB | `0fcba49c` |
+| `time-filter` (snapshot, cutoff 2024-01-01) | 126 s | 1.23 GiB | `0fcba49c` |
 
 ¹ On a base made with `add-locations-to-ways --keep-untagged-nodes`, which the flag needs; on a base without its untagged nodes most of the diff's way references go unresolved and the command refuses. See [reference/performance/apply-changes.md](reference/performance/apply-changes.md).
 
-² Median of two cells, each the first after a trim; the cell-to-cell band on identical code is about 280-300 s.
+² Median of two cells (317 s and 321 s), each run after its own scratch trim (`embed-locations --fstrim yes`); the peak is the higher of the two.
 
 ³ Run after `inspect`, so the header walk was already cached; a cold `getid` pays about the `inspect` row's header walk on top. Runs this short are not reliably caught by the memory sampler.
+
+⁴ Both copy the 92 GB planet through to a new file, so the wall follows the drive's write state more than the code: these cells ran right after the two planet `diff` cells, with a mean device write wait of 27-35 ms per request against 0.2-0.3 ms just before them.
 
 `add-locations-to-ways` defaults to `--index-type auto`, which runs sparse unless the estimated coordinate store exceeds the page-cache budget it can read from the host, and then runs external. At planet scale the sparse store is larger than the page cache of a 28 GB host; the row above is `--index-type external`, the mode auto picks for planet on such a host.
 
@@ -198,22 +200,22 @@ CLI commands vs osmium 1.19.1 - Denmark (487 MB indexed), bygg, both tools start
 
 | Command | pbfhogg | osmium | speedup | Commit |
 |---------|---------|--------|---------|--------|
-| cat --type way (raw passthrough) | 162 ms | 1488 ms | 9.2x | `53360af4` |
-| sort (already sorted, indexdata) | 305 ms | 7681 ms | 25.2x | `53360af4` |
-| apply-changes (indexdata) | 308 ms | 4484 ms | 14.5x | `53360af4` |
-| add-locations-to-ways (sparse) ⁴ | 1401 ms | 7486 ms | 5.3x | `53360af4` |
-| add-locations-to-ways (external) ⁴ | 1938 ms | 7479 ms | 3.9x | `53360af4` |
-| tags-filter -R w/highway=primary | 162 ms | 360 ms | 2.2x | `53360af4` |
-| tags-filter -R amenity=restaurant | 229 ms | 802 ms | 3.5x | `53360af4` |
-| inspect tags (every key) | 208 ms | 1029 ms | 5.0x | `53360af4` |
-| inspect tags --type way | 161 ms | 389 ms | 2.4x | `53360af4` |
-| getid (9 elements) | 119 ms | 619 ms | 5.2x | `53360af4` |
+| cat --type way (raw passthrough) | 85 ms | 1505 ms | 17.8x | `0fcba49c` |
+| sort (already sorted, indexdata) | 272 ms | 7727 ms | 28.4x | `0fcba49c` |
+| apply-changes (indexdata) | 254 ms | 4580 ms | 18.0x | `0fcba49c` |
+| add-locations-to-ways (sparse) ⁵ | 862 ms | 7589 ms | 8.8x | `0fcba49c` |
+| add-locations-to-ways (external) ⁵ | 1742 ms | 7545 ms | 4.3x | `0fcba49c` |
+| tags-filter -R w/highway=primary | 107 ms | 370 ms | 3.4x | `0fcba49c` |
+| tags-filter -R amenity=restaurant | 256 ms | 811 ms | 3.2x | `0fcba49c` |
+| inspect tags (every key) | 163 ms | 1037 ms | 6.4x | `0fcba49c` |
+| inspect tags --type way | 99 ms | 417 ms | 4.2x | `0fcba49c` |
+| getid (9 elements) | 43 ms | 624 ms | 14.4x | `0fcba49c` |
 
-Times are the tool process's own wall, without the bench's cache-eviction preparation. osmium writes with `--fsync`.
+Times are the tool process's own wall, without the bench's cache-eviction preparation. osmium writes with `--fsync`. Each row is one `brokkr bench --rounds 3 --versus tool vs-osmium` invocation (`scripts/readme-vs-osmium.sh`).
 
 On Japan (2.4 GB indexed), `extract` of the dataset's Tokyo bbox with complete ways takes 2.4 s against osmium's 7.2 s, 2.9x, median of three alternating single runs at `4b08aa07` on bygg (`vs-osmium --row extract`).
 
-⁴ osmium has one add-locations-to-ways mode (run with `--keep-member-nodes`), so both rows time the same osmium command against pbfhogg's two index types.
+⁵ osmium has one add-locations-to-ways mode (run with `--keep-member-nodes`), so both rows time the same osmium command against pbfhogg's two index types.
 
 Library scenarios call the API through the `pbfhogg-harness` worker. List and verify them with the independent driver:
 

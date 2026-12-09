@@ -32,8 +32,8 @@ With pipelined writes, all compression modes converge to ~6.2s - the decode + wi
 
 ## CLI command benchmarks
 
-Denmark (487 MB indexed file, 59M elements), pbfhogg commit `53360af4`
-against osmium 1.19.1 on bygg, 2026-11-09. Both tools read the same
+Denmark (487 MB indexed file, 59M elements), pbfhogg commit `0fcba49c`
+against osmium 1.19.1 on bygg, 2026-12-09. Both tools read the same
 indexed file (`pbf.indexed`) with default options, and each run starts
 with that file (and the change file) evicted from the page cache.
 Each figure is the median of three single runs, the tools alternating,
@@ -45,11 +45,10 @@ add-locations-to-ways mode, so both add-locations-to-ways rows time the
 same osmium command against pbfhogg's two index types. The commands are
 the `vs-osmium` bench, `benches/compare/vs-osmium.lua`.
 
-The figures below were recorded with each tool's default compression
-(zlib level 6 on both). The bench now pins that on both sides
-explicitly on every row that writes a PBF (`--compression zlib:6` for
-pbfhogg, `pbf_compression=zlib,pbf_compression_level=6` for osmium), so
-a change of either tool's default cannot move the comparison. The
+The bench pins zlib level 6 on both sides on every row that writes a
+PBF (`--compression zlib:6` for pbfhogg,
+`pbf_compression=zlib,pbf_compression_level=6` for osmium), so a change
+of either tool's default cannot move the comparison. The
 timings do not establish that the two tools' outputs are equivalent: a
 successful exit proves the command ran. Whether the outputs agree is
 checked by the verifier, `brokkr run verify
@@ -57,13 +56,14 @@ CHECK`, whose checks run the same commands against osmium
 (reference/verify.md lists what each establishes).
 
 To rerun the table, run three invocations, `DATASET` the dataset and
-`OSC` an explicit key in its OSC table:
+`OSC` an explicit key in its OSC table (`scripts/readme-vs-osmium.sh`
+runs the osmium rows one invocation per row on Denmark):
 
 ```sh
-brokkr bench --rounds 4 --versus tool vs-osmium --dataset DATASET --variant indexed \
+brokkr bench --rounds 3 --versus tool vs-osmium --dataset DATASET --variant indexed \
   --row sort,tags-filter-highway,tags-filter-restaurant,cat-way,inspect-tags,inspect-tags-way,getid,altw-sparse,altw-external \
   --tool pbfhogg,osmium
-brokkr bench --rounds 4 --versus tool vs-osmium --dataset DATASET --variant indexed \
+brokkr bench --rounds 3 --versus tool vs-osmium --dataset DATASET --variant indexed \
   --row apply-changes --osc OSC --tool pbfhogg,osmium
 brokkr bench --iterations 3 vs-osmium --dataset DATASET --variant indexed --row inspect --tool pbfhogg
 ```
@@ -80,19 +80,19 @@ only on such a dataset.
 
 | Command | pbfhogg | osmium | speedup |
 |---------|---------|--------|---------|
-| inspect (indexdata) | **111 ms** | -- | answers from indexdata; no osmium counterpart |
-| sort (already sorted, indexdata) | **305 ms** | 7681 ms | **25.2x** |
-| apply-changes (indexdata) | **308 ms** | 4484 ms | **14.5x** |
-| tags-filter -R w/highway=primary | **162 ms** | 360 ms | **2.2x** |
-| tags-filter -R amenity=restaurant | **229 ms** | 802 ms | **3.5x** |
-| cat --type way (raw passthrough) | **162 ms** | 1488 ms | **9.2x** |
-| inspect tags (bare, every key) | **208 ms** | 1029 ms | **5.0x** |
-| inspect tags --type way | **161 ms** | 389 ms | **2.4x** |
-| getid (9 elements) | **119 ms** | 619 ms | **5.2x** |
-| add-locations-to-ways (sparse) | **1401 ms** | 7486 ms | **5.3x** |
-| add-locations-to-ways (external) | **1938 ms** | 7479 ms | **3.9x** |
+| inspect (indexdata) | **36 ms** | -- | answers from indexdata; no osmium counterpart |
+| sort (already sorted, indexdata) | **272 ms** | 7727 ms | **28.4x** |
+| apply-changes (indexdata) | **254 ms** | 4580 ms | **18.0x** |
+| tags-filter -R w/highway=primary | **107 ms** | 370 ms | **3.4x** |
+| tags-filter -R amenity=restaurant | **256 ms** | 811 ms | **3.2x** |
+| cat --type way (raw passthrough) | **85 ms** | 1505 ms | **17.8x** |
+| inspect tags (bare, every key) | **163 ms** | 1037 ms | **6.4x** |
+| inspect tags --type way | **99 ms** | 417 ms | **4.2x** |
+| getid (9 elements) | **43 ms** | 624 ms | **14.4x** |
+| add-locations-to-ways (sparse) | **862 ms** | 7589 ms | **8.8x** |
+| add-locations-to-ways (external) | **1742 ms** | 7545 ms | **4.3x** |
 
-The largest speedups come from blob passthrough (sort, apply-changes, cat --type) where pbfhogg avoids decompressing and re-compressing unmodified blobs entirely. The commands that answer from indexdata (inspect, inspect tags --type way, getid) spend most of their cold time walking the blob headers. Each header's position comes from the one before it, so on a cold cache a walk that reads one header at a time pays one device latency per blob. When the figures above were taken, the walk read ahead in 1 MiB windows on files of small blobs like this one. Since then, helper threads read the headers ahead of the walk instead, without reading the blob bodies between them.
+The largest speedups come from blob passthrough (sort, apply-changes, cat --type) where pbfhogg avoids decompressing and re-compressing unmodified blobs entirely. The commands that answer from indexdata (inspect, inspect tags --type way, getid) spend most of their cold time walking the blob headers. Each header's position comes from the one before it, so on a cold cache a walk that reads one header at a time pays one device latency per blob; helper threads read the headers ahead of the walk, without reading the blob bodies between them.
 
 ## Extract benchmarks
 
@@ -180,4 +180,4 @@ With pipelined writes (the production path), compression is dispatched to rayon 
 
 ## System
 
-The CLI command table was measured on bygg, AMD Ryzen 9 9950X3D2 (16c/32t), at commit `53360af4`. The read throughput, write throughput, extract and apply-changes with LocationsOnWays tables were measured on plantasjen, AMD Ryzen 9 5900X (12c/24t), 32 GB DDR4, NVMe SSD, at the older commits each table names; they have not been re-measured since. Measured with brokkr, and cross-validated with `brokkr run verify` for every command it compares against osmium (`inspect tags` is not among them).
+The CLI command table was measured on bygg, AMD Ryzen 9 9950X3D2 (16c/32t), at commit `0fcba49c`. The read throughput, write throughput, extract and apply-changes with LocationsOnWays tables were measured on plantasjen, AMD Ryzen 9 5900X (12c/24t), 32 GB DDR4, NVMe SSD, at the older commits each table names; they have not been re-measured since. Measured with brokkr, and cross-validated with `brokkr run verify` for every command it compares against osmium (`inspect tags` is not among them).

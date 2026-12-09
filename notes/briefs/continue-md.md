@@ -1,1 +1,0 @@
-Noted. Markdown-only changes (notes/, reference/, docs/) do not need a stop: keep going past them and stop only after an item that changes code, tests, bench scripts or config. Continue with PERF-015 / PERF-007.

@@ -504,6 +504,87 @@ file. Warm, the same walk is the 5 to 49 ms above. The next section is the
 fix; the inspect, inspect tags --type way and getid rows of the guide come
 from it.
 
+## README campaign (bygg, 2026-12-09, at `0fcba49c`)
+
+Every README table re-measured at one commit, before the release. Planet
+input `planet-20260223-reindexed.osm.pbf` (`indexed@e7f431ab`), the same
+file as the 2026-11-09 campaign below; peaks are `brokkr sidecar --stat
+anon`. Cells are stored as `0fcba49c-dirty`: the tree differed from the
+commit only in documentation and the two campaign scripts.
+
+Planet: `scripts/readme-planet-cells.sh`, one `--iterations 1` cell per
+row, sequential, in the 2026-11-09 campaign's order so each cell keeps its
+predecessor workload. Unlike that campaign, no write-heavy cell had a trim
+of its own (the trim rule in AGENTS.md reserves trims for matched A/B
+suites); only the two altw external cells trimmed scratch per iteration
+(`embed-locations --fstrim yes`). `cat` and `sort`, which copy the whole
+planet to a new file, ran right after the two `diff` cells and were
+write-bound: mean device write wait 35 ms (`cat`) and 27 ms (`sort`) per
+request across 87.7 GB written, against 0.2-0.3 ms in the gap before
+each. Their walls measure the drive's write state, not a regression.
+
+| Command | Wall | Peak | UUID |
+|---|---:|---:|---|
+| inspect, `--cache cold` | 0.40 s | - | `6c156eb7` |
+| getid, after inspect (warm headers) | 0.10 s | - | `1661f02d` |
+| check --refs | 21.4 s | 2.08 GiB | `571fe503` |
+| check --ids | 20.2 s | 330 MiB | `e6b073ec` |
+| check --ids --full | 20.1 s | 327 MiB | `3a412743` |
+| inspect --extended | 25.7 s | 336 MiB | `a10aac0c` |
+| inspect --nodes | 15.4 s | 300 MiB | `cadd043b` |
+| inspect tags | 23.4 s | 460 MiB | `4d44d60c` |
+| getparents | 10.0 s | 356 MiB | `b152cee8` |
+| getid --invert | 47.2 s | 291 MiB | `877210c9` |
+| merge-changes 4913 | 0.85 s | 48 MiB | `3ec4626f` |
+| merge-changes 4914..4920 | 3.08 s | 204 MiB | `ab97a7f0` |
+| tags-filter -R highway=primary | 32.2 s | 424 MiB | `53e47811` |
+| tags-filter, two-pass | 35.3 s | 2.23 GiB | `d5da0cdc` |
+| extract simple | 103.9 s | 2.45 GiB | `24dac3d8` |
+| extract complete | 113.3 s | 2.64 GiB | `5a2e4b43` |
+| extract smart | 118.0 s | 2.74 GiB | `c03e6fe4` |
+| multi-extract simple | 124.7 s | 3.71 GiB | `2d84757f` |
+| multi-extract smart | 139.6 s | 4.22 GiB | `e0a55ced` |
+| build-geocode-index | 85.0 s | 13.5 GiB | `eef94dba` |
+| diff text, base vs `20260411` | 113.2 s | 1.36 GiB | `c8e701bc` |
+| diff osc | 127.0 s | 1.29 GiB | `ac1593fc` |
+| cat | 85.0 s | 191 MiB | `88fbb500` |
+| cat --type way | 28.0 s | 154 MiB | `4137c4b7` |
+| sort | 81.2 s | 15 MiB | `1269456f` |
+| cat --clean | 147.3 s | 768 MiB | `4bb9d864` |
+| time-filter | 126.5 s | 1.23 GiB | `bd69cd05` |
+| renumber | 90.0 s | 4.14 GiB | `6cc02afa` |
+| tags-filter -i | 180.3 s | 6.90 GiB | `27943da0` |
+| cat --dedupe | 163.1 s | 787 MiB | `02f15fbd` |
+| apply-changes zstd:1 | 89.4 s | 1.54 GiB | `07348c4d` |
+| apply-changes -l, keep-untagged base | 194.2 s | 2.37 GiB | `613c8328` |
+| altw external, `--fstrim yes` | 321.2 s | 5.82 GiB | `0146b0a0` |
+| altw external, `--fstrim yes` | 317.5 s | 5.98 GiB | `4b8eae4b` |
+
+Against 2026-11-09: most read-side rows are faster or level, the writers
+are not comparable for the trim difference above, and the altw external
+peak roughly halved (11.1 to 6.0 GiB) at a slightly higher wall. The
+diff cells exit 1, as they should.
+
+vs-osmium, denmark `pbf.indexed`, `scripts/readme-vs-osmium.sh`: one
+`brokkr bench --rounds 3 --versus tool` invocation per row, inputs
+evicted, child walls, median of three:
+
+| Row | pbfhogg | osmium | Ratio | Invocation |
+|---|---:|---:|---:|---|
+| sort | 272 ms | 7727 ms | 28.4x | `d39aeb65` |
+| apply-changes, OSC 4705 | 254 ms | 4580 ms | 18.0x | `ac7f216f` |
+| cat --type way | 85 ms | 1505 ms | 17.8x | `ad6f665f` |
+| getid | 43 ms | 624 ms | 14.4x | `6fbd0b9b` |
+| altw sparse | 862 ms | 7589 ms | 8.8x | `e82373e4` |
+| inspect tags | 163 ms | 1037 ms | 6.4x | `bb73372f` |
+| altw external | 1742 ms | 7545 ms | 4.3x | `b83672ab` |
+| inspect tags --type way | 99 ms | 417 ms | 4.2x | `14aa109f` |
+| tags-filter -R w/highway=primary | 107 ms | 370 ms | 3.4x | `d24bc7b1` |
+| tags-filter -R amenity=restaurant | 256 ms | 811 ms | 3.2x | `1003caff` |
+
+inspect (pbfhogg only, `--iterations 3`, median of the three walls
+36.1, 35.8 and 36.3 ms): 36 ms, `cf0d5fb6`.
+
 ## README campaign (bygg, 2026-11-09, at `53360af4`)
 
 Every README table re-measured at one commit, in one detached run of

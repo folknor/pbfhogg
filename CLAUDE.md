@@ -52,7 +52,7 @@ Do not use your Memory functionality. Durable context belongs in CLAUDE.md or th
 
 Audience: library + CLI users deciding whether to upgrade. Not a commit digest.
 
-**Add:** breaking changes (removed flags, widened bounds, format bumps); new capabilities; behavior changes at the same surface (silent truncation → hard error, new warnings); user-visible bug fixes; perf changes large enough to matter (headline numbers, not 5% sub-phase deltas).
+**Add:** breaking changes (removed flags, widened bounds, format bumps); new capabilities; behavior changes at the same surface (silent truncation → hard error, new warnings); user-visible bug fixes; perf changes large enough to matter, stated in words only ("significantly faster", "reduced memory", "less I/O"), never with figures: numbers live in the README and `reference/performance/`.
 
 **Skip:** internal refactors, module splits, helper extractions; sidecar instrumentation (markers, counters, `hotpath`) - serves brokkr, not users; F-numbered fix rollups; sub-phase timings that don't move the headline; test additions, code-quality cleanups, dead-code removal; doc-file edits (CORRECTNESS.md, DEVIATIONS.md, notes/*.md); private internals.
 

@@ -909,7 +909,7 @@ checks do not resolve string indices, for one. The default index-only report
 decodes no payload and reports the stored claims, so it can succeed on the same
 file.
 
-On indexed PBFs, uses an index-only fast path that reads blob headers without decompression. On Denmark (487 MB indexed), this took 111 ms at commit `53360af4` on bygg (2026-11-09, median of three cold-input runs); see [reference/performance/cross-command.md, README campaign](https://github.com/folknor/pbfhogg/blob/main/reference/performance/cross-command.md#readme-campaign-bygg-2026-11-09-at-53360af4).
+On indexed PBFs, uses an index-only fast path that reads blob headers without decompression. On Denmark (487 MB indexed), this took 36 ms at commit `0fcba49c` on bygg (2026-12-09, median of three cold-input runs); see [reference/performance/cross-command.md, README campaign](https://github.com/folknor/pbfhogg/blob/main/reference/performance/cross-command.md#readme-campaign-bygg-2026-12-09-at-0fcba49c).
 
 ```
 pbfhogg inspect [OPTIONS] <FILE>

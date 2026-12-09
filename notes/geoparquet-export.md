@@ -108,7 +108,7 @@ OSM tags are sparse key-value; Parquet wants a schema. Options:
 ## Inherited gaps
 
 - Relations -> MultiPolygon is still export v2 work
-  (notes/geojson-export-design.md); until it lands, geoparquet export
+  (the "GeoJSON export v2" item in notes/todo.md); until it lands, geoparquet export
   emits the same node/way surface as GeoJSON and `geometry_types`
   stays `["Point", "LineString", "Polygon"]`.
 - Way export still requires `LocationsOnWays` input, same as GeoJSON.

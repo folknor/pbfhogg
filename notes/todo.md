@@ -53,15 +53,42 @@ admission and the regressions.
   orchestrate spec loop before implementation. Supersedes the parked
   GeoPackage idea in the GeoJSON design note's deferred ledger.
 
-- [ ] **GeoJSON export v2**
-  ([notes/geojson-export-design.md](geojson-export-design.md)):
-  relations -> MultiPolygon, raw-PBF index fallback, verify. Same
-  `export` command GeoParquet extends, so touch it once for both formats.
-  The throughput baseline is the `geojson-export` script bench. The
-  verify, pbfhogg-verify's since brokkr#139 closed, judges only the agreement surface (ways and nodes both tools
-  export, by ID, geometry within a tolerance, tags), which needs pbfhogg
-  to state the contract first, in ADR-0010 or the design note: which
-  divergences from `osmium export` are allowed and which are bugs.
+- [ ] **GeoJSON export v2.** Same `export` command GeoParquet extends, so
+  touch it once for both formats. The throughput baseline is the
+  `geojson-export` script bench. v1's design questions (identity, precision,
+  area rule, enriched input) are settled in ADR-0010. Deferred, none
+  scheduled:
+  - **Relations to MultiPolygon.** v1 emits no relation features. Needs ring
+    assembly from member ways with outer and inner roles and holes;
+    `geo/rings.rs` (the geocode admin assembler) and extract's smart
+    strategy are the starting points.
+  - **Raw-PBF fallback.** Way export needs `LocationsOnWays` or
+    `--resolve-way-locations` (the sparse join); an input without either is
+    refused.
+  - **Configurable coordinate precision** (fixed at 7 decimals, trailing
+    zeros trimmed) and **configurable area rules** (fixed `AREA_KEYS` plus
+    `area=yes|no`; osmium reads a config file).
+  - **True bbox overlap for ways.** The way bbox filter is vertex-only: a
+    way crossing the box with no vertex in it, or a polygon enclosing the
+    box, is dropped.
+  - **Verify.** pbfhogg-verify has no export check (brokkr#139 closed). It
+    must judge only the agreement surface (ways and nodes both tools export,
+    by ID, geometry within 1e-7, the expected property set, not an
+    intersection of keys), with osmium pinned to an invocation that emits
+    `@id` and `@type`, and needs pbfhogg to state first, in ADR-0010, which
+    divergences from `osmium export` are allowed and which are bugs.
+  - GeoPackage output is superseded by the GeoParquet item above.
+
+- [ ] **Move CORRECTNESS.md and DEVIATIONS.md into `reference/`.** Both are
+  must-be-true documents of how the thing is built and why, and neither is a
+  tooling-found root file, so the root exemption does not cover them
+  (`LIBRARY.md` is `readme` in `Cargo.toml` and `LLM.md` is a licensing
+  statement, so those two stay). They are cited from tens of places,
+  source and tests included, some by anchor (`reference/osmium-parity.md`
+  links `../DEVIATIONS.md#...`, `docs/cli/commands.md` and the site link
+  DEVIATIONS sections by GitHub URL). A move needs anchor-preserving link
+  rewrites, the `DURABLE_ROOT_DOCS` set in `scripts/check_doc_links.py`, and
+  the GitHub URLs the site's pages use.
 
 ## CLI surface redesign (deferred past 0.6.0, to 0.7.0)
 
@@ -248,8 +275,29 @@ are removed; git history keeps them. Detail stays in notes/.
 
 **Active arcs (large open engineering, pick deliberately)**
 
-- Geocode builder rewrite G1-G4
-  ([notes/geocode-build-opportunities.md](geocode-build-opportunities.md)).
+- Geocode builder rewrites, from a 2026-04-25 review. The phase weights it
+  rested on (planet about 435 s, Pass 2a 65 s, Pass 1 relations 42 s, Pass 3
+  Stage B 57 s and the RSS peak) are long stale, since the build is about
+  79 s now (`reference/performance/geocode.md`): re-profile before picking
+  one. The relevant-way extraction store (G1) landed in `9d9a2a79`.
+  - **DenseNodes wire scanner for Pass 2a.** Walk packed IDs, coordinates
+    and tags directly instead of building `PrimitiveBlock`s, resolving the
+    `addr:*` string indices once per blob; DenseInfo and tag boundaries must
+    stay aligned with node rows.
+  - **Relation wire scanner for Pass 1.** The relation-only schedule landed
+    in `da55488a`; Pass 1 still goes through the generic classify path.
+    Extract only admin and postal tags and way members with roles; `inner`
+    versus outer parsing must match exactly.
+  - **Packed bounded Pass 3 Stage B finalizer.** A 16-byte aligned bucket
+    record instead of 15-byte records parsed into padded structs, a bounded
+    worker set instead of every bucket resident, radix partitioning on cell
+    ID, an ordered writer keeping global cell order. Targets wall and peak
+    RSS; scratch grows about 6.7 %.
+  - **Stage A fine and coarse fusion** (`bucketed_cell_assignment_fused`,
+    `0d5a6dd`): the address half is the whole win; the street and
+    interpolation half made the per-call body 60 % slower. Options were a
+    partial revert, workers emitting fine cells only with coarse parents
+    derived serially, or accept.
 
 **Deferred with explicit triggers - do not chase without the trigger**
 
@@ -469,11 +517,6 @@ Conditional measurement work; run only when the stated question arises:
   outstanding seqs by count (`crates/lib/src/commands/apply_changes/window.rs`, 512, non-binding
   at planet with in-flight peaks of 300-410); a byte budget here would
   replace that window, not sit beside it.
-
-- [ ] **glibc's mmap threshold, per command.** A CLI-wide fixed threshold
-  was ruled out at planet; a per-command choice, the measurements it still
-  needs across dataset sizes and hosts, and the structural route (recycling
-  blob-scale buffers) are in `notes/mmap-threshold.md`.
 
 - [ ] **Expose phase events as a proper Rust event/hook API** - wrap
   instrumentation calls in per-command `probes` modules, then swap the

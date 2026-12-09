@@ -36,9 +36,10 @@
 //! - A geometry with an edge spanning more than 180 degrees of longitude
 //!   (osmium documents such polygons as unsupported) is periodic: see
 //!   [`Periodic`].
-//! - A ring with zero signed area, or with a coordinate outside the WGS84
-//!   domain before rounding, is refused where osmium would accept it; the
-//!   user gets an error, never a different extract.
+//! - A ring with zero signed area (judged once unwrapped in a crossing
+//!   geometry), or with a coordinate outside the WGS84 domain before
+//!   rounding, is refused where osmium would accept it; the user gets an
+//!   error, never a different extract.
 //!
 //! This is extract's own predicate. `crate::geo::point_in_polygon` is the
 //! geocode index's f64 test on simplified admin rings, whose contract is not
@@ -294,9 +295,16 @@ impl Polygon {
                         .any(|h| crate::geo::ring_crosses_antimeridian(h))
             });
             let g = if crossing {
+                // Each ring's area is judged once lifted (`Lifted::new`).
                 any_periodic = true;
                 Geometry::Periodic(prepare_periodic(geometry)?)
             } else {
+                for poly in geometry {
+                    require_area(&poly.exterior)?;
+                    for hole in &poly.holes {
+                        require_area(hole)?;
+                    }
+                }
                 Geometry::Planar(prepare_planar(geometry))
             };
             let rings: &[Rings] = match &g {
@@ -484,7 +492,7 @@ impl Lifted {
         let ring = closed(ring);
         let turns = unwrap_turns(&ring)?;
         #[allow(clippy::cast_precision_loss)]
-        let f64s = ring
+        let f64s: Vec<(f64, f64)> = ring
             .iter()
             .zip(&turns)
             .map(|(&(x, y), &k)| (x + 360.0 * k as f64, y))
@@ -494,6 +502,7 @@ impl Lifted {
             .zip(&turns)
             .map(|(&(x, y), &k)| (to_fix(x) + k * TURN, to_fix(y)))
             .collect();
+        require_area(&f64s)?;
         let lifted = Self { f64s, ints };
         let (lo, hi) = lifted.x_range();
         if hi - lo >= TURN {
@@ -556,8 +565,9 @@ fn prepare_periodic(geometry: &[PolygonRings]) -> Result<Periodic> {
     Ok(Periodic { members })
 }
 
-/// The ring checks pbfhogg refuses on, where osmium would select from a
-/// ring with no interior or round an out-of-domain value into range.
+/// The ring checks pbfhogg refuses on before any unwrapping, where osmium
+/// would select from a ring with too few positions or round an
+/// out-of-domain value into range. The area is [`require_area`]'s.
 fn validate_ring(ring: &[(f64, f64)]) -> Result<()> {
     // A one- or two-point ring has a bounding box but no interior, so
     // accepting it turns a malformed polygon into a successful empty
@@ -573,14 +583,24 @@ fn validate_ring(ring: &[(f64, f64)]) -> Result<()> {
         crate::coord_pack::validate_lat("polygon latitude", lat)
             .map_err(Error::invalid_data_from)?;
     }
-    // Self-intersections are deliberately not rejected: osmium extract
-    // accepts them too, and the shared crossing parity decides them the same
-    // way. A ring can still collapse to a line or point (fewer than three
-    // distinct positions, or all collinear) and so have no interior to
-    // select; so can a ring whose signed area cancels, including a
-    // symmetric bow-tie. Taking the shoelace sum relative to the first
-    // position makes the closing edge's term zero, so this is the full area
-    // whether or not the input repeats its first position.
+    Ok(())
+}
+
+/// Refuses a ring with no interior, judged on the coordinates membership
+/// uses: the input for a planar geometry, the lifted ring for one that
+/// crosses the antimeridian (a ring that is a line once unwrapped would
+/// select nothing, and one whose wrapped spelling happens to be a line can
+/// enclose an area).
+///
+/// Self-intersections are deliberately not rejected: osmium extract
+/// accepts them too, and the shared crossing parity decides them the same
+/// way. A ring can still collapse to a line or point (fewer than three
+/// distinct positions, or all collinear) and so have no interior to select;
+/// so can a ring whose signed area cancels, including a symmetric bow-tie.
+/// Taking the shoelace sum relative to the first position makes the closing
+/// edge's term zero, so this is the full area whether or not the input
+/// repeats its first position.
+fn require_area(ring: &[(f64, f64)]) -> Result<()> {
     let origin = ring[0];
     let twice_area = ring
         .windows(2)
@@ -881,5 +901,43 @@ mod tests {
         .err()
         .expect("winding ring must be refused");
         assert!(err.to_string().contains("winds around a pole"), "{err}");
+    }
+
+    #[test]
+    fn a_crossing_ring_is_judged_on_its_unwrapped_area() {
+        // Not a line as written, but (179,0), (181,2), (180,1) once
+        // unwrapped: no interior, so nothing to select.
+        let line = ring(&[(179.0, 0.0), (-179.0, 2.0), (180.0, 1.0), (179.0, 0.0)]);
+        let err = Polygon::new(&[vec![PolygonRings {
+            exterior: line,
+            holes: vec![],
+        }]])
+        .err()
+        .expect("a ring that is a line once unwrapped must be refused");
+        assert!(err.to_string().contains("non-zero area"), "{err}");
+
+        // A non-crossing ring of a crossing geometry keeps its own area.
+        let crossing = ring(&[(179.0, 0.0), (-179.0, 0.0), (-179.0, 2.0), (179.0, 2.0)]);
+        let flat = ring(&[(10.0, 0.0), (11.0, 0.0), (12.0, 0.0)]);
+        let err = Polygon::new(&[vec![
+            PolygonRings {
+                exterior: crossing.clone(),
+                holes: vec![],
+            },
+            PolygonRings {
+                exterior: flat,
+                holes: vec![],
+            },
+        ]])
+        .err()
+        .expect("a collinear member must be refused");
+        assert!(err.to_string().contains("non-zero area"), "{err}");
+        assert!(
+            Polygon::new(&[vec![PolygonRings {
+                exterior: crossing,
+                holes: vec![],
+            }]])
+            .is_ok()
+        );
     }
 }

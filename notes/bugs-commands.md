@@ -41,54 +41,6 @@ members separately. The reasoning for today's behaviour is now commented in
 ADR-0007 declares prepass features only on whole-blob copies). Maintainer
 decision, still open: is a renumbered prepass file worth declaring pins on?
 
-## CMD-024 - Polygon ring-area validation runs before antimeridian unwrapping
-
-Reported by: extract (flagged as a surprising policy, not counted as a defect).
-
-Ring-area validation (`extract/polygon.rs`) runs before antimeridian
-unwrapping. `[(179,0),(-179,2),(180,1),(179,0)]` passes validation although
-its unwrapped geometry is collinear. Conversely, some unwrapped triangles with
-nonzero area are refused because their wrapped coordinates have zero area. The
-recorded raw-ring refusal policy explains the second case, and the hunter did
-not count widening the accepted set as a defect. DEVIATIONS.md ("extract:
-polygon input beyond osmium") records the zero-area refusal but not that it
-is judged on the wrapped coordinates.
-
-Scouted 2026-12-09 (`.plans/scout-extract-polygon.md`), verified at
-`a920b973`:
-
-- Origin of the check: `3459a4a2` (2026-10-22) added the shoelace
-  `== 0.0` refusal in `parse_ring` ("polygon ring must enclose a non-zero
-  area"), before extract had any unwrapping. `59802597` (2026-11-03)
-  moved it into `Polygon::new` / `validate_ring` and introduced the
-  unwrapping in the same commit, leaving the check on the raw ring. No
-  commit or ruling chose wrapped over unwrapped; the order is an accident
-  of the move.
-- `validate_ring` runs on raw f64 lon/lat for every ring, before
-  `geo::ring_crosses_antimeridian` and before `unwrap_turns` /
-  `Lifted::new`. Orientation is already judged on the lifted ring.
-- The ticket's ring passes by hand calculation on the raw coordinates and
-  is collinear unwrapped: it is accepted and selects nothing, an empty
-  extract with exit 0, which is the silent wrong answer `3459a4a2` was
-  written to refuse.
-- No test has a zero-area crossing ring, or a crossing triangle refused
-  for its wrapped area. Unit tests `antimeridian_rectangle`,
-  `periodic_hole_stays_with_its_outer`,
-  `a_ring_winding_around_a_pole_is_refused` (polygon.rs) and
-  `polygon_rejects_degenerate_exterior_without_publishing_output`
-  (`cli_extract.rs`) are the neighbours to extend.
-- Documents stating the refusal without the caveat: DEVIATIONS.md
-  "extract: polygon input beyond osmium", the `polygon.rs` module doc,
-  `docs/cli/osmium-parity.md` and `reference/osmium-parity.md` polygon
-  rows. osmium checks only three positions, no area, and does not support
-  antimeridian polygons at all.
-- Lateral: `extract/mod.rs` `parse_ring` repeats the three-position check
-  `validate_ring` also makes.
-
-Recommendation (2026-12-09): judge the area on the lifted ring for a
-crossing geometry, so the refusal means what it says on both paths. A
-small change confined to `extract/polygon.rs`, not core.
-
 ## CMD-050 - Cut workloads peak at twice the control, and the doubling is unattributed
 
 Reported by: the CMD-049 implementer (2026-11-19); narrowed by spars

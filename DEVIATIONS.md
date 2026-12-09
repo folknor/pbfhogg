@@ -718,7 +718,8 @@ turn east and west; the region's box spans every longitude. A crossing ring
 whose unwrapped path does not close (it circles a pole) or that spans 360
 degrees is refused. A coordinate array may carry a third number (altitude),
 which is ignored. A coordinate outside the WGS84 domain before rounding, and
-a ring of zero signed area, are refused.
+a ring of zero signed area, are refused; the area of a ring in a crossing
+geometry is judged once unwrapped, on the ring membership uses.
 
 **Impact:** A FeatureCollection of several features selects their union
 where osmium selects the first. An open ring selects what its closed form

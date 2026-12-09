@@ -1727,6 +1727,12 @@
 
 ### Fixed
 
+- **`extract` judges an antimeridian polygon's area once unwrapped.** The
+  zero-area refusal ran on the ring as written, so a crossing ring that is a
+  line once unwrapped was accepted and selected nothing, a silent empty
+  extract. Such a ring is now refused like any other ring without an
+  interior.
+
 - **OSC input must declare `version="0.6"` on its root.** `apply-changes`,
   `merge-changes` and `tags-filter --input-kind osc` read an `<osmChange>`
   root with no `version`, an empty one or another value. They now refuse it

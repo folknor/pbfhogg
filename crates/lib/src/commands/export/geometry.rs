@@ -301,7 +301,11 @@ pub(super) struct WayShape {
 
 /// Judges a way's formatted positions: `None` when its geometry is invalid.
 /// Every position already lies in the geographic domain
-/// ([`Positions::fill_way`]). A LineString needs two positions. An area ring
+/// ([`Positions::fill_way`]). A LineString needs two positions, not two
+/// distinct ones: a way whose positions all coincide is written, as RFC 7946
+/// allows and as osmium export's GeoJSON writer does (it writes the way's
+/// nodes as they are; only its WKB and WKT writers collapse repeated
+/// locations and refuse what is left below two). An area ring
 /// is judged by one rule, on the coordinates it emits: a non-zero exact
 /// emitted twice-area. That rejects rings that are collinear or that
 /// rounding to seven decimals collapses, which a check on the unrounded

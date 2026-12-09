@@ -21,7 +21,9 @@ use crate::tunables::{EXPORT_CONSUMER_BATCH_BYTES, EXPORT_WORKER_CHUNK_CAP};
 use crate::{Element, ElementKind, ElementReader, PrimitiveBlock};
 
 use geometry::{Ordinate, Positions, is_area_tags, way_shape, write_point, write_way};
-use properties::{EscapedStrings, MetaClaims, SeenKeys, Stop, reserve, write_properties};
+use properties::{
+    EscapedStrings, MetaClaims, SeenKeys, Stop, emits_tag, reserve, write_properties,
+};
 use writer::FeatureWriter;
 
 pub(super) use located::LocatedExport;
@@ -119,7 +121,7 @@ fn admits_ways(types: ExportTypes) -> bool {
     matches!(types, ExportTypes::All | ExportTypes::WaysOnly)
 }
 
-// All three call sites pass node_kind() or way_kind(), each exactly one kind.
+// Every call site passes node_kind() or way_kind(), each exactly one kind.
 // With that invariant, the implication tests below mean that the expression
 // admits that kind; this is not a test for overlapping multi-kind filters.
 // Export's filter is optional: no expressions means accept, whereas the PBF
@@ -408,7 +410,7 @@ impl<'a> Feature<'_, 'a> {
         T: Iterator<Item = (&'a str, &'a str)> + Clone,
     {
         let opts = self.opts;
-        if tags.clone().next().is_none() {
+        if !tags.clone().any(|(key, _)| emits_tag(key, opts)) {
             self.chunk.stats.skipped_untagged_nodes += 1;
             return Ok(false);
         }
@@ -454,7 +456,7 @@ impl<'a> Feature<'_, 'a> {
     fn way(&mut self, way: &crate::Way<'a>) -> Result<bool, Stop> {
         let opts = self.opts;
         let tags = way.tags();
-        if tags.clone().next().is_none() {
+        if !tags.clone().any(|(key, _)| emits_tag(key, opts)) {
             self.chunk.stats.skipped_untagged_ways += 1;
             return Ok(false);
         }
@@ -866,6 +868,51 @@ mod tests {
         assert_eq!(run(ExportTypes::All, 2), (vec![n, w], 1));
         assert_eq!(run(ExportTypes::WaysOnly, usize::MAX), (vec![w], 0));
         assert_eq!(run(ExportTypes::NodesOnly, usize::MAX), (vec![n, n], 2));
+    }
+
+    #[test]
+    fn an_element_whose_every_tag_is_dropped_is_untagged() {
+        use crate::read::wire_fixtures::{Group, block, dense};
+
+        // Node 1 carries only a reserved name, node 2 only `name`, node 3
+        // only `@user`, which is reserved under `--metadata` alone.
+        let nodes = Group {
+            dense: Some(dense(
+                &[(1, 10, 20), (2, 30, 40), (3, 50, 60)],
+                &[1, 2, 0, 3, 2, 0, 4, 2, 0],
+            )),
+            ..Group::default()
+        };
+        let bytes = block(&["", "@id", "x", "name", "@user"], &[nodes]);
+        let block = PrimitiveBlock::from_vec(bytes).expect("decode");
+
+        let run = |metadata, properties: Option<&[&str]>| {
+            let mut opts = options(ExportFormat::GeoJsonSeq, metadata);
+            opts.properties =
+                properties.map(|keys| keys.iter().map(|key| (*key).to_owned()).collect());
+            let mut chunk = Chunk::default();
+            let done = format_block(
+                &block,
+                &opts,
+                &mut Positions::default(),
+                &mut EscapedStrings::default(),
+                &mut chunk,
+                usize::MAX,
+                &mut |_| true,
+            );
+            assert!(done.is_ok());
+            let text = String::from_utf8(chunk.bytes).expect("UTF-8");
+            let ids: Vec<_> = text
+                .match_indices("\"@id\":")
+                .map(|(at, m)| text[at + m.len()..].chars().next())
+                .collect();
+            (ids, chunk.stats.skipped_untagged_nodes)
+        };
+        let (two, three) = (Some('2'), Some('3'));
+        assert_eq!(run(false, None), (vec![two, three], 1));
+        assert_eq!(run(true, None), (vec![two], 2));
+        assert_eq!(run(false, Some(&["@user"])), (vec![three], 2));
+        assert_eq!(run(true, Some(&["@user"])), (vec![], 3));
     }
 
     #[test]

@@ -108,6 +108,18 @@ fn is_reserved(key: &str, metadata: bool) -> bool {
             ))
 }
 
+/// Whether a tag of this key becomes a property: not reserved, and kept by
+/// the `--properties` whitelist when one is given. An element with no such
+/// tag is untagged, as osmium export judges it after dropping the tags it
+/// filters or names like an attribute.
+pub(super) fn emits_tag(key: &str, opts: &ExportOptions) -> bool {
+    !is_reserved(key, opts.metadata)
+        && opts
+            .properties
+            .as_ref()
+            .is_none_or(|keys| keys.contains(key))
+}
+
 /// Keys already emitted for one feature, so the first occurrence of a
 /// duplicate source key wins. A linear scan over the few keys an element
 /// carries, switching to a hash set past a handful so a pathological
@@ -213,13 +225,7 @@ where
 
     seen.clear();
     for (key, value) in tags {
-        if is_reserved(key, opts.metadata)
-            || !seen.insert(key)
-            || opts
-                .properties
-                .as_ref()
-                .is_some_and(|keys| !keys.contains(key))
-        {
+        if !emits_tag(key, opts) || !seen.insert(key) {
             continue;
         }
         buf.push(b',');

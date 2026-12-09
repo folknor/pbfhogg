@@ -32,6 +32,48 @@ is `0.6`. DEVIATIONS.md "OSC input: the root level is stricter than
 libosmium" does not record this. Either refuse a missing or other version
 or record the deviation.
 
+Scouted 2026-12-09 (`.plans/scout-versions.md`), verified at `a920b973`:
+
+- Filed by `0a986fbc` (2026-11-24) as a lateral of the lexical-checks
+  work; text unchanged since. No scout report, reproduction or user ruling
+  behind it.
+- libosmium (`xml_input_format.hpp` `top_level_element`) applies the
+  check to both `<osm>` and `<osmChange>`, and an empty `version=""`
+  throws too (`strcmp("", "0.6") != 0`). Messages: "Can not read file
+  without version (missing version attribute on osm element)." and "Can
+  not read file with version " + v. Its tests are `101-missing_version`,
+  `102-wrong_version`, `103-old_version` in `testdata-xml.cpp`.
+  osmium-tool adds nothing of its own. Every osmium-tool OSC fixture
+  carries `version="0.6"`.
+- The reader has never validated the root version. The `Level::Doc` arm
+  of `handle_open` (`osc/xml_parse.rs`) checks the root name and runs
+  `check_attrs` (lexical only, since `fa235757`). Every pbfhogg OSC
+  writer emits `version="0.6"` (`merge_changes/mod.rs`,
+  `tags_filter/osc.rs`, `diff/derive.rs`).
+- Framed parallel parsing: `Continuation::prefix` primes later spans with
+  a bare `<osmChange>` and starts them at `Level::Root`, so only the first
+  span reaches the Doc arm. That is where a check belongs; later spans
+  never see the root.
+- Test churn if refused: about 30 library unit tests build a root with no
+  version (`osc/xml_parse/apply.rs`, `xml_parse/framer.rs` about 20 cases,
+  `osc/sorted.rs`, the two `osc/write.rs` round-trip tests,
+  `cli_output_contract.rs` truncated `<osmChange><create>`).
+  `crates/lib/tests/osc_parser_parity.rs` already uses `version="0.6"`
+  everywhere and is the natural home of a cross-consumer refusal test
+  (`assert_all_refuse`). The verifier's own parser (`crates/verify/src/osc.rs`)
+  links no pbfhogg code and is unaffected.
+- Precedent for the change shape: `0a986fbc`, `b6dff3df`, `d32febb0`
+  landed reader refusals with CORRECTNESS.md, DEVIATIONS.md,
+  `docs/cli/commands.md` (OSC input contract) and CHANGELOG together.
+  The lexical checks cost +1.8 % on planet merge-changes
+  (`reference/performance/merge-changes.md` "XML lexical checks"); a root
+  check runs once per document.
+- If the DEVIATIONS heading is renamed, the anchor linked from
+  `reference/osmium-parity.md` and `docs/cli/osmium-parity.md` breaks.
+
+Recommendation (2026-12-09): refuse a missing, empty or non-`0.6` root
+version, as libosmium does; the reader is already stricter at the root.
+
 ## CMD-074 - renumber could keep SharedNodePins-v1 it already carries
 
 Reported by: the renumber LocationsOnWays item (2026-11-24), spar
@@ -65,16 +107,40 @@ not count widening the accepted set as a defect. DEVIATIONS.md ("extract:
 polygon input beyond osmium") records the zero-area refusal but not that it
 is judged on the wrapped coordinates.
 
-## CMD-058 - Export writes LineStrings whose emitted positions all coincide
+Scouted 2026-12-09 (`.plans/scout-extract-polygon.md`), verified at
+`a920b973`:
 
-Reported by: export polygon-degeneracy work [P3].
+- Origin of the check: `3459a4a2` (2026-10-22) added the shoelace
+  `== 0.0` refusal in `parse_ring` ("polygon ring must enclose a non-zero
+  area"), before extract had any unwrapping. `59802597` (2026-11-03)
+  moved it into `Polygon::new` / `validate_ring` and introduced the
+  unwrapping in the same commit, leaving the check on the raw ring. No
+  commit or ruling chose wrapped over unwrapped; the order is an accident
+  of the move.
+- `validate_ring` runs on raw f64 lon/lat for every ring, before
+  `geo::ring_crosses_antimeridian` and before `unwrap_turns` /
+  `Lifted::new`. Orientation is already judged on the lifted ring.
+- The ticket's ring passes by hand calculation on the raw coordinates and
+  is collinear unwrapped: it is accepted and selects nothing, an empty
+  extract with exit 0, which is the silent wrong answer `3459a4a2` was
+  written to refuse.
+- No test has a zero-area crossing ring, or a crossing triangle refused
+  for its wrapped area. Unit tests `antimeridian_rectangle`,
+  `periodic_hole_stays_with_its_outer`,
+  `a_ring_winding_around_a_pole_is_refused` (polygon.rs) and
+  `polygon_rejects_degenerate_exterior_without_publishing_output`
+  (`cli_extract.rs`) are the neighbours to extend.
+- Documents stating the refusal without the caveat: DEVIATIONS.md
+  "extract: polygon input beyond osmium", the `polygon.rs` module doc,
+  `docs/cli/osmium-parity.md` and `reference/osmium-parity.md` polygon
+  rows. osmium checks only three positions, no area, and does not support
+  antimeridian polygons at all.
+- Lateral: `extract/mod.rs` `parse_ring` repeats the three-position check
+  `validate_ring` also makes.
 
-`way_shape` (`export/geometry.rs`, formerly `write_way_geometry`) rejects a
-LineString only below two emitted positions, counted without de-duplication. A way `[(0,0),(0,0)]`, or one whose distinct positions all
-round to one seven-decimal position, is written and counted as exported.
-RFC 7946 asks for two or more positions, which such a line has, so whether it
-is invalid is a policy question; libosmium's `use_nodes::unique` would
-collapse it and refuse it. Polygons are already judged on emitted area.
+Recommendation (2026-12-09): judge the area on the lifted ring for a
+crossing geometry, so the refusal means what it says on both paths. A
+small change confined to `extract/polygon.rs`, not core.
 
 ## CMD-050 - Cut workloads peak at twice the control, and the doubling is unattributed
 
@@ -118,20 +184,3 @@ representation without per-record heap allocations (one string arena or
 borrowed decoded block per worker result, encoded by the batch), then
 a matched planet cell. The way phase (280 s at 7.8 cores) likely has the
 same shape and was not attributed.
-
-## CMD-121 - Export writes a feature whose every tag was a reserved name
-
-Reported by: the CMD-038 scout (2026-12-08), lateral; verified at
-`ded3e9fc`.
-
-`export` decides whether a node or way is tagged from its raw tag iterator
-(`node` and `way` in `crates/lib/src/commands/export/mod.rs` test
-`tags.clone().next()`), before reserved-name suppression in
-`properties.rs`. A node whose only tag is `@id=x` (or, under
-`--metadata`, `@user=x`) is therefore exported as a feature carrying only
-identity properties. osmium export's `add_tags` reports no tags when every
-tag was dropped and skips the feature unless `keep_untagged` is set
-(`export_format_json.cpp`). No test, DEVIATIONS.md entry or CLI reference
-text covers the case. Either judge "tagged" after suppression, as osmium
-does, or record the difference in DEVIATIONS.md and the export section of
-`docs/cli/commands.md`.

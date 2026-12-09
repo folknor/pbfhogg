@@ -32,6 +32,39 @@ Admin lookup still works, so refusing the pair at option validation would also
 reject useful admin-only builds. Policy question: refuse the pair, refuse it
 only when the output has no admin polygons, or document it.
 
+Scouted 2026-12-09 (`.plans/scout-geocode.md`), verified at `a920b973`:
+
+- Filed by `36b9b839` (2026-11-20) with the empty-index gate change; text
+  unchanged since. No spar transcript or ruling survives.
+- Zero was admitted on purpose: `a8bdc631` (2026-10-22) added
+  `header_rejects_invalid_search_radii` with "zero is a valid
+  non-negative search radius", and `55cd92d3` made the publication smoke
+  test radius-free so a zero radius cannot fail a correct build (comments
+  in `builder/mod.rs` and `reader.rs` `address_listed_in`). All three
+  would change if zero is refused.
+- Validation: `format::validate_radius` (finite, non-negative, at most
+  `GEOCODE_MAX_RADIUS_CELL_WIDTHS` cell widths) runs in
+  `BuildConfig::validate` before any input is read (exit 2) and in
+  `Header::from_bytes`, so `Reader::open` refuses a bad header.
+- Reader: `search_cell` compares `dist_sq < max_dist_sq`, strict since
+  the first reader (`eff9c99f`); with 0 nothing matches.
+  `presence_level` with a coarse radius of 0 resolves at once to the
+  coarse level. traccar-geocoder uses the same strict comparison on a
+  per-request distance.
+- The finding's third claim is weak: admin lookup takes no radius, so an
+  admin-only build never needs to pass 0, and refusing zero takes nothing
+  from it. Refusing "only when the output has no admin polygons" could
+  only happen after the whole build, at the empty-index gate.
+- ADR-0023 calls the radii promises ("closer than"); nothing states a
+  lower bound. `docs/cli/commands.md` option rows and "Search radius
+  bounds" would gain one; CHANGELOG has the precedent of the cap entry.
+- Tests: `rejects_invalid_levels_and_radii` (builder config) extends
+  naturally; `header_rejects_invalid_search_radii` flips. No CLI test
+  passes a radius flag.
+
+Recommendation (2026-12-09): refuse a zero radius (either one) at build
+and at header validation; a radius must be positive.
+
 ## GEO-018 - Open ways sharing a side between two holes are refused as a theta
 
 Reported by: the ring-assembly rewrite.
@@ -73,6 +106,39 @@ subquadratic sweep, measured against the admin assembly phase. Maintainer's
 call. Valid topology already answers correctly, except a hole whose every
 vertex and edge midpoint lies on its shell, which no witness can place and
 is not owned.
+
+Scouted 2026-12-09 (`.plans/scout-geocode.md`), verified at `a920b973`:
+
+- Filed by `28f9f565` (2026-11-20), which adjudicated against GEO-017 (a
+  crossing check over assembled rings) because valid topology answers
+  correctly without it, and wrote the even-odd semantics into
+  `docs/cli/commands.md` (the ring paragraph of `build-geocode-index`)
+  and the needed design into the `geo/rings.rs` module doc. Rewritten
+  once by `3b534693` (the ownership residue). No transcript of the spar.
+- libosmium: `basic_assembler.hpp` `create_rings` returns false on any
+  segment intersection (`find_intersections`, a sorted pairwise loop,
+  quadratic worst case) and also gives up past 100 split locations.
+  traccar-geocoder skips any polygon S2 calls invalid
+  (`build_index.cpp`). There is no osmium oracle for geocode, so verify
+  cannot judge a refusal either way.
+- Since filing, `bd2fd814` refuses collinear rings, `3b534693` refuses
+  start-dependent frames, `03c6fdeb` gives crossing rings of one graph a
+  deterministic verdict (`crossing_rings_get_one_verdict_in_any_member_order`
+  pins it). ADR-0029's cover is stated over the even-odd predicate, so a
+  refusal would not change the format, only which rings reach it.
+- Cost anchor if ever built: planet admin assembly 2.13 to 2.18 s
+  (invocation `870518a8`, bygg, 2026-12-08); `50a00440`'s disjointness
+  witness alone took it from 1.17 to 2.29 s.
+- Lateral: the verifier module doc `crates/verify/src/checks/geocode/admin.rs`
+  still says the builder decides "by the first such midpoint of its walk,
+  so member order picks the answer"; false since `03c6fdeb`.
+- Lateral: `docs/cli/commands.md` does not mention the residue that a
+  hole lying wholly on its shell is not owned.
+
+Recommendation (2026-12-09): keep the even-odd contract and close as no
+action. The contract is documented and the design for refusal is recorded
+at `geo/rings.rs`, which meets rule 3; add the shell-hole residue to the
+CLI text when closing.
 
 ## GEO-025 - Holes sharing an edge can both miss a point at roundoff scale
 

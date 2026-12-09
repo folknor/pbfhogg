@@ -1727,6 +1727,12 @@
 
 ### Fixed
 
+- **`export` no longer writes features whose every tag was dropped.** A node
+  or way whose only tags were reserved names (`@id`, `@type`, and under
+  `--metadata` the six metadata names) or fell outside the `--properties`
+  whitelist was written as a feature carrying only identity properties. It
+  is now skipped and counted as untagged, as `osmium export` does.
+
 - **Interpolated house numbers are measured to the nearest point itself.**
   `geocode-query` (and `Reader::query` / `InterpolationCandidate::house_number`)
   measured the position along an interpolation range to the nearest point

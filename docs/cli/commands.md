@@ -2040,7 +2040,10 @@ pbfhogg tags-filter [OPTIONS] --output <OUTPUT> <FILE> [EXPRESSIONS]...
 
 Stream a PBF to GeoJSON. Tagged nodes become Points. Tagged ways become
 LineStrings, or Polygons when they are closed and satisfy the built-in area
-rules. Untagged nodes and ways are skipped. Relation features are not emitted.
+rules. Untagged nodes and ways are skipped, judged on the tags that would
+become properties: an element whose every tag is a reserved name or outside
+the `--properties` whitelist counts as untagged, as in `osmium export`.
+Relation features are not emitted.
 Way export reads inline locations declared by the input's `LocationsOnWays`
 header feature. With `--resolve-way-locations`, the sparse join supplies
 node coordinates from the input. Node-only export needs no locations on ways.

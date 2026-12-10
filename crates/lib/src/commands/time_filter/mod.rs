@@ -885,26 +885,23 @@ fn time_filter_snapshot(
             )
         },
         |buffer, (worker, scratch)| -> PhaseResult {
-            let (records, validated) = project_records(buffer)?;
-            let block = validated.into_block();
+            // Validated whole as every block is; no per-element projection,
+            // since planet blocks of a few hundred thousand elements would
+            // make one several MB per worker.
+            let block = buffer.block()?;
             let bb = worker.task()?;
             let mut output =
                 crate::commands::FramedBlocks::new(compression, &host.invocation.metrics().writer)
                     .cutting();
             let mut bounds: Bounds = None;
-            let block_stats = match scratch.encode(&records, &block, cutoff_timestamp, bb)? {
+            let block_stats = match scratch.encode(&block, cutoff_timestamp, bb)? {
                 Some((stats, packed_bounds)) => {
                     bounds = packed_bounds;
                     stats
                 }
-                None => filter_block_snapshot(
-                    &records,
-                    &block,
-                    cutoff_timestamp,
-                    bb,
-                    &mut output,
-                    &mut bounds,
-                )?,
+                None => {
+                    filter_block_snapshot(&block, cutoff_timestamp, bb, &mut output, &mut bounds)?
+                }
             };
             flush_local(bb, &mut output)?;
             let framed = output.frames.into_iter().map(|(_, frame)| frame).collect();
@@ -974,7 +971,6 @@ fn snapshot_gate(
 
 #[hotpath::measure]
 fn filter_block_snapshot(
-    records: &Records,
     block: &PrimitiveBlock,
     cutoff_timestamp: i64,
     bb: &mut BlockBuilder,
@@ -984,32 +980,67 @@ fn filter_block_snapshot(
     let mut stats = TimeFilterStats::default();
     let mut bufs = EncodeBufs::default();
 
-    let mut element_at = records.encoder(block);
-    for (position, record) in records.records.iter().enumerate() {
+    // Each element is judged and, if kept, encoded before the next is
+    // read, so refusals come in element order: a kept element's own
+    // encoding refusal precedes a later element's gate refusal.
+    for element in block.elements() {
+        let (identity, claim, visible) = snapshot_claims(&element);
         if select_snapshot_record(
-            record,
-            records.date_granularity,
+            identity,
+            claim,
+            visible,
             cutoff_timestamp,
             &mut stats,
             bounds,
         )? {
-            encode_snapshot_kept(&element_at(position)?, bb, output, &mut bufs)?;
+            encode_snapshot_kept(&element, bb, output, &mut bufs)?;
             stats.elements_written += 1;
         }
     }
     Ok(stats)
 }
 
+/// An element's identity, timestamp claim in whole seconds and visibility,
+/// as the snapshot gate judges them. A dense slot's claim follows
+/// `read::dense::dense_milli_claim`, the packed path's rule too.
+fn snapshot_claims(element: &Element<'_>) -> ((ElementKind, i64), Option<Result<i64>>, bool) {
+    match element {
+        Element::DenseNode(node) => {
+            let info = node.info();
+            (
+                (ElementKind::Node, node.id()),
+                claim_seconds(info.and_then(crate::DenseNodeInfo::claimed_milli_timestamp)),
+                info.is_none_or(crate::DenseNodeInfo::visible),
+            )
+        }
+        Element::Node(node) => (
+            (ElementKind::Node, node.id()),
+            claim_seconds(node.info().claimed_milli_timestamp()),
+            node.info().visible(),
+        ),
+        Element::Way(way) => (
+            (ElementKind::Way, way.id()),
+            claim_seconds(way.info().claimed_milli_timestamp()),
+            way.info().visible(),
+        ),
+        Element::Relation(relation) => (
+            (ElementKind::Relation, relation.id()),
+            claim_seconds(relation.info().claimed_milli_timestamp()),
+            relation.info().visible(),
+        ),
+    }
+}
+
 fn select_snapshot_record(
-    record: &project::Record,
-    date_granularity: i64,
+    (kind, id): (ElementKind, i64),
+    claim: Option<Result<i64>>,
+    visible: bool,
     cutoff_timestamp: i64,
     stats: &mut TimeFilterStats,
     bounds: &mut Option<(OrderKey, OrderKey)>,
 ) -> Result<bool> {
     stats.versions_seen += 1;
     // Check every input key before the gate can drop the record.
-    let (kind, id) = (record.kind, record.id);
     let key = order_key(kind, id);
     match bounds.as_mut() {
         None => *bounds = Some((key, key)),
@@ -1022,14 +1053,7 @@ fn select_snapshot_record(
             *last = key;
         }
     }
-    Ok(snapshot_gate(
-        record.timestamp(date_granularity),
-        (kind.as_str(), id),
-        record.visible,
-        cutoff_timestamp,
-        stats,
-    )?
-    .is_some())
+    Ok(snapshot_gate(claim, (kind.as_str(), id), visible, cutoff_timestamp, stats)?.is_some())
 }
 
 fn encode_snapshot_kept<'a>(

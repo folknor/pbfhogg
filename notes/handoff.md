@@ -55,6 +55,7 @@ ticket's closing comment (`bz show N`), measurements in
 | #119 | One owned-payload acquisition for every pipelined read | Parked. See "Design inputs for #119" |
 | #139 | Operation-owned read-ahead across a pass 2 plan's ranges | Needs a fragmented cold cell first |
 | #141 | The library cannot build off Unix, yet `input.rs` keeps not-unix arms | Low priority cleanup, from #140's review; keep the non-Linux Unix paths |
+| #145 | time-filter history holds a 40-byte record per element on large blocks | From #144; the ticket has codex's starting shape. Measure history peak on planet first |
 
 ## Loose ends
 

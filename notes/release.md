@@ -21,7 +21,7 @@ another large one gets only the slow rate.
 ## Root-caused on 2026-12-09 (bygg)
 
 Every number below is a stored cell on bygg; the `--rounds` invocations
-are matched and interleaved. Fix A has landed; Fix B is open.
+are matched and interleaved. Fix A and Fix B have landed.
 
 ### Fix A: landed
 
@@ -52,74 +52,22 @@ The 2026-12-09 proposal, the shared `StreamAhead`, was not taken: a
 byte-range adviser reads the bodies subset passes skip.
 
 
-### Fix B: time-filter snapshot peak memory, allocation churn
+### Fix B: landed (#144)
 
-Peak anon about 700 MiB to about 1.24 GiB, wall unchanged. Bisected in
-single cells (`--stat anon` max): low at `53360af4` (`ce1643bb`),
-`7e220758`, `e5f80213`, `4edb8193`, `1361533e` (`d6886f9a`); high at
-`da1f1a55` (`1de1cb2e`), `31d469b5`, `37b8a8d1`, `41f3d624`, `7bc83bbd`,
-`5592cd50`, `99b31fdb` and HEAD. The first high commit is `da1f1a55`
-("Drain the small performance residues across thirteen subsystems",
-whose message says "Measurements follow separately"): time-filter
-moved to a projection, `time_filter::project::Records`, built per
-block.
-
-Allocation profile, Germany, parent `1361533e` (`655dc9da`) against
-`da1f1a55` (`e2bd5949`): total allocated 4.3 GB to 42.5 GB, each
-worker thread about 165 MB to 1.6-1.8 GB, freed on its own thread,
-none of it in an instrumented function. 38 GB over 62,461 blocks is
-about 608 KB per block, which matches `Records.records` starting from
-`Vec::new()` and growing by doubling to about 8,000 records of 40
-bytes (final about 320 KB, about 650 KB allocated over the doublings).
-The plateau is flat for the whole run, about 18 MiB per worker at 30
-workers, not a queue backing up.
-
-Proven: the churn, and that the extra resident is freed memory kept in
-glibc's arenas (end-of-run `mallinfo2`: arena 1,290 MB, 1,290 MB free,
-at `da1f1a55` against 394 MB, 393 MB free, at the parent; in-use and
-mmapped equal). Not proven: that `Records` is what fills them;
-`da1f1a55` is a 70-file commit that also changed the writer side, and
-no cell isolates `Records`. The fix test settles it.
-
-Settled since (2026-12-10, all planet single cells on bygg, recorded in
-time-filter.md, "Planet snapshot wall and peak, bisected", split table):
-
-- The whole rise is in time-filter's own code. `da1f1a55` with
-  `crates/lib/src/commands/time_filter/` restored from `1361533e`
-  (commit `59062f78`, built with git plumbing, on no branch) peaks at
-  683 MiB (`19255965`). The other changes of `da1f1a55` (writer groups,
-  block builder) are not involved.
-- `Records` causes all the churn but little of the peak. A prototype that
-  keeps the record vector in a thread-local spare (saved as
-  `.plans/proto-fix-b.patch`, reverted) brings Germany's `--alloc` total
-  back to the parent's 4.3 GB (`df1e4f90`) and the end arena to 477 MB,
-  but planet peaks at 1,114 MiB at HEAD (`f4822333`) and 1,165 MiB on
-  `da1f1a55` (`51bba630`, `32045a7c`).
-- Ruled out, each still about 1,104 to 1,146 MiB: glibc's sliding mmap
-  threshold (vector reserved once, `6ff49bb6`); the per-block
-  `group_lengths` vector (`d4a270db`, `31c2f0fc`); the encoder's
-  iteration (encoding from `block.elements()` as the parent did,
-  `be9974b6`, `1983b0ec`); output in flight (writer counters of the low
-  and high arms match).
-- Left: the `Records` projection riding on validation
-  (`BlockBuffer::project` with `Records::new` against the parent's
-  `buffer.block()`, which is `project(NoProjection)` plus `into_block`).
-  Germany does not show the gap (240 against 221 MB, `91aef601`,
-  `9981b8b4`), so it needs planet cells, about 4 minutes each. An
-  `--alloc` profile counts volume, not what is held; the next tool is one
-  that shows live heap at the peak.
-
-The fix, once the holder is known: the reusable records buffer (the
-prototype is a hack; the real one is per-worker state, which the snapshot
-path already has, `stream_project_phase_ordered`'s `worker_init`, and the
-history path's thread-local scratch), plus whatever the holder needs.
-Measure the planet peak back to about 700 MiB, and the wall (prototype
-cells ran 115 to 117 s against 124 to 126 s, unmatched). Allocator
-tuning is a settled area (see `set_mmap_threshold` in `process.rs`); fix
-the allocation, not the allocator. Fix A changes the same function and
-the same bench (`time-snapshot`): measure Fix B on top of landed Fix A.
-Fix B touches only time-filter's code, not core, so no l4 reviews unless
-the holder turns out to live in `read/block.rs`.
+time-filter snapshot peak memory, about 700 MiB to about 1.25 GiB from
+`da1f1a55`. The holder was the `Records` projection's per-element
+vector: 40 bytes per element, and planet blocks of this input hold
+about 229,000 elements, so 9 to 20 MB per worker. The earlier reading
+of "little of the peak" assumed Germany's 8,000-element blocks. Landed
+as "Time-filter snapshot judges elements without a per-element
+projection", after the procedure: design spar, area scout, step-4
+review, every new test mutation-proved.
+Matched planet: 118.2 to 116.1 s, faster 4 of 4, peak 1,180 to 1,255
+MiB down to 657 to 674 MiB; Germany about 1 % slower, accepted. Record:
+time-filter.md, "Snapshot path without the per-element projection". No
+l4 rounds: the only `read/` edit is one shared `pub(crate)` claim
+helper in `read/dense.rs`, not read machinery. No CHANGELOG entry: the
+regression landed after 0.6.0. The history path keeps `Records` (#145).
 
 ### #136 is not involved
 
@@ -156,7 +104,7 @@ CHANGELOG's "Reduced memory" entry is correct as it stands.
 
 ## Regressions to investigate
 
-None left untested. Fix A (landed) and Fix B (open) above are the
+None left untested. Fix A and Fix B, both landed above, are the
 regressions found.
 `sort` is cleared: on a rested, trimmed drive it ran 48.3 s
 (`a24e7254`), level with the rested `cat`, and the README row takes it.

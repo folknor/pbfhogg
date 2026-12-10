@@ -1,5 +1,63 @@
 # time-filter
 
+## Snapshot path without the per-element projection (bygg, 2026-12-10, `a604b376` against `d6af1420`)
+
+```sh
+brokkr fstrim
+brokkr bench --rounds 4 --commit a604b376 --commit d6af1420 time-snapshot --dataset planet
+brokkr bench --rounds 4 --commit a604b376 --commit d6af1420 time-snapshot --dataset germany
+```
+
+`d6af1420` is the landing change's code (the landing commit adds only
+this record and notes). The snapshot worker builds the block and judges
+each element from it; it builds no `Records`. The packed dense path
+reads its selection from the dense columns and gives a block up at the
+first refusal or at survivor 8,001, where it used to walk the whole
+record vector before testing the cap.
+
+The holder of the peak the bisect below left open is the `Records`
+vector itself: 40 bytes per element, and planet blocks of this input
+hold about 229,000 elements (11,627,453,260 versions over 50,816 blobs,
+every block above 8,192), so each of about 30 workers held 9 to 20 MB
+(largest capacity seen 524,288 records). Exploratory single cells at
+`a604b376` plus temporary probes (glibc `mallinfo2` every 256 blobs):
+
+| Arm | Run | Peak anon | Wall |
+|---|---|---:|---:|
+| HEAD | `07769107` | 1,257 MiB | 116.0 s |
+| `M_MMAP_THRESHOLD` pinned at 128 KiB, diagnostic only | `f650ecd4` | 870 MiB | 120.2 s |
+| no `Records`, element walk, no packed path | `0478fff9` | 652 MiB | 112.7 s |
+| `Records` built and kept, element walk | `388b2591` | 1,281 MiB | 116.3 s |
+| `Records` vector reused per worker | `3fcdb205` | 1,243 MiB | 116.0 s |
+| HEAD with result-window and capacity probes | `d787c3a7`, `f0e15ed0` | 1,232, 1,239 MiB | 115.6, 115.7 s |
+| this change, dirty tree | `3245e2af` | 647 MiB | 114.9 s |
+
+The probes put the extra memory in live heap (in-use plus mmapped about
+450 MB without `Records`, 680 MB to 1.06 GB with it, in every phase),
+not in arena retention, and not in results waiting for the merge (2 to
+9 most of the run). Reuse cannot help: the vectors exceed
+`MAX_RETAINED_SCRATCH_CAPACITY` and are dropped each block, and keeping
+them would hold about 600 MB for the run.
+
+Matched rounds, after one trim:
+
+| Dataset | Invocation | `a604b376` median | `d6af1420` median | Paired |
+|---|---|---:|---:|---|
+| planet | `4a9fb852` | 118.2 s | 116.1 s | faster 4 of 4, median -2.2 s |
+| germany | `bd511509` | 4,663 ms | 4,717 ms | slower 3 of 4, median +56 ms |
+
+Planet peak anon, `a604b376` (`21a63590`, `af41628f`, `51c5c904`,
+`404baea2`): 1,249, 1,213, 1,180, 1,255 MiB; `d6af1420` (`0483d35c`,
+`a4fa2611`, `b510ba5f`, `ccd7d959`): 674, 657, 657, 657 MiB. Back at
+the pre-`da1f1a55` level (698 MiB at `1361533e`, below). Germany, whose
+8,000-element blocks take the packed path, is about 1 % slower, under
+the line the benchmarking rules ignore for a change with other gains.
+
+Output is byte-identical to `a604b376` on Denmark and on
+`denmark-320k-with-indexdata` (320,000-element blocks, which exercise
+the fallback past the cap). The history path keeps `Records`; its
+memory on large blocks is unmeasured.
+
 ## Planet snapshot wall and peak, bisected (bygg, 2026-12-09)
 
 ```sh
@@ -44,7 +102,8 @@ worker thread; `da1f1a55` (`e2bd5949`) 42.5 GB, 1.6 to 1.8 GB per
 worker, freed on the same thread and outside every instrumented
 function. 38 GB over 62,461 blocks is about 608 KB per block, matching
 the per-block `Records` vector growing from empty by doubling to about
-8,000 records of 40 bytes. The anon curve is a flat plateau for the
+8,000 records of 40 bytes, Germany's block size; planet blocks are far
+larger (see the section above). The anon curve is a flat plateau for the
 whole run, not a queue. The command's end-of-run `mallinfo2` counters
 show where it sits: arena 1,290 MB with 1,290 MB of it free at
 `da1f1a55` (`1de1cb2e`) against 394 MB with 393 MB free at `1361533e`
@@ -52,8 +111,8 @@ show where it sits: arena 1,290 MB with 1,290 MB of it free at
 the same in both. The extra resident memory is freed memory the
 per-thread arenas keep. That the `Records` churn is what fills them is
 the allocation profile's attribution; the commit also changed the
-writer side, and no cell isolates `Records`. Open; the fix belongs in
-the allocation, not in allocator tuning.
+writer side, and no cell isolates `Records`. Resolved in the section
+above: the projection's per-element vector was the holder.
 
 Split on 2026-12-10, planet single cells. The prototype keeps the
 `Records` vector in a thread-local spare across blocks; each arm is a
@@ -69,9 +128,10 @@ The whole rise is in time-filter's own code: the shared changes of
 `da1f1a55` (writer groups, block builder) are level with the parent.
 Reusing the record vector removes the churn (Germany `--alloc`
 `df1e4f90`: 4.3 GB allocated, the parent's figure) and most of the
-retained arena, but only about 140 MiB of the peak; the rest of the
-rise comes from another part of the projected path, not yet
-identified. It is not the record vector sliding glibc's mmap threshold
+retained arena, but only about 140 MiB of the peak. That reading
+assumed 8,000-record vectors; at planet block sizes the vector held per
+worker is itself most of the rise (section above). It is not the record
+vector sliding glibc's mmap threshold
 on its first doublings: the same prototype with 65,536 records reserved
 once per thread, so no mmapped chunk of it is ever freed, peaks at
 1,104 MiB (`6ff49bb6`, 117.3 s). Nor is it the per-block
@@ -118,8 +178,9 @@ The encoder that the semantic snapshot path and the history path share
 used to reach each winner with `nth` on a chain of the group's
 iterators, building every row before it. It now folds the dense rows
 between winners column by column and passes plain records by their
-framing. On the snapshot path every way and relation block takes that
-encoder:
+framing. On the snapshot path every way and relation block took that
+encoder until 2026-12-10, when the snapshot path returned to walking
+the block's elements (top of this file):
 
 | Pair | `b8f628a6` | Variant |
 |---|---:|---:|

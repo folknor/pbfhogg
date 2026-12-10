@@ -27,7 +27,6 @@ pub(super) struct Records {
     pub(super) date_granularity: i64,
     group_lengths: Vec<usize>,
     group_start: usize,
-    dense_count: usize,
 }
 
 impl Records {
@@ -37,14 +36,7 @@ impl Records {
             date_granularity: i64::from(date_granularity),
             group_lengths: Vec::new(),
             group_start: 0,
-            dense_count: 0,
         }
-    }
-
-    pub(super) fn single_dense_group(&self) -> bool {
-        self.group_lengths.len() == 1
-            && self.dense_count != 0
-            && self.dense_count == self.records.len()
     }
 
     fn plain(&mut self, kind: ElementKind, id: i64, info: Option<&WireInfo>) {
@@ -112,13 +104,21 @@ impl GroupProjection for Records {
         let dense_start = self.records.len();
         for delta in PackedSint64Iter::new(dense.id_data) {
             id = id.wrapping_add(delta);
-            let version = versions.next().filter(|&v| v >= 1);
-            let timestamp = timestamps.next().and_then(|delta| {
+            let raw_version = versions.next();
+            let version = raw_version.filter(|&v| v >= 1);
+            let raw = timestamps.next().map(|delta| {
                 cumulative_timestamp = cumulative_timestamp.wrapping_add(delta);
-                // A versionless dense slot with zero scaled milliseconds is
-                // padding. Overflow remains a claim and is checked later.
-                (version.is_some() || (cumulative_timestamp != 0 && self.date_granularity != 0))
-                    .then_some(cumulative_timestamp)
+                cumulative_timestamp
+            });
+            // The shared slot rule decides padding; the raw value is kept and
+            // scaled again, overflow included, when the record is judged.
+            let timestamp = raw.filter(|_| {
+                crate::read::dense::dense_milli_claim(
+                    raw,
+                    raw_version.unwrap_or(0),
+                    self.date_granularity,
+                )
+                .is_some()
             });
             self.records.push(Record {
                 kind: ElementKind::Node,
@@ -130,7 +130,6 @@ impl GroupProjection for Records {
         }
         // The validator visits dense last, while elements() puts dense first.
         let dense_count = self.records.len() - dense_start;
-        self.dense_count += dense_count;
         self.records[self.group_start..].rotate_right(dense_count);
     }
 

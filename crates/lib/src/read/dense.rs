@@ -9,6 +9,28 @@ use super::wire::{
 use crate::error::Result;
 use crate::read::claims::MetaClaims;
 
+/// The timestamp claim of one dense slot, in milliseconds: `None` when the
+/// group has no timestamp column (`raw` is `None`), or when the slot claims
+/// no version (`version` below 1, the raw column value) and its scaled
+/// timestamp is exactly 0, the padding a writer stores for a node without
+/// metadata. The scaling is exact, so an overflow is an `Err` claim, never
+/// padding. `raw` is the cumulative timestamp column sum at the slot.
+///
+/// The one rule for every reader of a dense timestamp claim:
+/// [`DenseNodeInfo::claimed_milli_timestamp`] and the column cursors that
+/// judge slots without building a node.
+#[inline]
+pub(crate) fn dense_milli_claim(
+    raw: Option<i64>,
+    version: i32,
+    date_granularity: i64,
+) -> Option<Result<i64>> {
+    match crate::read::claims::scale_milli_timestamp(raw?, date_granularity) {
+        Ok(0) if version < 1 => None,
+        scaled => Some(scaled),
+    }
+}
+
 /// An OpenStreetMap node element from a compressed array of dense nodes.
 #[derive(Clone, Debug)]
 pub struct DenseNode<'a> {
@@ -683,13 +705,11 @@ impl<'a> DenseNodeInfo<'a> {
     /// value that is exactly 0 is.
     #[inline]
     pub(crate) fn claimed_milli_timestamp(&self) -> Option<Result<i64>> {
-        if !self.columns.timestamp() {
-            return None;
-        }
-        match crate::read::claims::scale_milli_timestamp(self.timestamp, self.date_granularity) {
-            Ok(0) if self.version < 1 => None,
-            scaled => Some(scaled),
-        }
+        dense_milli_claim(
+            self.columns.timestamp().then_some(self.timestamp),
+            self.version,
+            self.date_granularity,
+        )
     }
 
     /// The metadata fields this slot claims, for outputs that print them.
@@ -1170,6 +1190,24 @@ mod tests {
     use crate::Element;
     use crate::PrimitiveBlock;
     use crate::write::block_builder::{BlockBuilder, Metadata};
+
+    /// The slot rule: no column is no claim; a versionless slot whose
+    /// scaled value is exactly 0 is padding, a zero granularity included;
+    /// a versioned zero is the epoch; an overflow is an error claim.
+    #[test]
+    fn the_dense_slot_claim_rule() {
+        assert!(dense_milli_claim(None, 1, 1000).is_none());
+        assert!(dense_milli_claim(Some(0), 0, 1000).is_none());
+        assert!(dense_milli_claim(Some(0), -1, 1000).is_none());
+        assert!(dense_milli_claim(Some(5), 0, 0).is_none());
+        assert_eq!(dense_milli_claim(Some(0), 1, 1000).unwrap().unwrap(), 0);
+        assert_eq!(dense_milli_claim(Some(7), 0, 1000).unwrap().unwrap(), 7000);
+        assert_eq!(dense_milli_claim(Some(7), 0, 1).unwrap().unwrap(), 7);
+        crate::test_support::assert_err_kind!(
+            dense_milli_claim(Some(i64::MAX), 0, 1000).unwrap(),
+            crate::ErrorKind::WireFormat { .. }
+        );
+    }
 
     #[test]
     fn dense_tag_size_hint() {

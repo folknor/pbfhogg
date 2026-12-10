@@ -157,7 +157,7 @@ The index can be queried from Rust using the `geocode-reader` feature:
 
 ```toml
 [dependencies]
-pbfhogg = { version = "0.6", default-features = false, features = ["geocode-reader"] }
+pbfhogg = { version = "0.7", default-features = false, features = ["geocode-reader"] }
 ```
 
 `Reader::query` and `Reader::candidates` return a `Result`: a non-finite or

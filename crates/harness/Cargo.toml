@@ -44,7 +44,7 @@ linux-direct-io = ["pbfhogg/linux-direct-io"]
 linux-io-uring = ["pbfhogg/linux-io-uring"]
 
 [dependencies]
-pbfhogg = { version = "0.6", path = "../lib", default-features = false, features = ["commands"] }
+pbfhogg = { version = "0.7", path = "../lib", default-features = false, features = ["commands"] }
 serde_json.workspace = true
 # The request reader's Deserialize visitor (src/json.rs).
 serde = "1"

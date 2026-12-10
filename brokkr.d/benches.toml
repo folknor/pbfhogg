@@ -398,9 +398,10 @@ params.verifier = { free = true, required = true, help = "absolute verifier arti
 [bench.vs-osmium]
 script_file = "../benches/compare/vs-osmium.lua"
 description = "One row of the guide's CLI command table, pbfhogg or osmium, inputs cold"
-version = 9
-date = 2026-11-15
+version = 10
+date = 2026-12-10
 changelog = [
+  { version = 10, date = 2026-12-10, note = "Add derive-changes row: pbfhogg diff --format osc against osmium derive-changes, the variant against the same variant of the --to snapshot; other rows unchanged" },
   { version = 9, date = 2026-11-15, note = "The validate-only param is gone: output comparison with osmium belongs to pbfhogg-verify, whose add-locations-to-ways check now compares inline way coordinates and whose inspect-tags check compares the tags-count rows; timing arms unchanged" },
   { version = 8, date = 2026-11-12, note = "--validate-only yes also covers inspect-tags and inspect-tags-way: both reports parsed into ordered count and key rows with each tool's quoting decoded, then compared; inspect still refuses; timing arms unchanged" },
   { version = 7, date = 2026-11-11, note = "Add --validate-only yes: a separate run of both PBF-producing arms, both outputs decoded by osmium to OPL with way locations and compared byte for byte; text-report rows refuse it; timing arms unchanged" },
@@ -415,8 +416,10 @@ changelog = [
 params.dataset = { from = "datasets", default = "denmark", help = "the dataset" }
 params.variant = { from = "datasets.{dataset}.pbf", default = "indexed", help = "the PBF variant both tools read" }
 params.osc = { from = "datasets.{dataset}.osc", help = "the change file, for the apply-changes row only" }
-params.row = { validated = true, required = true, help = "inspect, sort, extract, apply-changes, tags-filter-highway, tags-filter-restaurant, cat-way, inspect-tags, inspect-tags-way, getid, altw-sparse, altw-external" }
+params.row = { validated = true, required = true, help = "inspect, sort, extract, apply-changes, tags-filter-highway, tags-filter-restaurant, cat-way, inspect-tags, inspect-tags-way, getid, altw-sparse, altw-external, derive-changes" }
 params.tool = { choices = ["pbfhogg", "osmium"], default = "pbfhogg,osmium", help = "pbfhogg, osmium, or both" }
+params.to = { from = "datasets.{dataset}.snapshot", help = "the new snapshot, for the derive-changes row only" }
+params.to-variant = { from = "datasets.{dataset}.snapshot.{to}.pbf", help = "the new snapshot's variant, for the derive-changes row only; must equal variant" }
 
 # -- degrade
 

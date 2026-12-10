@@ -13,7 +13,7 @@ exclude = ["bench/osmpbf-baseline"]
 serde_json = { version = "1.0.150", features = ["float_roundtrip", "raw_value"] }
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 # Cargo admission floor only, not a verified minimum supported Rust version.
 # Checks currently use the installed nightly; Rust 1.99 compatibility has not

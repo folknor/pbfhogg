@@ -32,7 +32,7 @@ Built with LLMs. See [LLM.md](LLM.md).
 
 ## Planet scale
 
-Every command listed below runs on the full planet on normal hardware, within 28 GB of RAM. Measured on bygg: AMD Ryzen 9 9950X3D2 (16c/32t), 30.5 GiB RAM, one NVMe SSD for input, output and scratch. Input: the 2026-02-23 indexed planet PBF (87 GB, 11.6B elements). Each row is one stored brokkr cell; the commit is on the row. Most were run one after another in table-measurement order by `scripts/readme-planet-cells.sh` and are stored as `0fcba49c-dirty`: the tree differed from that commit only in documentation and the bench scripts. The rows at `65e8ffa8` are separate cells on a rested drive (footnote 4).
+Every command listed below runs on the full planet on normal hardware, within 28 GB of RAM. Measured on bygg: AMD Ryzen 9 9950X3D2 (16c/32t), 30.5 GiB RAM, one NVMe SSD for input, output and scratch. Input: the 2026-02-23 indexed planet PBF (87 GB, 11.6B elements). Each row is one stored brokkr cell; the commit is on the row. Most were run one after another in table-measurement order by `scripts/readme-planet-cells.sh` and are stored as `0fcba49c-dirty`: the tree differed from that commit only in documentation and the bench scripts. The rows at `65e8ffa8` are separate cells on a rested drive (footnote 4). The rows at `5e2295c6` were re-measured for the release after two read and memory fixes, in `scripts/readme-planet-cells.sh`'s order, and are stored as `5e2295c6-dirty` on the same terms.
 
 | Command | Wall | Peak anon RSS | Commit |
 |---------|------|---------------|--------|
@@ -41,12 +41,12 @@ Every command listed below runs on the full planet on normal hardware, within 28
 | `apply-changes --locations-on-ways` (daily diff, base keeps untagged nodes) ¹ | 194 s | 2.37 GiB | `0fcba49c` |
 | `build-geocode-index` | 85.0 s | 13.5 GiB | `0fcba49c` |
 | `cat` (indexdata generation) ⁴ | 47.0 s | 180 MiB | `65e8ffa8` |
-| `cat --clean version` | 147 s | 768 MiB | `0fcba49c` |
+| `cat --clean version` | 137 s | 768 MiB | `5e2295c6` |
 | `cat --dedupe` (the planet merged with itself) | 163 s | 787 MiB | `0fcba49c` |
 | `cat --type way` (raw passthrough) | 28.0 s | 154 MiB | `0fcba49c` |
-| `check --ids` (streaming, default) | 20.2 s | 330 MiB | `0fcba49c` |
-| `check --ids --full` | 20.1 s | 327 MiB | `0fcba49c` |
-| `check --refs` | 21.4 s | 2.08 GiB | `0fcba49c` |
+| `check --ids` (streaming, default) | 16.3 s | 347 MiB | `5e2295c6` |
+| `check --ids --full` | 16.3 s | 341 MiB | `5e2295c6` |
+| `check --refs` | 18.9 s | 2.08 GiB | `5e2295c6` |
 | `diff -j 16` (two independent 47-day-apart planets, text) | 113 s | 1.36 GiB | `0fcba49c` |
 | `diff --format osc -j 16` (two independent 47-day-apart planets) | 127 s | 1.29 GiB | `0fcba49c` |
 | `extract --complete` (Europe bbox) | 113 s | 2.64 GiB | `0fcba49c` |
@@ -57,18 +57,18 @@ Every command listed below runs on the full planet on normal hardware, within 28
 | `getparents` | 10.0 s | 356 MiB | `0fcba49c` |
 | `inspect` (cold header walk) | 0.40 s | not sampled | `0fcba49c` |
 | `inspect --extended` | 25.7 s | 336 MiB | `0fcba49c` |
-| `inspect --nodes` | 15.4 s | 300 MiB | `0fcba49c` |
-| `inspect tags` (key counts, as `osmium tags-count`) | 23.4 s | 460 MiB | `0fcba49c` |
+| `inspect --nodes` | 12.1 s | 302 MiB | `5e2295c6` |
+| `inspect tags` (key counts, as `osmium tags-count`) | 19.2 s | 460 MiB | `5e2295c6` |
 | `merge-changes` (1-OSC daily) | 0.85 s | 48 MiB | `0fcba49c` |
 | `merge-changes` (7-OSC, ~1 week of dailies) | 3.1 s | 204 MiB | `0fcba49c` |
 | `multi-extract --simple -c` (5 regions, Europe bbox) | 125 s | 3.71 GiB | `0fcba49c` |
 | `multi-extract --smart -c` (5 regions, Europe bbox) | 140 s | 4.22 GiB | `0fcba49c` |
 | `renumber` | 90.0 s | 4.14 GiB | `0fcba49c` |
 | `sort` (already-sorted input) ⁴ | 48.3 s | 14 MiB | `65e8ffa8` |
-| `tags-filter` (default two-pass, `w/highway=primary`) | 35.3 s | 2.23 GiB | `0fcba49c` |
+| `tags-filter` (default two-pass, `w/highway=primary`) | 34.2 s | 2.16 GiB | `5e2295c6` |
 | `tags-filter -i w/highway=primary` (invert-match) | 180 s | 6.90 GiB | `0fcba49c` |
 | `tags-filter -R highway=primary` | 32.2 s | 424 MiB | `0fcba49c` |
-| `time-filter` (snapshot, cutoff 2024-01-01) | 126 s | 1.23 GiB | `0fcba49c` |
+| `time-filter` (snapshot, cutoff 2024-01-01) | 116 s | 650 MiB | `5e2295c6` |
 
 ¹ On a base made with `add-locations-to-ways --keep-untagged-nodes`, which the flag needs; on a base without its untagged nodes most of the diff's way references go unresolved and the command refuses. See [reference/performance/apply-changes.md](reference/performance/apply-changes.md).
 
@@ -92,7 +92,7 @@ The goal for pbfhogg 1.0 is that every CLI command must be planet-scale safe on 
 
 ```toml
 [dependencies]
-pbfhogg = "0.6"
+pbfhogg = "0.7"
 ```
 
 ```rust
@@ -210,12 +210,16 @@ CLI commands vs osmium 1.19.1 - Denmark (487 MB indexed), bygg, both tools start
 | inspect tags (every key) | 163 ms | 1037 ms | 6.4x | `0fcba49c` |
 | inspect tags --type way | 99 ms | 417 ms | 4.2x | `0fcba49c` |
 | getid (9 elements) | 43 ms | 624 ms | 14.4x | `0fcba49c` |
+| diff --format osc against a later capture (as derive-changes) ⁶ | 1095 ms | 5014 ms | 4.6x | `5e2295c6` |
+| the same without indexdata ⁶ | 1735 ms | 4998 ms | 2.9x | `5e2295c6` |
 
 Times are the tool process's own wall, without the bench's cache-eviction preparation. osmium writes with `--fsync`. Each row is one `brokkr bench --rounds 3 --versus tool vs-osmium` invocation (`scripts/readme-vs-osmium.sh`).
 
 On Japan (2.4 GB indexed), `extract` of the dataset's Tokyo bbox with complete ways takes 2.4 s against osmium's 7.2 s, 2.9x, median of three alternating single runs at `4b08aa07` on bygg (`vs-osmium --row extract`).
 
 ⁵ osmium has one add-locations-to-ways mode (run with `--keep-member-nodes`), so both rows time the same osmium command against pbfhogg's two index types.
+
+⁶ The 2026-02-20 Denmark base against the 2026-12-10 Geofabrik capture, gzip OSC out; median of four alternating rounds (`vs-osmium --row derive-changes`).
 
 Library scenarios call the API through the `pbfhogg-harness` worker. List and verify them with the independent driver:
 

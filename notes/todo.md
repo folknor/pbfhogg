@@ -1,9 +1,6 @@
 # pbfhogg TODO
 
-## Carried over from the 0.6.0 release (2026-11-09)
-
-The README's three tables come from the campaign at `53360af4`
-(reference/performance/cross-command.md "README campaign"). Left open:
+## Performance guide
 
 - [ ] **Performance guide plantasjen tables** (Japan extract, apply-changes
   at scale and with LocationsOnWays, write throughput, the io_uring and
@@ -28,11 +25,7 @@ Triaged as new capability rather than defect, so not worked as findings:
   resources, with required coverage checked before running and missing
   coverage reported as incomplete. brokkr side filed as bz brokkr#162.
 
-## 0.7.0 items (moved from the 0.6.0 list on 2026-10-30)
-
-Picked for 0.6.0 on 2026-07-30, right after the 0.5.0 release; deferred
-when 0.6.0 was cut down to the library gate, multi-extract descriptor
-admission and the regressions.
+## Features and cleanups
 
 - [ ] **`Executor` lane limit: the `-j` arm on planet** (landed 2026-11-10):
   merge-changes and the OSC tags-filter now run on the host executor at
@@ -62,9 +55,10 @@ admission and the regressions.
     assembly from member ways with outer and inner roles and holes;
     `geo/rings.rs` (the geocode admin assembler) and extract's smart
     strategy are the starting points.
-  - **Raw-PBF fallback.** Way export needs `LocationsOnWays` or
-    `--resolve-way-locations` (the sparse join); an input without either is
-    refused.
+  - **Raw-PBF fallback, remaining half.** `--type way
+    --resolve-way-locations` (the sparse join inside export) landed; it
+    requires `-o`, a `Sort.Type_then_ID` header and indexdata on every data
+    blob. Unsorted or unindexed raw input is still refused.
   - **Configurable coordinate precision** (fixed at 7 decimals, trailing
     zeros trimmed) and **configurable area rules** (fixed `AREA_KEYS` plus
     `area=yes|no`; osmium reads a config file).
@@ -90,14 +84,13 @@ admission and the regressions.
   rewrites, the `DURABLE_ROOT_DOCS` set in `scripts/check_doc_links.py`, and
   the GitHub URLs the site's pages use.
 
-## CLI surface redesign (deferred past 0.6.0, to 0.7.0)
+## CLI surface redesign
 
-Planned as one coherent CLI-surface cleanup for 0.6.0, then pushed back a
-release. Every item here is a breaking or user-visible CLI change; do them
+Every item here is a breaking or user-visible CLI change; do them
 together so the surface changes once.
 
 - [ ] **Refuse `--direct-io` where it reaches nothing.** Defer any new
-  no-op-flag refusals to this 0.7.0 batch: they break existing command lines.
+  no-op-flag refusals to this batch: they break existing command lines.
   Use the reach table and selected mode; keep existing check/OSC and
   compile-time-feature refusals. Until then, describe ignored paths in help
   and the capability matrix, without adding refusals.
@@ -228,11 +221,13 @@ together so the surface changes once.
 - [ ] **Direct reads for the remaining buffered worker pools.** The per-worker
   aligned transport exists: a pool holding an `InputFile` from
   `InputFile::for_reads` reads it through `ReadBuf::read_input_at`, which
-  reads a direct input in aligned spans (renumber and apply-changes use it).
-  The pools `crates/cli/src/io_reach.rs` still lists as buffered (repack,
-  degrade, extract, tags-filter, getid, getparents, time-filter,
-  add-locations-to-ways, inspect, check, build-geocode-index) can adopt it;
-  until then their ignored `direct_io` parameters remain plumbing.
+  reads a direct input in aligned spans. Every command now has direct front
+  reads; what `crates/cli/src/io_reach.rs` still lists as buffered is the
+  classify and `pread` passes (repack, degrade, time-filter, check,
+  inspect), the dependency scans and ID-file preads (extract, tags-filter,
+  getid, getparents, add-locations-to-ways), and build-geocode-index's
+  schedule walk, Pass 1, Pass 1.5 and Phase 2a. Until they adopt it, their
+  ignored `direct_io` parameters remain plumbing.
 
 ## Lint exemptions (moved out of the hygiene drain 2026-10-26)
 
@@ -246,7 +241,8 @@ The maintainer wants this resolved, but not in the drain.
   `writer_from_header`, `getid_dispatched`, `filter_by_id`, the getparents
   dispatchers, altw's `write_output_*`, `tags_filter_*`, apply-changes'
   `worker_loop` and `handle_candidate`, several CLI `run_*` functions, and
-  more. A denied lint with that many local exemptions enforces nothing.
+  more (about 190 attributes, none yet an `#[expect]`). A denied lint
+  with that many local exemptions enforces nothing.
   The flag-refusal half of the original finding is done
   (`docs/cli/commands.md`, "Flag rules"), and the library already
   takes one `WriteOptions` instead of positional bools.
@@ -303,8 +299,10 @@ are removed; git history keeps them. Detail stays in notes/.
 
 - Shape-3 serial schedule walk on a header-warm or large-blob file
   (reference/blob-density.md "The walk term": batched exact probes cannot
-  help, and cold dense walks already read ahead; trigger: a high-blob-count
-  planet becomes a real workload).
+  help, and cold dense walks already read ahead). The old trigger, a real
+  high-blob-count workload, is met: blob-density.md records europe as one.
+  Every buffered header walk has read ahead since 2026-12-06, so
+  re-measure the current walks before deciding whether this is worth it.
 - **io_uring output rail on a real command** (formerly write-path plan
   items 5/5b; the plan note is retired to git history, everything else
   in it answered or shelved). Characterize `--io-uring` on a europe
@@ -392,9 +390,6 @@ Remaining open findings from the closed hunt.
   (the attributes themselves are the list). Low urgency; folds into the lint
   exemptions item above.
 
-### Spatial and node-location resolution
-
-
 ### Geocode index
 
 - [ ] **Geocode walk per-cell overhead, only if a coastal-heavy workload
@@ -413,8 +408,8 @@ Per-command plans and open follow-ups. Details drift as work lands.
 
 - [ ] **[Blob density](../reference/blob-density.md)** - Small blobs make the
   serial header walk more expensive. See the reference for completed and
-  streamed routes. Defer work on the completed walks until a high-blob-count
-  planet becomes a real workload. Per-phase walk durations cannot be summed
+  streamed routes. Europe is a real high-blob-count workload (see the
+  reference), so the deferral trigger is met; see the Shape-3 item below. Per-phase walk durations cannot be summed
   (ALTW sparse P4, notes/altw.md) because the preceding phase can change
   whether the headers are still cached.
 
@@ -422,13 +417,12 @@ Per-command plans and open follow-ups. Details drift as work lands.
     sweep" in the reference for the historical costs. The walk accounted for
     66-67% of wall time for the two measured read-only routes and 18-29% for
     the four re-encoding routes. The sweep predates the cold-walk read-ahead
-    in `6fdde3f4` and later moves to streamed walks. If the workload
-    materializes, measure the current completed walks again before choosing
-    which routes to optimize.
+    in `6fdde3f4` and later moves to streamed walks; measure the current
+    completed walks again before choosing which routes to optimize.
 
-- [ ] **degrade** - v2 ideas, pick up when a consumer surfaces: `--recompress C` (forces decode even for passthrough-eligible flags); richer `--unsort` chaos modes (rotate/shuffle/reverse - only when sort measurement needs more than one overlap per kind); a registered planet `unsorted` snapshot for `sort` benching; `--unsort` throughput (denmark 7.7 -> 27.3 s from the Owned round-trip through the merge thread; three sketches in the retired notes/degrade.md's git history, worker-fires-the-swap being the cleanest - acceptable today because `--unsort` is one-time generation work). Flag semantics in docs/cli/commands.md.
+- [ ] **degrade** - v2 ideas, pick up when a consumer surfaces: `--recompress C` (forces decode even for passthrough-eligible flags); more `--unsort` chaos modes beyond `--unsort-intra` (rotate/shuffle/reverse - only when sort measurement needs more than one overlap per kind); a registered planet `unsorted` snapshot for `sort` benching; `--unsort` throughput (planet runs 24 minutes, most of it a serial drop of owned records: CMD-110 in notes/bugs-commands.md, where the reverted attempt is recorded). Flag semantics in docs/cli/commands.md.
 
-- [ ] **apply-changes** (plan note `apply-changes-opportunities.md` deleted 2026-07-13; git history has the full record) - `apply-changes --locations-on-ways`. Cross-disk `--io-uring` rows (93.0 / 127.9 / 82.8 s) still need re-measurement on the fixed writer (the `fa8251d` CopyRange fix); cross-disk `--compression none` + `--io-uring` is open until re-measured. Multi-file output / RAID-0 is unlanded and low priority. Remaining items:
+- [ ] **apply-changes** (plan note `apply-changes-opportunities.md` deleted 2026-07-13; git history has the full record). Cross-disk `--io-uring` rows (93.0 / 127.9 / 82.8 s) still need re-measurement on the current writer (since the `fa8251d` CopyRange fix and `4c3754cd`'s copied-range reads on the ring); cross-disk `--compression none` + `--io-uring` is open until re-measured. Multi-file output / RAID-0 is unlanded and low priority. Remaining items:
   - [ ] **#11 splice-in-place for low-touch rewrites (deferred).** For `NeedsRewrite` blobs with <=K affected elements (K~64), splice raw wire bytes for unmodified element runs instead of full decode + re-encode (~1.5-2 s at daily; the scaffolding that used to sit in `crates/lib/src/write/raw_passthrough.rs` was deleted 2026-08-20; the per-group passthrough analysis is in this file's raw passthrough section). Saves classify/rewrite CPU but not output bytes, so it will not move the writer-bound wall. Revisit if the writer ceiling moves.
   - [ ] **#13 exact-membership metadata / sidecar (format project).** Per-blob ID-range-only metadata forces slow-path decode on pure creates inside an existing range: 15,224 FalsePositive blobs / 92,677 slow-path = 16 % of slow-path work wasted at planet. The false-positive distinction is documented on `block_overlaps_diff` in `crates/lib/src/commands/apply_changes/classify.rs` (`range_overlaps` true for create IDs inside the blob's range, `block_overlaps_diff` false because no element in the block matches; the old `classify_only` "FalsePositive" comment the note pointed at was removed in the streaming refactor). Two fix shapes: (a) wire-format exact-overlap scanner on decompressed bytes; (b) per-blob membership sketch in indexdata. Not a quick cleanup.
   - Open questions preserved from the note: actual overlap-blob ratio under larger OSCs (re-measure if input diffs grow; governs worker-pool load); byte-budget reorder capacity sizing (current setting works at planet; revisit on RSS/stall signals); scanner HeaderWalker vs worker throughput balance (no signal it's an issue).
@@ -438,9 +432,8 @@ Per-command plans and open follow-ups. Details drift as work lands.
 ## Planet-scale validation coverage
 
 README's planet table is the source of truth for "this command runs
-cleanly on the reference host" (the README states its RAM). The README
-refresh campaign settles the "not benched at planet" claims below as its
-cells land. This section tracks the remaining axes and dataset gaps.
+cleanly on the reference host" (the README states its RAM). This section tracks the remaining axes and
+dataset gaps.
 
 ### Latent planet risks
 
@@ -484,6 +477,7 @@ Conditional measurement work; run only when the stated question arises:
   "`--direct-io` impact summary"). Not measured: extract,
   add-locations-to-ways external, merge-changes. Only matters if
   direct-io becomes a default on any of them.
+
 ## Performance
 
 - [ ] **altw external pass A's exposure to sustained-write state
@@ -572,14 +566,6 @@ the fastest one.
 
 ### Ecosystem
 
-- [ ] Add GitHub Actions CI - clippy, tests, rustfmt, doc build on Linux
-  (`.github/workflows/` holds only the docs-site deploy, `docs.yml`; no
-  clippy/test workflow). The project's gate is `brokkr check`, which a
-  hosted runner lacks; that is the design question. Once it exists, add
-  the status badge
-  (`https://img.shields.io/github/actions/workflow/status/folknor/pbfhogg/ci.yml`).
-- [ ] Add GitHub Actions release pipeline - build binaries on tag push, attach to GitHub release
-- [ ] CI with benchmark regression guard.
 - [ ] API reference completeness: a rustdoc coverage audit of the public
   surface (the guide pages under docs/guide/ exist).
 - [ ] PyO3 Python bindings (read/write API for the Python ecosystem).
@@ -600,8 +586,10 @@ Milestone A, SIMD as Milestone B, huge pages and NUMA as Milestone C.
   `#[global_allocator]` definitions). The cross-thread-free pattern that
   motivated a retry is gone from the pipelined reader (see the
   decoded-block working-set note in `crates/lib/src/read/pipeline.rs`). Retry only
-  if a fresh `--alloc` planet profile shows allocator-bound time;
-  revisit when `tikv-jemallocator` tags a jemalloc 5.3.1 release.
+  if a fresh `--alloc` planet profile shows allocator-bound time.
+  `tikv-jemallocator` 0.8.0 bundles jemalloc 5.4.0; this is the next
+  major target after the release. Test it with the optional `alloc_trait`
+  feature (needs Rust 1.100), aiming at proper library and musl support.
   Allocator policy knobs are settled at the `set_mmap_threshold` doc in
   `crates/lib/src/process.rs`.
 

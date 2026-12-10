@@ -1,5 +1,54 @@
 # pbfhogg-verify
 
+## Release suite on Germany and Denmark (bygg, 2026-12-10, at `5e2295c6`)
+
+`brokkr run verify all` on the release build (pbfhogg artifact
+`d084888a`), sequential with nothing else running. Denmark ran with its
+reference cache warm, so its wall is almost all pbfhogg: 3m26s, 25 of 25
+passed (`1796909891-3902438-71903adc57fe7f8d`).
+
+Germany (`--osc-seq 4705`, which Germany needs because it has several
+OSC entries) had no cached references, so osmium decoded everything. The
+run took 1h16m and passed the first 24 checks
+(`1796910109-3924674-e4191a5f9930a90d`). Renumber, the last check, then
+stopped on a full disk: the kept run directories of earlier failed runs
+had grown to about 770 GB, and this run's own directory was 396 GB when
+osmium's decoding hit the limit. After the old directories were removed,
+renumber alone passed in 3m8s (`1796915045-3951648-52a87633886f1426`).
+So Germany `all` needs well over an hour and roughly 400 GB of scratch.
+
+| Check | Germany | Largest step |
+|---|---:|---|
+| field-policies | 11.2 s | osmium getid 11.0 s |
+| sort | 1m52s | osmium cat 42.2 s |
+| cat | 3m19s | osmium cat 1m23s |
+| cat --dedupe | 9m28s | pbfhogg cat 2m47s |
+| extract | 1m55s | osmium extract 1m9s |
+| multi-extract | 1m4s | pbfhogg extract 51.9 s |
+| tags-filter | 5m27s | osmium tags-filter 1m39s |
+| inspect-tags | 50.2 s | inspect tags projection 32.2 s |
+| getid-removeid | 5m14s | osmium cat 1m23s |
+| getparents | 21.9 s | osmium getparents 16.9 s |
+| add-locations-to-ways | 2m58s | osmium add-locations-to-ways 1m25s |
+| geocode | 2m20s | osmium tags-filter 44.0 s |
+| geocode-seam | 0.5 s | fixture only |
+| check-refs | 9.4 s | osmium check-refs 6.8 s |
+| check-ids | 1m17s | pbfhogg degrade 47.5 s |
+| repack | 4m35s | osmium cat streamed 2m0s |
+| degrade | 5m36s | osmium cat streamed 3m27s |
+| apply-changes | 3m20s | osmium cat 1m22s |
+| diff | 4m28s | pbfhogg diff 2m1s |
+| diff --format osc | 6m46s | osmium apply-changes 2m9s |
+| degrade -l | 8m14s | pbfhogg degrade 1m28s |
+| apply-changes -l | 4m31s | osmium cat 1m40s |
+| merge-changes | 7.9 s | pbfhogg merge-changes 2.6 s |
+| tags-filter --input-kind osc | 2.4 s | pbfhogg tags-filter 1.1 s |
+| renumber, separate run | 3m8s | opl merge 2m5s |
+
+Most of the cold wall is osmium decoding to OPL and the verifier reading
+it back; pbfhogg's own runs are a small share except in cat --dedupe,
+diff and the degrade checks.
+
 ## Streamed one-hit strict summaries (bygg, 2026-11-30, against `1ceebec3`)
 
 Census first. A one-hit comparison is one where the reference side's

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-10
 
 This release makes most commands several times faster on cold and unindexed
 input, handles negative IDs exactly everywhere, keeps `LocationsOnWays`
@@ -23,20 +23,22 @@ and PBF input to what osmium accepts. Geocode indexes must be rebuilt.
   and an index whose smoke test fails, instead of publishing one.
 - Admin boundary rings are assembled by node ID, not by coordinate. A
   relation whose rings are ambiguous, overlapping in one graph, collinear,
-  wound round a pole or listing one way in both roles is withheld and
-  counted (`geocode.pass2.admin_ring_topology`,
-  `geocode.pass2.admin_start_dependent_ring`); on planet about 300 more of
-  roughly 3,000 relations are withheld. A way is never joined across a
-  missing node.
+  wound round a pole or listing one way in both roles is withheld instead
+  of guessed, and a way is never joined across a missing node; on planet
+  about 10 % more boundary relations are withheld than before.
 - Indexdata version 4: a node blob's bbox leaves out deleted nodes. pbfhogg
   0.6.0 and older read a file mixing v3 and v4 blobs as partially indexed.
 - OSC input is held to XML and to osmium's reader. `apply-changes`,
-  `merge-changes` and `tags-filter --input-kind osc` refuse (exit `2`): a
-  root without `version="0.6"`; a malformed XML declaration or an `encoding`
-  other than UTF-8; characters XML 1.0 forbids, literal or referenced; a
-  DOCTYPE with an internal subset; undeclared entities, bare `&` or `<` in
-  attribute values and other lexical errors; and malformed or duplicated
-  attributes on any element. A UTF-8 BOM is stripped.
+  `merge-changes` and `tags-filter --input-kind osc` now refuse (exit `2`):
+  - a root without `version="0.6"`;
+  - a malformed XML declaration, or an `encoding` other than UTF-8;
+  - characters XML 1.0 forbids, literal or referenced;
+  - a DOCTYPE with an internal subset;
+  - undeclared entities, bare `&` or `<` in attribute values, and other
+    lexical errors;
+  - malformed or duplicated attributes on any element.
+
+  A UTF-8 BOM is stripped.
 - `apply-changes` refuses a history base, and a change older than the base
   element it replaces (`--allow-version-regression` restores
   last-change-wins). A `<create>` or `<modify>` with `visible="false"`
@@ -58,12 +60,9 @@ and PBF input to what osmium accepts. Geocode indexes must be rebuilt.
   `--nodes` and `--id-ranges`, and with a `header.*` or `file.*` key also
   `--distrust-metadata`.
 - `inspect --nodes` closes FOR windows at blob boundaries, so its figures no
-  longer change with `-j`; the size estimate is labelled
-  `Estimated FOR coordinate bytes` and printed in GiB.
-- `cat`'s summary reports `Rebuilt elements from N input blobs`, blobs
-  rewritten, blobs passed through and payloads opened.
-- `apply-changes`' summary reports `Output data frame sizes` over every
-  frame and splits output bytes into passthrough, rewritten and created.
+  longer change with `-j`.
+- The stderr summaries of `cat`, `apply-changes` and `inspect --nodes`
+  changed wording and fields; do not parse them.
 - `degrade --unsort` refuses `--elements-per-blob 1`.
 - `digest --form full` is `v3`: digests of files with Osmosis `-1` dense
   versions change.
@@ -176,16 +175,20 @@ and PBF input to what osmium accepts. Geocode indexes must be rebuilt.
   exterior ring counterclockwise.
 - `--direct-io` reaches every PBF input read of `apply-changes` and
   `renumber`.
-
+- Library: `osc::load_all_diffs` refuses entries it cannot load instead of
+  returning a short overlay.
 - `add-locations-to-ways --index-type external` joins node IDs of any size,
   and `auto` routes an input external would refuse, or one with no ways, to
   sparse.
 
 **Performance**
 
-- Significantly faster cold header walks: helper threads read the headers
-  ahead, for index-only `inspect`, `getid`, `tags-filter`, `sort`, the
-  extracts and the external `add-locations-to-ways` join.
+- Significantly faster cold reads: helper threads read headers ahead for
+  index-only `inspect`, `getid`, `tags-filter`, `sort`, the extracts and
+  the external `add-locations-to-ways` join; `check`, `tags-filter` and
+  sparse `add-locations-to-ways` read blobs while the header walk is
+  still running; and cold `sort`, `cat --dedupe` and `apply-changes`
+  passthrough copies read ahead of themselves.
 - Significantly less I/O for filtered and header-first reads: only the
   blobs a filter keeps are read, in `tags-filter -R`, `cat --type`,
   `diff --type`, `getid`, `getparents` and `export`.
@@ -194,19 +197,14 @@ and PBF input to what osmium accepts. Geocode indexes must be rebuilt.
   of once per kind.
 - Significantly higher throughput for `export` (formats on every core),
   history `time-filter`, `renumber`, `geocode-query`, unindexed `diff`,
-  `cat --dedupe` and `sort` overlap runs, and `degrade --unsort`.
+  `cat --dedupe` and `sort` overlap runs, `degrade --unsort`,
+  `merge-changes` and OSC `tags-filter` (XML parsed on the workers).
 - Significantly faster `extract --config` (one shared pass for every
   region and strategy) and `extract` on input not sorted by type.
-- Faster cold `sort`, `cat --dedupe` and `apply-changes` passthrough copies,
-  which now read ahead of themselves.
 - Smaller output and faster `apply-changes`: rewritten blocks no longer
   repeat the source string table.
-- Faster `build-geocode-index` (each way blob read once, headers read
-  ahead, parallel Pass 3) and admin lookup.
-- Faster `merge-changes` and OSC `tags-filter`: the XML parse runs on the
-  workers and gzip inflates on a thread of its own.
-- Faster `check`, `tags-filter` and sparse `add-locations-to-ways`, which
-  read blobs while the header walk is still running.
+- Faster `build-geocode-index` (each way blob read once, parallel Pass 3)
+  and admin lookup.
 - Reduced memory for external `add-locations-to-ways`, `merge-changes
   --simplify` and `build-geocode-index`; increased memory for
   `check --locations`, which keeps decoded node records where memory
@@ -275,8 +273,6 @@ and PBF input to what osmium accepts. Geocode indexes must be rebuilt.
 - `renumber` accepts plain node groups and ways without refs, its own output
   included; `add-locations-to-ways` accepts indexed way blocks in a
   non-default coordinate framing.
-- `osc::load_all_diffs` refuses entries it cannot load instead of returning
-  a short overlay.
 - The library builds with `default-features = false` and only
   `linux-direct-io`.
 

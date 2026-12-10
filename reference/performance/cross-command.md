@@ -504,6 +504,48 @@ file. Warm, the same walk is the 5 to 49 ms above. The next section is the
 fix; the inspect, inspect tags --type way and getid rows of the guide come
 from it.
 
+## diff --format osc against osmium derive-changes (bygg, 2026-12-10, at `5e2295c6`)
+
+The new `vs-osmium` derive-changes row (v10), Denmark base (2026-02-20)
+against the `20261210` Geofabrik snapshot, both inputs cold, gzip OSC,
+osmium with `--fsync`. `--rounds 4 --versus tool`, stored as
+`5e2295c6-dirty` (bench scripts and docs only).
+
+| Pair | pbfhogg | osmium | Speedup | Invocation |
+|---|---:|---:|---:|---|
+| indexed | 1095 ms | 5014 ms | 4.6x | `b86e3f25` |
+| raw, no indexdata | 1735 ms | 4998 ms | 2.9x | `7394038a` |
+
+pbfhogg faster in 4 of 4 rounds on both. Prompted by the Germany
+`verify all` step time (pbfhogg diff 1m24s against osmium derive-changes
+6.9 s), which is not a speed comparison: the verifier pins `--jobs 2`
+and runs the indexed and unindexed derives together on an osmium-written
+pair. Unpinned on Germany's applied pair (`diff-applied --osc 4705
+--format osc`), pbfhogg took 2.4 s indexed (`6cc61ea0`) and 8.3 s raw
+(`021f5cac`).
+
+## README release cells (bygg, 2026-12-10, at `5e2295c6`)
+
+The planet rows moved by the streamed-pass body advice (check.md,
+"Streamed passes advise their bodies") and the time-filter snapshot
+memory fix (time-filter.md, "Snapshot path without the per-element
+projection"), re-measured for the release as the same cells as the
+campaign below, in `scripts/readme-planet-cells.sh`'s relative order, `--iterations 1`, sequential, no trim. Stored as
+`5e2295c6-dirty` (documentation and the script only). Peaks are
+`brokkr sidecar --stat anon`. The campaign's walls for the same rows are
+in the table below.
+
+| Command | Wall | Peak | UUID |
+|---|---:|---:|---|
+| check --refs | 18.9 s | 2.08 GiB | `d280f7f1` |
+| check --ids | 16.3 s | 347 MiB | `7103783e` |
+| check --ids --full | 16.3 s | 341 MiB | `940a7fd2` |
+| inspect --nodes | 12.1 s | 302 MiB | `b8736f58` |
+| inspect tags | 19.2 s | 460 MiB | `3bd4bc24` |
+| tags-filter, two-pass | 34.2 s | 2.16 GiB | `958e167e` |
+| cat --clean | 137.4 s | 768 MiB | `cfa01549` |
+| time-filter | 116.4 s | 650 MiB | `7c50afae` |
+
 ## README campaign (bygg, 2026-12-09, at `0fcba49c`)
 
 Every README table re-measured at one commit, before the release. Planet

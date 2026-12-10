@@ -14,15 +14,10 @@ ticket's closing comment (`bz show N`), measurements in
 
 - **The job: every open ticket from #103 up that is not parked** (the user,
   2026-12-04), with the procedure below, one ticket at a time.
-- **Before the next release** (the user asked which leftovers matter,
-  2026-12-08): nothing in this series is release-bound. #136 was
-  suspected for the `check --ids` regression on 2026-12-09 and cleared:
-  the cause is the streamed classify passes having no body read-ahead,
-  a gap this series left (`7942e2ae` covered frame walks only, and
-  `046547d3` removed the walk's payload windows without auditing those
-  passes). That fix is release work and is written up as Fix A in
-  `notes/release.md`; it touches the core, so it follows the procedure
-  below.
+- **0.7.0 release prepared** (2026-12-10). The `check --ids` regression once
+  suspected on #136 was the streamed classify passes having no body
+  read-ahead, fixed by `read::body_advice`; #136 is not involved. The
+  next major target is jemalloc (`notes/todo.md`, Milestone A).
 - **Scout report `.plans/scout-136.md`** (2026-12-09) is kept for #136;
   its laterals L1 to L10 still need an ending each.
 - **Next:** the low-priority leftovers, starting with #130 and #131 together

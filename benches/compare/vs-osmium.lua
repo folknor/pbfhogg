@@ -41,6 +41,8 @@
 -- extract uses the dataset bbox and the complete-ways strategy on both
 -- sides (pbfhogg's default, osmium's explicit complete_ways).
 
+local answer = require("answer")
+
 local DENMARK_IDS = { "n115722", "n115723", "n115724", "w2080", "w2081", "w2082", "r174", "r213", "r339" }
 
 local function getid_args(dataset, pbf, flags)
@@ -118,6 +120,15 @@ local function rows(params, keys, output_name)
             pbfhogg = function() return { "add-locations-to-ways", pbf, pbf_flags({ ["index-type"] = "external" }) } end,
             osmium = function() return { "add-locations-to-ways", pbf, osm({ ["keep-member-nodes"] = true }) } end,
         },
+        -- The variant against the same variant of the --to snapshot, gzip OSC
+        -- out. pbfhogg syncs every published output, so osmium gets --fsync.
+        ["derive-changes"] = {
+            pbfhogg = function() return { "diff", pbf, params["to-variant"].file,
+                { format = "osc", output = output("diff.osc.gz"), overwrite = true,
+                  ["tmp-dir"] = scratch("diff") } } end,
+            osmium = function() return { "derive-changes", pbf, params["to-variant"].file,
+                { output = output("diff.osc.gz"), overwrite = true, fsync = true } } end,
+        },
     }
 end
 
@@ -131,6 +142,7 @@ end
 -- without that preparation.
 local function inputs(params)
     if params.osc then return { params.variant.file, params.osc.file } end
+    if params.row == "derive-changes" then return { params.variant.file, params["to-variant"].file } end
     return { params.variant.file }
 end
 
@@ -152,6 +164,14 @@ function validate(params, keys)
     end
     if params.row == "apply-changes" and not params.osc then fail("the apply-changes row needs --osc") end
     if params.row ~= "apply-changes" and params.osc then fail("--osc is for the apply-changes row only") end
+    if params.row == "derive-changes" then
+        if not params.to or not params["to-variant"] then
+            fail("the derive-changes row needs --to and --to-variant")
+        end
+        if keys.variant ~= keys["to-variant"] then fail("--variant and --to-variant must match") end
+    elseif params.to or params["to-variant"] then
+        fail("--to and --to-variant are for the derive-changes row only")
+    end
     if params.tool == "osmium" and not row.osmium then
         fail("the " .. params.row .. " row has no osmium counterpart")
     end
@@ -161,7 +181,9 @@ function bench(params, keys)
     local row = rows(params, keys)[params.row]
     local options = { cold = inputs(params), measured = true }
     if params.tool == "pbfhogg" then
-        binary_with(options, table.unpack(row.pbfhogg())):ok()
+        local r = binary_with(options, table.unpack(row.pbfhogg()))
+        -- diff exits 1 when the inputs differ, the normal case.
+        if params.row == "derive-changes" then answer.completed("diff", r) else r:ok() end
     else
         options.program = "osmium"
         binary_with(options, table.unpack(row.osmium())):ok()

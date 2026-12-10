@@ -7,10 +7,14 @@ mode="${1:-}"
 failed=()
 
 for row in cat-way sort apply-changes altw-sparse altw-external \
-    tags-filter-highway tags-filter-restaurant inspect-tags inspect-tags-way getid; do
+    tags-filter-highway tags-filter-restaurant inspect-tags inspect-tags-way getid \
+    derive-changes; do
     extra=()
     if [[ "${row}" == apply-changes ]]; then
         extra=(--osc 4705)
+    fi
+    if [[ "${row}" == derive-changes ]]; then
+        extra=(--to 20261210 --to-variant indexed)
     fi
     echo "=== ${row}"
     if ! brokkr bench ${mode} --rounds 3 --versus tool vs-osmium --dataset denmark --row "${row}" --tool pbfhogg,osmium "${extra[@]}"; then

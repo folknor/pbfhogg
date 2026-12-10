@@ -268,6 +268,17 @@ download_date = "2026-12-08"
 file = "oversize-ways-358.osm.pbf"
 xxhash = "036a96bb34ae5645adbf32300b4c493e"
 
+[bygg.datasets.denmark.snapshot.20261210]
+download_date = "2026-12-10"
+
+[bygg.datasets.denmark.snapshot.20261210.pbf.raw]
+file = "denmark-20261210.osm.pbf"
+xxhash = "ec94537656fb2dd5b9d9c6469ac774c8"
+
+[bygg.datasets.denmark.snapshot.20261210.pbf.indexed]
+file = "denmark-20261210-with-indexdata.osm.pbf"
+xxhash = "347b6bc6c1837adbe0f767381952dcda"
+
 [bygg.datasets.denmark.expect.diff-snapshots]
 "41e60ca3c5fdcf3593f9e86bfbefd755+55760485369644887ae34df411b8034e" = "same"
 "55760485369644887ae34df411b8034e+821b40d87bd637a45c07fde6b42f6f27" = "same"

@@ -11,7 +11,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-pbfhogg = "0.6"
+pbfhogg = "0.7"
 ```
 
 ## Example: Count ways

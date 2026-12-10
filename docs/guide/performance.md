@@ -66,7 +66,14 @@ brokkr bench --rounds 3 --versus tool vs-osmium --dataset DATASET --variant inde
 brokkr bench --rounds 3 --versus tool vs-osmium --dataset DATASET --variant indexed \
   --row apply-changes --osc OSC --tool pbfhogg,osmium
 brokkr bench --iterations 3 vs-osmium --dataset DATASET --variant indexed --row inspect --tool pbfhogg
+brokkr bench --rounds 4 --versus tool vs-osmium --dataset DATASET --variant indexed \
+  --row derive-changes --to SNAPSHOT --to-variant indexed --tool pbfhogg,osmium
 ```
+
+The derive-changes row diffs the dataset against a later capture of it,
+`SNAPSHOT` (for Denmark, the `20261210` Geofabrik snapshot against the
+2026-02-20 base); its two cells were measured at `5e2295c6` on
+2026-12-10, after the rest of the table.
 
 The first two interleave the tools as single-iteration cells, the order
 reversed every other round; read each row's medians with `brokkr results
@@ -91,6 +98,8 @@ only on such a dataset.
 | getid (9 elements) | **43 ms** | 624 ms | **14.4x** |
 | add-locations-to-ways (sparse) | **862 ms** | 7589 ms | **8.8x** |
 | add-locations-to-ways (external) | **1742 ms** | 7545 ms | **4.3x** |
+| diff --format osc (as derive-changes, indexdata) | **1095 ms** | 5014 ms | **4.6x** |
+| diff --format osc (as derive-changes, no indexdata) | **1735 ms** | 4998 ms | **2.9x** |
 
 The largest speedups come from blob passthrough (sort, apply-changes, cat --type) where pbfhogg avoids decompressing and re-compressing unmodified blobs entirely. The commands that answer from indexdata (inspect, inspect tags --type way, getid) spend most of their cold time walking the blob headers. Each header's position comes from the one before it, so on a cold cache a walk that reads one header at a time pays one device latency per blob; helper threads read the headers ahead of the walk, without reading the blob bodies between them.
 

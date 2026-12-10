@@ -127,7 +127,7 @@ answer "is this file right?" belong on `check`; descriptive flags on `inspect`.
 - `brokkr clean` - remove scratch temp files.
 - `brokkr history [--command CMD] [--failed] [--since DATE] [--slow MS] [-n N]` - global command history.
 - `brokkr run library list` lists library scenarios; `verify SCENARIO --dataset D` verifies one; `verify --all --dataset D` certifies all. Measurement is `brokkr bench library-scenario --scenario SCENARIO --dataset D`; runner options precede the bench name. See `reference/library-protocol.md`.
-- `brokkr run verify <check> [--dataset name] [--snapshot key]` - cross-validate against reference tools; `all` runs the complete suite. Defaults: `--dataset denmark`, `--variant indexed`. `--snapshot` conflicts with fixture `--input`. Add-locations-to-ways accepts `--mode sparse|external|all` (default all); sparse/external compare against osmium, and all also checks engine parity. See [reference/verify.md](reference/verify.md) for selections, exact claims, cache, lifecycle and exits.
+- `brokkr run verify <check> [--dataset name] [--snapshot key]` - cross-validate against reference tools; `all` runs the complete suite. Defaults: `--dataset denmark`, `--variant indexed`. `--snapshot` conflicts with fixture `--input`. Add-locations-to-ways accepts `--mode sparse|external|all` (default all); sparse/external compare against osmium, and all also checks engine parity. See [reference/verify.md](reference/verify.md) for selections, exact claims, cache, lifecycle and exits. A failed run keeps its whole run directory under `data/bench-tmp/tools/verify/` and nothing prunes it; Germany `all` takes over an hour and about 400 GB of scratch, so check free space first.
 
 ### OSC resolver
 

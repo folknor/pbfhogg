@@ -54,9 +54,29 @@ summary. The framing walk finishes even after a worker error, so a late
 partial index takes precedence and the report is returned only after both
 stages succeed.
 
-The streamed routes issue no payload `WILLNEED` advice ahead of the
-workers; the completed-schedule routes do. A buffered walker reads at most
-a probe per refill and advises nothing; its header helpers read ahead of it.
+Both kinds of route can advise `WILLNEED` over the bodies their workers will
+read. The completed-schedule routes slide advice over the schedule ahead of
+dispatch. The streamed routes have the walk offer each body it selects to
+the pool's body adviser (`crates/lib/src/read/body_advice.rs`): one optional
+thread, started by the pool once its required threads exist, that advises
+only the selected bodies, charges each body's length until its read ends,
+keeps at most `WILLNEED_WINDOW_BYTES` of body lengths charged, and skips a
+body whose read has already started. It checks before each call, so one
+call can still begin after a read starts, the run is cancelled or the pool
+begins to end. A body is offered when selected, before its batch is sent,
+so a framing refusal later in the walk can leave a few advised bodies
+unread. Offers made before it starts, after the pool ends, or while it
+cannot take them at once are dropped, and those bodies are read on demand:
+nothing waits on it, and with no adviser no read touches its state. A
+parked adviser is woken by its pool's end, which a cancellation brings.
+Body advice is a stopgap until the streamed pools acquire owned payloads
+(bz show 119); its single adviser thread, issuing every call in turn, is
+the ceiling of the approach. Renumber's pass 1 is never advised and is not
+on the regression list: it was measured streamed against scheduled, neither
+with advice, and advice on it has never been measured. If tried, it would
+apply to buffered input only.
+A buffered walker reads at most a probe per refill and advises nothing; its
+header helpers read ahead of it.
 That includes the `sort` and `cat --dedupe` pass 1 walk: the bodies its pass 2
 copies are read ahead by the copy itself (`write::copy_range::CopyAhead`): one
 adviser per buffered range, driven by whoever reads it. The kernel copy makes
@@ -204,8 +224,9 @@ walk instead, so a framing refusal still precedes that failure.
 `degrade`'s decode path without `--drop-ids` runs its node phase the same
 way. The input size (an fstat of the walk's file description), the output
 header and the staged writer are all taken inside the node phase, so a
-framing refusal also outranks their failures. The streamed node phase
-issues no payload `WILLNEED`; the completed way and relation phases do.
+framing refusal also outranks their failures. The streamed node phase's
+bodies are advised by the body adviser, the completed way and relation
+phases' by their schedule.
 `--drop-ids` keeps the completed walk: its selection needs every blob and
 must finish before the writer opens, and as a fixture-making perturbation
 it has no cold workload that the overlap would pay for. A forced

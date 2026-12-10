@@ -1531,6 +1531,7 @@ fn run_unordered_per_blob_from<L, R: Send, D: Send>(
         POOL_RESULT_CHANNEL_DEPTH,
     );
     let shared_file = input.file();
+    let bodies = ready.and_then(crate::read::header_walker::Admission::bodies);
 
     // Declared before the scope, so it emits after the scope has joined the
     // workers, on a return or an unwind alike.
@@ -1557,11 +1558,8 @@ fn run_unordered_per_blob_from<L, R: Send, D: Send>(
                     let (position, entry) = scheduled(descriptor);
 
                     let r: crate::error::Result<R> = (|| {
-                        let raw = read_buf.read_exact_at(
-                            &*file,
-                            entry.data_offset(),
-                            entry.data_size(),
-                        )?;
+                        let raw =
+                            read_body(&mut read_buf, &file, &entry, bodies, &host.invocation)?;
                         work_ref(&mut state, position, &entry, raw)
                     })()
                     .map_err(|e| input.locate_blob(&entry, e));
@@ -1603,6 +1601,9 @@ fn run_unordered_per_blob_from<L, R: Send, D: Send>(
                 }
             })
             .map_err(|e| crate::error::Error::from(e).context("spawn classify dispatcher"))?;
+        // Optional, so after every required thread: a local of this closure,
+        // so any return or unwind ends the advice before the scope joins.
+        let _bodies = bodies.map(|bodies| bodies.start(scope, &host.invocation));
         drop(desc_rx);
         drop(result_tx);
 
@@ -2031,6 +2032,7 @@ pub(crate) fn run_stream_ordered<S, R: Send>(
 ) -> Result<()> {
     let workers = resolve_thread_count(threads, &*host.resources);
     let mut consumer = ScheduleConsumer { input, merge };
+    let bodies = ready.and_then(crate::read::header_walker::Admission::bodies);
     crate::ordered_pool::run_ordered_streams_started(
         &mut || {
             if let Some(ready) = ready {
@@ -2038,6 +2040,7 @@ pub(crate) fn run_stream_ordered<S, R: Send>(
             }
             Ok(())
         },
+        bodies,
         &mut || Ok(entries.next()),
         workers,
         crate::ordered_pool::StreamConfig {
@@ -2048,7 +2051,7 @@ pub(crate) fn run_stream_ordered<S, R: Send>(
         },
         |_| project_local(worker_init(), &host.invocation),
         |local, _, entry, _| {
-            project_entry(input, &entry, local, &project, &host.invocation)
+            project_entry(input, &entry, local, &project, &host.invocation, bodies)
                 .map(|result| (entry, result))
         },
         &mut consumer,
@@ -2129,8 +2132,18 @@ fn with_schedule_stream<T>(
     }
     let input = walker.input();
     let size = walker.file_size();
-    let (tag_skipped, work) = stream_discovery(
+    // Every published body is one the pool reads: the walk offers each to
+    // the pool's read-ahead as it publishes it. The walker is always
+    // buffered here; a direct stream must not get this advice, which would
+    // fill the page cache with bytes its reads never use.
+    let bodies =
+        crate::read::body_advice::BodyAdvice::of(std::sync::Arc::clone(input.file()), size)
+            .map(std::sync::Arc::new);
+    let offers = bodies.clone();
+    let finishing = bodies.clone();
+    let discovered = stream_discovery(
         &host.invocation,
+        bodies,
         move |publisher: &mut Publisher<'_, ScheduledBlob>| {
             let admission = publisher.admission();
             let (_, skipped) = visit_schedule(
@@ -2143,6 +2156,9 @@ fn with_schedule_stream<T>(
                 admission,
                 |entry, index, selected| {
                     if route(&entry, index.as_ref(), selected) && selected {
+                        if let Some(offers) = &offers {
+                            offers.offer(entry.data_offset(), entry.data_size() as u64);
+                        }
                         publisher.push(entry);
                     }
                 },
@@ -2151,7 +2167,13 @@ fn with_schedule_stream<T>(
             Ok(skipped)
         },
         |rx| consume(&input, size, rx),
-    )?;
+    );
+    // The walk has ended and the pool's scope has joined its adviser,
+    // whatever either did: the pass's advice tallies are final.
+    if let Some(finishing) = &finishing {
+        finishing.finish(&host.invocation);
+    }
+    let (tag_skipped, work) = discovered?;
     Ok(Streamed { work, tag_skipped })
 }
 
@@ -2215,12 +2237,16 @@ impl<'a, P> Publisher<'a, P> {
 /// exists, so none of them can take the place of one; an early demand for an
 /// entry only delays the helpers. Once `consume` returns, the admission opens
 /// for the rest of the walk whatever the consumer did.
+///
+/// `bodies`, the read advice for the bodies the walk publishes, travels to
+/// the consumer's pool with the admission.
 pub(crate) fn stream_discovery<P: Send, X: Send, T>(
     invocation: &crate::host::Recorder,
+    bodies: Option<std::sync::Arc<crate::read::body_advice::BodyAdvice>>,
     produce: impl FnOnce(&mut Publisher<'_, P>) -> Result<X> + Send,
     consume: impl FnOnce(StreamRx<'_, P>) -> Result<T>,
 ) -> Result<(X, Result<T>)> {
-    let admission = crate::read::header_walker::Admission::default();
+    let admission = crate::read::header_walker::Admission::advising(bodies);
     let admission = &admission;
     crate::threads::scope(invocation, |scope| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<P>>(SCHEDULE_STREAM_QUEUE_BATCHES);
@@ -2359,8 +2385,9 @@ pub(crate) fn stream_catalog<T>(
 /// rule (the first failure a worker reports). The workers start before the
 /// first entry is asked for, so an empty stream starts them too, and
 /// `ready`, a streamed walk's helper admission, opens once every thread of
-/// the pool exists. Streamed passes issue no payload `WILLNEED` (see
-/// `reference/pipeline.md`).
+/// the pool exists. The walk's body advice
+/// ([`crate::read::body_advice`]), carried by `ready`, starts after the
+/// pool's threads and is told of each body read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_stream_unordered<S, R: Send>(
     input: &InputFile,
@@ -2533,6 +2560,7 @@ fn run_project_ordered<S, R: Send, C: crate::ordered_pool::OrderedConsumer<R>>(
                 local,
                 &project,
                 &host.invocation,
+                None,
             )
         },
         &mut consumer,
@@ -2548,19 +2576,36 @@ fn project_local<S>(state: S, invocation: &crate::host::Recorder) -> ClassifyLoc
     }
 }
 
+/// Read `entry`'s body into `read_buf`: a read the walk's body advice, if
+/// any, is told of from its start to its end, whether it succeeds or fails.
+/// Every streamed engine reads its bodies here.
+fn read_body<'b>(
+    read_buf: &'b mut crate::read::read_buf::ReadBuf,
+    file: &std::fs::File,
+    entry: &ScheduledBlob,
+    bodies: Option<&crate::read::body_advice::BodyAdvice>,
+    invocation: &crate::host::Recorder,
+) -> Result<&'b [u8]> {
+    #[cfg(pbfhogg_test_hooks)]
+    if bodies.is_some() {
+        invocation.faults().hold_body_read();
+    }
+    #[cfg(not(pbfhogg_test_hooks))]
+    let _ = invocation;
+    let _reading = bodies.map(|bodies| bodies.reading(entry.data_offset()));
+    Ok(read_buf.read_exact_at(file, entry.data_offset(), entry.data_size())?)
+}
+
 fn project_entry<S, R>(
     input: &InputFile,
     entry: &ScheduledBlob,
     local: &mut ClassifyLocal<S>,
     project: &impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<R>,
     invocation: &crate::host::Recorder,
+    bodies: Option<&crate::read::body_advice::BodyAdvice>,
 ) -> Result<R> {
     let result = (|| {
-        let raw = local.read_buf.read_exact_at(
-            &**input.file(),
-            entry.data_offset(),
-            entry.data_size(),
-        )?;
+        let raw = read_body(&mut local.read_buf, input.file(), entry, bodies, invocation)?;
         let mut buf = crate::blob::pool_get(Some(&local.pool), 0);
         crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
         let state = &mut local.state;
@@ -2973,6 +3018,7 @@ fn run_accumulate_decoded<S: Send, D: Send>(
         std::sync::mpsc::sync_channel::<crate::error::Result<S>>(decode_threads);
     let shared_file = input.file();
     let metrics = &host.invocation.metrics().unordered;
+    let bodies = ready.and_then(crate::read::header_walker::Admission::bodies);
 
     // Emits after the scope has joined, so every thread's waits are in; on
     // a failure or an unwind too.
@@ -3016,11 +3062,7 @@ fn run_accumulate_decoded<S: Send, D: Send>(
                         let entry = scheduled(descriptor);
 
                         let blob = (|| -> crate::error::Result<()> {
-                            let raw = read_buf.read_exact_at(
-                                &*file,
-                                entry.data_offset(),
-                                entry.data_size(),
-                            )?;
+                            let raw = read_body(&mut read_buf, &file, &entry, bodies, cancel)?;
                             let mut buf = crate::blob::pool_get(Some(&worker_pool), 0);
                             crate::blob::decompress_blob_raw_into(raw, &mut buf)?;
                             entry.buffer(buf, &worker_pool, &mut parse, |buffer| {
@@ -3079,6 +3121,9 @@ fn run_accumulate_decoded<S: Send, D: Send>(
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 crate::error::Error::from(e).context("spawn accumulate dispatcher")
             })?;
+        // Optional, so after every required thread: a local of this closure,
+        // so any return or unwind ends the advice before the scope joins.
+        let _bodies = bodies.map(|bodies| bodies.start(scope, cancel));
         drop(desc_rx);
         drop(result_tx);
 
@@ -3120,6 +3165,204 @@ mod tests {
         }
         writer.flush().unwrap();
         path
+    }
+
+    /// Write a PBF whose data blobs alternate a single-node blob with a
+    /// single-way blob, `pairs` of each, and return its path.
+    #[cfg(pbfhogg_test_hooks)]
+    fn write_mixed_blob_pbf(dir: &std::path::Path, pairs: usize) -> std::path::PathBuf {
+        use crate::block_builder::{BlockBuilder, HeaderBuilder};
+        use crate::writer::{Compression, PbfWriter};
+
+        let path = dir.join("mixed.osm.pbf");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = PbfWriter::new(
+            std::io::BufWriter::with_capacity(crate::write::IO_BUF_BYTES, file),
+            Compression::None,
+        );
+        writer
+            .write_header(&HeaderBuilder::new().build().unwrap())
+            .unwrap();
+        for i in 0..pairs {
+            let id = i64::try_from(i).unwrap() + 1;
+            let mut nodes = BlockBuilder::new();
+            nodes.add_node(id, 0, 0, [("k", "v")], None);
+            writer
+                .write_primitive_block(nodes.take().unwrap().unwrap())
+                .unwrap();
+            let mut ways = BlockBuilder::new();
+            ways.add_way(id, [("k", "v")], &[id], None);
+            writer
+                .write_primitive_block(ways.take().unwrap().unwrap())
+                .unwrap();
+        }
+        writer.flush().unwrap();
+        path
+    }
+
+    /// A host whose streamed body reads wait for a body adviser's first
+    /// call, so a test sees advice whatever the scheduling.
+    #[cfg(pbfhogg_test_hooks)]
+    fn holding_reads(host: &crate::host::Entered<'_>) {
+        host.invocation
+            .faults()
+            .body_advice_hold_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What a streamed run's body advice did: calls issued, and every
+    /// tracked read settled (nothing left offered and unread, which a read
+    /// that never settles would leave behind).
+    #[cfg(pbfhogg_test_hooks)]
+    fn assert_advised_and_settled(host: &crate::host::Entered<'_>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let faults = host.invocation.faults();
+        assert!(
+            faults
+                .body_advice_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0,
+            "the pass issued no advice"
+        );
+        let metrics = &host.invocation.metrics().body_advice;
+        assert!(metrics.bodies.load(Relaxed) > 0, "no body was advised");
+        assert_eq!(
+            metrics.unread_at_end.load(Relaxed),
+            0,
+            "an offered body was never read"
+        );
+    }
+
+    /// The ordered streamed engine advises the bodies it reads.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn the_ordered_streamed_engine_advises_its_bodies() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = write_many_blob_pbf(dir.path(), 2_000);
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        holding_reads(&host);
+        let mut seen = 0_u64;
+        super::stream_project_phase_ordered(
+            (&path).into(),
+            super::StreamFilter::ALL,
+            super::StreamIndex::RefusePartial(UNCHECKED),
+            Some(2),
+            None,
+            || (),
+            |_, ()| Ok(()),
+            |_, _, ()| {
+                seen += 1;
+                Ok(())
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(seen, 2_000);
+        assert_advised_and_settled(&host);
+    }
+
+    /// The unordered per-blob streamed engine advises the bodies it reads.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn the_unordered_streamed_engine_advises_its_bodies() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = write_many_blob_pbf(dir.path(), 2_000);
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        holding_reads(&host);
+        let mut seen = 0_u64;
+        super::stream_project_phase_unordered(
+            (&path).into(),
+            super::StreamFilter::ALL,
+            || (),
+            |_, ()| Ok(()),
+            |()| seen += 1,
+            &host,
+        )
+        .unwrap();
+        assert_eq!(seen, 2_000);
+        assert_advised_and_settled(&host);
+    }
+
+    /// The accumulate streamed engine advises the bodies it reads.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn the_accumulate_streamed_engine_advises_its_bodies() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = write_many_blob_pbf(dir.path(), 2_000);
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        holding_reads(&host);
+        let mut blobs = 0_u64;
+        super::stream_project_accumulate(
+            (&path).into(),
+            super::StreamFilter::ALL,
+            Some(2),
+            || 0_u64,
+            |_, seen| {
+                *seen += 1;
+                Ok(())
+            },
+            |seen| blobs += seen,
+            &host,
+        )
+        .unwrap()
+        .work
+        .unwrap();
+        assert_eq!(blobs, 2_000);
+        assert_advised_and_settled(&host);
+    }
+
+    /// A pass that reads one kind advises only bodies it publishes: every
+    /// advised offset is one of the way blobs the pass read, none a node
+    /// blob's, which a byte-range adviser would have read too.
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_subset_pass_advises_only_the_bodies_it_selects() {
+        let dir = crate::path_guard::tests::scratch();
+        let path = write_mixed_blob_pbf(dir.path(), 1_000);
+        let host_owner = crate::host::Host::for_tests();
+        let host = host_owner.entered();
+        holding_reads(&host);
+        let mut published = std::collections::HashSet::new();
+        super::stream_project_phase_ordered(
+            (&path).into(),
+            // The skipped node blobs reach the route too, flagged
+            // unselected: an offer made before the selection would advise
+            // them.
+            super::StreamFilter {
+                kind: Some(crate::ElementKind::Way),
+                route_skipped: true,
+                ..super::StreamFilter::ALL
+            },
+            super::StreamIndex::RefusePartial(UNCHECKED),
+            Some(2),
+            None,
+            || (),
+            |_, ()| Ok(()),
+            |_, entry, ()| {
+                published.insert(entry.data_offset());
+                Ok(())
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(published.len(), 1_000, "the pass read the way blobs");
+        let advised = host
+            .invocation
+            .faults()
+            .body_advice_offsets
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(!advised.is_empty(), "the pass issued no advice");
+        for offset in advised {
+            assert!(
+                published.contains(&offset),
+                "advised {offset}, a body the pass did not select"
+            );
+        }
     }
 
     /// A streamed walk's header helpers start only once the consumer's pool

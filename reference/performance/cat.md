@@ -1,5 +1,25 @@
 # Cat
 
+## Streamed all-kind cleanup on planet had no body read-ahead, since fixed (bygg, 2026-12-09)
+
+```sh
+brokkr bench --rounds 2 --commit 4f23e216~1 --commit 4f23e216 copy-pbf --dataset planet --clean yes
+```
+
+Prompted by the 2026-12-09 README campaign's `cat --clean version`, 140
+to 147 s against November. `99b31fdb` against `4f23e216`, the commit of
+"Streaming all-kind cleanup" below, matched (invocation `fe484447`):
+140.4 and 140.4 s against 147.5 and 148.7 s, the streamed arm slower 2
+of 2. The scheduled parent spends about 14.7 s in
+`fadvise_willneed_wait_ns` (`3be9476a`); the streamed arm has no
+WILLNEED counter (`d72b3091`). The streamed classify passes then ran with no
+body read-ahead; check.md, "Streamed check passes lost their body
+read-ahead on planet", has the mechanism, and time-filter is the same.
+The Germany pair below was cold on a file the header walk's prefetch
+episodes still covered then; planet was not run. Fixed by the streamed
+body adviser: 142.5 to 136 s matched (check.md, "Streamed passes advise
+their bodies").
+
 ## Read-ahead inside the passthrough copy (bygg, 2026-12-07, against `046547d3`)
 
 `cat --dedupe` pass 2's passthrough copy reads ahead of itself (`sort.md`, same

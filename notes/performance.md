@@ -84,8 +84,9 @@ scanner and `blob_merge`. Several are selective consumers; the way-tail
 result above says a selective consumer whose blobs follow the node region
 can still gain cold.
 
-Streamed phases issue no payload `WILLNEED`; the omission measured neutral
-on relation tag counts, and is unmeasured on its own elsewhere.
+Streamed phases advise the bodies they publish through the body adviser
+(`read::body_advice`); its planet cells are in
+`reference/performance/check.md`.
 
 Redesign (indexdata): one executing catalog per command (ordinal, offsets,
 lengths, complete index claim, optional compact tag metadata, observed facts

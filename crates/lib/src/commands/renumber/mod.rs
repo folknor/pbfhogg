@@ -566,8 +566,13 @@ pub(crate) fn renumber_external_to<'a>(
     // run publishes, so blocks written before a later refusal are dropped
     // with it.
     host.invocation.marker("RENUMBER_EXT_PASS1_START");
+    // No body advice: pass 1 never had any, and it did not regress when it
+    // moved to the stream (it was measured streamed against scheduled, both
+    // without advice; reference/performance/renumber.md). Advice on it has
+    // never been measured; if tried, it would apply to buffered input only.
     let (found, pass1) = crate::scan::classify::stream_discovery(
         &host.invocation,
+        None,
         |publisher| {
             host.invocation.marker("RENUMBER_EXT_SCHEDULE_START");
             let t_sched = Stopwatch::start();

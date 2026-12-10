@@ -1,5 +1,115 @@
 # Check
 
+## Streamed passes advise their bodies (bygg, 2026-12-10, `65e8ffa8` against `821615c2`)
+
+The fix for the section below: `read::body_advice`, one optional adviser
+per streamed pass, advising only the bodies the walk publishes and charging
+each until its read ends. Matched interleaved rounds, one trim at the head
+of the planet suite, base `65e8ffa8` (streamed, no advice) against the
+variant `821615c2`. These tables, the Germany rows included, measure that
+pre-review variant, not the adviser as it now stands:
+
+| Command, planet | Base | Variant | Faster | Invocation |
+|---|---:|---:|---|---|
+| `check --ids` | 20.0 s | 16.2 s | 4 of 4 | `2dccfb1f` |
+| `check --refs` | 21.5 s | 19.0 s | 4 of 4 | `06b6ebb7` |
+| `check` (ids and refs) | 22.4 s | 19.7 s | 2 of 2 | `d36b505a` |
+| time-filter snapshot | 121.5 s | 117 s | 2 of 2 | `81d34bda` |
+| `cat --clean version` | 142.5 s | 136 s | 2 of 2 | `7c8b7fc1` |
+| `inspect --nodes` | 15.15 s | 11.95 s | 2 of 2 | `19f73f3e` |
+| tag counts | 23.3 s | 19.3 s | 2 of 2 | `0802dde7` |
+| `tags-filter`, two-pass | 34.85 s | 33.8 s | 2 of 2 | `27c42b86` |
+| `repack` | 138.5 s | 134 s | 2 of 2 | `0fbca67b` |
+| `degrade --strip-locations` | 142 s | 137.5 s | 2 of 2 | `a4ee1086` |
+
+Germany cold (`--cache cold`, measured call), 4 rounds: `check --ids` 1.3
+to 1.0 s (`ea7f7201`), `check --refs` 1.3 to 1.2 s (`06dbe66a`), both 4 of
+4.
+
+A matched re-run after the first review round, invocation `1ae983f8` at
+`a5d01994` on bygg, measured `check --ids` 20.0 to 16.55 s, faster 4 of
+4. Cells of the final build will supersede it.
+
+Final build (after both l4 rounds), matched against `65e8ffa8` on bygg,
+one trim at the head of the suite; these supersede `1ae983f8`:
+
+| Command, planet | Base | Final | Faster | Invocation |
+|---|---:|---:|---|---|
+| `check --ids` | 20.0 s | 16.4 s | 4 of 4 | `3706cca8` |
+| `check --refs` | 21.35 s | 19.4 s | 4 of 4 | `af20b344` |
+| time-filter snapshot | 121.5 s | 117 s | 2 of 2 | `e917fba6` |
+| `cat --clean version` | 141.5 s | 136 s | 2 of 2 | `3aff035a` |
+
+Final-build counters, `check --ids` cell `2d0d21e3`: 50,033 bodies
+advised (a call issued), 85.7 GB submitted, 553 whose read had started
+first, 229 offers dropped, 0 left unread at the end.
+
+Every streamed workload measured above is faster in every round. As
+historical context only (separate invocations, 2026-12-09), the four
+regressed commands also come out below the scheduled parents they
+regressed from (`check --ids` 17.4 s, `check --refs` 20.35 s, time-filter
+118.5 s, `cat --clean` 140.4 s). An exploratory `check --ids` cell
+(`8d312186`, an earlier build of the variant whose counter counted claims)
+claimed 50,330 bodies, found 187 whose read had started first, dropped 299
+offers and spent 13.4 s in `WILLNEED` calls on the adviser's thread.
+Those 13.4 s are that cell's (`8d312186`) elapsed syscall time on the one
+adviser thread, about 80 percent of a 16 s run: the single adviser thread
+is the throughput ceiling of this design. `body_advice_bodies` now counts
+a body once its first call is issued.
+How far advice runs ahead of the reads (from a call's start or end to the
+read's start) was not measured: the walls decide whether to advise, and
+no lead figure is recorded. Renumber pass 1 takes no advice and is not on
+the regression list: it was measured streamed against scheduled, neither
+with advice, and advice on it has never been measured (it would be
+buffered-only if tried).
+
+## Streamed check passes lost their body read-ahead on planet (bygg, 2026-12-09)
+
+```sh
+brokkr bench --rounds 4 --commit 53360af4 --commit HEAD id-order --dataset planet
+brokkr bench --rounds 4 --commit 258c9dae~1 --commit 258c9dae id-order --dataset planet
+brokkr bench --rounds 4 --commit ef3f605f~1 --commit ef3f605f ref-integrity --dataset planet
+```
+
+Prompted by the 2026-12-09 README campaign, where `check --ids` read
+17.3 to 20.2 s and `check --refs` 19.8 to 21.4 s against the November
+campaign. Matched, interleaved rounds, no trim:
+
+| Command | A | B | A median | B median | B slower | Invocation |
+|---|---|---|---:|---:|---|---|
+| `--ids` | `53360af4` | `65e8ffa8` | 18.9 s | 20.0 s | 4 of 4 | `c4471d57` |
+| `--ids` | `7635933d` | `258c9dae` | 17.4 s | 19.8 s | 4 of 4 | `276b3602` |
+| `--refs` | `c605f280` | `ef3f605f` | 20.35 s | 21.25 s | 4 of 4 | `9a5f8414` |
+
+The two streaming conversions below, which landed on Germany cells
+alone, cost planet 2.4 s (`--ids`) and 0.9 s (`--refs`). The
+November `--ids` figure was partly environment: `53360af4` measured
+18.9 s on this day, and a commit between it and `7635933d` gained
+about 1.5 s, which `258c9dae` more than gave back.
+
+Cause: the streamed passes run with no body read-ahead. The scheduled
+passes they replaced ran a `WillneedPrefetch` over the completed
+schedule (`fadvise_willneed_wait_ns` about 15 s on the `--ids` parent
+`fbe1bb30`); the streamed pool has none (counter absent at
+`258c9dae` `25f71862` and at HEAD `fd8fd961`). On the `--ids` cells the
+ordered pool never waits on its window or a send, its workers barely
+wait for jobs (`ordered_pool_job_recv_wait_ns` 0.9 ms), and the consumer
+waits on results for the whole run. The `rd`/`utime` curves: node blobs
+5.8 GB/s at about 20 cores (A) against 5.0 GB/s at about 16.5 cores
+(B), way blobs about 29.6 cores, CPU-bound (A) against about 23.5
+(B); total user CPU slightly lower in B, bytes read equal (the whole
+file, cold). Neither CPU nor the drive saturates in B: read latency.
+
+`--refs` isolates it: `ef3f605f` streamed its node phase only. That
+phase lost its WILLNEED counter and went about 10.45 to 11.6 s
+(`e45749b3` against `956c1754`); the way phase, still scheduled, kept
+WILLNEED and stayed level.
+
+Not a regression of the fused pipelined reader: `check --ids` does not
+run on `run_pipeline`. Fixed by a body adviser of the streamed engines'
+own, not the shared byte-range adviser, which would also read the bodies
+subset passes skip: see "Streamed passes advise their bodies" above.
+
 ## check --locations scoped to what it reads, not kept (bygg, 2026-12-04, worktree on `1ebe0091`)
 
 The check validates every field of a block and then reads IDs, refs and coordinates.
@@ -62,8 +172,9 @@ the reference checks less, as their way phase still follows the walk's
 end. Warm, `--refs` and the pair are within 3% (B ahead), `--full` 6%
 faster, one phase's pool instead of three. The `--refs` sidecars
 (`fa204731`, `43d3aaac`) show the same peak memory per phase. Landed.
-Planet not run: Germany resolves the effect, the walk term preceding the
-workers. An out-of-order `--full` (duplicate pass) was not measured; its
+Planet was not run at the time; on planet `--refs` is 0.9 s slower,
+since the streamed node phase then had no read-ahead (see "Streamed check
+passes lost their body read-ahead on planet"). An out-of-order `--full` (duplicate pass) was not measured; its
 reread is unchanged apart from the reservation.
 
 ## check --ids reads its blobs on the header walk's stream (bygg, 2026-12-01, variant uncommitted against `7635933d`)
@@ -92,7 +203,9 @@ walk's route records. Default `check --ids`, indexed Germany.
 
 Cold, B is 27% faster: the cold walk (about 1.25 s) no longer precedes
 the workers. Warm, B is 3% faster, one phase's pool startup and teardown
-instead of three. Landed. Planet not run: Germany resolves both effects.
+instead of three. Landed. Planet was not run at the time; on planet
+this commit is 2.4 s slower, since the streamed pool then had no read-ahead
+(see "Streamed check passes lost their body read-ahead on planet").
 
 ## check --locations joins node projections instead of decoding node blobs again (bygg, 2026-12-01, against `8f4a1164`)
 

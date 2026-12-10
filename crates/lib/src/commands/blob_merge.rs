@@ -541,6 +541,11 @@ fn index_with_helpers<'a, P: PayloadRead>(
             started = true;
             Ok(())
         },
+        // No body advice. An `O_DIRECT` walk reads its scanned payloads on
+        // its own thread; only the buffered walk hands workers positional
+        // reads through the walker's `FADV_RANDOM` description, and leaving
+        // those unadvised is a scope decision, never measured either way.
+        None,
         &mut || walk.next_task(),
         workers,
         config,

@@ -32,7 +32,7 @@ Built with LLMs. See [LLM.md](LLM.md).
 
 ## Planet scale
 
-Every command listed below runs on the full planet on normal hardware, within 28 GB of RAM. Measured on bygg: AMD Ryzen 9 9950X3D2 (16c/32t), 30.5 GiB RAM, one NVMe SSD for input, output and scratch. Input: the 2026-02-23 indexed planet PBF (87 GB, 11.6B elements). Each row is one stored brokkr cell, run one after another in table-measurement order by `scripts/readme-planet-cells.sh`; the commit is on the row. The cells are stored as `0fcba49c-dirty`: the tree differed from that commit only in documentation and the bench scripts.
+Every command listed below runs on the full planet on normal hardware, within 28 GB of RAM. Measured on bygg: AMD Ryzen 9 9950X3D2 (16c/32t), 30.5 GiB RAM, one NVMe SSD for input, output and scratch. Input: the 2026-02-23 indexed planet PBF (87 GB, 11.6B elements). Each row is one stored brokkr cell; the commit is on the row. Most were run one after another in table-measurement order by `scripts/readme-planet-cells.sh` and are stored as `0fcba49c-dirty`: the tree differed from that commit only in documentation and the bench scripts. The rows at `65e8ffa8` are separate cells on a rested drive (footnote 4).
 
 | Command | Wall | Peak anon RSS | Commit |
 |---------|------|---------------|--------|
@@ -40,7 +40,7 @@ Every command listed below runs on the full planet on normal hardware, within 28
 | `apply-changes` (OSC-only daily diff, `zstd:1`) | 89.4 s | 1.54 GiB | `0fcba49c` |
 | `apply-changes --locations-on-ways` (daily diff, base keeps untagged nodes) ¹ | 194 s | 2.37 GiB | `0fcba49c` |
 | `build-geocode-index` | 85.0 s | 13.5 GiB | `0fcba49c` |
-| `cat` (indexdata generation) ⁴ | 85.0 s | 191 MiB | `0fcba49c` |
+| `cat` (indexdata generation) ⁴ | 47.0 s | 180 MiB | `65e8ffa8` |
 | `cat --clean version` | 147 s | 768 MiB | `0fcba49c` |
 | `cat --dedupe` (the planet merged with itself) | 163 s | 787 MiB | `0fcba49c` |
 | `cat --type way` (raw passthrough) | 28.0 s | 154 MiB | `0fcba49c` |
@@ -64,7 +64,7 @@ Every command listed below runs on the full planet on normal hardware, within 28
 | `multi-extract --simple -c` (5 regions, Europe bbox) | 125 s | 3.71 GiB | `0fcba49c` |
 | `multi-extract --smart -c` (5 regions, Europe bbox) | 140 s | 4.22 GiB | `0fcba49c` |
 | `renumber` | 90.0 s | 4.14 GiB | `0fcba49c` |
-| `sort` (already-sorted input) ⁴ | 81.2 s | 15 MiB | `0fcba49c` |
+| `sort` (already-sorted input) ⁴ | 48.3 s | 14 MiB | `65e8ffa8` |
 | `tags-filter` (default two-pass, `w/highway=primary`) | 35.3 s | 2.23 GiB | `0fcba49c` |
 | `tags-filter -i w/highway=primary` (invert-match) | 180 s | 6.90 GiB | `0fcba49c` |
 | `tags-filter -R highway=primary` | 32.2 s | 424 MiB | `0fcba49c` |
@@ -76,7 +76,7 @@ Every command listed below runs on the full planet on normal hardware, within 28
 
 ³ Run after `inspect`, so the header walk was already cached; a cold `getid` pays about the `inspect` row's header walk on top. Runs this short are not reliably caught by the memory sampler.
 
-⁴ Both copy the 92 GB planet through to a new file, so the wall follows the drive's write state more than the code: these cells ran right after the two planet `diff` cells, with a mean device write wait of 27-35 ms per request against 0.2-0.3 ms just before them.
+⁴ Both copy the 92 GB planet through to a new file, so the wall follows the drive's write state more than the code. This drive takes about the first 60 GB at roughly 3 GB/s and the rest at its sustained rate of about 1.2-1.3 GB/s; a copy that starts while an earlier large write has used up the fast phase runs at the sustained rate throughout. Both rows are cells on a rested drive; the same binary took 85.0 s (`cat`) and 81.2 s (`sort`) right after the planet `diff` cells, and a `sort` started right after a fresh `cat` took 74.8 s at about 1.15 GB/s throughout, with 0.3 s of it in pass 1.
 
 `add-locations-to-ways` defaults to `--index-type auto`, which runs sparse unless the estimated coordinate store exceeds the page-cache budget it can read from the host, and then runs external. At planet scale the sparse store is larger than the page cache of a 28 GB host; the row above is `--index-type external`, the mode auto picks for planet on such a host.
 

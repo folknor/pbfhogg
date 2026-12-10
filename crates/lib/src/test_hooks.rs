@@ -319,6 +319,27 @@ pub struct FaultPlan {
     /// Batches of advice a stream's adviser issued.
     pub stream_ahead_batches: Watched<AtomicU64>,
 
+    // --- streamed body read-ahead (`read::body_advice`) ---
+    /// Times a body adviser found nothing to advise and was about to park.
+    pub body_advice_parks: Watched<AtomicU64>,
+    /// Advice calls a body adviser issued.
+    pub body_advice_calls: Watched<AtomicU64>,
+    /// The call count at which a body adviser holds, after issuing that
+    /// call, until [`FaultPlan::release_body_advice`]; `u64::MAX` never.
+    pub body_advice_hold_at_call: AtomicU64,
+    body_advice_released: Watched<AtomicBool>,
+    /// Advisers spawned (`Scope::spawn_adviser`), a category apart from the
+    /// required and the other optional spawns, so it moves neither's
+    /// ordinals nor `scoped_spawns_at_first_optional`.
+    pub adviser_spawns: AtomicUsize,
+    /// Zero-based adviser spawn to refuse; `usize::MAX` never.
+    pub adviser_spawn_refuse_at: AtomicUsize,
+    /// The offset of every body a body adviser issued a call for.
+    pub body_advice_offsets: std::sync::Mutex<Vec<u64>>,
+    /// Armed: a streamed worker's body read waits until a body adviser has
+    /// issued a call, so a test sees advice whatever the scheduling.
+    pub body_advice_hold_reads: AtomicBool,
+
     // --- library-built rayon pools (`joined_pool::JoinedPool`) ---
     /// Index of the pool thread whose spawn fails with an injected I/O error
     /// (message [`INJECTED_POOL_SPAWN_FAILURE`]), so the build fails with the
@@ -949,6 +970,14 @@ impl FaultPlan {
             positional_warm_steps: Watched::<AtomicU64>::new(0),
             positional_claim_waits: Watched::<AtomicU64>::new(0),
             stream_ahead_batches: Watched::<AtomicU64>::new(0),
+            body_advice_parks: Watched::<AtomicU64>::new(0),
+            body_advice_calls: Watched::<AtomicU64>::new(0),
+            body_advice_hold_at_call: AtomicU64::new(u64::MAX),
+            body_advice_released: Watched::<AtomicBool>::new(false),
+            adviser_spawns: AtomicUsize::new(0),
+            adviser_spawn_refuse_at: AtomicUsize::new(usize::MAX),
+            body_advice_offsets: std::sync::Mutex::new(Vec::new()),
+            body_advice_hold_reads: AtomicBool::new(false),
             built_pool_spawn_fail_at: AtomicUsize::new(usize::MAX),
             hold_built_pool_threads: AtomicBool::new(false),
             built_pool_threads_held: Watched::<AtomicU64>::new(0),
@@ -1580,6 +1609,61 @@ impl FaultPlan {
     /// Called by a stream's adviser after each batch of advice.
     pub(crate) fn on_stream_ahead_batch(&self) {
         self.stream_ahead_batches.fetch_add(1, &self.bell);
+    }
+
+    /// Called by a body adviser just before it parks with nothing to advise.
+    pub(crate) fn on_body_advice_park(&self) {
+        self.body_advice_parks.fetch_add(1, &self.bell);
+    }
+
+    /// Called by `Scope::spawn_adviser`: counts the spawn, and refuses the
+    /// armed one.
+    pub(crate) fn on_adviser_spawn(&self) -> std::io::Result<()> {
+        let ordinal = self.adviser_spawns.fetch_add(1, Ordering::SeqCst);
+        if ordinal == self.adviser_spawn_refuse_at.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                INJECTED_SCOPED_SPAWN_REFUSAL,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Called by a streamed worker before it reads a body: with
+    /// `body_advice_hold_reads` armed, waits for an adviser's first call.
+    pub(crate) fn hold_body_read(&self) {
+        if self.body_advice_hold_reads.load(Ordering::SeqCst) {
+            assert!(
+                self.wait_for(|| self.body_advice_calls.load(Ordering::SeqCst) > 0),
+                "no body adviser issued a call"
+            );
+        }
+    }
+
+    /// Called by a body adviser after each advice call, with the body's
+    /// offset on its first; at the armed call it holds until the test
+    /// releases it.
+    pub(crate) fn on_body_advice_call(&self, first_of_body: Option<u64>) {
+        if let Some(offset) = first_of_body {
+            self.body_advice_offsets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(offset);
+        }
+        self.body_advice_calls.fetch_add(1, &self.bell);
+        if self.body_advice_calls.load(Ordering::SeqCst)
+            == self.body_advice_hold_at_call.load(Ordering::SeqCst)
+        {
+            assert!(
+                self.wait_for(|| self.body_advice_released.load(Ordering::SeqCst)),
+                "the held body adviser was never released"
+            );
+        }
+    }
+
+    /// Release a body adviser held by `body_advice_hold_at_call`.
+    pub fn release_body_advice(&self) {
+        self.body_advice_released.store(true, &self.bell);
     }
 
     // ---- diff planner ----------------------------------------------------

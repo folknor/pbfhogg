@@ -15,7 +15,16 @@ ticket's closing comment (`bz show N`), measurements in
 - **The job: every open ticket from #103 up that is not parked** (the user,
   2026-12-04), with the procedure below, one ticket at a time.
 - **Before the next release** (the user asked which leftovers matter,
-  2026-12-08): nothing in this series is release-bound.
+  2026-12-08): nothing in this series is release-bound. #136 was
+  suspected for the `check --ids` regression on 2026-12-09 and cleared:
+  the cause is the streamed classify passes having no body read-ahead,
+  a gap this series left (`7942e2ae` covered frame walks only, and
+  `046547d3` removed the walk's payload windows without auditing those
+  passes). That fix is release work and is written up as Fix A in
+  `notes/release.md`; it touches the core, so it follows the procedure
+  below.
+- **Scout report `.plans/scout-136.md`** (2026-12-09) is kept for #136;
+  its laterals L1 to L10 still need an ending each.
 - **Next:** the low-priority leftovers, starting with #130 and #131 together
   (both on the geocode build's digest read; #129 now reads inline way
   coordinates, so the build reads more of the way blobs than when #130 was

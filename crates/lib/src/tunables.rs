@@ -563,6 +563,19 @@ pub(crate) const WILLNEED_COALESCE_GAP_BYTES: u64 = 4 * 1024;
 /// reads begin.
 pub(crate) const WILLNEED_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Bodies a streamed pass's body adviser (`read::body_advice`) tracks at
+/// once, offered or being read: past it the walk's offers are dropped and
+/// those bodies are read on demand. Between publication and the read sit the
+/// walk's batch being filled, the two queued batches of
+/// `SCHEDULE_STREAM_BATCH_BLOBS`, the batch the pool is taking from, and the
+/// pool's window and descriptor queue: about 1,100 bodies at 32 workers,
+/// which this covers. The stream's own backpressure (the batch queue and
+/// the pool window) already bounds how many bodies are published and
+/// unread; this cap bounds the stale tail of the adviser's queue and the
+/// bodies it tracks while it waits on its `WILLNEED_WINDOW_BYTES` budget.
+/// Only this value was tried.
+pub(crate) const BODY_ADVICE_BODIES: usize = 2048;
+
 /// Byte budget of the region grid's index.
 pub(crate) const GRID_MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 

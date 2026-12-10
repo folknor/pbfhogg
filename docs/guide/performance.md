@@ -165,6 +165,8 @@ Without the page cache there is no kernel read-ahead, so sequential direct input
 
 On Linux, an operation that reads a regular file through the page cache, from front to back, starts one more thread for each input with more than 64 MiB left to read. These are plain `cat`, `cat --reindex` and `--repair`, `check --index`, `degrade` where it copies blobs without decoding them, `getid --invert`, and every pipelined read that cannot pass any blob over (for example `inspect --extended`, or an `ElementReader` opened from a file and read through its pipelined methods without a filter). The thread asks the kernel to load the file up to 64 MiB ahead of the reader. If the thread cannot start, the read goes on without it.
 
+On Linux, commands whose decode workers read the blobs a header walk selects (among them `check --ids` and `--refs`, `cat --clean`, `time-filter`, `repack`, `degrade`, `tags-filter`, tag counts and `inspect --nodes`) also ask the kernel to load those blobs ahead of the workers. Where the decoding starts while the walk is still running, the requests come from one more thread, which asks for the blobs the pass selects and not for those it skips, keeps the selected bytes it has asked for and not yet seen read to about 256 MiB, and leaves a blob it cannot keep up with to be read on demand. If the thread cannot start, the read goes on without it.
+
 ### io_uring for large writes
 
 The `--io-uring` flag replaces the synchronous writer thread with io_uring `WriteFixed`. Compare it with buffered writes on the intended workload; see the commit- and host-pinned measurements in

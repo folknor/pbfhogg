@@ -1,5 +1,90 @@
 # time-filter
 
+## Planet snapshot wall and peak, bisected (bygg, 2026-12-09)
+
+```sh
+brokkr bench --rounds 2 --commit 99b31fdb~1 --commit 99b31fdb time-snapshot --dataset planet
+brokkr bench --iterations 1 --commit REV time-snapshot --dataset planet
+brokkr bench --alloc --iterations 1 --commit REV time-snapshot --dataset germany
+```
+
+Prompted by the 2026-12-09 README campaign: 120 to 126 s and peak anon
+688 MiB to 1.23 GiB against November. Two causes, in different commits.
+
+**Wall: the streamed schedule had no read-ahead (since fixed).** `99b31fdb`
+against its parent `5592cd50`, matched rounds (invocation `3bf3ad45`):
+118.7 and 118.2 s against 124.8 and 125.7 s, slower 2 of 2. The parent
+spends about 21 s in `fadvise_willneed_wait_ns` (`821712cd`); the
+streamed arm has no WILLNEED counter (`f49519de`). The planet cells of
+"Streaming snapshot schedule" below were not run at the time. The same
+gap costs `check --ids` and `check --refs` (see check.md); the fix is
+shared. Fixed by the streamed body adviser: 121.5 to 117 s matched
+(check.md, "Streamed passes advise their bodies").
+
+**Peak anon: per-block allocation churn from `da1f1a55`.** Single
+cells, `--stat anon` max, wall about 117 to 121 s throughout:
+
+| Commit | Run | Peak anon |
+|---|---|---:|
+| `53360af4` | `ce1643bb` | 707 MiB |
+| `7e220758` | `374dadc5` | 697 MiB |
+| `e5f80213` | `d20444f9` | 698 MiB |
+| `4edb8193` | `fbb6c371` | 696 MiB |
+| `1361533e` | `d6886f9a` | 698 MiB |
+| `da1f1a55` | `1de1cb2e` | 1,274 MiB |
+| `31d469b5` | `64733290` | 1,244 MiB |
+| `37b8a8d1` | `d035b6ab` | 1,269 MiB |
+| `41f3d624` | `fb3b79df` | 1,233 MiB |
+| `7bc83bbd` | `a53dcc23` | 1,255 MiB |
+
+The first high commit is `da1f1a55`, the projected selection (below,
+measured then on the history path only). Allocation profile, Germany:
+`1361533e` (`655dc9da`) allocates 4.3 GB in total, about 165 MB per
+worker thread; `da1f1a55` (`e2bd5949`) 42.5 GB, 1.6 to 1.8 GB per
+worker, freed on the same thread and outside every instrumented
+function. 38 GB over 62,461 blocks is about 608 KB per block, matching
+the per-block `Records` vector growing from empty by doubling to about
+8,000 records of 40 bytes. The anon curve is a flat plateau for the
+whole run, not a queue. The command's end-of-run `mallinfo2` counters
+show where it sits: arena 1,290 MB with 1,290 MB of it free at
+`da1f1a55` (`1de1cb2e`) against 394 MB with 393 MB free at `1361533e`
+(`d6886f9a`); in-use bytes (0.67 MB) and mmapped blocks (1.8 MB) are
+the same in both. The extra resident memory is freed memory the
+per-thread arenas keep. That the `Records` churn is what fills them is
+the allocation profile's attribution; the commit also changed the
+writer side, and no cell isolates `Records`. Open; the fix belongs in
+the allocation, not in allocator tuning.
+
+Split on 2026-12-10, planet single cells. The prototype keeps the
+`Records` vector in a thread-local spare across blocks; each arm is a
+commit outside any branch:
+
+| Tree | Run | Peak anon | End arena | Wall |
+|---|---|---:|---:|---:|
+| `da1f1a55`, `time_filter/` from `1361533e` (`59062f78`) | `19255965` | 683 MiB | 388 MB | 115.4 s |
+| `da1f1a55` + prototype (`51bba630`) | `32045a7c` | 1,165 MiB | 558 MB | 115.2 s |
+| `65e8ffa8` + prototype (dirty tree) | `f4822333` | 1,114 MiB | 477 MB | 117.2 s |
+
+The whole rise is in time-filter's own code: the shared changes of
+`da1f1a55` (writer groups, block builder) are level with the parent.
+Reusing the record vector removes the churn (Germany `--alloc`
+`df1e4f90`: 4.3 GB allocated, the parent's figure) and most of the
+retained arena, but only about 140 MiB of the peak; the rest of the
+rise comes from another part of the projected path, not yet
+identified. It is not the record vector sliding glibc's mmap threshold
+on its first doublings: the same prototype with 65,536 records reserved
+once per thread, so no mmapped chunk of it is ever freed, peaks at
+1,104 MiB (`6ff49bb6`, 117.3 s). Nor is it the per-block
+`group_lengths` vector (both vectors reused, `d4a270db`: 1,141 MiB,
+`31c2f0fc`) or the encoder's iteration (the same, encoding from
+`block.elements()` as the parent did, `be9974b6`: 1,146 MiB,
+`1983b0ec`). The writer's counters of the low and high arms
+(`19255965`, `1983b0ec`) match, reorder high water included, so the
+extra memory is not output in flight. What remains different is the
+`Records` projection riding on validation. Germany does not show the
+gap (`91aef601` 240 MB, `9981b8b4` 221 MB peak anon), so it needs
+planet cells.
+
 ## Streamed snapshot window (bygg, 2026-12-01, against `5fb8ac7f`)
 
 ```sh
@@ -228,6 +313,9 @@ projection, and the history encoder gets winner positions directly.
 Planet `time-snapshot --snapshot history2 --variant raw`, `--iterations
 1` interleaved: `1361533e` 2m41s `f750c3c1`, 2m46s `f6d3e5b7`;
 `da1f1a55` 2m30s `d5a86eac`, 2m35s `0112d9c6`. About 6 % faster.
+The snapshot path was not measured then; it took the peak from about
+700 MiB to about 1.24 GiB (see "Planet snapshot wall and peak,
+bisected").
 
 Current baselines first; History after. The snapshot path's older planet
 cells (claim checks, exact timestamps) are in

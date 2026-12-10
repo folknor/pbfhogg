@@ -206,6 +206,7 @@ where
             ready.open(&cancel);
             Ok(())
         },
+        None,
         tasks,
         width,
         crate::ordered_pool::StreamConfig {

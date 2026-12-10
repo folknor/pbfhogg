@@ -1209,6 +1209,7 @@ where
         metrics,
         None,
         None,
+        None,
     )
 }
 
@@ -1251,6 +1252,7 @@ where
         &config.cancel.metrics().ordered,
         None,
         None,
+        None,
     )
 }
 
@@ -1290,6 +1292,7 @@ where
         &config.cancel.metrics().ordered,
         None,
         read_ahead,
+        None,
     )
 }
 
@@ -1299,8 +1302,14 @@ where
 /// then the first task is pulled. A failure of `start_source` is the run's. An
 /// empty run starts the workers too, and a refused worker outranks whatever
 /// the source would have answered.
+///
+/// `bodies`, a streamed walk's body read-ahead, starts as an optional thread
+/// once every worker exists, before `start_source`, and ends before the
+/// workers are joined; the work reports its reads to it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_ordered_streams_started<P, L, T, E, I, W, C>(
     start_source: &mut dyn FnMut() -> crate::Result<()>,
+    bodies: Option<&crate::read::body_advice::BodyAdvice>,
     source: &mut dyn FnMut() -> crate::Result<Option<P>>,
     workers: usize,
     config: StreamConfig<'_>,
@@ -1326,6 +1335,7 @@ where
         &config.cancel.metrics().ordered,
         Some(start_source),
         None,
+        bodies,
     )
 }
 
@@ -1356,6 +1366,7 @@ fn run_streams_core<P, L, T, E, I, W, C>(
     metrics: &OrderedPoolMetrics,
     start_source: Option<&mut dyn FnMut() -> crate::Result<()>>,
     read_ahead: Option<&crate::read::stream_ahead::StreamAhead>,
+    bodies: Option<&crate::read::body_advice::BodyAdvice>,
 ) -> crate::Result<()>
 where
     P: Send,
@@ -1470,6 +1481,7 @@ where
         // A local of this closure, so any return or unwind stops and wakes
         // the adviser before the scope joins it.
         let _adviser = read_ahead.and_then(|ahead| ahead.start(scope, &abandoned.flag, cancel));
+        let _bodies = bodies.map(|bodies| bodies.start(scope, cancel));
         if let Some(start_source) = start_source {
             start_source()?;
         }

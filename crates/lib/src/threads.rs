@@ -100,6 +100,24 @@ impl<'w, 'scope, 'env> Scope<'w, 'scope, 'env> {
         self.spawn_registered(std::thread::Builder::new(), f)
     }
 
+    /// [`Self::spawn_optional`] for a read adviser
+    /// (`read::body_advice`): optional the same way, counted and refused
+    /// as its own category (`FaultPlan::adviser_spawn_refuse_at`), so it
+    /// takes no ordinal from the other optional threads a run starts, whose
+    /// order beside it is not fixed.
+    pub(crate) fn spawn_adviser<T, F>(
+        &'w self,
+        f: F,
+    ) -> std::io::Result<Handle<'w, 'scope, 'env, T>>
+    where
+        F: FnOnce() -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
+        #[cfg(pbfhogg_test_hooks)]
+        self.invocation.faults().on_adviser_spawn()?;
+        self.spawn_registered(std::thread::Builder::new(), f)
+    }
+
     fn spawn_with<T, F>(
         &'w self,
         builder: std::thread::Builder,

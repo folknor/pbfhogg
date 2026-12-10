@@ -1,5 +1,19 @@
 # Extract
 
+## multi-extract --simple, November against December, matched (bygg, 2026-12-09)
+
+```sh
+brokkr bench --rounds 2 --commit 53360af4 --commit 65e8ffa8 region-extract --dataset planet --mode multi --regions 5 --strategy simple --bbox=-10,35,32,72
+```
+
+The README campaigns read 119 s (2026-11-09) and 125 s (2026-12-09).
+Matched (invocation `507fd72a`): `53360af4` 115 s (`d6f18ccc`) and
+120 s (`13f72448`), HEAD 119 s (`309b75b7`) and 120 s (`b3acd43f`).
+Level; only the invocation's first cell stands out. The campaign delta
+was drive state: this cell writes heavily, and the December campaign
+did not trim before it. Its routes run scheduled classify passes, so
+the streamed passes' missing read-ahead (check.md) does not reach it.
+
 ## Current baselines
 
 Planet single-region `region-extract` on bygg, with interleaved

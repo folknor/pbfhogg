@@ -560,6 +560,22 @@ each. Their walls measure the drive's write state, not a regression.
 | altw external, `--fstrim yes` | 321.2 s | 5.82 GiB | `0146b0a0` |
 | altw external, `--fstrim yes` | 317.5 s | 5.98 GiB | `4b8eae4b` |
 
+Follow-up the same afternoon, same binary (artifact `f08903dd`) at
+`65e8ffa8` (a docs-only commit): `cat` on a rested drive, 47.0 s at
+180 MiB (`f0ca9ca6`, mean write wait 21.4 ms), its time curve about
+3.1 GB/s for the first 20 s (62 GB) and about 1.3 GB/s after. `sort`
+started 11 s after that `cat`: 74.8 s (`a0756e82`), pass 1 0.3 s, pass 2
+all writer wait, about 1.15 GB/s from the first sample on. Once the
+drive's fast phase is spent the two copy at about the same rate, so the
+80-85 s cells above measure that sustained rate, not the code. The
+README takes the rested `cat` cell.
+
+The rested `sort` cell, the next morning (2026-12-10), same artifact,
+right after `brokkr fstrim` on a drive idle overnight: 48.3 s at peak
+anon 14 MiB (`a24e7254`, mean write wait 16.6 ms, 87.8 GB written).
+Level with the rested `cat`; the copy path did not regress, and the
+README takes this cell.
+
 Against 2026-11-09: most read-side rows are faster or level, the writers
 are not comparable for the trim difference above, and the altw external
 peak roughly halved (11.1 to 6.0 GiB) at a slightly higher wall. The

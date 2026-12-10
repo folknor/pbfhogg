@@ -418,6 +418,9 @@ fn drive<C: UnitConsumer>(
     };
     run_ordered_streams_started(
         start_planner,
+        // No body advice: the planner's units already carry both inputs'
+        // bodies, so the pool's workers fetch none.
+        None,
         &mut source,
         workers,
         config,

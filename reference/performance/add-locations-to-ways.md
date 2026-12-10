@@ -1,5 +1,30 @@
 # Add Locations To Ways
 
+### External at HEAD against November and against 2026-12-01, matched (bygg, 2026-12-09)
+
+```sh
+brokkr bench --rounds 2 --commit 53360af4 --commit 65e8ffa8 embed-locations --dataset planet --index-type external --fstrim yes
+brokkr bench --rounds 2 --commit 6c86e50c --commit 65e8ffa8 embed-locations --dataset planet --index-type external --fstrim yes
+```
+
+The README campaigns read 294 s at 11.1 GiB (2026-11-09, `53360af4`)
+and 317 to 321 s at 5.8 to 6.0 GiB (2026-12-09), which looked like a
+wall paid for memory. Matched, every cell trimmed by the bench hook:
+
+| Invocation | Arm | Round 1 | Round 2 | Peak anon |
+|---|---|---:|---:|---:|
+| `007f7371` | `53360af4` | 382.3 s `3f96d828` | 395 s `4f319cd1` | 9.6 GiB |
+| `007f7371` | `65e8ffa8` | 319.6 s `029b5f79` | 308 s `1ce21839` | 5.6 GiB |
+| `fa57dd49` | `6c86e50c` | 304 s `1a6fcbdb` | 318 s `7df52312` | - |
+| `fa57dd49` | `65e8ffa8` | 311 s `9d37c8bb` | 311 s `c6c16181` | - |
+
+HEAD is about 20 % faster than `53360af4` at a little over half the
+peak, and level with `6c86e50c`. There is no trade: the November 294 s
+and the 2026-12-01 272 s of the section "altw external run history with
+the stored host trace" were their days' drive. Cross-day walls of this
+command differ by tens of seconds on identical code; compare matched
+pairs only.
+
 ### Walks without windows (bygg, 2026-12-07, against `087cadf9`)
 
 The buffered header walks no longer read dense windows or advise `WILLNEED`

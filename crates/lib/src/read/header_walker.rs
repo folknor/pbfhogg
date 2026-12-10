@@ -667,19 +667,46 @@ impl HeaderWalker {
 /// Opened once an operation's required threads exist, admitting the header
 /// helpers of a walk run under
 /// [`HeaderWalker::with_header_helpers_when`]. Opening is final.
+///
+/// A streamed walk also hands its pool, through the same admission, the read
+/// advice for the bodies it publishes
+/// ([`crate::read::body_advice::BodyAdvice`]), to which the pool's workers
+/// report their reads. The pool starts the adviser after its required threads: the
+/// ordered engine before it opens this admission; the unordered and
+/// accumulate engines open it on the dispatcher thread while the adviser is
+/// being spawned.
 #[derive(Default)]
-pub(crate) struct Admission(std::sync::atomic::AtomicBool);
+pub(crate) struct Admission {
+    open: std::sync::atomic::AtomicBool,
+    bodies: Option<Arc<super::body_advice::BodyAdvice>>,
+}
 
 impl Admission {
     /// One already open.
     pub(crate) fn opened() -> Self {
-        Self(std::sync::atomic::AtomicBool::new(true))
+        Self {
+            open: std::sync::atomic::AtomicBool::new(true),
+            bodies: None,
+        }
+    }
+
+    /// One closed, carrying the walk's body advice.
+    pub(crate) fn advising(bodies: Option<Arc<super::body_advice::BodyAdvice>>) -> Self {
+        Self {
+            open: std::sync::atomic::AtomicBool::new(false),
+            bodies,
+        }
+    }
+
+    /// The body advice of the walk this admits, if it offers any.
+    pub(crate) fn bodies(&self) -> Option<&super::body_advice::BodyAdvice> {
+        self.bodies.as_deref()
     }
 
     /// Open it, for the run `invocation` records (hook builds ring its plan,
     /// for a test holding a walk until the admission opens).
     pub(crate) fn open(&self, invocation: &crate::host::Recorder) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.open.store(true, std::sync::atomic::Ordering::Release);
         #[cfg(pbfhogg_test_hooks)]
         invocation.faults().on_helper_admission_open();
         #[cfg(not(pbfhogg_test_hooks))]
@@ -687,7 +714,7 @@ impl Admission {
     }
 
     fn is_open(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.open.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

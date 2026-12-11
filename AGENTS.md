@@ -52,8 +52,7 @@ fallback. Stopped outputs are incomplete; consult the bench help for stop suppor
 Runs are stored even for dirty trees, marked dirty and excluded from
 comparisons. There is no runner `--force` option. Markdown and config edits
 are excluded from the measurement dirty policy. Script results live in the
-per-user bench store, read through `brokkr results`; older typed results
-remain in `.brokkr/results.db`.
+per-user bench store, read through `brokkr results`.
 
 ### Sidecar conventions
 
@@ -107,7 +106,7 @@ answer "is this file right?" belong on `check`; descriptive flags on `inspect`.
 - `brokkr --version` - stamps brokkr's own git hash, a `-dirty` suffix, and build time. brokkr installs via `brokkr install`, so when brokkr behaves unlike its source, check this first: a stale installed binary is the usual answer, and reinstalling beats working around a bug that is already fixed.
 - `brokkr env` - hostname, kernel, governor, memory, drives, datasets. Also computes missing hashes.
 - `brokkr results` - table of the last 20 results. `brokkr results [UUID]` - specific result.
-- `brokkr results [--commit X] [--compare A B] [--command CMD] [--mode M] [--param NAME=VALUE] [--grep STR] [--grep-v STR] [--env K=V] [--top N]` - query/compare the typed rows in `.brokkr/results.db` and this project's script-bench runs in the per-user bench store. `--command` substring-matches; `--mode` filters by measurement mode (`bench`/`hotpath`/`alloc`); `--param` exact-matches a script run's bound param (`--param dataset=planet --param mode=multi`), repeatable with AND, and the params are the ones `brokkr results UUID` lists; `--env` exact match. `--dataset` and `--meta` match only legacy typed rows and exclude every script-bench run. `--invocation ID` summarizes one `brokkr bench --rounds` invocation.
+- `brokkr results [--commit X] [--compare A B] [--command CMD] [--mode M] [--param NAME=VALUE] [--grep STR] [--grep-v STR] [--env K=V] [--top N]` - query/compare this project's script-bench runs in the per-user bench store. `--command` substring-matches; `--mode` filters by measurement mode (`bench`/`hotpath`/`alloc`); `--param` exact-matches a script run's bound param (`--param dataset=planet --param mode=multi`), repeatable with AND, and the params are the ones `brokkr results UUID` lists; `--env` exact match. `--dataset` and `--meta` match only legacy typed rows and exclude every script-bench run. `--invocation ID` summarizes one `brokkr bench --rounds` invocation.
   - `--grep STR` substring-matches against both `cli_args` and `brokkr_args`, repeatable with AND semantics (`--grep apply-changes --grep zstd:1`).
   - `--grep-v STR` excludes; repeatable, excludes on ANY match; composes with `--grep`. **This is how you select the arm of an A/B distinguished only by an absent flag** - `--grep add-locations-to-ways --grep-v inject-prepass` gets the flag-OFF arm, which `--grep` alone cannot express. Both work with `--compare`.
 - `brokkr results <uuid>` renders per-iteration walls for `--iterations N` runs. **The iteration order is the diagnostic**: iteration 1 slow then 2/3 fast is a cold page cache; iteration 1 fast then 3 slow is drive-state exhaustion. These are opposite diagnoses, so never read a `--iterations N` row as a single number when the walls disagree.
@@ -181,7 +180,7 @@ only the selected snapshot's OSC table, without this fallback.
 - `bbox` (dataset level) - default box for `extract` / `multi-extract` benches and `verify`; absent, verify skips extract and multi-extract. Choose it for verify cost on the host, not only for lying inside the region.
 - `getid_ids` / `getparents_ids` (dataset level) - IDs the `id-select` and `parent-select` benches request (`id-select` ignores its list under `--id-osm-file`), and `vs-osmium`'s getid row; absent, the scripts' own Denmark IDs. Neither list is a bound param, so neither splits a script run's pairing key: runs paired across a list change, or across hosts whose configs set different lists, may have used different IDs, and the `record.ids` that `id-select` and `parent-select` write shows which. Only stored typed rows carry an `ids=` qualifier. `brokkr man datasets` has the full rules.
 
-Legacy typed results are in `.brokkr/results.db` (SQLite, tracked in git); script results use the per-user bench store.
+Script results use the per-user bench store.
 
 ## Indexdata PBFs
 
@@ -263,7 +262,7 @@ never pbfhogg; downloads invoke the handed CLI for indexed output. Run it as
 
 ## Conventions
 - Library code never mutates process state, reads the environment or writes stderr; see ADR-0016.
-- Performance numbers in markdown must include commit hash and hostname. Script results are auto-stored in the per-user bench store; legacy typed results remain in `.brokkr/results.db`.
+- Performance numbers in markdown must include commit hash and hostname. Script results are auto-stored in the per-user bench store.
 - `reference/performance/` is a record of measured numbers and their verdicts, one file per command or subsystem with current baselines first and a History section after, not of machinery: how the code works is described in the code and the other reference documents.
 - Strict clippy: `unwrap_used = "deny"`, `expect_used = "deny"` (tests exempt; a production `expect` carries `#[expect(clippy::expect_used, reason = "...")]` saying why it cannot fire - see `clippy.toml`), `cognitive_complexity = "deny"`.
 - Tunables (sizes, depths, worker counts and caps, channel and reorder capacities, timeouts, thresholds, geocode policy values) live in `crates/lib/src/tunables.rs`, grouped by scope with their rationale. A new tunable goes there, not in a local `const` or an inline literal. Format and protocol constants (field numbers, record layouts, spec limits) stay with the code that owns the format.

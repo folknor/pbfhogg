@@ -129,7 +129,7 @@ Specifications are saved to the ./notes folder.
     A spec that adds, moves, or reorganizes tests also cites
     `reference/testing.md`, the placement-and-tier contract those bricks must
     satisfy. The measurement record is indexed by `reference/performance/README.md`,
-    with raw runs in `.brokkr/results.db`. Each target file under
+    with raw runs on the brokkr results server. Each target file under
     `reference/performance/` holds current baselines and live per-command
     breakdowns first, followed by a History section with
     optimization arcs, superseded baselines, and regression retrospectives

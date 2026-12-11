@@ -999,8 +999,7 @@ smoke test's reader-open validation, and these cells do not separate the
 two, so what in it the larger records cost is unattributed. Builds since `GEOCODE_SMOKE_TEST` was added time the smoke
 test as its own span and end `GEOCODE_PASS3` before the header write.
 The variant planet index holds 167,816,443 address points; no baseline
-count was taken. Only `82d91ad9` of the baseline cells is stored in
-`results.db`.
+count was taken. Only `82d91ad9` of the baseline cells was stored.
 
 ### Interpolation ways as OSM tags them (plantasjen, 2026-11-05, against `f4838f76`)
 
@@ -1135,7 +1134,7 @@ sorted CSR (compressed-sparse-row) built in parallel, and parallelized
 endpoint resolution over interpolation ways. Single-run, dirty-tree
 validation (host plantasjen, base commit `7d5f6c1`, `--bench 1 --force`
 phase spans from `brokkr sidecar` durations - honest caveat: not a
-`--bench 3` verdict and not stored in `.brokkr/results.db`):
+`--bench 3` verdict and not stored as a result):
 
 | Dataset | Phase | Before (sequential) | After (parallel CSR) | Speedup |
 |---|---|---:|---:|---:|

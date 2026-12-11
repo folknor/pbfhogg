@@ -35,7 +35,7 @@ Use the hostname recorded with each measurement to identify its host.
 
 ## Reading rules
 
-How a keep/revert verdict is read off this file and `.brokkr/results.db`.
+How a keep/revert verdict is read off this file and the stored bench results.
 Calibrated 2026-07-10 at commit `6d6e158` on denmark
 `add-locations-to-ways` across all three modes: clean bench `7bd88e83`
 (4.0 s wall, 1.49 GB peak anon), hotpath `53ed877e` (3.9 s), alloc
@@ -307,7 +307,7 @@ that arc:
   Stages 1+2 from page-cache benefit).
 
 Tainted DB rows were invalidated 2026-04-27 once each axis had either a
-post-fix replacement in `.brokkr/results.db` or was waived as no-longer-active
+stored post-fix replacement or was waived as no-longer-active
 (stage-isolation diagnostics, ALTW alt-compression study, sequential
 diff-snapshots osc, cat-from-raw-input planet). The audit script used at the
 time was local working material, never committed, and is gone.

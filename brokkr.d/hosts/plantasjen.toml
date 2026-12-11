@@ -5,9 +5,8 @@ scratch = "data/bench-tmp"
 # writer-backend benches with bench byproducts (output PBFs, sidecar
 # FIFOs, hotpath reports) landing on a physically separate NVMe, so
 # input reads and output writes don't contend for the same disk. Revert
-# after the bench pass. Either commit the swap (clean tree, results go
-# to .brokkr/results.db) or run benches with `--force` (results NOT
-# stored).
+# after the bench pass. Runs from a dirty tree are stored but marked
+# dirty and excluded from comparisons.
 #scratch = "/media/folk/Booty/pbfhogg-bench-tmp"
 target = "target"
 features = ["linux-direct-io", "linux-io-uring"]

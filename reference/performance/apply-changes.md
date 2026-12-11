@@ -1055,7 +1055,7 @@ input, as before.
 
 The refusal itself, plain `altw` (untagged nodes dropped, so 4,237,222
 of the 6,803,426 nodes the OSC's ways need are missing), one run each,
-refused runs are not stored in results.db (brokkr history ids 53910 and
+refused runs are not stored as results (brokkr history ids 53910 and
 53912, sidecar via `brokkr sidecar dirty` at the time):
 
 | Commit | Refused at (wall) | Barrier at | Scanner end-of-input wait at |

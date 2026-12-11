@@ -1952,7 +1952,7 @@ per run in mode order: `fa1a43ed` `cf9ee896` `aa12912c` `6104a00d` and
 
 `71fd420b` below is the measurement build of the commit that landed these
 changes: the same non-test code, with this record and one more unit test
-added when the commit was amended, so the hash in `results.db` is not on
+added when the commit was amended, so the stored result's hash is not on
 `main`.
 
 ### Columnar granularity-100 shortcut
@@ -2007,7 +2007,7 @@ geographic domain (one branch on the kept-node path of the extraction sink,
 not per scanned node). Matched, interleaved `--bench 1` cells on bygg,
 2026-10-28, after a fresh `fstrim`: baseline is a clean `38f6ee8c`; the
 variant is the same tree with the change as uncommitted edits, run with
-`--force`, so its cells are not in results.db and its numbers come from
+`--force`, so its cells were not stored and its numbers come from
 the run output and `brokkr sidecar dirty`.
 
 | Arm | Wall (s), in run order | Median | `merge_streaming_coord_extract_ns` summed over workers (s), median |
@@ -2312,7 +2312,7 @@ blocks. Landed `a0a2e3b`; validated same day, all gates kept:
 | backpressure engaged | - | `decode_admit_blocked=10216` | > 0 | PASS |
 | denmark smokes | fast | fast | no blowup | PASS |
 
-Provenance: V1 rows are in `results.db` at `a0a2e3b` (japan read
+Provenance: V1 rows were stored at `a0a2e3b` (japan read
 `ba5e1f0a`, europe read `7f35648f`, getid `cc846f0c`, tags-filter
 `4241316a`); V0 *read* baselines were captured post-hoc via
 `brokkr read --commit 86a03f2` (japan `3285d2af`, europe `e3c62000`).

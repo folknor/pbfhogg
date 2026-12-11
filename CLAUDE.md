@@ -29,8 +29,8 @@ Do not use your Memory functionality. Durable context belongs in CLAUDE.md or th
 
 ### git commit rules
 - Always run `brokkr fmt` before a commit.
-- Never commit markdown changes and/or results.db alone. Bundle them with upcoming code commits.
-- When committing other changes: always tag along brokkrs 'results.db' and markdown files if dirty.
+- Never commit markdown changes alone. Bundle them with upcoming code commits.
+- When committing other changes: always tag along markdown files if dirty.
 - Write substantive engineering-focused commit messages.
 - Hard-wrap the message body at ~72 columns, matching the existing history; the
   subject stays one concise line. The wall-of-text we keep producing comes from

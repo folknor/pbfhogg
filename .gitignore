@@ -12,8 +12,7 @@ bench/osmpbf-baseline/target
 .bench_stderr.*
 # devkit registry flock files, left beside every composed config file
 .*.registry.lock
-.brokkr/*
-!.brokkr/results.db
+.brokkr
 research
 node_modules
 docs/.vitepress/dist

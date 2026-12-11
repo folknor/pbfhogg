@@ -1728,7 +1728,7 @@ string.
 
 The measurement record is indexed by `reference/performance/README.md`: each
 target file holds current baselines and per-command breakdowns first, then
-arcs and retrospectives under History. Raw runs are in `.brokkr/results.db`. Headline planet figures
+arcs and retrospectives under History. Headline planet figures
 for the ratified daily loop:
 
 | Step | Wall | Pin |

@@ -286,7 +286,7 @@ trim before the suite.
 | planet-20260223-reindexed | A B A A B, first A after a tags-filter | 109.76 s (`ac10b032`, warm-up), 108.71 s (`2bc9cc4a`), 108.14 s (`ecee41b7`) | 108.59 s (`45e8afe4`), 108.12 s (`56b95ea5`) |
 | europe indexed | A B B A A B, first A after the planet cells | 53.07 s (`887fe55d`, warm-up), 44.63 s (`5d94493b`), 43.35 s (`dfe4ec94`) | 46.21 s (`08411270`), 43.97 s (`0171e902`), 43.70 s (`6e4d4afe`) |
 
-`ac10b032` was stored and then lost from `results.db` to a stash; its wall
+`ac10b032` was stored and then lost from the results to a stash; its wall
 is from the run output. Planet phases match to within 1 % (node classify
 16.59 against 16.44 s, way classify 8.05 against 8.21 s, `ecee41b7` against
 `56b95ea5`). On europe the classify phases run slightly longer without the

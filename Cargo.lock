@@ -606,7 +606,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "pbfhogg"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "bytes",
  "flate2",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "pbfhogg-bench"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "flate2",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "pbfhogg-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "flate2",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "pbfhogg-datasets"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "libc",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "pbfhogg-devkit"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "pbfhogg-test-scratch",
@@ -686,14 +686,14 @@ dependencies = [
 
 [[package]]
 name = "pbfhogg-guard-portability"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pbfhogg-harness"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "flate2",
  "hotpath",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "pbfhogg-library"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "libc",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "pbfhogg-source-policy"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "pbfhogg-test-scratch",
  "proc-macro2",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "pbfhogg-test-scratch"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "pbfhogg-verify"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "flate2",

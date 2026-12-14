@@ -1,12 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 - 2026-12-14
 
 ### Fixed
 
 - pbfhogg 0.7.0 failed to compile on stable Rust (E0505 in the diff
-  metadata cursor). Each release is now build-checked on stable and on the
-  declared `rust-version` before publishing.
+  metadata cursor, and with `linux-direct-io` in the direct I/O scratch).
+  It builds on stable and on the declared `rust-version` again, and each
+  release is now build-checked on both before publishing.
 
 ### Documentation
 

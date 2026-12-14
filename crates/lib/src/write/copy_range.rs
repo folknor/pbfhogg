@@ -129,10 +129,14 @@ pub(crate) struct DirectScratch {
 #[cfg(feature = "linux-direct-io")]
 impl DirectScratch {
     fn for_align(&mut self, align: usize) -> &mut AlignedScratch {
-        match &mut self.scratch {
+        // Take and reinsert rather than return a borrow from one match arm
+        // and insert through the same place in another: stable rustc rejects
+        // that shape (E0505) even though nightly's borrow checker accepts it.
+        let current = match self.scratch.take() {
             Some(s) if s.align() == align => s,
-            slot => slot.insert(AlignedScratch::new(align)),
-        }
+            _ => AlignedScratch::new(align),
+        };
+        self.scratch.insert(current)
     }
 }
 

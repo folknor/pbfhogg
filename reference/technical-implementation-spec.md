@@ -85,7 +85,8 @@ Specifications are saved to the ./notes folder.
    before/after comparison, commit the change and run both commits as
    competitors of one invocation, `brokkr bench --rounds N --commit <base>
    --commit <change> NAME`: each arm builds in its own worktree with the
-   same layout and seeded `Cargo.lock`, the cells interleave, and every
+   same layout and its commit's `Cargo.lock` (brokkr's live-tree seed for a
+   revision that predates tracking), the cells interleave, and every
    row is stored tagged to its commit. Never pair a live-tree arm with a
    `--commit` arm.
 7. **The target as concrete artifacts.** "The ideal structure" is pinned to

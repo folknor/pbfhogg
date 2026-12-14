@@ -221,3 +221,5 @@ Licensed under either of
 - MIT License ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
 
 at your option.
+
+Contributions require agreeing to the short [Contributor License Agreement](CLA.md).

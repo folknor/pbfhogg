@@ -1,0 +1,9 @@
+# Pin line endings so a checkout with core.autocrlf (the Git for Windows
+# default, also on hosted Windows runners) leaves files byte-for-byte as
+# committed. Fixtures, include_str! content and the sources the
+# source-policy audits tokenize are all compared byte for byte.
+* text=auto eol=lf
+
+*.pbf binary
+*.gz binary
+*.zst binary

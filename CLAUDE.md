@@ -60,6 +60,15 @@ Test: would a user change what they do after reading this entry? If no, it belon
 
 The user can allow things that contravene these rules, for example allowing commits that are pure markdown updates. Do not ask them for this, they will tell you when.
 
+### Release rules
+
+- Before every release, run the stable-build CI on the release commit itself:
+  commit the release, push main, `gh workflow run ci.yml --ref main`, and
+  confirm the green run's `head_sha` is the release commit before publishing
+  or tagging. Local checks run on nightly, whose borrow checker accepts code
+  that stable and the `rust-version` floor reject; 0.7.0 shipped uncompilable
+  on stable that way (issue 3).
+
 ### Subagents
 
 - Always get permission from the user before launching subagents.

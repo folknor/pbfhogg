@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- pbfhogg 0.7.0 failed to compile on stable Rust (E0505 in the diff
+  metadata cursor). Each release is now build-checked on stable and on the
+  declared `rust-version` before publishing.
+
+### Documentation
+
+- Building pbfhogg needs a C compiler: the `zstd` dependency builds libzstd
+  from source. The install guide previously said otherwise.
+- Contributions now require agreeing to the short Contributor License
+  Agreement in `CLA.md`.
+
 ## 0.7.0 - 2026-12-10
 
 This release makes most commands several times faster on cold and unindexed

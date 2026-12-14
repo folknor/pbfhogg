@@ -8,7 +8,7 @@ Install the `pbfhogg` binary from crates.io:
 cargo install pbfhogg-cli
 ```
 
-This builds from source with fat LTO. The binary is called `pbfhogg`. Cargo refuses toolchains older than the `rust-version` in the workspace `Cargo.toml` (the README badge). That value is an admission floor, not a verified minimum supported Rust version: the project builds and tests on a current nightly, and no check builds on that version, so a stable toolchain at the floor may still fail to compile it.
+This builds from source. The binary is called `pbfhogg`. Cargo refuses toolchains older than the `rust-version` in the workspace `Cargo.toml` (the README badge). The project builds and tests on a current nightly. Before each release, a CI job builds the library and the CLI on the latest stable and on that floor version; the tests themselves run only on nightly.
 
 ## Library
 
@@ -60,9 +60,9 @@ cargo install --path crates/cli --features linux-direct-io,linux-io-uring
 
 ### Build requirements
 
-- Rust at or above the workspace `rust-version` in `Cargo.toml` (an unverified floor; see above)
-- No C compiler required - all protobuf encoding is hand-rolled wire format, and zlib uses `zlib-rs` (pure Rust)
-- No `protoc` or Protocol Buffers toolchain needed
+- Rust at or above the workspace `rust-version` in `Cargo.toml` (built, not tested, at that version; see above)
+- A C compiler: the `zstd` dependency builds libzstd from source. zlib uses `zlib-rs` (pure Rust)
+- No `protoc` or Protocol Buffers toolchain needed - all protobuf encoding is hand-rolled wire format
 
 ## Platform
 

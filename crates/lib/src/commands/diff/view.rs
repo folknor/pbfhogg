@@ -403,9 +403,12 @@ impl<'a> MetadataCursor<'a> {
     }
 
     fn group(&mut self, group: usize, data: &'a [u8]) -> Result<&mut DenseMetadata<'a>> {
-        match &mut self.dense {
-            Some(prior) if prior.group == group => Ok(prior),
-            dense => {
+        // Owned take-and-reinsert rather than returning a borrow from one match
+        // arm and reassigning in another: stable rustc rejects that shape
+        // (E0505) even though nightly's borrow checker accepts it.
+        let current = match self.dense.take() {
+            Some(prior) if prior.group == group => prior,
+            _ => {
                 let info = if self.scoped {
                     diff_dense_info(data)?
                 } else {
@@ -414,15 +417,16 @@ impl<'a> MetadataCursor<'a> {
                         .info_data
                         .map(|data| accepted(WireDenseInfo::parse(data)))
                 };
-                Ok(dense.insert(DenseMetadata {
+                DenseMetadata {
                     group,
                     versions: Column::new(PackedInt32Iter::new(
                         info.map_or(&[], |i| i.version_data),
                     )),
                     visible: Column::new(PackedBoolIter::new(info.map_or(&[], |i| i.visible_data))),
-                }))
+                }
             }
-        }
+        };
+        Ok(self.dense.insert(current))
     }
 }
 

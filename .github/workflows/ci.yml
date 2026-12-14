@@ -1,0 +1,103 @@
+name: Stable build
+
+# Manually triggered; run it on the release commit before publishing
+# (CLAUDE.md, Release rules). Local development runs on nightly through
+# brokkr, whose borrow checker accepts code stable rejects (issue 3), so this
+# builds the two published crates on stable, on the declared rust-version
+# floor, and on stable for musl with a real link.
+#
+# The fresh-resolution builds delete the committed Cargo.lock first, so the
+# workspace resolves the way a new checkout without a lockfile would. That is
+# workspace resolution: a downstream crate resolves in its own workspace, and
+# the published CLI resolves pbfhogg from the registry. The stable row also
+# builds against the committed lock first, which catches a stale lockfile or
+# a locked graph that only works on nightly.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: stable
+            os: ubuntu-latest
+            toolchain: stable
+            locked: true
+          - name: floor
+            os: ubuntu-latest
+            toolchain: floor
+          - name: stable musl
+            os: ubuntu-latest
+            toolchain: stable
+            target: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve toolchain
+        id: version
+        run: |
+          if [ "${{ matrix.toolchain }}" = floor ]; then
+            version=$(python3 -c 'import tomllib; v = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"]; print(v + ".0" if v.count(".") == 1 else v)')
+          else
+            version=${{ matrix.toolchain }}
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        id: rust
+        with:
+          toolchain: ${{ steps.version.outputs.version }}
+          targets: ${{ matrix.target }}
+
+      # Pin every later cargo call to the installed toolchain, so a failed
+      # rustup default cannot leave the runner's own compiler in charge.
+      - name: Pin toolchain
+        run: |
+          if [ -z "${{ steps.rust.outputs.name }}" ]; then
+            echo "toolchain action reported no name" >&2
+            exit 1
+          fi
+          echo "RUSTUP_TOOLCHAIN=${{ steps.rust.outputs.name }}" >> "$GITHUB_ENV"
+
+      - name: Show toolchain
+        run: |
+          rustc -Vv
+          cargo -V
+
+      - name: Install musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: CLI against the committed lockfile
+        if: matrix.locked
+        run: cargo build --locked -p pbfhogg-cli --all-features
+
+      - name: Drop the committed lockfile
+        run: rm -f Cargo.lock
+
+      - name: Library, default features
+        if: matrix.target == ''
+        run: cargo build -p pbfhogg
+
+      - name: Library, no features
+        if: matrix.target == ''
+        run: cargo build -p pbfhogg --no-default-features
+
+      - name: Library, all features
+        if: matrix.target == ''
+        run: cargo build -p pbfhogg --all-features
+
+      - name: CLI, default features
+        if: matrix.target == ''
+        run: cargo build -p pbfhogg-cli
+
+      - name: CLI, all features
+        run: cargo build -p pbfhogg-cli --all-features ${{ matrix.target && format('--target {0}', matrix.target) || '' }}

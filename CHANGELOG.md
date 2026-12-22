@@ -4,6 +4,7 @@
 
 ### Breaking
 
+- OSC parsing requires the `osc` feature, included by `commands`.
 - With default features disabled, enable `commands` to use commands other
   than `cat`. The default library build and CLI retain all commands.
 

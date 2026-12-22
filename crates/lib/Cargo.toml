@@ -37,7 +37,8 @@ autotests = false
 [features]
 default = ["commands"]
 geocode-reader = ["dep:s2"]
-commands = ["dep:serde_json", "dep:xxhash-rust", "geocode-reader"]
+osc = ["dep:quick-xml", "dep:memchr"]
+commands = ["osc", "dep:serde_json", "dep:xxhash-rust", "geocode-reader"]
 # Function-level profiling for brokkr's `--hotpath` / `--alloc` modes. Unlike
 # the per-invocation counters and sink, the hotpath crate's state is
 # process-wide (static queues, one guard per process, and under
@@ -69,9 +70,9 @@ rustc-hash = "2.1.3"
 hashbrown = { version = "0.17.1", default-features = false }
 zstd = "0.14.0"
 hotpath = "0.34.0"
-quick-xml = "0.42.0"
+quick-xml = { version = "0.42.0", optional = true }
 # The OSC framing reader's byte scans; already quick-xml's.
-memchr = "2.8.3"
+memchr = { version = "2.8.3", optional = true }
 # XXH3-128 for `digest`; pure Rust, xxh3 only.
 xxhash-rust = { version = "0.8.19", features = ["xxh3"], optional = true }
 serde_json = { workspace = true, optional = true }
@@ -80,9 +81,11 @@ io-uring = { version = "0.7.16", optional = true }
 libc = "0.2.191"
 
 
+[[example]]
+name = "stale_way_blobs"
+required-features = ["commands"]
+
 [dev-dependencies]
-# Also used by the stale_way_blobs example without commands.
-xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 # Path-only with no version: `cargo publish` strips it.
 pbfhogg-test-scratch = { path = "../test-scratch" }
 tempfile = "3.27.0"

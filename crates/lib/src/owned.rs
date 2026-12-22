@@ -10,7 +10,12 @@ use crate::block_builder::{
 };
 
 use crate::error::Result;
-pub(crate) use crate::osc::write::OwnedMember;
+
+#[derive(Clone, Debug)]
+pub(crate) struct OwnedMember {
+    pub(crate) id: crate::MemberId,
+    pub(crate) role: String,
+}
 
 // ---------------------------------------------------------------------------
 // Element type filter (node | way | relation), used by tag_expr matchers and

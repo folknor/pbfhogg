@@ -22,6 +22,8 @@ Disable default features for PBF reading, writing and copying. Enable `commands`
 pbfhogg = { version = "0.7", default-features = false }
 ```
 
+For OSC parsing without the full command set, enable `osc`.
+
 For reverse geocoding queries (memory-mapped index reader), enable just the `geocode-reader` feature:
 
 ```toml

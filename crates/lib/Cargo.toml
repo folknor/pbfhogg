@@ -37,7 +37,7 @@ autotests = false
 [features]
 default = ["commands"]
 geocode-reader = ["dep:s2"]
-commands = ["dep:serde_json", "geocode-reader"]
+commands = ["dep:serde_json", "dep:xxhash-rust", "geocode-reader"]
 # Function-level profiling for brokkr's `--hotpath` / `--alloc` modes. Unlike
 # the per-invocation counters and sink, the hotpath crate's state is
 # process-wide (static queues, one guard per process, and under
@@ -73,7 +73,7 @@ quick-xml = "0.42.0"
 # The OSC framing reader's byte scans; already quick-xml's.
 memchr = "2.8.3"
 # XXH3-128 for `digest`; pure Rust, xxh3 only.
-xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+xxhash-rust = { version = "0.8.19", features = ["xxh3"], optional = true }
 serde_json = { workspace = true, optional = true }
 s2 = { version = "0.2.0", default-features = false, optional = true }
 io-uring = { version = "0.7.16", optional = true }
@@ -81,6 +81,8 @@ libc = "0.2.191"
 
 
 [dev-dependencies]
+# Also used by the stale_way_blobs example without commands.
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 # Path-only with no version: `cargo publish` strips it.
 pbfhogg-test-scratch = { path = "../test-scratch" }
 tempfile = "3.27.0"
@@ -98,6 +100,7 @@ workspace = true
 [[test]]
 name = "process_nofile"
 path = "tests/process_nofile.rs"
+required-features = ["commands"]
 
 # Own process: concurrent fork in all may briefly inherit the FIFO reader,
 # even with CLOEXEC, invalidating the immediate BrokenPipe cleanup assertion.

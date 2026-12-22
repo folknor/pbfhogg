@@ -45,6 +45,7 @@ mod common;
 // and which must not grow its users' dependencies. Each is declared once
 // here, so its code and unit tests exist once in this binary; the harness
 // package mounts `fifo_capture` by path on its own.
+#[cfg(any(feature = "commands", all(pbfhogg_test_hooks, unix)))]
 #[path = "common/fifo_capture.rs"]
 mod fifo_capture;
 #[cfg(pbfhogg_test_hooks)]
@@ -54,10 +55,7 @@ mod pinned_cell;
 #[path = "common/reopen_cell.rs"]
 mod reopen_cell;
 
-// Gated on `commands` because they reach modules that feature gates
-// (`check`, `export`, `extract`, `inspect`'s JSON output, the geocode
-// builder, and `serde_json`, a `commands`-only dependency), so the
-// `minimal` sweep drops them rather than failing to compile.
+// Match command tests to the features of the library under test.
 #[cfg(feature = "commands")]
 mod cancel;
 #[cfg(feature = "commands")]
@@ -73,36 +71,41 @@ mod geocode_reader;
 #[cfg(feature = "commands")]
 mod inspect;
 
+#[cfg(feature = "commands")]
 mod apply_changes_create_runs;
+#[cfg(feature = "commands")]
 mod apply_changes_overflow;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod capabilities;
 mod corrupt_input;
+#[cfg(feature = "commands")]
 mod degrade;
+#[cfg(feature = "commands")]
 mod digest_input;
 mod edge_cases;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_altw_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_altw_stage3;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_altw_stage4;
+#[cfg(feature = "commands")]
 mod fault_apply_changes;
 #[cfg(pbfhogg_test_hooks)]
 mod fault_cat_input;
 #[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_check_ids_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_degrade_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_derive_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_derive_parallel;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_diff_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_diff_parallel;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_digest_input;
 #[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_extract_grid;
@@ -114,55 +117,67 @@ mod fault_geocode_input;
 mod fault_geocode_pass3;
 #[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_geocode_smoke;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_getid_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_getparents_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_inspect_input;
 #[cfg(pbfhogg_test_hooks)]
 mod fault_library_pools;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_parallel_writer;
 #[cfg(pbfhogg_test_hooks)]
 mod fault_pipelined_writer;
 #[cfg(pbfhogg_test_hooks)]
 mod fault_read_pipeline;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_renumber_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_repack_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_sort_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_tags_count_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_tags_filter_input;
-#[cfg(pbfhogg_test_hooks)]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_time_filter_input;
 #[cfg(all(pbfhogg_test_hooks, feature = "linux-io-uring"))]
 mod fault_uring_writer;
+#[cfg(feature = "commands")]
 mod fd_pool;
 mod fixture_helpers;
+#[cfg(feature = "commands")]
 mod getid;
+#[cfg(feature = "commands")]
 mod getparents;
 mod merge_pbf;
+#[cfg(feature = "commands")]
 mod non_indexed_parity;
 mod oracle_model;
+#[cfg(feature = "commands")]
 mod osc_parser_parity;
+#[cfg(feature = "commands")]
 mod oversize_location;
 #[cfg(target_os = "linux")]
 mod process_setup;
 mod proptests;
 mod publication;
 mod read_paths;
+#[cfg(feature = "commands")]
 mod renumber_external;
 mod roundtrip;
+#[cfg(feature = "commands")]
 mod roundtrip_invariants;
 #[cfg(all(pbfhogg_test_hooks, unix))]
 mod seal;
+#[cfg(feature = "commands")]
 mod tags_count;
+#[cfg(feature = "commands")]
 mod tags_filter_osc;
+#[cfg(feature = "commands")]
 mod time_filter;
 
+#[cfg(feature = "commands")]
 mod host_contract;

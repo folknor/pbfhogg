@@ -65,7 +65,7 @@ impl MergePbfStats {
             self.blobs_total,
             self.blobs_passthrough,
             self.blobs_rewritten,
-            crate::commands::sort::omitted_clause(self.blobs_omitted),
+            blob_merge::omitted_clause(self.blobs_omitted),
             self.duplicates_removed,
         )?;
         if self.passthrough_claimed > 0 {

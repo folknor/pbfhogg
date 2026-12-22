@@ -19,7 +19,7 @@ Add the library to your `Cargo.toml`:
 pbfhogg = "0.7"
 ```
 
-This enables the default `commands` feature. If you only need read/write (no `check`, `export`, `extract` or geocode index builder), disable it to skip `serde_json` and `s2` dependencies:
+This enables the default `commands` feature. For PBF reading, writing and copying, disable it to skip the other commands and their dependencies.
 
 ```toml
 [dependencies]
@@ -30,7 +30,7 @@ pbfhogg = { version = "0.7", default-features = false }
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `commands` | yes | Enables `check`, `export`, `extract`, the spatial helpers, JSON output for `inspect`, the geocode index builder, and their deps (`serde_json`, `s2`) |
+| `commands` | yes | All commands and the geocode index builder. Only `cat` is available without this feature. |
 | `geocode-reader` | included by `commands` | Enables `geocode_index::Reader` for reverse geocoding queries (depends on `s2`) |
 | `linux-direct-io` | no | O_DIRECT read/write paths - bypasses page cache for planet-scale I/O (Linux only) |
 | `linux-io-uring` | no | io_uring writer with registered buffers (Linux only, requires kernel 5.1+) |

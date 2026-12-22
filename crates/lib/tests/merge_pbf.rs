@@ -1388,6 +1388,7 @@ fn sparse_tails_are_demoted_within_the_pinned_budget() {
 /// A believed sorted claim does not excuse a descent in an overlap run.
 /// Exercise both production routes. Dropping a staged writer is valid
 /// refusal cleanup; the unit-test drop assertion would mask the error.
+#[cfg(feature = "commands")]
 #[test]
 fn a_believed_blob_internally_out_of_order_is_still_refused() {
     use pbfhogg::block_builder::{BlockBuilder, DEFAULT_ELEMENT_CAP, HeaderBuilder};
@@ -1457,6 +1458,7 @@ fn a_believed_blob_internally_out_of_order_is_still_refused() {
 /// No sweep threshold is crossed here, so the blob is small: the views
 /// outweigh the block per element, at any count, which the fixture
 /// assertion checks.
+#[cfg(feature = "commands")]
 #[test]
 fn sorted_views_are_charged_to_the_run() {
     let dir = crate::common::test_scratch();
@@ -1501,6 +1503,7 @@ fn sorted_views_are_charged_to_the_run() {
 /// The inline coordinates the sorted-tails way fixture gives ref `r`. No node
 /// records exist, so a sort that looked coordinates up instead of carrying
 /// the way's own would have nothing to find.
+#[cfg(feature = "commands")]
 fn tail_way_location(r: i64) -> (i32, i32) {
     let lat = i32::try_from(r % 900_000_000).expect("lat fits");
     let lon = i32::try_from((r * 7) % 1_800_000_000).expect("lon fits");
@@ -1515,6 +1518,7 @@ fn tail_way_location(r: i64) -> (i32, i32) {
 /// sweep's budget, so the demoted cursors are sorted-view way cursors owned
 /// with their inline coordinates. The output keeps every way's own
 /// coordinates and the declaration.
+#[cfg(feature = "commands")]
 #[test]
 fn sorted_view_way_cursors_are_demoted_with_their_locations() {
     use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};

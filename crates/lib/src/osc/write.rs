@@ -294,11 +294,8 @@ pub(crate) struct OwnedWay {
     pub(crate) metadata: Option<OwnedMetadata>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct OwnedMember {
-    pub(crate) id: MemberId,
-    pub(crate) role: String,
-}
+#[cfg(test)]
+pub(crate) use crate::owned::OwnedMember;
 
 #[cfg(test)]
 #[derive(Clone, Debug)]

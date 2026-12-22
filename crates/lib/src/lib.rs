@@ -190,6 +190,7 @@ pub(crate) mod joined_pool;
 // The one ordered worker pool and its admission gate: every pool that hands
 // results to the calling thread in schedule order bounds them through it.
 pub(crate) mod ordered_pool;
+#[cfg(feature = "osc")]
 pub mod osc;
 pub(crate) mod osm_id;
 pub mod output;

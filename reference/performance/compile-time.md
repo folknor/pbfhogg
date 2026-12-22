@@ -87,3 +87,18 @@ accounted for 54.07 s and names mentioning the library thread wrappers
 for 17.62 s. These sets overlap and include code inlined from callers
 and callees. Despite 43 instantiations, functions still named
 `validate_groups` accounted for just 0.29 s. Leave that element loop alone.
+
+### OSC parsing
+
+The low-level PBF consumer on `25650c27` with defaults disabled, then
+the same consumer with the OSC feature boundary and defaults disabled.
+
+| Build | Wall | Library | Frontend | Codegen | App |
+|---|---:|---:|---:|---:|---:|
+| Base | 30.14 | 18.24 | 4.09 | 14.15 | 4.07 |
+| Variant | 28.52 | 16.79 | 3.79 | 13.00 | 4.14 |
+| Variant | 28.82 | 16.71 | 3.74 | 12.97 | 4.05 |
+| Base | 31.07 | 18.72 | 4.07 | 14.65 | 4.11 |
+
+Keep OSC optional. Median wall fell from 30.61 s to 28.67 s (6.3%),
+with 359,313 LLVM instructions in 2,438 functions. Both pairs improved.

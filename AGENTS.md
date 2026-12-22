@@ -281,6 +281,7 @@ never pbfhogg; downloads invoke the handed CLI for indexed output. Run it as
 
 ## Features (library crate)
 - `commands` (default): enables all commands and the geocode builder. Only `cat` also builds without this feature. The `minimal` sweep in `brokkr.toml` is what keeps that configuration compiling; it is scoped to `-p pbfhogg` on purpose, because `pbfhogg-cli` pins `features = ["commands"]` on its lib dep and feature unification would switch `commands` back on the moment the CLI joins the build.
+- `osc`: OSC parsing and its XML dependencies. Included by `commands`.
 - `geocode-reader`: `geocode_index::Reader` for reverse geocoding (depends on `s2`). Included by `commands`.
 - `linux-direct-io`: O_DIRECT read/write (requires `libc`)
 - `linux-io-uring`: io_uring writer (requires `io-uring` + `libc`, Linux 5.1+)

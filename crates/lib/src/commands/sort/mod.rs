@@ -44,7 +44,7 @@ impl SortStats {
             self.blobs_total,
             self.blobs_passthrough,
             self.blobs_rewritten,
-            omitted_clause(self.blobs_omitted),
+            blob_merge::omitted_clause(self.blobs_omitted),
         )?;
         if self.passthrough_claimed > 0 {
             writeln!(
@@ -56,15 +56,6 @@ impl SortStats {
         }
 
         Ok(())
-    }
-}
-
-/// The summary's omitted count, shown only when there is one.
-pub(crate) fn omitted_clause(omitted: u64) -> String {
-    if omitted == 0 {
-        String::new()
-    } else {
-        format!(", {omitted} omitted")
     }
 }
 

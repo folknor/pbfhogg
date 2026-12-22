@@ -39,7 +39,9 @@ pub(crate) use scan::{
     versions_ascend,
 };
 pub(crate) use tag_index::{TagIndex, encode_tag_index};
-pub(crate) use tally::{AscendingTally, ClaimWalk, IdTally, Order, hold_claim};
+pub(crate) use tally::IdTally;
+#[cfg(feature = "commands")]
+pub(crate) use tally::{AscendingTally, ClaimWalk, Order, hold_claim};
 
 /// The `N` bytes of `data` at `at`, or `None` when they run past its end.
 /// The fixed-width field read for the indexdata decoders: no slice-to-array

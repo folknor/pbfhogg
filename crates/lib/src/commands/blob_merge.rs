@@ -51,6 +51,15 @@ use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
 
+/// The summary's omitted count, shown only when there is one.
+pub(crate) fn omitted_clause(omitted: u64) -> String {
+    if omitted == 0 {
+        String::new()
+    } else {
+        format!(", {omitted} omitted")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Blob index
 // ---------------------------------------------------------------------------

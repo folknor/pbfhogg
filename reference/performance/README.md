@@ -249,6 +249,7 @@ Tables covering several commands stay intact in cross-command or subsystem files
 - [cat](cat.md)
 - [check](check.md)
 - [classify](classify.md)
+- [compile-time](compile-time.md)
 - [cross-command](cross-command.md)
 - [diff](diff.md)
 - [digest](digest.md)

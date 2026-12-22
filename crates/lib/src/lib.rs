@@ -141,14 +141,8 @@ writer.flush()?;
 */
 
 #![recursion_limit = "1024"]
-// A no-`commands` build drops the geocode builder and the check / export /
-// extract commands, and with them the only consumers of several internals
-// (`scan::way`'s geocode tag scanning, `read::columnar`, `read::region_grid`,
-// ...). Those items having no caller in that
-// configuration is the configuration working as intended, not dead code: the
-// `all` and `consumer` sweeps still build them with their consumers present
-// and still fail on genuinely unreachable code. Scoped to the library; the
-// binary is never built without `commands`.
+// Without commands some shared helpers have no callers. The default
+// and consumer builds still check dead code with all callers present.
 #![cfg_attr(not(feature = "commands"), allow(dead_code))]
 // Library code never writes stdout or stderr (ADR-0016): diagnostics go through
 // the host, debug output through `crate::debug`. Crate-level so it binds the
@@ -269,15 +263,15 @@ pub use read::reader::{ElementReader, PipelinedBlocks};
 // Module re-exports: short internal paths (`crate::blob`, `crate::block_builder`, etc.)
 // Required by imports and doc links in commands/, read/, and write/ modules.
 #[doc(hidden)]
-pub use commands::{FieldOverride, HeaderOverrides, OutputHeaderEntry};
+pub use commands::cat;
 #[doc(hidden)]
-pub use commands::{
-    altw, apply_changes, cat, degrade, diff, digest, getid, getparents, inspect, merge_changes,
-    renumber, repack, sort, tags_count, tags_filter, time_filter,
-};
+pub use commands::{FieldOverride, HeaderOverrides, OutputHeaderEntry};
 #[cfg(feature = "commands")]
 #[doc(hidden)]
-pub use commands::{check, export, extract};
+pub use commands::{
+    altw, apply_changes, check, degrade, diff, digest, export, extract, getid, getparents, inspect,
+    merge_changes, renumber, repack, sort, tags_count, tags_filter, time_filter,
+};
 #[doc(hidden)]
 pub use commands::{has_indexdata, has_indexdata_in, has_tagdata};
 pub use read::{blob, block, dense, elements, reader};

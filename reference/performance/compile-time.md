@@ -1,0 +1,89 @@
+# Downstream compilation
+
+## Procedure (b45fc944a3cf, 2026-12-22)
+
+Base commit `aff74a9f`, Intel Core i5-12500H, 16 logical CPUs on AC,
+Rust 1.99.0. Standalone edition 2024 applications with an empty
+`[workspace]` and one path dependency on `crates/lib`. Every measurement
+ran alone. A monotonic timer covered an offline Cargo release build with
+16 jobs and timings enabled. Brokkr was unavailable. Unless specified,
+each build used an empty target directory, optimization level 3, thin LTO
+and one codegen unit. Dependencies were already downloaded. Times are
+seconds. Library duration and its frontend and codegen sections come from
+Cargo's timing report. The app includes final linking. Cargo can overlap
+work, so the columns need not sum to elapsed time.
+
+The first consumer calls `cat::cat` on a single input with default options
+and no filtering. The second uses `ElementReader::into_blocks_pipelined`,
+`BlockBuilder` and a synchronous `PbfWriter` to rewrite the fixture's nodes,
+ways and relations without metadata. Each executable ran on the doc fixture
+outside the timer. These are build measurements only.
+
+### Baseline and compiler options
+
+Each row changes one setting unless specified. The two rebuilds reused
+the default target after touching only the indicated source file. The
+release check produces no executable. Single runs screen for large effects.
+
+| Configuration | Wall | Library | Frontend | Codegen | App |
+|---|---:|---:|---:|---:|---:|
+| Default | 123.05 | 107.12 | 11.94 | 95.18 | 7.03 |
+| App rebuild | 7.42 | - | - | - | 7.38 |
+| Library rebuild | 115.20 | 108.08 | 12.37 | 95.71 | 7.08 |
+| No default features | 80.68 | 66.03 | 8.66 | 57.37 | 6.70 |
+| Release check | 15.32 | 6.94 | 6.89 | 0.05 | 0.03 |
+| 16 codegen units | 33.06 | 21.21 | 12.39 | 8.82 | 3.05 |
+| Optimization 0 | 18.27 | 12.74 | 8.82 | 3.92 | 2.26 |
+| Optimization 2 | 122.49 | 107.00 | 12.21 | 94.79 | 7.67 |
+| Library only, 16 units and optimization 2 | 31.77 | 20.69 | 11.93 | 8.76 | 2.76 |
+| LTO off | 148.96 | 140.00 | 12.07 | 127.93 | 0.22 |
+| Library only, 16 units | 32.05 | 20.33 | 12.01 | 8.32 | 2.87 |
+
+The consumer can set `codegen-units = 16` under
+`[profile.release.package.pbfhogg]` without changing the optimization
+level. This was the largest profile improvement. Disabling LTO moved
+work to the library and made this build slower. Recheck runtime and
+binary size before adopting a profile change.
+
+### Compiler profile
+
+A separate instrumented build on the same base used the installed Rust
+1.99 compiler with unstable diagnostics enabled for pbfhogg alone.
+`-Ztime-passes -Zself-profile -Zllvm-time-trace -Zdump-mono-stats`
+cost 138.98 s wall, including 7.26 s writing the LLVM trace. LLVM passes
+took 99.31 s. Inlining took 16.48 s, instruction combining 13.10 s and
+global value numbering 7.28 s. Pass timings can nest. The compiler
+reported 249 instantiations of `Scope::spawn_registered`, 201 of
+`std::thread::scope` and 43 of `validate_groups`.
+
+Using the toolchain's LLVM library to walk the optimized bitcode in
+the rlib gave 2,007,027 instructions in 10,794 functions by default.
+Without defaults there were still 1,332,539 instructions in 7,389
+functions, including 924,972 instructions in functions whose demangled
+name mentioned `::commands::`. These counts include generic arguments.
+They guide experiments and do not assign compiler time to modules.
+
+### Command selection
+
+Base `aff74a9f` versus the change gating commands other than `cat` on
+`commands`. Both consumers called the same `cat` API with default features
+disabled. The first baseline came from the profile sweep above. The
+next three builds ran in variant, variant, baseline order.
+
+| Build | Wall | Library | Frontend | Codegen | App |
+|---|---:|---:|---:|---:|---:|
+| Base | 80.68 | 66.03 | 8.66 | 57.37 | 6.70 |
+| Variant | 31.46 | 18.23 | 4.07 | 14.16 | 5.03 |
+| Variant | 31.15 | 18.19 | 4.06 | 14.13 | 4.93 |
+| Base | 80.18 | 65.50 | 8.56 | 56.94 | 6.55 |
+
+Keep the feature boundary. Median elapsed time fell from 80.43 s to
+31.31 s (61.1%), mostly in code generation. All four outputs matched
+byte for byte.
+
+The variant emitted 394,395 instructions in 2,769 functions. In the
+default build's LLVM function pass traces, names mentioning commands
+accounted for 54.07 s and names mentioning the library thread wrappers
+for 17.62 s. These sets overlap and include code inlined from callers
+and callees. Despite 43 instantiations, functions still named
+`validate_groups` accounted for just 0.29 s. Leave that element loop alone.

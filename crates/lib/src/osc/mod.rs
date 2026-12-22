@@ -12,6 +12,7 @@
 
 mod compact;
 mod interner;
+#[cfg(feature = "commands")]
 pub(crate) mod merge_join;
 pub mod parse;
 pub(crate) mod sorted;

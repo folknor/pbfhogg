@@ -2,6 +2,11 @@
 
 ## 0.8.0 - unreleased
 
+### Breaking
+
+- With default features disabled, enable `commands` to use commands other
+  than `cat`. The default library build and CLI retain all commands.
+
 ### Changed
 
 - Library builds without profiling enabled no longer require `hotpath` or

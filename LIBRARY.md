@@ -15,7 +15,7 @@ For the CLI toolkit (`pbfhogg-cli`), see [the CLI crate](https://crates.io/crate
 pbfhogg = "0.7"
 ```
 
-Library users who only need read/write can disable the `commands` feature to skip `serde_json` and `s2` dependencies:
+Disable default features for PBF reading, writing and copying. Enable `commands` for commands other than `cat`.
 
 ```toml
 [dependencies]

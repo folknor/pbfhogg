@@ -4,9 +4,9 @@
 
 ### Changed
 
-- The `hotpath` profiling dependency is now optional and compiled only with
-  the `hotpath` feature. Projects that depend on pbfhogg no longer build
-  its serde, time and HTTP stack, which shortens their compile times.
+- Library builds without profiling enabled no longer require `hotpath` or
+  `hotpath-macros`. Enabling `hotpath` elsewhere in an application's dependency
+  graph no longer instruments pbfhogg implicitly.
 
 ## 0.7.1 - 2026-12-14
 

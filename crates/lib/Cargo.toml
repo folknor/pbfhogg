@@ -36,9 +36,9 @@ autotests = false
 
 [features]
 default = ["commands"]
-geocode-reader = ["dep:s2"]
+geocode-reader = ["dep:s2", "dep:memmap2"]
 osc = ["dep:quick-xml", "dep:memchr"]
-cat = []
+cat = ["dep:memmap2"]
 commands = ["cat", "osc", "dep:serde_json", "dep:xxhash-rust", "geocode-reader"]
 # Function-level profiling for brokkr's `--hotpath` / `--alloc` modes. Unlike
 # the per-invocation counters and sink, the hotpath crate's state is
@@ -63,7 +63,7 @@ flate2 = { version = "1.0", default-features = false, features = ["zlib-rs"] }
 # zlib-rs never detects carry-less multiply at runtime, so every gzip CRC runs
 # the table-driven fallback. Enabling the feature here unifies with flate2's.
 zlib-rs = { version = "0.6.7", default-features = false, features = ["std"] }
-memmap2 = "0.9.11"
+memmap2 = { version = "0.9.11", optional = true }
 rayon = "1.12.0"
 rustc-hash = "2.1.3"
 # `HashTable` for the block string table's slot index, keyed by bytes in

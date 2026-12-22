@@ -46,6 +46,21 @@ For reverse geocoding queries without the full `commands` feature:
 pbfhogg = { version = "0.7", default-features = false, features = ["geocode-reader"] }
 ```
 
+### Release build time
+
+If your application sets `codegen-units = 1` for release builds, you can
+let Rust compile parts of pbfhogg in parallel while keeping the rest of
+the profile unchanged. Put this override in the application's workspace
+root manifest.
+
+```toml
+[profile.release.package.pbfhogg]
+codegen-units = 16
+```
+
+Check runtime performance and binary size on your workload before adopting
+the override.
+
 ## Building from source
 
 ```sh

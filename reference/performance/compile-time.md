@@ -165,7 +165,7 @@ default features, one codegen unit **per crate** and the original copy
 consumer. The repository already has a workspace. Here the library itself
 became a facade over a shared engine plus either one or six command
 packages. The engine retained `cat`, `diff`, geocoding and common support.
-The six groups were:
+The six groups divided the commands as follows.
 
 - altw, extract, export
 - apply-changes, digest
@@ -197,3 +197,43 @@ before the engine finished at 43.62 s. The slowest group finished at
 Keep a single published library. Splitting would require another two
 or seven versioned packages with the facade retained. The consumer's
 16-unit package override built faster here and requires no new package.
+
+### Private command helpers in the core build
+
+Compare `7e0e8d6e` with the change gating the ID sets, ID projections,
+dense column decoding, region grid and direct memmap2 dependency. Same
+low-level reader/writer and no default features. The last four rows are
+individual probes, outside the two comparison pairs.
+
+| Build | Wall | Library | Frontend | Codegen | App |
+|---|---:|---:|---:|---:|---:|
+| Base | 19.33 | 7.91 | 2.75 | 5.16 | 3.63 |
+| Variant | 18.45 | 7.38 | 2.56 | 4.82 | 3.56 |
+| Variant | 18.50 | 7.37 | 2.56 | 4.81 | 3.52 |
+| Base | 19.30 | 7.86 | 2.73 | 5.13 | 3.54 |
+| Base without inline hints | 19.15 | 7.87 | 2.74 | 5.13 | 3.53 |
+| Variant, 16 units for pbfhogg | 14.36 | 3.15 | 2.56 | 0.59 | 3.24 |
+| Base, cat only, original app | 26.68 | 14.48 | 3.61 | 10.87 | 4.89 |
+| Base, default features, original app, 16 units for pbfhogg | 29.26 | 18.02 | 11.30 | 6.72 | 2.56 |
+
+Keep the narrower helper boundary. Median wall fell from 19.32 s to
+18.48 s (4.4%) and library duration from 7.89 s to 7.38 s. Replacing
+all explicit inline and inline(always) attributes with the compiler
+defaults gave essentially the same library duration, so keep the hints.
+The 16-unit override cut codegen further. At 3.15 s for the library,
+the 2.56 s frontend alone exceeds a one-second target. Dependencies,
+including the native zstd build, used another 7.96 s before the library
+started, and the final application needed 3.24 s.
+
+The helper change reduced optimized LLVM instructions from 169,928 to
+160,841. To compare the same consumers end to end on b45fc944a3cf:
+
+- The original `aff74a9f` low-level application with defaults disabled
+  built in 77.49 s (library 63.90 s, frontend 8.20 s, codegen 55.70 s,
+  app 5.72 s). The final minimal median of 18.48 s saves 76.2%.
+- The original `cat` application on the final source with just `cat`
+  enabled built in 27.02 s (library 14.12 s, frontend 3.47 s, codegen
+  10.65 s, app 4.93 s). Compare 80.43 s without default features or
+  123.05 s with defaults on `aff74a9f`. The two additional end-to-end
+  checks are single builds. Both outputs matched their own baseline
+  byte for byte.

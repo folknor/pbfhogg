@@ -290,7 +290,7 @@ impl Blob {
     /// which leaves `buf` empty - the next call will re-allocate. This trades
     /// per-blob allocation (~220 KB) for eliminating the 1.5 MB Bytes→Vec copy
     /// that the old `decompress_pooled()` + `new_with_scratch()` path incurred.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn decompress_into(&self, buf: &mut Vec<u8>) -> Result<()> {
         decompress_wire_blob_into(&self.blob, buf)
     }
@@ -370,7 +370,7 @@ impl Blob {
     /// below it carries a measure point, so without this one a `--hotpath`
     /// profile folds decompression into `run_pipeline`. The span covers the
     /// pool checkout and size checks as well as the codec.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn decompress_pooled(&self, pool: &Arc<DecompressPool>) -> Result<Vec<u8>> {
         let mut buf = pool_get(Some(pool), self.blob.estimated_capacity());
         decompress_parsed_blob_into(&self.blob, &mut buf)?;
@@ -1466,7 +1466,7 @@ impl<R: BlobReaderSource + Send> BlobReader<R> {
     /// (which keeps a `BufReader`'s buffer when the target lies inside it)
     /// plus one sentinel byte, since a seek past the end succeeds and only a
     /// read can tell that the payload is not all there.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn next_header_skip_blob(&mut self) -> Option<Result<(BlobHeader, Option<ByteOffset>)>> {
         header_skipping_payload(self)
     }

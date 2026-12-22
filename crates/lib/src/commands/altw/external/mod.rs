@@ -1002,7 +1002,7 @@ mod slot_layout_tests {
 /// scatter and encode the entries stage 2 resolved, so neither can change
 /// it. Refusing there skips the coordinate encoding, way assembly and
 /// output write a refused run would otherwise finish and throw away.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn external_join_in(
     input: &PinnedInput,

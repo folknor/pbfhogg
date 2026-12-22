@@ -155,7 +155,7 @@ fn read_and_scatter_slot_bucket(
     Ok(ScatterStats { stores, scatter_ns })
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn scatter_bucket_entries(
     bytes: &[u8],
     bucket_idx: usize,
@@ -192,7 +192,7 @@ fn scatter_bucket_entries(
 /// blobs it covers to the router. A bucket's entry count comes from the
 /// stage 2 manifest: a zero-count bucket is not opened, and its slots stay
 /// zero.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 pub(super) fn stage3_slot_reorder(
     slot_buckets: &SlotBucketManifest,
@@ -563,7 +563,7 @@ impl PayloadWriter<'_> {
 /// has room. Each wholly contained blob gets a slice of it. When admission
 /// fails, encode those blobs into the worker file; straddlers always use
 /// the existing two-half handoff.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::cast_possible_truncation)]
 fn emit_integrated_intersections(
     intersections: &[BlobBucketIntersection],

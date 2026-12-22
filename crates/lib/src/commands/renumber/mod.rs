@@ -438,7 +438,7 @@ pub fn renumber_external<'a>(
 
 /// [`renumber_external`] writing to a borrowed output it does not publish.
 #[allow(clippy::too_many_lines)]
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn renumber_external_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,

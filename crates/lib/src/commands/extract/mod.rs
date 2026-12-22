@@ -948,7 +948,7 @@ pub fn extract<'a>(
 
 /// [`extract`] writing to a borrowed output it does not publish.
 #[allow(clippy::too_many_arguments)]
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn extract_to(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,

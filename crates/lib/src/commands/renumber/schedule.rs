@@ -95,7 +95,7 @@ pub(super) struct NodeTask {
 /// is `O_DIRECT` instead (`HeaderWalker::open_direct`), and fills no cache.
 /// The walker is opened here, on the producer thread: the direct walker's
 /// aligned scratch is not shareable across threads.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn walk_blob_schedules(
     input: &PinnedInput,
     direct: bool,

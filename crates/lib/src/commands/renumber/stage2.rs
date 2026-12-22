@@ -40,7 +40,7 @@ pub(super) struct Stage2dResult {
     pub(super) overflow: Vec<Vec<i64>>,
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage2d_parallel_way_assembly(
     shared_file: &crate::read::input::InputFile,

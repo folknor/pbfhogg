@@ -63,7 +63,7 @@ pub struct InspectOptions {
 /// with `InputReplaced`. Otherwise the full decode is the one read, through
 /// one open of `input` as given, and takes no pin of its own. A caller's pin
 /// is used as it is on both routes.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn inspect<'a>(
     input: impl Into<InputSource<'a>>,
     opts: &InspectOptions,

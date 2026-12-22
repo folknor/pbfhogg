@@ -354,7 +354,7 @@ struct PassAOutput {
 
 /// Emit requests to producer-private files and write the two refcount
 /// sidecars in blob order. The exact counts let stage 2 skip empty buckets.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 // A cap of eight shared appenders on bygg at 49a03ebb lost about a
 // quarter of fast-drive Pass A. Keep producer-private request extents
@@ -621,7 +621,7 @@ fn stage1_pass_a(
 /// and in canonical order (equal boundaries allowed) because
 /// `blob_meta::scan_blob_metadata` refused the input otherwise; that scan
 /// is the trust boundary, so nothing is re-checked here.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn build_node_blob_mapping(
     blob_meta: &[BlobMeta],
     invocation: &crate::host::Recorder,
@@ -658,7 +658,7 @@ pub(super) fn build_node_blob_mapping(
 ///
 /// **Mapping**: header-only walk of node blobs to compute the
 /// `NodeBlobInfo` table stage 2 partitions by `[min_id, max_id]`.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn stage1_way_pass(
     blob_meta: &[BlobMeta],

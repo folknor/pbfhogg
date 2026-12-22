@@ -226,7 +226,7 @@ pub(super) fn missing_admin_way_geometry(
     missing
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn assemble_admin_polygons(
     relations: &[RawAdminRelation],
     way_geom: &WayGeometryMap,
@@ -551,7 +551,7 @@ impl RoleScratch {
     }
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn write_admin_data(dir: &Path, polygons: &[AssembledPolygon]) -> Result<()> {
     let mut poly_out = super::create_data_file(&dir.join(FILE_ADMIN_POLYGONS))?;
     let mut vert_out = super::create_data_file(&dir.join(FILE_ADMIN_VERTICES))?;
@@ -601,7 +601,7 @@ pub(super) fn write_admin_data(dir: &Path, polygons: &[AssembledPolygon]) -> Res
     Ok(())
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn write_admin_index(
     dir: &Path,
     entries: &mut [super::pass3::AdminCellEntry],

@@ -135,7 +135,7 @@ crate::counters::counter_set! {
 /// relation schedule. The cold estimate warmed their headers and the two
 /// later walks cost 39 ms together. See
 /// reference/performance/add-locations-to-ways.md.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn build_schedule(
     input: &PinnedInput,
     overrides: &HeaderOverrides,
@@ -459,7 +459,7 @@ fn eager_reframe_error(
 /// Decode one descriptor. Way blobs go through the wire-format
 /// reframe; everything else (Node decode, Unknown decode) goes through
 /// the existing `PrimitiveBlock` + `BlockBuilder` path.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn decode_one(
     desc: &BlobDescriptor,

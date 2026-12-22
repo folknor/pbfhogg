@@ -217,7 +217,7 @@ pub(crate) type ScannedClaims = (BlobIndex, IdOrder, ObservedBoxes);
 /// bbox claim is judged against ([`BlobIndex::bbox_claim`]): for the merge
 /// engine, which keeps a claim exactly when it holds. See the module docs for
 /// what `Err` and `Ok(None)` mean.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn try_scan_block_claims(
     raw: &[u8],
     with_tags: bool,
@@ -236,7 +236,7 @@ pub(crate) fn try_scan_block_claims(
 /// and [`try_scan_block_tags`] separately (the walk is the same, so the two agree
 /// on what is an `Err`), at the cost of one walk instead of two. Callers that
 /// need both, the indexdata-generating passthrough paths, use this.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn try_scan_block_ids_and_tags(raw: &[u8]) -> Result<BlockScan> {
     let walk = Walk::<true, true>::run(raw, true)?;
     Ok((walk.index(), walk.tags()))
@@ -250,7 +250,7 @@ pub(crate) type IndexClaims = (Option<(BlobIndex, Option<ObservedBoxes>)>, Optio
 
 /// Scan the payload for claims that the stored metadata can make.
 #[cfg(feature = "commands")]
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn scan_index_claims(
     raw: &[u8],
     compare_tags: bool,
@@ -280,7 +280,7 @@ pub(crate) fn scan_index_claims(
 /// element kinds are fine here - each group is scanned in full - so only a
 /// group mixing element fields makes the result `Ok(None)` (a second
 /// `DenseNodes` in one group is an `Err`).
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn try_scan_block_tags(raw: &[u8]) -> Result<Option<TagIndex>> {
     Ok(Walk::<true, true>::run(raw, true)?.tags())
 }

@@ -218,7 +218,7 @@ pub fn repair<'a, S: Into<InputSource<'a>> + Copy>(
 }
 
 /// [`cat`] or [`repair`] writing to a borrowed output it does not publish.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cat_to<'a, S: Into<InputSource<'a>> + Copy>(
     files: &[S],

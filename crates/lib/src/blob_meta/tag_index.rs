@@ -90,7 +90,7 @@ impl TagIndex {
     /// Returns `None` when the key set exceeds what the format can represent -
     /// see [`encode_tag_index`] for why emitting nothing beats emitting a
     /// truncated index.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn serialize(&self) -> Option<Vec<u8>> {
         encode_tag_index(self.keys.iter().map(std::convert::AsRef::as_ref))
     }

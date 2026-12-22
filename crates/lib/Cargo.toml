@@ -43,7 +43,7 @@ commands = ["dep:serde_json", "geocode-reader"]
 # process-wide (static queues, one guard per process, and under
 # `hotpath-alloc` a global allocator the CLI installs), so concurrent runs in
 # one process share their figures. Meaningful for one run per process only.
-hotpath = ["hotpath/hotpath"]
+hotpath = ["dep:hotpath", "hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 linux-direct-io = []
 linux-io-uring = ["dep:io-uring"]
@@ -68,7 +68,9 @@ rustc-hash = "2.1.3"
 # one arena rather than by an allocation per string.
 hashbrown = { version = "0.17.1", default-features = false }
 zstd = "0.14.0"
-hotpath = "0.34.0"
+# Optional: every use is behind the `hotpath` feature, so a consumer that does
+# not profile no longer compiles hotpath's serde, time and http stack.
+hotpath = { version = "0.34.0", optional = true }
 quick-xml = "0.42.0"
 # The OSC framing reader's byte scans; already quick-xml's.
 memchr = "2.8.3"

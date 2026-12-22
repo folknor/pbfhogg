@@ -217,7 +217,7 @@ impl Digest {
 /// mid-run cannot mix two files into one digest. A caller's
 /// [`PinnedInput`](crate::read::input::PinnedInput) is opened through as it
 /// is; none is taken here.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn digest<'a>(
     input: impl Into<InputSource<'a>>,
     form: Form,

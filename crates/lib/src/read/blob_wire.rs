@@ -149,7 +149,7 @@ impl WireBlobHeader {
     /// by every caller. A wrong-typed `type` or `datasize` is refused; a
     /// wrong-typed indexdata, tagdata or waymembers is skipped as an unknown
     /// field (see the check in the loop for why).
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn parse(
         data: &[u8],
         parse_tagdata: bool,

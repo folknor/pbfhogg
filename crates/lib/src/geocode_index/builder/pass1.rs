@@ -171,7 +171,7 @@ fn uses_tag(key: &[u8]) -> bool {
 /// code, as it is reached, so pool offsets and the relation list come out in
 /// the order a sequential scan gives. Entries carry their indexdata kind
 /// claim, so a blob claiming relations that holds another kind is refused.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn run_pass1(
     relation_schedule: &[crate::scan::classify::ScheduledBlob],
     file: &crate::read::input::InputFile,

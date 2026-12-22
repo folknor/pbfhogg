@@ -1135,7 +1135,7 @@ impl<'a> WayCoordinates<'a> {
 /// already replaced absent slots with zero coordinates in this payload;
 /// those bytes cannot distinguish missing nodes from real Null Island nodes.
 /// Do not derive a per-blob missing count here.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn reframe_way_blob_with_locations(
     decompressed: &[u8],

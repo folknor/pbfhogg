@@ -36,7 +36,7 @@ use crate::idset::IdSet;
 /// `stop` abandons the scan at the next blob boundary, for a caller that
 /// will not read the result (an earlier stage failed); the scan then
 /// returns an internal error nobody reports.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn relation_r1_collect_ids(
     shared_file: &crate::read::input::InputFile,
     source: &std::sync::Arc<std::path::Path>,
@@ -207,7 +207,7 @@ pub(super) struct R2dResult {
 }
 
 /// Parallel R2d: wire-format splice rewriter for relation blobs.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn relation_r2d_assembly(
     shared_file: &crate::read::input::InputFile,
     source: &std::sync::Arc<std::path::Path>,

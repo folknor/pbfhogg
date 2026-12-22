@@ -1046,7 +1046,7 @@ impl<W: Write> PbfWriter<W> {
     /// deferred until [`flush`](Self::flush).
     ///
     /// `block_bytes` is produced by [`BlockBuilder::take`](crate::block_builder::BlockBuilder::take).
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn write_primitive_block(&mut self, block_bytes: &[u8]) -> Result<()> {
         let _call = self.cancel.call();
         let result = self
@@ -1071,7 +1071,7 @@ impl<W: Write> PbfWriter<W> {
     /// treat the output identically to an indexed blob.
     // Keep this public: emitting standard PBF without private indexes is a
     // supported writer operation, including for downstream fixture producers.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn write_primitive_block_no_indexdata(&mut self, block_bytes: &[u8]) -> Result<()> {
         let _call = self.cancel.call();
         let result = self
@@ -1090,7 +1090,7 @@ impl<W: Write> PbfWriter<W> {
     /// instead of rescanning the serialized bytes. The block's tagdata and
     /// WayMembers are emitted exactly as given: an absent one is not
     /// recomputed.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn write_primitive_block_owned(&mut self, block: OwnedBlock) -> Result<()> {
         self.write_owned_block(block, true)
     }
@@ -1100,7 +1100,7 @@ impl<W: Write> PbfWriter<W> {
     /// [`write_primitive_block_no_indexdata`](Self::write_primitive_block_no_indexdata)
     /// is to `write_primitive_block`; the block's tagdata and WayMembers are
     /// still emitted as given (clear them on the block to omit them).
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn write_primitive_block_owned_no_indexdata(
         &mut self,
         block: OwnedBlock,
@@ -1343,7 +1343,7 @@ impl<W: Write> PbfWriter<W> {
     /// created with `new` only calls its underlying `Write::flush`, which does
     /// not guarantee durability. Dropping without flushing performs cleanup
     /// but cannot report errors or a missing tail.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn flush(&mut self) -> Result<()> {
         let _call = self.cancel.call();
         let pipelined = self.pipeline.is_some();
@@ -1437,7 +1437,7 @@ impl<W: Write> PbfWriter<W> {
 
     // wontfix(type-no-stringly): blob_type is &str matching protobuf wire format;
     // only 2 constants ("OSMHeader"/"OSMData"), no real typo risk.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn write_blob(&mut self, blob_type: &str, uncompressed: &[u8]) -> Result<()> {
         self.write_framed_blob(blob_type, uncompressed, None, None, None)
     }

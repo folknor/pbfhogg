@@ -2852,7 +2852,7 @@ impl BlockBuilder {
     /// Returns `None` if the block is empty. The returned slice borrows from
     /// an internal encode buffer that is reused across calls, eliminating
     /// per-block allocation after the first `take()`.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn take(&mut self) -> Result<Option<&[u8]>> {
         if self.encode_block()?.is_some() {
             Ok(Some(&self.encode_buf))
@@ -2877,7 +2877,7 @@ impl BlockBuilder {
     /// allocation per owned block rather than regrowing from empty by
     /// doubling. A caller that frames on the encoding thread should use
     /// [`lend_encoded`](Self::lend_encoded), which allocates nothing.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn take_owned(&mut self) -> Result<Option<OwnedBlock>> {
         if let Some(index) = self.encode_block()? {
             let tagdata = self.last_tagdata.take();

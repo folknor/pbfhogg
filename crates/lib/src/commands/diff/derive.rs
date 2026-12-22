@@ -128,7 +128,7 @@ pub fn derive_changes<'a, 'b>(
 /// inputs are pinned here, after the output-name refusal and before either
 /// is read; every open below is derived from a pin.
 #[allow(clippy::too_many_arguments)]
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn derive_changes_to(
     old: InputSource<'_>,
     new: InputSource<'_>,

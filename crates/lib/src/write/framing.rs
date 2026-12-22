@@ -258,7 +258,7 @@ fn split_into_pieces(parts: &[&[u8]], total: usize, piece: usize, out: &mut Vec<
 /// equal uncapped ones (planet cat `--clean` 153.0 s, repack 173.2 s, bygg),
 /// so the return path has no measured cost left to remove. Any gain under
 /// default arenas is untested.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn frame_blob_into(
     blob_type: &str,

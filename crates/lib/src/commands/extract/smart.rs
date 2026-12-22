@@ -205,7 +205,7 @@ pub(super) fn completion_members<'a>(
 /// The `handler` controls additional per-relation processing (e.g. smart
 /// strategy collects extra way/node IDs from multipolygon/boundary relations).
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn collect_pass1_generic<H: RelationHandler>(
     input: &PinnedInput,
     region: &Region,
@@ -786,7 +786,7 @@ use crate::owned::element_metadata;
 // dictionary fields from 58 MB to 756 MB. See reference/performance/extract.md.
 /// Process a single block for Pass 3 of smart extraction: write elements whose IDs
 /// were collected in Passes 1+2. Uses thread-local BlockBuilder and output buffer.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn extract_block_pass3<O: crate::commands::BlockSink + ?Sized>(
     block: &SelectionBlock,
     ids: &ExtractPass3IdSets<'_>,

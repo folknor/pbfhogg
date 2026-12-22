@@ -5,8 +5,9 @@
 ### Breaking
 
 - OSC parsing requires the `osc` feature, included by `commands`.
-- With default features disabled, enable `commands` to use commands other
-  than `cat`. The default library build and CLI retain all commands.
+- With default features disabled, enable `cat` for `pbfhogg::cat` and
+  header overrides, or `commands` for the full command API. The default
+  library build and CLI retain all commands.
 
 ## 0.7.1 - 2026-12-14
 

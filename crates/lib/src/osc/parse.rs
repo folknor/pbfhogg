@@ -897,7 +897,7 @@ mod tests {
         assert_eq!(
             rmeta.timestamp,
             Some(
-                crate::commands::parse_rfc3339_utc("2026-02-20T21:39:49Z")
+                crate::timestamp::parse_rfc3339_utc("2026-02-20T21:39:49Z")
                     .map_err(crate::Error::invalid_data_from)?
             )
         );

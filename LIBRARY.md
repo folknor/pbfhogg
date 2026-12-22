@@ -15,7 +15,7 @@ For the CLI toolkit (`pbfhogg-cli`), see [the CLI crate](https://crates.io/crate
 pbfhogg = "0.7"
 ```
 
-Disable default features for PBF reading, writing and copying. Enable `commands` for commands other than `cat`.
+Disable default features for PBF reading and writing. Add `features = ["cat"]` for `pbfhogg::cat` or enable `commands` for all commands.
 
 ```toml
 [dependencies]

@@ -102,3 +102,32 @@ the same consumer with the OSC feature boundary and defaults disabled.
 
 Keep OSC optional. Median wall fell from 30.61 s to 28.67 s (6.3%),
 with 359,313 LLVM instructions in 2,438 functions. Both pairs improved.
+
+### Cat and core PBF I/O
+
+The low-level consumer compared `c99e2e2a` with the change making
+`cat` optional. The first control is the second OSC variant build above.
+The last three rows are separate probes with different consumers.
+
+| Build | Wall | Library | Frontend | Codegen | App |
+|---|---:|---:|---:|---:|---:|
+| Base | 28.82 | 16.71 | 3.74 | 12.97 | 4.05 |
+| Core | 19.66 | 8.30 | 2.82 | 5.48 | 3.78 |
+| Core | 19.61 | 8.33 | 2.84 | 5.49 | 3.78 |
+| Base | 28.83 | 16.79 | 3.76 | 13.03 | 4.05 |
+| Reader surface only | 17.82 | 8.14 | 2.82 | 5.32 | 1.80 |
+| Writer surface only | 18.25 | 8.17 | 2.80 | 5.37 | 2.05 |
+| Original copy app with only cat | 29.38 | 16.85 | 3.79 | 13.06 | 4.91 |
+
+Keep `cat` optional. The core build took 19.64 s versus 28.83 s
+(31.9% less). Its output matched the other low-level consumers.
+The reader and writer prototypes made the other surface private,
+retaining shared internals. Reading used `ElementReader::for_each`.
+Writing emitted one tagged node. The library itself saved under 0.2 s
+in each case. The applications did less work, so their smaller link
+times do not justify splitting the public I/O features.
+
+The core emitted 170,818 LLVM instructions in 1,462 functions. No
+demangled function name in its optimized bitcode mentioned the command
+module. Compared with 359,313 instructions before this step, removing
+the merge machinery more than halved the remaining instruction count.

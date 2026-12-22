@@ -38,7 +38,8 @@ autotests = false
 default = ["commands"]
 geocode-reader = ["dep:s2"]
 osc = ["dep:quick-xml", "dep:memchr"]
-commands = ["osc", "dep:serde_json", "dep:xxhash-rust", "geocode-reader"]
+cat = []
+commands = ["cat", "osc", "dep:serde_json", "dep:xxhash-rust", "geocode-reader"]
 # Function-level profiling for brokkr's `--hotpath` / `--alloc` modes. Unlike
 # the per-invocation counters and sink, the hotpath crate's state is
 # process-wide (static queues, one guard per process, and under

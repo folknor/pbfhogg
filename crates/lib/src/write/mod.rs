@@ -30,15 +30,16 @@ pub mod direct_writer;
 mod encode;
 pub mod file_writer;
 mod framing;
-#[cfg(test)]
+#[cfg(all(test, feature = "cat"))]
 pub(crate) use framing::encode_blob_header_into;
+#[cfg(feature = "cat")]
 pub(crate) use framing::{check_data_frame, encoded_body_len, worst_case_body_len};
 pub mod header_builder;
 #[cfg(feature = "commands")]
 pub(crate) mod parallel_gzip;
 pub(crate) mod parallel_writer;
 mod pipeline;
-#[cfg(feature = "linux-direct-io")]
+#[cfg(all(feature = "linux-direct-io", feature = "cat"))]
 pub(crate) use pipeline::RawSegments;
 mod pool_failure;
 mod range_writeback;

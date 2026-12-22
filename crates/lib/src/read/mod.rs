@@ -3,6 +3,7 @@ pub(crate) mod blob_wire;
 pub mod block;
 pub(crate) mod body_advice;
 pub(crate) mod claims;
+#[cfg(any(feature = "commands", test))]
 pub(crate) mod columnar;
 pub(crate) mod decompress;
 pub mod dense;
@@ -24,9 +25,11 @@ pub(crate) mod pipeline_metrics;
 pub(crate) mod positional;
 pub(crate) mod positional_source;
 pub(crate) mod probe;
+#[cfg(any(feature = "commands", test))]
 pub(crate) mod project_ids;
 pub(crate) mod read_buf;
 pub mod reader;
+#[cfg(any(feature = "commands", test))]
 pub(crate) mod region_grid;
 pub(crate) mod stream_ahead;
 pub(crate) mod wire;

@@ -15,41 +15,7 @@ use crate::ElementKind;
 use crate::element_kind::ElementKindSet;
 use crate::idset::IdSet;
 
-/// Where a validated array lies in a blob's bytes, recorded by a hook and
-/// read back by [`Span::in_blob`] once the blob is accepted.
-#[derive(Clone, Copy)]
-pub(crate) struct Span {
-    at: usize,
-    len: usize,
-}
-
-impl Span {
-    /// The position of `data`, a validated array of the blob being scanned.
-    pub(crate) fn of(data: &[u8]) -> Self {
-        Span {
-            at: data.as_ptr() as usize,
-            len: data.len(),
-        }
-    }
-
-    /// The recorded array, rebased on `bytes`, the accepted blob it was
-    /// recorded in. An empty array is empty wherever it was recorded: the
-    /// wire parsers give an absent packed field a static empty slice, which
-    /// lies in no blob (a dense message without an `id` field, a relation
-    /// without members). A non-empty span outside `bytes` is a pbfhogg bug
-    /// (a span read against another blob), reported as an internal error.
-    pub(crate) fn in_blob(self, bytes: &[u8]) -> crate::error::Result<&[u8]> {
-        if self.len == 0 {
-            return Ok(&[]);
-        }
-        self.at
-            .checked_sub(bytes.as_ptr() as usize)
-            .and_then(|start| bytes.get(start..start.checked_add(self.len)?))
-            .ok_or_else(|| {
-                crate::error::Error::internal("block projection: a span lies outside its blob")
-            })
-    }
-}
+pub(crate) use super::block::Span;
 
 /// Read back a span from full block bytes or a selective projection, which
 /// exposes only the spans recorded by its hooks.

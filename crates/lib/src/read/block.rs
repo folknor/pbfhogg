@@ -785,7 +785,6 @@ impl PrimitiveBlock {
     /// the iterator parsed ([`BlockElementsIter::next_with_record`]), unused for a
     /// dense node, whose sums and tag run the element already holds.
     pub(crate) fn detach(&self, element: &Element<'_>, record: &[u8]) -> DetachedRow {
-        use super::project_ids::Span;
         match element {
             Element::DenseNode(node) => {
                 let (sums, tags) = node.located_parts();
@@ -2088,6 +2087,7 @@ impl<'a> ClassificationBlock<'a> {
     /// counting every record. Of the DenseInfo only the `visible` column is
     /// read and validated (present means one value per ID, as
     /// [`validate_dense_info_arrays`] holds it).
+    #[cfg(any(feature = "commands", test))]
     pub(crate) fn decode_dense_columns(
         &self,
         columns: &mut super::columnar::DenseNodeColumns,
@@ -2400,6 +2400,42 @@ fn visit_selected_dense<'a>(
     Ok(true)
 }
 
+/// Where a validated array lies in a blob's bytes, recorded by a hook and
+/// read back by [`Span::in_blob`] once the blob is accepted.
+#[derive(Clone, Copy)]
+pub(crate) struct Span {
+    at: usize,
+    len: usize,
+}
+
+impl Span {
+    /// The position of `data`, a validated array of the blob being scanned.
+    pub(crate) fn of(data: &[u8]) -> Self {
+        Span {
+            at: data.as_ptr() as usize,
+            len: data.len(),
+        }
+    }
+
+    /// The recorded array, rebased on `bytes`, the accepted blob it was
+    /// recorded in. An empty array is empty wherever it was recorded: the
+    /// wire parsers give an absent packed field a static empty slice, which
+    /// lies in no blob (a dense message without an `id` field, a relation
+    /// without members). A non-empty span outside `bytes` is a pbfhogg bug
+    /// (a span read against another blob), reported as an internal error.
+    pub(crate) fn in_blob(self, bytes: &[u8]) -> crate::error::Result<&[u8]> {
+        if self.len == 0 {
+            return Ok(&[]);
+        }
+        self.at
+            .checked_sub(bytes.as_ptr() as usize)
+            .and_then(|start| bytes.get(start..start.checked_add(self.len)?))
+            .ok_or_else(|| {
+                crate::error::Error::internal("block projection: a span lies outside its blob")
+            })
+    }
+}
+
 /// A block a projection accepted, still holding its bytes, the
 /// scratch that scan filled and what it found: everything
 /// [`into_block`](Self::into_block) needs to build the `PrimitiveBlock`
@@ -2465,7 +2501,7 @@ impl ValidatedBlock<'_, false> {
 
     /// Read a span recorded from a field handed to the projection. The
     /// projection cannot borrow the full payload or turn it into a block.
-    pub(crate) fn span(&self, span: super::project_ids::Span) -> Result<&[u8]> {
+    pub(crate) fn span(&self, span: Span) -> Result<&[u8]> {
         span.in_blob(&self.buffer)
     }
 }
@@ -2565,13 +2601,10 @@ impl<'a> RowElements<'a> {
 /// [`PrimitiveBlock::attach`] on the same block.
 #[derive(Clone, Copy)]
 pub(crate) enum DetachedRow {
-    Dense {
-        sums: (i64, i64, i64),
-        tags: super::project_ids::Span,
-    },
-    Node(super::project_ids::Span),
-    Way(super::project_ids::Span),
-    Relation(super::project_ids::Span),
+    Dense { sums: (i64, i64, i64), tags: Span },
+    Node(Span),
+    Way(Span),
+    Relation(Span),
 }
 
 /// Check DenseInfo before reading a version, including column lengths

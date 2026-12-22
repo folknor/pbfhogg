@@ -2672,8 +2672,8 @@ fn arena_meta(
             }
             MetaField::Timestamp => {
                 meta.flags |= META_FLAG_HAS_TIMESTAMP;
-                meta.timestamp = parse_decoded(attr, crate::commands::parse_rfc3339_utc)?.map_err(
-                    |(text, err)| {
+                meta.timestamp = parse_decoded(attr, crate::timestamp::parse_rfc3339_utc)?
+                    .map_err(|(text, err)| {
                         Error::invalid_data_with(
                             format!(
                                 "OSC element metadata attribute 'timestamp' has unparsable \
@@ -2681,8 +2681,7 @@ fn arena_meta(
                             ),
                             err,
                         )
-                    },
-                )?;
+                    })?;
             }
             MetaField::Changeset => {
                 meta.changeset = meta_int::<i64>(field, attr)?;

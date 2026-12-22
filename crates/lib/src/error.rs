@@ -1769,7 +1769,7 @@ mod tests {
     fn leaf_errors_have_no_source() {
         let coord = crate::coord_pack::validate_lat("lat", 91.0).unwrap_err();
         assert!(coord.source().is_none());
-        let time = crate::commands::parse_rfc3339_utc("not a time").unwrap_err();
+        let time = crate::timestamp::parse_rfc3339_utc("not a time").unwrap_err();
         assert!(time.source().is_none());
         let from_utf8 = String::from_utf8(vec![0xff]).unwrap_err();
         assert!(from_utf8.utf8_error().source().is_none());

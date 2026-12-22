@@ -162,6 +162,7 @@ writer.flush()?;
 
 // Module tree
 pub(crate) mod blob_meta;
+#[cfg(feature = "cat")]
 #[doc(hidden)]
 pub mod commands;
 pub(crate) mod content;
@@ -214,6 +215,8 @@ pub mod text_quote;
 // Shared unit-test skip reporting and platform probes.
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(any(feature = "cat", feature = "osc", test))]
+mod timestamp;
 // Every performance and behaviour tunable lives here; public ones are
 // re-exported from the paths they were public at.
 pub(crate) mod tunables;
@@ -263,8 +266,10 @@ pub use read::reader::{ElementReader, PipelinedBlocks};
 
 // Module re-exports: short internal paths (`crate::blob`, `crate::block_builder`, etc.)
 // Required by imports and doc links in commands/, read/, and write/ modules.
+#[cfg(feature = "cat")]
 #[doc(hidden)]
 pub use commands::cat;
+#[cfg(feature = "cat")]
 #[doc(hidden)]
 pub use commands::{FieldOverride, HeaderOverrides, OutputHeaderEntry};
 #[cfg(feature = "commands")]
@@ -274,9 +279,10 @@ pub use commands::{
     merge_changes, renumber, repack, sort, tags_count, tags_filter, time_filter,
 };
 #[doc(hidden)]
-pub use commands::{has_indexdata, has_indexdata_in, has_tagdata};
+pub use read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
 pub use read::{blob, block, dense, elements, reader};
 pub(crate) use read::{file_reader, frame};
+#[cfg(feature = "cat")]
 pub(crate) use write::file_writer;
 pub use write::{block_builder, writer};
 

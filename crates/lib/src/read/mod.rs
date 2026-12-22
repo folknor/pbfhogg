@@ -23,6 +23,7 @@ pub(crate) mod pipeline;
 pub(crate) mod pipeline_metrics;
 pub(crate) mod positional;
 pub(crate) mod positional_source;
+pub(crate) mod probe;
 pub(crate) mod project_ids;
 pub(crate) mod read_buf;
 pub mod reader;

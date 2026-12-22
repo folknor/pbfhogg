@@ -582,7 +582,7 @@ fn append_info_attrs(
         // OSC reader parses only `YYYY-MM-DDTHH:MM:SSZ`.
         // Keep the shared calendar formatter so the OSC spelling and year
         // bounds stay in sync with other commands.
-        let ts = crate::commands::format_rfc3339_utc(milli_timestamp.div_euclid(1000)).map_err(
+        let ts = crate::timestamp::format_rfc3339_utc(milli_timestamp.div_euclid(1000)).map_err(
             |err| {
                 crate::Error::invalid_data_from(err).context(format!(
                     "{} {id}: its timestamp ({milli_timestamp} ms) cannot be written as OSC",
@@ -1522,7 +1522,7 @@ mod tests {
         ] {
             let xml = way_at(secs)?;
             assert!(xml.contains(&format!("timestamp=\"{text}\"")), "got: {xml}");
-            assert_eq!(crate::commands::parse_rfc3339_utc(text), Ok(secs));
+            assert_eq!(crate::timestamp::parse_rfc3339_utc(text), Ok(secs));
         }
         for secs in [253_402_300_800, -62_167_219_201] {
             let err = way_at(secs).expect_err("outside years 0000 to 9999");

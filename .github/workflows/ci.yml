@@ -1,10 +1,15 @@
 name: Stable build
 
-# Manually triggered; run it on the release commit before publishing
-# (CLAUDE.md, Release rules). Local development runs on nightly through
-# brokkr, whose borrow checker accepts code stable rejects (issue 3), so this
-# builds the two published crates on stable, on the declared rust-version
-# floor, and on stable for musl with a real link.
+# Runs on every pull request, forks included, and by hand on the release
+# commit before publishing (CLAUDE.md, Release rules). Local development runs
+# on nightly through brokkr, whose borrow checker accepts code stable rejects
+# (issue 3), so this builds the two published crates on stable, on the
+# declared rust-version floor, and on stable for musl with a real link. It
+# builds only: lints and tests are `brokkr check`, which does not run here.
+#
+# Keep the trigger `pull_request`, never `pull_request_target`: this runs the
+# pull request's own code, and only the former withholds secrets and a
+# writable token from a fork.
 #
 # The fresh-resolution builds delete the committed Cargo.lock first, so the
 # workspace resolves the way a new checkout without a lockfile would. That is
@@ -14,6 +19,7 @@ name: Stable build
 # a locked graph that only works on nightly.
 
 on:
+  pull_request:
   workflow_dispatch:
 
 permissions:

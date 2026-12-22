@@ -131,3 +131,69 @@ The core emitted 170,818 LLVM instructions in 1,462 functions. No
 demangled function name in its optimized bitcode mentioned the command
 module. Compared with 359,313 instructions before this step, removing
 the merge machinery more than halved the remaining instruction count.
+
+### Worker startup and scope cleanup
+
+Base `7785aa1d`, default features, original copy application. The
+variant uses a single implementation of scoped worker startup and a
+single implementation of the scope's join and panic paths. The caller
+still provides a typed closure and receives its typed result.
+
+| Build | Wall | Library | Frontend | Codegen | App |
+|---|---:|---:|---:|---:|---:|
+| Base | 125.37 | 109.48 | 12.49 | 96.99 | 7.12 |
+| Variant | 101.38 | 85.12 | 11.93 | 73.19 | 7.23 |
+| Variant | 99.16 | 83.24 | 11.80 | 71.44 | 7.19 |
+| Base | 122.07 | 106.21 | 11.88 | 94.33 | 6.97 |
+
+Keep this boundary. Median elapsed time fell from 123.72 s to 100.27 s
+(19.0%). LLVM instructions fell from 2,007,027 to 1,874,350. The task
+box costs one allocation per worker. The scope callback borrows the
+opening thread's stack. Neither dispatch happens per element.
+
+A runtime smoke test copied one header and 10,000 repetitions of the
+doc fixture's data frames, 3,230,098 bytes total, with the first binary
+from each arm. In order, elapsed milliseconds were base 47.3, variant
+46.6, variant 44.2, base 49.3, base 56.2, variant 46.9, variant 43.7,
+base 43.3. All eight outputs were identical. These short runs check
+for obvious overhead on this copy workload only.
+
+### Workspace prototypes
+
+These local prototypes used `7785aa1d` before the worker change, with
+default features, one codegen unit **per crate** and the original copy
+consumer. The repository already has a workspace. Here the library itself
+became a facade over a shared engine plus either one or six command
+packages. The engine retained `cat`, `diff`, geocoding and common support.
+The six groups were:
+
+- altw, extract, export
+- apply-changes, digest
+- getid, getparents, check
+- merge-changes, tags-filter, tags-count
+- sort, repack, renumber
+- inspect, degrade, time-filter
+
+The coarse prototype put all six groups in one package. The prototypes
+widened internal visibility, exported internal macros and relaxed
+non-exhaustive matching in the private workspace. They screen for
+potential savings and are unsuitable for publishing as-is. The output
+matched the single-package build in every run.
+
+| Implementation | Clean | Library source touched | App touched |
+|---|---:|---:|---:|
+| Single package, original baseline `aff74a9f` | 123.05 | 115.20 | 7.42 |
+| Engine and one command package | 87.20 | 72.71 | 5.52 |
+| Engine and six command packages | 49.86 | 10.67 | 5.56 |
+
+One run per cell. The single-package rebuild touched the library root.
+The splits touched only `renumber`, so the engine was reusable and the
+six-way split recompiled only the sort, repack and renumber group, the
+facade and the app. A change to the shared engine can invalidate all
+groups. On a clean build the six command packages started at 14.01 s,
+before the engine finished at 43.62 s. The slowest group finished at
+44.27 s. The single command package alone took 67.85 s.
+
+Keep a single published library. Splitting would require another two
+or seven versioned packages with the facade retained. The consumer's
+16-unit package override built faster here and requires no new package.

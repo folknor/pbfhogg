@@ -143,25 +143,39 @@ impl<'w, 'scope, 'env> Scope<'w, 'scope, 'env> {
     {
         let slot = Arc::new(Mutex::new(None));
         let theirs = Arc::clone(&slot);
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the one sanctioned scoped spawn: the handle is registered and joined"
-        )]
-        let native = builder.spawn_scoped(self.inner, move || {
-            let value = f();
-            *theirs.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
-        })?;
-        let thread = native.thread().clone();
-        let mut registry = self.registry.borrow_mut();
-        let index = registry.len();
-        registry.push(Some(native));
-        drop(registry);
+        let (index, thread) = self.start(
+            builder,
+            Box::new(move || {
+                let value = f();
+                *theirs.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+            }),
+        )?;
         Ok(Handle {
             scope: self,
             index,
             slot,
             thread,
         })
+    }
+
+    // Erase the task once per worker so std's spawn and our registry
+    // are compiled once, independent of the worker closure and result.
+    fn start(
+        &self,
+        builder: std::thread::Builder,
+        task: Box<dyn FnOnce() + Send + 'scope>,
+    ) -> std::io::Result<(usize, std::thread::Thread)> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the one sanctioned scoped spawn: the handle is registered and joined"
+        )]
+        let native = builder.spawn_scoped(self.inner, task)?;
+        let thread = native.thread().clone();
+        let mut registry = self.registry.borrow_mut();
+        let index = registry.len();
+        registry.push(Some(native));
+        drop(registry);
+        Ok((index, thread))
     }
 
     /// Where the next spawn registers, for [`Self::join_from`].
@@ -250,6 +264,23 @@ pub(crate) fn scope<'env, F, T>(invocation: &'env crate::host::Invocation, body:
 where
     F: for<'w, 'scope> FnOnce(&'w Scope<'w, 'scope, 'env>) -> T,
 {
+    let mut body = Some(body);
+    let mut result = None;
+    with_scope(invocation, &mut |scope| {
+        let run = body
+            .take()
+            .unwrap_or_else(|| unreachable!("scope body called twice"));
+        result = Some(run(scope));
+    });
+    result.unwrap_or_else(|| unreachable!("scope body did not return"))
+}
+
+// Borrow the callback on the opening thread. The join and panic paths
+// then have one implementation for all closure and return types.
+fn with_scope<'env>(
+    invocation: &'env crate::host::Invocation,
+    body: &mut dyn for<'w, 'scope> FnMut(&'w Scope<'w, 'scope, 'env>),
+) {
     #[cfg(not(pbfhogg_test_hooks))]
     let _ = invocation;
     #[allow(
@@ -267,11 +298,10 @@ where
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&scope)));
         let child_panic = scope.join_all();
         match result {
-            Ok(value) => {
+            Ok(()) => {
                 if let Some(payload) = child_panic {
                     std::panic::resume_unwind(payload);
                 }
-                value
             }
             Err(payload) => {
                 if let Some(child) = child_panic {
@@ -280,7 +310,7 @@ where
                 std::panic::resume_unwind(payload)
             }
         }
-    })
+    });
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ commands = []
 # The benches' --hotpath and --alloc build with these. `hotpath-alloc`
 # implies the package's own `hotpath`, so the profiling guard and its test
 # exist in both shapes.
-hotpath = ["pbfhogg/hotpath"]
+hotpath = ["dep:hotpath", "pbfhogg/hotpath"]
 hotpath-alloc = ["hotpath", "pbfhogg/hotpath-alloc"]
 linux-direct-io = ["pbfhogg/linux-direct-io"]
 linux-io-uring = ["pbfhogg/linux-io-uring"]
@@ -45,7 +45,7 @@ linux-io-uring = ["pbfhogg/linux-io-uring"]
 [dependencies]
 pbfhogg = { version = "0.7", path = "../lib", default-features = false, features = ["commands"] }
 clap = { version = "4.6.1", features = ["derive"] }
-hotpath = "0.34.0"
+hotpath = { version = "0.34.0", optional = true }
 # sigwait and pthread_sigmask for SIGINT and SIGTERM (src/signals.rs).
 libc = "0.2.191"
 

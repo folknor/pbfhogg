@@ -66,6 +66,12 @@ Only when asked to release, on the release commit: `brokkr check --gate` passes,
 `gh workflow run ci.yml --ref main` goes green (stable and floor builds;
 nightly hides stable-only errors).
 
+The CLI pins the library exactly, in the root `[workspace.dependencies]`. Bump
+the pin with `[workspace.package] version`, and publish the library before the
+CLI. Never loosen it: the 0.7.0 CLI accepted any 0.7.x library, and 0.7.1
+moved hotpath to an incompatible version, so a fresh resolution could pair a
+CLI's profiling guard with a library measuring through another profiler.
+
 ### Subagents
 
 - Always get permission from the user before launching subagents.

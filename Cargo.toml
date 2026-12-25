@@ -6,6 +6,15 @@ resolver = "3"
 exclude = ["bench/osmpbf-baseline"]
 
 [workspace.dependencies]
+# Exact, and bumped with `version` below: the CLI calls the library's
+# doc-hidden API and shares its profiler, and either may change in any
+# release. Cargo refuses a pin that does not match the library's version.
+pbfhogg = { version = "=0.7.1", path = "crates/lib", default-features = false }
+# One requirement for every crate: a guard and the measure points it reports on
+# must come from the same hotpath. `optional` cannot be inherited, so each
+# member states it, and two dependency rules in brokkr.d/lints.toml hold it.
+# A bump also needs scripts/check_hotpath_processes.py's audit redone.
+hotpath = "0.34.0"
 # Correctly-rounded float parsing keeps GeoJSON coordinates identical to
 # their CLI-string-parsed equivalents. raw_value lets extract --config read a
 # bbox edge's own number token, so it is quantized from its digits exactly as

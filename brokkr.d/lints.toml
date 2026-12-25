@@ -301,18 +301,40 @@ region = "code"
 must_scan = ["crates/lib/src/read/blob.rs", "crates/cli/src/io_reach.rs", "crates/harness/src/describe.rs"]
 message = "Only crates/lib/src/read/input.rs changes file-status flags, on descriptors it opened; inherited descriptors keep theirs"
 
-# hotpath's hotpath-cpu feature spawns a detached profiler process, which would
-# break the no-helper-process promise above. A manifest text match cannot see
-# the feature switched on by unification from another dependency, so the check
-# reads the resolved graph with every workspace feature on (cargo metadata)
-# and also fails on any hotpath version or source other than the audited one.
-# pre-test: clippy has brought the lock up to date with the manifests by then.
+# hotpath starts processes under two of its features: hotpath-cpu a detached
+# profiler, hotpath-cloud git. Either would break the no-helper-process
+# promise above. A manifest text match cannot see a feature switched on by
+# unification from another dependency, so the check reads the resolved graph
+# with every workspace feature on (cargo metadata). It also fails on any
+# hotpath version or source other than the audited one, since another release
+# could start a process elsewhere.
 [[script_check]]
-name = "no-hotpath-cpu"
-command = "python3 scripts/check_hotpath_cpu.py"
-expect = "hotpath-cpu absent"
+name = "no-hotpath-processes"
+command = "python3 scripts/check_hotpath_processes.py"
+expect = "hotpath starts no process"
 match = "last-line"
 stage = "pre-test"
+
+# hotpath is for builds that ask for a profile. The first rule judges the
+# manifests: every normal or build dependency on hotpath is optional, whatever
+# its target, which the host's graph would not show. The second judges what
+# the unprofiled `all` sweep compiles on the host, dev-dependencies and
+# transitive ones included: a default feature or a third-party crate can bring
+# hotpath in while every declaration stays optional.
+[[dependency_rule]]
+name = "hotpath-must-be-optional"
+from = "*"
+forbid = "hotpath"
+kinds = ["normal", "build"]
+optional = false
+
+[[dependency_rule]]
+name = "unprofiled-build-excludes-hotpath"
+sweep = "all"
+from = "*"
+# Not in the `all` sweep, and depends on libc alone.
+except = ["pbfhogg-guard-portability"]
+forbid = "hotpath"
 
 # statvfs in altw (sparse preallocation, external scratch precheck) guards
 # scratch writes and sizes no host resource.

@@ -96,21 +96,14 @@ pub(crate) struct Launch<'a> {
     pub(crate) private_dir: &'a Path,
     pub(crate) mode: Mode,
     pub(crate) fifo: Option<PathBuf>,
-    pub(crate) profile: bool,
 }
 
 fn fifo_from_env() -> Option<PathBuf> {
     std::env::var_os("BROKKR_MARKER_FIFO").map(PathBuf::from)
 }
 
-/// Profile only when brokkr asks, whatever the build.
-fn profile_from_env() -> bool {
-    std::env::var_os("HOTPATH_OUTPUT_PATH").is_some()
-}
-
-/// `--test-harness`, with the marker FIFO and the profiling request read
-/// from the environment the library driver sets. A refusal writes
-/// `refusal.json` when it can.
+/// `--test-harness`, with the marker FIFO read from the environment the
+/// library driver sets. A refusal writes `refusal.json` when it can.
 pub(crate) fn run_from_env(request: &Path, private_dir: &Path, artefacts: &Path) -> Exit {
     let outcome = std::fs::read(request)
         .map_err(|e| format!("cannot read the request: {e}"))
@@ -122,7 +115,6 @@ pub(crate) fn run_from_env(request: &Path, private_dir: &Path, artefacts: &Path)
                 private_dir,
                 mode: Mode::Verify(artefacts.to_path_buf()),
                 fifo: fifo_from_env(),
-                profile: profile_from_env(),
             })
         });
     match outcome {
@@ -192,7 +184,6 @@ fn bench_launch(
         private_dir: &private_dir,
         mode: Mode::Bench,
         fifo: fifo_from_env(),
-        profile: profile_from_env(),
     })
 }
 
@@ -213,9 +204,11 @@ fn run_launch(launch: &Launch<'_>) -> Result<Exit, String> {
         MarkerFifo::open(fifo_path).map_err(|e| format!("cannot open the marker FIFO: {e}"))?;
     // The plan's process policy, before any library work.
     workload.nofile.apply()?;
+    // Only in an instrumented build, and only when brokkr asks for a report.
     // Held to the end of this function: the profile covers every call and
     // its cleanup, and is written when the guard drops, after scenario.json.
-    let _guard = launch.profile.then(|| {
+    #[cfg(feature = "hotpath")]
+    let _guard = std::env::var_os("HOTPATH_OUTPUT_PATH").is_some().then(|| {
         hotpath::HotpathGuardBuilder::new("pbfhogg_harness::run")
             .percentiles(&[50.0, 95.0, 99.0])
             .functions_limit(0)

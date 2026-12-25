@@ -14,17 +14,16 @@
 #                 doctested with the hooks on.
 #                 Mirrors what --all-features used to
 #                 pull in MINUS hotpath (the profiling features have
-#                 their own lane, cli-hotpath and harness-hotpath below)
-#                 and MINUS
+#                 their own lane, the *-hotpath and *-hotpath-alloc sweeps
+#                 below) and MINUS
 #                 `commands` because pbfhogg's `default = ["commands"]`
 #                 already enables it whenever no_default_features is
 #                 false, and pbfhogg-cli always pulls it in via its lib
 #                 dep.
 #  - "consumer" = no-default-features view; what a downstream library
 #                 user builds with `default-features = false, features =
-#                 ["commands"]`. Catches lints in always-compiled code
-#                 that proc-macros silently mask (e.g. #[hotpath::measure]
-#                 swallowing function bodies). Also tests pbfhogg-cli
+#                 ["commands"]`. Compiles and lints the code selected when
+#                 both I/O backends are off. Also tests pbfhogg-cli
 #                 built without linux-direct-io / linux-io-uring, so the
 #                 cli_sort.rs feature_missing tests (gated on
 #                 `cfg(not(feature = "linux-..."))`) fire in this sweep

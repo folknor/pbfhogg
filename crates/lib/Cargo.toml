@@ -70,7 +70,7 @@ hashbrown = { version = "0.17.1", default-features = false }
 zstd = "0.14.0"
 # Gate the measure attributes on our own feature so another dependency
 # enabling profiling in hotpath cannot implicitly instrument pbfhogg.
-hotpath = { version = "0.34.0", optional = true }
+hotpath = { workspace = true, optional = true }
 quick-xml = "0.42.0"
 # The OSC framing reader's byte scans; already quick-xml's.
 memchr = "2.8.3"

@@ -437,7 +437,7 @@ pub const READS: &[Read] = &[
     ),
     read(
         "crates/harness/src/runner.rs",
-        "profile_from_env",
+        "run_launch",
         "var_os",
         "HOTPATH_OUTPUT_PATH",
         Reason::Protocol,

@@ -77,13 +77,14 @@ usually small.
   calibration above, hotpath and alloc captured only point-in-time thread
   snapshots (415.9 MB hotpath, 315.6 MB alloc), below the clean 1.49 GB;
   those snapshots are not peak figures.
-- **`--alloc` numbers are valid only from commit `678478d` onward.** That
-  commit installs `CountingAllocator` as the global allocator under the
-  hotpath-alloc feature; before it, tracking was not wired to the global
-  allocator and byte totals undercount. The denmark alloc run above is post
-  `678478d`, so its ~7 GB churn - led by `parse_and_inline_with_scratch`
-  1.7 GB, `parallel_scan_blobs_raw` and `parallel_classify_phase` 1.6 GB
-  each - is real; older alloc profiles do not compare.
+- **`--alloc` numbers from `6771888d` up to, not including, `678478d1` are
+  void: every function reads 0 B.** hotpath 0.16 stopped installing its
+  counting allocator itself, and pbfhogg declared `CountingAllocator` as the
+  global allocator only in `678478d1`. hotpath 0.15, in use until
+  `6771888d`, installed it, so this defect does not touch profiles made on it.
+  The denmark alloc run above is post `678478d1`; its ~7 GB churn is led by
+  `parse_and_inline_with_scratch` 1.7 GB, `parallel_scan_blobs_raw` and
+  `parallel_classify_phase` 1.6 GB each.
 - **A row's `command` is the brokkr subcommand that ran, not the pbfhogg
   one; `cli_args` is.** The 20 `inspect` hotpath rows of 2026-02-28 to
   2026-03-07 are tags counting (brokkr's `inspect` drove `pbfhogg

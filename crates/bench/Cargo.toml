@@ -43,9 +43,9 @@ linux-direct-io = ["pbfhogg/linux-direct-io"]
 linux-io-uring = ["pbfhogg/linux-io-uring"]
 
 [dependencies]
-pbfhogg = { version = "0.7", path = "../lib", default-features = false, features = ["commands"] }
+pbfhogg = { workspace = true, features = ["commands"] }
 clap = { version = "4.6.1", features = ["derive"] }
-hotpath = { version = "0.34.0", optional = true }
+hotpath = { workspace = true, optional = true }
 # sigwait and pthread_sigmask for SIGINT and SIGTERM (src/signals.rs).
 libc = "0.2.191"
 

@@ -470,12 +470,13 @@ promise in `docs/cli/commands.md` "Names pbfhogg leaves behind". The guard is
 stricter than the promise (no duplicate of the lease, no `sendmsg`,
 `sendmmsg` or `pidfd_getfd` at all) and blind to io_uring submissions
 and to a `clone3` caller that ignores its `ENOSYS`; the module doc says
-why. The instrumented CLI and harness run under it in the profiling lane
-(below). The
-`no-hotpath-cpu` script check in `brokkr.d/lints.toml`
-(`scripts/check_hotpath_cpu.py`) covers every profiler build by failing
+why. The instrumented CLI, harness and bench instruments run under it in the
+profiling lane (below). The
+`no-hotpath-processes` script check in `brokkr.d/lints.toml`
+(`scripts/check_hotpath_processes.py`) covers the workspace's locked builds by failing
 when the resolved dependency graph, with every workspace feature on,
-enables hotpath's process-starting CPU profiler. `guard::tests` re-runs the test binary under the guard once per
+enables a hotpath feature that starts a process, or holds a hotpath release
+nobody has audited for that. `guard::tests` re-runs the test binary under the guard once per
 rule to prove each one fires and that the allowed neighbours do not. A
 test that starts the binary some other way escapes the guard: do not.
 The library worker launched by the library-scenario bench inherits brokkr's lease the same way and keeps the
@@ -583,16 +584,22 @@ The profiling sweeps run in the gate only. `harness-hotpath`,
 profiling lane (`brokkr check --profile profiling` runs it alone; operator
 profiling uses `brokkr bench --hotpath library-scenario --scenario hotpath-cat
 --dataset denmark`): the
-harness and CLI suites built with each profiling feature. Both executables
+harness, CLI and bench-instrument suites built with each profiling feature.
+The three executables
 profile only when `HOTPATH_OUTPUT_PATH` asks for a report, so every
 unprofiled test checks an instrumented build quiet, under the promise
 guard; harness describe mode ignores a profiling request; and a profiled
 launch must write a report naming library functions with calls and, under
 `hotpath-alloc`, allocated bytes counted, leaving the CLI's stdout
-byte-identical (`crates/cli/tests/cli_profiling.rs`).
+byte-identical (`crates/cli/tests/cli_profiling.rs`). An ordinary build
+ignores the request, which each suite also checks. The two hotpath
+`[[dependency_rule]]` entries in `brokkr.d/lints.toml` keep every normal and
+build dependency on hotpath optional, and hotpath out of the unprofiled
+`all` sweep, its test builds included.
 
 Gate-only lint sweeps compile and lint what no tested sweep carries: the
-`hotpath` and `hotpath-alloc` shapes over every package, `musl-hotpath-alloc`
+`hotpath` and `hotpath-alloc` shapes over the packages the sweeps name,
+`musl-hotpath-alloc`
 (the profiling code on musl, where a glibc-only allocator call would fail),
 and the mixed backend shapes (one of `linux-direct-io`, `linux-io-uring`
 without the other) on both targets.

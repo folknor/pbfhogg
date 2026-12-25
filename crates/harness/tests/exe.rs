@@ -597,19 +597,27 @@ fn describe_ignores_a_profiling_request() {
     assert!(!report.exists(), "describe mode wrote a profile");
 }
 
-/// A profiled launch of an instrumented build: the run passes quietly and
-/// the report names library functions the scenario reached, with calls
-/// counted and, under `hotpath-alloc`, bytes counted - so the counting
-/// allocator is installed, not just the guard. Unprofiled quiet runs of the
-/// same build are every other scenario test in this file.
-#[cfg(feature = "hotpath")]
+/// A launch asked for a profile passes quietly in every build, and writes a
+/// report exactly when the build is instrumented. That report names library
+/// functions the scenario reached, with calls counted and, under
+/// `hotpath-alloc`, bytes counted - so the counting allocator is installed,
+/// not just the guard. Unprofiled quiet runs of the same build are every
+/// other scenario test in this file.
 #[test]
-fn a_profiled_launch_reports_library_functions() {
+fn a_profiling_request_reports_only_from_an_instrumented_build() {
     let keep = crate::common::test_scratch();
     let report = keep.path().join("report.json");
     let vars = profiling_env(&report);
     let env: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let (_run, _) = scenario_passes_with("hotpath-cat", &["input"], &["out"], &[], &env);
+    assert_eq!(
+        report.exists(),
+        cfg!(feature = "hotpath"),
+        "a report exists exactly when the build is instrumented"
+    );
+    if !cfg!(feature = "hotpath") {
+        return;
+    }
     let text = std::fs::read(&report).expect("the profile report");
     let doc: Value = serde_json::from_slice(&text).expect("a JSON report");
     let section = if cfg!(feature = "hotpath-alloc") {

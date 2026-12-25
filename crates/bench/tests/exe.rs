@@ -286,7 +286,7 @@ fn build_index(scratch: &pbfhogg_test_scratch::TestScratch) -> PathBuf {
 /// A SIGTERM cancels the run instead of killing it: the instrument stops at
 /// a round boundary, exits 143 with an Error: line and no measurement, and,
 /// in an instrumented build asked for a report, writes that report on the
-/// way out. This is the path brokkr's marker stop takes on a profiled call.
+/// way out; any other build ignores the request. This is the path brokkr's marker stop takes on a profiled call.
 ///
 /// The signal is sent once the first marker reaches the FIFO: the
 /// instrument blocks the signals before it does any work, so by then a
@@ -350,6 +350,8 @@ fn a_sigterm_cancels_the_run_and_keeps_the_profile() {
         let text = std::fs::read(&report).expect("the profile report");
         let doc: serde_json::Value = serde_json::from_slice(&text).expect("a JSON report");
         assert!(doc.is_object(), "{doc}");
+    } else {
+        assert!(!report.exists(), "an uninstrumented build wrote a report");
     }
 }
 

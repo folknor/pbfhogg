@@ -45,8 +45,8 @@
 //! The control probes preserve both limitations explicitly. The guard covers
 //! the runs the tests make, not every command and flag combination, in the
 //! builds the sweeps make, the profiling lane's instrumented ones included;
-//! the `no-hotpath-cpu` script check in brokkr.toml keeps hotpath's
-//! process-starting CPU profiler out of every workspace build.
+//! the `no-hotpath-processes` script check in brokkr.d/lints.toml keeps
+//! hotpath's process-starting features out of the workspace's locked builds.
 //!
 //! Hosts: Linux on little-endian x86_64 or aarch64, with
 //! `SECCOMP_RET_KILL_PROCESS` (Linux 4.14). This process asks the kernel

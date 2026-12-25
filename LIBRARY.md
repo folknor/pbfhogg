@@ -140,7 +140,7 @@ writer.flush()?;
 | `geocode-reader` | Enables `geocode_index::reader::Reader` for reverse geocoding queries (depends on `s2`). Included by `commands`. |
 | `geocode-builder` | Enables `geocode_index::builder`, which builds the index the reader queries. 64-bit targets only. Includes `geocode-reader`; included by `commands`. |
 | `linux-direct-io` | O_DIRECT read/write paths - bypasses page cache for planet-scale I/O |
-| `linux-io-uring` | io_uring writer with registered buffers - 20% faster writes above ~4 GB |
+| `linux-io-uring` | io_uring writer with registered buffers |
 
 ## Compression
 

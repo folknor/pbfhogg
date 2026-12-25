@@ -90,6 +90,7 @@ description = "Apply one OSC to a dataset or snapshot, optionally maintaining in
 version = 2
 date = 2026-12-07
 changelog = [
+  { date = 2026-12-25, note = "Refuse non-canonical OSC sequence keys during validation. Workload unchanged" },
   { version = 2, date = 2026-12-07, note = "New cache param puts the base PBF out of the page cache or wholly in it before the child, whose wall is then the result; workload unchanged at the default none" },
   { date = 2026-11-11, note = "--jobs checked by its typed u64 domain at bind, so a leading + or zero is refused; workload unchanged" },
   { version = 1, date = 2026-11-09, note = "Ported typed apply-changes: scoped OSC selection, locations-on-ways, jobs, compression, I/O and profiling with marker stops" },
@@ -117,6 +118,7 @@ description = "Merge consecutive OSCs without simplification and apply the merge
 version = 1
 date = 2026-11-28
 changelog = [
+  { date = 2026-12-25, note = "Refuse non-canonical OSC sequence keys during validation. Workload unchanged" },
   { version = 1, date = 2026-11-28, note = "Measure an unsimplified catch-up chain, with optional base preparation as a separate child and markers around apply OSC ingest" },
 ]
 profile = "release"
@@ -401,6 +403,7 @@ description = "One row of the guide's CLI command table, pbfhogg or osmium, inpu
 version = 10
 date = 2026-12-10
 changelog = [
+  { date = 2026-12-25, note = "Refuse non-canonical OSC sequence keys during validation. Workload unchanged" },
   { version = 10, date = 2026-12-10, note = "Add derive-changes row: pbfhogg diff --format osc against osmium derive-changes, the variant against the same variant of the --to snapshot; other rows unchanged" },
   { version = 9, date = 2026-11-15, note = "The validate-only param is gone: output comparison with osmium belongs to pbfhogg-verify, whose add-locations-to-ways check now compares inline way coordinates and whose inspect-tags check compares the tags-count rows; timing arms unchanged" },
   { version = 8, date = 2026-11-12, note = "--validate-only yes also covers inspect-tags and inspect-tags-way: both reports parsed into ordered count and key rows with each tool's quoting decoded, then compared; inspect still refuses; timing arms unchanged" },
@@ -462,6 +465,7 @@ description = "Diff a base PBF against its applied OSC, measuring the diff child
 version = 4
 date = 2026-11-15
 changelog = [
+  { date = 2026-12-25, note = "Refuse non-canonical OSC sequence keys during validation. Workload unchanged" },
   { version = 4, date = 2026-11-15, note = "The require-expectation param and the declared-answer judging are gone: exit 0 and exit 1 both complete, no verdict is returned and no answer recorded; workload unchanged" },
   { version = 3, date = 2026-11-14, note = "The refusal-only keep-cache, io-uring and compression params are gone; brokkr refuses them as unknown, and the explicit no-op spellings are refused too; workload unchanged" },
   { date = 2026-11-11, note = "Add opt-in required expectations and record declaration selection" },
@@ -842,6 +846,7 @@ description = "Apply an OSC with the synthetic merge workload across codecs and 
 version = 4
 date = 2026-12-01
 changelog = [
+  { date = 2026-12-25, note = "Refuse non-canonical OSC sequence keys during validation. Workload unchanged" },
   { version = 4, date = 2026-12-01, note = "--uring yes|no becomes --io buffered|uring, one measured child per iteration; compare backends as --rounds competitors with --versus io" },
   { version = 3, date = 2026-11-24, note = "Reads the timing line from stdout. Older instruments report timing on stderr and are incompatible" },
   { version = 2, date = 2026-11-14, note = "Runs the pbfhogg-bench merge instrument instead of the CLI's bench-merge, same output keys and timer boundary; the refusal-only direct-io, io-uring and compression params are gone. Revisions before pbfhogg-bench fail at the build" },
@@ -867,6 +872,7 @@ description = "Merge configured OSC sequences or ranges, retaining all changes o
 version = 3
 date = 2026-11-26
 changelog = [
+  { date = 2026-12-25, note = "Refuse non-canonical OSC sequence keys during validation. Workload unchanged" },
   { date = 2026-11-26, note = "Add --output-name to select plain or gzip OSC output; default remains merged.osc.gz" },
   { version = 3, date = 2026-11-14, note = "The refusal-only direct-io, io-uring and compression params are gone; brokkr refuses them as unknown, and the explicit no-op spellings are refused too; workload unchanged" },
   { version = 2, date = 2026-11-10, note = "Only pass --tmp-dir for multiple inputs without --simplify; omit unused scratch for simplified and single-input merges" },
@@ -985,6 +991,7 @@ description = "Filter PBF objects with optional references, or filter OSC change
 version = 6
 date = 2026-12-03
 changelog = [
+  { date = 2026-12-25, note = "Refuse non-canonical OSC sequence keys during validation. Workload unchanged" },
   { version = 6, date = 2026-12-03, note = "New cache param puts the input out of the page cache or wholly in it before the child, whose wall is then the result; workload unchanged at the default none" },
   { version = 5, date = 2026-12-02, note = "New force param passes --force, so a PBF filter can run on unindexed input; workload unchanged at the default no" },
   { version = 4, date = 2026-11-14, note = "The refusal-only io-uring param is gone; brokkr refuses it as unknown, and the explicit no-op spelling is refused too; workload unchanged" },

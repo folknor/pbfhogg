@@ -15,12 +15,14 @@
 --   brokkr bench --dry-run apply-diff --osc 4705 --jobs 0,2
 --   brokkr bench --alloc apply-diff --io-uring yes --compression zstd:1
 
+local osc_keys = require("osc")
 local compression = require("compression")
 local stops = require("stop")
 local profiling = require("profiling")
 
 -- --jobs is a u64 by its typed domain in the registry.
-function validate(params)
+function validate(params, keys)
+    osc_keys.validate(keys.osc)
     compression.parse(params.compression)
     stops.resolve(params.stop)
 end

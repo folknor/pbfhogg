@@ -203,8 +203,9 @@ Tests go where they couple least.
     missing. It does not fail on absence: a failing script check
     short-circuits every later phase of `brokkr check`. The example is
     `doc-site` (`scripts/check_doc_site.py`), the VitePress cross-check
-    of the always-on node-free `doc-links`. brokkr prints nothing of a
-    passing script check, so the disclosure shows on a hand run.
+    of the always-on node-free `doc-links`. Its `note` prefix in
+    `brokkr.d/lints.toml` tells brokkr to show the reason for a skipped
+    cross-check in the gate output even when `doc-site` passes.
   - **Opt-in instrument.** A test whose point is a specially arranged
     host is `#[ignore]`d with a reason naming the precondition, run
     deliberately with `brokkr test <name>`, and fails, never skips,

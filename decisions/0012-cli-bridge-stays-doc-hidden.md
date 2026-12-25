@@ -38,7 +38,10 @@ has the field when some valid request gives it its documented effect:
   open, fails the call. The docs say which reads it covers and which stay
   buffered, route by route, and that a small probe can be what is refused. An
   operation that reads no element data directly on any route, whole frames and
-  copied ranges included, does not document the field.
+  copied ranges included, does not document the field. Keep existing
+  internal `direct_io` parameters even where a buffered worker ignores
+  them. They carry the caller's choice to the worker for when it gains
+  direct reads.
 - `allow_unindexed`: permission to take a slower route for input without
   indexdata that is otherwise refused. It promises nothing about the input: the
   operation says what it admits, partial indexdata included. Where it is not

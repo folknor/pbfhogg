@@ -13,10 +13,12 @@
 --   brokkr bench --dry-run merge-diffs --dataset germany --osc 4705..4707 --simplify yes,no
 --   brokkr bench --hotpath merge-diffs --osc 4705
 
+local osc_keys = require("osc")
 local stops = require("stop")
 local profiling = require("profiling")
 
-function validate(params)
+function validate(params, keys)
+    osc_keys.validate(keys.osc)
     if #params.osc == 0 then fail("--osc must select at least one sequence") end
     stops.resolve(params.stop)
 end

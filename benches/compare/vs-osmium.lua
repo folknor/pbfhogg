@@ -41,6 +41,7 @@
 -- extract uses the dataset bbox and the complete-ways strategy on both
 -- sides (pbfhogg's default, osmium's explicit complete_ways).
 
+local osc_keys = require("osc")
 local answer = require("answer")
 
 local DENMARK_IDS = { "n115722", "n115723", "n115724", "w2080", "w2081", "w2082", "r174", "r213", "r339" }
@@ -157,6 +158,7 @@ end
 -- params; --tool is checked by its choices in brokkr.d/benches.toml. rows()
 -- builds closures only, so nothing here launches or makes a handle.
 function validate(params, keys)
+    osc_keys.validate(keys.osc)
     local row = rows(params, keys)[params.row]
     if not row then fail("unknown --row " .. params.row) end
     if params.row == "extract" and type(params.dataset.bbox) ~= "string" then

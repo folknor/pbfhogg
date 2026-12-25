@@ -8,10 +8,13 @@
 --
 --   brokkr bench --iterations 1 apply-backlog --dataset planet --prepare-osc 4913 --osc 4914..4920
 
+local osc_keys = require("osc")
 local stops = require("stop")
 local profiling = require("profiling")
 
 function validate(params, keys)
+    osc_keys.validate(keys["prepare-osc"])
+    osc_keys.validate(keys.osc)
     stops.resolve(params.stop)
     local seq = params.variant.seq
     if type(seq) ~= "number" then fail("--variant must have a configured replication sequence (seq)") end

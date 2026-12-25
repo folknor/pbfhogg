@@ -171,7 +171,9 @@ Numbering gaps are deliberate, per the never-reuse rule: 0001 was a
 transient process note retired at the 0.3.0 release (commit `30ca861`);
 0008 was never assigned to a landed decision.
 
-- [0016: The library does not own the process](0016-the-library-does-not-own-the-process.md)
+- [ADR-0016](0016-the-library-does-not-own-the-process.md) - The caller
+  owns process policy and supplies a `Host` for each invocation to control
+  resources, diagnostics, execution and input page-cache eviction.
 - [ADR-0017](0017-outputs-are-published-by-the-library.md) - Every output
   is a `pbfhogg::output` value: refused before any work if it exists
   without overwrite permission or is a symlink, written to a staging

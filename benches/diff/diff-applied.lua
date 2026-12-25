@@ -12,9 +12,11 @@
 --
 --   brokkr bench --dry-run diff-applied --osc 4705 --format default,osc
 --   brokkr bench --alloc diff-applied --variant raw --type way
+local osc_keys = require("osc")
 local diff = require("diff")
 
-function validate(params)
+function validate(params, keys)
+    osc_keys.validate(keys.osc)
     diff.validate(params)
 end
 

@@ -23,11 +23,13 @@
 --   brokkr bench --dry-run merge-workload
 --   brokkr bench --alloc merge-workload
 
+local osc_keys = require("osc")
 local workload = require("workload")
 local profiling = require("profiling")
 local compression = require("compression")
 
-function validate(params)
+function validate(params, keys)
+    osc_keys.validate(keys["osc-seq"])
     workload.validate(params)
     if #params["osc-seq"] ~= 1 then fail("--osc-seq must select exactly one sequence") end
 end

@@ -22,16 +22,18 @@
 --   brokkr bench --dry-run tag-select --filter 'w/highway=primary,secondary'
 --   brokkr bench --alloc tag-select --input-kind osc --input 4705 --jobs 2
 
+local osc_keys = require("osc")
 local compression = require("compression")
 local stops = require("stop")
 local profiling = require("profiling")
 
-function validate(params)
+function validate(params, keys)
     local expr = params.filter
     if type(expr) ~= "string" or expr:sub(1, 1) == "-" or expr:find("%z") then
         fail("filter must be a string without NUL and must not start with '-'")
     end
     if params["input-kind"] == "osc" then
+        osc_keys.validate(keys.input)
         if params["omit-referenced"] == "yes" or params["invert-match"] == "yes"
             or params["remove-tags"] == "yes" or params["direct-io"] == "yes"
             or params.force == "yes" or params.compression then

@@ -24,9 +24,8 @@ separate, opt-in command rather than a precondition of using the fields:
   check is independent of `BlockBuilder`, which derives its index incrementally,
   but shares code with the re-framing path - it catches divergence between
   metadata and payload, not a bug inside the scanner itself.)
-- `--distrust-metadata` (on `tags-filter` and `inspect`) declines the hints for
-  a single run, for callers who want a metadata-independent answer without
-  first running a separate verification pass.
+- `--distrust-metadata` on `tags-filter`, `inspect` and `sort` lets callers
+  decline the hints for one run without a separate verification pass.
 - `degrade --corrupt-indexdata`, `--corrupt-indexdata-kind` and
   `--corrupt-tagdata` generate the adversarial corpus both are tested against.
 
@@ -132,13 +131,12 @@ two commands and comparing their output.
 - **Make `--distrust-metadata` a global flag on every command.** Rejected for
   now, and partially self-defeating: the flag is only meaningful where a command
   makes a *decision* from the metadata, and for a verifier it is meaningless by
-  construction (point 1 above). The metadata changes the answer, not just the
-  speed, in many commands (the consumers above among them); the two that have
-  the flag are the two where it was asked for. Extending it further is
-  a per-command judgement, not a blanket one - and every new indexdata-consulting
-  path must be checked against the flag deliberately, which is how round 2's
-  version of it shipped true on one path and false on the reference-expansion
-  path.
+  construction (point 1 above). Decide whether to offer the flag per command.
+  A command without it is not thereby safe from false metadata, which changes
+  the answer, not just the speed, in many commands (the consumers above among
+  them). Where the flag is offered, check every path that consults indexdata.
+  An early implementation honoured the flag on the initial filter but still
+  trusted metadata during reference expansion.
 
 - **Sign or checksum the sidecar fields.** Rejected: it does not solve the
   problem it appears to. A checksum proves the bytes were not corrupted in

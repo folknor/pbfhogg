@@ -97,7 +97,6 @@ impl Inputs {
             100,
         );
         write_history_pbf(&dir.path().join("history.osh.pbf"));
-        #[cfg(feature = "commands")]
         crate::common::write_synthetic_indexed_input(&dir.path().join("geo.osm.pbf"));
         std::fs::write(
             dir.path().join("change.osc"),
@@ -385,7 +384,6 @@ fn derive_changes(
     .map(drop)
 }
 
-#[cfg(feature = "commands")]
 fn geocode(
     i: &Inputs,
     out: &Path,
@@ -420,7 +418,6 @@ fn digest(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg
     .map(drop)
 }
 
-#[cfg(feature = "commands")]
 fn check_refs(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
     pbfhogg::check::refs::check_refs(
         &i.path("base.osm.pbf"),
@@ -434,7 +431,6 @@ fn check_refs(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbf
     .map(drop)
 }
 
-#[cfg(feature = "commands")]
 fn check_index(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
     pbfhogg::check::index::check_index(
         &i.path("base.osm.pbf"),
@@ -447,7 +443,6 @@ fn check_index(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pb
     .map(drop)
 }
 
-#[cfg(feature = "commands")]
 fn check_ids(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
     pbfhogg::check::verify_ids::verify_ids(
         &i.path("base.osm.pbf"),
@@ -465,7 +460,6 @@ fn check_ids(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfh
 /// The default pair (IDs with full duplicate sets, and references with
 /// relation members) over `input`; the reference check's own error is the
 /// run's when the ID check completed.
-#[cfg(feature = "commands")]
 fn check_pair(i: &Inputs, input: &str, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
     let pair = pbfhogg::check::pair::check_ids_and_refs(
         &i.path(input),
@@ -485,7 +479,6 @@ fn check_pair(i: &Inputs, input: &str, host: &pbfhogg::host::Host) -> pbfhogg::R
     pair.refs.map(drop)
 }
 
-#[cfg(feature = "commands")]
 fn check_pair_indexed(
     i: &Inputs,
     _: &Path,
@@ -495,7 +488,6 @@ fn check_pair_indexed(
     check_pair(i, "base.osm.pbf", host)
 }
 
-#[cfg(feature = "commands")]
 fn check_pair_unindexed(
     i: &Inputs,
     _: &Path,
@@ -505,7 +497,6 @@ fn check_pair_unindexed(
     check_pair(i, "raw.osm.pbf", host)
 }
 
-#[cfg(feature = "commands")]
 fn check_locations(
     i: &Inputs,
     _: &Path,
@@ -541,7 +532,6 @@ fn degrade(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfh
     .map(drop)
 }
 
-#[cfg(feature = "commands")]
 fn export(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
     pbfhogg::export::export(
         &i.path("altw.osm.pbf"),
@@ -559,7 +549,6 @@ fn export(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg
     .map(drop)
 }
 
-#[cfg(feature = "commands")]
 fn extract(
     i: &Inputs,
     out: &Path,
@@ -580,7 +569,6 @@ fn extract(
     .map(drop)
 }
 
-#[cfg(feature = "commands")]
 fn extract_simple(
     i: &Inputs,
     out: &Path,
@@ -590,7 +578,6 @@ fn extract_simple(
     extract(i, out, host, pbfhogg::extract::ExtractStrategy::Simple)
 }
 
-#[cfg(feature = "commands")]
 fn extract_smart(
     i: &Inputs,
     out: &Path,
@@ -602,7 +589,6 @@ fn extract_smart(
 
 /// One shared multi-extract run over `input` to two overlapping boxes
 /// holding part of the fixture's nodes each.
-#[cfg(feature = "commands")]
 fn extract_multi(
     i: &Inputs,
     input: &str,
@@ -639,7 +625,6 @@ fn extract_multi(
     .map(drop)
 }
 
-#[cfg(feature = "commands")]
 fn multi_simple(
     i: &Inputs,
     out: &Path,
@@ -656,7 +641,6 @@ fn multi_simple(
     )
 }
 
-#[cfg(feature = "commands")]
 fn multi_simple_cleaned(
     i: &Inputs,
     out: &Path,
@@ -673,7 +657,6 @@ fn multi_simple_cleaned(
     )
 }
 
-#[cfg(feature = "commands")]
 fn multi_simple_two_phase(
     i: &Inputs,
     out: &Path,
@@ -690,7 +673,6 @@ fn multi_simple_two_phase(
     )
 }
 
-#[cfg(feature = "commands")]
 fn multi_complete(
     i: &Inputs,
     out: &Path,
@@ -707,7 +689,6 @@ fn multi_complete(
     )
 }
 
-#[cfg(feature = "commands")]
 fn multi_smart(
     i: &Inputs,
     out: &Path,
@@ -1017,10 +998,6 @@ fn tested(
     }
 }
 
-// check, export and extract compile only with `commands`; without it their
-// modules still count in the inventory and simply have nothing to run.
-
-#[cfg(feature = "commands")]
 fn check_scenarios() -> Vec<Scenario> {
     vec![
         light("refs, relation members", check_refs),
@@ -1032,7 +1009,6 @@ fn check_scenarios() -> Vec<Scenario> {
     ]
 }
 
-#[cfg(feature = "commands")]
 fn export_scenarios() -> Vec<Scenario> {
     vec![light(
         "GeoJSON sequence, all types, LocationsOnWays input",
@@ -1040,7 +1016,6 @@ fn export_scenarios() -> Vec<Scenario> {
     )]
 }
 
-#[cfg(feature = "commands")]
 fn extract_scenarios() -> Vec<Scenario> {
     vec![
         light("single bbox, simple strategy", extract_simple),
@@ -1057,21 +1032,6 @@ fn extract_scenarios() -> Vec<Scenario> {
         light("multi-extract, complete-ways", multi_complete),
         light("multi-extract, smart", multi_smart),
     ]
-}
-
-#[cfg(not(feature = "commands"))]
-fn check_scenarios() -> Vec<Scenario> {
-    Vec::new()
-}
-
-#[cfg(not(feature = "commands"))]
-fn export_scenarios() -> Vec<Scenario> {
-    Vec::new()
-}
-
-#[cfg(not(feature = "commands"))]
-fn extract_scenarios() -> Vec<Scenario> {
-    Vec::new()
 }
 
 fn command_registry() -> Vec<CommandCoverage> {
@@ -1228,9 +1188,9 @@ fn registry_tail() -> Vec<CommandCoverage> {
 }
 
 /// An added public command module must acquire either scenarios or an explicit
-/// exclusion. Read all declarations, including feature-gated ones, so consumer
-/// builds enforce the same inventory as commands-enabled builds. Private helper
-/// modules are deliberately outside this command inventory.
+/// exclusion. Every declaration counts, whatever feature gates it: this module
+/// is mounted only where all of them are on. Private helper modules are
+/// deliberately outside this command inventory.
 #[test]
 fn cancellation_registry_accounts_for_public_library_command_modules() {
     use std::collections::BTreeSet;
@@ -1263,13 +1223,7 @@ fn cancellation_registry_accounts_for_public_library_command_modules() {
         "a registered module without its sweep tests"
     );
     for entry in registry {
-        // Every module has a scenario; only check, export and extract go
-        // without one, in builds without `commands`, where they do not exist.
-        assert!(
-            !entry.scenarios.is_empty() || cfg!(not(feature = "commands")),
-            "{}: no scenario",
-            entry.module
-        );
+        assert!(!entry.scenarios.is_empty(), "{}: no scenario", entry.module);
         assert!(
             !entry.excluded_modes.trim().is_empty(),
             "{}: declare exclusions",
@@ -1293,17 +1247,13 @@ fn cancellation_registry_accounts_for_public_library_command_modules() {
 /// The scenarios of one swept module. Geocode's builder lives outside
 /// commands/, so it is swept as `geocode_builder`, not a command-module
 /// inventory member. Its single indexed-fixture build permits unindexed
-/// input and excludes unindexed fixtures and nondefault build policies. No
-/// geocode scenario runs without `commands`.
+/// input and excludes unindexed fixtures and nondefault build policies.
 fn scenarios(module: &str) -> Vec<Scenario> {
     if module == "geocode_builder" {
-        #[cfg(feature = "commands")]
         return vec![light(
             "indexed fixture, allow unindexed, default policies",
             geocode,
         )];
-        #[cfg(not(feature = "commands"))]
-        return Vec::new();
     }
     command_registry()
         .into_iter()

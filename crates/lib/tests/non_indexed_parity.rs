@@ -89,9 +89,7 @@ fn write_both(indexed: &Path, non_indexed: &Path) {
     assert_non_indexed(non_indexed);
 }
 
-// Only `extract --smart` needs this fixture, and that test is gated on
-// `commands`.
-#[cfg(feature = "commands")]
+// Only `extract --smart` needs this fixture.
 fn write_smart_both(indexed: &Path, non_indexed: &Path) {
     let nodes = vec![
         TestNode {
@@ -271,7 +269,6 @@ fn tags_filter_non_indexed_parity() {
 // the id sets grew. Fixed 2026-04-23 by kind-scoping the pass-2 writer
 // (see `extract_block_pass2`'s `phase_kind` parameter).
 
-#[cfg(feature = "commands")] // uses pbfhogg::extract, gated behind `commands`
 #[test]
 fn extract_simple_non_indexed_parity() {
     let dir = crate::common::test_scratch();
@@ -315,7 +312,6 @@ fn extract_simple_non_indexed_parity() {
 /// the non-indexed run, whose node kind classifies first (its node classify
 /// observes what the later kinds plan by), and both write the out-of-region
 /// twin.
-#[cfg(feature = "commands")]
 #[test]
 fn extract_simple_repeated_ids_match_the_non_indexed_run() {
     let inside = |id: i64| TestNode {
@@ -386,7 +382,6 @@ fn extract_simple_repeated_ids_match_the_non_indexed_run() {
 /// a and the last (`4, 5` at a's) one missing b, so each region skips one
 /// blob, as its single extract does, and the indexed run writes fewer
 /// occurrences than the non-indexed one, which has no bbox to skip on.
-#[cfg(feature = "commands")]
 #[test]
 fn extract_multi_simple_repeated_ids_match_the_non_indexed_run() {
     let node = |id: i64, at: i32| TestNode {
@@ -488,11 +483,9 @@ fn extract_multi_simple_repeated_ids_match_the_non_indexed_run() {
 }
 
 /// Markers an extract emitted, for asserting which route a kind took.
-#[cfg(feature = "commands")]
 #[derive(Default)]
 struct Markers(std::sync::Mutex<Vec<String>>);
 
-#[cfg(feature = "commands")]
 impl pbfhogg::debug::InstrumentSink for Markers {
     fn marker(&self, name: &str) {
         self.0.lock().expect("sink").push(name.to_owned());
@@ -507,7 +500,6 @@ impl pbfhogg::debug::InstrumentSink for Markers {
 /// twenty. A distant way blob whose way references only an outside node is
 /// classified and, holding no selected way, not written. Single region and
 /// `--config` alike; the classify-then-write markers show the fallback ran.
-#[cfg(feature = "commands")]
 #[test]
 fn extract_simple_falls_back_on_observed_extents_the_planner_declines() {
     use crate::common::groups::{Field, block};
@@ -605,7 +597,6 @@ fn extract_simple_falls_back_on_observed_extents_the_planner_declines() {
 /// element, so the node classify gives its empty dense messages the write
 /// pass's checks: a tag run naming a key past the string table is refused,
 /// single region and `--config` alike, and nothing is published.
-#[cfg(feature = "commands")]
 #[test]
 fn extract_simple_refuses_a_bad_empty_dense_message_no_write_reads() {
     use crate::common::groups::{Field, block};
@@ -689,7 +680,6 @@ fn extract_simple_refuses_a_bad_empty_dense_message_no_write_reads() {
 /// Single- and multi-region simple extract give the same elements whether
 /// the header claims sorted order (the observed-extent route) or not (the
 /// classify-then-write route, here with ways ahead of their nodes).
-#[cfg(feature = "commands")]
 #[test]
 fn extract_simple_routes_mixed_unindexed_blobs_by_their_observed_kinds() {
     use crate::common::groups::{Field, block};
@@ -793,11 +783,9 @@ fn extract_simple_routes_mixed_unindexed_blobs_by_their_observed_kinds() {
 }
 
 /// The last value of each counter an extract emitted.
-#[cfg(feature = "commands")]
 #[derive(Default)]
 struct Counters(std::sync::Mutex<std::collections::HashMap<String, i64>>);
 
-#[cfg(feature = "commands")]
 impl pbfhogg::debug::InstrumentSink for Counters {
     fn marker(&self, _name: &str) {}
     fn counter(&self, name: &str, value: i64) {
@@ -805,7 +793,6 @@ impl pbfhogg::debug::InstrumentSink for Counters {
     }
 }
 
-#[cfg(feature = "commands")]
 impl Counters {
     fn get(&self, name: &str) -> i64 {
         *self
@@ -827,7 +814,6 @@ impl Counters {
 }
 
 /// The output every extract in the test below must give.
-#[cfg(feature = "commands")]
 fn assert_node_1_way_11_relation_20(path: &Path, what: &str) {
     use crate::common::{
         node_ids_id_only, read_all_elements_id_only, relation_ids_id_only, way_ids_id_only,
@@ -848,7 +834,6 @@ fn assert_node_1_way_11_relation_20(path: &Path, what: &str) {
 /// the matched way's and the relations'), whether a retained frame or a
 /// read then fills each slot. Output is node 1, way 11 and relation 20,
 /// sorted and unsorted, single region and `--config` alike.
-#[cfg(feature = "commands")]
 #[test]
 fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
     use crate::common::groups::{Field, block};
@@ -951,7 +936,6 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
 /// selects (through a node in another blob): the blob is read for both
 /// regions, so a node-only region admission would drop the way from the
 /// second.
-#[cfg(feature = "commands")]
 #[test]
 fn extract_dependency_reads_a_mixed_unindexed_blob_for_every_region_it_serves() {
     use crate::common::groups::{Field, block};
@@ -1031,7 +1015,6 @@ fn extract_dependency_reads_a_mixed_unindexed_blob_for_every_region_it_serves() 
 /// dense messages the write pass's checks: a tag run naming a key past the
 /// string table is refused, single region and `--config` alike, and
 /// nothing is published.
-#[cfg(feature = "commands")]
 #[test]
 fn extract_dependency_refuses_a_bad_empty_dense_message_no_later_phase_reads() {
     use crate::common::groups::{Field, block};
@@ -1249,7 +1232,6 @@ fn apply_changes_non_indexed_parity() {
 // its counts match the indexed twin's, so no dropped provisional
 // judgement is counted and no re-read one counted twice.
 
-#[cfg(feature = "commands")] // uses pbfhogg::check, gated behind `commands`
 #[test]
 fn check_refs_non_indexed_parity() {
     let dir = crate::common::test_scratch();
@@ -1367,7 +1349,6 @@ fn show_element_non_indexed_parity() {
 // indexed file's per-kind schedules and from a non-indexed file's decoded
 // kinds, read in one pass.
 
-#[cfg(feature = "commands")] // uses pbfhogg::check, gated behind `commands`
 #[test]
 fn check_ids_non_indexed_parity() {
     let dir = crate::common::test_scratch();
@@ -1857,7 +1838,6 @@ fn renumber_external_rejects_non_indexed() {
 // to the later phases of those kinds (see
 // `smart.rs::collect_pass1_generic`).
 
-#[cfg(feature = "commands")] // uses pbfhogg::extract, gated behind `commands`
 #[test]
 fn extract_multi_complete_ways_non_indexed_parity() {
     let dir = crate::common::test_scratch();
@@ -1913,7 +1893,6 @@ fn extract_multi_complete_ways_non_indexed_parity() {
 // Shares a root cause with the CompleteWays case above - the sorted
 // pass-1 scheduler dropped non-indexed blobs on the floor - and was
 // fixed by the same change in `smart.rs::collect_pass1_generic`.
-#[cfg(feature = "commands")] // uses pbfhogg::extract, gated behind `commands`
 #[test]
 fn extract_smart_non_indexed_parity() {
     let dir = crate::common::test_scratch();

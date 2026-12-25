@@ -45,7 +45,7 @@ fn write_one_block_pbf() -> Vec<u8> {
     buf
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[test]
 fn forced_repack_refuses_a_late_partial_index_after_workers_start() {
     use pbfhogg::ByteOffset;
@@ -135,7 +135,7 @@ fn forced_repack_refuses_a_late_partial_index_after_workers_start() {
 /// Indexed repack starts its node phase on the header walk's stream. A
 /// payload failure in that phase still yields to a partial index the walk
 /// finds later, and nothing the phase wrote is published.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[test]
 fn indexed_repack_refuses_a_late_partial_index_after_node_workers_start() {
     use pbfhogg::ByteOffset;
@@ -550,7 +550,7 @@ fn has_indexdata_rejects_oversized_header_length() {
 
 /// The raw-frame walk (via `cat`) rejects an oversized length prefix
 /// with HeaderTooBig rather than attempting a huge allocation.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[test]
 fn cat_rejects_oversized_header_length() {
     let dir = crate::common::test_scratch();
@@ -578,7 +578,7 @@ fn cat_rejects_oversized_header_length() {
     );
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[test]
 fn clean_cat_accepts_a_late_mixed_index_and_prioritizes_framing() {
     use std::path::Path;
@@ -682,7 +682,7 @@ fn clean_cat_accepts_a_late_mixed_index_and_prioritizes_framing() {
 /// trusting its frame type: a correctly framed header whose payload is the
 /// one-byte truncated varint `0x80` is refused, not reported as an empty,
 /// successful reference check.
-#[cfg(feature = "commands")]
+#[cfg(feature = "inspect")]
 #[test]
 fn check_refs_rejects_unreadable_leading_header() {
     let dir = crate::common::test_scratch();
@@ -715,7 +715,7 @@ fn check_refs_rejects_unreadable_leading_header() {
 /// naming the file and the frame's byte offset. Driven through
 /// `check_refs`, which routes through `build_classify_schedules_split`;
 /// `cli_input_contract` pins the same refusal for every command.
-#[cfg(feature = "commands")]
+#[cfg(feature = "inspect")]
 #[test]
 fn check_refs_rejects_schedule_entry_past_eof() {
     let dir = crate::common::test_scratch();
@@ -762,7 +762,7 @@ fn check_refs_rejects_schedule_entry_past_eof() {
 /// `HeaderWalker::next_header` (via `inspect`'s index-only fast path)
 /// rejects an oversized length prefix with HeaderTooBig rather than
 /// attempting a huge allocation on the two-pread fallback.
-#[cfg(feature = "commands")]
+#[cfg(feature = "inspect")]
 #[test]
 fn inspect_rejects_oversized_header_length_via_walker() {
     let dir = crate::common::test_scratch();
@@ -875,7 +875,7 @@ fn blob_reader_rejects_oversized_datasize() {
 
 /// The raw-frame walk (via `cat` passthrough) rejects an oversized declared
 /// datasize before the frame-sized buffer is allocated.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[test]
 fn cat_rejects_oversized_datasize() {
     let dir = crate::common::test_scratch();
@@ -923,7 +923,7 @@ fn has_indexdata_rejects_oversized_datasize() {
 
 /// `HeaderWalker::next_header` (via `inspect`'s index-only fast path) rejects an
 /// oversized declared datasize before any consumer `pread_data`.
-#[cfg(feature = "commands")]
+#[cfg(feature = "inspect")]
 #[test]
 fn inspect_rejects_oversized_datasize_via_walker() {
     let dir = crate::common::test_scratch();

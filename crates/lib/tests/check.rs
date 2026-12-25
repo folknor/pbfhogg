@@ -1,6 +1,6 @@
 //! `check` command coverage.
 //!
-//! `pbfhogg::check` lives behind the `commands` feature, so `crates/lib/tests/all.rs`
+//! `pbfhogg::check` lives behind the `inspect` feature, so `crates/lib/tests/all.rs`
 //! mounts this module only with that feature on.
 
 use crate::common::{TestMember, TestNode, TestRelation, TestWay, write_test_pbf_sorted};

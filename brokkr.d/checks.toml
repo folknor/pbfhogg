@@ -42,8 +42,8 @@
 # binary from another sweep to pick up. Every package declares
 # linux-direct-io, linux-io-uring and commands under the same names, so
 # one feature list serves all three. A sweep that must keep the library
-# alone (minimal, geocode-reader, geocode-builder) leaves the other two out: their lib dep
-# would turn `commands` back on.
+# alone (minimal and the ones that build a single feature) leaves the other two
+# out: their lib dep would turn `commands` back on.
 
 # pbfhogg-devkit, pbfhogg-library, pbfhogg-datasets and pbfhogg-verify are
 # feature-independent and link no pbfhogg. The all and musl lanes test them;
@@ -108,10 +108,13 @@ parallel = { budget = "cores" }
 # on and the sweep silently stops testing what it is named for. This
 # sweep must stay scoped to the library package alone.
 #
-# Integration tests that reach a command carry
-# `#[cfg(feature = "commands")]` (on their `mod` line in
-# crates/lib/tests/all.rs where the whole file needs it), so they drop out
-# here and still run in full under `all` and `consumer`.
+# Integration tests that reach a command are gated on that command's feature
+# (on their `mod` line in crates/lib/tests/all.rs where the whole file needs
+# it), so they drop out here, run in that feature's own sweep where they need
+# no other, and run under `all` and `consumer`, which build every command.
+#
+# The `minimal-library-has-no-optional-crate` rule in lints.toml reads this
+# sweep's dependency graph.
 #
 # Named explicitly rather than left to the workspace's default selection,
 # so a change to the workspace's default members cannot widen it.
@@ -130,11 +133,61 @@ no_default_features = true
 features = ["geocode-reader"]
 parallel = { budget = "cores" }
 
-# Library-only geocode builder configuration, without the commands or the CLI:
-# an item the builder needs that is gated on `commands` alone fails to compile
-# here. Without the hook cfg, as a consumer builds it; the builder's fault and
-# cancellation tests run the same code in the sweeps that build `commands`.
-# Gate only.
+# The library with each other consumer feature alone, as an application that
+# names one job builds it: an item the feature needs that is gated on another
+# fails to compile here, and the feature's own tests run without the rest.
+# Library only, since the CLI and the harness turn `commands` back on, and without
+# the hook cfg; the fault tests run the same code in the sweeps that build
+# every command. Gate only: tier1 does not list them. The `features` rule in
+# crates/source-policy requires a sweep of this exact shape, named after the
+# feature, for every feature `commands` sums.
+#
+# There is no sweep for `commands` alone on the library: `[member_check]`
+# builds the default. Nor one for all the features without `commands`: the same
+# rule holds that `commands` is only their sum and that no gate selects code by
+# it, so the two are one build.
+[[check]]
+name = "osc"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["osc"]
+parallel = { budget = "cores" }
+
+[[check]]
+name = "changes"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["changes"]
+parallel = { budget = "cores" }
+
+[[check]]
+name = "subset"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["subset"]
+parallel = { budget = "cores" }
+
+[[check]]
+name = "transform"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["transform"]
+parallel = { budget = "cores" }
+
+[[check]]
+name = "inspect"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["inspect"]
+parallel = { budget = "cores" }
+
+[[check]]
+name = "geojson"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["geojson"]
+parallel = { budget = "cores" }
+
 [[check]]
 name = "geocode-builder"
 packages = ["pbfhogg"]
@@ -274,13 +327,44 @@ no_default_features = true
 features = ["linux-io-uring"]
 when = "gate"
 
-# `osc` without `commands`: no tested sweep selects it alone, so a module it
-# needs that is gated on `commands` would otherwise go unnoticed.
+# The library alone with a profiling feature and nothing else: the shapes above
+# build it beside packages that turn `commands` on.
 [[lint_sweep]]
-name = "library-osc"
+name = "library-hotpath"
 packages = ["pbfhogg"]
 no_default_features = true
-features = ["osc"]
+features = ["hotpath"]
+when = "gate"
+
+[[lint_sweep]]
+name = "library-hotpath-alloc"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["hotpath-alloc"]
+when = "gate"
+
+# Pairs of features between one alone (tested above) and all of them: code two
+# groups share is gated on either, and a pair can hold a name twice or leave
+# an import unused where each alone does not.
+[[lint_sweep]]
+name = "changes-geocode-reader"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["changes", "geocode-reader"]
+when = "gate"
+
+[[lint_sweep]]
+name = "subset-geojson"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["subset", "geojson"]
+when = "gate"
+
+[[lint_sweep]]
+name = "transform-geojson"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["transform", "geojson"]
 when = "gate"
 
 [[lint_sweep]]
@@ -346,8 +430,8 @@ gate_profile = "gate"
 # included (of the sweeps listed here they exist only in `all` and
 # `musl-all`, which build both features, and skip on a typed platform
 # refusal). `minimal` contributes
-# mostly a compile + clippy gate: the commands-gated test files cfg
-# themselves out there.
+# mostly a compile + clippy gate: the test files of a feature
+# are not mounted there.
 [test.profiles.tier1]
 description = "Fast edit loop used by brokkr check (tier 1)"
 sweeps = ["all", "consumer", "minimal", "geocode-reader", "musl", "musl-all"]
@@ -445,7 +529,7 @@ skip = ["serial::"]
 # reference/testing.md "Platform-dependent tests").
 [test.profiles.gate-tests]
 description = "Every sweep, unfiltered"
-sweeps = ["all", "consumer", "minimal", "geocode-reader", "geocode-builder", "musl", "musl-all", "harness-hotpath", "harness-hotpath-alloc", "cli-hotpath", "cli-hotpath-alloc", "bench-hotpath", "bench-hotpath-alloc"]
+sweeps = ["all", "consumer", "minimal", "geocode-reader", "osc", "changes", "subset", "transform", "inspect", "geojson", "geocode-builder", "musl", "musl-all", "harness-hotpath", "harness-hotpath-alloc", "cli-hotpath", "cli-hotpath-alloc", "bench-hotpath", "bench-hotpath-alloc"]
 env = {PBFHOGG_TEST_REQUIRE = "direct-io,promise-guard" }
 
 # The profiling lane alone, for work on the harness or the instrumentation.

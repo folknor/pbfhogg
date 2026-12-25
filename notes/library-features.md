@@ -69,43 +69,16 @@ Done, on local main: KnorpelSenf's five commits from PR 5 with their author
 kept, `cat` folded into `commands` (`e1afe723`), and tests for when a scope
 drops its result and its body's captures (`ca4f10cf`). Then the helpers that
 groups share moved to homes of their own, `geocode-builder` was split out of
-`commands`, and the five command groups got their gates. Steps 1 to 6 were
-these; the numbering below continues from them.
+`commands`, and the five command groups got their gates. Then every
+feature `commands` sums got a sweep that builds and tests the library with it alone, the test modules
+moved from `commands` to the groups they drive, and the `features` rule in
+`crates/source-policy` holds that no feature brings another unannounced, that
+`commands` is only their sum, and that a build without features has no
+optional crate. Steps 1 to 6 and 8 were these; the numbering below continues.
 
 Still to do:
 
 7. Design and document the entry points of each group.
-8. Check every feature alone, scoped to the library: any crate that asks for
-   `commands` hides the problem. Each group, and `osc`, passed clippy, rustdoc
-   and its tests alone when it was gated, but only by hand: no sweep holds the
-   five groups, and `osc` alone is only linted, at the gate. Settled with the
-   spar partner (session `01a2ae22-baac-7f03-b26d-508eca01d76c`):
-   - One tested `[[check]]` sweep each for `osc`, `changes`, `subset`,
-     `transform`, `inspect` and `geojson`: library only, no hook cfg, at the
-     gate only, and named in the gate profile's sweep list too. Library-only
-     lint sweeps for `hotpath` and `hotpath-alloc`, which have none.
-   - Combinations as lint sweeps: `changes` with `geocode-reader`, `subset`
-     with `geojson`, `transform` with `geojson`.
-   - No sweep for `commands` alone (`[member_check]` builds that) nor for all
-     eight without it. That they are the same build rests on `commands` having
-     no privileges, so hold that instead: a source-policy test that `default`
-     is `commands` alone and `commands` is exactly the features, with no
-     dependency of its own, and a rule that no gate in the library's source
-     names `commands` or `default` outside the dead-code allowance.
-   - Library test modules still sit on `commands`. Gate each on exactly the
-     groups it drives, so that single-group files run in the single-group
-     sweeps. Files of several groups need all of theirs; keep the narrower
-     gates inside `corrupt_input`, `edge_cases`, `geocode_index` and
-     `publication` (one cat test, so `transform`); `cancel`
-     stays on `commands`, as it is the whole inventory (its
-     `not(feature = "commands")` stubs cannot compile). `stale_way_blobs`
-     needs `osc`, `process_nofile` needs `transform`, `fault_geocode_*` need
-     `geocode-builder`.
-   - A small integration test of `osc` alone: plain, gzip and malformed input.
-     `osc_parser_parity` drives merge-changes too, so it is `changes`.
-   - A `[[dependency_rule]]` with `sweep = "minimal"` over normal and build
-     edges that forbids every optional crate, and a source-policy test that
-     its list equals the manifest's optional dependencies.
 9. Narrow the crate-wide `allow(dead_code)` for builds without `commands`.
    Without it, a build with no features reports several hundred items, nearly
    all in modules that several jobs share, so gating each is not the way.
@@ -118,7 +91,9 @@ Still to do:
    `osc` alone its writer, `sorted` and what only they use are dead, and
    belong to `changes` (`osc/xml_parse.rs` names `osc::write::OwnedMetadata`;
    keep one metadata scan). The per-item allowances in `read/blob.rs` and
-   `read/frame.rs` go or move the same way.
+   `read/frame.rs` go or move the same way. The `features` rule admits
+   exactly `cfg_attr(not(feature = "commands"), allow(dead_code))`, inner or
+   outer, and no other gate on `commands`.
 10. Replace ADR-0011 and revise ADR-0012. Settled: a new ADR supersedes 0011
     (a feature is a consumer's job, `commands` is their sum, no feature per
     command). 0012 keeps `doc(hidden)` for plumbing, says that it hides from

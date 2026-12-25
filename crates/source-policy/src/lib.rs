@@ -131,6 +131,7 @@ rules!(
     environment,
     id_signs,
     any_error,
+    features,
 );
 
 /// Every finding of every rule over the tree at `root`.

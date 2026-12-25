@@ -129,18 +129,12 @@ fn inspect_distrust_metadata_measures_instead_of_quoting_the_index() {
     assert!(quoted.to_json(None)["elements"]["tagged_nodes"].is_null());
     assert_eq!(measured.to_json(None)["elements"]["tagged_nodes"], 1);
 
-    pbfhogg::degrade::degrade(
-        &honest,
-        crate::common::out(&lying),
-        pbfhogg::degrade::DegradeFlags {
-            corrupt_indexdata: true,
-            ..Default::default()
-        },
-        &pbfhogg::write::WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
-        &crate::common::test_host(),
-    )
-    .expect("degrade --corrupt-indexdata");
+    // The node blob, frame 1 after the header, claims a million nodes more
+    // than its three; its ID range stays true.
+    let bytes = std::fs::read(&honest).expect("read the honest file");
+    let forged =
+        crate::common::adversarial::forge_indexdata_range(&bytes, 1, 1, 3, Some(1_000_003));
+    std::fs::write(&lying, forged).expect("write the lying file");
 
     let quoted = pbfhogg::inspect::inspect(
         &lying,

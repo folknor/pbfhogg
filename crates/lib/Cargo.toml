@@ -31,7 +31,7 @@ include = [
 # per file made every check sweep link ~50 harnesses and a focused
 # `brokkr test` list every one of them to find one test. A file in tests/
 # that is neither a module of tests/all.rs nor a [[test]] below is never
-# compiled, and nothing reports it.
+# compiled; the test-module audit in crates/source-policy reports it.
 autotests = false
 
 [features]
@@ -105,7 +105,7 @@ libc = "0.2.191"
 
 [[example]]
 name = "stale_way_blobs"
-required-features = ["commands"]
+required-features = ["osc"]
 
 [dev-dependencies]
 # Path-only with no version: `cargo publish` strips it.
@@ -125,7 +125,7 @@ workspace = true
 [[test]]
 name = "process_nofile"
 path = "tests/process_nofile.rs"
-required-features = ["commands"]
+required-features = ["transform"]
 
 # Own process: concurrent fork in all may briefly inherit the FIFO reader,
 # even with CLOEXEC, invalidating the immediate BrokenPipe cleanup assertion.

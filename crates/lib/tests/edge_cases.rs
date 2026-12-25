@@ -66,7 +66,7 @@ fn empty_pbf_reads_cleanly() {
 
 /// Running a re-write command (`sort`) on an empty PBF must produce
 /// another empty PBF, not panic and not produce a malformed file.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[test]
 fn empty_pbf_survives_sort() {
     let dir = crate::common::test_scratch();
@@ -352,7 +352,7 @@ fn block_builder_capacity_boundary() {
 /// A fixture whose single way references a node that is not in the file, so
 /// the backend reports one missing location and the default policy refuses
 /// the run.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 fn write_unresolvable_way_pbf(path: &std::path::Path) {
     let nodes = vec![TestNode {
         id: 1,
@@ -371,7 +371,7 @@ fn write_unresolvable_way_pbf(path: &std::path::Path) {
     write_test_pbf_sorted(path, &nodes, &ways, &[]);
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 fn altw_options() -> pbfhogg::altw::AltwOptions {
     pbfhogg::altw::AltwOptions {
         keep_untagged_nodes: true,
@@ -393,7 +393,7 @@ fn altw_options() -> pbfhogg::altw::AltwOptions {
 /// named, full of fabricated `(0, 0)` vertices that no reader can tell from
 /// genuine data. The output's staging file is what keeps it out now: the
 /// entry point publishes only after the gate passes.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[test]
 fn altw_refusal_writes_no_output_for_a_library_caller() {
     let dir = crate::common::test_scratch();
@@ -439,11 +439,11 @@ fn altw_refusal_writes_no_output_for_a_library_caller() {
 }
 
 /// Every marker name an invocation emits, in emission order.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[derive(Default)]
 struct MarkerLog(std::sync::Mutex<Vec<String>>);
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 impl pbfhogg::debug::InstrumentSink for MarkerLog {
     fn marker(&self, name: &str) {
         self.0.lock().expect("markers").push(name.to_owned());
@@ -454,7 +454,7 @@ impl pbfhogg::debug::InstrumentSink for MarkerLog {
 /// add-locations-to-ways counts unresolved references, not nodes: one absent
 /// node used three times across two ways is three, on both index types,
 /// and the refusal says so.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[test]
 fn altw_refusal_counts_each_unresolved_reference() {
     crate::common::with_heavy_ticket(
@@ -544,7 +544,7 @@ fn altw_refusal_counts_each_unresolved_reference() {
 /// get that file back byte-identical when the run is refused, not a
 /// truncated or replaced one. Opening the destination for write would have
 /// destroyed it before the gate ever ran.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 #[test]
 fn altw_refusal_leaves_a_preexisting_destination_intact() {
     let dir = crate::common::test_scratch();

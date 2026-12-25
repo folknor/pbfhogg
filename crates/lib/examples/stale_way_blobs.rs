@@ -66,6 +66,7 @@
 
 use std::error::Error;
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -75,7 +76,6 @@ use pbfhogg::osc::{CompactDiffOverlay, parse_osc_file};
 use pbfhogg::{Blob, BlobReader, BlobType, Element, ElementKind, PrimitiveBlock, Way};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use xxhash_rust::xxh3::xxh3_64;
 
 /// Blobs decoded per parallel batch. Bounds the frames held in memory.
 const BATCH_BLOBS: usize = 512;
@@ -530,7 +530,7 @@ fn scan_blob(blob: &Blob, frame: u64, ctx: &Ctx<'_>) -> WorkerResult<BlobScan> {
     if ctx.verify {
         let mut body = vec![0u8; usize::try_from(offset + frame - header.body_offset)?];
         ctx.file.read_exact_at(&mut body, header.body_offset)?;
-        scan.body_hash = Some(xxh3_64(&body));
+        scan.body_hash = Some(body_hash(&body));
     }
     Ok(scan)
 }
@@ -931,6 +931,14 @@ fn process_batch(
     Ok(())
 }
 
+/// A blob body's identity within this process. The standard hasher rather than
+/// xxhash, which `osc`, the one feature the example needs, does not bring.
+fn body_hash(body: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Hash the body of every blob in `path`, walking the frames directly.
 fn hash_output_bodies(path: &Path) -> Result<FxHashSet<u64>, Box<dyn Error>> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -945,7 +953,7 @@ fn hash_output_bodies(path: &Path) -> Result<FxHashSet<u64>, Box<dyn Error>> {
             .ok_or_else(|| format!("BlobHeader without datasize at byte {offset}"))?;
         body.resize(usize::try_from(size)?, 0);
         file.read_exact_at(&mut body, header.body_offset)?;
-        bodies.insert(xxh3_64(&body));
+        bodies.insert(body_hash(&body));
         offset = header.body_offset + size;
     }
     Ok(bodies)

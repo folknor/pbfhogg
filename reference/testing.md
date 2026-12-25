@@ -257,10 +257,14 @@ NAME` list each harness in turn to find one test.
   `<file>::<path in file>` (`cli_sort::backends::...`) and carries no
   package, so tier filters (`tier2::`, `serial::`, ...) and leaf-name
   filters match in both binaries; a brokkr profile names the target
-  `all` plus an `only` filter on the module (`cli_sort::`). Library
-  test files gated on a feature carry the `#[cfg]` on their `mod` line
-  in `crates/lib/tests/all.rs`, so it alone shows what drops out of the `minimal`
-  sweep; the CLI binary has no such gates, since `pbfhogg-cli` always
+  `all` plus an `only` filter on the module (`cli_sort::`). A library
+  test file is gated on the features its tests drive, on its `mod` line
+  in `crates/lib/tests/all.rs`, and never on `commands`: a file that compares
+  commands of several groups needs all of theirs, and a file that tests the
+  core beside a few commands is mounted always and gates those items inside.
+  So the sweep of one feature runs that feature's tests; only `cancel`, the
+  inventory of every command, needs `commands` itself. The CLI binary has no
+  such gates, since `pbfhogg-cli` always
   links the library with `commands`. **`crates/harness/tests/all.rs`** (the
   `pbfhogg-harness` package) is the third: the tests that drive the
   library harness executable (`exe.rs`) and the real-limit descriptor
@@ -450,9 +454,20 @@ features and targets are in `brokkr.d/checks.toml`, the one inventory) run
 the CLI tests against a binary with the hook cfg and both platform
 features, one without the platform features (pbfhogg-cli's default build),
 and the same two shapes again for musl. No sweep pre-builds the binary
-(`build_packages`): cargo builds it for each test build. The `minimal`,
-`geocode-reader` and `geocode-builder` sweeps stay library-only: the CLI's
-lib dep would turn `commands` back on. The `geocode-reader` sweep runs
+(`build_packages`): cargo builds it for each test build. The `minimal`
+sweep, with no features, and the sweeps named after one consumer feature
+(`osc`, `changes`, `subset`, `transform`, `inspect`, `geojson`,
+`geocode-reader`, `geocode-builder`) stay library-only: the CLI's
+lib dep would turn `commands` back on. Except for `minimal` and
+`geocode-reader` they run at the gate only, and none has the hook cfg, so the
+fault tests run only in the hook sweeps, which build every command. Each runs the unit
+tests its feature compiles and the integration tests that need no other
+feature; a file that needs several groups runs only in the sweeps that build
+them all. The `features` source-policy rule
+(`crates/source-policy/src/rules/features.rs`) keeps those sweeps meaning what
+their names say: it fixes which features each feature brings, that `commands`
+is exactly the consumer features and gates nothing but the `cancel` module and
+an allowance for dead code, and the sweeps' own shape. The `geocode-reader` sweep runs
 `crates/lib/tests/geocode_reader.rs`, declared under that feature in
 `crates/lib/tests/all.rs`: reader contracts on index records it encodes
 itself, with no index builder, so they keep running without `commands`. The
@@ -598,10 +613,15 @@ byte-identical (`crates/cli/tests/cli_profiling.rs`). An ordinary build
 ignores the request, which each suite also checks. The two hotpath
 `[[dependency_rule]]` entries in `brokkr.d/lints.toml` keep every normal and
 build dependency on hotpath optional, and hotpath out of the unprofiled
-`all` sweep, its test builds included.
+`all` sweep, its test builds included. A third,
+`minimal-library-has-no-optional-crate`, keeps every optional crate of the
+library out of the `minimal` sweep's normal and build graph, transitively;
+the `features` source-policy rule holds its list to the manifest.
 
 Gate-only lint sweeps compile and lint what no tested sweep carries: the
-`hotpath` and `hotpath-alloc` shapes over the packages the sweeps name,
+`hotpath` and `hotpath-alloc` shapes over the packages the sweeps name, and
+over the library alone with no other feature, three pairs of consumer
+features on the library alone,
 `musl-hotpath-alloc`
 (the profiling code on musl, where a glibc-only allocator call would fail),
 and the mixed backend shapes (one of `linux-direct-io`, `linux-io-uring`

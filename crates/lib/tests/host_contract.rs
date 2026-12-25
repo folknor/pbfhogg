@@ -1801,10 +1801,9 @@ fn run_scratch_backend(
     }
 }
 
-// `has_indexdata` is a `commands` export. The module groups the tests under
-// their feature gate only: they are cheap and skip on a typed O_DIRECT
+// The module groups the tests under their feature gate only: they are cheap and skip on a typed O_DIRECT
 // refusal, so they run in tier 1 (reference/testing.md "Test placement").
-#[cfg(all(feature = "linux-direct-io", feature = "commands"))]
+#[cfg(feature = "linux-direct-io")]
 mod direct_read {
     use crate::common::{self, TestNode};
 

@@ -338,6 +338,20 @@ from = "*"
 except = ["pbfhogg-guard-portability"]
 forbid = "hotpath"
 
+# A library build with no features compiles none of the crates that belong to
+# one: the features exist so that a consumer pays for the job it names. The
+# rule reads the resolved graph, so it also fails when a mandatory dependency
+# starts to bring one of these in by itself; that is meant, and the answer is a
+# decision about that dependency, not a shorter list. The `features` rule in
+# crates/source-policy requires the list to equal the library manifest's
+# optional dependencies.
+[[dependency_rule]]
+name = "minimal-library-has-no-optional-crate"
+sweep = "minimal"
+from = "pbfhogg"
+kinds = ["normal", "build"]
+forbid = ["hotpath", "io-uring", "memchr", "memmap2", "quick-xml", "s2", "serde_json", "xxhash-rust"]
+
 # statvfs in altw (sparse preallocation, external scratch precheck) guards
 # scratch writes and sizes no host resource.
 [[textlint]]

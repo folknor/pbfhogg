@@ -474,13 +474,13 @@ fn require_module_coverage(
 
 // ---- configuration --------------------------------------------------------
 
-fn toml_file(root: &Path, rel: &str) -> Result<toml::Table, String> {
+pub(super) fn toml_file(root: &Path, rel: &str) -> Result<toml::Table, String> {
     crate::read(&root.join(rel))?
         .parse::<toml::Table>()
         .map_err(|e| format!("{rel}: {e}"))
 }
 
-fn strings(value: Option<&toml::Value>) -> Vec<String> {
+pub(super) fn strings(value: Option<&toml::Value>) -> Vec<String> {
     value
         .and_then(toml::Value::as_array)
         .map(|a| {

@@ -7,6 +7,7 @@ pub mod detached_threads;
 pub mod duration_literals;
 pub mod entropy;
 pub mod environment;
+pub mod features;
 pub mod host_independence;
 pub mod id_signs;
 pub mod io_sizes;

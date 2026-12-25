@@ -8,8 +8,9 @@ In 0.7, turning the default `commands` off still compiles most commands. PR 5
 (KnorpelSenf) made it a real gate, and is now on local main with `osc`,
 `geocode-reader` and `commands`; `geocode-builder` and the command groups
 followed. The entry points of `changes`, `subset` and `transform` are documented, in
-`pbfhogg::changes`, `pbfhogg::subset` and `pbfhogg::transform`. Those of
-`inspect` and `geojson` are not yet.
+`pbfhogg::changes`, `pbfhogg::subset` and `pbfhogg::transform`. Of `inspect`,
+counting tags and the digest are, in `pbfhogg::inspect`. The commands `check`
+and `inspect` and the group `geojson` are not yet.
 
 ## Layout
 
@@ -83,19 +84,45 @@ The OSC writer, sorted overlay and batch replay compile with `changes`,
 sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
 ADR-0012 now ties entry point documentation to shipping each group.
 These were steps 1 to 6 and 8 to 10. Of step 7, `changes`, `subset` and
-`transform` are done. `degrade` has no documented function (ADR-0012).
+`transform` are done. `degrade` has no documented function (ADR-0012). Of
+`inspect`, `count_tags` and `digest` are done.
 
 Still to do:
 
-7. Design and document the entry points of `inspect` and `geojson`, one group
-   at a time. ADR-0012 has the shape they share, and `crates/lib/src/changes.rs`,
-   `subset.rs` and `transform.rs` are the examples to follow. `geojson` shares
+7. Design and document the remaining entry points of `inspect`, then those of
+   `geojson`. ADR-0012 has the shape they share, and `crates/lib/src/changes.rs`,
+   `subset.rs`, `transform.rs` and `inspect.rs` are the examples to follow.
+
+   What remains of `inspect`, each part an item of its own:
+   - `check`: today `verify_ids`, `check_refs`, `check_ids_and_refs`,
+     `check_index` and `check_locations`, in `commands/check`. They belong
+     together, since they share the difference between a check that ran to the
+     end, with or without findings, one that stopped (`CheckOutcome`,
+     `StoppedCheck`) and an error. `check_index` reports faults of the indexdata
+     as findings; the others stop at a partial index, or at a false kind claim
+     if they decode the blob (`check_locations` only at a blob that claims
+     ways). So the shared list of errors in `inspect.rs` must
+     not promise an error for either. The combined check shares the reading
+     but has an outcome for each half, and the references can end in an error
+     beside a finished ID report (`commands/check/pair.rs`). `pbfhogg::check` is
+     still a hidden re-export at the crate root;
+   - showing one element (`show_element_to`, which prints it and returns
+     whether it was found) and the statistics of node coordinates
+     (`node_stats`). They do not depend on the report;
+   - the report (`inspect`, `inspect_with_get`, `inspect_header`).
+     `InspectReport` is opaque: a caller can only print it, turn it into JSON or
+     look up a key. It needs typed fields that keep what the indexdata claims
+     apart from what was decoded. The keys of `--get` are command line plumbing.
+
+   Until then `inspect.rs` re-exports the old items of the last two parts,
+   hidden, at the paths they had; the item that replaces them removes that.
+
+   `geojson` shares
    its way location code with add-locations-to-ways: the export with way
    locations takes a `RunScratch`, whose place is right after the output, and
-   `commands/way_locations` works for it as it is. The modules are `inspect`,
-   `check`, `tags_count` and `digest` for `inspect`, and `export` for `geojson`,
-   which has to build without `transform`. For each group:
-   - add the public module named after the feature, make the group's modules
+   `commands/way_locations` works for it as it is. Its module is `export`,
+   which has to build without `transform`. For each part:
+   - put it in the public module named after the feature, make its modules
      in `commands` private to the crate, and drop their re-exports from the
      crate root; the last group makes `commands` itself private and finds a
      hidden home for what the CLI still takes from it, such as

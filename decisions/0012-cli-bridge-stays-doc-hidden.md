@@ -24,6 +24,11 @@ one shape:
   `Default`, and the default options are a valid request;
 - the result is a typed value that fits the job.
 
+An operation that writes nothing has no output, and its result is the answer.
+What a person would type can still be an option: `count_tags` takes its tag
+expressions there, since without any it counts every key, where the filters
+take theirs as an argument and refuse an empty list.
+
 An option that several operations share is a field of each one's options,
 under one name and with one meaning. There is no bundle of them. An operation
 has the field when some valid request gives it its documented effect:

@@ -1,6 +1,6 @@
 //! Shared tag expression types, parser, and matcher.
 //!
-//! Used by `filter_changes`, `tags_filter`, `tags_count` and `export`.
+//! Used by `filter_changes`, `filter_by_tags`, `count_tags` and `export`.
 
 use std::path::Path;
 
@@ -108,8 +108,9 @@ pub(crate) struct TagMatcher {
 /// around it: [`InvalidArgument`](crate::ErrorKind::InvalidArgument). A `/`
 /// after anything else is an ordinary character.
 // Parsing and single-tag semantics live here; consumers own the quantifier.
-// `tags_count` selects individual tags, while `tags_filter` and export select
-// whole elements. Export also accepts an empty expression list as unrestricted.
+// `count_tags` selects individual tags, while `filter_by_tags` and export select
+// whole elements. `count_tags` and export accept an empty expression list as
+// unrestricted.
 // The fields remain crate-visible because the conservative blob prescreen in
 // `commands::tag_select::blob_filter_from_expressions` needs both kinds and key matcher
 // structure, including wildcard forms that disable key-based skipping.
@@ -219,7 +220,7 @@ fn parse_string_matcher(input: &str) -> StringMatcher {
 /// Splitting on the *first* `=` and then testing the key for a trailing `!`
 /// is what makes `a=b!=c` mean "key `a`, value `b!=c`". Searching for `!=`
 /// anywhere - the previous behaviour - made the same expression mean "key
-/// `a=b`, not-value `c`", which is a key no PBF can contain.
+/// `a=b`, not-value `c`", a key the expression does not name.
 ///
 /// # The `!` is tested on the raw key, before whitespace stripping
 ///
@@ -276,20 +277,6 @@ pub(crate) fn parse_expression(input: &str) -> Result<TagExpression> {
 
 pub(crate) fn parse_expressions(inputs: &[String]) -> Result<Vec<TagExpression>> {
     inputs.iter().map(|s| parse_expression(s)).collect()
-}
-
-/// Check every expression parses, so a front end can refuse a malformed one
-/// before it opens any input. The commands that take expressions parse them
-/// again themselves; parsing a few short strings twice costs nothing.
-///
-/// # Errors
-///
-/// The first expression that does not parse.
-pub fn validate_expressions(inputs: &[String]) -> Result<()> {
-    for input in inputs {
-        parse_expression(input)?;
-    }
-    Ok(())
 }
 
 /// Read expressions from a file, one per line.

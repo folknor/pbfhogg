@@ -369,7 +369,7 @@ expressions check rather than clap's.
 | cat | `--type` (with or without `--clean`), `--dedupe` | plain `cat`, which adds the indexdata, `--reindex`, which rescans every blob whatever it carries, and `--clean` without `--type`, which decodes every blob exactly once either way. `--type node,way,relation` is the same as no `--type` and does not refuse; `--force` alongside it is accepted and does nothing |
 | sort | every path but `--distrust-metadata`, which decodes every blob whatever it carries | - |
 | repack, getid (with or without `--invert`) | every path | - |
-| inspect tags | `--type`, or expressions that together leave some element type out (`w/highway`, not `highway` or `w/highway highway`) | any other run, which schedules every blob either way |
+| inspect tags | `--type`, or expressions that together leave some element type out (`w/highway`, not `highway` or `w/highway highway`) | any other run, which skips no blob on indexdata |
 | degrade | the decode path (`--unsort`, `--unsort-intra`, `--strip-locations`, `--drop-ids`) | only header-only flags |
 | tags-filter | PBF input, except `-R` with expressions that name every element type | `--invert-match`, `--distrust-metadata` (neither refuses), `-R` whose expressions name every element type, OSC input |
 | extract | complete-ways and `--smart` | `--simple` |
@@ -1013,7 +1013,7 @@ pbfhogg inspect tags [OPTIONS] <FILE> [EXPRESSIONS]...
 | `-t, --type <TYPE>` | Count one element type: exactly one of node, way, or relation (a list is refused) |
 | `-j, --jobs <N>` | Worker threads (see [Worker threads](#worker-threads)) |
 | `--direct-io` | Use O_DIRECT on the paths listed in the [I/O capability matrix](#io-capability-matrix) |
-| `--force` | Proceed on unindexed input with the slower fallback (see [Proceeding without indexdata](#proceeding-without-indexdata)). Only with `--type` or expressions that together leave some element type out: any other run schedules every blob whether or not it is indexed, does not refuse unindexed input, and refuses `--force` as ineffective |
+| `--force` | Proceed on unindexed input with the slower fallback (see [Proceeding without indexdata](#proceeding-without-indexdata)). Only with `--type` or expressions that together leave some element type out: any other run skips no blob on indexdata (it can still skip on the tag index), does not refuse unindexed input, and refuses `--force` as ineffective |
 
 What is counted follows `osmium tags-count`. With no expression, every key
 is counted: one row per key, with the number of its occurrences, whatever

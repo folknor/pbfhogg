@@ -208,7 +208,7 @@ dropped queue releases a pipeline parked in its send.
 These paths were evaluated and chose non-pipelined primitives, and
 should stay that way:
 
-- `inspect --nodes` and `inspect --tags` - `stream_project_accumulate`
+- `inspect --nodes` and `inspect tags` - `stream_project_accumulate`
   (streamed schedule, pread workers and a projection on the block
   validator). For tags, each worker merges its blobs into a sharded
   count table.

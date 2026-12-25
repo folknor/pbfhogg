@@ -55,9 +55,9 @@
 //! byte-equal blob fast path does not decode at all.
 //!
 //! Changing what is content, or how [`write_record`] serializes it, changes
-//! what `digest --form content` prints: give `digest::Form::Content` a new,
+//! what `digest --form content` prints: give `digest::DigestForm::Content` a new,
 //! never-used version number with it. The same holds for
-//! [`Relation::ContentLocations`] and `digest::Form::ContentLocations`.
+//! [`Relation::ContentLocations`] and `digest::DigestForm::ContentLocations`.
 //!
 //! # The full form
 //!
@@ -90,7 +90,7 @@
 //! encoding of a node (beyond what the two metadata readings can tell
 //! apart), string-table order, granularity, offsets, date granularity,
 //! indexdata, and undeclared prepass bytes. Changing any of this, or the
-//! serialization, gives `digest::Form::Full` a new version number.
+//! serialization, gives `digest::DigestForm::Full` a new version number.
 
 use std::collections::BTreeSet;
 

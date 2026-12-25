@@ -2950,10 +2950,12 @@ pub(crate) fn parallel_project_accumulate<S: Send>(
 /// worker failure rule applies. The accumulator stays private until success.
 /// The pool's verdict comes back inside [`Streamed`], beside the walk's tag
 /// skip count, so a caller can report a clean walk's skips whatever the
-/// workers did.
+/// workers did. A partially indexed file is refused whatever `claims` says.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_project_accumulate<S: Send>(
     source: InputSource<'_>,
     filter: StreamFilter<'_>,
+    claims: KindClaims,
     threads: Option<usize>,
     worker_init: impl Fn() -> S + Send + Sync,
     project: impl Fn(crate::read::block::BlockBuffer<'_>, &mut S) -> Result<()> + Send + Sync,
@@ -2963,7 +2965,7 @@ pub(crate) fn stream_project_accumulate<S: Send>(
     with_schedule_stream(
         source,
         filter,
-        StreamIndex::RefusePartial(KindClaims::Refuse),
+        StreamIndex::RefusePartial(claims),
         host,
         publish_selected,
         |input, _, rx| {
@@ -3298,6 +3300,7 @@ mod tests {
         super::stream_project_accumulate(
             (&path).into(),
             super::StreamFilter::ALL,
+            super::KindClaims::Refuse,
             Some(2),
             || 0_u64,
             |_, seen| {
@@ -3383,6 +3386,7 @@ mod tests {
         super::stream_project_accumulate(
             (&path).into(),
             super::StreamFilter::ALL,
+            super::KindClaims::Refuse,
             Some(2),
             || 0_u64,
             |_, seen| {
@@ -3425,6 +3429,7 @@ mod tests {
             let streamed = super::stream_project_accumulate(
                 (&path).into(),
                 super::StreamFilter::ALL,
+                super::KindClaims::Refuse,
                 Some(2),
                 || (),
                 |_, ()| Ok(()),

@@ -26,8 +26,8 @@ use crate::runner::{CallRecord, Done, Observation};
 use crate::workload::{
     CallPlan, Command, HostPlan, InputRole, NODES_PER_BLOCK, Recipe, Returned, Workload,
 };
-use pbfhogg::digest::Form;
 use pbfhogg::host::PageCachePolicy;
+use pbfhogg::inspect::{DigestForm, DigestOptions};
 
 pub(crate) struct PageCacheKeep;
 
@@ -44,8 +44,10 @@ fn digest(id: &'static str, label: &'static str, page_cache: PageCachePolicy) ->
         label,
         Command::Digest {
             input: "input",
-            form: Form::Content,
-            direct_io: false,
+            options: DigestOptions {
+                form: DigestForm::Content,
+                direct_reads: false,
+            },
         },
     );
     call.host = HostPlan {
@@ -97,7 +99,7 @@ impl Scenario for PageCacheKeep {
 
 struct Judge;
 
-fn digest_of(record: Option<&CallRecord>) -> Option<pbfhogg::digest::Digest> {
+fn digest_of(record: Option<&CallRecord>) -> Option<pbfhogg::inspect::Digest> {
     match record.and_then(|r| r.returned) {
         Some(Returned::Digest(d)) => Some(d),
         _ => None,

@@ -169,8 +169,6 @@ established.
 - Errors from `commands/apply_changes/rewrite.rs`, part of the documented
   `changes` group, start with "apply-changes" or say "Run add-locations-to-ways
   first" and "time-filter at the point the changes start from".
-- The internal errors of `commands/tags_count/` (`table.rs`, `tally.rs`) say
-  "inspect tags:", though `tags_count` is its own public operation.
 - The refusals of cat and renumber, now reached through
   `pbfhogg::transform`, name commands that are nowhere in that API: "cat holds
   a file descriptor per distinct input" and "cat fewer files per call"

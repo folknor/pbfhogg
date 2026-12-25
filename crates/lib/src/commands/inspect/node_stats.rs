@@ -498,6 +498,7 @@ fn node_stats_inner(
     classify::stream_project_accumulate(
         (&pin).into(),
         classify::StreamFilter::kind(Some(crate::ElementKind::Node)),
+        classify::KindClaims::Refuse,
         thread_override,
         init,
         project,

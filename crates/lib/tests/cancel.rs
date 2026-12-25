@@ -441,10 +441,9 @@ fn geocode(
 }
 
 fn digest(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::digest::digest(
+    pbfhogg::inspect::digest(
         &i.path("base.osm.pbf"),
-        pbfhogg::digest::Form::Full,
-        false,
+        &pbfhogg::inspect::DigestOptions::default(),
         host,
     )
     .map(drop)
@@ -872,17 +871,11 @@ fn repack(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfho
 }
 
 fn tags_count(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::tags_count::tags_count(
+    pbfhogg::inspect::count_tags(
         &i.path("base.osm.pbf"),
-        &pbfhogg::tags_count::TagCountOptions {
-            min_count: 1,
-            max_count: None,
-            sort: Default::default(),
-            expressions: &[],
-            type_filter: None,
-            direct_io: false,
-            force: false,
+        &pbfhogg::inspect::CountTagsOptions {
             parallelism: pbfhogg::Parallelism::from_jobs(2),
+            ..Default::default()
         },
         host,
     )

@@ -1,32 +1,14 @@
-//! Digest of a PBF: `pbfhogg digest`, in one of two canonical forms.
+//! Digest of a PBF, in one of three canonical forms.
 //!
-//! - **[`Form::Content`] (`v1`).** Two PBFs that the digest accepts get the
-//!   same content digest exactly when `pbfhogg diff --suppress-common`
-//!   reports them identical, barring a 128-bit hash collision. It is
-//!   independent of encoding: compression, blob boundaries, dense versus
-//!   plain nodes, string-table order, granularity, header fields, metadata
-//!   and indexdata presence all leave it unchanged. What it covers is
-//!   defined in one place, `crate::content`, which is also what every
-//!   `diff` path compares with.
-//! - **[`Form::ContentLocations`] (`v4`).** Content plus each way's inline
-//!   `LocationsOnWays` coordinates normalized to decimicrodegrees: two PBFs
-//!   that this form accepts get the same digest exactly when
-//!   `pbfhogg diff --locations --suppress-common` reports them identical,
-//!   barring a hash collision. Both forms are one relation each of
-//!   `crate::content::Relation`. It refuses a file whose header does not
-//!   declare `LocationsOnWays`, as `diff --locations` does.
-//! - **[`Form::Full`] (`v3`).** Content plus everything a writer states
-//!   about it: metadata with its presence, `visible`, exact coordinates,
-//!   `LocationsOnWays` way coordinates, the declared prepass fields and the
-//!   header fields (folded into the first line). Two accepted files get the
-//!   same full digest exactly when they have the same header and the same
-//!   elements field for field, as `crate::content` "The full form"
-//!   defines; still independent of compression, blob boundaries,
-//!   string-table order, granularity and indexdata. It is no `diff`
-//!   relation: it is for checking that two writers of one operation agree.
+//! [`DigestForm`] says what each form covers. The two content forms are one
+//! relation each of `crate::content::Relation`, the definition `diff`
+//! compares with on every path: that is what makes equal digests and a diff
+//! without differences the same statement. The full form is defined by `crate::content`, "The
+//! full form". It is no `diff` relation: it is for checking that two writers
+//! of one operation agree.
 //!
 //! A version number names one canonical form and is never reused: a change
-//! to either form's definition or serialization takes the next unused
+//! to a form's definition or serialization takes the next unused
 //! number, so a stored report is only compared with one of the same version.
 //!
 //! # The domain
@@ -35,14 +17,13 @@
 //! optimised paths are sound, so the digest refuses everything else: it
 //! returns an error and prints nothing. Refusal is the safe direction for a
 //! cache built on the digest - it falls back to running the real
-//! comparison. Both forms accept the same inputs, except that the full form
-//! also refuses malformed declared prepass fields (rule 5). Accepted inputs
-//! satisfy all of:
+//! comparison. The forms accept the same inputs except where rules 5 to 7
+//! say otherwise. Accepted inputs satisfy all of:
 //!
 //! 1. **Envelope.** The first blob is an `OsmHeader` that decodes and claims
 //!    `Sort.Type_then_ID` (diff refuses unsorted input). No later blob is an
-//!    `OsmHeader` and no blob has an unknown type. A header-only file is valid
-//!    and has the empty digest.
+//!    `OsmHeader` and no blob has an unknown type. A header-only file is
+//!    accepted and has no element of any kind.
 //! 2. **Order and shape.** Every data block's elements are of exactly one
 //!    kind, or it has none ([`PrimitiveBlock::element_kinds`], the kinds its
 //!    elements actually are, not the first-field label `block_type`), so
@@ -65,7 +46,15 @@
 //!    field-5 payload whose way count is the block's and whose padding bits
 //!    are clear. Where it declares `pbfhogg.SharedNodePins-v1`, every pin
 //!    bitmap a way carries is one bit per ref, rounded up to whole bytes,
-//!    with no bit past the last ref. Undeclared payloads are not read.
+//!    with no bit past the last ref. Undeclared payloads are neither checked
+//!    nor hashed.
+//! 6. **Declared way locations (content-locations form only).** The header
+//!    declares `LocationsOnWays`, as `diff --locations` demands. A way
+//!    without locations is accepted, and differs from one with some.
+//! 7. **Range.** Every value fits the form's record. Node coordinates fit
+//!    `i32` decimicrodegrees in the content forms and `i64` nanodegrees in the
+//!    full form. Way locations fit `i64` nanodegrees in the two forms that
+//!    cover them. In the full form, claimed timestamps fit `i64` milliseconds.
 //!
 //! The promise is "refuses input that fails the validation above", not
 //! "refuses every corrupt file". In particular a file truncated exactly at a
@@ -93,7 +82,8 @@
 //! (`crate::content::write_header_record`), then for node, way and
 //! relation in that order the kind byte, the count as u64 LE and the kind
 //! digest as u128 LE. So in the full form a header difference moves the
-//! first line alone.
+//! first line alone, unless it is in the declaration of a prepass field, which
+//! can also change the records of the ways.
 
 use std::io::Write;
 use std::path::Path;
@@ -114,39 +104,83 @@ use crate::{ByteOffset, Element, ElementKind, ElementReader, PrimitiveBlock};
 use super::Result;
 
 /// The hash algorithm, as printed on the first report line.
-pub const ALGORITHM: &str = "xxh128";
+const ALGORITHM: &str = "xxh128";
 
 /// The bytes the full form's first-line hash starts with, so it can never
 /// be mistaken for a hash over a record stream.
-pub const FULL_DOMAIN: &[u8] = b"pbfhogg-digest-v3\0";
+const FULL_DOMAIN: &[u8] = b"pbfhogg-digest-v3\0";
 
-/// A canonical form of the digest: what it covers and how it is
-/// serialized. Each form has its own version number, printed on the first
-/// report line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Form {
-    /// Element content, the equality `diff --suppress-common` reports
-    /// (`v1`).
+/// What a [`Digest`] covers.
+///
+/// Two files that [`digest`] accepts have equal digests in a form exactly when
+/// they are equal by its definition, except for a hash collision, which with
+/// 128 bits is not to be expected by chance. The hash, XXH3, is not
+/// cryptographic: it is no protection against files made to collide.
+///
+/// No form depends on how a file is compressed and divided into blobs, on the
+/// order of its strings, the granularity of its coordinates, or its indexdata.
+/// Whether nodes are packed matters only to [`Full`](Self::Full), through
+/// their metadata.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DigestForm {
+    /// The kind, ID and tags of each element, the location of a node, cut to 7
+    /// decimals, the IDs of the nodes of a way, and the members of a relation
+    /// with their roles. Tags, nodes and members count in their order.
+    ///
+    /// The header does not count, and neither do metadata or the locations
+    /// that ways carry. Two files that `pbfhogg::changes::diff_stats` can
+    /// compare are equal by this exactly when its result, with the default
+    /// options, has no differences.
     Content,
-    /// Element content plus inline way coordinates at decimicrodegrees, the
-    /// equality `diff --locations --suppress-common` reports (`v4`).
+    /// As [`Content`](Self::Content), with the locations that ways carry, cut
+    /// to 7 decimals. Two files that `pbfhogg::changes::diff_stats` can compare
+    /// are equal by this exactly when its result has no differences with the
+    /// option `locations` on.
+    ///
+    /// The input has to declare `LocationsOnWays`. The locations are not
+    /// checked against the nodes, and a way can lack them.
     ContentLocations,
-    /// Content, metadata, way coordinates, declared prepass fields and the
-    /// header (`v3`; `v2` read a negative-version dense slot as no
-    /// metadata, a dense changeset of -1 as a claim of -1 (now 0), and refused
-    /// partial-column `DenseInfo`).
+    /// The elements with exact coordinates, their metadata, the locations that
+    /// ways carry, and the header. This is the default, for checking that two
+    /// programs, or two versions of one, write the same.
+    ///
+    /// It compares meaning, not bytes:
+    ///
+    /// - The required features in the header count as a set, and so do the
+    ///   optional ones.
+    /// - For ways, relations and nodes that are not packed, a version below 1
+    ///   counts as none. Any other field of the metadata counts if it is there,
+    ///   even if it is zero or empty.
+    /// - Packed nodes store each field for a whole group. For one with a
+    ///   version of 1 or more, each field that the group has counts, a
+    ///   changeset of -1 as 0, and one without a value for `visible` counts as
+    ///   visible. For one without such a version, zeros and empty names can
+    ///   be mere filling, so only these count: a timestamp that is not zero, a
+    ///   changeset or user ID above zero, a user name that is not empty, and
+    ///   being deleted. So a node that is packed in one file and not in the
+    ///   other can differ through this alone.
+    /// - The prepass data that `pbfhogg::transform::add_locations_to_ways` can
+    ///   add counts only where the header declares it, and by what it says
+    ///   about each way.
+    /// - Fields that pbfhogg does not know do not count.
+    // `v2` read a negative-version dense slot as no metadata, a dense
+    // changeset of -1 as a claim of -1 (now 0), and refused partial-column
+    // `DenseInfo`.
+    #[default]
     Full,
 }
 
-impl Form {
-    /// The version the report names. A number is never reused: changing a
-    /// form's definition or serialization gives it the next unused one.
+impl DigestForm {
+    /// The number of this form's definition. A digest that is stored for later
+    /// needs it beside it: when a later release of pbfhogg changes what a form
+    /// covers, or how it is hashed, the form gets a new number, never one used
+    /// before, by this form or another.
     #[must_use]
     pub const fn version(self) -> u32 {
         match self {
-            Form::Content => 1,
-            Form::Full => 3,
-            Form::ContentLocations => 4,
+            DigestForm::Content => 1,
+            DigestForm::Full => 3,
+            DigestForm::ContentLocations => 4,
         }
     }
 
@@ -154,45 +188,57 @@ impl Form {
     /// form, which is no diff relation.
     const fn relation(self) -> Option<Relation> {
         match self {
-            Form::Content => Some(Relation::Content),
-            Form::ContentLocations => Some(Relation::ContentLocations),
-            Form::Full => None,
+            DigestForm::Content => Some(Relation::Content),
+            DigestForm::ContentLocations => Some(Relation::ContentLocations),
+            DigestForm::Full => None,
         }
     }
 
-    /// The form's name, as `digest --form` spells it.
+    /// The form's name on the command line.
+    #[doc(hidden)]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Form::Content => "content",
-            Form::ContentLocations => "content-locations",
-            Form::Full => "full",
+            DigestForm::Content => "content",
+            DigestForm::ContentLocations => "content-locations",
+            DigestForm::Full => "full",
         }
     }
 }
 
-/// Element count and digest for one element kind.
+/// The number of elements of one kind, and their digest.
+///
+/// Only comparable for the same kind, within one [`form`](Digest::form) and
+/// its [`version`](DigestForm::version), like the [`Digest`] it is part of.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KindDigest {
+    /// How many elements of the kind there are.
     pub count: u64,
+    /// Their digest.
     pub hash: u128,
 }
 
-/// The digest of a PBF in one form.
+/// The digest of a PBF.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Digest {
-    /// The form it was computed in, whose version the report prints.
-    pub form: Form,
-    /// The first report line's digest: every element (content form), or the
-    /// header and the three kind digests (full form).
+    /// What it covers.
+    pub form: DigestForm,
+    /// The digest of the whole. In the [`Full`](DigestForm::Full) form, where
+    /// it alone differs, the difference is in the header.
     pub all: u128,
+    /// The nodes.
     pub nodes: KindDigest,
+    /// The ways.
     pub ways: KindDigest,
+    /// The relations.
     pub relations: KindDigest,
 }
 
 impl Digest {
-    /// Write the report: the algorithm line, then one line per kind.
+    /// The command line's report: the algorithm line, then one line per kind.
+    #[doc(hidden)]
     pub fn write_report(&self, w: &mut impl Write) -> std::io::Result<()> {
         writeln!(w, "{ALGORITHM} v{} {:032x}", self.form.version(), self.all)?;
         for (name, kind) in [
@@ -206,33 +252,110 @@ impl Digest {
     }
 }
 
-/// Compute the digest of `input` in `form`, or refuse it.
+/// Options of [`digest`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DigestOptions {
+    /// What the digest covers. The default is [`Full`](DigestForm::Full).
+    pub form: DigestForm,
+    /// Read the input with `O_DIRECT`. Needs the `linux-direct-io` feature.
+    ///
+    /// This covers every read. Whether the system accepts it depends on the
+    /// input: it does not for a pipe.
+    pub direct_reads: bool,
+}
+
+/// Compute a digest of what a PBF holds, to tell whether two files hold the
+/// same without having both at hand.
 ///
-/// Returns an error, and no digest, for unreadable input and for any input
-/// outside the domain described in the module documentation.
+/// [`DigestForm`] says what "the same" can mean. This is not a checksum of the
+/// bytes of the file.
 ///
-/// The input is read in one sequential pass through one open, which checks
-/// the envelope and the indexdata claims as it decodes, so a stream (a FIFO,
-/// `/dev/stdin`) is digested like a file, and a file renamed over the input
-/// mid-run cannot mix two files into one digest. A caller's
-/// [`PinnedInput`](crate::read::input::PinnedInput) is opened through as it
-/// is; none is taken here.
+/// # Input
+///
+/// The input has to be sorted: its header declares it, and nodes come before
+/// ways, ways before relations. In each kind, 0 comes first, then the
+/// negative IDs from -1 down, then the positive ones from 1 up. No ID can be
+/// there twice, so a file with several versions of an element has no digest.
+///
+/// It is read once, from the start to the end, and need not be a regular file.
+/// A file cut off exactly between two blobs is a valid shorter file, and gets
+/// the digest of that.
+///
+/// Indexdata is not needed and does not change the digest. Where the input has
+/// any that can be read, the kind, the range of IDs and the number of elements that it claims
+/// are checked for each blob. Its bounding box and the list of tag keys are not.
+///
+/// The references of ways and relations count, but that what they refer to is
+/// in the file is not checked.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::inspect#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`Unsorted`](crate::ErrorKind::Unsorted): the header does not declare the
+///   input sorted.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the form is
+///   [`ContentLocations`](DigestForm::ContentLocations), and the header does
+///   not declare `LocationsOnWays`.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): the elements are not in
+///   order, a blob holds several kinds of element or contradicts its
+///   indexdata, there is a blob of an unknown type, or in the
+///   [`Full`](DigestForm::Full) form the prepass data that the header declares
+///   is malformed.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of the
+///   blobs have indexdata.
+/// - [`WireFormat`](crate::ErrorKind::WireFormat), besides malformed input: a
+///   coordinate is out of range for the form, or in the
+///   [`Full`](DigestForm::Full) form a timestamp is.
+///
+/// A user name that cannot be resolved is an error in every form, though only
+/// [`Full`](DigestForm::Full) covers it.
+///
+/// # Example
+///
+/// Compare two files that two programs wrote.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::inspect::{DigestForm, DigestOptions, digest};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let options = DigestOptions {
+///     form: DigestForm::Content,
+///     ..DigestOptions::default()
+/// };
+/// let ours = digest(Path::new("ours.osm.pbf"), &options, host)?;
+/// let theirs = digest(Path::new("theirs.osm.pbf"), &options, host)?;
+/// if ours.ways != theirs.ways {
+///     println!("the ways differ");
+/// }
+/// // To store it, keep the version with it.
+/// println!("v{} {:032x}", ours.form.version(), ours.all);
+/// # Ok(())
+/// # }
+/// ```
+// One open, which checks the envelope and the indexdata claims as it decodes,
+// so a stream is digested like a file, and a file renamed over the input
+// mid-run cannot mix two files into one digest. A caller's `PinnedInput` is
+// opened through as it is; none is taken here.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn digest<'a>(
     input: impl Into<InputSource<'a>>,
-    form: Form,
-    direct_io: bool,
+    options: &DigestOptions,
     host: &crate::host::Host,
 ) -> Result<Digest> {
     let host = &host.enter()?;
     let input = input.into();
     host.invocation
-        .decided(|| digest_inner(input, form, direct_io, host))
+        .decided(|| digest_inner(input, options.form, options.direct_reads, host))
 }
 
 fn digest_inner(
     input: InputSource<'_>,
-    form: Form,
+    form: DigestForm,
     direct_io: bool,
     host: &crate::host::Entered<'_>,
 ) -> Result<Digest> {
@@ -250,7 +373,7 @@ fn digest_inner(
         )
         .locate(Location::in_file(path)));
     }
-    if form == Form::ContentLocations && !header.has_locations_on_ways() {
+    if form == DigestForm::ContentLocations && !header.has_locations_on_ways() {
         return Err(Error::invalid_argument(
             "the content-locations digest covers inline way coordinates, but the header does \
              not declare LocationsOnWays",
@@ -258,8 +381,8 @@ fn digest_inner(
         .locate(Location::in_file(path)));
     }
     let full = match form {
-        Form::Content | Form::ContentLocations => None,
-        Form::Full => {
+        DigestForm::Content | DigestForm::ContentLocations => None,
+        DigestForm::Full => {
             let mut header_record = Vec::new();
             write_header_record(header, &mut header_record)
                 .map_err(|e| e.locate(Location::in_file(path)))?;
@@ -834,7 +957,7 @@ impl DigestState {
 
     /// The digest. `header_record` is the full form's, `None` for the
     /// content form.
-    fn finish(self, form: Form, header_record: Option<&[u8]>) -> Digest {
+    fn finish(self, form: DigestForm, header_record: Option<&[u8]>) -> Digest {
         let [mut nodes, ways, relations] = self.kinds.map(|(count, hasher)| KindDigest {
             count,
             hash: hasher.digest128(),

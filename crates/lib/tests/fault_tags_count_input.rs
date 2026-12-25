@@ -18,8 +18,8 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
+use pbfhogg::inspect::{CountTagsOptions, TagCountOrder, count_tags};
 use pbfhogg::read::input::InputSource;
-use pbfhogg::tags_count::{TagCountOptions, TagCountSort, tags_count};
 
 use crate::common::{
     TestWay, generate_nodes, write_multi_block_non_indexed_pbf, write_multi_block_test_pbf,
@@ -120,30 +120,29 @@ fn run<'a>(
     input: impl Into<InputSource<'a>>,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<Counts> {
-    let expressions: Vec<String> = match route.filter {
-        Filter::Amenity => vec!["amenity=*".to_string()],
-        Filter::Absent => vec!["craft=*".to_string()],
+    let expressions = match route.filter {
+        Filter::Amenity => vec!["amenity=*".parse()?],
+        Filter::Absent => vec!["craft=*".parse()?],
         Filter::None | Filter::Ways => Vec::new(),
     };
     let type_filter = match route.filter {
-        Filter::Ways => Some(pbfhogg::TypeFilter {
+        Filter::Ways => pbfhogg::TypeFilter {
             nodes: false,
             ways: true,
             relations: false,
-        }),
-        _ => None,
+        },
+        _ => pbfhogg::TypeFilter::all(),
     };
-    let opts = TagCountOptions {
-        min_count: 0,
-        max_count: None,
-        sort: TagCountSort::NameAsc,
-        expressions: &expressions,
+    let options = CountTagsOptions {
+        order: TagCountOrder::NameAsc,
+        expressions,
         type_filter,
-        direct_io: route.direct,
-        force: route.unindexed,
+        direct_reads: route.direct,
+        allow_unindexed: route.unindexed,
         parallelism: pbfhogg::Parallelism::from_jobs(2),
+        ..CountTagsOptions::default()
     };
-    Ok(tags_count(input, &opts, host)?
+    Ok(count_tags(input, &options, host)?
         .rows
         .into_iter()
         .map(|t| (t.key, t.value, t.count))
@@ -263,7 +262,7 @@ fn a_forced_unindexed_input_reads_only_the_pinned_input() {
 }
 
 /// An unindexed input on a route that skips nothing on indexdata is counted
-/// without `force`, and only the selected kind is counted when a forced
+/// without permission, and only the selected kind is counted when a forced
 /// route has lost its kind skipping.
 #[test]
 fn an_unindexed_input_is_refused_only_where_indexdata_would_skip_blobs() {
@@ -286,7 +285,7 @@ fn an_unindexed_input_is_refused_only_where_indexdata_would_skip_blobs() {
     };
     let err = run(ways, &input, &host)
         .err()
-        .unwrap_or_else(|| panic!("a ways-only run must refuse without force"));
+        .unwrap_or_else(|| panic!("a ways-only run must refuse without permission"));
     assert!(
         matches!(err.kind(), pbfhogg::ErrorKind::MissingIndexdata { .. }),
         "{err:?}"
@@ -324,41 +323,6 @@ fn a_fifo_input_is_refused() {
         assert!(
             err.to_string().contains("not a regular file"),
             "{route:?}: {err}"
-        );
-    }
-}
-
-/// A malformed expression is refused before the input is touched: ahead of
-/// a FIFO's refusal and of a missing input's.
-#[test]
-fn a_malformed_expression_is_refused_before_the_input_is_touched() {
-    let dir = crate::common::test_scratch();
-    let mut inputs = vec![dir.path().join("missing.osm.pbf")];
-    #[cfg(unix)]
-    inputs.push(crate::common::make_fifo(dir.path(), "in.fifo"));
-    let expressions = vec![String::new()];
-    let parse_error = pbfhogg::tag_expr::validate_expressions(&expressions)
-        .expect_err("an empty expression is malformed")
-        .to_string();
-    let opts = TagCountOptions {
-        min_count: 0,
-        max_count: None,
-        sort: TagCountSort::NameAsc,
-        expressions: &expressions,
-        type_filter: None,
-        direct_io: false,
-        force: false,
-        parallelism: pbfhogg::Parallelism::Auto,
-    };
-    for input in inputs {
-        let err = tags_count(&input, &opts, &crate::common::test_host())
-            .err()
-            .unwrap_or_else(|| panic!("{}: must be refused", input.display()));
-        assert_eq!(
-            err.to_string(),
-            parse_error,
-            "{}: the expression must be refused first",
-            input.display()
         );
     }
 }

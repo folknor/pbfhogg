@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use pbfhogg::ErrorKind;
-use pbfhogg::digest::{Digest, Form};
+use pbfhogg::inspect::{Digest, DigestOptions};
 
 use crate::common::adversarial::{locate_blobs, mutate_blob_header_indexdata};
 use crate::common::{TestNode, write_multi_block_test_pbf};
@@ -28,7 +28,7 @@ fn write_fixture(path: &Path) {
 }
 
 fn digest(path: &Path) -> pbfhogg::Result<Digest> {
-    pbfhogg::digest::digest(path, Form::Full, false, &crate::common::test_host())
+    pbfhogg::inspect::digest(path, &DigestOptions::default(), &crate::common::test_host())
 }
 
 /// The fixture with the indexdata of `stripped` blobs made unreadable (an

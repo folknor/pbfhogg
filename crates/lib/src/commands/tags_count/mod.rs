@@ -1,6 +1,4 @@
-//! Count tag frequencies in a PBF file. Equivalent to `osmium tags-count`:
-//! an expression without `=` (and a run with no expression at all) counts
-//! keys, one row per key; an expression with `=` counts key=value pairs.
+//! Count the tags of a PBF, by the rule of `osmium tags-count`.
 
 mod table;
 mod tally;
@@ -10,73 +8,51 @@ use crate::ElementKind;
 use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
 use crate::read::probe::require_indexdata;
-use crate::scan::classify;
-use crate::tag_expr::{TagExpression, parse_expressions};
+use crate::scan::classify::{self, KindClaims};
+use crate::tag_expr::TagExpression;
 
 use super::Result;
 
-/// One row of a [`tags_count`] run: a key with its count, or a key=value
-/// pair with its count.
+/// A key with its count, or a pair of key and value with its count.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagCount {
+    /// The key.
     pub key: String,
-    /// `None` for a key row (an occurrence of the key with any value), the
-    /// value for a pair row. `Some("")` is a pair whose value is the empty
-    /// string, a different row from the key row.
+    /// `None` in a row for a key, with whatever value. In a row for a pair,
+    /// the value, which can be empty.
     pub value: Option<String>,
+    /// How often it occurs.
     pub count: u64,
 }
 
-/// What [`tags_count`] returns: the rows, sorted, and what the run counted.
+/// What [`count_tags`] found.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagCounts {
-    /// The rows that passed the count thresholds, in the requested order.
+    /// The rows within [`min_count`](CountTagsOptions::min_count) and
+    /// [`max_count`](CountTagsOptions::max_count), in
+    /// [`order`](CountTagsOptions::order).
     pub rows: Vec<TagCount>,
-    /// Figures of the completed run. They are fixed when the run ends, so
-    /// they still hold after a caller drains or edits `rows`.
-    pub stats: TagCountStats,
-}
-
-/// What one [`tags_count`] run counted. Each figure counts distinct rows the
-/// run selected (after the type filter and the expressions), not
-/// occurrences.
-pub struct TagCountStats {
-    /// Key rows, before `min_count` and `max_count`. A run whose
-    /// expressions all carry `=` counts none, whatever keys its pairs have.
+    /// How many rows for a key there were before those two limits. If every
+    /// expression has a `=`, there are none, however many keys the pairs have.
     pub key_rows: u64,
-    /// Key=value rows, before `min_count` and `max_count`.
+    /// How many rows for a pair there were before those two limits.
     pub pair_rows: u64,
-    /// Of both kinds together, how many passed `min_count` and
-    /// `max_count`, which is how many rows the run returned.
-    pub retained_rows: u64,
 }
 
-impl TagCountStats {
-    /// The closing summary line: all three figures, always, in one shape. It
-    /// carries no `=`: a harness scraping `key=value` lines from stderr
-    /// would otherwise read it as a metric.
-    pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        writeln!(
-            w,
-            "{} key rows and {} key/value rows counted, {} passed the count thresholds",
-            self.key_rows, self.pair_rows, self.retained_rows,
-        )
-    }
-}
-
-/// The run's expressions, with the implicit all-keys rule for an empty list.
+/// The run's expressions, `None` for every key: see
+/// [`CountTagsOptions::restriction`].
 struct Selection<'a>(TagPredicates<'a>);
 
 impl<'a> Selection<'a> {
     fn new(expressions: Option<&'a [TagExpression]>) -> Self {
-        Self(
-            expressions
-                .filter(|e| !e.is_empty())
-                .map_or_else(TagPredicates::all_keys, TagPredicates::new),
-        )
+        Self(expressions.map_or_else(TagPredicates::all_keys, TagPredicates::new))
     }
 }
 
 /// What a run skips blobs on, derived once from the options: the library
-/// gate and [`TagCountOptions::requires_indexdata`] read the same values the
+/// gate and [`CountTagsOptions::requires_indexdata`] read the same values the
 /// schedule walk uses.
 struct Plan {
     tf: TypeFilter,
@@ -85,10 +61,11 @@ struct Plan {
     /// blobs. A two-kind mask that also skips the third kind's blobs was
     /// proposed and declined (2026-11-26): the CLI accepts one kind only,
     /// so only a library caller could reach it, and gating on it would make
-    /// such a caller's raw input, accepted today, need indexdata or `force`.
+    /// such a caller's raw input, accepted today, need indexdata or
+    /// permission.
     kind_filter: Option<ElementKind>,
-    /// The same blob-level filter `tags-filter` uses. `inspect tags -e
-    /// highway=*` counts only tags matching an expression, so a blob whose
+    /// The same blob-level filter `filter_by_tags` uses. `highway=*` counts
+    /// only tags matching an expression, so a blob whose
     /// tag index carries none of the required keys cannot contribute a
     /// count, and skipping it means never decompressing it. It has to come
     /// from `blob_filter_from_expressions`, not be rebuilt here: that helper
@@ -97,15 +74,29 @@ struct Plan {
     /// semantics are a union and a partial clear would silently skip blobs
     /// the unconstrained expression could still match.
     blob_filter: Option<crate::blob_meta::BlobFilter>,
+    /// Whether a decoded blob holding a kind its indexdata does not claim
+    /// is refused.
+    claims: KindClaims,
 }
 
 impl Plan {
-    fn new(type_filter: Option<TypeFilter>, expressions: Option<&[TagExpression]>) -> Self {
-        let tf = TypeFilter::or_all(type_filter);
+    fn new(options: &CountTagsOptions) -> Self {
+        let tf = options.type_filter;
+        if options.distrust_blob_indexes {
+            // Every blob is decoded, and a false claim is no error: the
+            // caller has said that the claims are not to be believed.
+            return Self {
+                tf,
+                kind_filter: None,
+                blob_filter: None,
+                claims: KindClaims::Unchecked,
+            };
+        }
         Self {
             tf,
             kind_filter: tf.single_kind(),
-            blob_filter: expressions.and_then(blob_filter_from_expressions),
+            blob_filter: options.restriction().and_then(blob_filter_from_expressions),
+            claims: KindClaims::Refuse,
         }
     }
 
@@ -121,123 +112,222 @@ impl Plan {
     }
 }
 
-impl TagCountOptions<'_> {
-    /// Whether [`tags_count`] with these options refuses an input without
-    /// blob-level indexdata unless `force` is set: whether the run would
-    /// skip blobs on their indexdata (a single-kind `type_filter`, or
-    /// expressions that together leave some element kind out). Any other
-    /// run schedules every blob whatever the file carries and accepts an
-    /// unindexed input as it is. A malformed expression is the same error
-    /// [`tags_count`] returns.
-    pub fn requires_indexdata(&self) -> Result<bool> {
-        let expressions = if self.expressions.is_empty() {
-            None
-        } else {
-            Some(parse_expressions(self.expressions)?)
-        };
-        Ok(Plan::new(self.type_filter, expressions.as_deref()).requires_indexdata())
-    }
-}
-
-/// Sort order for tag count results.
-#[derive(Clone, Copy, Default)]
-pub enum TagCountSort {
-    /// Count descending (most frequent first) - default.
+/// The order of the rows of [`TagCounts`].
+///
+/// Names compare byte by byte. In [`NameAsc`](Self::NameAsc) order, a key goes
+/// before the pairs with that key, and those go by value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TagCountOrder {
+    /// The most frequent first. Rows with the same count are in
+    /// [`NameAsc`](Self::NameAsc) order.
     #[default]
     CountDesc,
-    /// Count ascending (least frequent first).
+    /// The least frequent first. Rows with the same count are in
+    /// [`NameAsc`](Self::NameAsc) order.
     CountAsc,
-    /// Key name ascending, then value ascending, a key row before the
-    /// key's pair rows.
+    /// By key, then by value.
     NameAsc,
-    /// Key name descending, then value descending, a key row after the
-    /// key's pair rows.
+    /// The reverse of [`NameAsc`](Self::NameAsc), so a key comes after its
+    /// pairs.
     NameDesc,
 }
 
-/// Options for `tags_count`.
-pub struct TagCountOptions<'a> {
+/// Options of [`count_tags`].
+#[derive(Clone, Debug)]
+pub struct CountTagsOptions {
+    /// Which tags to count, and how. An expression without `=` counts the
+    /// keys it matches, with whatever value. One with `=` counts the pairs of
+    /// key and value it matches. Without any expression, every key is counted.
+    ///
+    /// A kind prefix limits an expression to tags on that kind of element,
+    /// of those that [`type_filter`](Self::type_filter) takes.
+    pub expressions: Vec<TagExpression>,
+    /// Count only the tags on these kinds of element, by default on all.
+    pub type_filter: TypeFilter,
+    /// Leave out the rows with a lower count. The default, 0, leaves out none.
+    /// With a minimum above the maximum there are no rows, but the numbers
+    /// beside them in [`TagCounts`] are still right.
     pub min_count: u64,
+    /// Leave out the rows with a higher count. `None`, the default, is no
+    /// limit.
     pub max_count: Option<u64>,
-    pub sort: TagCountSort,
-    pub expressions: &'a [String],
-    pub type_filter: Option<TypeFilter>,
-    pub direct_io: bool,
-    pub force: bool,
-    /// Size of the classify worker pool. `Auto` keeps the decode pool's own
-    /// host-derived sizing.
+    /// The order of the rows. The default is the most frequent first.
+    pub order: TagCountOrder,
+    /// How many threads decode and count. `Auto` derives it from
+    /// [`Host::resources`](crate::host::Host::resources). The result does not
+    /// depend on it.
     pub parallelism: crate::host::Parallelism,
+    /// Decode every blob, instead of trusting what its indexdata and its list
+    /// of tag keys say it holds.
+    ///
+    /// pbfhogg can store both with the blobs it writes, and the count can skip
+    /// a blob that by them has nothing to be counted. Where they are wrong,
+    /// counts can be too low without an error. This option costs the time
+    /// that skipping saves. Input without indexdata then needs no
+    /// [`allow_unindexed`](Self::allow_unindexed). Such input can still have
+    /// lists of tag keys, and `allow_unindexed` alone goes on trusting them.
+    pub distrust_blob_indexes: bool,
+    /// Accept input without indexdata, at the cost of decoding more blobs.
+    /// [`requires_indexdata`](Self::requires_indexdata) says when it is
+    /// needed. Input with indexdata on only some of its blobs is refused all
+    /// the same.
+    pub allow_unindexed: bool,
+    /// Reads no element data: only the probe for indexdata is direct.
+    #[doc(hidden)]
+    pub direct_reads: bool,
 }
 
-/// Count tag frequencies in a PBF file, by osmium `tags-count`'s rule: with
-/// no expression, every key is counted (one row per key); an expression
-/// without `=` counts the keys it matches; an expression with `=` (including
-/// `key=*`) counts the key=value pairs it matches. A tag matched both ways is
-/// counted in its key row and in its pair row. Expressions use the
-/// `tags-filter` syntax, `n/`, `w/` and `r/` type prefixes included.
+impl Default for CountTagsOptions {
+    fn default() -> Self {
+        Self {
+            expressions: Vec::new(),
+            type_filter: TypeFilter::all(),
+            min_count: 0,
+            max_count: None,
+            order: TagCountOrder::default(),
+            parallelism: crate::host::Parallelism::Auto,
+            distrust_blob_indexes: false,
+            allow_unindexed: false,
+            direct_reads: false,
+        }
+    }
+}
+
+impl CountTagsOptions {
+    /// Whether [`count_tags`] with these options refuses input without any
+    /// indexdata unless [`allow_unindexed`](Self::allow_unindexed) is on.
+    ///
+    /// It does when [`type_filter`](Self::type_filter) takes a single kind of
+    /// element, or when there are expressions and together they leave out a
+    /// kind: then indexdata lets it skip blobs. A `type_filter` of two kinds
+    /// by itself skips none, and needs no indexdata. It does not refuse with
+    /// [`distrust_blob_indexes`](Self::distrust_blob_indexes). That it does
+    /// not refuse such input does not mean that it decodes every blob: it can
+    /// still skip by the lists of tag keys.
+    #[must_use]
+    pub fn requires_indexdata(&self) -> bool {
+        Plan::new(self).requires_indexdata()
+    }
+
+    /// The expressions, or `None` for every key. The one place that gives an
+    /// empty list its meaning: as a list, it would match nothing.
+    fn restriction(&self) -> Option<&[TagExpression]> {
+        (!self.expressions.is_empty()).then_some(self.expressions.as_slice())
+    }
+}
+
+/// Count the tags in a PBF.
 ///
-/// If `type_filter` is set, only count tags on elements of those types.
-/// Results are sorted by count descending, then by key, then by value, a key
-/// row before the key's pair rows. Rows of either kind below `min_count` or
-/// above `max_count` are excluded. The returned [`TagCountStats`] says how
-/// many distinct rows of each kind were counted and how many the thresholds
-/// kept.
+/// By default, this counts how often each key occurs.
+/// [`expressions`](CountTagsOptions::expressions) can choose keys, or count
+/// pairs of key and value. Both can be asked for at once: `highway` with
+/// `highway=*` gives the total of the key and a count for each value.
 ///
-/// Parallel pread workers: each worker reads a
-/// blob through a validator projection (`tally`), counts its tags by string
-/// table index, and merges the blob's distinct rows into one table shared by
-/// every worker, sharded by row hash with a mutex per shard (`table`). No
-/// per-blob map crosses a channel and no single thread does the merging: a
-/// lone consumer merging per-blob maps was the whole wall at planet, with the
-/// workers parked behind it. Per-worker whole-file maps are not kept either
-/// (that shape held roughly the global cardinality once per worker).
-/// Transient per-worker storage includes the block-local predicate cache
-/// and the blob's distinct selected index pairs and keys.
+/// It counts tags, not elements: a key that an element has twice counts twice.
+/// It can count both in the row of its key and in the row of its pair, but in
+/// each only once, however many expressions match it.
 ///
-/// The table is not bounded independently of input: for D distinct selected
-/// key/value pairs whose value bytes total S, and K distinct keys of total
-/// length L, it needs O(D + S) for the pairs plus at most O(K + L) per shard
-/// for the keys (a key is interned once in each shard holding a pair or the
-/// row of it), plus hash-table capacity overhead. A run counting keys only
-/// holds no pairs. `min_count` and `max_count` filter only after the
-/// exact totals are known; neither limits the table. Early eviction can lose
-/// a later threshold crossing, and a sketch would change the exact-count
-/// contract. Use type/expression restrictions to reduce cardinality, rather
-/// than treating thresholds as a memory budget. See docs/cli/commands.md,
-/// "inspect tags".
+/// # Input
 ///
-/// The input must be a regular file (`InvalidArgument` otherwise), and is pinned for the run once the expressions are accepted
-/// (see [`PinnedInput`](crate::read::input::PinnedInput)); a caller's pin is
-/// used as it is. Where a later open cannot reach the pinned file, an input
-/// replaced mid-run fails with `InputReplaced`.
+/// The input must be a regular file, in any order. In a file with history,
+/// every version counts. The input is pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// The count can skip blobs that by their indexdata or their list of tag keys
+/// hold nothing to be counted. Both are trusted unless
+/// [`distrust_blob_indexes`](CountTagsOptions::distrust_blob_indexes) is on:
+/// where they are wrong, counts can be too low without an error.
+///
+/// # Memory
+///
+/// Every row is held in memory until the end, with its text, so what is needed
+/// depends on how many different keys or pairs are counted, and how long they
+/// are. With `*=*` on a large file that can be very much: each
+/// different name is a pair of its own. The expressions and
+/// [`type_filter`](CountTagsOptions::type_filter) limit it.
+/// [`min_count`](CountTagsOptions::min_count) and
+/// [`max_count`](CountTagsOptions::max_count) only make the result smaller.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::inspect#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
+///   a regular file.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has
+///   no indexdata, the count
+///   [requires it](CountTagsOptions::requires_indexdata) and
+///   [`allow_unindexed`](CountTagsOptions::allow_unindexed) is off, or only
+///   some of the blobs have it, whatever the options.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
+///   blob holds another kind of element than its indexdata claims, and
+///   [`distrust_blob_indexes`](CountTagsOptions::distrust_blob_indexes) is off.
+///
+/// # Example
+///
+/// Print the values of `highway` that occur at least 100 times on ways.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::inspect::{CountTagsOptions, count_tags};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let counts = count_tags(
+///     Path::new("denmark.osm.pbf"),
+///     &CountTagsOptions {
+///         expressions: vec!["w/highway=*".parse()?],
+///         min_count: 100,
+///         ..CountTagsOptions::default()
+///     },
+///     host,
+/// )?;
+/// for row in &counts.rows {
+///     println!("{} {}", row.count, row.value.as_deref().unwrap_or_default());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+// Parallel pread workers: each worker reads a blob through a validator
+// projection (`tally`), counts its tags by string table index, and merges the
+// blob's distinct rows into one table shared by every worker, sharded by row
+// hash with a mutex per shard (`table`). No per-blob map crosses a channel and
+// no single thread does the merging: a lone consumer merging per-blob maps was
+// the whole wall at planet, with the workers parked behind it. Per-worker
+// whole-file maps are not kept either (that shape held roughly the global
+// cardinality once per worker). Transient per-worker storage includes the
+// block-local predicate cache and the blob's distinct selected index pairs and
+// keys.
+//
+// The table is not bounded independently of input: for D distinct selected
+// key/value pairs whose value bytes total S, and K distinct keys of total
+// length L, it needs O(D + S) for the pairs plus at most O(K + L) per shard
+// for the keys (a key is interned once in each shard holding a pair or the
+// row of it), plus hash-table capacity overhead. A run counting keys only
+// holds no pairs. Early eviction can lose a later threshold crossing, and a
+// sketch would change the exact-count contract.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub fn tags_count<'a>(
+pub fn count_tags<'a>(
     input: impl Into<InputSource<'a>>,
-    opts: &TagCountOptions<'_>,
+    options: &CountTagsOptions,
     host: &crate::host::Host,
 ) -> Result<TagCounts> {
     let host = &host.enter()?;
     let input = input.into();
     host.invocation
-        .decided(|| tags_count_inner(input, opts, host))
+        .decided(|| count_tags_inner(input, options, host))
 }
 
-fn tags_count_inner(
+fn count_tags_inner(
     input: InputSource<'_>,
-    opts: &TagCountOptions<'_>,
+    options: &CountTagsOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<TagCounts> {
-    // Deliberately reuse tags-filter's expression grammar, including its
+    // `TagExpression` is deliberately filter_by_tags' grammar, including its
     // n/w/r type prefixes. osmium tags-count treats these strings as tag
     // matchers only, so `w/highway` has different meaning between the tools.
-    // Parsed before the input is probed, so a malformed expression is refused
-    // without touching the file.
-    let expressions = if opts.expressions.is_empty() {
-        None
-    } else {
-        Some(parse_expressions(opts.expressions)?)
-    };
-
     // The optional indexdata probe and the schedule walk each open their own
     // file description. The classify pool preads through the walker's
     // descriptor. Both opens use this one pin, so a file
@@ -248,21 +338,22 @@ fn tags_count_inner(
     // of the input.
     let pin = input.pin(host)?;
 
-    let plan = Plan::new(opts.type_filter, expressions.as_deref());
-    let selection = Selection::new(expressions.as_deref());
+    let plan = Plan::new(options);
+    let selection = Selection::new(options.restriction());
 
-    // Indexdata is demanded only where the run skips blobs on it. With no
-    // single-kind filter and no kind-restricting expression the schedule
-    // holds every data blob whatever the file carries, so an unindexed input
-    // costs nothing and there is no slower path for `force` to grant. A
-    // forced run still selects every element by its decoded kind; only the
+    // Indexdata is demanded only where the run skips blobs on it, so never
+    // when its claims are distrusted. With no single-kind filter and no
+    // kind-restricting expression no blob is skipped on indexdata (one can
+    // still be on its tag keys, which an unindexed file may carry), so an
+    // unindexed input costs nothing and there is no slower path to permit. A
+    // permitted run still selects every element by its decoded kind; only the
     // blob skipping is lost. A partially indexed file is refused by the
     // schedule walk either way.
     if plan.requires_indexdata() {
         require_indexdata(
             &pin,
-            opts.direct_io,
-            opts.force,
+            options.direct_reads,
+            options.allow_unindexed,
             "input PBF has no blob-level indexdata. Without it, blobs cannot be skipped by \
              element type, so blobs of unselected types are decompressed too.",
             host,
@@ -271,11 +362,11 @@ fn tags_count_inner(
 
     host.invocation.marker("TAGSCOUNT_START");
 
-    let table = count_blobs(&pin, &plan, &selection, opts.parallelism.fixed(), host)?;
+    let table = count_blobs(&pin, &plan, &selection, options.parallelism.fixed(), host)?;
 
     host.invocation.marker("TAGSCOUNT_DRAIN_START");
-    let (mut results, stats) = table.into_counts(
-        |count| count >= opts.min_count && opts.max_count.is_none_or(|max| count <= max),
+    let mut counts = table.into_counts(
+        |count| count >= options.min_count && options.max_count.is_none_or(|max| count <= max),
         &host.invocation,
     )?;
 
@@ -283,23 +374,23 @@ fn tags_count_inner(
     // order (it compares `key` against `key NUL value`) for every key without
     // a NUL byte. Rows are unique by name, so the name orders need no count
     // tie-break; it is kept only to make the order total on its face.
-    results.sort_by(|a, b| match opts.sort {
-        TagCountSort::CountDesc => b
+    counts.rows.sort_by(|a, b| match options.order {
+        TagCountOrder::CountDesc => b
             .count
             .cmp(&a.count)
             .then_with(|| a.key.cmp(&b.key))
             .then_with(|| a.value.cmp(&b.value)),
-        TagCountSort::CountAsc => a
+        TagCountOrder::CountAsc => a
             .count
             .cmp(&b.count)
             .then_with(|| a.key.cmp(&b.key))
             .then_with(|| a.value.cmp(&b.value)),
-        TagCountSort::NameAsc => a
+        TagCountOrder::NameAsc => a
             .key
             .cmp(&b.key)
             .then_with(|| a.value.cmp(&b.value))
             .then_with(|| b.count.cmp(&a.count)),
-        TagCountSort::NameDesc => b
+        TagCountOrder::NameDesc => b
             .key
             .cmp(&a.key)
             .then_with(|| b.value.cmp(&a.value))
@@ -308,10 +399,7 @@ fn tags_count_inner(
 
     host.invocation.marker("TAGSCOUNT_DRAIN_END");
     host.invocation.marker("TAGSCOUNT_END");
-    Ok(TagCounts {
-        rows: results,
-        stats,
-    })
+    Ok(counts)
 }
 
 fn count_blobs(
@@ -341,6 +429,7 @@ fn count_blobs(
             blob: plan.blob_filter.as_ref(),
             ..classify::StreamFilter::ALL
         },
+        plan.claims,
         thread_override,
         init,
         tally_blob,

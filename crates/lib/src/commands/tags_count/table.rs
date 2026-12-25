@@ -26,7 +26,7 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
 
-use super::{TagCount, TagCountStats};
+use super::{TagCount, TagCounts};
 use crate::counters::Stopwatch;
 use crate::error::{Error, Result};
 use crate::tunables::{TAGS_COUNT_ARENA_CHUNK_BYTES, TAGS_COUNT_SHARD_BITS};
@@ -46,7 +46,7 @@ pub(super) fn key_hash(key: &[u8]) -> u64 {
 }
 
 fn too_long() -> Error {
-    Error::internal("inspect tags: a tag string too long for the count table")
+    Error::internal("counting tags: a tag string too long for the count table")
 }
 
 /// Where a string lies in a [`ChunkArena`]: chunk number, offset, length.
@@ -243,7 +243,7 @@ pub(super) struct CountTable {
 /// fails instead of reading them (the panic itself also propagates when the
 /// pool's scope joins).
 fn poisoned() -> Error {
-    Error::internal("inspect tags: a count shard was poisoned by a panicking worker")
+    Error::internal("counting tags: a count shard was poisoned by a panicking worker")
 }
 
 impl CountTable {
@@ -305,7 +305,7 @@ impl CountTable {
     fn shard(&self, index: usize) -> Result<&Mutex<Shard>> {
         self.shards
             .get(index)
-            .ok_or_else(|| Error::internal("inspect tags: shard index out of range"))
+            .ok_or_else(|| Error::internal("counting tags: shard index out of range"))
     }
 
     /// Shard `index`, locked, if no peer holds it now.
@@ -345,8 +345,7 @@ impl CountTable {
     }
 
     /// Every row whose count `keep` admits, as owned rows, unsorted, with
-    /// the run's figures: every distinct key row and pair row the table
-    /// holds and how many `keep` admitted. A row lives in exactly one shard
+    /// the number of distinct key rows and pair rows the table holds. A row lives in exactly one shard
     /// (shards split by row hash, rows compare by bytes), so the sum over the
     /// shards is the exact distinct count. A key slot with a zero count is
     /// storage for pairs, never a row, whatever `keep` says of zero.
@@ -358,7 +357,7 @@ impl CountTable {
         self,
         keep: impl Fn(u64) -> bool,
         cancel: &crate::host::Recorder,
-    ) -> Result<(Vec<TagCount>, TagCountStats)> {
+    ) -> Result<TagCounts> {
         cancel.counter(
             "tags_count_shard_lock_wait_ns",
             self.lock_wait_ns.load(Ordering::Relaxed),
@@ -404,7 +403,7 @@ impl CountTable {
         let text = |bytes: &[u8]| -> Result<String> {
             std::str::from_utf8(bytes)
                 .map(str::to_owned)
-                .map_err(|_| Error::internal("inspect tags: a counted string is not UTF-8"))
+                .map_err(|_| Error::internal("counting tags: a counted string is not UTF-8"))
         };
         let mut rows = Vec::with_capacity(retained);
         for shard in shards {
@@ -426,12 +425,11 @@ impl CountTable {
                 });
             }
         }
-        let stats = TagCountStats {
+        Ok(TagCounts {
+            rows,
             key_rows: key_rows as u64,
             pair_rows: pair_rows as u64,
-            retained_rows: retained as u64,
-        };
-        Ok((rows, stats))
+        })
     }
 }
 
@@ -535,8 +533,10 @@ mod tests {
             .unwrap()
             .add_key(hash, "a", 3)
             .unwrap();
-        let (rows, stats) = table.into_counts(|_| true, &host.invocation).unwrap();
-        let mut got: Vec<_> = rows
+        let counts = table.into_counts(|_| true, &host.invocation).unwrap();
+        assert_eq!((counts.key_rows, counts.pair_rows), (1, 3));
+        let mut got: Vec<_> = counts
+            .rows
             .into_iter()
             .map(|r| (r.key, r.value, r.count))
             .collect();
@@ -550,10 +550,6 @@ mod tests {
                 row("a", Some("x"), 2),
                 row("b", Some("y"), 1),
             ]
-        );
-        assert_eq!(
-            (stats.key_rows, stats.pair_rows, stats.retained_rows),
-            (1, 3, 4)
         );
     }
 }

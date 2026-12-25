@@ -114,6 +114,20 @@
     `nodes_written`, `nodes_dropped` and `relations_written` for
     `nodes_copied_claimed`, `nodes_dropped_claimed` and
     `relations_copied_claimed`; `nodes_read` was the sum of all for nodes.
+- `pbfhogg::tags_count` and `pbfhogg::digest` moved to `pbfhogg::inspect`.
+  More fields can be added to the results without notice
+  (`#[non_exhaustive]`):
+  - `tags_count` is `count_tags`. Its options, now `CountTagsOptions`, have
+    defaults and own their parsed `TagExpression`s, so `requires_indexdata`
+    returns a plain `bool`. `type_filter` is a plain `TypeFilter`, by default
+    `TypeFilter::all()`, `force` is `allow_unindexed`, and `sort` is
+    `order`, with `TagCountSort` now `TagCountOrder`. `TagCountStats` is gone:
+    `key_rows` and `pair_rows` are in `TagCounts`, and `retained_rows` was the
+    number of rows;
+  - `digest` takes the form and direct reads in a `DigestOptions`. `Form` is
+    `DigestForm`. `ALGORITHM` and `FULL_DOMAIN` are no longer public API;
+  - `tag_expr::validate_expressions` is gone: parse each text as a
+    `TagExpression`.
 - `pbfhogg::degrade` is no longer public API. The command `degrade` stays.
 - `pbfhogg::write::WriteOptions` is gone: each operation has the settings that
   apply to it as fields of its own options. `backend` is an
@@ -138,6 +152,10 @@
   `pbfhogg::transform`: put PBFs together, merge sorted ones, replace wrong
   indexdata, sort, renumber, give ways the locations of their nodes, and
   change how many elements a blob holds.
+- An `inspect` library feature with a documented module, `pbfhogg::inspect`:
+  count tags, and compute a digest that tells whether two PBFs hold the same.
+- `CountTagsOptions::distrust_blob_indexes` counts from the elements alone,
+  where false indexdata or a false list of tag keys can hide some.
 - `pbfhogg::ElementId`, the kind and ID of an element, read from and written
   as text such as `w123`.
 - Regions can be read from GeoJSON text, with `Polygon::from_geojson`, and

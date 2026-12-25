@@ -97,7 +97,7 @@ else it is a refusal, exit 2, with nothing published. Adopted by:
   every kind lie in its input is refused;
 - extract in every strategy and multi-extract, including their raw node and
   way scans and the raw-copy candidate scan;
-- tags-filter (two-pass and `-R`), tags-count (so `inspect --tags --type`),
+- tags-filter (two-pass and `-R`), tags-count (so `inspect tags --type`),
   `inspect --nodes`, getid (include, `removeid`, `--add-referenced`,
   `--id-osm-file`) and getparents;
 - ordinary export, for every blob it decodes: it skips a blob claiming relations,
@@ -116,8 +116,9 @@ else it is a refusal, exit 2, with nothing published. Adopted by:
 
 `time-filter` builds no per-kind schedule and reads no indexdata, so it has
 no kind claim to refuse (its order checks are below).
-`tags-filter --distrust-metadata` and `sort --distrust-metadata` believe no
-claim and are never refused. A blob a phase skips or copies on its claim without decoding
+`tags-filter --distrust-metadata`, `sort --distrust-metadata` and the
+library's `count_tags` with `distrust_blob_indexes` believe no
+claim and are never refused for one. A blob a phase skips or copies on its claim without decoding
 it is still believed, which is the residual the table below records; in
 getid's single-pass scan, which handles every decoded element by
 its real kind, the refusal makes a lie visible rather than changes an
@@ -634,5 +635,7 @@ Current behaviour recorded as such, not as a contract to preserve:
   whose first data blob is not. The report's `Indexed:` line and
   `--get indexed` answer across every data blob, and `--indexed` refuses
   every report flag, so the two answers are never printed together.
-- Only `tags-filter`, `inspect` and `sort` have `--distrust-metadata`; every
+- Only `tags-filter`, `inspect` and `sort` have `--distrust-metadata`
+  (`inspect tags` has not, though the library's `count_tags` can be told to
+  decode every blob); every
   other command believes the claims with no way to decline them.

@@ -22,7 +22,7 @@ pub(crate) mod degrade;
 #[cfg(feature = "changes")]
 pub(crate) mod diff;
 #[cfg(feature = "inspect")]
-pub mod digest;
+pub(crate) mod digest;
 #[cfg(feature = "geojson")]
 pub mod export;
 #[cfg(feature = "subset")]
@@ -32,7 +32,7 @@ pub(crate) mod getid;
 #[cfg(feature = "subset")]
 pub(crate) mod getparents;
 #[cfg(feature = "inspect")]
-pub mod inspect;
+pub(crate) mod inspect;
 #[cfg(feature = "changes")]
 pub(crate) mod merge_changes;
 #[cfg(feature = "transform")]
@@ -42,7 +42,7 @@ pub(crate) mod repack;
 #[cfg(feature = "transform")]
 pub(crate) mod sort;
 #[cfg(feature = "inspect")]
-pub mod tags_count;
+pub(crate) mod tags_count;
 // One operation in two groups: `subset` filters a PBF, `changes` an OSC.
 #[cfg(any(feature = "changes", feature = "subset"))]
 pub(crate) mod tags_filter;

@@ -1,25 +1,39 @@
-//! Integration tests for `tags_count` (the library backing for
-//! `pbfhogg inspect --tags`). `tags_count` had no prior integration
-//! coverage, so this file seeds a minimal test plus the parallel
-//! classify parity check called out in the testing-infra sprint. The
-//! tag-index skip test, which needs the binary, is the CLI package's
+//! `inspect::count_tags`: what is counted, the order of the rows, the options,
+//! and what false indexdata and tag key lists do. The test that skips by an
+//! honest tag key list, which needs the binary, is the CLI package's
 //! crates/cli/tests/cli_tags_count.rs.
 
 use crate::common::{generate_nodes, generate_ways, write_multi_block_test_pbf};
-use pbfhogg::tags_count::{TagCount, TagCountOptions, TagCountSort, tags_count};
+use pbfhogg::inspect::{CountTagsOptions, TagCount, TagCountOrder, count_tags};
+use pbfhogg::{TagExpression, TypeFilter};
 
-fn default_opts() -> TagCountOptions<'static> {
-    TagCountOptions {
-        min_count: 0,
-        max_count: None,
-        sort: TagCountSort::NameAsc,
-        expressions: &[],
-        type_filter: None,
-        direct_io: false,
-        force: true,
+/// Rows by name, one worker, and permission for input without indexdata.
+fn by_name() -> CountTagsOptions {
+    CountTagsOptions {
+        order: TagCountOrder::NameAsc,
+        allow_unindexed: true,
         parallelism: pbfhogg::Parallelism::from_jobs(1),
+        ..CountTagsOptions::default()
     }
 }
+
+fn parsed(texts: &[&str]) -> Vec<TagExpression> {
+    texts
+        .iter()
+        .map(|text| text.parse().expect("expression"))
+        .collect()
+}
+
+const NODES_ONLY: TypeFilter = TypeFilter {
+    nodes: true,
+    ways: false,
+    relations: false,
+};
+const WAYS_ONLY: TypeFilter = TypeFilter {
+    nodes: false,
+    ways: true,
+    relations: false,
+};
 
 /// `(key, value, count)` of every row, `None` for a key row, in the order
 /// the run returned them.
@@ -59,14 +73,14 @@ fn tag_counts_refuse_a_late_partial_index_after_workers_start() {
 
     let dir = crate::common::test_scratch();
     let input = dir.path().join("late-index.osm.pbf");
-    let opts = TagCountOptions {
-        force: false,
-        ..default_opts()
+    let opts = CountTagsOptions {
+        allow_unindexed: false,
+        ..by_name()
     };
     // The tail lies beyond the producer batches and the dispatch queue.
     const NODE_BLOBS: usize = 2_048;
     crate::common::write_many_block_pbf(&input, NODE_BLOBS);
-    let clean = tags_count(&input, &opts, &crate::common::test_host()).expect("count indexed tags");
+    let clean = count_tags(&input, &opts, &crate::common::test_host()).expect("count indexed tags");
     assert_eq!(
         listed(clean.rows),
         [
@@ -88,7 +102,7 @@ fn tag_counts_refuse_a_late_partial_index_after_workers_start() {
             invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
             ..crate::common::test_host()
         };
-        let Err(error) = tags_count(&input, &opts, &host) else {
+        let Err(error) = count_tags(&input, &opts, &host) else {
             panic!("counted tags in a malformed fixture");
         };
         assert!(ran.0.load(Ordering::Relaxed));
@@ -147,10 +161,9 @@ fn keys_and_pairs_follow_the_expressions() {
     write_basic(&input);
     let host = crate::common::test_host();
     let run = |exprs: &[&str]| {
-        let exprs: Vec<String> = exprs.iter().map(|&e| e.to_string()).collect();
-        let mut opts = default_opts();
-        opts.expressions = &exprs;
-        listed(tags_count(&input, &opts, &host).expect("tags_count").rows)
+        let mut opts = by_name();
+        opts.expressions = parsed(exprs);
+        listed(count_tags(&input, &opts, &host).expect("count_tags").rows)
     };
 
     assert_eq!(
@@ -193,15 +206,11 @@ fn rows_sort_as_osmium_names_do() {
     let input = dir.path().join("input.osm.pbf");
     write_basic(&input);
     let host = crate::common::test_host();
-    let exprs: Vec<String> = ["amenity", "amenity=*", "highway"]
-        .iter()
-        .map(|&e| e.to_string())
-        .collect();
-    let run = |sort| {
-        let mut opts = default_opts();
-        opts.expressions = &exprs;
-        opts.sort = sort;
-        listed(tags_count(&input, &opts, &host).expect("tags_count").rows)
+    let run = |order| {
+        let mut opts = by_name();
+        opts.expressions = parsed(&["amenity", "amenity=*", "highway"]);
+        opts.order = order;
+        listed(count_tags(&input, &opts, &host).expect("count_tags").rows)
     };
     let (k_amenity, empty, cafe, k_highway) = (
         key("amenity", 4),
@@ -210,7 +219,7 @@ fn rows_sort_as_osmium_names_do() {
         key("highway", 4),
     );
     assert_eq!(
-        run(TagCountSort::CountDesc),
+        run(TagCountOrder::CountDesc),
         vec![
             k_amenity.clone(),
             k_highway.clone(),
@@ -219,7 +228,7 @@ fn rows_sort_as_osmium_names_do() {
         ]
     );
     assert_eq!(
-        run(TagCountSort::CountAsc),
+        run(TagCountOrder::CountAsc),
         vec![
             empty.clone(),
             cafe.clone(),
@@ -228,38 +237,28 @@ fn rows_sort_as_osmium_names_do() {
         ]
     );
     assert_eq!(
-        run(TagCountSort::NameDesc),
+        run(TagCountOrder::NameDesc),
         vec![k_highway, cafe, empty, k_amenity]
     );
 }
 
 /// The run's figures: each kind of row the run selected, whatever the
 /// count thresholds keep, and only the type filter and expressions narrow
-/// them; `retained_rows` is the rows returned, of both kinds. None moves
-/// when the caller edits the rows afterwards.
+/// them.
 #[test]
-fn stats_count_distinct_rows_before_the_thresholds() {
+fn row_totals_are_from_before_the_thresholds() {
     let dir = crate::common::test_scratch();
     let input = dir.path().join("input.osm.pbf");
     write_basic(&input);
     let host = crate::common::test_host();
 
-    let run = |opts: &TagCountOptions<'_>| {
-        let counts = tags_count(&input, opts, &host).expect("tags_count");
-        assert_eq!(
-            counts.stats.retained_rows,
-            counts.rows.len() as u64,
-            "retained_rows is the rows returned"
-        );
-        (
-            counts.stats.key_rows,
-            counts.stats.pair_rows,
-            counts.stats.retained_rows,
-        )
+    let run = |opts: &CountTagsOptions| {
+        let counts = count_tags(&input, opts, &host).expect("count_tags");
+        (counts.key_rows, counts.pair_rows, counts.rows.len())
     };
 
     // Every threshold sees the same three keys: amenity 4, highway 4, shop 2.
-    let mut opts = default_opts();
+    let mut opts = by_name();
     assert_eq!(run(&opts), (3, 0, 3));
     opts.min_count = 3;
     assert_eq!(run(&opts), (3, 0, 2));
@@ -268,35 +267,24 @@ fn stats_count_distinct_rows_before_the_thresholds() {
     opts.min_count = 0;
     opts.max_count = Some(2);
     assert_eq!(run(&opts), (3, 0, 1));
+    opts.min_count = 3;
+    assert_eq!(run(&opts), (3, 0, 0), "no count is within both limits");
 
     // The type filter and the expressions narrow what is counted; the
     // thresholds apply to both kinds of row.
-    let mut opts = default_opts();
-    opts.type_filter = Some(pbfhogg::TypeFilter {
-        nodes: true,
-        ways: false,
-        relations: false,
-    });
+    let mut opts = by_name();
+    opts.type_filter = NODES_ONLY;
     assert_eq!(run(&opts), (2, 0, 2));
-    let exprs = vec!["highway".to_string(), "*=*".to_string()];
-    let mut opts = default_opts();
-    opts.expressions = &exprs;
+    opts.type_filter = TypeFilter::none();
+    assert_eq!(run(&opts), (0, 0, 0));
+    let mut opts = by_name();
+    opts.expressions = parsed(&["highway", "*=*"]);
     assert_eq!(run(&opts), (1, 5, 6));
     opts.min_count = 3;
     assert_eq!(
         run(&opts),
         (1, 5, 3),
         "highway, amenity=cafe, highway=primary"
-    );
-
-    // The summary is the run's, not the rows' current state.
-    let mut counts = tags_count(&input, &opts, &host).expect("tags_count");
-    counts.rows.clear();
-    let mut line = Vec::new();
-    counts.stats.write_summary(&mut line).expect("write");
-    assert_eq!(
-        String::from_utf8(line).expect("utf-8"),
-        "1 key rows and 5 key/value rows counted, 3 passed the count thresholds\n"
     );
 }
 
@@ -324,16 +312,15 @@ fn tags_count_parallel_classify_parity() {
     // Keys alone, pairs alone, and both routes at once.
     let selections: [&[&str]; 3] = [&[], &["*=*"], &["amenity", "outdoor_seating=*"]];
     for exprs in selections {
-        let exprs: Vec<String> = exprs.iter().map(|&e| e.to_string()).collect();
-        let mut opts = default_opts();
-        opts.expressions = &exprs;
+        let mut opts = by_name();
+        opts.expressions = parsed(exprs);
         opts.parallelism = pbfhogg::Parallelism::from_jobs(1);
-        let seq = tags_count(&input, &opts, &crate::common::test_host())
-            .expect("tags_count seq")
+        let seq = count_tags(&input, &opts, &crate::common::test_host())
+            .expect("count_tags seq")
             .rows;
         opts.parallelism = pbfhogg::Parallelism::from_jobs(4);
-        let par = tags_count(&input, &opts, &crate::common::test_host())
-            .expect("tags_count par")
+        let par = count_tags(&input, &opts, &crate::common::test_host())
+            .expect("count_tags par")
             .rows;
         // NameAsc orders both runs the same way, since names are unique.
         let (seq, par) = (listed(seq), listed(par));
@@ -364,12 +351,11 @@ fn an_unconstrainable_key_matcher_does_not_skip_blobs() {
     }
     write_multi_block_test_pbf(&input, &nodes, &[], &[], 10);
 
-    let exprs = vec!["amenity=cafe".to_string(), "*=yes".to_string()];
-    let mut opts = default_opts();
-    opts.expressions = &exprs;
+    let mut opts = by_name();
+    opts.expressions = parsed(&["amenity=cafe", "*=yes"]);
     let got = listed(
-        tags_count(&input, &opts, &crate::common::test_host())
-            .expect("tags_count")
+        count_tags(&input, &opts, &crate::common::test_host())
+            .expect("count_tags")
             .rows,
     );
 
@@ -435,14 +421,14 @@ fn assert_contradiction(
 
 /// A blob decoded under a kind claim that holds another kind is refused,
 /// whether or not a type filter narrowed the schedule; the honest file
-/// counts both kinds. This is also `inspect --tags --type`.
+/// counts both kinds.
 #[test]
 fn tags_count_refuses_a_blob_holding_another_kind_than_it_claims() {
     let dir = crate::common::test_scratch();
     let host = crate::common::test_host();
 
     let honest = claim_fixture(dir.path(), None);
-    let counts = tags_count(&honest, &default_opts(), &host)
+    let counts = count_tags(&honest, &by_name(), &host)
         .expect("honest claims run")
         .rows;
     assert_eq!(counts.len(), 2, "the keys amenity and highway");
@@ -450,7 +436,7 @@ fn tags_count_refuses_a_blob_holding_another_kind_than_it_claims() {
     // No filter: every blob is scheduled, the way blob claims nodes.
     let dir2 = crate::common::test_scratch();
     let forged = claim_fixture(dir2.path(), Some((WAY_BLOB, 0)));
-    let Err(err) = tags_count(&forged, &default_opts(), &host) else {
+    let Err(err) = count_tags(&forged, &by_name(), &host) else {
         panic!("a lying claim must be refused");
     };
     assert_contradiction(
@@ -460,16 +446,12 @@ fn tags_count_refuses_a_blob_holding_another_kind_than_it_claims() {
         WAY_BLOB,
     );
 
-    // `--type way`: the node blob claiming ways is scheduled and decoded.
+    // Ways only: the node blob claiming ways is scheduled and decoded.
     let dir3 = crate::common::test_scratch();
     let forged = claim_fixture(dir3.path(), Some((NODE_BLOB, 1)));
-    let mut opts = default_opts();
-    opts.type_filter = Some(pbfhogg::TypeFilter {
-        nodes: false,
-        ways: true,
-        relations: false,
-    });
-    let Err(err) = tags_count(&forged, &opts, &host) else {
+    let mut opts = by_name();
+    opts.type_filter = WAYS_ONLY;
+    let Err(err) = count_tags(&forged, &opts, &host) else {
         panic!("a lying claim must be refused");
     };
     assert_contradiction(
@@ -478,4 +460,203 @@ fn tags_count_refuses_a_blob_holding_another_kind_than_it_claims() {
         pbfhogg::ElementKind::Node,
         NODE_BLOB,
     );
+}
+
+/// The default options count every key, the most frequent first, on a file with
+/// indexdata and on one without. An empty list of expressions is no list that
+/// matches nothing.
+#[test]
+fn default_options_count_every_key() {
+    let dir = crate::common::test_scratch();
+    let indexed = dir.path().join("indexed.osm.pbf");
+    write_basic(&indexed);
+    let unindexed = dir.path().join("unindexed.osm.pbf");
+    crate::common::write_multi_block_non_indexed_pbf(
+        &unindexed,
+        &generate_nodes(3, 1)
+            .into_iter()
+            .map(|mut n| {
+                n.tags = vec![("shop", "bakery")];
+                n
+            })
+            .collect::<Vec<_>>(),
+        &[],
+        &[],
+        100,
+    );
+    let options = CountTagsOptions::default();
+    assert!(!options.requires_indexdata());
+    let host = crate::common::test_host();
+    let counts = count_tags(&indexed, &options, &host).expect("indexed");
+    assert_eq!((counts.key_rows, counts.pair_rows), (3, 0));
+    assert_eq!(
+        listed(counts.rows),
+        [key("amenity", 4), key("highway", 4), key("shop", 2)]
+    );
+    let counts = count_tags(&unindexed, &options, &host).expect("unindexed");
+    assert_eq!(listed(counts.rows), [key("shop", 3)]);
+}
+
+/// A false kind claim or list of tag keys that keeps a blob from being decoded
+/// makes the count too low without an error. With `distrust_blob_indexes`
+/// every blob is decoded, a false claim is no error, and the counts are those
+/// of the elements.
+#[test]
+fn distrust_counts_what_false_indexes_hide() {
+    let dir = crate::common::test_scratch();
+    let host = crate::common::test_host();
+    let run = |path: &std::path::Path, options: &CountTagsOptions| {
+        listed(count_tags(path, options, &host).expect("count").rows)
+    };
+    let distrusting = |options: &CountTagsOptions| CountTagsOptions {
+        distrust_blob_indexes: true,
+        allow_unindexed: false,
+        ..options.clone()
+    };
+    let highway = || CountTagsOptions {
+        expressions: parsed(&["highway"]),
+        ..by_name()
+    };
+
+    // The way blob claims to hold nodes.
+    let lying = claim_fixture(dir.path(), Some((WAY_BLOB, 0)));
+    for options in [
+        CountTagsOptions {
+            type_filter: WAYS_ONLY,
+            ..by_name()
+        },
+        CountTagsOptions {
+            expressions: parsed(&["w/highway"]),
+            ..by_name()
+        },
+    ] {
+        assert!(options.requires_indexdata());
+        assert_eq!(run(&lying, &options), [], "{options:?}");
+        let options = distrusting(&options);
+        assert!(!options.requires_indexdata());
+        assert_eq!(run(&lying, &options), [key("highway", 1)], "{options:?}");
+    }
+    let every_key = distrusting(&by_name());
+    assert_eq!(
+        run(&lying, &every_key),
+        [key("amenity", 2), key("highway", 1)],
+        "a decoded blob with a false claim is no error"
+    );
+
+    // The way blob's list of tag keys names another key.
+    let honest = std::fs::read(claim_fixture(dir.path(), None)).expect("read");
+    let wrong_keys = dir.path().join("wrong-keys.osm.pbf");
+    let mut keys = crate::common::adversarial::blob_header_tagdata(&honest, WAY_BLOB)
+        .expect("a list of tag keys");
+    let at = keys
+        .windows(7)
+        .position(|w| w == b"highway")
+        .expect("the key is listed");
+    keys[at..at + 7].copy_from_slice(b"railway");
+    std::fs::write(
+        &wrong_keys,
+        crate::common::adversarial::replace_blob_header_tagdata(&honest, WAY_BLOB, &keys),
+    )
+    .expect("write");
+    assert!(!highway().requires_indexdata());
+    assert_eq!(run(&wrong_keys, &highway()), []);
+    assert_eq!(
+        run(&wrong_keys, &distrusting(&highway())),
+        [key("highway", 1)]
+    );
+}
+
+/// Distrusting the indexdata does not waive the refusal of a file that has it
+/// on only some of its blobs.
+#[test]
+fn distrust_still_refuses_a_partially_indexed_file() {
+    use pbfhogg::block_builder::BlockBuilder;
+    use pbfhogg::writer::{Compression, PbfWriter};
+
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("partial.osm.pbf");
+    write_basic(&input);
+    let mut writer = PbfWriter::new(std::fs::read(&input).expect("read"), Compression::None);
+    let mut tail = BlockBuilder::new();
+    tail.add_way(9_000, [("tail", "yes")], &[1, 2], None);
+    writer
+        .write_primitive_block_no_indexdata(tail.take().expect("tail").expect("block"))
+        .expect("write");
+    std::fs::write(&input, writer.into_inner().expect("bytes")).expect("write");
+    let options = CountTagsOptions {
+        distrust_blob_indexes: true,
+        ..by_name()
+    };
+    let error = count_tags(&input, &options, &crate::common::test_host())
+        .expect_err("a partially indexed file is refused");
+    assert!(
+        matches!(
+            error.kind(),
+            pbfhogg::ErrorKind::MissingIndexdata { partial: true, .. }
+        ),
+        "{error:?}"
+    );
+}
+
+/// Without any indexdata, a count of one kind needs permission or distrust,
+/// and one of two kinds neither. Distrust decodes every blob but still counts
+/// only what was asked for: `highway` is on nodes too.
+#[test]
+fn unindexed_input_is_admitted_by_what_the_count_would_skip() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("unindexed.osm.pbf");
+    let mut nodes = generate_nodes(3, 1);
+    for n in &mut nodes {
+        n.tags = vec![("highway", "crossing")];
+    }
+    let mut ways = generate_ways(2, 1_000, 2, 1);
+    for w in &mut ways {
+        w.tags = vec![("highway", "primary")];
+    }
+    let relation = crate::common::TestRelation {
+        id: 5,
+        members: Vec::new(),
+        tags: vec![("highway", "route")],
+        meta: None,
+    };
+    crate::common::write_multi_block_non_indexed_pbf(&input, &nodes, &ways, &[relation], 100);
+    let host = crate::common::test_host();
+    let base = || CountTagsOptions {
+        allow_unindexed: false,
+        ..by_name()
+    };
+    let one_kind = [
+        CountTagsOptions {
+            type_filter: WAYS_ONLY,
+            ..base()
+        },
+        CountTagsOptions {
+            expressions: parsed(&["w/highway"]),
+            ..base()
+        },
+    ];
+    for mut options in one_kind {
+        let error = count_tags(&input, &options, &host).expect_err("refused");
+        assert!(
+            matches!(
+                error.kind(),
+                pbfhogg::ErrorKind::MissingIndexdata { partial: false, .. }
+            ),
+            "{error:?}"
+        );
+        options.distrust_blob_indexes = true;
+        let counts = count_tags(&input, &options, &host).expect("distrusted");
+        assert_eq!(listed(counts.rows), [key("highway", 2)], "{options:?}");
+    }
+    let two_kinds = CountTagsOptions {
+        type_filter: TypeFilter {
+            nodes: true,
+            ways: true,
+            relations: false,
+        },
+        ..base()
+    };
+    assert!(!two_kinds.requires_indexdata());
+    let counts = count_tags(&input, &two_kinds, &host).expect("two kinds");
+    assert_eq!(listed(counts.rows), [key("highway", 5)]);
 }

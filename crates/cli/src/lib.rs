@@ -41,11 +41,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use pbfhogg::CleanAttrs;
 use pbfhogg::ElementKind;
 use pbfhogg::geocode_index::builder::BuildConfig as GeocodeBuildConfig;
+use pbfhogg::inspect::{CountTagsOptions, TagCountOrder};
 use pbfhogg::subset::{
     ElementIds, ExtractManyOptions, ExtractOptions, FilterByTagsOptions, References,
     RemoveByIdOptions, SelectByIdOptions, SelectParentsOptions, SnapshotAtOptions,
 };
-use pbfhogg::tags_count::TagCountSort;
 use pbfhogg::transform::{
     AddLocationsToWaysOptions, ConcatenateOptions, DegradeFlags, DegradeOptions, DropSpec,
     LocationIndex, MergeOptions, ReindexOptions, RenumberOptions, RepackOptions, SortOptions,
@@ -1397,7 +1397,7 @@ enum DigestForm {
     ContentLocations,
 }
 
-impl From<DigestForm> for pbfhogg::digest::Form {
+impl From<DigestForm> for pbfhogg::inspect::DigestForm {
     fn from(arg: DigestForm) -> Self {
         match arg {
             DigestForm::Full => Self::Full,
@@ -1486,7 +1486,7 @@ enum TagSortArg {
     NameDesc,
 }
 
-impl From<TagSortArg> for TagCountSort {
+impl From<TagSortArg> for TagCountOrder {
     fn from(value: TagSortArg) -> Self {
         match value {
             TagSortArg::CountDesc => Self::CountDesc,
@@ -3245,7 +3245,11 @@ pub fn run() -> process::ExitCode {
                     }
                 },
                 Command::Digest { file, form, io } => {
-                    let digest = pbfhogg::digest::digest(&file, form.into(), io.direct_io, &host)?;
+                    let options = pbfhogg::inspect::DigestOptions {
+                        form: form.into(),
+                        direct_reads: io.direct_io,
+                    };
+                    let digest = pbfhogg::inspect::digest(&file, &options, &host)?;
                     let mut out = output::buffered();
                     digest.write_report(&mut out)?;
                     out.flush()?;
@@ -3495,17 +3499,23 @@ pub fn run() -> process::ExitCode {
                         force: tags_force,
                     }) = subcommand
                     {
-                        run_tags_count(
-                            &tags_file,
+                        let options = CountTagsOptions {
+                            // Parsed by `run_tags_count`.
+                            expressions: Vec::new(),
+                            type_filter: TypeFilter::or_all(type_filter),
                             min_count,
                             max_count,
-                            sort.into(),
+                            order: sort.into(),
+                            parallelism: tags_jobs,
+                            distrust_blob_indexes: false,
+                            allow_unindexed: tags_force.force,
+                            direct_reads: tags_io.direct_io,
+                        };
+                        run_tags_count(
+                            &tags_file,
                             expressions_file.as_deref(),
                             &expressions,
-                            type_filter,
-                            tags_jobs,
-                            tags_io.direct_io,
-                            tags_force.force,
+                            options,
                             &host,
                         )
                     } else {
@@ -4232,40 +4242,27 @@ fn stop_reason<R>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `options` without the expressions, which are parsed here.
 fn run_tags_count(
     path: &std::path::Path,
-    min_count: u64,
-    max_count: Option<u64>,
-    sort: TagCountSort,
     expressions_file: Option<&std::path::Path>,
     expressions: &[String],
-    type_filter: Option<TypeFilter>,
-    parallelism: pbfhogg::Parallelism,
-    direct_io: bool,
-    force: bool,
+    mut options: CountTagsOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let all_expressions = combine_expressions(expressions_file, expressions)?;
-    pbfhogg::tag_expr::validate_expressions(&all_expressions)
+    options.expressions = all_expressions
+        .iter()
+        .map(|text| text.parse())
+        .collect::<pbfhogg::Result<_>>()
         .map_err(|e| usage(&["inspect", "tags"], format!("invalid expression: {e}")))?;
-    let opts = pbfhogg::tags_count::TagCountOptions {
-        min_count,
-        max_count,
-        sort,
-        expressions: &all_expressions,
-        type_filter,
-        direct_io,
-        force,
-        parallelism,
-    };
     // `--force` on a run that skips no blob on indexdata, which accepts
     // unindexed input anyway, is ineffective; the expressions decide that,
     // so it is refused here rather than by clap, still before the input.
-    if force && !opts.requires_indexdata()? {
+    if options.allow_unindexed && !options.requires_indexdata() {
         return Err(force_refused(&["inspect", "tags"]));
     }
-    let results = pbfhogg::tags_count::tags_count(path, &opts, host)?;
+    let results = pbfhogg::inspect::count_tags(path, &options, host)?;
 
     use pbfhogg::text_quote::Quoted;
     let mut out = output::buffered();
@@ -4286,9 +4283,15 @@ fn run_tags_count(
     }
     out.flush()?;
 
-    results
-        .stats
-        .write_summary(&mut host.diagnostics.summary_writer("tags_count.summary"))?;
+    // No `=`: a harness scraping `key=value` lines from stderr would read it as
+    // a metric.
+    writeln!(
+        host.diagnostics.summary_writer("tags_count.summary"),
+        "{} key rows and {} key/value rows counted, {} passed the count thresholds",
+        results.key_rows,
+        results.pair_rows,
+        results.rows.len(),
+    )?;
     Ok(())
 }
 

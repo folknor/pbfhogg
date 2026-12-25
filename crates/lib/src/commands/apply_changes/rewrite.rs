@@ -1084,9 +1084,14 @@ mod tests {
         assert!(full_records(a) == full_records(b), "{what}");
         #[cfg(feature = "inspect")]
         {
-            use crate::commands::digest::{Form, digest};
+            use crate::commands::digest::{DigestOptions, digest};
             let full = |path: &Path| {
-                digest(path, Form::Full, false, &crate::host::Host::for_tests()).unwrap()
+                digest(
+                    path,
+                    &DigestOptions::default(),
+                    &crate::host::Host::for_tests(),
+                )
+                .unwrap()
             };
             assert_eq!(full(a), full(b), "{what}");
         }

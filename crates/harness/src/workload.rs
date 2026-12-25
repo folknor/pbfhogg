@@ -18,8 +18,8 @@
 use crate::process::Nofile;
 use crate::protocol::{AssertionDecl, CallDecl, GeneratedKind, Role, RoleDecl, ScenarioDecl};
 use pbfhogg::CleanAttrs;
-use pbfhogg::digest::Form;
 use pbfhogg::host::{Host, PageCachePolicy};
+use pbfhogg::inspect::DigestOptions;
 use pbfhogg::subset::{ExtractManyOptions, ExtractStrategy};
 use pbfhogg::transform::{AddLocationsToWaysOptions, ConcatenateOptions, LocationIndex};
 use pbfhogg::write::OutputBackend;
@@ -410,8 +410,7 @@ pub(crate) enum Command {
     },
     Digest {
         input: &'static str,
-        form: Form,
-        direct_io: bool,
+        options: DigestOptions,
     },
     /// One `extract_many` over one ordered `OutputSet`, each region paired
     /// with its output in order.
@@ -447,7 +446,7 @@ pub(crate) enum Command {
 #[derive(Clone, Copy)]
 pub(crate) enum Returned {
     Cat { passthrough: u64, reencoded: u64 },
-    Digest(pbfhogg::digest::Digest),
+    Digest(pbfhogg::inspect::Digest),
     Counts(crate::synthetic::Counts),
     Nothing,
 }
@@ -591,15 +590,11 @@ impl Command {
                 }
                 value
             }
-            Self::Digest {
-                input,
-                form,
-                direct_io,
-            } => json!({
+            Self::Digest { input, options } => json!({
                 "command": "digest",
                 "inputs": [input],
-                "form": form.as_str(),
-                "direct_io": direct_io,
+                "form": options.form.as_str(),
+                "direct_io": options.direct_reads,
                 "host": host,
             }),
             Self::ExtractMulti {
@@ -648,12 +643,9 @@ impl Command {
                     reencoded: stats.blobs_reencoded,
                 })
             }
-            Self::Digest {
-                input,
-                form,
-                direct_io,
-            } => pbfhogg::digest::digest(env.binding(input), *form, *direct_io, host)
-                .map(Returned::Digest),
+            Self::Digest { input, options } => {
+                pbfhogg::inspect::digest(env.binding(input), options, host).map(Returned::Digest)
+            }
             Self::ExtractMulti {
                 input,
                 regions,

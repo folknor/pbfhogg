@@ -17,7 +17,7 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::digest::{Digest, Form};
+use pbfhogg::inspect::{Digest, DigestOptions};
 use pbfhogg::read::input::{InputSource, PinnedInput};
 
 use crate::common::{TestNode, write_multi_block_test_pbf};
@@ -49,7 +49,11 @@ fn run<'a>(
     direct: bool,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<Digest> {
-    pbfhogg::digest::digest(input, Form::Full, direct, host)
+    let options = DigestOptions {
+        direct_reads: direct,
+        ..DigestOptions::default()
+    };
+    pbfhogg::inspect::digest(input, &options, host)
 }
 
 /// The unreplaced input's digest, under a host of its own.

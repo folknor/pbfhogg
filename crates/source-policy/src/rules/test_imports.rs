@@ -310,8 +310,8 @@ mod tests {
     fn paths_off_the_surface_are_refused() {
         let cases: [(&str, &[&str]); 21] = [
             (
-                "use pbfhogg::tags_count::tags_count;",
-                &["pbfhogg::tags_count::tags_count"],
+                "use pbfhogg::inspect::count_tags;",
+                &["pbfhogg::inspect::count_tags"],
             ),
             (
                 "use pbfhogg::{\n    writer::PbfWriter,\n    commands::parse_rfc3339_utc,\n};",

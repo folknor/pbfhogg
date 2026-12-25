@@ -211,6 +211,8 @@ pub mod geocode_index; // format is always available; its module docs name the r
 ))]
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod idset;
+#[cfg(feature = "inspect")]
+pub mod inspect;
 // The one way the library builds a rayon pool: its workers are joined before
 // the call that built it ends.
 pub(crate) mod joined_pool;
@@ -324,6 +326,9 @@ pub use read::reader::{ElementReader, PipelinedBlocks};
 
 // Module re-exports: short internal paths (`crate::blob`, `crate::block_builder`, etc.)
 // Required by imports and doc links in commands/, read/, and write/ modules.
+#[cfg(feature = "inspect")]
+#[doc(hidden)]
+pub use commands::check;
 #[cfg(any(feature = "subset", feature = "transform"))]
 pub use commands::clean::CleanAttrs;
 #[cfg(feature = "geojson")]
@@ -335,9 +340,6 @@ pub use commands::export;
 pub use commands::header_overrides::OutputHeaderEntry;
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 pub use commands::header_overrides::{FieldOverride, HeaderOverrides};
-#[cfg(feature = "inspect")]
-#[doc(hidden)]
-pub use commands::{check, digest, inspect, tags_count};
 #[doc(hidden)]
 pub use read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
 pub use read::{blob, block, dense, elements, reader};

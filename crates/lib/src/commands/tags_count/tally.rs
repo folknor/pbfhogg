@@ -437,7 +437,7 @@ fn walk_tags(
 
 fn past_the_table() -> Error {
     Error::internal(
-        "inspect tags: a tag string index on an accepted block lies past its string table",
+        "counting tags: a tag string index on an accepted block lies past its string table",
     )
 }
 
@@ -651,9 +651,9 @@ mod tests {
                         (Err(a), Err(b)) => {
                             assert_eq!(a.to_string(), b.to_string(), "{what}, {how}, {n}");
                         }
-                        (Ok(block), Ok((got, _))) => {
+                        (Ok(block), Ok(got)) => {
                             assert_eq!(
-                                rows(got),
+                                rows(got.rows),
                                 walked(block, admits, exprs),
                                 "{what}, {how}, {n}"
                             );
@@ -688,12 +688,12 @@ mod tests {
                 .add_blob(
                     buffer,
                     TypeFilter::all(),
-                    &Selection::new(Some(&parsed)),
+                    &Selection::new((!parsed.is_empty()).then_some(parsed.as_slice())),
                     &table,
                     &host.invocation,
                 )
                 .unwrap();
-            rows(table.into_counts(|_| true, &host.invocation).unwrap().0)
+            rows(table.into_counts(|_| true, &host.invocation).unwrap().rows)
         };
         let key = |k: &str| (k.to_owned(), None);
         let pair = |k: &str, v: &str| (k.to_owned(), Some(v.to_owned()));
@@ -771,7 +771,7 @@ mod tests {
             assert_eq!(tally.pairs.get(&(key_sid, 2)), Some(&1));
             assert_eq!(tally.pairs.get(&(3, 4)), Some(&1));
             assert_eq!(
-                rows(table.into_counts(|_| true, &host.invocation).unwrap().0),
+                rows(table.into_counts(|_| true, &host.invocation).unwrap().rows),
                 walked(&oracle, TypeFilter::all(), Some(&expressions)),
             );
         }
@@ -820,12 +820,10 @@ mod tests {
 
         let star = parse_expressions(&["*=*".to_owned()]).unwrap();
         let one_key: Vec<(u64, u64)> = (1..=600).map(|i| (1, i)).collect();
-        let (got, stats) = run(&one_key, &Selection::new(Some(&star)));
+        let counts = run(&one_key, &Selection::new(Some(&star)));
+        assert_eq!((counts.key_rows, counts.pair_rows), (0, 600));
+        let got = counts.rows;
         assert_eq!(got.len(), 600);
-        assert_eq!(
-            (stats.key_rows, stats.pair_rows, stats.retained_rows),
-            (0, 600, 600)
-        );
         assert!(got.iter().all(|r| r.key == "w0" && r.count == 2));
         let values: std::collections::BTreeSet<Option<&str>> =
             got.iter().map(|r| r.value.as_deref()).collect();
@@ -833,11 +831,10 @@ mod tests {
         assert!(!values.contains(&None));
 
         let many_keys: Vec<(u64, u64)> = (1..=600).map(|i| (i, 0)).collect();
-        let (got, stats) = run(&many_keys, &Selection::new(None));
-        assert_eq!(
-            (stats.key_rows, stats.pair_rows, stats.retained_rows),
-            (600, 0, 600)
-        );
+        let counts = run(&many_keys, &Selection::new(None));
+        assert_eq!((counts.key_rows, counts.pair_rows), (600, 0));
+        let got = counts.rows;
+        assert_eq!(got.len(), 600);
         assert!(got.iter().all(|r| r.value.is_none() && r.count == 2));
         let keys: std::collections::BTreeSet<&str> = got.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys.len(), 600);
@@ -913,8 +910,9 @@ mod tests {
             worker.join().unwrap().unwrap();
         });
 
-        let (got, stats) = table.into_counts(|_| true, &host.invocation).unwrap();
-        assert_eq!(stats.pair_rows, 64);
+        let counts = table.into_counts(|_| true, &host.invocation).unwrap();
+        assert_eq!(counts.pair_rows, 64);
+        let got = counts.rows;
         assert!(got.iter().all(|r| r.key == "w0" && r.count == 1));
         assert!(got.iter().any(|r| r.value.as_deref() == Some("w7")));
     }

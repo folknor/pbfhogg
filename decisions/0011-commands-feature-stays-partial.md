@@ -1,7 +1,7 @@
 # ADR-0011: The `commands` feature gates dependencies, not the command layer
 
 Date: 2026-08-20
-Status: Accepted
+Status: Superseded by 0031
 
 ## Decision
 

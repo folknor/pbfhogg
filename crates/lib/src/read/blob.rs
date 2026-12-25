@@ -115,13 +115,11 @@ impl Blob {
 
     /// Bytes the blob's frame occupied in its stream (length prefix,
     /// `BlobHeader` and body), for reports that size frames.
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn frame_len(&self) -> usize {
         self.frame_len
     }
 
     /// Length of the body (the `Blob` message) in bytes.
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn body_len(&self) -> usize {
         self.header.datasize.len()
     }

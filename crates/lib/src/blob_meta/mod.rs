@@ -26,8 +26,11 @@
 
 use crate::ElementKind;
 
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod scan;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod tag_index;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod tally;
 
 #[cfg(feature = "inspect")]
@@ -275,6 +278,7 @@ impl NodeExtents {
     /// scan writes only when that part holds no deleted record. A
     /// visible-only claim leaves deleted records out of both extents, so the
     /// whole claim stays visible-only.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn add_claim(&mut self, claim: BlobBbox) {
         self.visible_claim |= claim.visible_only;
         self.add(
@@ -314,6 +318,7 @@ impl NodeExtents {
 /// visible records' for a visible-records one (v4), which an empty visible
 /// set satisfies whatever the box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) enum BboxClaim {
     /// The stored index carries no bbox: no spatial claim (every v1 index,
     /// and v2 and v3 spelling absence).
@@ -340,6 +345,7 @@ impl BlobIndex {
     /// `scanned`, the scan's index, and `observed`, the extents the same
     /// walk saw (`try_scan_block_claims`, `scan_index_claims`). The claim's
     /// coverage picks the extent it must contain.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn bbox_claim(&self, scanned: &BlobIndex, observed: &ObservedBoxes) -> BboxClaim {
         let Some(claimed) = self.bbox else {
             return BboxClaim::Absent;
@@ -728,6 +734,7 @@ impl BlobFilter {
     /// Blobs whose tag index contains no key containing any of these
     /// substrings are skipped. An empty substring passes every blob (see
     /// [`Self::wants_tag_index`]); callers do not pass one.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn with_required_tag_substrings(mut self, substrings: Vec<String>) -> Self {
         self.required_tag_substrings = Some(
             substrings

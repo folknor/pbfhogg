@@ -31,7 +31,7 @@ pub(super) struct StringTable {
 ///
 /// The lookup map keys each string a second time; it exists only to
 /// deduplicate while interning, so a finished parse drops it
-/// ([`Self::into_strings`]). Keying a `hashbrown::HashTable<u32>` by slot
+/// (`Self::into_strings`). Keying a `hashbrown::HashTable<u32>` by slot
 /// into `data`, as the PBF builder's string table does, was proposed and
 /// declined (2026-11-26): a hit allocates nothing here, and the whole map,
 /// keys included, measured 13,692 strings and 1.0 MB on a planet daily diff
@@ -113,6 +113,7 @@ impl StringInterner {
     }
 
     /// The strings, without the lookup map that only interning needs.
+    #[cfg(feature = "changes")]
     pub(super) fn into_strings(self) -> StringTable {
         self.strings
     }
@@ -133,11 +134,13 @@ impl StringInterner {
 
 impl StringTable {
     /// Number of IDs handed out, including the reserved empty string.
+    #[cfg(feature = "changes")]
     pub(super) fn len(&self) -> usize {
         self.table.len()
     }
 
     /// Strings in the order in which they received their IDs.
+    #[cfg(feature = "changes")]
     pub(super) fn iter(&self) -> impl Iterator<Item = &str> {
         self.table.iter().map(|&(offset, len)| self.at(offset, len))
     }

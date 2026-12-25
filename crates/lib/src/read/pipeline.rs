@@ -324,6 +324,7 @@ pub(crate) struct PipelineConfig {
 }
 
 impl PipelineConfig {
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn set_kind_claims(&mut self, claims: crate::scan::classify::KindClaims) {
         self.kind_claims = claims;
     }
@@ -605,6 +606,7 @@ impl Decoder<'_> {
 
     /// Validate and summarize without owning the payload. Raw blobs can
     /// lend their bytes for the duration of the worker's projection.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn project<P: super::block::GroupProjection>(
         self,
         make: impl FnOnce(&super::wire::BlockFields, &[(u32, u32)]) -> P,
@@ -648,6 +650,7 @@ impl DecodeTransform for Blocks {
 
 /// The block-only command transform: each data blob decodes and goes
 /// through the closure. What `ElementReader::for_each_fused_block` runs.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) struct BlockOnly<X>(pub(crate) X);
 
 impl<T, X> DecodeTransform for BlockOnly<X>

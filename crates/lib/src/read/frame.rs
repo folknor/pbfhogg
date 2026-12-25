@@ -1421,14 +1421,11 @@ pub(crate) struct RawBlobFrame {
     /// it must not act on - and wrong for `check --index`, whose entire job is
     /// to notice that the file claims something it cannot back up. Malformed
     /// indexdata was passing verification silently until this field existed.
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) index_present: bool,
     /// Per-blob tag key data from BlobHeader field 4, if present. Retained
     /// so `check --index` can compare the stored claim with decoded tags.
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) tagdata: Option<Box<[u8]>>,
     /// Non-empty tagdata was present, including duplicate unreadable claims.
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) tagdata_present: bool,
     /// Which frame this is: its start offset and ordinal. Failures of the
     /// work done with the frame are located through [`Frames::locate`].
@@ -1465,13 +1462,10 @@ pub(crate) struct LeasedFrame {
     /// As [`RawBlobFrame::index`].
     pub(crate) index: Option<BlobIndex>,
     /// As [`RawBlobFrame::index_present`].
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) index_present: bool,
     /// As [`RawBlobFrame::tagdata`].
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) tagdata: Option<Box<[u8]>>,
     /// As [`RawBlobFrame::tagdata_present`].
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) tagdata_present: bool,
     pub(crate) id: FrameId,
 }
@@ -1508,7 +1502,6 @@ impl LeasedFrame {
 
     /// Byte offset of this frame in its input (a walk from the input's
     /// start always knows it).
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn file_offset(&self) -> u64 {
         self.id.start.unwrap_or(0)
     }

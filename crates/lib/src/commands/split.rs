@@ -127,11 +127,13 @@ impl Limits {
     }
 
     /// A block at most this long frames without a trial.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn sure(&self) -> usize {
         self.sure
     }
 
     /// The largest payload the writer accepts.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn raw(&self) -> usize {
         self.raw
     }
@@ -153,6 +155,7 @@ impl Limits {
     /// (payload, body or BlobHeader, after the writer's tagdata drop), or
     /// `Ok` when the writer frames it. The cold path of a block no cut fits.
     #[cold]
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn check_whole(&self, block: &OwnedBlock) -> crate::Result<()> {
         crate::write::check_data_frame(
             &block.bytes,
@@ -525,6 +528,7 @@ pub(crate) fn plan<'b>(
 /// so each piece carries the bits of its own run, repacked from bit zero.
 /// The pin bitmaps (way field 20) sit inside the way messages and travel
 /// with their bytes.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) fn fit_scanned(
     block: OwnedBlock,
     limits: &Limits,
@@ -597,6 +601,7 @@ fn way_member_slice(bits: &[u8], start: u64, count: u64) -> Vec<u8> {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 fn fit_scanned_cold(
     block: OwnedBlock,
     limits: &Limits,
@@ -630,6 +635,7 @@ fn fit_scanned_cold(
 /// runs on the worker and a failure inside it is located with the task's
 /// input blob. A block no plan fits is refused here, as [`fit_scanned`]
 /// says.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) fn fit_blocks(blocks: &mut Vec<OwnedBlock>, limits: &Limits) -> crate::Result<()> {
     let mut first = None;
     for (k, block) in blocks.iter().enumerate() {
@@ -678,6 +684,7 @@ pub(crate) fn frame_fitted(
 /// keeps the writer's refusal.
 #[cold]
 #[inline(never)]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) fn cut_lent(
     bytes: &[u8],
     kind: crate::ElementKind,

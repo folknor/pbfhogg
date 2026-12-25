@@ -64,6 +64,7 @@ impl VersionFloor {
     /// Fold an admitted change's claim into the floor. An unversioned
     /// change leaves it as it was.
     #[inline]
+    #[cfg(any(feature = "changes", test))]
     pub(crate) fn raise(&mut self, claim: Option<i32>) {
         if let Some(claim) = claim {
             self.0 = Some(self.0.map_or(claim, |floor| floor.max(claim)));

@@ -64,6 +64,7 @@ pub(crate) mod clean;
 #[cfg(any(feature = "subset", feature = "transform"))]
 pub(crate) mod descriptors;
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod framed_blocks;
 #[cfg(any(
     feature = "changes",
@@ -71,7 +72,9 @@ pub(crate) mod framed_blocks;
     feature = "transform",
     feature = "geojson"
 ))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod header_overrides;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod input_front;
 #[cfg(any(
     feature = "changes",
@@ -79,6 +82,7 @@ pub(crate) mod input_front;
     feature = "transform",
     feature = "geojson"
 ))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod output_header;
 #[cfg(any(
     feature = "changes",
@@ -86,6 +90,7 @@ pub(crate) mod output_header;
     feature = "transform",
     feature = "geojson"
 ))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod pbf_output;
 #[cfg(any(
     feature = "changes",
@@ -95,6 +100,7 @@ pub(crate) mod pbf_output;
 ))]
 pub(crate) mod split;
 #[cfg(any(feature = "subset", feature = "inspect"))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod tag_select;
 #[cfg(any(feature = "transform", feature = "geojson"))]
 pub(crate) mod way_locations;

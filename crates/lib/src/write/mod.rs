@@ -22,13 +22,16 @@
 //! unified buffering core the ADR rejects; each backend is an `OutputSink`
 //! for its byte path and finalizes on its own after the loop returns.
 
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod block_builder;
 pub mod compression;
 mod copy_range;
 #[cfg(feature = "linux-direct-io")]
 pub mod direct_writer;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod encode;
 pub mod file_writer;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod framing;
 #[cfg(all(
     test,
@@ -56,6 +59,7 @@ mod pipeline;
 pub(crate) use pipeline::RawSegments;
 mod pool_failure;
 mod range_writeback;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod string_table;
 
 pub(crate) mod metrics;
@@ -130,6 +134,7 @@ pub fn report_writer_degradations(host: &crate::host::Host) {
 pub mod options;
 #[cfg(feature = "linux-io-uring")]
 pub mod uring_writer;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod writer;
 
 pub use options::{OutputBackend, WriteOptions};

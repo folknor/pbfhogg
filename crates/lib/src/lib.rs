@@ -141,9 +141,6 @@ writer.flush()?;
 */
 
 #![recursion_limit = "1024"]
-// Without commands some shared helpers have no callers. The default
-// and consumer builds still check dead code with all callers present.
-#![cfg_attr(not(feature = "commands"), allow(dead_code))]
 // Library code never writes stdout or stderr (ADR-0016): diagnostics go through
 // the host, debug output through `crate::debug`. Crate-level so it binds the
 // library target only (not pbfhogg-cli, examples, benches or `crates/lib/tests/`, which are
@@ -161,6 +158,9 @@ writer.flush()?;
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 // Module tree
+// A shared helper may lose its last caller in a partial build. Keep the
+// allowances on shared leaves, or individual items where a module also
+// owns children. The full commands build checks them all.
 pub(crate) mod blob_meta;
 #[cfg(any(
     feature = "changes",
@@ -172,22 +172,29 @@ pub(crate) mod blob_meta;
 #[doc(hidden)]
 pub mod commands;
 #[cfg(any(feature = "changes", feature = "inspect", test))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod content;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod coord_fmt;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod coord_pack;
 // Sidecar counter machinery: declared counter sets, the shared max update and
 // the shared stopwatch for timed counters.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod counters;
 // Public for `InstrumentSink`, the caller's side of a run's instrumentation,
 // and `MarkerFifo`, the sidecar sink the separate `pbfhogg-cli` crate opens;
 // the library never reads `BROKKR_MARKER_FIFO` itself.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod debug;
 // The one owner of `O_DIRECT` opens and of the alignment direct I/O keeps.
 pub(crate) mod direct_io;
 mod element_kind;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod error;
 // The one owner of `posix_fadvise`: page-cache advice on the library's own
 // descriptors.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod fadvise;
 pub mod geo;
 pub mod geocode_index; // format is always available; its module docs name the reader's and builder's features
@@ -199,25 +206,33 @@ pub mod geocode_index; // format is always available; its module docs name the r
     feature = "geocode-builder",
     test
 ))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod idset;
 // The one way the library builds a rayon pool: its workers are joined before
 // the call that built it ends.
 pub(crate) mod joined_pool;
 // The one ordered worker pool and its admission gate: every pool that hands
 // results to the calling thread in schedule order bounds them through it.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod ordered_pool;
 #[cfg(feature = "osc")]
 pub mod osc;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod osm_id;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod output;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod owned;
 #[doc(hidden)]
 pub mod path_guard;
 pub mod publication;
 pub mod read;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod reorder_buffer;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod retention;
 pub(crate) mod scan;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod scratch;
 #[cfg(any(
     feature = "changes",
@@ -227,9 +242,11 @@ pub mod scratch;
     test
 ))]
 #[doc(hidden)]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod tag_expr;
 // The one way the library opens a scope of `std` worker threads: every thread
 // is joined, thread-local destructors included, before the scope returns.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod threads;
 // Shared with the CLI's `inspect tags` printer; not a library API.
 #[cfg(any(feature = "changes", feature = "inspect", test))]
@@ -247,9 +264,11 @@ pub(crate) mod test_support;
     feature = "geojson",
     test
 ))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod timestamp;
 // Every performance and behaviour tunable lives here; public ones are
 // re-exported from the paths they were public at.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) mod tunables;
 pub mod write;
 
@@ -334,8 +353,10 @@ pub(crate) use read::{file_reader, frame};
 pub(crate) use write::file_writer;
 pub use write::{block_builder, writer};
 
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod host;
 pub use host::Parallelism;
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod process;
 
 #[cfg(pbfhogg_test_hooks)]

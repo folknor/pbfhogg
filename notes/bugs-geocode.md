@@ -86,3 +86,27 @@ edge at points that are neither (the two sides subdivided differently)
 still costs one scan per such witness, quadratic in that stretch.
 Ownership cannot refuse past a cap as `outside` does without changing
 which holes are owned. Not measured; no planet profile shows it.
+
+## GEO-040 - A pass 1.5 comment points at a source file that does not exist
+
+Reported by: the scouts of the geocode builder feature split (2026-12-25),
+lateral; read from source.
+
+The comment on the node ID ranges in `run_pass1_5`
+(`geocode_index/builder/pass1_5.rs`) says "Pattern follows
+`renumber_external/pass1.rs`". There is no such directory or file:
+`renumber_external` is a function in `commands/renumber/`. Point the comment
+at the code that now holds the pattern, or say the pattern in place.
+
+## GEO-041 - An admin assembly comment records a host and an unmeasured expectation
+
+Reported by: the scouts of the geocode builder feature split (2026-12-25),
+lateral; read from source.
+
+The comment above the parallel loop in `assemble_admin_polygons`
+(`geocode_index/builder/admin.rs`) says the Europe phase took 50.6 s at a
+given run and was "expected" to speed up about five times on a named host's
+cores. The expectation was never a measurement, the figure has no commit
+beside it, and the multiplier is written with a non-ASCII sign, against the
+no-gremlins rule. Reword to what the loop does and why its output order is
+stable, with no timing or host.

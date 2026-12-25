@@ -2,7 +2,7 @@
 //! and accessor types that read them back out. Tag keys and relation member
 //! roles are stored as u32 intern IDs into the `StringTable` of the
 //! enclosing [`super::parse::CompactDiffOverlay`]'s interner, or of the
-//! [`super::sorted::SortedDiff`] a finished parse becomes.
+//! `super::sorted::SortedDiff` a finished parse becomes.
 
 use crate::ElementKind;
 use crate::read::elements::MemberType;
@@ -173,6 +173,7 @@ pub(super) const RELATION_META_OFF: usize = 8 + 4 + 4;
 
 /// Byte offset of the metadata block inside a record of `kind`.
 #[inline]
+#[cfg(feature = "changes")]
 pub(super) fn meta_off(kind: crate::ElementKind) -> usize {
     match kind {
         crate::ElementKind::Node => NODE_META_OFF,

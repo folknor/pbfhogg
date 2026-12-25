@@ -77,6 +77,7 @@ impl Bbox {
     /// lies far inside the half-unit band, so [`quantize_f64`] maps it back
     /// to `q` and every consumer derives the same integer box.
     #[cfg(any(feature = "subset", feature = "geojson"))]
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn quantized_from_tokens(&self, tokens: [&str; 4]) -> Option<Self> {
         let [min_lon, min_lat, max_lon, max_lat] = tokens.map(quantize_decimal_text);
         Some(Self {
@@ -180,6 +181,7 @@ fn exact_at_least_half(a: f64, k: u64) -> bool {
 /// the eighth decimal: libosmium truncates the mantissa there before applying
 /// the exponent, this rounds the exact value.
 #[cfg(any(feature = "subset", feature = "geojson"))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) fn quantize_decimal_text(token: &str) -> Option<i32> {
     let s = token.trim();
     let (negative, s) = match s.as_bytes().first() {
@@ -243,6 +245,7 @@ pub(crate) fn quantize_decimal_text(token: &str) -> Option<i32> {
 
 /// Decimal value of at most ten digits.
 #[cfg(any(feature = "subset", feature = "geojson"))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 fn digits_value(digits: &[u8]) -> u64 {
     digits.iter().fold(0_u64, |acc, &d| acc * 10 + u64::from(d))
 }
@@ -257,6 +260,7 @@ fn digits_value(digits: &[u8]) -> u64 {
 /// not: `1` followed by more zeros than the cap, then `e-` that many, is
 /// exactly `1` but would read as `10`.
 #[cfg(any(feature = "subset", feature = "geojson"))]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 fn parse_exponent(s: &str, cap: i64) -> Option<i64> {
     let (negative, digits) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
@@ -288,6 +292,7 @@ impl BboxInt {
     /// candidate selection and as a polygon prefilter, where a false positive
     /// costs work and a false negative loses data. Never for bbox point
     /// membership.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn from_bbox(bbox: &Bbox) -> Self {
         let inside = Self::inside_bbox(bbox);
         Self {

@@ -74,32 +74,17 @@ feature `commands` sums got a sweep that builds and tests the library with it al
 moved from `commands` to the groups they drive, and the `features` rule in
 `crates/source-policy` holds that no feature brings another unannounced, that
 `commands` is only their sum, and that a build without features has no
-optional crate. Steps 1 to 6 and 8 were these; the numbering below continues.
+optional crate. Partial builds now allow dead code on shared leaves.
+Where a shared module has children of its own, only the individual items
+get the allowance so new children and single-group code stay checked.
+The OSC writer, sorted overlay and batch replay compile with `changes`,
+sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
+ADR-0012 now ties entry point documentation to shipping each group.
+These were steps 1 to 6 and 8 to 10.
 
 Still to do:
 
 7. Design and document the entry points of each group.
-9. Narrow the crate-wide `allow(dead_code)` for builds without `commands`.
-   Without it, a build with no features reports several hundred items, nearly
-   all in modules that several jobs share, so gating each is not the way.
-   Settled: drop the crate-wide line and put the same `cfg_attr` on the
-   declarations of the shared leaf modules (in `lib.rs`, `read/mod.rs`,
-   `write/mod.rs`, `scan/mod.rs`, `commands/mod.rs`), so that a module of one
-   job, and any new one, is checked in every build. Not on `read` or `write`
-   themselves: an allowance reaches every child, `read/pipeline/pair.rs`
-   inside `pipeline` among them. The `osc` module needs work first: under
-   `osc` alone its writer, `sorted` and what only they use are dead, and
-   belong to `changes` (`osc/xml_parse.rs` names `osc::write::OwnedMetadata`;
-   keep one metadata scan). The per-item allowances in `read/blob.rs` and
-   `read/frame.rs` go or move the same way. The `features` rule admits
-   exactly `cfg_attr(not(feature = "commands"), allow(dead_code))`, inner or
-   outer, and no other gate on `commands`.
-10. Replace ADR-0011 and revise ADR-0012. Settled: a new ADR supersedes 0011
-    (a feature is a consumer's job, `commands` is their sum, no feature per
-    command). 0012 keeps `doc(hidden)` for plumbing, says that it hides from
-    the documentation and is no visibility boundary, and reverses two rulings:
-    that the 1.0 API freeze triggers documenting the entry points, and that a
-    separate commands crate is the eventual shape.
 11. Docs: LIBRARY.md with the read and write declaration beside the default
     one, the install guide, AGENTS.md, `reference/pipeline.md` (stale on both
     consumers), and docs.rs settings so gated public APIs render.

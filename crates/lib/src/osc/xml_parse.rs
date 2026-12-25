@@ -24,7 +24,7 @@
 //! what an element turns into once the driver has identified it.
 //!
 //! The driver reads a whole document, or one piece of it that a framing
-//! reader cut out ([`framer`], [`Continuation`]); a piece is held to every
+//! reader cut out (`framer`, [`Continuation`]); a piece is held to every
 //! rule above that can still apply at its position, and must end exactly
 //! where the next piece begins.
 
@@ -97,7 +97,7 @@ pub(crate) enum DeleteChildren {
 /// (already filtered to the kinds that can carry them), followed by
 /// exactly one `end_element`. A child of an object in `<delete>` is routed
 /// or checked and dropped as the sink's [`OscSink::DELETE_CHILDREN`] says,
-/// by the driver and by [`LexBatch::replay`] alike; either way it is read
+/// by the driver and by `LexBatch::replay` alike; either way it is read
 /// with the same parsers ([`parse_tag`], [`parse_nd`], [`parse_member`]),
 /// which is what makes every command refuse the same malformed delete. A
 /// self-closing element gets `begin_element`
@@ -550,6 +550,7 @@ pub(crate) fn parse_tag(e: &quick_xml::events::BytesStart<'_>) -> ParseResult<(S
 /// [`parse_tag`] into a caller-owned buffer: `k` then `v` appended to `out`,
 /// returning the offset in `out` where `v` begins. The same pass and the
 /// same refusals.
+#[cfg(any(feature = "changes", test))]
 pub(crate) fn append_tag(
     e: &quick_xml::events::BytesStart<'_>,
     out: &mut String,
@@ -604,6 +605,7 @@ pub(crate) struct ParsedMember {
 
 impl ParsedMember {
     #[cfg(test)]
+    #[cfg(feature = "changes")]
     pub(crate) fn member_id(&self) -> crate::MemberId {
         match self.kind {
             ElementKind::Node => crate::MemberId::Node(self.ref_id),
@@ -881,10 +883,15 @@ enum OscInput {
     /// writer).
     Inline {
         read: Box<dyn io::Read>,
+        #[cfg(feature = "changes")]
         bytes: Option<u64>,
     },
     /// Gzip from a regular file: inflated ahead on a thread of its own.
-    InflateAhead { file: Sniffed, bytes: u64 },
+    InflateAhead {
+        file: Sniffed,
+        #[cfg(feature = "changes")]
+        bytes: u64,
+    },
 }
 
 /// Open an OSC file and sniff whether it is gzip-compressed or plain XML.
@@ -930,8 +937,12 @@ fn open_osc_input(
     let bytes = metadata.is_file().then_some(metadata.len());
     let file = io::Cursor::new(prefix).take(got as u64).chain(file);
 
-    if gzip && let Some(bytes) = bytes {
-        return Ok(OscInput::InflateAhead { file, bytes });
+    if gzip && let Some(_bytes) = bytes {
+        return Ok(OscInput::InflateAhead {
+            file,
+            #[cfg(feature = "changes")]
+            bytes: _bytes,
+        });
     }
     let inner: Box<dyn io::Read> = if gzip {
         Box::new(WholeBom::new(TimedRead {
@@ -946,7 +957,11 @@ fn open_osc_input(
             cancel: cancel.handle().clone(),
         })
     };
-    Ok(OscInput::Inline { read: inner, bytes })
+    Ok(OscInput::Inline {
+        read: inner,
+        #[cfg(feature = "changes")]
+        bytes,
+    })
 }
 
 /// The XML reader every OSC parse drives, over either input form.
@@ -1894,12 +1909,12 @@ fn drive_osc<R: io::BufRead, S: OscSink>(
 }
 
 /// The point between two pieces of an OSC document at which a framing
-/// reader cut it ([`framer`]): directly inside the root, or directly inside
+/// reader cut it (`framer`): directly inside the root, or directly inside
 /// one action section, with no markup open. Nothing else of the document's
 /// state reaches past such a point: the root's attributes are checked, a
 /// DOCTYPE can no longer appear, and the open names quick-xml checks end
 /// tags against are exactly the root and the section, which a continuation
-/// reader is primed with ([`Continuation::prefix`]).
+/// reader is primed with (`Continuation::prefix`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Continuation {
     Root,
@@ -1909,6 +1924,7 @@ pub(crate) enum Continuation {
 impl Continuation {
     /// The start tags a continuation reader reads before the piece, so that
     /// its open-name stack is the document's at the cut.
+    #[cfg(feature = "changes")]
     fn prefix(self) -> &'static [u8] {
         match self {
             Self::Root => b"<osmChange>",
@@ -1919,6 +1935,7 @@ impl Continuation {
     }
 
     /// The driver's state once the prefix has been read.
+    #[cfg(feature = "changes")]
     fn state(self) -> DriveState {
         let (level, section) = match self {
             Self::Root => (Level::Root, OscAction::Create),
@@ -2132,7 +2149,7 @@ fn read_osc_path(
 // Batches: pieces of a document read on one thread and parsed on another
 //
 // A batch is one of two things. For a regular file, a span: contiguous
-// document bytes between two cut points a framing reader found ([`framer`]),
+// document bytes between two cut points a framing reader found (`framer`),
 // which a worker parses with the full driver from the continuation at its
 // start, every check above included. For a stream, or a regular file the
 // framer could not cut, a transcript: the reader thread drives the document
@@ -2152,6 +2169,7 @@ mod apply;
 #[cfg(feature = "changes")]
 pub(crate) use apply::parse_apply_osc_path;
 
+#[cfg(feature = "changes")]
 #[derive(Clone, Copy)]
 enum LexOp {
     Begin(OscAction, ElementKind),
@@ -2161,6 +2179,7 @@ enum LexOp {
     End,
 }
 
+#[cfg(feature = "changes")]
 struct LexEvent {
     op: LexOp,
     start: usize,
@@ -2169,10 +2188,12 @@ struct LexEvent {
 }
 
 /// One batch of a document, whole elements only: a span or a transcript.
+#[cfg(feature = "changes")]
 pub(crate) struct LexBatch {
     body: Body,
 }
 
+#[cfg(feature = "changes")]
 enum Body {
     Transcript(Transcript),
     Span(Span),
@@ -2181,12 +2202,14 @@ enum Body {
 /// Contiguous bytes of a document between two cut points. `entry` is
 /// `None` for the span that starts at the document's first byte; `exit` is
 /// `None` for the span that ends at its end (after a clean end of input).
+#[cfg(feature = "changes")]
 struct Span {
     bytes: Vec<u8>,
     entry: Option<Continuation>,
     exit: Option<Continuation>,
 }
 
+#[cfg(feature = "changes")]
 impl Default for LexBatch {
     fn default() -> Self {
         Self {
@@ -2195,6 +2218,7 @@ impl Default for LexBatch {
     }
 }
 
+#[cfg(feature = "changes")]
 impl LexBatch {
     /// The batch's bytes (document bytes of a span, recorded tag bytes of a
     /// transcript), the unit batches are cut and budgeted by.
@@ -2223,6 +2247,7 @@ impl LexBatch {
     }
 }
 
+#[cfg(feature = "changes")]
 impl Span {
     /// Parse the span with the full driver, its reader primed with the
     /// continuation's open elements so that end tags are checked against
@@ -2240,8 +2265,9 @@ impl Span {
 }
 
 /// The driver state to start a reader at whose input begins with
-/// `entry`'s [`Continuation::prefix`] (none for `None`, the document's
+/// `entry`'s `Continuation::prefix` (none for `None`, the document's
 /// start): the prefix is read and not dispatched.
+#[cfg(feature = "changes")]
 fn continue_at<R: io::BufRead>(
     reader: &mut Reader<R>,
     entry: Option<Continuation>,
@@ -2263,12 +2289,14 @@ fn continue_at<R: io::BufRead>(
 }
 
 /// A run of recorded driver callbacks, whole elements only.
+#[cfg(feature = "changes")]
 #[derive(Default)]
 struct Transcript {
     text: String,
     events: Vec<LexEvent>,
 }
 
+#[cfg(feature = "changes")]
 impl Transcript {
     fn is_empty(&self) -> bool {
         self.events.is_empty()
@@ -2320,6 +2348,7 @@ impl Transcript {
 /// `halted` is asked at every callback; once it answers true the sink
 /// refuses, so a reader stops recording promptly when its consumer has
 /// given up, even inside one huge element.
+#[cfg(feature = "changes")]
 pub(crate) struct LexSink<F, H> {
     batch: Transcript,
     target: usize,
@@ -2327,6 +2356,7 @@ pub(crate) struct LexSink<F, H> {
     halted: H,
 }
 
+#[cfg(feature = "changes")]
 impl<F: FnMut(LexBatch) -> ParseResult<()>, H: Fn() -> bool> LexSink<F, H> {
     pub(crate) fn new(target: usize, seal: F, halted: H) -> Self {
         Self {
@@ -2382,6 +2412,7 @@ impl<F: FnMut(LexBatch) -> ParseResult<()>, H: Fn() -> bool> LexSink<F, H> {
     }
 }
 
+#[cfg(feature = "changes")]
 impl<F: FnMut(LexBatch) -> ParseResult<()>, H: Fn() -> bool> OscSink for LexSink<F, H> {
     /// Recorded for the replaying sink, which applies its own policy.
     const DELETE_CHILDREN: DeleteChildren = DeleteChildren::Route;
@@ -2497,6 +2528,7 @@ pub(crate) fn coord_to_decimicro(
 /// value. Only one present: refused, since writing half a location (or
 /// dropping the half that came) would change the change silently. An empty
 /// attribute is present, not absent, and refuses as unparsable.
+#[cfg(feature = "changes")]
 pub(crate) fn delete_coords(
     e: &quick_xml::events::BytesStart<'_>,
     id: i64,
@@ -2544,6 +2576,7 @@ pub(crate) fn delete_coords(
 /// follows [`delete_coords`] (both or neither) and keeps its section and its
 /// `visible` attribute on re-emission. A visible created or modified node
 /// must carry usable coordinates ([`coord_to_decimicro`]).
+#[cfg(feature = "changes")]
 pub(crate) fn node_coords(
     e: &quick_xml::events::BytesStart<'_>,
     id: i64,
@@ -2580,6 +2613,7 @@ pub(crate) fn node_coords(
 // or visible. These re-emitting sinks pass metadata through; numeric validation
 // would reject previously accepted input and add work to every changed element.
 #[cfg(test)]
+#[cfg(feature = "changes")]
 pub(crate) fn parse_owned_metadata(
     e: &quick_xml::events::BytesStart<'_>,
 ) -> ParseResult<Option<crate::osc::write::OwnedMetadata>> {
@@ -2599,6 +2633,7 @@ pub(crate) fn parse_owned_metadata(
 /// [`parse_owned_metadata`] into caller-owned storage, every field cleared
 /// first, so a caller that reuses it allocates nothing once its strings
 /// have grown. Returns whether the element carried any metadata.
+#[cfg(feature = "changes")]
 pub(crate) fn scan_owned_metadata_into(
     e: &quick_xml::events::BytesStart<'_>,
     meta: &mut crate::osc::write::OwnedMetadata,
@@ -2968,7 +3003,8 @@ mod tests {
             Box::new(trickle)
         };
         let mut reader = xml_reader(BufReader::new(read));
-        let mut sink = LexSink::new(usize::MAX, |_| Ok(()), || false);
+        let mut overlay = CompactDiffOverlay::new();
+        let mut sink = CompactSink::new(&mut overlay, HiddenUpserts::Keep);
         drive_osc(&mut reader, &mut sink, Path::new("trickle.osc"))
     }
 
@@ -3068,6 +3104,7 @@ mod tests {
         assert_eq!(exact_decimal_e7("1e-99999999999999999999"), Some(0));
     }
 
+    #[cfg(feature = "changes")]
     #[test]
     fn owned_sinks_pass_metadata_without_native_validation() -> crate::Result<()> {
         for attributes in [

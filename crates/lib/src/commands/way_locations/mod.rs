@@ -264,6 +264,7 @@ impl Stats {
     }
 
     /// Print a summary of the operation to stderr.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         writeln!(
             w,
@@ -290,7 +291,9 @@ impl Stats {
 
 /// Where the indexed join sends what it writes.
 pub(in crate::commands) enum Target<'a, S> {
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     Pbf(&'a crate::output::BoundOutput),
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     Export(S),
 }
 
@@ -473,6 +476,7 @@ pub(in crate::commands) enum StoreLimit {
     /// Neither: sparse whatever its size.
     None,
     /// The exact store: the caller has already judged the estimate.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     Exact,
     /// Both. The estimate alone would not do: missing references make it low.
     EstimateAndExact,
@@ -510,6 +514,7 @@ pub(in crate::commands) struct OverBudget {
     pub(in crate::commands) budget_bytes: u64,
     /// The referenced IDs pass 0 counted; `None` when the estimate refused,
     /// before anything was counted.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(in crate::commands) referenced: Option<u64>,
 }
 

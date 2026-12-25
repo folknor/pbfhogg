@@ -9,6 +9,7 @@
 //! - `geocode-builder`: enables `builder` (implies `geocode-reader`). 64-bit
 //!   targets only.
 
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod format;
 
 #[cfg(feature = "geocode-reader")]

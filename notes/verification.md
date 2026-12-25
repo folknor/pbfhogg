@@ -111,3 +111,18 @@ on unordered input), at one more full read per suite run.
 
 Kind: tooling gap.
 
+## VER-179 - No library integration test runs with geojson alone
+
+Reported by: the implementer of the per-feature sweeps (2026-12-25), lateral;
+read from the test gating, not run as a separate experiment.
+
+The one library integration test that calls export, `fault_inspect_input`,
+needs the test-hook cfg and `inspect` as well as `geojson`
+(`crates/lib/tests/all.rs`), and the rest of export's end-to-end coverage
+drives the CLI, which turns every feature on. The `geojson` sweep therefore
+runs only export's unit tests: a failure that shows only when an application
+calls export from outside the crate with that feature alone goes unseen. Add
+a library test of export gated on `geojson` alone.
+
+Kind: coverage gap.
+

@@ -3,7 +3,7 @@
 //! This package unifies the OSC concerns:
 //!
 //! - [`parse`]: input parser. `.osc.gz` files into [`CompactDiffOverlay`].
-//! - [`write`]: XML output writers (owned element types are private impl detail).
+//! - `write` (with `changes`): XML output writers (owned element types are private impl detail).
 //!
 //! The public API is re-exported at this module level so consumers continue to
 //! use `pbfhogg::osc::CompactDiffOverlay`, `pbfhogg::osc::parse_osc_file`, etc.
@@ -11,8 +11,10 @@
 mod compact;
 mod interner;
 pub mod parse;
+#[cfg(feature = "changes")]
 pub(crate) mod sorted;
 pub(crate) mod version_floor;
+#[cfg(feature = "changes")]
 pub(crate) mod write;
 pub(crate) mod xml_parse;
 

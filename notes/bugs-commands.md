@@ -83,3 +83,25 @@ representation without per-record heap allocations (one string arena or
 borrowed decoded block per worker result, encoded by the batch), then
 a matched planet cell. The way phase (280 s at 7.8 cores) likely has the
 same shape and was not attributed.
+
+## CMD-122 - The inspect JSON module doc still says it is gated on commands
+
+Reported by: the accounting of the command-group feature gates (2026-12-25);
+read from source.
+
+The module doc of `commands/inspect/json.rs` says it is "Gated on the
+`commands` feature to avoid pulling in `serde_json` for library-only
+consumers". `cc2f5044` removed the gate: the module is built wherever
+`inspect` is, and the `inspect` feature itself brings `serde_json`. Drop the
+sentence.
+
+## CMD-123 - commands/spatial.rs says commands share it, and only extract does
+
+Reported by: the scouts and the implementer of the command-group feature
+gates (2026-12-25), lateral; read from source.
+
+The module doc of `commands/spatial.rs` reads "Spatial primitives shared by
+commands". Its one user is `commands/extract`, and `commands/mod.rs` now
+declares it under the `subset` feature alone. The module holds only a
+re-export of `geo::BboxInt` and a test of it, so either reword the doc or
+fold both into extract.

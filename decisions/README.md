@@ -148,14 +148,11 @@ The skeleton has exactly two sections. `Context`, `Consequences`, and
 - [ADR-0010](0010-geojson-export-format-and-area-heuristic.md) - GeoJSON
   export framing, identity properties, reserved-name precedence, area
   detection, and polygon validity rules.
-- [ADR-0011](0011-commands-feature-stays-partial.md) - The `commands`
-  feature gates optional dependencies and clearly optional surface, not
-  the command layer wholesale; the `minimal` check sweep keeps the
-  no-features build honest.
-- [ADR-0012](0012-cli-bridge-stays-doc-hidden.md) - The `doc(hidden)`
-  re-exports bridging `pbfhogg-cli` into the library stay as they are
-  until the 1.0 API freeze forces the `pbfhogg-commands` split or a
-  documented public command API.
+- [ADR-0011](0011-commands-feature-stays-partial.md) - Partial dependency
+  gate. Superseded by ADR-0031.
+- [ADR-0012](0012-cli-bridge-stays-doc-hidden.md) - Document entry points
+  when their feature group ships. Keep CLI plumbing public and hidden
+  from generated documentation.
 - [ADR-0013](0013-blob-metadata-is-trusted-by-default-and-verified-on-demand.md) -
   `BlobHeader` `indexdata` and `tagdata` stay trusted on every read path;
   verification is opt-in via `check --index`, which by construction gets no
@@ -264,3 +261,6 @@ transient process note retired at the 0.3.0 release (commit `30ca861`);
   its extent; no command estimates a blob count to choose a read. A slower
   file calls for a better shared read, not a second read path. Supersedes
   ADR-0006.
+- [ADR-0031](0031-group-library-features-by-consumer-job.md) - Group
+  library features by consumer job. The default `commands` sums the
+  groups. Supersedes ADR-0011.

@@ -90,6 +90,7 @@ pub(crate) mod primitive_block {
 /// BlobHeader fields a header-preserving reframe strips before writing its
 /// own (degrade's metadata-only path, `cat --reindex`, `cat --repair`).
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) enum BlobHeaderField {
     Indexdata,
     /// Replaced, never only removed: the frame gets a new body.
@@ -100,6 +101,7 @@ pub(crate) enum BlobHeaderField {
 impl BlobHeaderField {
     /// The (number, wire type) pair a strip removes: exactly the
     /// occurrences `WireBlobHeader::parse` reads as this field.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) const fn tag(self) -> Tag {
         match self {
             Self::Indexdata => blob_header::INDEXDATA_TAG,
@@ -113,6 +115,7 @@ impl BlobHeaderField {
 /// (the bbox under `--strip-bbox`) or replace (the ones `--generator` and
 /// `--output-header` override).
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) enum HeaderBlockField {
     Bbox,
     WritingProgram,
@@ -124,6 +127,7 @@ pub(crate) enum HeaderBlockField {
 impl HeaderBlockField {
     /// The (number, wire type) pair a strip removes: exactly the
     /// occurrences `WireHeaderBlock::parse` reads as this field.
+    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) const fn tag(self) -> Tag {
         match self {
             Self::Bbox => header_block::BBOX_TAG,

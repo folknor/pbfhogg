@@ -356,6 +356,7 @@ impl CompactDiffOverlay {
     /// above their final record's own (`SortedDiff::check_base_version`).
     /// With the gate off the floors are incomplete and the base merge
     /// compares nothing, so none are kept.
+    #[cfg(feature = "changes")]
     pub(crate) fn into_sorted(self) -> super::sorted::SortedDiff {
         use super::compact::{NODE_META_OFF, RELATION_META_OFF, WAY_META_OFF};
         use super::sorted::{KindTable, SortedDiff};

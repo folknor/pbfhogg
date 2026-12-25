@@ -45,6 +45,7 @@
 //! geocode index's f64 test on simplified admin rings, whose contract is not
 //! osmium parity; the two are deliberately separate.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use crate::coord_fmt::from_decimicro;
@@ -57,13 +58,40 @@ mod subdivision;
 pub(super) use subdivision::RegionClassifier;
 use subdivision::Subdivision;
 
-/// A single polygon given as f64 input: exterior ring and holes, each a list
-/// of `(lon, lat)` in degrees. The input to [`Polygon::new`].
+/// The rings of one polygon, for [`Polygon::new`]. A position is
+/// `(lon, lat)` in degrees, as in GeoJSON.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PolygonRings {
-    /// Exterior ring: Vec of (lon, lat) in degrees.
+    /// The outer ring.
     pub exterior: Vec<(f64, f64)>,
-    /// Interior rings (holes): Vec of rings, each a Vec of (lon, lat).
+    /// The rings cut out of it.
     pub holes: Vec<Vec<(f64, f64)>>,
+}
+
+/// Why rings make no region. [`Polygon::new`] reports it as an invalid
+/// argument, a GeoJSON text or a config that holds the rings as invalid data.
+#[derive(Debug)]
+struct RingError(Cow<'static, str>);
+
+impl std::fmt::Display for RingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RingError {}
+impl crate::error::Leaf for RingError {}
+
+impl From<&'static str> for RingError {
+    fn from(message: &'static str) -> Self {
+        Self(Cow::Borrowed(message))
+    }
+}
+
+impl From<crate::coord_pack::CoordRangeError> for RingError {
+    fn from(range: crate::coord_pack::CoordRangeError) -> Self {
+        Self(Cow::Owned(range.to_string()))
+    }
 }
 
 /// One revolution of longitude, in decimicrodegrees.
@@ -75,10 +103,34 @@ const HALF_TURN: i64 = 1_800_000_000;
 const SEGMENTS_PER_BAND: usize = 10;
 const MAX_BANDS: usize = 10_000;
 
-/// A prepared polygon region: one or more geometries, unioned.
+/// One or more polygons as a region.
 ///
-/// Built by [`Polygon::new`], which validates and quantizes the input once;
-/// the prepared form is immutable, so nothing is re-derived per node.
+/// Read it from GeoJSON with [`from_geojson`](Self::from_geojson) or
+/// [`from_geojson_file`](Self::from_geojson_file), or build it from rings
+/// with [`new`](Self::new).
+///
+/// - A ring needs no closing position: one that lacks it is closed.
+/// - A ring can go either way round.
+/// - Each vertex is rounded to 10^-7 degree. A node on a vertex is inside.
+///   Whether one on an edge between vertices is depends on the edge: on a
+///   simple ring it is, unless the edge is horizontal and the region lies
+///   only below it.
+/// - The rings of one GeoJSON Polygon or MultiPolygon count together: a place
+///   is inside if an odd number of them encloses it. That makes holes, and it
+///   takes out what two polygons of a MultiPolygon share. Separate geometries
+///   can overlap, and the region is all of them together.
+/// - An edge that spans more than 180 degrees of longitude is taken to cross
+///   the antimeridian. The polygons of a geometry with such an edge can
+///   overlap too. The [`bbox`](Self::bbox) of a region with one spans every
+///   longitude.
+/// - Rings are not checked for crossing themselves or each other, nor holes
+///   for being inside.
+///
+/// Except for open rings, several geometries and the antimeridian, this is
+/// the rule of `osmium extract`, and which way round a ring goes is worked
+/// out with its arithmetic. That can fail for a ring about as small as the
+/// rounding, and then moves the edges, not the inside.
+// Prepared once and immutable, so nothing is re-derived per node.
 pub struct Polygon {
     geometries: Vec<Geometry>,
     bbox: Bbox,
@@ -262,18 +314,57 @@ impl Periodic {
     }
 }
 
+/// The envelope only: the prepared form is large and says nothing readable.
+impl std::fmt::Debug for Polygon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Polygon")
+            .field("bbox", &self.bbox)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Polygon {
-    /// Prepare a polygon region from geometries, each one GeoJSON Polygon
-    /// (one entry) or MultiPolygon (one entry per member). Geometries are
-    /// unioned; the rings of one planar geometry share osmium's single
-    /// parity, while the members of a geometry crossing the antimeridian are
-    /// unioned (see [`Periodic`]).
+    /// Build a region from geometries, each of them what a GeoJSON Polygon
+    /// (one entry) or MultiPolygon (one entry for each polygon) holds.
     ///
-    /// Refuses a ring with fewer than three positions, a coordinate that is
-    /// not finite or outside the WGS84 domain, a ring whose signed area is
-    /// zero, a crossing ring that winds around a pole or spans 360 degrees,
-    /// and a region with no polygon at all.
+    /// # Errors
+    ///
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for no polygon
+    /// at all, and for a ring that
+    ///
+    /// - has fewer than three positions, or one outside the world;
+    /// - has no signed area, as when it is a line, or when parts that go
+    ///   round in opposite ways cancel out;
+    /// - crosses the antimeridian and goes around a pole, or spans 360
+    ///   degrees of longitude or more.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use pbfhogg::subset::{Polygon, PolygonRings};
+    ///
+    /// let triangle = PolygonRings {
+    ///     exterior: vec![(12.4, 55.6), (12.7, 55.6), (12.5, 55.8)],
+    ///     holes: Vec::new(),
+    /// };
+    /// let region = Polygon::new(&[vec![triangle]])?;
+    /// assert_eq!(region.bbox().max_lat, 55.8);
+    /// # Ok::<(), pbfhogg::Error>(())
+    /// ```
     pub fn new(geometries: &[Vec<PolygonRings>]) -> Result<Self> {
+        Self::prepare(geometries).map_err(Error::invalid_argument_from)
+    }
+
+    /// [`Polygon::new`] for rings read from input, where a bad one is
+    /// invalid data.
+    pub(super) fn from_input(geometries: &[Vec<PolygonRings>]) -> Result<Self> {
+        Self::prepare(geometries).map_err(Error::invalid_data_from)
+    }
+
+    /// The rings of one planar geometry share osmium's single parity, while
+    /// the members of a geometry crossing the antimeridian are unioned (see
+    /// [`Periodic`]).
+    fn prepare(geometries: &[Vec<PolygonRings>]) -> std::result::Result<Self, RingError> {
         let mut prepared = Vec::with_capacity(geometries.len());
         let mut lat = (i64::MAX, i64::MIN);
         let mut lon = (i64::MAX, i64::MIN);
@@ -318,7 +409,7 @@ impl Polygon {
             prepared.push(g);
         }
         if prepared.is_empty() {
-            return Err(Error::invalid_data(
+            return Err(RingError::from(
                 "no exterior ring vertices found for bounding box",
             ));
         }
@@ -343,9 +434,10 @@ impl Polygon {
         })
     }
 
-    /// The region's envelope: each edge is `q / 1e7` for the integer edge
-    /// `q` membership uses, so `BboxInt::inside_bbox` of it is that integer
-    /// envelope exactly.
+    /// The box around the polygons, over every longitude where one crosses
+    /// the antimeridian.
+    // Each edge is `q / 1e7` for the integer edge `q` membership uses, so
+    // `BboxInt::inside_bbox` of it is that integer envelope exactly.
     pub fn bbox(&self) -> &Bbox {
         &self.bbox
     }
@@ -359,6 +451,7 @@ impl Polygon {
     /// the vertex rule (`round(v * 1e7)`) so an input vertex queried as f64
     /// lands on its own column, as does any f64 made from a stored
     /// decimicrodegree. A nonfinite point is outside.
+    #[cfg(test)]
     pub(crate) fn contains_degrees(&self, lat: f64, lon: f64) -> bool {
         if !lat.is_finite() || !lon.is_finite() {
             return false;
@@ -451,7 +544,7 @@ fn prepare_planar(geometry: &[PolygonRings]) -> Rings {
 /// Whole turns to add to each vertex of a closed ring so no edge spans more
 /// than half a turn, starting from zero at the first vertex. Refuses a ring
 /// whose unwrapped path does not return to its start.
-fn unwrap_turns(ring: &[(f64, f64)]) -> Result<Vec<i64>> {
+fn unwrap_turns(ring: &[(f64, f64)]) -> std::result::Result<Vec<i64>, RingError> {
     let mut turns = Vec::with_capacity(ring.len());
     let mut k = 0_i64;
     let mut prev = ring[0].0;
@@ -472,7 +565,7 @@ fn unwrap_turns(ring: &[(f64, f64)]) -> Result<Vec<i64>> {
         turns.push(k);
     }
     if turns.last() != Some(&0) {
-        return Err(Error::invalid_data(
+        return Err(RingError::from(
             "polygon ring crossing the antimeridian winds around a pole; \
              split it into rings that close without circling the globe",
         ));
@@ -488,7 +581,7 @@ struct Lifted {
 }
 
 impl Lifted {
-    fn new(ring: &[(f64, f64)]) -> Result<Self> {
+    fn new(ring: &[(f64, f64)]) -> std::result::Result<Self, RingError> {
         let ring = closed(ring);
         let turns = unwrap_turns(&ring)?;
         #[allow(clippy::cast_precision_loss)]
@@ -506,7 +599,7 @@ impl Lifted {
         let lifted = Self { f64s, ints };
         let (lo, hi) = lifted.x_range();
         if hi - lo >= TURN {
-            return Err(Error::invalid_data(
+            return Err(RingError::from(
                 "polygon ring crossing the antimeridian spans 360 degrees of longitude or more",
             ));
         }
@@ -542,7 +635,7 @@ impl Lifted {
     }
 }
 
-fn prepare_periodic(geometry: &[PolygonRings]) -> Result<Periodic> {
+fn prepare_periodic(geometry: &[PolygonRings]) -> std::result::Result<Periodic, RingError> {
     let mut members = Vec::with_capacity(geometry.len());
     for poly in geometry {
         let outer = Lifted::new(&poly.exterior)?;
@@ -568,20 +661,18 @@ fn prepare_periodic(geometry: &[PolygonRings]) -> Result<Periodic> {
 /// The ring checks pbfhogg refuses on before any unwrapping, where osmium
 /// would select from a ring with too few positions or round an
 /// out-of-domain value into range. The area is [`require_area`]'s.
-fn validate_ring(ring: &[(f64, f64)]) -> Result<()> {
+fn validate_ring(ring: &[(f64, f64)]) -> std::result::Result<(), RingError> {
     // A one- or two-point ring has a bounding box but no interior, so
     // accepting it turns a malformed polygon into a successful empty
     // extract. Open rings are accepted and closed.
     if ring.len() < 3 {
-        return Err(Error::invalid_data(
+        return Err(RingError::from(
             "polygon ring must contain at least 3 coordinate positions",
         ));
     }
     for &(lon, lat) in ring {
-        crate::coord_pack::validate_lon("polygon longitude", lon)
-            .map_err(Error::invalid_data_from)?;
-        crate::coord_pack::validate_lat("polygon latitude", lat)
-            .map_err(Error::invalid_data_from)?;
+        crate::coord_pack::validate_lon("polygon longitude", lon)?;
+        crate::coord_pack::validate_lat("polygon latitude", lat)?;
     }
     Ok(())
 }
@@ -600,7 +691,7 @@ fn validate_ring(ring: &[(f64, f64)]) -> Result<()> {
 /// Taking the shoelace sum relative to the first position makes the closing
 /// edge's term zero, so this is the full area whether or not the input
 /// repeats its first position.
-fn require_area(ring: &[(f64, f64)]) -> Result<()> {
+fn require_area(ring: &[(f64, f64)]) -> std::result::Result<(), RingError> {
     let origin = ring[0];
     let twice_area = ring
         .windows(2)
@@ -610,9 +701,7 @@ fn require_area(ring: &[(f64, f64)]) -> Result<()> {
         })
         .sum::<f64>();
     if twice_area == 0.0 {
-        return Err(Error::invalid_data(
-            "polygon ring must enclose a non-zero area",
-        ));
+        return Err(RingError::from("polygon ring must enclose a non-zero area"));
     }
     Ok(())
 }
@@ -898,8 +987,7 @@ mod tests {
             exterior: ring(&[(-120.0, 80.0), (0.0, 85.0), (120.0, 81.0), (-120.0, 80.0)]),
             holes: vec![],
         }]])
-        .err()
-        .expect("winding ring must be refused");
+        .expect_err("winding ring must be refused");
         assert!(err.to_string().contains("winds around a pole"), "{err}");
     }
 
@@ -912,8 +1000,7 @@ mod tests {
             exterior: line,
             holes: vec![],
         }]])
-        .err()
-        .expect("a ring that is a line once unwrapped must be refused");
+        .expect_err("a ring that is a line once unwrapped must be refused");
         assert!(err.to_string().contains("non-zero area"), "{err}");
 
         // A non-crossing ring of a crossing geometry keeps its own area.
@@ -929,8 +1016,7 @@ mod tests {
                 holes: vec![],
             },
         ]])
-        .err()
-        .expect("a collinear member must be refused");
+        .expect_err("a collinear member must be refused");
         assert!(err.to_string().contains("non-zero area"), "{err}");
         assert!(
             Polygon::new(&[vec![PolygonRings {

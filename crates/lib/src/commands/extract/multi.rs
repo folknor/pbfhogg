@@ -28,7 +28,7 @@ use super::membership::{
     BatchBuilder, Membership, PageBatch, admits, full_mask, mask_words, regions_of, restrict,
 };
 use super::polygon::RegionClassifier;
-use super::{ExtractStats, Region};
+use super::{ExtractManyOptions, ExtractStats, Region};
 
 use crate::owned::{dense_node_metadata, element_metadata};
 
@@ -47,23 +47,23 @@ use crate::owned::{dense_node_metadata, element_metadata};
 /// each region's blocks
 /// (`RegionFraming`); the consumer copies the frames into N sync-mode
 /// PbfWriters (no per-writer thread).
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::cognitive_complexity
-)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn try_extract_multi_single_pass(
     input: &PinnedInput,
     regions: &[Region],
     outputs: &crate::output::BoundOutputSet,
-    set_bounds: bool,
-    clean: &crate::commands::clean::CleanAttrs,
-    compression: Compression,
-    direct_io: bool,
-    overrides: &HeaderOverrides,
+    options: &ExtractManyOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<Vec<ExtractStats>> {
+    let &ExtractManyOptions {
+        set_bounds,
+        ref clean,
+        compression,
+        direct_reads: direct_io,
+        header: ref overrides,
+        ..
+    } = options;
     let header = probe_header(input, direct_io, host)?;
     // A sorted header takes the kind-by-kind route below: fused where the
     // planner admits, raw copies, each kind written after its classify. On
@@ -126,17 +126,7 @@ pub(super) fn try_extract_multi_single_pass(
     let mut node_members = Membership::new(n);
     let mut way_members = Membership::new(n);
     let mut relation_members = Membership::new(n);
-    let mut stats: Vec<ExtractStats> = (0..n)
-        .map(|_| ExtractStats {
-            nodes_in_bbox: 0,
-            nodes_from_ways: 0,
-            nodes_from_relations: 0,
-            ways_written: 0,
-            ways_from_relations: 0,
-            relations_written: 0,
-            strategy: "simple",
-        })
-        .collect();
+    let mut stats: Vec<ExtractStats> = (0..n).map(|_| ExtractStats::default()).collect();
 
     // Build schedules by element type for parallel classification.
     // Walk via the pread-only HeaderWalker so blob bodies stay out of the
@@ -367,7 +357,7 @@ pub(super) fn try_extract_multi_single_pass(
             &framing,
             &mut writers,
             &mut stats,
-            |s| &mut s.nodes_in_bbox,
+            |s| &mut s.nodes_in_region,
             Some(&mut node_members),
             host,
         )?;
@@ -725,7 +715,7 @@ pub(super) fn try_extract_multi_single_pass(
             &framing,
             &mut writers,
             &mut stats,
-            |s| &mut s.ways_written,
+            |s| &mut s.ways_matched,
             Some(&mut way_members),
             host,
         )?;
@@ -801,7 +791,7 @@ pub(super) fn try_extract_multi_single_pass(
                 &framing,
                 &mut writers,
                 &mut stats,
-                |s| &mut s.ways_written,
+                |s| &mut s.ways_matched,
                 host,
             )?;
             host.invocation.marker("MULTI_WAY_WRITE_END");
@@ -843,7 +833,7 @@ pub(super) fn try_extract_multi_single_pass(
             &framing,
             &mut writers,
             &mut stats,
-            |s| &mut s.relations_written,
+            |s| &mut s.relations,
             None,
             host,
         )?;
@@ -928,7 +918,7 @@ pub(super) fn try_extract_multi_single_pass(
                 &framing,
                 &mut writers,
                 &mut stats,
-                |s| &mut s.relations_written,
+                |s| &mut s.relations,
                 host,
             )?;
             host.invocation.marker("MULTI_REL_WRITE_END");
@@ -978,9 +968,9 @@ pub(super) fn try_extract_multi_single_pass(
         .counter("multi_extract_way_blobs", way_schedule.len());
     host.invocation
         .counter("multi_extract_relation_blobs", relation_schedule.len());
-    let total_nodes: u64 = stats.iter().map(|s| s.nodes_in_bbox).sum();
-    let total_ways: u64 = stats.iter().map(|s| s.ways_written).sum();
-    let total_relations: u64 = stats.iter().map(|s| s.relations_written).sum();
+    let total_nodes: u64 = stats.iter().map(|s| s.nodes_in_region).sum();
+    let total_ways: u64 = stats.iter().map(|s| s.ways_matched).sum();
+    let total_relations: u64 = stats.iter().map(|s| s.relations).sum();
     host.invocation
         .counter("multi_extract_nodes_written", total_nodes);
     host.invocation
@@ -1083,7 +1073,6 @@ fn unsorted_write(
         mw: mask_words(n),
         clean,
         coords,
-        strategy: "simple",
     };
     host.invocation
         .counter("multi_extract_write_blobs", schedule.len());
@@ -1477,7 +1466,6 @@ fn observed_node_write(
         mw: mask_words(n),
         clean,
         coords,
-        strategy: "simple",
     };
     super::multi_dep::write_pass(
         input, &schedule, None, &sets, framing, writers, stats, retained, host,
@@ -1885,7 +1873,7 @@ impl MultiNodeConsumer<'_> {
         for region in regions_of(&raw.mask) {
             self.cancel.check()?;
             self.writers[region].write_raw(frame)?;
-            self.stats[region].nodes_in_bbox += raw.nodes;
+            self.stats[region].nodes_in_region += raw.nodes;
         }
         // Every region has its copy; the frame buffer follows its retention
         // limit (read/read_buf.rs).
@@ -1910,7 +1898,7 @@ impl crate::ordered_pool::OrderedConsumer<RegionFrames> for MultiNodeConsumer<'_
         if self.blobs[position].raw.is_some() {
             self.passthrough(position)?;
         }
-        write_regions(item, self.writers, self.stats, |s| &mut s.nodes_in_bbox)
+        write_regions(item, self.writers, self.stats, |s| &mut s.nodes_in_region)
     }
 }
 

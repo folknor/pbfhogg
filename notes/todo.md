@@ -237,7 +237,7 @@ The maintainer wants this resolved, but not in the drain.
   allowed locally all over.** Both are `deny` in the workspace
   `[workspace.lints.clippy]` (root `Cargo.toml`), yet many functions carry
   a local `#[allow]`, often both lints in one attribute, across `crates/lib/src/`,
-  `crates/cli/src/` and the tests: the extract entry points,
+  `crates/cli/src/` and the tests:
   `writer_from_header`, `getid_dispatched`, `filter_by_id`, the getparents
   dispatchers, altw's `write_output_*`, `tags_filter_*`, apply-changes'
   `worker_loop` and `handle_candidate`, several CLI `run_*` functions, and

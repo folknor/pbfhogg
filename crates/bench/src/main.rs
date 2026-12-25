@@ -59,7 +59,7 @@ enum Instrument {
         /// Points are drawn uniformly from this box:
         /// min_lon,min_lat,max_lon,max_lat
         #[arg(long, value_parser = geocode::parse_sampling_bbox)]
-        bbox: pbfhogg::extract::Bbox,
+        bbox: pbfhogg::geo::Bbox,
         /// Points per round
         #[arg(long, default_value = "100000")]
         queries: u32,

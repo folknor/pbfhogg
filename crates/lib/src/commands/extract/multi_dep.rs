@@ -47,9 +47,9 @@
 //!    `matched_way | extra_way`, a relation to its closed mask. Each mask
 //!    holds only what an earlier one does not (the single-region sets are
 //!    kept disjoint the same way), and the region's stats count by that
-//!    precedence: spatial nodes in `nodes_in_bbox`, way-completion nodes in
+//!    precedence: spatial nodes in `nodes_in_region`, way-completion nodes in
 //!    `nodes_from_ways`, the rest in `nodes_from_relations`; matched ways in
-//!    `ways_written`, extra-only ways in `ways_from_relations`.
+//!    `ways_matched`, extra-only ways in `ways_from_relations`.
 //!
 //! Membership installs may arrive in any order and overlap: `BatchBuilder`
 //! sorts and ORs a blob's pushes, `install` merges by page, `freeze`
@@ -65,12 +65,11 @@
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::read::block::SelectionBlock;
 use crate::read::columnar::DenseNodeColumns;
-use crate::writer::{Compression, PbfWriter};
+use crate::writer::PbfWriter;
 use crate::{Element, ElementKind};
 
 use super::super::Result;
 use super::super::clean::{clean_metadata, clean_partial_metadata};
-use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{
     ensure_node_capacity_local, ensure_relation_capacity_local, flush_local,
 };
@@ -92,7 +91,7 @@ use super::node_frames::{self, RegionFrame};
 use super::polygon::RegionClassifier;
 use super::smart::{CompletionMember, completion_members, push_parent_edges};
 use super::way_frames::{WayFrameLocal, WayFraming, WayMatcher, WayMatches, add_way};
-use super::{ExtractStats, ExtractStrategy, Region};
+use super::{ExtractManyOptions, ExtractStats, ExtractStrategy, Region};
 
 use crate::owned::{dense_node_metadata, element_metadata};
 
@@ -111,18 +110,6 @@ pub(super) fn and_not(a: &[u64], b: &[u64], out: &mut [u64]) -> bool {
         any |= *o;
     }
     any != 0
-}
-
-fn empty_stats(strategy: &'static str) -> ExtractStats {
-    ExtractStats {
-        nodes_in_bbox: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_written: 0,
-        ways_from_relations: 0,
-        relations_written: 0,
-        strategy,
-    }
 }
 
 /// One blob's output, encoded by the phase that classified it: the nodes inside
@@ -148,38 +135,38 @@ impl RetainedBlob {
 pub(super) type RetainedBlobs = rustc_hash::FxHashMap<u64, RetainedBlob>;
 
 /// Run complete-ways or smart for every region in one run over the input,
-/// sorted or not. `strategy` must be `CompleteWays` or `Smart`.
+/// sorted or not. The strategy must be one of the two.
 ///
 /// Every output is written through a buffered sync writer, as the simple
 /// single pass writes; the pool workers compress and frame each region's blocks (`RegionFraming`). No node blob
 /// is copied raw.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::cognitive_complexity
-)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn try_extract_multi_dependent(
     input: &PinnedInput,
     regions: &[Region],
     outputs: &crate::output::BoundOutputSet,
-    strategy: ExtractStrategy,
-    set_bounds: bool,
-    clean: &crate::commands::clean::CleanAttrs,
-    compression: Compression,
-    direct_io: bool,
-    overrides: &HeaderOverrides,
+    options: &ExtractManyOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<Vec<ExtractStats>> {
-    let (smart, name) = match strategy {
-        ExtractStrategy::CompleteWays => (false, "complete_ways"),
-        ExtractStrategy::Smart => (true, "smart"),
+    let &ExtractManyOptions {
+        set_bounds,
+        ref clean,
+        compression,
+        direct_reads: direct_io,
+        header: ref overrides,
+        ..
+    } = options;
+    let smart = match options.strategy {
+        ExtractStrategy::CompleteWays => false,
+        ExtractStrategy::Smart => true,
         ExtractStrategy::Simple => {
             return Err(crate::error::Error::internal(
                 "multi-extract: the dependency engine was handed the simple strategy",
             ));
         }
     };
+    let name = options.strategy.name();
     // Nothing below reads the header's sort flag: every phase installs into
     // order-independent memberships and the write pass runs in file order,
     // the single-region engines' write order on sorted and unsorted input.
@@ -818,9 +805,8 @@ pub(super) fn try_extract_multi_dependent(
         mw,
         clean,
         coords,
-        strategy: name,
     };
-    let mut stats: Vec<ExtractStats> = (0..n).map(|_| empty_stats(name)).collect();
+    let mut stats: Vec<ExtractStats> = vec![ExtractStats::default(); n];
     let write_spans = write_slots
         .iter()
         .map(|slot| slot.span(&way_extents, &relation_extents))
@@ -864,7 +850,7 @@ pub(super) fn try_extract_multi_dependent(
         .counter("multi_extract_write_blobs", write_schedule.len());
     let sum = |field: fn(&ExtractStats) -> u64| stats.iter().map(field).sum::<u64>();
     host.invocation
-        .counter("multi_extract_nodes_written", sum(|s| s.nodes_in_bbox));
+        .counter("multi_extract_nodes_written", sum(|s| s.nodes_in_region));
     host.invocation
         .counter("multi_extract_nodes_from_ways", sum(|s| s.nodes_from_ways));
     host.invocation.counter(
@@ -872,15 +858,13 @@ pub(super) fn try_extract_multi_dependent(
         sum(|s| s.nodes_from_relations),
     );
     host.invocation
-        .counter("multi_extract_ways_written", sum(|s| s.ways_written));
+        .counter("multi_extract_ways_written", sum(|s| s.ways_matched));
     host.invocation.counter(
         "multi_extract_ways_from_relations",
         sum(|s| s.ways_from_relations),
     );
-    host.invocation.counter(
-        "multi_extract_relations_written",
-        sum(|s| s.relations_written),
-    );
+    host.invocation
+        .counter("multi_extract_relations_written", sum(|s| s.relations));
     host.invocation.marker("MULTI_DEP_EXTRACT_END");
     Ok(stats)
 }
@@ -1094,7 +1078,6 @@ pub(super) struct WriteSets<'a> {
     pub(super) mw: usize,
     pub(super) clean: &'a crate::commands::clean::CleanAttrs,
     pub(super) coords: crate::owned::WayCoords,
-    pub(super) strategy: &'static str,
 }
 
 /// One write worker's thread-local state.
@@ -1152,8 +1135,8 @@ impl WriteConsumer<'_> {
                 self.writers[region].write_raw_owned(bytes)?;
                 let stats = &mut self.stats[region];
                 match retained.kind {
-                    ElementKind::Node => stats.nodes_in_bbox += elements,
-                    ElementKind::Way => stats.ways_written += elements,
+                    ElementKind::Node => stats.nodes_in_region += elements,
+                    ElementKind::Way => stats.ways_matched += elements,
                     ElementKind::Relation => {
                         return Err(crate::Error::internal(
                             "multi-extract: relation output was retained",
@@ -1317,7 +1300,7 @@ fn write_block(
     local: &mut WriteLocal,
 ) -> crate::Result<Vec<ExtractStats>> {
     let n = local.bbs.len();
-    let mut counts: Vec<ExtractStats> = (0..n).map(|_| empty_stats(sets.strategy)).collect();
+    let mut counts: Vec<ExtractStats> = vec![ExtractStats::default(); n];
     let mut members_buf: Vec<MemberData<'_>> = Vec::new();
     let WriteLocal {
         bbs,
@@ -1331,7 +1314,7 @@ fn write_block(
 
     let count_node = |counts: &mut [ExtractStats], i: usize, spatial: &[u64], from_way: &[u64]| {
         if has(spatial, i) {
-            counts[i].nodes_in_bbox += 1;
+            counts[i].nodes_in_region += 1;
         } else if has(from_way, i) {
             counts[i].nodes_from_ways += 1;
         } else {
@@ -1396,7 +1379,7 @@ fn write_block(
                 add_way(w, union, sets.coords, clean, way, bbs, output)?;
                 for i in regions_of(union) {
                     if has(first, i) {
-                        counts[i].ways_written += 1;
+                        counts[i].ways_matched += 1;
                     } else {
                         counts[i].ways_from_relations += 1;
                     }
@@ -1412,7 +1395,7 @@ fn write_block(
                 for i in regions_of(union) {
                     ensure_relation_capacity_local(&mut bbs[i], &mut output[i])?;
                     bbs[i].add_relation_partial(id, r.tags(), &members_buf, meta.as_ref());
-                    counts[i].relations_written += 1;
+                    counts[i].relations += 1;
                 }
             }
         }

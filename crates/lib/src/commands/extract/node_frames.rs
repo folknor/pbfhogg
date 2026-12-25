@@ -406,7 +406,7 @@ fn node_hits<const OBSERVE: bool>(
         );
     } else {
         for i in 0..columns.len() {
-            if region.contains_decimicro(bbox, columns.lats[i], columns.lons[i]) {
+            if region.contains_within(bbox, columns.lats[i], columns.lons[i]) {
                 hits.push(columns.ids[i]);
             }
         }
@@ -421,7 +421,7 @@ fn node_hits<const OBSERVE: bool>(
         if OBSERVE {
             widen(&mut extent, id);
         }
-        if region.contains_decimicro(bbox, lat, lon) {
+        if region.contains_within(bbox, lat, lon) {
             hits.push(id);
         }
     }
@@ -609,16 +609,17 @@ mod tests {
 
     use crate::MemberId;
     use crate::block_builder::{MemberData, Metadata, PartialMetadata};
-    use crate::commands::header_overrides::HeaderOverrides;
     use crate::host::{Host, Invocation};
     use crate::output::{Output, OutputSet, Overwrite};
     use crate::read::input::PinnedInput;
-    use crate::write::WriteOptions;
     use crate::write::header_builder::HeaderBuilder;
     use crate::writer::PbfWriter;
 
     use super::super::polygon::{Polygon, PolygonRings};
-    use super::super::{ExtractStrategy, extract, extract_admitted, extract_multi, parse_bbox};
+    use super::super::{
+        ExtractManyOptions, ExtractOptions, ExtractStrategy, extract, extract_admitted,
+        extract_many,
+    };
     use super::*;
 
     const OUTSIDE: i32 = 20_000_000;
@@ -739,24 +740,17 @@ mod tests {
             user: true,
             ..CleanAttrs::default()
         };
-        let write = WriteOptions {
-            force: true,
-            ..WriteOptions::default()
+        let options = ExtractOptions {
+            strategy,
+            set_bounds: true,
+            clean,
+            allow_unindexed: true,
+            ..ExtractOptions::default()
         };
-        let overrides = HeaderOverrides::default();
         let stats = match route {
-            Route::Public => extract(
-                input,
-                output_slot,
-                region,
-                strategy,
-                true,
-                &clean,
-                &write,
-                &overrides,
-                &owner,
-            )
-            .expect("extract"),
+            Route::Public => {
+                extract(input, output_slot, region, &options, &owner).expect("extract")
+            }
             Route::NoFrames | Route::Limited(_) => {
                 let host = owner.entered();
                 let pin = PinnedInput::pin(input, &owner).expect("pin fixture");
@@ -765,21 +759,19 @@ mod tests {
                     Route::Limited(limits) => Some(limits),
                     _ => None,
                 };
-                let stats = extract_admitted(
-                    &pin, &bound, region, strategy, true, &clean, &write, &overrides, limits, &host,
-                )
-                .expect("extract");
+                let stats = extract_admitted(&pin, &bound, region, &options, limits, &host)
+                    .expect("extract");
                 bound.publish().expect("publish");
                 stats
             }
         };
         let counts = [
-            stats.nodes_in_bbox,
+            stats.nodes_in_region,
             stats.nodes_from_ways,
             stats.nodes_from_relations,
-            stats.ways_written,
+            stats.ways_matched,
             stats.ways_from_relations,
-            stats.relations_written,
+            stats.relations,
         ];
         let [encoded, admitted, reused, ..] = *counters.0.lock().expect("counter lock");
         (
@@ -790,7 +782,7 @@ mod tests {
     }
 
     fn parity(input: &Path, bbox: &str, route: Route, expected: [[i64; 3]; 2]) {
-        let region = Region::Bbox(parse_bbox(bbox).expect("bbox"));
+        let region = Region::Bbox(bbox.parse().expect("bbox"));
         region_parity(input, &region, route, expected);
     }
 
@@ -825,7 +817,7 @@ mod tests {
     /// no frames: the same bytes and counts, with `expected` frames encoded,
     /// kept and reused.
     fn simple_parity(input: &Path, route: Route, expected: [i64; 3]) {
-        let region = Region::Bbox(parse_bbox(SMALL).expect("bbox"));
+        let region = Region::Bbox(SMALL.parse().expect("bbox"));
         let dir = crate::path_guard::tests::scratch();
         let (baseline, baseline_counts, none) = run_region(
             input,
@@ -1126,22 +1118,14 @@ mod tests {
             .collect();
         let outputs =
             OutputSet::files(&paths, Overwrite::Refuse, &owner.diagnostics).expect("stage outputs");
-        let write = WriteOptions {
-            force: true,
-            ..WriteOptions::default()
-        };
-        let stats = extract_multi(
-            input,
-            regions,
-            outputs,
+        let options = ExtractManyOptions {
             strategy,
-            true,
-            &clean,
-            &write,
-            &HeaderOverrides::default(),
-            &owner,
-        )
-        .expect("multi-extract");
+            set_bounds: true,
+            clean,
+            allow_unindexed: true,
+            ..ExtractManyOptions::default()
+        };
+        let stats = extract_many(input, regions, outputs, &options, &owner).expect("multi-extract");
         let [.., encoded, reused, ways] = *counters.0.lock().expect("counter lock");
         for (i, (path, region)) in paths.iter().zip(regions).enumerate() {
             let (baseline, _, _) = run_region(
@@ -1216,7 +1200,7 @@ mod tests {
             drop(write_block);
             writer.flush().expect("flush fixture");
 
-            let regions = [SMALL, LARGE].map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
+            let regions = [SMALL, LARGE].map(|bbox| Region::Bbox(bbox.parse().expect("bbox")));
             for (strategy, kept) in [
                 (ExtractStrategy::CompleteWays, 2),
                 (ExtractStrategy::Smart, 1),
@@ -1224,8 +1208,8 @@ mod tests {
                 let what = format!("{strategy:?} indexed={indexed}");
                 let (stats, (_, _, ways)) = multi_parity(&input, &regions, strategy);
                 assert_eq!(ways, kept, "{what}");
-                assert_eq!(stats[0].ways_written, 6, "{what}");
-                assert_eq!(stats[1].ways_written, 8, "{what}");
+                assert_eq!(stats[0].ways_matched, 6, "{what}");
+                assert_eq!(stats[1].ways_matched, 8, "{what}");
             }
         }
     }
@@ -1234,10 +1218,10 @@ mod tests {
     fn multi_extract_reuses_all_destinations_only_without_completion() {
         let dir = crate::path_guard::tests::scratch();
         // Bbox pairs, a polygon beside a bbox, on indexed and unindexed input.
-        let bboxes = [SMALL, LARGE].map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
+        let bboxes = [SMALL, LARGE].map(|bbox| Region::Bbox(bbox.parse().expect("bbox")));
         let mixed = [
             polygon_square(-1.0, -1.0, 2.0),
-            Region::Bbox(parse_bbox(LARGE).expect("bbox")),
+            Region::Bbox(LARGE.parse().expect("bbox")),
         ];
         for indexed in [true, false] {
             let input = dir.path().join(format!("input-{indexed}.pbf"));
@@ -1314,13 +1298,12 @@ mod tests {
                 .expect("write unindexed block");
         }
         writer.flush().expect("flush fixture");
-        let regions =
-            [SMALL, "-1,1.5,1,2.5"].map(|bbox| Region::Bbox(parse_bbox(bbox).expect("bbox")));
+        let regions = [SMALL, "-1,1.5,1,2.5"].map(|bbox| Region::Bbox(bbox.parse().expect("bbox")));
         for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
             let (stats, frames) = multi_parity(&input, &regions, strategy);
             assert_eq!(frames, (2, 1, 0), "{strategy:?}");
-            assert_eq!(stats[0].nodes_in_bbox, 3, "{strategy:?}");
-            assert_eq!(stats[1].nodes_in_bbox, 2, "{strategy:?}");
+            assert_eq!(stats[0].nodes_in_region, 3, "{strategy:?}");
+            assert_eq!(stats[1].nodes_in_region, 2, "{strategy:?}");
         }
     }
 }

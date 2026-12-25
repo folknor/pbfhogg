@@ -109,19 +109,22 @@ fn extract_simple_idempotence() {
     let twice = dir.path().join("twice.osm.pbf");
     sample_fixture(&input);
 
-    let bbox = pbfhogg::commands::extract::parse_bbox("0.0,0.0,0.002,0.002").expect("parse bbox");
-    let region = pbfhogg::commands::extract::Region::Bbox(bbox);
+    let bbox = "0.0,0.0,0.002,0.002"
+        .parse::<pbfhogg::geo::Bbox>()
+        .expect("parse bbox");
+    let region = pbfhogg::subset::Region::Bbox(bbox);
 
     let extract = |input: &Path, output: &Path| {
-        pbfhogg::commands::extract::extract(
+        pbfhogg::subset::extract(
             input,
             crate::common::out(output),
             &region,
-            pbfhogg::commands::extract::ExtractStrategy::Simple,
-            true,
-            &pbfhogg::CleanAttrs::default(),
-            &forced(Compression::default()),
-            &pbfhogg::HeaderOverrides::default(),
+            &pbfhogg::subset::ExtractOptions {
+                strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                set_bounds: true,
+                allow_unindexed: true,
+                ..pbfhogg::subset::ExtractOptions::default()
+            },
             &crate::common::test_host(),
         )
         .expect("extract");

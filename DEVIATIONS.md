@@ -756,7 +756,7 @@ is never between an absolute output and a relative root. The kept subpath must
 name a file below the override: one holding `..`, or one that is empty (an
 empty `output`, `.`, or the configured directory itself), is refused before
 any work. Containment is lexical: a symlinked directory inside the override is
-followed. A library caller of `parse_extract_config_with_output_directory`
+followed. A library caller of `parse_extract_config`
 passing a relative config path has an absolute output refused, since only the
 caller knows the working directory.
 

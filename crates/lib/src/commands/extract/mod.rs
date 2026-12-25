@@ -1,14 +1,17 @@
-//! Extract elements within a geographic bounding box. Equivalent to `osmium extract`.
+//! Extract the elements in a region, a bounding box or polygons. The public
+//! path is [`crate::subset`].
 
 use std::path::{Path, PathBuf};
 
 use crate::commands::clean::CleanAttrs;
+use crate::commands::header_overrides::HeaderOverrides;
 use crate::error::Error;
+use crate::geo::Bbox;
 use crate::read::input::{InputSource, PinnedInput};
-use crate::write::WriteOptions;
+use crate::write::OutputBackend;
+use crate::write::compression::Compression;
 
 use super::Result;
-use crate::commands::header_overrides::HeaderOverrides;
 
 mod common;
 mod complete;
@@ -23,89 +26,70 @@ mod simple;
 mod smart;
 mod way_frames;
 
-// ---------------------------------------------------------------------------
-// Bounding box
-// ---------------------------------------------------------------------------
-
-pub use crate::geo::Bbox;
 pub use polygon::{Polygon, PolygonRings};
-
-/// Parse a bbox string in osmium convention: `minlon,minlat,maxlon,maxlat`.
-///
-/// The values are validated as typed, then each edge is quantized from its
-/// own text to the decimicrodegree that decimal names, rounding half away
-/// from zero (see `geo::quantize_decimal_text`), and stored as that
-/// decimicrodegree over `1e7`. So `12.4` selects column `124000000` exactly,
-/// as osmium's parser does, rather than whatever an f64 product of it
-/// rounds to, and an edge typed with more than seven decimals is resolved
-/// from its digits, not from the nearest f64.
-// The messages show the bad input value, which is more useful to users than the
-// underlying ParseFloatError ("invalid float literal").
-pub fn parse_bbox(s: &str) -> Result<Bbox> {
-    let parts: Vec<&str> = s.split(',').collect();
-    if parts.len() != 4 {
-        return Err(Error::invalid_argument(format!(
-            "bbox must have 4 comma-separated values, got {}",
-            parts.len()
-        )));
-    }
-    let min_lon: f64 = parts[0]
-        .trim()
-        .parse()
-        .map_err(|_| Error::invalid_argument(format!("invalid min_lon: {}", parts[0])))?;
-    let min_lat: f64 = parts[1]
-        .trim()
-        .parse()
-        .map_err(|_| Error::invalid_argument(format!("invalid min_lat: {}", parts[1])))?;
-    let max_lon: f64 = parts[2]
-        .trim()
-        .parse()
-        .map_err(|_| Error::invalid_argument(format!("invalid max_lon: {}", parts[2])))?;
-    let max_lat: f64 = parts[3]
-        .trim()
-        .parse()
-        .map_err(|_| Error::invalid_argument(format!("invalid max_lat: {}", parts[3])))?;
-
-    Bbox::try_new(min_lon, min_lat, max_lon, max_lat)?
-        .quantized_from_tokens([parts[0], parts[1], parts[2], parts[3]])
-        .ok_or_else(|| Error::invalid_argument(format!("bbox is not four decimal numbers: {s}")))
-}
 
 // ---------------------------------------------------------------------------
 // Region
 // ---------------------------------------------------------------------------
 
-/// A geographic region filter for extraction.
+/// The part of the world to take. A [`Bbox`] and a [`Polygon`] convert into
+/// one.
+#[derive(Debug)]
 pub enum Region {
-    /// Rectangular bounding box.
+    /// A bounding box, its edges included. Each edge counts as the nearest
+    /// 10^-7 degree, a tie away from zero.
     Bbox(Bbox),
-    /// Prepared polygon region (see [`Polygon`]): osmium extract's integer
-    /// point-in-polygon rule over one or more unioned geometries.
+    /// One or more polygons.
     Polygon(Polygon),
 }
 
+impl From<Bbox> for Region {
+    fn from(bbox: Bbox) -> Self {
+        Self::Bbox(bbox)
+    }
+}
+
+impl From<Polygon> for Region {
+    fn from(polygon: Polygon) -> Self {
+        Self::Polygon(polygon)
+    }
+}
+
 impl Region {
-    /// Returns true if the point (lat, lon) in degrees falls within this region.
+    /// Whether a location is in the region, by the rule [`extract`] places
+    /// nodes with.
     ///
-    /// A bbox quantizes the point by `geo::quantize_f64`, a polygon by the
-    /// vertex rule `round(v * 1e7)`; both map an f64 made from a stored
-    /// decimicrodegree back to that integer, so this agrees with what
-    /// `extract` selects for every PBF node.
-    pub fn contains(&self, lat: f64, lon: f64) -> bool {
+    /// The coordinates are in units of 10^-7 degree, latitude first. Take
+    /// them from a node's `decimicro_lat` and `decimicro_lon`: the rounding
+    /// of its coordinates in degrees can differ from the one used here.
+    ///
+    /// It cannot tell from a location alone what an extract holds.
+    /// [`ExtractStrategy`] says which other nodes are taken, and a node
+    /// record marked as deleted is in no region.
+    pub fn contains_decimicro(&self, lat: i32, lon: i32) -> bool {
+        self.contains_within(&common::BboxInt::inside_bbox(self.bbox()), lat, lon)
+    }
+
+    /// [`contains_decimicro`](Self::contains_decimicro) for a point in
+    /// degrees: a bbox quantizes it by `geo::quantize_f64`, a polygon by the
+    /// vertex rule `round(v * 1e7)`, and both map an f64 made from a stored
+    /// decimicrodegree back to that integer.
+    #[cfg(test)]
+    fn contains_degrees(&self, lat: f64, lon: f64) -> bool {
         match self {
             Region::Bbox(bbox) => bbox.contains(lat, lon),
             Region::Polygon(polygon) => polygon.contains_degrees(lat, lon),
         }
     }
 
-    /// Fast containment test using decimicrodegree integer coordinates.
+    /// [`contains_decimicro`](Self::contains_decimicro) for the hot loops.
     ///
     /// `exact` must be `BboxInt::inside_bbox(self.bbox())`, computed once by
     /// the caller. For a bbox region it is the membership rule itself: four
     /// integer compares against the quantized, inclusive box. For a polygon
     /// it is the integer envelope of every geometry, so a sound prefilter;
     /// the polygon's own integer test decides the rest.
-    fn contains_decimicro(&self, exact: &common::BboxInt, lat: i32, lon: i32) -> bool {
+    fn contains_within(&self, exact: &common::BboxInt, lat: i32, lon: i32) -> bool {
         match self {
             Region::Bbox(_) => exact.contains(lat, lon),
             Region::Polygon(polygon) => {
@@ -114,16 +98,23 @@ impl Region {
         }
     }
 
-    /// Refuse a box outside the WGS84 domain or with an inverted axis.
+    /// Check the region as [`extract`] and [`extract_many`] do, without
+    /// running either. Worth doing before opening outputs for a [`Bbox`]
+    /// whose fields were set one by one.
     ///
-    /// `Bbox`'s fields are public, so a box can bypass [`Bbox::try_new`]. A
-    /// region must lie in the domain: a deleted node record classifies at
-    /// libosmium's undefined location (`i32::MAX` decimicrodegrees on each
-    /// axis, 214.7483647 degrees), and only the domain keeps every region
-    /// from containing it. Equal edges are allowed: a parsed box whose two
-    /// edges quantize to one column is a valid one-column box. A polygon is
-    /// built only through [`Polygon::new`], which validates its rings.
-    fn check_domain(&self) -> Result<()> {
+    /// # Errors
+    ///
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for a box with
+    /// an edge that is not finite or lies outside the world, or with a
+    /// minimum above its maximum. Equal edges are fine.
+    // `Bbox`'s fields are public, so a box can bypass `Bbox::try_new`. A
+    // region must lie in the domain: a deleted node record classifies at
+    // libosmium's undefined location (`i32::MAX` decimicrodegrees on each
+    // axis, 214.7483647 degrees), and only the domain keeps every region
+    // from containing it. Equal edges are allowed: a parsed box whose two
+    // edges quantize to one column is a valid one-column box. A polygon is
+    // built only through its constructors, which validate its rings.
+    pub fn validate(&self) -> Result<()> {
         let Region::Bbox(b) = self else {
             return Ok(());
         };
@@ -142,7 +133,7 @@ impl Region {
         Ok(())
     }
 
-    /// Returns the bounding box of this region.
+    /// The bounding box of the region; for polygons see [`Polygon::bbox`].
     pub fn bbox(&self) -> &Bbox {
         match self {
             Region::Bbox(bbox) => bbox,
@@ -155,21 +146,51 @@ impl Region {
 // GeoJSON parsing
 // ---------------------------------------------------------------------------
 
-/// Parse a GeoJSON file and extract polygon geometry as a `Region`.
-///
-/// Accepts:
-/// - A bare Geometry with type "Polygon" or "MultiPolygon"
-/// - A Feature with a Polygon/MultiPolygon geometry
-/// - A FeatureCollection whose Polygon/MultiPolygon features are all
-///   included, unioned (osmium takes the first feature only)
-///
-/// A failure to read or parse the file names it.
-pub fn parse_geojson(path: &Path) -> Result<Region> {
-    let data = crate::read::input::read_to_string(path)?;
-    parse_geojson_text(&data).map_err(|e| e.locate(crate::error::Location::in_file(path)))
+impl Polygon {
+    /// Read a region from GeoJSON text.
+    ///
+    /// The text is a Polygon or MultiPolygon, a Feature with one, or a
+    /// FeatureCollection of such features, whose polygons all count. Only
+    /// the first two numbers of a position are used, longitude first.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidData`](crate::ErrorKind::InvalidData) for text that is not
+    /// GeoJSON, for any other geometry in it, and for rings that
+    /// [`new`](Self::new) refuses.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use pbfhogg::subset::Polygon;
+    ///
+    /// let region = Polygon::from_geojson(
+    ///     r#"{
+    ///         "type": "Polygon",
+    ///         "coordinates": [[[12.4, 55.6], [12.7, 55.6], [12.5, 55.8], [12.4, 55.6]]]
+    ///     }"#,
+    /// )?;
+    /// assert!(region.bbox().min_lon < 12.5);
+    /// # Ok::<(), pbfhogg::Error>(())
+    /// ```
+    pub fn from_geojson(text: &str) -> Result<Self> {
+        parse_geojson_text(text)
+    }
+
+    /// Read a region from a GeoJSON file, as
+    /// [`from_geojson`](Self::from_geojson) reads text.
+    ///
+    /// # Errors
+    ///
+    /// Those of `from_geojson`, and [`Io`](crate::ErrorKind::Io) for a file
+    /// that cannot be read. The error names the file.
+    pub fn from_geojson_file(path: &Path) -> Result<Self> {
+        let data = crate::read::input::read_to_string(path)?;
+        parse_geojson_text(&data).map_err(|e| e.locate(crate::error::Location::in_file(path)))
+    }
 }
 
-fn parse_geojson_text(data: &str) -> Result<Region> {
+fn parse_geojson_text(data: &str) -> Result<Polygon> {
     let value: serde_json::Value =
         serde_json::from_str(data).map_err(|e| Error::invalid_data_with("invalid GeoJSON", e))?;
     let geometries = extract_geometries(&value)?;
@@ -184,7 +205,7 @@ fn parse_geojson_text(data: &str) -> Result<Region> {
             .ok_or_else(|| Error::invalid_data("geometry missing 'coordinates' field"))?;
         prepared.push(parse_geometry_by_type(geo_type, coords)?);
     }
-    Ok(Region::Polygon(Polygon::new(&prepared)?))
+    Polygon::from_input(&prepared)
 }
 
 /// Navigate Feature/FeatureCollection to find the geometry object.
@@ -305,22 +326,22 @@ fn parse_ring(ring: &serde_json::Value) -> Result<Vec<(f64, f64)>> {
 // Config file parsing (multi-extract)
 // ---------------------------------------------------------------------------
 
-/// A single extract slot parsed from a config file.
+/// One extract named by a config file: see [`parse_extract_config`].
+#[derive(Debug)]
 pub struct ExtractSlot {
+    /// What to extract.
     pub region: Region,
-    pub output: std::path::PathBuf,
+    /// Where to write it, resolved against the config's directory or the
+    /// override.
+    pub output: PathBuf,
     /// The GeoJSON file this slot's region was read from (its `polygon_file`
     /// entry resolved against the config's directory), when it names one. An
     /// input of the run, so callers refuse an output that aliases it.
-    pub polygon_file: Option<std::path::PathBuf>,
+    pub polygon_file: Option<PathBuf>,
 }
 
-/// Parse a multi-extract JSON config file.
+/// Parse the JSON config file of the command line's multi-extract.
 ///
-/// Returns `(directory, extracts)` where `directory` is the optional output
-/// directory from the config and `extracts` is the list of extract slots.
-///
-/// Config format:
 /// ```json
 /// {
 ///   "directory": "/output",
@@ -331,29 +352,21 @@ pub struct ExtractSlot {
 ///   ]
 /// }
 /// ```
-pub fn parse_extract_config(
-    config_path: &Path,
-) -> Result<(Option<std::path::PathBuf>, Vec<ExtractSlot>)> {
-    parse_extract_config_with_output_directory(config_path, None)
-}
-
-/// Parse a multi-extract config, optionally rebasing its outputs under a CLI
-/// output-directory override.
 ///
-/// Under an override, every output must land below it: an output whose kept
-/// subpath holds `..` or names no file is refused. An absolute output is
-/// compared with the configured output directory, which is derived from
-/// `config_path`; when that directory is relative (a relative `config_path`)
-/// an absolute output is refused, because only the caller knows the working
-/// directory that anchors it. Pass an absolute `config_path` to rebase
-/// absolute outputs.
+/// `directory_override` takes the place of `directory`. Every output must
+/// then land below it: an output whose kept subpath holds `..` or names no
+/// file is refused. An absolute output is compared with the configured
+/// output directory, which is derived from `config_path`; when that
+/// directory is relative (a relative `config_path`) an absolute output is
+/// refused, because only the caller knows the working directory that
+/// anchors it. Pass an absolute `config_path` to rebase absolute outputs.
 ///
 /// A failure names the file it is about: the config itself, or the polygon
 /// file an entry names.
-pub fn parse_extract_config_with_output_directory(
+pub fn parse_extract_config(
     config_path: &Path,
     directory_override: Option<&Path>,
-) -> Result<(Option<PathBuf>, Vec<ExtractSlot>)> {
+) -> Result<Vec<ExtractSlot>> {
     let data = crate::read::input::read_to_string(config_path)?;
     parse_extract_config_text(&data, config_path, directory_override)
         .map_err(|e| e.locate(crate::error::Location::in_file(config_path)))
@@ -363,7 +376,7 @@ fn parse_extract_config_text(
     data: &str,
     config_path: &Path,
     directory_override: Option<&Path>,
-) -> Result<(Option<PathBuf>, Vec<ExtractSlot>)> {
+) -> Result<Vec<ExtractSlot>> {
     let value: serde_json::Value = serde_json::from_str(data)
         .map_err(|e| Error::invalid_data_with("invalid extract config JSON", e))?;
 
@@ -404,7 +417,7 @@ fn parse_extract_config_text(
     let resolve_dir = directory_override.unwrap_or(default_output_dir);
 
     // The same document again, keeping each entry's raw text, so a bbox edge
-    // can be quantized from its own number token (see `parse_bbox`).
+    // can be quantized from its own number token, as `Bbox` does from text.
     let raw_entries: Vec<&serde_json::value::RawValue> = raw_member(data, "extracts")
         .and_then(|raw| serde_json::from_str(raw.get()).ok())
         .ok_or_else(|| Error::internal("extract config: raw reparse disagrees with parse"))?;
@@ -444,7 +457,7 @@ fn parse_extract_config_text(
         });
     }
 
-    Ok((directory, slots))
+    Ok(slots)
 }
 
 /// Place one configured output under the `-d` override, or say why it cannot
@@ -613,7 +626,7 @@ fn parse_extract_geometry(
             })?;
             geometries.push(parse_geometry_by_type(geo_type, coords)?);
         }
-        return Ok(Region::Polygon(Polygon::new(&geometries)?));
+        return Ok(Region::Polygon(Polygon::from_input(&geometries)?));
     }
 
     // has_polygon_file
@@ -623,70 +636,98 @@ fn parse_extract_geometry(
         .ok_or_else(|| {
             Error::invalid_data(format!("extract[{index}] 'polygon_file' must be a string"))
         })?;
-    let polygon_path = config_dir.join(file_str);
-    parse_geojson(&polygon_path)
+    Polygon::from_geojson_file(&config_dir.join(file_str)).map(Region::Polygon)
 }
 
-/// Extract every region in one run, writing region `i` to member `i` of
-/// `outputs`, and publish the whole set once every extract has succeeded.
+/// Write the elements in each of several regions to a new PBF of its own,
+/// in one run.
 ///
-/// `outputs` is checked in full when it is built, so a refusal for any
-/// region costs no extraction work, and a failure in any region publishes
-/// nothing.
+/// The first region goes to the first output of the set, the second to the
+/// second, and so on, and the statistics come back in the same order. Only
+/// the number of outputs is checked against the regions, so make both from
+/// one list.
 ///
-/// The input is read in several passes, so it must be a regular file
-/// (`InvalidArgument` otherwise), and is pinned once for the
-/// whole run, every region included (see [`InputSource::pin`] and
-/// [`PinnedInput`]): a path is pinned here, a caller's pin is used as it is.
-/// Where a later open cannot reach the pinned file, an input replaced
-/// mid-run fails with `InputReplaced`.
+/// Each output gets the elements that [`extract`] would write for its region
+/// with the same options, provided the header and the indexdata of the input
+/// are right. The input is read for all regions together, not once for each.
+/// The outputs are published together, once every extract is done; a failure
+/// before that publishes none. [`publication`](crate::publication) says what
+/// a failure while publishing can leave.
 ///
-/// Every strategy, cleaned or not, sorted input or not, serves every region
-/// from one run over the input rather than one extract per region. On a
-/// sorted input simple reads each blob of a kind once when every blob of the
-/// kind carries an indexdata ID range, blobs whose ranges overlap read
-/// together, refusing a blob whose range or count is not exact, and
-/// otherwise (an overlap the planner refuses) visits the kind twice, a
-/// classify pass and a write pass; on an unsorted input it classifies every
-/// kind, then writes once in file order, copying no node blob raw, as its
-/// single extract does. Complete-ways and smart classify every kind into
-/// shared region masks, smart sweeps the way blobs once more, and one write
-/// pass in file order follows. The run writes every output through a
-/// buffered synchronous writer and refuses a named backend, and no node
-/// blob is copied raw under complete-ways or smart. The run holds a writer per
-/// region, so before the input is pinned it asks the host for those
-/// descriptors (`ProcessActions::fd_allowance`), plus the pin and a fixed
-/// allowance, whatever the strategy. The library never
-/// raises the open-file limit: a caller extracting more regions than its
-/// soft `RLIMIT_NOFILE` leaves room for raises the limit itself, has its
-/// `ProcessActions` grant more, or extracts fewer regions per call. Each
-/// output's staging descriptor is the caller's, opened when it built
-/// `outputs`.
+/// With [`Overwrite::Replace`](crate::Overwrite::Replace) one of the outputs
+/// can take the place of the input itself. While several outputs are being
+/// published, there can be a moment without a file of that name.
+///
+/// # Open files
+///
+/// The run holds a file descriptor for each region, one for the input unless
+/// the caller has pinned it, and a few more. It asks the host for them through
+/// [`ProcessActions::fd_allowance`](crate::host::ProcessActions::fd_allowance)
+/// before it opens the input, and fails if the answer is too low. pbfhogg
+/// never raises the limit of the process itself. An
+/// [`OutputSet`](crate::OutputSet) holds one more descriptor for each output,
+/// from the moment it is made: for many regions, see to the limit before
+/// that.
 ///
 /// # Errors
-/// Besides read, decode and write failures: a backend named in `write`
-/// (`InvalidArgument`), a region count unequal to the
-/// output count, an input that is not a regular file, or a host that allows
-/// fewer descriptors than the run holds, refused before the input is read.
-#[allow(clippy::too_many_arguments)]
-pub fn extract_multi<'a>(
+///
+/// Besides the [errors every operation shares](crate::subset#errors), those
+/// of [`extract`], except about the output backend, and
+/// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for a number of
+/// outputs that differs from the number of regions or for a host that allows
+/// too few file descriptors.
+///
+/// Input with wrong indexdata does not always fail for the same regions as it
+/// does in runs of their own.
+///
+/// # Example
+///
+/// Cut several cities out of one file.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::geo::Bbox;
+/// use pbfhogg::subset::{ExtractManyOptions, Region, extract_many};
+/// use pbfhogg::{OutputSet, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let cities = [
+///     ("copenhagen.osm.pbf", "12.4,55.6,12.7,55.8"),
+///     ("aarhus.osm.pbf", "10.1,56.1,10.3,56.2"),
+/// ];
+/// let regions = cities
+///     .iter()
+///     .map(|(_, bbox)| Ok(Region::from(bbox.parse::<Bbox>()?)))
+///     .collect::<pbfhogg::Result<Vec<_>>>()?;
+/// let outputs = OutputSet::files(
+///     cities.iter().map(|(name, _)| name),
+///     Overwrite::Refuse,
+///     &host.diagnostics,
+/// )?;
+/// let stats = extract_many(
+///     Path::new("denmark.osm.pbf"),
+///     &regions,
+///     outputs,
+///     &ExtractManyOptions::default(),
+///     host,
+/// )?;
+/// for ((name, _), stats) in cities.iter().zip(&stats) {
+///     println!("{name}: {} ways", stats.total_ways());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn extract_many<'a>(
     input: impl Into<InputSource<'a>>,
     regions: &[Region],
     outputs: impl crate::output::BindOutputSet,
-    strategy: ExtractStrategy,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractManyOptions,
     host: &crate::host::Host,
 ) -> Result<Vec<ExtractStats>> {
-    if write.backend.is_some() {
-        return Err(Error::invalid_argument(
-            "an extract of several regions has a writer of its own and takes no output backend",
-        ));
-    }
     for region in regions {
-        region.check_domain()?;
+        region.validate()?;
     }
     let host = &host.enter()?;
     let outputs = crate::output::bind_unissued(outputs, &host.invocation)?;
@@ -705,9 +746,7 @@ pub fn extract_multi<'a>(
     // One pin for the run: every pass of the shared run opens the input
     // again through it.
     let pin = source.pin(host)?;
-    let stats = extract_multi_to(
-        &pin, regions, &outputs, strategy, set_bounds, clean, write, overrides, host,
-    )?;
+    let stats = extract_multi_to(&pin, regions, &outputs, options, host)?;
     outputs.publish()?;
     Ok(stats)
 }
@@ -743,128 +782,234 @@ fn admit_multi_descriptors(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn extract_multi_to(
     input: &PinnedInput,
     regions: &[Region],
     outputs: &crate::output::BoundOutputSet,
-    strategy: ExtractStrategy,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractManyOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<Vec<ExtractStats>> {
     // One shared run for every input, sorted or not: simple's pass, or the
-    // dependency engine for complete-ways and smart. Both write through the
-    // synchronous writer, so only the compression and
-    // the input-side direct-IO flag reach them.
-    match strategy {
-        ExtractStrategy::Simple => multi::try_extract_multi_single_pass(
-            input,
-            regions,
-            outputs,
-            set_bounds,
-            clean,
-            write.compression,
-            write.direct_reads,
-            overrides,
-            host,
-        ),
-        ExtractStrategy::CompleteWays | ExtractStrategy::Smart => {
-            // The admission `extract_to` applies to these strategies, once
-            // for the run: refused without indexdata unless forced.
-            require_dependency_indexdata(input, write, host)?;
-            multi_dep::try_extract_multi_dependent(
-                input,
-                regions,
-                outputs,
-                strategy,
-                set_bounds,
-                clean,
-                write.compression,
-                write.direct_reads,
-                overrides,
-                host,
-            )
+    // dependency engine for complete-ways and smart.
+    if options.strategy == ExtractStrategy::Simple {
+        return multi::try_extract_multi_single_pass(input, regions, outputs, options, host);
+    }
+    // The admission `extract_to` applies to these strategies, once for the
+    // run: refused without indexdata unless allowed.
+    require_dependency_indexdata(input, options.direct_reads, options.allow_unindexed, host)?;
+    multi_dep::try_extract_multi_dependent(input, regions, outputs, options, host)
+}
+
+// ---------------------------------------------------------------------------
+// Options and stats
+// ---------------------------------------------------------------------------
+
+/// Which elements an extract takes.
+///
+/// Every strategy takes the nodes in the region, the ways that use one of
+/// them, and the relations that have such a node or way as a member. These
+/// are the matched elements. The strategies differ in what they add, so that
+/// less of what the matched elements refer to is missing:
+///
+/// | Also taken | `Simple` | `CompleteWays` | `Smart` |
+/// |---|---|---|---|
+/// | the other nodes of matched ways | no | yes | yes |
+/// | relations that have a taken relation as a member, at any depth | no | yes | yes |
+/// | the nodes and ways that are members of matched multipolygon and boundary relations, with all nodes of those ways | no | no | yes |
+///
+/// - What is added matches nothing further: a way that only shares an added
+///   node is not taken.
+/// - The members of a relation that are relations themselves are never added.
+/// - A relation is a multipolygon or a boundary by its first `type` tag.
+/// - What the input lacks stays missing, and is no error.
+/// - IDs are compared with their sign: -7 and 7 are two elements.
+///
+/// `osmium extract` has strategies of the same names. On ordinary input the
+/// differences are that its smart strategy leaves boundaries alone by
+/// default, and that its simple one looks only at the first node or way of a
+/// relation.
+///
+/// # Several versions of an element
+///
+/// Elements are taken by ID. In a file that holds an ID more than once, such
+/// as one with history, one matching record is enough, and records outside
+/// the region or marked as deleted are written too. A node record marked as
+/// deleted never matches.
+///
+/// For a matched way, the nodes of all its records are added. For a matched
+/// multipolygon or boundary, `Smart` adds the members of those records only
+/// that match themselves.
+///
+/// `Simple` leaves out some of those records on input with indexdata: it does
+/// not read a blob whose indexdata says that all its nodes are outside the
+/// region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExtractStrategy {
+    /// Only the matched elements. Ways at the edge of the region refer to
+    /// nodes that are not in the output.
+    Simple,
+    /// Matched ways with all their nodes.
+    #[default]
+    CompleteWays,
+    /// As `CompleteWays`, with the ways and nodes that matched multipolygons
+    /// and boundaries are made of.
+    Smart,
+}
+
+impl ExtractStrategy {
+    /// The name in the summary and the progress messages.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Simple => "simple",
+            Self::CompleteWays => "complete_ways",
+            Self::Smart => "smart",
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stats
-// ---------------------------------------------------------------------------
-
-/// Extraction strategy determining how referential completeness is handled.
-///
-/// Every strategy starts from the nodes inside the region (for a bbox: the
-/// node's decimicrodegree coordinates within the edges, each quantized to a
-/// decimicrodegree, inclusive on all four sides) and the ways with at least
-/// one of those nodes. A relation is *matched* when it has a member node
-/// inside the region or a member way among those ways. The strategies differ
-/// in what they add; `docs/cli/commands.md` "### extract" states the rules
-/// and their relation to osmium extract's strategies of the same names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExtractStrategy {
-    /// Nodes in the region, ways with a node in the region (their other
-    /// nodes are not added, so ways may reference absent nodes), matched
-    /// relations. No relation-to-relation step.
-    Simple,
-    /// As simple, plus every node of every included way, plus every relation
-    /// that has an included relation as a member, recursively.
-    CompleteWays,
-    /// As complete-ways, plus, for each directly matched relation whose
-    /// first `type` tag is `multipolygon` or `boundary`, its member nodes and
-    /// member ways (wherever they lie) and every node of those ways. Nested
-    /// relations and parent relations are not completed.
-    Smart,
+/// Options of [`extract`].
+#[derive(Clone, Debug, Default)]
+pub struct ExtractOptions {
+    /// Which elements to take. The default is
+    /// [`CompleteWays`](ExtractStrategy::CompleteWays).
+    pub strategy: ExtractStrategy,
+    /// Write the bounding box of the region to the header, instead of the
+    /// one the input has. Not everything written need lie in it: see
+    /// [`ExtractStrategy`].
+    pub set_bounds: bool,
+    /// Metadata to clean from every element.
+    pub clean: CleanAttrs,
+    /// Compression of the blobs that are encoded. With
+    /// [`Simple`](ExtractStrategy::Simple), a box for a region and nothing to
+    /// clean, blobs of nodes that lie wholly in the region can be copied
+    /// from input that is sorted and has indexdata. Those keep the
+    /// compression they have.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Open the input with `O_DIRECT` for the reads that have a direct path:
+    /// the header, and the look for indexdata before it. No route reads
+    /// element data directly, which is why this is not in the docs.
+    #[doc(hidden)]
+    pub direct_reads: bool,
+    /// Accept input without indexdata, at the cost of decoding more blobs,
+    /// some of them more than once. [`Simple`](ExtractStrategy::Simple)
+    /// accepts it anyway. Input with indexdata on only some of its blobs is
+    /// refused all the same.
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the ones [`extract`] carries over.
+    pub header: HeaderOverrides,
 }
 
-/// Element counts for one extract. Every counter is observed - counted from
-/// elements this command decoded - never taken from `BlobHeader.indexdata`.
+/// Options of [`extract_many`], for all regions alike. There is no choice of
+/// output backend: each output has a plain buffered writer, all on the calling
+/// thread.
+#[derive(Clone, Debug, Default)]
+pub struct ExtractManyOptions {
+    /// Which elements to take. The default is
+    /// [`CompleteWays`](ExtractStrategy::CompleteWays).
+    pub strategy: ExtractStrategy,
+    /// Write the bounding box of its region to the header of each output,
+    /// instead of the one the input has. Not everything written need lie in
+    /// it: see [`ExtractStrategy`].
+    pub set_bounds: bool,
+    /// Metadata to clean from every element.
+    pub clean: CleanAttrs,
+    /// Compression of the blobs that are encoded. With
+    /// [`Simple`](ExtractStrategy::Simple), a box for a region and nothing to
+    /// clean, blobs of nodes that lie wholly in the region can be copied
+    /// from input that is sorted and has indexdata. Those keep the
+    /// compression they have.
+    pub compression: Compression,
+    /// As [`ExtractOptions::direct_reads`].
+    #[doc(hidden)]
+    pub direct_reads: bool,
+    /// Accept input without indexdata, at the cost of decoding more blobs,
+    /// some of them more than once. [`Simple`](ExtractStrategy::Simple)
+    /// accepts it anyway. Input with indexdata on only some of its blobs is
+    /// refused all the same.
+    pub allow_unindexed: bool,
+    /// Header fields to write to every output instead of the ones
+    /// [`extract`] carries over.
+    pub header: HeaderOverrides,
+}
+
+/// What an extract wrote.
+///
+/// The numbers count records written. Each is counted once, by why its ID was
+/// taken. Of several reasons a place in the region goes before a matched way,
+/// and that before a relation. A record outside the region therefore counts
+/// as inside if another record of its ID is. What the input lacks is not
+/// counted.
+// Every counter is observed - counted from elements this command decoded -
+// never taken from `BlobHeader.indexdata`. A blob copied raw contributes the
+// node count its classify-phase decode observed; see `common::Passthrough`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtractStats {
-    /// Node records written for IDs selected inside the region. Where an ID
-    /// repeats (history-shaped input), every record written for it counts,
-    /// including a deleted one or one outside the region. A blob copied
-    /// through raw contributes the node count its classify-phase decode
-    /// observed, not its indexdata `count`; see `common::Passthrough`.
-    pub nodes_in_bbox: u64,
+    /// Nodes in the region.
+    pub nodes_in_region: u64,
+    /// Nodes added for matched ways.
     pub nodes_from_ways: u64,
+    /// Nodes added for relations: members, and the nodes of the ways in
+    /// [`ways_from_relations`](Self::ways_from_relations).
     pub nodes_from_relations: u64,
-    pub ways_written: u64,
+    /// Ways that use a node in the region.
+    pub ways_matched: u64,
+    /// Ways added as members of relations.
     pub ways_from_relations: u64,
-    pub relations_written: u64,
-    pub strategy: &'static str,
+    /// Relations, matched or added.
+    pub relations: u64,
 }
 
 impl ExtractStats {
-    pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let total_nodes = self.nodes_in_bbox + self.nodes_from_ways + self.nodes_from_relations;
-        let total_ways = self.ways_written + self.ways_from_relations;
+    /// All nodes written.
+    #[must_use]
+    pub fn total_nodes(&self) -> u64 {
+        self.nodes_in_region + self.nodes_from_ways + self.nodes_from_relations
+    }
+
+    /// All ways written.
+    #[must_use]
+    pub fn total_ways(&self) -> u64 {
+        self.ways_matched + self.ways_from_relations
+    }
+
+    /// The command line's summary of a run with `strategy`.
+    #[doc(hidden)]
+    pub fn write_summary(
+        &self,
+        strategy: ExtractStrategy,
+        w: &mut impl std::io::Write,
+    ) -> std::io::Result<()> {
+        let strategy = strategy.name();
+        let total_nodes = self.total_nodes();
+        let total_ways = self.total_ways();
         if self.nodes_from_relations > 0 || self.ways_from_relations > 0 {
             writeln!(
                 w,
                 "Extract ({}): {} nodes ({} in bbox, {} from ways, {} from relations), \
                  {} ways ({} from relations), {} relations",
-                self.strategy,
+                strategy,
                 total_nodes,
-                self.nodes_in_bbox,
+                self.nodes_in_region,
                 self.nodes_from_ways,
                 self.nodes_from_relations,
                 total_ways,
                 self.ways_from_relations,
-                self.relations_written,
+                self.relations,
             )?;
         } else {
             writeln!(
                 w,
                 "Extract ({}): {} nodes ({} in bbox, {} from ways), {} ways, {} relations",
-                self.strategy,
+                strategy,
                 total_nodes,
-                self.nodes_in_bbox,
+                self.nodes_in_region,
                 self.nodes_from_ways,
                 total_ways,
-                self.relations_written,
+                self.relations,
             )?;
         }
 
@@ -914,26 +1059,99 @@ fn output_facts(
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Extract elements within `region` from `input` and write to `output`.
+/// Write the elements in a region to a new PBF.
 ///
-/// The input is read in several passes, so it must be a regular file
-/// (`InvalidArgument` otherwise), and is pinned for the run
-/// (see [`InputSource::pin`] and [`PinnedInput`]): a path is pinned here, a
-/// caller's pin is used as it is. Where a later open cannot reach the pinned
-/// file, an input replaced mid-run fails with `InputReplaced`.
-#[allow(clippy::too_many_arguments)]
+/// Which elements those are is up to [`ExtractOptions::strategy`]:
+/// [`ExtractStrategy`] has the rules.
+///
+/// # Input
+///
+/// The input can be in any order, and the output keeps it. The input is read
+/// in several passes, and pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// With indexdata, blobs of nodes outside the region need not be read to
+/// find the nodes in it, and other blobs are read fewer times. The ways and
+/// relations are gone through all the same. Indexdata is trusted: where it is
+/// wrong, elements can be missing without an error. Nor is what the extract
+/// has no use for checked, so that it succeeds does not mean that the input
+/// is sound.
+///
+/// # Output
+///
+/// The output has a header of its own. It carries over whether the input is
+/// sorted and has history, the source, the replication state, and the
+/// bounding box unless [`set_bounds`](ExtractOptions::set_bounds) is on. If
+/// the input declares `LocationsOnWays`, so does the output, and its ways
+/// keep their locations. [`header`](ExtractOptions::header) comes last.
+///
+/// With [`Overwrite::Replace`](crate::Overwrite::Replace) the output can take
+/// the place of the input itself, which stays as it is until the output is
+/// complete.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::subset#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has
+///   no indexdata, the strategy is not `Simple` and
+///   [`allow_unindexed`](ExtractOptions::allow_unindexed) is off, or only
+///   some of the blobs have it, whatever the options.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
+///   blob was seen not to be what its indexdata claims. Not every such blob
+///   is noticed.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): the input declares
+///   `LocationsOnWays`, but a way to be written lacks locations.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the region fails
+///   [`validate`](Region::validate), the input is not a regular file, or this
+///   build lacks the feature that the output backend needs.
+/// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): an element, or the
+///   header with the fields set through [`header`](ExtractOptions::header),
+///   does not fit a PBF blob on its own.
+///
+/// # Example
+///
+/// Cut a municipality out of a country, with the ways and nodes of the
+/// multipolygons and boundaries that reach over its edge.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::subset::{ExtractOptions, ExtractStrategy, Polygon, extract};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let region = Polygon::from_geojson_file(Path::new("aarhus.geojson"))?;
+/// let output = Output::new(
+///     Path::new("aarhus.osm.pbf"),
+///     Overwrite::Refuse,
+///     &host.diagnostics,
+/// )?;
+/// let options = ExtractOptions {
+///     strategy: ExtractStrategy::Smart,
+///     ..ExtractOptions::default()
+/// };
+/// let stats = extract(
+///     Path::new("denmark.osm.pbf"),
+///     output,
+///     &region.into(),
+///     &options,
+///     host,
+/// )?;
+/// println!("{} nodes, {} ways", stats.total_nodes(), stats.total_ways());
+/// # Ok(())
+/// # }
+/// ```
 pub fn extract<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
     region: &Region,
-    strategy: ExtractStrategy,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractOptions,
     host: &crate::host::Host,
 ) -> Result<ExtractStats> {
-    region.check_domain()?;
+    region.validate()?;
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
@@ -946,121 +1164,71 @@ pub fn extract<'a>(
     // run (`PinnedInput` says what it does off Unix). Taken before any
     // other open of it.
     let pin = input.into().pin(host)?;
-    let result = extract_to(
-        &pin, &output, region, strategy, set_bounds, clean, write, overrides, host,
-    )?;
+    let result = extract_to(&pin, &output, region, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
 /// [`extract`] writing to a borrowed output it does not publish.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn extract_to(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     region: &Region,
-    strategy: ExtractStrategy,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
-    if !matches!(strategy, ExtractStrategy::Simple) {
-        require_dependency_indexdata(input, write, host)?;
+    if options.strategy != ExtractStrategy::Simple {
+        require_dependency_indexdata(input, options.direct_reads, options.allow_unindexed, host)?;
     }
-    extract_admitted(
-        input,
-        output,
-        region,
-        strategy,
-        set_bounds,
-        clean,
-        write,
-        overrides,
-        Some(node_frames::Limits::DEFAULT),
-        host,
-    )
+    let frame_limits = Some(node_frames::Limits::DEFAULT);
+    extract_admitted(input, output, region, options, frame_limits, host)
 }
 
 /// [`extract_to`] after its indexdata admission, with the node-frame limits
 /// chosen by the caller (the node-frame tests run it without frames or with
 /// small limits).
-#[allow(clippy::too_many_arguments)]
 fn extract_admitted(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     region: &Region,
-    strategy: ExtractStrategy,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractOptions,
     frame_limits: Option<node_frames::Limits>,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
-    let result = match strategy {
-        ExtractStrategy::Simple => simple::extract_simple(
-            input,
-            output,
-            region,
-            set_bounds,
-            clean,
-            write,
-            overrides,
-            frame_limits,
-            host,
-        ),
-        ExtractStrategy::CompleteWays => complete::extract_complete_ways(
-            input,
-            output,
-            region,
-            set_bounds,
-            clean,
-            write,
-            overrides,
-            frame_limits,
-            host,
-        ),
-        ExtractStrategy::Smart => smart::extract_smart(
-            input,
-            output,
-            region,
-            set_bounds,
-            clean,
-            write,
-            overrides,
-            frame_limits,
-            host,
-        ),
-    }?;
+    let engine = match options.strategy {
+        ExtractStrategy::Simple => simple::extract_simple,
+        ExtractStrategy::CompleteWays => complete::extract_complete_ways,
+        ExtractStrategy::Smart => smart::extract_smart,
+    };
+    let result = engine(input, output, region, options, frame_limits, host)?;
     host.invocation
-        .counter("extract_nodes_in_bbox", result.nodes_in_bbox);
+        .counter("extract_nodes_in_bbox", result.nodes_in_region);
     host.invocation
         .counter("extract_nodes_from_ways", result.nodes_from_ways);
     host.invocation
         .counter("extract_nodes_from_relations", result.nodes_from_relations);
     host.invocation
-        .counter("extract_ways_written", result.ways_written);
+        .counter("extract_ways_written", result.ways_matched);
     host.invocation
         .counter("extract_ways_from_relations", result.ways_from_relations);
     host.invocation
-        .counter("extract_relations_written", result.relations_written);
+        .counter("extract_relations_written", result.relations);
     Ok(result)
 }
 
 /// Complete-ways and smart refuse an input without blob-level indexdata
-/// unless `write.force` is set.
+/// unless `allow_unindexed` is set.
 fn require_dependency_indexdata(
     input: &PinnedInput,
-    write: &WriteOptions,
+    direct_reads: bool,
+    allow_unindexed: bool,
     host: &crate::host::Entered<'_>,
 ) -> Result<()> {
     // A front read of its own, dropped at once: the passes read the header
     // again on their own descriptions.
-    super::input_front::InputFront::open(input, write.direct_reads, host)?.require_indexdata(
-        write.force,
+    super::input_front::InputFront::open(input, direct_reads, host)?.require_indexdata(
+        allow_unindexed,
         "input PBF has no blob-level indexdata. Without it, blobs cannot be skipped by \
          element type or node bounding box, and may be decompressed repeatedly across \
          processing phases.",
@@ -1086,6 +1254,10 @@ mod tests {
     use crate::coord_fmt::from_decimicro;
     use pbfhogg_test_scratch::TestScratch;
     use std::io::Write as _;
+
+    fn parse_bbox(text: &str) -> Result<Bbox> {
+        text.parse()
+    }
 
     const SCOPED_STRINGS: [&str; 5] = ["", "name", "fixture", "type", "multipolygon"];
 
@@ -1180,7 +1352,6 @@ mod tests {
     /// ways first.
     fn write_scoped_mixed_fixture(path: &Path, discarded: bool) {
         use crate::block_builder::HeaderBuilder;
-        use crate::write::compression::Compression;
         use crate::writer::PbfWriter;
 
         let mut writer = PbfWriter::new(std::fs::File::create(path).unwrap(), Compression::None);
@@ -1195,7 +1366,6 @@ mod tests {
 
     fn write_scoped_fixture(path: &Path, discarded: bool, indexed: bool, sorted: bool) {
         use crate::block_builder::{HeaderBuilder, OwnedBlock};
-        use crate::write::compression::Compression;
         use crate::writer::PbfWriter;
 
         let mut writer = PbfWriter::new(std::fs::File::create(path).unwrap(), Compression::None);
@@ -1241,15 +1411,12 @@ mod tests {
                 &crate::host::Diagnostics::discard(),
             )?,
             region,
-            strategy,
-            false,
-            &CleanAttrs::default(),
-            &WriteOptions {
-                compression: crate::write::compression::Compression::None,
-                force,
-                ..WriteOptions::default()
+            &ExtractOptions {
+                strategy,
+                compression: Compression::None,
+                allow_unindexed: force,
+                ..ExtractOptions::default()
             },
-            &HeaderOverrides::default(),
             &crate::host::Host::for_tests(),
         )
     }
@@ -1261,7 +1428,7 @@ mod tests {
         strategy: ExtractStrategy,
         force: bool,
     ) -> Result<Vec<ExtractStats>> {
-        extract_multi(
+        extract_many(
             input,
             regions,
             crate::OutputSet::files(
@@ -1269,15 +1436,12 @@ mod tests {
                 crate::Overwrite::Refuse,
                 &crate::host::Diagnostics::discard(),
             )?,
-            strategy,
-            false,
-            &CleanAttrs::default(),
-            &WriteOptions {
-                compression: crate::write::compression::Compression::None,
-                force,
-                ..WriteOptions::default()
+            &ExtractManyOptions {
+                strategy,
+                compression: Compression::None,
+                allow_unindexed: force,
+                ..ExtractManyOptions::default()
             },
-            &HeaderOverrides::default(),
             &crate::host::Host::for_tests(),
         )
     }
@@ -1404,7 +1568,6 @@ mod tests {
         use crate::read::wire_fixtures::{
             Group, block, dense, field_bytes, field_varint, packed, way,
         };
-        use crate::write::compression::Compression;
         use crate::writer::PbfWriter;
 
         // Node 1's second version is deleted: written because its visible
@@ -1511,7 +1674,6 @@ mod tests {
         use crate::blob_meta::BlobBbox;
         use crate::block_builder::{HeaderBuilder, OwnedBlock};
         use crate::read::wire_fixtures::{Group, block, dense, field_bytes, packed};
-        use crate::write::compression::Compression;
         use crate::writer::PbfWriter;
 
         // Blob X: node 42 v1, visible, inside. Blob Y: node 42 v2, deleted at
@@ -1752,20 +1914,20 @@ mod tests {
     #[test]
     fn polygon_region_contains() {
         let region = polygon_region(square(10.0, 50.0, 2.0), vec![]);
-        assert!(region.contains(51.0, 11.0));
-        assert!(!region.contains(53.0, 11.0));
-        assert!(!region.contains(51.0, 13.0));
-        assert!(!region.contains(0.0, 0.0));
+        assert!(region.contains_degrees(51.0, 11.0));
+        assert!(!region.contains_degrees(53.0, 11.0));
+        assert!(!region.contains_degrees(51.0, 13.0));
+        assert!(!region.contains_degrees(0.0, 0.0));
         // The north-east vertex, which an f64 ray cast excluded.
-        assert!(region.contains(52.0, 12.0));
+        assert!(region.contains_degrees(52.0, 12.0));
     }
 
     #[test]
     fn polygon_region_hole() {
         let region = polygon_region(square(0.0, 0.0, 10.0), vec![square(3.0, 3.0, 4.0)]);
-        assert!(region.contains(1.0, 1.0));
-        assert!(!region.contains(5.0, 5.0));
-        assert!(!region.contains(15.0, 5.0));
+        assert!(region.contains_degrees(1.0, 1.0));
+        assert!(!region.contains_degrees(5.0, 5.0));
+        assert!(!region.contains_degrees(15.0, 5.0));
     }
 
     /// The f64 entry point and the integer one agree on every node, edges
@@ -1789,8 +1951,8 @@ mod tests {
                 .chain([105_000_000, 110_000_000])
             {
                 assert_eq!(
-                    region.contains(from_decimicro(lat), from_decimicro(lon)),
-                    region.contains_decimicro(&exact, lat, lon),
+                    region.contains_degrees(from_decimicro(lat), from_decimicro(lon)),
+                    region.contains_within(&exact, lat, lon),
                     "({lat},{lon})"
                 );
             }
@@ -1809,17 +1971,17 @@ mod tests {
             ],
             vec![],
         );
-        assert!(region.contains(11.0, 179.5));
-        assert!(region.contains(11.0, -179.5));
-        assert!(!region.contains(11.0, 0.0));
+        assert!(region.contains_degrees(11.0, 179.5));
+        assert!(region.contains_degrees(11.0, -179.5));
+        assert!(!region.contains_degrees(11.0, 0.0));
     }
 
     // -----------------------------------------------------------------------
-    // Grid-pruned vs linear classify parity (real contains_decimicro)
+    // Grid-pruned vs linear classify parity (real contains_within)
     // -----------------------------------------------------------------------
 
     /// The grid narrows the candidate regions per point; every candidate is
-    /// still re-tested with the exact `contains_decimicro`. This pins that the
+    /// still re-tested with the exact `contains_within`. This pins that the
     /// grid-pruned classify reproduces the brute-force linear classify exactly,
     /// including per-region push order, over a mix of bbox and polygon regions
     /// (with a hole, an antimeridian full-width polygon, and a pole-adjacent
@@ -1915,13 +2077,13 @@ mod tests {
             let lat = (-900_000_000_i64 + (xs(&mut state) % 1_800_000_001) as i64) as i32;
             let lon = (-1_800_000_000_i64 + (xs(&mut state) % 3_600_000_001) as i64) as i32;
             for i in 0..n {
-                if regions[i].contains_decimicro(&bbox_ints[i], lat, lon) {
+                if regions[i].contains_within(&bbox_ints[i], lat, lon) {
                     linear[i].push(id);
                 }
             }
             for &j in grid.candidates(lat, lon) {
                 let j = j as usize;
-                if regions[j].contains_decimicro(&bbox_ints[j], lat, lon) {
+                if regions[j].contains_within(&bbox_ints[j], lat, lon) {
                     pruned[j].push(id);
                 }
             }
@@ -1941,8 +2103,8 @@ mod tests {
             max_lon: 13.0,
             max_lat: 56.0,
         });
-        assert!(region.contains(55.5, 12.5));
-        assert!(!region.contains(54.0, 12.5));
+        assert!(region.contains_degrees(55.5, 12.5));
+        assert!(!region.contains_degrees(54.0, 12.5));
     }
 
     #[test]
@@ -1961,7 +2123,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // parse_geojson tests
+    // GeoJSON tests
     // -----------------------------------------------------------------------
 
     fn write_temp_geojson(dir: &TestScratch, name: &str, content: &str) -> std::path::PathBuf {
@@ -1981,11 +2143,11 @@ mod tests {
             ]
         }"#;
         let path = write_temp_geojson(&dir, "bare.geojson", json);
-        let region = parse_geojson(&path).unwrap();
+        let region = Region::Polygon(Polygon::from_geojson_file(&path).unwrap());
         // Should contain a point inside
-        assert!(region.contains(51.0, 11.0));
+        assert!(region.contains_degrees(51.0, 11.0));
         // Should not contain a point outside
-        assert!(!region.contains(53.0, 11.0));
+        assert!(!region.contains_degrees(53.0, 11.0));
         // Check bbox
         let b = region.bbox();
         assert!((b.min_lon - 10.0).abs() < 1e-9);
@@ -2010,8 +2172,8 @@ mod tests {
         };
         // Implicitly closed: the region gets the closing segment.
         let open_ring = serde_json::json!([[12.0, 55.0], [13.0, 55.0], [13.0, 56.0], [12.0, 56.0]]);
-        let region = polygon(open_ring).expect("open rings are closed implicitly");
-        assert!(region.contains(55.5, 12.5));
+        let region = Region::Polygon(polygon(open_ring).expect("open rings are closed implicitly"));
+        assert!(region.contains_degrees(55.5, 12.5));
         let open_triangle = serde_json::json!([[12.0, 55.0], [13.0, 55.0], [12.0, 56.0]]);
         polygon(open_triangle).expect("an open triangle has an interior");
 
@@ -2023,9 +2185,7 @@ mod tests {
             // Three positions, two distinct.
             serde_json::json!([[12.0, 55.0], [13.0, 56.0], [12.0, 55.0]]),
         ] {
-            let err = polygon(ring)
-                .err()
-                .expect("zero-area rings must be rejected");
+            let err = polygon(ring).expect_err("zero-area rings must be rejected");
             assert!(
                 err.to_string().contains("non-zero area"),
                 "wrong error: {err}"
@@ -2047,9 +2207,9 @@ mod tests {
             }
         }"#;
         let path = write_temp_geojson(&dir, "feature.geojson", json);
-        let region = parse_geojson(&path).unwrap();
-        assert!(region.contains(2.5, 2.5));
-        assert!(!region.contains(6.0, 2.5));
+        let region = Region::Polygon(Polygon::from_geojson_file(&path).unwrap());
+        assert!(region.contains_degrees(2.5, 2.5));
+        assert!(!region.contains_degrees(6.0, 2.5));
     }
 
     #[test]
@@ -2078,10 +2238,10 @@ mod tests {
             }]
         }"#;
         let path = write_temp_geojson(&dir, "fc.geojson", json);
-        let region = parse_geojson(&path).unwrap();
-        assert!(region.contains(2.0, 2.0));
-        assert!(region.contains(11.0, 11.0));
-        assert!(!region.contains(0.0, 0.0));
+        let region = Region::Polygon(Polygon::from_geojson_file(&path).unwrap());
+        assert!(region.contains_degrees(2.0, 2.0));
+        assert!(region.contains_degrees(11.0, 11.0));
+        assert!(!region.contains_degrees(0.0, 0.0));
     }
 
     #[test]
@@ -2092,9 +2252,7 @@ mod tests {
             "bad-domain.geojson",
             r#"{"type":"Polygon","coordinates":[[[0,0],[181,0],[0,1],[0,0]]]}"#,
         );
-        let err = parse_geojson(&path)
-            .err()
-            .expect("longitude must be rejected");
+        let err = Polygon::from_geojson_file(&path).expect_err("longitude must be rejected");
         assert!(
             err.to_string()
                 .contains("polygon longitude (181) must be within -180 and 180 degrees"),
@@ -2113,13 +2271,13 @@ mod tests {
             ]
         }"#;
         let path = write_temp_geojson(&dir, "multi.geojson", json);
-        let region = parse_geojson(&path).unwrap();
+        let region = Region::Polygon(Polygon::from_geojson_file(&path).unwrap());
         // Inside first polygon: lat=1, lon=1
-        assert!(region.contains(1.0, 1.0));
+        assert!(region.contains_degrees(1.0, 1.0));
         // Inside second polygon: lat=6, lon=6
-        assert!(region.contains(6.0, 6.0));
+        assert!(region.contains_degrees(6.0, 6.0));
         // Between the two polygons: lat=3, lon=3
-        assert!(!region.contains(3.0, 3.0));
+        assert!(!region.contains_degrees(3.0, 3.0));
         // Check bbox spans both
         let b = region.bbox();
         assert!((b.min_lon - 0.0).abs() < 1e-9);
@@ -2138,10 +2296,10 @@ mod tests {
             ]
         }"#;
         let path = write_temp_geojson(&dir, "antimeridian.geojson", json);
-        let region = parse_geojson(&path).unwrap();
-        assert!(region.contains(11.0, 179.5));
-        assert!(region.contains(11.0, -179.5));
-        assert!(!region.contains(11.0, 0.0));
+        let region = Region::Polygon(Polygon::from_geojson_file(&path).unwrap());
+        assert!(region.contains_degrees(11.0, 179.5));
+        assert!(region.contains_degrees(11.0, -179.5));
+        assert!(!region.contains_degrees(11.0, 0.0));
         let b = region.bbox();
         assert!((b.min_lon + 180.0).abs() < 1e-9);
         assert!((b.max_lon - 180.0).abs() < 1e-9);
@@ -2156,7 +2314,7 @@ mod tests {
         }"#;
         let path = write_temp_geojson(&dir, "point.geojson", json);
         crate::test_support::assert_err_kind!(
-            parse_geojson(&path),
+            Polygon::from_geojson_file(&path),
             crate::ErrorKind::InvalidData { msg, .. } if msg.contains("unsupported GeoJSON type: Point"),
         );
     }
@@ -2182,17 +2340,16 @@ mod tests {
             ]
         }"#;
         let path = write_temp_json(&dir, "config.json", json);
-        let (directory, slots) = parse_extract_config(&path).unwrap();
-        assert!(directory.is_none());
+        let slots = parse_extract_config(&path, None).unwrap();
         assert_eq!(slots.len(), 2);
         assert!(slots[0].output.ends_with("a.osm.pbf"));
         assert!(slots[1].output.ends_with("b.osm.pbf"));
         // First extract should contain Copenhagen area
-        assert!(slots[0].region.contains(55.6, 12.5));
-        assert!(!slots[0].region.contains(1.0, 1.0));
+        assert!(slots[0].region.contains_degrees(55.6, 12.5));
+        assert!(!slots[0].region.contains_degrees(1.0, 1.0));
         // Second extract should contain (1,1)
-        assert!(slots[1].region.contains(1.0, 1.0));
-        assert!(!slots[1].region.contains(55.6, 12.5));
+        assert!(slots[1].region.contains_degrees(1.0, 1.0));
+        assert!(!slots[1].region.contains_degrees(55.6, 12.5));
     }
 
     #[test]
@@ -2210,8 +2367,7 @@ mod tests {
             outdir.display()
         );
         let path = write_temp_json(&dir, "config.json", &json);
-        let (directory, slots) = parse_extract_config(&path).unwrap();
-        assert!(directory.is_some());
+        let slots = parse_extract_config(&path, None).unwrap();
         assert_eq!(slots[0].output, outdir.join("generated.osm.pbf"));
     }
 
@@ -2230,10 +2386,10 @@ mod tests {
             }]
         }"#;
         let path = write_temp_json(&dir, "config.json", json);
-        let (_, slots) = parse_extract_config(&path).unwrap();
+        let slots = parse_extract_config(&path, None).unwrap();
         assert_eq!(slots.len(), 1);
-        assert!(slots[0].region.contains(51.0, 11.0));
-        assert!(!slots[0].region.contains(53.0, 11.0));
+        assert!(slots[0].region.contains_degrees(51.0, 11.0));
+        assert!(!slots[0].region.contains_degrees(53.0, 11.0));
     }
 
     #[test]
@@ -2253,9 +2409,9 @@ mod tests {
             }]
         }"#;
         let path = write_temp_json(&dir, "config.json", json);
-        let (_, slots) = parse_extract_config(&path).unwrap();
+        let slots = parse_extract_config(&path, None).unwrap();
         assert_eq!(slots.len(), 1);
-        assert!(slots[0].region.contains(51.0, 11.0));
+        assert!(slots[0].region.contains_degrees(51.0, 11.0));
     }
 
     #[test]
@@ -2266,7 +2422,7 @@ mod tests {
         }"#;
         let path = write_temp_json(&dir, "config.json", json);
         crate::test_support::assert_err_kind!(
-            parse_extract_config(&path),
+            parse_extract_config(&path, None),
             crate::ErrorKind::InvalidData { msg, .. } if msg.contains("must have exactly one of"),
         );
     }
@@ -2282,7 +2438,7 @@ mod tests {
         }"#;
         let path = write_temp_json(&dir, "config.json", json);
         crate::test_support::assert_err_kind!(
-            parse_extract_config(&path),
+            parse_extract_config(&path, None),
             crate::ErrorKind::InvalidData { msg, .. } if msg.contains("duplicate output path"),
         );
     }
@@ -2345,7 +2501,7 @@ mod tests {
         let json = r#"{ "extracts": [] }"#;
         let path = write_temp_json(&dir, "config.json", json);
         crate::test_support::assert_err_kind!(
-            parse_extract_config(&path),
+            parse_extract_config(&path, None),
             crate::ErrorKind::InvalidData { msg, .. } if msg.contains("must not be empty"),
         );
     }
@@ -2358,7 +2514,7 @@ mod tests {
         }"#;
         let path = write_temp_json(&dir, "config.json", json);
         crate::test_support::assert_err_kind!(
-            parse_extract_config(&path),
+            parse_extract_config(&path, None),
             crate::ErrorKind::InvalidData { msg, .. } if msg.contains("missing 'output'"),
         );
     }
@@ -2375,7 +2531,7 @@ mod tests {
         }"#;
         let path = write_temp_json(&dir, "config.json", json);
         crate::test_support::assert_err_kind!(
-            parse_extract_config(&path),
+            parse_extract_config(&path, None),
             crate::ErrorKind::InvalidData { msg, .. } if msg.contains("multiple geometry fields"),
         );
     }

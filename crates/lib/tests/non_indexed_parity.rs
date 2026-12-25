@@ -281,19 +281,22 @@ fn extract_simple_non_indexed_parity() {
     // A bbox that clips about half the nodes - generate_nodes walks
     // coords 1000..=10_000 decimicrodegrees on both axes, so a bbox
     // clipping at 5000 catches ids 1..=5.
-    let bbox = pbfhogg::commands::extract::parse_bbox("0.0,0.0,0.0006,0.0006").expect("parse bbox");
-    let region = pbfhogg::commands::extract::Region::Bbox(bbox);
+    let bbox = "0.0,0.0,0.0006,0.0006"
+        .parse::<pbfhogg::geo::Bbox>()
+        .expect("parse bbox");
+    let region = pbfhogg::subset::Region::Bbox(bbox);
 
     let extract = |input: &Path, output: &Path| {
-        pbfhogg::commands::extract::extract(
+        pbfhogg::subset::extract(
             input,
             crate::common::out(output),
             &region,
-            pbfhogg::commands::extract::ExtractStrategy::Simple,
-            true,
-            &pbfhogg::CleanAttrs::default(),
-            &forced(),
-            &pbfhogg::HeaderOverrides::default(),
+            &pbfhogg::subset::ExtractOptions {
+                strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                set_bounds: true,
+                allow_unindexed: true,
+                ..pbfhogg::subset::ExtractOptions::default()
+            },
             &crate::common::test_host(),
         )
         .expect("extract");
@@ -339,8 +342,10 @@ fn extract_simple_repeated_ids_match_the_non_indexed_run() {
         inside(5),
     ];
     let ways = generate_ways(1, 1_000, 2, 1);
-    let bbox = pbfhogg::commands::extract::parse_bbox("0.0,0.0,0.0006,0.0006").expect("parse bbox");
-    let region = pbfhogg::commands::extract::Region::Bbox(bbox);
+    let bbox = "0.0,0.0,0.0006,0.0006"
+        .parse::<pbfhogg::geo::Bbox>()
+        .expect("parse bbox");
+    let region = pbfhogg::subset::Region::Bbox(bbox);
     for block_size in [3, 100] {
         let dir = crate::common::test_scratch();
         let in_idx = dir.path().join("in_idx.osm.pbf");
@@ -350,15 +355,16 @@ fn extract_simple_repeated_ids_match_the_non_indexed_run() {
         write_multi_block_test_pbf(&in_idx, &nodes, &ways, &[], block_size);
         write_multi_block_non_indexed_pbf(&in_non, &nodes, &ways, &[], block_size);
         let extract = |input: &Path, output: &Path| {
-            pbfhogg::commands::extract::extract(
+            pbfhogg::subset::extract(
                 input,
                 crate::common::out(output),
                 &region,
-                pbfhogg::commands::extract::ExtractStrategy::Simple,
-                true,
-                &pbfhogg::CleanAttrs::default(),
-                &forced(),
-                &pbfhogg::HeaderOverrides::default(),
+                &pbfhogg::subset::ExtractOptions {
+                    strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                    set_bounds: true,
+                    allow_unindexed: true,
+                    ..pbfhogg::subset::ExtractOptions::default()
+                },
                 &crate::common::test_host(),
             )
             .expect("extract")
@@ -367,7 +373,7 @@ fn extract_simple_repeated_ids_match_the_non_indexed_run() {
         extract(&in_non, &out_non);
         assert_elements_equivalent(&out_idx, &out_non);
         // Both occurrences of 2 and of 4, and 5.
-        assert_eq!(stats.nodes_in_bbox, 5, "block size {block_size}");
+        assert_eq!(stats.nodes_in_region, 5, "block size {block_size}");
     }
 }
 
@@ -406,9 +412,7 @@ fn extract_multi_simple_repeated_ids_match_the_non_indexed_run() {
         ["0.0,0.0,0.0006,0.0006", "0.008,0.008,0.01,0.01"]
             .into_iter()
             .map(|b| {
-                pbfhogg::commands::extract::Region::Bbox(
-                    pbfhogg::commands::extract::parse_bbox(b).expect("parse bbox"),
-                )
+                pbfhogg::subset::Region::Bbox(b.parse::<pbfhogg::geo::Bbox>().expect("parse bbox"))
             })
             .collect::<Vec<_>>()
     };
@@ -426,7 +430,7 @@ fn extract_multi_simple_repeated_ids_match_the_non_indexed_run() {
         };
         let mut all_stats = Vec::new();
         for (input, suffix) in [(&in_idx, "idx"), (&in_non, "non")] {
-            let stats = pbfhogg::commands::extract::extract_multi(
+            let stats = pbfhogg::subset::extract_many(
                 input,
                 &regions(),
                 pbfhogg::OutputSet::files(
@@ -435,28 +439,30 @@ fn extract_multi_simple_repeated_ids_match_the_non_indexed_run() {
                     &pbfhogg::host::Diagnostics::discard(),
                 )
                 .expect("stage outputs"),
-                pbfhogg::commands::extract::ExtractStrategy::Simple,
-                true,
-                &pbfhogg::CleanAttrs::default(),
-                &forced(),
-                &pbfhogg::HeaderOverrides::default(),
+                &pbfhogg::subset::ExtractManyOptions {
+                    strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                    set_bounds: true,
+                    allow_unindexed: true,
+                    ..pbfhogg::subset::ExtractManyOptions::default()
+                },
                 &crate::common::test_host(),
             )
-            .expect("extract_multi");
+            .expect("extract_many");
             all_stats.push(stats);
         }
         // Each indexed region equals its single extract.
         for (i, idx) in outputs("idx").iter().enumerate() {
             let single = dir.path().join(format!("single_{i}.osm.pbf"));
-            pbfhogg::commands::extract::extract(
+            pbfhogg::subset::extract(
                 &in_idx,
                 crate::common::out(&single),
                 &regions()[i],
-                pbfhogg::commands::extract::ExtractStrategy::Simple,
-                true,
-                &pbfhogg::CleanAttrs::default(),
-                &forced(),
-                &pbfhogg::HeaderOverrides::default(),
+                &pbfhogg::subset::ExtractOptions {
+                    strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                    set_bounds: true,
+                    allow_unindexed: true,
+                    ..pbfhogg::subset::ExtractOptions::default()
+                },
                 &crate::common::test_host(),
             )
             .expect("extract");
@@ -465,10 +471,10 @@ fn extract_multi_simple_repeated_ids_match_the_non_indexed_run() {
         if block_size == 2 {
             // a: 2 (blob 2), 4, 4, 5. b: 1, 2, 2 (blob 2), 4.
             for stats in &all_stats[0] {
-                assert_eq!(stats.nodes_in_bbox, 4, "indexed");
+                assert_eq!(stats.nodes_in_region, 4, "indexed");
             }
             for stats in &all_stats[1] {
-                assert_eq!(stats.nodes_in_bbox, 5, "non-indexed");
+                assert_eq!(stats.nodes_in_region, 5, "non-indexed");
             }
         } else {
             for (idx, non) in outputs("idx").iter().zip(outputs("non").iter()) {
@@ -476,7 +482,7 @@ fn extract_multi_simple_repeated_ids_match_the_non_indexed_run() {
             }
             // a: 2, 2, 4, 4, 5. b: 1, 2, 2, 4, 4.
             for stats in all_stats.iter().flatten() {
-                assert_eq!(stats.nodes_in_bbox, 5, "block size {block_size}");
+                assert_eq!(stats.nodes_in_region, 5, "block size {block_size}");
             }
         }
     }
@@ -519,8 +525,10 @@ fn extract_simple_falls_back_on_observed_extents_the_planner_declines() {
         crate::common::FixtureFraming::NON_INDEXED,
     );
     let region = || {
-        pbfhogg::commands::extract::Region::Bbox(
-            pbfhogg::commands::extract::parse_bbox("-1,-1,1,1").expect("parse bbox"),
+        pbfhogg::subset::Region::Bbox(
+            "-1,-1,1,1"
+                .parse::<pbfhogg::geo::Bbox>()
+                .expect("parse bbox"),
         )
     };
     let host_with = |markers: &std::sync::Arc<Markers>| {
@@ -534,15 +542,15 @@ fn extract_simple_falls_back_on_observed_extents_the_planner_declines() {
 
     let single = dir.path().join("single.osm.pbf");
     let markers = std::sync::Arc::new(Markers::default());
-    pbfhogg::commands::extract::extract(
+    pbfhogg::subset::extract(
         &input,
         crate::common::out(&single),
         &region(),
-        pbfhogg::commands::extract::ExtractStrategy::Simple,
-        true,
-        &pbfhogg::CleanAttrs::default(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &pbfhogg::subset::ExtractOptions {
+            strategy: pbfhogg::subset::ExtractStrategy::Simple,
+            set_bounds: true,
+            ..pbfhogg::subset::ExtractOptions::default()
+        },
         &host_with(&markers),
     )
     .expect("extract");
@@ -562,7 +570,7 @@ fn extract_simple_falls_back_on_observed_extents_the_planner_declines() {
         dir.path().join("multi_b.osm.pbf"),
     ];
     let markers = std::sync::Arc::new(Markers::default());
-    pbfhogg::commands::extract::extract_multi(
+    pbfhogg::subset::extract_many(
         &input,
         &[region(), region()],
         pbfhogg::OutputSet::files(
@@ -571,14 +579,14 @@ fn extract_simple_falls_back_on_observed_extents_the_planner_declines() {
             &pbfhogg::host::Diagnostics::discard(),
         )
         .expect("stage outputs"),
-        pbfhogg::commands::extract::ExtractStrategy::Simple,
-        true,
-        &pbfhogg::CleanAttrs::default(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &pbfhogg::subset::ExtractManyOptions {
+            strategy: pbfhogg::subset::ExtractStrategy::Simple,
+            set_bounds: true,
+            ..pbfhogg::subset::ExtractManyOptions::default()
+        },
         &host_with(&markers),
     )
-    .expect("extract_multi");
+    .expect("extract_many");
     assert!(
         markers
             .0
@@ -611,8 +619,10 @@ fn extract_simple_refuses_a_bad_empty_dense_message_no_write_reads() {
         crate::common::FixtureFraming::NON_INDEXED,
     );
     let region = || {
-        pbfhogg::commands::extract::Region::Bbox(
-            pbfhogg::commands::extract::parse_bbox("-1,-1,1,1").expect("parse bbox"),
+        pbfhogg::subset::Region::Bbox(
+            "-1,-1,1,1"
+                .parse::<pbfhogg::geo::Bbox>()
+                .expect("parse bbox"),
         )
     };
     let refused = |err: pbfhogg::Error| {
@@ -624,19 +634,18 @@ fn extract_simple_refuses_a_bad_empty_dense_message_no_write_reads() {
 
     let single = dir.path().join("single.osm.pbf");
     refused(
-        pbfhogg::commands::extract::extract(
+        pbfhogg::subset::extract(
             &input,
             crate::common::out(&single),
             &region(),
-            pbfhogg::commands::extract::ExtractStrategy::Simple,
-            true,
-            &pbfhogg::CleanAttrs::default(),
-            &WriteOptions::default(),
-            &pbfhogg::HeaderOverrides::default(),
+            &pbfhogg::subset::ExtractOptions {
+                strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                set_bounds: true,
+                ..pbfhogg::subset::ExtractOptions::default()
+            },
             &crate::common::test_host(),
         )
-        .err()
-        .expect("single region refuses"),
+        .expect_err("single region refuses"),
     );
     assert!(!single.exists(), "a refused run publishes nothing");
 
@@ -645,7 +654,7 @@ fn extract_simple_refuses_a_bad_empty_dense_message_no_write_reads() {
         dir.path().join("multi_b.osm.pbf"),
     ];
     refused(
-        pbfhogg::commands::extract::extract_multi(
+        pbfhogg::subset::extract_many(
             &input,
             &[region(), region()],
             pbfhogg::OutputSet::files(
@@ -654,15 +663,14 @@ fn extract_simple_refuses_a_bad_empty_dense_message_no_write_reads() {
                 &pbfhogg::host::Diagnostics::discard(),
             )
             .expect("stage outputs"),
-            pbfhogg::commands::extract::ExtractStrategy::Simple,
-            true,
-            &pbfhogg::CleanAttrs::default(),
-            &WriteOptions::default(),
-            &pbfhogg::HeaderOverrides::default(),
+            &pbfhogg::subset::ExtractManyOptions {
+                strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                set_bounds: true,
+                ..pbfhogg::subset::ExtractManyOptions::default()
+            },
             &crate::common::test_host(),
         )
-        .err()
-        .expect("--config refuses"),
+        .expect_err("--config refuses"),
     );
     for path in &multi {
         assert!(!path.exists(), "a refused run publishes nothing");
@@ -693,8 +701,10 @@ fn extract_simple_routes_mixed_unindexed_blobs_by_their_observed_kinds() {
         Field::RelationsWithMembers(&[(20, &[('w', -11)]), (21, &[('w', 12)])]),
     ]]);
     let region = || {
-        pbfhogg::commands::extract::Region::Bbox(
-            pbfhogg::commands::extract::parse_bbox("-1,-1,1,1").expect("parse bbox"),
+        pbfhogg::subset::Region::Bbox(
+            "-1,-1,1,1"
+                .parse::<pbfhogg::geo::Bbox>()
+                .expect("parse bbox"),
         )
     };
     // Each version of way -11 once, with its own refs, in output order: the
@@ -738,28 +748,28 @@ fn extract_simple_routes_mixed_unindexed_blobs_by_their_observed_kinds() {
         crate::common::frame_fixture_blocks(&input, &blocks, framing);
 
         let single = dir.path().join(format!("{name}-single.osm.pbf"));
-        let stats = pbfhogg::commands::extract::extract(
+        let stats = pbfhogg::subset::extract(
             &input,
             crate::common::out(&single),
             &region(),
-            pbfhogg::commands::extract::ExtractStrategy::Simple,
-            true,
-            &pbfhogg::CleanAttrs::default(),
-            &WriteOptions::default(),
-            &pbfhogg::HeaderOverrides::default(),
+            &pbfhogg::subset::ExtractOptions {
+                strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                set_bounds: true,
+                ..pbfhogg::subset::ExtractOptions::default()
+            },
             &crate::common::test_host(),
         )
         .expect("extract");
-        assert_eq!(stats.nodes_in_bbox, 2, "{name}");
-        assert_eq!(stats.ways_written, 2, "{name}");
-        assert_eq!(stats.relations_written, 1, "{name}");
+        assert_eq!(stats.nodes_in_region, 2, "{name}");
+        assert_eq!(stats.ways_matched, 2, "{name}");
+        assert_eq!(stats.relations, 1, "{name}");
         check(&single, &format!("{name} single"), &ways);
 
         let multi = [
             dir.path().join(format!("{name}-multi_a.osm.pbf")),
             dir.path().join(format!("{name}-multi_b.osm.pbf")),
         ];
-        pbfhogg::commands::extract::extract_multi(
+        pbfhogg::subset::extract_many(
             &input,
             &[region(), region()],
             pbfhogg::OutputSet::files(
@@ -768,14 +778,14 @@ fn extract_simple_routes_mixed_unindexed_blobs_by_their_observed_kinds() {
                 &pbfhogg::host::Diagnostics::discard(),
             )
             .expect("stage outputs"),
-            pbfhogg::commands::extract::ExtractStrategy::Simple,
-            true,
-            &pbfhogg::CleanAttrs::default(),
-            &WriteOptions::default(),
-            &pbfhogg::HeaderOverrides::default(),
+            &pbfhogg::subset::ExtractManyOptions {
+                strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                set_bounds: true,
+                ..pbfhogg::subset::ExtractManyOptions::default()
+            },
             &crate::common::test_host(),
         )
-        .expect("extract_multi");
+        .expect("extract_many");
         for path in &multi {
             check(path, &format!("{name} multi"), &ways);
         }
@@ -837,7 +847,7 @@ fn assert_node_1_way_11_relation_20(path: &Path, what: &str) {
 #[test]
 fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
     use crate::common::groups::{Field, block};
-    use pbfhogg::commands::extract::ExtractStrategy;
+    use pbfhogg::subset::ExtractStrategy;
     const OUT: i64 = 50_000_000;
     let empty = block(&[&[Field::Dense(&[])]]);
     let nodes = block(&[&[Field::NodesAt(&[(1, 0, 0), (2, OUT, OUT)])]]);
@@ -851,8 +861,10 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
         Field::RelationsWithMembers(&[(20, &[('w', 11)]), (21, &[('w', 12)])]),
     ]]);
     let region = || {
-        pbfhogg::commands::extract::Region::Bbox(
-            pbfhogg::commands::extract::parse_bbox("-1,-1,1,1").expect("parse bbox"),
+        pbfhogg::subset::Region::Bbox(
+            "-1,-1,1,1"
+                .parse::<pbfhogg::geo::Bbox>()
+                .expect("parse bbox"),
         )
     };
     let dir = crate::common::test_scratch();
@@ -882,15 +894,16 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
                 .path()
                 .join(format!("{name}-{strategy:?}-single.osm.pbf"));
             let counters = std::sync::Arc::new(Counters::default());
-            pbfhogg::commands::extract::extract(
+            pbfhogg::subset::extract(
                 &input,
                 crate::common::out(&single),
                 &region(),
-                strategy,
-                true,
-                &pbfhogg::CleanAttrs::default(),
-                &forced(),
-                &pbfhogg::HeaderOverrides::default(),
+                &pbfhogg::subset::ExtractOptions {
+                    strategy,
+                    set_bounds: true,
+                    allow_unindexed: true,
+                    ..pbfhogg::subset::ExtractOptions::default()
+                },
                 &counters.host(),
             )
             .expect("extract");
@@ -904,7 +917,7 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
                     .join(format!("{name}-{strategy:?}-multi_{r}.osm.pbf"))
             });
             let counters = std::sync::Arc::new(Counters::default());
-            pbfhogg::commands::extract::extract_multi(
+            pbfhogg::subset::extract_many(
                 &input,
                 &[region(), region()],
                 pbfhogg::OutputSet::files(
@@ -913,14 +926,15 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
                     &pbfhogg::host::Diagnostics::discard(),
                 )
                 .expect("stage outputs"),
-                strategy,
-                true,
-                &pbfhogg::CleanAttrs::default(),
-                &forced(),
-                &pbfhogg::HeaderOverrides::default(),
+                &pbfhogg::subset::ExtractManyOptions {
+                    strategy,
+                    set_bounds: true,
+                    allow_unindexed: true,
+                    ..pbfhogg::subset::ExtractManyOptions::default()
+                },
                 &counters.host(),
             )
-            .expect("extract_multi");
+            .expect("extract_many");
             assert_eq!(counters.get("multi_extract_way_blobs"), 3, "{what}");
             assert_eq!(counters.get("multi_extract_relation_blobs"), 1, "{what}");
             assert_eq!(counters.get("multi_extract_write_blobs"), 3, "{what}");
@@ -940,7 +954,7 @@ fn extract_dependency_routes_unindexed_blobs_by_their_observed_kinds() {
 fn extract_dependency_reads_a_mixed_unindexed_blob_for_every_region_it_serves() {
     use crate::common::groups::{Field, block};
     use crate::common::{node_ids_id_only, read_all_elements_id_only, way_ids_id_only};
-    use pbfhogg::commands::extract::ExtractStrategy;
+    use pbfhogg::subset::ExtractStrategy;
     const FAR: i64 = 50_000_000;
     let dir = crate::common::test_scratch();
     let input = dir.path().join("mixed.osm.pbf");
@@ -956,9 +970,7 @@ fn extract_dependency_reads_a_mixed_unindexed_blob_for_every_region_it_serves() 
         crate::common::FixtureFraming::NON_INDEXED,
     );
     let region = |bbox: &str| {
-        pbfhogg::commands::extract::Region::Bbox(
-            pbfhogg::commands::extract::parse_bbox(bbox).expect("parse bbox"),
-        )
+        pbfhogg::subset::Region::Bbox(bbox.parse::<pbfhogg::geo::Bbox>().expect("parse bbox"))
     };
     // Two regions, and 65 with the far one at index 64: past one mask word
     // and past the 64-region frame limit, where node classify observes
@@ -979,7 +991,7 @@ fn extract_dependency_reads_a_mixed_unindexed_blob_for_every_region_it_serves() 
             .map(|i| dir.path().join(format!("{strategy:?}-{n}-{i}.osm.pbf")))
             .collect();
         let strategy_label = format!("{strategy:?} with {n} regions");
-        pbfhogg::commands::extract::extract_multi(
+        pbfhogg::subset::extract_many(
             &input,
             regions,
             pbfhogg::OutputSet::files(
@@ -988,14 +1000,15 @@ fn extract_dependency_reads_a_mixed_unindexed_blob_for_every_region_it_serves() 
                 &pbfhogg::host::Diagnostics::discard(),
             )
             .expect("stage outputs"),
-            strategy,
-            true,
-            &pbfhogg::CleanAttrs::default(),
-            &forced(),
-            &pbfhogg::HeaderOverrides::default(),
+            &pbfhogg::subset::ExtractManyOptions {
+                strategy,
+                set_bounds: true,
+                allow_unindexed: true,
+                ..pbfhogg::subset::ExtractManyOptions::default()
+            },
             &crate::common::test_host(),
         )
-        .expect("extract_multi");
+        .expect("extract_many");
         let near = read_all_elements_id_only(&outputs[0]);
         assert_eq!(node_ids_id_only(&near), [1, 3], "{strategy_label} near");
         assert!(way_ids_id_only(&near).is_empty(), "{strategy_label} near");
@@ -1018,7 +1031,7 @@ fn extract_dependency_reads_a_mixed_unindexed_blob_for_every_region_it_serves() 
 #[test]
 fn extract_dependency_refuses_a_bad_empty_dense_message_no_later_phase_reads() {
     use crate::common::groups::{Field, block};
-    use pbfhogg::commands::extract::ExtractStrategy;
+    use pbfhogg::subset::ExtractStrategy;
     let dir = crate::common::test_scratch();
     let input = dir.path().join("bad-empty.osm.pbf");
     // String table [""], one group whose dense message holds no ID and only
@@ -1030,8 +1043,10 @@ fn extract_dependency_refuses_a_bad_empty_dense_message_no_later_phase_reads() {
         crate::common::FixtureFraming::NON_INDEXED,
     );
     let region = || {
-        pbfhogg::commands::extract::Region::Bbox(
-            pbfhogg::commands::extract::parse_bbox("-1,-1,1,1").expect("parse bbox"),
+        pbfhogg::subset::Region::Bbox(
+            "-1,-1,1,1"
+                .parse::<pbfhogg::geo::Bbox>()
+                .expect("parse bbox"),
         )
     };
     let refused = |err: pbfhogg::Error| {
@@ -1043,19 +1058,19 @@ fn extract_dependency_refuses_a_bad_empty_dense_message_no_later_phase_reads() {
     for strategy in [ExtractStrategy::CompleteWays, ExtractStrategy::Smart] {
         let single = dir.path().join(format!("{strategy:?}-single.osm.pbf"));
         refused(
-            pbfhogg::commands::extract::extract(
+            pbfhogg::subset::extract(
                 &input,
                 crate::common::out(&single),
                 &region(),
-                strategy,
-                true,
-                &pbfhogg::CleanAttrs::default(),
-                &forced(),
-                &pbfhogg::HeaderOverrides::default(),
+                &pbfhogg::subset::ExtractOptions {
+                    strategy,
+                    set_bounds: true,
+                    allow_unindexed: true,
+                    ..pbfhogg::subset::ExtractOptions::default()
+                },
                 &crate::common::test_host(),
             )
-            .err()
-            .expect("single region refuses"),
+            .expect_err("single region refuses"),
         );
         assert!(!single.exists(), "a refused run publishes nothing");
 
@@ -1064,7 +1079,7 @@ fn extract_dependency_refuses_a_bad_empty_dense_message_no_later_phase_reads() {
             dir.path().join(format!("{strategy:?}-multi_b.osm.pbf")),
         ];
         refused(
-            pbfhogg::commands::extract::extract_multi(
+            pbfhogg::subset::extract_many(
                 &input,
                 &[region(), region()],
                 pbfhogg::OutputSet::files(
@@ -1073,15 +1088,15 @@ fn extract_dependency_refuses_a_bad_empty_dense_message_no_later_phase_reads() {
                     &pbfhogg::host::Diagnostics::discard(),
                 )
                 .expect("stage outputs"),
-                strategy,
-                true,
-                &pbfhogg::CleanAttrs::default(),
-                &forced(),
-                &pbfhogg::HeaderOverrides::default(),
+                &pbfhogg::subset::ExtractManyOptions {
+                    strategy,
+                    set_bounds: true,
+                    allow_unindexed: true,
+                    ..pbfhogg::subset::ExtractManyOptions::default()
+                },
                 &crate::common::test_host(),
             )
-            .err()
-            .expect("--config refuses"),
+            .expect_err("--config refuses"),
         );
         for path in &multi {
             assert!(!path.exists(), "a refused run publishes nothing");
@@ -1821,10 +1836,10 @@ fn renumber_external_rejects_non_indexed() {
 }
 
 // ---------------------------------------------------------------------------
-// extract_multi (CompleteWays strategy)
+// extract_many (CompleteWays strategy)
 // ---------------------------------------------------------------------------
 //
-// Pins the non-indexed parity contract for `extract_multi` under
+// Pins the non-indexed parity contract for `extract_many` under
 // the `CompleteWays` strategy. The earlier regression emitted an
 // empty file because `collect_pass1_generic`'s sorted path only
 // populated per-kind schedules from blobs with indexdata, so on
@@ -1842,13 +1857,15 @@ fn extract_multi_complete_ways_non_indexed_parity() {
     write_both(&in_idx, &in_non);
 
     let regions = || {
-        let bbox_a =
-            pbfhogg::commands::extract::parse_bbox("0.0,0.0,0.0006,0.0006").expect("parse bbox a");
-        let bbox_b =
-            pbfhogg::commands::extract::parse_bbox("0.0,0.0,0.002,0.002").expect("parse bbox b");
+        let bbox_a = "0.0,0.0,0.0006,0.0006"
+            .parse::<pbfhogg::geo::Bbox>()
+            .expect("parse bbox a");
+        let bbox_b = "0.0,0.0,0.002,0.002"
+            .parse::<pbfhogg::geo::Bbox>()
+            .expect("parse bbox b");
         vec![
-            pbfhogg::commands::extract::Region::Bbox(bbox_a),
-            pbfhogg::commands::extract::Region::Bbox(bbox_b),
+            pbfhogg::subset::Region::Bbox(bbox_a),
+            pbfhogg::subset::Region::Bbox(bbox_b),
         ]
     };
     let outputs = |suffix: &str| {
@@ -1861,7 +1878,7 @@ fn extract_multi_complete_ways_non_indexed_parity() {
     let outputs_non = outputs("non");
 
     for (input, paths) in [(&in_idx, &outputs_idx), (&in_non, &outputs_non)] {
-        pbfhogg::commands::extract::extract_multi(
+        pbfhogg::subset::extract_many(
             input,
             &regions(),
             pbfhogg::OutputSet::files(
@@ -1870,14 +1887,15 @@ fn extract_multi_complete_ways_non_indexed_parity() {
                 &pbfhogg::host::Diagnostics::discard(),
             )
             .expect("stage outputs"),
-            pbfhogg::commands::extract::ExtractStrategy::CompleteWays,
-            true,
-            &pbfhogg::CleanAttrs::default(),
-            &forced(),
-            &pbfhogg::HeaderOverrides::default(),
+            &pbfhogg::subset::ExtractManyOptions {
+                strategy: pbfhogg::subset::ExtractStrategy::CompleteWays,
+                set_bounds: true,
+                allow_unindexed: true,
+                ..pbfhogg::subset::ExtractManyOptions::default()
+            },
             &crate::common::test_host(),
         )
-        .expect("extract_multi");
+        .expect("extract_many");
     }
 
     assert_elements_equivalent(&outputs_idx[0], &outputs_non[0]);
@@ -1898,30 +1916,34 @@ fn extract_smart_non_indexed_parity() {
     let out_non = dir.path().join("out_non.osm.pbf");
     write_smart_both(&in_idx, &in_non);
 
-    let bbox = pbfhogg::commands::extract::parse_bbox("12.4,55.6,12.7,55.8").expect("parse bbox");
-    let region = pbfhogg::commands::extract::Region::Bbox(bbox);
+    let bbox = "12.4,55.6,12.7,55.8"
+        .parse::<pbfhogg::geo::Bbox>()
+        .expect("parse bbox");
+    let region = pbfhogg::subset::Region::Bbox(bbox);
 
-    pbfhogg::commands::extract::extract(
+    pbfhogg::subset::extract(
         &in_idx,
         crate::common::out(&out_idx),
         &region,
-        pbfhogg::commands::extract::ExtractStrategy::Smart,
-        true,
-        &pbfhogg::CleanAttrs::default(),
-        &forced(),
-        &pbfhogg::HeaderOverrides::default(),
+        &pbfhogg::subset::ExtractOptions {
+            strategy: pbfhogg::subset::ExtractStrategy::Smart,
+            set_bounds: true,
+            allow_unindexed: true,
+            ..pbfhogg::subset::ExtractOptions::default()
+        },
         &crate::common::test_host(),
     )
     .expect("extract indexed");
-    pbfhogg::commands::extract::extract(
+    pbfhogg::subset::extract(
         &in_non,
         crate::common::out(&out_non),
         &region,
-        pbfhogg::commands::extract::ExtractStrategy::Smart,
-        true,
-        &pbfhogg::CleanAttrs::default(),
-        &forced(),
-        &pbfhogg::HeaderOverrides::default(),
+        &pbfhogg::subset::ExtractOptions {
+            strategy: pbfhogg::subset::ExtractStrategy::Smart,
+            set_bounds: true,
+            allow_unindexed: true,
+            ..pbfhogg::subset::ExtractOptions::default()
+        },
         &crate::common::test_host(),
     )
     .expect("extract non-indexed");

@@ -18,7 +18,6 @@ use crate::workload::{
 use pbfhogg::altw::{AltwOptions, IndexType};
 use pbfhogg::debug::InstrumentSink;
 use pbfhogg::host::PageCachePolicy;
-use pbfhogg::write::WriteOptions;
 use pbfhogg::{Decision, Effect, Overwrite};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -174,14 +173,15 @@ impl Scenario for NofileMultiExtractRefused {
                         ("12.4,55.6,12.7,55.8", "out-b"),
                     ],
                     overwrite: Overwrite::Refuse,
-                    strategy: pbfhogg::extract::ExtractStrategy::Simple,
-                    set_bounds: false,
-                    clean: CLEAN_NONE,
-                    write: WriteOptions {
-                        backend: None,
-                        ..WRITE
+                    options: pbfhogg::subset::ExtractManyOptions {
+                        strategy: pbfhogg::subset::ExtractStrategy::Simple,
+                        set_bounds: false,
+                        clean: CLEAN_NONE,
+                        compression: WRITE.compression,
+                        direct_reads: WRITE.direct_reads,
+                        allow_unindexed: WRITE.force,
+                        header: no_overrides(),
                     },
-                    overrides: no_overrides(),
                 },
             )
             .expecting(Expect::Error(ExpectedError::InvalidArgument)),

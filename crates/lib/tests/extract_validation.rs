@@ -2,17 +2,14 @@
 
 use std::path::Path;
 
-use pbfhogg::CleanAttrs;
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-use pbfhogg::extract::{
-    ExtractStrategy, Polygon, PolygonRings, Region, extract, extract_multi, parse_bbox,
+use pbfhogg::geo::Bbox;
+use pbfhogg::subset::{
+    ExtractManyOptions, ExtractOptions, ExtractStats, ExtractStrategy, Polygon, PolygonRings,
+    Region, extract, extract_many,
 };
-use pbfhogg::write::WriteOptions;
 use pbfhogg::writer::{Compression, PbfWriter};
-use pbfhogg::{
-    Element, ErrorKind, HeaderOverrides, MemberId, OutputBackend, OutputSet, Overwrite,
-    PrimitiveBlock,
-};
+use pbfhogg::{Element, ErrorKind, MemberId, Output, OutputSet, Overwrite, PrimitiveBlock};
 use protohoggr::encode_bytes_field_always;
 
 use crate::common::adversarial::{
@@ -26,6 +23,10 @@ const STRATEGIES: [ExtractStrategy; 3] = [
     ExtractStrategy::CompleteWays,
     ExtractStrategy::Smart,
 ];
+
+fn bbox(text: &str) -> Region {
+    text.parse::<Bbox>().expect("parse bbox").into()
+}
 
 fn valid_blocks() -> [Vec<u8>; 3] {
     let mut builder = BlockBuilder::new();
@@ -125,19 +126,15 @@ fn assert_extract_refusal(input: &Path, region: &Region, expected: &ErrorKind) {
     for strategy in STRATEGIES {
         let single = dir.join(format!("single-{strategy:?}.pbf"));
         let multi = [dir.join(format!("multi-{strategy:?}.pbf"))];
-        let clean = CleanAttrs::default();
-        let write = WriteOptions::default();
-        let overrides = HeaderOverrides::default();
         assert_refusal(
             extract(
                 input,
                 out(&single),
                 region,
-                strategy,
-                false,
-                &clean,
-                &write,
-                &overrides,
+                &ExtractOptions {
+                    strategy,
+                    ..ExtractOptions::default()
+                },
                 &test_host(),
             ),
             expected,
@@ -149,15 +146,14 @@ fn assert_extract_refusal(input: &Path, region: &Region, expected: &ErrorKind) {
         )
         .expect("stage multi output");
         assert_refusal(
-            extract_multi(
+            extract_many(
                 input,
                 std::slice::from_ref(region),
                 outputs,
-                strategy,
-                false,
-                &clean,
-                &write,
-                &overrides,
+                &ExtractManyOptions {
+                    strategy,
+                    ..ExtractManyOptions::default()
+                },
                 &test_host(),
             ),
             expected,
@@ -175,7 +171,7 @@ fn assert_extract_refusal(input: &Path, region: &Region, expected: &ErrorKind) {
 fn extract_refuses_malformed_retained_fields() {
     let scratch = test_scratch();
     let input = scratch.path().join("retained.pbf");
-    let region = Region::Bbox(parse_bbox("-1,-1,1,1").expect("parse bbox"));
+    let region = bbox("-1,-1,1,1");
     let blocks = valid_blocks();
     let pbf = indexed_pbf(&blocks);
     let faults: [(usize, u32, u32, &[u8]); 4] = [
@@ -227,7 +223,7 @@ fn extract_classification_refuses_a_wrapping_dense_coordinate() {
     });
     std::fs::write(&input, malformed).expect("write wrapping-coordinate fixture");
     let regions = [
-        Region::Bbox(parse_bbox("-1,-1,1,1").expect("parse bbox")),
+        bbox("-1,-1,1,1"),
         Region::Polygon(
             Polygon::new(&[vec![PolygonRings {
                 exterior: vec![
@@ -251,42 +247,180 @@ fn extract_classification_refuses_a_wrapping_dense_coordinate() {
     }
 }
 
-/// The regions of one run share a writer of their own, so a backend that is
-/// named is refused instead of ignored, before the input is opened.
+/// `Region::validate` and both entry points agree on a box whose fields were
+/// set by hand: refused for an inverted edge, accepted for equal ones.
 #[test]
-fn multi_extract_refuses_a_named_backend() {
+fn a_region_is_judged_alike_before_and_in_a_run() {
     let scratch = test_scratch();
-    let output = [scratch.path().join("out.pbf")];
-    let region = Region::Bbox(parse_bbox("-1,-1,1,1").expect("parse bbox"));
-    for backend in [OutputBackend::Buffered, OutputBackend::Direct] {
+    let input = scratch.path().join("input.pbf");
+    std::fs::write(&input, indexed_pbf(&valid_blocks())).expect("write fixture");
+    let column = |min_lon, max_lon| {
+        Region::Bbox(Bbox {
+            min_lon,
+            min_lat: -1.0,
+            max_lon,
+            max_lat: 1.0,
+        })
+    };
+    for (name, region, valid) in [
+        ("equal", column(0.0, 0.0), true),
+        ("inverted", column(1.0, -1.0), false),
+        ("nan", column(f64::NAN, 1.0), false),
+    ] {
+        let judge = |result: pbfhogg::Result<()>| match result {
+            Ok(()) => assert!(valid, "{name}"),
+            Err(e) => assert!(
+                !valid && matches!(e.kind(), ErrorKind::InvalidArgument { .. }),
+                "{name}: {}",
+                e.report()
+            ),
+        };
+        judge(region.validate());
+        // The fixture has a node on longitude 0.
+        let taken = |stats: ExtractStats| assert_eq!(stats.nodes_in_region, 1, "{name}");
+        let single = scratch.path().join(format!("{name}-single.pbf"));
+        judge(
+            extract(
+                &input,
+                out(&single),
+                &region,
+                &ExtractOptions::default(),
+                &test_host(),
+            )
+            .map(taken),
+        );
         let outputs = OutputSet::files(
-            &output,
+            [scratch.path().join(format!("{name}-many.pbf"))],
             Overwrite::Refuse,
             &pbfhogg::host::Diagnostics::discard(),
         )
         .expect("stage output");
-        let error = extract_multi(
-            scratch.path().join("no-such-input.pbf").as_path(),
-            std::slice::from_ref(&region),
-            outputs,
-            ExtractStrategy::Simple,
-            false,
-            &CleanAttrs::default(),
-            &WriteOptions {
-                backend: Some(backend),
-                ..WriteOptions::default()
-            },
-            &HeaderOverrides::default(),
-            &test_host(),
-        )
-        .map(drop)
-        .expect_err("a named backend must be refused");
-        assert!(
-            matches!(error.kind(), ErrorKind::InvalidArgument { .. })
-                && error.to_string().contains("output backend"),
-            "{backend:?}: {}",
-            error.report()
+        judge(
+            extract_many(
+                &input,
+                std::slice::from_ref(&region),
+                outputs,
+                &ExtractManyOptions::default(),
+                &test_host(),
+            )
+            .map(|stats| taken(stats[0])),
         );
-        assert!(!output[0].exists());
     }
+}
+
+/// An extract may take the place of its own input, single or in a set, and
+/// writes what it writes elsewhere.
+#[test]
+fn an_extract_can_replace_its_input() {
+    let scratch = test_scratch();
+    let pbf = indexed_pbf(&valid_blocks());
+    let discard = pbfhogg::host::Diagnostics::discard();
+    let source = scratch.path().join("source.pbf");
+    std::fs::write(&source, &pbf).expect("write fixture");
+    let read = |path: &Path| std::fs::read(path).expect("read output");
+
+    let region = bbox("-1,-1,1,1");
+    let options = ExtractOptions::default();
+    let apart = scratch.path().join("apart.pbf");
+    let stats = extract(&source, out(&apart), &region, &options, &test_host()).expect("extract");
+    assert_eq!(
+        (stats.nodes_in_region, stats.ways_matched, stats.relations),
+        (1, 1, 1)
+    );
+    assert_ne!(read(&apart), pbf);
+    let input = scratch.path().join("single.pbf");
+    std::fs::write(&input, &pbf).expect("write fixture");
+    let output = Output::new(&input, Overwrite::Replace, &discard).expect("stage output");
+    extract(&input, output, &region, &options, &test_host()).expect("extract in place");
+    assert!(read(&input) == read(&apart));
+
+    // The second region holds the other node, and nothing else.
+    let regions = [region, bbox("1.5,1.5,2.5,2.5")];
+    let many = |input: &Path, outputs: [&Path; 2]| {
+        let outputs =
+            OutputSet::files(outputs, Overwrite::Replace, &discard).expect("stage outputs");
+        let options = ExtractManyOptions::default();
+        extract_many(input, &regions, outputs, &options, &test_host()).expect("extract")
+    };
+    let [first, second] = ["first.pbf", "second.pbf"].map(|name| scratch.path().join(name));
+    let stats = many(&source, [&first, &second]);
+    assert_eq!((stats[0].total_ways(), stats[1].total_ways()), (1, 0));
+    assert_eq!(stats[1].nodes_in_region, 1);
+    let input = scratch.path().join("many.pbf");
+    let other = scratch.path().join("other.pbf");
+    std::fs::write(&input, &pbf).expect("write fixture");
+    assert_eq!(many(&input, [&other, &input]), stats);
+    assert!(read(&other) == read(&first));
+    assert!(read(&input) == read(&second));
+}
+
+/// `contains_decimicro`, given what a node's `decimicro_*` accessors return,
+/// answers as the extract does where the node's coordinate in degrees would
+/// round to another place.
+#[test]
+fn a_region_and_an_extract_place_a_fine_coordinate_alike() {
+    let scratch = test_scratch();
+    let input = scratch.path().join("fine.pbf");
+    let mut builder = BlockBuilder::new();
+    builder.add_node(1, 0, 0, std::iter::empty(), None);
+    let mut nodes = builder
+        .take()
+        .expect("encode nodes")
+        .expect("node block")
+        .to_vec();
+    // PrimitiveBlock.lon_offset: 90 nanodegrees, nine tenths of a unit.
+    write_varint(&mut nodes, 20 << 3);
+    write_varint(&mut nodes, 90);
+    std::fs::write(&input, indexed_pbf(&[nodes])).expect("write fixture");
+
+    let region = bbox("-1,-1,0,1");
+    let mut seen = 0;
+    pbfhogg::ElementReader::open_with(&input, false, &test_host())
+        .expect("open fixture")
+        .for_each(|element| {
+            let Element::DenseNode(node) = element else {
+                panic!("a dense node");
+            };
+            let (lat, lon) = (
+                node.decimicro_lat().expect("latitude"),
+                node.decimicro_lon().expect("longitude"),
+            );
+            assert!((node.lon() * 1e7).round() > f64::from(lon));
+            assert!(region.contains_decimicro(lat, lon));
+            assert!(!region.contains_decimicro(lat, lon + 1));
+            seen += 1;
+        })
+        .expect("read fixture");
+    assert_eq!(seen, 1);
+    let output = out(scratch.path().join("out.pbf"));
+    let options = ExtractOptions::default();
+    let stats = extract(&input, output, &region, &options, &test_host()).expect("extract");
+    assert_eq!(stats.nodes_in_region, 1);
+}
+
+/// Rings that make no region are the caller's fault when built and the
+/// input's when read, in the same words. A polygon from GeoJSON is closed,
+/// ignores altitudes and has longitude first.
+#[test]
+fn rings_are_judged_by_where_they_come_from() {
+    let line = PolygonRings {
+        exterior: vec![(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)],
+        holes: Vec::new(),
+    };
+    let built = Polygon::new(&[vec![line]]).expect_err("a line has no area");
+    assert!(matches!(built.kind(), ErrorKind::InvalidArgument { .. }));
+    let read =
+        Polygon::from_geojson(r#"{"type": "Polygon", "coordinates": [[[0, 0], [1, 1], [2, 2]]]}"#)
+            .expect_err("a line has no area");
+    assert!(matches!(read.kind(), ErrorKind::InvalidData { .. }));
+    assert_eq!(built.to_string(), read.to_string());
+
+    let triangle: Region = Polygon::from_geojson(
+        r#"{"type": "Polygon", "coordinates": [[[0, 0, 7], [2, 0, 7], [0, 1, 7]]]}"#,
+    )
+    .expect("an open triangle with altitudes")
+    .into();
+    // Latitude first here: the other way round the point is outside.
+    assert!(triangle.contains_decimicro(1_000_000, 15_000_000));
+    assert!(!triangle.contains_decimicro(15_000_000, 1_000_000));
 }

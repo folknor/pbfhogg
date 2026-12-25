@@ -105,3 +105,71 @@ commands". Its one user is `commands/extract`, and `commands/mod.rs` now
 declares it under the `subset` feature alone. The module holds only a
 re-export of `geo::BboxInt` and a test of it, so either reword the doc or
 fold both into extract.
+
+## CMD-124 - apply-changes adds up claimed element counts without a check
+
+Reported by: the spar on the `changes` entry points (2026-12-25); read from
+source, not run.
+
+`commands/apply_changes/drain.rs` adds the count from a passed-through blob's
+indexdata to `base_nodes`, `base_ways` or `base_relations`, and
+`ApplyChangesStats::total_elements` in `stats.rs` adds the three again, both
+unchecked. `BlobIndex` decoding does not bound the count. A base with two node
+blobs claiming `u64::MAX` and 1, untouched by the changes, wraps the total in a
+release build and panics with overflow checks. Only the statistics are wrong,
+not the output, and it takes a damaged or crafted file.
+`way_locations::Stats::merge` refuses the same overflow with `InvalidData`,
+which `reference/indexdata-trust.md` states for add-locations-to-ways.
+
+## CMD-125 - Filtering a change file by tags can drop a deletion
+
+Reported by: the spar on the `changes` entry points (2026-12-25); confirmed by
+reading the code.
+
+apply-changes treats a `<create>` or `<modify>` record with `visible="false"`
+as the object's deletion, and `diff --format osc` writes one for an object
+hidden between two snapshots. `filter_batch` in `commands/tags_filter/osc.rs`
+keeps every record of a `<delete>` section, but such a record only if its tags
+match, and a hidden object usually has none. `tags-filter` on the change file
+followed by apply-changes then leaves the object alive, although the filter
+promises to keep all deletes. The docs of `filter_changes` now say what it
+does. Open: whether it should keep such a record as it keeps a delete.
+
+## CMD-126 - apply-changes comments tie the owned route to --direct-io
+
+Reported by: the implementer of the shared output options (2026-12-25); checked
+by grep.
+
+Comments in `commands/apply_changes/` (`descriptor.rs`, `drain.rs`,
+`scanner.rs`, `streaming.rs`) and two in `commands/blob_merge.rs` call the
+owned route "under `--direct-io`". The route is decided by whether the output
+backend takes byte ranges (`OutputBackend::supports_copy_range`): with
+`--direct-io --io-uring`, or in the library with direct reads and any backend
+but `Direct`, the splice route runs.
+
+## CMD-127 - A refused O_DIRECT open fails runs that barely read directly
+
+Reported by: the implementer of the shared output options (2026-12-25); read
+from source, not reproduced.
+
+On indexed input, sparse add-locations-to-ways reads all node and way bodies
+through the page cache under `--direct-io`, and so do the external join's
+stages, yet a file system that refuses `O_DIRECT` fails the run at the small
+front read. The same seems to hold for repack, extract and multi-extract, by a
+first reading only. `notes/todo.md` "Direct reads for the remaining buffered
+worker pools" covers moving the reads to the direct path, not that the refusal
+today comes from a read that hardly matters.
+
+## CMD-128 - Library error messages and docs name commands or the wrong stream
+
+Reported by: the scouts of the feature gates and of the shared output options
+(2026-12-25); read from source. Whether any of these was meant to stay is not
+established.
+
+- Errors from `commands/apply_changes/rewrite.rs`, part of the documented
+  `changes` group, start with "apply-changes" or say "Run add-locations-to-ways
+  first" and "time-filter at the point the changes start from".
+- The internal errors of `commands/tags_count/` (`table.rs`, `tally.rs`) say
+  "inspect tags:", though `tags_count` is its own public operation.
+- The doc of `Stats::write_summary` in `commands/way_locations/mod.rs` says it
+  prints to stderr; it writes to the writer it is given.

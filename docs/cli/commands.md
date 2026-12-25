@@ -1836,8 +1836,8 @@ Which elements each strategy writes:
 - **`--smart`**: as complete-ways, plus, for every *matched* relation whose
   first `type` tag is `multipolygon` or `boundary`, its member nodes and member
   ways wherever they lie, and every node of those ways. Its relation-type
-  members, and the parents complete-ways adds, are included as relations but
-  not completed.
+  members are not added, and the parents complete-ways adds are included as
+  relations but not completed.
 
 Negative IDs are IDs like any other in every strategy and in `--config`: a
 way referencing `n-7` is matched only when `n-7` itself is inside, and

@@ -43,6 +43,7 @@ use pbfhogg::ElementKind;
 use pbfhogg::altw::IndexType;
 use pbfhogg::geocode_index::builder::BuildConfig as GeocodeBuildConfig;
 use pbfhogg::getid::ElementRef;
+use pbfhogg::subset::{ExtractManyOptions, ExtractOptions};
 use pbfhogg::tags_count::TagCountSort;
 use pbfhogg::write::{OutputBackend, WriteOptions};
 use pbfhogg::writer::Compression;
@@ -1146,8 +1147,8 @@ fn parse_compression(value: &str) -> Result<Compression, String> {
     value.parse::<Compression>().map_err(|e| e.to_string())
 }
 
-fn parse_bbox(value: &str) -> Result<pbfhogg::extract::Bbox, String> {
-    pbfhogg::extract::parse_bbox(value).map_err(|e| e.to_string())
+fn parse_bbox(value: &str) -> Result<pbfhogg::geo::Bbox, String> {
+    value.parse().map_err(|e: pbfhogg::Error| e.to_string())
 }
 
 /// An element cap (`repack` and `degrade` `--elements-per-blob`): non-zero by
@@ -1845,7 +1846,7 @@ enum Command {
         properties: Option<Vec<String>>,
         /// Spatial filter min_lon,min_lat,max_lon,max_lat. Way overlap is vertex-only and lossy.
         #[arg(short = 'b', long = "bbox", value_parser = parse_bbox)]
-        bbox: Option<pbfhogg::extract::Bbox>,
+        bbox: Option<pbfhogg::geo::Bbox>,
         /// Include OSM metadata properties.
         #[arg(long = "metadata")]
         metadata: bool,
@@ -2060,7 +2061,7 @@ enum Command {
             conflicts_with = "config",
             value_parser = parse_bbox
         )]
-        bbox: Option<pbfhogg::extract::Bbox>,
+        bbox: Option<pbfhogg::geo::Bbox>,
         /// Polygon GeoJSON file
         #[arg(short = 'p', long, group = "area", conflicts_with = "config")]
         polygon: Option<PathBuf>,
@@ -3352,35 +3353,43 @@ pub fn run() -> process::ExitCode {
                     io,
                     header,
                 } => {
-                    let overrides = header.overrides();
-                    let write = WriteOptions {
-                        compression: compression.compression,
-                        backend: output_backend(io.direct_io, false),
-                        direct_reads: io.direct_io,
-                        force,
-                    };
+                    let strategy = extract_strategy(simple, smart);
+                    let clean = clean_attrs(&clean);
+                    let header = header.overrides();
                     let overwrite = pbfhogg::Overwrite::from_flag(overwrite);
                     if let Some(config_path) = config.as_deref() {
+                        // The regions share one run with a writer of its
+                        // own; `--direct-io` reaches its reads.
+                        let options = ExtractManyOptions {
+                            strategy,
+                            set_bounds,
+                            clean,
+                            compression: compression.compression,
+                            direct_reads: io.direct_io,
+                            allow_unindexed: force,
+                            header,
+                        };
                         run_extract_config(
                             &file,
                             config_path,
                             directory.as_deref(),
                             overwrite,
                             staging_dir.as_deref(),
-                            extract_strategy(simple, smart),
-                            set_bounds,
-                            &clean_attrs(&clean),
-                            // The regions share one run with a writer of
-                            // its own; `--direct-io` reaches its reads.
-                            &WriteOptions {
-                                backend: None,
-                                ..write
-                            },
-                            &overrides,
+                            &options,
                             &host,
                             &mut leftovers,
                         )
                     } else if let Some(output) = output.as_ref() {
+                        let options = ExtractOptions {
+                            strategy,
+                            set_bounds,
+                            clean,
+                            compression: compression.compression,
+                            backend: output_backend(io.direct_io, false),
+                            direct_reads: io.direct_io,
+                            allow_unindexed: force,
+                            header,
+                        };
                         // The region (a polygon file is read here) is parsed
                         // before the output is reserved.
                         let region = extract_region(bbox, polygon.as_deref())?;
@@ -3393,11 +3402,7 @@ pub fn run() -> process::ExitCode {
                                 &host.diagnostics,
                             )?,
                             &region,
-                            extract_strategy(simple, smart),
-                            set_bounds,
-                            &clean_attrs(&clean),
-                            &write,
-                            &overrides,
+                            &options,
                             &host,
                         )
                     } else {
@@ -4450,7 +4455,7 @@ fn export_options(
     expressions_file: Option<&std::path::Path>,
     expressions: &[String],
     properties: Option<Vec<String>>,
-    bbox: Option<pbfhogg::extract::Bbox>,
+    bbox: Option<pbfhogg::geo::Bbox>,
     metadata: bool,
 ) -> Result<pbfhogg::export::ExportOptions, Box<dyn std::error::Error>> {
     let expressions = combine_expressions(expressions_file, expressions)?;
@@ -4933,46 +4938,42 @@ fn run_removeid(
     Ok(())
 }
 
-fn extract_strategy(simple: bool, smart: bool) -> pbfhogg::extract::ExtractStrategy {
+fn extract_strategy(simple: bool, smart: bool) -> pbfhogg::subset::ExtractStrategy {
     if simple {
-        pbfhogg::extract::ExtractStrategy::Simple
+        pbfhogg::subset::ExtractStrategy::Simple
     } else if smart {
-        pbfhogg::extract::ExtractStrategy::Smart
+        pbfhogg::subset::ExtractStrategy::Smart
     } else {
-        pbfhogg::extract::ExtractStrategy::CompleteWays
+        pbfhogg::subset::ExtractStrategy::CompleteWays
     }
 }
 
 /// The single-extract region. clap made `--bbox` and `--polygon` a required,
 /// exclusive pair and already parsed the bbox; a polygon file is read here.
 fn extract_region(
-    bbox: Option<pbfhogg::extract::Bbox>,
+    bbox: Option<pbfhogg::geo::Bbox>,
     polygon_path: Option<&std::path::Path>,
-) -> Result<pbfhogg::extract::Region, Box<dyn std::error::Error>> {
+) -> Result<pbfhogg::subset::Region, Box<dyn std::error::Error>> {
     match (bbox, polygon_path) {
-        (Some(bbox), None) => Ok(pbfhogg::extract::Region::Bbox(bbox)),
-        (None, Some(p)) => Ok(pbfhogg::extract::parse_geojson(p)?),
+        (Some(bbox), None) => Ok(pbfhogg::subset::Region::Bbox(bbox)),
+        (None, Some(p)) => Ok(pbfhogg::subset::Polygon::from_geojson_file(p)?.into()),
         (None, None) => Err("one of --bbox or --polygon is required".into()),
         (Some(_), Some(_)) => Err("--bbox and --polygon are mutually exclusive".into()),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_extract(
     file: &std::path::Path,
     output: pbfhogg::Output,
-    region: &pbfhogg::extract::Region,
-    strategy: pbfhogg::extract::ExtractStrategy,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    region: &pbfhogg::subset::Region,
+    options: &ExtractOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::extract::extract(
-        file, output, region, strategy, set_bounds, clean, write, overrides, host,
+    let stats = pbfhogg::subset::extract(file, output, region, options, host)?;
+    stats.write_summary(
+        options.strategy,
+        &mut host.diagnostics.summary_writer("extract.summary"),
     )?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("extract.summary"))?;
     Ok(())
 }
 
@@ -4983,11 +4984,7 @@ fn run_extract_config(
     directory_override: Option<&std::path::Path>,
     overwrite: pbfhogg::Overwrite,
     staging_dir: Option<&std::path::Path>,
-    strategy: pbfhogg::extract::ExtractStrategy,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractManyOptions,
     host: &pbfhogg::host::Host,
     leftovers: &mut LeftoverScanner,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -5003,10 +5000,7 @@ fn run_extract_config(
     } else {
         config_path
     };
-    let (_, slots) = pbfhogg::extract::parse_extract_config_with_output_directory(
-        parse_path,
-        directory_override,
-    )?;
+    let slots = pbfhogg::subset::parse_extract_config(parse_path, directory_override)?;
 
     // Every input the run reads: the PBF, the config itself, and each
     // `polygon_file` the config names.
@@ -5028,7 +5022,7 @@ fn run_extract_config(
     // scanned with the command's other locations.)
     //
     // Building the set opens a staging descriptor per region, before
-    // `extract_multi` asks the host for the descriptors its run holds. The
+    // `extract_many` asks the host for the descriptors its run holds. The
     // CLI's process policy raises the soft open-file limit to the hard one
     // whenever a command asks and never restores it, so ask here first: a
     // config with more regions than the default soft limit leaves room for
@@ -5045,8 +5039,7 @@ fn run_extract_config(
         .iter()
         .map(|output| output.destination().to_path_buf())
         .collect();
-    let regions: Vec<pbfhogg::extract::Region> =
-        slots.into_iter().map(|slot| slot.region).collect();
+    let regions: Vec<pbfhogg::subset::Region> = slots.into_iter().map(|slot| slot.region).collect();
 
     host::cli_progress(
         "extract.multi.start",
@@ -5055,16 +5048,14 @@ fn run_extract_config(
     // Extraction is all-or-nothing, and so, as far as failures allow, is
     // publication: the set is published as a group, rolling back members
     // already installed if a later one fails.
-    let all_stats = pbfhogg::extract::extract_multi(
-        file, &regions, outputs, strategy, set_bounds, clean, write, overrides, host,
-    )?;
+    let all_stats = pbfhogg::subset::extract_many(file, &regions, outputs, options, host)?;
     for (i, stats) in all_stats.iter().enumerate() {
         // One summary writer per region, the region's label written into it
         // ahead of the summary, so the label and the summary's first line
         // are one event and `--quiet` drops both.
         let mut summary = host.diagnostics.summary_writer("extract.summary");
         write!(summary, "  [{}] {} - ", i + 1, destinations[i].display())?;
-        stats.write_summary(&mut summary)?;
+        stats.write_summary(options.strategy, &mut summary)?;
     }
     Ok(())
 }

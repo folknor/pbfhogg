@@ -686,12 +686,12 @@ pub(super) fn build_blob_schedule_with_passthrough(
 // ---------------------------------------------------------------------------
 
 pub(super) fn merge_extract_stats(target: &mut ExtractStats, source: &ExtractStats) {
-    target.nodes_in_bbox += source.nodes_in_bbox;
+    target.nodes_in_region += source.nodes_in_region;
     target.nodes_from_ways += source.nodes_from_ways;
     target.nodes_from_relations += source.nodes_from_relations;
-    target.ways_written += source.ways_written;
+    target.ways_matched += source.ways_matched;
     target.ways_from_relations += source.ways_from_relations;
-    target.relations_written += source.relations_written;
+    target.relations += source.relations;
 }
 
 /// Execute a pread-from-workers write pass on a pre-built schedule.
@@ -889,7 +889,7 @@ impl PreadConsumer<'_> {
             .and_then(|frames| frames.remove(&d.frame_offset))
         {
             self.writer.write_raw_owned(frame.bytes)?;
-            self.stats.nodes_in_bbox += frame.nodes;
+            self.stats.nodes_in_region += frame.nodes;
             self.reused_frames += 1;
             return Ok(());
         }
@@ -910,7 +910,7 @@ impl PreadConsumer<'_> {
             .read_exact_at(&mut self.frame_read_buf, d.frame_offset)?;
         self.writer
             .write_raw_owned(std::mem::take(&mut self.frame_read_buf))?;
-        self.stats.nodes_in_bbox += nodes;
+        self.stats.nodes_in_region += nodes;
         Ok(())
     }
 }
@@ -1038,15 +1038,7 @@ pub(super) fn extract_block_pass2<O: BlockSink + ?Sized>(
     bb: &mut BlockBuilder,
     output: &mut O,
 ) -> crate::Result<ExtractStats> {
-    let mut stats = ExtractStats {
-        nodes_in_bbox: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_written: 0,
-        ways_from_relations: 0,
-        relations_written: 0,
-        strategy: "",
-    };
+    let mut stats = ExtractStats::default();
     let mut way = crate::owned::WayScratch::default();
     let mut members_buf: Vec<MemberData<'_>> = Vec::new();
 
@@ -1067,7 +1059,7 @@ pub(super) fn extract_block_pass2<O: BlockSink + ?Sized>(
                 ensure_node_capacity_local(bb, output)?;
                 add_dense_node(bb, dn, clean)?;
                 if ids.bbox_node_ids.get(dn.id()) {
-                    stats.nodes_in_bbox += 1;
+                    stats.nodes_in_region += 1;
                 } else {
                     stats.nodes_from_ways += 1;
                 }
@@ -1076,7 +1068,7 @@ pub(super) fn extract_block_pass2<O: BlockSink + ?Sized>(
                 ensure_node_capacity_local(bb, output)?;
                 add_plain_node(bb, n, clean)?;
                 if ids.bbox_node_ids.get(n.id()) {
-                    stats.nodes_in_bbox += 1;
+                    stats.nodes_in_region += 1;
                 } else {
                     stats.nodes_from_ways += 1;
                 }
@@ -1089,7 +1081,7 @@ pub(super) fn extract_block_pass2<O: BlockSink + ?Sized>(
                     clean,
                 );
                 way.write(bb, w.tags(), meta.as_ref());
-                stats.ways_written += 1;
+                stats.ways_matched += 1;
             }
             Element::Relation(r) => {
                 ensure_relation_capacity_local(bb, output)?;
@@ -1099,7 +1091,7 @@ pub(super) fn extract_block_pass2<O: BlockSink + ?Sized>(
                     clean,
                 );
                 bb.add_relation_partial(r.id(), r.tags(), &members_buf, meta.as_ref());
-                stats.relations_written += 1;
+                stats.relations += 1;
             }
         }
         Ok(())

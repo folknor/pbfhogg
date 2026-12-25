@@ -10,16 +10,75 @@ use crate::coord_fmt::deg_to_e7;
 use crate::coord_fmt::e7_to_deg;
 
 /// A geographic bounding box in WGS84 degrees.
+///
+/// It parses from text of the form `min_lon,min_lat,max_lon,max_lat`:
+///
+/// ```rust
+/// use pbfhogg::geo::Bbox;
+///
+/// let copenhagen: Bbox = "12.4,55.6,12.7,55.8".parse()?;
+/// assert_eq!(copenhagen, Bbox::try_new(12.4, 55.6, 12.7, 55.8)?);
+/// # Ok::<(), pbfhogg::Error>(())
+/// ```
+///
+/// Each value must parse as an `f64` that [`try_new`](Self::try_new)
+/// accepts, spaces around it ignored. Each edge is then rounded on its own,
+/// from its decimal digits, to the nearest 10^-7 degree, the unit
+/// coordinates commonly have in a PBF; a tie goes away from zero. So two
+/// edges less than that apart can become equal, which `try_new` refuses.
+/// Other text is an
+/// [`InvalidArgument`](crate::ErrorKind::InvalidArgument).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bbox {
+    /// The western edge.
     pub min_lon: f64,
+    /// The southern edge.
     pub min_lat: f64,
+    /// The eastern edge.
     pub max_lon: f64,
+    /// The northern edge.
     pub max_lat: f64,
+}
+
+impl std::str::FromStr for Bbox {
+    type Err = crate::Error;
+
+    // The messages show the bad input value, which is more useful to users
+    // than the underlying ParseFloatError ("invalid float literal").
+    fn from_str(text: &str) -> crate::Result<Self> {
+        use crate::error::Error;
+        let parts: Vec<&str> = text.split(',').collect();
+        let &[min_lon, min_lat, max_lon, max_lat] = parts.as_slice() else {
+            return Err(Error::invalid_argument(format!(
+                "bbox must have 4 comma-separated values, got {}",
+                parts.len()
+            )));
+        };
+        let number = |name: &str, token: &str| {
+            token
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| Error::invalid_argument(format!("invalid {name}: {token}")))
+        };
+        Self::try_new(
+            number("min_lon", min_lon)?,
+            number("min_lat", min_lat)?,
+            number("max_lon", max_lon)?,
+            number("max_lat", max_lat)?,
+        )?
+        .quantized_from_tokens([min_lon, min_lat, max_lon, max_lat])
+        .ok_or_else(|| Error::invalid_argument(format!("bbox is not four decimal numbers: {text}")))
+    }
 }
 
 impl Bbox {
     /// Construct a finite, ordered bounding box within the WGS84 domain.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for a value
+    /// that is not finite or lies outside the world, and for a minimum that
+    /// is not below its maximum.
     pub fn try_new(min_lon: f64, min_lat: f64, max_lon: f64, max_lat: f64) -> crate::Result<Self> {
         use crate::error::Error;
         // Domain checks precede ordering: ordered values outside WGS84 are still
@@ -56,7 +115,7 @@ impl Bbox {
     /// integer box is inclusive on all four sides, so this agrees point for
     /// point with [`BboxInt::inside_bbox`]. A nonfinite or unrepresentable
     /// point is outside.
-    #[cfg(any(feature = "subset", feature = "geojson"))]
+    #[cfg(any(feature = "geojson", all(feature = "subset", test)))]
     pub(crate) fn contains(&self, lat: f64, lon: f64) -> bool {
         match (quantize_f64(lat), quantize_f64(lon)) {
             (Some(lat), Some(lon)) => BboxInt::inside_bbox(self).contains(lat, lon),
@@ -76,8 +135,6 @@ impl Bbox {
     /// a valid one-column box. The stored f64 is `q / 1e7`, whose exact value
     /// lies far inside the half-unit band, so [`quantize_f64`] maps it back
     /// to `q` and every consumer derives the same integer box.
-    #[cfg(any(feature = "subset", feature = "geojson"))]
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     pub(crate) fn quantized_from_tokens(&self, tokens: [&str; 4]) -> Option<Self> {
         let [min_lon, min_lat, max_lon, max_lat] = tokens.map(quantize_decimal_text);
         Some(Self {
@@ -180,8 +237,6 @@ fn exact_at_least_half(a: f64, k: u64) -> bool {
 /// It differs only for an exponent spelling whose mantissa carries digits past
 /// the eighth decimal: libosmium truncates the mantissa there before applying
 /// the exponent, this rounds the exact value.
-#[cfg(any(feature = "subset", feature = "geojson"))]
-#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) fn quantize_decimal_text(token: &str) -> Option<i32> {
     let s = token.trim();
     let (negative, s) = match s.as_bytes().first() {
@@ -244,8 +299,6 @@ pub(crate) fn quantize_decimal_text(token: &str) -> Option<i32> {
 }
 
 /// Decimal value of at most ten digits.
-#[cfg(any(feature = "subset", feature = "geojson"))]
-#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 fn digits_value(digits: &[u8]) -> u64 {
     digits.iter().fold(0_u64, |acc, &d| acc * 10 + u64::from(d))
 }
@@ -259,8 +312,6 @@ fn digits_value(digits: &[u8]) -> u64 {
 /// saturated value decides exactly as the true one would. A fixed cap does
 /// not: `1` followed by more zeros than the cap, then `e-` that many, is
 /// exactly `1` but would read as `10`.
-#[cfg(any(feature = "subset", feature = "geojson"))]
-#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 fn parse_exponent(s: &str, cap: i64) -> Option<i64> {
     let (negative, digits) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
@@ -355,7 +406,7 @@ pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
 /// the even-odd interpretation; this function does not decide whether a ring
 /// is geometrically simple. An f64 test with no vertex or edge rule, for the
 /// geocode index's admin rings. `extract` does not use it: its polygon
-/// regions follow osmium's integer rule (`commands::extract::Polygon`).
+/// regions follow osmium's integer rule (`subset::Polygon`).
 /// Returns `false` for rings with fewer than 3 vertices.
 pub fn point_in_ring(px: f64, py: f64, ring: &[(f64, f64)]) -> bool {
     let n = ring.len();

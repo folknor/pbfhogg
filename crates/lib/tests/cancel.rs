@@ -572,17 +572,17 @@ fn extract(
     i: &Inputs,
     out: &Path,
     host: &pbfhogg::host::Host,
-    strategy: pbfhogg::extract::ExtractStrategy,
+    strategy: pbfhogg::subset::ExtractStrategy,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::extract::extract(
+    pbfhogg::subset::extract(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
-        &pbfhogg::extract::Region::Bbox(pbfhogg::extract::parse_bbox("-180,-90,180,90").unwrap()),
-        strategy,
-        true,
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
+        &bbox_region("-180,-90,180,90"),
+        &pbfhogg::subset::ExtractOptions {
+            strategy,
+            set_bounds: true,
+            ..Default::default()
+        },
         host,
     )
     .map(drop)
@@ -594,7 +594,7 @@ fn extract_simple(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    extract(i, out, host, pbfhogg::extract::ExtractStrategy::Simple)
+    extract(i, out, host, pbfhogg::subset::ExtractStrategy::Simple)
 }
 
 fn extract_smart(
@@ -603,27 +603,29 @@ fn extract_smart(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    extract(i, out, host, pbfhogg::extract::ExtractStrategy::Smart)
+    extract(i, out, host, pbfhogg::subset::ExtractStrategy::Smart)
+}
+
+fn bbox_region(text: &str) -> pbfhogg::subset::Region {
+    text.parse::<pbfhogg::geo::Bbox>().unwrap().into()
 }
 
 /// One shared multi-extract run over `input` to two overlapping boxes
 /// holding part of the fixture's nodes each.
-fn extract_multi(
+fn extract_many(
     i: &Inputs,
     input: &str,
     out: &Path,
     host: &pbfhogg::host::Host,
-    strategy: pbfhogg::extract::ExtractStrategy,
+    strategy: pbfhogg::subset::ExtractStrategy,
     clean: bool,
 ) -> pbfhogg::Result<()> {
     let regions = [
-        pbfhogg::extract::Region::Bbox(pbfhogg::extract::parse_bbox("0,0,0.015,0.015").unwrap()),
-        pbfhogg::extract::Region::Bbox(
-            pbfhogg::extract::parse_bbox("0.01,0.01,0.04,0.04").unwrap(),
-        ),
+        bbox_region("0,0,0.015,0.015"),
+        bbox_region("0.01,0.01,0.04,0.04"),
     ];
     let outputs = [out.join("a.osm.pbf"), out.join("b.osm.pbf")];
-    pbfhogg::extract::extract_multi(
+    pbfhogg::subset::extract_many(
         &i.path(input),
         &regions,
         pbfhogg::OutputSet::files(
@@ -631,14 +633,15 @@ fn extract_multi(
             pbfhogg::Overwrite::Refuse,
             &pbfhogg::host::Diagnostics::discard(),
         )?,
-        strategy,
-        true,
-        &pbfhogg::CleanAttrs {
-            version: clean,
+        &pbfhogg::subset::ExtractManyOptions {
+            strategy,
+            set_bounds: true,
+            clean: pbfhogg::CleanAttrs {
+                version: clean,
+                ..Default::default()
+            },
             ..Default::default()
         },
-        &Default::default(),
-        &Default::default(),
         host,
     )
     .map(drop)
@@ -650,12 +653,12 @@ fn multi_simple(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    extract_multi(
+    extract_many(
         i,
         "base.osm.pbf",
         out,
         host,
-        pbfhogg::extract::ExtractStrategy::Simple,
+        pbfhogg::subset::ExtractStrategy::Simple,
         false,
     )
 }
@@ -666,12 +669,12 @@ fn multi_simple_cleaned(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    extract_multi(
+    extract_many(
         i,
         "base.osm.pbf",
         out,
         host,
-        pbfhogg::extract::ExtractStrategy::Simple,
+        pbfhogg::subset::ExtractStrategy::Simple,
         true,
     )
 }
@@ -682,12 +685,12 @@ fn multi_simple_two_phase(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    extract_multi(
+    extract_many(
         i,
         "history.osh.pbf",
         out,
         host,
-        pbfhogg::extract::ExtractStrategy::Simple,
+        pbfhogg::subset::ExtractStrategy::Simple,
         false,
     )
 }
@@ -698,12 +701,12 @@ fn multi_complete(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    extract_multi(
+    extract_many(
         i,
         "base.osm.pbf",
         out,
         host,
-        pbfhogg::extract::ExtractStrategy::CompleteWays,
+        pbfhogg::subset::ExtractStrategy::CompleteWays,
         false,
     )
 }
@@ -714,12 +717,12 @@ fn multi_smart(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    extract_multi(
+    extract_many(
         i,
         "base.osm.pbf",
         out,
         host,
-        pbfhogg::extract::ExtractStrategy::Smart,
+        pbfhogg::subset::ExtractStrategy::Smart,
         false,
     )
 }

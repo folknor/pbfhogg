@@ -4,11 +4,10 @@ use crate::block_builder::{BlockBuilder, MemberData};
 use crate::commands::clean::CleanAttrs;
 use crate::read::block::{ClassificationRelation, SelectionBlock};
 use crate::read::input::PinnedInput;
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
 use crate::{Element, MemberId};
 
 use super::super::Result;
-use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{
     ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
     writer_from_header,
@@ -22,7 +21,7 @@ use super::common::{
     select_write_schedule, spatial_blob_filter, widen,
 };
 use super::node_frames::{self, RetainedFrames};
-use super::{ExtractStats, Region};
+use super::{ExtractOptions, ExtractStats, Region};
 
 // ---------------------------------------------------------------------------
 // Pass 1: Generic ID collection with pluggable relation handling
@@ -590,33 +589,25 @@ pub(super) fn write_schedule_for(
 // ---------------------------------------------------------------------------
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub(super) fn extract_smart(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     region: &Region,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractOptions,
     frame_limits: Option<node_frames::Limits>,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
-    let WriteOptions {
+    let &ExtractOptions {
+        set_bounds,
+        ref clean,
         compression,
         backend,
         direct_reads: direct_io,
+        header: ref overrides,
         ..
-    } = *write;
-    let mut stats = ExtractStats {
-        nodes_in_bbox: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_written: 0,
-        ways_from_relations: 0,
-        relations_written: 0,
-        strategy: "smart",
-    };
+    } = options;
+    let mut stats = ExtractStats::default();
 
     // --- Pass 1: Collect matches + smart relation deps ---
     host.invocation.marker("SMART_PASS1_START");
@@ -797,15 +788,7 @@ fn extract_block_pass3<O: crate::commands::pbf_output::BlockSink + ?Sized>(
     bb: &mut BlockBuilder,
     output: &mut O,
 ) -> crate::Result<ExtractStats> {
-    let mut stats = ExtractStats {
-        nodes_in_bbox: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_written: 0,
-        ways_from_relations: 0,
-        relations_written: 0,
-        strategy: "",
-    };
+    let mut stats = ExtractStats::default();
     let mut way = crate::owned::WayScratch::default();
     let mut members_buf: Vec<MemberData<'_>> = Vec::new();
 
@@ -827,7 +810,7 @@ fn extract_block_pass3<O: crate::commands::pbf_output::BlockSink + ?Sized>(
                 ensure_node_capacity_local(bb, output)?;
                 add_dense_node(bb, dn, clean)?;
                 if in_bbox {
-                    stats.nodes_in_bbox += 1;
+                    stats.nodes_in_region += 1;
                 } else if from_way {
                     stats.nodes_from_ways += 1;
                 } else {
@@ -841,7 +824,7 @@ fn extract_block_pass3<O: crate::commands::pbf_output::BlockSink + ?Sized>(
                 ensure_node_capacity_local(bb, output)?;
                 add_plain_node(bb, n, clean)?;
                 if in_bbox {
-                    stats.nodes_in_bbox += 1;
+                    stats.nodes_in_region += 1;
                 } else if from_way {
                     stats.nodes_from_ways += 1;
                 } else {
@@ -861,7 +844,7 @@ fn extract_block_pass3<O: crate::commands::pbf_output::BlockSink + ?Sized>(
                 if in_extra && !in_matched {
                     stats.ways_from_relations += 1;
                 } else {
-                    stats.ways_written += 1;
+                    stats.ways_matched += 1;
                 }
             }
             Element::Relation(r) => {
@@ -872,7 +855,7 @@ fn extract_block_pass3<O: crate::commands::pbf_output::BlockSink + ?Sized>(
                     clean,
                 );
                 bb.add_relation_partial(r.id(), r.tags(), &members_buf, meta.as_ref());
-                stats.relations_written += 1;
+                stats.relations += 1;
             }
         }
         Ok(())

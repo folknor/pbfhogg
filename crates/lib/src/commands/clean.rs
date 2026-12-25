@@ -3,18 +3,29 @@
 
 use crate::block_builder::{DenseMetadata, PartialMetadata};
 
-/// Which metadata attributes to strip via `--clean`.
-#[derive(Clone, Copy, Default)]
+/// Which metadata of the elements it writes an operation cleans. The
+/// default cleans none.
+///
+/// A cleaned value that is there becomes 0, or empty for the user name,
+/// which readers commonly take for no value; one that is missing stays
+/// missing. Nothing else changes: not the tags, nor whether an element is
+/// marked as deleted, nor how many versions of it are written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CleanAttrs {
+    /// The version of the element.
     pub version: bool,
+    /// The changeset the version came from.
     pub changeset: bool,
+    /// The time of the version.
     pub timestamp: bool,
+    /// The numeric ID of the user who made it.
     pub uid: bool,
+    /// The name of that user.
     pub user: bool,
 }
 
 impl CleanAttrs {
-    /// True if any attribute is being cleaned.
+    /// Whether anything is cleaned.
     pub fn any(&self) -> bool {
         self.version || self.changeset || self.timestamp || self.uid || self.user
     }

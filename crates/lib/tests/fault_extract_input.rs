@@ -42,8 +42,10 @@ use std::path::{Path, PathBuf};
 
 use pbfhogg::CleanAttrs;
 use pbfhogg::MemberId;
-use pbfhogg::commands::extract::{ExtractStrategy, Region, extract, extract_multi, parse_bbox};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::geo::Bbox;
+use pbfhogg::subset::{
+    ExtractManyOptions, ExtractOptions, ExtractStrategy, Region, extract, extract_many,
+};
 
 use crate::common::{
     TestMember, TestRelation, TestWay, generate_nodes, generate_ways, write_multi_block_test_pbf,
@@ -257,8 +259,11 @@ fn write_replacement(path: &Path) {
 
 fn regions() -> [Region; 2] {
     [
-        Region::Bbox(parse_bbox("0,0,0.0045,0.0045").expect("bbox")),
-        Region::Bbox(parse_bbox("0.002,0.002,0.008,0.008").expect("bbox")),
+        "0,0,0.0045,0.0045".parse::<Bbox>().expect("bbox").into(),
+        "0.002,0.002,0.008,0.008"
+            .parse::<Bbox>()
+            .expect("bbox")
+            .into(),
     ]
 }
 
@@ -274,13 +279,8 @@ fn run<'a>(
         version: route.clean,
         ..CleanAttrs::default()
     };
-    let write = WriteOptions {
-        direct_reads: route.direct,
-        ..WriteOptions::default()
-    };
-    let overrides = pbfhogg::HeaderOverrides::default();
     if route.multi {
-        extract_multi(
+        extract_many(
             input,
             &[first, second],
             pbfhogg::OutputSet::files(
@@ -288,11 +288,12 @@ fn run<'a>(
                 pbfhogg::Overwrite::Refuse,
                 &pbfhogg::host::Diagnostics::discard(),
             )?,
-            route.strategy.extract(),
-            false,
-            &clean,
-            &write,
-            &overrides,
+            &ExtractManyOptions {
+                strategy: route.strategy.extract(),
+                clean,
+                direct_reads: route.direct,
+                ..ExtractManyOptions::default()
+            },
             host,
         )
         .map(drop)
@@ -301,11 +302,12 @@ fn run<'a>(
             input,
             crate::common::out(&outputs[0]),
             &first,
-            route.strategy.extract(),
-            false,
-            &clean,
-            &write,
-            &overrides,
+            &ExtractOptions {
+                strategy: route.strategy.extract(),
+                clean,
+                direct_reads: route.direct,
+                ..ExtractOptions::default()
+            },
             host,
         )
         .map(drop)

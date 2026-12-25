@@ -26,7 +26,7 @@ pub mod digest;
 #[cfg(feature = "geojson")]
 pub mod export;
 #[cfg(feature = "subset")]
-pub mod extract;
+pub(crate) mod extract;
 #[cfg(feature = "subset")]
 pub mod getid;
 #[cfg(feature = "subset")]

@@ -2,7 +2,7 @@
 //!
 //! The `RegionGrid` spatial index only prunes which regions each node is
 //! tested against; every surviving candidate still runs the exact
-//! `contains_decimicro` / bbox test, so classification output - and therefore
+//! containment test, so classification output - and therefore
 //! the written PBF bytes - must be identical whether the grid is engaged or
 //! not. This test drives ONE fixed 20-region config through both paths on the
 //! same input and asserts the per-region output files are byte-for-byte equal.
@@ -17,12 +17,11 @@
 mod grid_parity {
     use std::sync::atomic::Ordering;
 
-    use pbfhogg::CleanAttrs;
     use pbfhogg::MemberId;
-    use pbfhogg::commands::extract::{
-        ExtractStrategy, Polygon, PolygonRings, Region, extract_multi, parse_bbox,
+    use pbfhogg::geo::Bbox;
+    use pbfhogg::subset::{
+        ExtractManyOptions, ExtractStrategy, Polygon, PolygonRings, Region, extract_many,
     };
-    use pbfhogg::write::WriteOptions;
 
     use crate::common::{TestMember, TestNode, TestRelation, TestWay, write_indexed_pbf};
 
@@ -85,7 +84,9 @@ mod grid_parity {
 
     fn bbox_region(i: usize) -> Region {
         let (lon0, lat0) = tile_origin(i);
-        Region::Bbox(parse_bbox(&format!("{lon0},{lat0},{},{}", lon0 + 4.0, lat0 + 6.0)).unwrap())
+        Bbox::try_new(lon0, lat0, lon0 + 4.0, lat0 + 6.0)
+            .unwrap()
+            .into()
     }
 
     fn poly_region(i: usize) -> Region {
@@ -119,7 +120,7 @@ mod grid_parity {
         let outputs: Vec<std::path::PathBuf> = (0..20)
             .map(|i| dir.join(format!("out-{i}.osm.pbf")))
             .collect();
-        extract_multi(
+        extract_many(
             input,
             &regions,
             pbfhogg::OutputSet::files(
@@ -128,17 +129,14 @@ mod grid_parity {
                 &pbfhogg::host::Diagnostics::discard(),
             )
             .expect("stage outputs"),
-            ExtractStrategy::Simple,
-            true,
-            &CleanAttrs::default(),
-            &WriteOptions {
-                force: true,
-                ..WriteOptions::default()
+            &ExtractManyOptions {
+                strategy: ExtractStrategy::Simple,
+                set_bounds: true,
+                ..ExtractManyOptions::default()
             },
-            &pbfhogg::HeaderOverrides::default(),
             host,
         )
-        .expect("extract_multi");
+        .expect("extract_many");
         outputs
     }
 

@@ -14,7 +14,7 @@
   `has_tagdata` need no feature. Builds with default features, and the CLI,
   are unaffected.
 - `pbfhogg::cat::CleanAttrs`, which `extract` takes too, is now
-  `pbfhogg::CleanAttrs`, whatever features a build enables.
+  `pbfhogg::CleanAttrs`. It needs the `subset` or the `transform` feature.
 - The library functions on changes moved to `pbfhogg::changes`, with their
   options in one struct each:
   - `apply_changes::merge` is `changes::apply_changes`; the header overrides
@@ -31,11 +31,29 @@
     `changes::derive_changes`;
   - `tags_filter::osc::tags_filter_osc` is `changes::filter_changes`. It
     takes parsed `TagExpression`s and refuses an empty list.
+- `pbfhogg::extract` moved to `pbfhogg::subset`:
+  - `extract` and `extract_multi`, now `extract_many`, take everything after
+    the region and the output in one options struct each, `ExtractOptions` and
+    `ExtractManyOptions`: strategy, bounds, cleaning, compression, header
+    overrides (`header`), and `force` as `allow_unindexed`. The default
+    strategy is `CompleteWays`. `extract_many` has no output backend: it
+    ignored the one it was given;
+  - `parse_bbox(text)` is `text.parse::<pbfhogg::geo::Bbox>()`, and
+    `parse_geojson(path)` is `Polygon::from_geojson_file(path)`, which
+    returns the `Polygon`: `.into()` makes it a `Region`;
+  - `Region::contains`, which took degrees, is `Region::contains_decimicro`.
+    In degrees it could disagree with what an extract takes;
+  - `Polygon::new` refuses bad rings as an invalid argument, not as invalid
+    data;
+  - in `ExtractStats`, `nodes_in_bbox` is `nodes_in_region`, `ways_written` is
+    `ways_matched` and `relations_written` is `relations`; `strategy` is
+    gone, and more fields can be added without notice (`#[non_exhaustive]`);
+  - the functions that read a config file for several extracts are no longer
+    public API.
 - `WriteOptions::backend` is an `Option<OutputBackend>`. `None`, the default,
   leaves the writer to the operation. A backend you name is now used as named:
   before, `apply_changes` and sparse `add_locations_to_ways` took `Buffered`
-  for `Parallel`, and `extract_multi`, which now refuses a named backend,
-  ignored it. `OutputBackend` has no default any more, and `from_flags` and
+  for `Parallel`. `OutputBackend` has no default any more, and `from_flags` and
   `parallel_by_default` are gone.
 
 ### Added
@@ -46,6 +64,10 @@
 - A `changes` library feature with a documented module, `pbfhogg::changes`:
   apply, merge, simplify, filter and derive OpenStreetMap changes, and
   compare two PBFs. It includes `osc`.
+- A `subset` library feature with a module `pbfhogg::subset`. So far
+  `extract` and `extract_many` in it are documented.
+- Regions can be read from GeoJSON text, with `Polygon::from_geojson`, and
+  checked before a run, with `Region::validate`.
 - `pbfhogg::TagExpression`, a parsed tag filter expression.
 - `Element::id` and `Element::kind`.
 

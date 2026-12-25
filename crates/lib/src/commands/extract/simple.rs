@@ -6,11 +6,10 @@ use crate::ElementKind;
 use crate::commands::clean::CleanAttrs;
 use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
 use crate::writer::PbfWriter;
 
 use super::super::Result;
-use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{flush_local, writer_from_header};
 use crate::idset::IdSet;
 
@@ -21,45 +20,29 @@ use super::common::{
     visit_node_coordinates, warn_passthrough_demotions,
 };
 use super::fused::Planned;
-use super::{ExtractStats, Region};
+use super::{ExtractOptions, ExtractStats, Region};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_simple(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     region: &Region,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractOptions,
     frame_limits: Option<super::node_frames::Limits>,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
     // Check if input is sorted - if so, classify + write in a single file pass.
     // We need a quick header check without keeping the reader open. Use BlobReader
     // to read just the first blob (header).
-    let is_sorted = crate::BlobReader::open_in(input, write.direct_reads, host)?
+    let is_sorted = crate::BlobReader::open_in(input, options.direct_reads, host)?
         .leading_header()?
         .to_headerblock()?
         .is_sorted();
 
     if is_sorted {
-        return extract_simple_single_pass(
-            input,
-            output,
-            region,
-            set_bounds,
-            clean,
-            write,
-            overrides,
-            frame_limits,
-            host,
-        );
+        return extract_simple_single_pass(input, output, region, options, frame_limits, host);
     }
 
-    extract_simple_two_pass(
-        input, output, region, set_bounds, clean, write, overrides, host,
-    )
+    extract_simple_two_pass(input, output, region, options, host)
 }
 
 // Unsorted fallback: classify every kind, then one write pass in file order.
@@ -73,33 +56,25 @@ pub(super) fn extract_simple(
 // stored in. A single file-order sweep only supplies it on a sorted file;
 // under one, a way whose blob came before its bbox nodes' blob never
 // matched and was silently absent from the output.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 fn extract_simple_two_pass(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     region: &Region,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
-    let WriteOptions {
+    let &ExtractOptions {
+        set_bounds,
+        ref clean,
         compression,
         backend,
         direct_reads: direct_io,
+        header: ref overrides,
         ..
-    } = *write;
+    } = options;
     host.invocation.marker("SIMPLE_UNSORTED_PASS1_START");
-    let mut stats = ExtractStats {
-        nodes_in_bbox: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_written: 0,
-        ways_from_relations: 0,
-        relations_written: 0,
-        strategy: "simple",
-    };
+    let mut stats = ExtractStats::default();
 
     let mut bbox_node_ids = IdSet::new();
     let mut matched_way_ids = IdSet::new();
@@ -164,7 +139,7 @@ fn extract_simple_two_pass(
             if block.has_kind(ElementKind::Node) {
                 visit_node_coordinates(&block, columns, |id, lat, lon| {
                     crate::scan::classify::widen(&mut nodes, id);
-                    if region.contains_decimicro(&exact_bbox, lat, lon) {
+                    if region.contains_within(&exact_bbox, lat, lon) {
                         matching.push(id);
                     }
                 })?;
@@ -367,34 +342,26 @@ fn extract_simple_two_pass(
 /// runs a classify pool that fills the kind's ID set, then a write pool that
 /// rereads and writes by it.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 fn extract_simple_single_pass(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     region: &Region,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractOptions,
     frame_limits: Option<super::node_frames::Limits>,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
-    let WriteOptions {
+    let &ExtractOptions {
+        set_bounds,
+        ref clean,
         compression,
         backend,
         direct_reads: direct_io,
+        header: ref overrides,
         ..
-    } = *write;
+    } = options;
     host.invocation.marker("EXTRACT_SCAN_START");
-    let mut stats = ExtractStats {
-        nodes_in_bbox: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_written: 0,
-        ways_from_relations: 0,
-        relations_written: 0,
-        strategy: "simple",
-    };
+    let mut stats = ExtractStats::default();
 
     let bbox_int = BboxInt::from_bbox(region.bbox());
     let spatial_filter = spatial_blob_filter(&bbox_int);
@@ -764,7 +731,7 @@ fn simple_nodes_two_phase(
                 let mut scanned = 0;
                 visit_node_coordinates(&block, columns, |id, lat, lon| {
                     scanned += 1;
-                    if region_ref.contains_decimicro(exact_bbox_ref, lat, lon) {
+                    if region_ref.contains_within(exact_bbox_ref, lat, lon) {
                         matching.push(id);
                     }
                 })?;

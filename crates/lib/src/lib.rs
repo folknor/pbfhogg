@@ -236,6 +236,8 @@ pub(crate) mod retention;
 pub(crate) mod scan;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod scratch;
+#[cfg(feature = "subset")]
+pub mod subset;
 #[cfg(any(
     feature = "changes",
     feature = "subset",
@@ -319,7 +321,6 @@ pub use read::reader::{ElementReader, PipelinedBlocks};
 // Module re-exports: short internal paths (`crate::blob`, `crate::block_builder`, etc.)
 // Required by imports and doc links in commands/, read/, and write/ modules.
 #[cfg(any(feature = "subset", feature = "transform"))]
-#[doc(hidden)]
 pub use commands::clean::CleanAttrs;
 #[cfg(feature = "geojson")]
 #[doc(hidden)]
@@ -338,7 +339,7 @@ pub use commands::{altw, cat, degrade, renumber, repack, sort};
 pub use commands::{check, digest, inspect, tags_count};
 #[cfg(feature = "subset")]
 #[doc(hidden)]
-pub use commands::{extract, getid, getparents, tags_filter, time_filter};
+pub use commands::{getid, getparents, tags_filter, time_filter};
 #[doc(hidden)]
 pub use read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
 pub use read::{blob, block, dense, elements, reader};

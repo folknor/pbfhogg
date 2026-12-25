@@ -107,7 +107,7 @@ pub(crate) fn query(
 /// What geocode-query queries.
 #[derive(Clone, Copy)]
 pub(crate) struct Workload {
-    pub(crate) bbox: pbfhogg::extract::Bbox,
+    pub(crate) bbox: pbfhogg::geo::Bbox,
     pub(crate) queries: u32,
     pub(crate) seed: u64,
     pub(crate) rounds: u32,
@@ -202,11 +202,11 @@ where
 }
 
 /// The sampling box as typed: four f64 edges validated for WGS84 range and
-/// strict order, never quantized. `pbfhogg::extract::parse_bbox` rounds each
+/// strict order, never quantized. Parsing a `Bbox` from text rounds each
 /// edge to a decimicrodegree because that is extraction's membership rule;
 /// a sampling box is not a membership test, and quantizing it would collapse
 /// a box finer than one column to a single point outside what was asked.
-pub(crate) fn parse_sampling_bbox(text: &str) -> Result<pbfhogg::extract::Bbox, String> {
+pub(crate) fn parse_sampling_bbox(text: &str) -> Result<pbfhogg::geo::Bbox, String> {
     let parts: Vec<&str> = text.split(',').collect();
     let [min_lon, min_lat, max_lon, max_lat] = parts.as_slice() else {
         return Err(format!(
@@ -219,7 +219,7 @@ pub(crate) fn parse_sampling_bbox(text: &str) -> Result<pbfhogg::extract::Bbox, 
             .parse::<f64>()
             .map_err(|_| format!("invalid bbox value: {s}"))
     };
-    pbfhogg::extract::Bbox::try_new(
+    pbfhogg::geo::Bbox::try_new(
         edge(min_lon)?,
         edge(min_lat)?,
         edge(max_lon)?,
@@ -240,7 +240,7 @@ pub(crate) fn parse_sampling_bbox(text: &str) -> Result<pbfhogg::extract::Bbox, 
     clippy::cast_precision_loss,
     reason = "the top 53 bits are exact in an f64"
 )]
-fn points(bbox: &pbfhogg::extract::Bbox, queries: u32, seed: u64) -> Vec<(f64, f64)> {
+fn points(bbox: &pbfhogg::geo::Bbox, queries: u32, seed: u64) -> Vec<(f64, f64)> {
     let mut state = seed;
     let mut unit = || {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);

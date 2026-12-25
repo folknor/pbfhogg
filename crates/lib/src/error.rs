@@ -792,7 +792,9 @@ pub enum ErrorKind {
     /// the caller's business: the text names no flag and no command.
     /// `partial` is set when the file carries indexdata on some data blobs
     /// and not others; no fallback runs on such a file, so a caller has no
-    /// slower path to grant and only re-indexing helps. A diagnostic check
+    /// slower path to grant and only re-indexing helps. Unset, it says only
+    /// that the first data blob has none: the refusal can come before the
+    /// others are looked at. A diagnostic check
     /// can report missing or contradictory metadata; it does not repair it.
     MissingIndexdata {
         reason: Cow<'static, str>,

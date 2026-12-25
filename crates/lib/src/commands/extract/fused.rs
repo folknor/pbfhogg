@@ -188,7 +188,7 @@ impl Select<'_> {
         match self {
             Self::Nodes { region, exact } => {
                 visit_node_coordinates(block, columns, |id, lat, lon| {
-                    record(id, region.contains_decimicro(exact, lat, lon));
+                    record(id, region.contains_within(exact, lat, lon));
                 })?;
             }
             Self::Ways { nodes, .. } => {
@@ -475,7 +475,7 @@ fn prepare(
         let mut matching = 0usize;
         for t in &local.tuples {
             tally.add(t.id);
-            if region.contains_decimicro(exact, t.lat, t.lon) {
+            if region.contains_within(exact, t.lat, t.lon) {
                 matching += 1;
             }
         }
@@ -528,15 +528,7 @@ fn emit<O: BlockSink + ?Sized>(
     bb: &mut BlockBuilder,
     output: &mut O,
 ) -> crate::Result<ExtractStats> {
-    let mut stats = ExtractStats {
-        nodes_in_bbox: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_written: 0,
-        ways_from_relations: 0,
-        relations_written: 0,
-        strategy: "",
-    };
+    let mut stats = ExtractStats::default();
     let mut way = crate::owned::WayScratch::default();
     let mut members_buf: Vec<MemberData<'_>> = Vec::new();
     block.visit_retained(
@@ -548,7 +540,7 @@ fn emit<O: BlockSink + ?Sized>(
                     let (lat, lon) = dense_coords(dn)?;
                     let meta = clean_metadata(dense_node_metadata(dn)?, clean);
                     bb.add_node_dense(dn.id(), lat, lon, dn.tags(), meta.as_ref());
-                    stats.nodes_in_bbox += 1;
+                    stats.nodes_in_region += 1;
                 }
                 Element::Node(n) => {
                     ensure_node_capacity_local(bb, output)?;
@@ -558,7 +550,7 @@ fn emit<O: BlockSink + ?Sized>(
                         clean,
                     );
                     bb.add_node_partial(n.id(), lat, lon, n.tags(), meta.as_ref());
-                    stats.nodes_in_bbox += 1;
+                    stats.nodes_in_region += 1;
                 }
                 Element::Way(w) => {
                     ensure_way_capacity_local(bb, output)?;
@@ -568,7 +560,7 @@ fn emit<O: BlockSink + ?Sized>(
                         clean,
                     );
                     way.write(bb, w.tags(), meta.as_ref());
-                    stats.ways_written += 1;
+                    stats.ways_matched += 1;
                 }
                 Element::Relation(r) => {
                     ensure_relation_capacity_local(bb, output)?;
@@ -578,7 +570,7 @@ fn emit<O: BlockSink + ?Sized>(
                         clean,
                     );
                     bb.add_relation_partial(r.id(), r.tags(), &members_buf, meta.as_ref());
-                    stats.relations_written += 1;
+                    stats.relations += 1;
                 }
             }
             Ok(())
@@ -626,7 +618,7 @@ impl Consumer<'_> {
             }
             Fused::Raw { frame, nodes, ids } => {
                 self.verified += 1;
-                self.stats.nodes_in_bbox += nodes;
+                self.stats.nodes_in_region += nodes;
                 for id in ids {
                     self.selected.insert(id);
                 }

@@ -20,8 +20,8 @@ use crate::protocol::{AssertionDecl, CallDecl, GeneratedKind, Role, RoleDecl, Sc
 use pbfhogg::CleanAttrs;
 use pbfhogg::altw::{AltwOptions, IndexType};
 use pbfhogg::digest::Form;
-use pbfhogg::extract::ExtractStrategy;
 use pbfhogg::host::{Host, PageCachePolicy};
+use pbfhogg::subset::{ExtractManyOptions, ExtractStrategy};
 use pbfhogg::write::{OutputBackend, WriteOptions};
 use pbfhogg::writer::{Compression, ZlibLevel};
 use pbfhogg::{FieldOverride, HeaderOverrides, Overwrite, TypeFilter};
@@ -416,18 +416,14 @@ pub(crate) enum Command {
         form: Form,
         direct_io: bool,
     },
-    /// One `extract_multi` over one ordered `OutputSet`, each region paired
+    /// One `extract_many` over one ordered `OutputSet`, each region paired
     /// with its output in order.
     ExtractMulti {
         input: OneInput,
-        /// The bbox text handed to `parse_bbox`, and its output role.
+        /// The bbox text handed to `Bbox`'s parser, and its output role.
         regions: Vec<(&'static str, &'static str)>,
         overwrite: Overwrite,
-        strategy: ExtractStrategy,
-        set_bounds: bool,
-        clean: CleanAttrs,
-        write: WriteOptions,
-        overrides: HeaderOverrides,
+        options: ExtractManyOptions,
     },
     /// add-locations-to-ways with a run scratch in the private directory.
     Altw {
@@ -462,7 +458,6 @@ pub(crate) enum Returned {
 
 /// The write options every call uses unless it says otherwise, every field
 /// spelled so a changed library default cannot change the workload unseen.
-/// `extract_multi` takes no backend: its calls clear it.
 pub(crate) const WRITE: WriteOptions = WriteOptions {
     compression: Compression::Zlib(ZlibLevel::DEFAULT),
     backend: Some(OutputBackend::Buffered),
@@ -590,29 +585,8 @@ impl Command {
                 input,
                 regions,
                 overwrite,
-                strategy,
-                set_bounds,
-                clean,
-                write,
-                overrides,
-            } => json!({
-                "command": "extract",
-                "input": input.to_json(),
-                "regions": regions.iter()
-                    .map(|(bbox, output)| json!({ "bbox": bbox, "output": output }))
-                    .collect::<Vec<_>>(),
-                "strategy": match strategy {
-                    ExtractStrategy::Simple => "simple",
-                    ExtractStrategy::CompleteWays => "complete_ways",
-                    ExtractStrategy::Smart => "smart",
-                },
-                "set_bounds": set_bounds,
-                "clean": clean_json(*clean),
-                "write": write_json(*write)?,
-                "header_overrides": overrides_json(overrides),
-                "output_policy": output_policy_json(*overwrite),
-                "host": host,
-            }),
+                options,
+            } => extract_many_json(input, regions, *overwrite, options, host)?,
             Self::Altw {
                 input,
                 output,
@@ -668,11 +642,7 @@ impl Command {
                 input,
                 regions,
                 overwrite,
-                strategy,
-                set_bounds,
-                clean,
-                write,
-                overrides,
+                options,
             } => {
                 let path = input.path(env);
                 let outputs = pbfhogg::OutputSet::files_with_staging(
@@ -683,22 +653,10 @@ impl Command {
                 )?;
                 let mut parsed = Vec::with_capacity(regions.len());
                 for (bbox, _) in regions {
-                    parsed.push(pbfhogg::extract::Region::Bbox(
-                        pbfhogg::extract::parse_bbox(bbox)?,
-                    ));
+                    parsed.push(bbox.parse::<pbfhogg::geo::Bbox>()?.into());
                 }
-                pbfhogg::extract::extract_multi(
-                    path.as_path(),
-                    &parsed,
-                    outputs,
-                    *strategy,
-                    *set_bounds,
-                    clean,
-                    write,
-                    overrides,
-                    host,
-                )
-                .map(|_| Returned::Nothing)
+                pbfhogg::subset::extract_many(path.as_path(), &parsed, outputs, options, host)
+                    .map(|_| Returned::Nothing)
             }
             Self::Altw {
                 input,
@@ -795,6 +753,40 @@ fn compression_json(compression: Compression) -> Result<String, String> {
         Compression::Zstd(level) => format!("zstd:{}", level.get()),
         other => return Err(format!("no plan spelling for compression {other:?}")),
     })
+}
+
+/// The plan entry of an [`Command::ExtractMulti`]. The protocol spells the
+/// write options as for every other command, with no backend chosen.
+fn extract_many_json(
+    input: &OneInput,
+    regions: &[(&'static str, &'static str)],
+    overwrite: Overwrite,
+    options: &ExtractManyOptions,
+    host: &Value,
+) -> Result<Value, String> {
+    Ok(json!({
+        "command": "extract",
+        "input": input.to_json(),
+        "regions": regions.iter()
+            .map(|(bbox, output)| json!({ "bbox": bbox, "output": output }))
+            .collect::<Vec<_>>(),
+        "strategy": match options.strategy {
+            ExtractStrategy::Simple => "simple",
+            ExtractStrategy::CompleteWays => "complete_ways",
+            ExtractStrategy::Smart => "smart",
+        },
+        "set_bounds": options.set_bounds,
+        "clean": clean_json(options.clean),
+        "write": write_json(WriteOptions {
+            compression: options.compression,
+            backend: None,
+            direct_reads: options.direct_reads,
+            force: options.allow_unindexed,
+        })?,
+        "header_overrides": overrides_json(&options.header),
+        "output_policy": output_policy_json(overwrite),
+        "host": host,
+    }))
 }
 
 fn write_json(write: WriteOptions) -> Result<Value, String> {

@@ -1,46 +1,35 @@
 //! Complete-ways extraction strategy (two passes).
 
-use crate::commands::clean::CleanAttrs;
 use crate::read::input::PinnedInput;
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
 
 use super::super::Result;
-use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::writer_from_header;
 
 use super::common::{ExtractPass2IdSets, extract_block_pass2, pread_write_pass_with_schedule};
 use super::node_frames;
 use super::smart::{CompleteRelationHandler, collect_pass1_generic, write_schedule_for};
-use super::{ExtractStats, Region};
+use super::{ExtractOptions, ExtractStats, Region};
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_complete_ways(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     region: &Region,
-    set_bounds: bool,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ExtractOptions,
     frame_limits: Option<node_frames::Limits>,
     host: &crate::host::Entered<'_>,
 ) -> Result<ExtractStats> {
-    let WriteOptions {
+    let &ExtractOptions {
+        set_bounds,
+        ref clean,
         compression,
         backend,
         direct_reads: direct_io,
+        header: ref overrides,
         ..
-    } = *write;
-    let mut stats = ExtractStats {
-        nodes_in_bbox: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_written: 0,
-        ways_from_relations: 0,
-        relations_written: 0,
-        strategy: "complete_ways",
-    };
+    } = options;
+    let mut stats = ExtractStats::default();
 
     // --- Pass 1: Collect matches ---
     host.invocation.marker("COMPLETE_PASS1_START");

@@ -1460,7 +1460,7 @@ both passes) and dropped at once on a refusal, so a reserving provider
 External `add-locations-to-ways` holds its stage-1 reservation until stage
 1 returns, when its shard files are closed.
 
-A multi-region `extract` (`extract_multi`) admits the same way, through
+A multi-region `extract` (`subset::extract_many`) admits the same way, through
 the same helper (`commands::descriptors::admit`), once its output set is
 bound and before its input is pinned. Every strategy takes its shared
 route on every input (simple's pass, cleaned or not, or the complete-ways

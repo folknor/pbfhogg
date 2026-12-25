@@ -48,7 +48,15 @@ has the field when some valid request gives it its documented effect:
   needed it is no error. `validate` refuses it beside another option that
   cannot do without indexdata, judged from the request and never from the route
   the run picks.
+- `distrust_blob_indexes`: decode every blob instead of believing its
+  indexdata and its list of tag keys. Not "metadata", which in the library is
+  the version, time and user of an element. `allow_unindexed` does not cover
+  the tag keys, which input without indexdata can have.
 - `header`: the header fields to write instead of the derived ones.
+
+A field can have another default in another operation, where the job calls for
+it; the docs of the field say which. Its type then has no `Default` of its
+own.
 
 Operations have plain verbs for names, not the command's spelling; the table
 gives the command. A type that several groups share is at the crate root.

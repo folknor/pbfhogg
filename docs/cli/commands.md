@@ -2271,8 +2271,7 @@ its former name, now refuses, naming `-v, --verbose`). Requested
 IDs are space-separated on one line per kind; missing IDs are printed one
 per line. With `-I`, every ID from that input participates, so large inputs
 can produce very large stderr output. The missing-ID report also collects
-three vectors, one per kind, requiring O(M) additional ID storage for M
-missing objects. Omit `--verbose` when that output and storage are unwanted;
+the missing IDs, requiring O(M) additional ID storage for M missing objects. Omit `--verbose` when that output and storage are unwanted;
 the normal command summary remains available.
 
 ### getparents

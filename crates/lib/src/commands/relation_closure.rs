@@ -24,6 +24,36 @@ use crate::scan::classify::ScheduledBlob;
 
 use super::Result;
 
+/// What happens to the elements that the selected ones refer to.
+///
+/// [`select_by_id`](crate::subset::select_by_id) selects the elements it is
+/// given, [`filter_by_tags`](crate::subset::filter_by_tags) those that match.
+/// The elements they refer to, unless selected themselves, are:
+///
+/// - the members of the selected relations, the members of those that are
+///   relations, and so on;
+/// - then the nodes of all ways, selected or added.
+///
+/// They are added by their IDs, sign included. A way that an added node also
+/// belongs to is not added. What the input lacks stays missing, and is no
+/// error.
+///
+/// If they are added from a file that holds an ID more than once, all records
+/// of an element that is taken are written, and the references of all of them
+/// are followed. For a way in a file with history this means the nodes of all
+/// its versions, each node with all versions of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum References {
+    /// They are left out. Ways can then refer to nodes, and relations to
+    /// members, that are not in the output.
+    Omit,
+    /// They are added.
+    Include,
+    /// They are added without their tags. What is selected itself keeps its
+    /// tags, even where something else refers to it.
+    IncludeWithoutTags,
+}
+
 /// What one relation blob contributes to a closure.
 #[derive(Default)]
 pub(crate) struct RelationRefs {

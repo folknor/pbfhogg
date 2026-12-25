@@ -42,7 +42,7 @@ use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, ValidatedBlock};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::scan::classify::{KindClaims, StreamFilter, StreamIndex, stream_project_phase_ordered};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind, ElementReader, PrimitiveBlock};
 mod dense_runs;
@@ -50,83 +50,170 @@ mod dense_runs;
 mod project;
 use project::Records;
 
-/// Statistics from a `time-filter` snapshot operation.
-#[derive(Default)]
-pub struct TimeFilterStats {
-    pub versions_seen: u64,
-    pub versions_before_cutoff: u64,
-    pub elements_written: u64,
-    pub dropped_deleted: u64,
-    pub dropped_no_snapshot_version: u64,
+/// Options of [`snapshot_at`].
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotAtOptions {
+    /// Compression of the blobs, all of which are encoded.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the input with `O_DIRECT`. Needs the `linux-direct-io` feature.
+    ///
+    /// This covers every read of input with history. Of other input it covers
+    /// only the header, which can still be what the system refuses; the
+    /// elements are read through the page cache.
+    pub direct_reads: bool,
+    /// Header fields to write instead of the ones [`snapshot_at`] carries
+    /// over.
+    pub header: HeaderOverrides,
 }
 
-impl TimeFilterStats {
+/// What [`snapshot_at`] read and wrote.
+///
+/// Every element of the input counts in one of
+/// [`elements_written`](Self::elements_written),
+/// [`elements_deleted`](Self::elements_deleted) and
+/// [`elements_too_new`](Self::elements_too_new), however many versions of it
+/// there are.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotAtStats {
+    /// Versions read.
+    pub versions_seen: u64,
+    /// Those of them that are not newer than the cutoff.
+    pub versions_up_to_cutoff: u64,
+    /// Elements written, one version of each.
+    pub elements_written: u64,
+    /// Elements left out because the version at the cutoff is a deletion.
+    pub elements_deleted: u64,
+    /// Elements left out because all their versions in the input are newer
+    /// than the cutoff.
+    pub elements_too_new: u64,
+}
+
+impl SnapshotAtStats {
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         writeln!(
             w,
             "time-filter: {} versions scanned, {} <= cutoff, {} elements written ({} deleted at cutoff, {} without version <= cutoff)",
             self.versions_seen,
-            self.versions_before_cutoff,
+            self.versions_up_to_cutoff,
             self.elements_written,
-            self.dropped_deleted,
-            self.dropped_no_snapshot_version,
+            self.elements_deleted,
+            self.elements_too_new,
         )?;
 
         Ok(())
     }
 }
 
-/// Filter history PBF to a snapshot at `cutoff_timestamp` (UNIX seconds).
+/// Write the version of each element of a PBF that was current at a point in
+/// time, as far as the PBF has it, to a new one.
 ///
-/// Requires sorted input (`Sort.Type_then_ID`) so each object's versions are
-/// contiguous and the snapshot can be computed in one streaming pass.
+/// This is the last version in the input that is not newer than `cutoff`, in
+/// seconds since the Unix epoch. If that version is a deletion, the element is
+/// left out. A version from within the second of the cutoff is not newer.
 ///
-/// Snapshot filtering opens the input again for scheduling and payload reads.
-/// The path is picked from the header, so the input must be a regular file or a block
-/// device on either path (`InvalidArgument` otherwise), and is pinned for the
-/// run (see [`PinnedInput`](crate::read::input::PinnedInput)); a caller's pin
-/// is used as it is. Where a later open cannot reach the pinned file, an
-/// input replaced mid-run fails with `InputReplaced` and nothing is
-/// published.
-pub fn time_filter<'a>(
+/// The output is only as complete as the history in the input:
+///
+/// - Of an input without history, elements edited after the cutoff are left
+///   out, as their earlier versions are not there. Ways and relations can then
+///   refer to elements that are not in the output.
+/// - "Last" is by version number, not by time, should the two disagree.
+///
+/// # Input
+///
+/// The input must be sorted, and say so in its header. The versions of an
+/// element must have ascending numbers. An input whose header does not say
+/// that it has history must have each element once. Every element needs a
+/// timestamp, also those that are not written. The input is pinned for the
+/// run: see [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// All blobs are decoded. Indexdata is not used, and input without any is
+/// accepted.
+///
+/// # Output
+///
+/// The output has a header of its own. It carries over the source and the
+/// bounding box, and says that the output is sorted and not that it has
+/// history. If the input's replication state is not newer than the cutoff, it
+/// is kept. If it is newer, its timestamp becomes the cutoff and its sequence
+/// number is dropped. If the input has no replication timestamp, the output
+/// has neither. [`header`](SnapshotAtOptions::header) comes last.
+///
+/// Locations stored with ways are left out, as nothing says that the nodes
+/// were there at the cutoff.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::subset#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`Unsorted`](crate::ErrorKind::Unsorted): the input does not say that it
+///   is sorted, or is not.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): an element has no
+///   timestamp, the versions of an element do not ascend, or an input that
+///   does not say it has history has an element more than once. A timestamp
+///   out of range is a [`WireFormat`](crate::ErrorKind::WireFormat).
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of
+///   the blobs of the input have indexdata.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
+///   a regular file, or this build lacks the feature that the output backend
+///   needs.
+/// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): an element, or the
+///   header with the fields set through [`header`](SnapshotAtOptions::header),
+///   does not fit a PBF blob on its own.
+///
+/// # Example
+///
+/// Get the state at the start of 2020.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::subset::{SnapshotAtOptions, snapshot_at};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let stats = snapshot_at(
+///     Path::new("denmark-history.osh.pbf"),
+///     Output::new(Path::new("denmark-2020.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     1_577_836_800,
+///     &SnapshotAtOptions::default(),
+///     host,
+/// )?;
+/// println!("{} elements", stats.elements_written);
+/// # Ok(())
+/// # }
+/// ```
+pub fn snapshot_at<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
-    cutoff_timestamp: i64,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    cutoff: i64,
+    options: &SnapshotAtOptions,
     host: &crate::host::Host,
-) -> Result<TimeFilterStats> {
+) -> Result<SnapshotAtStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = time_filter_to(
-        input.into(),
-        &output,
-        cutoff_timestamp,
-        write,
-        overrides,
-        host,
-    )?;
+    let result = snapshot_at_to(input.into(), &output, cutoff, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`time_filter`] writing to a borrowed output it does not publish.
+/// [`snapshot_at`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn time_filter_to(
+pub(crate) fn snapshot_at_to(
     input: InputSource<'_>,
     output: &crate::output::BoundOutput,
     cutoff_timestamp: i64,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SnapshotAtOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<TimeFilterStats> {
-    let WriteOptions {
-        compression,
-        backend,
-        direct_reads: direct_io,
-        ..
-    } = *write;
+) -> Result<SnapshotAtStats> {
     // The snapshot path opens the input twice, each through its own open
     // file description: the header reader below, then the schedule walk
     // whose descriptor the classify pool preads. The history path reads
@@ -140,7 +227,7 @@ pub(crate) fn time_filter_to(
     // is learned from the header, so whether the input is reopened is not
     // known until it has been read once, and a FIFO is refused up front.
     let pin = input.pin(host)?;
-    let reader = ElementReader::open_in(&pin, direct_io, host)?;
+    let reader = ElementReader::open_in(&pin, options.direct_reads, host)?;
     require_sorted(
         reader.header().is_sorted(),
         pin.path(),
@@ -151,7 +238,7 @@ pub(crate) fn time_filter_to(
     let is_history = reader.header().has_historical_information();
     let mut writer = writer_from_header(
         output,
-        compression,
+        options.compression,
         reader.header(),
         // Both paths write at most one version of each object, the one at
         // the cutoff, so a history input's declaration is not carried: the
@@ -170,8 +257,8 @@ pub(crate) fn time_filter_to(
             history: super::output_header::History::Snapshot,
             ..super::output_header::OutputFacts::carry(super::output_header::Ways::Reencoded)
         },
-        overrides,
-        backend.unwrap_or(OutputBackend::Buffered),
+        &options.header,
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -186,7 +273,13 @@ pub(crate) fn time_filter_to(
     } else {
         // The snapshot's HeaderWalker owns the next open of the pin.
         drop(reader);
-        time_filter_snapshot(&pin, &mut writer, cutoff_timestamp, compression, host)?
+        time_filter_snapshot(
+            &pin,
+            &mut writer,
+            cutoff_timestamp,
+            options.compression,
+            host,
+        )?
     };
 
     writer.flush()?;
@@ -194,15 +287,15 @@ pub(crate) fn time_filter_to(
         .counter("timefilter_versions_seen", stats.versions_seen);
     host.invocation.counter(
         "timefilter_versions_before_cutoff",
-        stats.versions_before_cutoff,
+        stats.versions_up_to_cutoff,
     );
     host.invocation
         .counter("timefilter_elements_written", stats.elements_written);
     host.invocation
-        .counter("timefilter_dropped_deleted", stats.dropped_deleted);
+        .counter("timefilter_dropped_deleted", stats.elements_deleted);
     host.invocation.counter(
         "timefilter_dropped_no_snapshot_version",
-        stats.dropped_no_snapshot_version,
+        stats.elements_too_new,
     );
     host.invocation
         .counter("timefilter_is_history_path", is_history);
@@ -278,7 +371,7 @@ struct HistorySlice {
     at: BlobAt,
     /// Records seen and at or before the cutoff, plus the outcomes of the
     /// groups the worker decided.
-    stats: TimeFilterStats,
+    stats: SnapshotAtStats,
     /// `None` for a blob holding no element.
     edges: Option<Edges>,
     /// Blocks closed before the blob's last open block: unconditional.
@@ -386,7 +479,7 @@ struct Group {
 
 /// One blob's selection pass: what it decided, and its edges.
 struct Selection {
-    stats: TimeFilterStats,
+    stats: SnapshotAtStats,
     /// Positions of the decided visible winners, ascending.
     winners: Vec<usize>,
     first: Option<Edge>,
@@ -489,7 +582,7 @@ fn project_records(buffer: BlockBuffer<'_>) -> Result<(Records, ValidatedBlock<'
 /// The selection pass over one blob: identity, version, timestamp and
 /// visibility only.
 fn select(records: &Records, cutoff: i64) -> crate::Result<Selection> {
-    let mut stats = TimeFilterStats::default();
+    let mut stats = SnapshotAtStats::default();
     let mut winners: Vec<usize> = Vec::new();
     let mut first: Option<Edge> = None;
     let mut head_decided = false;
@@ -498,19 +591,19 @@ fn select(records: &Records, cutoff: i64) -> crate::Result<Selection> {
 
     // Decide a closed group: written, deleted or without an eligible
     // version. The first group with no eligible version is the stitcher's.
-    let mut close = |g: &Group, is_first: bool, stats: &mut TimeFilterStats| match g.winner {
+    let mut close = |g: &Group, is_first: bool, stats: &mut SnapshotAtStats| match g.winner {
         Some((pos, true)) => {
             winners.push(pos);
             stats.elements_written += 1;
             true
         }
         Some((_, false)) => {
-            stats.dropped_deleted += 1;
+            stats.elements_deleted += 1;
             true
         }
         None => {
             if !is_first {
-                stats.dropped_no_snapshot_version += 1;
+                stats.elements_too_new += 1;
             }
             false
         }
@@ -564,7 +657,7 @@ fn select(records: &Records, cutoff: i64) -> crate::Result<Selection> {
             });
         }
         if timestamp <= cutoff {
-            stats.versions_before_cutoff += 1;
+            stats.versions_up_to_cutoff += 1;
             if let Some(g) = group.as_mut() {
                 g.winner = Some((pos, record.visible));
             }
@@ -620,7 +713,7 @@ struct Held {
 struct Stitch<'w> {
     writer: &'w mut PbfWriter<crate::file_writer::FileWriter>,
     source: std::sync::Arc<std::path::Path>,
-    stats: TimeFilterStats,
+    stats: SnapshotAtStats,
     pending: Option<Pending>,
     held: Option<Held>,
 }
@@ -665,8 +758,8 @@ impl Stitch<'_> {
         };
         match pending.candidate {
             Candidate::Visible => self.stats.elements_written += 1,
-            Candidate::Deleted => self.stats.dropped_deleted += 1,
-            Candidate::None => self.stats.dropped_no_snapshot_version += 1,
+            Candidate::Deleted => self.stats.elements_deleted += 1,
+            Candidate::None => self.stats.elements_too_new += 1,
         }
         self.release(pending.candidate == Candidate::Visible)
     }
@@ -681,10 +774,10 @@ impl Stitch<'_> {
             tail,
         } = slice;
         self.stats.versions_seen += stats.versions_seen;
-        self.stats.versions_before_cutoff += stats.versions_before_cutoff;
+        self.stats.versions_up_to_cutoff += stats.versions_up_to_cutoff;
         self.stats.elements_written += stats.elements_written;
-        self.stats.dropped_deleted += stats.dropped_deleted;
-        self.stats.dropped_no_snapshot_version += stats.dropped_no_snapshot_version;
+        self.stats.elements_deleted += stats.elements_deleted;
+        self.stats.elements_too_new += stats.elements_too_new;
         let Some(edges) = edges else {
             return Ok(());
         };
@@ -762,7 +855,7 @@ impl Stitch<'_> {
             // what the earlier blobs held).
             self.resolve()?;
             if !joins && !edges.single && !edges.head_decided {
-                self.stats.dropped_no_snapshot_version += 1;
+                self.stats.elements_too_new += 1;
             }
         }
 
@@ -784,12 +877,12 @@ fn time_filter_history(
     cutoff_timestamp: i64,
     input: &std::path::Path,
     invocation: &crate::host::Recorder,
-) -> Result<TimeFilterStats> {
+) -> Result<SnapshotAtStats> {
     let limits = Limits::new(writer.compression());
     let mut stitch = Stitch {
         writer,
         source: std::sync::Arc::from(input),
-        stats: TimeFilterStats::default(),
+        stats: SnapshotAtStats::default(),
         pending: None,
         held: None,
     };
@@ -848,14 +941,8 @@ fn time_filter_snapshot(
     cutoff_timestamp: i64,
     compression: Compression,
     host: &crate::host::Entered<'_>,
-) -> Result<TimeFilterStats> {
-    let mut stats = TimeFilterStats {
-        versions_seen: 0,
-        versions_before_cutoff: 0,
-        elements_written: 0,
-        dropped_deleted: 0,
-        dropped_no_snapshot_version: 0,
-    };
+) -> Result<SnapshotAtStats> {
+    let mut stats = SnapshotAtStats::default();
 
     host.invocation.marker("TIMEFILTER_SNAPSHOT_START");
     // Brokkr stores named counters generically and reports changes in sidecar
@@ -866,7 +953,7 @@ fn time_filter_snapshot(
     // element, so the drain can hold consecutive blocks to the sorted claim
     // whatever the gate kept of them.
     type Bounds = Option<(OrderKey, OrderKey)>;
-    type PhaseResult = crate::Result<(Vec<Vec<u8>>, TimeFilterStats, Bounds)>;
+    type PhaseResult = crate::Result<(Vec<Vec<u8>>, SnapshotAtStats, Bounds)>;
     let mut previous_last: Option<OrderKey> = None;
 
     // Each worker keeps one BlockBuilder across blobs and frames every block
@@ -930,10 +1017,10 @@ fn time_filter_snapshot(
                 previous_last = Some(last);
             }
             stats.versions_seen += block_stats.versions_seen;
-            stats.versions_before_cutoff += block_stats.versions_before_cutoff;
+            stats.versions_up_to_cutoff += block_stats.versions_up_to_cutoff;
             stats.elements_written += block_stats.elements_written;
-            stats.dropped_deleted += block_stats.dropped_deleted;
-            stats.dropped_no_snapshot_version += block_stats.dropped_no_snapshot_version;
+            stats.elements_deleted += block_stats.elements_deleted;
+            stats.elements_too_new += block_stats.elements_too_new;
             for blob in framed {
                 writer.write_raw_owned(blob)?;
             }
@@ -957,18 +1044,18 @@ fn snapshot_gate(
     ident: (&str, i64),
     visible: bool,
     cutoff_timestamp: i64,
-    stats: &mut TimeFilterStats,
+    stats: &mut SnapshotAtStats,
 ) -> crate::Result<Option<()>> {
     // An element with no timestamp is not an element from before the
     // cutoff. See the timestamp section at the bottom of this file.
     let ts = require_timestamp(ts, ident.0, ident.1)?;
     if ts > cutoff_timestamp {
-        stats.dropped_no_snapshot_version += 1;
+        stats.elements_too_new += 1;
         return Ok(None);
     }
-    stats.versions_before_cutoff += 1;
+    stats.versions_up_to_cutoff += 1;
     if !visible {
-        stats.dropped_deleted += 1;
+        stats.elements_deleted += 1;
         return Ok(None);
     }
     Ok(Some(()))
@@ -981,8 +1068,8 @@ fn filter_block_snapshot(
     bb: &mut BlockBuilder,
     output: &mut impl crate::commands::pbf_output::BlockSink,
     bounds: &mut Option<(OrderKey, OrderKey)>,
-) -> crate::Result<TimeFilterStats> {
-    let mut stats = TimeFilterStats::default();
+) -> crate::Result<SnapshotAtStats> {
+    let mut stats = SnapshotAtStats::default();
     let mut bufs = EncodeBufs::default();
 
     // Each element is judged and, if kept, encoded before the next is
@@ -1041,7 +1128,7 @@ fn select_snapshot_record(
     claim: Option<Result<i64>>,
     visible: bool,
     cutoff_timestamp: i64,
-    stats: &mut TimeFilterStats,
+    stats: &mut SnapshotAtStats,
     bounds: &mut Option<(OrderKey, OrderKey)>,
 ) -> Result<bool> {
     stats.versions_seen += 1;
@@ -1160,7 +1247,7 @@ fn encode_kept<'a>(
             bufs.refs.extend(w.refs());
             let meta = element_metadata(ElementKind::Way, w.id(), &w.info())?;
             // Refs only, never the inline coordinates: they are not as of
-            // the cutoff (see `time_filter_to`, where the header drops the
+            // the cutoff (see `snapshot_at_to`, where the header drops the
             // declaration).
             bb.add_way_partial(w.id(), bufs.tags.iter().copied(), &bufs.refs, meta.as_ref());
         }
@@ -1252,7 +1339,7 @@ fn version_violation(
 // timestamp field, which is what `osmium --drop-metadata` and several
 // pbfhogg paths produce - reported timestamp 0. Zero is at or below every
 // plausible cutoff, so `snapshot_gate` kept the element and counted it in
-// `versions_before_cutoff`, and `time-filter` printed "N versions scanned,
+// `versions_up_to_cutoff`, and `time-filter` printed "N versions scanned,
 // N <= cutoff, N elements written" having filtered nothing at all. A
 // command that reports success having done nothing is the worst shape of
 // bug in this domain, so a metadata-stripped input is now a hard error
@@ -1452,14 +1539,7 @@ mod tests {
         .unwrap();
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
-        let s = time_filter(
-            input,
-            staged,
-            CUTOFF,
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
-            &host,
-        )?;
+        let s = snapshot_at(input, staged, CUTOFF, &SnapshotAtOptions::default(), &host)?;
         let mut elements = Vec::new();
         ElementReader::open_in(&output, false, &host)
             .unwrap()
@@ -1474,10 +1554,10 @@ mod tests {
             .unwrap();
         let stats = [
             s.versions_seen,
-            s.versions_before_cutoff,
+            s.versions_up_to_cutoff,
             s.elements_written,
-            s.dropped_deleted,
-            s.dropped_no_snapshot_version,
+            s.elements_deleted,
+            s.elements_too_new,
         ];
         Ok((std::fs::read(&output).unwrap(), elements, stats))
     }
@@ -1501,7 +1581,7 @@ mod tests {
         let mut stitch = Stitch {
             writer: &mut writer,
             source: std::sync::Arc::from(path.as_path()),
-            stats: TimeFilterStats::default(),
+            stats: SnapshotAtStats::default(),
             pending: None,
             held: Some(Held {
                 at,
@@ -1568,7 +1648,7 @@ mod tests {
 
         let at_epoch = select(&projection, 0).unwrap();
         assert_eq!(at_epoch.winners, [2, 3]);
-        assert_eq!(at_epoch.stats.dropped_deleted, 1);
+        assert_eq!(at_epoch.stats.elements_deleted, 1);
         assert_eq!(at_epoch.last.unwrap().winner, Some((5, true)));
 
         let before_epoch = select(&projection, -1).unwrap();
@@ -1834,19 +1914,12 @@ mod tests {
         .unwrap();
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
-        let options = WriteOptions {
+        let options = SnapshotAtOptions {
             compression: Compression::None,
-            ..WriteOptions::default()
+            ..SnapshotAtOptions::default()
         };
-        let stats = time_filter(
-            &input,
-            staged,
-            CUTOFF,
-            &options,
-            &HeaderOverrides::default(),
-            &host,
-        )
-        .unwrap_or_else(|e| panic!("time-filter: {}", e.report()));
+        let stats = snapshot_at(&input, staged, CUTOFF, &options, &host)
+            .unwrap_or_else(|e| panic!("time-filter: {}", e.report()));
         assert_eq!(stats.elements_written, 4);
 
         let mut blocks = Vec::new();

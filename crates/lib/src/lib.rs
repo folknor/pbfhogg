@@ -191,6 +191,7 @@ pub(crate) mod counters;
 pub mod debug;
 // The one owner of `O_DIRECT` opens and of the alignment direct I/O keeps.
 pub(crate) mod direct_io;
+mod element_id;
 mod element_kind;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod error;
@@ -289,6 +290,7 @@ pub mod write;
 
 // Explicit re-exports: flat public API (`pbfhogg::Element`, `pbfhogg::BlobReader`, etc.)
 pub use blob_meta::{BlobBbox, BlobFilter};
+pub use element_id::ElementId;
 pub use element_kind::{ElementKind, ElementKindSet};
 pub use error::{
     BlobError, Error, ErrorKind, KindContradiction, OutputError, OversizePart, Result,
@@ -337,9 +339,6 @@ pub use commands::{altw, cat, degrade, renumber, repack, sort};
 #[cfg(feature = "inspect")]
 #[doc(hidden)]
 pub use commands::{check, digest, inspect, tags_count};
-#[cfg(feature = "subset")]
-#[doc(hidden)]
-pub use commands::{getid, getparents, tags_filter, time_filter};
 #[doc(hidden)]
 pub use read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
 pub use read::{blob, block, dense, elements, reader};

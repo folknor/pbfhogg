@@ -6,33 +6,39 @@ use crate::common::{
     relation_ids_id_only as relation_ids, way_ids_id_only as way_ids, write_multi_block_test_pbf,
     write_test_pbf,
 };
-use pbfhogg::getid::{AddReferenced, GetidOptions, getid, parse_ids, removeid};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::ElementId;
+use pbfhogg::subset::{
+    ElementIds, References, RemoveByIdOptions, SelectByIdOptions, remove_by_id, select_by_id,
+};
 
-/// Default compression and backend with `force` set: the fixtures here are
-/// written without indexdata.
-fn forced_write_options() -> WriteOptions {
-    WriteOptions {
-        force: true,
-        ..WriteOptions::default()
+fn id(text: &str) -> ElementId {
+    text.parse().expect("parse ID")
+}
+
+fn ids(texts: &[&str]) -> ElementIds {
+    texts.iter().copied().map(id).collect()
+}
+
+/// `allow_unindexed` is set here and below: most fixtures are written without
+/// indexdata.
+fn default_opts() -> SelectByIdOptions {
+    SelectByIdOptions {
+        allow_unindexed: true,
+        ..SelectByIdOptions::default()
     }
 }
 
-fn ids(strs: &[&str]) -> Vec<String> {
-    strs.iter().map(ToString::to_string).collect()
-}
-
-fn default_opts() -> GetidOptions {
-    GetidOptions {
-        add_referenced: None,
-        report_found: false,
+fn add_ref_opts() -> SelectByIdOptions {
+    SelectByIdOptions {
+        references: References::Include,
+        ..default_opts()
     }
 }
 
-fn add_ref_opts() -> GetidOptions {
-    GetidOptions {
-        add_referenced: Some(AddReferenced { remove_tags: false }),
-        report_found: false,
+fn removal_opts() -> RemoveByIdOptions {
+    RemoveByIdOptions {
+        allow_unindexed: true,
+        ..RemoveByIdOptions::default()
     }
 }
 
@@ -86,7 +92,6 @@ fn read_raw_way_meta(path: &std::path::Path) -> Vec<RawWayMeta> {
 #[test]
 fn pbf_id_list_refuses_a_late_partial_index_after_workers_start() {
     use pbfhogg::block_builder::BlockBuilder;
-    use pbfhogg::getid::parse_ids_from_pbf;
     use pbfhogg::writer::{Compression, PbfWriter};
     use pbfhogg::{ByteOffset, ErrorKind};
     use std::sync::Arc;
@@ -109,16 +114,13 @@ fn pbf_id_list_refuses_a_late_partial_index_after_workers_start() {
     // The tail is farther away than the producer and worker queues can hold.
     const NODE_BLOBS: usize = 2_048;
     crate::common::write_many_block_pbf(&input, NODE_BLOBS);
-    let set = parse_ids_from_pbf(&input, false, &crate::common::test_host()).expect("read ID list");
-    assert_eq!(set.node_ids.iter_canonical().count(), NODE_BLOBS * 3);
-    assert_eq!(
-        set.way_ids.iter_canonical().collect::<Vec<_>>(),
-        [1000, 2000]
-    );
-    assert_eq!(
-        set.relation_ids.iter_canonical().collect::<Vec<_>>(),
-        [5000]
-    );
+    let set = ElementIds::from_pbf(&input, &crate::common::test_host()).expect("read ID list");
+    assert_eq!(set.len(), NODE_BLOBS as u64 * 3 + 3);
+    let (nodes, others): (Vec<_>, Vec<_>) = set
+        .iter()
+        .partition(|id| id.kind == pbfhogg::ElementKind::Node);
+    assert_eq!(nodes.len(), NODE_BLOBS * 3);
+    assert_eq!(others, ["w1000", "w2000", "r5000"].map(id));
 
     let indexed = std::fs::read(&input).expect("read indexed fixture");
     let broken = crate::common::adversarial::mutate_blob_payload(&indexed, 2, |payload| {
@@ -131,7 +133,7 @@ fn pbf_id_list_refuses_a_late_partial_index_after_workers_start() {
             invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
             ..crate::common::test_host()
         };
-        let Err(error) = parse_ids_from_pbf(&input, false, &host) else {
+        let Err(error) = ElementIds::from_pbf(&input, &host) else {
             panic!("accepted malformed ID list");
         };
         assert!(ran.0.load(Ordering::Relaxed));
@@ -192,14 +194,12 @@ fn getid_reports_found_ids_without_rereading_output() {
     );
 
     // Not asked for: no set at all.
-    let id_set = parse_ids(&ids(&["n1"])).expect("parse ids");
-    let stats = getid(
+    let id_set = ids(&["n1"]);
+    let stats = select_by_id(
         &input,
         crate::common::out_replace(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -209,25 +209,26 @@ fn getid_reports_found_ids_without_rereading_output() {
     );
 
     // Asked for: n1 exists, n99 does not.
-    let id_set = parse_ids(&ids(&["n1", "n99"])).expect("parse ids");
-    let opts = GetidOptions {
-        add_referenced: None,
+    let id_set = ids(&["n1", "n99"]);
+    let opts = SelectByIdOptions {
         report_found: true,
+        ..default_opts()
     };
-    let stats = getid(
+    let stats = select_by_id(
         &input,
         crate::common::out_replace(&output),
         &id_set,
         &opts,
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
     let found = stats.found.expect("report_found was set");
-    assert!(found.node_ids.get(1), "n1 was written and must be reported");
     assert!(
-        !found.node_ids.get(99),
+        found.contains(id("n1")),
+        "n1 was written and must be reported"
+    );
+    assert!(
+        !found.contains(id("n99")),
         "n99 is absent from the input and must not be reported as found",
     );
 }
@@ -270,32 +271,30 @@ fn getid_found_ids_exclude_referenced_pull_ins() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["w10", "w11"])).expect("parse ids");
-    let opts = GetidOptions {
-        add_referenced: Some(AddReferenced { remove_tags: false }),
+    let id_set = ids(&["w10", "w11"]);
+    let opts = SelectByIdOptions {
         report_found: true,
+        ..add_ref_opts()
     };
-    let stats = getid(
+    let stats = select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &opts,
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
     let found = stats.found.expect("report_found was set");
     assert!(
-        found.way_ids.get(10),
+        found.contains(id("w10")),
         "w10 was written and must be reported"
     );
     assert!(
-        !found.way_ids.get(11),
+        !found.contains(id("w11")),
         "w11 does not exist and must not be reported as found",
     );
     assert!(
-        !found.node_ids.has_any(),
+        found.len() == 1,
         "referenced nodes 1 and 2 were pulled in, not requested, and must not be reported",
     );
 }
@@ -335,14 +334,12 @@ fn getid_nodes() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["n1", "n3"])).expect("parse ids");
-    let stats = getid(
+    let id_set = ids(&["n1", "n3"]);
+    let stats = select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -398,14 +395,12 @@ fn getid_mixed_types() {
         }],
     );
 
-    let id_set = parse_ids(&ids(&["n2", "w10", "r100"])).expect("parse ids");
-    let stats = getid(
+    let id_set = ids(&["n2", "w10", "r100"]);
+    let stats = select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -467,14 +462,12 @@ fn getid_add_referenced() {
     );
 
     // Without --add-referenced: only the way
-    let id_set = parse_ids(&ids(&["w10"])).expect("parse ids");
-    let stats = getid(
+    let id_set = ids(&["w10"]);
+    let stats = select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -486,13 +479,11 @@ fn getid_add_referenced() {
 
     // With --add-referenced: way + its referenced nodes
     let output2 = dir.path().join("output2.osm.pbf");
-    let stats = getid(
+    let stats = select_by_id(
         &input,
         crate::common::out(&output2),
         &id_set,
         &add_ref_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -538,13 +529,12 @@ fn removeid_nodes() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["n2"])).expect("parse ids");
-    let stats = removeid(
+    let id_set = ids(&["n2"]);
+    let stats = remove_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
+        &removal_opts(),
         &crate::common::test_host(),
     )
     .expect("removeid");
@@ -608,13 +598,12 @@ fn removeid_mixed_types() {
         ],
     );
 
-    let id_set = parse_ids(&ids(&["n1", "w11", "r100"])).expect("parse ids");
-    let stats = removeid(
+    let id_set = ids(&["n1", "w11", "r100"]);
+    let stats = remove_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
+        &removal_opts(),
         &crate::common::test_host(),
     )
     .expect("removeid");
@@ -647,14 +636,12 @@ fn getid_empty_result() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["n999"])).expect("parse ids");
-    let stats = getid(
+    let id_set = ids(&["n999"]);
+    let stats = select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -692,14 +679,12 @@ fn getid_preserves_tags() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["n1"])).expect("parse ids");
-    getid(
+    let id_set = ids(&["n1"]);
+    select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -746,14 +731,12 @@ fn getid_keeps_a_dense_version_minus_one_slot_as_version_zero() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["n1"])).expect("parse ids");
-    getid(
+    let id_set = ids(&["n1"]);
+    select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -799,14 +782,12 @@ fn getid_normalizes_dense_node_changeset_minus_one_to_zero() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["n1"])).expect("parse ids");
-    getid(
+    let id_set = ids(&["n1"]);
+    select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -869,14 +850,12 @@ fn getid_normalizes_way_version_minus_one_to_absent_version() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["w10"])).expect("parse ids");
-    getid(
+    let id_set = ids(&["w10"]);
+    select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -937,14 +916,12 @@ fn getid_normalizes_way_changeset_minus_one_to_absent() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["w10"])).expect("parse ids");
-    getid(
+    let id_set = ids(&["w10"]);
+    select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -992,14 +969,12 @@ fn getid_keeps_fields_of_versionless_way_info() {
         &[],
     );
 
-    let id_set = parse_ids(&ids(&["w10"])).expect("parse ids");
-    getid(
+    let id_set = ids(&["w10"]);
+    select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -1061,14 +1036,12 @@ fn getid_from_id_file() {
 
     std::fs::write(&id_file, "# comment\nn1\nw10\n\nn3\n").expect("write id file");
 
-    let id_set = pbfhogg::getid::parse_ids_from_file(&id_file).expect("parse file");
-    let stats = getid(
+    let id_set = pbfhogg::subset::read_id_file(&id_file, None).expect("parse file");
+    let stats = select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -1128,14 +1101,12 @@ fn getid_add_referenced_plus_direct_node() {
     );
 
     // Request node 1 directly + way 10 with refs → should get nodes 1,2,3 + way 10
-    let id_set = parse_ids(&ids(&["n1", "w10"])).expect("parse ids");
-    let stats = getid(
+    let id_set = ids(&["n1", "w10"]);
+    let stats = select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &add_ref_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -1190,18 +1161,16 @@ fn getid_remove_tags_strips_referenced_nodes() {
     // Request n1 + w10 with --add-referenced --remove-tags.
     // Node 1 is explicitly requested → keep tags.
     // Nodes 2,3 are referenced-only → strip tags.
-    let id_set = parse_ids(&ids(&["n1", "w10"])).expect("parse ids");
-    let opts = GetidOptions {
-        add_referenced: Some(AddReferenced { remove_tags: true }),
-        report_found: false,
+    let id_set = ids(&["n1", "w10"]);
+    let opts = SelectByIdOptions {
+        references: References::IncludeWithoutTags,
+        ..default_opts()
     };
-    let stats = getid(
+    let stats = select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &opts,
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -1364,18 +1333,17 @@ fn getid_remove_tags_strips_every_pulled_in_kind() {
     let input = dir.path().join("input.osm.pbf");
     let output = dir.path().join("output.osm.pbf");
     write_relation_closure_fixture(&input);
-    let id_set = parse_ids(&ids(&["r100", "w11", "n3", "r998"])).expect("parse ids");
-    let opts = GetidOptions {
-        add_referenced: Some(AddReferenced { remove_tags: true }),
+    let id_set = ids(&["r100", "w11", "n3", "r998"]);
+    let opts = SelectByIdOptions {
+        references: References::IncludeWithoutTags,
         report_found: true,
+        ..SelectByIdOptions::default()
     };
-    let stats = getid(
+    let stats = select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &opts,
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid");
@@ -1396,11 +1364,9 @@ fn getid_remove_tags_strips_every_pulled_in_kind() {
         ]
     );
     let found = stats.found.expect("report_found was set");
-    assert_eq!(found.node_ids.iter_canonical().collect::<Vec<_>>(), vec![3]);
-    assert_eq!(found.way_ids.iter_canonical().collect::<Vec<_>>(), vec![11]);
     assert_eq!(
-        found.relation_ids.iter_canonical().collect::<Vec<_>>(),
-        vec![100]
+        found.iter().collect::<Vec<_>>(),
+        ["n3", "w11", "r100"].map(id)
     );
 }
 
@@ -1408,7 +1374,7 @@ fn getid_remove_tags_strips_every_pulled_in_kind() {
 // Multi-blob raw passthrough for `removeid` (the --invert path)
 // ---------------------------------------------------------------------------
 //
-// `filter_by_id` in removal mode (the `removeid` entry) takes the
+// `remove_by_id` on input with indexdata takes the
 // walker's raw-passthrough path for any OsmData blob whose ID range
 // does not intersect the removal set.
 // Blobs that DO intersect are decoded, filtered element-by-element,
@@ -1437,19 +1403,17 @@ fn removeid_multi_blob_passthrough() {
     let ways = generate_ways(5, 1_000, 2, 1);
     write_multi_block_test_pbf(&input, &nodes, &ways, &[], 10);
 
-    let id_set = parse_ids(&ids(&(11..=20)
-        .map(|i| format!("n{i}"))
-        .collect::<Vec<_>>()
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()))
-    .expect("parse ids");
-    let stats = removeid(
+    let id_set: ElementIds = (11..=20)
+        .map(|id| ElementId {
+            kind: pbfhogg::ElementKind::Node,
+            id,
+        })
+        .collect();
+    let stats = remove_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
+        &removal_opts(),
         &crate::common::test_host(),
     )
     .expect("removeid");
@@ -1480,7 +1444,7 @@ fn removeid_multi_blob_passthrough() {
         "nothing was decoded on the passthrough branch, so nothing is observed"
     );
     assert_eq!(
-        stats.passthrough_claimed, 35,
+        stats.elements_copied_claimed, 35,
         "30 surviving nodes + 5 ways, per the indexdata of the blobs copied \
          through without decoding"
     );
@@ -1562,16 +1526,17 @@ fn run_getid(
     input: &std::path::Path,
     output: &std::path::Path,
     specs: &[&str],
-    opts: &GetidOptions,
+    opts: &SelectByIdOptions,
 ) -> pbfhogg::Result<()> {
-    let id_set = parse_ids(&ids(specs))?;
-    getid(
+    let id_set = ids(specs);
+    select_by_id(
         input,
         crate::common::out(output),
         &id_set,
-        opts,
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &SelectByIdOptions {
+            allow_unindexed: false,
+            ..opts.clone()
+        },
         &crate::common::test_host(),
     )
     .map(|_| ())
@@ -1721,21 +1686,21 @@ fn getid_add_referenced_reads_every_blob_a_repeated_way_occupies() {
     for indexed in [true, false] {
         let input = dir.path().join(format!("repeated-{indexed}.osm.pbf"));
         let output = dir.path().join(format!("out-{indexed}.osm.pbf"));
-        let write = if indexed {
+        if indexed {
             crate::common::write_test_pbf_impl(&input, &nodes, &ways, &[], true, Some(1));
-            WriteOptions::default()
         } else {
             crate::common::write_multi_block_non_indexed_pbf(&input, &nodes, &ways, &[], 1);
-            forced_write_options()
+        }
+        let options = SelectByIdOptions {
+            allow_unindexed: !indexed,
+            ..add_ref_opts()
         };
-        let id_set = parse_ids(&ids(&["w10"])).expect("parse");
-        getid(
+        let id_set = ids(&["w10"]);
+        select_by_id(
             &input,
             crate::common::out(&output),
             &id_set,
-            &add_ref_opts(),
-            &write,
-            &pbfhogg::HeaderOverrides::default(),
+            &options,
             &crate::common::test_host(),
         )
         .expect("getid -r");
@@ -1780,14 +1745,12 @@ fn getid_add_referenced_routes_mixed_unindexed_blobs_by_their_observed_kinds() {
         ),
     ] {
         let output = dir.path().join(format!("out-{}.osm.pbf", request.len()));
-        let id_set = parse_ids(&ids(request)).expect("parse");
-        getid(
+        let id_set = ids(request);
+        select_by_id(
             &input,
             crate::common::out(&output),
             &id_set,
             &add_ref_opts(),
-            &forced_write_options(),
-            &pbfhogg::HeaderOverrides::default(),
             &crate::common::test_host(),
         )
         .expect("getid -r");
@@ -1854,14 +1817,12 @@ fn getid_add_referenced_prepares_way_only_blobs_of_unindexed_input() {
         host.invocation = pbfhogg::host::Invocation::with_sink(
             std::sync::Arc::clone(&sink) as std::sync::Arc<dyn pbfhogg::debug::InstrumentSink>
         );
-        let id_set = parse_ids(&ids(request)).expect("parse");
-        getid(
+        let id_set = ids(request);
+        select_by_id(
             &input,
             crate::common::out(&output),
             &id_set,
             &add_ref_opts(),
-            &forced_write_options(),
-            &pbfhogg::HeaderOverrides::default(),
             &host,
         )
         .expect("getid -r");
@@ -1904,14 +1865,12 @@ fn getid_add_referenced_reaches_a_nested_relation_in_an_unindexed_mixed_blob() {
         ],
         crate::common::FixtureFraming::NON_INDEXED,
     );
-    let id_set = parse_ids(&ids(&["r30"])).expect("parse");
-    getid(
+    let id_set = ids(&["r30"]);
+    select_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
         &add_ref_opts(),
-        &forced_write_options(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getid -r");
@@ -1935,13 +1894,12 @@ fn removeid_refuses_a_way_blob_claiming_nodes() {
     let dir = crate::common::test_scratch();
     let input = forged_claim(dir.path(), WAY_BLOB, 0);
     let output = dir.path().join("out.osm.pbf");
-    let id_set = parse_ids(&ids(&["n10"])).expect("parse ids");
-    let Err(err) = removeid(
+    let id_set = ids(&["n10"]);
+    let Err(err) = remove_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &RemoveByIdOptions::default(),
         &crate::common::test_host(),
     ) else {
         panic!("a lying claim must be refused");
@@ -1973,15 +1931,63 @@ fn getid_honest_claims_are_not_refused() {
         assert!(output.exists(), "{name}");
     }
     let output = dir.path().join("removeid.osm.pbf");
-    let id_set = parse_ids(&ids(&["n10"])).expect("parse ids");
-    removeid(
+    let id_set = ids(&["n10"]);
+    remove_by_id(
         &input,
         crate::common::out(&output),
         &id_set,
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &RemoveByIdOptions::default(),
         &crate::common::test_host(),
     )
     .expect("removeid");
     assert!(output.exists());
+}
+
+/// No IDs is a request like any other: the selection is empty and says so,
+/// the removal writes every element.
+#[test]
+fn an_empty_set_selects_nothing_and_removes_nothing() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("input.osm.pbf");
+    let (nodes, ways) = (generate_nodes(3, 1), generate_ways(1, 10, 2, 1));
+    let none = ElementIds::new();
+    for indexed in [true, false] {
+        if indexed {
+            write_test_pbf(&input, &nodes, &ways, &[]);
+        } else {
+            crate::common::write_multi_block_non_indexed_pbf(&input, &nodes, &ways, &[], 8);
+        }
+        for references in [References::Omit, References::Include] {
+            let output = dir.path().join(format!("{references:?}-{indexed}.osm.pbf"));
+            let stats = select_by_id(
+                &input,
+                crate::common::out(&output),
+                &none,
+                &SelectByIdOptions {
+                    references,
+                    report_found: true,
+                    ..default_opts()
+                },
+                &crate::common::test_host(),
+            )
+            .expect("select_by_id");
+            assert!(stats.found.expect("report_found was set").is_empty());
+            assert!(written(&output).is_empty());
+        }
+        let output = dir.path().join(format!("rest-{indexed}.osm.pbf"));
+        let stats = remove_by_id(
+            &input,
+            crate::common::out(&output),
+            &none,
+            &removal_opts(),
+            &crate::common::test_host(),
+        )
+        .expect("remove_by_id");
+        assert_eq!(written(&output).len(), 4);
+        let counted = stats.nodes_written + stats.ways_written;
+        assert_eq!(
+            (counted, stats.elements_copied_claimed),
+            if indexed { (0, 4) } else { (4, 0) }
+        );
+    }
 }

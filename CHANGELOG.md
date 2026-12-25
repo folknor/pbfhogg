@@ -50,6 +50,32 @@
     gone, and more fields can be added without notice (`#[non_exhaustive]`);
   - the functions that read a config file for several extracts are no longer
     public API.
+- `pbfhogg::tags_filter`, `getid`, `getparents` and `time_filter` moved to
+  `pbfhogg::subset` too. Each operation takes one options struct, which has
+  the header overrides as `header` and, where it had an effect, `force` as
+  `allow_unindexed`. More fields can be added to the results without notice
+  (`#[non_exhaustive]`):
+  - `tags_filter` is `filter_by_tags`. It takes parsed `TagExpression`s and
+    refuses an empty list. `requires_indexdata` takes them too and returns a
+    plain `bool`. `add_referenced` is `references`, a `References`: `None` is
+    `Omit`, `Some` is `Include`, or `IncludeWithoutTags` with `remove_tags`.
+    `parallelism` is
+    a field of `FilterByTagsOptions` and works without references as well.
+    `distrust_metadata` is `distrust_blob_indexes`;
+  - `getid` is `select_by_id`, with the same `References`, and `removeid` is
+    `remove_by_id`. Each has its own result: only the first has `found`, and
+    `passthrough_claimed` is `RemoveByIdStats::elements_copied_claimed`;
+  - `getparents` is `select_parents`;
+  - `time_filter` is `snapshot_at`. In its result `versions_before_cutoff` is
+    `versions_up_to_cutoff`, `dropped_deleted` is `elements_deleted` and
+    `dropped_no_snapshot_version` is `elements_too_new`;
+  - `ElementIds` has methods instead of public fields, and collects from
+    `ElementId`s. `ElementRef` is `pbfhogg::ElementId`. `ElementIds::empty` is
+    `new`. `parse_ids(texts)` is parsing each text as an `ElementId`,
+    `parse_ids_from_pbf` is `ElementIds::from_pbf`, which has no `direct_io`
+    and refuses anything but a regular file, and `merge_id_sets` is
+    `ElementIds::merge`. The functions that take bare numbers or read an ID
+    file are no longer public API.
 - `WriteOptions::backend` is an `Option<OutputBackend>`. `None`, the default,
   leaves the writer to the operation. A backend you name is now used as named:
   before, `apply_changes` and sparse `add_locations_to_ways` took `Buffered`
@@ -64,8 +90,11 @@
 - A `changes` library feature with a documented module, `pbfhogg::changes`:
   apply, merge, simplify, filter and derive OpenStreetMap changes, and
   compare two PBFs. It includes `osc`.
-- A `subset` library feature with a module `pbfhogg::subset`. So far
-  `extract` and `extract_many` in it are documented.
+- A `subset` library feature with a documented module, `pbfhogg::subset`:
+  take a region, elements by tags or IDs, what refers to an element, or the
+  last versions up to a point in time out of a PBF.
+- `pbfhogg::ElementId`, the kind and ID of an element, read from and written
+  as text such as `w123`.
 - Regions can be read from GeoJSON text, with `Polygon::from_geojson`, and
   checked before a run, with `Region::validate`.
 - `pbfhogg::TagExpression`, a parsed tag filter expression.

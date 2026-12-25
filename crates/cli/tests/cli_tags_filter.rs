@@ -8,7 +8,7 @@
 //! `crates/lib/src/commands/tags_filter/` cannot break these tests by type
 //! changes alone.
 //!
-//! The original library tests asserted on individual `TagsFilterStats`
+//! The original library tests asserted on individual `FilterByTagsStats`
 //! counters (`nodes_matched`, `nodes_from_ways`, etc.). For the CLI
 //! shape those assertions are redundant with the element-set
 //! assertions on every test except the jobs-parity test, so they are
@@ -36,7 +36,7 @@ use pbfhogg::MemberId;
 /// unindexed input and so refuses the flag, and with `-R`, whose one pass
 /// refuses it unless the expressions leave some element type out (the
 /// fixtures are indexed, so it is never needed). Returns the captured stderr
-/// (which carries the `TagsFilterStats::write_summary` line).
+/// (which carries the `FilterByTagsStats::write_summary` line).
 fn run_filter_full(
     input: &Path,
     output: &Path,
@@ -1498,10 +1498,7 @@ fn tags_filter_parallel_classify_parity() {
         .lines()
         .find(|l| l.starts_with("Wrote "))
         .expect("stats line in -j 4 stderr");
-    assert_eq!(
-        line_seq, line_par,
-        "TagsFilterStats summary diverges under -j 4"
-    );
+    assert_eq!(line_seq, line_par, "the summary diverges under -j 4");
 
     // Sanity: the filter must have matched SOME ways (otherwise the
     // test is trivially parity-clean because nothing is emitted).

@@ -9,8 +9,7 @@
 
 use std::path::Path;
 
-use pbfhogg::tags_filter::{TagsFilterOptions, tags_filter};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::subset::{FilterByTagsOptions, References, filter_by_tags};
 
 /// `MAX_BLOB_MESSAGE_SIZE`, the inclusive payload limit.
 const RAW_LIMIT: usize = 32 << 20;
@@ -53,23 +52,17 @@ fn tags_filter_refuses_an_uncuttable_block_at_its_input_blob() {
     let input = dir.path().join("in.osm.pbf");
     let output = dir.path().join("out.osm.pbf");
     write_input_at_the_limit(&input);
-    let expressions = vec![String::from("n/v")];
-    let opts = TagsFilterOptions {
-        expression_strs: &expressions,
-        add_referenced: None,
-        invert: false,
-        write: WriteOptions {
-            compression: pbfhogg::writer::Compression::None,
-            ..WriteOptions::default()
-        },
-        distrust_metadata: false,
+    let options = FilterByTagsOptions {
+        references: References::Omit,
+        compression: pbfhogg::writer::Compression::None,
+        ..FilterByTagsOptions::default()
     };
     let host = crate::common::test_host();
-    let result = tags_filter(
+    let result = filter_by_tags(
         input.as_path(),
         crate::common::out(&output),
-        &opts,
-        &pbfhogg::HeaderOverrides::default(),
+        &["n/v".parse().expect("parse expression")],
+        &options,
         &host,
     );
     let err = match result {

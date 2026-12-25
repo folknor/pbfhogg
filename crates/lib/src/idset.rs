@@ -975,6 +975,7 @@ impl Bitmap {
         self.chunks.iter().any(Cell::is_some) || !self.overflow.is_empty()
     }
 
+    #[cfg(test)]
     fn allocated_chunk_count(&self) -> usize {
         self.chunks.iter().filter(|chunk| chunk.is_some()).count() + self.overflow.len()
     }
@@ -1112,28 +1113,6 @@ impl Bitmap {
             self.overflow.get(&cid)
         };
         chunk.is_some_and(Chunk::is_atomic)
-    }
-
-    /// The highest chunk id an atomic setter can write - reserved, or a
-    /// bit array a plain insert promoted outside the reservation - for the
-    /// atomic setters' panic message. It says nothing about holes below it.
-    fn last_chunk(&self) -> Option<u64> {
-        let atomic = Chunk::is_atomic;
-        let overflow = self
-            .overflow
-            .iter()
-            .rev()
-            .find(|(_, chunk)| atomic(chunk))
-            .map(|(&cid, _)| cid);
-        overflow.or_else(|| {
-            let materialised = self
-                .chunks
-                .iter()
-                .rposition(|cell| cell.as_ref().is_some_and(atomic));
-            materialised
-                .max(self.reserved.checked_sub(1))
-                .map(|i| i as u64)
-        })
     }
 
     #[inline]
@@ -1528,7 +1507,8 @@ impl IdSet {
 
     /// Returns the number of allocated chunks backing this set, in either
     /// representation, over both families.
-    pub fn allocated_chunk_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn allocated_chunk_count(&self) -> usize {
         self.nonneg.allocated_chunk_count() + self.neg.allocated_chunk_count()
     }
 
@@ -1588,9 +1568,9 @@ impl IdSet {
     /// # Invariant for callers
     ///
     /// `max_id` is the contract between the caller and every thread that
-    /// later calls `insert_atomic` / `insert_atomic_if_new` through `&self`.
-    /// An ID outside the covered chunks panics there (no dynamic chunk growth
-    /// is possible under shared borrow). The panic message points back here.
+    /// later calls a `try_` setter through `&self`. An ID outside the covered
+    /// chunks is not recorded there (no dynamic chunk growth is possible
+    /// under shared borrow), and the caller spills it to [`Self::insert`].
     ///
     /// Common sources of overshoot seen in practice:
     ///
@@ -1600,9 +1580,6 @@ impl IdSet {
     ///   their bound elsewhere; renumber collects them with each blob's
     ///   result and inserts them with `insert` after its parallel pass.
     /// - Future planet growth past a hard-coded cap.
-    ///
-    /// The defensive option is to verify `max_id` during the schedule scan
-    /// against a sanity bound, or to use the `try_` setters.
     pub fn pre_allocate(&mut self, max_id: i64) {
         if let Some(max) = NonNegId::new(max_id) {
             self.nonneg.pre_allocate(max);
@@ -1643,55 +1620,6 @@ impl IdSet {
         Self::file_bounded_max_id(LAST_DIRECT_ID, file_len, ids_per_byte)
     }
 
-    /// Atomically insert `id`. Requires `pre_allocate()` to have covered
-    /// `id`. Safe for concurrent use from multiple threads via `&self` (no
-    /// `&mut` needed). Uses `Relaxed` ordering - callers must synchronize
-    /// (e.g. thread join) before reading via `get()` or ranking via
-    /// `into_ranked()`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is negative or falls outside the pre-allocated range.
-    /// The out-of-range case usually means the caller's `pre_allocate(max_id)`
-    /// argument underestimated the highest ID that would be seen - most
-    /// commonly because the value was derived from indexdata that understated
-    /// the real maximum (see the `pre_allocate` doc for the full list of
-    /// failure modes). The panic message includes the offending ID so it's
-    /// obvious whether this is an indexdata bug, a hard-coded cap overshoot,
-    /// an unrouted negative ID, or a missing `pre_allocate` call.
-    ///
-    /// Do NOT "fix" this panic by replacing it with a silent no-op or by
-    /// growing the set here - both would be wrong. A silent no-op loses data;
-    /// growing is unsound because `&self` methods cannot safely grow the
-    /// backing storage while other threads hold pointers into it. A caller
-    /// that can meet an uncovered ID uses [`Self::try_insert_atomic`] and
-    /// spills.
-    pub fn insert_atomic(&self, id: i64) {
-        let (words, off) = self.chunk_for_atomic(id, "insert_atomic");
-        words[(off >> 6) as usize].fetch_or(1u64 << (off & 63), Relaxed);
-    }
-
-    /// Atomic insert + duplicate detection. Returns `true` the first time an
-    /// ID is seen (in the happens-before sense of the atomic op), `false`
-    /// if some other thread already set the same bit.
-    ///
-    /// Requires `pre_allocate()` to have covered `id`. Safe for concurrent
-    /// use from multiple threads via `&self`. Relaxed ordering: a `get()`
-    /// racing the setters is a relaxed load of the same word, so a `true`
-    /// from it is final but a `false` may miss a bit another thread is
-    /// setting; a caller that needs every set bit synchronizes (thread join)
-    /// before reading.
-    ///
-    /// # Panics
-    ///
-    /// See [`Self::insert_atomic`] - same panic contract and diagnostics.
-    pub fn insert_atomic_if_new(&self, id: i64) -> bool {
-        let (words, off) = self.chunk_for_atomic(id, "insert_atomic_if_new");
-        let bit = 1u64 << (off & 63);
-        let prev = words[(off >> 6) as usize].fetch_or(bit, Relaxed);
-        (prev & bit) == 0
-    }
-
     /// The atomic-or-spill insert for collectors of raw IDs.
     ///
     /// Inserts `id` atomically and returns `true` (whether or not it was
@@ -1702,13 +1630,15 @@ impl IdSet {
     /// [`Self::insert`] once the workers have joined, which records any
     /// `i64`.
     ///
-    /// For callers processing untrusted input an uncovered ID is a property
-    /// of the *file*, not a bug in the caller, so it has to be a return value
-    /// rather than fatal: a panic on attacker-controlled input is a
-    /// denial-of-service surface, and in `check`'s case it aborts the very
-    /// diagnosis the user asked for. Callers that genuinely control the ID
-    /// range keep using [`Self::insert_atomic`], whose panic catches a real
-    /// caller bug.
+    /// Relaxed ordering: callers synchronize (a thread join) before reading
+    /// with [`Self::get`] or ranking with [`Self::into_ranked`].
+    ///
+    /// An uncovered ID is a property of the *file*, not a bug in the caller,
+    /// so it has to be a return value rather than fatal: a panic on
+    /// attacker-controlled input is a denial-of-service surface, and in
+    /// `check`'s case it aborts the very diagnosis the user asked for.
+    /// Growing the set here instead would be unsound: other threads hold
+    /// pointers into its storage.
     pub fn try_insert_atomic(&self, id: i64) -> bool {
         let Some((words, off)) = self.words_for_atomic(id) else {
             return false;
@@ -1737,39 +1667,6 @@ impl IdSet {
     #[inline]
     fn words_for_atomic(&self, id: i64) -> Option<(&[AtomicU64], u32)> {
         self.nonneg.words_for_atomic(NonNegId::new(id)?)
-    }
-
-    /// Panicking word-slice lookup for `insert_atomic` / `insert_atomic_if_new`,
-    /// with a message that says which of the failure modes this is.
-    #[inline]
-    fn chunk_for_atomic(&self, id: i64, fn_name: &'static str) -> (&[AtomicU64], u32) {
-        if let Some(found) = self.words_for_atomic(id) {
-            return found;
-        }
-        if id < 0 {
-            panic!(
-                "{fn_name}: negative id {id}. Atomic inserts cover only the \
-                 pre-allocated non-negative range; a collector that can meet \
-                 a negative ID uses `try_insert_atomic` and spills it to \
-                 `insert`."
-            );
-        }
-        let max_covered = match self.nonneg.last_chunk() {
-            None => "<none - pre_allocate was never called>".to_string(),
-            Some(cid) => format!(
-                "chunk {cid} (ids below {})",
-                (u128::from(cid) + 1) << ID_SHIFT
-            ),
-        };
-        panic!(
-            "{fn_name}: id {id} lands in chunk {}, which pre_allocate did not \
-             cover (the highest writable chunk is {max_covered}). Most likely cause: \
-             the caller's `pre_allocate(max_id)` argument was derived from \
-             indexdata that understated the real maximum ID, or from a \
-             hard-coded cap that planet growth has exceeded. See \
-             `IdSet::pre_allocate` docs.",
-            (id as u64) >> ID_SHIFT,
-        );
     }
 
     #[inline]
@@ -1959,7 +1856,7 @@ impl IdSet {
 /// Both fields are private and no accessor hands out the inner set, not even
 /// as `&IdSet`: the atomic setters write through a shared reference, so any
 /// path to `&IdSet` would let members change under a built index and leave
-/// its prefixes stale. Membership is forwarded explicitly via [`Self::get`].
+/// its prefixes stale.
 pub struct RankedIdSet {
     set: IdSet,
     nonneg_rank: RankIndex,
@@ -1972,8 +1869,8 @@ pub struct RankedIdSet {
 }
 
 impl RankedIdSet {
-    #[inline]
-    pub fn get(&self, id: i64) -> bool {
+    #[cfg(test)]
+    fn get(&self, id: i64) -> bool {
         self.set.get(id)
     }
 
@@ -2582,22 +2479,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "negative id -7")]
-    fn insert_atomic_names_a_negative_id_instead_of_blaming_pre_allocate() {
-        let mut s = IdSet::new();
-        s.pre_allocate(1_000);
-        s.insert_atomic(-7);
-    }
-
-    #[test]
-    #[should_panic(expected = "which pre_allocate did not cover")]
-    fn insert_atomic_past_the_pre_allocated_range_still_panics() {
-        let mut s = IdSet::new();
-        s.pre_allocate(1_000);
-        s.insert_atomic(1_i64 << 40);
-    }
-
-    #[test]
     fn atomic_setters_need_pre_allocate_not_a_prior_insert() {
         // A chunk populated by `insert` alone is an array chunk, which the
         // atomic setters cannot write under `&self`. The documented contract
@@ -2928,8 +2809,8 @@ mod tests {
         let mut s = IdSet::new();
         s.pre_allocate(NODE_SCALE);
         assert_eq!(s.allocated_chunk_count(), 0);
-        s.insert_atomic(5);
-        s.insert_atomic(NODE_SCALE);
+        assert!(s.try_insert_atomic(5));
+        assert!(s.try_insert_atomic(NODE_SCALE));
         assert_eq!(s.allocated_chunk_count(), 2);
         assert!(s.get(5) && s.get(NODE_SCALE) && !s.get(6));
         assert!(!s.try_insert_atomic(NODE_SCALE + (1 << ID_SHIFT)));
@@ -2995,7 +2876,7 @@ mod tests {
                 scope.spawn(move || {
                     start.wait();
                     for i in 0..1000 {
-                        assert!(s.insert_atomic_if_new(i * 8 + t));
+                        assert_eq!(s.try_insert_atomic_if_new(i * 8 + t), Some(true));
                     }
                 });
             }
@@ -3219,7 +3100,7 @@ mod tests {
                 let shared = &s;
                 scope.spawn(move || {
                     for id in (offset..10_000).step_by(8) {
-                        shared.insert_atomic(id);
+                        assert!(shared.try_insert_atomic(id));
                     }
                 });
             }

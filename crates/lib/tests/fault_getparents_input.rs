@@ -18,10 +18,8 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::getid::parse_ids;
-use pbfhogg::getparents::{GetparentsOptions, GetparentsStats, getparents};
 use pbfhogg::read::input::InputSource;
-use pbfhogg::write::WriteOptions;
+use pbfhogg::subset::{ElementIds, SelectParentsOptions, SelectParentsStats, select_parents};
 use pbfhogg::{Element, MemberId};
 
 use crate::common::{
@@ -125,8 +123,11 @@ fn write_replacement(path: &Path) {
 
 /// A node, a way and a relation, each with parents in the original input
 /// and each written itself (`add_self`).
-fn query() -> pbfhogg::getid::ElementIds {
-    parse_ids(&["n3".to_string(), "w1001".to_string(), "r2000".to_string()]).expect("parse ids")
+fn query() -> ElementIds {
+    ["n3", "w1001", "r2000"]
+        .map(|text| text.parse().expect("parse ID"))
+        .into_iter()
+        .collect()
 }
 
 fn run<'a>(
@@ -134,17 +135,16 @@ fn run<'a>(
     input: impl Into<InputSource<'a>>,
     output: &Path,
     host: &pbfhogg::host::Host,
-) -> pbfhogg::Result<GetparentsStats> {
-    getparents(
+) -> pbfhogg::Result<SelectParentsStats> {
+    select_parents(
         input,
         crate::common::out(output),
         &query(),
-        &GetparentsOptions { add_self: true },
-        &WriteOptions {
+        &SelectParentsOptions {
+            add_self: true,
             direct_reads: route.direct,
-            ..WriteOptions::default()
+            ..SelectParentsOptions::default()
         },
-        &pbfhogg::HeaderOverrides::default(),
         host,
     )
 }

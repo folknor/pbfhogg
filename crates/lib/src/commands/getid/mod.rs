@@ -1,12 +1,14 @@
 //! Extract or remove elements by ID. Equivalent to `osmium getid` / `osmium removeid`.
 
-use std::path::Path;
+mod ids;
+
+pub use ids::{ElementIds, parse_ids, read_id_file, read_ids_from_pbf};
 
 use crate::idset::IdSet;
 
 use super::output_header::{Declared, OutputFacts, Ways};
 use super::prepared::{Admission, Prepared, Slot, may_lose_tag_index, write_ordered};
-use super::relation_closure::{EdgeStore, RelationRefs};
+use super::relation_closure::{EdgeStore, References, RelationRefs};
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{
@@ -24,58 +26,12 @@ use crate::read::input::{InputFile, InputSource, PinnedInput};
 use crate::read::probe::require_indexdata;
 use crate::read::project_spans::{KindTally, RelationSpans, WaySpan, WaySpans};
 use crate::scan::classify::{KindExtents, ScheduledBlob};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
+use crate::write::compression::Compression;
 use crate::writer::PbfWriter;
-use crate::{Element, ElementKind, ElementReader, MemberId};
+use crate::{Element, ElementId, ElementKind, ElementReader, MemberId};
 
 use super::Result;
-
-// ---------------------------------------------------------------------------
-// ID parsing
-// ---------------------------------------------------------------------------
-
-/// Parsed element IDs grouped by type.
-/// Uses `IdSet` for O(1) membership testing at all scales.
-pub struct ElementIds {
-    pub node_ids: IdSet,
-    pub way_ids: IdSet,
-    pub relation_ids: IdSet,
-}
-
-impl ElementIds {
-    /// An empty set.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            node_ids: IdSet::new(),
-            way_ids: IdSet::new(),
-            relation_ids: IdSet::new(),
-        }
-    }
-
-    /// True when no ID of any type is present.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        !self.node_ids.has_any() && !self.way_ids.has_any() && !self.relation_ids.has_any()
-    }
-
-    fn insert(&mut self, kind: ElementKind, id: i64) {
-        match kind {
-            ElementKind::Node => self.node_ids.insert(id),
-            ElementKind::Way => self.way_ids.insert(id),
-            ElementKind::Relation => self.relation_ids.insert(id),
-        }
-    }
-
-    /// The set of one kind.
-    pub(super) fn of(&self, kind: ElementKind) -> &IdSet {
-        match kind {
-            ElementKind::Node => &self.node_ids,
-            ElementKind::Way => &self.way_ids,
-            ElementKind::Relation => &self.relation_ids,
-        }
-    }
-}
 
 /// What one `process_block` call emitted.
 ///
@@ -83,250 +39,15 @@ impl ElementIds {
 /// into a shared `ElementIds`; it hands back a small owned list instead
 /// and the sequential consumer merges. The list stays empty unless the
 /// caller asked for found-ID reporting, so the parallel path pays
-/// nothing when `--verbose-ids` is off.
+/// nothing otherwise.
 #[derive(Default)]
 struct BlockOutcome {
     nodes: u64,
     ways: u64,
     relations: u64,
     /// Requested IDs that were actually written. Empty unless the caller
-    /// set `GetidOptions::report_found`.
-    found: Vec<(ElementKind, i64)>,
-}
-
-/// A typed element reference accepted by `getid`, `getparents` and
-/// `inspect --show`.
-///
-/// The parser accepts both the compact form (`n123`) and the named form
-/// (`node/123`). It keeps signed IDs intact: a negative ID is an ID like any
-/// other, and every `i64` is accepted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ElementRef {
-    /// The referenced OSM element kind.
-    pub kind: ElementKind,
-    /// The signed OSM element ID.
-    pub id: i64,
-}
-
-impl std::str::FromStr for ElementRef {
-    type Err = crate::Error;
-
-    fn from_str(spec: &str) -> std::result::Result<Self, Self::Err> {
-        let (kind, id_str) = if let Some(id) = spec.strip_prefix("node/") {
-            (ElementKind::Node, id)
-        } else if let Some(id) = spec.strip_prefix("way/") {
-            (ElementKind::Way, id)
-        } else if let Some(id) = spec.strip_prefix("relation/") {
-            (ElementKind::Relation, id)
-        } else if let Some(id) = spec.strip_prefix('n') {
-            (ElementKind::Node, id)
-        } else if let Some(id) = spec.strip_prefix('w') {
-            (ElementKind::Way, id)
-        } else if let Some(id) = spec.strip_prefix('r') {
-            (ElementKind::Relation, id)
-        } else {
-            return Err(Error::invalid_argument(format!(
-                "invalid element spec '{spec}': expected n<id>, w<id>, r<id>, \
-                 node/<id>, way/<id>, or relation/<id>"
-            )));
-        };
-
-        let id = id_str.parse().map_err(|_| {
-            Error::invalid_argument(format!(
-                "invalid ID in '{spec}': '{id_str}' is not an integer"
-            ))
-        })?;
-        Ok(Self { kind, id })
-    }
-}
-
-/// Parse an ID spec like "n123", "w456", "r-789".
-///
-/// Any `i64` is accepted, negative ones and both extremes included: getid
-/// and getparents select by the exact signed ID. osmium refuses a negative
-/// text ID (and `LLONG_MIN`/`LLONG_MAX` as illegal) while matching every
-/// other ID by its absolute value; pbfhogg is exact instead.
-// The messages show the bad input value, which is more helpful for CLI users
-// than the underlying ParseIntError.
-fn parse_id_spec(spec: &str, default_type: Option<ElementKind>) -> Result<(ElementKind, i64)> {
-    // The optional default is deliberate: unlike osmium's implicit node
-    // default, pbfhogg requires an explicit --default-type for bare numbers.
-    if spec.len() < 2 {
-        if let Some(default) = default_type {
-            let id: i64 = spec.parse().map_err(|_| {
-                Error::invalid_argument(format!("invalid ID spec: {spec:?} (bad number)"))
-            })?;
-            return Ok((default, id));
-        }
-        return Err(Error::invalid_argument(format!(
-            "invalid ID spec: {spec:?} (expected n/w/r prefix + number)"
-        )));
-    }
-    let prefix = spec.as_bytes()[0];
-    if matches!(prefix, b'n' | b'w' | b'r') {
-        let element_ref: ElementRef = spec
-            .parse()
-            .map_err(|error: Error| error.context(format!("invalid ID spec: {spec:?}")))?;
-        return Ok((element_ref.kind, element_ref.id));
-    }
-    if let Some(default) = default_type {
-        let id: i64 = spec.parse().map_err(|_| {
-            Error::invalid_argument(format!("invalid ID spec: {spec:?} (bad number)"))
-        })?;
-        return Ok((default, id));
-    }
-    Err(Error::invalid_argument(format!(
-        "invalid ID spec: {spec:?} (expected prefix 'n', 'w', or 'r')"
-    )))
-}
-
-/// Parse ID specs from command-line arguments.
-// Retain this public wrapper for library compatibility.
-pub fn parse_ids(specs: &[String]) -> Result<ElementIds> {
-    parse_ids_with_default_type(specs, None)
-}
-
-/// Parse ID specs from command-line arguments with optional default element type for bare IDs.
-pub fn parse_ids_with_default_type(
-    specs: &[String],
-    default_type: Option<ElementKind>,
-) -> Result<ElementIds> {
-    let mut set = ElementIds::empty();
-    for spec in specs {
-        let (kind, id) = parse_id_spec(spec, default_type)?;
-        set.insert(kind, id);
-    }
-    Ok(set)
-}
-
-/// Parse ID specs from a file, one per line. See
-/// [`parse_ids_from_file_with_default_type`] for the line rules.
-// Retain this public wrapper for library compatibility.
-pub fn parse_ids_from_file(path: &Path) -> Result<ElementIds> {
-    parse_ids_from_file_with_default_type(path, None)
-}
-
-/// Parse ID specs from file with optional default element type for bare IDs.
-///
-/// Each line is read the way osmium's `read_id_file` (`id_file.cpp`, shared
-/// by `getid` and `removeid`) reads it: spaces - only spaces - are stripped
-/// from both ends, then everything from the first space or `#` onward is
-/// dropped, and an empty remainder is skipped. So `n123 # note` and
-/// `n123 anything` both mean `n123`, and a tab is part of the token, which
-/// makes `\tn123` an error in both tools.
-///
-/// This is deliberately not the `--expressions` reader's rule: osmium cuts
-/// expressions at `#` alone and strips nothing at line level (see
-/// `tag_expr::read_expressions_file`), because a space is meaningful inside
-/// an expression and never inside an id.
-///
-/// One deliberate difference: a single trailing `\r` is removed first, so a
-/// CRLF file reads like an LF one. osmium keeps it, which rejects `n123\r`
-/// and `n123#c\r` as illegal ids while accepting `n123 #c\r` (the space cut
-/// removes the `\r`); a line ending should not decide that.
-pub fn parse_ids_from_file_with_default_type(
-    path: &Path,
-    default_type: Option<ElementKind>,
-) -> Result<ElementIds> {
-    let contents = crate::read::input::read_to_string(path)?;
-    let specs: Vec<String> = contents
-        .split('\n')
-        .filter_map(id_file_token)
-        .map(ToString::to_string)
-        .collect();
-    // A bad id in a file is malformed input content, not a bad request: the
-    // spec parser's `InvalidArgument` is reclassified here, kept as the cause.
-    parse_ids_with_default_type(&specs, default_type).map_err(|error| {
-        Error::invalid_data_with(format!("invalid id file {}", path.display()), error)
-    })
-}
-
-/// The id token on one raw line of an id file, or `None` to skip the line.
-/// See [`parse_ids_from_file_with_default_type`] for the rules.
-fn id_file_token(raw: &str) -> Option<&str> {
-    let line = raw.strip_suffix('\r').unwrap_or(raw).trim_matches(' ');
-    let token = match line.find([' ', '#']) {
-        Some(pos) => &line[..pos],
-        None => line,
-    };
-    (!token.is_empty()).then_some(token)
-}
-
-/// Collect all element IDs from a PBF file.
-///
-/// Reads every node, way, and relation in the file and adds its ID to the
-/// returned `ElementIds`. No member or reference IDs are collected - only
-/// top-level element IDs (matching osmium's `--id-osm-file` behavior).
-///
-/// The header walk feeds every data blob to workers that project its IDs
-/// and enforce its kind claim. The consumer merges results into local sets.
-/// The full walk's framing verdict takes precedence, including a late
-/// partial index.
-///
-/// The input is opened once, and that one description serves the whole
-/// read, so a path reads one file without a pin. A caller that pins it
-/// anyway (the CLI pins every input before reading any) passes the pin.
-///
-/// `_direct_io` is accepted and not yet read: the schedule walk this reads
-/// through has no O_DIRECT route. The parameter is kept on purpose, as
-/// plumbing for the planned redesign of how `--direct-io` reaches each
-/// read; do not remove it as dead.
-pub fn parse_ids_from_pbf<'a>(
-    input: impl Into<InputSource<'a>>,
-    _direct_io: bool,
-    host: &crate::host::Host,
-) -> Result<ElementIds> {
-    let host = &host.enter()?;
-    let mut set = ElementIds::empty();
-
-    struct IdBatch {
-        node_ids: Vec<i64>,
-        way_ids: Vec<i64>,
-        relation_ids: Vec<i64>,
-    }
-
-    // Every element's ID, read through the shared ID projection on the
-    // scoped block validator. The three sets are independent unions, so
-    // the order between kinds does not matter.
-    let mut all_kinds = crate::element_kind::ElementKindSet::default();
-    for kind in [ElementKind::Node, ElementKind::Way, ElementKind::Relation] {
-        all_kinds.add(kind);
-    }
-    crate::scan::classify::stream_project_phase_unordered(
-        input.into(),
-        crate::scan::classify::StreamFilter::ALL,
-        crate::read::project_ids::IdScratch::default,
-        |buffer, scratch| {
-            scratch.lend(|scratch| {
-                let (crate::read::project_ids::KindIds { .. }, accepted) = buffer
-                    .project_ids_and_refs(|_, _| {
-                        crate::read::project_ids::KindIds::new(all_kinds, &mut *scratch)
-                    })?;
-                let mut batch = IdBatch {
-                    node_ids: Vec::new(),
-                    way_ids: Vec::new(),
-                    relation_ids: Vec::new(),
-                };
-                scratch.each(&accepted, |kind, id| {
-                    match kind {
-                        ElementKind::Node => batch.node_ids.push(id),
-                        ElementKind::Way => batch.way_ids.push(id),
-                        ElementKind::Relation => batch.relation_ids.push(id),
-                    }
-                    Ok(())
-                })?;
-                Ok(batch)
-            })
-        },
-        |batch| {
-            insert_all(&mut set.node_ids, batch.node_ids);
-            insert_all(&mut set.way_ids, batch.way_ids);
-            insert_all(&mut set.relation_ids, batch.relation_ids);
-        },
-        host,
-    )?;
-
-    Ok(set)
+    /// set `SelectByIdOptions::report_found`.
+    found: Vec<ElementId>,
 }
 
 /// Insert every ID of `ids` into `set`, whatever its sign.
@@ -336,85 +57,214 @@ fn insert_all(set: &mut IdSet, ids: impl IntoIterator<Item = i64>) {
     }
 }
 
-/// Merge two `ElementIds`s together (union).
-pub fn merge_id_sets(a: &mut ElementIds, b: &ElementIds) {
-    a.node_ids.merge_from(&b.node_ids);
-    a.way_ids.merge_from(&b.way_ids);
-    a.relation_ids.merge_from(&b.relation_ids);
-}
-
 // ---------------------------------------------------------------------------
-// Stats
+// Options and stats
 // ---------------------------------------------------------------------------
 
-/// The reference-following mode of [`getid`], as osmium's `getid -r`: the
-/// requested objects plus everything they reference. The members of
-/// requested relations, recursively through relations in relations
-/// (cycle-safe), then the nodes of every way requested or pulled in. With
-/// the setting that means something only there.
-pub struct AddReferenced {
-    /// Strip tags from every added object, of any kind, that was not itself
-    /// requested. A requested object keeps its tags even where something
-    /// else requested also references it.
-    pub remove_tags: bool,
-}
-
-/// Options for getid.
-pub struct GetidOptions {
-    /// `Some` runs the mode that adds referenced objects ([`AddReferenced`]).
-    /// `None` emits exact ID matches only; that mode has no setting of its
-    /// own, so there is nothing to refuse.
-    pub add_referenced: Option<AddReferenced>,
-    /// Collect the requested IDs that were actually written, into
-    /// [`GetidStats::found`].
-    ///
-    /// This is what `--verbose-ids` reports on. It is gathered on the
-    /// write path, where each emitted element is already in hand;
-    /// the alternative - decoding the finished output a second time -
-    /// roughly doubled the command's runtime for a diagnostic.
+/// Options of [`select_by_id`].
+#[derive(Clone, Debug)]
+pub struct SelectByIdOptions {
+    /// Whether to add the elements that the named ones refer to. The default
+    /// is [`Omit`](References::Omit): the named elements and nothing else.
+    pub references: References,
+    /// Return which of the named IDs were written, in
+    /// [`SelectByIdStats::found`]. This takes memory for another set, and no
+    /// other pass over a file.
     pub report_found: bool,
+    /// Compression of the blobs, all of which are encoded.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the input with `O_DIRECT`. Needs the `linux-direct-io` feature.
+    ///
+    /// Where the named elements are all that is selected, this covers every
+    /// read. Where references are followed, it covers only small reads of the
+    /// header and of the first blobs, which can still be what the system
+    /// refuses; the elements are read through the page cache. References are
+    /// followed when [`references`](Self::references) asks for them and a way
+    /// or a relation is named.
+    pub direct_reads: bool,
+    /// Accept input without indexdata, at the cost of decoding every blob.
+    /// Input with indexdata on only some of its blobs is refused all the
+    /// same.
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the ones [`select_by_id`] carries
+    /// over.
+    pub header: HeaderOverrides,
 }
 
-/// Statistics from a getid/removeid operation.
-pub struct GetidStats {
-    pub nodes_written: u64,
-    pub ways_written: u64,
-    pub relations_written: u64,
-    /// Elements in blobs that were copied through raw, as *claimed* by their
-    /// `BlobHeader.indexdata`.
+impl Default for SelectByIdOptions {
+    fn default() -> Self {
+        Self {
+            references: References::Omit,
+            report_found: false,
+            compression: Compression::default(),
+            backend: None,
+            direct_reads: false,
+            allow_unindexed: false,
+            header: HeaderOverrides::default(),
+        }
+    }
+}
+
+/// Options of [`remove_by_id`].
+#[derive(Clone, Debug, Default)]
+pub struct RemoveByIdOptions {
+    /// Compression of the blobs that are encoded. Blobs that are copied keep
+    /// the compression they have.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the input with `O_DIRECT`. Needs the `linux-direct-io` feature.
     ///
-    /// Kept apart from the `*_written` counters on purpose. Those are counted
-    /// from elements this command actually decoded; a raw-passthrough blob is
-    /// never decoded, so the only number available for it is the one the file
-    /// claims about itself - and nothing verifies that claim (`check --index`
-    /// exists to). Folding it in produced one "Wrote N elements" line mixing
-    /// observation with hearsay, and a lying indexdata moved N with no way for
-    /// the reader to tell. Reporting them separately keeps the headline true.
-    pub passthrough_claimed: u64,
-    /// The requested IDs that were written, when
-    /// [`GetidOptions::report_found`] was set. `None` otherwise -
-    /// distinguishing "not asked for" from "asked for, found nothing".
+    /// This covers every read of input without indexdata. Of input with
+    /// indexdata it covers only a small read of the first blobs, which can
+    /// still be what the system refuses; the rest is read through the page
+    /// cache.
+    pub direct_reads: bool,
+    /// Accept input without indexdata, at the cost of decoding every blob and
+    /// encoding all that is left. Input with indexdata on only some of its
+    /// blobs is refused all the same.
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the ones [`remove_by_id`] carries
+    /// over.
+    pub header: HeaderOverrides,
+}
+
+/// What [`select_by_id`] wrote, in records: an ID that the input holds more
+/// than once counts each time.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct SelectByIdStats {
+    /// Nodes written.
+    pub nodes_written: u64,
+    /// Ways written.
+    pub ways_written: u64,
+    /// Relations written.
+    pub relations_written: u64,
+    /// The named IDs of which an element was written, if
+    /// [`report_found`](SelectByIdOptions::report_found) asked for them.
+    /// Elements added as references are not among them. The input has none
+    /// of the others, unless its indexdata is wrong.
     pub found: Option<ElementIds>,
 }
 
-impl GetidStats {
+impl SelectByIdStats {
+    fn new(report_found: bool) -> Self {
+        Self {
+            nodes_written: 0,
+            ways_written: 0,
+            relations_written: 0,
+            found: report_found.then(ElementIds::new),
+        }
+    }
+
+    fn add(&mut self, outcome: BlockOutcome) {
+        self.nodes_written += outcome.nodes;
+        self.ways_written += outcome.ways;
+        self.relations_written += outcome.relations;
+        if let Some(found) = self.found.as_mut() {
+            found.extend(outcome.found);
+        }
+    }
+
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let total = self.nodes_written + self.ways_written + self.relations_written;
-        writeln!(
+        write_counts(
             w,
-            "Wrote {total} elements: {} nodes, {} ways, {} relations",
-            self.nodes_written, self.ways_written, self.relations_written,
+            self.nodes_written,
+            self.ways_written,
+            self.relations_written,
+        )
+    }
+}
+
+/// What [`remove_by_id`] wrote.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoveByIdStats {
+    /// Nodes written from blobs that were decoded.
+    pub nodes_written: u64,
+    /// Ways written from blobs that were decoded.
+    pub ways_written: u64,
+    /// Relations written from blobs that were decoded.
+    pub relations_written: u64,
+    /// Elements in the blobs that were copied without decoding them, as
+    /// their indexdata has it. Nobody counted them: where the indexdata is
+    /// wrong, so is this number. It stops at [`u64::MAX`].
+    // Kept apart from the counters above on purpose. Folding it in produced
+    // one "Wrote N elements" line mixing observation with hearsay, and a
+    // lying indexdata moved N with no way for the reader to tell. Reporting
+    // them separately keeps the headline true.
+    pub elements_copied_claimed: u64,
+}
+
+impl RemoveByIdStats {
+    /// The command line's summary.
+    #[doc(hidden)]
+    pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        write_counts(
+            w,
+            self.nodes_written,
+            self.ways_written,
+            self.relations_written,
         )?;
-        if self.passthrough_claimed > 0 {
+        if self.elements_copied_claimed > 0 {
             writeln!(
                 w,
                 "Plus {} elements in raw-passthrough blobs, per their indexdata \
                  (unverified)",
-                self.passthrough_claimed,
+                self.elements_copied_claimed,
             )?;
         }
-
         Ok(())
+    }
+}
+
+/// The summary line of the selections by ID and of the parents.
+pub(super) fn write_counts(
+    w: &mut impl std::io::Write,
+    nodes: u64,
+    ways: u64,
+    relations: u64,
+) -> std::io::Result<()> {
+    let total = nodes + ways + relations;
+    writeln!(
+        w,
+        "Wrote {total} elements: {nodes} nodes, {ways} ways, {relations} relations"
+    )
+}
+
+/// What [`scan_by_id`] takes of the options of either operation.
+struct ScanOptions<'a> {
+    compression: Compression,
+    backend: Option<OutputBackend>,
+    direct_reads: bool,
+    header: &'a HeaderOverrides,
+}
+
+impl<'a> From<&'a SelectByIdOptions> for ScanOptions<'a> {
+    fn from(options: &'a SelectByIdOptions) -> Self {
+        Self {
+            compression: options.compression,
+            backend: options.backend,
+            direct_reads: options.direct_reads,
+            header: &options.header,
+        }
+    }
+}
+
+impl<'a> From<&'a RemoveByIdOptions> for ScanOptions<'a> {
+    fn from(options: &'a RemoveByIdOptions) -> Self {
+        Self {
+            compression: options.compression,
+            backend: options.backend,
+            direct_reads: options.direct_reads,
+            header: &options.header,
+        }
     }
 }
 
@@ -422,49 +272,115 @@ impl GetidStats {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Extract elements matching the given IDs.
+/// Write the elements with the given IDs to a new PBF.
 ///
-/// With `opts.add_referenced` set, the objects the requested ones reference
-/// are also included ([`AddReferenced`]). Otherwise, only exact ID matches
-/// are output.
+/// With [`SelectByIdOptions::references`], the elements that those refer to
+/// are added: see [`References`] for the rule.
 ///
-/// Every route opens the input more than once, so the input must be a
-/// regular file (`InvalidArgument` otherwise) and is
-/// pinned for the run once the options are accepted (see [`PinnedInput`]
-/// and [`InputSource::pin`]); a caller may pin it first and pass the pin.
-/// Where a later open cannot reach the pinned file, an input replaced
-/// mid-run fails with `InputReplaced`.
-pub fn getid<'a>(
+/// - An ID the input holds more than once, as in a file with history, is
+///   taken with all its records.
+/// - An ID the input does not have is no error.
+///   [`report_found`](SelectByIdOptions::report_found) tells which were
+///   written.
+/// - Without any IDs the output has a header and no elements.
+///
+/// # Input
+///
+/// The input can be in any order, and the output keeps it. The input is read
+/// more than once, and pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// With indexdata, only blobs whose range of IDs can hold one that is wanted
+/// are read. The exception is a relation that is named when references are
+/// followed: the first pass then reads all blobs of relations. Indexdata is
+/// trusted:
+/// where it is wrong, elements can be missing without an error. Nor is what
+/// the selection has no use for checked, so that it succeeds does not mean
+/// that the input is sound.
+///
+/// # Output
+///
+/// The output has a header of its own. It carries over whether the input is
+/// sorted and has history, the source, the replication state and the bounding
+/// box. If the input declares `LocationsOnWays`, so does the output, and its
+/// ways keep their locations. [`header`](SelectByIdOptions::header) comes
+/// last.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::subset#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has
+///   no indexdata and
+///   [`allow_unindexed`](SelectByIdOptions::allow_unindexed) is off, or only
+///   some of the blobs have it, whatever the options.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
+///   blob was seen not to be what its indexdata claims. Not every such blob
+///   is noticed.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): the input declares
+///   `LocationsOnWays`, but a way to be written lacks locations.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
+///   a regular file, or this build lacks the feature that the output backend
+///   needs.
+/// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): an element, or the
+///   header with the fields set through [`header`](SelectByIdOptions::header),
+///   does not fit a PBF blob on its own.
+///
+/// # Example
+///
+/// Take a route with its ways and their nodes.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::subset::{ElementIds, References, SelectByIdOptions, select_by_id};
+/// use pbfhogg::{ElementId, Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let route: ElementId = "r20828".parse()?;
+/// let stats = select_by_id(
+///     Path::new("denmark.osm.pbf"),
+///     Output::new(Path::new("route.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &ElementIds::from_iter([route]),
+///     &SelectByIdOptions {
+///         references: References::Include,
+///         ..SelectByIdOptions::default()
+///     },
+///     host,
+/// )?;
+/// println!("{} ways", stats.ways_written);
+/// # Ok(())
+/// # }
+/// ```
+pub fn select_by_id<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
     ids: &ElementIds,
-    opts: &GetidOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SelectByIdOptions,
     host: &crate::host::Host,
-) -> Result<GetidStats> {
+) -> Result<SelectByIdStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = getid_to(input, &output, ids, opts, write, overrides, host)?;
+    let result = select_by_id_to(input, &output, ids, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`getid`] writing to a borrowed output it does not publish.
+/// [`select_by_id`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn getid_to<'a>(
+pub(crate) fn select_by_id_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
     ids: &ElementIds,
-    opts: &GetidOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SelectByIdOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<GetidStats> {
+) -> Result<SelectByIdStats> {
     // Every route opens the input more than once, each open its own open
     // file description (the indexdata probe and the include scan's reader;
-    // `add_referenced`'s one schedule walk, whose
+    // the reference route's one schedule walk, whose
     // descriptor serves every reference phase, and pass 2's reader), and each is
     // derived from this one pin, so a file renamed over the input mid-run
     // cannot be read partly from each: where `/proc/self/fd` reopens the pin
@@ -475,18 +391,16 @@ pub(crate) fn getid_to<'a>(
     let input = &pin;
     // Every element is still matched against the requested IDs on a forced
     // run; what is lost is the blob skipping. On indexed input every path
-    // skips on kind and ID range; `add_referenced`'s first relation read
+    // skips on kind and ID range; the first relation read of the reference route
     // alone reads every relation blob. On a forced unindexed run the include
-    // scan reads every blob, and `add_referenced`'s first read does, while
+    // scan reads every blob, and the reference route's first read does, while
     // its later reads skip by the extents that read observed.
     // `--add-referenced` with no way or relation requested pulls nothing in
     // (only ways and relations reference anything), so it is plain include
     // and runs on the include scan.
-    let add_referenced = opts
-        .add_referenced
-        .as_ref()
-        .filter(|_| ids.way_ids.has_any() || ids.relation_ids.has_any());
-    let reason = if add_referenced.is_some() {
+    let follow = options.references != References::Omit
+        && (ids.way_ids.has_any() || ids.relation_ids.has_any());
+    let reason = if follow {
         "input PBF has no blob-level indexdata. Without it, the first reference pass \
          decompresses every blob before the later passes can skip blobs by element \
          type or ID range."
@@ -495,7 +409,13 @@ pub(crate) fn getid_to<'a>(
          element type or ID range, so blobs holding none of the requested IDs are \
          decompressed too."
     };
-    let has_indexdata = require_indexdata(input, write.direct_reads, write.force, reason, host)?;
+    let has_indexdata = require_indexdata(
+        input,
+        options.direct_reads,
+        options.allow_unindexed,
+        reason,
+        host,
+    )?;
 
     // A partially indexed file (indexdata on some data blobs and not others,
     // in either order) is refused on every path: the include and removal
@@ -505,32 +425,22 @@ pub(crate) fn getid_to<'a>(
     // first data blob is refused by the probe above before that, unless
     // `--force`. reference/indexdata-trust.md, "Missing and partial
     // indexdata".
-    let result = if let Some(add) = add_referenced {
-        getid_with_refs(
-            input,
-            output,
-            ids,
-            add,
-            opts.report_found,
-            write,
-            overrides,
-            host,
-        )?
+    let result = if follow {
+        getid_with_refs(input, output, ids, options, host)?
     } else {
         let selection = IdSelection {
             ids,
             pulled: None,
             include_matches: true,
             strip_tags: false,
-            report_found: opts.report_found,
+            report_found: options.report_found,
         };
         scan_by_id(
             input,
             output,
             selection,
             has_indexdata,
-            write,
-            overrides,
+            &options.into(),
             host,
         )?
     };
@@ -543,48 +453,110 @@ pub(crate) fn getid_to<'a>(
     Ok(result)
 }
 
-/// Remove elements matching the given IDs (output everything else).
+/// Write all elements of a PBF but those with the given IDs to a new one.
 ///
-/// Requires blob-level indexdata so the invert-mode raw-passthrough fast
-/// path at `remove_by_id` can skip re-encoding non-matching blobs. On a
-/// non-indexed PBF the fast path is unreachable and every blob would
-/// decode-and-re-encode silently; `--force` overrides.
+/// - An ID the input holds more than once, as in a file with history, is
+///   removed with all its records.
+/// - An ID the input does not have is no error.
+/// - What other elements refer to is left as it is: a way keeps its reference
+///   to a removed node, a relation its removed member.
+/// - Without any IDs all elements are written.
 ///
-/// The input is opened twice (the indexdata probe, then the walk), so it
-/// is pinned as in [`getid`], with the same refusals.
-pub fn removeid<'a>(
+/// # Input
+///
+/// The input can be in any order, and the output keeps it. The input is
+/// opened twice, and pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// With indexdata, a blob whose range of IDs can hold none of those to remove
+/// is copied as it is, without decoding it. Indexdata is trusted: where it is
+/// wrong, elements that should go can stay without an error. Nor is a blob
+/// that is copied checked, so that the removal succeeds does not mean that
+/// the input is sound.
+///
+/// # Output
+///
+/// The output has a header of its own. It carries over whether the input is
+/// sorted and has history, the source, the replication state and the bounding
+/// box. If the input declares `LocationsOnWays`, so does the output, and its
+/// ways keep their locations. What else pbfhogg can store with ways for later
+/// runs is declared only if the input has indexdata and no way is named.
+/// [`header`](RemoveByIdOptions::header) comes last.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::subset#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has
+///   no indexdata and
+///   [`allow_unindexed`](RemoveByIdOptions::allow_unindexed) is off, or only
+///   some of the blobs have it, whatever the options.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
+///   blob holds another kind of element than its indexdata claims.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): the input declares
+///   `LocationsOnWays`, but a way that has to be encoded lacks locations.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
+///   a regular file, or this build lacks the feature that the output backend
+///   needs.
+/// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): an element, or the
+///   header with the fields set through [`header`](RemoveByIdOptions::header),
+///   does not fit a PBF blob on its own.
+///
+/// # Example
+///
+/// Take out everything that is also in another file.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::subset::{ElementIds, RemoveByIdOptions, remove_by_id};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let roads = ElementIds::from_pbf(Path::new("roads.osm.pbf"), host)?;
+/// remove_by_id(
+///     Path::new("denmark.osm.pbf"),
+///     Output::new(Path::new("rest.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &roads,
+///     &RemoveByIdOptions::default(),
+///     host,
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn remove_by_id<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
     ids: &ElementIds,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &RemoveByIdOptions,
     host: &crate::host::Host,
-) -> Result<GetidStats> {
+) -> Result<RemoveByIdStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = removeid_to(input, &output, ids, write, overrides, host)?;
+    let result = remove_by_id_to(input, &output, ids, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`removeid`] writing to a borrowed output it does not publish.
+/// [`remove_by_id`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn removeid_to<'a>(
+pub(crate) fn remove_by_id_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
     ids: &ElementIds,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &RemoveByIdOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<GetidStats> {
-    // The probe and the scan each open the input; see `getid_to`.
+) -> Result<RemoveByIdStats> {
+    // The probe and the scan each open the input; see `select_by_id_to`.
     let pin = input.into().pin(host)?;
     let input = &pin;
     let indexed = require_indexdata(
         input,
-        write.direct_reads,
-        write.force,
+        options.direct_reads,
+        options.allow_unindexed,
         "input PBF has no blob-level indexdata. Without indexdata, the \
          invert-mode raw-passthrough fast path is unreachable and every \
          blob is decompressed and re-encoded (significantly slower).",
@@ -598,10 +570,16 @@ pub(crate) fn removeid_to<'a>(
         report_found: false,
     };
     if indexed {
-        remove_by_id(input, output, &selection, write, overrides, host)
+        remove_indexed(input, output, &selection, options, host)
     } else {
         // Nothing can be copied whole, so every blob is decoded.
-        scan_by_id(input, output, selection, false, write, overrides, host)
+        let written = scan_by_id(input, output, selection, false, &options.into(), host)?;
+        Ok(RemoveByIdStats {
+            nodes_written: written.nodes_written,
+            ways_written: written.ways_written,
+            relations_written: written.relations_written,
+            elements_copied_claimed: 0,
+        })
     }
 }
 
@@ -698,7 +676,7 @@ impl Removal<'_> {
 
 /// A removal's counts, folded in frame order.
 struct RemovalTally {
-    stats: GetidStats,
+    stats: RemoveByIdStats,
     blobs_copied: u64,
     osmdata_blobs: u64,
 }
@@ -711,8 +689,8 @@ impl RemovalTally {
                 // The count is what the file says about itself, not something
                 // this command observed, so it stays apart from `*_written`.
                 // Saturating: a lying count must not panic or wrap.
-                let total = self.stats.passthrough_claimed.saturating_add(claimed);
-                self.stats.passthrough_claimed = total;
+                let total = self.stats.elements_copied_claimed.saturating_add(claimed);
+                self.stats.elements_copied_claimed = total;
                 self.blobs_copied += 1;
                 writer.write_raw_owned(frame)
             }
@@ -736,14 +714,13 @@ impl RemovalTally {
 /// The input is read through the page cache even when the run asked for
 /// direct reads.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-fn remove_by_id(
+fn remove_indexed(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     selection: &IdSelection<'_>,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &RemoveByIdOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<GetidStats> {
+) -> Result<RemoveByIdStats> {
     use crate::blob::{BlobKind, decode_blob_to_headerblock};
 
     // Every way blob is copied whole when no way ID is requested (an
@@ -782,13 +759,13 @@ fn remove_by_id(
     } else {
         coords.rewritten()
     });
-    let built = super::output_header::build_one(&header, &facts, overrides, host)?;
+    let built = super::output_header::build_one(&header, &facts, &options.header, host)?;
     let declared: Declared = built.declared;
     let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
-        write.compression,
+        options.compression,
         &built.bytes,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -797,18 +774,12 @@ fn remove_by_id(
         ways_copied,
         coords,
         declared,
-        limits: crate::commands::split::Limits::new(write.compression),
+        limits: crate::commands::split::Limits::new(options.compression),
         metrics: &host.invocation.metrics().writer,
     };
 
     let mut tally = RemovalTally {
-        stats: GetidStats {
-            nodes_written: 0,
-            passthrough_claimed: 0,
-            ways_written: 0,
-            relations_written: 0,
-            found: None,
-        },
+        stats: RemoveByIdStats::default(),
         blobs_copied: 0,
         osmdata_blobs: 0,
     };
@@ -905,31 +876,24 @@ fn scan_by_id(
     output: &crate::output::BoundOutput,
     selection: IdSelection<'_>,
     selects: bool,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ScanOptions<'_>,
     host: &crate::host::Entered<'_>,
-) -> Result<GetidStats> {
+) -> Result<SelectByIdStats> {
     host.invocation.marker("GETID_SCAN_START");
-    let reader = ElementReader::open_in(input, write.direct_reads, host)?.refusing_kind_claims();
+    let reader = ElementReader::open_in(input, options.direct_reads, host)?.refusing_kind_claims();
     let coords = crate::owned::WayCoords::of_input(reader.header());
     let mut writer = writer_from_header(
         output,
-        write.compression,
+        options.compression,
         reader.header(),
         &OutputFacts::carry(coords.rewritten()),
-        overrides,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        options.header,
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
     let limits = crate::commands::split::Limits::new(writer.compression());
     let skipped = std::sync::atomic::AtomicU64::new(0);
-    let mut stats = GetidStats {
-        nodes_written: 0,
-        passthrough_claimed: 0,
-        ways_written: 0,
-        relations_written: 0,
-        found: selection.report_found.then(ElementIds::empty),
-    };
+    let mut stats = SelectByIdStats::new(selection.report_found);
     let transform = SelectedIds {
         selection,
         selects,
@@ -944,14 +908,7 @@ fn scan_by_id(
         for frame in frames {
             writer.write_encoded_frame(frame)?;
         }
-        stats.nodes_written += outcome.nodes;
-        stats.ways_written += outcome.ways;
-        stats.relations_written += outcome.relations;
-        if let Some(found) = stats.found.as_mut() {
-            for (kind, id) in outcome.found {
-                found.insert(kind, id);
-            }
-        }
+        stats.add(outcome);
         Ok(())
     })?;
     let blobs_skipped = skipped.load(std::sync::atomic::Ordering::Relaxed);
@@ -986,51 +943,37 @@ fn claims_a_queried_id(ids: &ElementIds, idx: &crate::blob_meta::BlobIndex) -> b
 // Two-pass getid with --add-referenced
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn getid_with_refs(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     ids: &ElementIds,
-    add: &AddReferenced,
-    report_found: bool,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SelectByIdOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<GetidStats> {
+) -> Result<SelectByIdStats> {
     getid_with_refs_keeping(
         crate::tunables::GETID_PREPARED_WAY_BYTES,
         input,
         output,
         ids,
-        add,
-        report_found,
-        write,
-        overrides,
+        options,
         host,
     )
 }
 
 /// [`getid_with_refs`], keeping at most `prepared_bytes` of encoded ways
 /// between the way phase and pass 2.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn getid_with_refs_keeping(
     prepared_bytes: usize,
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     ids: &ElementIds,
-    add: &AddReferenced,
-    report_found: bool,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SelectByIdOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<GetidStats> {
-    let mut stats = GetidStats {
-        nodes_written: 0,
-        passthrough_claimed: 0,
-        ways_written: 0,
-        relations_written: 0,
-        found: report_found.then(ElementIds::empty),
-    };
+) -> Result<SelectByIdStats> {
+    let strip_tags = options.references == References::IncludeWithoutTags;
+    let report_found = options.report_found;
+    let mut stats = SelectByIdStats::new(report_found);
 
     // Pass 1: follow the references, as osmium's `getid -r` does
     // (`find_referenced_objects`): the members of requested relations,
@@ -1050,12 +993,12 @@ fn getid_with_refs_keeping(
     // whole by the first phase only, which observes what each blob holds;
     // the later reads select by those observations. A partially indexed
     // file is refused by the walk as on every
-    // getid path (see `getid_to`); a blob whose claim its contents
+    // getid path (see `select_by_id_to`); a blob whose claim its contents
     // contradict is refused when a phase decodes it. Only a request naming
     // a way or a relation comes here: nodes alone pull nothing in, and that
     // request is plain include.
     host.invocation.marker("GETID_PASS1_START");
-    let mut pulled = ElementIds::empty();
+    let mut pulled = ElementIds::new();
     let (schedules, indexes, shared_file) =
         crate::scan::classify::build_classify_schedules_split_with_claims(input, host)?;
     // An indexed file's blobs are planned by kind and claimed range. An
@@ -1126,15 +1069,15 @@ fn getid_with_refs_keeping(
     // selection is not final yet. Read early, a failure is still reported by
     // pass 2, and the way phase then only collects references.
     let read_header =
-        || ElementReader::open_in(input, write.direct_reads, host).map(|r| r.header().clone());
+        || ElementReader::open_in(input, options.direct_reads, host).map(|r| r.header().clone());
     let early_header = pulled.way_ids.has_any().then(read_header);
-    let limits = crate::commands::split::Limits::new(write.compression);
+    let limits = crate::commands::split::Limits::new(options.compression);
     let mut prepared = Prepared::default();
     if pulled.way_ids.has_any() {
         host.invocation.marker("GETID_WAYS_START");
         let preparation = match &early_header {
             Some(Ok(header)) => Some(WayPreparation {
-                strip_tags: add.remove_tags,
+                strip_tags,
                 report_found,
                 coords: crate::owned::WayCoords::of_input(header),
                 limits: &limits,
@@ -1218,11 +1161,11 @@ fn getid_with_refs_keeping(
     let coords = crate::owned::WayCoords::of_input(&header);
     let mut writer = writer_from_header(
         output,
-        write.compression,
+        options.compression,
         &header,
         &OutputFacts::carry(coords.rewritten()),
-        overrides,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        &options.header,
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -1230,7 +1173,7 @@ fn getid_with_refs_keeping(
         ids,
         pulled: (!pulled.is_empty()).then_some(&pulled),
         include_matches: true,
-        strip_tags: add.remove_tags,
+        strip_tags,
         report_found,
     };
     write_ordered(
@@ -1259,14 +1202,7 @@ fn getid_with_refs_keeping(
                     outcome
                 }
             };
-            stats.nodes_written += outcome.nodes;
-            stats.ways_written += outcome.ways;
-            stats.relations_written += outcome.relations;
-            if let Some(found) = stats.found.as_mut() {
-                for (kind, id) in outcome.found {
-                    found.insert(kind, id);
-                }
-            }
+            stats.add(outcome);
             Ok(())
         },
         host,
@@ -1868,7 +1804,7 @@ impl PreparedWays {
     fn retained_bytes(&self) -> usize {
         size_of::<(u64, Self)>()
             + self.frames.capacity() * size_of::<crate::writer::EncodedFrame>()
-            + self.outcome.found.capacity() * size_of::<(ElementKind, i64)>()
+            + self.outcome.found.capacity() * size_of::<ElementId>()
             + self
                 .frames
                 .iter()
@@ -1941,7 +1877,7 @@ fn process_selection(
             let (kind, id) = element.kind_id();
             if selection.report_found && selection.include_matches && selection.ids.of(kind).get(id)
             {
-                outcome.found.push((kind, id));
+                outcome.found.push(ElementId { kind, id });
             }
             if let Element::Way(way) = &element {
                 on_way(way);
@@ -2052,236 +1988,17 @@ impl<'a> SelectedEncoder<'a> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::MemberId;
-    use crate::writer::Compression;
+    use std::path::Path;
 
-    #[test]
-    fn parse_node_id() {
-        let (prefix, id) = parse_id_spec("n123", None).unwrap();
-        assert_eq!(prefix, ElementKind::Node);
-        assert_eq!(id, 123);
+    fn parse_ids(specs: &[String]) -> Result<ElementIds> {
+        super::parse_ids(specs, None)
     }
 
-    #[test]
-    fn parse_way_id() {
-        let (prefix, id) = parse_id_spec("w456", None).unwrap();
-        assert_eq!(prefix, ElementKind::Way);
-        assert_eq!(id, 456);
-    }
-
-    #[test]
-    fn parse_relation_id() {
-        let (prefix, id) = parse_id_spec("r789", None).unwrap();
-        assert_eq!(prefix, ElementKind::Relation);
-        assert_eq!(id, 789);
-    }
-
-    #[test]
-    fn element_ref_parser_accepts_short_and_named_types() {
-        for (spec, kind, id) in [
-            ("n123", ElementKind::Node, 123),
-            ("node/123", ElementKind::Node, 123),
-            ("w456", ElementKind::Way, 456),
-            ("way/456", ElementKind::Way, 456),
-            ("r789", ElementKind::Relation, 789),
-            ("relation/789", ElementKind::Relation, 789),
-            ("node/-5", ElementKind::Node, -5),
-        ] {
-            let element_ref = spec.parse::<ElementRef>().unwrap();
-            assert_eq!(element_ref.kind, kind);
-            assert_eq!(element_ref.id, id);
+    fn following(references: References) -> SelectByIdOptions {
+        SelectByIdOptions {
+            references,
+            ..SelectByIdOptions::default()
         }
-    }
-
-    #[test]
-    fn parse_large_id() {
-        let (prefix, id) = parse_id_spec("n9876543210", None).unwrap();
-        assert_eq!(prefix, ElementKind::Node);
-        assert_eq!(id, 9_876_543_210);
-    }
-
-    #[test]
-    fn parse_invalid_prefix() {
-        crate::test_support::assert_err_kind!(
-            parse_id_spec("x123", None),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("expected prefix"),
-        );
-    }
-
-    #[test]
-    fn parse_missing_number() {
-        crate::test_support::assert_err_kind!(
-            parse_id_spec("n", None),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("prefix + number"),
-        );
-    }
-
-    #[test]
-    fn parse_bad_number() {
-        crate::test_support::assert_err_kind!(
-            parse_id_spec("nabc", None),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("is not an integer"),
-        );
-    }
-
-    #[test]
-    fn parse_too_short() {
-        crate::test_support::assert_err_kind!(
-            parse_id_spec("n", None),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("prefix + number"),
-        );
-        crate::test_support::assert_err_kind!(
-            parse_id_spec("", None),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("prefix + number"),
-        );
-    }
-
-    /// osmium's `read_id_file`: strip spaces, cut at the first space or `#`,
-    /// skip empty. The previous reader honoured `#` only at line start, so
-    /// `n123 # note` was an error here and `n123` in osmium.
-    #[test]
-    fn id_file_token_follows_the_osmium_reader() {
-        assert_eq!(id_file_token("n123"), Some("n123"));
-        assert_eq!(id_file_token("  n123  "), Some("n123"));
-        assert_eq!(id_file_token("n123 # note"), Some("n123"));
-        assert_eq!(id_file_token("n123#note"), Some("n123"));
-        assert_eq!(id_file_token("n123 w456"), Some("n123"));
-        assert_eq!(id_file_token("# comment"), None);
-        assert_eq!(id_file_token("   # indented comment"), None);
-        assert_eq!(id_file_token(""), None);
-        assert_eq!(id_file_token("   "), None);
-        // CRLF line endings: one trailing CR is a line ending, not id text.
-        assert_eq!(id_file_token("n123\r"), Some("n123"));
-        assert_eq!(id_file_token("n123#c\r"), Some("n123"));
-        assert_eq!(id_file_token("\r"), None);
-        // Tabs are not whitespace here, as in osmium: the token keeps them
-        // and fails to parse.
-        assert_eq!(id_file_token("\tn123"), Some("\tn123"));
-        crate::test_support::assert_err_kind!(
-            parse_id_spec("\tn123", None),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("expected prefix"),
-        );
-        crate::test_support::assert_err_kind!(
-            parse_id_spec("n123\t", None),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("is not an integer"),
-        );
-    }
-
-    #[test]
-    fn id_file_inline_comments_and_crlf() {
-        let dir = crate::path_guard::tests::scratch();
-        let path = dir.path().join("ids.txt");
-        std::fs::write(
-            &path,
-            "# header\r\nn1 # first\r\nw10#way\r\n\r\n  r7  extra\r\n",
-        )
-        .unwrap();
-        let ids = parse_ids_from_file(&path).unwrap();
-        assert!(ids.node_ids.get(1));
-        assert!(ids.way_ids.get(10));
-        assert!(ids.relation_ids.get(7));
-        assert!(!ids.node_ids.get(7));
-
-        std::fs::write(&path, "n1\n\tn2\n").unwrap();
-        crate::test_support::assert_err_kind!(
-            parse_ids_from_file(&path),
-            crate::ErrorKind::InvalidData { msg, .. } if msg.contains("invalid id file"),
-            "a tab-led id is an illegal id, as in osmium"
-        );
-    }
-
-    #[test]
-    fn parse_ids_mixed() {
-        let specs: Vec<String> = vec!["n1", "n2", "w10", "r100"]
-            .into_iter()
-            .map(ToString::to_string)
-            .collect();
-        let set = parse_ids(&specs).unwrap();
-        assert!(set.node_ids.get(1));
-        assert!(set.node_ids.get(2));
-        assert!(!set.node_ids.get(3));
-        assert!(set.way_ids.get(10));
-        assert!(set.relation_ids.get(100));
-    }
-
-    #[test]
-    fn parse_ids_accept_named_type_forms() {
-        let specs: Vec<String> = vec!["node/1", "way/10", "relation/100"]
-            .into_iter()
-            .map(ToString::to_string)
-            .collect();
-        let set = parse_ids(&specs).unwrap();
-        assert!(set.node_ids.get(1));
-        assert!(set.way_ids.get(10));
-        assert!(set.relation_ids.get(100));
-    }
-
-    #[test]
-    fn parse_bare_id_with_default_type_node() {
-        let (prefix, id) = parse_id_spec("42", Some(ElementKind::Node)).unwrap();
-        assert_eq!(prefix, ElementKind::Node);
-        assert_eq!(id, 42);
-    }
-
-    #[test]
-    fn parse_ids_bare_with_default_type_way() {
-        let specs: Vec<String> = vec!["1", "2", "w10", "r100"]
-            .into_iter()
-            .map(ToString::to_string)
-            .collect();
-        let set = parse_ids_with_default_type(&specs, Some(ElementKind::Way)).unwrap();
-        assert!(!set.node_ids.has_any());
-        assert!(set.way_ids.get(1));
-        assert!(set.way_ids.get(2));
-        assert!(set.way_ids.get(10));
-        assert!(set.relation_ids.get(100));
-    }
-
-    #[test]
-    fn parse_ids_bare_without_default_type_errors() {
-        let specs: Vec<String> = vec!["123".to_string()];
-        crate::test_support::assert_err_kind!(
-            parse_ids_with_default_type(&specs, None),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("expected prefix"),
-        );
-    }
-
-    #[test]
-    fn parse_accepts_every_signed_id() {
-        assert_eq!(parse_id_spec("n-1", None).unwrap(), (ElementKind::Node, -1));
-        assert_eq!(
-            parse_id_spec("w-42", None).unwrap(),
-            (ElementKind::Way, -42)
-        );
-        assert_eq!(
-            parse_id_spec("relation/-7", None).unwrap(),
-            (ElementKind::Relation, -7)
-        );
-        assert_eq!(
-            parse_id_spec("-5", Some(ElementKind::Node)).unwrap(),
-            (ElementKind::Node, -5)
-        );
-        assert_eq!(
-            parse_id_spec("n-9223372036854775808", None).unwrap(),
-            (ElementKind::Node, i64::MIN)
-        );
-        assert_eq!(
-            parse_id_spec("w9223372036854775807", None).unwrap(),
-            (ElementKind::Way, i64::MAX)
-        );
-        // One past either extreme is still a bad number.
-        crate::test_support::assert_err_kind!(
-            parse_id_spec("n-9223372036854775809", None),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("is not an integer"),
-        );
-        crate::test_support::assert_err_kind!(
-            parse_id_spec("-", Some(ElementKind::Node)),
-            crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("bad number"),
-        );
-        // A source holding only negative IDs is not an empty request.
-        let ids = parse_ids(&["n-3".to_owned()]).unwrap();
-        assert!(!ids.is_empty());
-        assert!(ids.node_ids.get(-3) && !ids.node_ids.get(3));
     }
 
     /// Write one sorted node blob per slice, every blob indexed.
@@ -2384,8 +2101,7 @@ mod tests {
             &staged,
             id_selection(&query),
             true,
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
+            &(&SelectByIdOptions::default()).into(),
             &host,
         )
         .unwrap();
@@ -2465,10 +2181,7 @@ mod tests {
             &PinnedInput::pin(&input, &host).unwrap(),
             &staged,
             &ids,
-            &AddReferenced { remove_tags: false },
-            false,
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
+            &following(References::Include),
             &host,
         )
         .unwrap();
@@ -2538,7 +2251,6 @@ mod tests {
         let input = dir.path().join("input.pbf");
         write_blocks(&input, &[1, 2, 3], Some((10, &[1, 2])), true);
         let ids = parse_ids(&["w10".to_owned()]).unwrap();
-        let add = AddReferenced { remove_tags: false };
         let output = dir.path().join("output.pbf");
         let staged = crate::output::Output::new(
             &output,
@@ -2553,10 +2265,7 @@ mod tests {
             &PinnedInput::pin(&input, &host).unwrap(),
             &staged,
             &ids,
-            &add,
-            false,
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
+            &following(References::Include),
             &host,
         )
         .unwrap();
@@ -2620,7 +2329,7 @@ mod tests {
         writer.flush().unwrap();
 
         let ids = parse_ids(&["w20".to_owned(), "w24".to_owned(), "r40".to_owned()]).unwrap();
-        let run = |budget: usize, remove_tags: bool, compression: Compression| {
+        let run = |budget: usize, references: References, compression: Compression| {
             let kept = std::sync::Arc::new(Kept::default());
             let host = crate::host::Host {
                 invocation: crate::host::Invocation::with_sink(std::sync::Arc::clone(&kept) as _),
@@ -2629,7 +2338,7 @@ mod tests {
             let entered = host.entered();
             let output = dir
                 .path()
-                .join(format!("{budget}-{remove_tags}-{compression:?}.pbf"));
+                .join(format!("{budget}-{references:?}-{compression:?}.pbf"));
             let staged = crate::output::Output::new(
                 &output,
                 crate::output::Overwrite::Refuse,
@@ -2643,13 +2352,11 @@ mod tests {
                 &PinnedInput::pin(&input, &entered).unwrap(),
                 &staged,
                 &ids,
-                &AddReferenced { remove_tags },
-                true,
-                &WriteOptions {
+                &SelectByIdOptions {
+                    report_found: true,
                     compression,
-                    ..WriteOptions::default()
+                    ..following(references)
                 },
-                &HeaderOverrides::default(),
                 &entered,
             )
             .unwrap();
@@ -2666,20 +2373,20 @@ mod tests {
             );
             (written, kept.0.load(std::sync::atomic::Ordering::Relaxed))
         };
-        for compression in [WriteOptions::default().compression, Compression::None] {
-            for remove_tags in [false, true] {
-                let (reread, kept) = run(0, remove_tags, compression);
+        for compression in [Compression::default(), Compression::None] {
+            for references in [References::Include, References::IncludeWithoutTags] {
+                let (reread, kept) = run(0, references, compression);
                 assert_eq!(kept, 0);
                 assert_eq!(reread.1, [3, 4, 1]);
                 assert_eq!(reread.2, [true, false, true]);
-                let (all, kept) = run(usize::MAX, remove_tags, compression);
+                let (all, kept) = run(usize::MAX, references, compression);
                 assert_eq!(kept, 3);
                 assert!(all == reread);
                 // The three blobs give output of about one size, so a doubling
                 // budget has room for one or two of them at some step.
                 let mut partly = 0;
                 for budget in (6..24).map(|bit| 1 << bit) {
-                    let (written, kept) = run(budget, remove_tags, compression);
+                    let (written, kept) = run(budget, references, compression);
                     assert!(written == reread, "budget {budget}");
                     partly += usize::from(kept == 1 || kept == 2);
                 }
@@ -2727,22 +2434,18 @@ mod tests {
             .unwrap()
         };
         let ids = parse_ids(&["w10".to_owned()]).unwrap();
-        let add = AddReferenced { remove_tags: false };
         refused(
             "add-referenced pass 1",
             getid_with_refs(
                 &pin,
                 &staged(),
                 &ids,
-                &add,
-                false,
-                &WriteOptions::default(),
-                &HeaderOverrides::default(),
+                &following(References::Include),
                 &host,
             )
             .map(drop),
         );
-        refused("-I", parse_ids_from_pbf(&input, false, &host).map(drop));
+        refused("-I", ElementIds::from_pbf(&input, &host).map(drop));
     }
 
     /// Run the same include query with blobs ruled out by their headers and
@@ -2775,8 +2478,7 @@ mod tests {
                 &staged,
                 selection,
                 selects,
-                &WriteOptions::default(),
-                &HeaderOverrides::default(),
+                &(&SelectByIdOptions::default()).into(),
                 host,
             )
             .unwrap();
@@ -3004,7 +2706,7 @@ mod tests {
                                 let dependent = pulled.is_some_and(|deps| deps.of(kind).get(id));
                                 if include_matches == (requested || dependent) {
                                     if include_matches && requested {
-                                        found.push((kind, id));
+                                        found.push(ElementId { kind, id });
                                     }
                                     counts[usize::from(kind.ordinal())] += 1;
                                     encoder.write(
@@ -3160,7 +2862,7 @@ mod tests {
         let (blocks, stats) = run_block(bad.clone(), &selection, WayCoords::Drop).unwrap();
         assert_eq!(blocks, expected);
         assert_eq!(stats.nodes, 2);
-        assert_eq!(stats.found, [(ElementKind::Node, 1)]);
+        assert_eq!(stats.found, ["n1".parse().unwrap()]);
         let keep_dependency_tags = IdSelection {
             strip_tags: false,
             ..selection
@@ -3195,19 +2897,18 @@ mod tests {
         .unwrap()
         .bind(&host.invocation)
         .unwrap();
-        let stats = removeid_to(
+        let stats = remove_by_id_to(
             &input,
             &staged,
             &parse_ids(&["n2".to_owned(), "n5".to_owned()]).unwrap(),
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
+            &RemoveByIdOptions::default(),
             host,
         )
         .unwrap();
         staged.publish().unwrap();
 
         assert_eq!(ids_in_file_order(&output), [1, 3, 4, 6, 7, 8]);
-        assert_eq!((stats.nodes_written, stats.passthrough_claimed), (2, 4));
+        assert_eq!((stats.nodes_written, stats.elements_copied_claimed), (2, 4));
         let raw = |path: &Path| {
             let reader = FileReader::open_in(path, false, &host.invocation).unwrap();
             let mut frames = Frames::of_file_input(reader, path, host);
@@ -3260,7 +2961,7 @@ mod tests {
             invocation: crate::host::Invocation::with_sink(std::sync::Arc::new(sink)),
             ..crate::host::Host::for_tests()
         };
-        let err = removeid(
+        let err = remove_by_id(
             &input,
             crate::output::Output::new(
                 &output,
@@ -3269,8 +2970,7 @@ mod tests {
             )
             .unwrap(),
             &parse_ids(&["n2".to_owned()]).unwrap(),
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
+            &RemoveByIdOptions::default(),
             &cutting,
         )
         .err()
@@ -3354,10 +3054,7 @@ mod tests {
                 &PinnedInput::pin(&input, &entered).unwrap(),
                 &staged,
                 &ids,
-                &AddReferenced { remove_tags: true },
-                false,
-                &WriteOptions::default(),
-                &HeaderOverrides::default(),
+                &following(References::IncludeWithoutTags),
                 &entered,
             )
             .unwrap();

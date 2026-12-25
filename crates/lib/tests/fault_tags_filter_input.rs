@@ -27,8 +27,7 @@ use crate::pinned_cell::{self, Cell, Judged};
 use std::path::Path;
 
 use pbfhogg::MemberId;
-use pbfhogg::tags_filter::{AddReferenced, TagsFilterOptions, TagsFilterStats, tags_filter};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::subset::{FilterByTagsOptions, FilterByTagsStats, References, filter_by_tags};
 
 use crate::common::{
     TestMember, TestRelation, TestWay, generate_nodes, generate_ways,
@@ -165,27 +164,29 @@ fn run<'a>(
     input: impl Into<pbfhogg::read::input::InputSource<'a>>,
     output: &Path,
     host: &pbfhogg::host::Host,
-) -> pbfhogg::Result<TagsFilterStats> {
-    let expressions = route.expressions();
-    let opts = TagsFilterOptions {
-        expression_strs: &expressions,
-        add_referenced: (!route.omit_referenced).then_some(AddReferenced {
-            remove_tags: false,
-            parallelism: pbfhogg::Parallelism::Auto,
-        }),
-        invert: route.invert,
-        write: WriteOptions {
-            direct_reads: route.direct,
-            force: route.unindexed,
-            ..WriteOptions::default()
+) -> pbfhogg::Result<FilterByTagsStats> {
+    let expressions = route
+        .expressions()
+        .iter()
+        .map(|text| text.parse())
+        .collect::<pbfhogg::Result<Vec<_>>>()?;
+    let options = FilterByTagsOptions {
+        references: if route.omit_referenced {
+            References::Omit
+        } else {
+            References::Include
         },
-        distrust_metadata: route.distrust,
+        invert: route.invert,
+        distrust_blob_indexes: route.distrust,
+        direct_reads: route.direct,
+        allow_unindexed: route.unindexed,
+        ..FilterByTagsOptions::default()
     };
-    tags_filter(
+    filter_by_tags(
         input,
         crate::common::out(output),
-        &opts,
-        &pbfhogg::HeaderOverrides::default(),
+        &expressions,
+        &options,
         host,
     )
 }

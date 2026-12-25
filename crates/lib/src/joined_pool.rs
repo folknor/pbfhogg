@@ -63,7 +63,9 @@ impl JoinedPool {
         // part way still joins what it started (rayon has told those threads
         // to stop by then).
         let mut workers = Workers {
-            handles: Vec::with_capacity(threads),
+            // Not sized by `threads`, a caller's number: reserving for a
+            // huge one would panic.
+            handles: Vec::new(),
             #[cfg(pbfhogg_test_hooks)]
             hooks: invocation.clone(),
         };

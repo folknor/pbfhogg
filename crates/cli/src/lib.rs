@@ -42,12 +42,14 @@ use pbfhogg::CleanAttrs;
 use pbfhogg::ElementKind;
 use pbfhogg::altw::IndexType;
 use pbfhogg::geocode_index::builder::BuildConfig as GeocodeBuildConfig;
-use pbfhogg::getid::ElementRef;
-use pbfhogg::subset::{ExtractManyOptions, ExtractOptions};
+use pbfhogg::subset::{
+    ElementIds, ExtractManyOptions, ExtractOptions, FilterByTagsOptions, References,
+    RemoveByIdOptions, SelectByIdOptions, SelectParentsOptions, SnapshotAtOptions,
+};
 use pbfhogg::tags_count::TagCountSort;
 use pbfhogg::write::{OutputBackend, WriteOptions};
 use pbfhogg::writer::Compression;
-use pbfhogg::{HeaderOverrides, TypeFilter};
+use pbfhogg::{ElementId, HeaderOverrides, TagExpression, TypeFilter};
 
 /// The failure exit statuses `pbfhogg` guarantees to callers. `0` and `1`
 /// are a completed command's answer and travel as [`Outcome`], never through
@@ -580,7 +582,7 @@ pub fn cli_command() -> clap::Command {
 
 /// tags-filter's input kind and its checked expressions, as validation
 /// resolved them.
-type TagsFilterPlan = (InputKind, Vec<String>);
+type TagsFilterPlan = (InputKind, Vec<TagExpression>);
 
 /// Whether `id` was given on the command line of subcommand `name`, as
 /// opposed to taking its default.
@@ -753,28 +755,30 @@ struct TagsFilterFlags {
 /// The library options a PBF tags-filter run executes, built in one place so
 /// the `--force` check in `validate_tags_filter` asks about exactly the run
 /// the dispatch makes.
-fn tags_filter_options<'a>(
-    expressions: &'a [String],
+fn tags_filter_options(
     flags: TagsFilterFlags,
     compression: Compression,
     jobs: pbfhogg::Parallelism,
-) -> pbfhogg::tags_filter::TagsFilterOptions<'a> {
+    header: HeaderOverrides,
+) -> FilterByTagsOptions {
     // Clap has refused `-R` beside `--remove-tags` or an explicit `-j`, so
     // `-R` drops nothing here.
-    pbfhogg::tags_filter::TagsFilterOptions {
-        expression_strs: expressions,
-        add_referenced: (!flags.omit_referenced).then_some(pbfhogg::tags_filter::AddReferenced {
-            remove_tags: flags.remove_tags,
-            parallelism: jobs,
-        }),
-        invert: flags.invert_match,
-        write: WriteOptions {
-            compression,
-            backend: output_backend(flags.direct_io, false),
-            direct_reads: flags.direct_io,
-            force: flags.force,
+    FilterByTagsOptions {
+        references: if flags.omit_referenced {
+            References::Omit
+        } else if flags.remove_tags {
+            References::IncludeWithoutTags
+        } else {
+            References::Include
         },
-        distrust_metadata: flags.distrust_metadata,
+        invert: flags.invert_match,
+        parallelism: jobs,
+        distrust_blob_indexes: flags.distrust_metadata,
+        compression,
+        backend: output_backend(flags.direct_io, false),
+        direct_reads: flags.direct_io,
+        allow_unindexed: flags.force,
+        header,
     }
 }
 
@@ -782,7 +786,7 @@ fn validate_tags_filter(
     command: &Command,
     matches: &clap::ArgMatches,
     host: &pbfhogg::host::Host,
-) -> Result<(InputKind, Vec<String>), Box<dyn std::error::Error>> {
+) -> Result<(InputKind, Vec<TagExpression>), Box<dyn std::error::Error>> {
     let Command::TagsFilter {
         file,
         expressions_file,
@@ -810,7 +814,6 @@ fn validate_tags_filter(
     // before the sniff. (On OSC input `--force` is refused below either way.)
     if *force {
         let opts = tags_filter_options(
-            &expressions,
             TagsFilterFlags {
                 omit_referenced: *omit_referenced,
                 remove_tags: *remove_tags,
@@ -821,8 +824,9 @@ fn validate_tags_filter(
             },
             compression.compression,
             *jobs,
+            HeaderOverrides::default(),
         );
-        if !opts.requires_indexdata()? {
+        if !opts.requires_indexdata(&expressions) {
             return Err(force_refused(&["tags-filter"]));
         }
     }
@@ -2225,14 +2229,14 @@ enum Command {
         #[arg(
             long,
             value_name = "TYPE_ID",
-            value_parser = clap::value_parser!(ElementRef),
+            value_parser = clap::value_parser!(ElementId),
             conflicts_with_all = [
                 "indexed", "nodes", "jobs", "blocks", "id_ranges", "locations",
                 "anomalies", "extended", "get", "json", "force",
                 "distrust_metadata",
             ],
         )]
-        show: Option<ElementRef>,
+        show: Option<ElementId>,
         /// Get a single value by key path (e.g. "header.bbox", "data.timestamp.first").
         /// Data and metadata paths enable extended stats automatically.
         /// Not with --blocks, --anomalies or --id-ranges, which only shape
@@ -2530,15 +2534,6 @@ enum InspectCommand {
         #[command(flatten)]
         force: ForceArg,
     },
-}
-
-/// `getid`'s three independent booleans: adjacent `bool`s that transpose
-/// silently at a call site, so they are written by field name.
-#[derive(Clone, Copy)]
-struct GetidFlags {
-    add_referenced: bool,
-    remove_tags: bool,
-    verbose_ids: bool,
 }
 
 /// `check`'s selectors and reporting booleans.
@@ -3113,7 +3108,6 @@ pub fn run() -> process::ExitCode {
                         ),
                         InputKind::Pbf => {
                             let opts = tags_filter_options(
-                                &expressions,
                                 TagsFilterFlags {
                                     omit_referenced,
                                     remove_tags,
@@ -3124,14 +3118,9 @@ pub fn run() -> process::ExitCode {
                                 },
                                 compression.compression,
                                 jobs,
+                                header.overrides(),
                             );
-                            run_tags_filter(
-                                &file,
-                                output.open(&host)?,
-                                &opts,
-                                &header.overrides(),
-                                &host,
-                            )
+                            run_tags_filter(&file, output.open(&host)?, &expressions, &opts, &host)
                         }
                     }
                 }
@@ -3273,13 +3262,7 @@ pub fn run() -> process::ExitCode {
                     io,
                     header,
                 } => {
-                    let overrides = header.overrides();
-                    let write = WriteOptions {
-                        compression: compression.compression,
-                        backend: output_backend(io.direct_io, false),
-                        direct_reads: io.direct_io,
-                        force: force.force,
-                    };
+                    let backend = output_backend(io.direct_io, false);
                     // Positional IDs are parsed before the output is reserved; the
                     // ID files are read after, so an existing output is refused
                     // before a full pass over an -I PBF.
@@ -3294,14 +3277,33 @@ pub fn run() -> process::ExitCode {
                     // read from one file throughout.
                     let input = pbfhogg::read::input::PinnedInput::pin(&file, &host)?;
                     if invert {
-                        run_removeid(&input, output, sources, &write, &overrides, &host)
-                    } else {
-                        let flags = GetidFlags {
-                            add_referenced,
-                            remove_tags,
-                            verbose_ids,
+                        let options = RemoveByIdOptions {
+                            compression: compression.compression,
+                            backend,
+                            direct_reads: io.direct_io,
+                            allow_unindexed: force.force,
+                            header: header.overrides(),
                         };
-                        run_getid(&input, output, flags, sources, &write, &overrides, &host)
+                        run_removeid(&input, output, sources, &options, &host)
+                    } else {
+                        let options = SelectByIdOptions {
+                            // Clap has refused `--remove-tags` without
+                            // `--add-referenced`.
+                            references: if remove_tags {
+                                References::IncludeWithoutTags
+                            } else if add_referenced {
+                                References::Include
+                            } else {
+                                References::Omit
+                            },
+                            report_found: verbose_ids,
+                            compression: compression.compression,
+                            backend,
+                            direct_reads: io.direct_io,
+                            allow_unindexed: force.force,
+                            header: header.overrides(),
+                        };
+                        run_getid(&input, output, sources, &options, &host)
                     }
                 }
                 Command::Getparents {
@@ -3316,12 +3318,12 @@ pub fn run() -> process::ExitCode {
                     io,
                     header,
                 } => {
-                    let overrides = header.overrides();
-                    let write = WriteOptions {
+                    let options = SelectParentsOptions {
+                        add_self,
                         compression: compression.compression,
                         backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
-                        force: false,
+                        header: header.overrides(),
                     };
                     let sources =
                         IdSources::parse("getparents", &ids, id_file, id_osm_file, default_type)?;
@@ -3333,7 +3335,7 @@ pub fn run() -> process::ExitCode {
                     // and as -I is two inputs, each read from one file
                     // throughout.
                     let input = pbfhogg::read::input::PinnedInput::pin(&file, &host)?;
-                    run_getparents(&input, output, add_self, sources, &write, &overrides, &host)
+                    run_getparents(&input, output, sources, &options, &host)
                 }
                 Command::Extract {
                     file,
@@ -3453,21 +3455,13 @@ pub fn run() -> process::ExitCode {
                     io,
                     header,
                 } => {
-                    let overrides = header.overrides();
-                    let write = WriteOptions {
+                    let options = SnapshotAtOptions {
                         compression: compression.compression,
                         backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
-                        force: false,
+                        header: header.overrides(),
                     };
-                    run_time_filter(
-                        &file,
-                        output.open(&host)?,
-                        timestamp,
-                        &write,
-                        &overrides,
-                        &host,
-                    )
+                    run_time_filter(&file, output.open(&host)?, timestamp, &options, &host)
                 }
                 Command::Inspect {
                     subcommand,
@@ -4382,7 +4376,7 @@ fn run_renumber(
 fn filter_expressions(
     expressions_file: Option<&std::path::Path>,
     expressions: &[String],
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+) -> Result<Vec<TagExpression>, Box<dyn std::error::Error>> {
     let all = combine_expressions(expressions_file, expressions)?;
     if all.is_empty() {
         return Err(usage(
@@ -4390,19 +4384,20 @@ fn filter_expressions(
             "no filter expressions: the --expressions file holds none",
         ));
     }
-    pbfhogg::tag_expr::validate_expressions(&all)
-        .map_err(|e| usage(&["tags-filter"], format!("invalid expression: {e}")))?;
-    Ok(all)
+    all.iter()
+        .map(|text| text.parse())
+        .collect::<pbfhogg::Result<_>>()
+        .map_err(|e| usage(&["tags-filter"], format!("invalid expression: {e}")))
 }
 
 fn run_tags_filter(
     file: &std::path::Path,
     output: pbfhogg::Output,
-    opts: &pbfhogg::tags_filter::TagsFilterOptions<'_>,
-    overrides: &HeaderOverrides,
+    expressions: &[TagExpression],
+    options: &FilterByTagsOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::tags_filter::tags_filter(file, output, opts, overrides, host)?;
+    let stats = pbfhogg::subset::filter_by_tags(file, output, expressions, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("tags_filter.summary"))?;
     Ok(())
 }
@@ -4410,16 +4405,12 @@ fn run_tags_filter(
 fn run_tags_filter_osc(
     changes: &std::path::Path,
     output: pbfhogg::Output,
-    expressions: &[String],
+    expressions: &[TagExpression],
     parallelism: pbfhogg::Parallelism,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let expressions = expressions
-        .iter()
-        .map(|text| text.parse())
-        .collect::<pbfhogg::Result<Vec<pbfhogg::TagExpression>>>()?;
     let options = pbfhogg::changes::FilterChangesOptions { parallelism };
-    let stats = pbfhogg::changes::filter_changes(changes, output, &expressions, &options, host)?;
+    let stats = pbfhogg::changes::filter_changes(changes, output, expressions, &options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("tags_filter.osc.summary"))?;
     Ok(())
 }
@@ -4497,7 +4488,7 @@ fn run_export(
 /// depend on `--default-type`, so they are parsed right after clap, before
 /// any input is opened), and the ID files still to read.
 struct IdSources {
-    positional: pbfhogg::getid::ElementIds,
+    positional: ElementIds,
     id_file: Option<PathBuf>,
     id_osm_file: Option<PathBuf>,
     default_type: Option<ElementKind>,
@@ -4514,7 +4505,7 @@ impl IdSources {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let default_type = default_type.map(ElementKind::from);
         Ok(Self {
-            positional: pbfhogg::getid::parse_ids_with_default_type(ids, default_type)
+            positional: pbfhogg::subset::parse_ids(ids, default_type)
                 .map_err(|e| usage(&[command], e))?,
             id_file,
             id_osm_file,
@@ -4533,7 +4524,7 @@ impl IdSources {
         self,
         direct_io: bool,
         host: &pbfhogg::host::Host,
-    ) -> Result<pbfhogg::getid::ElementIds, Box<dyn std::error::Error>> {
+    ) -> Result<ElementIds, Box<dyn std::error::Error>> {
         let id_osm_pin = self
             .id_osm_file
             .as_deref()
@@ -4541,13 +4532,10 @@ impl IdSources {
             .transpose()?;
         let mut id_set = self.positional;
         if let Some(path) = self.id_file.as_deref() {
-            let file_ids =
-                pbfhogg::getid::parse_ids_from_file_with_default_type(path, self.default_type)?;
-            pbfhogg::getid::merge_id_sets(&mut id_set, &file_ids);
+            id_set.merge(&pbfhogg::subset::read_id_file(path, self.default_type)?);
         }
         if let Some(pin) = id_osm_pin.as_ref() {
-            let pbf_ids = pbfhogg::getid::parse_ids_from_pbf(pin, direct_io, host)?;
-            pbfhogg::getid::merge_id_sets(&mut id_set, &pbf_ids);
+            id_set.merge(&pbfhogg::subset::read_ids_from_pbf(pin, direct_io, host)?);
         }
         if id_set.is_empty() {
             // A runtime failure (exit 2), not a usage error, unlike
@@ -4561,71 +4549,42 @@ impl IdSources {
     }
 }
 
-// `--verbose-ids` is a deliberately exhaustive diagnostic: no output cap,
-// and `print_missing_ids` collects the missing IDs per kind before printing.
+// `getid --verbose` is a deliberately exhaustive diagnostic: no output cap,
+// and `print_missing_ids` collects the missing IDs before printing.
 // With `-I` every input ID participates, so output and storage scale with
 // the input. Both CLI references document this under getid; capping it
 // would make the listing incomplete without saying which IDs were cut.
-fn print_requested_ids(ids: &pbfhogg::getid::ElementIds) {
+fn print_requested_ids(ids: &ElementIds) {
     output::cli_eprintln!("Requested IDs:");
-    if ids.node_ids.has_any() {
-        output::cli_eprint!("  nodes:");
-        for id in ids.node_ids.iter_canonical() {
-            output::cli_eprint!(" {id}");
+    let mut line = None;
+    for ElementId { kind, id } in ids.iter() {
+        if line != Some(kind) {
+            if line.is_some() {
+                output::cli_eprintln!();
+            }
+            output::cli_eprint!("  {kind}s:");
+            line = Some(kind);
         }
-        output::cli_eprintln!();
+        output::cli_eprint!(" {id}");
     }
-    if ids.way_ids.has_any() {
-        output::cli_eprint!("  ways:");
-        for id in ids.way_ids.iter_canonical() {
-            output::cli_eprint!(" {id}");
-        }
-        output::cli_eprintln!();
-    }
-    if ids.relation_ids.has_any() {
-        output::cli_eprint!("  relations:");
-        for id in ids.relation_ids.iter_canonical() {
-            output::cli_eprint!(" {id}");
-        }
+    if line.is_some() {
         output::cli_eprintln!();
     }
 }
 
 /// Report the requested IDs that never made it into the output.
 ///
-/// `found` comes from `getid`'s own write path. This used to decode the
+/// `found` comes from the selection's own write path. This used to decode the
 /// finished output PBF a second time, which roughly doubled the
 /// command's runtime at planet scale for what is only a diagnostic.
-fn print_missing_ids(requested: &pbfhogg::getid::ElementIds, found: &pbfhogg::getid::ElementIds) {
-    let missing_nodes: Vec<_> = requested
-        .node_ids
-        .iter_canonical()
-        .filter(|&id| !found.node_ids.get(id))
-        .collect();
-    let missing_ways: Vec<_> = requested
-        .way_ids
-        .iter_canonical()
-        .filter(|&id| !found.way_ids.get(id))
-        .collect();
-    let missing_rels: Vec<_> = requested
-        .relation_ids
-        .iter_canonical()
-        .filter(|&id| !found.relation_ids.get(id))
-        .collect();
-
-    let total_missing = missing_nodes.len() + missing_ways.len() + missing_rels.len();
-    if total_missing == 0 {
+fn print_missing_ids(requested: &ElementIds, found: &ElementIds) {
+    let missing: Vec<ElementId> = requested.iter().filter(|&id| !found.contains(id)).collect();
+    if missing.is_empty() {
         output::cli_eprintln!("Found all requested objects.");
     } else {
-        output::cli_eprintln!("Did not find {total_missing} object(s):");
-        for id in &missing_nodes {
-            output::cli_eprintln!("  n{id}");
-        }
-        for id in &missing_ways {
-            output::cli_eprintln!("  w{id}");
-        }
-        for id in &missing_rels {
-            output::cli_eprintln!("  r{id}");
+        output::cli_eprintln!("Did not find {} object(s):", missing.len());
+        for id in missing {
+            output::cli_eprintln!("  {id}");
         }
     }
 }
@@ -4872,53 +4831,31 @@ fn run_derive_changes(
 fn run_getid(
     input: &pbfhogg::read::input::PinnedInput,
     output: pbfhogg::Output,
-    flags: GetidFlags,
     sources: IdSources,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SelectByIdOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let GetidFlags {
-        add_referenced,
-        remove_tags,
-        verbose_ids,
-    } = flags;
-    let id_set = sources.resolve(write.direct_reads, host)?;
-
-    if verbose_ids {
+    let id_set = sources.resolve(options.direct_reads, host)?;
+    if options.report_found {
         print_requested_ids(&id_set);
     }
-
-    // Clap has refused `--remove-tags` without `--add-referenced`, so the
-    // direct-match mode drops nothing here.
-    let opts = pbfhogg::getid::GetidOptions {
-        add_referenced: add_referenced.then_some(pbfhogg::getid::AddReferenced { remove_tags }),
-        report_found: verbose_ids,
-    };
-    let stats = pbfhogg::getid::getid(input, output, &id_set, &opts, write, overrides, host)?;
+    let stats = pbfhogg::subset::select_by_id(input, output, &id_set, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("getid.summary"))?;
-    host::note_unverified_claims(stats.passthrough_claimed);
-
     if let Some(found) = stats.found.as_ref() {
         print_missing_ids(&id_set, found);
     }
-
     Ok(())
 }
 
 fn run_getparents(
     input: &pbfhogg::read::input::PinnedInput,
     output: pbfhogg::Output,
-    add_self: bool,
     sources: IdSources,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SelectParentsOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let id_set = sources.resolve(write.direct_reads, host)?;
-    let opts = pbfhogg::getparents::GetparentsOptions { add_self };
-    let stats =
-        pbfhogg::getparents::getparents(input, output, &id_set, &opts, write, overrides, host)?;
+    let id_set = sources.resolve(options.direct_reads, host)?;
+    let stats = pbfhogg::subset::select_parents(input, output, &id_set, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("getparents.summary"))?;
     Ok(())
 }
@@ -4927,14 +4864,13 @@ fn run_removeid(
     input: &pbfhogg::read::input::PinnedInput,
     output: pbfhogg::Output,
     sources: IdSources,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &RemoveByIdOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let id_set = sources.resolve(write.direct_reads, host)?;
-    let stats = pbfhogg::getid::removeid(input, output, &id_set, write, overrides, host)?;
+    let id_set = sources.resolve(options.direct_reads, host)?;
+    let stats = pbfhogg::subset::remove_by_id(input, output, &id_set, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("getid.summary"))?;
-    host::note_unverified_claims(stats.passthrough_claimed);
+    host::note_unverified_claims(stats.elements_copied_claimed);
     Ok(())
 }
 
@@ -5078,18 +5014,17 @@ fn run_time_filter(
     file: &std::path::Path,
     output: pbfhogg::Output,
     cutoff: i64,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SnapshotAtOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::time_filter::time_filter(file, output, cutoff, write, overrides, host)?;
+    let stats = pbfhogg::subset::snapshot_at(file, output, cutoff, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("time_filter.summary"))?;
     Ok(())
 }
 
 fn run_show_element(
     path: &std::path::Path,
-    element_ref: ElementRef,
+    element_ref: ElementId,
     direct_io: bool,
     host: &pbfhogg::host::Host,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {

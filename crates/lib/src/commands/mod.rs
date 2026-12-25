@@ -28,9 +28,9 @@ pub mod export;
 #[cfg(feature = "subset")]
 pub(crate) mod extract;
 #[cfg(feature = "subset")]
-pub mod getid;
+pub(crate) mod getid;
 #[cfg(feature = "subset")]
-pub mod getparents;
+pub(crate) mod getparents;
 #[cfg(feature = "inspect")]
 pub mod inspect;
 #[cfg(feature = "changes")]
@@ -45,9 +45,9 @@ pub mod sort;
 pub mod tags_count;
 // One operation in two groups: `subset` filters a PBF, `changes` an OSC.
 #[cfg(any(feature = "changes", feature = "subset"))]
-pub mod tags_filter;
+pub(crate) mod tags_filter;
 #[cfg(feature = "subset")]
-pub mod time_filter;
+pub(crate) mod time_filter;
 
 // Used by one group.
 #[cfg(feature = "transform")]

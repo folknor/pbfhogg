@@ -388,28 +388,26 @@ fn tags_filter_idempotence() {
     let twice = dir.path().join("twice.osm.pbf");
     sample_fixture(&input);
 
-    let exprs = vec!["w/building=yes".to_string()];
-    let opts = pbfhogg::tags_filter::TagsFilterOptions {
-        distrust_metadata: false,
-        expression_strs: &exprs,
-        add_referenced: None,
-        invert: false,
-        write: forced(Compression::default()),
+    let exprs = ["w/building=yes".parse().expect("parse expression")];
+    let opts = pbfhogg::subset::FilterByTagsOptions {
+        references: pbfhogg::subset::References::Omit,
+        allow_unindexed: true,
+        ..Default::default()
     };
 
-    pbfhogg::tags_filter::tags_filter(
+    pbfhogg::subset::filter_by_tags(
         &input,
         crate::common::out(&once),
+        &exprs,
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("tags_filter once");
-    pbfhogg::tags_filter::tags_filter(
+    pbfhogg::subset::filter_by_tags(
         &once,
         crate::common::out(&twice),
+        &exprs,
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("tags_filter twice");
@@ -480,38 +478,32 @@ fn tags_filter_blob_layout_independence() {
     write_at_block_size(&b5, 5);
     write_at_block_size(&b100, 100);
 
-    let exprs = vec!["w/highway=primary".to_string()];
-    let opts = pbfhogg::tags_filter::TagsFilterOptions {
-        distrust_metadata: false,
-        expression_strs: &exprs,
-        add_referenced: Some(pbfhogg::tags_filter::AddReferenced {
-            remove_tags: false,
-            parallelism: pbfhogg::Parallelism::Auto,
-        }),
-        invert: false,
-        write: forced(Compression::default()),
+    let exprs = ["w/highway=primary".parse().expect("parse expression")];
+    let opts = pbfhogg::subset::FilterByTagsOptions {
+        allow_unindexed: true,
+        ..Default::default()
     };
-    pbfhogg::tags_filter::tags_filter(
+    pbfhogg::subset::filter_by_tags(
         &b1,
         crate::common::out(&out_1),
+        &exprs,
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("tags_filter bs=1");
-    pbfhogg::tags_filter::tags_filter(
+    pbfhogg::subset::filter_by_tags(
         &b5,
         crate::common::out(&out_5),
+        &exprs,
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("tags_filter bs=5");
-    pbfhogg::tags_filter::tags_filter(
+    pbfhogg::subset::filter_by_tags(
         &b100,
         crate::common::out(&out_100),
+        &exprs,
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("tags_filter bs=100");
@@ -1162,7 +1154,7 @@ fn tags_filter_compression_level_parity() {
     let input = dir.path().join("input.osm.pbf");
     sample_fixture(&input);
 
-    let exprs = vec!["w/building=yes".to_string()];
+    let exprs = ["w/building=yes".parse().expect("parse expression")];
     let outputs = [
         ("none", Compression::None, dir.path().join("none.osm.pbf")),
         (
@@ -1178,21 +1170,16 @@ fn tags_filter_compression_level_parity() {
     ];
 
     for (_label, compression, path) in &outputs {
-        let opts = pbfhogg::tags_filter::TagsFilterOptions {
-            distrust_metadata: false,
-            expression_strs: &exprs,
-            add_referenced: Some(pbfhogg::tags_filter::AddReferenced {
-                remove_tags: false,
-                parallelism: pbfhogg::Parallelism::Auto,
-            }),
-            invert: false,
-            write: forced(*compression),
+        let opts = pbfhogg::subset::FilterByTagsOptions {
+            compression: *compression,
+            allow_unindexed: true,
+            ..Default::default()
         };
-        pbfhogg::tags_filter::tags_filter(
+        pbfhogg::subset::filter_by_tags(
             &input,
             crate::common::out(path),
+            &exprs,
             &opts,
-            &pbfhogg::HeaderOverrides::default(),
             &crate::common::test_host(),
         )
         .expect("tags_filter");

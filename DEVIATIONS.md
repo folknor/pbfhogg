@@ -981,7 +981,7 @@ in command arguments or an ID text file is rejected unless the caller selects
 node, way or relation explicitly. This is deliberate. A bare number carries
 no element kind, and silently assigning it to node can select a different
 object than the caller intended. The same parser serves both commands.
-`parse_id_spec` in `crates/lib/src/commands/getid/mod.rs` owns this rule; the CLI
+`parse_id_spec` in `crates/lib/src/commands/getid/ids.rs` owns this rule; the CLI
 leaves `default_type` unset unless the user supplies `--default-type`.
 
 pbfhogg also accepts named typed forms such as `node/123`, `way/456` and

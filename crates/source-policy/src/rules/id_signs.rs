@@ -158,20 +158,6 @@ pub const INVENTORY: &[Entry] = &[
     ),
     e(
         "crates/lib/src/idset.rs",
-        "IdSet::chunk_for_atomic",
-        "if id < 0",
-        1,
-        "picks the panic diagnostic of the panicking atomic setters, which a caller reaches only for pre-allocated non-negative IDs; the fallible setters bypass it and report a negative uncovered for the caller to spill to insert",
-    ),
-    e(
-        "crates/lib/src/idset.rs",
-        "IdSet::chunk_for_atomic",
-        "(id as u64) >> ID_SHIFT",
-        1,
-        "a chunk number for the non-negative panic diagnostic, after the id < 0 branch",
-    ),
-    e(
-        "crates/lib/src/idset.rs",
         "IdSet::any_in_numeric_range",
         "if min_id < 0",
         1,

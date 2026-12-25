@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use protohoggr::{encode_bytes_field, encode_varint, zigzag_decode_64, zigzag_encode_64};
 
-use super::{OrderKey, TimeFilterStats, select_snapshot_record};
+use super::{OrderKey, SnapshotAtStats, select_snapshot_record};
 use crate::blob_meta::{BlobBbox, BlobIndex};
 use crate::block_builder::{BlockBuilder, DEFAULT_ELEMENT_CAP};
 use crate::read::wire::{
@@ -33,7 +33,7 @@ struct OutputSid {
     key: bool,
 }
 
-type Selection = (TimeFilterStats, Option<(OrderKey, OrderKey)>);
+type Selection = (SnapshotAtStats, Option<(OrderKey, OrderKey)>);
 
 struct Prepared {
     selection: Selection,
@@ -166,7 +166,7 @@ impl Scratch {
         cutoff: i64,
     ) -> Option<Selection> {
         let cap = DEFAULT_ELEMENT_CAP.get() as u64;
-        let mut stats = TimeFilterStats::default();
+        let mut stats = SnapshotAtStats::default();
         let mut bounds = None;
         self.runs.clear();
         let mut start = None;
@@ -692,8 +692,8 @@ mod tests {
         let semantic = semantic.take_owned().unwrap().unwrap();
         assert_eq!(stats.elements_written, 5);
         assert_eq!(stats.elements_written, expected.elements_written);
-        assert_eq!(stats.dropped_deleted, 1);
-        assert_eq!(stats.dropped_no_snapshot_version, 1);
+        assert_eq!(stats.elements_deleted, 1);
+        assert_eq!(stats.elements_too_new, 1);
         assert_eq!(bounds, semantic_bounds);
         assert_eq!(packed.bytes, semantic.bytes);
         assert_eq!(packed.index, semantic.index);

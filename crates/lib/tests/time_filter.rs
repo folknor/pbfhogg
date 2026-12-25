@@ -49,11 +49,10 @@ fn write_history(path: &Path, blobs: &[&[&[Versioned]]]) {
 /// the element kinds of each output block.
 fn run(input: &Path, dir: &Path) -> (Vec<Written>, Vec<Vec<char>>) {
     let output = dir.join("out.osm.pbf");
-    pbfhogg::time_filter::time_filter(
+    pbfhogg::subset::snapshot_at(
         input,
         crate::common::out(&output),
         CUTOFF,
-        &Default::default(),
         &Default::default(),
         &crate::common::test_host(),
     )

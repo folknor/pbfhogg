@@ -7,9 +7,8 @@ command, and not a piece of our internals.
 In 0.7, turning the default `commands` off still compiles most commands. PR 5
 (KnorpelSenf) made it a real gate, and is now on local main with `osc`,
 `geocode-reader` and `commands`; `geocode-builder` and the command groups
-followed. The entry points of `changes` are documented, in
-`pbfhogg::changes`, and of `subset` those for extract and multi-extract, in
-`pbfhogg::subset`. The others are not yet.
+followed. The entry points of `changes` and `subset` are documented, in
+`pbfhogg::changes` and `pbfhogg::subset`. The others are not yet.
 
 ## Layout
 
@@ -82,23 +81,21 @@ get the allowance so new children and single-group code stay checked.
 The OSC writer, sorted overlay and batch replay compile with `changes`,
 sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
 ADR-0012 now ties entry point documentation to shipping each group.
-These were steps 1 to 6 and 8 to 10. Of step 7, `changes` is done, and
-`subset` for extract and multi-extract.
+These were steps 1 to 6 and 8 to 10. Of step 7, `changes` and `subset` are
+done.
 
 Still to do:
 
-7. Design and document the entry points of the rest of `subset` (PBF
-   tags-filter, getid and removeid, getparents, time-filter), `transform`,
-   `inspect` and `geojson`, one at a time. ADR-0012 has the shape they share,
-   and `crates/lib/src/changes.rs` and `subset.rs` are the examples to follow.
-   For `subset`, add to the module, its table and its shared errors: it says
-   nothing of direct reads yet, since extract has none to document. For each
-   group:
+7. Design and document the entry points of `transform`, `inspect` and
+   `geojson`, one at a time. ADR-0012 has the shape they share, and
+   `crates/lib/src/changes.rs` and `subset.rs` are the examples to follow. For
+   each group:
    - add the public module named after the feature, make the group's modules
      in `commands` private to the crate, and drop their re-exports from the
      crate root; the last group makes `commands` itself private and finds a
-     hidden home for what the CLI still takes from it (extract's config file
-     parser is a hidden re-export of `subset`);
+     hidden home for what the CLI still takes from it (the parsers of
+     extract's config file and of ID arguments and files are hidden
+     re-exports of `subset`);
    - mark result structs `#[non_exhaustive]` and keep in them nothing that
      only a printer needs; options structs are not marked, so that
      `..Default::default()` works;
@@ -113,13 +110,17 @@ Still to do:
      that writes a PBF deletes `WriteOptions`, which the join shared by
      add-locations-to-ways and export (`JoinOptions`) holds too;
    - use the same names where nothing is written: `inspect`'s `direct_io` and
-     `force` become `direct_reads` and `allow_unindexed`;
+     `force` become `direct_reads` and `allow_unindexed`. `distrust_metadata`
+     of `inspect` and `sort` becomes `distrust_blob_indexes`, as in
+     `FilterByTagsOptions`;
+   - take one element as an `ElementId`: `inspect` can show one, and takes a
+     kind and a number;
    - document `direct_reads` only where element data is read directly on some
      route, and say which reads are not. By a first reading, not checked route
-     by route, repack has no such route, and removeid only without indexdata. Elsewhere the field stays, hidden from
-     the docs, since `--direct-io` needs it and later passes will take it. The
-     I/O capability matrix (`crates/cli/src/io_reach.rs`) is by command, not
-     by operation;
+     by route, repack has no such route. Elsewhere the field stays, hidden
+     from the docs, since `--direct-io` needs it and later passes will take
+     it. The I/O capability matrix (`crates/cli/src/io_reach.rs`) is by
+     command, not by operation;
    - take `TagExpression`s where an operation takes expressions as text. The
      type documents the syntax; the operation says what an empty list means;
    - hide summary printers and argument parsing from the docs, and take the

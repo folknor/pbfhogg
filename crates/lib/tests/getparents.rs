@@ -5,17 +5,26 @@ use crate::common::{
     read_all_elements_id_only as read_all_elements, relation_ids_id_only as relation_ids,
     way_ids_id_only as way_ids, write_test_pbf,
 };
+use pbfhogg::ElementId;
 use pbfhogg::MemberId;
-use pbfhogg::getid::parse_ids;
-use pbfhogg::getparents::{GetparentsOptions, getparents};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::subset::{ElementIds, SelectParentsOptions, select_parents};
 
-fn ids(strs: &[&str]) -> Vec<String> {
-    strs.iter().map(ToString::to_string).collect()
+fn ids(texts: &[&str]) -> ElementIds {
+    texts
+        .iter()
+        .map(|text| text.parse::<ElementId>().expect("parse ID"))
+        .collect()
 }
 
-fn default_opts() -> GetparentsOptions {
-    GetparentsOptions { add_self: false }
+fn default_opts() -> SelectParentsOptions {
+    SelectParentsOptions::default()
+}
+
+fn add_self_opts() -> SelectParentsOptions {
+    SelectParentsOptions {
+        add_self: true,
+        ..SelectParentsOptions::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -77,14 +86,12 @@ fn ways_referencing_node() {
     );
 
     // Find ways referencing node 2
-    let id_set = parse_ids(&ids(&["n2"])).expect("parse ids");
-    let stats = getparents(
+    let id_set = ids(&["n2"]);
+    let stats = select_parents(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getparents");
@@ -143,14 +150,12 @@ fn relations_referencing_way() {
     );
 
     // Find relations referencing way 10
-    let id_set = parse_ids(&ids(&["w10"])).expect("parse ids");
-    let stats = getparents(
+    let id_set = ids(&["w10"]);
+    let stats = select_parents(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getparents");
@@ -195,15 +200,13 @@ fn add_self_includes_queried_objects() {
     );
 
     // Find parents of node 1 WITH --add-self
-    let id_set = parse_ids(&ids(&["n1"])).expect("parse ids");
-    let opts = GetparentsOptions { add_self: true };
-    let stats = getparents(
+    let id_set = ids(&["n1"]);
+    let opts = add_self_opts();
+    let stats = select_parents(
         &input,
         crate::common::out(&output),
         &id_set,
         &opts,
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getparents");
@@ -250,14 +253,12 @@ fn no_transitive_relations() {
 
     // Find parents of node 1: should find way 10 but NOT relation 100
     // (relation references way, not node directly)
-    let id_set = parse_ids(&ids(&["n1"])).expect("parse ids");
-    let stats = getparents(
+    let id_set = ids(&["n1"]);
+    let stats = select_parents(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getparents");
@@ -294,14 +295,12 @@ fn empty_result() {
     );
 
     // Node 999 doesn't exist - no parents found
-    let id_set = parse_ids(&ids(&["n999"])).expect("parse ids");
-    let stats = getparents(
+    let id_set = ids(&["n999"]);
+    let stats = select_parents(
         &input,
         crate::common::out(&output),
         &id_set,
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("getparents");
@@ -350,14 +349,12 @@ fn write_claim_fixture(path: &std::path::Path) {
 }
 
 fn run_getparents(input: &std::path::Path, output: &std::path::Path) -> pbfhogg::Result<()> {
-    let id_set = parse_ids(&ids(&["n1"]))?;
-    getparents(
+    let id_set = ids(&["n1"]);
+    select_parents(
         input,
         crate::common::out(output),
         &id_set,
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .map(|_| ())
@@ -377,16 +374,17 @@ fn parents(
     query: &[&str],
     add_self: bool,
 ) -> pbfhogg::Result<Vec<(char, i64)>> {
-    let id_set = parse_ids(&ids(query)).expect("parse ids");
+    let id_set = ids(query);
     let dir = crate::common::test_scratch();
     let output = dir.path().join("out.osm.pbf");
-    getparents(
+    select_parents(
         input,
         crate::common::out(&output),
         &id_set,
-        &GetparentsOptions { add_self },
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &SelectParentsOptions {
+            add_self,
+            ..SelectParentsOptions::default()
+        },
         &crate::common::test_host(),
     )?;
     let mut out = Vec::new();
@@ -429,16 +427,14 @@ fn with_frame_before_the_way_blob(dir: &std::path::Path, frame: &[u8]) -> std::p
 /// the frames it acquired, whether a body read, a header probe's window or a
 /// helper supplied them; zero if the read streamed).
 fn payload_bytes_read(input: &std::path::Path) -> u64 {
-    let id_set = parse_ids(&ids(&["n1"])).expect("parse ids");
+    let id_set = ids(&["n1"]);
     let dir = crate::common::test_scratch();
     let host = crate::common::test_host();
-    getparents(
+    select_parents(
         input,
         crate::common::out(dir.path().join("out.osm.pbf")),
         &id_set,
-        &GetparentsOptions { add_self: false },
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &default_opts(),
         &host,
     )
     .expect("getparents");

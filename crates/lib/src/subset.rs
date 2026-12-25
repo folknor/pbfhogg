@@ -4,6 +4,17 @@
 //! |---|---|---|
 //! | take the elements in a region | [`extract`] | `extract` |
 //! | take several regions in one run | [`extract_many`] | `extract --config` |
+//! | take the elements with certain tags | [`filter_by_tags`] | `tags-filter` |
+//! | take elements by their IDs | [`select_by_id`] | `getid` |
+//! | take all others | [`remove_by_id`] | `getid --invert` |
+//! | take what refers to certain elements | [`select_parents`] | `getparents` |
+//! | take the last versions up to a point in time | [`snapshot_at`] | `time-filter` |
+//!
+//! What a way or relation in the output refers to need not be in it.
+//! [`extract`] and [`extract_many`] have an [`ExtractStrategy`] for that.
+//! [`filter_by_tags`] and [`select_by_id`] have [`References`]: the first adds
+//! what the elements refer to by default, the second does not. The others
+//! do not follow references.
 //!
 //! # Calling an operation
 //!
@@ -14,9 +25,14 @@
 //!
 //! An [`Output`](crate::Output) appears under its name only once it is
 //! complete: until then it is a temporary file, by default beside it, which
-//! a run that fails tries to remove.
+//! a run that fails tries to remove. With
+//! [`Overwrite::Replace`](crate::Overwrite::Replace) it can take the place of
+//! the input itself, which stays as it is until the output is complete.
 //!
-//! The operations skip what they do not need by the indexdata that pbfhogg
+//! Where an output carries over the bounding box of the input, an edge finer
+//! than 10^-7 degree can move outwards, by less than that.
+//!
+//! Most operations skip what they do not need by the indexdata that pbfhogg
 //! puts in the PBFs it writes. Files from elsewhere commonly have none. Each
 //! operation says what it does with such a file.
 //!
@@ -38,9 +54,11 @@
 //!   place. An error after it replaced a file can leave the new one there:
 //!   see [`publication`](crate::publication).
 //! - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output was
-//!   bound to another invocation than the host's.
+//!   bound to another invocation than the host's, or direct reads were asked
+//!   for in a build without the `linux-direct-io` feature.
 //! - [`PlatformUnsupported`](crate::ErrorKind::PlatformUnsupported): the
-//!   system refuses the output backend that was asked for.
+//!   system refuses the direct reads or the output backend that were asked
+//!   for.
 //! - [`Cancelled`](crate::ErrorKind::Cancelled): the host's invocation was
 //!   cancelled.
 //! - [`Sealed`](crate::ErrorKind::Sealed): the host's invocation had ended.
@@ -95,6 +113,20 @@ pub use crate::commands::extract::{
     Region, extract, extract_many,
 };
 
+pub use crate::commands::getid::{
+    ElementIds, RemoveByIdOptions, RemoveByIdStats, SelectByIdOptions, SelectByIdStats,
+    remove_by_id, select_by_id,
+};
+pub use crate::commands::getparents::{SelectParentsOptions, SelectParentsStats, select_parents};
+pub use crate::commands::relation_closure::References;
+pub use crate::commands::tags_filter::pbf::{
+    FilterByTagsOptions, FilterByTagsStats, filter_by_tags,
+};
+pub use crate::commands::time_filter::{SnapshotAtOptions, SnapshotAtStats, snapshot_at};
+
+// The ID arguments and files of the command line.
+#[doc(hidden)]
+pub use crate::commands::getid::{parse_ids, read_id_file, read_ids_from_pbf};
 // The config file of the command line's `extract --config`.
 #[doc(hidden)]
 pub use crate::commands::extract::{ExtractSlot, parse_extract_config};

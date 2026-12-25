@@ -26,7 +26,6 @@ use std::path::Path;
 
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData, Metadata};
 use pbfhogg::read::input::InputSource;
-use pbfhogg::write::WriteOptions;
 use pbfhogg::writer::{Compression, PbfWriter};
 use pbfhogg::{Element, ElementReader, MemberId};
 
@@ -193,19 +192,11 @@ fn run<'a>(
     output: pbfhogg::Output,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    let write = WriteOptions {
+    let options = pbfhogg::subset::SnapshotAtOptions {
         direct_reads: route.direct,
-        ..WriteOptions::default()
+        ..Default::default()
     };
-    pbfhogg::time_filter::time_filter(
-        input,
-        output,
-        CUTOFF,
-        &write,
-        &pbfhogg::HeaderOverrides::default(),
-        host,
-    )
-    .map(drop)
+    pbfhogg::subset::snapshot_at(input, output, CUTOFF, &options, host).map(drop)
 }
 
 /// What a refused run leaves at an existing destination.

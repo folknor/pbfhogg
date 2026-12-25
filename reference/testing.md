@@ -147,7 +147,7 @@ Tests go where they couple least.
   Hand-rolled caller-pin cells remain only for what the arm cannot
   express: `diff` and `derive` with a caller pin against the same path
   (pinned afresh, so a different file), the `check` index and refs
-  entries and the public `getparents` entry, which no driver cell
+  entries and the public `select_parents` entry, which no driver cell
   runs; these run buffered only. On Unix the driver's one skip is a typed `direct-io`
   setup refusal of the reference on a cell whose list owes a direct
   open, through `common::direct_io_unavailable`; it ends that cell, not

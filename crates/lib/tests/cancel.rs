@@ -727,21 +727,18 @@ fn multi_smart(
     )
 }
 
-fn ids(specs: &[&str]) -> pbfhogg::getid::ElementIds {
-    let specs: Vec<String> = specs.iter().map(ToString::to_string).collect();
-    pbfhogg::getid::parse_ids(&specs).unwrap()
+fn ids(texts: &[&str]) -> pbfhogg::subset::ElementIds {
+    texts
+        .iter()
+        .map(|text| text.parse::<pbfhogg::ElementId>().unwrap())
+        .collect()
 }
 
 fn getid(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::getid::getid(
+    pbfhogg::subset::select_by_id(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
         &ids(&["n1", "w1", "r1"]),
-        &pbfhogg::getid::GetidOptions {
-            add_referenced: None,
-            report_found: false,
-        },
-        &Default::default(),
         &Default::default(),
         host,
     )
@@ -749,11 +746,10 @@ fn getid(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhog
 }
 
 fn removeid(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::getid::removeid(
+    pbfhogg::subset::remove_by_id(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
         &ids(&["n1", "w1", "r1"]),
-        &Default::default(),
         &Default::default(),
         host,
     )
@@ -761,13 +757,14 @@ fn removeid(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbf
 }
 
 fn getparents(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::getparents::getparents(
+    pbfhogg::subset::select_parents(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
         &ids(&["n1", "w1"]),
-        &pbfhogg::getparents::GetparentsOptions { add_self: true },
-        &Default::default(),
-        &Default::default(),
+        &pbfhogg::subset::SelectParentsOptions {
+            add_self: true,
+            ..Default::default()
+        },
         host,
     )
     .map(drop)
@@ -889,20 +886,13 @@ fn tags_filter(
     i: &Inputs,
     out: &Path,
     host: &pbfhogg::host::Host,
-    add_referenced: Option<pbfhogg::tags_filter::AddReferenced>,
+    options: &pbfhogg::subset::FilterByTagsOptions,
 ) -> pbfhogg::Result<()> {
-    let expressions = ["w/highway".to_owned(), "n/amenity".to_owned()];
-    pbfhogg::tags_filter::tags_filter(
+    pbfhogg::subset::filter_by_tags(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
-        &pbfhogg::tags_filter::TagsFilterOptions {
-            expression_strs: &expressions,
-            add_referenced,
-            invert: false,
-            write: Default::default(),
-            distrust_metadata: false,
-        },
-        &Default::default(),
+        &["w/highway".parse().unwrap(), "n/amenity".parse().unwrap()],
+        options,
         host,
     )
     .map(drop)
@@ -914,7 +904,11 @@ fn tags_filter_direct(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    tags_filter(i, out, host, None)
+    let options = pbfhogg::subset::FilterByTagsOptions {
+        references: pbfhogg::subset::References::Omit,
+        ..Default::default()
+    };
+    tags_filter(i, out, host, &options)
 }
 
 fn tags_filter_referenced(
@@ -923,15 +917,11 @@ fn tags_filter_referenced(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    tags_filter(
-        i,
-        out,
-        host,
-        Some(pbfhogg::tags_filter::AddReferenced {
-            remove_tags: false,
-            parallelism: pbfhogg::Parallelism::from_jobs(2),
-        }),
-    )
+    let options = pbfhogg::subset::FilterByTagsOptions {
+        parallelism: pbfhogg::Parallelism::from_jobs(2),
+        ..Default::default()
+    };
+    tags_filter(i, out, host, &options)
 }
 
 fn tags_filter_osc(
@@ -958,11 +948,10 @@ fn time_filter(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::time_filter::time_filter(
+    pbfhogg::subset::snapshot_at(
         &i.path("meta.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
         i64::MAX,
-        &Default::default(),
         &Default::default(),
         host,
     )
@@ -975,11 +964,10 @@ fn time_filter_history(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::time_filter::time_filter(
+    pbfhogg::subset::snapshot_at(
         &i.path("history.osh.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
         HISTORY_CUTOFF,
-        &Default::default(),
         &Default::default(),
         host,
     )

@@ -19,77 +19,161 @@ use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{flush_local, writer_from_header_bytes};
 use crate::read::block::{Selection as RecordSelection, SelectionRefs};
 use crate::read::input::{InputSource, PinnedInput};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
+use crate::write::compression::Compression;
 use crate::{ElementReader, MemberId};
 
 use super::Result;
 
-/// Options for the getparents command.
-pub struct GetparentsOptions {
-    /// Also include the queried objects themselves in the output.
+/// Options of [`select_parents`].
+#[derive(Clone, Debug, Default)]
+pub struct SelectParentsOptions {
+    /// Also take the named elements themselves, those that the input has.
     pub add_self: bool,
+    /// Compression of the blobs, all of which are encoded.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the input with `O_DIRECT`, every read of it. Needs the
+    /// `linux-direct-io` feature.
+    pub direct_reads: bool,
+    /// Header fields to write instead of the ones [`select_parents`] carries
+    /// over.
+    pub header: HeaderOverrides,
 }
 
-/// Statistics from a getparents operation.
-pub struct GetparentsStats {
+/// What [`select_parents`] wrote, in records: an ID that is written more than
+/// once counts each time.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectParentsStats {
+    /// Nodes written. There are none without
+    /// [`add_self`](SelectParentsOptions::add_self).
     pub nodes_written: u64,
+    /// Ways written.
     pub ways_written: u64,
+    /// Relations written.
     pub relations_written: u64,
 }
 
-impl GetparentsStats {
+impl SelectParentsStats {
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let total = self.nodes_written + self.ways_written + self.relations_written;
-        writeln!(
+        super::getid::write_counts(
             w,
-            "Wrote {total} elements: {} nodes, {} ways, {} relations",
-            self.nodes_written, self.ways_written, self.relations_written,
-        )?;
-
-        Ok(())
+            self.nodes_written,
+            self.ways_written,
+            self.relations_written,
+        )
     }
 }
 
-/// Find parent ways/relations referencing the given IDs.
+/// Write the ways and relations that refer to the given elements to a new PBF.
 ///
-/// The input must be a regular file (`InvalidArgument` otherwise) and is
-/// pinned for the run before the read opens it (see [`PinnedInput`] and
-/// [`InputSource::pin`]); a caller may pin it first and pass the pin, as the
-/// CLI does before it reads an ID file. Where an open cannot reach the
-/// pinned file, an input replaced mid-run fails with `InputReplaced`.
-pub fn getparents<'a>(
+/// A way refers to its nodes, a relation to its members.
+///
+/// - Only direct references count: the relation that has a way as a member is
+///   not taken for a node of that way.
+/// - The named elements need not be in the input. What refers to them is
+///   taken all the same.
+/// - Of an ID the input holds more than once, as in a file with history, only
+///   the records are taken that have such a reference themselves. With
+///   [`add_self`](SelectParentsOptions::add_self), a named element is taken
+///   with all its records.
+/// - Without any IDs the output has a header and no elements.
+///
+/// # Input
+///
+/// The input can be in any order, and the output keeps it. It is pinned for
+/// the run: see [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// Without indexdata the whole input is decoded. With it, only the blobs of
+/// relations are (none if there are no IDs), those of ways if a node is named,
+/// and with [`add_self`](SelectParentsOptions::add_self) those that can hold a
+/// named element. Indexdata is trusted: where it is wrong, elements can be missing
+/// without an error. Nor is what the selection has no use for checked, so
+/// that it succeeds does not mean that the input is sound.
+///
+/// # Output
+///
+/// The output has a header of its own. It carries over whether the input is
+/// sorted and has history, the source, the replication state and the bounding
+/// box. If the input declares `LocationsOnWays`, so does the output, and its
+/// ways keep their locations. [`header`](SelectParentsOptions::header) comes last.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::subset#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of
+///   the blobs of the input have indexdata.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
+///   blob holds another kind of element than its indexdata claims.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): the input declares
+///   `LocationsOnWays`, but a way to be written lacks locations.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not
+///   a regular file, or this build lacks the feature that the output backend
+///   needs.
+/// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): an element, or the
+///   header with the fields set through
+///   [`header`](SelectParentsOptions::header), does not fit a PBF blob on its
+///   own.
+///
+/// # Example
+///
+/// See what uses a node before it is moved.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::subset::{ElementIds, SelectParentsOptions, select_parents};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let stats = select_parents(
+///     Path::new("denmark.osm.pbf"),
+///     Output::new(Path::new("users.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &ElementIds::from_iter(["n1379677448".parse()?]),
+///     &SelectParentsOptions::default(),
+///     host,
+/// )?;
+/// println!("{} ways, {} relations", stats.ways_written, stats.relations_written);
+/// # Ok(())
+/// # }
+/// ```
+pub fn select_parents<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
     ids: &ElementIds,
-    opts: &GetparentsOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SelectParentsOptions,
     host: &crate::host::Host,
-) -> Result<GetparentsStats> {
+) -> Result<SelectParentsStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = getparents_to(input, &output, ids, opts, write, overrides, host)?;
+    let result = select_parents_to(input, &output, ids, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`getparents`] writing to a borrowed output it does not publish.
+/// [`select_parents`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn getparents_to<'a>(
+pub(crate) fn select_parents_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
     ids: &ElementIds,
-    opts: &GetparentsOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SelectParentsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<GetparentsStats> {
+) -> Result<SelectParentsStats> {
     // Taken before any open of the input, so every open the read makes
     // reaches the pinned file (`PinnedInput` says how); a caller's pin is
     // used as it is.
     let pin = input.into().pin(host)?;
-    scan_parents(&pin, output, ids, opts, write, overrides, host)
+    scan_parents(&pin, output, ids, options, host)
 }
 
 /// Which data blobs can contribute a match, judged from each blob's
@@ -129,11 +213,11 @@ struct Selection<'q> {
 }
 
 impl<'q> Selection<'q> {
-    fn new(ids: &'q ElementIds, opts: &GetparentsOptions) -> Self {
+    fn new(ids: &'q ElementIds, add_self: bool) -> Self {
         let any_nodes = ids.node_ids.has_any();
         Self {
             ids,
-            add_self: opts.add_self,
+            add_self,
             any_nodes,
             any_query: any_nodes || ids.way_ids.has_any() || ids.relation_ids.has_any(),
         }
@@ -212,44 +296,38 @@ fn scan_parents(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     ids: &ElementIds,
-    opts: &GetparentsOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &SelectParentsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<GetparentsStats> {
+) -> Result<SelectParentsStats> {
     // No `BlobFilter`: the selection needs the query's ID sets, which a
     // filter cannot borrow, so the transform carries it
     // (`DecodeTransform::wants`) and the pipeline applies it to each header,
     // as it applies a filter: a rejected payload is never fetched. A frame
     // of unknown type is passed over by its extent, its body never parsed,
     // as by every element reader.
-    let reader = ElementReader::open_in(input, write.direct_reads, host)?.refusing_kind_claims();
+    let reader = ElementReader::open_in(input, options.direct_reads, host)?.refusing_kind_claims();
     let coords = crate::owned::WayCoords::of_input(reader.header());
     let header_bytes = super::output_header::build_one(
         reader.header(),
         &super::output_header::OutputFacts::carry(coords.rewritten()),
-        overrides,
+        &options.header,
         host,
     )?
     .bytes;
     let mut writer = writer_from_header_bytes(
         output,
-        write.compression,
+        options.compression,
         &header_bytes,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
-    let mut stats = GetparentsStats {
-        nodes_written: 0,
-        ways_written: 0,
-        relations_written: 0,
-    };
+    let mut stats = SelectParentsStats::default();
 
     host.invocation.marker("GETPARENTS_DECODE_START");
     let limits = crate::commands::split::Limits::new(writer.compression());
     let skipped = std::sync::atomic::AtomicU64::new(0);
     let transform = SelectedParents {
-        selection: Selection::new(ids, opts),
+        selection: Selection::new(ids, options.add_self),
         coords,
         limits: &limits,
         metrics: &host.invocation.metrics().writer,
@@ -333,12 +411,15 @@ mod tests {
     // Each scope owns its host. A run and the publication of its output
     // share that host's invocation (publication refuses another), so a run
     // and its bind take the same local host.
-    use super::{GetparentsOptions, scan_parents};
+    use super::{SelectParentsOptions, scan_parents};
     use crate::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-    use crate::commands::getid::parse_ids;
-    use crate::write::WriteOptions;
+    use crate::commands::getid::ElementIds;
     use crate::writer::{Compression, PbfWriter};
-    use crate::{Element, ElementKind, ElementReader, HeaderOverrides, MemberId};
+    use crate::{Element, ElementKind, ElementReader, MemberId};
+
+    fn parse_ids(specs: &[String]) -> crate::Result<ElementIds> {
+        crate::commands::getid::parse_ids(specs, None)
+    }
 
     /// Compare the scoped selection with the full walk wherever block
     /// construction accepts the fixture or mutation.
@@ -769,9 +850,10 @@ mod tests {
             &pinned(input),
             &staged,
             &query,
-            &GetparentsOptions { add_self },
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
+            &SelectParentsOptions {
+                add_self,
+                ..SelectParentsOptions::default()
+            },
             &host,
         )?;
         staged.publish().expect("publish");
@@ -846,7 +928,7 @@ mod tests {
         let wants = |query: &[&str], add_self: bool, index: Option<crate::blob_meta::BlobIndex>| {
             let query: Vec<String> = query.iter().map(|s| (*s).to_owned()).collect();
             let ids = parse_ids(&query).expect("ids");
-            super::Selection::new(&ids, &GetparentsOptions { add_self }).wants(index.as_ref())
+            super::Selection::new(&ids, add_self).wants(index.as_ref())
         };
         assert!(wants(&["n5"], true, Some(claim(node, 1, 9))));
         assert!(!wants(&["n5"], true, Some(claim(node, 10, 19))));

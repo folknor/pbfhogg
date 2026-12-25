@@ -8,14 +8,16 @@ use crate::commands::pbf_output::{
     ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
     flush_local, writer_from_header,
 };
+use crate::commands::relation_closure::References;
 use crate::commands::tag_select::{MaskScratch, TagPredicates, blob_filter_from_expressions};
 use crate::idset::IdSet;
 use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, Selection};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::read::probe::require_indexdata;
-use crate::tag_expr::{TagExpression, parse_expressions};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::tag_expr::TagExpression;
+use crate::write::OutputBackend;
+use crate::write::compression::Compression;
 use crate::{BlobFilter, Element, ElementReader, PrimitiveBlock};
 
 use crate::error::Result;
@@ -25,7 +27,7 @@ use crate::error::Result;
 /// Two reasons to decline blob-level filtering: `invert` (we want the blobs
 /// the filter would reject), and `distrust_metadata` (the caller has said the
 /// file's own claims about its blobs are not to be believed - see
-/// [`TagsFilterOptions::distrust_metadata`]).
+/// [`FilterByTagsOptions::distrust_blob_indexes`]).
 fn trusted_blob_filter(
     expressions: &[TagExpression],
     invert: bool,
@@ -71,53 +73,164 @@ fn element_matches(
 }
 
 // ---------------------------------------------------------------------------
-// Stats
+// Options and stats
 // ---------------------------------------------------------------------------
 
-/// Statistics from a tags-filter operation.
-pub struct TagsFilterStats {
-    /// Directly tag-matched nodes.
+/// What [`filter_by_tags`] wrote.
+///
+/// The numbers count records written, each once: as matched if its element
+/// was, or by what refers to it. Of several reasons a matched way goes before
+/// a relation. With [`invert`](FilterByTagsOptions::invert), "matched" means
+/// not matching the expressions.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilterByTagsStats {
+    /// Nodes that matched.
     pub nodes_matched: u64,
-    /// Nodes included because they are referenced by directly matched ways.
+    /// Nodes added for matched ways.
     pub nodes_from_ways: u64,
-    /// Nodes included through relation-member dependency expansion.
+    /// Nodes added for relations: members, and the nodes of the ways in
+    /// [`ways_from_relations`](Self::ways_from_relations).
     pub nodes_from_relations: u64,
-    /// Directly tag-matched ways.
+    /// Ways that matched.
     pub ways_matched: u64,
-    /// Ways included through relation-member dependency expansion.
+    /// Ways added as members of relations.
     pub ways_from_relations: u64,
-    /// Directly tag-matched relations.
+    /// Relations that matched.
     pub relations_matched: u64,
-    /// Relations included through transitive relation-member closure.
+    /// Relations added as members of relations.
     pub relations_from_relations: u64,
 }
 
-impl TagsFilterStats {
+impl FilterByTagsStats {
+    /// All nodes written.
+    #[must_use]
+    pub fn total_nodes(&self) -> u64 {
+        self.nodes_matched + self.nodes_from_ways + self.nodes_from_relations
+    }
+
+    /// All ways written.
+    #[must_use]
+    pub fn total_ways(&self) -> u64 {
+        self.ways_matched + self.ways_from_relations
+    }
+
+    /// All relations written.
+    #[must_use]
+    pub fn total_relations(&self) -> u64 {
+        self.relations_matched + self.relations_from_relations
+    }
+
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let total = self.nodes_matched
-            + self.nodes_from_ways
-            + self.nodes_from_relations
-            + self.ways_matched
-            + self.ways_from_relations
-            + self.relations_matched
-            + self.relations_from_relations;
+        let (nodes, ways, relations) = (
+            self.total_nodes(),
+            self.total_ways(),
+            self.total_relations(),
+        );
         writeln!(
             w,
-            "Wrote {total} elements: {} nodes ({} direct + {} from ways + {} from relations), \
-             {} ways ({} direct + {} from relations), {} relations ({} direct + {} from relations)",
-            self.nodes_matched + self.nodes_from_ways + self.nodes_from_relations,
+            "Wrote {} elements: {nodes} nodes ({} direct + {} from ways + {} from relations), \
+             {ways} ways ({} direct + {} from relations), {relations} relations ({} direct + {} from relations)",
+            nodes + ways + relations,
             self.nodes_matched,
             self.nodes_from_ways,
             self.nodes_from_relations,
-            self.ways_matched + self.ways_from_relations,
             self.ways_matched,
             self.ways_from_relations,
-            self.relations_matched + self.relations_from_relations,
             self.relations_matched,
             self.relations_from_relations,
-        )?;
+        )
+    }
+}
 
-        Ok(())
+/// Options of [`filter_by_tags`].
+#[derive(Clone, Debug)]
+pub struct FilterByTagsOptions {
+    /// Whether to add the elements that the matched ones refer to. The
+    /// default is [`Include`](References::Include).
+    pub references: References,
+    /// Match the elements that no expression matches, instead of those that
+    /// one does. That takes in elements without tags, and those of a kind
+    /// that no expression is for.
+    ///
+    /// References are added after that. Leaving out `w/highway` keeps a
+    /// relation that has a highway as a member, and with
+    /// [`references`](Self::references) included the highway comes back.
+    pub invert: bool,
+    /// How many threads decode and match. `Auto` derives it from
+    /// [`Host::resources`](crate::host::Host::resources). The reading and
+    /// writing beside them are not counted. The output does not depend on
+    /// it.
+    pub parallelism: crate::host::Parallelism,
+    /// Decode every blob, instead of trusting what its indexdata and its list
+    /// of tag keys say it holds.
+    ///
+    /// pbfhogg can store both with the blobs it writes, and the filter can skip
+    /// a blob that by them has nothing it needs. Where they are wrong,
+    /// elements can be missing without an error. This option costs the time
+    /// that skipping saves. Input without indexdata then needs no
+    /// [`allow_unindexed`](Self::allow_unindexed). Such input can still have
+    /// lists of tag keys, and `allow_unindexed` alone goes on trusting them.
+    pub distrust_blob_indexes: bool,
+    /// Compression of the blobs, all of which are encoded.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the input with `O_DIRECT`. Needs the `linux-direct-io` feature.
+    ///
+    /// This covers every read if [`references`](Self::references) is
+    /// [`Omit`](References::Omit). Otherwise it covers only small reads of
+    /// the header and of the first blobs, which can still be what the system
+    /// refuses; the elements are read through the page cache.
+    pub direct_reads: bool,
+    /// Accept input without indexdata, at the cost of decoding more blobs,
+    /// some of them more than once.
+    /// [`requires_indexdata`](Self::requires_indexdata) says when it is
+    /// needed. Input with indexdata on only some of its blobs is refused all
+    /// the same.
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the ones [`filter_by_tags`] carries
+    /// over.
+    pub header: HeaderOverrides,
+}
+
+impl Default for FilterByTagsOptions {
+    fn default() -> Self {
+        Self {
+            references: References::Include,
+            invert: false,
+            parallelism: crate::host::Parallelism::Auto,
+            distrust_blob_indexes: false,
+            compression: Compression::default(),
+            backend: None,
+            direct_reads: false,
+            allow_unindexed: false,
+            header: HeaderOverrides::default(),
+        }
+    }
+}
+
+impl FilterByTagsOptions {
+    /// Whether [`filter_by_tags`] with these options and these expressions,
+    /// of which there must be some, refuses input without any indexdata
+    /// unless [`allow_unindexed`](Self::allow_unindexed) is on.
+    ///
+    /// It does where indexdata would spare it work: when references are
+    /// included, or when the expressions together leave out a kind of
+    /// element. It does not with [`invert`](Self::invert) or
+    /// [`distrust_blob_indexes`](Self::distrust_blob_indexes). That it does
+    /// not refuse such input does not mean that it trusts no indexdata.
+    // Tag-key skipping reads tagdata, not indexdata, so it does not count.
+    #[must_use]
+    pub fn requires_indexdata(&self, expressions: &[TagExpression]) -> bool {
+        if self.invert || self.distrust_blob_indexes {
+            return false;
+        }
+        self.references != References::Omit
+            || blob_filter_from_expressions(expressions).is_some_and(|filter| filter.uses_index())
     }
 }
 
@@ -125,109 +238,120 @@ impl TagsFilterStats {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// The two-pass mode of [`tags_filter`]: the direct matches plus the objects
-/// they reference, with the settings that mean something only there.
-pub struct AddReferenced {
-    /// Strip tags from referenced objects not directly matched by the
-    /// expressions.
-    pub remove_tags: bool,
-    /// Worker-pool size for the classify passes (blob scanning, relation
-    /// closure, way-node dependencies) and the pass-2 decode-and-filter
-    /// pool. `Auto` keeps the pools' host-derived sizing.
-    pub parallelism: crate::host::Parallelism,
-}
-
-/// Options for the tags-filter command.
-pub struct TagsFilterOptions<'a> {
-    pub expression_strs: &'a [String],
-    /// `Some` runs the two-pass mode: every direct match, plus the nodes of
-    /// matched ways and the members of matched relations (relation closure
-    /// included). `None` emits the direct matches only, in one pass on the
-    /// pipelined reader, whose decode pool is sized from the machine; that
-    /// mode has no setting of its own, so there is nothing to refuse.
-    pub add_referenced: Option<AddReferenced>,
-    pub invert: bool,
-    /// Output compression, backend and the shared input flags.
-    pub write: WriteOptions,
-    /// Do not trust the per-blob sidecar metadata. Every blob is decompressed
-    /// and every element examined, regardless of what the blob's `indexdata`
-    /// and tag index claim about its contents.
-    ///
-    /// Blob-level skipping on the tag index is a trust boundary with nothing
-    /// on the other side of it: no code path validates that a blob's tag index
-    /// matches its payload, so a file whose tag index omits a key its elements
-    /// actually carry silently loses those elements from the output. That is a
-    /// *wrong answer*, not a slow one, and it is invisible - the skipped blob
-    /// was never decoded, so nothing can notice. This flag is the escape
-    /// hatch: it costs the blob-skip speedup and buys an answer that depends
-    /// only on element data.
-    pub distrust_metadata: bool,
-}
-
-impl TagsFilterOptions<'_> {
-    /// Whether [`tags_filter`] with these options refuses a PBF input without
-    /// blob-level indexdata unless `write.force` is set: whether the run
-    /// would skip blobs on their indexdata. The two-pass mode always would
-    /// (its way-dependency scan reads way blobs only); the single pass
-    /// (`add_referenced` `None`) only when its expressions restrict the
-    /// element kinds; `invert` and `distrust_metadata` never. Tag-key
-    /// skipping reads tagdata, not indexdata, so it does not count. A
-    /// malformed expression is the same error [`tags_filter`] returns.
-    pub fn requires_indexdata(&self) -> Result<bool> {
-        let expressions = parse_expressions(self.expression_strs)?;
-        Ok(self.requires_indexdata_for(&expressions))
-    }
-
-    /// [`Self::requires_indexdata`] over expressions already parsed.
-    fn requires_indexdata_for(&self, expressions: &[TagExpression]) -> bool {
-        if self.invert || self.distrust_metadata {
-            return false;
-        }
-        self.add_referenced.is_some()
-            || trusted_blob_filter(expressions, self.invert, self.distrust_metadata)
-                .is_some_and(|filter| filter.uses_index())
-    }
-}
-
-/// Filter a PBF file by tag expressions.
+/// Write the elements of a PBF that have certain tags to a new one.
 ///
-/// With `add_referenced` set, the objects the direct matches reference are
-/// also included (two passes). Without it (the CLI's `-R`), only directly
-/// matching elements are output (single pass, faster).
+/// An element matches when any of its tags matches any of the expressions,
+/// or with [`FilterByTagsOptions::invert`], when none does. Unless
+/// [`FilterByTagsOptions::references`] says otherwise, what the matched
+/// elements refer to is added: see [`References`] for the rule.
 ///
-/// The input must be a regular file (`InvalidArgument`
-/// otherwise), in every mode, and is pinned for the run once the options
-/// and expressions are accepted (see [`InputSource::pin`] and
-/// [`PinnedInput`]): a path is pinned here, a caller's pin is used as it is.
-/// Where a later open cannot reach the pinned file, an input replaced
-/// mid-run fails with `InputReplaced`.
-pub fn tags_filter<'a>(
+/// # Several records of an element
+///
+/// With [`References::Omit`], each record is judged by itself, so in a file
+/// with history those versions are written that match.
+///
+/// Otherwise elements are taken by ID. Such a filter refuses a file that says
+/// it has history, and one that holds an ID more than once where some records
+/// match and others do not. To filter history with references, make a
+/// [snapshot](crate::subset::snapshot_at) of it first.
+///
+/// # Input
+///
+/// The input can be in any order, and the output keeps it. The input is read
+/// in several passes, or in one with [`References::Omit`], and pinned for the
+/// run: see [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// The filter can skip blobs that by their indexdata or their list of tag keys
+/// hold nothing it needs. Both are trusted unless
+/// [`distrust_blob_indexes`](FilterByTagsOptions::distrust_blob_indexes) is
+/// on: where they are wrong, elements can be missing without an error. That
+/// the filter succeeds does not mean that the input is sound.
+///
+/// # Output
+///
+/// The output has a header of its own. It carries over whether the input is
+/// sorted and has history, the source, the replication state and the bounding
+/// box. If the input declares `LocationsOnWays`, so does the output, and its
+/// ways keep their locations. [`header`](FilterByTagsOptions::header) comes last.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::subset#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): `expressions` is
+///   empty, the input is not a regular file, or this build lacks the feature
+///   that the output backend needs.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has
+///   no indexdata, the filter
+///   [requires it](FilterByTagsOptions::requires_indexdata) and
+///   [`allow_unindexed`](FilterByTagsOptions::allow_unindexed) is off, or only
+///   some of the blobs have it, whatever the options.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): references are to be
+///   included, and the input has history, or records of one ID of which some
+///   match and others do not; or the input declares `LocationsOnWays`, but a
+///   way to be written lacks locations.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
+///   blob holds another kind of element than its indexdata claims, and
+///   [`distrust_blob_indexes`](FilterByTagsOptions::distrust_blob_indexes) is
+///   off.
+/// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): an element, or the
+///   header with the fields set through
+///   [`header`](FilterByTagsOptions::header), does not fit a PBF blob on its
+///   own.
+///
+/// # Example
+///
+/// Take the roads, road routes and their nodes.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::subset::{FilterByTagsOptions, filter_by_tags};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let stats = filter_by_tags(
+///     Path::new("denmark.osm.pbf"),
+///     Output::new(Path::new("roads.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &["w/highway".parse()?, "r/route=road".parse()?],
+///     &FilterByTagsOptions::default(),
+///     host,
+/// )?;
+/// println!("{} ways, {} nodes", stats.total_ways(), stats.total_nodes());
+/// # Ok(())
+/// # }
+/// ```
+pub fn filter_by_tags<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
-    opts: &TagsFilterOptions<'_>,
-    overrides: &HeaderOverrides,
+    expressions: &[TagExpression],
+    options: &FilterByTagsOptions,
     host: &crate::host::Host,
-) -> Result<TagsFilterStats> {
+) -> Result<FilterByTagsStats> {
+    if expressions.is_empty() {
+        return Err(crate::Error::invalid_argument(
+            "at least one tag expression is required",
+        ));
+    }
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = tags_filter_to(input, &output, opts, overrides, host)?;
+    let result = filter_by_tags_to(input, &output, expressions, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`tags_filter`] writing to a borrowed output it does not publish.
+/// [`filter_by_tags`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn tags_filter_to<'a>(
+pub(crate) fn filter_by_tags_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
-    opts: &TagsFilterOptions<'_>,
-    overrides: &HeaderOverrides,
+    expressions: &[TagExpression],
+    options: &FilterByTagsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<TagsFilterStats> {
-    // A malformed expression is refused before the input is touched.
-    let expressions = parse_expressions(opts.expression_strs)?;
-
+) -> Result<FilterByTagsStats> {
     // The run opens the input several times, each through its own open file
     // description (the indexdata probe, the header reads, the two-pass
     // path's one schedule walk whose descriptor serves every worker pool,
@@ -242,7 +366,7 @@ pub(crate) fn tags_filter_to<'a>(
     let input = &pin;
 
     // Indexdata is demanded only where the run would skip blobs on it
-    // (`TagsFilterOptions::requires_indexdata`): never in invert mode (we
+    // (`FilterByTagsOptions::requires_indexdata`): never in invert mode (we
     // want non-matching blobs) or under `--distrust-metadata` (which declines
     // to use it), and in `-R`'s single pass only when the expressions
     // restrict the element kinds. Demanding indexdata the run will not
@@ -253,41 +377,31 @@ pub(crate) fn tags_filter_to<'a>(
     // `--distrust-metadata` included: `-R`'s pipelined reader and pass 1's
     // schedule walk (the first read of the file on each path) refuse it once
     // both kinds of blob have been seen, as every command-input read does
-    // (`Frames::refuse_partial_index`). Those two modes consult no
-    // indexdata, but the refusal is the command's input contract, not a
+    // (`Frames::refuse_partial_index`). Those two modes could cope (the
+    // inverted one uses indexdata only to pick the blobs of its dependency
+    // scans), but the refusal is the command's input contract, not a
     // question of whether a path could cope; distrusting the claims is not
     // waiving it. reference/indexdata-trust.md, "Missing and partial
     // indexdata".
     // The reason names only kind skipping: tag-key skipping reads tagdata,
     // which an unindexed file may still carry, and every element is still
     // matched against the expressions on a forced run.
-    if opts.requires_indexdata_for(&expressions) {
+    if options.requires_indexdata(expressions) {
         require_indexdata(
             input,
-            opts.write.direct_reads,
-            opts.write.force,
+            options.direct_reads,
+            options.allow_unindexed,
             "input PBF has no blob-level indexdata. Without it, blobs cannot be skipped by \
              element type, so blobs of types a pass does not need are decompressed too.",
             host,
         )?;
     }
 
-    if let Some(add) = &opts.add_referenced {
-        if let Some(n) = add.parallelism.fixed() {
-            host.invocation.counter("tagsfilter_worker_count", n);
-        }
-        let result = tags_filter_two_pass(
-            input,
-            output,
-            &expressions,
-            opts.invert,
-            opts.distrust_metadata,
-            add.remove_tags,
-            &opts.write,
-            add.parallelism,
-            overrides,
-            host,
-        )?;
+    if let Some(n) = options.parallelism.fixed() {
+        host.invocation.counter("tagsfilter_worker_count", n);
+    }
+    if options.references != References::Omit {
+        let result = tags_filter_two_pass(input, output, expressions, options, host)?;
         host.invocation
             .counter("tagsfilter_matched_nodes", result.nodes_matched);
         host.invocation
@@ -308,16 +422,7 @@ pub(crate) fn tags_filter_to<'a>(
         );
         Ok(result)
     } else {
-        let result = tags_filter_single_pass(
-            input,
-            output,
-            &expressions,
-            opts.invert,
-            opts.distrust_metadata,
-            &opts.write,
-            overrides,
-            host,
-        )?;
+        let result = tags_filter_single_pass(input, output, expressions, options, host)?;
         host.invocation
             .counter("tagsfilter_matched_nodes", result.nodes_matched);
         host.invocation
@@ -345,16 +450,8 @@ fn filter_block_parallel(
     coords: crate::owned::WayCoords,
     bb: &mut BlockBuilder,
     output: &mut Vec<OwnedBlock>,
-) -> crate::Result<TagsFilterStats> {
-    let mut stats = TagsFilterStats {
-        nodes_matched: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_matched: 0,
-        ways_from_relations: 0,
-        relations_matched: 0,
-        relations_from_relations: 0,
-    };
+) -> crate::Result<FilterByTagsStats> {
+    let mut stats = FilterByTagsStats::default();
     let mut scratch = MaskScratch::default();
     let mut masks = scratch.block(predicates, |sid| block.string_table_entry(sid as usize));
     let mut way = crate::owned::WayScratch::default();
@@ -437,25 +534,25 @@ fn filter_block_parallel(
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn tags_filter_single_pass(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     expressions: &[TagExpression],
-    invert: bool,
-    distrust_metadata: bool,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &FilterByTagsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<TagsFilterStats> {
-    let WriteOptions {
-        compression,
-        backend,
-        direct_reads: direct_io,
+) -> Result<FilterByTagsStats> {
+    let &FilterByTagsOptions {
+        invert,
+        distrust_blob_indexes: distrust_metadata,
         ..
-    } = *write;
+    } = options;
     host.invocation.marker("TAGSFILTER_SCAN_START");
-    let reader = ElementReader::open_in(input, direct_io, host)?;
+    let reader = ElementReader::open_in(input, options.direct_reads, host)?;
+    // `Auto` keeps the reader's own sizing of its decode pool.
+    let reader = match options.parallelism.fixed() {
+        Some(threads) => reader.decode_threads(threads),
+        None => reader,
+    };
     // A decoded block holding a kind its blob's indexdata does not claim is
     // refused; `--distrust-metadata` does not believe the claims.
     let reader = if distrust_metadata {
@@ -471,22 +568,14 @@ fn tags_filter_single_pass(
     let coords = crate::owned::WayCoords::of_input(reader.header());
     let mut writer = writer_from_header(
         output,
-        compression,
+        options.compression,
         reader.header(),
         &crate::commands::output_header::OutputFacts::carry(coords.rewritten()),
-        overrides,
-        backend.unwrap_or(OutputBackend::Buffered),
+        &options.header,
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
-    let mut stats = TagsFilterStats {
-        nodes_matched: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_matched: 0,
-        ways_from_relations: 0,
-        relations_matched: 0,
-        relations_from_relations: 0,
-    };
+    let mut stats = FilterByTagsStats::default();
 
     let limits = crate::commands::split::Limits::new(writer.compression());
     let predicates = TagPredicates::new(expressions);
@@ -577,16 +666,8 @@ fn filter_block_pass2(
     coords: crate::owned::WayCoords,
     bb: &mut BlockBuilder,
     output: &mut Vec<OwnedBlock>,
-) -> Result<TagsFilterStats> {
-    let mut stats = TagsFilterStats {
-        nodes_matched: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_matched: 0,
-        ways_from_relations: 0,
-        relations_matched: 0,
-        relations_from_relations: 0,
-    };
+) -> Result<FilterByTagsStats> {
+    let mut stats = FilterByTagsStats::default();
     let mut way = crate::owned::WayScratch::default();
     let block = buffer.for_selection()?;
     let mut members = Vec::new();
@@ -652,7 +733,7 @@ fn filter_block_pass2(
     Ok(stats)
 }
 
-fn count_output_node(stats: &mut TagsFilterStats, ids: &Pass2IdSets<'_>, id: i64) {
+fn count_output_node(stats: &mut FilterByTagsStats, ids: &Pass2IdSets<'_>, id: i64) {
     if ids.matched_node_ids.get(id) {
         stats.nodes_matched += 1;
     } else if ids.way_dep_node_ids.get(id) {
@@ -667,36 +748,24 @@ fn count_output_node(stats: &mut TagsFilterStats, ids: &Pass2IdSets<'_>, id: i64
 // ---------------------------------------------------------------------------
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 fn tags_filter_two_pass(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     expressions: &[TagExpression],
-    invert: bool,
-    distrust_metadata: bool,
-    remove_tags: bool,
-    write: &WriteOptions,
-    parallelism: crate::host::Parallelism,
-    overrides: &HeaderOverrides,
+    options: &FilterByTagsOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<TagsFilterStats> {
-    let jobs = parallelism.fixed();
-    let WriteOptions {
-        compression,
-        backend,
+) -> Result<FilterByTagsStats> {
+    let &FilterByTagsOptions {
+        invert,
+        distrust_blob_indexes: distrust_metadata,
+        parallelism,
         direct_reads: direct_io,
         ..
-    } = *write;
-    let mut stats = TagsFilterStats {
-        nodes_matched: 0,
-        nodes_from_ways: 0,
-        nodes_from_relations: 0,
-        ways_matched: 0,
-        ways_from_relations: 0,
-        relations_matched: 0,
-        relations_from_relations: 0,
-    };
+    } = options;
+    let remove_tags = options.references == References::IncludeWithoutTags;
+    let jobs = parallelism.fixed();
+    let mut stats = FilterByTagsStats::default();
 
     // --- Pass 1: Collect match results and way dependencies ---
     host.invocation.marker("TAGSFILTER_PASS1_START");
@@ -764,7 +833,7 @@ fn tags_filter_two_pass(
         // blob in the catalog and publishes the ones the tag index does not
         // rule out, which the pool reads as they come; header-only, so it
         // pulls no body of a blob the tag index skips into the page cache.
-        // The walk refuses a partially indexed file (see `tags_filter_to`),
+        // The walk refuses a partially indexed file (see `filter_by_tags_to`),
         // and its refusals outrank every pass-1 error. The way-ref set is
         // reserved from the file's size (`way_ref_reservation`) inside the
         // stream, before the first worker, since no node claim is complete
@@ -961,11 +1030,11 @@ fn tags_filter_two_pass(
     let coords = crate::owned::WayCoords::of_input(&header);
     let mut writer = writer_from_header(
         output,
-        compression,
+        options.compression,
         &header,
         &crate::commands::output_header::OutputFacts::carry(coords.rewritten()),
-        overrides,
-        backend.unwrap_or(OutputBackend::Buffered),
+        &options.header,
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -1127,7 +1196,7 @@ fn tags_filter_two_pass(
                 crate::commands::split::fit_blocks(output_blocks, &limits)?;
                 Ok((std::mem::take(output_blocks), block_stats))
             },
-            |_position, (blocks, block_stats): (Vec<OwnedBlock>, TagsFilterStats)| {
+            |_position, (blocks, block_stats): (Vec<OwnedBlock>, FilterByTagsStats)| {
                 stats.nodes_matched += block_stats.nodes_matched;
                 stats.nodes_from_ways += block_stats.nodes_from_ways;
                 stats.nodes_from_relations += block_stats.nodes_from_relations;
@@ -1427,8 +1496,9 @@ fn publish_way_refs(set: &IdSet, max: i64, refs: &[i64]) -> Vec<i64> {
 }
 
 /// Scan all way blobs and add the node refs of the closure's member ways
-/// (direct matches collected theirs in pass 1). Keep this full validation
-/// path local. The getid dependency scans consume a narrower projection.
+/// (direct matches collected theirs in pass 1). Like getid's dependency scans
+/// it checks the IDs and references only; the write pass checks the rest of
+/// what it writes.
 ///
 /// `schedule` comes from [`kind_schedule`], which widens it to every OsmData
 /// blob under `--distrust-metadata`.
@@ -1492,7 +1562,7 @@ fn collect_way_node_dependencies(
 mod tests {
     use super::*;
     use crate::owned::TypeFilter;
-    use crate::writer::{Compression, PbfWriter};
+    use crate::writer::PbfWriter;
     use crate::{ElementKind, MemberId};
     use std::path::Path;
 
@@ -1516,7 +1586,7 @@ mod tests {
             .unwrap();
         writer.flush().unwrap();
 
-        let expressions = parse_expressions(&["amenity".to_owned()]).unwrap();
+        let expressions = ["amenity".parse().unwrap()];
         let output = dir.path().join("output.pbf");
         let staged = crate::output::Output::new(
             &output,
@@ -1531,10 +1601,10 @@ mod tests {
             &PinnedInput::pin(&input, &host).unwrap(),
             &staged,
             &expressions,
-            false,
-            false,
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
+            &FilterByTagsOptions {
+                references: References::Omit,
+                ..FilterByTagsOptions::default()
+            },
             &host,
         )
         .unwrap();
@@ -1637,19 +1707,16 @@ mod tests {
         force: bool,
     ) -> crate::Result<FilterRun> {
         let dir = crate::path_guard::tests::scratch();
-        let expression_strs = [expression.to_owned()];
-        let opts = TagsFilterOptions {
-            expression_strs: &expression_strs,
-            add_referenced: (mode != "omit-referenced").then_some(AddReferenced {
-                remove_tags: mode == "remove-tags",
-                parallelism: crate::host::Parallelism::Auto,
-            }),
-            invert: mode == "invert",
-            write: WriteOptions {
-                force,
-                ..WriteOptions::default()
+        let options = FilterByTagsOptions {
+            references: match mode {
+                "omit-referenced" => References::Omit,
+                "remove-tags" => References::IncludeWithoutTags,
+                _ => References::Include,
             },
-            distrust_metadata: mode == "distrust-metadata",
+            invert: mode == "invert",
+            distrust_blob_indexes: mode == "distrust-metadata",
+            allow_unindexed: force,
+            ..FilterByTagsOptions::default()
         };
         let output = dir.path().join("out.pbf");
         let staged = crate::output::Output::new(
@@ -1660,7 +1727,13 @@ mod tests {
         .unwrap();
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
-        let s = tags_filter(input, staged, &opts, &HeaderOverrides::default(), &host)?;
+        let s = filter_by_tags(
+            input,
+            staged,
+            &[expression.parse().unwrap()],
+            &options,
+            &host,
+        )?;
         let mut elements = Vec::new();
         ElementReader::open_in(&output, false, &host)
             .unwrap()
@@ -2007,6 +2080,98 @@ mod tests {
 
         let (_, elements, _) = run_filter(&input, "r/type=route", "two-pass", false).unwrap();
         assert_eq!(elements, [('n', 1), ('w', 10), ('r', 20)]);
+    }
+
+    fn parse(texts: &[&str]) -> Vec<TagExpression> {
+        texts.iter().map(|text| text.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn requires_indexdata_where_kinds_are_skipped() {
+        let all_kinds = parse(&["highway"]);
+        let ways = parse(&["w/highway"]);
+        let together_all = parse(&["nw/name", "r/type"]);
+        let direct = FilterByTagsOptions {
+            references: References::Omit,
+            ..FilterByTagsOptions::default()
+        };
+        assert!(!direct.requires_indexdata(&all_kinds));
+        assert!(!direct.requires_indexdata(&together_all));
+        assert!(direct.requires_indexdata(&ways));
+        let default = FilterByTagsOptions::default();
+        assert!(default.requires_indexdata(&all_kinds));
+        for never in [
+            FilterByTagsOptions {
+                invert: true,
+                ..FilterByTagsOptions::default()
+            },
+            FilterByTagsOptions {
+                distrust_blob_indexes: true,
+                ..FilterByTagsOptions::default()
+            },
+        ] {
+            assert!(!never.requires_indexdata(&ways));
+        }
+    }
+
+    /// No expressions is refused in every mode, before the input is looked
+    /// for: inverted it would otherwise take the whole file.
+    #[test]
+    fn an_empty_list_of_expressions_is_refused() {
+        let dir = crate::path_guard::tests::scratch();
+        let host = crate::host::Host::for_tests();
+        for invert in [false, true] {
+            let output = crate::output::Output::new(
+                dir.path().join("out.pbf"),
+                crate::output::Overwrite::Refuse,
+                &crate::host::Diagnostics::discard(),
+            )
+            .unwrap();
+            crate::test_support::assert_err_kind!(
+                filter_by_tags(
+                    &dir.path().join("missing.pbf"),
+                    output,
+                    &[],
+                    &FilterByTagsOptions {
+                        invert,
+                        ..FilterByTagsOptions::default()
+                    },
+                    &host,
+                ),
+                crate::ErrorKind::InvalidArgument { msg, .. } if msg.contains("tag expression"),
+            );
+        }
+        assert!(!dir.path().join("out.pbf").exists());
+    }
+
+    /// A fixed count sizes the decode pool of the single pass too: a second
+    /// worker in it fails to start here, so only a run that wants one
+    /// succeeds. (The other route's workers are not in such a pool.)
+    #[cfg(pbfhogg_test_hooks)]
+    #[test]
+    fn a_fixed_parallelism_sizes_the_single_pass() {
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("input.pbf");
+        write_partial_fixture(&input, [true; 3]);
+        let host = crate::host::Host::for_tests();
+        host.invocation
+            .faults()
+            .built_pool_spawn_fail_at
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let output = crate::output::Output::new(
+            dir.path().join("output.pbf"),
+            crate::output::Overwrite::Refuse,
+            &crate::host::Diagnostics::discard(),
+        )
+        .unwrap();
+        let options = FilterByTagsOptions {
+            references: References::Omit,
+            parallelism: crate::host::Parallelism::from_jobs(1),
+            ..FilterByTagsOptions::default()
+        };
+        let stats =
+            filter_by_tags(&input, output, &parse(&["w/highway"]), &options, &host).unwrap();
+        assert_eq!((stats.total_nodes(), stats.total_ways()), (0, 1));
     }
 
     type Tags<'a> = &'a [(&'a str, &'a str)];

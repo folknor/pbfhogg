@@ -226,30 +226,24 @@ fn tags_filter_non_indexed_parity() {
     let out_non = dir.path().join("out_non.osm.pbf");
     write_both(&in_idx, &in_non);
 
-    let expression_strs = vec!["w/highway=primary".to_string()];
-    let opts = pbfhogg::tags_filter::TagsFilterOptions {
-        distrust_metadata: false,
-        expression_strs: &expression_strs,
-        add_referenced: Some(pbfhogg::tags_filter::AddReferenced {
-            remove_tags: false,
-            parallelism: pbfhogg::Parallelism::Auto,
-        }),
-        invert: false,
-        write: forced(),
+    let expressions = ["w/highway=primary".parse().expect("parse expression")];
+    let opts = pbfhogg::subset::FilterByTagsOptions {
+        allow_unindexed: true,
+        ..Default::default()
     };
-    pbfhogg::tags_filter::tags_filter(
+    pbfhogg::subset::filter_by_tags(
         &in_idx,
         crate::common::out(&out_idx),
+        &expressions,
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("tags_filter indexed");
-    pbfhogg::tags_filter::tags_filter(
+    pbfhogg::subset::filter_by_tags(
         &in_non,
         crate::common::out(&out_non),
+        &expressions,
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("tags_filter non-indexed");
@@ -1117,35 +1111,28 @@ fn getid_include_non_indexed_parity() {
     let out_non = dir.path().join("out_non.osm.pbf");
     write_both(&in_idx, &in_non);
 
-    let ids_vec = ["n1".to_string(), "n5".to_string(), "w1000".to_string()]
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    let id_set = pbfhogg::getid::parse_ids(&ids_vec).expect("parse ids");
-    let opts = pbfhogg::getid::GetidOptions {
-        add_referenced: None,
-        report_found: false,
+    let id_set = ["n1", "n5", "w1000"]
+        .map(|text| text.parse().expect("parse ID"))
+        .into_iter()
+        .collect();
+    let opts = pbfhogg::subset::SelectByIdOptions {
+        allow_unindexed: true,
+        ..Default::default()
     };
-    let write = forced();
-    let hdr = pbfhogg::HeaderOverrides::default();
 
-    pbfhogg::getid::getid(
+    pbfhogg::subset::select_by_id(
         &in_idx,
         crate::common::out(&out_idx),
         &id_set,
         &opts,
-        &write,
-        &hdr,
         &crate::common::test_host(),
     )
     .expect("getid indexed");
-    pbfhogg::getid::getid(
+    pbfhogg::subset::select_by_id(
         &in_non,
         crate::common::out(&out_non),
         &id_set,
         &opts,
-        &write,
-        &hdr,
         &crate::common::test_host(),
     )
     .expect("getid non-indexed");

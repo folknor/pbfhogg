@@ -24,9 +24,10 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::Path;
 
-use pbfhogg::getid::{GetidOptions, GetidStats, getid, parse_ids, removeid};
 use pbfhogg::read::input::InputSource;
-use pbfhogg::write::WriteOptions;
+use pbfhogg::subset::{
+    ElementIds, References, RemoveByIdOptions, SelectByIdOptions, remove_by_id, select_by_id,
+};
 
 use pbfhogg::MemberId;
 
@@ -164,29 +165,42 @@ fn write_replacement(path: &Path) {
     write_multi_block_test_pbf(path, &nodes, &ways, &[], 7);
 }
 
+/// Runs `route` and gives the number of nodes and ways it wrote.
 fn run<'a>(
     route: Route,
     input: impl Into<InputSource<'a>>,
     output: &Path,
     host: &pbfhogg::host::Host,
-) -> pbfhogg::Result<GetidStats> {
-    let ids = parse_ids(&route.ids())?;
-    let write = WriteOptions {
-        direct_reads: route.direct,
-        force: route.unindexed,
-        ..WriteOptions::default()
-    };
-    let overrides = pbfhogg::HeaderOverrides::default();
+) -> pbfhogg::Result<u64> {
+    let ids: ElementIds = route
+        .ids()
+        .iter()
+        .map(|text| text.parse::<pbfhogg::ElementId>())
+        .collect::<pbfhogg::Result<_>>()?;
     let output = crate::common::out(output);
     match route.mode {
-        Mode::Remove => removeid(input, output, &ids, &write, &overrides, host),
-        Mode::Include | Mode::AddReferenced => {
-            let opts = GetidOptions {
-                add_referenced: (route.mode == Mode::AddReferenced)
-                    .then_some(pbfhogg::getid::AddReferenced { remove_tags: false }),
-                report_found: false,
+        Mode::Remove => {
+            let options = RemoveByIdOptions {
+                direct_reads: route.direct,
+                allow_unindexed: route.unindexed,
+                ..RemoveByIdOptions::default()
             };
-            getid(input, output, &ids, &opts, &write, &overrides, host)
+            let stats = remove_by_id(input, output, &ids, &options, host)?;
+            Ok(stats.nodes_written + stats.ways_written)
+        }
+        Mode::Include | Mode::AddReferenced => {
+            let options = SelectByIdOptions {
+                references: if route.mode == Mode::AddReferenced {
+                    References::Include
+                } else {
+                    References::Omit
+                },
+                direct_reads: route.direct,
+                allow_unindexed: route.unindexed,
+                ..SelectByIdOptions::default()
+            };
+            let stats = select_by_id(input, output, &ids, &options, host)?;
+            Ok(stats.nodes_written + stats.ways_written)
         }
     }
 }
@@ -217,13 +231,10 @@ fn check_route(route: Route, expected_opens: u64) {
         pinned_cell::check(
             &cell,
             |host| run(route, &input, &output, host),
-            |stats| {
+            |written| {
                 // The run selected something, so an output read from the
                 // replacement could not pass for it by being empty.
-                assert!(
-                    stats.nodes_written + stats.ways_written > 0,
-                    "{route:?}: the reference run wrote nothing"
-                );
+                assert!(written > 0, "{route:?}: the reference run wrote nothing");
                 pinned_cell::take(&output)
             },
             |_, _| {

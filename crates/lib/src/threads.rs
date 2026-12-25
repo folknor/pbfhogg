@@ -365,6 +365,11 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// What a worker leaves for its thread-local destructors.
+        static HELD: Cell<Option<SlowTeardown>> = const { Cell::new(None) };
+    }
+
     /// The scope does not return until every thread's thread-local
     /// destructors have run, joined or not, borrowed results included. The
     /// unjoined threads' destructors wait for the body to end, so they are
@@ -373,9 +378,6 @@ mod tests {
     #[test]
     fn scope_waits_for_thread_local_destructors() {
         let inv = crate::host::Invocation::new();
-        thread_local! {
-            static HELD: Cell<Option<SlowTeardown>> = const { Cell::new(None) };
-        }
         let finished = Arc::new(AtomicUsize::new(0));
         let body = Arc::new(BodyEnded::default());
         let borrowed = [1, 2, 3];
@@ -476,5 +478,104 @@ mod tests {
         .unwrap_err();
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"body"));
         assert!(late.load(SeqCst));
+    }
+
+    /// A body's result that records, each time one is dropped, how many
+    /// workers had finished their thread-local destructors by then.
+    struct Returned<'a> {
+        torn_down: &'a AtomicUsize,
+        drops: &'a Mutex<Vec<usize>>,
+    }
+
+    impl Drop for Returned<'_> {
+        fn drop(&mut self) {
+            self.drops.lock().unwrap().push(self.torn_down.load(SeqCst));
+        }
+    }
+
+    /// A body that succeeds while a worker nobody joined panics: the caller
+    /// gets the worker's panic, and the result it never sees is dropped
+    /// once, on the way out, after every worker has exited. The workers'
+    /// destructors wait for the body to end, so none of them can have
+    /// finished when the body returns its result.
+    #[test]
+    fn a_worker_panic_drops_the_result_once_after_every_worker_exits() {
+        let inv = crate::host::Invocation::new();
+        let torn_down = Arc::new(AtomicUsize::new(0));
+        let drops = Mutex::new(Vec::new());
+        let body = Arc::new(BodyEnded::default());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scope(&inv, |s| {
+                let _end = EndBody(&body);
+                for index in 0..3 {
+                    let (finished, body) = (Arc::clone(&torn_down), Arc::clone(&body));
+                    drop(
+                        s.spawn(move || {
+                            HELD.with(|h| {
+                                *h.borrow_mut() = Some(SlowTeardown {
+                                    finished,
+                                    body: Some(body),
+                                });
+                            });
+                            assert!(index != 1, "the worker's own panic");
+                        })
+                        .unwrap(),
+                    );
+                }
+                Returned {
+                    torn_down: &torn_down,
+                    drops: &drops,
+                }
+            })
+        }));
+        let payload = unwound
+            .map(drop)
+            .expect_err("the worker's panic reaches the caller");
+        assert_eq!(
+            crate::test_support::panic_text(&*payload).as_deref(),
+            Some("the worker's own panic")
+        );
+        assert_eq!(*drops.lock().unwrap(), [3]);
+    }
+
+    /// What the body captured by value is gone before the workers are
+    /// joined, on a return and on an unwind: a worker that receives until
+    /// its channel disconnects would otherwise wait for a sender the scope
+    /// drops only after joining it.
+    #[test]
+    fn the_bodys_captures_are_dropped_before_the_join() {
+        for panics in [false, true] {
+            let inv = crate::host::Invocation::new();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let seen = Mutex::new(None);
+            let seen_by_worker = &seen;
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scope(&inv, move |s| {
+                    // Borrowed, so the sender stays the closure's capture
+                    // and no local of the body owns it.
+                    let _sender = &tx;
+                    drop(
+                        s.spawn(move || {
+                            // wait-deliberate: ends on the disconnect; expiry fails below
+                            let end = rx.recv_timeout(crate::test_support::OBSERVE_BOUND);
+                            *seen_by_worker.lock().unwrap() = Some(end);
+                        })
+                        .unwrap(),
+                    );
+                    assert!(!panics, "body");
+                });
+            }));
+            assert_eq!(
+                ran.err()
+                    .and_then(|payload| crate::test_support::panic_text(&*payload))
+                    .as_deref(),
+                panics.then_some("body")
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                Some(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
+                "body panics: {panics}"
+            );
+        }
     }
 }

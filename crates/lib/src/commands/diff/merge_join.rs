@@ -5,14 +5,14 @@
 //! inputs, run once per work unit (an OSM-order key [`Window`] of one kind
 //! and the in-memory [`Frame`]s of both inputs that intersect it, read in
 //! file order from each input's [`BlobCursor`] stream; see
-//! `commands::diff::units`). [`stream_merge_phase`] is the
+//! `super::units`). [`stream_merge_phase`] is the
 //! element-level merge over two [`StreamingBlocks`] cursors, for inputs
 //! without indexdata. Both hand the caller borrowed elements through the
 //! same [`BlockMergeAction`] variants to one [`MergeSink`] per command, so
 //! an element prints the same way whichever path found it.
 
+use super::view::{BlockView, MetadataCursor, Pair, Row, Rows};
 use crate::ElementKind;
-use crate::commands::diff::view::{BlockView, MetadataCursor, Pair, Row, Rows};
 use crate::osm_id::OsmIdKey;
 use crate::owned::TypeFilter;
 use crate::read::block::{BlockBuffer, DiffContentBlock, validate_diff_content};
@@ -254,10 +254,10 @@ impl StreamingBlocks<'_> {
     /// the only order evidence the stream has, and a merge over a backwards
     /// stream pairs the wrong elements.
     fn admit<'b>(&mut self, element: Element<'b>, kind: ElementKind) -> Result<Element<'b>> {
-        if element_kind(&element) != kind {
+        if element.kind() != kind {
             return Err(self.locate(mixed_block()));
         }
-        let id = element_id(&element);
+        let id = element.id();
         let key = crate::osm_id::osm_id_key(id);
         let ordinal = kind.ordinal();
         if let Some((last_kind, last_key)) = self.last_element
@@ -282,14 +282,6 @@ pub(crate) enum PlannedBlock {
     Block(Arc<LocatedBlock>),
     End,
     Serial,
-}
-
-fn element_kind(element: &Element<'_>) -> ElementKind {
-    match element {
-        Element::DenseNode(_) | Element::Node(_) => ElementKind::Node,
-        Element::Way(_) => ElementKind::Way,
-        Element::Relation(_) => ElementKind::Relation,
-    }
 }
 
 /// A block holding more than one kind, in a merge that requires one kind per
@@ -344,7 +336,7 @@ macro_rules! pull_head {
             {
                 let element = $src.admit(element, $kind)?;
                 if let Some(cut) = $src.replay_cut {
-                    if crate::osm_id::osm_id_ordinal(element_id(&element)) < cut {
+                    if crate::osm_id::osm_id_ordinal(element.id()) < cut {
                         continue;
                     }
                     $src.replay_cut = None;
@@ -413,7 +405,7 @@ pub(crate) fn stream_merge_phase(
             (None, None) => return Ok(()),
             (Some(o), None) => on_action(BlockMergeAction::ElementOldOnly(ChangeElement::Full(o)))?,
             (None, Some(n)) => on_action(BlockMergeAction::ElementNewOnly(ChangeElement::Full(n)))?,
-            (Some(o), Some(n)) => match crate::osm_id::osm_id_cmp(element_id(&o), element_id(&n)) {
+            (Some(o), Some(n)) => match crate::osm_id::osm_id_cmp(o.id(), n.id()) {
                 std::cmp::Ordering::Less => {
                     on_action(BlockMergeAction::ElementOldOnly(ChangeElement::Full(o)))?;
                     new_head = Some(n);
@@ -438,7 +430,7 @@ pub(crate) fn compare_elements<'a>(
 ) -> Result<BlockMergeAction<'a>> {
     if equality.equal(&old, &new)? {
         Ok(BlockMergeAction::ElementEqual {
-            id: element_id(&old),
+            id: old.id(),
             version: common_version.then(|| element_version(&old)).flatten(),
         })
     } else {
@@ -452,16 +444,6 @@ pub(crate) fn compare_elements<'a>(
 // ---------------------------------------------------------------------------
 // Borrowed element equality - zero-alloc comparison via iterators
 // ---------------------------------------------------------------------------
-
-/// Extract ID from any Element variant.
-pub(crate) fn element_id(e: &Element<'_>) -> i64 {
-    match e {
-        Element::DenseNode(dn) => dn.id(),
-        Element::Node(n) => n.id(),
-        Element::Way(w) => w.id(),
-        Element::Relation(r) => r.id(),
-    }
-}
 
 /// The version any Element variant claims, for printing (the text diff's
 /// `vN`). A version below 1 is "no version" - 0 from pbfhogg's
@@ -538,7 +520,7 @@ impl<'a> ChangeElement<'a> {
     pub(crate) fn id(&self) -> i64 {
         match self {
             Self::Compact { id, .. } => *id,
-            Self::Content { element, .. } | Self::Full(element) => element_id(element),
+            Self::Content { element, .. } | Self::Full(element) => element.id(),
         }
     }
 

@@ -180,7 +180,7 @@ fn search<W: Write>(
         } else {
             block
                 .kind_elements(target_kind)
-                .find(|element| crate::osc::merge_join::element_id(element) == target_id)
+                .find(|element| element.id() == target_id)
                 .map(|element| write_element(out, target_id, &element))
         };
         if let Some(written) = written {

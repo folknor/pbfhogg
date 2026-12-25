@@ -1,11 +1,98 @@
-//! Block-local tag predicate evaluation over string table indices.
+//! What a list of tag expressions selects, shared by `tags_filter` and
+//! `tags_count`: which blobs can hold a match, over their tag index
+//! ([`blob_filter_from_expressions`]), and which tags match, over a block's
+//! string table indices ([`TagPredicates`]).
 
 use rustc_hash::FxHashMap;
 
-use crate::ElementKind;
 use crate::error::{Error, Result};
 use crate::tag_expr::{Expression, StringMatcher};
 use crate::tunables::MAX_RETAINED_SCRATCH_CAPACITY;
+use crate::{BlobFilter, ElementKind};
+
+/// Compute a `BlobFilter` from the union of all expression type + tag key filters.
+///
+/// Returns `None` only if all types are needed AND no tag keys can be extracted
+/// (no benefit from filtering at blob level).
+///
+/// # Key matchers that constrain nothing
+///
+/// The blob-level filter expresses "this blob's tag index contains one of
+/// these exact keys, a key under one of these prefixes, or a key containing
+/// one of these substrings". A non-empty [`StringMatcher::Substring`] key
+/// (`*:name`) is the last of these: the stored key set is complete apart from
+/// the empty key old writers dropped, and the empty key contains no non-empty
+/// substring. An [`StringMatcher::Always`] key (`*`) or an empty substring
+/// (`**`) matches the empty key too, which a stored key set cannot rule out
+/// (see `BlobFilter::wants_tag_index`). An expression carrying one of those
+/// therefore disables tag-level blob filtering
+/// **entirely** - keys and prefixes contributed by the *other* expressions
+/// included, since the filter's semantics are a union and skipping a blob on
+/// the union would skip blobs the unconstrained expression could still match.
+///
+/// This is the layer above the matcher rewrite, and the place it could have
+/// gone wrong: widening the matcher without widening what the blob filter
+/// refuses to constrain would have turned newly-valid expressions into
+/// silently-skipped blobs, which is exactly the class of bug the rewrite was
+/// closing.
+pub(super) fn blob_filter_from_expressions(expressions: &[Expression]) -> Option<BlobFilter> {
+    let mut need_nodes = false;
+    let mut need_ways = false;
+    let mut need_relations = false;
+    let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut prefixes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut substrings: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut key_unconstrained = false;
+
+    for expr in expressions {
+        need_nodes |= expr.type_filter.nodes;
+        need_ways |= expr.type_filter.ways;
+        need_relations |= expr.type_filter.relations;
+
+        match &expr.matcher.key {
+            StringMatcher::Equal(key) => {
+                keys.insert(key.clone());
+            }
+            StringMatcher::List(alternatives) => {
+                keys.extend(alternatives.iter().cloned());
+            }
+            StringMatcher::Prefix(prefix) => {
+                prefixes.insert(prefix.clone());
+            }
+            StringMatcher::Substring(sub) if !sub.is_empty() => {
+                substrings.insert(sub.clone());
+            }
+            StringMatcher::Substring(_) | StringMatcher::Always => {
+                key_unconstrained = true;
+            }
+        }
+    }
+
+    if key_unconstrained {
+        keys.clear();
+        prefixes.clear();
+        substrings.clear();
+    }
+
+    let all_types = need_nodes && need_ways && need_relations;
+    let has_tag_filter = !keys.is_empty() || !prefixes.is_empty() || !substrings.is_empty();
+
+    if all_types && !has_tag_filter {
+        return None;
+    }
+
+    let mut filter = BlobFilter::new(need_nodes, need_ways, need_relations);
+    if !keys.is_empty() {
+        filter = filter.with_required_tag_keys(keys.into_iter().collect());
+    }
+    if !prefixes.is_empty() {
+        filter = filter.with_required_tag_prefixes(prefixes.into_iter().collect());
+    }
+    if !substrings.is_empty() {
+        filter = filter.with_required_tag_substrings(substrings.into_iter().collect());
+    }
+    Some(filter)
+}
 
 type Bits = u64;
 
@@ -33,13 +120,13 @@ struct Matcher<'a> {
 }
 
 /// Compiled once for the run, shared by the workers.
-pub(in crate::commands) struct TagPredicates<'a> {
+pub(super) struct TagPredicates<'a> {
     words: Vec<Word>,
     matchers: Vec<Matcher<'a>>,
 }
 
 impl<'a> TagPredicates<'a> {
-    pub(in crate::commands) fn new(expressions: &'a [Expression]) -> Self {
+    pub(super) fn new(expressions: &'a [Expression]) -> Self {
         let mut words = Vec::new();
         let mut ids = FxHashMap::default();
         let mut matchers = Vec::<Matcher<'a>>::new();
@@ -89,7 +176,7 @@ impl<'a> TagPredicates<'a> {
     }
 
     /// With no expression, tags-count counts every key occurrence.
-    pub(in crate::commands) fn all_keys() -> Self {
+    pub(super) fn all_keys() -> Self {
         Self {
             words: vec![Word {
                 kinds: [1; 3],
@@ -101,7 +188,7 @@ impl<'a> TagPredicates<'a> {
         }
     }
 
-    pub(in crate::commands) fn admits(&self, kind: ElementKind) -> bool {
+    pub(super) fn admits(&self, kind: ElementKind) -> bool {
         self.words
             .iter()
             .any(|word| word.kinds[kind.ordinal() as usize] != 0)
@@ -140,7 +227,7 @@ struct WordCache {
 }
 
 #[derive(Default)]
-pub(in crate::commands) struct MaskScratch {
+pub(super) struct MaskScratch {
     words: Vec<WordCache>,
     // Only matchers with multiple uses need this second level. A single-use
     // matcher is fully covered by its word's SID masks.
@@ -148,7 +235,7 @@ pub(in crate::commands) struct MaskScratch {
 }
 
 impl MaskScratch {
-    pub(in crate::commands) fn block<'s, 'p, 'b, F: Fn(u32) -> Option<&'b str>>(
+    pub(super) fn block<'s, 'p, 'b, F: Fn(u32) -> Option<&'b str>>(
         &'s mut self,
         predicates: &'p TagPredicates<'p>,
         string: F,
@@ -168,7 +255,7 @@ impl MaskScratch {
         }
     }
 
-    pub(in crate::commands) fn release_outliers(&mut self) {
+    pub(super) fn release_outliers(&mut self) {
         for word in &mut self.words {
             release_outlier(&mut word.keys);
             release_outlier(&mut word.values);
@@ -183,7 +270,7 @@ fn release_outlier<K, V>(cache: &mut FxHashMap<K, V>) {
     }
 }
 
-pub(in crate::commands) struct BlockMasks<'s, 'p, F> {
+pub(super) struct BlockMasks<'s, 'p, F> {
     predicates: &'p TagPredicates<'p>,
     words: &'s mut [WordCache],
     shared: &'s mut FxHashMap<(usize, u32), bool>,
@@ -191,9 +278,9 @@ pub(in crate::commands) struct BlockMasks<'s, 'p, F> {
 }
 
 #[derive(Default)]
-pub(in crate::commands) struct TagHits {
-    pub(in crate::commands) key: bool,
-    pub(in crate::commands) pair: bool,
+pub(super) struct TagHits {
+    pub(super) key: bool,
+    pub(super) pair: bool,
 }
 
 impl<'b, F: Fn(u32) -> Option<&'b str>> BlockMasks<'_, '_, F> {
@@ -215,12 +302,7 @@ impl<'b, F: Fn(u32) -> Option<&'b str>> BlockMasks<'_, '_, F> {
         Ok(hits.key || hits.pair)
     }
 
-    pub(in crate::commands) fn rows(
-        &mut self,
-        kind: ElementKind,
-        key: u32,
-        value: u32,
-    ) -> Result<TagHits> {
+    pub(super) fn rows(&mut self, kind: ElementKind, key: u32, value: u32) -> Result<TagHits> {
         self.select(kind, key, value, true)
     }
 
@@ -346,7 +428,84 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::tag_expr::{parse_expression, tag_matches};
+    use crate::tag_expr::{parse_expression, parse_expressions, tag_matches};
+
+    fn filter_for(expressions: &[&str]) -> Option<BlobFilter> {
+        let strs: Vec<String> = expressions.iter().map(|s| (*s).to_string()).collect();
+        blob_filter_from_expressions(&parse_expressions(&strs).expect("parse"))
+    }
+
+    fn sorted_keys(keys: Option<&[Box<[u8]>]>) -> Vec<String> {
+        let mut out: Vec<String> = keys
+            .map(|ks| {
+                ks.iter()
+                    .map(|k| String::from_utf8_lossy(k).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    /// The blob-level tag filter is a key-set membership test, so it can carry
+    /// exact keys and key prefixes and nothing else. A key matcher the set
+    /// cannot express has to disable tag-level blob skipping outright -
+    /// including the keys contributed by the *other* expressions, since the
+    /// filter is a union and skipping on the union would skip blobs the
+    /// unconstrained expression could still match.
+    #[test]
+    fn blob_filter_drops_tag_keys_when_a_key_matcher_cannot_be_expressed() {
+        // Constrainable forms, one per matcher shape.
+        let f = filter_for(&["highway=primary"]).expect("filter");
+        assert_eq!(sorted_keys(f.required_tag_keys.as_deref()), vec!["highway"]);
+
+        let f = filter_for(&["amenity,shop"]).expect("filter");
+        assert_eq!(
+            sorted_keys(f.required_tag_keys.as_deref()),
+            vec!["amenity", "shop"],
+            "every alternative of a key list is a key the blob may carry"
+        );
+
+        let f = filter_for(&["addr:*"]).expect("filter");
+        assert!(f.required_tag_keys.is_none());
+        assert_eq!(
+            sorted_keys(f.required_tag_prefixes.as_deref()),
+            vec!["addr:"]
+        );
+
+        // A non-empty substring key joins the union beside the exact key: a
+        // blob passes on either, so `highway` stays a criterion only
+        // together with `:name`.
+        let f = filter_for(&["highway=primary", "*:name"]).expect("filter");
+        assert_eq!(sorted_keys(f.required_tag_keys.as_deref()), vec!["highway"]);
+        assert_eq!(
+            sorted_keys(f.required_tag_substrings.as_deref()),
+            vec![":name"]
+        );
+
+        // An empty substring (`**`) matches the empty key, which stored
+        // tagdata cannot rule out, so the whole tag filter goes - `highway`
+        // included - since the filter is a union.
+        let f = filter_for(&["highway=primary", "**"]);
+        assert!(
+            f.is_none(),
+            "no type narrowing and no expressible tag key leaves nothing to filter on"
+        );
+
+        // Same, but with a type narrowing worth keeping: the blob filter
+        // survives for its type bits while the tag keys are dropped.
+        let f = filter_for(&["n/highway=primary", "n/**"]).expect("filter");
+        assert!(f.want_nodes);
+        assert!(!f.want_ways);
+        assert!(
+            !f.has_tag_filter(),
+            "an empty substring key must not leave `highway` behind as a blob-skip criterion"
+        );
+
+        // And a bare `*` key is the same story.
+        let f = filter_for(&["n/amenity", "n/*"]).expect("filter");
+        assert!(!f.has_tag_filter());
+    }
 
     #[test]
     fn sparse_masks_share_matchers_across_words_and_skip_unneeded_values() {

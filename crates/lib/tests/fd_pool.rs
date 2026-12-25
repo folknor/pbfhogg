@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use pbfhogg::cat::CleanAttrs;
+use pbfhogg::CleanAttrs;
 use pbfhogg::debug::InstrumentSink;
 use pbfhogg::host::{Host, Invocation};
 

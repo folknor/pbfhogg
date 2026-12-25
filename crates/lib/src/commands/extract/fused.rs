@@ -43,7 +43,7 @@ use std::path::Path;
 
 use crate::blob_meta::IdTally;
 use crate::block_builder::{BlockBuilder, MemberData};
-use crate::cat::CleanAttrs;
+use crate::commands::clean::CleanAttrs;
 use crate::idset::IdSet;
 use crate::read::block::{ClassificationBlock, SelectionBlock};
 use crate::read::columnar::DenseNodeColumns;
@@ -51,10 +51,10 @@ use crate::read::input::PinnedInput;
 use crate::writer::PbfWriter;
 use crate::{Element, ElementKind};
 
+use super::super::clean::{clean_metadata, clean_partial_metadata};
 use super::super::{
-    BlockSink, FramedBlocks, Result, clean_metadata, clean_partial_metadata,
-    ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
-    flush_local,
+    BlockSink, FramedBlocks, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
+    ensure_way_capacity_local, flush_local,
 };
 use super::common::{
     BboxInt, BlobDesc, Passthrough, dense_coords, dense_only_payload, holds_deleted_dense_record,

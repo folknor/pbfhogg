@@ -562,7 +562,7 @@ fn cat_rejects_oversized_header_length() {
         &[input.as_path()],
         crate::common::out(&output),
         None,
-        &pbfhogg::cat::CleanAttrs::default(),
+        &pbfhogg::CleanAttrs::default(),
         &pbfhogg::write::WriteOptions::default(),
         &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
@@ -636,9 +636,9 @@ fn clean_cat_accepts_a_late_mixed_index_and_prioritizes_framing() {
             &[input.as_path()],
             crate::common::out(dest),
             None,
-            &pbfhogg::cat::CleanAttrs {
+            &pbfhogg::CleanAttrs {
                 version: true,
-                ..pbfhogg::cat::CleanAttrs::default()
+                ..pbfhogg::CleanAttrs::default()
             },
             &pbfhogg::write::WriteOptions::default(),
             &pbfhogg::HeaderOverrides::default(),
@@ -889,7 +889,7 @@ fn cat_rejects_oversized_datasize() {
         &[input.as_path()],
         crate::common::out(&output),
         None,
-        &pbfhogg::cat::CleanAttrs::default(),
+        &pbfhogg::CleanAttrs::default(),
         &pbfhogg::write::WriteOptions::default(),
         &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),

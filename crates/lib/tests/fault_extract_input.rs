@@ -40,8 +40,8 @@ use crate::pinned_cell::{self, Cell, Judged};
 
 use std::path::{Path, PathBuf};
 
+use pbfhogg::CleanAttrs;
 use pbfhogg::MemberId;
-use pbfhogg::cat::CleanAttrs;
 use pbfhogg::commands::extract::{ExtractStrategy, Region, extract, extract_multi, parse_bbox};
 use pbfhogg::write::WriteOptions;
 

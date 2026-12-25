@@ -6,7 +6,7 @@ mod table;
 mod tally;
 
 use super::require_indexdata;
-use super::tags_filter::masks::TagPredicates;
+use super::tag_select::{TagPredicates, blob_filter_from_expressions};
 use crate::ElementKind;
 use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
@@ -105,8 +105,7 @@ impl Plan {
         Self {
             tf,
             kind_filter: tf.single_kind(),
-            blob_filter: expressions
-                .and_then(crate::commands::tags_filter::blob_filter_from_expressions),
+            blob_filter: expressions.and_then(blob_filter_from_expressions),
         }
     }
 

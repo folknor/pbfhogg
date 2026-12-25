@@ -20,31 +20,15 @@ use crate::write::WriteOptions;
 use crate::writer::{Compression, PbfWriter, reframe_raw_with_index};
 use crate::{BlobFilter, Element, ElementKind, PrimitiveBlock};
 
+use super::clean::{CleanAttrs, clean_metadata, clean_partial_metadata};
 use super::output_header::{Declared, OutputFacts, OutputHeader, Ways};
-use super::{Result, flush_local};
+use super::{Result, finish_passthrough, flush_local};
 use crate::error::Error;
 use crate::file_writer::FileWriter;
 use crate::read::frame::Frames;
 use crate::read::input::{InputSource, PinnedInput};
 use crate::scan::classify::{self, StreamIndex};
 use raw::RawInput;
-
-/// Which metadata attributes to strip via `--clean`.
-#[derive(Clone, Copy, Default)]
-pub struct CleanAttrs {
-    pub version: bool,
-    pub changeset: bool,
-    pub timestamp: bool,
-    pub uid: bool,
-    pub user: bool,
-}
-
-impl CleanAttrs {
-    /// True if any attribute is being cleaned.
-    pub fn any(&self) -> bool {
-        self.version || self.changeset || self.timestamp || self.uid || self.user
-    }
-}
 
 /// Statistics from a cat operation.
 ///
@@ -480,27 +464,6 @@ fn cat_passthrough(
         blobs_payloads_opened: opened,
         blobs_repaired: 0,
     })
-}
-
-/// Flush the writer of a walk that succeeded, or fail the output of one that
-/// did not and return its error.
-pub(super) fn finish_passthrough<T>(
-    mut writer: PbfWriter<FileWriter>,
-    scanned: Result<T>,
-) -> Result<T> {
-    match scanned {
-        Ok(value) => {
-            writer.flush()?;
-            Ok(value)
-        }
-        Err(error) => {
-            // Taking the inner writer fails the staging session. The pipeline
-            // owns its writer, so into_inner returns its ownership error and
-            // joins the pipeline through Drop. Keep the original scan error.
-            drop(writer.into_inner());
-            Err(error)
-        }
-    }
 }
 
 fn write_passthrough(
@@ -1270,8 +1233,6 @@ fn process_block(
 
     Ok(count)
 }
-
-use super::{clean_metadata, clean_partial_metadata};
 
 /// Resolve metadata for re-encoding. Under `--clean user` the user is dropped
 /// afterwards, so it is not resolved at all, and under `--clean timestamp`

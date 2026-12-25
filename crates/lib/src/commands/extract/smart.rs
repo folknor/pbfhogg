@@ -1,7 +1,7 @@
 //! Smart extraction strategy (three passes) + shared Pass 1 ID collection used by complete-ways.
 
 use crate::block_builder::{BlockBuilder, MemberData};
-use crate::cat::CleanAttrs;
+use crate::commands::clean::CleanAttrs;
 use crate::read::block::{ClassificationRelation, SelectionBlock};
 use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;
@@ -777,7 +777,7 @@ struct ExtractPass3IdSets<'a> {
     matched_relation_ids: &'a IdSet,
 }
 
-use super::super::clean_partial_metadata;
+use super::super::clean::clean_partial_metadata;
 use crate::owned::element_metadata;
 
 // On Germany's Berlin extraction, the encode callbacks here and in the

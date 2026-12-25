@@ -28,7 +28,6 @@
 //! drops exact duplicates; their markers, counters and diagnostic keys stay
 //! in the command modules.
 
-use crate::Element;
 use crate::ElementKind;
 use crate::blob::{
     BlobKind, decode_blob_to_headerblock, decode_blob_to_primitiveblock, decompress_blob_raw,
@@ -1257,12 +1256,7 @@ fn kind_indexes(block: Vec<u8>, cancel: &crate::host::Invocation) -> Result<Vec<
     let block = crate::PrimitiveBlock::from_vec(block)?;
     let mut ranges: [Option<(i64, i64, u64)>; 3] = [None; 3];
     for element in block.elements_skip_metadata() {
-        let (kind, id) = match &element {
-            Element::DenseNode(dn) => (ElementKind::Node, dn.id()),
-            Element::Node(n) => (ElementKind::Node, n.id()),
-            Element::Way(w) => (ElementKind::Way, w.id()),
-            Element::Relation(r) => (ElementKind::Relation, r.id()),
-        };
+        let (kind, id) = element.kind_id();
         let range = &mut ranges[usize::from(type_order(kind))];
         *range = Some(match *range {
             None => (id, id, 1),
@@ -1458,16 +1452,6 @@ impl Plan {
         } else {
             Ways::from_copy(any_way_rewritten, false)
         }
-    }
-}
-
-/// An element's ID, whatever its kind.
-fn element_id(element: &Element<'_>) -> i64 {
-    match element {
-        Element::DenseNode(dn) => dn.id(),
-        Element::Node(n) => n.id(),
-        Element::Way(w) => w.id(),
-        Element::Relation(r) => r.id(),
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cat::CleanAttrs;
+use crate::commands::clean::CleanAttrs;
 use crate::error::Error;
 use crate::read::input::{InputSource, PinnedInput};
 use crate::write::WriteOptions;

@@ -12,12 +12,12 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use super::merge_join::{
+    BlockMergeAction, ChangeElement, PlannedBlock, StreamingBlocks, compare_elements,
+};
 use crate::content::Equality;
 use crate::error::Result;
 use crate::ordered_pool::{Emitter, StreamConfig, StreamConsumer, run_ordered_streams_from};
-use crate::osc::merge_join::{
-    BlockMergeAction, ChangeElement, PlannedBlock, StreamingBlocks, compare_elements, element_id,
-};
 use crate::osm_id::osm_id_ordinal;
 use crate::read::block::DetachedRow;
 use crate::read::pipeline::pair::LocatedBlock;
@@ -245,7 +245,7 @@ fn merge<'a, A: Copy>(
 }
 
 fn key(element: &Element<'_>) -> u64 {
-    osm_id_ordinal(element_id(element))
+    osm_id_ordinal(element.id())
 }
 
 /// Only blocks with ordered, observed bounds enter a range.

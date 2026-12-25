@@ -60,13 +60,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use crate::ElementKind;
-use crate::error::{Error, Result};
-use crate::ordered_pool::{Emitter, StreamConfig, StreamConsumer, run_ordered_streams_started};
-use crate::osc::merge_join::{
+use super::merge_join::{
     BlobCursor, BlockDecode, BlockPairMergeStats, BlockPairSide, ElementDetail, Frame,
     MergeDetails, MergeSink, Window, block_pair_merge_phase,
 };
+use crate::ElementKind;
+use crate::error::{Error, Result};
+use crate::ordered_pool::{Emitter, StreamConfig, StreamConsumer, run_ordered_streams_started};
 use crate::osm_id::OsmIdKey;
 use crate::read::input::PinnedInput;
 use crate::tunables::{
@@ -104,7 +104,7 @@ pub(super) trait UnitSink: Send {
     fn record_into(
         &mut self,
         kind: ElementKind,
-        action: crate::osc::merge_join::BlockMergeAction<'_>,
+        action: super::merge_join::BlockMergeAction<'_>,
         out: &mut dyn UnitOut<Self::Item>,
     ) -> Result<()>;
 
@@ -498,7 +498,7 @@ impl<S: UnitSink> MergeSink for Chunking<'_, '_, S> {
     fn record(
         &mut self,
         kind: ElementKind,
-        action: crate::osc::merge_join::BlockMergeAction<'_>,
+        action: super::merge_join::BlockMergeAction<'_>,
     ) -> Result<()> {
         self.sink.record_into(kind, action, &mut self.out)
     }

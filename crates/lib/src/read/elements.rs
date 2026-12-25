@@ -6,6 +6,7 @@ use super::wire::{
     PackedInt32Iter, PackedSint64Iter, PackedUint32Iter, WireBlock, WireInfo, WireNode,
     WireRelation, WireWay,
 };
+use crate::ElementKind;
 use crate::error::Result;
 
 /// Generates the coordinate accessors of `Node`, `DenseNode` and
@@ -179,6 +180,41 @@ pub enum Element<'a> {
 
     /// A relation.
     Relation(Relation<'a>),
+}
+
+impl Element<'_> {
+    /// The element's ID, whatever its kind: the signed ID the file holds.
+    #[inline]
+    pub(crate) fn id(&self) -> i64 {
+        match self {
+            Element::DenseNode(node) => node.id(),
+            Element::Node(node) => node.id(),
+            Element::Way(way) => way.id(),
+            Element::Relation(relation) => relation.id(),
+        }
+    }
+
+    /// The element's kind; both node representations are nodes.
+    #[inline]
+    pub(crate) fn kind(&self) -> ElementKind {
+        match self {
+            Element::DenseNode(_) | Element::Node(_) => ElementKind::Node,
+            Element::Way(_) => ElementKind::Way,
+            Element::Relation(_) => ElementKind::Relation,
+        }
+    }
+
+    /// The element's kind and ID. Not an ordering key: IDs order by
+    /// [`osm_id_cmp`](crate::osm_id::osm_id_cmp), not as signed integers.
+    #[inline]
+    pub(crate) fn kind_id(&self) -> (ElementKind, i64) {
+        match self {
+            Element::DenseNode(node) => (ElementKind::Node, node.id()),
+            Element::Node(node) => (ElementKind::Node, node.id()),
+            Element::Way(way) => (ElementKind::Way, way.id()),
+            Element::Relation(relation) => (ElementKind::Relation, relation.id()),
+        }
+    }
 }
 
 /// An OpenStreetMap node element (See [OSM wiki](http://wiki.openstreetmap.org/wiki/Node)).

@@ -679,9 +679,9 @@ impl Pair {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use super::super::merge_join::element_version;
     use super::*;
     use crate::PrimitiveBlock;
-    use crate::osc::merge_join::{element_id, element_version};
     use crate::read::block::{NoProjection, validate_in_place};
 
     const TEXT: Equality = Equality::Relation(Relation::Content);
@@ -830,8 +830,8 @@ mod tests {
                 (MetadataCursor::default(), MetadataCursor::default());
             for (slot, (old_row, new_row)) in old_rows.iter().zip(&new_rows).enumerate() {
                 let (old_element, new_element) = (&old_full[slot], &new_full[slot]);
-                assert_eq!(old_row.id, element_id(old_element));
-                assert_eq!(new_row.id, element_id(new_element));
+                assert_eq!(old_row.id, old_element.id());
+                assert_eq!(new_row.id, new_element.id());
                 let full = equality.equal(old_element, new_element);
                 let view = pair.equal(
                     (&old_view, &new_view),

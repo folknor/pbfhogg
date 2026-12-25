@@ -628,7 +628,7 @@ fn cat_multi_file_drops_the_bbox_when_an_input_declares_none() {
 //
 // `--clean <ATTR>` selectively zeros metadata fields (version,
 // changeset, timestamp, uid) and empties `user` via
-// `clean_metadata` in `crates/lib/src/commands/mod.rs`. Each test below writes a
+// `clean_metadata` in `crates/lib/src/commands/clean.rs`. Each test below writes a
 // fixture whose elements all carry metadata with distinctive non-zero
 // values, runs `cat` with a specific set of `-c` flags, reads the
 // result via `read_normalized`, and asserts that exactly the requested

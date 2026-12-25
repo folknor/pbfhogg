@@ -4,9 +4,10 @@
 use std::cell::RefCell;
 
 use crate::block_builder::{BlockBuilder, OwnedBlock};
-use crate::cat::CleanAttrs;
+use crate::commands::clean::CleanAttrs;
+use crate::commands::clean::clean_partial_metadata;
 use crate::commands::prepared::{Admission, may_lose_tag_index};
-use crate::commands::{clean_partial_metadata, ensure_way_capacity_local, flush_local};
+use crate::commands::{ensure_way_capacity_local, flush_local};
 use crate::owned::{WayCoords, WayScratch, element_metadata};
 use crate::read::blob_wire::MAX_BLOB_DATASIZE;
 use crate::read::block::{SelectionBlock, SelectionRefs};

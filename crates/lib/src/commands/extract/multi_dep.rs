@@ -68,9 +68,10 @@ use crate::read::columnar::DenseNodeColumns;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind};
 
+use super::super::clean::{clean_metadata, clean_partial_metadata};
 use super::super::{
-    HeaderOverrides, Result, clean_metadata, clean_partial_metadata, ensure_node_capacity_local,
-    ensure_relation_capacity_local, flush_local,
+    HeaderOverrides, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
+    flush_local,
 };
 use crate::read::input::PinnedInput;
 use crate::scan::classify::ScheduledBlob;
@@ -164,7 +165,7 @@ pub(super) fn try_extract_multi_dependent(
     outputs: &crate::output::BoundOutputSet,
     strategy: ExtractStrategy,
     set_bounds: bool,
-    clean: &crate::cat::CleanAttrs,
+    clean: &crate::commands::clean::CleanAttrs,
     compression: Compression,
     direct_io: bool,
     overrides: &HeaderOverrides,
@@ -1091,7 +1092,7 @@ pub(super) struct WriteSets<'a> {
     pub(super) extra_way: &'a Membership,
     pub(super) relations: &'a Membership,
     pub(super) mw: usize,
-    pub(super) clean: &'a crate::cat::CleanAttrs,
+    pub(super) clean: &'a crate::commands::clean::CleanAttrs,
     pub(super) coords: crate::owned::WayCoords,
     pub(super) strategy: &'static str,
 }

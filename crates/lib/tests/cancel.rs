@@ -628,7 +628,7 @@ fn extract_multi(
         )?,
         strategy,
         true,
-        &pbfhogg::cat::CleanAttrs {
+        &pbfhogg::CleanAttrs {
             version: clean,
             ..Default::default()
         },

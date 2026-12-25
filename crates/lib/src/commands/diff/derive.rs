@@ -14,13 +14,13 @@ use std::io::{self, Write};
 use quick_xml::Writer;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 
-use crate::ElementKind;
-use crate::commands::input_front::sorted_and_indexed;
-use crate::error::{Error, Result};
-use crate::osc::merge_join::{
+use super::merge_join::{
     BlockMergeAction, ChangeElement, ElementDetail, MergeDetails, MergeSink, StreamingBlocks,
     stream_merge_phase,
 };
+use crate::ElementKind;
+use crate::commands::input_front::sorted_and_indexed;
+use crate::error::{Error, Result};
 use crate::osc::write::{ElementXmlScratch, OwnedMetadata, write_element_xml};
 use crate::read::input::{InputSource, PinnedInput};
 

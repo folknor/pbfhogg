@@ -3,7 +3,7 @@
 //! fallback for unsorted.
 
 use crate::ElementKind;
-use crate::cat::CleanAttrs;
+use crate::commands::clean::CleanAttrs;
 use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;

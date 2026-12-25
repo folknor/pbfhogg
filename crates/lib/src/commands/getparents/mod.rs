@@ -12,7 +12,7 @@
 //! the blob's claimed range holds; relation blobs when the query is
 //! non-empty. `Selection` is that rule.
 
-use super::getid::{ElementIds, SelectedEncoder, element_key};
+use super::getid::{ElementIds, SelectedEncoder};
 use super::{HeaderOverrides, flush_local, writer_from_header_bytes};
 use crate::ElementKind;
 use crate::block_builder::{BlockBuilder, OwnedBlock};
@@ -307,7 +307,7 @@ fn parents_in(
             }),
         }),
         |element, keep_tags| {
-            let (kind, _) = element_key(&element);
+            let kind = element.kind();
             encoder.write(
                 bb.get_or_insert_with(BlockBuilder::new),
                 &mut output,
@@ -409,7 +409,7 @@ mod tests {
                         let mut encoder =
                             super::SelectedEncoder::new(crate::owned::WayCoords::Drop);
                         for element in block.elements() {
-                            let (kind, id) = super::element_key(&element);
+                            let (kind, id) = element.kind_id();
                             let parent = match &element {
                                 Element::Way(way) => way.refs().any(|id| ids.node_ids.get(id)),
                                 Element::Relation(rel) => {

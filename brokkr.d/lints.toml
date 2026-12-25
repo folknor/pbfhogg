@@ -177,7 +177,7 @@ message = "Use the Feature constants from read/block.rs for PBF header feature n
 require_live_paths = true
 name = "read-side-ok-is-deliberate"
 pattern = '\.ok\(\)'
-paths = ["crates/lib/src/read/**/*.rs", "crates/lib/src/blob_meta/**/*.rs", "crates/lib/src/osc/**/*.rs", "crates/lib/src/owned.rs"]
+paths = ["crates/lib/src/read/**/*.rs", "crates/lib/src/blob_meta/**/*.rs", "crates/lib/src/osc/**/*.rs", "crates/lib/src/commands/diff/merge_join.rs", "crates/lib/src/owned.rs"]
 except = ['//\s*ok-deliberate:\s*\S']
 region = "code"
 test_code = "skip"
@@ -188,6 +188,7 @@ must_scan = [
     "crates/lib/src/osc/compact.rs",
     "crates/lib/src/osc/interner.rs",
     "crates/lib/src/osc/write.rs",
+    "crates/lib/src/commands/diff/merge_join.rs",
     "crates/lib/src/owned.rs",
 ]
 message = "A .ok() on validated read-side data swallows a broken invariant; panic through the module's invariant helper, return the error, or mark a deliberate absent answer with // ok-deliberate: <reason>"
@@ -225,10 +226,10 @@ message = "ADR-0021: check an internal invariant in release (the type, Error::in
 require_live_paths = true
 name = "read-side-no-empty-string-fallback"
 pattern = '\.unwrap_or\(""\)'
-paths = ["crates/lib/src/read/**/*.rs", "crates/lib/src/blob_meta/**/*.rs", "crates/lib/src/osc/**/*.rs", "crates/lib/src/owned.rs"]
+paths = ["crates/lib/src/read/**/*.rs", "crates/lib/src/blob_meta/**/*.rs", "crates/lib/src/osc/**/*.rs", "crates/lib/src/commands/diff/merge_join.rs", "crates/lib/src/owned.rs"]
 except = ['^\s*//', '//\s*ok-deliberate:\s*\S']
 test_code = "skip"
-must_scan = ["crates/lib/src/read/block.rs", "crates/lib/src/blob_meta/mod.rs", "crates/lib/src/osc/interner.rs", "crates/lib/src/owned.rs"]
+must_scan = ["crates/lib/src/read/block.rs", "crates/lib/src/blob_meta/mod.rs", "crates/lib/src/osc/interner.rs", "crates/lib/src/commands/diff/merge_join.rs", "crates/lib/src/owned.rs"]
 message = "An empty-string fallback on read-side data writes a silent wrong tag, role or user; panic on the broken invariant or return the error"
 
 # Tests read what a successful output holds. An empty-string fallback or an

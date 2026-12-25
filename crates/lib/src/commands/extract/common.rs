@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::block_builder::{BlockBuilder, MemberData};
-use crate::cat::CleanAttrs;
+use crate::commands::clean::CleanAttrs;
 use crate::read::block::{ClassificationBlock, SelectionBlock};
 use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
@@ -987,7 +987,7 @@ pub(super) struct ExtractPass2IdSets<'a> {
     pub(super) matched_relation_ids: &'a IdSet,
 }
 
-use super::super::{clean_metadata, clean_partial_metadata};
+use super::super::clean::{clean_metadata, clean_partial_metadata};
 use crate::owned::{dense_node_metadata, element_metadata};
 
 pub(super) fn add_dense_node(

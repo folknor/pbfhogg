@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
 
-use super::{Check, Chunk, Output, RunCounts, borrowed_version, of_kind};
+use super::{Check, Chunk, Output, RunCounts, borrowed_version};
 use crate::commands::blob_merge::{FrameBuf, Plan, PlanWriter, Run, Sources, read_block};
 use crate::host::{Entered, Recorder};
 use crate::ordered_pool::{self, ConsumeFn, Emitter, PoolConfig, StreamConfig, StreamConsumer};
@@ -139,8 +139,8 @@ fn prepare(
         let mut keys = Vec::new();
         let mut positions = Vec::new();
         let mut needs_legacy = false;
-        for elem in block.elements().filter(|e| of_kind(e, run.kind)) {
-            let id = super::element_id(&elem);
+        for elem in block.elements().filter(|e| e.kind() == run.kind) {
+            let id = elem.id();
             check.visit(id)?;
             let version = borrowed_version(&elem);
             let record = body_offset(keys.len())?;

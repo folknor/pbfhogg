@@ -25,7 +25,7 @@ use crate::commands::{
 };
 
 use super::Result;
-use super::classify::{DiffHit, KindSeeks, blob_walk, element_kind_id};
+use super::classify::{DiffHit, KindSeeks, blob_walk};
 use super::element_writes::{
     BaseWrites, RefreshScratch, RefreshTally, add_osc_node, add_osc_relation, mark_used_slots,
     write_base_dense_node_local, write_base_node_local, write_base_relation_local,
@@ -205,7 +205,7 @@ impl<'a> Iterator for Steps<'a> {
         let Some(element) = self.elements.next() else {
             return self.next_create();
         };
-        let (elem_kind, id) = element_kind_id(&element);
+        let (elem_kind, id) = element.kind_id();
         if self.create_due(id) {
             self.pending = Some((elem_kind, id, element));
             return Some(Ok(Step::Observe(id)));

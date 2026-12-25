@@ -8,7 +8,7 @@
 use crate::blob_meta::BlobIndex;
 use crate::error::Result;
 use crate::osc::sorted::{Seek, SortedDiff};
-use crate::{Element, ElementKind, PrimitiveBlock};
+use crate::{ElementKind, PrimitiveBlock};
 
 /// The walk every decoded candidate's element loops feed: the shared
 /// [`ClaimWalk`](crate::blob_meta::ClaimWalk) under apply-changes' order
@@ -84,24 +84,13 @@ pub(super) fn block_overlaps_diff(
 ) -> Result<bool> {
     let mut cursors = KindSeeks::default();
     for element in block.elements_skip_metadata() {
-        let (kind, id) = element_kind_id(&element);
+        let (kind, id) = element.kind_id();
         walk.observe(id)?;
         if cursors.find(diff, kind, id) != DiffHit::None {
             return Ok(true);
         }
     }
     Ok(false)
-}
-
-/// The kind and ID of a decoded element.
-#[inline]
-pub(super) fn element_kind_id(element: &Element<'_>) -> (ElementKind, i64) {
-    match element {
-        Element::DenseNode(dn) => (ElementKind::Node, dn.id()),
-        Element::Node(n) => (ElementKind::Node, n.id()),
-        Element::Way(w) => (ElementKind::Way, w.id()),
-        Element::Relation(r) => (ElementKind::Relation, r.id()),
-    }
 }
 
 /// What the diff says about one base element.

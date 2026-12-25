@@ -17,8 +17,8 @@
 
 use crate::process::Nofile;
 use crate::protocol::{AssertionDecl, CallDecl, GeneratedKind, Role, RoleDecl, ScenarioDecl};
+use pbfhogg::CleanAttrs;
 use pbfhogg::altw::{AltwOptions, IndexType};
-use pbfhogg::cat::CleanAttrs;
 use pbfhogg::digest::Form;
 use pbfhogg::extract::ExtractStrategy;
 use pbfhogg::host::{Host, PageCachePolicy};

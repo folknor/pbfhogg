@@ -16,22 +16,23 @@
 //! of whether metadata (version, timestamp, changeset, uid) is present, partial, or absent.
 
 pub mod derive;
+mod merge_join;
 mod ranges;
 mod seq;
 mod units;
-pub(crate) mod view;
+mod view;
 
 use super::Result;
 use crate::Element;
 use crate::ElementKind;
 use crate::coord_fmt::{format_coord, from_decimicro};
-use crate::osc::merge_join::{
-    BlockMergeAction, ChangeElement, ElementDetail, MergeDetails, MergeSink, StreamingBlocks,
-    stream_merge_phase,
-};
 use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
 use crate::text_quote::{MemberLabel, Quoted};
+use merge_join::{
+    BlockMergeAction, ChangeElement, ElementDetail, MergeDetails, MergeSink, StreamingBlocks,
+    stream_merge_phase,
+};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 
@@ -855,7 +856,7 @@ impl<'o, W: Write> units::UnitConsumer for TextConsumer<'_, 'o, W> {
 /// derive (`--format osc`), which both drive the block-pair merge and
 /// report the same shadow view.
 fn emit_merge_stats_counters(
-    s: &crate::osc::merge_join::BlockPairMergeStats,
+    s: &merge_join::BlockPairMergeStats,
     invocation: &crate::host::Recorder,
 ) {
     invocation.counter("mergejoin_shadow_pairs_byte_equal", s.pairs_byte_equal);

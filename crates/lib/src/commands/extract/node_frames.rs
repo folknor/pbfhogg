@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::block_builder::BlockBuilder;
-use crate::cat::CleanAttrs;
+use crate::commands::clean::CleanAttrs;
 use crate::read::block::{ClassificationBlock, SelectionBlock};
 use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::InputFile;

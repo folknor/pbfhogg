@@ -38,9 +38,9 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use pbfhogg::CleanAttrs;
 use pbfhogg::ElementKind;
 use pbfhogg::altw::IndexType;
-use pbfhogg::cat::CleanAttrs;
 use pbfhogg::geocode_index::builder::BuildConfig as GeocodeBuildConfig;
 use pbfhogg::getid::ElementRef;
 use pbfhogg::tags_count::TagCountSort;

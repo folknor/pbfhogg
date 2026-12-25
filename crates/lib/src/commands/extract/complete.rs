@@ -1,6 +1,6 @@
 //! Complete-ways extraction strategy (two passes).
 
-use crate::cat::CleanAttrs;
+use crate::commands::clean::CleanAttrs;
 use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;
 

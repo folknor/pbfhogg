@@ -120,7 +120,7 @@ fn extract_simple_idempotence() {
             &region,
             pbfhogg::commands::extract::ExtractStrategy::Simple,
             true,
-            &pbfhogg::cat::CleanAttrs::default(),
+            &pbfhogg::CleanAttrs::default(),
             &forced(Compression::default()),
             &pbfhogg::HeaderOverrides::default(),
             &crate::common::test_host(),

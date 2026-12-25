@@ -21,7 +21,7 @@ use rustc_hash::FxHashMap;
 use super::Selection;
 use super::table::{CountTable, Shard, key_hash, pair_hash};
 use crate::ElementKind;
-use crate::commands::tags_filter::masks::MaskScratch;
+use crate::commands::tag_select::MaskScratch;
 use crate::error::{Error, Result};
 use crate::owned::TypeFilter;
 use crate::read::block::{BlockBuffer, GroupProjection, ValidatedBlock};

@@ -820,7 +820,7 @@ fn remove_by_id(
         |scratch, frame| removal.rewrite(scratch, &frame),
         |done| tally.fold(done, &mut writer),
     );
-    super::cat::finish_passthrough(writer, walked)?;
+    super::finish_passthrough(writer, walked)?;
 
     host.invocation
         .counter("walk_actual_osmdata_blobs", tally.osmdata_blobs);
@@ -1901,16 +1901,6 @@ impl IdSelection<'_> {
     }
 }
 
-/// An element's kind and ID.
-pub(super) fn element_key(element: &Element<'_>) -> (ElementKind, i64) {
-    match element {
-        Element::DenseNode(dn) => (ElementKind::Node, dn.id()),
-        Element::Node(n) => (ElementKind::Node, n.id()),
-        Element::Way(w) => (ElementKind::Way, w.id()),
-        Element::Relation(r) => (ElementKind::Relation, r.id()),
-    }
-}
-
 /// Re-encode the selection in source order. The builder is allocated at the
 /// first element written, since most blobs of a query have none.
 fn process_block(
@@ -1946,7 +1936,7 @@ fn process_selection(
         |kind, id| selection.select(kind, id),
         None::<&fn(SelectionRefs<'_>) -> bool>,
         |element, keep_tags| {
-            let (kind, id) = element_key(&element);
+            let (kind, id) = element.kind_id();
             if selection.report_found && selection.include_matches && selection.ids.of(kind).get(id)
             {
                 outcome.found.push((kind, id));
@@ -2324,7 +2314,7 @@ mod tests {
         let mut found = Vec::new();
         ElementReader::open_in(path, false, &crate::host::Host::for_tests().entered())
             .unwrap()
-            .for_each(|element| found.push(element_key(&element).1))
+            .for_each(|element| found.push(element.id()))
             .unwrap();
         found
     }
@@ -3007,7 +2997,7 @@ mod tests {
                         let mut found = Vec::new();
                         let oracle = (|| -> Result<()> {
                             for element in block.elements() {
-                                let (kind, id) = element_key(&element);
+                                let (kind, id) = element.kind_id();
                                 let requested = ids.of(kind).get(id);
                                 let dependent = pulled.is_some_and(|deps| deps.of(kind).get(id));
                                 if include_matches == (requested || dependent) {
@@ -3110,7 +3100,7 @@ mod tests {
                 .and_then(|block| {
                     let mut encoder = SelectedEncoder::new(WayCoords::Keep);
                     for element in block.elements().filter(|el| {
-                        let (kind, id) = element_key(el);
+                        let (kind, id) = el.kind_id();
                         ids.of(kind).get(id)
                     }) {
                         encoder.write(&mut BlockBuilder::new(), &mut Vec::new(), &element, true)?;

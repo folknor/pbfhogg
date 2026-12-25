@@ -371,7 +371,7 @@ mod tests {
     }
 
     fn first_id(block: &LocatedBlock) -> i64 {
-        crate::osc::merge_join::element_id(&block.block.elements().next().unwrap())
+        block.block.elements().next().unwrap().id()
     }
 
     #[test]

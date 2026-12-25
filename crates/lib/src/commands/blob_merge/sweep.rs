@@ -127,7 +127,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::rc::Rc;
 
-use super::{BlobEntry, Frame, FrameBuf, RunCounts, Sources, decode_frame, element_id, read_block};
+use super::{BlobEntry, Frame, FrameBuf, RunCounts, Sources, decode_frame, read_block};
 use crate::blob_meta::IdTally;
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::error::Result;
@@ -193,7 +193,7 @@ enum Item {
 impl Item {
     fn id(&self) -> i64 {
         match self {
-            Item::Held(h) => element_id(&h.elem),
+            Item::Held(h) => h.elem.id(),
             Item::Node(n) => n.id,
             Item::Way(w) => w.id,
             Item::Relation(r) => r.id,
@@ -250,15 +250,6 @@ fn borrowed_version(elem: &Element<'_>) -> i32 {
         Element::Way(w) => w.info().version().unwrap_or(0),
         Element::Relation(r) => r.info().version().unwrap_or(0),
     }
-}
-
-fn of_kind(elem: &Element<'_>, kind: ElementKind) -> bool {
-    matches!(
-        (elem, kind),
-        (Element::DenseNode(_) | Element::Node(_), ElementKind::Node)
-            | (Element::Way(_), ElementKind::Way)
-            | (Element::Relation(_), ElementKind::Relation)
-    )
 }
 
 /// Erase a block iterator's lifetime.
@@ -381,10 +372,10 @@ impl Cursor {
                 self.head = None;
                 return self.release();
             };
-            if !of_kind(&elem, self.kind) {
+            if elem.kind() != self.kind {
                 continue;
             }
-            self.check.visit(element_id(&elem))?;
+            self.check.visit(elem.id())?;
             self.pulled += 1;
             self.occurrence += 1;
             let owner = self
@@ -425,10 +416,10 @@ impl Cursor {
                 Feed::Owned(_) | Feed::Done => None,
             };
             let Some(elem) = next else { break };
-            if !of_kind(&elem, self.kind) {
+            if elem.kind() != self.kind {
                 continue;
             }
-            self.check.visit(element_id(&elem))?;
+            self.check.visit(elem.id())?;
             self.pulled += 1;
             let owner = self
                 .owner
@@ -1090,13 +1081,13 @@ impl Cursor {
             views.extend(
                 block
                     .elements()
-                    .filter(|e| of_kind(e, kind))
+                    .filter(|e| e.kind() == kind)
                     // SAFETY: the views live in this cursor's feed, declared
                     // before `owner`, which holds the block; each view taken
                     // out carries its own clone of the `Rc`.
                     .map(|e| unsafe { erase_elem(e) }),
             );
-            views.sort_by(|a, b| osm_id_cmp(element_id(a), element_id(b)));
+            views.sort_by(|a, b| osm_id_cmp(a.id(), b.id()));
             let total = views.len() as u64;
             // The vector stays allocated until the feed ends or is demoted,
             // however far its iterator has advanced.

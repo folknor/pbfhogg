@@ -17,8 +17,8 @@
 mod grid_parity {
     use std::sync::atomic::Ordering;
 
+    use pbfhogg::CleanAttrs;
     use pbfhogg::MemberId;
-    use pbfhogg::cat::CleanAttrs;
     use pbfhogg::commands::extract::{
         ExtractStrategy, Polygon, PolygonRings, Region, extract_multi, parse_bbox,
     };

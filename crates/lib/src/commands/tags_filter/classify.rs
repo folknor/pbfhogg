@@ -1,8 +1,8 @@
 //! The dependency pass selects IDs and reads refs directly from the wire
 //! fields recorded by block validation.
 
-use super::masks::{BlockMasks, MaskScratch, TagPredicates};
 use crate::ElementKind;
+use crate::commands::tag_select::{BlockMasks, MaskScratch, TagPredicates};
 use crate::error::{Error, Result};
 use crate::read::block::{BlockBuffer, GroupProjection};
 use crate::read::elements::WayRefIter;

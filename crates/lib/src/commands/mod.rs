@@ -7,6 +7,7 @@ pub mod apply_changes;
 pub(crate) mod blob_merge;
 pub mod cat;
 pub mod check;
+pub(crate) mod clean;
 pub mod degrade;
 pub(crate) mod descriptors;
 pub mod diff;
@@ -26,6 +27,7 @@ pub mod repack;
 pub mod sort;
 pub(crate) mod spatial;
 pub(crate) mod split;
+pub(crate) mod tag_select;
 pub mod tags_count;
 pub mod tags_filter;
 pub mod time_filter;
@@ -42,9 +44,7 @@ pub(crate) use crate::timestamp::{
     format_epoch_millis, format_epoch_secs, format_rfc3339_utc, format_rfc3339_utc_millis,
 };
 
-use crate::block_builder::{
-    BlockBuilder, DenseMetadata, HeaderBuilder, OwnedBlock, PartialMetadata,
-};
+use crate::block_builder::{BlockBuilder, HeaderBuilder, OwnedBlock};
 use crate::error::Error;
 use crate::file_writer::FileWriter;
 use crate::write::OutputBackend;
@@ -67,6 +67,27 @@ pub(crate) fn flush_passthrough_buf(
         writer.write_raw_chunks(std::mem::take(chunks))?;
     }
     Ok(())
+}
+
+/// Flush the writer of a walk that succeeded, or fail the output of one that
+/// did not and return its error.
+pub(crate) fn finish_passthrough<T>(
+    mut writer: PbfWriter<FileWriter>,
+    scanned: Result<T>,
+) -> Result<T> {
+    match scanned {
+        Ok(value) => {
+            writer.flush()?;
+            Ok(value)
+        }
+        Err(error) => {
+            // Taking the inner writer fails the staging session. The pipeline
+            // owns its writer, so into_inner returns its ownership error and
+            // joins the pipeline through Drop. Keep the original scan error.
+            drop(writer.into_inner());
+            Err(error)
+        }
+    }
 }
 
 /// Where a worker's finished blocks go when its [`BlockBuilder`] flushes: the
@@ -618,96 +639,6 @@ pub(crate) fn writer_from_header_bytes(
     host: &crate::host::Entered<'_>,
 ) -> Result<PbfWriter<FileWriter>> {
     output.pbf_writer_unissued(compression, header_bytes, backend, host)
-}
-
-/// Apply per-attribute cleaning to a dense node's metadata. A cleaned field
-/// becomes its zero value; the node's `DenseInfo` column set is kept, so
-/// cleaning neither adds nor drops a column.
-pub(crate) fn clean_metadata<'a>(
-    meta: Option<DenseMetadata<'a>>,
-    clean: &cat::CleanAttrs,
-) -> Option<DenseMetadata<'a>> {
-    if !clean.any() {
-        return meta;
-    }
-    meta.map(
-        |DenseMetadata {
-             meta: mut m,
-             columns,
-             mut explicit,
-         }| {
-            // A versioned slot claims every present column as decoded, zeros
-            // included; dropping its version leaves a slot that would read a
-            // kept 0, uid 0 or empty user as padding, so the kept columns are
-            // marked explicit and the builder writes the node plain where one
-            // holds such a value. A cleaned field is the 0 osmium's `--clean`
-            // writes, which a versionless slot holds as padding, as it always
-            // has: it is never explicit, so cleaning cannot fabricate a claim.
-            // `visible` true is not kept as a claim when the version goes (a
-            // versionless slot never claims it); false survives either way.
-            if clean.version && m.version >= 1 {
-                explicit = columns.kept_value_columns([
-                    clean.timestamp,
-                    clean.changeset,
-                    clean.uid,
-                    clean.user,
-                ]);
-            } else if clean.timestamp {
-                explicit = explicit.without_timestamp();
-            }
-            if clean.version {
-                m.version = 0;
-            }
-            if clean.changeset {
-                m.changeset = 0;
-            }
-            if clean.timestamp {
-                m.timestamp = 0;
-            }
-            if clean.uid {
-                m.uid = 0;
-            }
-            if clean.user {
-                m.user = "";
-            }
-            DenseMetadata {
-                meta: m,
-                columns,
-                explicit,
-            }
-        },
-    )
-}
-
-/// [`clean_metadata`] for a plain element's partial metadata: a cleaned
-/// field the element carries becomes its zero value, as for complete
-/// metadata (osmium's `--clean` values); a field it does not carry stays
-/// absent, so cleaning never fabricates a field.
-pub(crate) fn clean_partial_metadata<'a>(
-    meta: Option<PartialMetadata<'a>>,
-    clean: &cat::CleanAttrs,
-) -> Option<PartialMetadata<'a>> {
-    if !clean.any() {
-        return meta;
-    }
-    meta.map(|mut m| {
-        if clean.version {
-            m.version = m.version.map(|_| 0);
-        }
-        if clean.changeset {
-            m.changeset = m.changeset.map(|_| 0);
-        }
-        if clean.timestamp {
-            m.timestamp = m.timestamp.map(|_| 0);
-        }
-        if clean.uid {
-            m.uid = m.uid.map(|_| 0);
-        }
-        if clean.user {
-            m.user = m.user.map(|_| "");
-        }
-        m
-    })
 }
 
 /// Check for indexdata and return an error if missing (unless `force` is set).

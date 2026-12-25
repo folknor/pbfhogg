@@ -7,7 +7,6 @@
 
 use std::path::Path;
 
-use crate::Element;
 use crate::block_builder::{BlockBuilder, OwnedBlock};
 use crate::write::WriteOptions;
 use crate::writer::EncodedFrame;
@@ -841,14 +840,7 @@ pub(super) fn stage4_assembly(
                         &tally,
                         &desc.claim,
                         super::blob_meta::EXTERNAL_ORDER,
-                        || {
-                            block.elements_skip_metadata().map(|e| match e {
-                                Element::DenseNode(n) => n.id(),
-                                Element::Node(n) => n.id(),
-                                Element::Way(w) => w.id(),
-                                Element::Relation(r) => r.id(),
-                            })
-                        },
+                        || block.elements_skip_metadata().map(|e| e.id()),
                     )
                     .map_err(at_frame)?;
                     block_stats.blobs_decoded = 1;

@@ -28,8 +28,8 @@ use crate::reopen_cell;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use pbfhogg::CleanAttrs;
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-use pbfhogg::cat::CleanAttrs;
 use pbfhogg::host::ProcessActions;
 use pbfhogg::process::{FdAllowance, FdReservation};
 use pbfhogg::read::input::PinnedInput;

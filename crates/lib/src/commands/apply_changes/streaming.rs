@@ -1284,16 +1284,9 @@ enum Derived {
 /// blob reaches this only on `--force`: on indexed input it carries no
 /// indexdata, and the scanner's walk refuses the partially indexed base.
 fn single_kind_range(block: &crate::PrimitiveBlock) -> Result<Option<(ElementKind, i64, i64)>> {
-    use crate::Element;
-
     let mut found: Option<(ElementKind, i64, i64)> = None;
     for element in block.elements_skip_metadata() {
-        let (kind, id) = match &element {
-            Element::DenseNode(dn) => (ElementKind::Node, dn.id()),
-            Element::Node(n) => (ElementKind::Node, n.id()),
-            Element::Way(w) => (ElementKind::Way, w.id()),
-            Element::Relation(r) => (ElementKind::Relation, r.id()),
-        };
+        let (kind, id) = element.kind_id();
         found = match found {
             None => Some((kind, id, id)),
             Some((k, min_id, max_id)) if k == kind => Some((k, min_id.min(id), max_id.max(id))),

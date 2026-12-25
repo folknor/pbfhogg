@@ -29,8 +29,8 @@ use crate::workload::{
     CLEAN_NONE, CallPlan, Command, ExecutorPlan, ExecutorPool, HostPlan, InputRole, Inputs,
     OutputPlan, Parallelism, ProcessPlan, Returned, WRITE, Workload, no_overrides,
 };
+use pbfhogg::CleanAttrs;
 use pbfhogg::TypeFilter;
-use pbfhogg::cat::CleanAttrs;
 use pbfhogg::host::PageCachePolicy;
 use pbfhogg::write::WriteOptions;
 use std::num::NonZeroUsize;

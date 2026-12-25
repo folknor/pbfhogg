@@ -49,7 +49,7 @@ fn process_actions_fire_once_at_each_hook_site() {
         let mut host = crate::common::test_host();
         host.process = Arc::clone(&actions) as Arc<dyn ProcessActions>;
         let overrides = pbfhogg::HeaderOverrides::default();
-        let clean = pbfhogg::cat::CleanAttrs {
+        let clean = pbfhogg::CleanAttrs {
             version: true,
             ..Default::default()
         };

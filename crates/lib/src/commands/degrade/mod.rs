@@ -1991,14 +1991,7 @@ fn element_matches_kind(
     kind: ElementKind,
     drop: Option<&FxHashSet<i64>>,
 ) -> bool {
-    let id = match (element, kind) {
-        (Element::DenseNode(node), ElementKind::Node) => node.id(),
-        (Element::Node(node), ElementKind::Node) => node.id(),
-        (Element::Way(way), ElementKind::Way) => way.id(),
-        (Element::Relation(relation), ElementKind::Relation) => relation.id(),
-        _ => return false,
-    };
-    drop.is_none_or(|ids| !ids.contains(&id))
+    element.kind() == kind && drop.is_none_or(|ids| !ids.contains(&element.id()))
 }
 
 /// Feed an entire unsort-mode tail into the central builder, applying the

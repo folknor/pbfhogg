@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
+use pbfhogg::CleanAttrs;
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-use pbfhogg::cat::CleanAttrs;
 use pbfhogg::extract::{
     ExtractStrategy, Polygon, PolygonRings, Region, extract, extract_multi, parse_bbox,
 };

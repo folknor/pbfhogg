@@ -9,9 +9,10 @@ use crate::read::columnar::DenseNodeColumns;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind};
 
+use super::super::clean::{clean_metadata, clean_partial_metadata};
 use super::super::{
-    HeaderOverrides, Result, clean_metadata, clean_partial_metadata, ensure_node_capacity_local,
-    ensure_relation_capacity_local, ensure_way_capacity_local, flush_local,
+    HeaderOverrides, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
+    ensure_way_capacity_local, flush_local,
 };
 use crate::read::input::{InputFile, PinnedInput};
 use crate::scan::classify::ScheduledBlob;
@@ -55,7 +56,7 @@ pub(super) fn try_extract_multi_single_pass(
     regions: &[Region],
     outputs: &crate::output::BoundOutputSet,
     set_bounds: bool,
-    clean: &crate::cat::CleanAttrs,
+    clean: &crate::commands::clean::CleanAttrs,
     compression: Compression,
     direct_io: bool,
     overrides: &HeaderOverrides,
@@ -1024,7 +1025,7 @@ fn unsorted_write(
     any_relation: bool,
     [nodes, ways, relations]: [&Membership; 3],
     observed: &rustc_hash::FxHashMap<u64, KindExtents>,
-    clean: &crate::cat::CleanAttrs,
+    clean: &crate::commands::clean::CleanAttrs,
     coords: crate::owned::WayCoords,
     framing: &RegionFraming<'_>,
     writers: &mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
@@ -1427,7 +1428,7 @@ fn observed_node_write(
     node_blobs: &[NodeBlob],
     node_members: &Membership,
     mut retained: super::multi_dep::RetainedBlobs,
-    clean: &crate::cat::CleanAttrs,
+    clean: &crate::commands::clean::CleanAttrs,
     coords: crate::owned::WayCoords,
     framing: &RegionFraming<'_>,
     writers: &mut [PbfWriter<std::io::BufWriter<std::fs::File>>],

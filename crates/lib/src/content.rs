@@ -270,11 +270,7 @@ pub(crate) fn content_equal(a: &impl Content, b: &impl Content) -> Result<bool> 
 
 impl Content for Element<'_> {
     fn content_kind(&self) -> ElementKind {
-        match self {
-            Element::DenseNode(_) | Element::Node(_) => ElementKind::Node,
-            Element::Way(_) => ElementKind::Way,
-            Element::Relation(_) => ElementKind::Relation,
-        }
+        self.kind()
     }
 
     fn content_tokens(&self) -> Result<impl Iterator<Item = Result<Token<'_>>>> {

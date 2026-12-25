@@ -4,7 +4,7 @@
 //! built with the stable-allowlist writers; `extract` runs through
 //! `CliInvoker`; output is verified by reading the resulting PBF
 //! with the stable-allowlist readers. No imports from
-//! `pbfhogg::extract::*` or `pbfhogg::cat::CleanAttrs` - a rewrite
+//! `pbfhogg::extract::*` or `pbfhogg::CleanAttrs` - a rewrite
 //! of `crates/lib/src/commands/extract/` cannot break these tests by type
 //! changes alone.
 //!

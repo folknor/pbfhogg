@@ -12,6 +12,8 @@
   uses. `commands` includes `osc`. Reading, writing, `has_indexdata` and
   `has_tagdata` need no feature. Builds with default features, and the CLI,
   are unaffected.
+- `pbfhogg::cat::CleanAttrs`, which `extract` takes too, is now
+  `pbfhogg::CleanAttrs`, whatever features a build enables.
 
 ### Changed
 

@@ -57,9 +57,10 @@ use crate::scan::classify::ScheduledBlob;
 use crate::writer::PbfWriter;
 use crate::{Element, ElementKind};
 
+use super::super::clean::{clean_metadata, clean_partial_metadata};
 use super::super::{
-    Result, clean_metadata, clean_partial_metadata, ensure_node_capacity_local,
-    ensure_relation_capacity_local, ensure_way_capacity_local, flush_local,
+    Result, ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
+    flush_local,
 };
 use super::ExtractStats;
 use super::common::{
@@ -170,7 +171,7 @@ pub(super) fn multi_fused_pass(
     kind: &FusedKind<'_>,
     select: &MultiSelect<'_>,
     n: usize,
-    clean: &crate::cat::CleanAttrs,
+    clean: &crate::commands::clean::CleanAttrs,
     framing: &RegionFraming<'_>,
     writers: &mut [PbfWriter<std::io::BufWriter<std::fs::File>>],
     stats: &mut [ExtractStats],
@@ -516,7 +517,7 @@ fn finish(
     install: bool,
     select: &MultiSelect<'_>,
     n: usize,
-    clean: &crate::cat::CleanAttrs,
+    clean: &crate::commands::clean::CleanAttrs,
     framing: &RegionFraming<'_>,
     collect: bool,
     local: &mut Local,

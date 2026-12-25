@@ -568,14 +568,6 @@ struct BlockContent {
     records: Vec<u8>,
 }
 
-fn element_kind(element: &Element<'_>) -> ElementKind {
-    match element {
-        Element::DenseNode(_) | Element::Node(_) => ElementKind::Node,
-        Element::Way(_) => ElementKind::Way,
-        Element::Relation(_) => ElementKind::Relation,
-    }
-}
-
 fn block_kind(block: &PrimitiveBlock) -> crate::Result<Option<ElementKind>> {
     let kinds = block.element_kinds();
     if kinds.is_empty() {
@@ -622,7 +614,7 @@ fn summarize_block(
     };
     let mut content: Option<BlockContent> = None;
     for element in elements {
-        let kind = element_kind(&element);
+        let kind = element.kind();
         if classified != Some(kind) {
             return Err(Error::invalid_data(format!(
                 "a data block classified as {} holds a {} element; diff's streaming merge \
@@ -631,7 +623,7 @@ fn summarize_block(
                 kind.as_str(),
             )));
         }
-        let id = crate::osc::merge_join::element_id(&element);
+        let id = element.id();
         check_record_user(&element, users.as_mut(), table_len)
             .map_err(|e| e.context(format!("{} {id}", kind.as_str())))?;
         let c = content.get_or_insert_with(|| BlockContent {

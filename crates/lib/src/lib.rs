@@ -269,6 +269,9 @@ pub use read::reader::{ElementReader, PipelinedBlocks};
 // Required by imports and doc links in commands/, read/, and write/ modules.
 #[cfg(feature = "commands")]
 #[doc(hidden)]
+pub use commands::clean::CleanAttrs;
+#[cfg(feature = "commands")]
+#[doc(hidden)]
 pub use commands::{FieldOverride, HeaderOverrides, OutputHeaderEntry};
 #[cfg(feature = "commands")]
 #[doc(hidden)]

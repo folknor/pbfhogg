@@ -7,7 +7,8 @@ command, and not a piece of our internals.
 In 0.7, turning the default `commands` off still compiles most commands. PR 5
 (KnorpelSenf) made it a real gate, and is now on local main with `osc`,
 `geocode-reader` and `commands`; `geocode-builder` and the command groups
-followed. Their entry points are not documented yet.
+followed. The entry points of `changes` are documented, in
+`pbfhogg::changes`. Those of the other groups are not yet.
 
 ## Layout
 
@@ -80,11 +81,30 @@ get the allowance so new children and single-group code stay checked.
 The OSC writer, sorted overlay and batch replay compile with `changes`,
 sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
 ADR-0012 now ties entry point documentation to shipping each group.
-These were steps 1 to 6 and 8 to 10.
+These were steps 1 to 6 and 8 to 10. Of step 7, `changes` is done.
 
 Still to do:
 
-7. Design and document the entry points of each group.
+7. Design and document the entry points of `subset`, `transform`, `inspect`
+   and `geojson`, one at a time. ADR-0012 has the shape they share, and
+   `crates/lib/src/changes.rs` is the example to follow. For each group:
+   - add the public module named after the feature, make the group's modules
+     in `commands` private to the crate, and drop their re-exports from the
+     crate root; the last group makes `commands` itself private and finds a
+     hidden home for what the CLI still takes from it;
+   - put `HeaderOverrides` into the options of each operation that writes a
+     PBF, as a field `header`;
+   - take `TagExpression`s where an operation takes expressions as text. The
+     type documents the syntax; the operation says what an empty list means;
+   - hide summary printers and argument parsing from the docs, and take the
+     names of commands and flags out of the public text.
+
+   The gate runs the examples with each feature alone, so one that leans on
+   another group fails there and only there.
+
+   To settle before the next group, for all that write a PBF: `WriteOptions`
+   holds two things that are about reading, `direct_reads` and `force`, and
+   some operations take `OutputBackend::Buffered` to mean `Parallel`.
 11. Docs: LIBRARY.md with the read and write declaration beside the default
     one, the install guide, AGENTS.md, `reference/pipeline.md` (stale on both
     consumers), and docs.rs settings so gated public APIs render.

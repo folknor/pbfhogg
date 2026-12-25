@@ -1,6 +1,6 @@
 //! Shared tag expression types, parser, and matcher.
 //!
-//! Used by `tags_filter`, `tags_filter_osc`, and `tags_count`.
+//! Used by `filter_changes`, `tags_filter`, `tags_count` and `export`.
 
 use std::path::Path;
 
@@ -73,18 +73,58 @@ pub(crate) struct TagMatcher {
     pub(crate) invert: bool,
 }
 
-/// A parsed filter expression.
+/// An expression that selects tags, parsed from its text form.
 ///
-/// Parsing and single-tag semantics live here; consumers own the quantifier.
-/// `tags_count` selects individual tags, while `tags_filter` and export select
-/// whole elements. Export also accepts an empty expression list as unrestricted.
-/// The fields remain crate-visible because the conservative blob prescreen in
-/// `commands::tag_select::blob_filter_from_expressions` needs both kinds and key matcher
-/// structure, including wildcard forms that disable key-based skipping.
+/// The form is `KEY`, `KEY=VALUE` or `KEY!=VALUE`, optionally after a prefix
+/// that limits it to kinds of element: `n/`, `w/`, `r/` or a combination,
+/// as in `nw/`. This is osmium's syntax. The key and the value each match by
+/// the same rules:
+///
+/// | Text | Matches |
+/// |---|---|
+/// | `foo` | exactly `foo` |
+/// | `foo,bar` | exactly `foo` or `bar` |
+/// | `foo*` | anything starting with `foo` |
+/// | `*foo` or `*foo*` | anything containing `foo` |
+/// | `*` | anything |
+///
+/// `KEY` alone matches the key with any value. `KEY!=VALUE` needs the key to
+/// be there with another value: it does not match an element without the
+/// key. The text is split at the first `=`, spaces around the key, the value
+/// and each alternative are ignored, and `!` negates only directly before
+/// the `=`.
+///
+/// ```rust
+/// use pbfhogg::TagExpression;
+///
+/// let restaurants: TagExpression = "n/amenity=restaurant,cafe".parse()?;
+/// let named: TagExpression = "name".parse()?;
+/// assert!("=restaurant".parse::<TagExpression>().is_err());
+/// # drop((restaurants, named));
+/// # Ok::<(), pbfhogg::Error>(())
+/// ```
+///
+/// Text without a key does not parse, nor does a kind prefix with spaces
+/// around it: [`InvalidArgument`](crate::ErrorKind::InvalidArgument). A `/`
+/// after anything else is an ordinary character.
+// Parsing and single-tag semantics live here; consumers own the quantifier.
+// `tags_count` selects individual tags, while `tags_filter` and export select
+// whole elements. Export also accepts an empty expression list as unrestricted.
+// The fields remain crate-visible because the conservative blob prescreen in
+// `commands::tag_select::blob_filter_from_expressions` needs both kinds and key matcher
+// structure, including wildcard forms that disable key-based skipping.
 #[derive(Clone, Debug)]
-pub(crate) struct Expression {
+pub struct TagExpression {
     pub(crate) type_filter: TypeFilter,
     pub(crate) matcher: TagMatcher,
+}
+
+impl std::str::FromStr for TagExpression {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        parse_expression(text)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -225,16 +265,16 @@ fn parse_tag_matcher(input: &str) -> Result<TagMatcher> {
     })
 }
 
-pub(crate) fn parse_expression(input: &str) -> Result<Expression> {
+pub(crate) fn parse_expression(input: &str) -> Result<TagExpression> {
     let (type_filter, tag_part) = parse_type_prefix(input)?;
     let matcher = parse_tag_matcher(tag_part)?;
-    Ok(Expression {
+    Ok(TagExpression {
         type_filter,
         matcher,
     })
 }
 
-pub(crate) fn parse_expressions(inputs: &[String]) -> Result<Vec<Expression>> {
+pub(crate) fn parse_expressions(inputs: &[String]) -> Result<Vec<TagExpression>> {
     inputs.iter().map(|s| parse_expression(s)).collect()
 }
 

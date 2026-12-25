@@ -95,7 +95,8 @@ pub(crate) fn merge_changes_writes_scratch(
     inputs: usize,
     jobs: pbfhogg::Parallelism,
 ) -> bool {
-    !simplify && pbfhogg::merge_changes::stream_writes_scratch(inputs, jobs)
+    let options = pbfhogg::changes::MergeChangesOptions { parallelism: jobs };
+    !simplify && options.requires_scratch(inputs)
 }
 
 /// See the module doc.

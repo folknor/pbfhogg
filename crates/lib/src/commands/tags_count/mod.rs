@@ -11,7 +11,7 @@ use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
 use crate::read::probe::require_indexdata;
 use crate::scan::classify;
-use crate::tag_expr::{Expression, parse_expressions};
+use crate::tag_expr::{TagExpression, parse_expressions};
 
 use super::Result;
 
@@ -66,7 +66,7 @@ impl TagCountStats {
 struct Selection<'a>(TagPredicates<'a>);
 
 impl<'a> Selection<'a> {
-    fn new(expressions: Option<&'a [Expression]>) -> Self {
+    fn new(expressions: Option<&'a [TagExpression]>) -> Self {
         Self(
             expressions
                 .filter(|e| !e.is_empty())
@@ -100,7 +100,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(type_filter: Option<TypeFilter>, expressions: Option<&[Expression]>) -> Self {
+    fn new(type_filter: Option<TypeFilter>, expressions: Option<&[TagExpression]>) -> Self {
         let tf = TypeFilter::or_all(type_filter);
         Self {
             tf,

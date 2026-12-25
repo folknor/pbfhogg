@@ -2,7 +2,7 @@
 //! (the derive-changes operation).
 //!
 //! Replaces the removed library-API `derive_changes.rs` test. The
-//! operation lives under `pbfhogg::diff::derive::derive_changes` but
+//! operation lives under `pbfhogg::changes::derive_changes` but
 //! is logically tied to the apply-changes pipeline because most
 //! tests do a derive->apply roundtrip. The CLI surface is `pbfhogg diff
 //! --format osc -o <osc> [--increment-version] [--update-timestamp]
@@ -10,7 +10,7 @@
 //!
 //! Roundtrip tests run both `pbfhogg diff --format osc` and
 //! `pbfhogg apply-changes` via `CliInvoker`. No imports from
-//! `pbfhogg::diff::derive::*` or `pbfhogg::apply_changes::*`.
+//! `pbfhogg::changes`.
 
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::too_many_lines)]
@@ -1117,7 +1117,7 @@ fn merge_stats_match_output_counts_after_roundtrip() {
         stderr.contains(&format!(
             "Merge complete: {total_elements} elements written"
         )),
-        "MergeStats::total_elements must equal actual output element count; \
+        "ApplyChangesStats::total_elements must equal actual output element count; \
          expected {total_elements} elements; stderr:\n{stderr}",
     );
 

@@ -16,7 +16,7 @@ use std::path::Path;
 use crate::geo::Bbox;
 use crate::owned::TypeFilter;
 use crate::read::pipeline::{DecodeTransform, Decoder};
-use crate::tag_expr::{Expression, parse_expressions, tag_matches};
+use crate::tag_expr::{TagExpression, parse_expressions, tag_matches};
 use crate::tunables::{EXPORT_CONSUMER_BATCH_BYTES, EXPORT_WORKER_CHUNK_CAP};
 use crate::{Element, ElementKind, ElementReader, PrimitiveBlock};
 
@@ -46,7 +46,7 @@ pub enum ExportTypes {
 pub struct ExportOptions {
     format: ExportFormat,
     types: ExportTypes,
-    expressions: Vec<Expression>,
+    expressions: Vec<TagExpression>,
     properties: Option<HashSet<String>>,
     bbox: Option<Bbox>,
     metadata: bool,
@@ -127,7 +127,7 @@ fn admits_ways(types: ExportTypes) -> bool {
 // and OSC tags-filter predicates return false for an empty list. Clone the
 // borrowed tag iterator per applicable expression rather than collecting tags.
 // Parsing and individual tag semantics are shared through tag_expr.
-fn matches_expressions<'a, T>(expressions: &[Expression], tags: &T, kind: &TypeFilter) -> bool
+fn matches_expressions<'a, T>(expressions: &[TagExpression], tags: &T, kind: &TypeFilter) -> bool
 where
     T: Iterator<Item = (&'a str, &'a str)> + Clone,
 {

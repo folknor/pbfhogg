@@ -1,7 +1,6 @@
-//! Merge multiple OSC files into a single OSC stream.
-//!
-//! Default mode preserves the full change stream in input order.
-//! `--simplify` keeps only the last change per object (type + id).
+//! Merge multiple OSC files into one: [`merge_changes`] keeps the full change
+//! stream in input order, [`simplify_changes`] only the last change per
+//! object (type + id).
 
 pub(crate) mod emit;
 mod simplify;
@@ -82,17 +81,28 @@ impl ChangeStream {
     }
 }
 
-#[derive(Debug, Default)]
+/// What [`merge_changes`] or [`simplify_changes`] read and wrote.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct MergeChangesStats {
+    /// Change files read, one given twice counted twice.
     pub files: usize,
+    /// Changes read.
     pub changes_in: u64,
+    /// Changes written: as many as were read, unless simplified.
     pub changes_out: u64,
-    pub simplified: bool,
 }
 
 impl MergeChangesStats {
-    pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        if self.simplified {
+    /// The command line's summary text for a merge that was or was not
+    /// `simplified`, which the counts do not tell.
+    #[doc(hidden)]
+    pub fn write_summary(
+        &self,
+        w: &mut impl std::io::Write,
+        simplified: bool,
+    ) -> std::io::Result<()> {
+        if simplified {
             writeln!(
                 w,
                 "Merged {} files: {} input changes -> {} output changes (simplified)",
@@ -159,8 +169,8 @@ impl CurrentElem {
     }
 }
 
-/// How [`merge_changes`] combines its inputs.
-pub enum MergeMode {
+/// How the inputs are combined.
+pub(crate) enum MergeMode {
     /// Every change, in input order, nothing resolved. Output produced for
     /// a later input while an earlier one is still being written is held in
     /// `scratch` until that input becomes the head. It is required when
@@ -177,22 +187,197 @@ pub enum MergeMode {
 }
 
 /// Whether a [`MergeMode::Stream`] merge of `input_count` inputs at
-/// `parallelism` may write scratch, so needs a [`RunScratch`]. One input
-/// never does: its output goes straight to the destination. Neither does
-/// `Parallelism::Fixed(1)`: inputs are then read one at a time, each only
-/// once the one before it is written, so nothing is produced ahead of the
-/// head. `Auto` may, whatever it resolves to on this host.
-///
-/// [`RunScratch`]: crate::scratch::RunScratch
-#[must_use]
-pub const fn stream_writes_scratch(
-    input_count: usize,
-    parallelism: crate::host::Parallelism,
-) -> bool {
+/// `parallelism` may write scratch. One input never does: its output goes
+/// straight to the destination. Neither does `Parallelism::Fixed(1)`: inputs
+/// are then read one at a time, each only once the one before it is written,
+/// so nothing is produced ahead of the head. `Auto` may, whatever it resolves
+/// to on this host.
+const fn stream_writes_scratch(input_count: usize, parallelism: crate::host::Parallelism) -> bool {
     input_count > 1 && !matches!(parallelism.fixed(), Some(1))
 }
 
-pub fn merge_changes(
+/// Options of [`merge_changes`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MergeChangesOptions {
+    /// How much runs at once: `Fixed(n)` reads at most `n` files and encodes
+    /// at most `n` pieces of output at a time. `Auto` sizes the reading by
+    /// the host's cores and leaves the encoding to
+    /// [`Host::executor`](crate::host::Host::executor). The output does not
+    /// depend on it.
+    pub parallelism: crate::host::Parallelism,
+}
+
+impl MergeChangesOptions {
+    /// Whether [`merge_changes`] needs a scratch directory for this many
+    /// input files. It does for several files, unless they are read one at a
+    /// time, at `Parallelism::Fixed(1)`. A run that needs one may still end
+    /// up writing nothing to it.
+    #[must_use]
+    pub const fn requires_scratch(&self, input_count: usize) -> bool {
+        stream_writes_scratch(input_count, self.parallelism)
+    }
+}
+
+/// Options of [`simplify_changes`].
+///
+/// The default refuses changes that go back in version.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SimplifyChangesOptions {
+    /// Accept a change whose version is lower than one before it for the
+    /// same object; the later change then wins. Off by default, since it
+    /// usually means that the files are in the wrong order.
+    pub allow_version_regression: bool,
+    /// How much runs at once, as in [`MergeChangesOptions::parallelism`].
+    /// The changes and their order do not depend on it, but where the output
+    /// is split into sections does.
+    pub parallelism: crate::host::Parallelism,
+}
+
+/// Put several change files together into one, keeping every change.
+///
+/// The changes come out in the order of `inputs`, and within a file in the
+/// file's order; give the oldest file first. Nothing is resolved: an object
+/// changed three times is in the output three times. To keep only the last
+/// change of each object, call [`simplify_changes`].
+///
+/// Changes are read and written anew, not copied. What is kept is an
+/// element's ID, location, metadata, tags, way nodes and members. The rest is
+/// dropped: `bbox`, unknown attributes, and the locations some programs add
+/// to the nodes of a way. An empty `visible` is dropped too. A run of creates,
+/// modifies or deletes can come out as several sections in a row.
+///
+/// `scratch` holds output that is ready before its turn, and can approach the
+/// size of the whole output. It is required when
+/// [`requires_scratch`](MergeChangesOptions::requires_scratch) says so for
+/// these inputs, and otherwise unused. It is dropped before the output is
+/// published.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::changes#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): `inputs` is
+///   empty, the output's name ends in neither `.osc` nor `.osc.gz`, or
+///   `scratch` is missing where it is required.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): a change file is
+///   malformed.
+///
+/// # Example
+///
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::changes::{MergeChangesOptions, merge_changes};
+/// use pbfhogg::scratch::RunScratch;
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let days = ["4918.osc.gz", "4919.osc.gz", "4920.osc.gz"];
+/// let options = MergeChangesOptions::default();
+/// let scratch = if options.requires_scratch(days.len()) {
+///     Some(RunScratch::create(Path::new("."), host)?)
+/// } else {
+///     None
+/// };
+/// let output = Output::new(
+///     Path::new("4918-4920.osc.gz"),
+///     Overwrite::Refuse,
+///     &host.diagnostics,
+/// )?;
+/// let stats = merge_changes(&days, output, scratch, &options, host)?;
+/// println!("{} changes", stats.changes_out);
+/// # Ok(())
+/// # }
+/// ```
+pub fn merge_changes<P: AsRef<Path>>(
+    inputs: &[P],
+    output: impl crate::output::BindOutput,
+    scratch: Option<crate::scratch::RunScratch>,
+    options: &MergeChangesOptions,
+    host: &crate::host::Host,
+) -> Result<MergeChangesStats> {
+    let inputs: Vec<&Path> = inputs.iter().map(AsRef::as_ref).collect();
+    let mode = MergeMode::Stream { scratch };
+    merge_and_publish(&inputs, output, mode, options.parallelism, host)
+}
+
+/// Put one or more change files together into one, keeping only the last
+/// change of each object.
+///
+/// The last change is the last one in the order of `inputs`, so give the
+/// oldest file first. It is kept as it is: an object that is created and then
+/// modified comes out as a modify, one that is created and then deleted as a
+/// delete. The output has the creates, then the modifies, then the deletes,
+/// each ordered by type then ID. What is kept of an element is as for
+/// [`merge_changes`].
+///
+/// The versions of the dropped changes are gone from the output. By default
+/// they are checked here, against each other, but
+/// [`apply_changes`](crate::changes::apply_changes) can no longer check them
+/// against its base. That matters only for a last change without a version,
+/// which it accepts whatever the base holds.
+///
+/// All changes of all inputs are held in memory, the ones that are dropped
+/// included.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::changes#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): `inputs` is
+///   empty, or the output's name ends in neither `.osc` nor `.osc.gz`.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): a change file is
+///   malformed.
+/// - [`VersionRegression`](crate::ErrorKind::VersionRegression): a change is
+///   older than one before it, and
+///   [`allow_version_regression`](SimplifyChangesOptions::allow_version_regression)
+///   is off.
+///
+/// # Example
+///
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::changes::{SimplifyChangesOptions, simplify_changes};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let output = Output::new(
+///     Path::new("week.osc.gz"),
+///     Overwrite::Refuse,
+///     &host.diagnostics,
+/// )?;
+/// let stats = simplify_changes(
+///     &["4918.osc.gz", "4919.osc.gz", "4920.osc.gz"],
+///     output,
+///     &SimplifyChangesOptions::default(),
+///     host,
+/// )?;
+/// println!("{} of {} changes", stats.changes_out, stats.changes_in);
+/// # Ok(())
+/// # }
+/// ```
+pub fn simplify_changes<P: AsRef<Path>>(
+    inputs: &[P],
+    output: impl crate::output::BindOutput,
+    options: &SimplifyChangesOptions,
+    host: &crate::host::Host,
+) -> Result<MergeChangesStats> {
+    let inputs: Vec<&Path> = inputs.iter().map(AsRef::as_ref).collect();
+    let mode = MergeMode::Simplify {
+        allow_version_regression: options.allow_version_regression,
+    };
+    merge_and_publish(&inputs, output, mode, options.parallelism, host)
+}
+
+/// The whole run of [`merge_changes`] and [`simplify_changes`].
+fn merge_and_publish(
     inputs: &[&Path],
     output: impl crate::output::BindOutput,
     mode: MergeMode,
@@ -216,7 +401,7 @@ pub fn merge_changes(
     Ok(result)
 }
 
-/// [`merge_changes`] writing to a borrowed output it does not publish.
+/// [`merge_and_publish`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn merge_changes_to(
     inputs: &[&Path],
@@ -242,7 +427,6 @@ pub(crate) fn merge_changes_to(
              runs on one worker",
         ));
     }
-    let simplify = matches!(mode, MergeMode::Simplify { .. });
 
     let worker_count = parallelism.resolve(|| {
         crate::host::sized_workers(
@@ -311,7 +495,6 @@ pub(crate) fn merge_changes_to(
         files: inputs.len(),
         changes_in,
         changes_out,
-        simplified: simplify,
     })
 }
 
@@ -1108,7 +1291,7 @@ mod tests {
             ..crate::host::Host::for_tests()
         };
         let output = scratch.path().join("out.osc.gz");
-        let stats = merge_changes(
+        let stats = merge_and_publish(
             &[&input],
             crate::output::Output::new(
                 &output,
@@ -1277,7 +1460,7 @@ mod tests {
         let scratch = crate::path_guard::tests::scratch();
         let missing = scratch.path().join("no-such-input.osc");
         let run = |inputs: &[&Path], mode: MergeMode, parallelism: Parallelism| {
-            merge_changes(
+            merge_and_publish(
                 inputs,
                 crate::output::Output::new(
                     scratch.path().join("out.osc"),
@@ -1346,7 +1529,7 @@ mod tests {
                 allow_version_regression: false,
             },
         ] {
-            let stats = merge_changes(
+            let stats = merge_and_publish(
                 &[&input, &input],
                 crate::output::Output::new(
                     &output,
@@ -1559,7 +1742,7 @@ mod tests {
         );
         std::fs::write(&dest, b"precious user data").unwrap();
 
-        let err = merge_changes(
+        let err = merge_and_publish(
             &[&input],
             crate::output::Output::new(
                 &dest,
@@ -1598,7 +1781,7 @@ mod tests {
              <node id=\"1\" lat=\"1.0\" lon=\"2.0\" version=\"1\"/>\n  </create>\n",
         );
 
-        let err = merge_changes(
+        let err = merge_and_publish(
             &[&input],
             crate::output::Output::new(
                 &dest,
@@ -1643,7 +1826,7 @@ mod tests {
              </create>\n</osmChange>",
         );
         std::fs::write(&dest, b"stale").unwrap();
-        let stats = merge_changes(
+        let stats = merge_and_publish(
             &[&input],
             crate::output::Output::new(
                 &dest,

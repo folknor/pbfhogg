@@ -1,30 +1,37 @@
-//! Header field overrides (`--generator`, `--output-header`).
+//! Output header fields the caller sets.
 
 use crate::block_builder::HeaderBuilder;
 use crate::error::{Error, Result};
 use crate::timestamp::parse_rfc3339_utc;
 
-/// What an override does to one output header field.
+/// What becomes of one field of the output's header.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FieldOverride<T> {
-    /// No override: the command's output-header policy decides the field.
+    /// Write what the operation works out for the field.
     #[default]
     Unchanged,
-    /// Write this value, whatever the policy would have written.
+    /// Write this value instead.
     Set(T),
-    /// Do not write the field, whatever the policy would have written
-    /// (`--output-header KEY=` with an empty value).
+    /// Leave the field out.
     Clear,
 }
 
-/// Header field overrides from `--generator` and `--output-header` CLI flags.
-#[derive(Default)]
+/// Fields to set in the header of a PBF that an operation writes.
+///
+/// Each operation works out the header its output should have and documents
+/// it. The default changes nothing of that.
+#[derive(Clone, Debug, Default)]
 pub struct HeaderOverrides {
-    /// The writing program. An empty string is written as a present, empty
-    /// field (osmium writes the writing program unconditionally too).
+    /// The writing program. `None` writes what the operation works out, in
+    /// general pbfhogg's own name and version. An empty string writes an
+    /// empty field.
     pub generator: Option<String>,
+    /// The time of the replication state the file is at, in seconds since
+    /// the Unix epoch.
     pub replication_timestamp: FieldOverride<i64>,
+    /// The sequence number of that state in its feed.
     pub replication_sequence_number: FieldOverride<i64>,
+    /// The URL of the feed.
     pub replication_base_url: FieldOverride<String>,
 }
 
@@ -143,9 +150,10 @@ impl std::str::FromStr for OutputHeaderEntry {
 }
 
 impl HeaderOverrides {
-    /// Parse CLI arguments into header overrides.
+    /// Parse command line arguments into header overrides.
     ///
     /// `output_headers` entries have the format `key=value`.
+    #[doc(hidden)]
     pub fn parse(generator: Option<String>, output_headers: &[String]) -> Result<Self> {
         let entries = output_headers
             .iter()
@@ -156,6 +164,7 @@ impl HeaderOverrides {
 
     /// Assemble overrides from already-parsed entries. A later entry for the
     /// same field replaces an earlier one, a clear included.
+    #[doc(hidden)]
     #[must_use]
     pub fn from_entries(
         generator: Option<String>,

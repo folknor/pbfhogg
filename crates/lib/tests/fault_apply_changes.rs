@@ -1,4 +1,4 @@
-//! Fault-injection tests for `apply_changes::merge`, through the fault plan
+//! Fault-injection tests for `apply_changes`, through the fault plan
 //! on the run's token (see `pbfhogg::test_hooks`): worker panic recovery
 //! (`apply_changes_panic_at_blob_seq`), a base renamed over mid-run
 //! (`arm_input_replacement`), and the `--locations-on-ways` node-to-way
@@ -22,8 +22,8 @@
 #[test]
 fn compact_rewrite_refuses_an_out_of_range_surviving_role() {
     use crate::common;
-    use pbfhogg::apply_changes::{MergeOptions, merge};
     use pbfhogg::block_builder::{DEFAULT_ELEMENT_CAP, HeaderBuilder};
+    use pbfhogg::changes::ApplyChangesOptions;
     use pbfhogg::writer::{Compression, PbfWriter};
     use protohoggr::{encode_bytes_field, encode_bytes_field_always, encode_int64_field_always};
 
@@ -65,20 +65,18 @@ fn compact_rewrite_refuses_an_out_of_range_surviving_role() {
     .unwrap();
 
     let before = common::snapshot_dir(dir.path());
-    let opts = MergeOptions {
+    let opts = ApplyChangesOptions {
         parallelism: pbfhogg::Parallelism::from_jobs(1),
-        ..MergeOptions::default()
+        ..ApplyChangesOptions::default()
     };
-    let err = merge(
+    let err = pbfhogg::changes::apply_changes(
         &base,
         &osc,
         common::out(&out),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &common::test_host(),
     )
-    .err()
-    .expect("merge must refuse the surviving role");
+    .expect_err("merge must refuse the surviving role");
     assert!(matches!(
         err.kind(),
         pbfhogg::ErrorKind::StringtableIndexOutOfBounds { index: 127 }
@@ -94,8 +92,8 @@ fn compact_rewrite_refuses_an_out_of_range_surviving_role() {
 #[test]
 fn dense_rewrite_checks_surviving_users_after_a_delete() {
     use crate::common;
-    use pbfhogg::apply_changes::{MergeOptions, merge};
     use pbfhogg::block_builder::HeaderBuilder;
+    use pbfhogg::changes::ApplyChangesOptions;
     use pbfhogg::writer::{Compression, PbfWriter};
     use protohoggr::{encode_bytes_field, encode_bytes_field_always};
 
@@ -133,24 +131,23 @@ fn dense_rewrite_checks_surviving_users_after_a_delete() {
         )
         .unwrap();
         let before = common::snapshot_dir(dir.path());
-        let opts = MergeOptions {
+        let opts = ApplyChangesOptions {
             parallelism: pbfhogg::Parallelism::from_jobs(1),
-            ..MergeOptions::default()
+            ..ApplyChangesOptions::default()
         };
         (
-            merge(
+            pbfhogg::changes::apply_changes(
                 &base,
                 &osc,
                 common::out(&out),
                 &opts,
-                &pbfhogg::HeaderOverrides::default(),
                 &common::test_host(),
             ),
             before,
         )
     };
     let (result, before) = run(1);
-    let err = result.err().expect("the bad user survived");
+    let err = result.expect_err("the bad user survived");
     assert!(matches!(
         err.kind(),
         pbfhogg::ErrorKind::StringtableIndexOutOfBounds { index: 127 }
@@ -171,8 +168,8 @@ mod apply_changes {
     use std::path::Path;
 
     use flate2::write::GzEncoder;
-    use pbfhogg::apply_changes::{MergeOptions, merge};
     use pbfhogg::block_builder::{self, BlockBuilder};
+    use pbfhogg::changes::ApplyChangesOptions;
     use pbfhogg::write::WriteOptions;
     use pbfhogg::writer::{Compression, PbfWriter};
 
@@ -264,15 +261,15 @@ mod apply_changes {
         // the barrier tests below cover one worker. FailureSlot publication
         // and drain shutdown handle the panic. `force` is refused alongside
         // `locations_on_ways` (it can never take effect there).
-        let opts = MergeOptions {
+        let opts = ApplyChangesOptions {
             write: WriteOptions {
                 force: !locations_on_ways,
                 ..WriteOptions::default()
             },
             locations_on_ways: locations_on_ways
-                .then_some(pbfhogg::apply_changes::LocationsOnWays::default()),
+                .then_some(pbfhogg::changes::LocationsOnWays::default()),
             parallelism: pbfhogg::Parallelism::from_jobs(2),
-            allow_version_regression: false,
+            ..pbfhogg::changes::ApplyChangesOptions::default()
         };
         let host = crate::common::test_host();
         host.invocation
@@ -283,14 +280,7 @@ mod apply_changes {
         // Catch only as a guard: the public API must return an error,
         // including when a missing node seq would otherwise hang the barrier.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            merge(
-                &base,
-                &osc,
-                common::out(&output),
-                &opts,
-                &pbfhogg::HeaderOverrides::default(),
-                &host,
-            )
+            pbfhogg::changes::apply_changes(&base, &osc, common::out(&output), &opts, &host)
         }));
         let err = match result {
             Ok(Err(e)) => e.to_string(),
@@ -535,11 +525,11 @@ mod apply_changes {
         },
     ];
 
-    fn low_options(jobs: usize) -> MergeOptions {
-        MergeOptions {
-            locations_on_ways: Some(pbfhogg::apply_changes::LocationsOnWays::default()),
+    fn low_options(jobs: usize) -> ApplyChangesOptions {
+        ApplyChangesOptions {
+            locations_on_ways: Some(pbfhogg::changes::LocationsOnWays::default()),
             parallelism: pbfhogg::Parallelism::from_jobs(jobs),
-            ..MergeOptions::default()
+            ..ApplyChangesOptions::default()
         }
     }
 
@@ -559,12 +549,11 @@ mod apply_changes {
             .apply_changes_force_owned_route
             .store(owned, std::sync::atomic::Ordering::SeqCst);
         arm(faults);
-        let result = merge(
+        let result = pbfhogg::changes::apply_changes(
             base,
             osc,
             common::out(output),
             &low_options(jobs),
-            &pbfhogg::HeaderOverrides::default(),
             &host,
         )
         .map(|_| ());
@@ -795,9 +784,9 @@ mod apply_changes {
     // Route parity of the merge statistics
     // ---------------------------------------------------------------------
 
-    /// Every `MergeStats` figure a route could move, by name.
-    fn stats_figures(s: &pbfhogg::apply_changes::MergeStats) -> Vec<(&'static str, u64)> {
-        vec![
+    /// Every `ApplyChangesStats` figure a route could move, by name.
+    fn stats_figures(s: &pbfhogg::changes::ApplyChangesStats) -> Vec<(&'static str, u64)> {
+        let mut figures = vec![
             ("base_nodes", s.base_nodes),
             ("base_ways", s.base_ways),
             ("base_relations", s.base_relations),
@@ -812,14 +801,19 @@ mod apply_changes {
             ("bytes_rewritten", s.bytes_rewritten),
             ("frames_created", s.frames_created),
             ("bytes_created", s.bytes_created),
-            ("loc_nodes_from_base", s.loc_nodes_from_base),
-            ("loc_missing", s.loc_missing),
-            ("loc_node_blobs_scanned", s.loc_node_blobs_scanned),
-            ("loc_refresh_blobs_scanned", s.loc_refresh_blobs_scanned),
-            ("loc_refresh_only_blobs", s.loc_refresh_only_blobs),
-            ("loc_refreshed_ways", s.loc_refreshed_ways),
-            ("loc_refreshed_refs", s.loc_refreshed_refs),
-        ]
+        ];
+        if let Some(l) = &s.locations {
+            figures.extend([
+                ("nodes_from_base", l.nodes_from_base),
+                ("nodes_missing", l.nodes_missing),
+                ("node_blobs_scanned", l.node_blobs_scanned),
+                ("refresh_blobs_scanned", l.refresh_blobs_scanned),
+                ("refresh_only_blobs", l.refresh_only_blobs),
+                ("refreshed_ways", l.refreshed_ways),
+                ("refreshed_refs", l.refreshed_refs),
+            ]);
+        }
+        figures
     }
 
     /// Merge `base` and `osc` on the splice route and on the owned route
@@ -834,7 +828,7 @@ mod apply_changes {
     fn merge_on_both_routes(
         base: &Path,
         osc: &Path,
-        opts: &MergeOptions,
+        opts: &ApplyChangesOptions,
         label: &str,
         workers: [[u64; 4]; 2],
     ) -> Vec<(&'static str, u64)> {
@@ -853,15 +847,9 @@ mod apply_changes {
                 .faults()
                 .apply_changes_force_owned_route
                 .store(owned, std::sync::atomic::Ordering::SeqCst);
-            let stats = merge(
-                base,
-                osc,
-                common::out(&output),
-                opts,
-                &pbfhogg::HeaderOverrides::default(),
-                &host,
-            )
-            .unwrap_or_else(|e| panic!("{label} owned={owned}: {e}"));
+            let stats =
+                pbfhogg::changes::apply_changes(base, osc, common::out(&output), opts, &host)
+                    .unwrap_or_else(|e| panic!("{label} owned={owned}: {e}"));
             let got = WORKER_COUNTERS.map(|name| {
                 host.invocation
                     .faults()
@@ -957,9 +945,9 @@ mod apply_changes {
             "<modify><node id=\"3\" lat=\"1.5\" lon=\"2.5\" version=\"2\"/></modify>\
              <delete><node id=\"10\" version=\"2\"/></delete>",
         );
-        let plain = MergeOptions {
+        let plain = ApplyChangesOptions {
             parallelism: pbfhogg::Parallelism::from_jobs(2),
-            ..MergeOptions::default()
+            ..ApplyChangesOptions::default()
         };
 
         let indexed = dir.path().join("indexed.osm.pbf");
@@ -984,7 +972,7 @@ mod apply_changes {
 
         let unindexed = dir.path().join("unindexed.osm.pbf");
         crate::common::write_multi_block_non_indexed_pbf(&unindexed, &nodes, &ways, &relations, 4);
-        let forced = MergeOptions {
+        let forced = ApplyChangesOptions {
             write: WriteOptions {
                 force: true,
                 ..WriteOptions::default()
@@ -1051,13 +1039,13 @@ mod apply_changes {
         assert_eq!(figure(&figures, "blobs_passthrough"), 5, "{figures:?}");
         assert_eq!(figure(&figures, "blobs_index_hit"), 5, "{figures:?}");
         assert_eq!(
-            figure(&figures, "loc_node_blobs_scanned"),
+            figure(&figures, "node_blobs_scanned"),
             3,
             "the fourth node blob is not decompressed: {figures:?}"
         );
-        assert_eq!(figure(&figures, "loc_refresh_only_blobs"), 1, "{figures:?}");
+        assert_eq!(figure(&figures, "refresh_only_blobs"), 1, "{figures:?}");
         assert_eq!(
-            figure(&figures, "loc_refresh_blobs_scanned"),
+            figure(&figures, "refresh_blobs_scanned"),
             2,
             "ways 100 and 102 are scanned: {figures:?}"
         );
@@ -1320,12 +1308,11 @@ mod apply_changes {
                     let result = std::thread::scope(|scope| {
                         let _release = CancelOnDrop(&host.invocation);
                         let run = scope.spawn(|| {
-                            merge(
+                            pbfhogg::changes::apply_changes(
                                 &base,
                                 &osc,
                                 common::out(&output),
                                 &low_options(jobs),
-                                &pbfhogg::HeaderOverrides::default(),
                                 &host,
                             )
                         });
@@ -1610,21 +1597,21 @@ mod apply_changes {
                 .faults()
                 .apply_changes_force_owned_route
                 .store(owned, std::sync::atomic::Ordering::SeqCst);
-            let stats = merge(
+            let stats = pbfhogg::changes::apply_changes(
                 &base,
                 &osc,
                 common::out(&output),
-                &MergeOptions {
-                    locations_on_ways: Some(pbfhogg::apply_changes::LocationsOnWays {
+                &ApplyChangesOptions {
+                    locations_on_ways: Some(pbfhogg::changes::LocationsOnWays {
                         ignore_missing_nodes: true,
                     }),
                     ..low_options(2)
                 },
-                &pbfhogg::HeaderOverrides::default(),
                 &host,
             )
             .unwrap_or_else(|e| panic!("owned={owned}: {e}"));
-            assert_eq!(stats.loc_missing, shape.missing, "owned={owned}");
+            let missing = stats.locations.map(|l| l.nodes_missing);
+            assert_eq!(missing, Some(shape.missing), "owned={owned}");
             let ways = way_locations(&output);
             let way = |id: i64| {
                 ways.iter()
@@ -1798,17 +1785,16 @@ mod apply_changes {
                     .apply_changes_merge_waits_for_scanner_or_candidate
                     .store(true, SeqCst);
                 faults.apply_changes_mark_candidate_seq.store(2, SeqCst);
-                let result = merge(
+                let result = pbfhogg::changes::apply_changes(
                     &base,
                     &osc,
                     common::out(&output),
-                    &MergeOptions {
-                        locations_on_ways: Some(pbfhogg::apply_changes::LocationsOnWays {
+                    &ApplyChangesOptions {
+                        locations_on_ways: Some(pbfhogg::changes::LocationsOnWays {
                             ignore_missing_nodes: ignore,
                         }),
                         ..low_options(jobs)
                     },
-                    &pbfhogg::HeaderOverrides::default(),
                     &host,
                 )
                 .map(|_| ());
@@ -2101,24 +2087,17 @@ mod apply_changes {
 
         for &direct in pinned_cell::modes() {
             write_base();
-            let opts = MergeOptions {
+            let opts = ApplyChangesOptions {
                 write: WriteOptions {
                     backend: pbfhogg::write::OutputBackend::Parallel,
                     direct_reads: direct,
                     ..WriteOptions::default()
                 },
                 parallelism: pbfhogg::Parallelism::from_jobs(2),
-                ..MergeOptions::default()
+                ..ApplyChangesOptions::default()
             };
             let run = |base: pbfhogg::read::input::InputSource<'_>, host: &pbfhogg::host::Host| {
-                merge(
-                    base,
-                    &osc,
-                    common::out(&output),
-                    &opts,
-                    &pbfhogg::HeaderOverrides::default(),
-                    host,
-                )
+                pbfhogg::changes::apply_changes(base, &osc, common::out(&output), &opts, host)
             };
             let cell = Cell::new(
                 "apply-changes splice",
@@ -2186,21 +2165,20 @@ mod apply_changes {
                 &dir.path().join("unused.osm.pbf"),
                 u64::MAX,
             );
-            let opts = MergeOptions {
+            let opts = ApplyChangesOptions {
                 write: WriteOptions {
                     backend,
                     direct_reads,
                     ..WriteOptions::default()
                 },
                 parallelism: pbfhogg::Parallelism::from_jobs(2),
-                ..MergeOptions::default()
+                ..ApplyChangesOptions::default()
             };
-            let result = merge(
+            let result = pbfhogg::changes::apply_changes(
                 base.as_path(),
                 &osc,
                 common::out(output),
                 &opts,
-                &pbfhogg::HeaderOverrides::default(),
                 &host,
             );
             let report = host

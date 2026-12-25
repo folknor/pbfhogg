@@ -11,7 +11,7 @@
 //! other three need byte-level fixture manipulation primitives
 //! (`mutate_blob_*`) and pick up coverage as those land.
 //!
-//! No imports from `pbfhogg::renumber::*` or `pbfhogg::apply_changes::*` -
+//! No imports from `pbfhogg::renumber::*` or `pbfhogg::changes` -
 //! a rewrite of either command cannot break these tests by type
 //! changes alone.
 

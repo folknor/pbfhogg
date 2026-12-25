@@ -1,4 +1,4 @@
-//! Generate an OSC diff from two PBF snapshots. Equivalent to `osmium derive-changes`.
+//! Generate an OSC diff from two PBF snapshots, as `osmium derive-changes` does.
 //!
 //! Merges both files. For indexed inputs the work units' creates are
 //! written into the output as they arrive, in unit order, and their
@@ -30,15 +30,21 @@ use super::units::UnitOut;
 // Stats
 // ---------------------------------------------------------------------------
 
-/// Statistics from a derive-changes operation.
-#[derive(Debug)]
+/// How many changes [`derive_changes`] wrote.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct DeriveChangesStats {
+    /// Elements only in the new file.
     pub creates: u64,
+    /// Elements in both files that changed.
     pub modifies: u64,
+    /// Elements only in the old file.
     pub deletes: u64,
 }
 
 impl DeriveChangesStats {
+    /// The command line's summary text.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         let total = self.creates + self.modifies + self.deletes;
         writeln!(
@@ -55,70 +61,118 @@ impl DeriveChangesStats {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Generate an OSC diff from two sorted PBF snapshots.
+/// Options of [`derive_changes`].
 ///
-/// Performs a merge-join by (type, id), over streaming work units for
-/// indexed inputs or validated key ranges with ordered decode read-ahead
-/// for unindexed inputs.
-/// `parallelism` bounds the workers in either case. Changes are written as
-/// OsmChange XML in order
-/// (indexed inputs write creates straight into the output and hold modifies
-/// and deletes in scratch until the creates are done; unindexed inputs
-/// hold every action in scratch), gzipped when
-/// the output name ends `.osc.gz` and plain when it ends `.osc` (any other
-/// name is refused before any work). Memory is bounded by the units and
-/// decoded blocks in flight, not total change count.
+/// The default writes deletes with the version the old file has and without a
+/// timestamp.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeriveChangesOptions {
+    /// Write a delete with the version after the old file's instead of that
+    /// version itself, as OpenStreetMap numbers deletions. Creates and
+    /// modifies always have the new file's version.
+    pub increment_delete_version: bool,
+    /// The timestamp to give every delete, in seconds since the Unix epoch:
+    /// the files do not say when an element was deleted. `None` leaves it
+    /// out. A time after the year 9999 is refused.
+    pub delete_timestamp: Option<u64>,
+    /// Worker threads. `Auto` uses one per core of the host. The changes do
+    /// not depend on it.
+    pub parallelism: crate::host::Parallelism,
+    /// Read both files with `O_DIRECT`. Refused in a build without the
+    /// `linux-direct-io` feature.
+    pub direct_reads: bool,
+}
+
+/// Compare two PBFs and write the changes from the old to the new as a
+/// change file.
 ///
-/// `timestamp` overrides every emitted delete timestamp with the same Unix second.
-/// Pass `None` to omit delete timestamps. A value past
-/// `9999-12-31T23:59:59Z` (253402300799) is refused with `InvalidArgument`
-/// before either input is opened: OSC cannot spell it.
+/// Both files must be snapshots sorted by type then ID, and declare the
+/// order. An element is modified when its content or its visibility
+/// differs; one that differs only in other metadata, or only in the
+/// locations a way carries, yields no change. The output has the creates,
+/// then the modifies, then the deletes, each in the files' order.
 ///
-/// Every value written is one pbfhogg's own OSC reader accepts, so the
-/// output always applies: a created or modified node whose coordinate does
-/// not fit `i32` decimicrodegrees (`WireFormat`) or lies outside +-90 /
-/// +-180 degrees (`InvalidData`), an element timestamp outside years 0000
-/// to 9999 (`InvalidData`) or one whose scaling overflows (`WireFormat`)
-/// fails the call, and nothing is published.
+/// Applying the result to `old` with
+/// [`apply_changes`](crate::changes::apply_changes) gives the content of
+/// `new` when both hold only visible elements, with what `apply_changes`
+/// itself asks for: by default `old` needs indexdata, and changes that lower an
+/// element's version, as those back to an older snapshot do, need
+/// [`allow_version_regression`](crate::changes::ApplyChangesOptions::allow_version_regression).
 ///
-/// Requires both inputs to declare `Sort.Type_then_ID` - returns an
-/// actionable error if either is unsorted.
+/// Where both files have indexdata, a pair of blobs with the same bytes and
+/// the same claims can be skipped undecoded and is believed to be the same,
+/// as in [`diff_stats`](crate::changes::diff_stats).
 ///
-/// Every route opens each input more than once, so both must be regular
-/// files (`InvalidArgument` otherwise) and are pinned for
-/// the run once the output name is accepted, `old` first, before either is
-/// read (see [`PinnedInput`] and [`InputSource::pin`]). A path spelled
-/// exactly as the other shares its pin, so deriving a file against itself
-/// yields no changes; a caller may pin either input first and pass the pin,
-/// which is used as it is. Where a later open cannot reach the pinned file,
-/// an input replaced mid-run fails with `InputReplaced` and nothing is
-/// published.
-#[allow(clippy::too_many_arguments)]
+/// `scratch` holds changes until their place in the output is reached, and
+/// is dropped before the output is published. It can take several times the
+/// space of a gzipped output. Memory use does not grow with the files. Files
+/// without indexdata are decoded in full. The files are pinned for the run,
+/// `old` first: see [`InputSource::pin`].
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::changes#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output's
+///   name ends in neither `.osc` nor `.osc.gz`, `delete_timestamp` is after
+///   the year 9999, or a file is not a regular file.
+/// - [`Unsorted`](crate::ErrorKind::Unsorted): a file does not declare the
+///   order, or was found not to hold it.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): a change that a change
+///   file cannot express, such as one to an ID that occurs more than once in
+///   a file, a location outside the world, a timestamp outside the years 0
+///   to 9999, or a version past the largest. Also files with indexdata that
+///   repeat one ID over so many blobs, a gigabyte of them, that the
+///   comparison cannot be divided.
+/// - [`WireFormat`](crate::ErrorKind::WireFormat): a location or timestamp
+///   that overflows when it is converted.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of a
+///   file's blobs have indexdata.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
+///   blob is not what its indexdata claims.
+///
+/// # Example
+///
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::changes::{DeriveChangesOptions, derive_changes};
+/// use pbfhogg::scratch::RunScratch;
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let output = Output::new(
+///     Path::new("changes.osc.gz"),
+///     Overwrite::Refuse,
+///     &host.diagnostics,
+/// )?;
+/// let stats = derive_changes(
+///     Path::new("old.osm.pbf"),
+///     Path::new("new.osm.pbf"),
+///     output,
+///     RunScratch::create(Path::new("."), host)?,
+///     &DeriveChangesOptions::default(),
+///     host,
+/// )?;
+/// println!("{} modified", stats.modifies);
+/// # Ok(())
+/// # }
+/// ```
 pub fn derive_changes<'a, 'b>(
     old: impl Into<InputSource<'a>>,
     new: impl Into<InputSource<'b>>,
     output: impl crate::output::BindOutput,
-    direct_io: bool,
-    increment_version: bool,
-    timestamp: Option<u64>,
-    parallelism: crate::host::Parallelism,
-    host: &crate::host::Host,
     scratch: crate::scratch::RunScratch,
+    options: &DeriveChangesOptions,
+    host: &crate::host::Host,
 ) -> Result<DeriveChangesStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = derive_changes_to(
-        old.into(),
-        new.into(),
-        &output,
-        direct_io,
-        increment_version,
-        timestamp,
-        parallelism,
-        host,
-        &scratch,
-    )?;
+    let result = derive_changes_to(old.into(), new.into(), &output, &scratch, options, host)?;
     drop(scratch);
     output.publish()?;
     Ok(result)
@@ -127,19 +181,21 @@ pub fn derive_changes<'a, 'b>(
 /// [`derive_changes`] writing to a borrowed output it does not publish. The
 /// inputs are pinned here, after the output-name refusal and before either
 /// is read; every open below is derived from a pin.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn derive_changes_to(
     old: InputSource<'_>,
     new: InputSource<'_>,
     output: &crate::output::BoundOutput,
-    direct_io: bool,
-    increment_version: bool,
-    timestamp: Option<u64>,
-    parallelism: crate::host::Parallelism,
-    host: &crate::host::Entered<'_>,
     scratch: &crate::scratch::RunScratch,
+    options: &DeriveChangesOptions,
+    host: &crate::host::Entered<'_>,
 ) -> Result<DeriveChangesStats> {
+    let &DeriveChangesOptions {
+        increment_delete_version: increment_version,
+        delete_timestamp: timestamp,
+        parallelism,
+        direct_reads: direct_io,
+    } = options;
     host.invocation.check()?;
     // The name rule every OSC producer shares, applied before any work.
     let gzip = crate::osc::output_is_gzip(output.destination())?;

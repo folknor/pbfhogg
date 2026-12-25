@@ -212,7 +212,7 @@ fn scan(
         let Some(meta) = walker.next_header()? else {
             break;
         };
-        // Skip OsmHeader - merge() reads it separately during setup.
+        // Skip OsmHeader - `apply_changes_to` reads it separately during setup.
         if meta.blob_type != BlobKind::OsmData {
             continue;
         }

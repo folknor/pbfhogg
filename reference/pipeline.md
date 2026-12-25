@@ -1237,7 +1237,7 @@ could not be interrupted when the tokenizer has already failed.
   input is drained before that input is the head and nothing can spill.
   The command line guarantees one reader only at `Fixed(1)` (`Auto` may
   resolve to one on a small host), so one input and `Fixed(1)` are the
-  runs that take no run directory (`stream_writes_scratch`).
+  runs that take no run directory (`MergeChangesOptions::requires_scratch`).
 - **`--simplify`** (`merge_changes/simplify.rs`): the batches are collected
   as plain rendered XML plus a per-element record (kind, ID, action, version
   claim, byte range). A parallel sort of `(kind, canonical ID ordinal,

@@ -1,6 +1,6 @@
-//! PBF merge: apply an OSC diff overlay to a base PBF, producing an updated PBF.
+//! Apply an OSC to a base PBF, producing an updated PBF.
 //!
-//! Descriptor-first streaming pipeline (see `rewrite::merge`): a scanner
+//! Descriptor-first streaming pipeline (see `rewrite::apply_changes_to`): a scanner
 //! walks blob headers, a worker pool decompresses and rewrites the blobs
 //! that overlap the diff, and a single drain reorders the results by seq
 //! and writes the output.
@@ -33,7 +33,7 @@ mod upsert_cursors;
 mod window;
 mod wire_rewrite;
 
-pub use rewrite::{LocationsOnWays, MergeOptions, merge};
-pub use stats::MergeStats;
+pub use rewrite::{ApplyChangesOptions, LocationsOnWays, apply_changes};
+pub use stats::{ApplyChangesStats, LocationStats};
 
 type Result<T> = super::Result<T>;

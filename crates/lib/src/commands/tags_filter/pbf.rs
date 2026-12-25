@@ -14,7 +14,7 @@ use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, Selection};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::read::probe::require_indexdata;
-use crate::tag_expr::{Expression, parse_expressions};
+use crate::tag_expr::{TagExpression, parse_expressions};
 use crate::write::WriteOptions;
 use crate::{BlobFilter, Element, ElementReader, PrimitiveBlock};
 
@@ -27,7 +27,7 @@ use crate::error::Result;
 /// file's own claims about its blobs are not to be believed - see
 /// [`TagsFilterOptions::distrust_metadata`]).
 fn trusted_blob_filter(
-    expressions: &[Expression],
+    expressions: &[TagExpression],
     invert: bool,
     distrust_metadata: bool,
 ) -> Option<BlobFilter> {
@@ -53,7 +53,7 @@ fn kind_claims(distrust_metadata: bool) -> crate::scan::classify::KindClaims {
 /// String-based oracle for the element predicate.
 #[cfg(test)]
 fn element_matches(
-    expressions: &[Expression],
+    expressions: &[TagExpression],
     tags: &[(&str, &str)],
     kind: crate::ElementKind,
 ) -> bool {
@@ -179,7 +179,7 @@ impl TagsFilterOptions<'_> {
     }
 
     /// [`Self::requires_indexdata`] over expressions already parsed.
-    fn requires_indexdata_for(&self, expressions: &[Expression]) -> bool {
+    fn requires_indexdata_for(&self, expressions: &[TagExpression]) -> bool {
         if self.invert || self.distrust_metadata {
             return false;
         }
@@ -441,7 +441,7 @@ fn filter_block_parallel(
 fn tags_filter_single_pass(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
-    expressions: &[Expression],
+    expressions: &[TagExpression],
     invert: bool,
     distrust_metadata: bool,
     write: &WriteOptions,
@@ -672,7 +672,7 @@ fn count_output_node(stats: &mut TagsFilterStats, ids: &Pass2IdSets<'_>, id: i64
 fn tags_filter_two_pass(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
-    expressions: &[Expression],
+    expressions: &[TagExpression],
     invert: bool,
     distrust_metadata: bool,
     remove_tags: bool,
@@ -2115,7 +2115,7 @@ mod tests {
 
     #[test]
     fn element_matches_respects_type_filter() {
-        let expr = Expression {
+        let expr = TagExpression {
             type_filter: TypeFilter {
                 nodes: false,
                 ways: true,
@@ -2135,13 +2135,13 @@ mod tests {
     #[test]
     fn element_matches_or_semantics() {
         let exprs = vec![
-            Expression {
+            TagExpression {
                 type_filter: TypeFilter::all(),
                 matcher: crate::tag_expr::parse_expression("amenity")
                     .expect("parse")
                     .matcher,
             },
-            Expression {
+            TagExpression {
                 type_filter: TypeFilter::all(),
                 matcher: crate::tag_expr::parse_expression("highway=primary")
                     .expect("parse")

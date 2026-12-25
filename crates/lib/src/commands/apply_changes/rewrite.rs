@@ -20,7 +20,7 @@ use super::failure::FailureSlot;
 use super::node_locations::NodeLocationIndex;
 use super::refresh::StaleProbe;
 use super::scanner::{self, ScannerChannels, ScannerConfig, ScannerLocations};
-use super::stats::MergeStats;
+use super::stats::{ApplyChangesStats, LocationStats, MergeStats};
 use super::streaming::{
     self, CoordSlots, StreamingChannels, StreamingConfig, WorkerCounters, WorkerLocations,
 };
@@ -32,45 +32,53 @@ use crate::tunables::{
     CANDIDATE_CHANNEL_CAPACITY, DRAIN_CHANNEL_CAPACITY,
 };
 
-/// The `LocationsOnWays` mode of [`merge`]: the base declares way-node
-/// coordinates and the output keeps them current, with the setting that
-/// means something only there.
+/// Keep the way locations of a base that carries them current: a setting of
+/// [`ApplyChangesOptions`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LocationsOnWays {
-    /// Write `(0, 0)` for a way-node reference neither the OSC nor the base
-    /// supplies, instead of failing the run with `MissingNodeLocations`.
+    /// Write `(0, 0)` for a node that a created or modified way references
+    /// and that is in neither file or deleted by the changes, instead of failing
+    /// with [`MissingNodeLocations`](crate::ErrorKind::MissingNodeLocations).
     pub ignore_missing_nodes: bool,
 }
 
-/// Public command options.
-#[derive(Default)]
-pub struct MergeOptions {
-    /// Output compression, backend and the shared input flags. The parallel
-    /// writer is this command's default backend, so a `Buffered` backend
-    /// here builds `PbfWriter::to_path_parallel`.
+/// Options of [`apply_changes`].
+///
+/// The default compresses what it encodes with zlib, writes with the
+/// parallel writer, reads the base through the page cache and refuses a base
+/// without indexdata.
+#[derive(Clone, Debug, Default)]
+pub struct ApplyChangesOptions {
+    /// Compression and backend of the output, and how the base is read.
+    /// This operation writes in parallel by default, so
+    /// [`OutputBackend::Buffered`](crate::write::OutputBackend::Buffered)
+    /// selects the parallel writer here, as
+    /// [`Parallel`](crate::write::OutputBackend::Parallel) does.
+    /// [`force`](WriteOptions::force) accepts a base without indexdata, at
+    /// the cost of decoding every blob of it.
     pub write: WriteOptions,
-    /// `Some` requires a base declaring `LocationsOnWays`, refreshes the
-    /// inline coordinates of its surviving ways and writes them on created and
-    /// modified ones; the output declares the feature too. `None` (the
-    /// default) writes ways without coordinates.
+    /// Header fields to write instead of the ones [`apply_changes`] works
+    /// out, the replication position among them.
+    pub header: HeaderOverrides,
+    /// Keep the locations that the base's ways carry. `Some` requires a base
+    /// that declares `LocationsOnWays` and has indexdata: where an untouched
+    /// way carries a location for a node the changes move, it gets the new
+    /// one, created and modified ways are written with locations, and the
+    /// output declares the feature too. `None`, the default, declares no locations, and a way that is
+    /// written anew carries none.
     pub locations_on_ways: Option<LocationsOnWays>,
-    /// Worker-pool size for the descriptor-first pipeline. `Auto` keeps the
-    /// `nproc - 2` heuristic (leaves two cores for scanner + drain, minimum
-    /// 2 workers). `Fixed(n)` runs exactly `n`, one included: the scanner,
-    /// the workers and the drain are separate threads, and nothing in the
-    /// node-to-way barrier or its failure shutdown depends on a second
-    /// worker (the barrier fault tests run at one worker too).
-    /// Large OSC ingest also observes this cap on the host executor.
-    pub parallelism: crate::host::Parallelism,
-    /// Accept a change whose `version` is lower than the version already
-    /// held for that object, earlier in the changes or in the base. Off by
-    /// default: a change set whose highest claim for an object is below
-    /// the base element's version is refused at the base merge
-    /// ([`ErrorKind::VersionRegression`](crate::ErrorKind::VersionRegression)
-    /// with `in_base`), and the changes themselves are gated as
-    /// [`crate::osc::CompactDiffOverlay::allow_version_regression`]
-    /// describes.
+    /// Accept changes that go back in version; the last change of an object
+    /// then wins whatever its version is. Off by default, since it usually
+    /// means that changes are missing or in the wrong order. Without it, a
+    /// change must not have a lower version than an earlier change of the
+    /// same object, and the highest version among an object's changes must
+    /// not be lower than the base's. A change without a version claims none.
     pub allow_version_regression: bool,
+    /// Worker threads that rewrite blobs, beside one that reads the base and
+    /// one that writes. `Auto` leaves two of the host's cores to those and
+    /// uses at least two workers. `Fixed(n)` also caps the jobs a large
+    /// change file is parsed with.
+    pub parallelism: crate::host::Parallelism,
     #[cfg(test)]
     rewrite_mode: RewriteMode,
 }
@@ -99,20 +107,20 @@ impl RewriteMode {
     }
 }
 
-impl MergeOptions {
-    /// Refuse option values and combinations the pipeline cannot honour,
-    /// before any input is opened. [`merge`] calls it first; a caller can
-    /// call it earlier to refuse before reserving an output.
-    ///
-    /// - `force` with `locations_on_ways`: on an indexed base `force` does
-    ///   nothing, and on an unindexed one the combination is unsound (the
-    ///   scanner cannot tell node blobs from way blobs, which defeats the
-    ///   node-to-way barrier), so `force` can never take effect there.
+impl ApplyChangesOptions {
+    /// Check that the options do not contradict each other.
+    /// [`apply_changes`] does this first; call it yourself to refuse a
+    /// request before preparing an output for it. It says nothing about the
+    /// input, or about what this build and system support.
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` naming the refused option.
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for
+    /// [`force`](WriteOptions::force) with `locations_on_ways`, which needs
+    /// a base with indexdata whatever `force` says.
     pub fn validate(&self) -> Result<()> {
+        // Without indexdata the scanner cannot tell node blobs from way
+        // blobs, which defeats the node-to-way barrier.
         if self.write.force && self.locations_on_ways.is_some() {
             return Err(crate::Error::invalid_argument(
                 "apply-changes: force has no effect with locations_on_ways, which \
@@ -245,7 +253,116 @@ fn wire_locations(
     (scanner, workers, drain)
 }
 
-/// Apply an OSC diff to a base PBF, producing an updated sorted PBF.
+/// Apply a change file to a PBF and write the updated PBF.
+///
+/// `base` is a snapshot: sorted by type then ID, declaring that order, and
+/// with one state per object. `changes` is one OSC file, plain or gzipped.
+/// For every object the changes name, the last change decides: a create or
+/// modify replaces whatever the base holds under that ID, or adds it, and a
+/// delete removes it. A create or modify marked `visible="false"` is the
+/// object's deleted state and removes it as well. The output is sorted and
+/// has indexdata.
+///
+/// Which blobs of the base the changes reach is decided by their indexdata,
+/// and most others are copied without being decoded, so a base with false
+/// indexdata can have a change missed. The changes are held in memory for the whole run.
+/// To apply several files, put them together with
+/// [`merge_changes`](crate::changes::merge_changes) or
+/// [`simplify_changes`](crate::changes::simplify_changes) first.
+///
+/// The output header keeps the base's replication URL and drops its
+/// replication timestamp, sequence number and bounding box, none of which
+/// hold for the result. Set the new replication position through
+/// [`ApplyChangesOptions::header`].
+///
+/// The base is read in several passes, and pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::changes#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`Unsorted`](crate::ErrorKind::Unsorted): the base does not declare the
+///   order, or was found not to hold it.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the base has
+///   no indexdata and [`force`](WriteOptions::force) is off, or only some of
+///   its blobs have it.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
+///   blob is not what its indexdata claims.
+/// - [`VersionRegression`](crate::ErrorKind::VersionRegression): changes go
+///   back in version, against each other or against the base, and
+///   [`allow_version_regression`](ApplyChangesOptions::allow_version_regression)
+///   is off.
+/// - [`MissingNodeLocations`](crate::ErrorKind::MissingNodeLocations): under
+///   [`locations_on_ways`](ApplyChangesOptions::locations_on_ways), created
+///   or modified ways reference nodes that are in neither file or that the
+///   changes delete.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): the changes are
+///   malformed, the base is a history file, or a blob without indexdata
+///   mixes kinds of element. Under `locations_on_ways` also: the base does
+///   not declare `LocationsOnWays`, or a node that a changed way needs lies
+///   outside the world or is in the base at two locations.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output is
+///   the base, the base is not a regular file, the options fail
+///   [`validate`](ApplyChangesOptions::validate), or this build lacks the
+///   feature that the output backend needs.
+/// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): an element, or the
+///   header with the fields set through
+///   [`header`](ApplyChangesOptions::header), does not fit a PBF blob on its
+///   own.
+///
+/// # Example
+///
+/// Bring an extract up to date and record the new replication position.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::changes::{ApplyChangesOptions, apply_changes};
+/// use pbfhogg::{FieldOverride, HeaderOverrides, Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let output = Output::new(
+///     Path::new("today.osm.pbf"),
+///     Overwrite::Refuse,
+///     &host.diagnostics,
+/// )?;
+/// let options = ApplyChangesOptions {
+///     header: HeaderOverrides {
+///         replication_sequence_number: FieldOverride::Set(4_920),
+///         ..HeaderOverrides::default()
+///     },
+///     ..ApplyChangesOptions::default()
+/// };
+/// let stats = apply_changes(
+///     Path::new("yesterday.osm.pbf"),
+///     Path::new("4920.osc.gz"),
+///     output,
+///     &options,
+///     host,
+/// )?;
+/// println!("{} elements, {} deleted", stats.total_elements(), stats.deleted);
+/// # Ok(())
+/// # }
+/// ```
+pub fn apply_changes<'a>(
+    base: impl Into<InputSource<'a>>,
+    changes: &Path,
+    output: impl crate::output::BindOutput,
+    options: &ApplyChangesOptions,
+    host: &crate::host::Host,
+) -> Result<ApplyChangesStats> {
+    let host = &host.enter()?;
+    let output = crate::output::bind_unissued(output, &host.invocation)?;
+    host.invocation.check()?;
+    let result = apply_changes_to(base, changes, &output, options, host)?;
+    output.publish()?;
+    Ok(result)
+}
+
+/// [`apply_changes`] writing to a borrowed output it does not publish.
 ///
 /// Descriptor-first streaming pipeline: scanner walks blob headers via
 /// `HeaderWalker` and emits `DrainItem::CopyRange` (splice fast-path)
@@ -256,62 +373,30 @@ fn wire_locations(
 /// and writes the output PBF, coalescing contiguous `copy_file_range`
 /// runs.
 ///
-/// Under `--locations-on-ways`, workers extract node coords during the
+/// Under `locations_on_ways`, workers extract node coords during the
 /// node phase into per-worker `Arc<Mutex<FxHashMap>>` slots; the drain
-/// merges them at the node→way barrier and publishes the
-/// `Arc<FxHashMap>` for way-phase workers via `LocMapHandle`.
-///
-/// # Errors
-///
-/// Returns an error if the base PBF or OSC file cannot be read, the
-/// output path aliases the base PBF, the output file cannot be written, or
-/// any PBF parsing/encoding fails. The base is read in several passes, so
-/// it must be a regular file (`InvalidArgument` otherwise), and is pinned for the run (see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin)): a path is
-/// pinned here, a caller's [`PinnedInput`](crate::read::input::PinnedInput) is used as it is. Where a later
-/// open cannot reach the pinned file, a base replaced mid-run fails with
-/// `InputReplaced`. Under `locations_on_ways` without
-/// `ignore_missing_nodes`, a node that a created or modified way references
-/// and neither the OSC nor the base supplies fails the run with
-/// `MissingNodeLocations` once the base's node blobs are read, before any
-/// way is written.
-pub fn merge<'a>(
-    base_pbf: impl Into<InputSource<'a>>,
-    osc_file: &Path,
-    output_pbf: impl crate::output::BindOutput,
-    opts: &MergeOptions,
-    overrides: &HeaderOverrides,
-    host: &crate::host::Host,
-) -> Result<MergeStats> {
-    let host = &host.enter()?;
-    let output_pbf = crate::output::bind_unissued(output_pbf, &host.invocation)?;
-    host.invocation.check()?;
-    let result = merge_to(base_pbf, osc_file, &output_pbf, opts, overrides, host)?;
-    output_pbf.publish()?;
-    Ok(result)
-}
-
-/// [`merge`] writing to a borrowed output it does not publish.
+/// merges them at the node-to-way barrier and publishes the
+/// `Arc<FxHashMap>` for way-phase workers via `LocMapHandle`. Missing nodes
+/// are refused there, before any way is written.
 #[allow(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
     clippy::cast_precision_loss
 )]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn merge_to<'a>(
+pub(crate) fn apply_changes_to<'a>(
     base_pbf: impl Into<InputSource<'a>>,
     osc_file: &Path,
     output_pbf: &crate::output::BoundOutput,
-    opts: &MergeOptions,
-    overrides: &HeaderOverrides,
+    opts: &ApplyChangesOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<MergeStats> {
+) -> Result<ApplyChangesStats> {
     // Option refusals first: none of them needs the input.
     opts.validate()?;
     let base_source: InputSource<'_> = base_pbf.into();
     let base_pbf = base_source.path();
 
-    // `merge` is public library API, so direct callers need the same refusal
+    // `apply_changes` is public library API, so direct callers need the same refusal
     // as CLI callers. Writing goes to a staging file, so the base is never
     // truncated, but publication would replace the base the run read from.
     // Identity is the destination's, never the staging file's. A
@@ -325,7 +410,7 @@ pub(crate) fn merge_to<'a>(
         )));
     }
 
-    let MergeOptions {
+    let &ApplyChangesOptions {
         write:
             WriteOptions {
                 compression,
@@ -333,12 +418,13 @@ pub(crate) fn merge_to<'a>(
                 direct_reads: direct_io,
                 force,
             },
+        header: ref overrides,
         locations_on_ways: locations,
         parallelism,
         allow_version_regression,
         #[cfg(test)]
         rewrite_mode,
-    } = *opts;
+    } = opts;
     #[cfg(not(test))]
     let rewrite_mode = RewriteMode::Wire;
     // The header and the stats read the mode as this flag; the stages get
@@ -583,7 +669,7 @@ pub(crate) fn merge_to<'a>(
     // take, and the drain gets the input file to splice from. Only clone the
     // sender for the scanner if we're going to use it: otherwise the unused
     // clone keeps `drain_rx` alive past worker exit and the drain thread
-    // deadlocks waiting for a sender that will never drop until merge()
+    // deadlocks waiting for a sender that will never drop until this function
     // returns - which only happens after the drain joins.
     let (scanner_route, worker_route, drain_route) = match splice_source {
         Some(input_file) => (
@@ -660,7 +746,7 @@ pub(crate) fn merge_to<'a>(
     host.invocation.marker("MERGE_LOOP_START");
     let pipeline_start = crate::counters::Stopwatch::start();
 
-    // Drain runs in this (the merge() caller's) thread because it owns
+    // Drain runs in the caller's thread because it owns
     // `&mut writer`. Scanner and worker pool run in scoped threads.
     //
     // Producers publish failures before releasing their last drain sender.
@@ -735,12 +821,9 @@ pub(crate) fn merge_to<'a>(
     let pipeline_ms = pipeline_start.elapsed_ms();
     host.invocation.marker("MERGE_LOOP_END");
 
-    let mut final_stats = stats;
-    final_stats.diff_heap_bytes = diff_heap_bytes;
-    final_stats.locations_on_ways = locations_on_ways;
-    if locations_on_ways {
-        final_stats.loc_nodes_needed = loc_stats_pre.0;
-        final_stats.loc_nodes_from_diff = loc_stats_pre.1;
+    let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    let locations = locations_on_ways.then(|| {
+        let (nodes_needed, nodes_from_diff, _) = loc_stats_pre;
         // Resolution is counted from the merged map's UNIQUE KEYS, never
         // from the worker tuple counter. `coord_pairs_extracted` increments
         // once per extracted tuple, including when `local_coords.insert`
@@ -748,22 +831,22 @@ pub(crate) fn merge_to<'a>(
         // for one required node would inflate the count and let it cover a
         // genuinely absent id, silently reinstating the (0,0) fallback that
         // the drain's barrier refusal exists to refuse. Reaching here with a
-        // nonzero `loc_missing` means `ignore_missing_nodes` let it through.
-        let resolved = drain_counters
-            .barrier_loc_map_size
-            .load(std::sync::atomic::Ordering::Relaxed);
-        final_stats.loc_nodes_from_base = resolved.saturating_sub(loc_stats_pre.1);
-        final_stats.loc_missing = loc_stats_pre.0.saturating_sub(resolved);
-        final_stats.loc_node_blobs_scanned = worker_counters
-            .loc_node_blobs_scanned
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
-        final_stats.loc_refresh_blobs_scanned = load(&worker_counters.loc_refresh_blobs_scanned);
-        final_stats.loc_refresh_only_blobs = load(&worker_counters.loc_refresh_only_blobs);
-        final_stats.loc_refreshed_ways = load(&worker_counters.loc_refreshed_ways);
-        final_stats.loc_refreshed_refs = load(&worker_counters.loc_refreshed_refs);
-        final_stats.loc_deleted_node_refs = load(&worker_counters.loc_deleted_node_refs);
-    }
+        // nonzero `nodes_missing` means `ignore_missing_nodes` let it through.
+        let resolved = load(&drain_counters.barrier_loc_map_size);
+        LocationStats {
+            nodes_needed,
+            nodes_from_diff,
+            nodes_from_base: resolved.saturating_sub(nodes_from_diff),
+            nodes_missing: nodes_needed.saturating_sub(resolved),
+            node_blobs_scanned: load(&worker_counters.loc_node_blobs_scanned),
+            refresh_blobs_scanned: load(&worker_counters.loc_refresh_blobs_scanned),
+            refresh_only_blobs: load(&worker_counters.loc_refresh_only_blobs),
+            refreshed_ways: load(&worker_counters.loc_refreshed_ways),
+            refreshed_refs: load(&worker_counters.loc_refreshed_refs),
+            deleted_node_refs: load(&worker_counters.loc_deleted_node_refs),
+        }
+    });
+    let final_stats = ApplyChangesStats::new(stats, diff_heap_bytes, locations);
 
     // No summary here: the caller renders the returned stats, as for every
     // other command. Writing it here too printed it twice on the CLI.
@@ -804,35 +887,21 @@ pub(crate) fn merge_to<'a>(
         .counter("merge_bytes_created", final_stats.bytes_created);
     host.invocation
         .counter("merge_diff_heap_bytes", final_stats.diff_heap_bytes);
-    if locations_on_ways {
-        host.invocation
-            .counter("merge_loc_needed", final_stats.loc_nodes_needed);
-        host.invocation
-            .counter("merge_loc_from_diff", final_stats.loc_nodes_from_diff);
-        host.invocation
-            .counter("merge_loc_from_base", final_stats.loc_nodes_from_base);
-        host.invocation
-            .counter("merge_loc_missing", final_stats.loc_missing);
-        host.invocation.counter(
-            "merge_loc_node_blobs_scanned",
-            final_stats.loc_node_blobs_scanned,
-        );
-        host.invocation.counter(
-            "merge_loc_refresh_blobs_scanned",
-            final_stats.loc_refresh_blobs_scanned,
-        );
-        host.invocation.counter(
-            "merge_loc_refresh_only_blobs",
-            final_stats.loc_refresh_only_blobs,
-        );
-        host.invocation
-            .counter("merge_loc_refreshed_ways", final_stats.loc_refreshed_ways);
-        host.invocation
-            .counter("merge_loc_refreshed_refs", final_stats.loc_refreshed_refs);
-        host.invocation.counter(
-            "merge_loc_deleted_node_refs",
-            final_stats.loc_deleted_node_refs,
-        );
+    if let Some(loc) = &final_stats.locations {
+        for (name, value) in [
+            ("merge_loc_needed", loc.nodes_needed),
+            ("merge_loc_from_diff", loc.nodes_from_diff),
+            ("merge_loc_from_base", loc.nodes_from_base),
+            ("merge_loc_missing", loc.nodes_missing),
+            ("merge_loc_node_blobs_scanned", loc.node_blobs_scanned),
+            ("merge_loc_refresh_blobs_scanned", loc.refresh_blobs_scanned),
+            ("merge_loc_refresh_only_blobs", loc.refresh_only_blobs),
+            ("merge_loc_refreshed_ways", loc.refreshed_ways),
+            ("merge_loc_refreshed_refs", loc.refreshed_refs),
+            ("merge_loc_deleted_node_refs", loc.deleted_node_refs),
+        ] {
+            host.invocation.counter(name, value);
+        }
     }
 
     Ok(final_stats)
@@ -958,8 +1027,8 @@ mod tests {
         out: &Path,
         locations: bool,
         rewrite_mode: RewriteMode,
-    ) -> Result<MergeStats> {
-        let options = MergeOptions {
+    ) -> Result<ApplyChangesStats> {
+        let options = ApplyChangesOptions {
             write: WriteOptions {
                 compression: Compression::None,
                 ..WriteOptions::default()
@@ -967,9 +1036,9 @@ mod tests {
             locations_on_ways: locations.then(LocationsOnWays::default),
             parallelism: crate::host::Parallelism::from_jobs(1),
             rewrite_mode,
-            ..MergeOptions::default()
+            ..ApplyChangesOptions::default()
         };
-        merge(
+        apply_changes(
             base,
             osc,
             crate::output::Output::new(
@@ -978,7 +1047,6 @@ mod tests {
                 &crate::host::Diagnostics::discard(),
             )?,
             &options,
-            &HeaderOverrides::default(),
             &crate::host::Host::for_tests(),
         )
     }
@@ -1121,8 +1189,10 @@ mod tests {
                 let stats = run_merge(&base, &osc, &out, locations, mode).unwrap();
                 assert_eq!(stats.deleted, 3);
                 assert_eq!(stats.frames_created, 1, "the create between base blobs");
-                assert_eq!(stats.loc_refresh_only_blobs, u64::from(locations));
-                assert_eq!(stats.loc_refreshed_refs, 2 * u64::from(locations));
+                let refreshed = stats
+                    .locations
+                    .map(|l| (l.refresh_only_blobs, l.refreshed_refs));
+                assert_eq!(refreshed, locations.then_some((1, 2)));
                 out
             };
             let compact = run(RewriteMode::Builder);
@@ -1183,14 +1253,12 @@ mod tests {
         assert_eq!(wire_stats.diff_nodes, oracle_stats.diff_nodes);
         assert_eq!(wire_stats.diff_ways, oracle_stats.diff_ways);
         assert_eq!(wire_stats.diff_relations, oracle_stats.diff_relations);
-        assert_eq!(
-            wire_stats.loc_refresh_only_blobs,
-            oracle_stats.loc_refresh_only_blobs
-        );
-        assert_eq!(
-            wire_stats.loc_refreshed_refs,
-            oracle_stats.loc_refreshed_refs
-        );
+        let refreshed = |stats: &ApplyChangesStats| {
+            stats
+                .locations
+                .map(|l| (l.refresh_only_blobs, l.refreshed_refs))
+        };
+        assert_eq!(refreshed(&wire_stats), refreshed(&oracle_stats));
         assert_same_content(&wire, &oracle, "wire against builder");
         assert_sidecars_and_count_unused(&wire, false);
         (wire, oracle)
@@ -1390,7 +1458,7 @@ mod tests {
         // Overwrite permission granted, so the alias refusal itself is
         // what stops the run (without it the existing base is refused as an
         // existing output first).
-        let error = merge(
+        let error = apply_changes(
             &base,
             &osc,
             crate::output::Output::new(
@@ -1399,12 +1467,10 @@ mod tests {
                 &crate::host::Diagnostics::discard(),
             )
             .unwrap(),
-            &MergeOptions::default(),
-            &HeaderOverrides::default(),
+            &ApplyChangesOptions::default(),
             &crate::host::Host::for_tests().entered(),
         )
-        .err()
-        .expect("the base input must not also be the output");
+        .expect_err("the base input must not also be the output");
 
         assert!(
             error.to_string().contains("aliases base input"),

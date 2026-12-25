@@ -6,10 +6,11 @@ use std::io::{Read, Write};
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
-use pbfhogg::tags_filter::osc::tags_filter_osc;
 
-fn exprs(strs: &[&str]) -> Vec<String> {
-    strs.iter().map(ToString::to_string).collect()
+fn exprs(strs: &[&str]) -> Vec<pbfhogg::TagExpression> {
+    strs.iter()
+        .map(|s| s.parse().expect("expression"))
+        .collect()
 }
 
 fn write_osc_gz(path: &std::path::Path, xml: &str) {
@@ -64,11 +65,13 @@ fn create_and_modify_are_filtered_but_deletes_are_preserved() {
 </osmChange>"#,
     );
 
-    let stats = tags_filter_osc(
+    let stats = pbfhogg::changes::filter_changes(
         &input,
         crate::common::out(&output),
         &exprs(&["highway=primary"]),
-        pbfhogg::Parallelism::Auto,
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .expect("filter");
@@ -130,11 +133,13 @@ fn type_prefix_applies_to_create_modify_only() {
 </osmChange>"#,
     );
 
-    let stats = tags_filter_osc(
+    let stats = pbfhogg::changes::filter_changes(
         &input,
         crate::common::out(&output),
         &exprs(&["w/amenity=bench"]),
-        pbfhogg::Parallelism::Auto,
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .expect("filter");
@@ -174,11 +179,13 @@ fn multiple_expressions_use_or_semantics() {
 </osmChange>"#,
     );
 
-    let stats = tags_filter_osc(
+    let stats = pbfhogg::changes::filter_changes(
         &input,
         crate::common::out(&output),
         &exprs(&["amenity", "shop"]),
-        pbfhogg::Parallelism::Auto,
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .expect("filter");
@@ -219,11 +226,13 @@ fn plain_osc_input_is_accepted() {
     )
     .expect("write plain osc");
 
-    let stats = tags_filter_osc(
+    let stats = pbfhogg::changes::filter_changes(
         &input,
         crate::common::out(&output),
         &exprs(&["amenity"]),
-        pbfhogg::Parallelism::Auto,
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .expect("filter");
@@ -244,11 +253,13 @@ fn truncated_osc_is_refused() {
         "<?xml version=\"1.0\"?>\n<osmChange version=\"0.6\">\n  <create>\n    \
          <node id=\"1\" lat=\"1.0\" lon=\"2.0\" version=\"1\"/>\n  </create>\n",
     );
-    let err = tags_filter_osc(
+    let err = pbfhogg::changes::filter_changes(
         &input,
         crate::common::out(&output),
         &exprs(&["amenity"]),
-        pbfhogg::Parallelism::Auto,
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .expect_err("a truncated OSC must not filter as a complete one");
@@ -275,11 +286,13 @@ fn node_without_usable_coords_is_refused() {
   </create>
 </osmChange>"#,
     );
-    let err = tags_filter_osc(
+    let err = pbfhogg::changes::filter_changes(
         &input,
         crate::common::out(&output),
         &exprs(&["amenity"]),
-        pbfhogg::Parallelism::Auto,
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .expect_err("a node without coordinates must not be filtered to 0/0");
@@ -296,11 +309,13 @@ fn an_unrecognised_output_name_is_refused_before_any_work() {
     let input = dir.path().join("in.osc");
     let output = dir.path().join("out.unknown");
     std::fs::write(&input, b"<osmChange version=\"0.6\"/>").expect("XML");
-    let err = tags_filter_osc(
+    let err = pbfhogg::changes::filter_changes(
         &input,
         crate::common::out(&output),
         &exprs(&["name"]),
-        pbfhogg::Parallelism::Auto,
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .expect_err("only .osc and .osc.gz are accepted");
@@ -318,11 +333,13 @@ fn metadata_is_normalized() {
     let input = dir.path().join("in.osc");
     let output = dir.path().join("out.osc.gz");
     std::fs::write(&input, b"<osmChange version=\"0.6\"><create><node id=\"7\" lat=\"1\" lon=\"2\" timestamp=\"yesterday\" changeset=\"no\" uid=\"&#48;\" visible=\"False\"><tag k=\"name\" v=\"test\"/></node></create></osmChange>").expect("XML");
-    tags_filter_osc(
+    pbfhogg::changes::filter_changes(
         &input,
         crate::common::out(&output),
         &exprs(&["name"]),
-        pbfhogg::Parallelism::Auto,
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .expect("filter");

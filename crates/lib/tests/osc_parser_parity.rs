@@ -32,7 +32,6 @@ use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use pbfhogg::tags_filter::osc::tags_filter_osc;
 
 fn write_gz(path: &Path, xml: &str) {
     let file = File::create(path).unwrap();
@@ -61,11 +60,13 @@ fn overlay_verdict(input: &Path) -> Verdict {
 }
 
 fn merge_verdict(input: &Path, out: &Path) -> Verdict {
-    pbfhogg::commands::merge_changes::merge_changes(
+    pbfhogg::changes::merge_changes(
         &[input],
         crate::common::out_replace(out),
-        pbfhogg::merge_changes::MergeMode::Stream { scratch: None },
-        pbfhogg::Parallelism::from_jobs(1),
+        None,
+        &pbfhogg::changes::MergeChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+        },
         &crate::common::test_host(),
     )
     .map(|_| ())
@@ -73,13 +74,13 @@ fn merge_verdict(input: &Path, out: &Path) -> Verdict {
 }
 
 fn simplify_verdict(input: &Path, out: &Path) -> Verdict {
-    pbfhogg::commands::merge_changes::merge_changes(
+    pbfhogg::changes::simplify_changes(
         &[input],
         crate::common::out_replace(out),
-        pbfhogg::merge_changes::MergeMode::Simplify {
+        &pbfhogg::changes::SimplifyChangesOptions {
             allow_version_regression: false,
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
         },
-        pbfhogg::Parallelism::from_jobs(1),
         &crate::common::test_host(),
     )
     .map(|_| ())
@@ -87,11 +88,14 @@ fn simplify_verdict(input: &Path, out: &Path) -> Verdict {
 }
 
 fn tags_filter_verdict(input: &Path, out: &Path) -> Verdict {
-    tags_filter_osc(
+    let primary: pbfhogg::TagExpression = "highway=primary"
+        .parse()
+        .map_err(|e: pbfhogg::Error| e.to_string())?;
+    pbfhogg::changes::filter_changes(
         input,
         crate::common::out_replace(out),
-        &["highway=primary".to_string()],
-        pbfhogg::Parallelism::Auto,
+        &[primary],
+        &pbfhogg::changes::FilterChangesOptions::default(),
         &crate::common::test_host(),
     )
     .map(|_| ())
@@ -1464,37 +1468,33 @@ fn every_consumer_accepts_and_re_emitters_keep_delete_bodies() {
     );
     assert_all_accept(dir.path(), &input, "well-formed delete children");
 
-    for (name, mode) in [
-        (
-            "streaming",
-            pbfhogg::merge_changes::MergeMode::Stream { scratch: None },
-        ),
-        (
-            "simplify",
-            pbfhogg::merge_changes::MergeMode::Simplify {
-                allow_version_regression: false,
-            },
-        ),
-    ] {
+    for name in ["streaming", "simplify"] {
         let out = dir.path().join(format!("delete-children-{name}.osc"));
-        pbfhogg::commands::merge_changes::merge_changes(
-            &[&input],
-            crate::common::out_replace(&out),
-            mode,
-            pbfhogg::Parallelism::from_jobs(1),
-            &crate::common::test_host(),
-        )
-        .unwrap();
+        let output = crate::common::out_replace(&out);
+        let host = crate::common::test_host();
+        let parallelism = pbfhogg::Parallelism::from_jobs(1);
+        if name == "simplify" {
+            let options = pbfhogg::changes::SimplifyChangesOptions {
+                parallelism,
+                ..pbfhogg::changes::SimplifyChangesOptions::default()
+            };
+            pbfhogg::changes::simplify_changes(&[&input], output, &options, &host).unwrap();
+        } else {
+            let options = pbfhogg::changes::MergeChangesOptions { parallelism };
+            pbfhogg::changes::merge_changes(&[&input], output, None, &options, &host).unwrap();
+        }
         let xml = std::fs::read_to_string(&out).unwrap();
         assert_delete_bodies_kept(&format!("merge-changes {name}"), &xml);
     }
 
     let out = dir.path().join("delete-children-tags-filter.osc");
-    pbfhogg::tags_filter::osc::tags_filter_osc(
+    pbfhogg::changes::filter_changes(
         &input,
         crate::common::out_replace(&out),
-        &["nothing=matches".to_string()],
-        pbfhogg::Parallelism::from_jobs(1),
+        &["nothing=matches".parse().unwrap()],
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+        },
         &crate::common::test_host(),
     )
     .unwrap();
@@ -1548,20 +1548,24 @@ fn every_consumer_agrees_on_metadata_leniency() {
     // "metadata: None on every kept element" was a real bug there, and
     // a verdict-only parity check would have stayed green through it.
     let merge_out = dir.path().join("meta-out.osc");
-    pbfhogg::commands::merge_changes::merge_changes(
+    pbfhogg::changes::merge_changes(
         &[&input],
         crate::common::out_replace(&merge_out),
-        pbfhogg::merge_changes::MergeMode::Stream { scratch: None },
-        pbfhogg::Parallelism::from_jobs(1),
+        None,
+        &pbfhogg::changes::MergeChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+        },
         &crate::common::test_host(),
     )
     .unwrap();
     let filter_out = dir.path().join("meta-out-filter.osc.gz");
-    tags_filter_osc(
+    pbfhogg::changes::filter_changes(
         &input,
         crate::common::out_replace(&filter_out),
-        &["highway=primary".to_string()],
-        pbfhogg::Parallelism::Auto,
+        &["highway=primary".parse().unwrap()],
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .unwrap();
@@ -1645,20 +1649,24 @@ fn only_the_overlay_interprets_changeset_uid_and_timestamp() {
         );
 
         let merge_out = dir.path().join("verbatim-out.osc");
-        pbfhogg::commands::merge_changes::merge_changes(
+        pbfhogg::changes::merge_changes(
             &[&input],
             crate::common::out_replace(&merge_out),
-            pbfhogg::merge_changes::MergeMode::Stream { scratch: None },
-            pbfhogg::Parallelism::from_jobs(1),
+            None,
+            &pbfhogg::changes::MergeChangesOptions {
+                parallelism: pbfhogg::Parallelism::from_jobs(1),
+            },
             &crate::common::test_host(),
         )
         .expect("a re-emit path never interprets these, so it has nothing to refuse");
         let filter_out = dir.path().join("verbatim-out-filter.osc.gz");
-        tags_filter_osc(
+        pbfhogg::changes::filter_changes(
             &input,
             crate::common::out_replace(&filter_out),
-            &["highway=primary".to_string()],
-            pbfhogg::Parallelism::Auto,
+            &["highway=primary".parse().unwrap()],
+            &pbfhogg::changes::FilterChangesOptions {
+                parallelism: pbfhogg::Parallelism::Auto,
+            },
             &crate::common::test_host(),
         )
         .expect("tags-filter is the other re-emit path and must agree");
@@ -1703,20 +1711,24 @@ fn re_emit_sinks_escape_user_data_identically() {
     );
 
     let merge_out = dir.path().join("escape-out.osc");
-    pbfhogg::commands::merge_changes::merge_changes(
+    pbfhogg::changes::merge_changes(
         &[&input],
         crate::common::out_replace(&merge_out),
-        pbfhogg::merge_changes::MergeMode::Stream { scratch: None },
-        pbfhogg::Parallelism::from_jobs(1),
+        None,
+        &pbfhogg::changes::MergeChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+        },
         &crate::common::test_host(),
     )
     .unwrap();
     let filter_out = dir.path().join("escape-out-filter.osc.gz");
-    tags_filter_osc(
+    pbfhogg::changes::filter_changes(
         &input,
         crate::common::out_replace(&filter_out),
-        &["highway=primary".to_string()],
-        pbfhogg::Parallelism::Auto,
+        &["highway=primary".parse().unwrap()],
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::Auto,
+        },
         &crate::common::test_host(),
     )
     .unwrap();
@@ -1778,13 +1790,13 @@ fn overlay_sequence_verdict(inputs: &[PathBuf]) -> Verdict {
 
 fn simplify_sequence_verdict(inputs: &[PathBuf], out: &Path) -> Verdict {
     let refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
-    pbfhogg::commands::merge_changes::merge_changes(
+    pbfhogg::changes::simplify_changes(
         &refs,
         crate::common::out_replace(out),
-        pbfhogg::merge_changes::MergeMode::Simplify {
+        &pbfhogg::changes::SimplifyChangesOptions {
             allow_version_regression: false,
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
         },
-        pbfhogg::Parallelism::from_jobs(1),
         &crate::common::test_host(),
     )
     .map(|_| ())

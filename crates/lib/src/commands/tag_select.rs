@@ -6,7 +6,7 @@
 use rustc_hash::FxHashMap;
 
 use crate::error::{Error, Result};
-use crate::tag_expr::{Expression, StringMatcher};
+use crate::tag_expr::{StringMatcher, TagExpression};
 use crate::tunables::MAX_RETAINED_SCRATCH_CAPACITY;
 use crate::{BlobFilter, ElementKind};
 
@@ -35,7 +35,7 @@ use crate::{BlobFilter, ElementKind};
 /// refuses to constrain would have turned newly-valid expressions into
 /// silently-skipped blobs, which is exactly the class of bug the rewrite was
 /// closing.
-pub(super) fn blob_filter_from_expressions(expressions: &[Expression]) -> Option<BlobFilter> {
+pub(super) fn blob_filter_from_expressions(expressions: &[TagExpression]) -> Option<BlobFilter> {
     let mut need_nodes = false;
     let mut need_ways = false;
     let mut need_relations = false;
@@ -126,7 +126,7 @@ pub(super) struct TagPredicates<'a> {
 }
 
 impl<'a> TagPredicates<'a> {
-    pub(super) fn new(expressions: &'a [Expression]) -> Self {
+    pub(super) fn new(expressions: &'a [TagExpression]) -> Self {
         let mut words = Vec::new();
         let mut ids = FxHashMap::default();
         let mut matchers = Vec::<Matcher<'a>>::new();

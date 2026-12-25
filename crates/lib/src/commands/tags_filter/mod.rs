@@ -1,11 +1,11 @@
-//! Filter elements by tag expressions. Equivalent to `osmium tags-filter`.
+//! Filter elements by tag expressions, as `osmium tags-filter` does.
 //!
 //! One operation over two kinds of file, each its own implementation in its
 //! own feature: a PBF (`tags_filter`, under `subset`) and an OSC change file
-//! (`osc`, under `changes`).
+//! (`osc`, under `changes`, public as `crate::changes::filter_changes`).
 
 #[cfg(feature = "changes")]
-pub mod osc;
+pub(crate) mod osc;
 #[cfg(feature = "subset")]
 mod pbf;
 

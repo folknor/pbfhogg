@@ -1,4 +1,4 @@
-//! XML-oriented owned element types for derive_changes, diff, merge_changes, and tags_filter_osc.
+//! XML-oriented owned element types for derive_changes, diff, merge_changes, and filter_changes.
 //!
 //! Metadata fields are String-typed for direct XML attribute output.
 //! See `crate::owned` for the PBF-oriented variant with native types.

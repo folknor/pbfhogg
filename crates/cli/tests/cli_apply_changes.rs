@@ -7,7 +7,7 @@
 //! LocationsOnWays); `apply-changes` runs through `CliInvoker`;
 //! output is verified by reading the resulting PBF with the
 //! stable-allowlist readers. No imports from
-//! `pbfhogg::apply_changes::*` - a rewrite of
+//! `pbfhogg::changes` - a rewrite of
 //! `crates/lib/src/commands/apply_changes/` cannot break these tests by type
 //! changes alone.
 //!
@@ -18,8 +18,8 @@
 //! [--direct-io] [--io-uring] [--force]`) is the only thing this file
 //! pins.
 //!
-//! Per-test stats assertions on `MergeStats` counters survive via
-//! stderr substring matching against `MergeStats::write_summary`.
+//! Per-test stats assertions on `ApplyChangesStats` counters survive via
+//! stderr substring matching against `ApplyChangesStats::write_summary`.
 //! Where a stats assertion is redundant with an element-set
 //! assertion it is dropped.
 //!

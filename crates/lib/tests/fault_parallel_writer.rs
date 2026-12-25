@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering::SeqCst;
 
 use flate2::write::GzEncoder;
-use pbfhogg::apply_changes::{MergeOptions, merge};
+use pbfhogg::changes::ApplyChangesOptions;
 use pbfhogg::write::WriteOptions;
 
 use crate::common::{self, generate_nodes, write_multi_block_test_pbf};
@@ -39,7 +39,7 @@ fn write_osc(path: &Path, xml: &str) {
 ///
 /// The second half is a fixed defect: the writer used to return on the first
 /// panicked join and detach the rest of the pool, which kept writing
-/// into the output after `merge()` had already reported failure. The
+/// into the output after `apply_changes` had already reported failure. The
 /// hooks make that deterministic: worker 0 gets the first op and
 /// panics only once a sibling is parked mid-op, and the parked sibling
 /// is released only when the writer starts joining a non-panicked
@@ -84,19 +84,18 @@ fn fault_injection_parallel_writer_pool_panic_surfaces_error_and_joins_pool() {
     faults.pool_worker_panic.store(0, SeqCst);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        merge(
+        pbfhogg::changes::apply_changes(
             &base,
             &osc,
             common::out(&output),
-            &MergeOptions {
+            &ApplyChangesOptions {
                 write: WriteOptions {
                     force: true,
                     ..WriteOptions::default()
                 },
                 parallelism: pbfhogg::Parallelism::from_jobs(2),
-                ..MergeOptions::default()
+                ..ApplyChangesOptions::default()
             },
-            &pbfhogg::HeaderOverrides::default(),
             &host,
         )
     }));
@@ -130,7 +129,7 @@ fn fault_injection_parallel_writer_pool_panic_surfaces_error_and_joins_pool() {
             panic!("parallel_writer pool-worker panic must not produce a silent success")
         }
         Ok(Err(e)) => e.to_string(),
-        Err(_) => panic!("merge() must report the pool-worker panic as an Err, not unwind"),
+        Err(_) => panic!("apply_changes must report the pool-worker panic as an Err, not unwind"),
     };
     assert!(
         err.contains("test-hooks: parallel_writer pool worker 0 panicking"),
@@ -142,7 +141,7 @@ fn fault_injection_parallel_writer_pool_panic_surfaces_error_and_joins_pool() {
     );
     assert_eq!(
         live_at_return, 0,
-        "merge() returned while {live_at_return} parallel_writer pool worker(s) were still \
+        "apply_changes returned while {live_at_return} parallel_writer pool worker(s) were still \
          running - the writer detached its pool"
     );
 

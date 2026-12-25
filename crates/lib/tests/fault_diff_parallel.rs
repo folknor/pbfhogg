@@ -11,8 +11,6 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use pbfhogg::diff::{DiffOptions, diff};
-
 use crate::common::{
     TestNode, TestWay, generate_nodes, generate_nodes_with_negatives, generate_ways, snapshot_dir,
     write_multi_block_test_pbf,
@@ -80,15 +78,16 @@ fn diff_text(old: &Path, new: &Path, jobs: usize, unit_bytes: usize, verbose: bo
         .faults()
         .diff_unit_target_bytes
         .store(unit_bytes, Ordering::Relaxed);
-    let options = DiffOptions {
-        suppress_common: false,
+    let options = pbfhogg::changes::DiffOptions {
+        compare: pbfhogg::changes::CompareOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+            ..pbfhogg::changes::CompareOptions::default()
+        },
         verbose,
-        type_filter: None,
-        parallelism: pbfhogg::Parallelism::from_jobs(jobs),
-        locations: false,
+        ..pbfhogg::changes::DiffOptions::default()
     };
     let mut out = Vec::new();
-    let stats = diff(old, new, &mut out, &options, false, &host)
+    let stats = pbfhogg::changes::diff(old, new, &mut out, &options, &host)
         .unwrap_or_else(|e| panic!("jobs {jobs}, unit {unit_bytes}: {}", e.report()));
     format!("{}{stats:?}", String::from_utf8_lossy(&out))
 }
@@ -181,15 +180,15 @@ fn a_block_out_of_order_is_refused_at_decode() {
             .faults()
             .diff_unit_target_bytes
             .store(unit_bytes, Ordering::Relaxed);
-        let options = DiffOptions {
-            suppress_common: false,
-            verbose: false,
-            type_filter: None,
-            parallelism: pbfhogg::Parallelism::from_jobs(1),
-            locations: false,
+        let options = pbfhogg::changes::DiffOptions {
+            compare: pbfhogg::changes::CompareOptions {
+                parallelism: pbfhogg::Parallelism::from_jobs(1),
+                ..pbfhogg::changes::CompareOptions::default()
+            },
+            ..pbfhogg::changes::DiffOptions::default()
         };
         let mut out = Vec::new();
-        let err = diff(&path, &path, &mut out, &options, false, &host)
+        let err = pbfhogg::changes::diff(&path, &path, &mut out, &options, &host)
             .expect_err("a block out of order must be refused");
         assert!(
             matches!(err.kind(), pbfhogg::ErrorKind::Unsorted { .. }),
@@ -241,15 +240,15 @@ fn an_understated_claim_cannot_hide_elements_behind_a_cut() {
                 .faults()
                 .diff_unit_target_bytes
                 .store(unit_bytes, Ordering::Relaxed);
-            let options = DiffOptions {
-                suppress_common: false,
-                verbose: false,
-                type_filter: None,
-                parallelism: pbfhogg::Parallelism::from_jobs(jobs),
-                locations: false,
+            let options = pbfhogg::changes::DiffOptions {
+                compare: pbfhogg::changes::CompareOptions {
+                    parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+                    ..pbfhogg::changes::CompareOptions::default()
+                },
+                ..pbfhogg::changes::DiffOptions::default()
             };
             let mut out = Vec::new();
-            let err = diff(&old, &lying, &mut out, &options, false, &host)
+            let err = pbfhogg::changes::diff(&old, &lying, &mut out, &options, &host)
                 .expect_err("an understated claim must be refused");
             assert!(
                 matches!(err.kind(), pbfhogg::ErrorKind::IndexdataMismatch { .. }),
@@ -283,26 +282,27 @@ fn equal_pair_answers(
         .diff_unit_target_bytes
         .store(unit_bytes, Ordering::Relaxed);
     let run = |suppress_common| {
-        let options = DiffOptions {
+        let options = pbfhogg::changes::DiffOptions {
+            compare: pbfhogg::changes::CompareOptions {
+                parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+                ..pbfhogg::changes::CompareOptions::default()
+            },
             suppress_common,
-            verbose: false,
-            type_filter: None,
-            parallelism: pbfhogg::Parallelism::from_jobs(jobs),
-            locations: false,
+            ..pbfhogg::changes::DiffOptions::default()
         };
-        diff(&target, &target, &mut Vec::new(), &options, false, &host).map(|_| ())
+        pbfhogg::changes::diff(&target, &target, &mut Vec::new(), &options, &host).map(|_| ())
     };
     let osc = dir.join(format!("corrupt-{corrupt}-{jobs}-{unit_bytes}.osc"));
-    let derived = pbfhogg::diff::derive::derive_changes(
+    let derived = pbfhogg::changes::derive_changes(
         &target,
         &target,
         crate::common::out(&osc),
-        false,
-        false,
-        None,
-        pbfhogg::Parallelism::from_jobs(jobs),
-        &host,
         crate::common::scratch_in(dir),
+        &pbfhogg::changes::DeriveChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+            ..pbfhogg::changes::DeriveChangesOptions::default()
+        },
+        &host,
     )
     .map(|_| ());
     [run(true), derived, run(false)]
@@ -435,15 +435,16 @@ fn diff_run(
     faults
         .diff_text_overflow_bytes
         .store(knobs.overflow_bytes, Ordering::Relaxed);
-    let options = DiffOptions {
+    let options = pbfhogg::changes::DiffOptions {
+        compare: pbfhogg::changes::CompareOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+            ..pbfhogg::changes::CompareOptions::default()
+        },
         suppress_common,
         verbose,
-        type_filter: None,
-        parallelism: pbfhogg::Parallelism::from_jobs(jobs),
-        locations: false,
     };
     let mut out = Vec::new();
-    let stats = diff(old, new, &mut out, &options, false, &host).unwrap_or_else(|e| {
+    let stats = pbfhogg::changes::diff(old, new, &mut out, &options, &host).unwrap_or_else(|e| {
         panic!(
             "jobs {jobs}, unit {}, lone {}, chunk {}, overflow {}: {}",
             knobs.unit_bytes,
@@ -688,26 +689,20 @@ fn a_failed_output_stops_a_planner_still_walking() {
     // Each input's first way blob ends the node phase; the third one walked
     // is in the tail, after every unit was queued.
     faults.diff_planner_hold_way.store(3, Ordering::SeqCst);
-    let options = DiffOptions {
-        suppress_common: false,
-        verbose: false,
-        type_filter: Some(pbfhogg::TypeFilter {
-            nodes: true,
-            ways: false,
-            relations: false,
-        }),
-        parallelism: pbfhogg::Parallelism::from_jobs(1),
-        locations: false,
+    let options = pbfhogg::changes::DiffOptions {
+        compare: pbfhogg::changes::CompareOptions {
+            type_filter: Some(pbfhogg::TypeFilter {
+                nodes: true,
+                ways: false,
+                relations: false,
+            }),
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+            ..pbfhogg::changes::CompareOptions::default()
+        },
+        ..pbfhogg::changes::DiffOptions::default()
     };
-    let err = diff(
-        &old,
-        &new,
-        &mut FailsOnceHeld(faults),
-        &options,
-        false,
-        &host,
-    )
-    .expect_err("the output failed");
+    let err = pbfhogg::changes::diff(&old, &new, &mut FailsOnceHeld(faults), &options, &host)
+        .expect_err("the output failed");
     let pbfhogg::ErrorKind::Io(source) = err.kind() else {
         panic!("{}", err.report());
     };
@@ -750,19 +745,20 @@ fn a_new_side_peek_failure_outranks_an_old_side_body_failure() {
         let host = crate::common::test_host();
         let faults = host.invocation.faults();
         *faults.diff_body_read_fail_at.lock().unwrap() = Some((old.clone(), 2));
-        let options = DiffOptions {
-            suppress_common: false,
-            verbose: false,
-            // Ways only: the cursors read by position.
-            type_filter: Some(pbfhogg::TypeFilter {
-                nodes: false,
-                ways: true,
-                relations: false,
-            }),
-            parallelism: pbfhogg::Parallelism::from_jobs(1),
-            locations: false,
+        let options = pbfhogg::changes::DiffOptions {
+            compare: pbfhogg::changes::CompareOptions {
+                // Ways only: the cursors read by position.
+                type_filter: Some(pbfhogg::TypeFilter {
+                    nodes: false,
+                    ways: true,
+                    relations: false,
+                }),
+                parallelism: pbfhogg::Parallelism::from_jobs(1),
+                ..pbfhogg::changes::CompareOptions::default()
+            },
+            ..pbfhogg::changes::DiffOptions::default()
         };
-        let err = diff(&old, new, &mut Vec::new(), &options, false, &host)
+        let err = pbfhogg::changes::diff(&old, new, &mut Vec::new(), &options, &host)
             .expect_err("an armed body or a truncated frame fails the run");
         (
             err,
@@ -808,16 +804,16 @@ fn fault_injection_diff_unit_panic_surfaces_as_an_error() {
     // A one-byte target makes a unit of nearly every blob, so unit 1 exists.
     faults.diff_unit_target_bytes.store(1, Ordering::Relaxed);
     faults.diff_unit_panic.store(1, Ordering::Relaxed);
-    let options = DiffOptions {
-        suppress_common: false,
-        verbose: false,
-        type_filter: None,
-        parallelism: pbfhogg::Parallelism::from_jobs(3),
-        locations: false,
+    let options = pbfhogg::changes::DiffOptions {
+        compare: pbfhogg::changes::CompareOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(3),
+            ..pbfhogg::changes::CompareOptions::default()
+        },
+        ..pbfhogg::changes::DiffOptions::default()
     };
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        diff(&old, &new, &mut Vec::new(), &options, false, &host)
+        pbfhogg::changes::diff(&old, &new, &mut Vec::new(), &options, &host)
     }));
     let err = match result {
         Ok(Err(e)) => e.to_string(),
@@ -830,13 +826,13 @@ fn fault_injection_diff_unit_panic_surfaces_as_an_error() {
     );
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pbfhogg::diff::diff_stats(
+        pbfhogg::changes::diff_stats(
             &old,
             &new,
-            None,
-            pbfhogg::Parallelism::from_jobs(3),
-            false,
-            false,
+            &pbfhogg::changes::CompareOptions {
+                parallelism: pbfhogg::Parallelism::from_jobs(3),
+                ..pbfhogg::changes::CompareOptions::default()
+            },
             &host,
         )
     }));

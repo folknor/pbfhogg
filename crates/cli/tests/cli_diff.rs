@@ -9,7 +9,7 @@
 //! or "`Files are identical ({common} common elements)`"). All tests
 //! pass `--summary` so stats are recoverable.
 //!
-//! No imports from `pbfhogg::diff::*` - a rewrite of
+//! No imports from `pbfhogg::changes` - a rewrite of
 //! `crates/lib/src/commands/diff/` cannot break these tests by type changes
 //! alone.
 

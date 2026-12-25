@@ -7,7 +7,7 @@
 //! verified by reading the resulting OSC text and substring
 //! matching, with stats inspected through stderr (the CLI emits
 //! them via `MergeChangesStats::write_summary`). No imports
-//! from `pbfhogg::merge_changes::*` - a rewrite of
+//! from `pbfhogg::changes` - a rewrite of
 //! `crates/lib/src/commands/merge_changes/` cannot break these tests by
 //! type changes alone.
 

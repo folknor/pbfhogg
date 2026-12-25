@@ -175,16 +175,17 @@ fn run(
     } else {
         crate::common::out(output)
     };
-    let stats = pbfhogg::diff::derive::derive_changes(
+    let stats = pbfhogg::changes::derive_changes(
         old,
         new,
         out,
-        route.direct,
-        /* increment_version */ false,
-        /* delete timestamp */ None,
-        pbfhogg::Parallelism::from_jobs(route.jobs),
-        host,
         crate::common::scratch_in(scratch_parent),
+        &pbfhogg::changes::DeriveChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(route.jobs),
+            direct_reads: route.direct,
+            ..pbfhogg::changes::DeriveChangesOptions::default()
+        },
+        host,
     )?;
     Ok(format!("{stats:?}"))
 }

@@ -1,4 +1,4 @@
-//! Filter OSC files by tag expressions while preserving all delete actions.
+//! Select the changes of an OSC by tag expressions, keeping every delete action.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -28,7 +28,7 @@ use crate::osc::xml_parse::{
     node_coords, parse_i64_attr, parse_member, parse_nd, parse_osc_path, parse_owned_metadata,
     parse_tag,
 };
-use crate::tag_expr::{Expression, parse_expressions, tag_matches};
+use crate::tag_expr::{TagExpression, tag_matches};
 
 // The owned path below (`matches_any` through `write_filtered_osc`) is what
 // the byte path replaced, kept as the oracle its differential test compares
@@ -40,7 +40,11 @@ use crate::tag_expr::{Expression, parse_expressions, tag_matches};
 // An empty expression list matches nothing, unlike export's optional filter.
 // Single-tag wildcard and negation semantics remain owned by tag_matches.
 #[cfg(test)]
-fn matches_any(expressions: &[Expression], tags: &[(String, String)], kind: ElementKind) -> bool {
+fn matches_any(
+    expressions: &[TagExpression],
+    tags: &[(String, String)],
+    kind: ElementKind,
+) -> bool {
     for (key, value) in tags {
         for expr in expressions {
             if expr.type_filter.admits(kind) && tag_matches(&expr.matcher, key, value) {
@@ -117,17 +121,25 @@ type FilteredOsc = Vec<(Section, KeptElement)>;
 // Stats
 // ---------------------------------------------------------------------------
 
+/// What [`filter_changes`] read and wrote.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TagsFilterOscStats {
+#[non_exhaustive]
+pub struct FilterChangesStats {
+    /// Creates read.
     pub creates_in: u64,
+    /// Creates written.
     pub creates_out: u64,
+    /// Modifies read.
     pub modifies_in: u64,
+    /// Modifies written.
     pub modifies_out: u64,
+    /// Deletes read.
     pub deletes_in: u64,
+    /// Deletes written: all that were read.
     pub deletes_out: u64,
 }
 
-impl std::ops::AddAssign for TagsFilterOscStats {
+impl std::ops::AddAssign for FilterChangesStats {
     fn add_assign(&mut self, other: Self) {
         self.creates_in += other.creates_in;
         self.creates_out += other.creates_out;
@@ -138,14 +150,14 @@ impl std::ops::AddAssign for TagsFilterOscStats {
     }
 }
 
-impl stream::Tally for TagsFilterOscStats {
+impl stream::Tally for FilterChangesStats {
     /// The per-input change count is merge's counter, not the filter's.
     fn changes_per_osc(&self) -> Option<u64> {
         None
     }
 }
 
-impl TagsFilterOscStats {
+impl FilterChangesStats {
     /// Count one checked change of `action`, kept or not.
     fn record(&mut self, action: Section, kept: bool) {
         let (seen, out) = match action {
@@ -157,6 +169,8 @@ impl TagsFilterOscStats {
         *out += u64::from(kept);
     }
 
+    /// The command line's summary text.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         writeln!(
             w,
@@ -177,31 +191,85 @@ impl TagsFilterOscStats {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Filter an OSC file by tag expressions.
+/// Options of [`filter_changes`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FilterChangesOptions {
+    /// How many pieces of the file are filtered at once, beside the reading
+    /// of it. `Auto` leaves that to
+    /// [`Host::executor`](crate::host::Host::executor), which the work runs
+    /// on. The output does not depend on it.
+    pub parallelism: crate::host::Parallelism,
+}
+
+/// Write the changes of a change file whose elements have matching tags.
 ///
-/// - `create` / `modify`: only matching elements are kept.
-/// - `delete`: all deletes are forwarded unconditionally.
+/// A create or modify is kept when any tag of the element as the change
+/// gives it matches any of the expressions. Every record in a delete section
+/// is kept, matching or not. A create or modify marked `visible="false"`
+/// must match like any other, though
+/// [`apply_changes`](crate::changes::apply_changes) takes it for a deletion.
+/// The order is unchanged. What is kept of an element is as for
+/// [`merge_changes`](crate::changes::merge_changes).
 ///
-/// `parallelism` sizes the filtering workers, which run on
-/// [`Host::executor`](crate::host::Host): `Fixed(n)` runs at most `n` of
-/// them at once there, `Auto` leaves them unbounded. The
-/// one reader thread that frames the document runs beside the workers at
-/// any setting, `Fixed(1)` included. The output does not depend on it.
-pub fn tags_filter_osc(
+/// This selects changes, not elements. When an element loses its matching
+/// tag, the change that takes the tag away does not match and is dropped, so
+/// applying the filtered changes to a filtered PBF leaves the element there
+/// as it was. To keep a filtered PBF up to date, apply all changes to a full
+/// one and filter that again. Elements that a kept way or relation refers to
+/// are not added either.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::changes#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): `expressions` is
+///   empty, or the output's name ends in neither `.osc` nor `.osc.gz`.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): the change file is
+///   malformed.
+///
+/// # Example
+///
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::changes::{FilterChangesOptions, filter_changes};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let output = Output::new(
+///     Path::new("roads.osc.gz"),
+///     Overwrite::Refuse,
+///     &host.diagnostics,
+/// )?;
+/// let stats = filter_changes(
+///     Path::new("4920.osc.gz"),
+///     output,
+///     &["w/highway".parse()?, "r/route=road".parse()?],
+///     &FilterChangesOptions::default(),
+///     host,
+/// )?;
+/// println!("{} of {} modifies", stats.modifies_out, stats.modifies_in);
+/// # Ok(())
+/// # }
+/// ```
+pub fn filter_changes(
     input: &Path,
     output: impl crate::output::BindOutput,
-    expression_strs: &[String],
-    parallelism: crate::host::Parallelism,
+    expressions: &[TagExpression],
+    options: &FilterChangesOptions,
     host: &crate::host::Host,
-) -> Result<TagsFilterOscStats> {
+) -> Result<FilterChangesStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = tags_filter_osc_to(
+    let result = filter_changes_to(
         input,
         &output,
-        expression_strs,
-        parallelism,
+        expressions,
+        options.parallelism,
         stream::Batching::PRODUCTION,
         host,
     )?;
@@ -209,7 +277,7 @@ pub fn tags_filter_osc(
     Ok(result)
 }
 
-/// [`tags_filter_osc`] writing to a borrowed output it does not publish.
+/// [`filter_changes`] writing to a borrowed output it does not publish.
 ///
 /// The input runs through merge-changes' streaming path ([`stream::run`]):
 /// one reader frames and checks the document and cuts it into batches of
@@ -230,16 +298,20 @@ pub fn tags_filter_osc(
 /// Memory is the readers' bounded in-flight batches; nothing of the output
 /// is retained.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn tags_filter_osc_to(
+pub(crate) fn filter_changes_to(
     input: &Path,
     output: &crate::output::BoundOutput,
-    expression_strs: &[String],
+    expressions: &[TagExpression],
     parallelism: crate::host::Parallelism,
     batching: stream::Batching,
     host: &crate::host::Entered<'_>,
-) -> Result<TagsFilterOscStats> {
+) -> Result<FilterChangesStats> {
     let is_gz = crate::osc::output_is_gzip(output.destination())?;
-    let expressions = parse_expressions(expression_strs)?;
+    if expressions.is_empty() {
+        return Err(crate::Error::invalid_argument(
+            "at least one tag expression is required",
+        ));
+    }
     host.invocation.marker("TAGSFILTEROSC_START");
     // The workers run on the host's executor; a fixed parallelism caps how
     // many of them run at once there (`stream::Encoder`), not a pool of the
@@ -257,7 +329,6 @@ pub(crate) fn tags_filter_osc_to(
         executor: host.executor.borrowed(),
         cancel: &host.invocation,
     };
-    let expressions = expressions.as_slice();
     let encode = |batch: &LexBatch, path: &Path| filter_batch(batch, path, is_gz, expressions);
     let mut out = output.writer()?;
     out.write_all(&merge_changes::build_prelude_bytes(is_gz)?)?;
@@ -276,9 +347,9 @@ fn filter_batch(
     batch: &LexBatch,
     path: &Path,
     is_gz: bool,
-    expressions: &[Expression],
-) -> Result<(Vec<u8>, TagsFilterOscStats)> {
-    let mut stats = TagsFilterOscStats::default();
+    expressions: &[TagExpression],
+) -> Result<(Vec<u8>, FilterChangesStats)> {
+    let mut stats = FilterChangesStats::default();
     let mut keep = |action: Section, kind: ElementKind, element: &ElementBuf| {
         let kept = action == Section::Delete || matches(expressions, kind, element);
         stats.record(action, kept);
@@ -291,7 +362,7 @@ fn filter_batch(
 
 /// Whether any of the element's tags, as read, matches an expression that
 /// admits its kind.
-fn matches(expressions: &[Expression], kind: ElementKind, element: &ElementBuf) -> bool {
+fn matches(expressions: &[TagExpression], kind: ElementKind, element: &ElementBuf) -> bool {
     element.tag_pairs().any(|(key, value)| {
         expressions
             .iter()
@@ -302,12 +373,12 @@ fn matches(expressions: &[Expression], kind: ElementKind, element: &ElementBuf) 
 #[cfg(test)]
 fn parse_and_filter_osc(
     input: &Path,
-    expressions: &[Expression],
+    expressions: &[TagExpression],
     cancel: &crate::host::Recorder,
-) -> Result<(FilteredOsc, TagsFilterOscStats)> {
+) -> Result<(FilteredOsc, FilterChangesStats)> {
     let mut sink = FilterSink {
         filtered: FilteredOsc::new(),
-        stats: TagsFilterOscStats::default(),
+        stats: FilterChangesStats::default(),
         expressions,
         section: Section::Create,
         current: None,
@@ -323,8 +394,8 @@ fn parse_and_filter_osc(
 #[cfg(test)]
 struct FilterSink<'a> {
     filtered: FilteredOsc,
-    stats: TagsFilterOscStats,
-    expressions: &'a [Expression],
+    stats: FilterChangesStats,
+    expressions: &'a [TagExpression],
     section: Section,
     current: Option<CurrentElem>,
 }
@@ -414,8 +485,8 @@ fn finalize_current(
     section: Section,
     current: &mut Option<CurrentElem>,
     filtered: &mut FilteredOsc,
-    stats: &mut TagsFilterOscStats,
-    expressions: &[Expression],
+    stats: &mut FilterChangesStats,
+    expressions: &[TagExpression],
 ) {
     let Some(cur) = current.take() else {
         return;
@@ -547,6 +618,10 @@ impl std::io::Write for OscByteSink {
 mod tests {
     use super::*;
 
+    fn parsed(text: &[&str]) -> Vec<TagExpression> {
+        text.iter().map(|t| t.parse().unwrap()).collect()
+    }
+
     fn bound(path: &Path) -> crate::output::BoundOutput {
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
@@ -562,13 +637,11 @@ mod tests {
         .unwrap()
     }
 
-    fn owned(input: &Path, output: &Path, exprs: &[String]) -> (Vec<u8>, String) {
+    fn owned(input: &Path, output: &Path, exprs: &[TagExpression]) -> (Vec<u8>, String) {
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
         let out = bound(output);
-        let expressions = parse_expressions(exprs).unwrap();
-        let (filtered, stats) =
-            parse_and_filter_osc(input, &expressions, &host.invocation).unwrap();
+        let (filtered, stats) = parse_and_filter_osc(input, exprs, &host.invocation).unwrap();
         write_filtered_osc(&out, &filtered).unwrap();
         out.publish().unwrap();
         let mut summary = Vec::new();
@@ -599,9 +672,9 @@ mod tests {
     fn filter_with(
         input: &Path,
         output: &Path,
-        exprs: &[String],
+        exprs: &[TagExpression],
         schedule: Schedule,
-    ) -> Result<TagsFilterOscStats> {
+    ) -> Result<FilterChangesStats> {
         let mut host = crate::host::Host::for_tests();
         let parallelism = match schedule {
             Schedule::Fixed(n) => crate::host::Parallelism::from_jobs(n),
@@ -619,7 +692,7 @@ mod tests {
                 crate::host::Parallelism::Auto
             }
         };
-        // `tags_filter_osc` at small batches, so a few hundred elements
+        // `filter_changes` at small batches, so a few hundred elements
         // make dozens of batches with several in flight.
         let host = host.enter()?;
         let output = crate::output::bind_unissued(
@@ -635,7 +708,7 @@ mod tests {
             span_ceiling: crate::tunables::OSC_SPAN_CEILING_BYTES,
             inflight_bytes: 8 << 10,
         };
-        let stats = tags_filter_osc_to(input, &output, exprs, parallelism, batching, &host)?;
+        let stats = filter_changes_to(input, &output, exprs, parallelism, batching, &host)?;
         output.publish()?;
         Ok(stats)
     }
@@ -643,7 +716,7 @@ mod tests {
     fn rendered(
         input: &Path,
         output: &Path,
-        exprs: &[String],
+        exprs: &[TagExpression],
         schedule: Schedule,
     ) -> (Vec<u8>, String) {
         let stats = filter_with(input, output, exprs, schedule).unwrap();
@@ -704,10 +777,10 @@ mod tests {
         )
         .unwrap();
         for exprs in [
-            vec!["highway=primary".to_string()],
-            vec!["w/highway".to_string(), "r/type".to_string()],
-            vec!["highway!=primary".to_string()],
-            vec!["nothing=here".to_string()],
+            parsed(&["highway=primary"]),
+            parsed(&["w/highway", "r/type"]),
+            parsed(&["highway!=primary"]),
+            parsed(&["nothing=here"]),
         ] {
             let plain = dir.path().join("out.osc");
             let (a_plain, a_stats) = owned(&input, &plain, &exprs);
@@ -824,7 +897,7 @@ mod tests {
         );
         let input = dir.path().join("in.osc");
         std::fs::write(&input, body).unwrap();
-        let exprs = ["highway".to_string()];
+        let exprs = parsed(&["highway"]);
         let expected = [
             "delete node 1 v3",
             "delete node 2 v3",
@@ -867,7 +940,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.path().join("out.osc");
-        filter_with(&input, &out, &["highway".to_string()], Schedule::Fixed(2)).unwrap();
+        filter_with(&input, &out, &parsed(&["highway"]), Schedule::Fixed(2)).unwrap();
         let diff = crate::osc::parse::parse_osc_file(&out).unwrap();
         assert!(diff.has_node(1), "the re-created node is live");
         assert!(!diff.is_deleted(ElementKind::Node, 1), "and not deleted");
@@ -898,7 +971,7 @@ mod tests {
     #[test]
     fn a_late_defect_fails_the_run_at_every_schedule() {
         let dir = crate::path_guard::tests::scratch();
-        let exprs = ["highway".to_string()];
+        let exprs = parsed(&["highway"]);
         let replay = many_batches_then(
             dir.path(),
             "replay.osc",

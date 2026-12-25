@@ -1,4 +1,4 @@
-//! Compare two PBF files and output human-readable differences. Equivalent to `osmium diff`.
+//! Compare two PBF files and output human-readable differences, as `osmium diff` does.
 //!
 //! Requires both inputs to declare `Sort.Type_then_ID`. Indexed inputs are
 //! compared by the block-pair merge over work units streamed from both
@@ -46,28 +46,44 @@ use std::io::Write;
 // Public types
 // ---------------------------------------------------------------------------
 
-/// Options for the diff command.
-pub struct DiffOptions {
-    /// Hide unchanged elements (show only created/modified/deleted).
-    pub suppress_common: bool,
-    /// Show detailed changes for modified elements.
-    pub verbose: bool,
-    /// Restrict the comparison to these element types. `None` = all.
+/// How [`diff`] and [`diff_stats`] compare two files.
+///
+/// The default compares every kind of element by its content, without way
+/// locations.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompareOptions {
+    /// Compare only these kinds of element. `None` compares all.
     pub type_filter: Option<TypeFilter>,
-    /// Worker budget for decode and range comparison. `Fixed(n)`
-    /// sets the budget to `n`; `Auto` uses one per core the host reports
-    /// (one when it reports none). The answer is the same at any count.
-    pub parallelism: crate::host::Parallelism,
-    /// Compare inline `LocationsOnWays` way coordinates too (`--locations`):
-    /// a way whose tags and refs match but whose location list differs at
-    /// decimicrodegrees is modified. Both inputs must declare
-    /// `LocationsOnWays`, else the run is refused before it reads elements.
+    /// Compare the locations that ways carry too: a way is then also
+    /// modified when its locations differ at 1e-7 degrees. Both files must
+    /// declare `LocationsOnWays`.
     pub locations: bool,
+    /// Worker threads. `Auto` uses one per core of the host. The answer does
+    /// not depend on it.
+    pub parallelism: crate::host::Parallelism,
+    /// Read both files with `O_DIRECT`. Refused in a build without the
+    /// `linux-direct-io` feature.
+    pub direct_reads: bool,
+}
+
+/// Options of [`diff`].
+///
+/// The default writes a line for every element, unchanged ones included.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiffOptions {
+    /// What is compared, and how.
+    pub compare: CompareOptions,
+    /// Leave out the lines of unchanged elements. The comparison can then
+    /// skip data that is byte for byte the same in both files and believe
+    /// its indexdata, as [`diff_stats`] does.
+    pub suppress_common: bool,
+    /// Follow every modified element with lines saying what changed in it.
+    pub verbose: bool,
 }
 
 impl DiffOptions {
     fn relation(&self) -> crate::content::Relation {
-        if self.locations {
+        if self.compare.locations {
             crate::content::Relation::ContentLocations
         } else {
             crate::content::Relation::Content
@@ -76,7 +92,7 @@ impl DiffOptions {
 
     /// The worker count this run uses: the fixed count, else one per core.
     fn workers(&self, host: &crate::host::Entered<'_>) -> usize {
-        resolve_workers(self.parallelism, host)
+        resolve_workers(self.compare.parallelism, host)
     }
 }
 
@@ -93,17 +109,25 @@ pub(crate) fn resolve_workers(
     })
 }
 
-/// Statistics from a diff operation.
-#[derive(Debug, Default)]
+/// How many elements [`diff`] or [`diff_stats`] found the same and not.
+///
+/// An ID that occurs several times counts by occurrence, and one that occurs
+/// more often in one file counts there as created or deleted.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct DiffStats {
+    /// Elements in both files with the same content.
     pub common: u64,
+    /// Elements only in the new file.
     pub created: u64,
+    /// Elements in both files with different content.
     pub modified: u64,
+    /// Elements only in the old file.
     pub deleted: u64,
 }
 
 impl DiffStats {
-    /// Returns true if any differences were found.
+    /// Whether the comparison found a difference.
     pub fn has_differences(&self) -> bool {
         self.created > 0 || self.modified > 0 || self.deleted > 0
     }
@@ -116,7 +140,8 @@ impl DiffStats {
         self.deleted += other.deleted;
     }
 
-    /// Print default summary to stderr (pbfhogg format).
+    /// The command line's summary text.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         let total = self.created + self.modified + self.deleted;
         if total == 0 {
@@ -132,7 +157,8 @@ impl DiffStats {
         Ok(())
     }
 
-    /// Print osmium-compatible summary to stderr (left/right/same/different).
+    /// The command line's osmium-style summary text (left, right, same, different).
+    #[doc(hidden)]
     pub fn write_osmium_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         let left = self.common + self.modified + self.deleted;
         let right = self.common + self.modified + self.created;
@@ -151,81 +177,165 @@ impl DiffStats {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Compare two sorted PBF files and write human-readable differences.
+/// Compare two PBFs and write the differences as text.
 ///
-/// Holds a bounded number of work units and decoded blocks at a time,
-/// whatever the input size, and writes no scratch: every worker's text
-/// reaches `output` in order as the run goes. Requires both inputs to
-/// declare `Sort.Type_then_ID` - returns an actionable error if either is
-/// unsorted. A caller that wants only the counts calls [`diff_stats`].
+/// Both files must be sorted by type then ID and declare it. Elements are
+/// the same when their content is: coordinates, tags, way nodes, members.
+/// Metadata such as version and timestamp is not compared. The text has one
+/// line per element, in the files' order: a mark, the kind and ID, and the
+/// version where the file has one.
 ///
-/// Every route opens each input more than once, so both must be regular
-/// files (`InvalidArgument` otherwise) and are pinned for
-/// the run once the options are accepted, `old` first, before either is
-/// read (see [`PinnedInput`] and [`InputSource::pin`]). A path spelled
-/// exactly as the other shares its pin, so `diff a a` compares one file
-/// with itself; a caller may pin either input first and pass the pin, which
-/// is used as it is. Where a later open cannot reach the pinned file, an
-/// input replaced mid-run fails with `InputReplaced`; text already written
-/// to `output` by then stays written.
+/// ```text
+///  n1 v3
+/// +n2 v1
+/// -w10 v4
+/// *r7 v2 -> v3
+/// ```
+///
+/// The marks are a space for unchanged, `+` for created, `-` for deleted and
+/// `*` for modified. Under [`verbose`](DiffOptions::verbose), indented lines
+/// after a modified element say what changed. To get only the counts, call
+/// [`diff_stats`]; to get the changes as a change file, call
+/// [`derive_changes`](crate::changes::derive_changes).
+///
+/// Memory use does not grow with the files. Files without indexdata are
+/// decoded in full. The files are pinned for the run, `old` first: see
+/// [`InputSource::pin`]. An ID that occurs several times in a file is
+/// compared occurrence by occurrence.
+///
+/// The text goes to `output` as the run goes, so a run that fails leaves
+/// what it had written by then. `output` is not flushed.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::changes#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`Unsorted`](crate::ErrorKind::Unsorted): a file does not declare the
+///   order, or was found not to hold it.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): a file is not a
+///   regular file, or [`locations`](CompareOptions::locations) is set and a
+///   file does not declare `LocationsOnWays`.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData): files with indexdata
+///   repeat one ID over so many blobs, a gigabyte of them, that the
+///   comparison cannot be divided.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of a
+///   file's blobs have indexdata.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
+///   blob is not what its indexdata claims.
+/// - [`Io`](crate::ErrorKind::Io): writing to `output` failed.
+///
+/// # Example
+///
+/// Write a report to a file that appears only if the comparison succeeds.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::changes::{DiffOptions, diff};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let report = Output::new(
+///     Path::new("report.txt"),
+///     Overwrite::Refuse,
+///     &host.diagnostics,
+/// )?
+/// .bind(&host.invocation)?;
+/// let mut text = report.writer()?;
+/// let options = DiffOptions {
+///     suppress_common: true,
+///     ..DiffOptions::default()
+/// };
+/// let stats = diff(
+///     Path::new("old.osm.pbf"),
+///     Path::new("new.osm.pbf"),
+///     &mut text,
+///     &options,
+///     host,
+/// )?;
+/// text.finish()?;
+/// report.publish()?;
+/// println!("{} modified", stats.modified);
+/// # Ok(())
+/// # }
+/// ```
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn diff<'a, 'b>(
     old: impl Into<InputSource<'a>>,
     new: impl Into<InputSource<'b>>,
     output: &mut impl Write,
     options: &DiffOptions,
-    direct_io: bool,
     host: &crate::host::Host,
 ) -> Result<DiffStats> {
     let host = &host.enter()?;
     host.invocation.check()?;
-    let jobs = options.workers(host);
     let [old, new] = pin_pair(old.into(), new.into(), host)?;
-    let stats = compare(&old, &new, Some(output), options, jobs, direct_io, host)?;
+    let stats = compare(&old, &new, Some(output), options, host)?;
     // The completion decision: a cancellation observed by now is reported
     // as one, whatever reached the caller's writer.
     host.invocation.check()?;
     Ok(stats)
 }
 
-/// Count the differences between two sorted PBF files without producing
-/// any text.
+/// Count the differences between two PBFs.
 ///
-/// The comparison is the one [`diff`] runs with `suppress_common` on,
-/// `verbose` off and the same `type_filter`, `parallelism` and `locations`
-/// (see [`DiffOptions::locations`]): the same
-/// paths and comparison checks as the text command. Like `diff -c`, it skips a fresh
-/// pair of byte-equal blobs without decoding it, so `common` counts such a
-/// pair by the blobs' claimed `index.count` and a corrupt blob that is
-/// byte-identical on both sides is not noticed. Every blob it decodes has its
-/// claim checked exact, but a false range on a skipped pair is believed and
-/// can also change how its neighbours pair, so `created`, `modified` and
-/// `deleted` are exact when the skipped pairs' claims are. It does no output
-/// I/O and omits the indexed metadata checks that supply printed versions.
-/// The inputs are pinned as in [`diff`].
+/// The comparison is that of [`diff`] with
+/// [`suppress_common`](DiffOptions::suppress_common) set, without the text.
+/// Where both files have indexdata, a pair of blobs with the same bytes and
+/// the same claims can be skipped undecoded, and those claims are believed:
+/// [`common`](DiffStats::common) counts the blobs by them, damage that both
+/// files share goes unnoticed, and a false ID range there can change how the
+/// elements around the blobs pair up. The other counts are exact when the
+/// claims are true.
+///
+/// # Errors
+///
+/// Those of [`diff`], except that nothing is written. Versions are not read
+/// for printing, so a damaged one that fails `diff` can pass here.
+///
+/// # Example
+///
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::changes::{CompareOptions, diff_stats};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let stats = diff_stats(
+///     Path::new("old.osm.pbf"),
+///     Path::new("new.osm.pbf"),
+///     &CompareOptions::default(),
+///     host,
+/// )?;
+/// if stats.has_differences() {
+///     println!("{} created, {} deleted", stats.created, stats.deleted);
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn diff_stats<'a, 'b>(
     old: impl Into<InputSource<'a>>,
     new: impl Into<InputSource<'b>>,
-    type_filter: Option<TypeFilter>,
-    parallelism: crate::host::Parallelism,
-    locations: bool,
-    direct_io: bool,
+    options: &CompareOptions,
     host: &crate::host::Host,
 ) -> Result<DiffStats> {
     let host = &host.enter()?;
     host.invocation.check()?;
     // Nothing is printed, so byte-equal blobs may be skipped (see above).
+    // Every blob that is decoded has its claim checked exact; only the
+    // indexed metadata checks that supply printed versions are omitted.
     let options = DiffOptions {
+        compare: *options,
         suppress_common: true,
         verbose: false,
-        type_filter,
-        parallelism,
-        locations,
     };
-    let jobs = options.workers(host);
     let [old, new] = pin_pair(old.into(), new.into(), host)?;
-    let stats = compare::<std::io::Sink>(&old, &new, None, &options, jobs, direct_io, host)?;
+    let stats = compare::<std::io::Sink>(&old, &new, None, &options, host)?;
     host.invocation.check()?;
     Ok(stats)
 }
@@ -253,18 +363,18 @@ fn compare<W: Write>(
     new: &PinnedInput,
     output: Option<&mut W>,
     options: &DiffOptions,
-    jobs: usize,
-    direct_io: bool,
     host: &crate::host::Entered<'_>,
 ) -> Result<DiffStats> {
-    let filter = TypeFilter::or_all(options.type_filter);
+    let jobs = options.workers(host);
+    let direct_io = options.compare.direct_reads;
+    let filter = TypeFilter::or_all(options.compare.type_filter);
     let (old_path, new_path) = (old.path(), new.path());
 
     // Sorted headers, the LocationsOnWays claim and indexdata from one front
     // read of each input.
     let (old_sorted, old_locations, old_indexed) = front_facts(old, direct_io, host)?;
     let (new_sorted, new_locations, new_indexed) = front_facts(new, direct_io, host)?;
-    if options.locations {
+    if options.compare.locations {
         for (declared, path, label) in [
             (old_locations, old_path, "Old PBF"),
             (new_locations, new_path, "New PBF"),
@@ -513,7 +623,7 @@ impl<'a> DiffState<'a> {
                     if self.options.verbose {
                         let (old, new) = (old.content()?, new.content()?);
                         write_modified_details_borrowed(out, old, new)?;
-                        if self.options.locations
+                        if self.options.compare.locations
                             && let (Element::Way(ow), Element::Way(nw)) = (old, new)
                         {
                             write_way_location_details(out, ow, nw)?;
@@ -1573,9 +1683,10 @@ mod text_unit_sink_tests {
         DiffOptions {
             suppress_common: false,
             verbose: false,
-            type_filter: None,
-            parallelism: crate::host::Parallelism::from_jobs(1),
-            locations: false,
+            compare: CompareOptions {
+                parallelism: crate::host::Parallelism::from_jobs(1),
+                ..CompareOptions::default()
+            },
         }
     }
 

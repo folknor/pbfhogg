@@ -429,7 +429,11 @@ mod tests {
     use crate::scratch::RunScratch;
     use crate::writer::{Compression, PbfWriter};
 
-    use super::super::{DiffOptions, derive::derive_changes, diff};
+    use super::super::{
+        CompareOptions, DiffOptions,
+        derive::{DeriveChangesOptions, derive_changes},
+        diff,
+    };
     use super::*;
 
     #[derive(Default)]
@@ -536,11 +540,13 @@ mod tests {
         let options = DiffOptions {
             suppress_common: false,
             verbose: true,
-            type_filter,
-            parallelism: Parallelism::Fixed(jobs),
-            locations: false,
+            compare: CompareOptions {
+                type_filter,
+                parallelism: Parallelism::Fixed(jobs),
+                ..CompareOptions::default()
+            },
         };
-        let result = diff(old, new, &mut text, &options, false, host);
+        let result = diff(old, new, &mut text, &options, host);
         (text, result)
     }
 
@@ -560,12 +566,13 @@ mod tests {
             old,
             new,
             dest,
-            false,
-            false,
-            Some(0),
-            Parallelism::Fixed(jobs),
-            host,
             scratch,
+            &DeriveChangesOptions {
+                delete_timestamp: Some(0),
+                parallelism: Parallelism::Fixed(jobs),
+                ..DeriveChangesOptions::default()
+            },
+            host,
         )?;
         std::fs::read(output).map_err(crate::Error::from)
     }

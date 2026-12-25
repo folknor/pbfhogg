@@ -140,7 +140,7 @@ pub(super) struct StreamingConfig {
     /// Open that description `O_DIRECT` (the run's `direct_reads`).
     pub direct_reads: bool,
     pub diff: Arc<SortedDiff>,
-    /// Number of worker threads (`MergeOptions::parallelism`, one included).
+    /// Number of worker threads (`ApplyChangesOptions::parallelism`, one included).
     pub worker_count: usize,
     /// `Some` under `--locations-on-ways`: workers extract node coordinates
     /// in the node phase, search way blobs for stale inline coordinates and
@@ -236,7 +236,7 @@ crate::counters::counter_set! {
         pub loc_refreshed_refs,
         /// Surviving base ways' refs to nodes the OSC deletes, which keep
         /// their coordinate (base and OSC disagree), counted in rewritten
-        /// and searched way blobs only; see `MergeStats::loc_deleted_node_refs`.
+        /// and searched way blobs only; see `LocationStats::deleted_node_refs`.
         pub loc_deleted_node_refs,
         /// Staleness-detection wall summed across all workers.
         pub refresh_scan_ns => "merge_streaming_refresh_scan_ns",
@@ -332,7 +332,7 @@ pub(super) fn run_workers(
     // One plain description of the pinned base for the whole pool, kept
     // separate from the scanner walker's FADV_RANDOM one and the drain's
     // splice source (advice and readahead state are per description; see
-    // the copy-input comment in `rewrite::merge_to`). Advice sensitivity is
+    // the copy-input comment in `rewrite::apply_changes_to`). Advice sensitivity is
     // unmeasured for this pool. Under direct reads it is `O_DIRECT`, and each
     // worker's `BaseRead` reads it in aligned spans.
     let shared_file = match crate::read::input::InputFile::for_reads(&base, direct_reads, &cancel) {

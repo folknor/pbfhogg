@@ -192,17 +192,19 @@ fn derive_then_apply_roundtrip() {
     write_test_pbf_sorted(&modified, &nodes, &ways, &relations);
 
     // derive_changes(base, modified) -> delta.osc.gz
-    let stats = pbfhogg::diff::derive::derive_changes(
+    let stats = pbfhogg::changes::derive_changes(
         &base,
         &modified,
         crate::common::out(&osc),
-        false,
-        true, // increment_version
-        // Delete timestamp: any fixed instant stands in for "now" here.
-        Some(1_700_000_000),
-        pbfhogg::Parallelism::from_jobs(1),
-        &crate::common::test_host(),
         crate::common::scratch_in(dir.path()),
+        &pbfhogg::changes::DeriveChangesOptions {
+            increment_delete_version: true,
+            // Any fixed instant stands in for "now" here.
+            delete_timestamp: Some(1_700_000_000),
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+            ..pbfhogg::changes::DeriveChangesOptions::default()
+        },
+        &crate::common::test_host(),
     )
     .expect("derive_changes");
     assert!(
@@ -211,18 +213,15 @@ fn derive_then_apply_roundtrip() {
     );
 
     // apply_changes(base, delta) -> reconstructed
-    let opts = pbfhogg::apply_changes::MergeOptions {
+    let opts = pbfhogg::changes::ApplyChangesOptions {
         write: forced(Compression::default()),
-        locations_on_ways: None,
-        parallelism: pbfhogg::Parallelism::Auto,
-        allow_version_regression: false,
+        ..pbfhogg::changes::ApplyChangesOptions::default()
     };
-    pbfhogg::apply_changes::merge(
+    pbfhogg::changes::apply_changes(
         &base,
         &osc,
         crate::common::out(&reconstructed),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("apply_changes");
@@ -320,16 +319,16 @@ fn derive_then_apply_preserves_metadata() {
     }];
     write_test_pbf_sorted(&modified, &mod_nodes, &mod_ways, &mod_relations);
 
-    let stats = pbfhogg::diff::derive::derive_changes(
+    let stats = pbfhogg::changes::derive_changes(
         &base,
         &modified,
         crate::common::out(&osc),
-        false,
-        false, // increment_version: keep raw metadata
-        None,  // delete timestamp: keep raw metadata
-        pbfhogg::Parallelism::from_jobs(1),
-        &crate::common::test_host(),
         crate::common::scratch_in(dir.path()),
+        &pbfhogg::changes::DeriveChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+            ..pbfhogg::changes::DeriveChangesOptions::default()
+        },
+        &crate::common::test_host(),
     )
     .expect("derive_changes");
     assert!(
@@ -337,18 +336,15 @@ fn derive_then_apply_preserves_metadata() {
         "derive must produce creates/modifies"
     );
 
-    let opts = pbfhogg::apply_changes::MergeOptions {
+    let opts = pbfhogg::changes::ApplyChangesOptions {
         write: forced(Compression::default()),
-        locations_on_ways: None,
-        parallelism: pbfhogg::Parallelism::Auto,
-        allow_version_regression: false,
+        ..pbfhogg::changes::ApplyChangesOptions::default()
     };
-    pbfhogg::apply_changes::merge(
+    pbfhogg::changes::apply_changes(
         &base,
         &osc,
         crate::common::out(&reconstructed),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("apply_changes");
@@ -538,24 +534,17 @@ fn diff_blob_layout_independence() {
     write_at_block_size(&new_b1, 1);
     write_at_block_size(&new_b100, 100);
 
-    let opts = pbfhogg::diff::DiffOptions {
-        suppress_common: false,
-        verbose: false,
-        type_filter: None,
-        parallelism: pbfhogg::Parallelism::from_jobs(1),
-        locations: false,
+    let opts = pbfhogg::changes::DiffOptions {
+        compare: pbfhogg::changes::CompareOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+            ..pbfhogg::changes::CompareOptions::default()
+        },
+        ..pbfhogg::changes::DiffOptions::default()
     };
-    let diff_stats = |old: &Path, new: &Path| -> pbfhogg::diff::DiffStats {
+    let diff_stats = |old: &Path, new: &Path| -> pbfhogg::changes::DiffStats {
         let mut sink: Vec<u8> = Vec::new();
-        pbfhogg::diff::diff(
-            old,
-            new,
-            &mut sink,
-            &opts,
-            false,
-            &crate::common::test_host(),
-        )
-        .expect("diff")
+        pbfhogg::changes::diff(old, new, &mut sink, &opts, &crate::common::test_host())
+            .expect("diff")
     };
 
     let s_1_1 = diff_stats(&old_b1, &new_b1);
@@ -625,31 +614,34 @@ fn diff_stats_matches_text_diff_on_every_path() {
             relations: true,
         }),
     ];
-    let counts = |s: pbfhogg::diff::DiffStats| (s.common, s.created, s.modified, s.deleted);
+    let counts = |s: pbfhogg::changes::DiffStats| (s.common, s.created, s.modified, s.deleted);
     let mut ok_runs = 0;
     for (label, old, new) in pairs {
         for type_filter in filters {
             for jobs in [1, 2, 4] {
                 let parallelism = pbfhogg::Parallelism::from_jobs(jobs);
                 let host = crate::common::test_host();
-                let options = pbfhogg::diff::DiffOptions {
+                let options = pbfhogg::changes::DiffOptions {
+                    compare: pbfhogg::changes::CompareOptions {
+                        type_filter,
+                        parallelism,
+                        ..pbfhogg::changes::CompareOptions::default()
+                    },
                     suppress_common: true,
-                    verbose: false,
-                    type_filter,
-                    parallelism,
-                    locations: false,
+                    ..pbfhogg::changes::DiffOptions::default()
                 };
                 let text =
-                    pbfhogg::diff::diff(&p(old), &p(new), &mut Vec::new(), &options, false, &host)
+                    pbfhogg::changes::diff(&p(old), &p(new), &mut Vec::new(), &options, &host)
                         .map(counts)
                         .map_err(|e| e.to_string());
-                let stats = pbfhogg::diff::diff_stats(
+                let stats = pbfhogg::changes::diff_stats(
                     &p(old),
                     &p(new),
-                    type_filter,
-                    parallelism,
-                    false,
-                    false,
+                    &pbfhogg::changes::CompareOptions {
+                        type_filter,
+                        parallelism,
+                        ..pbfhogg::changes::CompareOptions::default()
+                    },
                     &host,
                 )
                 .map(counts)
@@ -691,19 +683,19 @@ fn an_identical_corrupt_pair_is_skipped_wherever_equal_blobs_may_be() {
     for jobs in [1, 2, 4] {
         let parallelism = pbfhogg::Parallelism::from_jobs(jobs);
         let run_diff = |suppress_common: bool| {
-            let options = pbfhogg::diff::DiffOptions {
+            let options = pbfhogg::changes::DiffOptions {
+                compare: pbfhogg::changes::CompareOptions {
+                    parallelism,
+                    ..pbfhogg::changes::CompareOptions::default()
+                },
                 suppress_common,
-                verbose: false,
-                type_filter: None,
-                parallelism,
-                locations: false,
+                ..pbfhogg::changes::DiffOptions::default()
             };
-            pbfhogg::diff::diff(
+            pbfhogg::changes::diff(
                 &corrupt,
                 &corrupt,
                 &mut Vec::new(),
                 &options,
-                false,
                 &crate::common::test_host(),
             )
         };
@@ -727,16 +719,16 @@ fn an_identical_corrupt_pair_is_skipped_wherever_equal_blobs_may_be() {
         );
 
         let osc = dir.path().join(format!("j{jobs}.osc.gz"));
-        let derived = pbfhogg::diff::derive::derive_changes(
+        let derived = pbfhogg::changes::derive_changes(
             &corrupt,
             &corrupt,
             crate::common::out(&osc),
-            false,
-            false,
-            None,
-            parallelism,
-            &crate::common::test_host(),
             crate::common::scratch_in(dir.path()),
+            &pbfhogg::changes::DeriveChangesOptions {
+                parallelism,
+                ..pbfhogg::changes::DeriveChangesOptions::default()
+            },
+            &crate::common::test_host(),
         )
         .unwrap_or_else(|e| panic!("-j {jobs} derive: the identical pair must be skipped: {e}"));
         assert_eq!(
@@ -914,19 +906,20 @@ fn diff_counts(
     jobs: usize,
     verbose: bool,
 ) -> (u64, u64, u64, u64) {
-    let options = pbfhogg::diff::DiffOptions {
-        suppress_common: false,
+    let options = pbfhogg::changes::DiffOptions {
+        compare: pbfhogg::changes::CompareOptions {
+            type_filter: Some(type_filter),
+            parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+            ..pbfhogg::changes::CompareOptions::default()
+        },
         verbose,
-        type_filter: Some(type_filter),
-        parallelism: pbfhogg::Parallelism::from_jobs(jobs),
-        locations: false,
+        ..pbfhogg::changes::DiffOptions::default()
     };
-    let s = pbfhogg::diff::diff(
+    let s = pbfhogg::changes::diff(
         &dir.join(old),
         &dir.join(new),
         &mut Vec::new(),
         &options,
-        false,
         &crate::common::test_host(),
     )
     .unwrap_or_else(|e| {
@@ -974,19 +967,20 @@ fn diff_type_filter_skip_still_refuses_an_earlier_kind_out_of_order() {
         },
     ] {
         for (jobs, verbose) in [(1, false), (1, true), (4, false)] {
-            let options = pbfhogg::diff::DiffOptions {
-                suppress_common: false,
+            let options = pbfhogg::changes::DiffOptions {
+                compare: pbfhogg::changes::CompareOptions {
+                    type_filter: Some(type_filter),
+                    parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+                    ..pbfhogg::changes::CompareOptions::default()
+                },
                 verbose,
-                type_filter: Some(type_filter),
-                parallelism: pbfhogg::Parallelism::from_jobs(jobs),
-                locations: false,
+                ..pbfhogg::changes::DiffOptions::default()
             };
-            let err = pbfhogg::diff::diff(
+            let err = pbfhogg::changes::diff(
                 &p("unsorted.osm.pbf"),
                 &p("old.osm.pbf"),
                 &mut Vec::new(),
                 &options,
-                false,
                 &crate::common::test_host(),
             )
             .expect_err("a node blob after a way blob must be refused");
@@ -997,6 +991,12 @@ fn diff_type_filter_skip_still_refuses_an_earlier_kind_out_of_order() {
         }
     }
 }
+
+const NODES_ONLY: pbfhogg::TypeFilter = pbfhogg::TypeFilter {
+    nodes: true,
+    ways: false,
+    relations: false,
+};
 
 /// A later refusal belongs to its own side and frame. Diff must still
 /// deliver the earlier lines, and derive must leave its output unpublished.
@@ -1050,19 +1050,18 @@ fn unindexed_diff_and_derive_report_later_faults_at_the_cursor() {
                 )),
             );
             for (old, new) in [(&bad, &good), (&good, &bad)] {
-                let options = pbfhogg::diff::DiffOptions {
-                    type_filter: Some(pbfhogg::TypeFilter {
-                        nodes: true,
-                        ways: false,
-                        relations: false,
-                    }),
+                let compare = pbfhogg::changes::CompareOptions {
+                    type_filter: Some(NODES_ONLY),
                     parallelism: pbfhogg::Parallelism::from_jobs(3),
-                    suppress_common: false,
-                    verbose: false,
-                    locations: false,
+                    direct_reads: direct,
+                    ..Default::default()
+                };
+                let options = pbfhogg::changes::DiffOptions {
+                    compare,
+                    ..Default::default()
                 };
                 let mut text = Vec::new();
-                let refusal = pbfhogg::diff::diff(old, new, &mut text, &options, direct, &host)
+                let refusal = pbfhogg::changes::diff(old, new, &mut text, &options, &host)
                     .expect_err("the late blob must be refused");
                 #[cfg(feature = "linux-direct-io")]
                 if direct && crate::common::direct_io_unavailable(&refusal) {
@@ -1070,16 +1069,17 @@ fn unindexed_diff_and_derive_report_later_faults_at_the_cursor() {
                     return;
                 }
                 assert_eq!(text, b" n-9\n n-10\n n-10\n n1\n", "{refusal}");
-                let derived = pbfhogg::diff::derive::derive_changes(
+                let derived = pbfhogg::changes::derive_changes(
                     old,
                     new,
                     crate::common::out(&out),
-                    direct,
-                    false,
-                    None,
-                    options.parallelism,
-                    &host,
                     crate::common::scratch_in(dir.path()),
+                    &pbfhogg::changes::DeriveChangesOptions {
+                        parallelism: compare.parallelism,
+                        direct_reads: direct,
+                        ..pbfhogg::changes::DeriveChangesOptions::default()
+                    },
+                    &host,
                 )
                 .expect_err("derive must refuse the late blob");
                 assert!(!out.exists());

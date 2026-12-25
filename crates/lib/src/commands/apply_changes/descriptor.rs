@@ -23,7 +23,7 @@ use crate::blob_meta::BlobIndex;
 
 /// How untouched (non-overlapping) blobs travel from the input to the output.
 ///
-/// Decided once in `merge()` from the output backend's
+/// Decided once in `apply_changes_to` from the output backend's
 /// `supports_copy_range()` and handed to the scanner, the worker pool and the
 /// drain, so the three cannot disagree. `T` is whatever the stage needs on the
 /// splice route: the scanner's `drain_tx` sender, the drain's input file, or
@@ -217,11 +217,6 @@ pub(super) enum StreamMsg {
 
 /// What the drain channel carries: a blob's [`DrainItem`], or the scanner's
 /// one control message.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "every blob's item is the large variant; boxing it would allocate per blob \
-              to shrink a message sent once per run"
-)]
 pub(super) enum DrainMessage {
     Item(DrainItem),
     /// Under `--locations-on-ways`, sent once by the scanner, at its first

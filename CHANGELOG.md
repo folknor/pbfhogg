@@ -15,11 +15,30 @@
   are unaffected.
 - `pbfhogg::cat::CleanAttrs`, which `extract` takes too, is now
   `pbfhogg::CleanAttrs`, whatever features a build enables.
+- The library functions on changes moved to `pbfhogg::changes`, with their
+  options in one struct each:
+  - `apply_changes::merge` is `changes::apply_changes`; the header overrides
+    are the `header` field of its `ApplyChangesOptions`, and the location
+    figures of `ApplyChangesStats` are in `locations`;
+  - `merge_changes::merge_changes` is `changes::merge_changes`, which keeps
+    every change, and `changes::simplify_changes`, which keeps the last of
+    each object, instead of a `MergeMode`; `stream_writes_scratch` is
+    `MergeChangesOptions::requires_scratch`;
+  - `diff::diff` and `diff::diff_stats` are `changes::diff` and
+    `changes::diff_stats`, and `diff::derive::derive_changes` is
+    `changes::derive_changes`;
+  - `tags_filter::osc::tags_filter_osc` is `changes::filter_changes`. It
+    takes parsed `TagExpression`s and refuses an empty list.
 
 ### Added
 
 - A `geocode-builder` library feature: `geocode_index::builder` without the
   other commands. It includes `geocode-reader`.
+- A `changes` library feature with a documented module, `pbfhogg::changes`:
+  apply, merge, simplify, filter and derive OpenStreetMap changes, and
+  compare two PBFs. It includes `osc`.
+- `pbfhogg::TagExpression`, a parsed tag filter expression.
+- `Element::id` and `Element::kind`.
 
 ### Changed
 

@@ -134,21 +134,19 @@ fn create_runs_are_cut_at_the_element_cap_and_written_in_order() {
         } else {
             write_multi_block_non_indexed_pbf(&base, &nodes, &ways, &relations, 50);
         }
-        let opts = pbfhogg::apply_changes::MergeOptions {
+        let opts = pbfhogg::changes::ApplyChangesOptions {
             write: pbfhogg::write::WriteOptions {
                 force: !indexed,
                 ..pbfhogg::write::WriteOptions::default()
             },
-            locations_on_ways: None,
             parallelism,
-            allow_version_regression: false,
+            ..pbfhogg::changes::ApplyChangesOptions::default()
         };
-        let stats = pbfhogg::apply_changes::merge(
+        let stats = pbfhogg::changes::apply_changes(
             &base,
             &osc,
             crate::common::out(&output),
             &opts,
-            &pbfhogg::HeaderOverrides::default(),
             &crate::common::test_host(),
         )
         .unwrap();
@@ -235,7 +233,7 @@ fn merge_creates(
     osc: &Path,
     output: &Path,
     batch_blocks: usize,
-) -> pbfhogg::Result<pbfhogg::apply_changes::MergeStats> {
+) -> pbfhogg::Result<pbfhogg::changes::ApplyChangesStats> {
     let base = dir.join("base.osm.pbf");
     write_multi_block_test_pbf(
         &base,
@@ -244,7 +242,7 @@ fn merge_creates(
         &[],
         50,
     );
-    let opts = pbfhogg::apply_changes::MergeOptions {
+    let opts = pbfhogg::changes::ApplyChangesOptions {
         // Plain XML and uncompressed output: the batching is independent
         // of both, and gzip and zlib in a debug build would be most of the
         // run.
@@ -252,9 +250,7 @@ fn merge_creates(
             compression: pbfhogg::writer::Compression::None,
             ..pbfhogg::write::WriteOptions::default()
         },
-        locations_on_ways: None,
-        parallelism: pbfhogg::Parallelism::Auto,
-        allow_version_regression: false,
+        ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     let host = crate::common::test_host();
     #[cfg(pbfhogg_test_hooks)]
@@ -264,14 +260,7 @@ fn merge_creates(
         .store(batch_blocks, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(pbfhogg_test_hooks))]
     assert_eq!(batch_blocks, 0, "a batch override needs test-hooks");
-    pbfhogg::apply_changes::merge(
-        &base,
-        osc,
-        crate::common::out(output),
-        &opts,
-        &pbfhogg::HeaderOverrides::default(),
-        &host,
-    )
+    pbfhogg::changes::apply_changes(&base, osc, crate::common::out(output), &opts, &host)
 }
 
 /// A run of `full_blocks` full blocks and one element, merged at

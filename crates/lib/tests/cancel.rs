@@ -274,12 +274,11 @@ fn apply_changes(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::apply_changes::merge(
+    pbfhogg::changes::apply_changes(
         &i.path("base.osm.pbf"),
         &i.path("change.osc"),
         crate::common::out(out.join("out.osm.pbf")),
-        &pbfhogg::apply_changes::MergeOptions::default(),
-        &Default::default(),
+        &pbfhogg::changes::ApplyChangesOptions::default(),
         host,
     )
     .map(drop)
@@ -301,13 +300,33 @@ fn merge_changes(
         .faults()
         .merge_changes_spill_first
         .store(1, std::sync::atomic::Ordering::SeqCst);
-    pbfhogg::merge_changes::merge_changes(
+    pbfhogg::changes::merge_changes(
         &[&osc, &osc],
         crate::common::out(out.join("merged.osc.gz")),
-        pbfhogg::merge_changes::MergeMode::Stream {
-            scratch: Some(pbfhogg::scratch::RunScratch::create(scratch, host)?),
+        Some(pbfhogg::scratch::RunScratch::create(scratch, host)?),
+        &pbfhogg::changes::MergeChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(2),
         },
-        pbfhogg::Parallelism::from_jobs(2),
+        host,
+    )
+    .map(drop)
+}
+
+fn simplify_changes(
+    i: &Inputs,
+    out: &Path,
+    _: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    let osc = i.path("change.osc");
+    let options = pbfhogg::changes::SimplifyChangesOptions {
+        parallelism: pbfhogg::Parallelism::from_jobs(2),
+        ..pbfhogg::changes::SimplifyChangesOptions::default()
+    };
+    pbfhogg::changes::simplify_changes(
+        &[&osc, &osc],
+        crate::common::out(out.join("simplified.osc.gz")),
+        &options,
         host,
     )
     .map(drop)
@@ -347,18 +366,18 @@ fn diff_of_kinds(
 ) -> pbfhogg::Result<()> {
     // A text diff writes neither a file output nor scratch.
     let _ = (out, scratch);
-    pbfhogg::diff::diff(
+    pbfhogg::changes::diff(
         &i.path("base.osm.pbf"),
         &i.path("changed.osm.pbf"),
         &mut Vec::new(),
-        &pbfhogg::diff::DiffOptions {
-            suppress_common: false,
-            verbose: false,
-            type_filter,
-            parallelism: pbfhogg::Parallelism::from_jobs(2),
-            locations: false,
+        &pbfhogg::changes::DiffOptions {
+            compare: pbfhogg::changes::CompareOptions {
+                type_filter,
+                parallelism: pbfhogg::Parallelism::from_jobs(2),
+                ..pbfhogg::changes::CompareOptions::default()
+            },
+            ..pbfhogg::changes::DiffOptions::default()
         },
-        false,
         host,
     )
     .map(drop)
@@ -370,16 +389,16 @@ fn derive_changes(
     scratch: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::diff::derive::derive_changes(
+    pbfhogg::changes::derive_changes(
         &i.path("base.osm.pbf"),
         &i.path("changed.osm.pbf"),
         crate::common::out(out.join("delta.osc.gz")),
-        false,
-        false,
-        None,
-        pbfhogg::Parallelism::from_jobs(2),
-        host,
         pbfhogg::scratch::RunScratch::create(scratch, host)?,
+        &pbfhogg::changes::DeriveChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(2),
+            ..pbfhogg::changes::DeriveChangesOptions::default()
+        },
+        host,
     )
     .map(drop)
 }
@@ -918,11 +937,13 @@ fn tags_filter_osc(
     _: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::tags_filter::osc::tags_filter_osc(
+    pbfhogg::changes::filter_changes(
         &i.path("change.osc"),
         crate::common::out(out.join("out.osc")),
-        &["n/amenity".to_owned()],
-        pbfhogg::Parallelism::from_jobs(2),
+        &["n/amenity".parse().unwrap()],
+        &pbfhogg::changes::FilterChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(2),
+        },
         host,
     )
     .map(drop)
@@ -1138,11 +1159,14 @@ fn registry_tail() -> Vec<CommandCoverage> {
         ),
         tested(
             "merge_changes",
-            vec![light(
-                "stream, two jobs, two XML inputs, forced spill with test-hooks",
-                merge_changes,
-            )],
-            "In-memory merge, other job counts and compression/input variants are not exercised.",
+            vec![
+                light(
+                    "stream, two jobs, two XML inputs, forced spill with test-hooks",
+                    merge_changes,
+                ),
+                light("simplify, two jobs, two XML inputs", simplify_changes),
+            ],
+            "Other job counts and compression/input variants are not exercised.",
         ),
         tested(
             "renumber",
@@ -1195,9 +1219,20 @@ fn registry_tail() -> Vec<CommandCoverage> {
 fn cancellation_registry_accounts_for_public_library_command_modules() {
     use std::collections::BTreeSet;
 
-    let inventory: BTreeSet<_> = include_str!("../src/commands/mod.rs")
+    // A command is a public module, or one of those declared first, which are
+    // private to the crate where their group has a public module of its own.
+    let source = include_str!("../src/commands/mod.rs");
+    let (commands, _) = source
+        .split_once("// Used by one group.")
+        .expect("the commands come before the modules they share");
+    let public = source
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("pub mod "))
+        .filter_map(|line| line.trim().strip_prefix("pub mod "));
+    let private = commands
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("pub(crate) mod "));
+    let inventory: BTreeSet<_> = public
+        .chain(private)
         .map(|declaration| {
             declaration
                 .strip_suffix(';')

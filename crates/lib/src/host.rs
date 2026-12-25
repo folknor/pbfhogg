@@ -2,7 +2,39 @@
 pub use crate::process::{FdAllowance, FdReservation};
 use std::{num::NonZeroUsize, sync::Arc};
 
-/// Explicit facilities supplied by the caller. There is deliberately no default.
+/// What a run may use of the process and the machine, chosen by the caller.
+///
+/// Every operation takes one. There is deliberately no default: the library
+/// writes no messages, changes no process setting and drops none of the
+/// input from the page cache unless it is told to here.
+///
+/// # Example
+///
+/// A host that changes no process setting and drops all messages:
+///
+/// ```rust
+/// use std::sync::Arc;
+///
+/// use pbfhogg::host::{
+///     Diagnostics, Executor, Host, Invocation, MachineProbe, NoProcessActions, PageCachePolicy,
+/// };
+///
+/// let host = Host {
+///     // Or `Diagnostics::new` with a sink of your own.
+///     diagnostics: Diagnostics::discard(),
+///     process: Arc::new(NoProcessActions),
+///     // Size thread pools by the cores and memory of this machine.
+///     resources: Arc::new(MachineProbe),
+///     page_cache: PageCachePolicy::Keep,
+///     // Use the rayon pool of the calling thread.
+///     executor: Executor::Ambient,
+///     invocation: Invocation::new(),
+/// };
+/// # assert!(!host.invocation.is_cancelled());
+/// ```
+///
+/// A clone shares the invocation, so it is cancelled together with the
+/// original. Give a run that is independent a new [`Invocation`].
 #[derive(Clone)]
 pub struct Host {
     pub diagnostics: Diagnostics,
@@ -2038,11 +2070,10 @@ pub(crate) fn sized_workers(
 /// for its scanner, drain or writer threads, a minimum, a fallback when the
 /// host cannot say how many cores it has), and that sizing lives with the
 /// command. `Fixed(1)` runs a command's sequential path where it has one;
-/// `Fixed(n)` caps its worker pools at `n` threads. For `diff`, `n` is also
-/// the number of ID-range shards. For `merge_changes` and
-/// `tags_filter::osc::tags_filter_osc`, whose workers are jobs on
+/// `Fixed(n)` caps its worker pools at `n` threads. For `merge_changes`,
+/// `simplify_changes` and `filter_changes`, whose workers are jobs on
 /// [`Host::executor`] at every setting, `Fixed(n)` caps how many of those jobs
-/// run at once (and, for `merge_changes`, its reader threads at `n`); `Auto`
+/// run at once (and, for the first two, their reader threads at `n`); `Auto`
 /// leaves the jobs to the executor's width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Parallelism {

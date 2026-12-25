@@ -1681,20 +1681,20 @@ fn diff_writes_no_scratch_at_any_worker_count() {
     for verbose in [false, true] {
         let mut texts = Vec::new();
         for jobs in [0, 1, 2, 4] {
-            let options = pbfhogg::diff::DiffOptions {
-                suppress_common: false,
+            let options = pbfhogg::changes::DiffOptions {
+                compare: pbfhogg::changes::CompareOptions {
+                    parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+                    ..pbfhogg::changes::CompareOptions::default()
+                },
                 verbose,
-                type_filter: None,
-                parallelism: pbfhogg::Parallelism::from_jobs(jobs),
-                locations: false,
+                ..pbfhogg::changes::DiffOptions::default()
             };
             let mut text = Vec::new();
-            pbfhogg::diff::diff(
+            pbfhogg::changes::diff(
                 &base,
                 &changed,
                 &mut text,
                 &options,
-                false,
                 &crate::common::test_host(),
             )
             .expect("diff");
@@ -1706,13 +1706,13 @@ fn diff_writes_no_scratch_at_any_worker_count() {
         );
     }
     for jobs in [0, 2, 4] {
-        let stats = pbfhogg::diff::diff_stats(
+        let stats = pbfhogg::changes::diff_stats(
             &base,
             &changed,
-            None,
-            pbfhogg::Parallelism::from_jobs(jobs),
-            false,
-            false,
+            &pbfhogg::changes::CompareOptions {
+                parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+                ..pbfhogg::changes::CompareOptions::default()
+            },
             &crate::common::test_host(),
         )
         .expect("diff_stats");
@@ -1764,16 +1764,16 @@ fn run_scratch_backend(
     scratch: pbfhogg::scratch::RunScratch,
 ) -> Result<(), String> {
     match command {
-        "osc" => pbfhogg::diff::derive::derive_changes(
+        "osc" => pbfhogg::changes::derive_changes(
             base,
             changed,
             crate::common::out(output),
-            false,
-            false,
-            None,
-            pbfhogg::Parallelism::from_jobs(jobs),
-            host,
             scratch,
+            &pbfhogg::changes::DeriveChangesOptions {
+                parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+                ..pbfhogg::changes::DeriveChangesOptions::default()
+            },
+            host,
         )
         .map(drop)
         .map_err(|e| e.to_string()),

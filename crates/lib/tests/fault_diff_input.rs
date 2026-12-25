@@ -26,7 +26,6 @@ use crate::reopen_cell;
 use std::path::{Path, PathBuf};
 
 use pbfhogg::TypeFilter;
-use pbfhogg::diff::DiffOptions;
 use pbfhogg::read::input::{InputSource, PinnedInput};
 
 use crate::common::{
@@ -147,26 +146,30 @@ fn run(
 ) -> pbfhogg::Result<String> {
     let parallelism = pbfhogg::Parallelism::from_jobs(route.jobs);
     if route.count {
-        let stats = pbfhogg::diff::diff_stats(
+        let stats = pbfhogg::changes::diff_stats(
             old,
             new,
-            route.type_filter(),
-            parallelism,
-            false,
-            route.direct,
+            &pbfhogg::changes::CompareOptions {
+                type_filter: route.type_filter(),
+                parallelism,
+                direct_reads: route.direct,
+                ..pbfhogg::changes::CompareOptions::default()
+            },
             host,
         )?;
         return Ok(format!("{stats:?}"));
     }
-    let options = DiffOptions {
-        suppress_common: false,
-        verbose: false,
-        type_filter: route.type_filter(),
-        parallelism,
-        locations: false,
+    let options = pbfhogg::changes::DiffOptions {
+        compare: pbfhogg::changes::CompareOptions {
+            type_filter: route.type_filter(),
+            parallelism,
+            direct_reads: route.direct,
+            ..pbfhogg::changes::CompareOptions::default()
+        },
+        ..pbfhogg::changes::DiffOptions::default()
     };
     let mut text = Vec::new();
-    let stats = pbfhogg::diff::diff(old, new, &mut text, &options, route.direct, host)?;
+    let stats = pbfhogg::changes::diff(old, new, &mut text, &options, host)?;
     Ok(format!("{}{stats:?}", String::from_utf8_lossy(&text)))
 }
 

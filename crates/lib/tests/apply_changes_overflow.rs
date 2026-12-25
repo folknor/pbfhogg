@@ -54,22 +54,19 @@ fn write_osc(path: &Path, create: &[(i64, Option<&str>)], modify: &[(i64, Option
 
 /// Merge `osc` into `base`, uncompressed (zlib over tens of MiB in a debug
 /// build would be most of the run).
-fn merge(base: &Path, osc: &Path, output: &Path) -> pbfhogg::apply_changes::MergeStats {
-    let opts = pbfhogg::apply_changes::MergeOptions {
+fn merge(base: &Path, osc: &Path, output: &Path) -> pbfhogg::changes::ApplyChangesStats {
+    let opts = pbfhogg::changes::ApplyChangesOptions {
         write: pbfhogg::write::WriteOptions {
             compression: pbfhogg::writer::Compression::None,
             ..pbfhogg::write::WriteOptions::default()
         },
-        locations_on_ways: None,
-        parallelism: pbfhogg::Parallelism::Auto,
-        allow_version_regression: false,
+        ..pbfhogg::changes::ApplyChangesOptions::default()
     };
-    pbfhogg::apply_changes::merge(
+    pbfhogg::changes::apply_changes(
         base,
         osc,
         crate::common::out(output),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .unwrap_or_else(|e| panic!("merge: {}", e.report()))
@@ -321,21 +318,19 @@ fn a_grown_survivor_beside_a_deleted_large_value_applies() {
     xml.push_str("</modify>\n<delete>\n<way id=\"1\" version=\"2\"/>\n</delete>\n</osmChange>\n");
     std::fs::write(&osc, xml).unwrap();
 
-    let opts = pbfhogg::apply_changes::MergeOptions {
+    let opts = pbfhogg::changes::ApplyChangesOptions {
         write: pbfhogg::write::WriteOptions {
             compression: pbfhogg::writer::Compression::None,
             ..pbfhogg::write::WriteOptions::default()
         },
-        locations_on_ways: Some(pbfhogg::apply_changes::LocationsOnWays::default()),
-        parallelism: pbfhogg::Parallelism::Auto,
-        allow_version_regression: false,
+        locations_on_ways: Some(pbfhogg::changes::LocationsOnWays::default()),
+        ..pbfhogg::changes::ApplyChangesOptions::default()
     };
-    pbfhogg::apply_changes::merge(
+    pbfhogg::changes::apply_changes(
         &base,
         &osc,
         crate::common::out(&output),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .unwrap_or_else(|e| panic!("merge: {}", e.report()));
@@ -406,21 +401,18 @@ fn write_bare_osc(path: &Path, action: &str, id: i64, len: usize) {
 
 /// The merge's oversize refusal: its part and size.
 fn refusal(base: &Path, osc: &Path, output: &Path) -> (pbfhogg::OversizePart, u64) {
-    let opts = pbfhogg::apply_changes::MergeOptions {
+    let opts = pbfhogg::changes::ApplyChangesOptions {
         write: pbfhogg::write::WriteOptions {
             compression: pbfhogg::writer::Compression::None,
             ..pbfhogg::write::WriteOptions::default()
         },
-        locations_on_ways: None,
-        parallelism: pbfhogg::Parallelism::Auto,
-        allow_version_regression: false,
+        ..pbfhogg::changes::ApplyChangesOptions::default()
     };
-    let Err(err) = pbfhogg::apply_changes::merge(
+    let Err(err) = pbfhogg::changes::apply_changes(
         base,
         osc,
         crate::common::out(output),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     ) else {
         panic!("the probe merge must refuse its oversize node")

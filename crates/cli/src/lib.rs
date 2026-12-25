@@ -3542,7 +3542,6 @@ pub fn run() -> process::ExitCode {
                     jobs,
                     header,
                 } => {
-                    let overrides = header.overrides();
                     let write = WriteOptions {
                         compression: compression.compression,
                         backend: OutputBackend::from_flags(io.direct_io, uring.io_uring),
@@ -3551,10 +3550,11 @@ pub fn run() -> process::ExitCode {
                     };
                     // Clap has refused `--ignore-missing-nodes` without
                     // `--locations-on-ways`, so `None` drops nothing here.
-                    let opts = pbfhogg::apply_changes::MergeOptions {
+                    let opts = pbfhogg::changes::ApplyChangesOptions {
                         write,
+                        header: header.overrides(),
                         locations_on_ways: locations_on_ways.then_some(
-                            pbfhogg::apply_changes::LocationsOnWays {
+                            pbfhogg::changes::LocationsOnWays {
                                 ignore_missing_nodes,
                             },
                         ),
@@ -3562,14 +3562,7 @@ pub fn run() -> process::ExitCode {
                         allow_version_regression,
                     };
                     opts.validate()?;
-                    run_apply_changes(
-                        &base,
-                        &changes,
-                        output.open(&host)?,
-                        &opts,
-                        &overrides,
-                        &host,
-                    )
+                    run_apply_changes(&base, &changes, output.open(&host)?, &opts, &host)
                 }
                 Command::MergeChanges {
                     changes,
@@ -3582,17 +3575,23 @@ pub fn run() -> process::ExitCode {
                     // The output is checked before the scratch directory is made,
                     // so a missing output directory reports the output.
                     let output = output.open(&host)?;
-                    let mode = if simplify {
-                        pbfhogg::merge_changes::MergeMode::Simplify {
+                    let stats = if simplify {
+                        let options = pbfhogg::changes::SimplifyChangesOptions {
                             allow_version_regression,
-                        }
+                            parallelism: jobs,
+                        };
+                        pbfhogg::changes::simplify_changes(&changes, output, &options, &host)?
                     } else {
                         // Made only where the run may spill (CommandPaths::of).
-                        pbfhogg::merge_changes::MergeMode::Stream {
-                            scratch: paths.create_scratch_if_any(&host)?,
-                        }
+                        let scratch = paths.create_scratch_if_any(&host)?;
+                        let options = pbfhogg::changes::MergeChangesOptions { parallelism: jobs };
+                        pbfhogg::changes::merge_changes(&changes, output, scratch, &options, &host)?
                     };
-                    run_merge_changes(&changes, output, mode, jobs, &host)
+                    stats.write_summary(
+                        &mut host.diagnostics.summary_writer("merge_changes.summary"),
+                        simplify,
+                    )?;
+                    Ok(())
                 }
                 Command::Check {
                     file,
@@ -4395,13 +4394,12 @@ fn run_tags_filter_osc(
     parallelism: pbfhogg::Parallelism,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::tags_filter::osc::tags_filter_osc(
-        changes,
-        output,
-        expressions,
-        parallelism,
-        host,
-    )?;
+    let expressions = expressions
+        .iter()
+        .map(|text| text.parse())
+        .collect::<pbfhogg::Result<Vec<pbfhogg::TagExpression>>>()?;
+    let options = pbfhogg::changes::FilterChangesOptions { parallelism };
+    let stats = pbfhogg::changes::filter_changes(changes, output, &expressions, &options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("tags_filter.osc.summary"))?;
     Ok(())
 }
@@ -4631,29 +4629,25 @@ fn run_diff(
         locations,
     } = flags;
 
-    let options = pbfhogg::diff::DiffOptions {
+    let compare = pbfhogg::changes::CompareOptions {
+        type_filter,
+        locations,
+        parallelism,
+        direct_reads: direct_io,
+    };
+    let options = pbfhogg::changes::DiffOptions {
+        compare,
         suppress_common,
         verbose,
-        type_filter,
-        parallelism,
-        locations,
     };
     let stats = if quiet {
         // The answer is the exit code: count, formatting nothing.
         // `validate_diff` refused every flag that shapes the text.
-        pbfhogg::diff::diff_stats(
-            old,
-            new,
-            type_filter,
-            parallelism,
-            locations,
-            direct_io,
-            host,
-        )?
+        pbfhogg::changes::diff_stats(old, new, &compare, host)?
     } else if let Some(output) = output {
         let output = output.bind(&host.invocation)?;
         let mut out = output.writer()?;
-        let stats = pbfhogg::diff::diff(old, new, &mut out, &options, direct_io, host)?;
+        let stats = pbfhogg::changes::diff(old, new, &mut out, &options, host)?;
         out.finish()?;
         // A diff that found differences is a completed answer, not a
         // failure: its output is published like any other.
@@ -4664,7 +4658,7 @@ fn run_diff(
         // exists, so the run ends with success rather than with the
         // differences status `run` cannot know.
         let mut out = output::buffered();
-        let stats = pbfhogg::diff::diff(old, new, &mut out, &options, direct_io, host)?;
+        let stats = pbfhogg::changes::diff(old, new, &mut out, &options, host)?;
         // Past the comparison the verdict exists: a reader met only at the
         // final flush must not cost it.
         output::tolerate_reader_gone(out.flush())?;
@@ -4838,18 +4832,13 @@ fn run_derive_changes(
     host: &pbfhogg::host::Host,
     scratch: pbfhogg::scratch::RunScratch,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
-    let timestamp = derive_timestamp(update_timestamp, now)?;
-    let stats = pbfhogg::diff::derive::derive_changes(
-        old,
-        new,
-        output,
-        direct_io,
-        increment_version,
-        timestamp,
+    let options = pbfhogg::changes::DeriveChangesOptions {
+        increment_delete_version: increment_version,
+        delete_timestamp: derive_timestamp(update_timestamp, now)?,
         parallelism,
-        host,
-        scratch,
-    )?;
+        direct_reads: direct_io,
+    };
+    let stats = pbfhogg::changes::derive_changes(old, new, output, scratch, &options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("derive.summary"))?;
     // The same verdict as a text diff: an OSC diff that holds changes is a
     // completed answer whose output is published, and exits 1.
@@ -5398,11 +5387,10 @@ fn run_apply_changes(
     base: &std::path::Path,
     changes: &std::path::Path,
     output: pbfhogg::Output,
-    opts: &pbfhogg::apply_changes::MergeOptions,
-    overrides: &HeaderOverrides,
+    opts: &pbfhogg::changes::ApplyChangesOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::apply_changes::merge(base, changes, output, opts, overrides, host)?;
+    let stats = pbfhogg::changes::apply_changes(base, changes, output, opts, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("apply_changes.summary"))?;
     Ok(())
 }
@@ -5418,19 +5406,6 @@ fn run_merge_pbf(
     let stats = pbfhogg::cat::dedupe::merge_pbf(&paths, output, write, overrides, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("cat.dedupe.summary"))?;
     host::note_unverified_claims(stats.passthrough_claimed);
-    Ok(())
-}
-
-fn run_merge_changes(
-    changes: &[PathBuf],
-    output: pbfhogg::Output,
-    mode: pbfhogg::merge_changes::MergeMode,
-    jobs: pbfhogg::Parallelism,
-    host: &pbfhogg::host::Host,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let inputs: Vec<&std::path::Path> = changes.iter().map(AsRef::as_ref).collect();
-    let stats = pbfhogg::merge_changes::merge_changes(&inputs, output, mode, jobs, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("merge_changes.summary"))?;
     Ok(())
 }
 

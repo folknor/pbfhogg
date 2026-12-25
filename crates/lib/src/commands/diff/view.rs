@@ -1206,9 +1206,10 @@ mod tests {
             let options = super::super::DiffOptions {
                 suppress_common,
                 verbose: true,
-                type_filter: None,
-                parallelism: crate::host::Parallelism::from_jobs(2),
-                locations: false,
+                compare: super::super::CompareOptions {
+                    parallelism: crate::host::Parallelism::from_jobs(2),
+                    ..super::super::CompareOptions::default()
+                },
             };
             let mut bytes = Vec::new();
             super::super::diff(
@@ -1216,7 +1217,6 @@ mod tests {
                 new.as_path(),
                 &mut bytes,
                 &options,
-                false,
                 &entrypoint_host(),
             )?;
             Ok::<_, crate::Error>(String::from_utf8(bytes).unwrap())
@@ -1263,9 +1263,11 @@ mod tests {
             let options = super::super::DiffOptions {
                 suppress_common,
                 verbose,
-                type_filter: None,
-                parallelism,
-                locations,
+                compare: super::super::CompareOptions {
+                    parallelism,
+                    locations,
+                    ..super::super::CompareOptions::default()
+                },
             };
             let outputs = pairs.each_ref().map(|[old, new]| {
                 let mut bytes = Vec::new();
@@ -1274,7 +1276,6 @@ mod tests {
                     new.as_path(),
                     &mut bytes,
                     &options,
-                    false,
                     &entrypoint_host(),
                 )
                 .unwrap();
@@ -1321,12 +1322,13 @@ mod tests {
                     old.as_path(),
                     new.as_path(),
                     output,
-                    false,
-                    true,
-                    None,
-                    crate::host::Parallelism::from_jobs(2),
-                    &host,
                     scratch,
+                    &super::super::derive::DeriveChangesOptions {
+                        increment_delete_version: true,
+                        parallelism: crate::host::Parallelism::from_jobs(2),
+                        ..super::super::derive::DeriveChangesOptions::default()
+                    },
+                    &host,
                 )
                 .unwrap();
                 assert_eq!([stats.creates, stats.modifies, stats.deletes], [2, 3, 1]);

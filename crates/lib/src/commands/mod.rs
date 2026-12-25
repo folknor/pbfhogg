@@ -6,12 +6,13 @@
 //! Outputs are written only through `crate::output` and scratch only through
 //! `crate::scratch`; the crate root denies the methods clippy.toml lists.
 
-// The commands. `crates/lib/tests/cancel.rs` reads the `pub mod` lines as the
-// inventory of commands.
+// The commands. `crates/lib/tests/cancel.rs` reads the declarations up to
+// "Used by one group" as the inventory of commands. A group that has its
+// public module (`crate::changes`) keeps its commands private to the crate.
 #[cfg(feature = "transform")]
 pub mod altw;
 #[cfg(feature = "changes")]
-pub mod apply_changes;
+pub(crate) mod apply_changes;
 #[cfg(feature = "transform")]
 pub mod cat;
 #[cfg(feature = "inspect")]
@@ -19,7 +20,7 @@ pub mod check;
 #[cfg(feature = "transform")]
 pub mod degrade;
 #[cfg(feature = "changes")]
-pub mod diff;
+pub(crate) mod diff;
 #[cfg(feature = "inspect")]
 pub mod digest;
 #[cfg(feature = "geojson")]
@@ -33,7 +34,7 @@ pub mod getparents;
 #[cfg(feature = "inspect")]
 pub mod inspect;
 #[cfg(feature = "changes")]
-pub mod merge_changes;
+pub(crate) mod merge_changes;
 #[cfg(feature = "transform")]
 pub mod renumber;
 #[cfg(feature = "transform")]

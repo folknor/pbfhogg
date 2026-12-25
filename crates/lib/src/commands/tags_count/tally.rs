@@ -467,7 +467,7 @@ mod tests {
         Group, block, deltas, dense, field_bytes, field_varint, mutations, packed, plain_node,
         projection_fixtures, relation,
     };
-    use crate::tag_expr::{Expression, parse_expressions, tag_matches};
+    use crate::tag_expr::{TagExpression, parse_expressions, tag_matches};
     use crate::{Element, ElementKind};
 
     /// Rows by (key, value), `None` for a key row.
@@ -487,9 +487,9 @@ mod tests {
     fn walked(
         block: &crate::PrimitiveBlock,
         admits: TypeFilter,
-        expressions: Option<&[Expression]>,
+        expressions: Option<&[TagExpression]>,
     ) -> Counts {
-        let matches = |e: &Expression, kind: ElementKind, k: &str, v: &str| {
+        let matches = |e: &TagExpression, kind: ElementKind, k: &str, v: &str| {
             e.type_filter.admits(kind) && tag_matches(&e.matcher, k, v)
         };
         let mut counts = Counts::new();
@@ -608,7 +608,7 @@ mod tests {
             }
             filter
         };
-        let selections: [(TypeFilter, Option<&[Expression]>); 8] = [
+        let selections: [(TypeFilter, Option<&[TagExpression]>); 8] = [
             (TypeFilter::all(), None),
             (only(ElementKind::Node), None),
             (only(ElementKind::Way), None),

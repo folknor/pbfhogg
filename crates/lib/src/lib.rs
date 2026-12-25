@@ -162,6 +162,8 @@ writer.flush()?;
 // allowances on shared leaves, or individual items where a module also
 // owns children. The full commands build checks them all.
 pub(crate) mod blob_meta;
+#[cfg(feature = "changes")]
+pub mod changes;
 #[cfg(any(
     feature = "changes",
     feature = "subset",
@@ -322,28 +324,32 @@ pub use commands::clean::CleanAttrs;
 #[cfg(feature = "geojson")]
 #[doc(hidden)]
 pub use commands::export;
+// The command line's `--output-header` entry.
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 #[doc(hidden)]
-pub use commands::header_overrides::{FieldOverride, HeaderOverrides, OutputHeaderEntry};
-#[cfg(any(feature = "changes", feature = "subset"))]
-#[doc(hidden)]
-pub use commands::tags_filter;
+pub use commands::header_overrides::OutputHeaderEntry;
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
+pub use commands::header_overrides::{FieldOverride, HeaderOverrides};
 #[cfg(feature = "transform")]
 #[doc(hidden)]
 pub use commands::{altw, cat, degrade, renumber, repack, sort};
-#[cfg(feature = "changes")]
-#[doc(hidden)]
-pub use commands::{apply_changes, diff, merge_changes};
 #[cfg(feature = "inspect")]
 #[doc(hidden)]
 pub use commands::{check, digest, inspect, tags_count};
 #[cfg(feature = "subset")]
 #[doc(hidden)]
-pub use commands::{extract, getid, getparents, time_filter};
+pub use commands::{extract, getid, getparents, tags_filter, time_filter};
 #[doc(hidden)]
 pub use read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
 pub use read::{blob, block, dense, elements, reader};
 pub(crate) use read::{file_reader, frame};
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "inspect",
+    feature = "geojson"
+))]
+pub use tag_expr::TagExpression;
 #[cfg(any(
     feature = "changes",
     feature = "subset",

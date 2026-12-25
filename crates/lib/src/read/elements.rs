@@ -185,7 +185,7 @@ pub enum Element<'a> {
 impl Element<'_> {
     /// The element's ID, whatever its kind: the signed ID the file holds.
     #[inline]
-    pub(crate) fn id(&self) -> i64 {
+    pub fn id(&self) -> i64 {
         match self {
             Element::DenseNode(node) => node.id(),
             Element::Node(node) => node.id(),
@@ -196,7 +196,7 @@ impl Element<'_> {
 
     /// The element's kind; both node representations are nodes.
     #[inline]
-    pub(crate) fn kind(&self) -> ElementKind {
+    pub fn kind(&self) -> ElementKind {
         match self {
             Element::DenseNode(_) | Element::Node(_) => ElementKind::Node,
             Element::Way(_) => ElementKind::Way,

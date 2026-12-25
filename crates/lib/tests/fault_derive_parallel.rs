@@ -8,8 +8,6 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use pbfhogg::diff::derive::derive_changes;
-
 use crate::common::{
     TestNode, generate_nodes, generate_ways, snapshot_dir, write_multi_block_test_pbf,
 };
@@ -71,16 +69,16 @@ fn derive_xml(
         .diff_unit_target_bytes
         .store(unit_bytes, Ordering::Relaxed);
     let osc = dir.join("out.osc");
-    derive_changes(
+    pbfhogg::changes::derive_changes(
         old,
         new,
         crate::common::out(&osc),
-        false,
-        false,
-        None,
-        pbfhogg::Parallelism::from_jobs(jobs),
-        &host,
         crate::common::scratch_in(dir),
+        &pbfhogg::changes::DeriveChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+            ..pbfhogg::changes::DeriveChangesOptions::default()
+        },
+        &host,
     )
     .unwrap_or_else(|e| panic!("jobs {jobs}, unit {unit_bytes}: {}", e.report()));
     std::fs::read_to_string(&osc).unwrap()
@@ -129,16 +127,16 @@ fn derive_gz(
     let scratch = dir.join("scratch");
     std::fs::create_dir(&scratch).unwrap();
     let osc = dir.join("out.osc.gz");
-    derive_changes(
+    pbfhogg::changes::derive_changes(
         old,
         new,
         crate::common::out(&osc),
-        false,
-        false,
-        None,
-        pbfhogg::Parallelism::from_jobs(jobs),
-        &host,
         crate::common::scratch_in(&scratch),
+        &pbfhogg::changes::DeriveChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(jobs),
+            ..pbfhogg::changes::DeriveChangesOptions::default()
+        },
+        &host,
     )
     .unwrap_or_else(|e| {
         panic!(
@@ -189,16 +187,16 @@ fn fault_injection_derive_unit_panic_surfaces_and_sweeps_scratch() {
     let scratch = dir.path().join("scratch");
     std::fs::create_dir(&scratch).unwrap();
     let osc = dir.path().join("changes.osc.gz");
-    derive_changes(
+    pbfhogg::changes::derive_changes(
         &old,
         &new,
         crate::common::out(&osc),
-        false,
-        false,
-        None,
-        pbfhogg::Parallelism::from_jobs(3),
-        &crate::common::test_host(),
         crate::common::scratch_in(&scratch),
+        &pbfhogg::changes::DeriveChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(3),
+            ..pbfhogg::changes::DeriveChangesOptions::default()
+        },
+        &crate::common::test_host(),
     )
     .unwrap();
     assert!(snapshot_dir(&scratch).is_empty());
@@ -214,16 +212,16 @@ fn fault_injection_derive_unit_panic_surfaces_and_sweeps_scratch() {
     // it would be refused before any unit ran.
     let faulted_osc = dir.path().join("faulted.osc.gz");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        derive_changes(
+        pbfhogg::changes::derive_changes(
             &old,
             &new,
             crate::common::out(&faulted_osc),
-            /* direct_io */ false,
-            /* increment_version */ false,
-            /* delete timestamp */ None,
-            pbfhogg::Parallelism::from_jobs(3),
-            &host,
             crate::common::scratch_in(&scratch),
+            &pbfhogg::changes::DeriveChangesOptions {
+                parallelism: pbfhogg::Parallelism::from_jobs(3),
+                ..pbfhogg::changes::DeriveChangesOptions::default()
+            },
+            &host,
         )
     }));
 

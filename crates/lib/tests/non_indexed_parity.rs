@@ -1193,27 +1193,23 @@ fn apply_changes_non_indexed_parity() {
 "#,
     );
 
-    let opts = pbfhogg::apply_changes::MergeOptions {
+    let opts = pbfhogg::changes::ApplyChangesOptions {
         write: forced(),
-        locations_on_ways: None,
-        parallelism: pbfhogg::Parallelism::Auto,
-        allow_version_regression: false,
+        ..pbfhogg::changes::ApplyChangesOptions::default()
     };
-    pbfhogg::apply_changes::merge(
+    pbfhogg::changes::apply_changes(
         &in_idx,
         &osc,
         crate::common::out(&out_idx),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge indexed");
-    pbfhogg::apply_changes::merge(
+    pbfhogg::changes::apply_changes(
         &in_non,
         &osc,
         crate::common::out(&out_non),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge non-indexed");
@@ -1512,16 +1508,16 @@ fn write_derive_pair(dir: &Path) -> [std::path::PathBuf; 4] {
 
 fn derive_text(dir: &Path, old: &Path, new: &Path, name: &str) -> String {
     let osc = dir.join(name);
-    pbfhogg::diff::derive::derive_changes(
+    pbfhogg::changes::derive_changes(
         old,
         new,
         crate::common::out(&osc),
-        false,
-        false,
-        None,
-        pbfhogg::Parallelism::from_jobs(1),
-        &crate::common::test_host(),
         crate::common::scratch_in(dir),
+        &pbfhogg::changes::DeriveChangesOptions {
+            parallelism: pbfhogg::Parallelism::from_jobs(1),
+            ..pbfhogg::changes::DeriveChangesOptions::default()
+        },
+        &crate::common::test_host(),
     )
     .expect("derive_changes");
     std::fs::read_to_string(&osc).expect("read derived OSC")
@@ -1529,18 +1525,18 @@ fn derive_text(dir: &Path, old: &Path, new: &Path, name: &str) -> String {
 
 fn diff_text(old: &Path, new: &Path) -> String {
     let mut out = Vec::new();
-    pbfhogg::diff::diff(
+    pbfhogg::changes::diff(
         old,
         new,
         &mut out,
-        &pbfhogg::diff::DiffOptions {
-            suppress_common: false,
+        &pbfhogg::changes::DiffOptions {
+            compare: pbfhogg::changes::CompareOptions {
+                parallelism: pbfhogg::Parallelism::from_jobs(1),
+                ..pbfhogg::changes::CompareOptions::default()
+            },
             verbose: true,
-            type_filter: None,
-            parallelism: pbfhogg::Parallelism::from_jobs(1),
-            locations: false,
+            ..pbfhogg::changes::DiffOptions::default()
         },
-        false,
         &crate::common::test_host(),
     )
     .expect("diff");

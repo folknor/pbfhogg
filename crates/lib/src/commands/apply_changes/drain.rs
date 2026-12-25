@@ -1074,7 +1074,7 @@ fn dispatch_variant(
 
 /// Flush the in-flight contiguous `copy_file_range` run as a single
 /// `write_raw_copy(&input_file, start, len)` call. A run only exists on the
-/// `Route::Splice` route, which `merge()` selects when the output backend can
+/// `Route::Splice` route, which `apply_changes_to` selects when the output backend can
 /// splice.
 ///
 /// On the indexed Germany daily apply, the largest range was 5.08 MB

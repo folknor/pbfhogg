@@ -44,7 +44,7 @@ pub(crate) fn merge(
     )?;
 
     // The library publishes the output (fsync, rename, directory sync)
-    // inside `merge`, which is not the measured work, so the output stops
+    // inside `apply_changes`, which is not the measured work, so the output stops
     // the clock itself when publication begins.
     let start = Instant::now();
     let work_elapsed = Arc::new(OnceLock::new());
@@ -54,25 +54,16 @@ pub(crate) fn merge(
             work_elapsed.set(start.elapsed()).ok();
         })
     };
-    let opts = pbfhogg::apply_changes::MergeOptions {
+    let opts = pbfhogg::changes::ApplyChangesOptions {
         write: WriteOptions {
             compression: target.compression,
             backend,
             direct_reads: false,
             force: true,
         },
-        locations_on_ways: None,
-        parallelism: pbfhogg::Parallelism::Auto,
-        allow_version_regression: false,
+        ..pbfhogg::changes::ApplyChangesOptions::default()
     };
-    let stats = pbfhogg::apply_changes::merge(
-        base,
-        changes,
-        output,
-        &opts,
-        &pbfhogg::HeaderOverrides::default(),
-        host,
-    )?;
+    let stats = pbfhogg::changes::apply_changes(base, changes, output, &opts, host)?;
     let Some(elapsed) = work_elapsed.get() else {
         return Err(crate::Failure::Message(
             "merge: the output was published without stopping the timer".to_owned(),

@@ -18,7 +18,7 @@ pub(super) struct RelationScanOutput {
     pub(super) member_way_ids: Option<IdSet>,
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn collect_relation_member_ids_indexed(
     input: &crate::read::input::PinnedInput,
     blob_meta: &[BlobMeta],

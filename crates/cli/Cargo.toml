@@ -52,7 +52,7 @@ default = []
 # can apply the same `--features commands` flag to each without
 # pbfhogg-cli rejecting the unknown feature.
 commands = []
-hotpath = ["pbfhogg/hotpath"]
+hotpath = ["dep:hotpath", "pbfhogg/hotpath"]
 # Implies the package's own `hotpath`, as the library's does: dependency
 # features never propagate back, so without it a `cfg(feature = "hotpath")`
 # item here would vanish from an allocation build.
@@ -70,7 +70,7 @@ clap = { version = "4.6.1", features = ["derive"] }
 serde_json.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
 rayon = "1.12.0"
-hotpath = "0.34.0"
+hotpath = { version = "0.34.0", optional = true }
 # sigwait / pthread_sigmask / _exit for SIGINT and SIGTERM (src/signals.rs).
 libc = "0.2.191"
 

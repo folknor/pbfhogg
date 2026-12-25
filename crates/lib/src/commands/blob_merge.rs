@@ -323,7 +323,7 @@ struct ScanRules {
 /// aligned reads that bypass the page cache (where the filesystem honours
 /// `O_DIRECT`; `crate::direct_io` names the ones that may not). Without the
 /// `linux-direct-io` feature it is refused before any input is walked.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn index_inputs(
     inputs: &[PinnedInput],
     policy: &IndexPolicy,
@@ -1773,7 +1773,7 @@ impl RunResources {
 /// [`OVERLAP_RUN_CHANNEL_DEPTH`]: crate::tunables::OVERLAP_RUN_CHANNEL_DEPTH
 /// [`OVERLAP_RUN_WINDOW_PER_WORKER`]: crate::tunables::OVERLAP_RUN_WINDOW_PER_WORKER
 /// [`SWEEP_PINNED_BYTES`]: crate::tunables::SWEEP_PINNED_BYTES
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(in crate::commands) fn write_dedupe_plan(
     plan: &Plan,
     sources: &Sources,
@@ -1788,7 +1788,7 @@ pub(in crate::commands) fn write_dedupe_plan(
 
 pub(super) use sweep::ranges::{Config as RangeConfig, Mode as RangeMode};
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn write_sort_plan(
     plan: &Plan,
     sources: &Sources,

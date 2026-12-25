@@ -217,7 +217,7 @@ pub fn merge_changes(
 }
 
 /// [`merge_changes`] writing to a borrowed output it does not publish.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn merge_changes_to(
     inputs: &[&Path],
     output: &crate::output::BoundOutput,
@@ -598,7 +598,7 @@ impl OscWriter {
     }
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn write_streaming(
     plan: &stream::Plan<'_>,
     output: &crate::output::BoundOutput,

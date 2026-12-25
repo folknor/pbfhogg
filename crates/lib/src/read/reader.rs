@@ -252,7 +252,7 @@ impl<R: Read + Send> ElementReader<R> {
     /// # }
     /// # foo().unwrap();
     /// ```
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn for_each<F>(self, f: F) -> Result<()>
     where
         F: for<'a> FnMut(Element<'a>),
@@ -319,7 +319,7 @@ impl<R: Read + Send> ElementReader<R> {
     /// versions. File order is blob, group and element order, except inside a group
     /// carrying several element fields, which is read in the order of
     /// [`PrimitiveBlock::elements`], not its field order.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn for_each_pipelined<F>(self, f: F) -> Result<()>
     where
         F: for<'a> FnMut(Element<'a>),

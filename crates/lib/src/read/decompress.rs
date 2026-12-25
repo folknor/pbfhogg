@@ -679,7 +679,7 @@ impl<'raw, 'scratch> DecodedPayload<'raw, 'scratch> {
 
 /// Decode a serialized Blob without copying its raw payload or constructing
 /// an intermediate `WireBlob`. Compressed payloads inflate into scratch.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn decompress_blob_raw<'raw, 'scratch>(
     raw_blob: &'raw [u8],
     buf: &'scratch mut Vec<u8>,

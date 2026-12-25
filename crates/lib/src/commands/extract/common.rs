@@ -1026,7 +1026,7 @@ pub(super) fn add_plain_node(
 /// growing id sets would emit its nodes again in its way and relation
 /// phases. For indexed PBFs the filter is a no-op (each blob is homogeneous
 /// by type, pre-routed to its phase).
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn extract_block_pass2<O: BlockSink + ?Sized>(
     block: &SelectionBlock,
     ids: &ExtractPass2IdSets<'_>,

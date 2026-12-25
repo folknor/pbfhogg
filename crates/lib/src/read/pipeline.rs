@@ -885,7 +885,7 @@ where
     clippy::too_many_lines,
     clippy::too_many_arguments
 )]
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn run_pipeline<R, X, F>(
     mut blob_reader: BlobReader<R>,
     rec: &crate::host::Recorder,

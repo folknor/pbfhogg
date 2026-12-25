@@ -78,7 +78,7 @@ impl ParseScratch {
     /// `bytes` as a validated block ([`BlockBuffer::block`]). The sequential
     /// loops and worker pools that reuse scratch across blocks build theirs
     /// here.
-    #[hotpath::measure]
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[expect(
         clippy::redundant_closure_for_method_calls,
         reason = "the method path `BlockBuffer::block` is not generic over the buffer's lifetime"

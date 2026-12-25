@@ -229,7 +229,7 @@ pub fn tags_filter_osc(
 ///
 /// Memory is the readers' bounded in-flight batches; nothing of the output
 /// is retained.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn tags_filter_osc_to(
     input: &Path,
     output: &crate::output::BoundOutput,

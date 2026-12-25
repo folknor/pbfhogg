@@ -167,7 +167,7 @@ impl DiffStats {
 /// is used as it is. Where a later open cannot reach the pinned file, an
 /// input replaced mid-run fails with `InputReplaced`; text already written
 /// to `output` by then stays written.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn diff<'a, 'b>(
     old: impl Into<InputSource<'a>>,
     new: impl Into<InputSource<'b>>,
@@ -202,7 +202,7 @@ pub fn diff<'a, 'b>(
 /// `deleted` are exact when the skipped pairs' claims are. It does no output
 /// I/O and omits the indexed metadata checks that supply printed versions.
 /// The inputs are pinned as in [`diff`].
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn diff_stats<'a, 'b>(
     old: impl Into<InputSource<'a>>,
     new: impl Into<InputSource<'b>>,

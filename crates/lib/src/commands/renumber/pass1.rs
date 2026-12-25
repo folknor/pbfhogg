@@ -32,7 +32,7 @@ impl super::RewriteWorker for Pass1Worker {
 /// Rewrite every node blob `tasks` hands out, in its order. The totals'
 /// overflow holds the node IDs `node_id_set` had no pre-allocated chunk for,
 /// which the caller must `insert` before building the rank index.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn pass1_parallel_scan(
     tasks: &mut dyn Iterator<Item = NodeTask>,
     shared_file: &crate::read::input::InputFile,

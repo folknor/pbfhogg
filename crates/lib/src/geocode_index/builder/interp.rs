@@ -169,7 +169,7 @@ pub(super) struct Resolution {
 /// Resolve every interpolation way from the address points on its nodes
 /// (see the module documentation for the rule). Reads address points from
 /// mmap'd addr_points.bin.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn resolve_interpolation_ways_mmap(
     interp_ways: Vec<SlimInterpWay>,
     addr_points: Table<'_, AddrPoint>,

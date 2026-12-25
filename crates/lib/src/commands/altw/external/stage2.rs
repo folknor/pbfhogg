@@ -175,7 +175,7 @@ impl Requests<'_, '_, '_> {
     }
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn prepare_bucket<C: ShardCodec>(
     codec: C,
     requests: &Requests<'_, '_, '_>,
@@ -513,7 +513,7 @@ impl<R> WorkerBufs<R> {
     }
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn node_join<C: ShardCodec>(
     codec: C,
     job: &Stage2Job<'_, '_>,

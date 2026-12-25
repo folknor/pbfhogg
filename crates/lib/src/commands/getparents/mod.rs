@@ -74,7 +74,7 @@ pub fn getparents<'a>(
 }
 
 /// [`getparents`] writing to a borrowed output it does not publish.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn getparents_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,

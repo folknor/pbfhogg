@@ -115,7 +115,7 @@ pub fn merge_pbf<'a, S: Into<InputSource<'a>> + Copy>(
 }
 
 /// [`merge_pbf`] writing to a borrowed output it does not publish.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn merge_pbf_to<'a, S: Into<InputSource<'a>> + Copy>(
     inputs: &[S],
     output: &crate::output::BoundOutput,

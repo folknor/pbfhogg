@@ -347,7 +347,7 @@ fn violation_to_json(v: &IdViolation) -> serde_json::Value {
 /// order and every other finding. Under a `type_filter` only the selected
 /// kinds' blobs are decoded, so a lie in another kind's blob goes unseen;
 /// `check --index` is the verifier of every claim.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn verify_ids<'a>(
     input: impl Into<InputSource<'a>>,
     opts: &VerifyIdsOptions,

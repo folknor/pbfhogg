@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Library builds without profiling enabled no longer require `hotpath` or
+  `hotpath-macros`. Enabling `hotpath` elsewhere in an application's dependency
+  graph no longer instruments pbfhogg implicitly.
+
 ## 0.7.1 - 2026-12-14
 
 ### Fixed

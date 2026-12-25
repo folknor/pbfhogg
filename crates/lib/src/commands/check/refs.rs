@@ -291,7 +291,7 @@ fn append_capped_missing_refs(
 /// only under `check_relations`, so without it a lie there goes unseen;
 /// `check --index` is the verifier of every claim. An unindexed blob claims
 /// nothing, and the combined phase takes each element by its own kind.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn check_refs<'a>(
     input: impl Into<InputSource<'a>>,
     opts: &CheckRefsOptions,

@@ -921,7 +921,7 @@ pub(super) fn validate_blob_slots(byte_len: usize, record: &[u8], blob_idx: usiz
 /// Delta-encode a blob for the scratch and straddler routes. Whole blobs
 /// admitted in memory use the same slot codec to build the output fields
 /// directly in stage 4.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn encode_blob_payload_from_record(
     coord_bytes: &[u8],
     record: &[u8],

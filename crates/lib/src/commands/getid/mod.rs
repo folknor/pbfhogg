@@ -450,7 +450,7 @@ pub fn getid<'a>(
 }
 
 /// [`getid`] writing to a borrowed output it does not publish.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn getid_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
@@ -567,7 +567,7 @@ pub fn removeid<'a>(
 }
 
 /// [`removeid`] writing to a borrowed output it does not publish.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn removeid_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,

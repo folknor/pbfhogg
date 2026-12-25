@@ -124,7 +124,7 @@ pub struct PairOutcome {
 ///
 /// What [`verify_ids`](super::verify_ids::verify_ids) returns as an error;
 /// the reference check's errors are in [`PairOutcome::refs`].
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn check_ids_and_refs<'a>(
     input: impl Into<InputSource<'a>>,
     ids: &VerifyIdsOptions,

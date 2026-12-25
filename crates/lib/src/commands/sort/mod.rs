@@ -138,7 +138,7 @@ pub fn sort_with<'a>(
 }
 
 /// [`sort_with`] writing to a borrowed output it does not publish.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn sort_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,

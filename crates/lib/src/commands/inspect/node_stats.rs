@@ -428,7 +428,7 @@ impl CoordScratch {
 /// [`PinnedInput`](crate::read::input::PinnedInput)); a caller's pin is used
 /// as it is. Where a later open cannot reach the pinned file, an input
 /// replaced mid-run fails with `InputReplaced`.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn node_stats<'a>(
     input: impl Into<InputSource<'a>>,
     direct_io: bool,

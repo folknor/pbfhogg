@@ -564,7 +564,7 @@ pub(super) struct FusedCellAssignmentParams<'a> {
 /// Stage B runs separately on the two bucket trees, assigning file offsets
 /// in bucket order and writing the encoded ranges on the executor.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn bucketed_cell_assignment_fused(
     p: &FusedCellAssignmentParams<'_>,
 ) -> Result<(u32, u32)> {
@@ -1369,7 +1369,7 @@ pub(super) fn admin_frame_within_bound(poly: &AssembledPolygon) -> bool {
 
 /// Every polygon's admin cells. The caller has dropped the polygons that
 /// fail `admin_frame_within_bound`.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn assign_admin_cells(
     polygons: &[AssembledPolygon],
     admin_level: u8,

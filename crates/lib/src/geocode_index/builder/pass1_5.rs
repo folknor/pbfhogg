@@ -482,7 +482,7 @@ fn project_way_blob(
 /// Pass 1.5: validate the fields the way scan uses and build the geocode-relevant way store
 /// (`super::way_store`) while filling the referenced-node set.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn run_pass1_5(
     way_schedule: &[ScheduledBlob],
     max_node_id: i64,

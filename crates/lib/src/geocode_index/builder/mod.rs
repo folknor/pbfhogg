@@ -224,7 +224,7 @@ pub fn build_geocode_index<'a>(
 /// [`build_geocode_index`] up to, and not including, publication. The
 /// profiler span sits here so it ends where the work ends: the fsync and the
 /// directory swap that follow are the output's, not the build's.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn build_geocode_index_to(
     input: crate::read::input::InputSource<'_>,
     config: &BuildConfig,

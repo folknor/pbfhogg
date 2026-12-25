@@ -109,7 +109,7 @@ pub fn time_filter<'a>(
 }
 
 /// [`time_filter`] writing to a borrowed output it does not publish.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn time_filter_to(
     input: InputSource<'_>,
     output: &crate::output::BoundOutput,
@@ -396,7 +396,7 @@ struct Selection {
 
 /// Select one blob's versions and encode what it decides; see the section
 /// comment above.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn select_blob(
     buffer: BlockBuffer<'_>,
     cutoff: i64,
@@ -774,7 +774,7 @@ impl Stitch<'_> {
     }
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn time_filter_history(
     reader: ElementReader<crate::file_reader::FileReader>,
     writer: &mut PbfWriter<crate::file_writer::FileWriter>,
@@ -838,7 +838,7 @@ fn time_filter_history(
 /// genuine working set, not retention. The migration mirrors the
 /// `cat --clean` (`b347c0a`, 28.9 GB -> 750 MB) and `check --ids`
 /// (`516129e`, 29.2 GB -> 504 MB) precedents.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn time_filter_snapshot(
     input: &PinnedInput,
     writer: &mut PbfWriter<crate::file_writer::FileWriter>,
@@ -969,7 +969,7 @@ fn snapshot_gate(
     Ok(Some(()))
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn filter_block_snapshot(
     block: &PrimitiveBlock,
     cutoff_timestamp: i64,

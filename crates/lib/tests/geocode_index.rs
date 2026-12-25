@@ -1,7 +1,7 @@
 //! Reverse-geocode coverage on synthetic inputs.
 //!
-//! The index builder lives behind the `commands` feature (and the
-//! reader behind `geocode-reader`, which `commands` enables). Builder/query
+//! The index builder lives behind the `geocode-builder` feature (and the
+//! reader behind `geocode-reader`, which that enables). Builder/query
 //! integration lives here; independently encoded reader fixtures live in
 //! `geocode_reader.rs`.
 
@@ -1991,6 +1991,7 @@ fn an_inline_value_near_zero_does_not_witness_an_exact_zero() {
 /// End to end: a node-backed file, then default add-locations-to-ways
 /// output from it, which keeps only the tagged nodes, answer every query
 /// alike.
+#[cfg(feature = "commands")] // uses pbfhogg::altw
 #[test]
 fn default_add_locations_output_answers_as_its_source_does() {
     let dir = crate::common::test_scratch();

@@ -498,7 +498,7 @@ fn build_generation(
     // description.
 
     // Validate input
-    crate::commands::require_indexdata(
+    crate::read::probe::require_indexdata(
         input,
         config.direct_io,
         config.allow_unindexed,

@@ -167,7 +167,7 @@ fn plan_merge(
 
     // Validate inputs have indexdata
     for input in &pins {
-        crate::commands::require_indexdata(
+        crate::read::probe::require_indexdata(
             input,
             opts.direct_reads,
             opts.force,

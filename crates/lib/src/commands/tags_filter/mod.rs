@@ -6,13 +6,14 @@ pub mod osc;
 use super::tag_select::{MaskScratch, TagPredicates, blob_filter_from_expressions};
 use super::{
     HeaderOverrides, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local, flush_local, require_indexdata, writer_from_header,
+    ensure_way_capacity_local, flush_local, writer_from_header,
 };
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::idset::IdSet;
 use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, Selection};
 use crate::read::input::{InputSource, PinnedInput};
+use crate::read::probe::require_indexdata;
 use crate::tag_expr::{Expression, parse_expressions};
 use crate::write::WriteOptions;
 use crate::{BlobFilter, Element, ElementReader, PrimitiveBlock};

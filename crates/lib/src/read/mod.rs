@@ -25,7 +25,7 @@ pub(crate) mod pipeline_metrics;
 pub(crate) mod positional;
 pub(crate) mod positional_source;
 pub(crate) mod probe;
-#[cfg(any(feature = "commands", test))]
+#[cfg(any(feature = "commands", feature = "geocode-builder", test))]
 pub(crate) mod project_ids;
 pub(crate) mod read_buf;
 pub mod reader;

@@ -453,7 +453,7 @@ fn points_are_collinear(len: usize, at: &impl Fn(usize) -> (i64, i64)) -> bool {
 /// containment frame, so it has no even-odd interior. Simplification can
 /// flatten a ring that had one; the geocode builder stores the unsimplified
 /// ring then.
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) fn ring_is_collinear(len: usize, at: impl Fn(usize) -> (i32, i32)) -> bool {
     let lon = |i: usize| i64::from(at(i).1);
     let unwraps = len > 1 && (0..len).any(|i| (lon((i + 1) % len) - lon(i)).abs() > HALF_TURN_E7);
@@ -666,7 +666,7 @@ fn lifted_delta(a: i64, b: i64) -> i64 {
 /// rotation (its raw edges compare at about 180 degrees, so whether f64
 /// calls it crossing is decided by conversion rounding, not by the data).
 /// The geocode builder withholds the relation of a ring that fails.
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) fn frame_is_start_invariant(ring: &[(i32, i32)]) -> bool {
     let n = ring.len();
     if n < 2 {
@@ -697,7 +697,7 @@ pub(crate) fn frame_is_start_invariant(ring: &[(i32, i32)]) -> bool {
 /// lift of every rotation is the same closed path translated, so the exact
 /// result is the same for every rotation, and only its sign follows the
 /// direction.
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) fn lifted_doubled_area(ring: &[(i32, i32)]) -> i128 {
     let Some(&(first_lat, first_lon)) = ring.first() else {
         return 0;
@@ -724,12 +724,12 @@ pub(crate) struct OuterFrame {
     wraps: bool,
     /// Whether the ring passed [`frame_is_start_invariant`], which the
     /// boundary-point shortcut in [`OuterFrame::owns`] rests on.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     start_invariant: bool,
     /// Built on the first [`OuterFrame::owns`] call: `None` for a ring that
     /// is not start-invariant, otherwise its points known to lie on its
     /// boundary ([`OuterFrame::boundary_points`]).
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     boundary: std::cell::OnceCell<Option<FxHashSet<(i64, i64)>>>,
 }
 
@@ -740,9 +740,9 @@ impl OuterFrame {
         Self {
             doubled: frame.iter().map(|&(x, y)| (2 * x, 2 * y)).collect(),
             wraps,
-            #[cfg(feature = "commands")]
+            #[cfg(feature = "geocode-builder")]
             start_invariant: frame_is_start_invariant(ring),
-            #[cfg(feature = "commands")]
+            #[cfg(feature = "geocode-builder")]
             boundary: std::cell::OnceCell::new(),
         }
     }
@@ -756,7 +756,7 @@ impl OuterFrame {
     /// and a ring that does not wrap meets a seam point's other spelling
     /// only at the extreme of its range. A witness in this set therefore
     /// abstains without a scan, and the answer is the one the scan gives.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     fn boundary_points(&self) -> Option<&FxHashSet<(i64, i64)>> {
         self.boundary
             .get_or_init(|| {
@@ -830,7 +830,7 @@ impl OuterFrame {
     /// stretch of nodes with its outer costs one scan per strict witness
     /// tried, not one per contact. A hole lying along an outer edge at
     /// points that are neither still costs a scan per such witness.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     pub(crate) fn owns(&self, hole: &[(i32, i32)]) -> bool {
         let mut vertices: Vec<(i64, i64)> = hole
             .iter()
@@ -853,7 +853,7 @@ impl OuterFrame {
 
     /// The answer of the first strict witness among `points` (doubled
     /// `(lat, lon)`) in sorted order.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     fn first_strict(&self, points: &mut Vec<(i64, i64)>) -> Option<bool> {
         points.sort_unstable();
         points.dedup();
@@ -866,7 +866,7 @@ impl OuterFrame {
         })
     }
 
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     fn strict_answer(&self, px: i64, py: i64) -> Option<bool> {
         match self.side(px, py) {
             Side::Inside => Some(true),
@@ -882,7 +882,7 @@ mod tests {
     use super::{Ring, RingMember, RingRefusal, assemble_rings};
 
     /// `(lon, lat)` whole degrees to a closed `(lat_e7, lon_e7)` ring.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     fn closed(lonlat: &[(i32, i32)]) -> Vec<(i32, i32)> {
         let mut ring: Vec<(i32, i32)> = lonlat
             .iter()
@@ -896,7 +896,7 @@ mod tests {
     /// rings crossing the seam do; a ring winding a pole, a ring whose lift
     /// spans a full turn without winding, and a crossing ring with an edge of
     /// exactly half a turn do not, in every rotation.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     #[test]
     fn start_invariant_frames() {
         use super::frame_is_start_invariant as ok;

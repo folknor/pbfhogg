@@ -6,12 +6,13 @@
 //! # Feature gates
 //!
 //! - `geocode-reader`: enables `reader::Reader` and its S2 dependency.
-//! - `commands`: enables the builder (implies `geocode-reader`).
+//! - `geocode-builder`: enables `builder` (implies `geocode-reader`). 64-bit
+//!   targets only.
 
 pub mod format;
 
 #[cfg(feature = "geocode-reader")]
 pub mod reader;
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub mod builder;

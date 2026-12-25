@@ -294,10 +294,11 @@ NAME` list each harness in turn to find one test.
   gate on those means the same thing in all three packages. `commands` does not: in
   `pbfhogg` it is on by default, in `pbfhogg-cli` it is a no-op feature
   that a sweep may leave off while the library has it on. A
-  `cfg(feature = "commands")` (or `geocode-reader`) gate in a shared
-  helper would therefore silently drop CLI tests out of those sweeps, so
+  `cfg(feature = "commands")` gate in a shared helper, or one on a library
+  feature pbfhogg-cli does not declare (`osc`, `geocode-reader`,
+  `geocode-builder`), would therefore silently drop CLI tests out of those sweeps, so
   the `no-library-feature-gates-in-tests-common` textlint rule in
-  `brokkr.toml` bans both gates under `crates/lib/tests/common/`; gate the `mod`
+  `brokkr.toml` bans all four gates under `crates/lib/tests/common/`; gate the `mod`
   line in `crates/lib/tests/all.rs` instead. A helper crate would see only its
   own features, and its dependency on the library would have to keep
   `commands` off for the `minimal` sweep. `crates/lib/tests/common/` holds fixtures
@@ -449,12 +450,14 @@ features and targets are in `brokkr.d/checks.toml`, the one inventory) run
 the CLI tests against a binary with the hook cfg and both platform
 features, one without the platform features (pbfhogg-cli's default build),
 and the same two shapes again for musl. No sweep pre-builds the binary
-(`build_packages`): cargo builds it for each test build. The `minimal`
-and `geocode-reader` sweeps stay library-only: the CLI's lib dep would turn
-`commands` back on. The `geocode-reader` sweep runs
+(`build_packages`): cargo builds it for each test build. The `minimal`,
+`geocode-reader` and `geocode-builder` sweeps stay library-only: the CLI's
+lib dep would turn `commands` back on. The `geocode-reader` sweep runs
 `crates/lib/tests/geocode_reader.rs`, declared under that feature in
 `crates/lib/tests/all.rs`: reader contracts on index records it encodes
-itself, with no command builder, so they keep running without `commands`. `brokkr test NAME` searches one package,
+itself, with no index builder, so they keep running without `commands`. The
+`geocode-builder` sweep, in the gate only, runs `crates/lib/tests/geocode_index.rs`
+and the builder's unit tests without `commands`. `brokkr test NAME` searches one package,
 `[test] default_package = "pbfhogg"`; a CLI test needs
 `brokkr test -p pbfhogg-cli NAME`.
 

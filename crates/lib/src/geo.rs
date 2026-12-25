@@ -994,7 +994,7 @@ fn dp_split(pts: &[(f64, f64)], start: usize, end: usize, tolerance_sq: f64) -> 
 // ---------------------------------------------------------------------------
 
 mod rings;
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) use rings::{
     OuterFrame, frame_is_start_invariant, lifted_doubled_area, ring_is_collinear,
 };

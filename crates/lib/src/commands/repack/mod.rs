@@ -14,10 +14,11 @@ mod encode;
 mod partition;
 mod spool;
 
-use super::{HeaderOverrides, Result, require_indexdata, writer_from_header};
+use super::{HeaderOverrides, Result, writer_from_header};
 use crate::ElementKind;
 use crate::ElementReader;
 use crate::read::input::InputSource;
+use crate::read::probe::require_indexdata;
 use crate::scan::classify::{KindClaims, KindSchedules};
 use crate::write::WriteOptions;
 

@@ -9,11 +9,17 @@
   along. If such a build breaks, add `features = ["osc"]` for
   `pbfhogg::osc`, or `features = ["commands"]` for `pbfhogg::cat`,
   `pbfhogg::sort`, `pbfhogg::HeaderOverrides` and everything else a command
-  uses. `commands` includes `osc`. Reading, writing, `has_indexdata` and
+  uses. Building a geocode index needs only the new `geocode-builder`.
+  `commands` includes `osc` and `geocode-builder`. Reading, writing, `has_indexdata` and
   `has_tagdata` need no feature. Builds with default features, and the CLI,
   are unaffected.
 - `pbfhogg::cat::CleanAttrs`, which `extract` takes too, is now
   `pbfhogg::CleanAttrs`, whatever features a build enables.
+
+### Added
+
+- A `geocode-builder` library feature: `geocode_index::builder` without the
+  other commands. It includes `geocode-reader`.
 
 ### Changed
 

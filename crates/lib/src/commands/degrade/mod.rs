@@ -94,7 +94,7 @@ use rustc_hash::FxHashSet;
 
 use super::{
     HeaderOverrides, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local, flush_local, require_indexdata, writer_from_header_bytes,
+    ensure_way_capacity_local, flush_local, writer_from_header_bytes,
 };
 use crate::ElementKind;
 use crate::blob::BlobKind;
@@ -112,6 +112,7 @@ use crate::owned::{
 use crate::read::block::NoProjection;
 use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::input::InputSource;
+use crate::read::probe::require_indexdata;
 use crate::scan::classify::{KindSchedules, PhasedRest, parallel_project_phase};
 use crate::write::WriteOptions;
 use crate::writer::{Compression, PbfWriter, strip_blob_header_fields};

@@ -26,6 +26,9 @@ use crate::HeaderBlock;
 use crate::error::{Error, Result};
 use crate::file_reader::FileReader;
 use crate::frame::Frames;
+use crate::read::probe::{
+    front_frames, indexdata_policy, leading_header_frame, probe_to_first_data_blob,
+};
 
 /// Where a failure on the header frame sits: the input, blob 0, byte 0 (the
 /// location the header readers this replaced stamped).
@@ -80,13 +83,13 @@ impl<'a> InputFront<'a> {
     ) -> Result<Self> {
         let source = source.into();
         let path = source.path();
-        let mut frames = super::front_frames(
+        let mut frames = front_frames(
             FileReader::open_in(source, direct_io, &host.invocation)?,
             path,
             &host.diagnostics,
             &host.invocation,
         );
-        super::leading_header_frame(&mut frames, path)?;
+        leading_header_frame(&mut frames, path)?;
         let mut header_payload = Vec::new();
         frames.read_payload(&mut header_payload)?;
         Ok(Self {
@@ -125,7 +128,7 @@ impl<'a> InputFront<'a> {
     }
 
     /// Whether the first OsmData blob carries indexdata, the hint
-    /// [`super::has_indexdata`] answers (a file with no data blob counts as
+    /// [`has_indexdata`](crate::read::probe::has_indexdata) answers (a file with no data blob counts as
     /// indexed). Read on the first call, which releases the descriptor.
     pub(crate) fn indexed(&mut self) -> Result<bool> {
         if let Some((indexed, _)) = self.hint {
@@ -135,12 +138,12 @@ impl<'a> InputFront<'a> {
             .frames
             .take()
             .ok_or_else(|| Error::internal("input front: reader released before the hint"))?;
-        let hint = super::probe_to_first_data_blob(&mut frames)?;
+        let hint = probe_to_first_data_blob(&mut frames)?;
         self.hint = Some(hint);
         Ok(hint.0)
     }
 
-    /// [`super::require_indexdata`] on this front's hint: the same policy,
+    /// [`require_indexdata`](crate::read::probe::require_indexdata) on this front's hint: the same policy,
     /// reason and forced-run Note, without another open.
     pub(crate) fn require_indexdata(
         &mut self,
@@ -149,7 +152,7 @@ impl<'a> InputFront<'a> {
         host: &crate::host::Entered<'_>,
     ) -> Result<bool> {
         let present = self.indexed()?;
-        super::indexdata_policy(present, self.path, force, reason, host)
+        indexdata_policy(present, self.path, force, reason, host)
     }
 }
 
@@ -237,7 +240,7 @@ mod tests {
                 .unwrap_err();
             assert!(is_cut(&err), "force {force}: {err:?}");
         }
-        let err = super::super::has_indexdata(&path, false, &host.diagnostics).unwrap_err();
+        let err = crate::read::probe::has_indexdata(&path, false, &host.diagnostics).unwrap_err();
         assert!(is_cut(&err), "{err:?}");
     }
 

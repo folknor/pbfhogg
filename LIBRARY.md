@@ -31,6 +31,8 @@ For reverse geocoding queries (memory-mapped index reader), enable just the `geo
 pbfhogg = { version = "0.7", default-features = false, features = ["geocode-reader"] }
 ```
 
+To build the index too, still without the other commands, enable `geocode-builder` (from 0.8).
+
 ### Reading
 
 ```rust
@@ -133,9 +135,10 @@ writer.flush()?;
 
 | Feature | Description |
 |---------|-------------|
-| `commands` (default) | All commands and the geocode index builder. Includes `osc` and `geocode-reader`. |
+| `commands` (default) | All commands. Includes `osc`, `geocode-reader` and `geocode-builder`. |
 | `osc` | OpenStreetMap change file parsing with `pbfhogg::osc`. Included by `commands`. |
-| `geocode-reader` | Enables `geocode_index::Reader` for reverse geocoding queries (depends on `s2`). Included by `commands`. |
+| `geocode-reader` | Enables `geocode_index::reader::Reader` for reverse geocoding queries (depends on `s2`). Included by `commands`. |
+| `geocode-builder` | Enables `geocode_index::builder`, which builds the index the reader queries. 64-bit targets only. Includes `geocode-reader`; included by `commands`. |
 | `linux-direct-io` | O_DIRECT read/write paths - bypasses page cache for planet-scale I/O |
 | `linux-io-uring` | io_uring writer with registered buffers - 20% faster writes above ~4 GB |
 

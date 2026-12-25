@@ -183,8 +183,8 @@ mod error;
 // descriptors.
 pub(crate) mod fadvise;
 pub mod geo;
-pub mod geocode_index; // format is always available; reader requires geocode-reader feature
-#[cfg(any(feature = "commands", test))]
+pub mod geocode_index; // format is always available; its module docs name the reader's and builder's features
+#[cfg(any(feature = "commands", feature = "geocode-builder", test))]
 pub(crate) mod idset;
 // The one way the library builds a rayon pool: its workers are joined before
 // the call that built it ends.

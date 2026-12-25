@@ -64,7 +64,7 @@ mod check;
 mod check_locations;
 #[cfg(feature = "commands")]
 mod extract_validation;
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 mod geocode_index;
 #[cfg(feature = "geocode-reader")]
 mod geocode_reader;

@@ -1362,8 +1362,8 @@ The two downstream consumers are:
 ## Cargo Features in Play
 
 Both consumers use default features. In practice:
-- `commands` feature: **enabled** (brings in `roaring`, `serde_json`, `s2` - needed for merge + geocode builder)
-- `geocode-reader` feature: **implied by `commands`**. nidhogg can alternatively depend on just `geocode-reader` for the reverse geocoding reader without pulling in `roaring`/`serde_json`.
+- `commands` feature: **enabled** (brings in `quick-xml`, `serde_json`, `s2`, `memmap2` and `xxhash-rust` - needed for merge + geocode builder)
+- `geocode-reader` feature: **implied by `commands`**. nidhogg can alternatively depend on just `geocode-reader` for the reverse geocoding reader, or on `geocode-builder` to build indexes as well, without the commands and `serde_json`.
 - `linux-direct-io`: **disabled** (nidhogg passes `false`)
 - `linux-io-uring`: **disabled** (nidhogg passes `false`)
 - Neither feature gates passthrough splicing (`copy_file_range`), the

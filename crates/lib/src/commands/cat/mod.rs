@@ -7,7 +7,7 @@ mod repair;
 
 use super::{
     HeaderOverrides, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local, require_indexdata,
+    ensure_way_capacity_local,
 };
 use crate::blob::{
     BlobKind, decode_blob_to_headerblock, decompress_blob_raw, decompress_blob_raw_into,
@@ -27,6 +27,7 @@ use crate::error::Error;
 use crate::file_writer::FileWriter;
 use crate::read::frame::Frames;
 use crate::read::input::{InputSource, PinnedInput};
+use crate::read::probe::require_indexdata;
 use crate::scan::classify::{self, StreamIndex};
 use raw::RawInput;
 

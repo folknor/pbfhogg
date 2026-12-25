@@ -1360,11 +1360,11 @@ pub(crate) fn validate_diff_content<P: GroupProjection>(
     Ok(scan)
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) type TagValueSelection<'a> = (crate::ElementKind, fn(&[u8]) -> bool, &'a mut Vec<bool>);
 
 /// Borrowed counterpart of the selective tag view used by geocode.
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) fn validate_selected_tags_in_place<P: GroupProjection>(
     buffer: &[u8],
     st: &mut Vec<(u32, u32)>,
@@ -1700,7 +1700,7 @@ impl SelectionBlock {
 
     /// Validate the tag keys of the requested kind and the values whose
     /// keys the consumer uses, with the regular selective structural checks.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     pub(crate) fn select_tag_values<'a>(
         &'a self,
         kind: crate::ElementKind,
@@ -1859,14 +1859,14 @@ impl SelectionBlock {
 
 /// Replay just the selected tag values from an accepted block. The key
 /// mask is shared with validation, so a skipped value cannot reach a caller.
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) struct SelectedTagBlock<'a> {
     wire: &'a WireBlock<'static>,
     kind: crate::ElementKind,
     matches: &'a [bool],
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 impl<'a> SelectedTagBlock<'a> {
     pub(crate) fn visit_relations(
         &self,
@@ -2494,7 +2494,7 @@ impl ValidatedBlock<'_> {
 
 impl ValidatedBlock<'_, false> {
     /// Element kinds found by the structural scan.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     pub(crate) fn kinds(&self) -> crate::element_kind::ElementKindSet {
         self.scan.kinds
     }
@@ -2989,7 +2989,7 @@ impl From<bool> for TagScope<'_> {
     }
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 impl<'a> TagScope<'a> {
     fn for_kind(kind: crate::ElementKind, matches: &'a [bool]) -> [Self; 3] {
         let mut scopes = [Self::Ignore; 3];
@@ -2998,7 +2998,7 @@ impl<'a> TagScope<'a> {
     }
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 fn fill_tag_matches<'a>(
     matches: &mut Vec<bool>,
     strings: impl Iterator<Item = &'a [u8]>,
@@ -4397,7 +4397,7 @@ fn tag_index_unresolved() -> ! {
     )
 }
 
-#[cfg(all(test, feature = "commands"))]
+#[cfg(all(test, feature = "geocode-builder"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod selected_tag_tests {
     use super::{BlockBuffer, Result};

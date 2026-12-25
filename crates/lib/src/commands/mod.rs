@@ -34,10 +34,6 @@ pub mod time_filter;
 
 use std::path::Path;
 
-use crate::read::probe::{
-    HeaderAdmission, front_frames, leading_header_frame, probe_first_data_blob,
-    probe_to_first_data_blob,
-};
 pub use crate::read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
 pub use crate::timestamp::{TimestampError, parse_rfc3339_utc};
 pub(crate) use crate::timestamp::{
@@ -639,77 +635,6 @@ pub(crate) fn writer_from_header_bytes(
     host: &crate::host::Entered<'_>,
 ) -> Result<PbfWriter<FileWriter>> {
     output.pbf_writer_unissued(compression, header_bytes, backend, host)
-}
-
-/// Check for indexdata and return an error if missing (unless `force` is set).
-///
-/// Returns `true` if indexdata is present, `false` if absent but `force` is set;
-/// the forced case emits the one keyed Note every forced run shares.
-/// The `reason` is a complete sentence naming what indexdata buys this run
-/// and so what a forced run loses, e.g. "input PBF has no blob-level
-/// indexdata. Without it, blobs cannot be skipped by element type, so blobs
-/// of unselected types are decompressed too." A filter the command applies
-/// still applies to every decoded element on a forced run, so a reason never
-/// calls it ineffective; and a run that would skip nothing on indexdata does
-/// not call this at all, since it has no slower path to refuse.
-// Call sites own acceptance policy and the reason: getparents can choose a
-// scan arm without refusing input, extract gates only complete/smart, and
-// renumber requires metadata in every scheduled blob with no force fallback.
-// Do not infer those decisions from this shared first-blob probe. Geocode
-// separately grants unindexed input via allow_unindexed without overwrite.
-//
-// A pinned `input` is probed through its pin, so a command that pins reads
-// the same file here as in its passes.
-pub(crate) fn require_indexdata<'a>(
-    input: impl Into<crate::read::input::InputSource<'a>>,
-    direct_io: bool,
-    force: bool,
-    reason: &str,
-    host: &crate::host::Entered<'_>,
-) -> Result<bool> {
-    let source = input.into();
-    // Hint only: the command decodes its own header afterwards, so the
-    // refusal order matches `InputFront::require_indexdata` (indexdata
-    // question first, header admission when the command reads the header).
-    let (present, _) = probe_first_data_blob(
-        source,
-        direct_io,
-        HeaderAdmission::Skip,
-        &host.diagnostics,
-        &host.invocation,
-    )?;
-    indexdata_policy(present, source.path(), force, reason, host)
-}
-
-/// The acceptance half of [`require_indexdata`], for a caller that already
-/// holds the first-data-blob hint (an [`input_front::InputFront`]).
-pub(crate) fn indexdata_policy(
-    present: bool,
-    path: &Path,
-    force: bool,
-    reason: &str,
-    host: &crate::host::Entered<'_>,
-) -> Result<bool> {
-    if !force && !present {
-        return Err(crate::error::new_missing_indexdata(reason)
-            .locate(crate::error::Location::in_file(path)));
-    }
-    if !present {
-        // The one statement every forced run on unindexed input makes. It
-        // shares the reader's key, so the filter notes that would follow
-        // from the same run are folded into it. It names no speed: what a
-        // forced run loses is the reason's subject, and whether that costs
-        // this file anything (a tag index may skip the same blobs, a file
-        // may hold only the selected kind) is not known here.
-        crate::host::diag_once!(
-            host.diagnostics,
-            &host.invocation,
-            Note,
-            "reader.filter_without_indexdata",
-            "Input contains blobs without indexdata; proceeding without its optimizations"
-        );
-    }
-    Ok(present)
 }
 
 /// Check that a PBF file declares `Sort.Type_then_ID`.

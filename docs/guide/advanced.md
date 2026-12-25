@@ -160,6 +160,8 @@ The index can be queried from Rust using the `geocode-reader` feature:
 pbfhogg = { version = "0.7", default-features = false, features = ["geocode-reader"] }
 ```
 
+Building the index from Rust without the other commands takes the `geocode-builder` feature, from 0.8.
+
 `Reader::query` and `Reader::candidates` return a `Result`: a non-finite or
 out-of-range latitude or longitude is a typed `QueryError` rather than a
 silently wrong cell lookup. So is a corrupt index entry the lookup reads

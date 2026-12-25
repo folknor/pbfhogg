@@ -9,7 +9,7 @@ use super::prepared::{Admission, Prepared, Slot, may_lose_tag_index, write_order
 use super::relation_closure::{EdgeStore, RelationRefs};
 use super::{
     HeaderOverrides, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local, flush_local, require_indexdata, writer_from_header,
+    ensure_way_capacity_local, flush_local, writer_from_header,
 };
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
 use crate::error::Error;
@@ -20,6 +20,7 @@ use crate::read::block::{BlockBuffer, Selection, SelectionBlock, SelectionRefs};
 use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::frame_pool::{Routed, walk_ordered};
 use crate::read::input::{InputFile, InputSource, PinnedInput};
+use crate::read::probe::require_indexdata;
 use crate::read::project_ids::{KindTally, RelationSpans, WaySpan, WaySpans};
 use crate::scan::classify::{KindExtents, ScheduledBlob};
 use crate::write::WriteOptions;

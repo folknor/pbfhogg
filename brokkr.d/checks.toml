@@ -42,7 +42,7 @@
 # binary from another sweep to pick up. Every package declares
 # linux-direct-io, linux-io-uring and commands under the same names, so
 # one feature list serves all three. A sweep that must keep the library
-# alone (minimal, geocode-reader) leaves the other two out: their lib dep
+# alone (minimal, geocode-reader, geocode-builder) leaves the other two out: their lib dep
 # would turn `commands` back on.
 
 # pbfhogg-devkit, pbfhogg-library, pbfhogg-datasets and pbfhogg-verify are
@@ -128,6 +128,18 @@ name = "geocode-reader"
 packages = ["pbfhogg"]
 no_default_features = true
 features = ["geocode-reader"]
+parallel = { budget = "cores" }
+
+# Library-only geocode builder configuration, without the commands or the CLI:
+# an item the builder needs that is gated on `commands` alone fails to compile
+# here. Without the hook cfg, as a consumer builds it; the builder's fault and
+# cancellation tests run the same code in the sweeps that build `commands`.
+# Gate only.
+[[check]]
+name = "geocode-builder"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["geocode-builder"]
 parallel = { budget = "cores" }
 
 # The glibc-only allocator calls (mallopt, mallinfo2, malloc_trim) are gated
@@ -388,7 +400,7 @@ test_threads = 1
 # land - per testing.md, there is no generic tier2 profile.
 #
 # The sweeps are named rather than inherited from tier1: cli_sort lives in
-# pbfhogg-cli, so the root-only sweeps (minimal, geocode-reader) hold no
+# pbfhogg-cli, so the root-only sweeps (minimal, geocode-reader) of tier1 hold no
 # cli_sort test. Verified with `brokkr check --profile sort` and the tier1
 # sweep list at a time it held a root-only sweep ahead of these: the run
 # stopped there with "cargo test: zero tests ran", and the sweeps after it
@@ -433,7 +445,7 @@ skip = ["serial::"]
 # reference/testing.md "Platform-dependent tests").
 [test.profiles.gate-tests]
 description = "Every sweep, unfiltered"
-sweeps = ["all", "consumer", "minimal", "geocode-reader", "musl", "musl-all", "harness-hotpath", "harness-hotpath-alloc", "cli-hotpath", "cli-hotpath-alloc", "bench-hotpath", "bench-hotpath-alloc"]
+sweeps = ["all", "consumer", "minimal", "geocode-reader", "geocode-builder", "musl", "musl-all", "harness-hotpath", "harness-hotpath-alloc", "cli-hotpath", "cli-hotpath-alloc", "bench-hotpath", "bench-hotpath-alloc"]
 env = {PBFHOGG_TEST_REQUIRE = "direct-io,promise-guard" }
 
 # The profiling lane alone, for work on the harness or the instrumentation.

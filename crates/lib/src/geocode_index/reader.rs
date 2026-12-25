@@ -678,7 +678,7 @@ impl Reader {
     /// Validate a just-written index through the same mappings and checks
     /// as a public open. The smoke check only needs two cell lookups, so it
     /// does not populate the query-time interpolation lookup table.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     pub(super) fn check_written_index(
         dir: &Path,
         executor: &crate::host::Executor,
@@ -1904,7 +1904,7 @@ impl Reader {
     /// radius, distance or ranking takes part, and neither the radius nor a
     /// colocated address can change the answer. It proves placement in the
     /// written lists, not public query behaviour, which tests own.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     pub(crate) fn address_listed_in(
         &self,
         index: u32,

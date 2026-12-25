@@ -1,5 +1,22 @@
 # Diff
 
+## Merge join moved beside diff, one element ID and kind (bygg, 2026-12-25, `577ad3b9` against `ca4f10cf`)
+
+The merge join became a module of diff, and the separate element ID and kind
+functions of diff, digest, apply-changes and other commands became methods of
+`Element`. Matched rounds of single iterations, medians:
+
+| Bench | `ca4f10cf` | `577ad3b9` | `577ad3b9` slower in | Invocation |
+|---|---:|---:|---:|---|
+| `diff-pair --dataset denmark --from base --to 20261210 --cache warm` | 909.1 ms | 919.1 ms | 8 of 10 | `607b13b7` |
+| `diff-pair --dataset germany --from base --to 20260420 --cache warm` | 4635.2 ms | 4625.9 ms | 5 of 12 | `ecd728a5` |
+| `canonical-digest --dataset denmark --form content` | 348.7 ms | 347.1 ms | 4 of 10 | `37111ece` |
+| `apply-diff --dataset denmark --cache warm` | 219.5 ms | 219.4 ms | 6 of 10 | `27813426` |
+
+Verdict: no cost. Denmark's diff leaned slower by about 1 %, so Germany, with
+about five times the wall, was run to settle it: a cost per element would show
+there, and it does not.
+
 ## Output held back by the walk past the last selected kind (bygg, 2026-12-03, `ffe9644a`)
 
 Question (pbfhogg#122): a diff restricted to some kinds still reads the headers

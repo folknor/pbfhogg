@@ -5,11 +5,11 @@
 mod table;
 mod tally;
 
-use super::require_indexdata;
 use super::tag_select::{TagPredicates, blob_filter_from_expressions};
 use crate::ElementKind;
 use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
+use crate::read::probe::require_indexdata;
 use crate::scan::classify;
 use crate::tag_expr::{Expression, parse_expressions};
 

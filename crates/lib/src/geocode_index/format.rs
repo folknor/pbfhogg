@@ -808,7 +808,7 @@ impl Record for AdminEntry {
 // Builder scratch records
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 record! {
     /// One cell assignment in the builder's pass 3 bucket files, the external
     /// partition between Stage A (cover) and Stage B (group and write). Not
@@ -831,11 +831,11 @@ record! {
     }
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) const BUCKET_ENTRY_STREET: u8 = 0;
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) const BUCKET_ENTRY_ADDR: u8 = 1;
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) const BUCKET_ENTRY_INTERP: u8 = 2;
 
 // ---------------------------------------------------------------------------
@@ -1091,7 +1091,7 @@ pub fn parse_polygon_rings(
 // length-zero entry: the empty string every absent optional field names.
 
 /// Bytes of the canonical LEB128 prefix for a string of `len` bytes.
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) const fn pool_prefix_len(len: u32) -> usize {
     match len {
         0..0x80 => 1,
@@ -1104,7 +1104,7 @@ pub(crate) const fn pool_prefix_len(len: u32) -> usize {
 
 /// Append one entry (canonical LEB128 length, then the bytes) to `pool`.
 /// `len` is `s.len()`, which the caller has bounded to `u32`.
-#[cfg(feature = "commands")]
+#[cfg(feature = "geocode-builder")]
 pub(crate) fn push_pool_string(pool: &mut Vec<u8>, s: &str, len: u32) {
     let mut rest = len;
     while rest >= 0x80 {
@@ -2004,7 +2004,7 @@ mod tests {
 
     /// The pool is length-delimited, so a value holding a NUL reads back
     /// whole rather than as the prefix before it.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     #[test]
     fn pool_string_round_trips_every_value() {
         let long_a = "a".repeat(0x7F);
@@ -2262,7 +2262,7 @@ mod tests {
     /// The scratch record's on-disk layout, and its in-memory size: Stage B
     /// holds windows of decoded records at the build's peak, so growing the
     /// struct past 16 bytes is a memory change, not a refactor.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "geocode-builder")]
     #[test]
     fn bucket_record_layout() {
         let record = BucketRecord {

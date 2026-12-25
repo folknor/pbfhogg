@@ -366,8 +366,9 @@ expressions check rather than clap's.
 
 | Command | Refuses unindexed input on | `--force` refused with |
 |---------|----------------------------|------------------------|
-| cat | `--type` (with or without `--clean`), `--dedupe` | plain `cat`, which adds the indexdata, `--reindex`, which rescans every blob whatever it carries, and `--clean` without `--type`, which decodes every blob exactly once either way. `--type node,way,relation --clean` is the clean pass and does not refuse; `--force` alongside it is accepted and does nothing |
-| sort, repack, getid (with or without `--invert`) | every path | - |
+| cat | `--type` (with or without `--clean`), `--dedupe` | plain `cat`, which adds the indexdata, `--reindex`, which rescans every blob whatever it carries, and `--clean` without `--type`, which decodes every blob exactly once either way. `--type node,way,relation` is the same as no `--type` and does not refuse; `--force` alongside it is accepted and does nothing |
+| sort | every path but `--distrust-metadata`, which decodes every blob whatever it carries | - |
+| repack, getid (with or without `--invert`) | every path | - |
 | inspect tags | `--type`, or expressions that together leave some element type out (`w/highway`, not `highway` or `w/highway highway`) | any other run, which schedules every blob either way |
 | degrade | the decode path (`--unsort`, `--unsort-intra`, `--strip-locations`, `--drop-ids`) | only header-only flags |
 | tags-filter | PBF input, except `-R` with expressions that name every element type | `--invert-match`, `--distrust-metadata` (neither refuses), `-R` whose expressions name every element type, OSC input |
@@ -499,9 +500,9 @@ fails with an error rather than write a header that lies.
 
 | Command | Order | Way enrichment kept |
 |---|---|---|
-| `cat` (one input) | input's | all |
+| `cat` (one input) | input's | all; `pbfhogg.WayMembers-v1` only when the first data blob carries indexdata |
 | `cat` (several inputs) | not sorted | `LocationsOnWays` when every input declares it |
-| `cat --type` | input's | all, none when the first data blob carries no indexdata |
+| `cat --type` (one or two types) | as `cat` | as `cat`, none when the first data blob of an input carries no indexdata |
 | `cat --clean` | input's | none |
 | `cat --dedupe` | sorted | as copied; when a way blob is rewritten, `LocationsOnWays` only, when every input declares it |
 | `sort` | sorted | all; when a way blob is rewritten, `LocationsOnWays` only |
@@ -1524,7 +1525,8 @@ keeps every `BlobHeader` field except indexdata, tagdata and datasize, which
 are replaced. A `Note:` line counts the merged elements, dense groups and
 input blobs, and the summary adds `Repaired N input blobs`. Without
 `--repair`, plain `cat` copies an indexed blob unread, so such a blob passes
-through it, and `--clean` and `--type` refuse it. With `--clean`, the clean
+through it, as it does through `--type`; `--clean`, and `--type` on a blob
+without indexdata, refuse it. With `--clean`, the clean
 pass repairs as it decodes; `--type` needs `--clean` alongside, since the
 type passthrough copies selected blobs unread. Refused with `--dedupe` and
 `--reindex`. A well-formed file costs a full validating decode under this
@@ -1539,7 +1541,7 @@ pbfhogg cat [OPTIONS] --output <OUTPUT> <FILES>...
 | `-o, --output <FILE>` | Output file |
 | `-O, --overwrite` | Replace the output if it already exists. Without it an existing output is refused before any work is done; a symlink is refused either way |
 | `--staging-dir <DIR>` | Stage the output in `DIR` instead of beside it (see [Staging directory](#staging-directory)) |
-| `-t, --type <TYPE>` | Filter by element type (comma-separated: node, way, relation). Not valid with `--dedupe`. |
+| `-t, --type <TYPE>` | Filter by element type (comma-separated: node, way, relation). Naming all three is no filter: the elements are processed as without `--type`, but flags that exclude `--type` still do. Not valid with `--dedupe`. |
 | `--clean <ATTR>` | Strip metadata attribute (repeatable: version, timestamp, changeset, uid, user). Not valid with `--dedupe`. (`-c` used to be its short; `-c` now refuses here, naming `--clean`.) |
 | `--dedupe` | K-way sorted merge with dedup (all inputs must be sorted). Rejects `--type` and `--clean`: the dedupe path is blob-level passthrough and implements neither. |
 | `--reindex` | Rewrite every data blob's indexdata and tagdata from its payload, losslessly; one input. See above |
@@ -1547,7 +1549,7 @@ pbfhogg cat [OPTIONS] --output <OUTPUT> <FILES>...
 | `--compression` | Blob compression [default: zlib] |
 | `--direct-io` | Use O_DIRECT on the paths listed in the [I/O capability matrix](#io-capability-matrix) |
 | `--io-uring` | Use io_uring for output I/O. Supported for plain passthrough and `--dedupe`. Combine with `--direct-io` to use direct input reads. |
-| `--force` | Proceed on unindexed input with the slower fallback. Requires `--type` or `--dedupe`: plain `cat` adds the indexdata and `--clean` without `--type` decodes every blob once either way, so neither refuses and `--force` with only those is an error. `--type node,way,relation --clean` is the clean pass, which does not refuse; `--force` there is accepted and does nothing. |
+| `--force` | Proceed on unindexed input with the slower fallback. Requires `--type` or `--dedupe`: plain `cat` adds the indexdata and `--clean` without `--type` decodes every blob once either way, so neither refuses and `--force` with only those is an error. `--type node,way,relation` is the same as no `--type`, so it does not refuse either; `--force` there is accepted and does nothing. |
 | `--generator` | Override writing program name |
 | `--output-header <K=V>` | Set output header fields (repeatable) |
 

@@ -558,13 +558,10 @@ fn cat_rejects_oversized_header_length() {
     let output = dir.path().join("out.osm.pbf");
     std::fs::write(&input, 65536u32.to_be_bytes()).unwrap();
 
-    let result = pbfhogg::cat::cat(
+    let result = pbfhogg::transform::concatenate(
         &[input.as_path()],
         crate::common::out(&output),
-        None,
-        &pbfhogg::CleanAttrs::default(),
-        &pbfhogg::write::WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &pbfhogg::transform::ConcatenateOptions::default(),
         &crate::common::test_host(),
     );
     let err = match result {
@@ -632,16 +629,16 @@ fn clean_cat_accepts_a_late_mixed_index_and_prioritizes_framing() {
             invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&walk) as Arc<_>),
             ..crate::common::test_host()
         };
-        let result = pbfhogg::cat::cat(
+        let result = pbfhogg::transform::concatenate(
             &[input.as_path()],
             crate::common::out(dest),
-            None,
-            &pbfhogg::CleanAttrs {
-                version: true,
-                ..pbfhogg::CleanAttrs::default()
+            &pbfhogg::transform::ConcatenateOptions {
+                clean: pbfhogg::CleanAttrs {
+                    version: true,
+                    ..pbfhogg::CleanAttrs::default()
+                },
+                ..Default::default()
             },
-            &pbfhogg::write::WriteOptions::default(),
-            &pbfhogg::HeaderOverrides::default(),
             &host,
         );
         assert!(walk.wrote_during_scan.load(Ordering::Relaxed));
@@ -885,13 +882,10 @@ fn cat_rejects_oversized_datasize() {
     append_oversized_datasize_frame(&mut data, MAX_BLOB_DATASIZE);
     std::fs::write(&input, &data).unwrap();
 
-    let result = pbfhogg::cat::cat(
+    let result = pbfhogg::transform::concatenate(
         &[input.as_path()],
         crate::common::out(&output),
-        None,
-        &pbfhogg::CleanAttrs::default(),
-        &pbfhogg::write::WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &pbfhogg::transform::ConcatenateOptions::default(),
         &crate::common::test_host(),
     );
     let err = match result {

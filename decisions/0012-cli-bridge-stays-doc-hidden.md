@@ -51,7 +51,9 @@ has the field when some valid request gives it its documented effect:
 - `distrust_blob_indexes`: decode every blob instead of believing its
   indexdata and its list of tag keys. Not "metadata", which in the library is
   the version, time and user of an element. `allow_unindexed` does not cover
-  the tag keys, which input without indexdata can have.
+  the tag keys, which input without indexdata can have. An operation that
+  trusts the header about the order of the elements inside a blob checks that
+  as well, since it decodes them anyway; its docs say so.
 - `header`: the header fields to write instead of the derived ones.
 
 A field can have another default in another operation, where the job calls for

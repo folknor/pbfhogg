@@ -82,12 +82,12 @@ When `cat` is invoked with a `--type` flag (e.g., `cat -t way`), an indexed blob
 These commands will error if the input PBF lacks indexdata:
 
 - `apply-changes` - blob classification for merge
-- `sort` - blob-level permutation for sorted inputs
+- `sort` - blob-level permutation for sorted inputs (not with `--distrust-metadata`, which decodes every blob)
 - `add-locations-to-ways` - parallel node index building, blob passthrough
 - `extract` (complete-ways and smart strategies) - spatial blob filtering
 - `tags-filter` - skips blobs of element types a pass does not need (skipping blobs that lack the required tag keys reads tagdata, which works without indexdata)
 - `getid` - skips blobs whose ID range has no intersection with requested IDs
-- `cat --type` (with or without `--clean`) - skips non-matching blob types entirely (except `--type node,way,relation --clean`, which skips nothing and does not refuse)
+- `cat --type` (with or without `--clean`) - skips non-matching blob types entirely (except `--type node,way,relation`, which skips nothing and does not refuse)
 - `cat --dedupe` - blob-level overlap planning and merging
 - `repack`, and `degrade` on its decode path (`--unsort`, `--unsort-intra`, `--strip-locations`, `--drop-ids`; its header-only flags never refuse) - per-kind blob schedules
 - `inspect tags` with `--type`, or with expressions that together leave some element type out - skips blobs of the other types
@@ -131,7 +131,7 @@ Except for renumber's scan, the check reads only the first data blob's
 header. It is not a whole-file validation: a file whose first data blob is
 indexed passes it even if later blobs are not. Such a partially indexed file
 (indexdata on some data blobs and not others, in either order) is refused by
-every command except `cat`, `check` and `inspect`, once its reads
+every command except `cat`, `sort --distrust-metadata`, `check` and `inspect`, once its reads
 have met both kinds of blob, with the missing-indexdata error located at the
 first data blob without indexdata and this advice:
 
@@ -145,9 +145,11 @@ would have used the indexdata: `getid`, `getparents`, `tags-filter` (with
 `export` refuse it like the rest. If the first data blob is the unindexed
 one, a command that asks for indexdata refuses the file as unindexed first;
 with `--force` it then stops at the partial refusal. `pbfhogg cat` indexes
-every blob of such a file, and every `cat` mode runs on it: `--type`,
+every blob of such a file, and every `cat` mode takes it: `--type`,
 `--clean` and `--dedupe` decode or scan each blob that lacks indexdata, so
-their output is the same as from the file fully indexed. `check --index`
+they write the same elements as from the file fully indexed. What `cat` can still
+refuse is a blob whose ways would lose what the header declares about them,
+and under `--reindex` one that no index can describe. `check --index`
 reports the file as a violation, and `inspect` describes it. `check`'s
 other checks (`--ids`, `--refs`, `--locations`) do not run over it either,
 but stop and fail the file (exit 1) instead of refusing it, so `check

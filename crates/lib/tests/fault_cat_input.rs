@@ -33,7 +33,7 @@ use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
 use pbfhogg::host::ProcessActions;
 use pbfhogg::process::{FdAllowance, FdReservation};
 use pbfhogg::read::input::PinnedInput;
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::{ConcatenateOptions, MergeOptions, concatenate, merge};
 use pbfhogg::writer::{Compression, PbfWriter};
 use pbfhogg::{MemberId, TypeFilter};
 
@@ -43,7 +43,7 @@ enum Mode {
     Plain,
     /// `--type node,way`: raw copy of the selected kinds.
     Type,
-    /// `--type node,way,relation` without cleaning: still the type route.
+    /// `--type node,way,relation` without cleaning: normalised to `Plain`.
     TypeAllKinds,
     /// `--type node,way --clean version`: the classify pool.
     TypeClean,
@@ -75,16 +75,17 @@ impl Route {
         }
     }
 
-    fn type_filter(self) -> Option<TypeFilter> {
+    fn type_filter(self) -> TypeFilter {
         let some = TypeFilter {
             nodes: true,
             ways: true,
             relations: false,
         };
         match self.mode {
-            Mode::Plain | Mode::Clean | Mode::Dedupe => None,
-            Mode::Type | Mode::TypeClean => Some(some),
-            Mode::TypeAllKinds | Mode::CleanAllKinds => Some(TypeFilter::all()),
+            Mode::Type | Mode::TypeClean => some,
+            Mode::Plain | Mode::Clean | Mode::Dedupe | Mode::TypeAllKinds | Mode::CleanAllKinds => {
+                TypeFilter::all()
+            }
         }
     }
 
@@ -101,8 +102,8 @@ impl Route {
     /// Opens of input `index` through its pin.
     fn opens(self, index: usize) -> u64 {
         let base = match self.mode {
-            Mode::Plain | Mode::Clean | Mode::CleanAllKinds => 2,
-            Mode::Type | Mode::TypeAllKinds | Mode::TypeClean | Mode::Dedupe => 3,
+            Mode::Plain | Mode::TypeAllKinds | Mode::Clean | Mode::CleanAllKinds => 2,
+            Mode::Type | Mode::TypeClean | Mode::Dedupe => 3,
         };
         let raw_copy = matches!(self.mode, Mode::Plain | Mode::Type | Mode::TypeAllKinds);
         // The probe stops at the first input without indexdata.
@@ -226,26 +227,24 @@ fn run<'a, S: Into<pbfhogg::read::input::InputSource<'a>> + Copy>(
     output: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    let write = WriteOptions {
-        direct_reads: route.direct,
-        force: route.unindexed.contains(&true),
-        ..WriteOptions::default()
-    };
-    let overrides = pbfhogg::HeaderOverrides::default();
+    let allow_unindexed = route.unindexed.contains(&true);
     let output = crate::common::out(output);
     if route.mode == Mode::Dedupe {
-        pbfhogg::cat::dedupe::merge_pbf(files, output, &write, &overrides, host).map(drop)
+        let options = MergeOptions {
+            direct_reads: route.direct,
+            allow_unindexed,
+            ..MergeOptions::default()
+        };
+        merge(files, output, &options, host).map(drop)
     } else {
-        pbfhogg::cat::cat(
-            files,
-            output,
-            route.type_filter(),
-            &route.clean(),
-            &write,
-            &overrides,
-            host,
-        )
-        .map(drop)
+        let options = ConcatenateOptions {
+            type_filter: route.type_filter(),
+            clean: route.clean(),
+            direct_reads: route.direct,
+            allow_unindexed,
+            ..ConcatenateOptions::default()
+        };
+        concatenate(files, output, &options, host).map(drop)
     }
 }
 
@@ -379,7 +378,7 @@ fn plain_cat_probes_enriched_inputs_through_their_pins() {
 #[test]
 fn type_filtered_cat_reads_only_the_pinned_inputs() {
     check_route(Route::of(Mode::Type), [3, 3]);
-    check_route(Route::of(Mode::TypeAllKinds), [3, 3]);
+    check_route(Route::of(Mode::TypeAllKinds), [2, 2]);
     check_route(
         Route {
             enriched: true,
@@ -592,22 +591,11 @@ fn descriptors_are_asked_for_per_pinned_input_and_refused_when_short() {
             pbfhogg::read::input::InputSource::from(&pinned),
             pbfhogg::read::input::InputSource::from(b),
         ];
-        let write = WriteOptions::default();
-        let overrides = pbfhogg::HeaderOverrides::default();
         let out = crate::common::out(&output);
         let result = if mode == Mode::Dedupe {
-            pbfhogg::cat::dedupe::merge_pbf(&sources, out, &write, &overrides, &host).map(drop)
+            merge(&sources, out, &MergeOptions::default(), &host).map(drop)
         } else {
-            pbfhogg::cat::cat(
-                &sources,
-                out,
-                None,
-                &CleanAttrs::default(),
-                &write,
-                &overrides,
-                &host,
-            )
-            .map(drop)
+            concatenate(&sources, out, &ConcatenateOptions::default(), &host).map(drop)
         };
         result.unwrap_or_else(|e| panic!("{mode:?} with a caller's pin: {}", e.report()));
         std::fs::remove_file(&output).expect("remove output");

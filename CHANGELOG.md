@@ -7,9 +7,8 @@
 - Building the library with default features disabled now leaves out every
   command and change file (OSC) parsing; before, most commands still came
   along. If such a build breaks, add `features = ["osc"]` for
-  `pbfhogg::osc`, or `features = ["commands"]` for `pbfhogg::cat`,
-  `pbfhogg::sort`, `pbfhogg::HeaderOverrides` and everything else a command
-  uses. Building a geocode index needs only the new `geocode-builder`.
+  `pbfhogg::osc`, or `features = ["commands"]` for `pbfhogg::HeaderOverrides`
+  and everything else a command uses. Building a geocode index needs only the new `geocode-builder`.
   `commands` includes `osc` and `geocode-builder`. Reading, writing, `has_indexdata` and
   `has_tagdata` need no feature. Builds with default features, and the CLI,
   are unaffected.
@@ -76,6 +75,32 @@
     and refuses anything but a regular file, and `merge_id_sets` is
     `ElementIds::merge`. The functions that take bare numbers or read an ID
     file are no longer public API.
+- `pbfhogg::cat`, `pbfhogg::sort` and `pbfhogg::renumber` moved to
+  `pbfhogg::transform`. Each operation takes one options struct, which has the
+  former `WriteOptions` as `compression`, `backend` and `direct_reads`, the
+  header overrides as `header`, and `force`, where it had an effect, as
+  `allow_unindexed`. More fields can be added to the results without notice
+  (`#[non_exhaustive]`):
+  - `cat::cat` is `concatenate`. `type_filter` is a plain `TypeFilter`, by
+    default `TypeFilter::all()`. Every kind is no filter, so it takes the
+    same route as `None` did: input without indexdata needs no permission, and
+    its blobs are copied where they can be. `TypeFilter::none()` needs no
+    permission either;
+  - `cat::repair` is `concatenate` with `repair_repeated_info`.
+    `ConcatenateOptions::validate` tells in advance whether a repair can be
+    combined with the type filter;
+  - `cat::dedupe::merge_pbf` is `merge`, and `cat::reindex::reindex` is
+    `reindex`;
+  - `sort::sort` and `sort::sort_with` are `sort`. `distrust_metadata` is
+    `distrust_blob_indexes`;
+  - `renumber::renumber_external` is `renumber`. Its options have defaults;
+  - in the results, `blobs_passthrough` is `blobs_copied`,
+    `passthrough_claimed` is `elements_copied_claimed`, `blobs_total` is
+    `total_blobs()`, and `nodes`, `ways` and `relations` end in `_written`. In
+    `ConcatenateStats`, `elements_written` is `elements_reencoded` and
+    `blobs_payloads_opened` is `blobs_opened`; in `ReindexStats`, `blobs` is
+    `blobs_written` and `tagdata_changed` is `tag_keys_changed`; in
+    `RenumberStats`, `orphan_refs` is `missing_references`.
 - `WriteOptions::backend` is an `Option<OutputBackend>`. `None`, the default,
   leaves the writer to the operation. A backend you name is now used as named:
   before, `apply_changes` and sparse `add_locations_to_ways` took `Buffered`
@@ -93,6 +118,9 @@
 - A `subset` library feature with a documented module, `pbfhogg::subset`:
   take a region, elements by tags or IDs, what refers to an element, or the
   last versions up to a point in time out of a PBF.
+- A `transform` library feature with a documented module,
+  `pbfhogg::transform`: put PBFs together, merge sorted ones, replace wrong
+  indexdata, sort and renumber.
 - `pbfhogg::ElementId`, the kind and ID of an element, read from and written
   as text such as `w123`.
 - Regions can be read from GeoJSON text, with `Polygon::from_geojson`, and
@@ -102,6 +130,11 @@
 
 ### Changed
 
+- `cat --type node,way,relation` now writes what `cat` without `--type` writes.
+  It no longer refuses input without indexdata, and copies the data of such
+  blobs where it can instead of encoding all of them anew, so that way
+  locations, compression and unknown fields in the data are kept. A copied blob
+  is not checked as thoroughly as one that is encoded anew.
 - Library builds without profiling enabled no longer require `hotpath` or
   `hotpath-macros`. Enabling `hotpath` elsewhere in an application's dependency
   graph no longer instruments pbfhogg implicitly.

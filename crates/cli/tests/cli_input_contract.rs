@@ -403,6 +403,10 @@ fn cat_type_way_clean(c: &Ctx, input: &Path) -> Invocation {
     cat_type_way(c, input).words(&["--clean", "version"])
 }
 
+fn cat_type_all(c: &Ctx, input: &Path) -> Invocation {
+    cat(c, input).words(&["--type", "node,way,relation"])
+}
+
 fn cat_type_all_clean(c: &Ctx, input: &Path) -> Invocation {
     cat(c, input).words(&["--type", "node,way,relation", "--clean", "version"])
 }
@@ -1263,6 +1267,8 @@ const POLICY: &[PolicyRow] = &[
     ),
     falls_back("extract --simple", extract_simple, Says::Text(BLOBS_NOTE)),
     falls_back("cat", cat, Says::Nothing),
+    // Every kind is no filter.
+    falls_back("cat --type node,way,relation", cat_type_all, Says::Nothing),
     // The clean pass decodes every blob exactly once whatever its indexdata,
     // so it has no slower path to gate; selecting every kind is that pass.
     falls_back("cat --clean", cat_clean, Says::Nothing),

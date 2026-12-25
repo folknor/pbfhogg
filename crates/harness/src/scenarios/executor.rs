@@ -10,8 +10,9 @@
 //! finished frames, so the executor runs none of its framing: `a` proves only
 //! that the global pool was never used.
 //!
-//! Call `b` is `cat --type node,way,relation --force` on the raw variant (no
-//! indexdata). Every blob is decoded on the calling thread and re-encoded
+//! Call `b` is `cat --type node,way --force` on the raw variant (no
+//! indexdata), which must hold nodes or ways. Every blob is decoded on the
+//! calling thread and its nodes and ways are re-encoded
 //! through the pipelined writer, whose framing is dispatched to the
 //! executor. The writer counts each successfully framed payload
 //! (`writer_payload_framed_items`) and, checked on the thread that framed it,
@@ -27,12 +28,12 @@ use crate::protocol::Outcome;
 use crate::runner::{CallRecord, Done, Observation};
 use crate::workload::{
     CLEAN_NONE, CallPlan, Command, ExecutorPlan, ExecutorPool, HostPlan, InputRole, Inputs,
-    OutputPlan, Parallelism, ProcessPlan, Returned, WRITE, Workload, no_overrides,
+    OutputPlan, Parallelism, ProcessPlan, Returned, Workload, cat_options,
 };
 use pbfhogg::CleanAttrs;
 use pbfhogg::TypeFilter;
 use pbfhogg::host::PageCachePolicy;
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::ConcatenateOptions;
 use std::num::NonZeroUsize;
 
 pub(crate) struct FixedResourcesExecutor;
@@ -53,11 +54,12 @@ const CLEAN_VERSION: CleanAttrs = CleanAttrs {
     ..CLEAN_NONE
 };
 
-/// [`WRITE`] with `force`: the raw input has no indexdata, which a type
-/// filter otherwise refuses.
-const WRITE_FORCED: WriteOptions = WriteOptions {
-    force: true,
-    ..WRITE
+/// A filter that leaves out a kind: every kind would be no filter, and copy
+/// the blobs.
+const NODES_AND_WAYS: TypeFilter = TypeFilter {
+    nodes: true,
+    ways: true,
+    relations: false,
 };
 
 const FRAMED: &str = "writer_payload_framed_items";
@@ -93,23 +95,26 @@ impl Scenario for FixedResourcesExecutor {
             Command::Cat {
                 inputs: Inputs::Roles(&["input"]),
                 output: OutputPlan::fresh("out"),
-                type_filter: None,
-                clean: CLEAN_VERSION,
-                write: WRITE,
-                overrides: no_overrides(),
+                options: ConcatenateOptions {
+                    clean: CLEAN_VERSION,
+                    ..cat_options()
+                },
             },
         );
         a.host = HOST;
         let mut b = CallPlan::plain(
             "b",
-            "cat --type node,way,relation --force raw -> framed on the caller's pool",
+            "cat --type node,way --force raw -> framed on the caller's pool",
             Command::Cat {
                 inputs: Inputs::Roles(&["raw"]),
                 output: OutputPlan::fresh("framed"),
-                type_filter: Some(TypeFilter::all()),
-                clean: CLEAN_NONE,
-                write: WRITE_FORCED,
-                overrides: no_overrides(),
+                options: ConcatenateOptions {
+                    type_filter: NODES_AND_WAYS,
+                    // The raw input has no indexdata, which a type filter
+                    // otherwise refuses.
+                    allow_unindexed: true,
+                    ..cat_options()
+                },
             },
         );
         b.host = HOST;

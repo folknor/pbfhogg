@@ -24,8 +24,7 @@ use std::path::Path;
 
 use pbfhogg::MemberId;
 use pbfhogg::read::input::InputSource;
-use pbfhogg::renumber::{RenumberOptions, RenumberStats, renumber_external};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::{RenumberOptions, RenumberStats, renumber};
 
 use crate::common::{
     TestMember, TestRelation, generate_nodes, generate_ways, read_normalized,
@@ -95,29 +94,19 @@ struct Route {
     direct: bool,
 }
 
-fn opts() -> RenumberOptions {
-    RenumberOptions {
-        start_node_id: 1,
-        start_way_id: 1,
-        start_relation_id: 1,
-    }
-}
-
 fn run<'a>(
     route: Route,
     input: impl Into<InputSource<'a>>,
     output: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<RenumberStats> {
-    renumber_external(
+    renumber(
         input,
         crate::common::out(output),
-        &opts(),
-        &WriteOptions {
+        &RenumberOptions {
             direct_reads: route.direct,
-            ..WriteOptions::default()
+            ..RenumberOptions::default()
         },
-        &pbfhogg::HeaderOverrides::default(),
         host,
     )
 }

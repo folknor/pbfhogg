@@ -181,16 +181,13 @@ fn a_command_failing_before_it_opens_its_output_records_refused_error() {
     let dir = crate::common::test_scratch();
     let host = crate::common::test_host();
     let missing = dir.path().join("missing.osm.pbf");
-    let result = pbfhogg::cat::cat(
+    let result = pbfhogg::transform::concatenate(
         &[missing.as_path()],
         crate::common::out(dir.path().join("out.osm.pbf")),
-        None,
-        &Default::default(),
-        &Default::default(),
         &Default::default(),
         &host,
     );
-    let err = result.err().expect("no input");
+    let err = result.expect_err("no input");
     assert!(
         matches!(err.kind(), pbfhogg::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::NotFound),
         "expected a NotFound open failure, got: {err}"

@@ -202,10 +202,9 @@ fn host_with(cancel: pbfhogg::host::Invocation, inputs: &Inputs) -> pbfhogg::hos
 }
 
 fn sort(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::sort::sort(
+    pbfhogg::transform::sort(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
-        &Default::default(),
         &Default::default(),
         host,
     )
@@ -214,13 +213,17 @@ fn sort(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg
 
 fn cat(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
     let base = i.path("base.osm.pbf");
-    pbfhogg::cat::cat(
+    pbfhogg::transform::concatenate(
         &[&base],
         crate::common::out(out.join("out.osm.pbf")),
-        Some(pbfhogg::TypeFilter::all()),
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
+        &pbfhogg::transform::ConcatenateOptions {
+            type_filter: pbfhogg::TypeFilter {
+                nodes: true,
+                ways: true,
+                relations: false,
+            },
+            ..Default::default()
+        },
         host,
     )
     .map(drop)
@@ -837,15 +840,9 @@ fn show_element(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> p
 }
 
 fn renumber(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::renumber::renumber_external(
+    pbfhogg::transform::renumber(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
-        &pbfhogg::renumber::RenumberOptions {
-            start_node_id: 1,
-            start_way_id: 1,
-            start_relation_id: 1,
-        },
-        &Default::default(),
         &Default::default(),
         host,
     )
@@ -1693,26 +1690,33 @@ fn run_refused(
     }
 }
 
-/// A public command reached from inside another (`sort` runs `sort_with`)
-/// is a nested entry: it mints its own call guard while the outer one is
-/// held, so a checkpoint inside it sees two, and both retire.
+/// A public entry reached from inside a command (`renumber` reads the header
+/// through a `BlobReader`) is a nested entry: it mints its own call guard
+/// while the command's is held, so a checkpoint inside it sees two, and both
+/// retire.
 #[cfg(pbfhogg_test_hooks)]
 #[test]
 fn a_nested_entry_mints_its_own_guard() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     let inputs = Inputs::new();
     let token = pbfhogg::host::Invocation::new();
-    let at_first = std::sync::Arc::new(AtomicU64::new(0));
-    let seen = std::sync::Arc::clone(&at_first);
+    let guards = std::sync::Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let seen = std::sync::Arc::clone(&guards);
     token.on_check(move |ordinal, token| {
-        // The first checkpoint is sort_with's, before any writer (whose
-        // methods are entries too) exists.
-        if ordinal == 1 {
-            seen.store(token.capabilities().guards, Relaxed);
+        // The first checkpoint is the command's own, the second the walk's to
+        // the header, before any writer (whose methods are entries too) or
+        // worker exists.
+        let slot = usize::try_from(ordinal - 1).ok().and_then(|i| seen.get(i));
+        if let Some(slot) = slot {
+            slot.store(token.capabilities().guards, Relaxed);
         }
     });
-    assert_eq!(run_once("sort", sort, &inputs, token.clone()), Ok(false));
-    assert_eq!(at_first.load(Relaxed), 2, "sort and its nested sort_with");
+    assert_eq!(
+        run_once("renumber", renumber, &inputs, token.clone()),
+        Ok(false)
+    );
+    assert_eq!(guards[0].load(Relaxed), 1, "the command's own entry");
+    assert_eq!(guards[1].load(Relaxed), 2, "the header read nested in it");
     assert_eq!(token.capabilities(), pbfhogg::host::Capabilities::default());
 }
 

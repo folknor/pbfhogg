@@ -7,7 +7,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use pbfhogg::CleanAttrs;
 use pbfhogg::debug::InstrumentSink;
 use pbfhogg::host::{Host, Invocation};
 
@@ -90,13 +89,10 @@ fn inputs(dir: &Path) -> [PathBuf; 2] {
 }
 
 fn cat(files: &[&Path], output: &Path, host: &Host) -> pbfhogg::Result<()> {
-    pbfhogg::cat::cat(
+    pbfhogg::transform::concatenate(
         files,
         crate::common::out(output),
-        None,
-        &CleanAttrs::default(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &pbfhogg::transform::ConcatenateOptions::default(),
         host,
     )
     .map(drop)
@@ -176,14 +172,13 @@ fn dedupe_holds_its_grant_through_pass_two() {
     let budget = 100;
     let pool = light(budget);
     let (host, watch) = watched(&pool, &["MERGEPBF_PASS1_START", "MERGEPBF_PASS2_START"]);
-    pbfhogg::cat::dedupe::merge_pbf(
+    pbfhogg::transform::merge(
         &[a.as_path(), b.as_path()],
         crate::common::out(&output),
-        &WriteOptions {
-            force: true,
-            ..WriteOptions::default()
+        &pbfhogg::transform::MergeOptions {
+            allow_unindexed: true,
+            ..Default::default()
         },
-        &pbfhogg::HeaderOverrides::default(),
         &host,
     )
     .expect("dedupe within budget");

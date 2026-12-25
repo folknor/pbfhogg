@@ -8,7 +8,8 @@ In 0.7, turning the default `commands` off still compiles most commands. PR 5
 (KnorpelSenf) made it a real gate, and is now on local main with `osc`,
 `geocode-reader` and `commands`; `geocode-builder` and the command groups
 followed. The entry points of `changes` and `subset` are documented, in
-`pbfhogg::changes` and `pbfhogg::subset`. The others are not yet.
+`pbfhogg::changes` and `pbfhogg::subset`, and those of cat, sort and renumber in
+`pbfhogg::transform`. The others are not yet.
 
 ## Layout
 
@@ -81,15 +82,20 @@ get the allowance so new children and single-group code stay checked.
 The OSC writer, sorted overlay and batch replay compile with `changes`,
 sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
 ADR-0012 now ties entry point documentation to shipping each group.
-These were steps 1 to 6 and 8 to 10. Of step 7, `changes` and `subset` are
-done.
+These were steps 1 to 6 and 8 to 10. Of step 7, `changes`, `subset` and the
+first half of `transform` are done.
 
 Still to do:
 
-7. Design and document the entry points of `transform`, `inspect` and
-   `geojson`, one at a time. ADR-0012 has the shape they share, and
-   `crates/lib/src/changes.rs` and `subset.rs` are the examples to follow. For
-   each group:
+7. Design and document the entry points of repack, degrade and
+   add-locations-to-ways, then of `inspect` and `geojson`, one group at a time.
+   ADR-0012 has the shape they share, and `crates/lib/src/changes.rs`,
+   `subset.rs` and `transform.rs` are the examples to follow. The first three
+   go into `pbfhogg::transform`, which has cat (as `concatenate`, `merge` and
+   `reindex`), `sort` and `renumber`: add them to its table, and look over what
+   it says about all operations, such as that `direct_reads` can be refused.
+   `degrade` makes files for tests; whether a library documents that at all is
+   part of the design. For each group:
    - add the public module named after the feature, make the group's modules
      in `commands` private to the crate, and drop their re-exports from the
      crate root; the last group makes `commands` itself private and finds a
@@ -100,18 +106,16 @@ Still to do:
      only a printer needs; options structs are not marked, so that
      `..Default::default()` works;
    - put `HeaderOverrides` into the options of each operation that writes a
-     PBF and can change its header, as a field `header` (reindex carries the
-     header over unchanged and takes none);
+     PBF and can change its header, as a field `header`;
    - replace `WriteOptions` by the fields ADR-0012 names, each operation taking
      only those it gives an effect: `compression`, `backend`, `direct_reads`
      and `allow_unindexed` (now `force`). `ApplyChangesOptions` is the example.
-     `cat` and its kin let partly indexed input through, so their
-     `allow_unindexed` must say what it does and does not admit. The last group
+     The last group
      that writes a PBF deletes `WriteOptions`, which the join shared by
      add-locations-to-ways and export (`JoinOptions`) holds too;
    - use the same names where nothing is written: `inspect`'s `direct_io` and
      `force` become `direct_reads` and `allow_unindexed`. `distrust_metadata`
-     of `inspect` and `sort` becomes `distrust_blob_indexes`, as in
+     of `inspect` becomes `distrust_blob_indexes`, as in
      `FilterByTagsOptions`;
    - take one element as an `ElementId`: `inspect` can show one, and takes a
      kind and a number;

@@ -24,21 +24,23 @@ pub(crate) struct OwnedMember {
 // command-side type narrowing flags.
 // ---------------------------------------------------------------------------
 
-/// Boolean filter for which element types to include.
+/// A choice of kinds of element.
 ///
-/// This is the parsed form of every command's `--type` argument. It is
-/// public so callers parse the user's string exactly once, at their own
-/// argument boundary, and hand the library a value that cannot be
-/// misspelled: no command option takes an unvalidated type string.
+/// Besides naming the fields, it can be read from text: a comma-separated list
+/// of `node`, `way` and `relation`, such as `node,way`. An empty list or an
+/// unknown name is an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypeFilter {
+    /// Take nodes.
     pub nodes: bool,
+    /// Take ways.
     pub ways: bool,
+    /// Take relations.
     pub relations: bool,
 }
 
 impl TypeFilter {
-    /// All types included.
+    /// Every kind.
     #[must_use]
     pub fn all() -> Self {
         Self {
@@ -48,7 +50,7 @@ impl TypeFilter {
         }
     }
 
-    /// No types included.
+    /// No kind.
     #[must_use]
     pub fn none() -> Self {
         Self {
@@ -58,13 +60,13 @@ impl TypeFilter {
         }
     }
 
-    /// How many of the three element types this filter admits.
+    /// How many of the three kinds it takes.
     #[must_use]
     pub fn count(self) -> usize {
         usize::from(self.nodes) + usize::from(self.ways) + usize::from(self.relations)
     }
 
-    /// Whether this filter admits the given element kind.
+    /// Whether it takes this kind.
     #[must_use]
     pub fn admits(self, kind: crate::ElementKind) -> bool {
         match kind {
@@ -85,14 +87,14 @@ impl TypeFilter {
         }
     }
 
-    /// The given filter, or all types if `None`.
+    /// The given filter, or every kind if `None`.
     #[must_use]
     pub fn or_all(filter: Option<Self>) -> Self {
         filter.unwrap_or_else(Self::all)
     }
 }
 
-/// Parse error for [`TypeFilter`] strings.
+/// Why a text is no [`TypeFilter`].
 #[derive(Debug, Clone)]
 pub struct ParseTypeFilterError(String);
 
@@ -107,9 +109,8 @@ impl std::error::Error for ParseTypeFilterError {}
 impl std::str::FromStr for TypeFilter {
     type Err = ParseTypeFilterError;
 
-    /// Parse a comma-separated element-type list. Unknown types and an
-    /// empty list are errors - a `--type` the user misspelled must not
-    /// quietly become "match nothing".
+    /// Read a comma-separated list of kinds. Unknown kinds and an empty list
+    /// are errors: a misspelled one must not quietly take nothing.
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         if s.is_empty() {
             return Err(ParseTypeFilterError(

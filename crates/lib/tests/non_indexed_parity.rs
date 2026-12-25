@@ -27,17 +27,17 @@ use crate::common::{
     write_test_pbf_sorted,
 };
 use pbfhogg::MemberId;
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::SortOptions;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
 /// Default compression and backend with `force` set: these tests feed the
 /// commands non-indexed input on purpose.
-fn forced() -> WriteOptions {
-    WriteOptions {
-        force: true,
-        ..WriteOptions::default()
+fn forced() -> SortOptions {
+    SortOptions {
+        allow_unindexed: true,
+        ..SortOptions::default()
     }
 }
 
@@ -193,19 +193,17 @@ fn sort_non_indexed_parity() {
     write_both(&in_idx, &in_non);
 
     let opts = forced();
-    pbfhogg::commands::sort::sort(
+    pbfhogg::transform::sort(
         &in_idx,
         crate::common::out(&out_idx),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("sort indexed");
-    pbfhogg::commands::sort::sort(
+    pbfhogg::transform::sort(
         &in_non,
         crate::common::out(&out_non),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("sort non-indexed");
@@ -1784,19 +1782,13 @@ fn renumber_external_rejects_non_indexed() {
     let out_non = dir.path().join("out_non.osm.pbf");
     write_both(&in_idx, &in_non);
 
-    let opts = pbfhogg::commands::renumber::RenumberOptions {
-        start_node_id: 1,
-        start_way_id: 1,
-        start_relation_id: 1,
-    };
+    let opts = pbfhogg::transform::RenumberOptions::default();
 
     // Indexed input proceeds normally.
-    let stats_idx = pbfhogg::commands::renumber::renumber_external(
+    let stats_idx = pbfhogg::transform::renumber(
         &in_idx,
         crate::common::out(&out_idx),
         &opts,
-        &pbfhogg::write::WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber must accept indexed input");
@@ -1806,12 +1798,10 @@ fn renumber_external_rejects_non_indexed() {
     );
 
     // Non-indexed input is rejected with an actionable error message.
-    let err = pbfhogg::commands::renumber::renumber_external(
+    let err = pbfhogg::transform::renumber(
         &in_non,
         crate::common::out(&out_non),
         &opts,
-        &pbfhogg::write::WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect_err("renumber must reject non-indexed input");
@@ -2062,23 +2052,21 @@ fn merge_pbf_non_indexed_parity() {
     let out_idx = dir.path().join("out_idx.osm.pbf");
     let out_non = dir.path().join("out_non.osm.pbf");
 
-    let opts = pbfhogg::write::WriteOptions {
-        force: true,
+    let opts = pbfhogg::transform::MergeOptions {
+        allow_unindexed: true,
         ..Default::default()
     };
-    let stats_idx = pbfhogg::cat::dedupe::merge_pbf(
+    let stats_idx = pbfhogg::transform::merge(
         &[&a_idx, &b_idx],
         crate::common::out(&out_idx),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf indexed");
-    let stats_non = pbfhogg::cat::dedupe::merge_pbf(
+    let stats_non = pbfhogg::transform::merge(
         &[&a_non, &b_non],
         crate::common::out(&out_non),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf non-indexed");
@@ -2086,12 +2074,12 @@ fn merge_pbf_non_indexed_parity() {
     // The indexed side copies its disjoint blobs through undecoded, so its
     // counts are indexdata claims; the non-indexed side scans every blob and
     // observes them. Parity holds on the total, not on the split.
-    let total = |s: &pbfhogg::cat::dedupe::MergePbfStats| {
-        s.nodes + s.ways + s.relations + s.passthrough_claimed
+    let total = |s: &pbfhogg::transform::MergeStats| {
+        s.nodes_written + s.ways_written + s.relations_written + s.elements_copied_claimed
     };
     assert_eq!(total(&stats_idx), total(&stats_non), "element total parity");
     assert_eq!(
-        stats_non.passthrough_claimed, 0,
+        stats_non.elements_copied_claimed, 0,
         "non-indexed input claims nothing"
     );
     assert_eq!(
@@ -2102,11 +2090,14 @@ fn merge_pbf_non_indexed_parity() {
 
     // Sanity: we produced an actual union (no silent passthrough bug).
     assert_eq!(
-        stats_non.nodes, 10,
+        stats_non.nodes_written, 10,
         "union must contain both disjoint node sets"
     );
-    assert_eq!(stats_non.ways, 2, "union must contain b's ways");
-    assert_eq!(stats_non.relations, 1, "union must contain b's relation");
+    assert_eq!(stats_non.ways_written, 2, "union must contain b's ways");
+    assert_eq!(
+        stats_non.relations_written, 1,
+        "union must contain b's relation"
+    );
     assert_eq!(
         stats_idx.duplicates_removed, 0,
         "no overlap -> no duplicates"

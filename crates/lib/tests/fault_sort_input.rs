@@ -21,7 +21,7 @@ use crate::pinned_cell::{self, Cell, Judged};
 use std::path::Path;
 
 use pbfhogg::block_builder::{self, BlockBuilder, MemberData};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::SortOptions;
 use pbfhogg::writer::{Compression, PbfWriter};
 
 use crate::common::{generate_nodes, generate_ways, write_multi_block_test_pbf};
@@ -142,15 +142,14 @@ fn run<'a>(
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
     let force = matches!(route, Route::Unsorted { indexed: false, .. });
-    pbfhogg::commands::sort::sort(
+    pbfhogg::transform::sort(
         input,
         crate::common::out(output),
-        &WriteOptions {
-            force,
+        &SortOptions {
+            allow_unindexed: force,
             direct_reads: direct,
-            ..WriteOptions::default()
+            ..SortOptions::default()
         },
-        &pbfhogg::HeaderOverrides::default(),
         host,
     )
     .map(drop)

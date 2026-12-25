@@ -289,9 +289,10 @@ scans every blob's payload as for a header without the claim (order, kind,
 range, count, bbox), and its tag keys too: an internally unsorted blob is
 rewritten, as is one whose versions of one ID descend, a blob whose indexdata or tagdata (compared as a key set) its
 payload contradicts is reframed under the scanned ones, keeping every other
-`BlobHeader` field, and an honest blob is copied byte for byte. It reads no
+`BlobHeader` field, and an honest blob that overlaps no other is copied byte for byte. It believes no
 indexdata, so it needs none and accepts a partially indexed file. On a
-header without the claim it costs what plain `sort` costs.
+header without the claim it adds to plain `sort` only the scan of the tag
+keys of indexed blobs.
 
 ## Claims: who believes, what checks, what a lie costs
 
@@ -508,8 +509,8 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   commands ([performance/README.md](performance/README.md), "TAINTED
   window"), so the probe stays first-blob-only. A header-only file counts as
   indexed: no blob lacks indexdata.
-- **A partially indexed file lies about nothing, and every command refuses
-  it** (ruled 2026-10-26). Indexdata on some data blobs and not others, in
+- **A partially indexed file lies about nothing, and every command but the
+  exempt ones below refuses it** (ruled 2026-10-26). Indexdata on some data blobs and not others, in
   either order, is refused with the typed missing-indexdata error
   (`ErrorKind::MissingIndexdata` with `partial`), located at the first data
   blob without readable indexdata, and the CLI points at `pbfhogg cat`,
@@ -544,7 +545,9 @@ Whether a file is indexed is not a claim the file makes; commands infer it.
   the remedy (plain `cat` indexes every blob that lacks indexdata, `--type`
   decodes such a blob and filters its actual elements, `--dedupe`'s first
   pass scans its IDs and tag keys, `--clean` schedules and decodes every
-  blob whatever its indexdata, `--reindex` rescans every blob); `check --index`, the verifier, which
+  blob whatever its indexdata, `--reindex` rescans every blob); `sort
+  --distrust-metadata`, the other remedy, whose first pass scans every blob
+  whatever it carries; `check --index`, the verifier, which
   reports the file as a violation (exit 1); and `inspect`'s descriptions
   (the default index-only scan, which falls back to a full decode at the
   first unindexed blob, `--extended` and `--show`). `check --ids`,

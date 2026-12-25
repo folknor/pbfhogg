@@ -22,59 +22,94 @@ use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::writer_from_header_bytes;
 use crate::error::{Error, Result};
 use crate::read::input::{InputSource, PinnedInput};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
+use crate::writer::Compression;
 
-/// Statistics from a multi-PBF merge operation.
-///
-/// `nodes`, `ways` and `relations` are *observed* output counts: elements the
-/// merge decoded and emitted from an overlap run (duplicates it dropped are in
-/// `duplicates_removed`, not here), plus passthrough blobs without indexdata,
-/// whose count came from decompressing and scanning the payload.
-pub struct MergePbfStats {
-    pub nodes: u64,
-    pub ways: u64,
-    pub relations: u64,
-    /// Elements in passthrough blobs whose count is the blob's own
-    /// `BlobHeader.indexdata` claim, copied through without a decode.
+/// Options of [`merge`].
+#[derive(Clone, Debug, Default)]
+pub struct MergeOptions {
+    /// Compression of the blobs that are encoded. Blobs that are copied keep
+    /// the compression they have.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the inputs with `O_DIRECT`. Needs the `linux-direct-io` feature.
     ///
-    /// Kept apart from the observed counts on purpose, as in `sort` and
-    /// `getid`: nothing verifies that claim (`check --index` exists to), so
-    /// folding it into "Merged N elements" reported hearsay as observation and
-    /// a lying indexdata moved N with no way for the reader to tell.
-    pub passthrough_claimed: u64,
-    pub blobs_passthrough: u64,
-    /// Input blobs assigned to a sweep, including those the sweep proves
-    /// it can copy byte-for-byte.
-    pub blobs_rewritten: u64,
-    /// Blobs holding no element, left out of the output.
-    pub blobs_omitted: u64,
-    /// Every input data blob: passthrough, rewritten and omitted together.
-    pub blobs_total: u64,
-    pub duplicates_removed: u64,
+    /// This covers every read of an input, and none of the temporary files.
+    pub direct_reads: bool,
+    /// Accept inputs without indexdata, at the cost of decoding every blob
+    /// that has none.
+    ///
+    /// The first blob for elements decides whether an input has indexdata, even
+    /// if it is empty.
+    /// Later blobs without it are accepted whatever this says.
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the ones [`merge`] works out.
+    pub header: HeaderOverrides,
 }
 
-impl MergePbfStats {
+/// What [`merge`] wrote.
+///
+/// Each input blob with elements was copied or rewritten, and counts as one of
+/// these.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MergeStats {
+    /// Nodes written, but for those in
+    /// [`elements_copied_claimed`](Self::elements_copied_claimed).
+    pub nodes_written: u64,
+    /// Ways written, with the same exception.
+    pub ways_written: u64,
+    /// Relations written, with the same exception.
+    pub relations_written: u64,
+    /// Elements in the blobs that were copied without decoding them, as
+    /// their indexdata has it. Nobody counted them: where the indexdata is
+    /// wrong, so is this number. It stops at [`u64::MAX`].
+    pub elements_copied_claimed: u64,
+    /// Copies of an element that were left out.
+    pub duplicates_removed: u64,
+    /// Input blobs written with their data as it was, if with new indexdata.
+    pub blobs_copied: u64,
+    /// Input blobs that could not simply be copied: their range of IDs
+    /// overlaps that of another, their elements are out of order, or no
+    /// indexdata can describe them. One counts here even where its data came
+    /// out unchanged in the end.
+    pub blobs_rewritten: u64,
+    /// Input blobs left out because they hold no element.
+    pub blobs_omitted: u64,
+}
+
+impl MergeStats {
+    /// All input blobs that can hold elements.
+    #[must_use]
+    pub fn total_blobs(&self) -> u64 {
+        self.blobs_copied + self.blobs_rewritten + self.blobs_omitted
+    }
+
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let total = self.nodes + self.ways + self.relations;
+        let total = self.nodes_written + self.ways_written + self.relations_written;
         writeln!(
             w,
             "Merged {total} elements: {} nodes, {} ways, {} relations \
              ({} blobs: {} passthrough, {} rewritten{}, {} duplicates removed)",
-            self.nodes,
-            self.ways,
-            self.relations,
-            self.blobs_total,
-            self.blobs_passthrough,
+            self.nodes_written,
+            self.ways_written,
+            self.relations_written,
+            self.total_blobs(),
+            self.blobs_copied,
             self.blobs_rewritten,
             blob_merge::omitted_clause(self.blobs_omitted),
             self.duplicates_removed,
         )?;
-        if self.passthrough_claimed > 0 {
+        if self.elements_copied_claimed > 0 {
             writeln!(
                 w,
                 "  plus {} elements in blobs copied through without decoding, per \
                  their indexdata (unverified)",
-                self.passthrough_claimed,
+                self.elements_copied_claimed,
             )?;
         }
 
@@ -82,48 +117,123 @@ impl MergePbfStats {
     }
 }
 
-/// Merge multiple sorted PBF files into one, removing exact duplicates
-/// (same type, ID and version, an absent version being 0) across inputs.
+/// Combine sorted PBFs into one sorted PBF, without the copies of elements that
+/// they share.
 ///
-/// All inputs must be sorted (Sort.Type_then_ID), and each must start with
-/// exactly one OSMHeader blob. Uses blob-level index for fast passthrough of
-/// non-overlapping blobs; overlapping blobs are decoded, merged, and deduped
-/// via a streaming sweep, with a byte-equivalence fast path for compatible
-/// repeated-source frames. Isolated, ordered, single-kind blobs are copied
-/// through with their internal duplicates.
+/// This is for files that share elements, such as extracts of neighbouring
+/// regions. Records with the same kind, ID and version are copies of one
+/// element, whatever else they hold; one without a version counts as version 0.
+/// Of the copies in several inputs, the one in the input named first is
+/// written. Different versions of an element are all kept.
 ///
-/// Every input is pinned before any is read, as in [`cat`](super::cat), so
-/// each is read from the file the run started on; a caller's pin is used as
-/// it is. Pass 2 holds one source
-/// per argument, so the run asks the host for one descriptor per argument
-/// (`ProcessActions::fd_allowance`) and is refused up front when allowed
-/// fewer. A caller's pin counts here too: pass 2 opens a new description
-/// of it. As with [`cat`](super::cat), the library never raises the open-file
-/// limit; the refusal says what the caller can change.
-pub fn merge_pbf<'a, S: Into<InputSource<'a>> + Copy>(
+/// It is not a check, nor a way to clean up a single file. An input that holds
+/// a copy twice itself can keep both, and versions of one element that are out
+/// of order in an input can stay so. [`sort`](crate::transform::sort) with
+/// [`distrust_blob_indexes`](crate::transform::SortOptions::distrust_blob_indexes)
+/// puts them in order.
+///
+/// # Input
+///
+/// Every input must declare that it is sorted.
+///
+/// A blob with indexdata whose range of IDs overlaps no other is copied without
+/// looking into it: the merge trusts the indexdata, and the declaration. Where
+/// either is wrong, the output can be out of order or keep copies without an
+/// error. A blob without indexdata is searched for what it holds, and gets some
+/// if it can be copied. It cannot if its elements are out of order, or if
+/// [indexdata cannot describe it](crate::transform#indexdata); an empty one is
+/// left out.
+///
+/// The inputs are read more than once, and pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin). That takes a
+/// file descriptor for each entry of `inputs`, also if they name the same file,
+/// and some more. The run asks
+/// [`Host::process`](crate::host::Host::process) for them before it reads
+/// anything, and never raises the limit of the process itself.
+///
+/// # Output
+///
+/// The output has a header of its own, which declares it sorted. It has history
+/// if any input does. The bounding box takes in those of all inputs, and is left
+/// out if one has none. The source and the replication state are kept where all
+/// inputs agree on them. If all inputs declare `LocationsOnWays`, so does the
+/// output, and its ways keep their locations. [`header`](MergeOptions::header)
+/// comes last.
+///
+/// Elements of blobs that are not copied are encoded anew, which rounds
+/// coordinates to 10^-7 degree and times to the second, and drops fields that
+/// pbfhogg does not know. Blobs that hold something other than a header or
+/// elements are not written.
+///
+/// Where two large inputs overlap a lot, the merge can write temporary files of
+/// up to 4 GiB for each stretch that overlaps, to the directory of the
+/// unfinished output. If they would be larger or there is no room for them, it
+/// goes on without, more slowly.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::transform#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): `inputs` is empty,
+///   an input is not a regular file, the host allows too few file
+///   descriptors, or this build lacks the feature that the output backend
+///   needs.
+/// - [`Unsorted`](crate::ErrorKind::Unsorted): an input does not declare that
+///   it is sorted, or was seen not to be. Not every such input is noticed.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): an input has no
+///   indexdata and [`allow_unindexed`](MergeOptions::allow_unindexed) is off.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded blob
+///   was seen not to be what its indexdata claims. Not every such blob is
+///   noticed.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
+///   cannot be decoded: all inputs declare `LocationsOnWays`, but a way that has
+///   to be encoded lacks locations.
+///
+/// # Example
+///
+/// Put two neighbouring extracts together.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::transform::{MergeOptions, merge};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let stats = merge(
+///     &[Path::new("denmark.osm.pbf"), Path::new("sweden.osm.pbf")],
+///     Output::new(Path::new("both.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &MergeOptions::default(),
+///     host,
+/// )?;
+/// println!("left out {} copies", stats.duplicates_removed);
+/// # Ok(())
+/// # }
+/// ```
+pub fn merge<'a, S: Into<InputSource<'a>> + Copy>(
     inputs: &[S],
     output: impl crate::output::BindOutput,
-    opts: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &MergeOptions,
     host: &crate::host::Host,
-) -> Result<MergePbfStats> {
+) -> Result<MergeStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = merge_pbf_to(inputs, &output, opts, overrides, host)?;
+    let result = merge_pbf_to(inputs, &output, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`merge_pbf`] writing to a borrowed output it does not publish.
+/// [`merge`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn merge_pbf_to<'a, S: Into<InputSource<'a>> + Copy>(
+fn merge_pbf_to<'a, S: Into<InputSource<'a>> + Copy>(
     inputs: &[S],
     output: &crate::output::BoundOutput,
-    opts: &WriteOptions,
-    overrides: &HeaderOverrides,
+    opts: &MergeOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<MergePbfStats> {
+) -> Result<MergeStats> {
     let sources: Vec<InputSource<'a>> = inputs.iter().map(|&input| input.into()).collect();
     if sources.is_empty() {
         return Err(Error::invalid_argument("no input files specified"));
@@ -132,7 +242,8 @@ pub(crate) fn merge_pbf_to<'a, S: Into<InputSource<'a>> + Copy>(
     // index walk, pass 2's source), so every input is pinned up front. The
     // pins are held until pass 2 has opened its sources, one per argument
     // and held for the whole of pass 2, so the run asks for one descriptor
-    // per argument, and holds the reservation here, across both passes.
+    // per argument, and holds the reservation here, across both passes. A
+    // caller's pin counts too: pass 2 opens a new description of it.
     let _reservation = super::admit_descriptors(
         sources.len(),
         &format!(
@@ -143,7 +254,7 @@ pub(crate) fn merge_pbf_to<'a, S: Into<InputSource<'a>> + Copy>(
         host,
     )?;
     let plan = plan_merge(&sources, opts, host)?;
-    write_merge(plan, output, opts, overrides, host)
+    write_merge(plan, output, opts, host)
 }
 
 /// What pass 1 learned, and everything pass 2 needs from it. The inputs
@@ -161,7 +272,7 @@ struct MergePlan {
 /// overlap runs. The caller has admitted the descriptors.
 fn plan_merge(
     inputs: &[InputSource<'_>],
-    opts: &WriteOptions,
+    opts: &MergeOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<MergePlan> {
     let pins = crate::read::input::pin_sources(inputs, host)?;
@@ -171,7 +282,7 @@ fn plan_merge(
         crate::read::probe::require_indexdata(
             input,
             opts.direct_reads,
-            opts.force,
+            opts.allow_unindexed,
             "input PBF has no blob-level indexdata. Without indexdata, every blob must be \
              decompressed to scan element IDs (significantly slower).",
             host,
@@ -272,10 +383,9 @@ fn plan_merge(
 fn write_merge(
     merge: MergePlan,
     output: &crate::output::BoundOutput,
-    opts: &WriteOptions,
-    overrides: &HeaderOverrides,
+    opts: &MergeOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<MergePbfStats> {
+) -> Result<MergeStats> {
     let ranges = blob_merge::RangeConfig {
         parent: output
             .path()
@@ -287,17 +397,16 @@ fn write_merge(
             max_spill_bytes: crate::tunables::DEDUPE_RANGE_MAX_SPILL_BYTES,
         },
     };
-    write_merge_with_ranges(merge, output, opts, overrides, ranges, host)
+    write_merge_with_ranges(merge, output, opts, ranges, host)
 }
 
 fn write_merge_with_ranges(
     merge: MergePlan,
     output: &crate::output::BoundOutput,
-    opts: &WriteOptions,
-    overrides: &HeaderOverrides,
+    opts: &MergeOptions,
     ranges: blob_merge::RangeConfig<'_>,
     host: &crate::host::Entered<'_>,
-) -> Result<MergePbfStats> {
+) -> Result<MergeStats> {
     let MergePlan {
         inputs,
         headers,
@@ -317,7 +426,7 @@ fn write_merge_with_ranges(
     let header = crate::commands::output_header::build(
         &headers,
         &crate::commands::output_header::OutputFacts::sorted(plan.ways()),
-        overrides,
+        &opts.header,
         host,
     )?;
     let backend = opts.backend.unwrap_or(OutputBackend::Buffered);
@@ -359,16 +468,15 @@ fn write_merge_with_ranges(
     host.invocation.marker("MERGEPBF_FLUSH_END");
     host.invocation.marker("MERGEPBF_PASS2_END");
     host.invocation.marker("MERGEPBF_END");
-    Ok(MergePbfStats {
-        nodes: counts.nodes,
-        ways: counts.ways,
-        relations: counts.relations,
-        passthrough_claimed: counts.passthrough_claimed,
-        blobs_passthrough: counts.blobs_passthrough,
+    Ok(MergeStats {
+        nodes_written: counts.nodes,
+        ways_written: counts.ways,
+        relations_written: counts.relations,
+        elements_copied_claimed: counts.passthrough_claimed,
+        duplicates_removed: counts.duplicates_removed,
+        blobs_copied: counts.blobs_passthrough,
         blobs_rewritten: counts.blobs_rewritten,
         blobs_omitted: plan.omitted,
-        blobs_total: plan.blobs_total(),
-        duplicates_removed: counts.duplicates_removed,
     })
 }
 
@@ -396,7 +504,6 @@ mod tests {
     /// [`write_fixture`], the blobs carrying indexdata only when `indexed`.
     fn write_fixture_indexed(path: &Path, blobs: &[Blob<'_>], indexed: bool) {
         use crate::block_builder::HeaderBuilder;
-        use crate::writer::Compression;
         let file = std::fs::File::create(path).expect("create fixture");
         let mut writer = PbfWriter::new(
             std::io::BufWriter::with_capacity(crate::write::IO_BUF_BYTES, file),
@@ -442,7 +549,7 @@ mod tests {
     fn plan(a: &Path, b: &Path) -> MergePlan {
         plan_merge(
             &[a.into(), b.into()],
-            &WriteOptions::default(),
+            &MergeOptions::default(),
             &crate::host::Host::for_tests().entered(),
         )
         .expect("pass 1")
@@ -459,7 +566,7 @@ mod tests {
         let (a, b) = fixtures(dir.path());
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
-        plan_merge(&[(&a).into(), (&b).into()], &WriteOptions::default(), &host).expect("pass 1");
+        plan_merge(&[(&a).into(), (&b).into()], &MergeOptions::default(), &host).expect("pass 1");
         let faults = host.invocation.faults();
         assert!(
             faults.optional_spawns.load(SeqCst) > 0,
@@ -490,7 +597,7 @@ mod tests {
             let host = host_owner.entered();
             let faults = host.invocation.faults();
             faults.scoped_spawn_refuse_at.store(0, SeqCst);
-            let err = match plan_merge(&[a.into(), b.into()], &WriteOptions::default(), &host) {
+            let err = match plan_merge(&[a.into(), b.into()], &MergeOptions::default(), &host) {
                 Ok(_) => panic!("pass 1 ran with its first worker refused"),
                 Err(e) => e,
             };
@@ -529,7 +636,7 @@ mod tests {
         assert_eq!(refused_run(&a, &b), walk_refusal);
     }
 
-    fn run_pass2(dir: &Path, plan: MergePlan) -> Result<MergePbfStats> {
+    fn run_pass2(dir: &Path, plan: MergePlan) -> Result<MergeStats> {
         let output = crate::output::Output::new(
             dir.join("merged.osm.pbf"),
             crate::output::Overwrite::Refuse,
@@ -538,13 +645,7 @@ mod tests {
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
         let output = output.bind(&host.invocation)?;
-        write_merge(
-            plan,
-            &output,
-            &WriteOptions::default(),
-            &HeaderOverrides::default(),
-            &host,
-        )
+        write_merge(plan, &output, &MergeOptions::default(), &host)
     }
 
     /// The frame of the entry of `kind` that pass 1 indexed from input
@@ -579,10 +680,10 @@ mod tests {
         write_fixture_indexed(&c, &[Blob::Nodes(&[3, 4, 5]), Blob::Way(11)], false);
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
-        let opts = |direct_reads| WriteOptions {
+        let opts = |direct_reads| MergeOptions {
             direct_reads,
-            force: true,
-            ..WriteOptions::default()
+            allow_unindexed: true,
+            ..MergeOptions::default()
         };
         let summary = |merge: &MergePlan| {
             let frames = &merge.plan.frames;
@@ -619,16 +720,16 @@ mod tests {
             "the unindexed input's payloads were scanned"
         );
 
-        let merged = |merge, opts: &WriteOptions, name: &str| {
+        let merged = |merge, opts: &MergeOptions, name: &str| {
             merged_output(dir.path(), &host, merge, opts, name).expect("pass 2")
         };
-        let direct_pass2 = WriteOptions {
+        let direct_pass2 = MergeOptions {
             backend: Some(crate::write::OutputBackend::Direct),
             ..opts(true)
         };
         assert_eq!(
             merged(direct, &direct_pass2, "direct.osm.pbf"),
-            merged(buffered, &WriteOptions::default(), "buffered.osm.pbf")
+            merged(buffered, &MergeOptions::default(), "buffered.osm.pbf")
         );
     }
 
@@ -642,7 +743,7 @@ mod tests {
         dir: &std::path::Path,
         host: &crate::host::Entered<'_>,
         merge: MergePlan,
-        opts: &WriteOptions,
+        opts: &MergeOptions,
         name: &str,
     ) -> crate::Result<Merged> {
         let path = dir.join(name);
@@ -652,10 +753,14 @@ mod tests {
             &crate::host::Diagnostics::discard(),
         )?;
         let output = output.bind(&host.invocation)?;
-        let stats = write_merge(merge, &output, opts, &HeaderOverrides::default(), host)?;
+        let stats = write_merge(merge, &output, opts, host)?;
         output.publish()?;
         Ok((
-            (stats.nodes, stats.ways, stats.relations),
+            (
+                stats.nodes_written,
+                stats.ways_written,
+                stats.relations_written,
+            ),
             (stats.blobs_rewritten, stats.duplicates_removed),
             std::fs::read(&path)?,
         ))
@@ -677,7 +782,7 @@ mod tests {
         let host_owner = crate::host::Host::for_tests();
         let host = host_owner.entered();
         let sources: [InputSource<'_>; 2] = [(&a).into(), (&b).into()];
-        let buffered = plan_merge(&sources, &WriteOptions::default(), &host).expect("pass 1");
+        let buffered = plan_merge(&sources, &MergeOptions::default(), &host).expect("pass 1");
         assert!(
             buffered
                 .plan
@@ -691,7 +796,7 @@ mod tests {
             dir.path(),
             &host,
             buffered,
-            &WriteOptions::default(),
+            &MergeOptions::default(),
             "buffered.osm.pbf",
         )
         .expect("buffered pass 2");
@@ -719,10 +824,10 @@ mod tests {
         for backend in splicing {
             assert!(backend.supports_copy_range());
             let registered_before = registered();
-            let spliced = WriteOptions {
+            let spliced = MergeOptions {
                 backend: Some(backend),
                 direct_reads: true,
-                ..WriteOptions::default()
+                ..MergeOptions::default()
             };
             let merge = plan_merge(&sources, &spliced, &host).expect("direct pass 1");
             let name = format!("{backend:?}.osm.pbf");
@@ -775,17 +880,16 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let (a, b) = fixtures(dir.path());
         let stats = run_pass2(dir.path(), plan(&a, &b)).expect("pass 2");
-        assert_eq!(stats.nodes, 4);
+        assert_eq!(stats.nodes_written, 4);
         assert_eq!(stats.duplicates_removed, 2);
         assert_eq!(stats.blobs_rewritten, 2);
-        assert_eq!(stats.blobs_passthrough, 2);
+        assert_eq!(stats.blobs_copied, 2);
     }
 
     #[cfg(unix)]
     mod aliases {
         use super::*;
         use crate::block_builder::{HeaderBuilder, Metadata};
-        use crate::writer::Compression;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -863,7 +967,7 @@ mod tests {
             inputs: &[&Path],
             output: &Path,
             compression: Compression,
-        ) -> (MergePbfStats, Vec<u8>, i64, i64) {
+        ) -> (MergeStats, Vec<u8>, i64, i64) {
             let counters = Arc::new(Counters::default());
             let mut host = crate::host::Host::for_tests();
             host.invocation = crate::host::Invocation::with_sink(
@@ -875,14 +979,13 @@ mod tests {
                 &crate::host::Diagnostics::discard(),
             )
             .expect("output");
-            let stats = merge_pbf(
+            let stats = merge(
                 inputs,
                 bound,
-                &WriteOptions {
+                &MergeOptions {
                     compression,
-                    ..WriteOptions::default()
+                    ..MergeOptions::default()
                 },
-                &HeaderOverrides::default(),
                 &host,
             )
             .expect("merge");
@@ -922,7 +1025,7 @@ mod tests {
             plan: MergePlan,
             destination: &Path,
             ranges: blob_merge::RangeConfig<'_>,
-        ) -> Result<(MergePbfStats, i64, i64)> {
+        ) -> Result<(MergeStats, i64, i64)> {
             let counters = Arc::new(Counters::default());
             let mut owner = crate::host::Host::for_tests();
             owner.invocation = crate::host::Invocation::with_sink(
@@ -937,11 +1040,10 @@ mod tests {
             let stats = write_merge_with_ranges(
                 plan,
                 &output,
-                &WriteOptions {
+                &MergeOptions {
                     compression: Compression::None,
-                    ..WriteOptions::default()
+                    ..MergeOptions::default()
                 },
-                &HeaderOverrides::default(),
                 ranges,
                 &owner.entered(),
             )?;
@@ -998,8 +1100,8 @@ mod tests {
                 };
                 let (stats, ranges, fallbacks) =
                     merge_ranges(plan(&a, &b), &destination, ranges).expect("merge");
-                assert_eq!((stats.nodes, stats.duplicates_removed), (8, 3));
-                assert_eq!((stats.blobs_rewritten, stats.blobs_passthrough), (4, 0));
+                assert_eq!((stats.nodes_written, stats.duplicates_removed), (8, 3));
+                assert_eq!((stats.blobs_rewritten, stats.blobs_copied), (4, 0));
                 (canonical_nodes(&destination), ranges, fallbacks)
             };
             let (serial, _, _) = merge("serial.pbf", u64::MAX, u64::MAX);
@@ -1091,7 +1193,7 @@ mod tests {
                 let result = merge_ranges(plan(&a, &b), &destination, config(min_records));
                 result.map(|(stats, ranges, fallbacks)| {
                     assert_eq!(
-                        stats.ways,
+                        stats.ways_written,
                         2 * crate::tunables::DEFAULT_ELEMENT_CAP.get() as u64 + 7
                     );
                     (
@@ -1189,7 +1291,11 @@ mod tests {
                     "output bytes changed with {compression:?}"
                 );
                 assert_eq!(
-                    (stats.nodes, stats.duplicates_removed, stats.blobs_total),
+                    (
+                        stats.nodes_written,
+                        stats.duplicates_removed,
+                        stats.total_blobs()
+                    ),
                     (6, 6, 4)
                 );
                 assert_eq!(stats.blobs_rewritten, old.blobs_rewritten);
@@ -1224,7 +1330,7 @@ mod tests {
                 run(&[&a, &a], &path("aliased.osm.pbf"), Compression::None);
             let (old, expected, _, _) = run(&[&a, &b], &path("oracle.osm.pbf"), Compression::None);
             assert!(actual == expected, "output bytes changed at a repeated ID");
-            assert_eq!((stats.nodes, stats.duplicates_removed), (8, 12));
+            assert_eq!((stats.nodes_written, stats.duplicates_removed), (8, 12));
             assert_eq!(stats.blobs_rewritten, old.blobs_rewritten);
             assert_eq!(
                 (saved, copied),
@@ -1265,7 +1371,11 @@ mod tests {
                 run(&[&a, &other, &b, &c], &path("oracle.osm.pbf"), compression);
             assert!(actual == expected, "hard link changed argument precedence");
             assert_eq!(
-                (stats.nodes, stats.duplicates_removed, stats.blobs_total),
+                (
+                    stats.nodes_written,
+                    stats.duplicates_removed,
+                    stats.total_blobs()
+                ),
                 (4, 8, 4)
             );
             assert_eq!((saved, copied), (2, 0));

@@ -47,6 +47,9 @@ use pbfhogg::subset::{
     RemoveByIdOptions, SelectByIdOptions, SelectParentsOptions, SnapshotAtOptions,
 };
 use pbfhogg::tags_count::TagCountSort;
+use pbfhogg::transform::{
+    ConcatenateOptions, MergeOptions, ReindexOptions, RenumberOptions, SortOptions,
+};
 use pbfhogg::write::{OutputBackend, WriteOptions};
 use pbfhogg::writer::Compression;
 use pbfhogg::{ElementId, HeaderOverrides, TagExpression, TypeFilter};
@@ -2900,13 +2903,9 @@ pub fn run() -> process::ExitCode {
                     force,
                     header,
                 } => {
-                    let overrides = header.overrides();
-                    let write = WriteOptions {
-                        compression: compression.compression,
-                        backend: output_backend(io.direct_io, io_uring),
-                        direct_reads: io.direct_io,
-                        force,
-                    };
+                    let compression = compression.compression;
+                    let backend = output_backend(io.direct_io, io_uring);
+                    let direct_reads = io.direct_io;
                     if reindex {
                         let [file] = files.as_slice() else {
                             return Err(usage(
@@ -2915,16 +2914,27 @@ pub fn run() -> process::ExitCode {
                              through unchanged",
                             ));
                         };
-                        let stats = pbfhogg::cat::reindex::reindex(
+                        let stats = pbfhogg::transform::reindex(
                             file,
                             output.open(&host)?,
-                            &write,
+                            &ReindexOptions {
+                                compression,
+                                backend,
+                                direct_reads,
+                            },
                             &host,
                         )?;
                         stats.write_summary(&mut host.diagnostics.summary_writer("cat.summary"))?;
                         Ok(())
                     } else if dedupe {
-                        run_merge_pbf(&files, output.open(&host)?, &write, &overrides, &host)
+                        let options = MergeOptions {
+                            compression,
+                            backend,
+                            direct_reads,
+                            allow_unindexed: force,
+                            header: header.overrides(),
+                        };
+                        run_merge_pbf(&files, output.open(&host)?, &options, &host)
                     } else {
                         if repair && type_filter.is_some() && clean.is_empty() {
                             return Err(usage(
@@ -2933,16 +2943,17 @@ pub fn run() -> process::ExitCode {
                              selected indexed blobs unread",
                             ));
                         }
-                        run_cat(
-                            &files,
-                            output.open(&host)?,
-                            type_filter,
-                            &clean_attrs(&clean),
-                            &write,
-                            &overrides,
-                            repair,
-                            &host,
-                        )
+                        let options = ConcatenateOptions {
+                            type_filter: TypeFilter::or_all(type_filter),
+                            clean: clean_attrs(&clean),
+                            repair_repeated_info: repair,
+                            compression,
+                            backend,
+                            direct_reads,
+                            allow_unindexed: force,
+                            header: header.overrides(),
+                        };
+                        run_cat(&files, output.open(&host)?, &options, &host)
                     }
                 }
                 Command::Sort {
@@ -2955,17 +2966,15 @@ pub fn run() -> process::ExitCode {
                     distrust_metadata,
                     header,
                 } => {
-                    let overrides = header.overrides();
-                    let opts = pbfhogg::sort::SortOptions {
-                        write: WriteOptions {
-                            compression: compression.compression,
-                            backend: output_backend(io.direct_io, uring.io_uring),
-                            direct_reads: io.direct_io,
-                            force: force.force,
-                        },
-                        distrust_metadata,
+                    let options = SortOptions {
+                        distrust_blob_indexes: distrust_metadata,
+                        compression: compression.compression,
+                        backend: output_backend(io.direct_io, uring.io_uring),
+                        direct_reads: io.direct_io,
+                        allow_unindexed: force.force,
+                        header: header.overrides(),
                     };
-                    run_sort(&file, output.open(&host)?, &opts, &overrides, &host)
+                    run_sort(&file, output.open(&host)?, &options, &host)
                 }
                 Command::Repack {
                     file,
@@ -3061,21 +3070,16 @@ pub fn run() -> process::ExitCode {
                     io,
                     header,
                 } => {
-                    let overrides = header.overrides();
-                    let write = WriteOptions {
+                    let options = RenumberOptions {
+                        start_node_id: start_id.node,
+                        start_way_id: start_id.way,
+                        start_relation_id: start_id.relation,
                         compression,
                         backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
-                        force: false,
+                        header: header.overrides(),
                     };
-                    run_renumber(
-                        &file,
-                        output.open(&host)?,
-                        start_id,
-                        &write,
-                        &overrides,
-                        &host,
-                    )
+                    run_renumber(&file, output.open(&host)?, &options, &host)
                 }
                 Command::TagsFilter {
                     file,
@@ -4291,23 +4295,14 @@ fn run_tags_count(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_cat(
     files: &[PathBuf],
     output: pbfhogg::Output,
-    type_filter: Option<TypeFilter>,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    repair: bool,
+    options: &ConcatenateOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths: Vec<&std::path::Path> = files.iter().map(AsRef::as_ref).collect();
-    let stats = if repair {
-        pbfhogg::cat::repair(&paths, output, type_filter, clean, write, overrides, host)?
-    } else {
-        pbfhogg::cat::cat(&paths, output, type_filter, clean, write, overrides, host)?
-    };
+    let stats = pbfhogg::transform::concatenate(&paths, output, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("cat.summary"))?;
     Ok(())
 }
@@ -4315,13 +4310,12 @@ fn run_cat(
 fn run_sort(
     file: &std::path::Path,
     output: pbfhogg::Output,
-    opts: &pbfhogg::sort::SortOptions,
-    overrides: &HeaderOverrides,
+    options: &SortOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::sort::sort_with(file, output, opts, overrides, host)?;
+    let stats = pbfhogg::transform::sort(file, output, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("sort.summary"))?;
-    host::note_unverified_claims(stats.passthrough_claimed);
+    host::note_unverified_claims(stats.elements_copied_claimed);
     Ok(())
 }
 
@@ -4354,17 +4348,10 @@ fn run_degrade(
 fn run_renumber(
     file: &std::path::Path,
     output: pbfhogg::Output,
-    start_id: StartIds,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &RenumberOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let opts = pbfhogg::renumber::RenumberOptions {
-        start_node_id: start_id.node,
-        start_way_id: start_id.way,
-        start_relation_id: start_id.relation,
-    };
-    let stats = pbfhogg::renumber::renumber_external(file, output, &opts, write, overrides, host)?;
+    let stats = pbfhogg::transform::renumber(file, output, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("renumber.summary"))?;
     stats.report_warnings(&host.diagnostics);
     Ok(())
@@ -5339,14 +5326,13 @@ fn run_apply_changes(
 fn run_merge_pbf(
     inputs: &[PathBuf],
     output: pbfhogg::Output,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &MergeOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths: Vec<&std::path::Path> = inputs.iter().map(AsRef::as_ref).collect();
-    let stats = pbfhogg::cat::dedupe::merge_pbf(&paths, output, write, overrides, host)?;
+    let stats = pbfhogg::transform::merge(&paths, output, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("cat.dedupe.summary"))?;
-    host::note_unverified_claims(stats.passthrough_claimed);
+    host::note_unverified_claims(stats.elements_copied_claimed);
     Ok(())
 }
 

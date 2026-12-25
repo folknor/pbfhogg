@@ -5,7 +5,7 @@
 //! `CliInvoker`; output is verified by reading the resulting
 //! PBF with the stable-allowlist readers, with stats inspected
 //! through stderr (`CatStats::write_summary`). No imports from
-//! `pbfhogg::cat::*` - a rewrite of `crates/lib/src/commands/cat/` cannot
+//! `pbfhogg::transform` - a rewrite of `crates/lib/src/commands/cat/` cannot
 //! break these tests by type changes alone.
 
 #![allow(clippy::unwrap_used)]

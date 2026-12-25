@@ -5,7 +5,7 @@
 //! with the stable-allowlist writer helpers; the sort command runs
 //! via the compiled `pbfhogg` binary through `CliInvoker`; output
 //! is verified by reading the resulting PBF with the stable-allowlist
-//! reader helpers. No imports from `pbfhogg::commands::sort` or any
+//! reader helpers. No imports from `pbfhogg::transform` or any
 //! other internal module - a rewrite of `crates/lib/src/commands/sort/` cannot
 //! break these tests by type changes alone.
 
@@ -666,7 +666,7 @@ fn sort_many_overlapping_blobs() {
 /// cross-kind slice to the kind-gated sweep - ways got silently
 /// dropped because the extract closure's `_ => {}` arm ate every way
 /// element when the run was classified as Node. Twin of the
-/// `cat::dedupe::merge_pbf` bug fixed in commit `486d4d1`.
+/// `cat --dedupe` bug fixed in commit `486d4d1`.
 #[test]
 fn sort_overlap_runs_scoped_to_single_kind() {
     let dir = crate::common::test_scratch();

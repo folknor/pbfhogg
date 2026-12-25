@@ -195,6 +195,8 @@ mod tags_count;
 mod tags_filter_osc;
 #[cfg(feature = "subset")]
 mod time_filter;
+#[cfg(feature = "transform")]
+mod transform;
 
 #[cfg(all(feature = "changes", feature = "transform"))]
 mod host_contract;

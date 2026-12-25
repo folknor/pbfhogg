@@ -75,11 +75,10 @@ fn empty_pbf_survives_sort() {
     write_empty_pbf(&input);
 
     // No `force`: a header-only file has no blob lacking indexdata.
-    pbfhogg::commands::sort::sort(
+    pbfhogg::transform::sort(
         &input,
         crate::common::out(&output),
-        &pbfhogg::write::WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &pbfhogg::transform::SortOptions::default(),
         &crate::common::test_host(),
     )
     .expect("sort empty");

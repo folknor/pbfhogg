@@ -15,8 +15,8 @@
 //!
 //! A block no single index can describe (no elements, a group carrying more
 //! than one element field, or kinds mixed across groups) is refused: giving
-//! it no indexdata would leave a partially indexed file every command
-//! refuses, and re-encoding it, as plain `cat` does, is not lossless.
+//! it no indexdata would leave a partially indexed file, which most commands
+//! refuse, and re-encoding it, as plain `cat` does, is not lossless.
 
 use crate::blob::{BlobKind, decompress_blob_raw, decompress_blob_raw_into};
 use crate::error::{Error, Result};
@@ -24,54 +24,125 @@ use crate::file_reader::FileReader;
 use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::input::InputSource;
 use crate::read::wire_schema::BlobHeaderField;
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
+use crate::writer::Compression;
 
-/// What a reindex run did. The two change counts are independent (a blob
-/// can be in both) and describe what the rewrite changed, not a verdict on
-/// the input: `check --index` is the verdict.
-#[derive(Debug, Clone, Copy, Default)]
+/// Options of [`reindex`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReindexOptions {
+    /// Compression of the blob that holds the header, which is the only one
+    /// encoded. The others keep the compression they have.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the input with `O_DIRECT`. Needs the `linux-direct-io` feature.
+    /// This covers every read.
+    pub direct_reads: bool,
+}
+
+/// What [`reindex`] changed. A blob can count as changed in both ways. That
+/// something changed does not mean that it was wrong: it can have been missing.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReindexStats {
-    /// OSMData blobs written, each with indexdata scanned from its payload.
-    pub blobs: u64,
-    /// Of those, the blobs whose input indexdata was absent, unreadable or
-    /// stated a different index. Compared as index values, so a readable
-    /// older index version describing the same block is not counted.
+    /// Blobs of elements written, all with new indexdata.
+    pub blobs_written: u64,
+    /// Those of them whose indexdata was missing or unreadable, or said
+    /// something else. An older version of it that says the same does not
+    /// count.
     pub indexdata_changed: u64,
-    /// Of those, the blobs whose tagdata as written differs from the input's:
-    /// gained where the input had none, removed (the header-size fallback
-    /// drops it), replaced by a different key set, or freed of repeated
-    /// occurrences. The encoding is canonical, so equal bytes are equal sets.
-    pub tagdata_changed: u64,
+    /// Those of them whose stored list of tag keys changed: it was added,
+    /// replaced, or removed because the new one does not fit. One that was
+    /// there more than once counts too.
+    // Compared as serialized. The encoding is canonical, so equal bytes are
+    // equal sets.
+    pub tag_keys_changed: u64,
 }
 
 impl ReindexStats {
-    /// The one-line summary.
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         writeln!(
             w,
             "Reindexed {} blobs; indexdata changed in {}, tagdata changed in {}",
-            self.blobs, self.indexdata_changed, self.tagdata_changed
+            self.blobs_written, self.indexdata_changed, self.tag_keys_changed
         )
     }
 }
 
-/// Rewrite `input`'s indexdata and tagdata from its payloads into `output`.
-/// See the module documentation for what is kept and what is refused.
+/// Write a PBF anew with indexdata and lists of tag keys that are right.
+///
+/// pbfhogg stores both with the blobs it writes, and most operations trust them.
+/// Use this for a file where they are wrong, or may be. A file that merely has
+/// none is served by [`concatenate`](crate::transform::concatenate) as well,
+/// which is faster if some blobs have indexdata, and takes blobs that this
+/// refuses.
+///
+/// Every blob of elements is decompressed and searched for its kinds, IDs,
+/// locations and tag keys. Not everything in it is checked. Nothing else
+/// changes:
+///
+/// - The elements are not encoded anew. Their data is copied as it is,
+///   compression included, and what else is stored beside it is kept.
+/// - The header says what it said, about the program that wrote the file too.
+///   Only the blob around it is new.
+/// - Blobs that hold something other than a header or elements are copied.
+///
+/// # Input
+///
+/// The input can be in any order, and the output keeps it. It is read once, from
+/// front to back, so it can be a pipe. It is read ahead of what has been
+/// written; after an error, the run can wait for a pipe's writer to write
+/// again or to close it.
 ///
 /// # Errors
-/// Besides read, decompression and write failures: a data blob whose block
-/// no single index can describe, and a rebuilt `BlobHeader` that would reach
-/// the format's header-size limit even without its tagdata.
+///
+/// Besides the [errors every operation shares](crate::transform#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
+///   cannot be decoded: a blob is one that
+///   [indexdata cannot describe](crate::transform#indexdata).
+///   [`concatenate`](crate::transform::concatenate) encodes such a blob anew,
+///   or leaves it out if it is empty, provided that it has no indexdata.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): this build lacks
+///   the feature that the output backend needs.
+/// - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): what is stored beside a
+///   blob leaves no room for the indexdata, even without a list of tag keys.
+///
+/// # Example
+///
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::transform::{ReindexOptions, reindex};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let stats = reindex(
+///     Path::new("suspect.osm.pbf"),
+///     Output::new(Path::new("sound.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &ReindexOptions::default(),
+///     host,
+/// )?;
+/// println!("{} blobs have new indexdata", stats.indexdata_changed);
+/// # Ok(())
+/// # }
+/// ```
 pub fn reindex<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
-    write: &WriteOptions,
+    options: &ReindexOptions,
     host: &crate::host::Host,
 ) -> Result<ReindexStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let stats = reindex_to(input.into(), &output, write, host)?;
+    let stats = reindex_to(input.into(), &output, options, host)?;
     output.publish()?;
     Ok(stats)
 }
@@ -79,12 +150,12 @@ pub fn reindex<'a>(
 fn reindex_to(
     source: InputSource<'_>,
     output: &crate::output::BoundOutput,
-    write: &WriteOptions,
+    options: &ReindexOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<ReindexStats> {
     let path = source.path();
     let mut frames = Frames::of_file_input(
-        FileReader::open_in(source, write.direct_reads, &host.invocation)?,
+        FileReader::open_in(source, options.direct_reads, &host.invocation)?,
         path,
         host,
     );
@@ -107,9 +178,9 @@ fn reindex_to(
         .map_err(|e| frames.locate(header.id, e))?;
     let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
-        write.compression,
+        options.compression,
         &header_block,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -142,9 +213,9 @@ fn reindex_to(
         |reframed: Reframed| {
             writer.write_raw_owned(reframed.bytes)?;
             if let Some(changed) = reframed.data {
-                stats.blobs += 1;
+                stats.blobs_written += 1;
                 stats.indexdata_changed += u64::from(changed.indexdata);
-                stats.tagdata_changed += u64::from(changed.tagdata);
+                stats.tag_keys_changed += u64::from(changed.tagdata);
             }
             Ok(())
         },

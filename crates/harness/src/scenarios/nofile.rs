@@ -13,7 +13,7 @@ use crate::runner::{CallRecord, Done, Observation, Tap};
 use crate::workload::{
     CLEAN_NONE, CallPlan, Command, DescriptorPool, ExecutorPlan, ExecutorPool, Expect,
     ExpectedError, HostPlan, InputRole, Inputs, OneInput, OutputPlan, Parallelism, ProcessPlan,
-    WRITE, Workload, no_overrides,
+    WRITE, Workload, cat_options, no_overrides,
 };
 use pbfhogg::altw::{AltwOptions, IndexType};
 use pbfhogg::debug::InstrumentSink;
@@ -110,10 +110,7 @@ impl Scenario for NofileCatRefused {
                 Command::Cat {
                     inputs: Inputs::MissingSpellings { count: SPELLINGS },
                     output: OutputPlan::fresh("out"),
-                    type_filter: None,
-                    clean: CLEAN_NONE,
-                    write: WRITE,
-                    overrides: no_overrides(),
+                    options: cat_options(),
                 },
             )
             .expecting(Expect::Error(ExpectedError::InvalidArgument)),

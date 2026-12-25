@@ -337,14 +337,7 @@ fn bound_outputs_are_issued_once() {
         .unwrap();
     let c = assert_quiescent(&invocation);
     assert_eq!((c.output, c.permits), (1, 1), "{c:?}");
-    pbfhogg::sort::sort(
-        &input,
-        bound,
-        &Default::default(),
-        &Default::default(),
-        &host,
-    )
-    .unwrap();
+    pbfhogg::transform::sort(&input, bound, &Default::default(), &host).unwrap();
     assert_eq!(invocation.capabilities(), Capabilities::default());
 
     let pending = crate::common::out(dir.path().join("never.osm.pbf"))

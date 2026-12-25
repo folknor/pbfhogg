@@ -6,13 +6,12 @@ use crate::common::{
     way_ids_id_only as way_ids, write_test_pbf_sorted,
 };
 use pbfhogg::MemberId;
-use pbfhogg::cat::dedupe::merge_pbf;
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::{MergeOptions, SortOptions, merge};
 
-fn default_opts() -> WriteOptions {
-    WriteOptions {
-        force: true,
-        ..WriteOptions::default()
+fn default_opts() -> MergeOptions {
+    MergeOptions {
+        allow_unindexed: true,
+        ..MergeOptions::default()
     }
 }
 
@@ -71,11 +70,10 @@ fn merge_disjoint_node_files() {
     );
 
     let inputs: Vec<&std::path::Path> = vec![a.as_path(), b.as_path()];
-    let stats = merge_pbf(
+    let stats = merge(
         &inputs,
         crate::common::out(&output),
         &default_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf");
@@ -84,8 +82,8 @@ fn merge_disjoint_node_files() {
     assert_eq!(node_ids(&c), vec![1, 2, 3, 4]);
     // Disjoint indexed inputs are copied through undecoded: their counts are
     // indexdata claims, not observations.
-    assert_eq!(stats.nodes, 0);
-    assert_eq!(stats.passthrough_claimed, 4);
+    assert_eq!(stats.nodes_written, 0);
+    assert_eq!(stats.elements_copied_claimed, 4);
     assert_eq!(stats.duplicates_removed, 0);
 }
 
@@ -155,18 +153,17 @@ fn merge_overlapping_nodes_dedup() {
     );
 
     let inputs: Vec<&std::path::Path> = vec![a.as_path(), b.as_path()];
-    let stats = merge_pbf(
+    let stats = merge(
         &inputs,
         crate::common::out(&output),
         &default_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf");
     let c = read_all_elements(&output);
 
     assert_eq!(node_ids(&c), vec![1, 2, 3, 4]);
-    assert_eq!(stats.nodes, 4);
+    assert_eq!(stats.nodes_written, 4);
     assert_eq!(stats.duplicates_removed, 2);
 }
 
@@ -236,11 +233,10 @@ fn merge_with_ways_and_relations() {
     );
 
     let inputs: Vec<&std::path::Path> = vec![a.as_path(), b.as_path()];
-    let stats = merge_pbf(
+    let stats = merge(
         &inputs,
         crate::common::out(&output),
         &default_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf");
@@ -249,10 +245,10 @@ fn merge_with_ways_and_relations() {
     assert_eq!(node_ids(&c), vec![1, 2, 3]);
     assert_eq!(way_ids(&c), vec![10, 20]);
     assert_eq!(relation_ids(&c), vec![100]);
-    assert_eq!(stats.nodes, 0);
-    assert_eq!(stats.ways, 0);
-    assert_eq!(stats.relations, 0);
-    assert_eq!(stats.passthrough_claimed, 6);
+    assert_eq!(stats.nodes_written, 0);
+    assert_eq!(stats.ways_written, 0);
+    assert_eq!(stats.relations_written, 0);
+    assert_eq!(stats.elements_copied_claimed, 6);
 }
 
 #[test]
@@ -284,19 +280,18 @@ fn merge_single_file() {
     );
 
     let inputs: Vec<&std::path::Path> = vec![a.as_path()];
-    let stats = merge_pbf(
+    let stats = merge(
         &inputs,
         crate::common::out(&output),
         &default_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf");
     let c = read_all_elements(&output);
 
     assert_eq!(node_ids(&c), vec![1, 2]);
-    assert_eq!(stats.nodes, 0);
-    assert_eq!(stats.passthrough_claimed, 2);
+    assert_eq!(stats.nodes_written, 0);
+    assert_eq!(stats.elements_copied_claimed, 2);
     assert_eq!(stats.duplicates_removed, 0);
 }
 
@@ -346,19 +341,18 @@ fn merge_three_files() {
     );
 
     let inputs: Vec<&std::path::Path> = vec![a.as_path(), b.as_path(), c_file.as_path()];
-    let stats = merge_pbf(
+    let stats = merge(
         &inputs,
         crate::common::out(&output),
         &default_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf");
     let c = read_all_elements(&output);
 
     assert_eq!(node_ids(&c), vec![1, 2, 3]);
-    assert_eq!(stats.nodes, 0);
-    assert_eq!(stats.passthrough_claimed, 3);
+    assert_eq!(stats.nodes_written, 0);
+    assert_eq!(stats.elements_copied_claimed, 3);
     assert_eq!(stats.duplicates_removed, 0);
 }
 
@@ -373,19 +367,18 @@ fn merge_empty_files() {
     write_test_pbf_sorted(&b, &[], &[], &[]);
 
     let inputs: Vec<&std::path::Path> = vec![a.as_path(), b.as_path()];
-    let stats = merge_pbf(
+    let stats = merge(
         &inputs,
         crate::common::out(&output),
         // No `force`: a header-only file has no blob lacking indexdata.
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
+        &MergeOptions::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf");
 
-    assert_eq!(stats.nodes, 0);
-    assert_eq!(stats.ways, 0);
-    assert_eq!(stats.relations, 0);
+    assert_eq!(stats.nodes_written, 0);
+    assert_eq!(stats.ways_written, 0);
+    assert_eq!(stats.relations_written, 0);
     assert_eq!(stats.duplicates_removed, 0);
 }
 
@@ -531,11 +524,10 @@ fn merge_same_input_preserves_ways_and_relations() {
     );
 
     let inputs: Vec<&std::path::Path> = vec![a.as_path(), a.as_path()];
-    let stats = merge_pbf(
+    let stats = merge(
         &inputs,
         crate::common::out(&output),
         &default_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf");
@@ -544,9 +536,9 @@ fn merge_same_input_preserves_ways_and_relations() {
     assert_eq!(node_ids(&merged), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert_eq!(way_ids(&merged), vec![100, 101, 102, 103]);
     assert_eq!(relation_ids(&merged), vec![1000]);
-    assert_eq!(stats.nodes, 10);
-    assert_eq!(stats.ways, 4);
-    assert_eq!(stats.relations, 1);
+    assert_eq!(stats.nodes_written, 10);
+    assert_eq!(stats.ways_written, 4);
+    assert_eq!(stats.relations_written, 1);
 }
 
 /// F60: Three files with overlapping ID ranges - exercises 3-way heap merge.
@@ -648,11 +640,10 @@ fn merge_three_files_overlapping_ids() {
     );
 
     let inputs: Vec<&std::path::Path> = vec![a.as_path(), b.as_path(), c_file.as_path()];
-    let stats = merge_pbf(
+    let stats = merge(
         &inputs,
         crate::common::out(&output),
         &default_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("merge_pbf");
@@ -660,7 +651,7 @@ fn merge_three_files_overlapping_ids() {
 
     // Output should contain exactly 6 unique nodes (1-6), sorted
     assert_eq!(node_ids(&c), vec![1, 2, 3, 4, 5, 6]);
-    assert_eq!(stats.nodes, 6);
+    assert_eq!(stats.nodes_written, 6);
     // Node 3 appears in 3 files (2 duplicates), node 5 in 2 files (1 duplicate)
     assert_eq!(
         stats.duplicates_removed, 3,
@@ -732,11 +723,10 @@ fn merge_rejects_a_corrupt_frame_prefix_without_allocating() {
         drop(f);
 
         let inputs: Vec<&std::path::Path> = vec![a.as_path()];
-        let err = merge_pbf(
+        let err = merge(
             &inputs,
             crate::common::out(&output),
             &default_opts(),
-            &pbfhogg::HeaderOverrides::default(),
             &crate::common::test_host(),
         )
         .err()
@@ -834,11 +824,10 @@ fn merge_changed_between_passes(
     let mut host = crate::common::test_host();
     host.diagnostics =
         pbfhogg::host::Diagnostics::new(std::sync::Arc::<BetweenPasses>::clone(&sink));
-    let result = merge_pbf(
+    let result = merge(
         &[a, b],
         crate::common::out(dir.join("output.osm.pbf")),
         &default_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &host,
     );
     assert!(
@@ -990,16 +979,15 @@ fn overlap_runs_write_the_same_bytes_on_one_worker_and_many() {
     // Three cores is one sweep worker; ten is eight, one per run.
     for cores in [3, 10] {
         let output = dir.path().join(format!("out-{cores}.osm.pbf"));
-        let stats = merge_pbf(
+        let stats = merge(
             &[a.as_path(), b.as_path()],
             crate::common::out(&output),
             &default_opts(),
-            &pbfhogg::HeaderOverrides::default(),
             &host_with_cores(cores),
         )
         .unwrap_or_else(|e| panic!("{cores} cores: {e}"));
         let total_u64 = u64::try_from(total).expect("count");
-        assert_eq!(stats.nodes, total_u64, "{cores} cores");
+        assert_eq!(stats.nodes_written, total_u64, "{cores} cores");
         assert_eq!(stats.duplicates_removed, total_u64, "{cores} cores");
         assert_eq!(
             stats.blobs_rewritten,
@@ -1040,11 +1028,10 @@ fn a_failed_overlap_run_ends_the_pipeline_with_its_own_error() {
     std::fs::write(&a, bytes).expect("corrupt A");
 
     // Four cores is two workers and a window of four runs, for eight runs.
-    let err = merge_pbf(
+    let err = merge(
         &[a.as_path()],
         crate::common::out(dir.path().join("out.osm.pbf")),
         &default_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &host_with_cores(4),
     )
     .err()
@@ -1126,8 +1113,16 @@ fn recording_host(cores: usize) -> (pbfhogg::host::Host, std::sync::Arc<Counters
 
 /// Uncompressed output: a frame is its payload, so these debug-build tests
 /// spend their time in the sweep, not in zlib.
-fn uncompressed_opts() -> WriteOptions {
-    WriteOptions {
+fn uncompressed_sort_opts() -> SortOptions {
+    SortOptions {
+        compression: pbfhogg::writer::Compression::None,
+        allow_unindexed: true,
+        ..SortOptions::default()
+    }
+}
+
+fn uncompressed_opts() -> MergeOptions {
+    MergeOptions {
         compression: pbfhogg::writer::Compression::None,
         ..default_opts()
     }
@@ -1225,16 +1220,15 @@ fn a_planet_density_self_merge_streams_its_run_in_bounded_chunks() {
     let payload_b = write_node_blobs(&b, true, std::slice::from_ref(&ids), value);
 
     let (host, counters) = recording_host(4);
-    let stats = merge_pbf(
+    let stats = merge(
         &[a.as_path(), b.as_path()],
         crate::common::out(&output),
         &uncompressed_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &host,
     )
     .unwrap_or_else(|e| panic!("merge: {}", e.report()));
     let n = u64::try_from(PLANET_BLOB_ELEMENTS).expect("count");
-    assert_eq!(stats.nodes, n);
+    assert_eq!(stats.nodes_written, n);
     assert_eq!(stats.duplicates_removed, n);
     assert_eq!(stats.blobs_rewritten, 2);
     let expected: Vec<(i64, String)> = ids.iter().map(|&id| (id, value(id))).collect();
@@ -1296,16 +1290,15 @@ fn output_frames_larger_than_a_chunk_travel_in_budget_sized_pieces() {
     write_node_blobs(&b, true, std::slice::from_ref(&ids), value);
 
     let (host, counters) = recording_host(4);
-    let stats = merge_pbf(
+    let stats = merge(
         &[a.as_path(), b.as_path()],
         crate::common::out(&output),
         &uncompressed_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &host,
     )
     .unwrap_or_else(|e| panic!("merge: {}", e.report()));
     let n = u64::try_from(NODES).expect("count");
-    assert_eq!(stats.nodes, n);
+    assert_eq!(stats.nodes_written, n);
     assert_eq!(stats.duplicates_removed, n);
     let expected: Vec<(i64, String)> = ids.iter().map(|&id| (id, value(id))).collect();
     assert!(
@@ -1361,16 +1354,18 @@ fn sparse_tails_are_demoted_within_the_pinned_budget() {
     );
 
     let (host, counters) = recording_host(4);
-    let stats = merge_pbf(
+    let stats = merge(
         &[input.as_path()],
         crate::common::out(&output),
         &uncompressed_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &host,
     )
     .unwrap_or_else(|e| panic!("merge: {}", e.report()));
     let expected: Vec<i64> = (1..=BLOBS * DENSE).chain(TAIL..TAIL + BLOBS).collect();
-    assert_eq!(stats.nodes, u64::try_from(expected.len()).expect("count"));
+    assert_eq!(
+        stats.nodes_written,
+        u64::try_from(expected.len()).expect("count")
+    );
     assert_eq!(stats.duplicates_removed, 0);
     assert_eq!(node_ids(&read_all_elements(&output)), expected);
 
@@ -1423,11 +1418,10 @@ fn a_believed_blob_internally_out_of_order_is_still_refused() {
         drop(writer);
 
         let (host, counters) = recording_host(4);
-        let Err(error) = pbfhogg::commands::sort::sort(
+        let Err(error) = pbfhogg::transform::sort(
             input.as_path(),
             crate::common::out(&output),
-            &uncompressed_opts(),
-            &pbfhogg::HeaderOverrides::default(),
+            &uncompressed_sort_opts(),
             &host,
         ) else {
             panic!("sort accepted a descending blob");
@@ -1478,15 +1472,14 @@ fn sorted_views_are_charged_to_the_run() {
     );
 
     let (host, counters) = recording_host(4);
-    let stats = pbfhogg::commands::sort::sort(
+    let stats = pbfhogg::transform::sort(
         input.as_path(),
         crate::common::out(&output),
-        &uncompressed_opts(),
-        &pbfhogg::HeaderOverrides::default(),
+        &uncompressed_sort_opts(),
         &host,
     )
     .unwrap_or_else(|e| panic!("sort: {}", e.report()));
-    assert_eq!(stats.nodes, u64::try_from(n).expect("count"));
+    assert_eq!(stats.nodes_written, u64::try_from(n).expect("count"));
     assert!(
         node_ids(&read_all_elements(&output)).into_iter().eq(1..=n),
         "the sort is not 1..=N"
@@ -1564,16 +1557,18 @@ fn sorted_view_way_cursors_are_demoted_with_their_locations() {
     );
 
     let (host, counters) = recording_host(4);
-    let stats = pbfhogg::commands::sort::sort(
+    let stats = pbfhogg::transform::sort(
         input.as_path(),
         crate::common::out(&output),
-        &uncompressed_opts(),
-        &pbfhogg::HeaderOverrides::default(),
+        &uncompressed_sort_opts(),
         &host,
     )
     .unwrap_or_else(|e| panic!("sort: {}", e.report()));
     let expected: Vec<i64> = (1..=BLOBS * DENSE).chain(TAIL..TAIL + BLOBS).collect();
-    assert_eq!(stats.ways, u64::try_from(expected.len()).expect("count"));
+    assert_eq!(
+        stats.ways_written,
+        u64::try_from(expected.len()).expect("count")
+    );
     assert_eq!(counters.get("sort_overlap_runs"), 1, "one overlap run");
     assert!(
         counters.get("overlap_run_demoted_cursors") > 0,
@@ -1663,16 +1658,15 @@ fn a_many_version_group_ships_block_by_block() {
     write(&b, "b", &ascending);
 
     let (host, counters) = recording_host(4);
-    let stats = merge_pbf(
+    let stats = merge(
         &[a.as_path(), b.as_path()],
         crate::common::out(&output),
         &uncompressed_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &host,
     )
     .unwrap_or_else(|e| panic!("merge: {}", e.report()));
     let n = u64::try_from(VERSIONS).expect("count");
-    assert_eq!(stats.nodes, n);
+    assert_eq!(stats.nodes_written, n);
     assert_eq!(stats.duplicates_removed, n);
     let expected: Vec<(i64, String)> = ascending
         .iter()
@@ -1738,11 +1732,10 @@ fn an_overlap_block_no_cut_fits_is_refused_at_its_first_input() {
     write_node_blobs(&b, true, &[vec![1, 2]], |_| String::from("b"));
 
     let (host, _counters) = recording_host(4);
-    let result = merge_pbf(
+    let result = merge(
         &[a.as_path(), b.as_path()],
         crate::common::out(&output),
         &uncompressed_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &host,
     );
     let err = match result {
@@ -1779,15 +1772,14 @@ fn an_overlap_block_past_the_payload_limit_is_cut() {
     write_node_blobs(&b, true, &[vec![2, 4]], value);
 
     let (host, counters) = recording_host(4);
-    let stats = merge_pbf(
+    let stats = merge(
         &[a.as_path(), b.as_path()],
         crate::common::out(&output),
         &uncompressed_opts(),
-        &pbfhogg::HeaderOverrides::default(),
         &host,
     )
     .unwrap_or_else(|e| panic!("merge: {}", e.report()));
-    assert_eq!(stats.nodes, 4);
+    assert_eq!(stats.nodes_written, 4);
     assert_eq!(stats.duplicates_removed, 0);
     let got = nodes_with_value(&output);
     let ids: Vec<i64> = got.iter().map(|(id, _)| *id).collect();

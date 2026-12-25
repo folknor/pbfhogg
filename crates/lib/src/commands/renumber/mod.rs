@@ -1,10 +1,8 @@
 //! External renumber for planet-scale input.
 //!
-//! The in-memory `renumber` module allocates three `FxHashMap<i64, i64>`
-//! tables whose combined size on planet is ~278 GB, which OOM-kills any
-//! host under ~300 GB RAM. This module uses `IdSet` bitsets with
-//! rank-based O(1) lookup for all three element types - no hash maps,
-//! no temp files, no mmaps.
+//! Uses `IdSet` bitsets with rank-based O(1) lookup for all three element
+//! types - no hash maps, no temp files, no mmaps. Three `FxHashMap<i64, i64>`
+//! tables, as an earlier version had, would take ~278 GB on planet.
 //!
 //! ## Architecture
 //!
@@ -21,7 +19,7 @@
 //! - **R2d**: parallel wire-format splice rewriter for relations.
 //!   Resolves node/way/relation member refs inline.
 //!
-//! Pass 1 uses `ordered_pool::run_ordered_streams_from` alongside the
+//! Pass 1 uses `ordered_pool::run_ordered_streams_started` alongside the
 //! schedule walk. Stage 2d and R2d use the counted `ordered_pool::run_ordered`.
 //! Both entry points bound the results in flight and end the run promptly
 //! on error.
@@ -48,7 +46,7 @@
 //! equal, no orphan names a renumbered element, and no orphan can overflow.
 //! Passing orphans through unchanged let one equal the new ID of a
 //! different element. The rule is per kind, so it only holds when each
-//! kind's count equals its set's cardinality, which [`renumber_external`]
+//! kind's count equals its set's cardinality, which [`renumber`]
 //! checks after every stage.
 
 use std::path::Path;
@@ -62,34 +60,69 @@ use crate::commands::input_front::require_sorted;
 use crate::commands::pbf_output::writer_from_header;
 use crate::error::Error;
 use crate::read::input::{InputSource, PinnedInput};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
+use crate::writer::Compression;
 
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
 
-/// Configuration for the renumber command. Each kind counts up from a
-/// positive start and down from a negative one, as osmium does; a start of
-/// 0 means 1, as in osmium. Only the last ID handed out must fit an `i64`.
+/// Options of [`renumber`].
+#[derive(Clone, Debug)]
 pub struct RenumberOptions {
+    /// The new ID of the first node. The default is 1.
+    ///
+    /// From a positive ID the numbers go up, from a negative one down, so that
+    /// -1 gives -1, -2 and so on. 0 means 1.
     pub start_node_id: i64,
+    /// The new ID of the first way, by the same rule.
     pub start_way_id: i64,
+    /// The new ID of the first relation, by the same rule.
     pub start_relation_id: i64,
+    /// Compression of the blobs, all of which are encoded.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the input with `O_DIRECT`. Needs the `linux-direct-io` feature.
+    /// This covers every read.
+    pub direct_reads: bool,
+    /// Header fields to write instead of the ones [`renumber`] carries over.
+    pub header: HeaderOverrides,
 }
 
-/// Statistics from a renumber operation.
-#[derive(Debug, Clone)]
+impl Default for RenumberOptions {
+    fn default() -> Self {
+        Self {
+            start_node_id: 1,
+            start_way_id: 1,
+            start_relation_id: 1,
+            compression: Compression::default(),
+            backend: None,
+            direct_reads: false,
+            header: HeaderOverrides::default(),
+        }
+    }
+}
+
+/// What [`renumber`] wrote.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenumberStats {
+    /// Nodes written.
     pub nodes_written: u64,
+    /// Ways written.
     pub ways_written: u64,
+    /// Relations written.
     pub relations_written: u64,
-    /// Way refs and relation members whose target is not in the input.
-    /// Each is named outside its kind's renumbered range, one name per
-    /// distinct absent ID.
-    pub orphan_refs: u64,
+    /// References of ways and relations to elements that the input does not
+    /// have. Each reference counts, also of several to the same element.
+    pub missing_references: u64,
 }
 
 impl RenumberStats {
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         let total = self
             .nodes_written
@@ -106,8 +139,9 @@ impl RenumberStats {
     /// Report, as a warning event, the orphan refs the run named. Silent
     /// when there are none. Separate from [`Self::write_summary`] because it
     /// is a warning, not part of the summary text.
+    #[doc(hidden)]
     pub fn report_warnings(&self, diagnostics: &crate::host::Diagnostics) {
-        if self.orphan_refs > 0 {
+        if self.missing_references > 0 {
             crate::host::diag!(
                 diagnostics,
                 Warning,
@@ -116,7 +150,7 @@ impl RenumberStats {
                  input) named outside their kind's renumbered range, one new \
                  ID per absent ID, in the absent IDs' order, separately for \
                  nodes, ways and relations",
-                self.orphan_refs,
+                self.missing_references,
             );
         }
     }
@@ -405,57 +439,113 @@ fn effective_start(start: i64) -> i64 {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Run the planet-safe external renumber.
+/// Give the elements of a PBF new IDs, without gaps, and change the references
+/// to them to match.
 ///
-/// Four phases: pass 1 rewrites nodes (parallel wire-format rewriter),
-/// stage 2d rewrites ways with resolved refs (parallel wire-format
-/// splice), R1 collects relation IDs into an IdSet (beside stage 2d), R2d rewrites
-/// relations with resolved member refs (parallel wire-format splice).
-/// No temp files. Output uses the compression in `WriteOptions`.
+/// Nodes, ways and relations are numbered separately, each in the order they
+/// have in the input. The options set where each starts.
 ///
-/// Refuses input whose node, way or relation IDs do not strictly ascend in
-/// canonical order in file order (see the module docs), and a start from
-/// which the input's count runs past the 64-bit range.
+/// A way or relation can refer to an element that the input does not have, as in
+/// most extracts. Such a reference gets a new ID that no element of that kind
+/// in the output has. References to the same missing element stay the same,
+/// and those to different ones stay different. The IDs can be on either side of
+/// those of the elements, so do not put anything there that you add later.
 ///
-/// The input is read in several passes, so it must be a regular file
-/// (`InvalidArgument` otherwise), and is pinned for the run
-/// (see [`InputSource::pin`](crate::read::input::InputSource::pin)): a path
-/// is pinned here, a caller's [`PinnedInput`] is used as it is. Where a
-/// later open cannot reach the pinned file, an input replaced mid-run fails
-/// with `InputReplaced`.
-pub fn renumber_external<'a>(
+/// Nothing records which element had which ID.
+///
+/// # Input
+///
+/// The input must declare that it is sorted. Within each kind, every ID must be
+/// there once, in the order 0, -1, -2 and so on, then 1, 2 and so on. That is
+/// checked, so a file that holds several versions of an element is refused.
+///
+/// Every blob must have indexdata. [`concatenate`](crate::transform::concatenate)
+/// adds it. The kinds it claims are checked, and the numbers of nodes and ways.
+///
+/// The input is read in several passes, and pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// # Output
+///
+/// The output has a header of its own, which declares it sorted. It carries over
+/// the source, the bounding box, and that the input has history, if it says so.
+/// If the input declares `LocationsOnWays`, so does the output, and its ways keep
+/// their locations. The replication state is left out, since changes from the
+/// feed are for other IDs. [`header`](RenumberOptions::header) comes last.
+///
+/// Coordinates and metadata are copied as they are. Fields of a blob or a group
+/// of elements that pbfhogg does not know are dropped, and so are blobs that
+/// hold something other than a header or elements.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::transform#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not a
+///   regular file, or this build lacks the feature that the output backend
+///   needs.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): a blob has no
+///   indexdata.
+/// - [`Unsorted`](crate::ErrorKind::Unsorted): the input does not declare that
+///   it is sorted, or an ID comes after one it should be before.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
+///   cannot be decoded: an ID occurs twice, a blob was seen not to hold what its
+///   indexdata claims, or the new IDs would leave the range of an `i64`. Some
+///   rare ways to store an element that other operations read are refused too.
+///
+/// # Example
+///
+/// Number downwards from -1, as editors do for elements that are not in
+/// OpenStreetMap. [`Host`](crate::host::Host#example) shows how to build
+/// `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::transform::{RenumberOptions, renumber};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// renumber(
+///     Path::new("survey.osm.pbf"),
+///     Output::new(Path::new("numbered.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &RenumberOptions {
+///         start_node_id: -1,
+///         start_way_id: -1,
+///         start_relation_id: -1,
+///         ..RenumberOptions::default()
+///     },
+///     host,
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn renumber<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
-    opts: &RenumberOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &RenumberOptions,
     host: &crate::host::Host,
 ) -> Result<RenumberStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = renumber_external_to(input, &output, opts, write, overrides, host)?;
+    let result = renumber_external_to(input, &output, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`renumber_external`] writing to a borrowed output it does not publish.
+/// [`renumber`] writing to a borrowed output it does not publish.
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn renumber_external_to<'a>(
+fn renumber_external_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
     opts: &RenumberOptions,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<RenumberStats> {
-    let WriteOptions {
-        compression,
-        backend,
-        direct_reads: direct_io,
-        ..
-    } = *write;
+    let direct_io = opts.direct_reads;
+    let compression = opts.compression;
     let start_node_id = effective_start(opts.start_node_id);
     let start_way_id = effective_start(opts.start_way_id);
     let start_relation_id = effective_start(opts.start_relation_id);
@@ -484,11 +574,11 @@ pub(crate) fn renumber_external_to<'a>(
         "Input PBF",
         "Renumber assigns IDs by file position and resolves references by rank.",
     )?;
-    // The writer fills the output's staging file; `renumber_external`
+    // The writer fills the output's staging file; `renumber`
     // publishes it only after this function has succeeded.
     // Renumbered content has left the feed's ID space: the feed's diffs
     // address other objects than the ones in this file, so no replication
-    // field is carried (osmium renumber writes a fresh header too).
+    // field is carried unless the caller sets one.
     // The way splice rewrites only the ID and the refs, one new ref per old
     // ref in place, and copies the inline coordinates (fields 9 and 10)
     // beside them, as does every cut piece; the block keeps its granularity
@@ -508,8 +598,8 @@ pub(crate) fn renumber_external_to<'a>(
                 super::output_header::Ways::ReencodedWithLocations,
             )
         },
-        overrides,
-        backend.unwrap_or(OutputBackend::Buffered),
+        &opts.header,
+        opts.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -745,7 +835,7 @@ pub(crate) fn renumber_external_to<'a>(
         nodes_written: pass1.written,
         ways_written: stage2d.ways_written,
         relations_written: r2d.relations_written,
-        orphan_refs: stage2d.orphan_refs.saturating_add(r2d.orphan_refs),
+        missing_references: stage2d.orphan_refs.saturating_add(r2d.orphan_refs),
     })
 }
 
@@ -851,12 +941,12 @@ mod tests {
             nodes_written: 1,
             ways_written: 0,
             relations_written: 0,
-            orphan_refs: 0,
+            missing_references: 0,
         };
         stats.report_warnings(&diagnostics);
         assert!(sink.0.lock().expect("sink").is_empty());
 
-        stats.orphan_refs = 3;
+        stats.missing_references = 3;
         let mut summary = Vec::new();
         stats.write_summary(&mut summary).expect("summary");
         let summary = String::from_utf8(summary).expect("utf-8");

@@ -13,16 +13,16 @@ use crate::common::{
     generate_relations, generate_ways, write_multi_block_test_pbf, write_test_pbf_sorted,
 };
 use pbfhogg::MemberId;
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::SortOptions;
 use pbfhogg::writer::Compression;
 use std::path::Path;
 
 /// Default backend with `force` set, at the given compression.
-fn forced(compression: Compression) -> WriteOptions {
-    WriteOptions {
+fn forced(compression: Compression) -> SortOptions {
+    SortOptions {
         compression,
-        force: true,
-        ..WriteOptions::default()
+        allow_unindexed: true,
+        ..SortOptions::default()
     }
 }
 
@@ -73,19 +73,17 @@ fn sort_idempotence() {
     sample_fixture(&input);
 
     let opts = forced(Compression::default());
-    pbfhogg::commands::sort::sort(
+    pbfhogg::transform::sort(
         &input,
         crate::common::out(&once),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("sort once");
-    pbfhogg::commands::sort::sort(
+    pbfhogg::transform::sort(
         &once,
         crate::common::out(&twice),
         &opts,
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("sort twice");
@@ -1133,11 +1131,10 @@ fn sort_compression_level_parity() {
 
     for (_label, compression, path) in &outputs {
         let opts = forced(*compression);
-        pbfhogg::commands::sort::sort(
+        pbfhogg::transform::sort(
             &input,
             crate::common::out(path),
             &opts,
-            &pbfhogg::HeaderOverrides::default(),
             &crate::common::test_host(),
         )
         .expect("sort");
@@ -1206,11 +1203,10 @@ fn none_compression_reads_back_identical() {
         (Compression::default(), &out_zlib),
     ] {
         let opts = forced(compression);
-        pbfhogg::commands::sort::sort(
+        pbfhogg::transform::sort(
             &input,
             crate::common::out(output),
             &opts,
-            &pbfhogg::HeaderOverrides::default(),
             &crate::common::test_host(),
         )
         .expect("sort");

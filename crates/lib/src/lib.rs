@@ -271,6 +271,8 @@ pub(crate) mod test_support;
 ))]
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 mod timestamp;
+#[cfg(feature = "transform")]
+pub mod transform;
 // Every performance and behaviour tunable lives here; public ones are
 // re-exported from the paths they were public at.
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
@@ -335,7 +337,7 @@ pub use commands::header_overrides::OutputHeaderEntry;
 pub use commands::header_overrides::{FieldOverride, HeaderOverrides};
 #[cfg(feature = "transform")]
 #[doc(hidden)]
-pub use commands::{altw, cat, degrade, renumber, repack, sort};
+pub use commands::{altw, degrade, repack};
 #[cfg(feature = "inspect")]
 #[doc(hidden)]
 pub use commands::{check, digest, inspect, tags_count};

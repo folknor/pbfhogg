@@ -2167,7 +2167,8 @@ fn write_frame(
 /// claim when its count is the blob's own indexdata.
 fn count_passthrough(entry: &BlobEntry, counts: &mut WriteCounts) {
     if !entry.index_scanned {
-        counts.passthrough_claimed += entry.index.count;
+        // Claims nobody checked: two of them can exceed the counter.
+        counts.passthrough_claimed = counts.passthrough_claimed.saturating_add(entry.index.count);
         return;
     }
     match entry.index.kind {
@@ -2508,5 +2509,9 @@ mod tests {
         count_passthrough(&scanned, &mut counts);
         assert_eq!(counts.ways, 7, "a pass-1 scan count is observed");
         assert_eq!(counts.passthrough_claimed, 1_000_000);
+
+        claimed.index.count = u64::MAX;
+        count_passthrough(&claimed, &mut counts);
+        assert_eq!(counts.passthrough_claimed, u64::MAX, "claims stop there");
     }
 }

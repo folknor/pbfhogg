@@ -10,8 +10,8 @@ use super::{Scenario, account, assertion, installed_ok};
 use crate::protocol::Outcome;
 use crate::runner::{CallRecord, Done, Observation};
 use crate::workload::{
-    CLEAN_NONE, CallPlan, Command, Expect, ExpectedError, Initial, InputRole, Inputs, OutputPlan,
-    WRITE, Workload, no_overrides,
+    CallPlan, Command, Expect, ExpectedError, Initial, InputRole, Inputs, OutputPlan, Workload,
+    cat_options,
 };
 use pbfhogg::Overwrite;
 
@@ -25,10 +25,7 @@ fn onto_seed(role: &'static str, overwrite: Overwrite) -> Command {
             overwrite,
             initial: Initial::Seed,
         },
-        type_filter: None,
-        clean: CLEAN_NONE,
-        write: WRITE,
-        overrides: no_overrides(),
+        options: cat_options(),
     }
 }
 

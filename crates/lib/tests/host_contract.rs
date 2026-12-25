@@ -53,13 +53,14 @@ fn process_actions_fire_once_at_each_hook_site() {
             version: true,
             ..Default::default()
         };
-        pbfhogg::cat::cat(
+        pbfhogg::transform::concatenate(
             &[&base],
             crate::common::out(dir.path().join("clean.pbf")),
-            None,
-            &clean,
-            &Default::default(),
-            &overrides,
+            &pbfhogg::transform::ConcatenateOptions {
+                clean,
+                header: overrides.clone(),
+                ..Default::default()
+            },
             &host,
         )
         .expect("cat clean");
@@ -75,13 +76,13 @@ fn process_actions_fire_once_at_each_hook_site() {
         .expect("external");
         assert_eq!(actions.fd.load(Relaxed), 1);
         actions.fd.store(0, Relaxed);
-        pbfhogg::cat::cat(
+        pbfhogg::transform::concatenate(
             &[&base],
             crate::common::out(dir.path().join("cat.pbf")),
-            None,
-            &Default::default(),
-            &Default::default(),
-            &overrides,
+            &pbfhogg::transform::ConcatenateOptions {
+                header: overrides.clone(),
+                ..Default::default()
+            },
             &host,
         )
         .expect("cat");
@@ -146,12 +147,9 @@ fn diagnostics_are_per_run() {
                     .collect();
                 crate::common::write_multi_block_test_pbf(&raw, &nodes, &[], &[], 1);
                 let mut host = crate::common::test_host();
-                pbfhogg::cat::cat(
+                pbfhogg::transform::concatenate(
                     &[&raw],
                     crate::common::out(&indexed),
-                    None,
-                    &Default::default(),
-                    &Default::default(),
                     &Default::default(),
                     &host,
                 )
@@ -160,10 +158,9 @@ fn diagnostics_are_per_run() {
                 host.diagnostics = pbfhogg::host::Diagnostics::new(
                     Arc::clone(&sink) as Arc<dyn pbfhogg::host::DiagnosticSink>
                 );
-                pbfhogg::sort::sort(
+                pbfhogg::transform::sort(
                     &indexed,
                     crate::common::out(dir.path().join("sorted.pbf")),
-                    &Default::default(),
                     &Default::default(),
                     &host,
                 )
@@ -321,12 +318,9 @@ fn counters_are_per_invocation() {
                     crate::common::write_multi_block_test_pbf(&raw, &nodes, &[], &[], 1);
                     let host = crate::common::test_host();
                     let out = dir.path().join("indexed.pbf");
-                    pbfhogg::cat::cat(
+                    pbfhogg::transform::concatenate(
                         &[&raw],
                         crate::common::out(&out),
-                        None,
-                        &Default::default(),
-                        &Default::default(),
                         &Default::default(),
                         &host,
                     )
@@ -358,16 +352,7 @@ fn counters_are_per_invocation() {
     host.invocation = sizes[0].0.clone();
     let before = counter(&host.invocation, "writer_bytes_written");
     for output in [first, second] {
-        pbfhogg::cat::cat(
-            &[&base],
-            output,
-            None,
-            &Default::default(),
-            &Default::default(),
-            &Default::default(),
-            &host,
-        )
-        .expect("cat");
+        pbfhogg::transform::concatenate(&[&base], output, &Default::default(), &host).expect("cat");
     }
     let total = std::fs::metadata(dir.path().join("first.pbf"))
         .expect("first")
@@ -417,12 +402,9 @@ fn instrumented_cat(count: i64, invocation: pbfhogg::host::Invocation) -> u64 {
     let mut host = crate::common::test_host();
     host.invocation = invocation;
     let out = dir.path().join("indexed.pbf");
-    pbfhogg::cat::cat(
+    pbfhogg::transform::concatenate(
         &[&raw],
         crate::common::out(&out),
-        None,
-        &Default::default(),
-        &Default::default(),
         &Default::default(),
         &host,
     )
@@ -778,16 +760,8 @@ fn concurrent_publications_of_one_invocation_do_not_interleave() {
                     in_hook.store(false, SeqCst);
                 });
                 at_start.wait();
-                pbfhogg::cat::cat(
-                    &[base],
-                    output,
-                    None,
-                    &Default::default(),
-                    &Default::default(),
-                    &Default::default(),
-                    host,
-                )
-                .expect("cat");
+                pbfhogg::transform::concatenate(&[base], output, &Default::default(), host)
+                    .expect("cat");
             });
         }
     });

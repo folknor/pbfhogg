@@ -144,7 +144,7 @@ pub(super) fn order_error(kind: &str, prev: i64, id: i64) -> Error {
          canonical id order (0, then -1, -2, ..., then 1, 2, ...), but {kind} {id} \
          {what} ({kind} {prev} precedes it). New ids are assigned by position and \
          references resolved by rank, which agree only on sorted, duplicate-free \
-         input; a Sort.Type_then_ID header claim is not checked."
+         input; a Sort.Type_then_ID header claim does not show that."
     );
     // A descent is an ordering fault that sorting cures; a repeated id is
     // not, so only the former is `Unsorted` (which front ends answer with

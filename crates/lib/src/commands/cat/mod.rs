@@ -1,8 +1,8 @@
 //! Concatenate PBF files with optional type filtering. Equivalent to `osmium cat`.
 
-pub mod dedupe;
+pub(crate) mod dedupe;
 mod raw;
-pub mod reindex;
+pub(crate) mod reindex;
 mod repair;
 
 use crate::blob::{
@@ -16,7 +16,7 @@ use crate::commands::pbf_output::{
 };
 use crate::file_reader::FileReader;
 use crate::owned::{TypeFilter, dense_node_metadata, element_metadata};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
 use crate::writer::{Compression, PbfWriter, reframe_raw_with_index};
 use crate::{BlobFilter, Element, ElementKind, PrimitiveBlock};
 
@@ -32,63 +32,159 @@ use crate::read::probe::require_indexdata;
 use crate::scan::classify::{self, StreamIndex};
 use raw::RawInput;
 
-/// Statistics from a cat operation.
+/// Options of [`concatenate`].
+#[derive(Clone, Debug)]
+pub struct ConcatenateOptions {
+    /// Write only these kinds of element. The default is
+    /// [`all`](TypeFilter::all). With [`none`](TypeFilter::none), the output
+    /// has a header and no elements.
+    pub type_filter: TypeFilter,
+    /// The metadata to clean. If there is any, every blob to be written is
+    /// decoded and encoded anew, and ways lose their locations.
+    pub clean: CleanAttrs,
+    /// Decode every blob to be written, and repair those that no reader
+    /// accepts because metadata of an element, or of a group of nodes, is
+    /// stored in several parts (a repeated `Info` or `DenseInfo` message).
+    ///
+    /// The parts are merged as the protobuf specification has it: of a value
+    /// that is there twice the last counts, and lists are joined. A blob that
+    /// is still invalid then, or is for another reason, fails the run, also
+    /// where it would be copied without this option. Where nothing has to be
+    /// repaired and nothing is invalid, the output is the same as without it.
+    ///
+    /// With a [`type_filter`](Self::type_filter) for one or two kinds, this
+    /// needs [`clean`](Self::clean) as well: see [`validate`](Self::validate).
+    pub repair_repeated_info: bool,
+    /// Compression of the blobs that are encoded. Blobs that are copied keep
+    /// the compression they have.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the inputs with `O_DIRECT`. Needs the `linux-direct-io` feature.
+    ///
+    /// This covers every read, unless metadata is [cleaned](Self::clean). Then
+    /// it covers only small reads of the headers and of the first blobs,
+    /// which can still be what the system refuses; the elements are read
+    /// through the page cache.
+    pub direct_reads: bool,
+    /// Accept inputs without indexdata where the
+    /// [`type_filter`](Self::type_filter) is for one or two kinds, at the cost
+    /// of decoding their blobs and encoding the elements anew, without the
+    /// locations of ways. Nothing else needs this.
+    ///
+    /// The first blob for elements decides whether an input has indexdata, even
+    /// if it is empty.
+    /// Later blobs without it need no permission. They can still be refused,
+    /// for what is stored with their ways: see the
+    /// [errors](concatenate#errors).
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the ones [`concatenate`] works out.
+    pub header: HeaderOverrides,
+}
+
+impl Default for ConcatenateOptions {
+    fn default() -> Self {
+        Self {
+            type_filter: TypeFilter::all(),
+            clean: CleanAttrs::default(),
+            repair_repeated_info: false,
+            compression: Compression::default(),
+            backend: None,
+            direct_reads: false,
+            allow_unindexed: false,
+            header: HeaderOverrides::default(),
+        }
+    }
+}
+
+impl ConcatenateOptions {
+    /// Check that the options do not contradict each other. [`concatenate`]
+    /// does this before it opens an input; call it yourself to refuse a
+    /// request before preparing an output for it. It says nothing about the inputs, or about what this
+    /// build and system support.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for
+    /// [`repair_repeated_info`](Self::repair_repeated_info) with a
+    /// [`type_filter`](Self::type_filter) for one or two kinds and nothing to
+    /// [`clean`](Self::clean): blobs of the kinds wanted are then copied
+    /// without decoding them.
+    pub fn validate(&self) -> Result<()> {
+        if self.repair_repeated_info && self.selects_some_kinds() && !self.clean.any() {
+            return Err(Error::invalid_argument(
+                "repair with a type filter needs clean: without it, blobs of the selected \
+                 kinds are copied unread",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the type filter tells kinds apart: every kind is no filter,
+    /// and no kind leaves nothing to look for.
+    fn selects_some_kinds(&self) -> bool {
+        matches!(self.type_filter.count(), 1 | 2)
+    }
+}
+
+/// What [`concatenate`] did with the blobs of its inputs.
 ///
-/// Every input data blob the run copied or opened has exactly one fate:
-/// passed through, rewritten or re-encoded. An indexed blob a type filter
-/// skips on its indexdata has none and is counted nowhere. Separately,
-/// `blobs_payloads_opened` counts the work: a blob that passed through may
-/// still have been opened, to index or validate it.
-pub struct CatStats {
-    /// Input data blobs whose payload bytes were written unchanged: the
-    /// frame copied whole, or its header rebuilt to add indexdata (sidecar
-    /// `cat_blobs_passthrough`).
-    pub blobs_passthrough: u64,
-    /// Input data blobs whose payload [`repair()`] replaced by the merged
-    /// one and recompressed, written as one blob (sidecar
-    /// `cat_blobs_rewritten`); always 0 from [`cat`] and with `clean`,
-    /// where a repaired blob is re-encoded.
+/// Each blob with elements was copied, rewritten or encoded anew, and counts
+/// as one of these. One that the
+/// [`type_filter`](ConcatenateOptions::type_filter) skipped by its indexdata
+/// counts nowhere.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConcatenateStats {
+    /// Blobs written with their data as it was, if with new indexdata.
+    // Sidecar `cat_blobs_passthrough`.
+    pub blobs_copied: u64,
+    /// Blobs that were repaired and otherwise left as they were. A repaired
+    /// blob can be encoded anew instead, and always is when metadata is
+    /// cleaned.
+    // Sidecar `cat_blobs_rewritten`.
     pub blobs_rewritten: u64,
-    /// Input data blobs decoded into elements and written from them
-    /// (sidecar `cat_blobs_reencoded`), counted whether or not the rebuild
-    /// wrote any element: a type filter or an empty block can leave none.
-    /// Not output blobs written.
+    /// Blobs whose elements were encoded anew, those included of which no
+    /// element was left to write. This is not the number of blobs that came
+    /// of them.
+    // Sidecar `cat_blobs_reencoded`.
     pub blobs_reencoded: u64,
-    /// Elements written by the re-encode; elements inside passed-through
-    /// or rewritten blobs are not counted.
-    pub elements_written: u64,
-    /// Input data blobs whose payload the run opened (decompressed, or read
-    /// as a raw body), once per blob whatever its fate (sidecar
-    /// `cat_blobs_payloads_opened`). At least `blobs_reencoded +
-    /// blobs_rewritten`; any excess is passed-through blobs opened to scan
-    /// their index or to validate them.
-    pub blobs_payloads_opened: u64,
-    /// Input blobs whose repeated metadata [`repair()`] merged, each counted
-    /// once whatever its fate; always 0 from [`cat`].
+    /// Elements written from [`blobs_reencoded`](Self::blobs_reencoded).
+    /// Nobody counted those in the other blobs.
+    pub elements_reencoded: u64,
+    /// Those of the blobs counted above whose data was looked into: all but the
+    /// ones copied on the strength of their indexdata.
+    // Sidecar `cat_blobs_payloads_opened`.
+    pub blobs_opened: u64,
+    /// Blobs in which metadata was repaired, whether they were then rewritten
+    /// or encoded anew.
     pub blobs_repaired: u64,
 }
 
-impl CatStats {
+impl ConcatenateStats {
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         let mut fates: Vec<String> = Vec::new();
         if self.blobs_reencoded > 0 {
             fates.push(format!(
                 "Rebuilt elements from {} input blobs ({} elements written)",
-                self.blobs_reencoded, self.elements_written,
+                self.blobs_reencoded, self.elements_reencoded,
             ));
         }
         if self.blobs_rewritten > 0 {
             fates.push(format!("{} blobs rewritten", self.blobs_rewritten));
         }
-        if self.blobs_passthrough > 0 || fates.is_empty() {
-            fates.push(format!("{} blobs passed through", self.blobs_passthrough));
+        if self.blobs_copied > 0 || fates.is_empty() {
+            fates.push(format!("{} blobs passed through", self.blobs_copied));
         }
         writeln!(w, "{}", fates.join("; "))?;
-        if self.blobs_payloads_opened > self.blobs_reencoded + self.blobs_rewritten {
+        if self.blobs_opened > self.blobs_reencoded + self.blobs_rewritten {
             writeln!(
                 w,
                 "Opened the payloads of {} input blobs",
-                self.blobs_payloads_opened,
+                self.blobs_opened,
             )?;
         }
         if self.blobs_repaired > 0 {
@@ -99,134 +195,144 @@ impl CatStats {
     }
 }
 
-/// Concatenate one or more PBF files into a single output.
+/// Write the elements of one or more PBFs to a new one, file after file.
 ///
-/// If `type_filter` is set, readable indexdata selects whole blobs by kind.
-/// Unindexed blobs are decoded and only matching elements are re-encoded.
-/// Without a filter, indexed blobs pass through as raw bytes. An unindexed
-/// blob is scanned and reframed with indexdata, and one whose block no
-/// single index can describe is re-encoded into single-kind blocks (see
-/// `reencode_unclassifiable`). Cleaning decodes and re-encodes selected data.
+/// The elements keep their order. Nothing is merged: an element that two
+/// inputs have is written twice. To combine sorted files into a sorted one, see
+/// [`merge`](crate::transform::merge).
 ///
-/// Every input is pinned before any is read
-/// ([`PinnedInput`](crate::read::input::PinnedInput)), a path given twice
-/// sharing one pin, so each is read from the file the run started on. An
-/// input handed over as a caller's pin is used as it is (see
-/// [`InputSource::pin`](crate::read::input::InputSource::pin)) and never
-/// shared with a path. The pins are held for the whole run: one new
-/// descriptor per distinct path spelling (a caller's pin opens none), which
-/// the run first asks the host for (`ProcessActions::fd_allowance`), with a
-/// fixed allowance on top for the reader, writer and transient opens.
+/// The options can leave out kinds of element, clean metadata and repair one
+/// kind of damage.
 ///
-/// The library never raises the process's open-file limit (descriptor
-/// limits are the caller's policy). An embedding program that cats more
-/// files than its soft `RLIMIT_NOFILE` leaves room for raises the limit
-/// itself (up to the hard limit, which the refusal names when it probed
-/// it), has its `ProcessActions` grant more, or cats fewer files per call.
-/// Holding the pins is the price of reading each input from one file:
-/// re-opening a path between its header read and its blob read could read
-/// a file replaced in between.
+/// # What is copied and what is encoded anew
+///
+/// With default options, blobs are copied:
+///
+/// - One with indexdata is copied as it is, without looking into it. Indexdata
+///   that is wrong is copied too; [`reindex`](crate::transform::reindex)
+///   replaces it.
+/// - One without gets some; its data is copied. So this function turns a file
+///   from elsewhere into one that the operations that ask for indexdata take.
+/// - If it is one that [indexdata cannot describe](crate::transform#indexdata),
+///   its elements are encoded anew, in blobs of one kind each. If it has no
+///   elements, it is left out.
+///
+/// With a [`type_filter`](ConcatenateOptions::type_filter) for one or two
+/// kinds, blobs with indexdata are copied or skipped by the kind it claims, and
+/// the elements wanted from the others are encoded anew. With something to
+/// [`clean`](ConcatenateOptions::clean), all are encoded anew.
+///
+/// Encoding anew cuts coordinates off after 10^-7 degree and times after the
+/// second, and drops fields that pbfhogg does not know. Blobs that hold something other than a
+/// header or elements are never written.
+///
+/// # Input
+///
+/// The inputs can be in any order. Each is opened more than once, and pinned
+/// for the run: see [`InputSource::pin`](crate::read::input::InputSource::pin).
+/// That takes a file descriptor for each input, or one for a path that is given
+/// several times, and some more. The run asks
+/// [`Host::process`](crate::host::Host::process) for them before it reads
+/// anything, and never raises the limit of the process itself.
+///
+/// # Output
+///
+/// The output has a header of its own:
+///
+/// - It is declared sorted if there is one input and that is. Of several
+///   inputs it never is, even where their elements happen to be in order.
+/// - It has history if any input does.
+/// - The bounding box takes in those of all inputs, and is left out if one has
+///   none.
+/// - The source and the replication state are kept where all inputs agree on
+///   them.
+/// - If all inputs declare `LocationsOnWays`, so does the output, and its ways
+///   keep their locations, unless metadata is cleaned. With a type filter for
+///   one or two kinds it does so only if the first blob for elements of each
+///   input has indexdata.
+/// - What else pbfhogg can store with ways for later runs is declared, at most,
+///   where there is one input and no metadata is cleaned.
+///
+/// [`header`](ConcatenateOptions::header) comes last.
 ///
 /// # Errors
-/// Besides read, decode and write failures: an input that is not a regular
-/// file, or a host that allows fewer descriptors than
-/// the run holds, is refused before any input is read.
-pub fn cat<'a, S: Into<InputSource<'a>> + Copy>(
-    files: &[S],
+///
+/// Besides the [errors every operation shares](crate::transform#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): `inputs` is empty,
+///   the options [contradict each other](ConcatenateOptions::validate), an
+///   input is not a regular file, the host allows too few file descriptors,
+///   or this build lacks the feature that the output backend needs.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): an input has no
+///   indexdata, the type filter is for one or two kinds and
+///   [`allow_unindexed`](ConcatenateOptions::allow_unindexed) is off.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
+///   cannot be decoded: a blob without indexdata holds ways that would lose
+///   their locations, or what else is stored with them, after the header
+///   declared it. This can happen to a file with indexdata on the first blobs
+///   only, whatever [`allow_unindexed`](ConcatenateOptions::allow_unindexed)
+///   says, and to blobs that indexdata cannot describe.
+///
+/// # Example
+///
+/// Give a file indexdata, and leave out who made each version.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::transform::{ConcatenateOptions, concatenate};
+/// use pbfhogg::{CleanAttrs, Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// concatenate(
+///     &[Path::new("denmark.osm.pbf")],
+///     Output::new(Path::new("clean.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &ConcatenateOptions {
+///         clean: CleanAttrs {
+///             uid: true,
+///             user: true,
+///             ..CleanAttrs::default()
+///         },
+///         ..ConcatenateOptions::default()
+///     },
+///     host,
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
+// Holding the pins is the price of reading each input from one file:
+// re-opening a path between its header read and its blob read could read a
+// file replaced in between.
+pub fn concatenate<'a, S: Into<InputSource<'a>> + Copy>(
+    inputs: &[S],
     output: impl crate::output::BindOutput,
-    type_filter: Option<TypeFilter>,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ConcatenateOptions,
     host: &crate::host::Host,
-) -> Result<CatStats> {
+) -> Result<ConcatenateStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = cat_to(
-        files,
-        &output,
-        type_filter,
-        clean,
-        write,
-        overrides,
-        false,
-        host,
-    )?;
+    let result = cat_to(inputs, &output, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`cat`] that also repairs: every data blob it writes is validated as a
-/// reader decodes it, and a blob refused for a shape with a defined meaning
-/// is rewritten into the canonical encoding of that meaning instead of
-/// failing the run. The one such shape today is a repeated data-bearing
-/// `Info` or `DenseInfo`, merged as protobuf merges a repeated message field
-/// (DEVIATIONS.md, "a repeated Info or DenseInfo is refused, not merged").
-/// Any other refusal still fails the run, and so does a merge whose result
-/// is itself malformed (merged `DenseInfo` columns longer than their group).
-/// One note reports what was merged.
-///
-/// Without `clean`, accepted blobs are written as plain [`cat`] writes them
-/// (an indexed blob copied whole, its indexdata unchecked), at the cost of
-/// decoding every blob; a repaired blob is recompressed and keeps every
-/// `BlobHeader` field but its indexdata, tagdata and datasize. With `clean`
-/// the clean pass, which decodes every blob anyway, repairs as it goes.
-///
-/// # Errors
-/// As [`cat`], and a `type_filter` without `clean`: the type passthrough
-/// copies selected indexed blobs unread, and re-encoding them instead would
-/// normalise far more than the repair.
-pub fn repair<'a, S: Into<InputSource<'a>> + Copy>(
-    files: &[S],
-    output: impl crate::output::BindOutput,
-    type_filter: Option<TypeFilter>,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    host: &crate::host::Host,
-) -> Result<CatStats> {
-    let host = &host.enter()?;
-    let output = crate::output::bind_unissued(output, &host.invocation)?;
-    host.invocation.check()?;
-    let result = cat_to(
-        files,
-        &output,
-        type_filter,
-        clean,
-        write,
-        overrides,
-        true,
-        host,
-    )?;
-    output.publish()?;
-    Ok(result)
-}
-
-/// [`cat`] or [`repair`] writing to a borrowed output it does not publish.
+/// [`concatenate`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn cat_to<'a, S: Into<InputSource<'a>> + Copy>(
+fn cat_to<'a, S: Into<InputSource<'a>> + Copy>(
     files: &[S],
     output: &crate::output::BoundOutput,
-    type_filter: Option<TypeFilter>,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    repair: bool,
+    options: &ConcatenateOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<CatStats> {
-    let (direct_io, force) = (write.direct_reads, write.force);
+) -> Result<ConcatenateStats> {
+    options.validate()?;
     if files.is_empty() {
         return Err(Error::invalid_argument("no input files specified"));
     }
-    if repair && type_filter.is_some() && !clean.any() {
-        return Err(Error::invalid_argument(
-            "repair with a type filter needs clean: the type passthrough copies selected \
-             indexed blobs unread, and re-encoding them to read them would normalise every \
-             selected blob, not only the repaired ones",
-        ));
-    }
+    let clean = options.clean.any();
+    let repair = options.repair_repeated_info;
 
     // Every input is read at least twice (its header, then its blobs, and
     // between them an indexdata probe on some routes), with every header
@@ -247,21 +353,17 @@ pub(crate) fn cat_to<'a, S: Into<InputSource<'a>> + Copy>(
     let pins = crate::read::input::pin_sources(&sources, host)?;
     let files = pins.as_slice();
 
-    // Selecting every kind while cleaning skips nothing, so it is the clean
-    // pass with no type filter: the same output, and no indexdata to want.
-    // Without `--clean` an all-kinds filter keeps its own route, where
-    // indexdata buys raw copies.
-    let type_filter = type_filter.filter(|tf| !(clean.any() && tf.count() == 3));
-
     // The indexdata requirement belongs to the paths that use indexdata: a
     // type filter skips a blob of an unselected kind on its indexdata alone,
     // and the passthrough arm copies a selected one raw. The clean pass with
     // every kind selected decodes every blob exactly once whatever its
     // indexdata, so it has no slower fallback for `--force` to make explicit.
-    if type_filter.is_some() {
+    // Selecting every kind is no filter, and selecting none writes the same
+    // whatever the indexdata says.
+    if options.selects_some_kinds() {
         // Every element is still selected by its decoded kind on a forced
         // run; what is lost is skipping, and without `--clean` the raw copy.
-        let reason = if clean.any() {
+        let reason = if clean {
             "input PBF has no blob-level indexdata. Without it, blobs cannot be skipped by \
              element type, so blobs of unselected types are decompressed too."
         } else {
@@ -270,30 +372,26 @@ pub(crate) fn cat_to<'a, S: Into<InputSource<'a>> + Copy>(
              elements re-encoded."
         };
         for file in files {
-            require_indexdata(file, direct_io, force, reason, host)?;
+            require_indexdata(
+                file,
+                options.direct_reads,
+                options.allow_unindexed,
+                reason,
+                host,
+            )?;
         }
     }
 
     host.invocation.marker("CAT_SCAN_START");
-    let result = match (type_filter, clean.any()) {
-        (None, false) if repair => repair_passthrough(files, output, write, overrides, host),
-        (None, false) => cat_passthrough(files, output, write, overrides, host),
-        (None, true) => cat_filtered(
-            files,
-            output,
-            TypeFilter::all(),
-            clean,
-            write,
-            overrides,
-            repair,
-            host,
-        ),
-        (Some(filter), false) => {
-            cat_type_passthrough(files, output, filter, write, overrides, host)
-        }
-        (Some(filter), true) => {
-            cat_filtered(files, output, filter, clean, write, overrides, repair, host)
-        }
+    let every_kind = options.type_filter == TypeFilter::all();
+    let result = if clean {
+        cat_filtered(files, output, options, host)
+    } else if !every_kind {
+        cat_type_passthrough(files, output, options, host)
+    } else if repair {
+        repair_passthrough(files, output, options, host)
+    } else {
+        cat_passthrough(files, output, options, host)
     }?;
     host.invocation.marker("CAT_SCAN_END");
     if repair {
@@ -301,15 +399,15 @@ pub(crate) fn cat_to<'a, S: Into<InputSource<'a>> + Copy>(
             .counter("cat_blobs_repaired", result.blobs_repaired);
     }
     host.invocation
-        .counter("cat_blobs_passthrough", result.blobs_passthrough);
+        .counter("cat_blobs_passthrough", result.blobs_copied);
     host.invocation
         .counter("cat_blobs_rewritten", result.blobs_rewritten);
     host.invocation
         .counter("cat_blobs_reencoded", result.blobs_reencoded);
     host.invocation
-        .counter("cat_blobs_payloads_opened", result.blobs_payloads_opened);
+        .counter("cat_blobs_payloads_opened", result.blobs_opened);
     host.invocation
-        .counter("cat_elements_written", result.elements_written);
+        .counter("cat_elements_written", result.elements_reencoded);
     Ok(result)
 }
 
@@ -426,11 +524,10 @@ fn cat_output_header(
 fn cat_passthrough(
     files: &[PinnedInput],
     output: &crate::output::BoundOutput,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ConcatenateOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<CatStats> {
-    let direct_io = write.direct_reads;
+) -> Result<ConcatenateStats> {
+    let direct_io = options.direct_reads;
     // Every payload is copied byte for byte; an unindexed blob's header is
     // rebuilt to add indexdata, which drops its field 5. The exception is a
     // blob whose block the index scan cannot classify: it is re-encoded, and
@@ -439,17 +536,17 @@ fn cat_passthrough(
     // way-membership loss refused).
     let headers = read_headers(files, direct_io, host)?;
     let ways = raw_copy_ways(files, &headers, direct_io, Ways::PayloadsCopied, host)?;
-    let header = cat_output_header(&headers, ways, overrides, host)?;
+    let header = cat_output_header(&headers, ways, &options.header, host)?;
     let declared = header.declared;
 
     let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
-        write.compression,
+        options.compression,
         &header.bytes,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
-    let scanned = write_passthrough(files, write, declared, host, &mut writer);
+    let scanned = write_passthrough(files, options, declared, host, &mut writer);
     let PassthroughTally {
         blobs,
         reencoded,
@@ -458,26 +555,26 @@ fn cat_passthrough(
         opened,
     } = finish_passthrough(writer, scanned)?;
     note_reencoded(host, reencoded - omitted, omitted);
-    Ok(CatStats {
-        blobs_passthrough: blobs,
+    Ok(ConcatenateStats {
+        blobs_copied: blobs,
         blobs_rewritten: 0,
         blobs_reencoded: reencoded,
-        elements_written: elements,
-        blobs_payloads_opened: opened,
+        elements_reencoded: elements,
+        blobs_opened: opened,
         blobs_repaired: 0,
     })
 }
 
 fn write_passthrough(
     files: &[PinnedInput],
-    write: &WriteOptions,
+    options: &ConcatenateOptions,
     declared: Declared,
     host: &crate::host::Entered<'_>,
     writer: &mut PbfWriter<FileWriter>,
 ) -> Result<PassthroughTally> {
     let mut tally = PassthroughTally::default();
     #[cfg(feature = "linux-direct-io")]
-    let pool = write
+    let pool = options
         .direct_reads
         .then(crate::read::direct_extents::ExtentPool::for_walk);
     for input in files {
@@ -492,7 +589,7 @@ fn write_passthrough(
             let result = walk_passthrough(
                 &mut frames,
                 |frames| Ok(frames.next_leased_with_envelope()?.map(CatFrame::Leased)),
-                write.compression,
+                options.compression,
                 declared,
                 host,
                 writer,
@@ -503,14 +600,14 @@ fn write_passthrough(
             continue;
         }
         let mut frames = Frames::of_file_input(
-            FileReader::open_in(input, write.direct_reads, &host.invocation)?,
+            FileReader::open_in(input, options.direct_reads, &host.invocation)?,
             input.path(),
             host,
         );
         walk_passthrough(
             &mut frames,
             |frames| Ok(frames.next_raw()?.map(CatFrame::Raw)),
-            write.compression,
+            options.compression,
             declared,
             host,
             writer,
@@ -706,7 +803,7 @@ fn reindex_frame(
     Ok(Reindexed::Reframed(reframed))
 }
 
-/// The passthrough path of [`repair`]: [`cat_passthrough`]'s output for
+/// The passthrough path of `repair_repeated_info`: [`cat_passthrough`]'s output for
 /// every blob it accepts, with every data blob decoded and validated on a
 /// frame pool first, and a refused blob repaired where `repair.rs` can (its
 /// module doc gives the rules). A route of its own, chosen at dispatch, so
@@ -714,23 +811,22 @@ fn reindex_frame(
 fn repair_passthrough(
     files: &[PinnedInput],
     output: &crate::output::BoundOutput,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ConcatenateOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<CatStats> {
-    let direct_io = write.direct_reads;
+) -> Result<ConcatenateStats> {
+    let direct_io = options.direct_reads;
     let headers = read_headers(files, direct_io, host)?;
     let ways = raw_copy_ways(files, &headers, direct_io, Ways::PayloadsCopied, host)?;
-    let header = cat_output_header(&headers, ways, overrides, host)?;
+    let header = cat_output_header(&headers, ways, &options.header, host)?;
     let declared = header.declared;
     let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
-        write.compression,
+        options.compression,
         &header.bytes,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
-    let compression = write.compression;
+    let compression = options.compression;
     // Every data blob is opened to validate it, so the opened count is the
     // sum of the three fates.
     let mut copied: u64 = 0;
@@ -778,12 +874,12 @@ fn repair_passthrough(
     writer.flush()?;
     note_reencoded(host, rebuilt - omitted, omitted);
     tally.note(host);
-    Ok(CatStats {
-        blobs_passthrough: copied,
+    Ok(ConcatenateStats {
+        blobs_copied: copied,
         blobs_rewritten: rewritten,
         blobs_reencoded: rebuilt,
-        elements_written: elements_rebuilt,
-        blobs_payloads_opened: copied + rewritten + rebuilt,
+        elements_reencoded: elements_rebuilt,
+        blobs_opened: copied + rewritten + rebuilt,
         blobs_repaired: tally.blobs,
     })
 }
@@ -1013,39 +1109,37 @@ fn reencode_unclassifiable(
 fn cat_type_passthrough(
     files: &[PinnedInput],
     output: &crate::output::BoundOutput,
-    tf: TypeFilter,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &ConcatenateOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<CatStats> {
-    let direct_io = write.direct_reads;
+) -> Result<ConcatenateStats> {
+    let direct_io = options.direct_reads;
 
     // Matching indexed blobs are copied whole; an unindexed blob is decoded
     // and re-encoded without way enrichment.
     let headers = read_headers(files, direct_io, host)?;
     let ways = raw_copy_ways(files, &headers, direct_io, Ways::Reencoded, host)?;
-    let header = cat_output_header(&headers, ways, overrides, host)?;
+    let header = cat_output_header(&headers, ways, &options.header, host)?;
     let declared = header.declared;
 
     let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
-        write.compression,
+        options.compression,
         &header.bytes,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
-    let scanned = write_type_passthrough(files, tf, write, declared, host, &mut writer);
+    let scanned = write_type_passthrough(files, options, declared, host, &mut writer);
     finish_passthrough(writer, scanned)
 }
 
 fn write_type_passthrough(
     files: &[PinnedInput],
-    tf: TypeFilter,
-    write: &WriteOptions,
+    options: &ConcatenateOptions,
     declared: Declared,
     host: &crate::host::Entered<'_>,
     writer: &mut PbfWriter<FileWriter>,
-) -> Result<CatStats> {
+) -> Result<ConcatenateStats> {
+    let tf = options.type_filter;
     let blob_filter = BlobFilter::new(tf.nodes, tf.ways, tf.relations);
     let mut blobs_passthrough: u64 = 0;
     let mut blobs_decoded: u64 = 0;
@@ -1070,7 +1164,7 @@ fn write_type_passthrough(
             .is_none_or(|idx| blob_filter.wants_index(&idx))
     };
     for input in files {
-        let mut raw = RawInput::open(input, write.direct_reads, host)?;
+        let mut raw = RawInput::open(input, options.direct_reads, host)?;
         let seed = raw.frames.src.speculation_seed();
         crate::read::positional::with_speculation(
             seed,
@@ -1137,12 +1231,12 @@ fn write_type_passthrough(
     }
 
     // Only an unindexed blob is opened, and every one is re-encoded.
-    Ok(CatStats {
-        blobs_passthrough,
+    Ok(ConcatenateStats {
+        blobs_copied: blobs_passthrough,
         blobs_rewritten: 0,
         blobs_reencoded: blobs_decoded,
-        elements_written,
-        blobs_payloads_opened: blobs_decoded,
+        elements_reencoded: elements_written,
+        blobs_opened: blobs_decoded,
         blobs_repaired: 0,
     })
 }
@@ -1293,29 +1387,25 @@ fn dense_meta<'a>(
 /// string-table entries inline into the pooled decompression buffer (see its
 /// "Memory: decoded-block working set" doc in `crates/lib/src/read/pipeline.rs`), so
 /// this history no longer describes a live hazard there.
-#[allow(clippy::too_many_arguments)]
 fn cat_filtered(
     files: &[PinnedInput],
     output: &crate::output::BoundOutput,
-    tf: TypeFilter,
-    clean: &CleanAttrs,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
-    repair: bool,
+    options: &ConcatenateOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<CatStats> {
-    let (compression, direct_io) = (write.compression, write.direct_reads);
+) -> Result<ConcatenateStats> {
+    let (tf, clean) = (options.type_filter, &options.clean);
+    let (compression, direct_io) = (options.compression, options.direct_reads);
 
     // -----------------------------------------------------------------------
     // Output header: reconciled across every input; every way re-encoded.
     // -----------------------------------------------------------------------
     let headers = read_headers(files, direct_io, host)?;
-    let header = cat_output_header(&headers, Ways::Reencoded, overrides, host)?;
+    let header = cat_output_header(&headers, Ways::Reencoded, &options.header, host)?;
     let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
         compression,
         &header.bytes,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -1335,7 +1425,7 @@ fn cat_filtered(
             clean,
             compression,
             &mut writer,
-            repair.then_some(&mut tally),
+            options.repair_repeated_info.then_some(&mut tally),
             host,
         )?;
         blobs_decoded += b;
@@ -1346,12 +1436,12 @@ fn cat_filtered(
     tally.note(host);
 
     // Every scheduled blob is opened once and re-encoded, repaired or not.
-    Ok(CatStats {
-        blobs_passthrough: 0,
+    Ok(ConcatenateStats {
+        blobs_copied: 0,
         blobs_rewritten: 0,
         blobs_reencoded: blobs_decoded,
-        elements_written: elements,
-        blobs_payloads_opened: blobs_decoded,
+        elements_reencoded: elements,
+        blobs_opened: blobs_decoded,
         blobs_repaired: tally.blobs,
     })
 }
@@ -1611,18 +1701,16 @@ mod tests {
         filter: Option<TypeFilter>,
         backend: OutputBackend,
         host: &Host,
-    ) -> Result<CatStats> {
-        cat(
+    ) -> Result<ConcatenateStats> {
+        concatenate(
             &[input],
             Output::new(dest, Overwrite::Refuse, &Diagnostics::discard())?,
-            filter,
-            &CleanAttrs::default(),
-            &WriteOptions {
+            &ConcatenateOptions {
+                type_filter: filter.unwrap_or_else(TypeFilter::all),
                 compression: Compression::None,
                 backend: Some(backend),
-                ..WriteOptions::default()
+                ..ConcatenateOptions::default()
             },
-            &HeaderOverrides::default(),
             host,
         )
     }
@@ -1652,8 +1740,8 @@ mod tests {
                 std::fs::read(dest).unwrap(),
                 buffered_reference(&input, filter).unwrap()
             );
-            assert_eq!(stats.blobs_passthrough, blobs);
-            assert_eq!(stats.blobs_payloads_opened, 0);
+            assert_eq!(stats.blobs_copied, blobs);
+            assert_eq!(stats.blobs_opened, 0);
         }
     }
 

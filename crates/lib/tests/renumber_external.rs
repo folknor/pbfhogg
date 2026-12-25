@@ -11,15 +11,10 @@ use crate::common::{
     read_normalized, write_multi_block_test_pbf, write_test_pbf_sorted,
 };
 use pbfhogg::MemberId;
-use pbfhogg::renumber::{RenumberOptions, RenumberStats, renumber_external};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::{RenumberOptions, RenumberStats, renumber};
 
 fn default_opts() -> RenumberOptions {
-    RenumberOptions {
-        start_node_id: 1,
-        start_way_id: 1,
-        start_relation_id: 1,
-    }
+    RenumberOptions::default()
 }
 
 // ---------------------------------------------------------------------------
@@ -63,12 +58,10 @@ fn renumber_nodes_sequentially() {
         &[],
     );
 
-    let stats = renumber_external(
+    let stats = renumber(
         &input,
         crate::common::out(&output),
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
@@ -122,14 +115,13 @@ fn renumber_custom_start_node_id() {
         start_node_id: 5000,
         start_way_id: 2000,
         start_relation_id: 3000,
+        ..default_opts()
     };
 
-    let stats = renumber_external(
+    let stats = renumber(
         &input,
         crate::common::out(&output),
         &opts,
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
@@ -207,12 +199,10 @@ fn renumber_preserves_sorted_header_and_type_order() {
         }],
     );
 
-    renumber_external(
+    renumber(
         &input,
         crate::common::out(&output),
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
@@ -289,12 +279,10 @@ fn renumber_relations_end_to_end() {
         ],
     );
 
-    let stats = renumber_external(
+    let stats = renumber(
         &input,
         crate::common::out(&output),
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
@@ -372,12 +360,10 @@ fn renumber_relation_forward_ref() {
         ],
     );
 
-    renumber_external(
+    renumber(
         &input,
         crate::common::out(&output),
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
@@ -412,12 +398,10 @@ fn renumber_relation_self_reference() {
         }],
     );
 
-    renumber_external(
+    renumber(
         &input,
         crate::common::out(&output),
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
@@ -527,12 +511,10 @@ fn renumber_relation_mixed_member_types_interleaved() {
         ],
     );
 
-    renumber_external(
+    renumber(
         &input,
         crate::common::out(&output),
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
@@ -618,12 +600,10 @@ fn renumber_nodes_and_ways_end_to_end() {
         &[],
     );
 
-    let stats = renumber_external(
+    let stats = renumber(
         &input,
         crate::common::out(&output),
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
@@ -762,14 +742,13 @@ fn renumber_custom_start_ids() {
         start_node_id: 1000,
         start_way_id: 5000,
         start_relation_id: 9000,
+        ..default_opts()
     };
 
-    renumber_external(
+    renumber(
         &input,
         crate::common::out(&output),
         &opts,
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
@@ -816,7 +795,10 @@ fn negative_ids_renumber_by_canonical_rank() {
         )],
     );
     let stats = run_renumber(&input, &output, &default_opts()).expect("renumber");
-    assert_eq!(stats.orphan_refs, 4, "node -2, node 7, way -11, relation 8");
+    assert_eq!(
+        stats.missing_references, 4,
+        "node -2, node 7, way -11, relation 8"
+    );
     assert_sorted_file(&output);
 
     let norm = read_normalized(&output);
@@ -865,7 +847,7 @@ fn orphans_at_the_ends_of_the_id_range_are_named() {
         )],
     );
     let stats = run_renumber(&input, &output, &default_opts()).expect("renumber");
-    assert_eq!(stats.orphan_refs, 4);
+    assert_eq!(stats.missing_references, 4);
     let norm = read_normalized(&output);
     assert_eq!(norm.ways[0].refs, vec![1, i64::MAX - 1, i64::MIN, 2]);
     let members: Vec<i64> = norm.relations[0].members.iter().map(|m| m.ref_id).collect();
@@ -912,17 +894,15 @@ fn renumber_orphan_way_ref_is_named_outside_the_new_range() {
         &[],
     );
 
-    let stats = renumber_external(
+    let stats = renumber(
         &input,
         crate::common::out(&output),
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
 
-    assert_eq!(stats.orphan_refs, 1);
+    assert_eq!(stats.missing_references, 1);
 
     let norm = read_normalized(&output);
     assert_eq!(norm.ways[0].refs, vec![1, 99_999, 2]);
@@ -998,18 +978,16 @@ fn renumber_orphan_relation_members_are_named_outside_the_new_range() {
         }],
     );
 
-    let stats = renumber_external(
+    let stats = renumber(
         &input,
         crate::common::out(&output),
         &default_opts(),
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .expect("renumber");
 
     assert_eq!(
-        stats.orphan_refs, 2,
+        stats.missing_references, 2,
         "expected exactly 2 orphan refs (way 99998 + node 99999)"
     );
 
@@ -1096,9 +1074,13 @@ fn renumber_orphans_whose_old_id_is_a_new_id_do_not_alias() {
         start_node_id: 1000,
         start_way_id: 50,
         start_relation_id: 7,
+        ..default_opts()
     };
     let stats = run_renumber(&input, &output, &opts).expect("renumber");
-    assert_eq!(stats.orphan_refs, 5, "node 1000 thrice, way 51, relation 7");
+    assert_eq!(
+        stats.missing_references, 5,
+        "node 1000 thrice, way 51, relation 7"
+    );
 
     let norm = read_normalized(&output);
     let node_ids: Vec<i64> = norm.nodes.iter().map(|n| n.id).collect();
@@ -1151,12 +1133,10 @@ fn run_renumber(
     output: &Path,
     opts: &RenumberOptions,
 ) -> Result<RenumberStats, String> {
-    renumber_external(
+    renumber(
         input,
         crate::common::out(output),
         opts,
-        &WriteOptions::default(),
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
     )
     .map_err(|e| e.to_string())
@@ -1580,23 +1560,20 @@ fn a_way_block_the_rewrite_grows_past_the_limit_is_cut() {
         start_node_id: 1 << 40,
         ..default_opts()
     };
-    let write = WriteOptions {
-        compression: pbfhogg::writer::Compression::None,
-        ..WriteOptions::default()
-    };
     let renumber = |from: &Path, to: &Path, opts: &RenumberOptions| {
-        renumber_external(
+        renumber(
             from,
             crate::common::out(to),
-            opts,
-            &write,
-            &pbfhogg::HeaderOverrides::default(),
+            &RenumberOptions {
+                compression: pbfhogg::writer::Compression::None,
+                ..opts.clone()
+            },
             &crate::common::test_host(),
         )
         .unwrap_or_else(|e| panic!("renumber: {}", e.report()))
     };
     let stats = renumber(&input, &output, &opts);
-    assert_eq!(stats.orphan_refs, WAYS as u64 * (REFS as u64 / 2));
+    assert_eq!(stats.missing_references, WAYS as u64 * (REFS as u64 / 2));
     assert!(
         way_blobs(&output) >= 2,
         "the grown block is cut into pieces"
@@ -1659,16 +1636,13 @@ fn a_way_that_fits_only_with_its_own_strings_is_cut_with_its_own_table() {
         ("zlib", pbfhogg::writer::Compression::default()),
     ] {
         let output = dir.path().join(format!("output-{name}.osm.pbf"));
-        let write = WriteOptions {
-            compression,
-            ..WriteOptions::default()
-        };
-        renumber_external(
+        renumber(
             &input,
             crate::common::out(&output),
-            &opts,
-            &write,
-            &pbfhogg::HeaderOverrides::default(),
+            &RenumberOptions {
+                compression,
+                ..opts.clone()
+            },
             &crate::common::test_host(),
         )
         .unwrap_or_else(|e| panic!("renumber {name}: {}", e.report()));
@@ -1779,6 +1753,7 @@ fn a_negative_start_counts_down_and_zero_means_one() {
         start_node_id: -5,
         start_way_id: -1,
         start_relation_id: 0,
+        ..default_opts()
     };
     run_renumber(&input, &output, &opts).expect("renumber");
     assert_sorted_file(&output);
@@ -1808,6 +1783,7 @@ fn a_negative_start_counts_down_and_zero_means_one() {
         start_node_id: i64::MIN + 2,
         start_way_id: 1,
         start_relation_id: 1,
+        ..default_opts()
     };
     run_renumber(&input, &dir.path().join("end.osm.pbf"), &at_the_end)
         .expect("the last node is i64::MIN");

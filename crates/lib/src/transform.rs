@@ -1,0 +1,128 @@
+//! Rewrite an OpenStreetMap PBF. Needs the `transform` feature.
+//!
+//! | To | Call | Command |
+//! |---|---|---|
+//! | put files one after the other | [`concatenate`] | `cat` |
+//! | give a file indexdata | [`concatenate`] | `cat` |
+//! | keep only some kinds of element | [`concatenate`] | `cat --type` |
+//! | clean metadata, such as user names | [`concatenate`] | `cat --clean` |
+//! | repair metadata stored in several parts | [`concatenate`] | `cat --repair` |
+//! | combine sorted files without the copies they share | [`merge`] | `cat --dedupe` |
+//! | replace wrong indexdata | [`reindex`] | `cat --reindex` |
+//! | put a file in order | [`sort`] | `sort` |
+//! | give the elements new IDs | [`renumber`] | `renumber` |
+//!
+//! To take part of a file by region, tags or IDs instead, see `pbfhogg::subset`,
+//! which needs the `subset` feature.
+//!
+//! # Calling an operation
+//!
+//! An operation takes its input or inputs, its output, its options, and a
+//! [`Host`](crate::host::Host). Everything with a sensible default is in the
+//! options, so a struct literal names what it changes and ends in
+//! `..Default::default()`. The result says what was written.
+//!
+//! An [`Output`](crate::Output) appears under its name only once it is
+//! complete: until then it is a temporary file, by default beside it, which
+//! a run that fails tries to remove. With
+//! [`Overwrite::Replace`](crate::Overwrite::Replace) it can take the place of
+//! an input itself, which stays as it is until the output is complete.
+//!
+//! Where an output has a bounding box worked out from the inputs, an edge finer
+//! than 10^-7 degree can move outwards, by less than that.
+//!
+//! # Indexdata
+//!
+//! pbfhogg puts indexdata in the PBFs it writes: with each blob, which kind of
+//! element it holds, which IDs and how many. Many operations use it to copy or
+//! skip blobs without decoding them, and trust it. Files from elsewhere commonly
+//! have none, and each operation says what it does with such a file.
+//! [`concatenate`] adds what is missing, [`reindex`] replaces what is wrong.
+//!
+//! Not every blob can have indexdata. It describes elements of one kind, stored
+//! in one way, so there is none for a blob that is empty, mixes kinds of element,
+//! or has nodes both singly and packed in one group. Files that are written
+//! today rarely have such blobs. Each operation says what it does with one.
+//!
+//! With the indexdata, a list of the tag keys in the blob is written, unless
+//! there are too many for the space. [`renumber`] leaves it out.
+//!
+//! # Errors
+//!
+//! Every operation returns [`Error`](crate::Error), and lists the
+//! [`ErrorKind`](crate::ErrorKind)s that are its own. The others are:
+//!
+//! - [`Io`](crate::ErrorKind::Io): reading or writing failed.
+//! - The kinds for a PBF that cannot be decoded, such as
+//!   [`Blob`](crate::ErrorKind::Blob),
+//!   [`WireFormat`](crate::ErrorKind::WireFormat),
+//!   [`StringtableUtf8`](crate::ErrorKind::StringtableUtf8),
+//!   [`StringtableIndexOutOfBounds`](crate::ErrorKind::StringtableIndexOutOfBounds),
+//!   [`InvalidData`](crate::ErrorKind::InvalidData),
+//!   [`MissingHeader`](crate::ErrorKind::MissingHeader) and
+//!   [`UnsupportedRequiredFeature`](crate::ErrorKind::UnsupportedRequiredFeature).
+//!   The data of a blob that is copied need not have been checked, so that an
+//!   operation succeeds does not mean that the input is sound.
+//! - [`BlobTooLarge`](crate::ErrorKind::BlobTooLarge): something to be written
+//!   does not fit a PBF blob: a single element, a group of them that cannot be
+//!   divided further, or the header with the fields set through `header`.
+//! - [`InputReplaced`](crate::ErrorKind::InputReplaced): an input was
+//!   replaced by another file during the run, and the first could not be
+//!   reached again.
+//! - [`Output`](crate::ErrorKind::Output): the output could not be put in its
+//!   place. An error after it replaced a file can leave the new one there:
+//!   see [`publication`](crate::publication).
+//! - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output was
+//!   bound to another invocation than the host's, or direct reads were asked
+//!   for in a build without the `linux-direct-io` feature.
+//! - [`PlatformUnsupported`](crate::ErrorKind::PlatformUnsupported): the
+//!   system refuses the direct reads or the output backend that were asked
+//!   for.
+//! - [`Cancelled`](crate::ErrorKind::Cancelled): the host's invocation was
+//!   cancelled.
+//! - [`Sealed`](crate::ErrorKind::Sealed): the host's invocation had ended.
+//! - [`Internal`](crate::ErrorKind::Internal) and
+//!   [`Panicked`](crate::ErrorKind::Panicked): a defect in pbfhogg.
+//!
+//! # Example
+//!
+//! Give a file from elsewhere indexdata, so that later operations on it are
+//! faster:
+//!
+//! ```rust,no_run
+//! use std::path::Path;
+//! use std::sync::Arc;
+//!
+//! use pbfhogg::host::{
+//!     Diagnostics, Executor, Host, Invocation, MachineProbe, NoProcessActions, PageCachePolicy,
+//! };
+//! use pbfhogg::transform::{ConcatenateOptions, concatenate};
+//! use pbfhogg::{Output, Overwrite};
+//!
+//! let host = Host {
+//!     diagnostics: Diagnostics::discard(),
+//!     process: Arc::new(NoProcessActions),
+//!     resources: Arc::new(MachineProbe),
+//!     page_cache: PageCachePolicy::Keep,
+//!     executor: Executor::Ambient,
+//!     invocation: Invocation::new(),
+//! };
+//! let stats = concatenate(
+//!     &[Path::new("denmark-latest.osm.pbf")],
+//!     Output::new(
+//!         Path::new("denmark.osm.pbf"),
+//!         Overwrite::Refuse,
+//!         &host.diagnostics,
+//!     )?,
+//!     &ConcatenateOptions::default(),
+//!     &host,
+//! )?;
+//! println!("{} blobs had no indexdata", stats.blobs_opened);
+//! # Ok::<(), pbfhogg::Error>(())
+//! ```
+
+pub use crate::commands::cat::dedupe::{MergeOptions, MergeStats, merge};
+pub use crate::commands::cat::reindex::{ReindexOptions, ReindexStats, reindex};
+pub use crate::commands::cat::{ConcatenateOptions, ConcatenateStats, concatenate};
+pub use crate::commands::renumber::{RenumberOptions, RenumberStats, renumber};
+pub use crate::commands::sort::{SortOptions, SortStats, sort};

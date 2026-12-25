@@ -66,12 +66,9 @@ fn run_cat(invocation: &Invocation) -> pbfhogg::Result<()> {
         invocation: invocation.clone(),
         ..crate::common::test_host()
     };
-    let result = pbfhogg::cat::cat(
+    let result = pbfhogg::transform::concatenate(
         &[&input],
         crate::common::out(dir.path().join("out.osm.pbf")),
-        None,
-        &Default::default(),
-        &Default::default(),
         &Default::default(),
         &host,
     )

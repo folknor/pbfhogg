@@ -22,6 +22,7 @@ use pbfhogg::altw::{AltwOptions, IndexType};
 use pbfhogg::digest::Form;
 use pbfhogg::host::{Host, PageCachePolicy};
 use pbfhogg::subset::{ExtractManyOptions, ExtractStrategy};
+use pbfhogg::transform::ConcatenateOptions;
 use pbfhogg::write::{OutputBackend, WriteOptions};
 use pbfhogg::writer::{Compression, ZlibLevel};
 use pbfhogg::{FieldOverride, HeaderOverrides, Overwrite, TypeFilter};
@@ -406,10 +407,7 @@ pub(crate) enum Command {
     Cat {
         inputs: Inputs,
         output: OutputPlan,
-        type_filter: Option<TypeFilter>,
-        clean: CleanAttrs,
-        write: WriteOptions,
-        overrides: HeaderOverrides,
+        options: ConcatenateOptions,
     },
     Digest {
         input: &'static str,
@@ -484,15 +482,26 @@ pub(crate) fn no_overrides() -> HeaderOverrides {
     }
 }
 
+/// The options of a plain cat, every one spelled.
+pub(crate) fn cat_options() -> ConcatenateOptions {
+    ConcatenateOptions {
+        type_filter: TypeFilter::all(),
+        clean: CLEAN_NONE,
+        repair_repeated_info: false,
+        compression: WRITE.compression,
+        backend: WRITE.backend,
+        direct_reads: WRITE.direct_reads,
+        allow_unindexed: WRITE.force,
+        header: no_overrides(),
+    }
+}
+
 /// A plain cat of `inputs` into a fresh `output`.
 pub(crate) fn cat(inputs: &'static [&'static str], output: &'static str) -> Command {
     Command::Cat {
         inputs: Inputs::Roles(inputs),
         output: OutputPlan::fresh(output),
-        type_filter: None,
-        clean: CLEAN_NONE,
-        write: WRITE,
-        overrides: no_overrides(),
+        options: cat_options(),
     }
 }
 
@@ -549,19 +558,23 @@ impl Command {
             Self::Cat {
                 inputs,
                 output,
-                type_filter,
-                clean,
-                write,
-                overrides,
+                options,
             } => {
                 let mut value = json!({
                     "command": "cat",
                     "inputs": inputs.to_json(),
                     "output": output.role,
-                    "type_filter": type_filter.map(type_filter_json),
-                    "clean": clean_json(*clean),
-                    "write": write_json(*write)?,
-                    "header_overrides": overrides_json(overrides),
+                    // Every kind is no filter.
+                    "type_filter": (options.type_filter != TypeFilter::all())
+                        .then(|| type_filter_json(options.type_filter)),
+                    "clean": clean_json(options.clean),
+                    "write": write_json(WriteOptions {
+                        compression: options.compression,
+                        backend: options.backend,
+                        direct_reads: options.direct_reads,
+                        force: options.allow_unindexed,
+                    })?,
+                    "header_overrides": overrides_json(&options.header),
                     "output_policy": output_policy_json(output.overwrite),
                     "host": host,
                 });
@@ -617,18 +630,14 @@ impl Command {
             Self::Cat {
                 inputs,
                 output,
-                type_filter,
-                clean,
-                write,
-                overrides,
+                options,
             } => {
                 let out = build_output(env, output, host)?;
                 let paths = inputs.paths(env);
                 let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-                let stats =
-                    pbfhogg::cat::cat(&refs, out, *type_filter, clean, write, overrides, host)?;
+                let stats = pbfhogg::transform::concatenate(&refs, out, options, host)?;
                 Ok(Returned::Cat {
-                    passthrough: stats.blobs_passthrough,
+                    passthrough: stats.blobs_copied,
                     reencoded: stats.blobs_reencoded,
                 })
             }

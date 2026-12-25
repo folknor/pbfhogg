@@ -14,7 +14,7 @@ pub mod altw;
 #[cfg(feature = "changes")]
 pub(crate) mod apply_changes;
 #[cfg(feature = "transform")]
-pub mod cat;
+pub(crate) mod cat;
 #[cfg(feature = "inspect")]
 pub mod check;
 #[cfg(feature = "transform")]
@@ -36,11 +36,11 @@ pub mod inspect;
 #[cfg(feature = "changes")]
 pub(crate) mod merge_changes;
 #[cfg(feature = "transform")]
-pub mod renumber;
+pub(crate) mod renumber;
 #[cfg(feature = "transform")]
 pub mod repack;
 #[cfg(feature = "transform")]
-pub mod sort;
+pub(crate) mod sort;
 #[cfg(feature = "inspect")]
 pub mod tags_count;
 // One operation in two groups: `subset` filters a PBF, `changes` an OSC.

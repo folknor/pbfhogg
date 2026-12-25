@@ -10,50 +10,104 @@
 
 use crate::commands::blob_merge::{self, IndexPolicy};
 use crate::read::input::InputSource;
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
+use crate::writer::Compression;
 
 use super::Result;
 use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::writer_from_header_bytes;
 
-/// Statistics from a sort operation.
+/// Options of [`sort`].
+#[derive(Clone, Debug, Default)]
+pub struct SortOptions {
+    /// Decode every blob, instead of trusting what the header says about the
+    /// order, and what the indexdata and the lists of tag keys say about the
+    /// blobs.
+    ///
+    /// Use this for a file that says it is sorted but is not, or whose
+    /// indexdata is wrong. The order of the elements in each blob is checked,
+    /// and indexdata and tag keys that do not fit are replaced. To replace all
+    /// of them and leave the order alone, see
+    /// [`reindex`](crate::transform::reindex).
+    ///
+    /// Input without indexdata, or with indexdata on only some of its blobs, is
+    /// then accepted too, and needs no
+    /// [`allow_unindexed`](Self::allow_unindexed).
+    pub distrust_blob_indexes: bool,
+    /// Compression of the blobs that are encoded. Blobs that are copied keep
+    /// the compression they have.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the input with `O_DIRECT`. Needs the `linux-direct-io` feature.
+    ///
+    /// This covers every read of the input, and none of the temporary files.
+    pub direct_reads: bool,
+    /// Accept input without indexdata, at the cost of decoding every blob.
+    /// Input with indexdata on only some of its blobs is refused all the
+    /// same, unless [`distrust_blob_indexes`](Self::distrust_blob_indexes) is
+    /// on.
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the ones [`sort`] carries over.
+    pub header: HeaderOverrides,
+}
+
+/// What [`sort`] wrote.
+///
+/// Each input blob with elements was copied or rewritten, and counts as one of
+/// these.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SortStats {
-    pub nodes: u64,
-    pub ways: u64,
-    pub relations: u64,
-    /// Elements in passthrough blobs whose count came from unverified
-    /// `BlobHeader.indexdata` rather than from a decode: a blob of a
-    /// declared-sorted indexed input is never decoded, so its count is the
-    /// file's own claim about itself, reported apart from the observed
-    /// counts so a lying indexdata cannot move them unseen.
-    pub passthrough_claimed: u64,
-    pub blobs_passthrough: u64,
+    /// Nodes written, but for those in
+    /// [`elements_copied_claimed`](Self::elements_copied_claimed).
+    pub nodes_written: u64,
+    /// Ways written, with the same exception.
+    pub ways_written: u64,
+    /// Relations written, with the same exception.
+    pub relations_written: u64,
+    /// Elements in the blobs that were copied without decoding them, as
+    /// their indexdata has it. Nobody counted them: where the indexdata is
+    /// wrong, so is this number. It stops at [`u64::MAX`].
+    pub elements_copied_claimed: u64,
+    /// Input blobs written with their data as it was, if with new indexdata.
+    pub blobs_copied: u64,
+    /// Input blobs that could not simply be copied: their range of IDs
+    /// overlaps that of another, their elements are out of order, or no
+    /// indexdata can describe them.
     pub blobs_rewritten: u64,
-    /// Blobs holding no element, left out of the output.
+    /// Input blobs left out because they hold no element.
     pub blobs_omitted: u64,
-    /// Every input data blob: passthrough, rewritten and omitted together.
-    pub blobs_total: u64,
 }
 
 impl SortStats {
+    /// All input blobs that can hold elements.
+    #[must_use]
+    pub fn total_blobs(&self) -> u64 {
+        self.blobs_copied + self.blobs_rewritten + self.blobs_omitted
+    }
+
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         writeln!(
             w,
             "Sorted {} nodes, {} ways, {} relations ({} blobs: {} passthrough, {} rewritten{})",
-            self.nodes,
-            self.ways,
-            self.relations,
-            self.blobs_total,
-            self.blobs_passthrough,
+            self.nodes_written,
+            self.ways_written,
+            self.relations_written,
+            self.total_blobs(),
+            self.blobs_copied,
             self.blobs_rewritten,
             blob_merge::omitted_clause(self.blobs_omitted),
         )?;
-        if self.passthrough_claimed > 0 {
+        if self.elements_copied_claimed > 0 {
             writeln!(
                 w,
                 "  plus {} elements in blobs copied through without decoding, per \
                  their indexdata (unverified)",
-                self.passthrough_claimed,
+                self.elements_copied_claimed,
             )?;
         }
 
@@ -61,82 +115,113 @@ impl SortStats {
     }
 }
 
-/// Sort a PBF file into standard order (nodes -> ways -> relations, by ID).
+/// Put the elements of a PBF in the standard order: nodes, then ways, then
+/// relations, each by ID.
 ///
-/// Uses blob-level permutation sort. Non-overlapping blobs are passed
-/// through as raw bytes; overlapping blobs are decoded, sorted, and
-/// re-encoded. Large overlap components use scratch beside the staging
-/// output to merge concurrently over disjoint ID ranges.
+/// - IDs come in the order 0, -1, -2 and so on, then 1, 2 and so on.
+/// - Every record is kept. Those of one ID, as in a file with history, are put
+///   in the order of their versions, and of the same version in the order the
+///   input has them.
+/// - An input with indexdata that says it is sorted, and has no blobs that
+///   overlap, takes little more than copying it.
 ///
-/// The input is read in several passes, so it must be a regular file
-/// (`InvalidArgument` otherwise), and is pinned for the run
-/// (see [`InputSource::pin`](crate::read::input::InputSource::pin)): a path
-/// is pinned here, a caller's [`PinnedInput`](crate::read::input::PinnedInput) is used as it is. Where a later
-/// open cannot reach the pinned file, an input replaced mid-run fails with
-/// `InputReplaced`.
+/// # Input
+///
+/// The input is read more than once, and pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// If its header says that it is sorted, the elements in each blob are believed
+/// to be in order, and the blobs to hold the IDs that their indexdata claims.
+/// Where either is wrong, the output can be out of order without an error; see
+/// [`distrust_blob_indexes`](SortOptions::distrust_blob_indexes). If the header
+/// does not say so, every blob is decoded to check both.
+///
+/// # Output
+///
+/// The output has a header of its own, which declares it sorted. It carries over
+/// whether the input has history, the source, the replication state and the
+/// bounding box. If the input declares `LocationsOnWays`, so does the output,
+/// and its ways keep their locations. What else pbfhogg can store with ways for
+/// later runs is declared only if all blobs of ways are copied.
+/// [`header`](SortOptions::header) comes last.
+///
+/// Blobs whose range of IDs overlaps no other, and whose elements are in order,
+/// are copied; one without indexdata gets some. The elements of the others, and
+/// of blobs that [indexdata cannot describe](crate::transform#indexdata), are
+/// encoded anew, which rounds coordinates to 10^-7 degree and times to the
+/// second, and drops fields that pbfhogg does not know. Blobs that hold
+/// something other than a header or elements are not written.
+///
+/// Where blobs with very many elements in all overlap, the sort writes temporary
+/// files to the directory of the unfinished output. They can take more space
+/// than the input, and the sort fails if there is no room for them.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::transform#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not a
+///   regular file, or this build lacks the feature that the output backend
+///   needs.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has no
+///   indexdata and [`allow_unindexed`](SortOptions::allow_unindexed) is off, or
+///   only some of the blobs have it. Neither is refused with
+///   [`distrust_blob_indexes`](SortOptions::distrust_blob_indexes).
+/// - [`Unsorted`](crate::ErrorKind::Unsorted): the header says that the input
+///   is sorted, and a blob that had to be decoded is not. Not every such blob
+///   is noticed.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded blob
+///   was seen not to be what its indexdata claims. Not every such blob is
+///   noticed.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
+///   cannot be decoded: the input declares `LocationsOnWays`, but a way that has
+///   to be encoded lacks locations.
+///
+/// # Example
+///
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::transform::{SortOptions, sort};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// sort(
+///     Path::new("survey.osm.pbf"),
+///     Output::new(Path::new("sorted.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &SortOptions {
+///         // For a file without indexdata.
+///         allow_unindexed: true,
+///         ..SortOptions::default()
+///     },
+///     host,
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
 pub fn sort<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
-    opts: &WriteOptions,
-    overrides: &HeaderOverrides,
-    host: &crate::host::Host,
-) -> Result<SortStats> {
-    let host = &host.enter()?;
-    let output = crate::output::bind_unissued(output, &host.invocation)?;
-    sort_with(
-        input,
-        output,
-        &SortOptions {
-            write: *opts,
-            distrust_metadata: false,
-        },
-        overrides,
-        host,
-    )
-}
-
-/// Configuration for [`sort_with`].
-#[derive(Clone, Copy, Debug)]
-pub struct SortOptions {
-    /// Output compression, backend and the shared input flags.
-    pub write: WriteOptions,
-    /// Believe no claim the input makes about itself: decode every blob,
-    /// checking its order and scanning its kind, ID range, count, bbox and
-    /// tag keys, as for an input whose header does not claim
-    /// `Sort.Type_then_ID`. A blob whose indexdata or tagdata the scan
-    /// contradicts is reframed under the scanned ones (every other header
-    /// field kept); an internally unsorted blob is rewritten in order. The
-    /// repair for a file refused as `Unsorted` while its header claims
-    /// sorted, which the default fast path copies unchanged because it
-    /// believes that claim and the blobs' indexdata. Waives the indexdata
-    /// precondition (`force` is not needed alongside it) and accepts a
-    /// partially indexed input.
-    pub distrust_metadata: bool,
-}
-
-/// [`sort`] with every option: see [`SortOptions`].
-pub fn sort_with<'a>(
-    input: impl Into<InputSource<'a>>,
-    output: impl crate::output::BindOutput,
-    opts: &SortOptions,
-    overrides: &HeaderOverrides,
+    options: &SortOptions,
     host: &crate::host::Host,
 ) -> Result<SortStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = sort_to(input, &output, opts, overrides, host)?;
+    let result = sort_to(input, &output, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
-/// [`sort_with`] writing to a borrowed output it does not publish.
+/// [`sort`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn sort_to<'a>(
+fn sort_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
     opts: &SortOptions,
-    overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
 ) -> Result<SortStats> {
     let ranges = blob_merge::RangeConfig {
@@ -148,7 +233,7 @@ pub(crate) fn sort_to<'a>(
         target_records: crate::tunables::SORT_RANGE_TARGET_RECORDS,
         mode: blob_merge::RangeMode::Sort,
     };
-    sort_to_with_ranges(input, output, opts, overrides, Some(ranges), host)
+    sort_to_with_ranges(input, output, opts, Some(ranges), host)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -156,19 +241,16 @@ fn sort_to_with_ranges<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
     opts: &SortOptions,
-    overrides: &HeaderOverrides,
     ranges: Option<blob_merge::RangeConfig<'_>>,
     host: &crate::host::Entered<'_>,
 ) -> Result<SortStats> {
     let SortOptions {
-        write:
-            WriteOptions {
-                compression,
-                backend,
-                direct_reads: direct_io,
-                force,
-            },
-        distrust_metadata,
+        distrust_blob_indexes: distrust_metadata,
+        compression,
+        backend,
+        direct_reads: direct_io,
+        allow_unindexed,
+        header: ref overrides,
     } = *opts;
     // Every pass below opens the input again, each through its own open
     // file description (the front read, pass 1's header walker and pass 2's
@@ -186,7 +268,7 @@ fn sort_to_with_ranges<'a>(
     let indexed = distrust_metadata
         || crate::commands::input_front::InputFront::open(&pin, direct_io, host)?
             .require_indexdata(
-                force,
+                allow_unindexed,
                 "input PBF has no blob-level indexdata. Without indexdata, every blob must be \
                  decompressed to scan element IDs (significantly slower).",
                 host,
@@ -234,8 +316,8 @@ fn sort_to_with_ranges<'a>(
     );
     host.invocation.marker("SORT_INDEX_BUILD_START");
     // Any input order is accepted (sorting it is the point). The walk
-    // refuses a partially indexed input, as every command-input walk does;
-    // a wholly unindexed one takes the payload scan.
+    // refuses a partially indexed input unless metadata is distrusted; a
+    // wholly unindexed one takes the payload scan.
     let (headers, indexed) = blob_merge::index_inputs(
         std::slice::from_ref(&pin),
         &IndexPolicy {
@@ -385,14 +467,13 @@ fn sort_to_with_ranges<'a>(
     }
     host.invocation.marker("SORT_PASS2_END");
     Ok(SortStats {
-        nodes: counts.nodes,
-        ways: counts.ways,
-        relations: counts.relations,
-        passthrough_claimed: counts.passthrough_claimed,
-        blobs_passthrough: counts.blobs_passthrough,
+        nodes_written: counts.nodes,
+        ways_written: counts.ways,
+        relations_written: counts.relations,
+        elements_copied_claimed: counts.passthrough_claimed,
+        blobs_copied: counts.blobs_passthrough,
         blobs_rewritten: counts.blobs_rewritten,
         blobs_omitted: plan.omitted,
-        blobs_total: plan.blobs_total(),
     })
 }
 
@@ -402,7 +483,7 @@ mod range_tests {
     use crate::block_builder::{BlockBuilder, HeaderBuilder, Metadata};
     use crate::content::{Prepass, write_full_record};
     use crate::osm_id::osm_id_ordinal;
-    use crate::writer::{Compression, PbfWriter};
+    use crate::writer::PbfWriter;
     use crate::{BlobReader, Element, ElementReader};
     use protohoggr::{
         encode_bytes_field, encode_int64_field, encode_sint64_field, encode_varint,
@@ -435,11 +516,8 @@ mod range_tests {
         )?
         .bind(&owner.invocation)?;
         let options = SortOptions {
-            write: WriteOptions {
-                force: true,
-                ..WriteOptions::default()
-            },
-            distrust_metadata: false,
+            allow_unindexed: true,
+            ..SortOptions::default()
         };
         let ranges = target.map(|target_records| blob_merge::RangeConfig {
             parent: input.parent().expect("fixture directory"),
@@ -447,14 +525,7 @@ mod range_tests {
             target_records,
             mode: blob_merge::RangeMode::Sort,
         });
-        let stats = sort_to_with_ranges(
-            input,
-            &output,
-            &options,
-            &HeaderOverrides::default(),
-            ranges,
-            &host,
-        )?;
+        let stats = sort_to_with_ranges(input, &output, &options, ranges, &host)?;
         output.publish()?;
         Ok(stats)
     }
@@ -488,12 +559,15 @@ mod range_tests {
         let expected = run(input, &baseline, None).expect("serial sort");
         let actual = run(input, &partitioned, Some(target)).expect("range sort");
         assert_eq!(full_stream(&baseline), full_stream(&partitioned));
-        assert_eq!(actual.nodes, expected.nodes);
-        assert_eq!(actual.ways, expected.ways);
-        assert_eq!(actual.relations, expected.relations);
+        assert_eq!(actual.nodes_written, expected.nodes_written);
+        assert_eq!(actual.ways_written, expected.ways_written);
+        assert_eq!(actual.relations_written, expected.relations_written);
         assert_eq!(actual.blobs_rewritten, expected.blobs_rewritten);
-        assert_eq!(actual.blobs_passthrough, expected.blobs_passthrough);
-        assert_eq!(actual.passthrough_claimed, expected.passthrough_claimed);
+        assert_eq!(actual.blobs_copied, expected.blobs_copied);
+        assert_eq!(
+            actual.elements_copied_claimed,
+            expected.elements_copied_claimed
+        );
         check(&baseline, &partitioned, actual);
     }
 
@@ -527,7 +601,7 @@ mod range_tests {
             }
         });
         compare(&input, 47, |_, partitioned, stats| {
-            assert_eq!((stats.nodes, stats.blobs_rewritten), (2400, 24));
+            assert_eq!((stats.nodes_written, stats.blobs_rewritten), (2400, 24));
             let file = std::fs::File::open(partitioned).expect("open output");
             let decoded = BlobReader::new(BufReader::new(file))
                 .collect::<Result<Vec<_>>>()
@@ -605,7 +679,7 @@ mod range_tests {
             }
         });
         compare(&input, 1, |_, partitioned, stats| {
-            assert_eq!(stats.ways, 7);
+            assert_eq!(stats.ways_written, 7);
             let mut names = Vec::new();
             read(partitioned, |element| {
                 let Element::Way(way) = element else {
@@ -684,7 +758,14 @@ mod range_tests {
             }
         });
         compare(&input, 1, |_, _, stats| {
-            assert_eq!((stats.nodes, stats.ways, stats.relations), (4, 4, 4));
+            assert_eq!(
+                (
+                    stats.nodes_written,
+                    stats.ways_written,
+                    stats.relations_written
+                ),
+                (4, 4, 4)
+            );
             assert_eq!(stats.blobs_rewritten, 2);
         });
     }
@@ -705,7 +786,7 @@ mod range_tests {
             }
         });
         compare(&input, 1, |baseline, partitioned, stats| {
-            assert_eq!((stats.blobs_passthrough, stats.blobs_rewritten), (2, 0));
+            assert_eq!((stats.blobs_copied, stats.blobs_rewritten), (2, 0));
             assert_eq!(
                 std::fs::read(baseline).expect("serial bytes"),
                 std::fs::read(partitioned).expect("range bytes"),
@@ -721,7 +802,7 @@ mod tests {
     use crate::block_builder::{BlockBuilder, HeaderBuilder};
     use crate::read::header_walker::tests::direct_opens;
     use crate::test_support::direct_reads_supported;
-    use crate::writer::{Compression, PbfWriter};
+    use crate::writer::PbfWriter;
     use std::path::Path;
 
     /// An indexed input whose header does not claim sorted order, so pass 1
@@ -760,12 +841,19 @@ mod tests {
             &crate::host::Diagnostics::discard(),
         )
         .expect("output");
-        let opts = WriteOptions {
+        let opts = SortOptions {
             direct_reads,
-            ..WriteOptions::default()
+            ..SortOptions::default()
         };
-        let stats = sort(input, out, &opts, &HeaderOverrides::default(), &host).expect("sort");
-        assert_eq!((stats.nodes, stats.ways, stats.blobs_rewritten), (5, 1, 2));
+        let stats = sort(input, out, &opts, &host).expect("sort");
+        assert_eq!(
+            (
+                stats.nodes_written,
+                stats.ways_written,
+                stats.blobs_rewritten
+            ),
+            (5, 1, 2)
+        );
         std::fs::read(output).expect("read output")
     }
 

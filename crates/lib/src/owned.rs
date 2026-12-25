@@ -4,7 +4,7 @@
 //! overlap-run and sweep-merge operations.
 
 use crate::DenseColumns;
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 use crate::block_builder::OwnedBlock;
 use crate::block_builder::{
     BlockBuilder, DenseMetadata, MemberData, Metadata, PartialMetadata, RawMetadata,
@@ -908,7 +908,7 @@ pub(crate) fn read_declared_way(w: &crate::Way<'_>) -> Result<OwnedWay> {
 
 /// Write an owned way read by [`read_declared_way`]: with its locations
 /// always, never falling back to a plain way.
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 pub(crate) fn write_declared_way_local(
     way: &OwnedWay,
     bb: &mut BlockBuilder,
@@ -948,7 +948,7 @@ impl WayCoords {
 
     /// The header fact of a command that re-encodes every way it writes
     /// under this policy.
-    #[cfg(feature = "cat")]
+    #[cfg(feature = "commands")]
     pub(crate) fn rewritten(self) -> crate::commands::output_header::Ways {
         match self {
             Self::Drop => crate::commands::output_header::Ways::Reencoded,
@@ -1032,7 +1032,7 @@ pub(crate) fn read_relation(r: &crate::Relation<'_>) -> Result<OwnedRelation> {
 // `flush_local`), so a worker thread never touches the writer.
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 pub(crate) fn write_single_node_local(
     node: &OwnedNode,
     bb: &mut BlockBuilder,
@@ -1043,7 +1043,7 @@ pub(crate) fn write_single_node_local(
     Ok(())
 }
 
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 pub(crate) fn write_single_way_local(
     way: &OwnedWay,
     bb: &mut BlockBuilder,
@@ -1055,7 +1055,7 @@ pub(crate) fn write_single_way_local(
     Ok(())
 }
 
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 pub(crate) fn write_single_relation_local(
     rel: &OwnedRelation,
     bb: &mut BlockBuilder,
@@ -1385,7 +1385,7 @@ mod tests {
     /// `--clean version` on a versioned slot whose claim rounds to 0 s leaves
     /// it versionless, so it takes the plain escape too; `--clean timestamp`
     /// writes the cleaned 0 as padding, as it always has.
-    #[cfg(feature = "cat")]
+    #[cfg(feature = "commands")]
     #[test]
     fn cleaning_decides_the_escape_from_the_cleaned_slot() {
         let mut src = BlockBuilder::new();
@@ -1448,7 +1448,7 @@ mod tests {
     /// written plain with every kept claim explicit. A cleaned field is the
     /// padding 0 osmium writes and is not claimed, so cleaning a timestamp
     /// never fabricates an epoch; a slot with no kept zero stays dense.
-    #[cfg(feature = "cat")]
+    #[cfg(feature = "commands")]
     #[test]
     fn clean_version_keeps_the_zero_claims_of_a_versioned_slot() {
         let mut src = BlockBuilder::new();

@@ -2,53 +2,32 @@
 // factory below takes an `Output`) and scratch only through
 // `crate::scratch`; the crate root denies the methods clippy.toml lists.
 
-#[cfg(feature = "commands")]
 pub mod altw;
-#[cfg(feature = "commands")]
 pub mod apply_changes;
 pub(crate) mod blob_merge;
 pub mod cat;
-#[cfg(feature = "commands")]
 pub mod check;
-#[cfg(feature = "commands")]
 pub mod degrade;
 pub(crate) mod descriptors;
-#[cfg(feature = "commands")]
 pub mod diff;
-#[cfg(feature = "commands")]
 pub mod digest;
-#[cfg(feature = "commands")]
 pub mod export;
-#[cfg(feature = "commands")]
 pub mod extract;
-#[cfg(feature = "commands")]
 pub mod getid;
-#[cfg(feature = "commands")]
 pub mod getparents;
 pub(crate) mod input_front;
-#[cfg(feature = "commands")]
 pub mod inspect;
-#[cfg(feature = "commands")]
 pub mod merge_changes;
 pub(crate) mod output_header;
-#[cfg(feature = "commands")]
 pub(crate) mod prepared;
-#[cfg(feature = "commands")]
 pub(crate) mod relation_closure;
-#[cfg(feature = "commands")]
 pub mod renumber;
-#[cfg(feature = "commands")]
 pub mod repack;
-#[cfg(feature = "commands")]
 pub mod sort;
-#[cfg(feature = "commands")]
 pub(crate) mod spatial;
 pub(crate) mod split;
-#[cfg(feature = "commands")]
 pub mod tags_count;
-#[cfg(feature = "commands")]
 pub mod tags_filter;
-#[cfg(feature = "commands")]
 pub mod time_filter;
 
 use std::path::Path;
@@ -59,7 +38,6 @@ use crate::read::probe::{
 };
 pub use crate::read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
 pub use crate::timestamp::{TimestampError, parse_rfc3339_utc};
-#[cfg(feature = "commands")]
 pub(crate) use crate::timestamp::{
     format_epoch_millis, format_epoch_secs, format_rfc3339_utc, format_rfc3339_utc_millis,
 };

@@ -175,7 +175,7 @@ fn an_empty_set_is_refused() {
 
 /// A command bound its output at entry, so failing before it opened it
 /// still decides it: `refused_error`, nothing done.
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 #[test]
 fn a_command_failing_before_it_opens_its_output_records_refused_error() {
     let dir = crate::common::test_scratch();

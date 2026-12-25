@@ -550,7 +550,7 @@ fn has_indexdata_rejects_oversized_header_length() {
 
 /// The raw-frame walk (via `cat`) rejects an oversized length prefix
 /// with HeaderTooBig rather than attempting a huge allocation.
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 #[test]
 fn cat_rejects_oversized_header_length() {
     let dir = crate::common::test_scratch();
@@ -578,7 +578,7 @@ fn cat_rejects_oversized_header_length() {
     );
 }
 
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 #[test]
 fn clean_cat_accepts_a_late_mixed_index_and_prioritizes_framing() {
     use std::path::Path;
@@ -875,7 +875,7 @@ fn blob_reader_rejects_oversized_datasize() {
 
 /// The raw-frame walk (via `cat` passthrough) rejects an oversized declared
 /// datasize before the frame-sized buffer is allocated.
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 #[test]
 fn cat_rejects_oversized_datasize() {
     let dir = crate::common::test_scratch();

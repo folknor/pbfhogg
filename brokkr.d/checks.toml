@@ -108,8 +108,10 @@ parallel = { budget = "cores" }
 # on and the sweep silently stops testing what it is named for. This
 # sweep must stay scoped to the library package alone.
 #
-# Gate command-specific integration tests with the features they need.
-# The all and consumer sweeps exercise the full command surface.
+# Integration tests that reach a command carry
+# `#[cfg(feature = "commands")]` (on their `mod` line in
+# crates/lib/tests/all.rs where the whole file needs it), so they drop out
+# here and still run in full under `all` and `consumer`.
 #
 # Named explicitly rather than left to the workspace's default selection,
 # so a change to the workspace's default members cannot widen it.
@@ -258,6 +260,15 @@ name = "library-io-uring"
 packages = ["pbfhogg"]
 no_default_features = true
 features = ["linux-io-uring"]
+when = "gate"
+
+# `osc` without `commands`: no tested sweep selects it alone, so a module it
+# needs that is gated on `commands` would otherwise go unnoticed.
+[[lint_sweep]]
+name = "library-osc"
+packages = ["pbfhogg"]
+no_default_features = true
+features = ["osc"]
 when = "gate"
 
 [[lint_sweep]]

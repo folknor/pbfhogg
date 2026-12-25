@@ -4,10 +4,14 @@
 
 ### Breaking
 
-- OSC parsing requires the `osc` feature, included by `commands`.
-- With default features disabled, enable `cat` for `pbfhogg::cat` and
-  header overrides, or `commands` for the full command API. The default
-  library build and CLI retain all commands.
+- Building the library with default features disabled now leaves out every
+  command and change file (OSC) parsing; before, most commands still came
+  along. If such a build breaks, add `features = ["osc"]` for
+  `pbfhogg::osc`, or `features = ["commands"]` for `pbfhogg::cat`,
+  `pbfhogg::sort`, `pbfhogg::HeaderOverrides` and everything else a command
+  uses. `commands` includes `osc`. Reading, writing, `has_indexdata` and
+  `has_tagdata` need no feature. Builds with default features, and the CLI,
+  are unaffected.
 
 ### Changed
 

@@ -19,6 +19,14 @@ and no filtering. The second uses `ElementReader::into_blocks_pipelined`,
 ways and relations without metadata. Each executable ran on the doc fixture
 outside the timer. These are build measurements only.
 
+The variants were measured as the commits of pull request 5, before they
+were rebased onto main, so the hashes below other than `aff74a9f` are the
+pull request's. Those commits gave `cat` a feature of its own, which was
+folded into `commands` before any release. The rows and figures that name
+`cat` alone record that intermediate layout, which can no longer be built:
+a consumer that calls `cat` now enables `commands`. The core reader/writer
+rows, without any feature, still describe a configuration that exists.
+
 ### Baseline and compiler options
 
 Each row changes one setting unless specified. The two rebuilds reused
@@ -119,7 +127,7 @@ The last three rows are separate probes with different consumers.
 | Writer surface only | 18.25 | 8.17 | 2.80 | 5.37 | 2.05 |
 | Original copy app with only cat | 29.38 | 16.85 | 3.79 | 13.06 | 4.91 |
 
-Keep `cat` optional. The core build took 19.64 s versus 28.83 s
+Keep the command layer out of the core build. That build took 19.64 s versus 28.83 s
 (31.9% less). Its output matched the other low-level consumers.
 The reader and writer prototypes made the other surface private,
 retaining shared internals. Reading used `ElementReader::for_each`.

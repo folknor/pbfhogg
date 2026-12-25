@@ -45,7 +45,7 @@ mod common;
 // and which must not grow its users' dependencies. Each is declared once
 // here, so its code and unit tests exist once in this binary; the harness
 // package mounts `fifo_capture` by path on its own.
-#[cfg(any(feature = "commands", all(pbfhogg_test_hooks, unix, feature = "cat")))]
+#[cfg(feature = "commands")]
 #[path = "common/fifo_capture.rs"]
 mod fifo_capture;
 #[cfg(pbfhogg_test_hooks)]
@@ -91,7 +91,7 @@ mod fault_altw_stage3;
 mod fault_altw_stage4;
 #[cfg(feature = "commands")]
 mod fault_apply_changes;
-#[cfg(all(pbfhogg_test_hooks, feature = "cat"))]
+#[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_cat_input;
 #[cfg(all(pbfhogg_test_hooks, feature = "commands"))]
 mod fault_check_ids_input;
@@ -152,7 +152,7 @@ mod fixture_helpers;
 mod getid;
 #[cfg(feature = "commands")]
 mod getparents;
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 mod merge_pbf;
 #[cfg(feature = "commands")]
 mod non_indexed_parity;
@@ -171,7 +171,7 @@ mod renumber_external;
 mod roundtrip;
 #[cfg(feature = "commands")]
 mod roundtrip_invariants;
-#[cfg(all(pbfhogg_test_hooks, unix, feature = "cat"))]
+#[cfg(all(pbfhogg_test_hooks, unix, feature = "commands"))]
 mod seal;
 #[cfg(feature = "commands")]
 mod tags_count;

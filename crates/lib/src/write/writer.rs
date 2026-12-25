@@ -31,7 +31,7 @@ pub use crate::write::compression::{Compression, CompressionError, ZlibLevel, Zs
 // Blob framing / encoding helpers live in the sibling `framing` module.
 pub(crate) use super::framing::{EncodedFrame, frame_blob};
 use super::framing::{FrameScratch, PIPELINE_SCRATCH, frame_in_scratch, frame_owned_blob};
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 pub(crate) use super::framing::{
     frame_blob_pipelined, frame_blob_pipelined_pieces, frame_owned_block_pipelined,
     reframe_raw_with_index, strip_blob_header_fields, strip_header_block_fields,

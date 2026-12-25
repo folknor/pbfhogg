@@ -15,7 +15,7 @@ For the CLI toolkit (`pbfhogg-cli`), see [the CLI crate](https://crates.io/crate
 pbfhogg = "0.7"
 ```
 
-Disable default features for PBF reading and writing. Add `features = ["cat"]` for `pbfhogg::cat` or enable `commands` for all commands.
+The default `commands` feature enables all commands, OSC parsing and the geocode index. If you only read and write PBF files, disable default features:
 
 ```toml
 [dependencies]
@@ -133,7 +133,8 @@ writer.flush()?;
 
 | Feature | Description |
 |---------|-------------|
-| `commands` (default) | Enables `check_refs`, `extract`, geocode index builder, and their deps (`serde_json`, `s2`) |
+| `commands` (default) | All commands and the geocode index builder. Includes `osc` and `geocode-reader`. |
+| `osc` | OpenStreetMap change file parsing with `pbfhogg::osc`. Included by `commands`. |
 | `geocode-reader` | Enables `geocode_index::Reader` for reverse geocoding queries (depends on `s2`). Included by `commands`. |
 | `linux-direct-io` | O_DIRECT read/write paths - bypasses page cache for planet-scale I/O |
 | `linux-io-uring` | io_uring writer with registered buffers - 20% faster writes above ~4 GB |

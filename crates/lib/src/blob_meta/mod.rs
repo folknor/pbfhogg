@@ -35,15 +35,13 @@ pub(crate) use scan::scan_index_claims;
 pub(crate) use scan::try_scan_block_ids_and_tags;
 #[cfg(test)]
 pub(crate) use scan::try_scan_block_ids_checked;
-#[cfg(feature = "cat")]
+#[cfg(feature = "commands")]
 pub(crate) use scan::versions_ascend;
-#[cfg(any(feature = "cat", test))]
+#[cfg(any(feature = "commands", test))]
 pub(crate) use scan::{IdOrder, try_scan_block_claims, try_scan_block_tags};
 pub(crate) use tag_index::{TagIndex, encode_tag_index};
-#[cfg(feature = "cat")]
-pub(crate) use tally::IdTally;
 #[cfg(feature = "commands")]
-pub(crate) use tally::{AscendingTally, ClaimWalk, Order, hold_claim};
+pub(crate) use tally::{AscendingTally, ClaimWalk, IdTally, Order, hold_claim};
 
 /// The `N` bytes of `data` at `at`, or `None` when they run past its end.
 /// The fixed-width field read for the indexdata decoders: no slice-to-array

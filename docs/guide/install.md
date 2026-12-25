@@ -30,8 +30,7 @@ pbfhogg = { version = "0.7", default-features = false }
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `commands` | yes | All commands and the geocode index builder. |
-| `cat` | included by `commands` | Copy, concatenate, reindex and deduplicate PBF files with `pbfhogg::cat` |
+| `commands` | yes | All commands and the geocode index builder |
 | `osc` | included by `commands` | OpenStreetMap change file parsing with `pbfhogg::osc` |
 | `geocode-reader` | included by `commands` | Enables `geocode_index::Reader` for reverse geocoding queries (depends on `s2`) |
 | `linux-direct-io` | no | O_DIRECT read/write paths - bypasses page cache for planet-scale I/O (Linux only) |

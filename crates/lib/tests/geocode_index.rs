@@ -2047,19 +2047,18 @@ fn default_add_locations_output_answers_as_its_source_does() {
         }],
     );
     let located = dir.path().join("located.osm.pbf");
-    pbfhogg::altw::add_locations_to_ways(
+    pbfhogg::transform::add_locations_to_ways(
         &source,
         crate::common::out(&located),
-        &pbfhogg::altw::AltwOptions {
+        crate::common::scratch_in(dir.path()),
+        &pbfhogg::transform::AddLocationsToWaysOptions {
             keep_untagged_nodes: false,
-            write: pbfhogg::write::WriteOptions::default(),
-            index_type: pbfhogg::altw::IndexType::Sparse,
+            index: pbfhogg::transform::LocationIndex::Sparse,
             inject_prepass: false,
             ignore_missing_nodes: false,
+            ..Default::default()
         },
-        &pbfhogg::HeaderOverrides::default(),
         &crate::common::test_host(),
-        crate::common::scratch_in(dir.path()),
     )
     .expect("add locations");
     let kept = crate::common::node_ids_id_only(&crate::common::read_all_elements_id_only(&located));

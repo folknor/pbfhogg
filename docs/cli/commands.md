@@ -764,6 +764,8 @@ beside the staging file, including under `--staging-dir` when supplied,
 and remove it after that component. If scratch fills, `sort` fails and
 `cat --dedupe` can fall back to its serial sweep. See [sort](#sort) for
 space requirements and [cat](#cat) for the dedupe spill budget.
+`repack --force` on an unindexed input with ways or relations also puts a
+temporary directory beside the staging file; see [repack](#repack).
 
 - `--tmp-dir <DIR>` chooses the directory the run directory is made in. It must exist and be
   writable, and it is checked before any input is opened, so a bad value fails at once. Without
@@ -1681,7 +1683,7 @@ pbfhogg repack [OPTIONS] --output <OUTPUT> <FILE>
 | `--generator` | Override writing program name |
 | `--output-header <K=V>` | Set output header fields (repeatable) |
 
-Input blobs with fewer elements of a kind than the cap coalesce across input-blob boundaries (growing, e.g. europe 8 k -> 64 k), so caps larger than the input blob size fire correctly. An input blob with at least the cap's worth is encoded on its own: full blocks of the cap, then the rest as its own possibly-under-cap block, which never coalesces with the blobs after it. So on a shrink the output blob count is not the general `ceil(elements / cap)`, and repacking the output again at the same cap can merge such a remainder with the small blobs that follow it. When the input header declares `LocationsOnWays`, the output re-advertises it and every inline way-node coordinate round-trips at decimicrodegree precision (exactly, from a default-framed block); the two `pbfhogg.*` prepass features (`WayMembers-v1`, `SharedNodePins-v1`) are dropped with a warning.
+Input blobs with fewer elements of a kind than the cap coalesce across input-blob boundaries (growing, e.g. europe 8 k -> 64 k), so caps larger than the input blob size fire correctly. An input blob with at least the cap's worth is encoded on its own: full blocks of the cap, then the rest as its own possibly-under-cap block, which never coalesces with the blobs after it. So on a shrink the output blob count is not the general `ceil(elements / cap)`, and repacking the output again at the same cap can merge such a remainder with the small blobs that follow it. The elements of an unindexed input (`--force`) are read in one pass, and its encoded ways and relations wait in temporary files beside the staged output until the nodes are written, so the output's filesystem needs room for them twice. When the input header declares `LocationsOnWays`, the output re-advertises it and every inline way-node coordinate round-trips at decimicrodegree precision (exactly, from a default-framed block); the two `pbfhogg.*` prepass features (`WayMembers-v1`, `SharedNodePins-v1`) are dropped with a warning.
 
 ### degrade
 
@@ -2314,10 +2316,21 @@ and with `--ignore-missing-nodes` too; no record is picked as the winner.
 Identical repeats are accepted. See DEVIATIONS.md.
 
 - **auto** (default) - Runs sparse unless the input is sorted and indexed, the page-cache budget can be read from the host, and the estimated sparse store exceeds 80 % of that budget; then it runs external. Where available memory cannot be read (every non-Linux host, containers without a visible cgroup v2 mount) or is at most the 3 GiB the sparse run reserves for itself, it runs sparse. A `Note:` on stderr names the choice and why. An input whose indexdata the external index would refuse (blob ranges out of sorted order), or whose node IDs need its wide record (past about 2^38 from zero), runs sparse, and the note says so. When auto runs sparse against a known budget, the exact store is judged again once the first pass has counted the referenced nodes (referenced IDs the file lacks take slots too, and sets of negative IDs take memory), and if it exceeds the same share auto switches to external, with a second `Note:`. A file with no ways stays sparse. Otherwise the estimate counts every node, so a sorted file of mostly standalone nodes can be routed to external, whose scratch demand is far higher; pass `--index-type sparse` there. Rule and limits in [pipeline.md](https://github.com/folknor/pbfhogg/blob/main/reference/pipeline.md#add-locations-to-ways).
-- **sparse** - A flat memory-mapped array of 8 bytes per referenced node, in scratch storage; works on any PBF, sorted or not, and joins negative node IDs like any other. How it is laid out is in [pipeline.md](https://github.com/folknor/pbfhogg/blob/main/reference/pipeline.md#add-locations-to-ways). Working-set behavior depends on the available page cache; see [performance/add-locations-to-ways.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/add-locations-to-ways.md) for measurements.
+- **sparse** - One table of node locations: a flat memory-mapped array of 8 bytes per referenced node, in scratch storage, or, for an indexed input without `--inject-prepass` where known memory leaves room for it, a table of all nodes in memory. Works on sorted and unsorted input, and joins negative node IDs like any other. How it is laid out is in [pipeline.md](https://github.com/folknor/pbfhogg/blob/main/reference/pipeline.md#add-locations-to-ways). Working-set behavior depends on the available page cache; see [performance/add-locations-to-ways.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/add-locations-to-ways.md) for measurements.
 - **external** - Double radix permutation via 4-stage pipeline with bounded memory and high scratch-disk demand. Requires sorted PBF (Sort.Type\_then\_ID) and indexdata. See [performance/add-locations-to-ways.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/add-locations-to-ways.md) for measured resource use. Joins negative node IDs like any other, and any node ID: IDs past about 2^38 from zero take a wider 16-byte scratch record per ref. It has encoding limits the sparse index does not: at most 2^32 way blobs and 2^32 node blobs, and about 2^40 (1.1e12) way node refs in total. Past one, the run fails with exit 2 naming the limit and pointing at sparse, and nothing is published; details in [pipeline.md](https://github.com/folknor/pbfhogg/blob/main/reference/pipeline.md#add-locations-to-ways).
 
 `--index-type dense` was removed; see [performance/add-locations-to-ways.md](https://github.com/folknor/pbfhogg/blob/main/reference/performance/add-locations-to-ways.md) for measured comparisons. `dense` survives as a hidden value (absent from `--help`) purely so passing it errors with a pointer to `sparse` rather than a bare "invalid value".
+
+Locations come from the node records of the input, and replace the ones its
+ways already have. An output that has lost nodes of its ways is therefore no
+input for another run: that fails for want of the nodes, or, with
+`--ignore-missing-nodes`, replaces good locations by `(0, 0)`.
+
+The summary's first line counts every node, way and relation. Where a number in
+it includes blobs that were copied or left out on what their indexdata claims,
+and the run did not make sure of it, a second line says how many: nodes written
+and relations
+under `--keep-untagged-nodes`, nodes dropped with the external index.
 
 By default, untagged nodes not referenced by a relation are dropped from output.
 A relation member is matched by its exact signed ID, so an untagged member
@@ -2339,7 +2352,8 @@ whole, undecoded, on its tagdata and ID range when removing untagged nodes.
 Sparse does not depend on order and joins such a file. See
 [indexdata-trust.md](https://github.com/folknor/pbfhogg/blob/main/reference/indexdata-trust.md).
 
-Each way blob is written as one output blob unless the coordinates grow it
+Each way blob of an indexed input is written as one output blob, with two
+exceptions: a cut by way count, below, and a blob that the coordinates grow
 past what a blob can hold: the 32 MiB payload limit, or, compressed, a body
 that expands past the 32 MiB blob size (long ways whose consecutive nodes lie
 far apart carry the widest deltas). Such a blob is cut between ways into blobs
@@ -2348,7 +2362,7 @@ that fit, each with its own index, under every index strategy and the
 Under `--inject-prepass` each piece carries the `pbfhogg.WayMembers-v1` bits
 of its own ways, and a way blob holding more ways than one blob header has
 room bits for (about 523,000) is cut by way count even when its payload fits.
-Nothing a way carries changes. What is still refused (exit 2): a single way
+A cut changes nothing that a way carries. What is still refused (exit 2): a single way
 that does not fit even with only its own strings, and a cut that needs the
 last few bytes below the limit.
 
@@ -2363,7 +2377,7 @@ pbfhogg add-locations-to-ways [OPTIONS] --output <OUTPUT> <FILE>
 | `--staging-dir <DIR>` | Stage the output in `DIR` instead of beside it (see [Staging directory](#staging-directory)) |
 | `--index-type <TYPE>` | Node index type: `auto` (default; runtime routing, see above), `sparse` or `external` |
 | `--keep-untagged-nodes` | Keep all untagged nodes in output |
-| `--inject-prepass` | Emit the opt-in `pbfhogg.WayMembers-v1` and `pbfhogg.SharedNodePins-v1` metadata into the output header, readable back via `Blob::way_members` / `Way::shared_node_pins` |
+| `--inject-prepass` | Emit the opt-in `pbfhogg.WayMembers-v1` and `pbfhogg.SharedNodePins-v1` metadata with the way blobs and ways, and declare both in the output header. Read back via `Blob::way_members` / `Way::shared_node_pins` |
 | `--ignore-missing-nodes` | Accept ways whose node references are absent from the input, writing those vertices as `(0, 0)`. Without it the run fails and no output is written: `(0, 0)` is Null Island, a real coordinate, so a placeholder vertex cannot be told apart from genuine data by any reader. Matches osmium in name and in default. |
 | `--compression` | Blob compression [default: zlib] |
 | `--direct-io` | Use O_DIRECT on the paths listed in the [I/O capability matrix](#io-capability-matrix) |

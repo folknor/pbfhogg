@@ -12,8 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
-use pbfhogg::degrade::{DegradeFlags, Reencode};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::{DegradeFlags, DegradeOptions, Reencode};
 use pbfhogg::writer::{Compression, PbfWriter};
 
 /// Nodes 1..=10 and three ways with inline coordinates, under a sorted
@@ -78,7 +77,7 @@ impl pbfhogg::debug::InstrumentSink for Counters {
 }
 
 struct Run {
-    result: pbfhogg::Result<pbfhogg::degrade::DegradeStats>,
+    result: pbfhogg::Result<pbfhogg::transform::DegradeStats>,
     diagnostics: Vec<String>,
     counters: Vec<(String, i64)>,
 }
@@ -93,15 +92,14 @@ fn run(input: &Path, output: &Path, flags: DegradeFlags, force: bool) -> Run {
     host.invocation = pbfhogg::host::Invocation::with_sink(
         Arc::clone(&counters) as Arc<dyn pbfhogg::debug::InstrumentSink>
     );
-    let result = pbfhogg::degrade::degrade(
+    let result = pbfhogg::transform::degrade(
         input,
         crate::common::out_replace(output),
         flags,
-        &WriteOptions {
-            force,
-            ..WriteOptions::default()
+        &DegradeOptions {
+            allow_unindexed: force,
+            ..DegradeOptions::default()
         },
-        &pbfhogg::HeaderOverrides::default(),
         &host,
     );
     let diagnostics = keys.0.lock().expect("sink").clone();
@@ -164,7 +162,7 @@ fn an_empty_reencode_reencodes_and_warns_of_the_lost_locations() {
 
     let done = run(&input, &output, reencode(Reencode::default()), false);
     let stats = done.result.expect("an empty reencode runs");
-    assert_eq!(stats.elements_written, 13);
+    assert_eq!(stats.elements_reencoded, 13);
     let (output_ids, output_located) = elements(&output);
     assert_eq!(output_ids, input_ids, "every element survives");
     assert_eq!(
@@ -178,9 +176,37 @@ fn an_empty_reencode_reencodes_and_warns_of_the_lost_locations() {
         done.diagnostics
     );
     let mut summary = Vec::new();
-    stats.write_summary(&mut summary).expect("summary");
+    stats
+        .write_summary(reencode(Reencode::default()), &mut summary)
+        .expect("summary");
     let summary = String::from_utf8(summary).expect("utf-8");
     assert!(summary.contains("(applied: reencode)"), "{summary}");
+}
+
+/// A run that only edits headers copies its blobs without counting what is in
+/// them, and its summary does not say that there was nothing.
+#[test]
+fn a_header_only_run_reports_blobs_and_no_elements() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    let output = dir.path().join("out.osm.pbf");
+    write_located(&input, true);
+    let flags = DegradeFlags {
+        strip_indexdata: true,
+        ..DegradeFlags::default()
+    };
+    let stats = run(&input, &output, flags, false).result.expect("strip");
+    assert_eq!(stats.elements_reencoded, 0);
+    assert_eq!(elements(&output).0, elements(&input).0);
+    let mut summary = Vec::new();
+    stats.write_summary(flags, &mut summary).expect("summary");
+    assert_eq!(
+        String::from_utf8(summary).expect("utf-8"),
+        format!(
+            "Degraded {} blobs (applied: strip_indexdata)\n",
+            stats.blobs_written
+        )
+    );
 }
 
 /// `strip_locations` asks for the loss, so it is not warned about.
@@ -219,7 +245,7 @@ fn an_empty_reencode_needs_indexdata_unless_forced() {
     write_located(&input, false);
 
     let refused = run(&input, &output, reencode(Reencode::default()), false);
-    let err = refused.result.err().expect("unindexed input is refused");
+    let err = refused.result.expect_err("unindexed input is refused");
     assert!(
         matches!(err.kind(), pbfhogg::ErrorKind::MissingIndexdata { .. }),
         "{err:?}"
@@ -227,7 +253,7 @@ fn an_empty_reencode_needs_indexdata_unless_forced() {
     assert!(!output.exists(), "a refused run publishes nothing");
 
     let forced = run(&input, &output, reencode(Reencode::default()), true);
-    assert_eq!(forced.result.expect("forced").elements_written, 13);
+    assert_eq!(forced.result.expect("forced").elements_reencoded, 13);
 }
 
 /// A re-encode's node phase starts on the header walk's stream, so node
@@ -268,10 +294,7 @@ fn a_reencode_refuses_a_late_partial_index_after_node_workers_start() {
                 .any(|(name, _)| name == "ordered_pool_result_recv_wait_ns"),
             "the node phase's ordered pool ran"
         );
-        let err = refused
-            .result
-            .err()
-            .expect("a late partial index is refused");
+        let err = refused.result.expect_err("a late partial index is refused");
         assert!(
             matches!(
                 err.kind(),
@@ -330,7 +353,10 @@ fn forced_drop_ids_matches_indexed_output_with_signed_and_repeated_ids() {
     }
 
     let flags = reencode(Reencode {
-        drop_ids: Some(pbfhogg::degrade::DropSpec { n: 3, seed: 42 }),
+        drop_ids: Some(pbfhogg::transform::DropSpec {
+            n: std::num::NonZeroU64::new(3).expect("not zero"),
+            seed: 42,
+        }),
         ..Reencode::default()
     });
     let expected = dir.path().join("expected.osm.pbf");
@@ -338,7 +364,7 @@ fn forced_drop_ids_matches_indexed_output_with_signed_and_repeated_ids() {
     for (input, output, force) in [(&indexed, &expected, false), (&unindexed, &actual, true)] {
         let stats = run(input, output, flags, force).result.expect("fixture");
         assert_eq!(stats.dropped, 4);
-        assert_eq!(stats.elements_written, 1);
+        assert_eq!(stats.elements_reencoded, 1);
         assert_eq!(elements(output).0, [(0, -7)]);
     }
     assert_eq!(
@@ -374,19 +400,22 @@ fn forced_reencode_routes_mixed_unindexed_blobs_by_their_kinds() {
     let stats = run(&input, &output, reencode(Reencode::default()), true)
         .result
         .expect("forced re-encode");
-    assert_eq!(stats.elements_written, 7);
+    assert_eq!(stats.elements_reencoded, 7);
     assert_eq!(elements(&output).0, all);
 
     let output = dir.path().join("dropped.osm.pbf");
     let flags = reencode(Reencode {
-        drop_ids: Some(pbfhogg::degrade::DropSpec { n: 2, seed: 7 }),
+        drop_ids: Some(pbfhogg::transform::DropSpec {
+            n: std::num::NonZeroU64::new(2).expect("not zero"),
+            seed: 7,
+        }),
         ..Reencode::default()
     });
     let stats = run(&input, &output, flags, true)
         .result
         .expect("forced drop-ids");
     assert_eq!(stats.dropped, 2);
-    assert_eq!(stats.elements_written, 5);
+    assert_eq!(stats.elements_reencoded, 5);
     let kept = elements(&output).0;
     assert_eq!(kept.len(), 5);
     assert!(kept.iter().all(|e| all.contains(e)), "{kept:?}");
@@ -411,7 +440,10 @@ fn forced_drop_ids_still_validates_a_blob_holding_no_element() {
         0x12, 6, 0x12, 4, 0x52, 2, 5, 0, // primitivegroup { dense { keys_vals } }
     ];
     let flags = reencode(Reencode {
-        drop_ids: Some(pbfhogg::degrade::DropSpec { n: 1, seed: 42 }),
+        drop_ids: Some(pbfhogg::transform::DropSpec {
+            n: std::num::NonZeroU64::new(1).expect("not zero"),
+            seed: 42,
+        }),
         ..Reencode::default()
     });
     crate::common::frame_fixture_blocks(
@@ -420,7 +452,7 @@ fn forced_drop_ids_still_validates_a_blob_holding_no_element() {
         crate::common::FixtureFraming::NON_INDEXED,
     );
     let stats = run(&input, &output, flags, true).result.expect("fixture");
-    assert_eq!(stats.elements_written, 1);
+    assert_eq!(stats.elements_reencoded, 1);
     std::fs::remove_file(&output).expect("fixture");
 
     crate::common::frame_fixture_blocks(
@@ -430,8 +462,7 @@ fn forced_drop_ids_still_validates_a_blob_holding_no_element() {
     );
     let err = run(&input, &output, flags, true)
         .result
-        .err()
-        .expect("the rewrite validates the element-free blob");
+        .expect_err("the rewrite validates the element-free blob");
     assert!(
         err.to_string().contains("stringtable index out of bounds"),
         "a tag index past the string table: {err}"
@@ -468,19 +499,21 @@ fn drop_ids_refuses_a_bad_tag_in_a_blob_dropped_whole() {
     assert!(found, "the fixture's tag column");
 
     let flags = reencode(Reencode {
-        drop_ids: Some(pbfhogg::degrade::DropSpec { n: 1, seed: 42 }),
+        drop_ids: Some(pbfhogg::transform::DropSpec {
+            n: std::num::NonZeroU64::new(1).expect("not zero"),
+            seed: 42,
+        }),
         ..Reencode::default()
     });
     std::fs::write(&input, honest).expect("fixture");
     let stats = run(&input, &output, flags, false).result.expect("fixture");
-    assert_eq!(stats.elements_written, 0);
+    assert_eq!(stats.elements_reencoded, 0);
     std::fs::remove_file(&output).expect("fixture");
 
     std::fs::write(&input, bad).expect("fixture");
     let err = run(&input, &output, flags, false)
         .result
-        .err()
-        .expect("a tag index past the string table is refused");
+        .expect_err("a tag index past the string table is refused");
     assert!(
         matches!(
             err.kind(),
@@ -502,8 +535,8 @@ fn both_unsort_modes_refuse_a_block_cap_of_one() {
     write_located(&input, true);
 
     for mode in [
-        pbfhogg::degrade::Unsort::CrossBlob,
-        pbfhogg::degrade::Unsort::IntraBlob,
+        pbfhogg::transform::Unsort::CrossBlob,
+        pbfhogg::transform::Unsort::IntraBlob,
     ] {
         let refused = run(
             &input,
@@ -515,7 +548,7 @@ fn both_unsort_modes_refuse_a_block_cap_of_one() {
             }),
             false,
         );
-        let err = refused.result.err().expect("a cap of 1 is refused");
+        let err = refused.result.expect_err("a cap of 1 is refused");
         assert!(
             matches!(err.kind(), pbfhogg::ErrorKind::InvalidArgument { .. }),
             "{mode:?}: {err:?}"

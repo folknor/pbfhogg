@@ -15,7 +15,7 @@
 //! - `modify_on_missing_id_*`, `delete_on_missing_id_*`, `create_on_existing_id_*`: Permissive missing-element semantics (reference/osmium-parity.md).
 //! - `merge_jobs_parity_*`: Output is independent of worker count between `-j 2` and `-j 4`.
 //!
-//! No imports from `pbfhogg::changes` or `pbfhogg::altw::*`.
+//! No imports from `pbfhogg::changes` or `pbfhogg::transform::*`.
 //! The parity tests bootstrap their LocationsOnWays base via
 //! `pbfhogg add-locations-to-ways` (CLI), and the merge runs are
 //! `pbfhogg apply-changes` (CLI). A rewrite of either command cannot

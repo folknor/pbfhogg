@@ -3,6 +3,10 @@
 //! code paths that require less-optimised inputs (unsorted, missing
 //! indexdata, scattered coords).
 //!
+//! It is in `crate::transform`, hidden from the docs: what it does is defined
+//! by the routes of this crate it makes a file take, not by anything a
+//! program that uses the library sets out to do (ADR-0012).
+//!
 //! The transformations are defined by [`DegradeFlags`]: header edits, which
 //! compose with either route, and an optional [`Reencode`], which holds the
 //! transformations that need elements decoded and the block cap they are
@@ -95,9 +99,7 @@ use rustc_hash::FxHashSet;
 use super::Result;
 use crate::ElementKind;
 use crate::blob::BlobKind;
-/// Compatibility alias for [`crate::block_builder::DEFAULT_ELEMENT_CAP`].
-pub use crate::block_builder::DEFAULT_ELEMENT_CAP as DEFAULT_BLOCK_CAP;
-use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
+use crate::block_builder::{BlockBuilder, DEFAULT_ELEMENT_CAP, MemberData, OwnedBlock};
 use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{
     ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
@@ -116,7 +118,7 @@ use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::input::InputSource;
 use crate::read::probe::require_indexdata;
 use crate::scan::classify::{KindSchedules, PhasedRest, parallel_project_phase};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
 use crate::writer::{Compression, PbfWriter, strip_blob_header_fields};
 use crate::{Element, ElementReader};
 
@@ -144,7 +146,8 @@ fn hash_kind(kind: ElementKind) -> u8 {
 /// Parsed `--drop-ids N:SEED` argument.
 #[derive(Clone, Copy, Debug)]
 pub struct DropSpec {
-    pub n: u64,
+    /// How many distinct identities to remove.
+    pub n: std::num::NonZeroU64,
     pub seed: u64,
 }
 
@@ -156,7 +159,7 @@ impl DropSpec {
                 "a drop spec is N:SEED (e.g. 5000:42); the ':' separator is required",
             )
         })?;
-        let n = n_str.trim().parse().map_err(|_| {
+        let n: u64 = n_str.trim().parse().map_err(|_| {
             Error::invalid_argument(format!(
                 "drop spec: N must be a non-negative integer, got {n_str:?}"
             ))
@@ -166,11 +169,9 @@ impl DropSpec {
                 "drop spec: SEED must be a non-negative integer, got {seed_str:?}"
             ))
         })?;
-        if n == 0 {
-            return Err(Error::invalid_argument(
-                "drop spec: N must be >= 1 (dropping zero elements is a no-op)",
-            ));
-        }
+        let n = std::num::NonZeroU64::new(n).ok_or_else(|| {
+            Error::invalid_argument("drop spec: N must be >= 1 (dropping zero elements is a no-op)")
+        })?;
         Ok(Self { n, seed })
     }
 }
@@ -284,7 +285,7 @@ pub enum Unsort {
 pub struct Reencode {
     /// The per-block element cap: the most elements any output data blob
     /// holds, and under [`Unsort::CrossBlob`] the boundary the swap
-    /// straddles. [`Reencode::default`] uses [`DEFAULT_BLOCK_CAP`]; a smaller
+    /// straddles. [`Reencode::default`] uses [`DEFAULT_ELEMENT_CAP`]; a smaller
     /// cap shrinks a block too large for the format, unless single elements
     /// are that large, and lets the unsort swaps fire on small inputs.
     pub block_cap: std::num::NonZeroUsize,
@@ -302,7 +303,7 @@ pub struct Reencode {
 impl Default for Reencode {
     fn default() -> Self {
         Self {
-            block_cap: DEFAULT_BLOCK_CAP,
+            block_cap: DEFAULT_ELEMENT_CAP,
             unsort: None,
             strip_locations: false,
             drop_ids: None,
@@ -432,24 +433,58 @@ impl DegradeFlags {
     }
 }
 
-/// Per-run statistics from a degrade operation.
+/// Options of [`degrade`]. What it does to the file is its `flags`.
+#[derive(Clone, Debug, Default)]
+pub struct DegradeOptions {
+    /// Compression of every blob the run frames. Without a re-encode that is
+    /// the header alone, since data blobs are copied with their own.
+    pub compression: Compression,
+    /// `None` is the [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Without a re-encode this covers the whole input; with one, the header
+    /// and the probe for indexdata.
+    pub direct_reads: bool,
+    /// Accept input without indexdata for a re-encode, which needs it for its
+    /// per-kind phases. Without a re-encode it has no effect.
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the input's.
+    pub header: HeaderOverrides,
+}
+
+/// What [`degrade`] wrote.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DegradeStats {
+    /// Data blobs written.
     pub blobs_written: u64,
-    pub elements_written: u64,
+    /// Elements encoded anew. A run without a re-encode copies its blobs
+    /// uncounted, and has 0.
+    pub elements_reencoded: u64,
     /// Elements removed by `drop_ids`, measured: every occurrence of each
     /// selected ID, so at least N and exactly N on unique-ID input.
     pub dropped: u64,
-    pub flags: DegradeFlags,
 }
 
 impl DegradeStats {
-    pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let applied: Vec<&str> = self
-            .flags
+    /// The command line's summary of a run with `flags`.
+    pub fn write_summary(
+        &self,
+        flags: DegradeFlags,
+        w: &mut impl std::io::Write,
+    ) -> std::io::Result<()> {
+        let applied: Vec<&str> = flags
             .operations()
             .into_iter()
             .filter_map(|(enabled, _, name)| if enabled { Some(name) } else { None })
             .collect();
+        let applied = applied.join(" ");
+        if flags.reencode.is_none() {
+            return writeln!(
+                w,
+                "Degraded {} blobs (applied: {applied})",
+                self.blobs_written
+            );
+        }
         let dropped = if self.dropped > 0 {
             format!(" (dropped {} elements)", self.dropped)
         } else {
@@ -457,31 +492,19 @@ impl DegradeStats {
         };
         writeln!(
             w,
-            "Degraded {} elements across {} blobs{} (applied: {})",
-            self.elements_written,
-            self.blobs_written,
-            dropped,
-            applied.join(" "),
-        )?;
-
-        Ok(())
+            "Degraded {} elements across {} blobs{dropped} (applied: {applied})",
+            self.elements_reencoded, self.blobs_written,
+        )
     }
 }
 
-/// Apply the requested degradations to `input` and emit `output`.
-///
-/// `write.force` skips the indexdata precondition required by the decode
-/// path's per-kind classify pipeline. Has no effect on the passthrough path.
-/// `write.compression` applies to every blob the run frames: on the
-/// passthrough that is the OSMHeader alone, since data blobs are copied with
-/// their own compression.
+/// Apply the degradations of `flags` to `input` and write the result.
 ///
 /// The route is chosen from [`DegradeFlags::reencode`] alone, before the
-/// input is opened. The
-/// passthrough reads the input once, sequentially, so any readable input
-/// serves it, a FIFO included (with buffered reads). The decode path reads
-/// it in several passes, so there it must be a regular file or a block
-/// device (`InvalidArgument` otherwise) and is pinned for the run (see
+/// input is opened. The passthrough reads the input once, sequentially, so any
+/// readable input serves it, a FIFO included (with buffered reads). The decode
+/// path reads it in several passes, so there it must be a regular file
+/// (`InvalidArgument` otherwise) and is pinned for the run (see
 /// [`PinnedInput`](crate::read::input::PinnedInput)). A caller's pin is
 /// used as it is on either route; where a later open cannot reach the
 /// pinned file, an input replaced mid-run fails with `InputReplaced` and
@@ -490,14 +513,13 @@ pub fn degrade<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
     flags: DegradeFlags,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &DegradeOptions,
     host: &crate::host::Host,
 ) -> Result<DegradeStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = degrade_to(input.into(), &output, flags, write, overrides, host)?;
+    let result = degrade_to(input.into(), &output, flags, options, host)?;
     output.publish()?;
     Ok(result)
 }
@@ -505,12 +527,11 @@ pub fn degrade<'a>(
 /// [`degrade`] writing to a borrowed output it does not publish.
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn degrade_to(
+fn degrade_to(
     input: InputSource<'_>,
     output: &crate::output::BoundOutput,
     flags: DegradeFlags,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &DegradeOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<DegradeStats> {
     if !flags.any() {
@@ -616,7 +637,7 @@ pub(crate) fn degrade_to(
         // negative), so they keep that rather than the saturation
         // `emit_counter` applies to an unsigned count.
         host.invocation
-            .counter("degrade_drop_n", spec.n.cast_signed());
+            .counter("degrade_drop_n", spec.n.get().cast_signed());
         host.invocation
             .counter("degrade_drop_seed", spec.seed.cast_signed());
     }
@@ -625,15 +646,15 @@ pub(crate) fn degrade_to(
         // The cap is a re-encode setting: a passthrough run has none to report.
         host.invocation
             .counter("degrade_block_cap", reencode.block_cap.get());
-        degrade_decode_path(input, output, flags, reencode, write, overrides, host)?
+        degrade_decode_path(input, output, flags, reencode, options, host)?
     } else {
-        degrade_passthrough(input, output, flags, write, overrides, host)?
+        degrade_passthrough(input, output, flags, options, host)?
     };
 
     host.invocation
         .counter("degrade_blobs_written", stats.blobs_written);
     host.invocation
-        .counter("degrade_elements_written", stats.elements_written);
+        .counter("degrade_elements_written", stats.elements_reencoded);
     host.invocation
         .counter("degrade_dropped_elements", stats.dropped);
 
@@ -696,7 +717,7 @@ fn passthrough_header_bytes(
 /// dropped), and `WayMembers-v1` (field 5) plus any unknown/extension fields
 /// carry through unchanged. Blob payload bytes are forwarded verbatim -
 /// inline `LocationsOnWays` coordinates, sortedness, compression and every
-/// element-level property pass through unchanged; `write.compression`
+/// element-level property pass through unchanged; `options.compression`
 /// frames only the OSMHeader. The output's `LocationsOnWays` and
 /// `Sort.Type_then_ID` header features are preserved when the input declared
 /// them, since the blob bytes still encode that data. `indexdata` survives
@@ -709,8 +730,7 @@ fn degrade_passthrough(
     source: InputSource<'_>,
     output: &crate::output::BoundOutput,
     flags: DegradeFlags,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &DegradeOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<DegradeStats> {
     // Keep the raw-frame walk and copy. Reading directly into the rewritten
@@ -730,17 +750,17 @@ fn degrade_passthrough(
     // decode path does; a caller's pin is opened as the file it pinned.
     let input = source.path();
     let mut frames = Frames::of_file_input(
-        FileReader::open_in(source, write.direct_reads, &host.invocation)?,
+        FileReader::open_in(source, options.direct_reads, &host.invocation)?,
         input,
         host,
     );
-    let header_bytes = passthrough_header_bytes(&mut frames, input, flags, overrides)?;
+    let header_bytes = passthrough_header_bytes(&mut frames, input, flags, &options.header)?;
 
     let mut writer = writer_from_header_bytes(
         output,
-        write.compression,
+        options.compression,
         &header_bytes,
-        write.backend.unwrap_or(OutputBackend::Buffered),
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -803,9 +823,8 @@ fn degrade_passthrough(
 
     Ok(DegradeStats {
         blobs_written,
-        elements_written: 0,
+        elements_reencoded: 0,
         dropped: 0,
-        flags,
     })
 }
 
@@ -1172,16 +1191,16 @@ fn degrade_decode_path(
     output: &crate::output::BoundOutput,
     flags: DegradeFlags,
     reencode: Reencode,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &DegradeOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<DegradeStats> {
-    let WriteOptions {
+    let DegradeOptions {
         compression,
         backend,
         direct_reads: direct_io,
-        force,
-    } = *write;
+        allow_unindexed,
+        header: ref overrides,
+    } = *options;
 
     // The input is opened three times, each through its own open file
     // description: the indexdata probe, the header reader, then the schedule
@@ -1198,7 +1217,7 @@ fn degrade_decode_path(
     require_indexdata(
         input,
         direct_io,
-        force,
+        allow_unindexed,
         "input PBF has no blob-level indexdata. Without it, degrade's decode path \
          decompresses every blob in its first phase to learn which kinds each \
          holds before its per-kind phases can skip any.",
@@ -1489,9 +1508,8 @@ fn degrade_decode_path(
 
     Ok(DegradeStats {
         blobs_written,
-        elements_written,
+        elements_reencoded: elements_written,
         dropped,
-        flags,
     })
 }
 
@@ -1534,7 +1552,7 @@ fn select_drop_sets(
             |position, block_drop| {
                 total += block_drop.matched;
                 for key in block_drop.smallest {
-                    keep_smallest(&mut heap, spec.n, key);
+                    keep_smallest(&mut heap, spec.n.get(), key);
                 }
                 if let Some(held) = held.as_mut() {
                     held.install(position, block_drop.kinds);
@@ -1545,7 +1563,7 @@ fn select_drop_sets(
     }
     // A full set proves at least `n` distinct IDs; a short one holds every
     // distinct key the input has, so its length is the exact distinct count.
-    if (heap.len() as u64) < spec.n {
+    if (heap.len() as u64) < spec.n.get() {
         return Err(Error::invalid_argument(format!(
             "drop_ids: cannot drop {} unique element IDs, input has only {}",
             spec.n,
@@ -1590,7 +1608,7 @@ fn select_block_keys(
             held.add(kind);
             keep_smallest(
                 &mut heap,
-                spec.n,
+                spec.n.get(),
                 DropKey {
                     hash: drop_hash(kind_byte, id, spec.seed),
                     kind: kind_byte,
@@ -2331,7 +2349,10 @@ mod tests {
         let (mut strings, mut groups) = (Vec::new(), Vec::new());
         for (name, bytes) in crate::read::wire_fixtures::projection_fixtures() {
             let block = PrimitiveBlock::from_vec(bytes.clone()).expect("fixture");
-            let spec = super::DropSpec { n: 3, seed: 42 };
+            let spec = super::DropSpec {
+                n: std::num::NonZeroU64::new(3).expect("not zero"),
+                seed: 42,
+            };
             let mut expected = Vec::new();
             for element in block.elements() {
                 let (kind, id) = match element {

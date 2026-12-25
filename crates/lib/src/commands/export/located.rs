@@ -5,7 +5,6 @@
 use std::path::Path;
 
 use crate::block_builder::OwnedBlock;
-use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::input_front::{InputFront, require_sorted};
 use crate::commands::way_locations::{
     JoinOptions, StoreChoice, StoreLimit, StoreRequest, Target, WaySink, choose_store,
@@ -13,7 +12,6 @@ use crate::commands::way_locations::{
 };
 use crate::output::{BindOutput, OutputWriter};
 use crate::read::input::InputSource;
-use crate::write::WriteOptions;
 use crate::{ElementKind, Error, PrimitiveBlock, Result};
 
 use super::{
@@ -76,12 +74,12 @@ fn locate(
         keep_untagged_nodes: false,
         inject_prepass: false,
         ignore_missing_nodes,
-        write: WriteOptions::default(),
+        direct_reads: false,
     };
     // One pin for every pass, as `altw::add_locations_to_ways_to` explains.
     let pin = InputSource::from(input).pin(host)?;
     let input = &pin;
-    let mut front = InputFront::open(input, join.write.direct_reads, host)?;
+    let mut front = InputFront::open(input, join.direct_reads, host)?;
     // The header's answer comes first, so an unsorted input is refused as
     // that before its first data blob is read.
     require_sorted(
@@ -96,13 +94,13 @@ fn locate(
         None
     };
     let indexed = front.require_indexdata(
-        join.write.force,
+        false,
         "resolving way locations during export requires blob-level indexdata",
         host,
     )?;
     drop(front);
     let request = StoreRequest {
-        direct_reads: join.write.direct_reads,
+        direct_reads: join.direct_reads,
         indexed,
         inject_prepass: join.inject_prepass,
         budget,
@@ -132,7 +130,6 @@ fn locate(
                 nodes,
                 sets,
                 &join,
-                &HeaderOverrides::default(),
                 host,
                 scratch,
             )

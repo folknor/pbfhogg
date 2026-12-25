@@ -63,6 +63,15 @@ own.
 Operations have plain verbs for names, not the command's spelling; the table
 gives the command. A type that several groups share is at the crate root.
 
+Not every command becomes a documented operation. `degrade` is a hidden
+re-export of `transform`, and the module's docs say that the command has no
+documented function. It makes inputs that
+are hard on pbfhogg: its disorder is defined by which route of our `sort` it
+triggers, and its false indexdata tests our own readers. That is not a job a
+consumer comes to `transform` for. The cost is that a library user has no
+documented way to strip indexdata, the bounding box or way locations and
+nothing else, or to remove a number of IDs picked by a seed.
+
 ## Alternatives considered
 
 - **Show the command modules at the crate root.** Some twenty modules would

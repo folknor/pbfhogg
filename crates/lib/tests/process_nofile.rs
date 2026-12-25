@@ -132,24 +132,23 @@ fn external_join_keeping(
     output: &std::path::Path,
     keep_untagged_nodes: bool,
 ) -> Result<(), String> {
-    pbfhogg::altw::add_locations_to_ways(
+    pbfhogg::transform::add_locations_to_ways(
         input,
         crate::common::out(output),
-        &pbfhogg::altw::AltwOptions {
-            keep_untagged_nodes,
-            write: Default::default(),
-            index_type: pbfhogg::altw::IndexType::External,
-            inject_prepass: false,
-            ignore_missing_nodes: false,
-        },
-        &Default::default(),
-        host,
         // Made from the test's own host, whose provider is the one under test.
         pbfhogg::scratch::RunScratch::create(
             output.parent().unwrap_or(std::path::Path::new(".")),
             host,
         )
         .map_err(|e| e.to_string())?,
+        &pbfhogg::transform::AddLocationsToWaysOptions {
+            keep_untagged_nodes,
+            index: pbfhogg::transform::LocationIndex::External,
+            inject_prepass: false,
+            ignore_missing_nodes: false,
+            ..Default::default()
+        },
+        host,
     )
     .map(drop)
     .map_err(|e| e.to_string())
@@ -371,7 +370,7 @@ impl pbfhogg::debug::InstrumentSink for Counters {
 /// holds no set a normal run with the same scheduling could not.
 #[cfg(all(target_os = "linux", pbfhogg_test_hooks))]
 fn the_largest_heavy_run_fits_its_descriptor_charge() {
-    use pbfhogg::altw::IndexType;
+    use pbfhogg::transform::LocationIndex;
     use pbfhogg::write::OutputBackend;
 
     let dir = common::test_scratch();
@@ -389,13 +388,13 @@ fn the_largest_heavy_run_fits_its_descriptor_charge() {
     let mut arms = vec![
         (
             "external-buffered",
-            IndexType::External,
+            LocationIndex::External,
             OutputBackend::Buffered,
             8 << 30,
         ),
         (
             "auto-buffered",
-            IndexType::Auto,
+            LocationIndex::Auto,
             OutputBackend::Buffered,
             auto_memory,
         ),
@@ -403,14 +402,14 @@ fn the_largest_heavy_run_fits_its_descriptor_charge() {
     #[cfg(feature = "linux-direct-io")]
     arms.push((
         "external-direct",
-        IndexType::External,
+        LocationIndex::External,
         OutputBackend::Direct,
         8 << 30,
     ));
     #[cfg(feature = "linux-io-uring")]
     arms.push((
         "external-uring",
-        IndexType::External,
+        LocationIndex::External,
         OutputBackend::Uring,
         8 << 30,
     ));
@@ -459,7 +458,7 @@ fn charge_arm(
     dir: &std::path::Path,
     input: &std::path::Path,
     name: &str,
-    index_type: pbfhogg::altw::IndexType,
+    index_type: pbfhogg::transform::LocationIndex,
     backend: pbfhogg::write::OutputBackend,
     memory: u64,
 ) -> bool {
@@ -506,15 +505,13 @@ fn charge_arm(
         .altw_stage2_skip_slot_writeback
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let output = dir.join(format!("fleet-{name}.osm.pbf"));
-    let opts = pbfhogg::altw::AltwOptions {
+    let opts = pbfhogg::transform::AddLocationsToWaysOptions {
         keep_untagged_nodes: false,
-        write: pbfhogg::write::WriteOptions {
-            backend: Some(backend),
-            ..pbfhogg::write::WriteOptions::default()
-        },
-        index_type,
+        backend: Some(backend),
+        index: index_type,
         inject_prepass: false,
         ignore_missing_nodes: false,
+        ..Default::default()
     };
 
     // The io_uring arm registers a pool where the host allows: it holds the
@@ -528,13 +525,12 @@ fn charge_arm(
     };
     // Made under the cap: the run's scratch counts against the charge.
     let result = pbfhogg::scratch::RunScratch::create(dir, &host).and_then(|scratch| {
-        pbfhogg::altw::add_locations_to_ways(
+        pbfhogg::transform::add_locations_to_ways(
             input,
             crate::common::out(&output),
-            &opts,
-            &Default::default(),
-            &host,
             scratch,
+            &opts,
+            &host,
         )
     });
     drop(limit);

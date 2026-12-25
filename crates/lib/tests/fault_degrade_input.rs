@@ -31,9 +31,8 @@ use crate::pinned_cell::{self, Cell, Judged};
 use std::path::Path;
 
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
-use pbfhogg::degrade::{DegradeFlags, DropSpec, Reencode, Unsort};
 use pbfhogg::read::input::InputSource;
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::{DegradeFlags, DegradeOptions, DropSpec, Reencode, Unsort};
 use pbfhogg::writer::{Compression, PbfWriter};
 use pbfhogg::{BlobDecode, BlobReader, Element};
 
@@ -110,7 +109,10 @@ impl Route {
 /// decode transformation on its own, a forced unindexed input, and
 /// `drop_ids` with header-only strips riding along.
 fn decode_routes() -> Vec<Route> {
-    let drop = Some(DropSpec { n: DROP, seed: 42 });
+    let drop = Some(DropSpec {
+        n: std::num::NonZeroU64::new(DROP).expect("not zero"),
+        seed: 42,
+    });
     let dropping = Route::reencode(Reencode {
         drop_ids: drop,
         ..Reencode::default()
@@ -338,11 +340,11 @@ fn assert_from_input(route: Route, output: &Path, cell: &str) {
     );
 }
 
-fn write_options(route: Route) -> WriteOptions {
-    WriteOptions {
-        force: !route.indexed,
+fn options(route: Route) -> DegradeOptions {
+    DegradeOptions {
+        allow_unindexed: !route.indexed,
         direct_reads: route.direct,
-        ..WriteOptions::default()
+        ..DegradeOptions::default()
     }
 }
 
@@ -352,15 +354,7 @@ fn run<'a>(
     output: pbfhogg::Output,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::degrade::degrade(
-        input,
-        output,
-        route.flags,
-        &write_options(route),
-        &pbfhogg::HeaderOverrides::default(),
-        host,
-    )
-    .map(drop)
+    pbfhogg::transform::degrade(input, output, route.flags, &options(route), host).map(drop)
 }
 
 /// What a refused run leaves at an existing destination.

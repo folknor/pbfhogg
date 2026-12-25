@@ -18,12 +18,11 @@
 use crate::process::Nofile;
 use crate::protocol::{AssertionDecl, CallDecl, GeneratedKind, Role, RoleDecl, ScenarioDecl};
 use pbfhogg::CleanAttrs;
-use pbfhogg::altw::{AltwOptions, IndexType};
 use pbfhogg::digest::Form;
 use pbfhogg::host::{Host, PageCachePolicy};
 use pbfhogg::subset::{ExtractManyOptions, ExtractStrategy};
-use pbfhogg::transform::ConcatenateOptions;
-use pbfhogg::write::{OutputBackend, WriteOptions};
+use pbfhogg::transform::{AddLocationsToWaysOptions, ConcatenateOptions, LocationIndex};
+use pbfhogg::write::OutputBackend;
 use pbfhogg::writer::{Compression, ZlibLevel};
 use pbfhogg::{FieldOverride, HeaderOverrides, Overwrite, TypeFilter};
 use serde_json::{Value, json};
@@ -427,8 +426,7 @@ pub(crate) enum Command {
     Altw {
         input: &'static str,
         output: OutputPlan,
-        options: AltwOptions,
-        overrides: HeaderOverrides,
+        options: AddLocationsToWaysOptions,
     },
     /// Count the input's elements through one public reader
     /// ([`crate::synthetic::decode`]).
@@ -454,13 +452,23 @@ pub(crate) enum Returned {
     Nothing,
 }
 
-/// The write options every call uses unless it says otherwise, every field
+/// The settings the PBF-writing operations share, which the protocol spells as
+/// one object, `write`, with `allow_unindexed` as `force`.
+#[derive(Clone, Copy)]
+pub(crate) struct WriteSettings {
+    pub(crate) compression: Compression,
+    pub(crate) backend: Option<OutputBackend>,
+    pub(crate) direct_reads: bool,
+    pub(crate) allow_unindexed: bool,
+}
+
+/// The write settings every call uses unless it says otherwise, every field
 /// spelled so a changed library default cannot change the workload unseen.
-pub(crate) const WRITE: WriteOptions = WriteOptions {
+pub(crate) const WRITE: WriteSettings = WriteSettings {
     compression: Compression::Zlib(ZlibLevel::DEFAULT),
     backend: Some(OutputBackend::Buffered),
     direct_reads: false,
-    force: false,
+    allow_unindexed: false,
 };
 
 /// No attribute cleaned.
@@ -491,7 +499,7 @@ pub(crate) fn cat_options() -> ConcatenateOptions {
         compression: WRITE.compression,
         backend: WRITE.backend,
         direct_reads: WRITE.direct_reads,
-        allow_unindexed: WRITE.force,
+        allow_unindexed: WRITE.allow_unindexed,
         header: no_overrides(),
     }
 }
@@ -568,11 +576,11 @@ impl Command {
                     "type_filter": (options.type_filter != TypeFilter::all())
                         .then(|| type_filter_json(options.type_filter)),
                     "clean": clean_json(options.clean),
-                    "write": write_json(WriteOptions {
+                    "write": write_json(WriteSettings {
                         compression: options.compression,
                         backend: options.backend,
                         direct_reads: options.direct_reads,
-                        force: options.allow_unindexed,
+                        allow_unindexed: options.allow_unindexed,
                     })?,
                     "header_overrides": overrides_json(&options.header),
                     "output_policy": output_policy_json(output.overwrite),
@@ -604,8 +612,7 @@ impl Command {
                 input,
                 output,
                 options,
-                overrides,
-            } => altw_json(input, output, options, overrides, host)?,
+            } => altw_json(input, output, options, host)?,
             Self::Decode { input, reader } => crate::synthetic::decode_plan(input, *reader, host),
             Self::Encode {
                 input,
@@ -671,17 +678,15 @@ impl Command {
                 input,
                 output,
                 options,
-                overrides,
             } => {
                 let out = build_output(env, output, host)?;
                 let scratch = pbfhogg::scratch::RunScratch::create(env.private_dir(), host)?;
-                pbfhogg::altw::add_locations_to_ways(
+                pbfhogg::transform::add_locations_to_ways(
                     env.binding(input),
                     out,
-                    options,
-                    overrides,
-                    host,
                     scratch,
+                    options,
+                    host,
                 )
                 .map(|_| Returned::Nothing)
             }
@@ -707,30 +712,38 @@ impl Command {
 fn altw_json(
     input: &str,
     output: &OutputPlan,
-    options: &AltwOptions,
-    overrides: &HeaderOverrides,
+    options: &AddLocationsToWaysOptions,
     host: &Value,
 ) -> Result<Value, String> {
-    let AltwOptions {
+    let AddLocationsToWaysOptions {
         keep_untagged_nodes,
-        write,
-        index_type,
+        index,
         inject_prepass,
         ignore_missing_nodes,
+        compression,
+        backend,
+        direct_reads,
+        allow_unindexed,
+        header: ref overrides,
     } = *options;
     let mut value = json!({
         "command": "add-locations-to-ways",
         "input": input,
         "output": output.role,
-        "index_type": match index_type {
-            IndexType::Sparse => "sparse",
-            IndexType::External => "external",
-            IndexType::Auto => "auto",
+        "index_type": match index {
+            LocationIndex::Sparse => "sparse",
+            LocationIndex::External => "external",
+            LocationIndex::Auto => "auto",
         },
         "keep_untagged_nodes": keep_untagged_nodes,
         "inject_prepass": inject_prepass,
         "ignore_missing_nodes": ignore_missing_nodes,
-        "write": write_json(write)?,
+        "write": write_json(WriteSettings {
+            compression,
+            backend,
+            direct_reads,
+            allow_unindexed,
+        })?,
         "header_overrides": overrides_json(overrides),
         "output_policy": output_policy_json(output.overwrite),
         "scratch": "a run scratch in the private directory",
@@ -786,11 +799,11 @@ fn extract_many_json(
         },
         "set_bounds": options.set_bounds,
         "clean": clean_json(options.clean),
-        "write": write_json(WriteOptions {
+        "write": write_json(WriteSettings {
             compression: options.compression,
             backend: None,
             direct_reads: options.direct_reads,
-            force: options.allow_unindexed,
+            allow_unindexed: options.allow_unindexed,
         })?,
         "header_overrides": overrides_json(&options.header),
         "output_policy": output_policy_json(overwrite),
@@ -798,12 +811,12 @@ fn extract_many_json(
     }))
 }
 
-fn write_json(write: WriteOptions) -> Result<Value, String> {
-    let WriteOptions {
+fn write_json(write: WriteSettings) -> Result<Value, String> {
+    let WriteSettings {
         compression,
         backend,
         direct_reads,
-        force,
+        allow_unindexed,
     } = write;
     Ok(json!({
         "compression": compression_json(compression)?,
@@ -815,7 +828,7 @@ fn write_json(write: WriteOptions) -> Result<Value, String> {
             Some(OutputBackend::Uring) => json!("uring"),
         },
         "direct_reads": direct_reads,
-        "force": force,
+        "force": allow_unindexed,
     }))
 }
 

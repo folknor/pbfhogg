@@ -371,16 +371,12 @@ fn write_unresolvable_way_pbf(path: &std::path::Path) {
 }
 
 #[cfg(feature = "transform")]
-fn altw_options() -> pbfhogg::altw::AltwOptions {
-    pbfhogg::altw::AltwOptions {
+fn altw_options() -> pbfhogg::transform::AddLocationsToWaysOptions {
+    pbfhogg::transform::AddLocationsToWaysOptions {
         keep_untagged_nodes: true,
-        write: pbfhogg::write::WriteOptions {
-            force: true,
-            ..Default::default()
-        },
-        index_type: pbfhogg::altw::IndexType::Sparse,
-        inject_prepass: false,
-        ignore_missing_nodes: false,
+        allow_unindexed: true,
+        index: pbfhogg::transform::LocationIndex::Sparse,
+        ..Default::default()
     }
 }
 
@@ -400,17 +396,14 @@ fn altw_refusal_writes_no_output_for_a_library_caller() {
     let output = dir.path().join("out.osm.pbf");
     write_unresolvable_way_pbf(&input);
 
-    // `Stats` is not `Debug`, so no `expect_err` here.
-    let Err(err) = pbfhogg::altw::add_locations_to_ways(
+    let err = pbfhogg::transform::add_locations_to_ways(
         &input,
         crate::common::out(&output),
-        &altw_options(),
-        &pbfhogg::HeaderOverrides::default(),
-        &crate::common::test_host(),
         crate::common::scratch_in(dir.path()),
-    ) else {
-        panic!("an unresolvable way ref must fail the default policy");
-    };
+        &altw_options(),
+        &crate::common::test_host(),
+    )
+    .expect_err("an unresolvable way ref must fail the default policy");
     assert!(
         err.to_string().contains("could not be resolved"),
         "expected the missing-locations guard specifically. Got: {err}"
@@ -425,13 +418,12 @@ fn altw_refusal_writes_no_output_for_a_library_caller() {
     // command that simply never writes anything.
     let mut opts = altw_options();
     opts.ignore_missing_nodes = true;
-    pbfhogg::altw::add_locations_to_ways(
+    pbfhogg::transform::add_locations_to_ways(
         &input,
         crate::common::out(&output),
-        &opts,
-        &pbfhogg::HeaderOverrides::default(),
-        &crate::common::test_host(),
         crate::common::scratch_in(dir.path()),
+        &opts,
+        &crate::common::test_host(),
     )
     .expect("--ignore-missing-nodes must accept the input");
     assert!(output.exists(), "an accepted run must publish its output");
@@ -486,29 +478,29 @@ fn altw_refusal_counts_each_unresolved_reference() {
             ];
             write_test_pbf_sorted(&input, &nodes, &ways, &[]);
             for index_type in [
-                pbfhogg::altw::IndexType::Sparse,
-                pbfhogg::altw::IndexType::External,
+                pbfhogg::transform::LocationIndex::Sparse,
+                pbfhogg::transform::LocationIndex::External,
             ] {
                 let mut opts = altw_options();
-                opts.index_type = index_type;
-                // External takes indexed input only and refuses `force`.
-                opts.write.force = matches!(index_type, pbfhogg::altw::IndexType::Sparse);
+                opts.index = index_type;
+                // External takes indexed input only and refuses `allow_unindexed`.
+                opts.allow_unindexed =
+                    matches!(index_type, pbfhogg::transform::LocationIndex::Sparse);
                 let markers = std::sync::Arc::new(MarkerLog::default());
                 let mut host = crate::common::heavy_host(ticket);
                 host.invocation =
                     pbfhogg::host::Invocation::with_sink(std::sync::Arc::clone(&markers)
                         as std::sync::Arc<dyn pbfhogg::debug::InstrumentSink>);
-                let Err(err) = pbfhogg::altw::add_locations_to_ways(
+                let Err(err) = pbfhogg::transform::add_locations_to_ways(
                     &input,
                     crate::common::out(&output),
-                    &opts,
-                    &pbfhogg::HeaderOverrides::default(),
-                    &host,
                     crate::common::scratch_in(dir.path()),
+                    &opts,
+                    &host,
                 ) else {
                     panic!("{index_type:?}: an unresolvable way ref must fail the default policy");
                 };
-                if index_type == pbfhogg::altw::IndexType::External {
+                if index_type == pbfhogg::transform::LocationIndex::External {
                     // The external join's count is final when stage 2 returns, and it
                     // refuses there: stages 3 and 4 never start.
                     let seen = markers.0.lock().expect("markers").clone();
@@ -552,16 +544,14 @@ fn altw_refusal_leaves_a_preexisting_destination_intact() {
     write_unresolvable_way_pbf(&input);
     std::fs::write(&output, b"user data").expect("write pre-existing destination");
 
-    let err = pbfhogg::altw::add_locations_to_ways(
+    let err = pbfhogg::transform::add_locations_to_ways(
         &input,
         crate::common::out_replace(&output),
-        &altw_options(),
-        &pbfhogg::HeaderOverrides::default(),
-        &crate::common::test_host(),
         crate::common::scratch_in(dir.path()),
+        &altw_options(),
+        &crate::common::test_host(),
     )
-    .err()
-    .expect("an unresolvable way ref must fail the default policy");
+    .expect_err("an unresolvable way ref must fail the default policy");
     assert!(
         matches!(err.kind(), pbfhogg::ErrorKind::MissingNodeLocations { .. }),
         "expected MissingNodeLocations, got: {err:?}"

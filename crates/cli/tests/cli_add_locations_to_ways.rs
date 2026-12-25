@@ -6,7 +6,7 @@
 //! indexdata-bearing inputs); `add-locations-to-ways` runs through
 //! `CliInvoker`; output
 //! is verified by reading the resulting PBF with `BlobReader` +
-//! `Element` (allowlist). No imports from `pbfhogg::altw::*` - a
+//! `Element` (allowlist). No imports from `pbfhogg::transform::*` - a
 //! rewrite of `crates/lib/src/commands/altw/` cannot break these tests by type
 //! changes alone.
 //!

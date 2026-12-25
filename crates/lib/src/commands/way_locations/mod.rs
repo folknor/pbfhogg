@@ -28,7 +28,8 @@ use crate::idset::IdSet;
 use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::input::PinnedInput;
 use crate::tunables::{AUTO_ANON_HEADROOM_BYTES, AUTO_STORE_BUDGET_PCT};
-use crate::write::WriteOptions;
+use crate::write::OutputBackend;
+use crate::writer::Compression;
 use crate::{Element, ElementKind, MemberId, PrimitiveBlock};
 
 use self::passthrough::write_output_passthrough;
@@ -204,31 +205,34 @@ impl NodeIndex<'_> {
     }
 }
 
-/// Statistics from the add-locations-to-ways operation.
+/// What a join read and wrote, summed blob by blob. The public result of
+/// `add_locations_to_ways` is worked out from it once, after the run, which is
+/// when it separates counted elements from claimed ones: which blobs of a run
+/// were credited unchecked follows from its route and options.
 ///
 /// Every input node is counted once in `nodes_read` and once in either
 /// `nodes_written` or `nodes_dropped`. A node blob copied raw or dropped
 /// whole without a decode is credited by its indexdata `count` claim
 /// (reference/indexdata-trust.md); decoded blobs are counted per element.
 #[derive(Default)]
-pub struct Stats {
-    pub nodes_read: u64,
-    pub nodes_written: u64,
-    pub nodes_dropped: u64,
-    pub ways_written: u64,
-    pub relations_written: u64,
-    pub missing_locations: u64,
-    pub blobs_passthrough: u64,
-    pub blobs_decoded: u64,
+pub(in crate::commands) struct JoinStats {
+    pub(in crate::commands) nodes_read: u64,
+    pub(in crate::commands) nodes_written: u64,
+    pub(in crate::commands) nodes_dropped: u64,
+    pub(in crate::commands) ways_written: u64,
+    pub(in crate::commands) relations_written: u64,
+    pub(in crate::commands) missing_locations: u64,
+    pub(in crate::commands) blobs_passthrough: u64,
+    pub(in crate::commands) blobs_decoded: u64,
 }
 
-impl Stats {
-    /// Accumulate stats from another `Stats` instance into this one.
+impl JoinStats {
+    /// Accumulate stats from another `JoinStats` instance into this one.
     ///
     /// Claimed indexdata counts feed these sums unbounded, so a sum that
     /// does not fit is refused as invalid data rather than wrapped or
     /// saturated into a wrong summary. On error `self` is unchanged.
-    pub fn merge(&mut self, src: &Stats) -> crate::Result<()> {
+    pub(in crate::commands) fn merge(&mut self, src: &JoinStats) -> crate::Result<()> {
         fn add(a: u64, b: u64, field: &str) -> crate::Result<u64> {
             a.checked_add(b).ok_or_else(|| {
                 crate::Error::invalid_data(format!(
@@ -237,7 +241,7 @@ impl Stats {
                 ))
             })
         }
-        let merged = Stats {
+        let merged = JoinStats {
             nodes_read: add(self.nodes_read, src.nodes_read, "nodes_read")?,
             nodes_written: add(self.nodes_written, src.nodes_written, "nodes_written")?,
             nodes_dropped: add(self.nodes_dropped, src.nodes_dropped, "nodes_dropped")?,
@@ -262,37 +266,18 @@ impl Stats {
         *self = merged;
         Ok(())
     }
-
-    /// Print a summary of the operation to stderr.
-    #[cfg_attr(not(feature = "commands"), allow(dead_code))]
-    pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        writeln!(
-            w,
-            "add-locations-to-ways: {} nodes read, {} written, {} dropped, \
-             {} ways, {} relations, {} missing locations",
-            self.nodes_read,
-            self.nodes_written,
-            self.nodes_dropped,
-            self.ways_written,
-            self.relations_written,
-            self.missing_locations,
-        )?;
-        if self.blobs_passthrough > 0 {
-            writeln!(
-                w,
-                "  Blobs: {} passthrough, {} decoded",
-                self.blobs_passthrough, self.blobs_decoded,
-            )?;
-        }
-
-        Ok(())
-    }
 }
 
 /// Where the indexed join sends what it writes.
 pub(in crate::commands) enum Target<'a, S> {
     #[cfg_attr(not(feature = "commands"), allow(dead_code))]
-    Pbf(&'a crate::output::BoundOutput),
+    Pbf {
+        output: &'a crate::output::BoundOutput,
+        compression: Compression,
+        /// `None` is the parallel writer.
+        backend: Option<OutputBackend>,
+        header: &'a HeaderOverrides,
+    },
     #[cfg_attr(not(feature = "commands"), allow(dead_code))]
     Export(S),
 }
@@ -921,7 +906,18 @@ pub(in crate::commands) struct JoinOptions {
     pub(in crate::commands) keep_untagged_nodes: bool,
     pub(in crate::commands) inject_prepass: bool,
     pub(in crate::commands) ignore_missing_nodes: bool,
-    pub(in crate::commands) write: WriteOptions,
+    pub(in crate::commands) direct_reads: bool,
+}
+
+/// Whether a join decodes the relations, for their member nodes when it drops
+/// untagged ones and for their member ways when it injects the prepass
+/// fields. If it does, the claim of every relation blob is held exact; if not,
+/// nothing checks them before they are copied.
+pub(in crate::commands) fn scans_relations(
+    keep_untagged_nodes: bool,
+    inject_prepass: bool,
+) -> bool {
+    !keep_untagged_nodes || inject_prepass
 }
 
 /// The ID sets a join's output pass reads, each `None` where the options do
@@ -942,20 +938,20 @@ pub(in crate::commands) fn run_join(
     input: &PinnedInput,
     options: &JoinOptions,
     shared: Option<&IdSet>,
-    write: impl FnOnce(JoinSets<'_>) -> Result<Stats>,
+    write: impl FnOnce(JoinSets<'_>) -> Result<JoinStats>,
     host: &crate::host::Entered<'_>,
-) -> Result<Stats> {
+) -> Result<JoinStats> {
     // Relation members are collected before any node is read: the node pass
     // writes retained nodes as it stores coordinates, and a relation member
     // is retained whatever its tags. Nothing in the scan depends on the
     // store.
-    let relation_scan = if options.keep_untagged_nodes && !options.inject_prepass {
+    let relation_scan = if !scans_relations(options.keep_untagged_nodes, options.inject_prepass) {
         (None, None)
     } else {
         host.invocation.marker("ALTW_REL_MEMBER_SCAN_START");
         let ids = collect_relation_member_ids(
             input,
-            options.write.direct_reads,
+            options.direct_reads,
             !options.keep_untagged_nodes,
             options.inject_prepass,
             host,
@@ -993,10 +989,9 @@ pub(in crate::commands) fn write_indexed<S: WaySink>(
     nodes: SparseNodes,
     sets: JoinSets<'_>,
     options: &JoinOptions,
-    overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
     scratch: &crate::scratch::RunScratch,
-) -> Result<Stats> {
+) -> Result<JoinStats> {
     let store = match nodes {
         SparseNodes::AllNodes => None,
         SparseNodes::Referenced(referenced) => {
@@ -1013,8 +1008,6 @@ pub(in crate::commands) fn write_indexed<S: WaySink>(
         sets.shared_nodes,
         options.inject_prepass,
         sets.metrics,
-        &options.write,
-        overrides,
         host,
     )
 }
@@ -1061,7 +1054,7 @@ pub(in crate::commands) fn enforce_missing_locations_policy(
 /// Per-run instrumentation for the injected-prepass producer.
 ///
 /// The values feed brokkr sidecar counters only (a no-op without the FIFO),
-/// so they are diagnostic and never surface in `Stats` or the CLI summary.
+/// so they are diagnostic and never surface in `JoinStats` or the CLI summary.
 ///
 /// Each run owns one [`InjectMetrics`], so two runs in one process - one
 /// after another or concurrently - never fold into each other's totals. The
@@ -1199,7 +1192,7 @@ pub(in crate::commands) mod inject_metrics {
     }
 }
 
-fn emit_stats_counters(stats: &Stats, invocation: &crate::host::Recorder) {
+fn emit_stats_counters(stats: &JoinStats, invocation: &crate::host::Recorder) {
     invocation.counter("altw_nodes_read", stats.nodes_read);
     invocation.counter("altw_nodes_written", stats.nodes_written);
     invocation.counter("altw_nodes_dropped", stats.nodes_dropped);
@@ -1277,7 +1270,7 @@ pub(in crate::commands) fn rebuild_kept_nodes(
     output: &mut Vec<OwnedBlock>,
     relation_member_node_ids: Option<&IdSet>,
     mut seen: impl FnMut(crate::read::dense::NodeRow) -> crate::Result<()>,
-) -> crate::Result<Stats> {
+) -> crate::Result<JoinStats> {
     if block
         .element_kinds()
         .foreign_to(ElementKind::Node)
@@ -1301,11 +1294,11 @@ pub(in crate::commands) fn rebuild_kept_nodes(
             write_node(&node, bb, output)
         },
     )?;
-    Ok(Stats {
+    Ok(JoinStats {
         nodes_read: read,
         nodes_written: written,
         nodes_dropped: read - written,
-        ..Stats::default()
+        ..JoinStats::default()
     })
 }
 
@@ -1331,8 +1324,8 @@ pub(in crate::commands) fn process_block(
     relation_member_node_ids: Option<&IdSet>,
     refs_buf: &mut Vec<i64>,
     locations_buf: &mut Vec<(i32, i32)>,
-) -> crate::Result<Stats> {
-    let mut stats = Stats::default();
+) -> crate::Result<JoinStats> {
+    let mut stats = JoinStats::default();
 
     let mut members_buf: Vec<MemberData<'_>> = Vec::new();
 
@@ -1583,15 +1576,15 @@ mod tests {
     /// refused merge leaves the receiver as it was.
     #[test]
     fn stats_merge_refuses_overflow_and_leaves_receiver_intact() {
-        let mut stats = super::Stats {
+        let mut stats = super::JoinStats {
             nodes_read: 1,
             ways_written: 7,
-            ..super::Stats::default()
+            ..super::JoinStats::default()
         };
-        let claim = super::Stats {
+        let claim = super::JoinStats {
             nodes_read: u64::MAX,
             ways_written: 1,
-            ..super::Stats::default()
+            ..super::JoinStats::default()
         };
         crate::test_support::assert_err_kind!(
             stats.merge(&claim),
@@ -1599,9 +1592,9 @@ mod tests {
         );
         assert_eq!((stats.nodes_read, stats.ways_written), (1, 7));
         stats
-            .merge(&super::Stats {
+            .merge(&super::JoinStats {
                 nodes_dropped: 2,
-                ..super::Stats::default()
+                ..super::JoinStats::default()
             })
             .expect("fits");
         assert_eq!(stats.nodes_dropped, 2);

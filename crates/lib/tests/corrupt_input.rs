@@ -88,21 +88,20 @@ fn forced_repack_refuses_a_late_partial_index_after_workers_start() {
             invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
             ..crate::common::test_host()
         };
-        let result = pbfhogg::repack::repack(
+        let result = pbfhogg::transform::repack(
             &input,
             crate::common::out(&output),
-            NonZeroUsize::MIN,
-            &pbfhogg::write::WriteOptions {
-                force: true,
+            &pbfhogg::transform::RepackOptions {
+                elements_per_blob: NonZeroUsize::MIN,
+                allow_unindexed: true,
                 ..Default::default()
             },
-            &pbfhogg::HeaderOverrides::default(),
             &host,
         );
         assert!(ran.0.load(Ordering::Relaxed), "the ordered pool ran");
         result
     };
-    assert_eq!(run(&bytes).unwrap().elements_written, 2_048);
+    assert_eq!(run(&bytes).unwrap().elements_written(), 2_048);
     std::fs::remove_file(&output).unwrap();
 
     let broken = crate::common::adversarial::mutate_blob_payload(&bytes, 2, |payload| {
@@ -179,18 +178,19 @@ fn indexed_repack_refuses_a_late_partial_index_after_node_workers_start() {
             invocation: pbfhogg::host::Invocation::with_sink(Arc::clone(&ran) as Arc<_>),
             ..crate::common::test_host()
         };
-        let result = pbfhogg::repack::repack(
+        let result = pbfhogg::transform::repack(
             &input,
             crate::common::out(&output),
-            NonZeroUsize::MIN,
-            &pbfhogg::write::WriteOptions::default(),
-            &pbfhogg::HeaderOverrides::default(),
+            &pbfhogg::transform::RepackOptions {
+                elements_per_blob: NonZeroUsize::MIN,
+                ..Default::default()
+            },
             &host,
         );
         assert!(ran.0.load(Ordering::Relaxed), "the ordered pool ran");
         result
     };
-    assert_eq!(run(&bytes).unwrap().elements_written, 2_049);
+    assert_eq!(run(&bytes).unwrap().elements_written(), 2_049);
     std::fs::remove_file(&output).unwrap();
 
     let broken = crate::common::adversarial::mutate_blob_payload(&bytes, 2, |payload| {

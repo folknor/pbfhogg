@@ -50,19 +50,18 @@ impl Inputs {
         // The base with LocationsOnWays, for the commands that need way
         // geometry (export's ways, check's locations).
         let host = crate::common::test_host();
-        pbfhogg::altw::add_locations_to_ways(
+        pbfhogg::transform::add_locations_to_ways(
             &dir.path().join("base.osm.pbf"),
             crate::common::out(dir.path().join("altw.osm.pbf")),
-            &pbfhogg::altw::AltwOptions {
+            pbfhogg::scratch::RunScratch::create(dir.path(), &host).unwrap(),
+            &pbfhogg::transform::AddLocationsToWaysOptions {
                 keep_untagged_nodes: true,
-                write: Default::default(),
-                index_type: pbfhogg::altw::IndexType::Sparse,
+                index: pbfhogg::transform::LocationIndex::Sparse,
                 inject_prepass: false,
                 ignore_missing_nodes: false,
+                ..Default::default()
             },
-            &Default::default(),
             &host,
-            pbfhogg::scratch::RunScratch::create(dir.path(), &host).unwrap(),
         )
         .unwrap();
         crate::common::write_changed_pbf(&dir.path().join("changed.osm.pbf"));
@@ -234,21 +233,20 @@ fn altw(
     out: &Path,
     scratch: &Path,
     host: &pbfhogg::host::Host,
-    index_type: pbfhogg::altw::IndexType,
+    index_type: pbfhogg::transform::LocationIndex,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::altw::add_locations_to_ways(
+    pbfhogg::transform::add_locations_to_ways(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
-        &pbfhogg::altw::AltwOptions {
+        pbfhogg::scratch::RunScratch::create(scratch, host)?,
+        &pbfhogg::transform::AddLocationsToWaysOptions {
             keep_untagged_nodes: true,
-            write: Default::default(),
-            index_type,
+            index: index_type,
             inject_prepass: false,
             ignore_missing_nodes: false,
+            ..Default::default()
         },
-        &Default::default(),
         host,
-        pbfhogg::scratch::RunScratch::create(scratch, host)?,
     )
     .map(drop)
 }
@@ -259,7 +257,13 @@ fn altw_sparse(
     scratch: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    altw(i, out, scratch, host, pbfhogg::altw::IndexType::Sparse)
+    altw(
+        i,
+        out,
+        scratch,
+        host,
+        pbfhogg::transform::LocationIndex::Sparse,
+    )
 }
 
 fn altw_external(
@@ -268,7 +272,13 @@ fn altw_external(
     scratch: &Path,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    altw(i, out, scratch, host, pbfhogg::altw::IndexType::External)
+    altw(
+        i,
+        out,
+        scratch,
+        host,
+        pbfhogg::transform::LocationIndex::External,
+    )
 }
 
 fn apply_changes(
@@ -540,14 +550,13 @@ fn check_locations(
 }
 
 fn degrade(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::degrade::degrade(
+    pbfhogg::transform::degrade(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
-        pbfhogg::degrade::DegradeFlags {
+        pbfhogg::transform::DegradeFlags {
             strip_indexdata: true,
             ..Default::default()
         },
-        &Default::default(),
         &Default::default(),
         host,
     )
@@ -850,12 +859,13 @@ fn renumber(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbf
 }
 
 fn repack(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::repack::repack(
+    pbfhogg::transform::repack(
         &i.path("base.osm.pbf"),
         crate::common::out(out.join("out.osm.pbf")),
-        std::num::NonZeroUsize::new(50).unwrap(),
-        &Default::default(),
-        &Default::default(),
+        &pbfhogg::transform::RepackOptions {
+            elements_per_blob: std::num::NonZeroUsize::new(50).unwrap(),
+            ..Default::default()
+        },
         host,
     )
     .map(drop)

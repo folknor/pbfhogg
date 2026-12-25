@@ -26,7 +26,7 @@ use std::path::Path;
 
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
 use pbfhogg::read::input::InputSource;
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::RepackOptions;
 use pbfhogg::writer::{Compression, PbfWriter};
 use pbfhogg::{BlobDecode, BlobReader, Element};
 
@@ -314,11 +314,12 @@ fn read_items(path: &Path) -> (Vec<Item>, Vec<usize>) {
     (items, blobs)
 }
 
-fn write_options(route: Route) -> WriteOptions {
-    WriteOptions {
-        force: !route.indexed,
+fn options(route: Route) -> RepackOptions {
+    RepackOptions {
+        elements_per_blob: std::num::NonZeroUsize::new(CAP).expect("non-zero cap"),
+        allow_unindexed: !route.indexed,
         direct_reads: route.direct,
-        ..WriteOptions::default()
+        ..RepackOptions::default()
     }
 }
 
@@ -328,15 +329,7 @@ fn run<'a>(
     output: pbfhogg::Output,
     host: &pbfhogg::host::Host,
 ) -> pbfhogg::Result<()> {
-    pbfhogg::repack::repack(
-        input,
-        output,
-        std::num::NonZeroUsize::new(CAP).expect("non-zero cap"),
-        &write_options(route),
-        &pbfhogg::HeaderOverrides::default(),
-        host,
-    )
-    .map(drop)
+    pbfhogg::transform::repack(input, output, &options(route), host).map(drop)
 }
 
 /// What a refused run leaves at an existing destination.

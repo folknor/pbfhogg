@@ -106,12 +106,10 @@ fn resources_provider_is_consulted() {
     let resources = Arc::new(CountingResources(AtomicUsize::new(0)));
     let mut host = crate::common::test_host();
     host.resources = Arc::clone(&resources) as Arc<dyn Resources>;
-    pbfhogg::repack::repack(
+    pbfhogg::transform::repack(
         &base,
         crate::common::out(dir.path().join("repack.pbf")),
-        pbfhogg::block_builder::DEFAULT_ELEMENT_CAP,
-        &Default::default(),
-        &Default::default(),
+        &pbfhogg::transform::RepackOptions::default(),
         &host,
     )
     .expect("repack");
@@ -1138,20 +1136,19 @@ fn external_join(
     output: &std::path::Path,
     host: &pbfhogg::host::Host,
     scratch: pbfhogg::scratch::RunScratch,
-) -> pbfhogg::Result<pbfhogg::altw::Stats> {
-    pbfhogg::altw::add_locations_to_ways(
+) -> pbfhogg::Result<pbfhogg::transform::AddLocationsToWaysStats> {
+    pbfhogg::transform::add_locations_to_ways(
         input,
         crate::common::out(output),
-        &pbfhogg::altw::AltwOptions {
+        scratch,
+        &pbfhogg::transform::AddLocationsToWaysOptions {
             keep_untagged_nodes: true,
-            write: Default::default(),
-            index_type: pbfhogg::altw::IndexType::External,
+            index: pbfhogg::transform::LocationIndex::External,
             inject_prepass: false,
             ignore_missing_nodes: false,
+            ..Default::default()
         },
-        &Default::default(),
         host,
-        scratch,
     )
 }
 /// altw external builds its output writer in stage 4, on a scoped thread of
@@ -1225,23 +1222,20 @@ fn external_backend_output_refusal_stays_typed_across_stage_join() {
             ways[0].refs = vec![1, 2, 3];
             crate::common::write_multi_block_test_pbf(&input, &nodes, &ways, &[], 3);
 
-            let result = pbfhogg::altw::add_locations_to_ways(
+            let result = pbfhogg::transform::add_locations_to_ways(
                 &input,
                 crate::common::out(&output),
-                &pbfhogg::altw::AltwOptions {
+                crate::common::scratch_in(dir.path()),
+                &pbfhogg::transform::AddLocationsToWaysOptions {
                     keep_untagged_nodes: true,
-                    write: pbfhogg::write::WriteOptions {
-                        backend: Some(pbfhogg::write::OutputBackend::Direct),
-                        direct_reads: false,
-                        ..pbfhogg::write::WriteOptions::default()
-                    },
-                    index_type: pbfhogg::altw::IndexType::External,
+                    backend: Some(pbfhogg::write::OutputBackend::Direct),
+                    direct_reads: false,
+                    index: pbfhogg::transform::LocationIndex::External,
                     inject_prepass: false,
                     ignore_missing_nodes: false,
+                    ..Default::default()
                 },
-                &pbfhogg::HeaderOverrides::default(),
                 &crate::common::heavy_host(ticket),
-                crate::common::scratch_in(dir.path()),
             );
             match result {
                 Ok(_) => crate::common::skip("O_DIRECT output accepted on this filesystem"),
@@ -1374,20 +1368,19 @@ fn fixed_memory_routes_auto() {
                 parallelism: std::num::NonZeroUsize::new(4),
                 memory_available: memory,
             });
-            let opts = pbfhogg::altw::AltwOptions {
+            let opts = pbfhogg::transform::AddLocationsToWaysOptions {
                 keep_untagged_nodes: true,
-                write: Default::default(),
-                index_type: pbfhogg::altw::IndexType::Auto,
+                index: pbfhogg::transform::LocationIndex::Auto,
                 inject_prepass: false,
                 ignore_missing_nodes: false,
+                ..Default::default()
             };
-            pbfhogg::altw::add_locations_to_ways(
+            pbfhogg::transform::add_locations_to_ways(
                 &base,
                 crate::common::out(dir.path().join(format!("auto-{memory:?}.pbf"))),
-                &opts,
-                &Default::default(),
-                &host,
                 crate::common::scratch_in(dir.path()),
+                &opts,
+                &host,
             )
             .expect("auto");
             let prefix = format!("auto-selected index type {backend} {prefix}");
@@ -1494,20 +1487,19 @@ fn auto_rechecks_the_exact_store_and_never_routes_to_a_refusal() {
                 parallelism: std::num::NonZeroUsize::new(4),
                 memory_available: Some(memory),
             });
-            let opts = pbfhogg::altw::AltwOptions {
+            let opts = pbfhogg::transform::AddLocationsToWaysOptions {
                 keep_untagged_nodes: true,
-                write: Default::default(),
-                index_type: pbfhogg::altw::IndexType::Auto,
+                index: pbfhogg::transform::LocationIndex::Auto,
                 inject_prepass: false,
                 ignore_missing_nodes: true,
+                ..Default::default()
             };
-            let stats = pbfhogg::altw::add_locations_to_ways(
+            let stats = pbfhogg::transform::add_locations_to_ways(
                 input,
                 crate::common::out(input.with_extension("out.pbf")),
-                &opts,
-                &Default::default(),
-                &host,
                 crate::common::scratch_in(dir.path()),
+                &opts,
+                &host,
             )
             .expect("auto");
             assert_eq!(stats.missing_locations, missing, "{}", input.display());
@@ -1531,7 +1523,7 @@ fn auto_rechecks_the_exact_store_and_never_routes_to_a_refusal() {
 #[test]
 fn all_node_sparse_defers_the_same_coordinate_and_missing_refusals() {
     use crate::common::{TestNode, TestWay};
-    use pbfhogg::altw::{AltwOptions, IndexType, add_locations_to_ways};
+    use pbfhogg::transform::{AddLocationsToWaysOptions, LocationIndex, add_locations_to_ways};
 
     let dir = crate::common::test_scratch();
     // The first duplicate must fail on its domain. The second duplicate
@@ -1570,16 +1562,15 @@ fn all_node_sparse_defers_the_same_coordinate_and_missing_refusals() {
             let Err(error) = add_locations_to_ways(
                 &input,
                 crate::common::out(&output),
-                &AltwOptions {
+                crate::common::scratch_in(dir.path()),
+                &AddLocationsToWaysOptions {
                     keep_untagged_nodes: true,
-                    write: Default::default(),
-                    index_type: IndexType::Sparse,
+                    index: LocationIndex::Sparse,
                     inject_prepass: false,
                     ignore_missing_nodes: false,
+                    ..Default::default()
                 },
-                &Default::default(),
                 &host,
-                crate::common::scratch_in(dir.path()),
             ) else {
                 panic!("referenced coordinates or missing location must refuse");
             };
@@ -1752,21 +1743,20 @@ fn run_scratch_backend(
         .map(drop)
         .map_err(|e| e.to_string()),
         "sparse" => {
-            let options = pbfhogg::altw::AltwOptions {
+            let options = pbfhogg::transform::AddLocationsToWaysOptions {
                 keep_untagged_nodes: true,
-                write: Default::default(),
-                index_type: pbfhogg::altw::IndexType::Sparse,
+                index: pbfhogg::transform::LocationIndex::Sparse,
                 // Exercise the reference-selected mode's scratch file.
                 inject_prepass: true,
                 ignore_missing_nodes: false,
+                ..Default::default()
             };
-            pbfhogg::altw::add_locations_to_ways(
+            pbfhogg::transform::add_locations_to_ways(
                 base,
                 crate::common::out(output),
-                &options,
-                &Default::default(),
-                host,
                 scratch,
+                &options,
+                host,
             )
             .map(drop)
             .map_err(|e| e.to_string())

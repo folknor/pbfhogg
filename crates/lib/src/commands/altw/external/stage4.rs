@@ -8,13 +8,12 @@
 use std::path::Path;
 
 use crate::block_builder::{BlockBuilder, OwnedBlock};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
 use crate::writer::EncodedFrame;
 
 use super::super::Result;
-use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{flush_local, writer_from_header};
-use crate::commands::way_locations::Stats;
+use crate::commands::way_locations::JoinStats;
 use crate::commands::way_locations::inject_metrics::{InjectMetrics, PinTally};
 use crate::counters::record_max;
 use crate::error::Error;
@@ -47,7 +46,7 @@ struct BlobDescriptor {
     is_passthrough: bool,
     /// Blob kind from indexdata. External join requires indexdata.
     kind: crate::ElementKind,
-    /// Element count from indexdata, used to populate Stats on the
+    /// Element count from indexdata, used to populate JoinStats on the
     /// passthrough path (no decode available for a live count).
     count: u64,
     /// Index of this way blob within `way_slot_starts` (0 for non-way blobs;
@@ -195,7 +194,7 @@ struct S4Consumer<'a> {
     file: &'a std::fs::File,
     input: &'a Path,
     writer: &'a mut crate::writer::PbfWriter<crate::file_writer::FileWriter>,
-    total_stats: Stats,
+    total_stats: JoinStats,
     /// Wire bytes of every frame handed to the writer, decoded and
     /// passthrough alike (`s4_bytes_written`): the output less its header.
     bytes_written: u64,
@@ -249,9 +248,9 @@ impl S4Consumer<'_> {
 
         self.passthrough_blobs += 1;
         // Credited by the claimed count, checked: the claim is unbounded.
-        let mut delta = Stats {
+        let mut delta = JoinStats {
             blobs_passthrough: 1,
-            ..Stats::default()
+            ..JoinStats::default()
         };
         match desc.kind {
             crate::ElementKind::Node => {
@@ -283,7 +282,7 @@ impl S4Consumer<'_> {
     fn consume_inner(
         &mut self,
         ordinal: usize,
-        (frames, block_stats): (Vec<EncodedFrame>, Stats),
+        (frames, block_stats): (Vec<EncodedFrame>, JoinStats),
     ) -> crate::Result<()> {
         #[cfg(pbfhogg_test_hooks)]
         self.cancel.faults().on_altw_stage4_consume(ordinal)?;
@@ -303,7 +302,7 @@ impl S4Consumer<'_> {
     }
 }
 
-impl crate::ordered_pool::OrderedConsumer<(Vec<EncodedFrame>, Stats)> for S4Consumer<'_> {
+impl crate::ordered_pool::OrderedConsumer<(Vec<EncodedFrame>, JoinStats)> for S4Consumer<'_> {
     // Each callback disarms its guard on every return, an error included, so
     // only a panic aborts through it; a returned error reaches the router
     // through `abandon` with its own message.
@@ -314,7 +313,11 @@ impl crate::ordered_pool::OrderedConsumer<(Vec<EncodedFrame>, Stats)> for S4Cons
         result
     }
 
-    fn consume(&mut self, ordinal: usize, item: (Vec<EncodedFrame>, Stats)) -> crate::Result<()> {
+    fn consume(
+        &mut self,
+        ordinal: usize,
+        item: (Vec<EncodedFrame>, JoinStats),
+    ) -> crate::Result<()> {
         let guard = AbortOnDrop::new(self.router, "stage 4 consumer");
         let result = self.consume_inner(ordinal, item);
         guard.disarm();
@@ -341,21 +344,16 @@ pub(super) fn stage4_assembly(
     coord_payloads_reader: &super::coord_payloads::ConcurrentBlobLocationRouter,
     per_way_rcs: &super::coord_payloads::PerWayRcs,
     way_slot_starts: &[u64],
-    keep_untagged_nodes: bool,
     relation_member_node_ids: Option<&IdSet>,
     member_way_ids: Option<&IdSet>,
-    // Selects the pin encoding for both published coordinate sources.
-    inject_prepass: bool,
     inject_metrics: &InjectMetrics,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &super::super::AddLocationsToWaysOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<Stats> {
-    let WriteOptions {
-        compression,
-        backend,
-        ..
-    } = *write;
+) -> Result<super::ExternalStats> {
+    let compression = options.compression;
+    let keep_untagged_nodes = options.keep_untagged_nodes;
+    // Selects the pin encoding for both published coordinate sources.
+    let inject_prepass = options.inject_prepass;
     #[cfg(pbfhogg_test_hooks)]
     host.invocation.faults().on_altw_stage4_start()?;
     // Build the blob schedule from the shared metadata scan.
@@ -366,7 +364,7 @@ pub(super) fn stage4_assembly(
     let mut way_sidecar_idx: usize = 0;
     let mut skipped_node_blobs: u64 = 0;
     // Node statistics of the blobs dropped whole, seeding the consumer's.
-    let mut skipped_stats = Stats::default();
+    let mut skipped_stats = JoinStats::default();
 
     // Stage 4 schedule diagnostics.
     let mut s4_node_blobs_total: u64 = 0;
@@ -408,10 +406,10 @@ pub(super) fn stage4_assembly(
                     // claimed count, so the summary counts the same nodes
                     // a decode would (sparse counts them one by one).
                     skipped_node_blobs += 1;
-                    skipped_stats.merge(&Stats {
+                    skipped_stats.merge(&JoinStats {
                         nodes_read: meta.count,
                         nodes_dropped: meta.count,
-                        ..Stats::default()
+                        ..JoinStats::default()
                     })?;
                     continue;
                 }
@@ -455,6 +453,8 @@ pub(super) fn stage4_assembly(
         });
     }
 
+    let skipped_nodes = skipped_stats.nodes_dropped;
+
     // Verify all sidecar entries were consumed.
     if way_sidecar_idx != way_slot_starts.len() {
         return Err(Error::internal(format!(
@@ -478,8 +478,8 @@ pub(super) fn stage4_assembly(
         compression,
         header,
         &crate::commands::way_locations::altw_output_facts(inject_prepass),
-        overrides,
-        backend.unwrap_or(OutputBackend::Buffered),
+        &options.header,
+        options.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
     // Test-only: the stage 3 and 4 peak rendezvous, held with the shared
@@ -679,8 +679,8 @@ pub(super) fn stage4_assembly(
                         })
                         .collect()
                 };
-            let result: crate::error::Result<(Vec<EncodedFrame>, Stats)> =
-                (|| -> crate::error::Result<(Vec<EncodedFrame>, Stats)> {
+            let result: crate::error::Result<(Vec<EncodedFrame>, JoinStats)> =
+                (|| -> crate::error::Result<(Vec<EncodedFrame>, JoinStats)> {
                     // For way blobs: block on the router's readiness
                     // BEFORE the input pread/decompress so a stalled
                     // decode thread never holds an already-expanded
@@ -793,10 +793,10 @@ pub(super) fn stage4_assembly(
                             inject_metrics.record_blob(way_reframe_scratch.pin_tally, field5_bytes);
                         }
 
-                        let block_stats = Stats {
+                        let block_stats = JoinStats {
                             ways_written: way_count,
                             blobs_decoded: 1,
-                            ..Stats::default()
+                            ..JoinStats::default()
                         };
                         // One sample, so the pair agrees exactly.
                         let elapsed = t2.elapsed_ns();
@@ -953,7 +953,11 @@ pub(super) fn stage4_assembly(
         .counter("s4_schedule_scan_ms", t_schedule.elapsed_ms());
     way_reframe_counters.emit(&host.invocation);
 
-    Ok(total_stats)
+    Ok(super::ExternalStats {
+        join: total_stats,
+        skipped_nodes,
+        skipped_node_blobs,
+    })
 }
 
 // ---------------------------------------------------------------------------

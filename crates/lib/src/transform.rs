@@ -11,9 +11,12 @@
 //! | replace wrong indexdata | [`reindex`] | `cat --reindex` |
 //! | put a file in order | [`sort`] | `sort` |
 //! | give the elements new IDs | [`renumber`] | `renumber` |
+//! | give the ways the locations of their nodes | [`add_locations_to_ways`] | `add-locations-to-ways` |
+//! | change how many elements a blob holds | [`repack`] | `repack` |
 //!
 //! To take part of a file by region, tags or IDs instead, see `pbfhogg::subset`,
-//! which needs the `subset` feature.
+//! which needs the `subset` feature. The command `degrade`, which makes files
+//! that are hard on pbfhogg, to test it with, has no documented function.
 //!
 //! # Calling an operation
 //!
@@ -21,6 +24,11 @@
 //! [`Host`](crate::host::Host). Everything with a sensible default is in the
 //! options, so a struct literal names what it changes and ends in
 //! `..Default::default()`. The result says what was written.
+//!
+//! [`add_locations_to_ways`] also takes a
+//! [`RunScratch`](crate::scratch::RunScratch), the directory for its temporary
+//! files. Some of the others can write temporary files beside the output, and
+//! say when.
 //!
 //! An [`Output`](crate::Output) appears under its name only once it is
 //! complete: until then it is a temporary file, by default beside it, which
@@ -44,8 +52,10 @@
 //! or has nodes both singly and packed in one group. Files that are written
 //! today rarely have such blobs. Each operation says what it does with one.
 //!
-//! With the indexdata, a list of the tag keys in the blob is written, unless
-//! there are too many for the space. [`renumber`] leaves it out.
+//! With the indexdata, a list of the tag keys in the blob can be written, which
+//! lets a filter by tags skip blobs. There is none if there are too many keys
+//! for the space, [`renumber`] leaves it out, and [`add_locations_to_ways`]
+//! mostly does for ways. [`reindex`] adds it.
 //!
 //! # Errors
 //!
@@ -73,8 +83,9 @@
 //!   place. An error after it replaced a file can leave the new one there:
 //!   see [`publication`](crate::publication).
 //! - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the output was
-//!   bound to another invocation than the host's, or direct reads were asked
-//!   for in a build without the `linux-direct-io` feature.
+//!   bound to another invocation than the host's, or an operation that has
+//!   direct reads was asked for them in a build without the `linux-direct-io`
+//!   feature.
 //! - [`PlatformUnsupported`](crate::ErrorKind::PlatformUnsupported): the
 //!   system refuses the direct reads or the output backend that were asked
 //!   for.
@@ -121,8 +132,17 @@
 //! # Ok::<(), pbfhogg::Error>(())
 //! ```
 
+pub use crate::commands::altw::{
+    AddLocationsToWaysOptions, AddLocationsToWaysStats, LocationIndex, add_locations_to_ways,
+};
 pub use crate::commands::cat::dedupe::{MergeOptions, MergeStats, merge};
 pub use crate::commands::cat::reindex::{ReindexOptions, ReindexStats, reindex};
 pub use crate::commands::cat::{ConcatenateOptions, ConcatenateStats, concatenate};
+// Makes test files for the routes of this crate: see ADR-0012.
+#[doc(hidden)]
+pub use crate::commands::degrade::{
+    DegradeFlags, DegradeOptions, DegradeStats, DropSpec, Reencode, Unsort, degrade,
+};
 pub use crate::commands::renumber::{RenumberOptions, RenumberStats, renumber};
+pub use crate::commands::repack::{RepackOptions, RepackStats, repack};
 pub use crate::commands::sort::{SortOptions, SortStats, sort};

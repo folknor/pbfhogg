@@ -138,8 +138,6 @@ pub mod uring_writer;
 pub mod writer;
 
 pub use options::OutputBackend;
-#[doc(hidden)]
-pub use options::WriteOptions;
 
 /// What a pipelined writer does at end of stream beyond finishing the file
 /// (draining, tail padding, truncation to the logical size).

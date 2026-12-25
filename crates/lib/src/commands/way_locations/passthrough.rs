@@ -46,8 +46,8 @@ use crate::block_builder::{BlockBuilder, OwnedBlock};
 use crate::idset::IdSet;
 use crate::read::header_walker::HeaderWalker;
 use crate::read::input::PinnedInput;
-use crate::write::{OutputBackend, WriteOptions};
-use crate::writer::PbfWriter;
+use crate::write::OutputBackend;
+use crate::writer::{Compression, PbfWriter};
 
 use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{flush_local, writer_from_header_bytes};
@@ -56,7 +56,7 @@ use super::Result;
 use super::eager;
 use super::inject_metrics::InjectMetrics;
 use super::reframe::{WayReframeScratch, reframe_way_blob_with_locations};
-use super::{NodeIndex, Stats, Target, WaySink, process_block};
+use super::{JoinStats, NodeIndex, Target, WaySink, process_block};
 
 /// Per-blob descriptor produced once up front by the header walk and
 /// consumed by both the worker pool (decode) and the consumer thread
@@ -243,10 +243,10 @@ impl WorkerScratch {
 /// What one node-pass task hands the consumer.
 enum NodeOut {
     /// The blob's rebuilt blocks (untagged nodes filtered out).
-    Blocks(Vec<OwnedBlock>, Stats),
+    Blocks(Vec<OwnedBlock>, JoinStats),
     /// The blob's original frame, to be copied verbatim
     /// (`--keep-untagged-nodes`).
-    Raw(Vec<u8>, Stats),
+    Raw(Vec<u8>, JoinStats),
     /// A node blob after the first way blob: stored only, written by the way
     /// pass in its place.
     IndexOnly,
@@ -372,11 +372,11 @@ fn node_task(
                 .ok_or_else(|| crate::error::Error::internal("raw node task read no frame"))?;
             // The claim was just held exact, so the claimed count is the
             // blob's count.
-            let stats = Stats {
+            let stats = JoinStats {
                 blobs_passthrough: 1,
                 nodes_read: desc.count,
                 nodes_written: desc.count,
-                ..Stats::default()
+                ..JoinStats::default()
             };
             Ok(NodeOut::Raw(frame, stats))
         }
@@ -475,7 +475,7 @@ fn decode_one(
     scratch: &mut WorkerScratch,
     counters: &Pass2Counters,
     limits: &crate::commands::split::Limits,
-) -> crate::Result<(Vec<OwnedBlock>, Stats)> {
+) -> crate::Result<(Vec<OwnedBlock>, JoinStats)> {
     let t_pread = crate::counters::Stopwatch::start();
     scratch
         .read_buf
@@ -550,11 +550,11 @@ fn decode_one(
         if inject_prepass {
             inject_metrics.record_blob(scratch.way_scratch.pin_tally, field5_bytes);
         }
-        let block_stats = Stats {
+        let block_stats = JoinStats {
             ways_written: stats.way_count,
             missing_locations: stats.missing_locations,
             blobs_decoded: 1,
-            ..Stats::default()
+            ..JoinStats::default()
         };
         t_reframe.record_ns(&counters.way_reframe_ns);
         counters.way_blobs.fetch_add(1, Relaxed);
@@ -641,32 +641,43 @@ pub(super) fn write_output_passthrough<S: WaySink>(
     shared_node_ids: Option<&IdSet>,
     inject_prepass: bool,
     inject_metrics: &InjectMetrics,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
     host: &crate::host::Entered<'_>,
-) -> Result<Stats> {
+) -> Result<JoinStats> {
+    // An export writes no PBF, but its blocks and header are held to what a
+    // staged one would have: the default compression, and nothing overridden.
+    let derived = HeaderOverrides::default();
+    let (compression, overrides) = match &target {
+        Target::Pbf {
+            compression,
+            header,
+            ..
+        } => (*compression, *header),
+        Target::Export(_) => (Compression::default(), &derived),
+    };
     let (schedule, header_bytes, shared_file) =
         build_schedule(input, overrides, keep_untagged_nodes, inject_prepass, host)?;
 
     let export_options = match &target {
-        Target::Pbf(_) => None,
+        Target::Pbf { .. } => None,
         Target::Export(sink) => Some(sink.options()),
     };
     let mut pbf_writer;
     let mut writer = match target {
-        Target::Pbf(output) => {
+        Target::Pbf {
+            output, backend, ..
+        } => {
             pbf_writer = writer_from_header_bytes(
                 output,
-                write.compression,
+                compression,
                 &header_bytes,
-                write.backend.unwrap_or(OutputBackend::Parallel),
+                backend.unwrap_or(OutputBackend::Parallel),
                 host,
             )?;
             IndexedWriter::Pbf(&mut pbf_writer)
         }
         Target::Export(sink) => {
             // Preserve the staged route's header limits too.
-            PbfWriter::new(std::io::sink(), write.compression).write_header(&header_bytes)?;
+            PbfWriter::new(std::io::sink(), compression).write_header(&header_bytes)?;
             IndexedWriter::Export(sink)
         }
     };
@@ -721,7 +732,7 @@ pub(super) fn write_output_passthrough<S: WaySink>(
         .counter("altw_pass2_decode_threads", decode_threads);
     let decode_at = &decode_at;
     let schedule = suffix;
-    let limits = &crate::commands::split::Limits::new(write.compression);
+    let limits = &crate::commands::split::Limits::new(compression);
 
     // Worker-side cumulative counters + the depth-gated WAIT span for
     // workers blocked handing results to the consumer (same StallGauge
@@ -779,7 +790,7 @@ pub(super) fn write_output_passthrough<S: WaySink>(
         rested: false,
         file: &shared_file,
         writer: &mut writer,
-        total_stats: Stats::default(),
+        total_stats: JoinStats::default(),
         write_ns: 0,
         pt_pread_ns: 0,
         pt_bytes: 0,
@@ -965,7 +976,7 @@ struct Pass2Consumer<'a, 'writer, S> {
     rested: bool,
     file: &'a std::fs::File,
     writer: &'a mut IndexedWriter<'writer, S>,
-    total_stats: Stats,
+    total_stats: JoinStats,
     write_ns: u64,
     pt_pread_ns: u64,
     pt_bytes: u64,
@@ -1000,9 +1011,9 @@ impl<S> Pass2Consumer<'_, '_, S> {
         }
         self.write_ns += t_write.elapsed_ns();
         // Credited by the claimed count, checked: the claim is unbounded.
-        let mut delta = Stats {
+        let mut delta = JoinStats {
             blobs_passthrough: 1,
-            ..Stats::default()
+            ..JoinStats::default()
         };
         match desc.kind {
             Some(ElementKind::Node) => {
@@ -1042,7 +1053,7 @@ impl<S> Pass2Consumer<'_, '_, S> {
         Ok(())
     }
 
-    fn write_blocks(&mut self, blocks: Vec<OwnedBlock>, block_stats: &Stats) -> Result<()> {
+    fn write_blocks(&mut self, blocks: Vec<OwnedBlock>, block_stats: &JoinStats) -> Result<()> {
         self.total_stats.merge(block_stats)?;
         let t_write = crate::counters::Stopwatch::start();
         if let IndexedWriter::Pbf(writer) = &mut self.writer {
@@ -1093,7 +1104,7 @@ impl<S> crate::ordered_pool::OrderedConsumer<NodeOut> for Pass2Consumer<'_, '_, 
     }
 }
 
-impl<S: WaySink> crate::ordered_pool::OrderedConsumer<(WayPassOut<S::Batch>, Stats)>
+impl<S: WaySink> crate::ordered_pool::OrderedConsumer<(WayPassOut<S::Batch>, JoinStats)>
     for Pass2Consumer<'_, '_, S>
 {
     fn before_item(&mut self, ordinal: usize) -> crate::Result<()> {
@@ -1106,7 +1117,7 @@ impl<S: WaySink> crate::ordered_pool::OrderedConsumer<(WayPassOut<S::Batch>, Sta
     fn consume(
         &mut self,
         _ordinal: usize,
-        (out, block_stats): (WayPassOut<S::Batch>, Stats),
+        (out, block_stats): (WayPassOut<S::Batch>, JoinStats),
     ) -> crate::Result<()> {
         match out {
             WayPassOut::Blocks(blocks) => self.write_blocks(blocks, &block_stats),

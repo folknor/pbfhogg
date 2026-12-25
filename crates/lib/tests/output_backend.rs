@@ -73,13 +73,12 @@ fn apply_changes_writes_through_the_named_backend() {
 /// backend left open and with each buffered-I/O backend named.
 #[cfg(feature = "transform")]
 fn altw_route(
-    index_type: pbfhogg::altw::IndexType,
+    index_type: pbfhogg::transform::LocationIndex,
     indexed: bool,
     parallel_when_open: bool,
     host: impl Fn() -> pbfhogg::host::Host,
 ) {
-    use pbfhogg::altw::{AltwOptions, add_locations_to_ways};
-    use pbfhogg::write::WriteOptions;
+    use pbfhogg::transform::{AddLocationsToWaysOptions, add_locations_to_ways};
 
     let dir = common::test_scratch();
     let input = dir.path().join("input.osm.pbf");
@@ -100,20 +99,17 @@ fn altw_route(
         add_locations_to_ways(
             input.as_path(),
             common::out(dir.path().join(format!("{backend:?}.osm.pbf"))),
-            &AltwOptions {
+            common::scratch_in(dir.path()),
+            &AddLocationsToWaysOptions {
                 keep_untagged_nodes: true,
-                write: WriteOptions {
-                    backend,
-                    force: !indexed,
-                    ..WriteOptions::default()
-                },
-                index_type,
+                backend,
+                allow_unindexed: !indexed,
+                index: index_type,
                 inject_prepass: false,
                 ignore_missing_nodes: false,
+                ..Default::default()
             },
-            &pbfhogg::HeaderOverrides::default(),
             &host,
-            common::scratch_in(dir.path()),
         )
         .unwrap_or_else(|e| panic!("{backend:?}: {}", e.report()));
         assert_eq!(
@@ -128,7 +124,7 @@ fn altw_route(
 #[test]
 fn sparse_altw_writes_through_the_named_backend() {
     altw_route(
-        pbfhogg::altw::IndexType::Sparse,
+        pbfhogg::transform::LocationIndex::Sparse,
         true,
         true,
         common::test_host,
@@ -139,7 +135,7 @@ fn sparse_altw_writes_through_the_named_backend() {
 #[test]
 fn decode_all_altw_writes_through_the_named_backend() {
     altw_route(
-        pbfhogg::altw::IndexType::Sparse,
+        pbfhogg::transform::LocationIndex::Sparse,
         false,
         true,
         common::test_host,
@@ -153,9 +149,12 @@ fn external_altw_writes_through_the_named_backend() {
         1,
         "external_altw_writes_through_the_named_backend",
         |ticket| {
-            altw_route(pbfhogg::altw::IndexType::External, true, false, || {
-                common::heavy_host(ticket)
-            });
+            altw_route(
+                pbfhogg::transform::LocationIndex::External,
+                true,
+                false,
+                || common::heavy_host(ticket),
+            );
         },
     );
 }

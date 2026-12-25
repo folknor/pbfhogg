@@ -15,9 +15,9 @@ use crate::workload::{
     ExpectedError, HostPlan, InputRole, Inputs, OneInput, OutputPlan, Parallelism, ProcessPlan,
     WRITE, Workload, cat_options, no_overrides,
 };
-use pbfhogg::altw::{AltwOptions, IndexType};
 use pbfhogg::debug::InstrumentSink;
 use pbfhogg::host::PageCachePolicy;
+use pbfhogg::transform::{AddLocationsToWaysOptions, LocationIndex};
 use pbfhogg::{Decision, Effect, Overwrite};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -176,7 +176,7 @@ impl Scenario for NofileMultiExtractRefused {
                         clean: CLEAN_NONE,
                         compression: WRITE.compression,
                         direct_reads: WRITE.direct_reads,
-                        allow_unindexed: WRITE.force,
+                        allow_unindexed: WRITE.allow_unindexed,
                         header: no_overrides(),
                     },
                 },
@@ -282,14 +282,17 @@ impl Scenario for NofileAltwExternal {
                 Command::Altw {
                     input: "input",
                     output: OutputPlan::fresh("out"),
-                    options: AltwOptions {
+                    options: AddLocationsToWaysOptions {
                         keep_untagged_nodes: false,
-                        write: WRITE,
-                        index_type: IndexType::External,
+                        index: LocationIndex::External,
                         inject_prepass: false,
                         ignore_missing_nodes: false,
+                        compression: WRITE.compression,
+                        backend: WRITE.backend,
+                        direct_reads: WRITE.direct_reads,
+                        allow_unindexed: WRITE.allow_unindexed,
+                        header: no_overrides(),
                     },
-                    overrides: no_overrides(),
                 },
             ),
         );

@@ -15,8 +15,7 @@ use crate::pinned_cell::{self, Cell, Judged};
 use std::path::Path;
 use std::sync::Arc;
 
-use pbfhogg::altw::{AltwOptions, IndexType, add_locations_to_ways};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::{AddLocationsToWaysOptions, LocationIndex, add_locations_to_ways};
 
 use crate::common::{
     generate_nodes, generate_relations, generate_ways, write_multi_block_non_indexed_pbf,
@@ -32,7 +31,7 @@ enum Route {
     /// scan and the shared output schedule; external is front, the metadata
     /// scan, stage 1 and the relation scan (concurrently), stage 2 and stage
     /// 4. Auto estimates after the front when it has a page-cache budget.
-    Indexed(IndexType),
+    Indexed(LocationIndex),
     /// Forced sparse on an unindexed input: the pass 2 walk is replaced by
     /// the decode-all reader.
     DecodeAll,
@@ -113,27 +112,24 @@ fn run<'a>(
     let scratch = pbfhogg::scratch::RunScratch::create(scratch_dir, host)?;
     let (index_type, force) = match route {
         Route::Indexed(index_type) => (index_type, false),
-        Route::DecodeAll => (IndexType::Sparse, true),
-        Route::Rechecked => (IndexType::Auto, false),
+        Route::DecodeAll => (LocationIndex::Sparse, true),
+        Route::Rechecked => (LocationIndex::Auto, false),
     };
     add_locations_to_ways(
         input,
         crate::common::out(output),
-        &AltwOptions {
+        scratch,
+        &AddLocationsToWaysOptions {
             // Off, so both backends run their relation member scan.
             keep_untagged_nodes: false,
-            write: WriteOptions {
-                force,
-                direct_reads: direct,
-                ..WriteOptions::default()
-            },
-            index_type,
+            allow_unindexed: force,
+            direct_reads: direct,
+            index: index_type,
             inject_prepass: false,
             ignore_missing_nodes: false,
+            ..Default::default()
         },
-        &pbfhogg::HeaderOverrides::default(),
         host,
-        scratch,
     )
     .map(drop)
 }
@@ -215,7 +211,7 @@ fn check_admitted_route(
 }
 
 const SPARSE: (Route, Shape) = (
-    Route::Indexed(IndexType::Sparse),
+    Route::Indexed(LocationIndex::Sparse),
     Shape {
         memory_available: Some(8 << 30),
         // The front read, all-node estimate, relation scan and output schedule,
@@ -243,7 +239,7 @@ const DECODE_ALL: (Route, Shape) = (
 /// order (the hook serializes opens), and only the later one is refused:
 /// which of the two that is varies between runs.
 const EXTERNAL: (Route, Shape) = (
-    Route::Indexed(IndexType::External),
+    Route::Indexed(LocationIndex::External),
     Shape {
         memory_available: Some(8 << 30),
         opens: 6,
@@ -253,7 +249,7 @@ const EXTERNAL: (Route, Shape) = (
 );
 
 const AUTO_SPARSE: (Route, Shape) = (
-    Route::Indexed(IndexType::Auto),
+    Route::Indexed(LocationIndex::Auto),
     Shape {
         memory_available: Some(8 << 30),
         // The all-node store fits. The last replacement arm fires after
@@ -268,7 +264,7 @@ const AUTO_SPARSE: (Route, Shape) = (
 /// page-cache budget, but exceeds the eager store's 35% share. Pass 0
 /// counts six referenced IDs, which fit the budget on the recheck.
 const AUTO_REFERENCE_SELECTED: (Route, Shape) = (
-    Route::Indexed(IndexType::Auto),
+    Route::Indexed(LocationIndex::Auto),
     Shape {
         memory_available: Some((3 << 30) + 1024),
         opens: 5,
@@ -281,7 +277,7 @@ const AUTO_REFERENCE_SELECTED: (Route, Shape) = (
 /// one-byte page-cache budget: auto routes this indexed input external,
 /// after its estimate walk. Racing as [`EXTERNAL`], one open later.
 const AUTO_EXTERNAL: (Route, Shape) = (
-    Route::Indexed(IndexType::Auto),
+    Route::Indexed(LocationIndex::Auto),
     Shape {
         memory_available: Some((3 << 30) + 1),
         opens: 7,
@@ -293,7 +289,7 @@ const AUTO_EXTERNAL: (Route, Shape) = (
 /// Unknown memory: auto keeps reference-selected sparse and skips the
 /// estimate walk. Pass 0 opens the input in its place.
 const AUTO_UNKNOWN_MEMORY: (Route, Shape) = (
-    Route::Indexed(IndexType::Auto),
+    Route::Indexed(LocationIndex::Auto),
     Shape {
         memory_available: None,
         opens: 4,

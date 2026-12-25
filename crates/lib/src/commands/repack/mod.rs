@@ -22,7 +22,8 @@ use crate::commands::pbf_output::writer_from_header;
 use crate::read::input::InputSource;
 use crate::read::probe::require_indexdata;
 use crate::scan::classify::{KindClaims, KindSchedules};
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
+use crate::writer::Compression;
 
 const KINDS: [ElementKind; 3] = [ElementKind::Node, ElementKind::Way, ElementKind::Relation];
 const PHASE_MARKERS: [(&str, &str); 3] = [
@@ -31,80 +32,200 @@ const PHASE_MARKERS: [(&str, &str); 3] = [
     ("REPACK_RELATIONS_START", "REPACK_RELATIONS_END"),
 ];
 
-/// Per-run statistics from a repack operation.
-pub struct RepackStats {
-    pub blobs_written: u64,
-    pub elements_written: u64,
-    pub elements_per_blob: usize,
+/// Options of [`repack`].
+#[derive(Clone, Debug)]
+pub struct RepackOptions {
+    /// The most elements a blob may hold. The default is
+    /// [`DEFAULT_ELEMENT_CAP`](crate::block_builder::DEFAULT_ELEMENT_CAP), the
+    /// one [`BlockBuilder`](crate::block_builder::BlockBuilder) starts with.
+    ///
+    /// Fewer elements in a blob let a reader skip more of a file, and more of
+    /// them make fewer blobs to look at and often a smaller file. A blob has a
+    /// maximum size too: with a very high number the elements for one can exceed
+    /// it, which fails the call.
+    pub elements_per_blob: std::num::NonZeroUsize,
+    /// Compression of the output.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Buffered`](OutputBackend::Buffered) backend.
+    pub backend: Option<OutputBackend>,
+    /// Only the header and the probe for indexdata are read with `O_DIRECT`.
+    #[doc(hidden)]
+    pub direct_reads: bool,
+    /// Accept input without indexdata, at the cost of temporary files: see
+    /// [`repack`](repack#temporary-files). Input with indexdata on only some
+    /// of its blobs is refused all the same.
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the ones [`repack`] carries over.
+    pub header: HeaderOverrides,
 }
 
-impl RepackStats {
-    pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        writeln!(
-            w,
-            "Repacked {} elements into {} blobs (cap {} elements/blob)",
-            self.elements_written, self.blobs_written, self.elements_per_blob,
-        )?;
-
-        Ok(())
+impl Default for RepackOptions {
+    fn default() -> Self {
+        Self {
+            elements_per_blob: crate::block_builder::DEFAULT_ELEMENT_CAP,
+            compression: Compression::default(),
+            backend: None,
+            direct_reads: false,
+            allow_unindexed: false,
+            header: HeaderOverrides::default(),
+        }
     }
 }
 
-/// Re-encode `input` to `output` with a per-blob element cap of
-/// `elements_per_blob`. Element semantics are preserved: every element
-/// round-trips with its tags, refs, members, metadata, and DenseNodes
-/// encoding, at the OSM data model's precision: every output block is in
-/// the default framing, so a source block at another `granularity`, offset
-/// or `date_granularity` has its coordinates truncated to decimicrodegrees
-/// and its timestamps rounded down to whole seconds (`owned.rs`
-/// `output_timestamp_seconds`; docs/cli/commands.md "PBF rebuild
-/// precision"). Output is type-sorted (nodes, then ways, then relations);
-/// the `Sort.Type_then_ID` flag is propagated when the input has it.
+/// What [`repack`] wrote.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepackStats {
+    /// Nodes written.
+    pub nodes_written: u64,
+    /// Ways written.
+    pub ways_written: u64,
+    /// Relations written.
+    pub relations_written: u64,
+    /// Blobs of elements written. The header is not one.
+    pub blobs_written: u64,
+}
+
+impl RepackStats {
+    /// All elements written.
+    #[must_use]
+    pub fn elements_written(&self) -> u64 {
+        self.nodes_written + self.ways_written + self.relations_written
+    }
+
+    /// The command line's summary.
+    #[doc(hidden)]
+    pub fn write_summary(
+        &self,
+        elements_per_blob: std::num::NonZeroUsize,
+        w: &mut impl std::io::Write,
+    ) -> std::io::Result<()> {
+        writeln!(
+            w,
+            "Repacked {} elements into {} blobs (cap {elements_per_blob} elements/blob)",
+            self.elements_written(),
+            self.blobs_written,
+        )
+    }
+}
+
+/// Encode a PBF anew, with a given number of elements in each blob.
 ///
-/// The input is read in several passes, so it must be a regular file
-/// (`InvalidArgument` otherwise), and is pinned for the run
-/// (see [`PinnedInput`](crate::read::input::PinnedInput)); a caller's pin is
-/// used as it is. Where a later open cannot reach the pinned file, an input
-/// replaced mid-run fails with `InputReplaced` and nothing is published.
+/// - No blob holds more than
+///   [`elements_per_blob`](RepackOptions::elements_per_blob) elements. Many hold
+///   fewer: an input blob with that many or more of one kind is divided by
+///   itself, and what remains of it is a blob of its own. Smaller numbers can be
+///   put together with those of the blobs around them.
+/// - The output has all nodes first, then all ways, then all relations. Within
+///   each kind the elements stay in the order of the input; to sort them, see
+///   [`sort`](crate::transform::sort).
+///
+/// # Input
+///
+/// The input is read more than once, and pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin). Every blob is
+/// decoded. If a blob holds another kind of element than its indexdata claims,
+/// the call fails.
+///
+/// Blobs that [indexdata cannot describe](crate::transform#indexdata) are only
+/// accepted in input without any. Their elements are put with the others of
+/// their kind, and a blob without elements leaves nothing.
+///
+/// # Output
+///
+/// Every element is written, with its tags, nodes or members, and metadata.
+/// Where the input is more precise, coordinates are cut to 7 decimals of a
+/// degree and times rounded down to the second. Fields that pbfhogg does not know are
+/// dropped.
+///
+/// The output has a header of its own. It carries over whether the input is
+/// sorted, which is not checked, whether it has history, the source, the
+/// replication state and the bounding box. If the input declares
+/// `LocationsOnWays`, so does the output, and its ways keep their locations;
+/// locations that the input does not declare are dropped. What else pbfhogg can
+/// store with ways for later runs is dropped too.
+/// [`header`](RepackOptions::header) comes last.
+///
+/// # Temporary files
+///
+/// For input without indexdata, the encoded ways and relations are kept in
+/// temporary files in the directory of the unfinished output, until all nodes
+/// are written. They take a little more space than the ways and relations take in
+/// the output.
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::transform#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not a
+///   regular file, or this build lacks the feature that the output backend
+///   needs.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has no
+///   indexdata and [`allow_unindexed`](RepackOptions::allow_unindexed) is off, or
+///   only some of the blobs have it.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a blob holds
+///   another kind of element than its indexdata claims.
+///
+/// # Example
+///
+/// Put more elements in each blob, for a reader that takes the whole file.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::num::NonZeroUsize;
+/// use std::path::Path;
+///
+/// use pbfhogg::transform::{RepackOptions, repack};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// # let Some(elements_per_blob) = NonZeroUsize::new(64_000) else { return Ok(()) };
+/// let stats = repack(
+///     Path::new("denmark.osm.pbf"),
+///     Output::new(Path::new("dense.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     &RepackOptions {
+///         // A `NonZeroUsize`, here 64,000.
+///         elements_per_blob,
+///         ..RepackOptions::default()
+///     },
+///     host,
+/// )?;
+/// println!("{} elements in {} blobs", stats.elements_written(), stats.blobs_written);
+/// # Ok(())
+/// # }
+/// ```
 pub fn repack<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
-    elements_per_blob: std::num::NonZeroUsize,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &RepackOptions,
     host: &crate::host::Host,
 ) -> Result<RepackStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = repack_to(
-        input.into(),
-        &output,
-        elements_per_blob,
-        write,
-        overrides,
-        host,
-    )?;
+    let result = repack_to(input.into(), &output, options, host)?;
     output.publish()?;
     Ok(result)
 }
 
 /// [`repack`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn repack_to(
+fn repack_to(
     input: InputSource<'_>,
     output: &crate::output::BoundOutput,
-    cap: std::num::NonZeroUsize,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &RepackOptions,
     host: &crate::host::Entered<'_>,
 ) -> Result<RepackStats> {
-    let WriteOptions {
+    let RepackOptions {
+        elements_per_blob: cap,
         compression,
         backend,
         direct_reads: direct_io,
-        force,
-    } = *write;
+        allow_unindexed,
+        header: ref overrides,
+    } = *options;
     let elements_per_blob = cap.get();
 
     // The input is opened three times, each through its own open file
@@ -122,7 +243,7 @@ pub(crate) fn repack_to(
     let indexed = require_indexdata(
         input,
         direct_io,
-        force,
+        allow_unindexed,
         "input PBF has no blob-level indexdata. repack uses the parallel \
          per-kind classify pipeline, which needs indexdata to build per-kind \
          blob schedules.",
@@ -384,10 +505,12 @@ fn summarize(
         );
     }
 
+    let [nodes, ways, relations] = phases;
     RepackStats {
+        nodes_written: nodes.elements,
+        ways_written: ways.elements,
+        relations_written: relations.elements,
         blobs_written,
-        elements_written,
-        elements_per_blob,
     }
 }
 
@@ -724,23 +847,21 @@ mod byte_tests {
         let host = Host::for_tests();
         let blocks = fixture(indexed);
         write_fixture(&input, &blocks, locations, &host)?;
-        let write = WriteOptions {
-            compression,
-            force: !indexed,
-            ..WriteOptions::default()
-        };
-        let overrides = HeaderOverrides::default();
         let cap = NonZeroUsize::MIN.saturating_add(4);
+        let options = RepackOptions {
+            elements_per_blob: cap,
+            compression,
+            allow_unindexed: !indexed,
+            ..RepackOptions::default()
+        };
         let stats = repack(
             input.as_path(),
             Output::new(&actual, Overwrite::Refuse, &host.diagnostics)?,
-            cap,
-            &write,
-            &overrides,
+            &options,
             &host,
         )?;
         assert_eq!(
-            stats.elements_written,
+            stats.elements_written(),
             SHAPES.into_iter().flatten().sum::<usize>() as u64
         );
 
@@ -757,8 +878,8 @@ mod byte_tests {
             &crate::commands::output_header::OutputFacts::carry(
                 crate::commands::output_header::Ways::ReencodedWithLocations,
             ),
-            &overrides,
-            write.backend.unwrap_or(OutputBackend::Buffered),
+            &options.header,
+            OutputBackend::Buffered,
             &entered,
         )?;
         let blocks: Vec<_> = blocks

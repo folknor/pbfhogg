@@ -1,114 +1,155 @@
 //! Embed node coordinates in ways. Equivalent to `osmium add-locations-to-ways`.
 
 mod decode_all;
-pub mod external;
+mod external;
 
 use std::convert::Infallible;
-use std::str::FromStr;
 
 use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::input_front::InputFront;
 use crate::commands::way_locations::{
-    JoinOptions, NodeCounts, OverBudget, SparseNodes, StoreChoice, StoreLimit, StoreRequest,
-    Target, choose_store, count_nodes, estimate_exceeds, page_cache_budget_bytes, run_join,
-    write_indexed,
+    JoinOptions, JoinStats, NodeCounts, OverBudget, SparseNodes, StoreChoice, StoreLimit,
+    StoreRequest, Target, choose_store, count_nodes, estimate_exceeds, page_cache_budget_bytes,
+    run_join, scans_relations, write_indexed,
 };
 use crate::error::{Error, Result};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::tunables::{AUTO_ANON_HEADROOM_BYTES, AUTO_STORE_BUDGET_PCT};
-use crate::write::WriteOptions;
+use crate::write::OutputBackend;
+use crate::writer::Compression;
 
-pub use crate::commands::way_locations::Stats;
-
-/// Strategy for storing node coordinates during add-locations-to-ways.
+/// How [`add_locations_to_ways`] finds the location of each node of a way.
 ///
-/// `Auto` is the default. It runs sparse, the default before it, unless it
-/// has a known page-cache budget that the estimated sparse store exceeds:
-/// when the budget is unknown (every non-Linux target among others), or the
-/// available memory does not exceed the sparse run's fixed anon allowance,
-/// it keeps sparse rather than imposing external's scratch-disk demand on a
-/// caller who never asked for it. The routing threshold is a chosen point
-/// between two measured inputs, not a fitted crossover; see
-/// `reference/pipeline.md`.
+/// Both ways give the same elements and locations, if the indexdata and the
+/// lists of tag keys in the input are right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum IndexType {
-    /// Rank-indexed flat sparse array, sized at `referenced.total_count() * 8`
-    /// bytes. Workers store coordinates with relaxed `AtomicU64` mmap stores
-    /// at byte offset `RankedIdSet::numeric_rank_if_set(node_id) << 3` (not pwrites, so no
-    /// syscall per tuple). Works on any PBF. Runtime and page-cache behavior
-    /// depend on the input and host; see `reference/performance/add-locations-to-ways.md` for
-    /// measurements.
+pub enum LocationIndex {
+    /// Look nodes up in one table.
+    ///
+    /// The table is a temporary file, mapped into memory, of 8 bytes for each
+    /// node that ways refer to, whether the input has it or not, and of 8 bytes
+    /// if there is none. For input with
+    /// indexdata it can be a table in memory of all nodes instead, if the
+    /// [`Host`](crate::host::Host) knows of enough memory and
+    /// [`inject_prepass`](AddLocationsToWaysOptions::inject_prepass) is off.
+    /// This is the faster way as long as the table fits in memory, and slow
+    /// where it does not.
+    ///
+    /// The input need not be sorted.
     Sparse,
-    /// External join via double radix permutation. Uses bounded working
-    /// memory and sequential I/O, and requires sorted input with indexdata.
-    /// Its temporary-disk demand depends on the input; see
-    /// `reference/performance/add-locations-to-ways.md` for measurements.
+    /// Join the references of the ways with the nodes part by part, through
+    /// temporary files.
+    ///
+    /// No table of all locations has to fit in memory. The temporary files take
+    /// far more space than that of [`Sparse`](Self::Sparse). The input has to be
+    /// sorted and to have indexdata, and can have no more than 2^32 blobs of
+    /// ways, as many of nodes, and about 2^40 references from ways to nodes.
     External,
-    /// Selects a backend at runtime (the default). Unsorted or unindexed
-    /// input uses sparse. For sorted, indexed input, external is selected
-    /// when the estimated sparse store exceeds a fixed share of the
-    /// page-cache budget; when the budget is unknown, or the available
-    /// memory does not exceed the sparse run's anon allowance, sparse is
-    /// kept and the store estimate is skipped. An input whose indexdata
-    /// the external join would refuse runs sparse; a sparse choice against
-    /// a known budget is judged again on the exact store after the first
-    /// pass, and may switch to external there. See `reference/pipeline.md`
-    /// for the routing rule and `reference/performance/add-locations-to-ways.md` for measurements.
+    /// Choose between them.
+    ///
+    /// `Sparse` is chosen unless the input is sorted and has indexdata, and the
+    /// [`Host`](crate::host::Host) knows how much memory is available. It is also
+    /// chosen if that is little memory in all, or if the ranges of IDs in the
+    /// indexdata are not in order or reach very large IDs.
+    ///
+    /// Otherwise the choice is `External` if the table of `Sparse` is estimated to
+    /// be too large for the memory. The estimate counts every node, so for a file
+    /// with mostly nodes that are in no way it can be far too high. If the
+    /// estimate is small enough, but the table turns out to be too large when the
+    /// references of the ways have been read, the run goes on with `External`
+    /// after all.
+    ///
+    /// A run that fails with the one is not repeated with the other. Diagnostics
+    /// tell the choice and the reason.
     #[default]
     Auto,
 }
 
-/// Configuration for [`add_locations_to_ways`].
-#[derive(Clone, Copy, Debug)]
-pub struct AltwOptions {
+/// Options of [`add_locations_to_ways`].
+#[derive(Clone, Debug, Default)]
+pub struct AddLocationsToWaysOptions {
+    /// Write every node. Without it, a node that has no tags and is not itself a
+    /// member of a relation is dropped, whether a way refers to it or not.
     pub keep_untagged_nodes: bool,
-    /// Output compression, backend and the shared input flags. Without a
-    /// named backend the sparse paths write with the parallel writer and the
-    /// external join with the buffered one.
-    pub write: WriteOptions,
-    pub index_type: IndexType,
-    /// Emit the private WayMembers-v1 and SharedNodePins-v1 prepass metadata.
-    pub inject_prepass: bool,
-    /// Accept ways whose node references cannot be resolved, filling the
-    /// unresolved vertices with `(0, 0)`.
+    /// How the locations are found.
+    pub index: LocationIndex,
+    /// Store two more things with the ways, which only pbfhogg knows, for a
+    /// program that would otherwise have to read the file one more time to find
+    /// them out:
     ///
-    /// Off by default. A `(0, 0)` filler is Null Island, a real coordinate
-    /// off the coast of Ghana, so an unresolved reference written that way is
-    /// indistinguishable from a genuine one and silently relocates geometry.
-    /// Absence is not zero: with this off, an input that cannot be fully
-    /// resolved is refused rather than quietly degraded. Matches osmium's
-    /// `--ignore-missing-nodes` in name and in default.
+    /// - which nodes of a way are used more than once, by several ways or by one:
+    ///   [`Way::shared_node_pins`](crate::Way::shared_node_pins), which is
+    ///   `None` for a way without such a node. If a way with at least four
+    ///   references ends in the node it starts with, these two count once. A
+    ///   node that the input does not have is never marked;
+    /// - which ways are members of a relation with `type=multipolygon` or
+    ///   `type=boundary`: [`Blob::way_members`](crate::Blob::way_members), which
+    ///   needs
+    ///   [`BlobReader::set_parse_waymembers`](crate::BlobReader::set_parse_waymembers).
+    ///
+    /// The header of the output declares both. This needs input with indexdata.
+    /// Without this option neither is in the output, even if the input has them.
+    pub inject_prepass: bool,
+    /// Accept ways with nodes that the input does not have, and give these the
+    /// location (0, 0).
+    ///
+    /// Nothing tells such a location from a real one at that place, in the Gulf
+    /// of Guinea. Without this option the call fails if any node is missing.
     pub ignore_missing_nodes: bool,
+    /// Compression of the blobs that are encoded, all blobs of ways among them.
+    /// Blobs that are copied keep the compression they have.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Parallel`](OutputBackend::Parallel) backend with
+    /// [`LocationIndex::Sparse`], and the [`Buffered`](OutputBackend::Buffered)
+    /// one with [`LocationIndex::External`].
+    pub backend: Option<OutputBackend>,
+    /// Read the input with `O_DIRECT` where that is possible. Needs the
+    /// `linux-direct-io` feature.
+    ///
+    /// This covers the read of the header and the probe for indexdata that a run
+    /// starts with, and again if [`LocationIndex::Auto`] changes its choice. For input without indexdata it also covers the last of the passes
+    /// over the elements. Every other read of elements goes through the page
+    /// cache, so all of them for input with indexdata, and so do those of the
+    /// temporary files.
+    pub direct_reads: bool,
+    /// Accept input without indexdata, at the cost of decoding every blob, and
+    /// more than once. Input with indexdata on only some of its blobs is
+    /// refused all the same.
+    ///
+    /// It cannot be combined with [`LocationIndex::External`] or
+    /// [`inject_prepass`](Self::inject_prepass): see
+    /// [`validate`](Self::validate).
+    pub allow_unindexed: bool,
+    /// Header fields to write instead of the ones [`add_locations_to_ways`]
+    /// carries over.
+    pub header: HeaderOverrides,
 }
 
-impl AltwOptions {
-    /// Refuse option combinations in which `force` can never take effect,
-    /// before any input is opened. [`add_locations_to_ways`] calls it first.
-    ///
-    /// - A requested external index needs indexdata (its ID bucket ranges come
-    ///   from per-blob indexdata), so on an unindexed input it refuses and on
-    ///   an indexed one `force` does nothing. `IndexType::Auto` routes an
-    ///   unindexed input to sparse, so `force` stays meaningful there.
-    /// - `inject_prepass` attaches per-blob WayMembers metadata, which the
-    ///   decode-all fallback cannot do, so it needs indexdata too.
+impl AddLocationsToWaysOptions {
+    /// Check that the options can be combined. [`add_locations_to_ways`] does
+    /// this too, before it opens the input.
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` naming the refused combination.
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) if
+    /// [`allow_unindexed`](Self::allow_unindexed) is on together with
+    /// [`LocationIndex::External`] or [`inject_prepass`](Self::inject_prepass),
+    /// neither of which can do without indexdata.
     pub fn validate(&self) -> Result<()> {
-        if !self.write.force {
+        if !self.allow_unindexed {
             return Ok(());
         }
-        if self.index_type == IndexType::External {
+        if self.index == LocationIndex::External {
             return Err(Error::invalid_argument(
-                "add-locations-to-ways: force has no effect with the external index, \
+                "allow_unindexed cannot be combined with the external index, \
                  which requires indexed input because its ID bucket ranges come from \
                  per-blob indexdata",
             ));
         }
         if self.inject_prepass {
             return Err(Error::invalid_argument(
-                "add-locations-to-ways: force has no effect with inject_prepass, which \
+                "allow_unindexed cannot be combined with inject_prepass, which \
                  requires indexed input because the decode-all fallback cannot attach \
                  per-blob WayMembers metadata",
             ));
@@ -117,52 +158,147 @@ impl AltwOptions {
     }
 }
 
-/// Parse error for [`IndexType`].
-#[derive(Debug, Clone)]
-pub struct ParseIndexTypeError(String);
-
-impl std::fmt::Display for ParseIndexTypeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
+/// What [`add_locations_to_ways`] wrote.
+///
+/// Where a run copies or leaves out blobs without making sure that it checks how
+/// many elements each has, the numbers in their indexdata are in the fields that
+/// end in `claimed`. It may have checked some of them. Where the indexdata is
+/// wrong, these numbers can be too.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AddLocationsToWaysStats {
+    /// Nodes written, but for those in
+    /// [`nodes_copied_claimed`](Self::nodes_copied_claimed).
+    pub nodes_written: u64,
+    /// Nodes in copied blobs, as their indexdata has it, if the run did not make
+    /// sure that it is right.
+    pub nodes_copied_claimed: u64,
+    /// Nodes dropped, but for those in
+    /// [`nodes_dropped_claimed`](Self::nodes_dropped_claimed).
+    pub nodes_dropped: u64,
+    /// Nodes in the blobs of [`blobs_omitted`](Self::blobs_omitted), as their
+    /// indexdata has it.
+    pub nodes_dropped_claimed: u64,
+    /// Ways written.
+    pub ways_written: u64,
+    /// Relations written, but for those in
+    /// [`relations_copied_claimed`](Self::relations_copied_claimed).
+    pub relations_written: u64,
+    /// Relations in copied blobs, as their indexdata has it, if the run did not
+    /// make sure that it is right.
+    pub relations_copied_claimed: u64,
+    /// References of ways to nodes that the input does not have. A node counts
+    /// each time a way refers to it. Only with
+    /// [`ignore_missing_nodes`](AddLocationsToWaysOptions::ignore_missing_nodes)
+    /// can this be other than 0.
+    pub missing_locations: u64,
+    /// Input blobs copied as they were.
+    pub blobs_copied: u64,
+    /// Input blobs that were taken apart to write them anew, those that left
+    /// nothing to write included.
+    pub blobs_rewritten: u64,
+    /// Input blobs of nodes that were left out as a whole: by their list of tag
+    /// keys and their range of IDs, they hold no node to write.
+    pub blobs_omitted: u64,
 }
 
-impl std::error::Error for ParseIndexTypeError {}
+impl AddLocationsToWaysStats {
+    /// The result of a sparse run. A node blob it copies has had its claim held
+    /// exact when its coordinates were stored. A relation blob it copies has had
+    /// that only from the scan for relation members. Unindexed input is decoded
+    /// throughout, so nothing in it is a claim.
+    fn of_sparse(join: &JoinStats, options: &AddLocationsToWaysOptions, indexed: bool) -> Self {
+        let mut stats = Self::counted(join);
+        if indexed {
+            stats.move_unscanned_relations(options);
+        }
+        stats
+    }
 
-impl FromStr for IndexType {
-    type Err = ParseIndexTypeError;
+    /// The result of an external run. It decodes the node blobs that its join
+    /// reaches, and does not record which: those it copies are all taken as
+    /// claims, as are those it left out.
+    fn of_external(
+        external: &external::ExternalStats,
+        options: &AddLocationsToWaysOptions,
+    ) -> Self {
+        let mut stats = Self::counted(&external.join);
+        if options.keep_untagged_nodes {
+            stats.nodes_copied_claimed = std::mem::take(&mut stats.nodes_written);
+        }
+        // Part of the sum they were added to, blob by blob.
+        stats.nodes_dropped -= external.skipped_nodes;
+        stats.nodes_dropped_claimed = external.skipped_nodes;
+        stats.blobs_omitted = external.skipped_node_blobs;
+        stats.move_unscanned_relations(options);
+        stats
+    }
 
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s {
-            "sparse" => Ok(Self::Sparse),
-            "external" => Ok(Self::External),
-            "auto" => Ok(Self::Auto),
-            // Keep this rejected spelling in the public parser. Removing it
-            // changes the observable error for downstream callers that still
-            // submit the old value. The diagnostic preserves the measured
-            // pointer to sparse, and the CLI delegates here so its advice stays
-            // aligned with the library parser.
-            "dense" => Err(ParseIndexTypeError(
-                "index type 'dense' was removed in favor of 'sparse'. Sparse \
-                 (rank-indexed flat) is faster than dense at every measured \
-                 scale and works in regimes dense doesn't. Use 'sparse' \
-                 instead."
-                    .to_string(),
-            )),
-            _ => Err(ParseIndexTypeError(format!(
-                "unknown index type '{s}': expected 'sparse', 'external', or 'auto'"
-            ))),
+    fn counted(join: &JoinStats) -> Self {
+        Self {
+            nodes_written: join.nodes_written,
+            nodes_dropped: join.nodes_dropped,
+            ways_written: join.ways_written,
+            relations_written: join.relations_written,
+            missing_locations: join.missing_locations,
+            blobs_copied: join.blobs_passthrough,
+            blobs_rewritten: join.blobs_decoded,
+            ..Self::default()
         }
     }
-}
 
-impl std::fmt::Display for IndexType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Sparse => f.write_str("sparse"),
-            Self::External => f.write_str("external"),
-            Self::Auto => f.write_str("auto"),
+    fn move_unscanned_relations(&mut self, options: &AddLocationsToWaysOptions) {
+        if !scans_relations(options.keep_untagged_nodes, options.inject_prepass) {
+            self.relations_copied_claimed = std::mem::take(&mut self.relations_written);
         }
+    }
+
+    /// All input blobs that can hold elements.
+    #[must_use]
+    pub fn total_blobs(&self) -> u64 {
+        self.blobs_copied + self.blobs_rewritten + self.blobs_omitted
+    }
+
+    /// The command line's summary. Its first line has counts and claims in one
+    /// sum, which the run has already refused if it does not fit.
+    #[doc(hidden)]
+    pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        let written = self.nodes_written + self.nodes_copied_claimed;
+        let dropped = self.nodes_dropped + self.nodes_dropped_claimed;
+        writeln!(
+            w,
+            "add-locations-to-ways: {} nodes read, {written} written, {dropped} dropped, \
+             {} ways, {} relations, {} missing locations",
+            written + dropped,
+            self.ways_written,
+            self.relations_written + self.relations_copied_claimed,
+            self.missing_locations,
+        )?;
+        let claims: Vec<String> = [
+            (self.nodes_copied_claimed, "nodes written"),
+            (self.nodes_dropped_claimed, "nodes dropped"),
+            (self.relations_copied_claimed, "relations"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+        if !claims.is_empty() {
+            writeln!(
+                w,
+                "  Included above, per blob indexdata (unverified): {}",
+                claims.join(", ")
+            )?;
+        }
+        if self.blobs_copied > 0 {
+            writeln!(
+                w,
+                "  Blobs: {} passthrough, {} decoded",
+                self.blobs_copied, self.blobs_rewritten,
+            )?;
+        }
+
+        Ok(())
     }
 }
 
@@ -185,32 +321,126 @@ impl std::fmt::Display for ResolvedBackend {
     }
 }
 
-/// Embed node coordinates into ways.
+/// Give each way the locations of its nodes, so that a reader needs no node to
+/// draw it.
 ///
-/// Build a node coordinate index, then write the ways with their coordinates.
-/// Sparse ALTW first collects way references when the all-node store does
-/// not fit the page-cache budget, or when prepass metadata is requested.
+/// The locations are read back with
+/// [`Way::node_locations`](crate::Way::node_locations).
 ///
-/// If `keep_untagged_nodes` is false, nodes with zero tags are omitted from
-/// the output (their coordinates are still used for ways).
+/// - A node that has no tags and is not a member of a relation is dropped,
+///   unless
+///   [`keep_untagged_nodes`](AddLocationsToWaysOptions::keep_untagged_nodes) is
+///   on.
+/// - Locations that the ways have already are replaced: they are taken from the
+///   nodes of the input again. **An output that has lost nodes of its ways is
+///   therefore no input for another run**, which would fail for want of them,
+///   or with
+///   [`ignore_missing_nodes`](AddLocationsToWaysOptions::ignore_missing_nodes)
+///   replace good locations by (0, 0).
 ///
-/// The input is read in several passes, so it must be a regular file
-/// (`InvalidArgument` otherwise), and is pinned for the run
-/// (see [`InputSource::pin`]): a path is pinned here, a caller's
-/// [`PinnedInput`] is used as it is. Where a later open cannot reach the
-/// pinned file, an input replaced mid-run fails with `InputReplaced`.
+/// # Input
+///
+/// The input is read more than once, and pinned for the run: see
+/// [`InputSource::pin`](crate::read::input::InputSource::pin).
+///
+/// Whether it is sorted is not checked with [`LocationIndex::Sparse`], and
+/// which kind of element a blob holds, which IDs and how many, only for the
+/// blobs that are decoded. [`LocationIndex::External`] leaves out blobs of
+/// nodes by their lists of tag keys and ranges of IDs. If these are
+/// wrong, nodes that belong in the output can be missing from it without an
+/// error; see [`reindex`](crate::transform::reindex).
+///
+/// # Output
+///
+/// The elements stay in the order of the input. The output has a header of its
+/// own, which declares `LocationsOnWays`. It carries over whether the input is
+/// sorted and has history, the source, the replication state and the bounding
+/// box. [`header`](AddLocationsToWaysOptions::header) comes last.
+///
+/// If the input has indexdata, blobs of relations are copied, and with
+/// [`keep_untagged_nodes`](AddLocationsToWaysOptions::keep_untagged_nodes) those
+/// of nodes. Blobs of ways are rewritten with the new locations, and keep the
+/// tags, references and metadata as they are. Other nodes are encoded anew.
+///
+/// If it has none, all elements are encoded anew. This is also the only way
+/// that blobs which [indexdata cannot describe](crate::transform#indexdata) are
+/// accepted.
+///
+/// Elements that are encoded anew have their coordinates cut to 7 decimals of
+/// a degree and times rounded down to the second, and lose fields that pbfhogg
+/// does not know. The locations of the ways are cut to 7 decimals too.
+///
+/// # Temporary files
+///
+/// `scratch` takes the temporary files, and is removed at the end: see
+/// [`RunScratch::create`](crate::scratch::RunScratch::create). How much space
+/// they need depends on the [`index`](AddLocationsToWaysOptions::index).
+///
+/// # Errors
+///
+/// Besides the [errors every operation shares](crate::transform#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`MissingNodeLocations`](crate::ErrorKind::MissingNodeLocations): a way
+///   has a node that the input does not have, and
+///   [`ignore_missing_nodes`](AddLocationsToWaysOptions::ignore_missing_nodes) is
+///   off.
+/// - [`InvalidArgument`](crate::ErrorKind::InvalidArgument): the input is not a
+///   regular file, this build lacks the feature that the output backend needs,
+///   the [options cannot be combined](AddLocationsToWaysOptions::validate), or
+///   the host grants too few file descriptors for [`LocationIndex::External`].
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the input has no
+///   indexdata, and
+///   [`allow_unindexed`](AddLocationsToWaysOptions::allow_unindexed) is off, or
+///   only some of the blobs have it.
+/// - [`Unsorted`](crate::ErrorKind::Unsorted): with
+///   [`LocationIndex::External`], the header does not say that the input is
+///   sorted, or its blobs or the elements in one were seen not to be. Not every
+///   such case is noticed.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded blob
+///   was seen not to be what its indexdata claims. Not every such blob is
+///   noticed.
+/// - [`InvalidData`](crate::ErrorKind::InvalidData), besides for a PBF that
+///   cannot be decoded: a node of a way is in the input more than once, at
+///   different locations, or its location is not on the globe. This is so with
+///   [`ignore_missing_nodes`](AddLocationsToWaysOptions::ignore_missing_nodes)
+///   too. Also if the input exceeds the limits of [`LocationIndex::External`],
+///   or its indexdata claims more elements than can be counted.
+///
+/// # Example
+///
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::scratch::RunScratch;
+/// use pbfhogg::transform::{AddLocationsToWaysOptions, add_locations_to_ways};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let stats = add_locations_to_ways(
+///     Path::new("denmark.osm.pbf"),
+///     Output::new(Path::new("located.osm.pbf"), Overwrite::Refuse, &host.diagnostics)?,
+///     RunScratch::create(Path::new("."), host)?,
+///     &AddLocationsToWaysOptions::default(),
+///     host,
+/// )?;
+/// println!("{} ways have locations", stats.ways_written);
+/// # Ok(())
+/// # }
+/// ```
 pub fn add_locations_to_ways<'a>(
     input: impl Into<InputSource<'a>>,
     output: impl crate::output::BindOutput,
-    options: &AltwOptions,
-    overrides: &HeaderOverrides,
-    host: &crate::host::Host,
     scratch: crate::scratch::RunScratch,
-) -> Result<Stats> {
+    options: &AddLocationsToWaysOptions,
+    host: &crate::host::Host,
+) -> Result<AddLocationsToWaysStats> {
     let host = &host.enter()?;
     let output = crate::output::bind_unissued(output, &host.invocation)?;
     host.invocation.check()?;
-    let result = add_locations_to_ways_to(input, &output, options, overrides, host, &scratch)?;
+    let result = add_locations_to_ways_to(input, &output, &scratch, options, host)?;
     drop(scratch);
     output.publish()?;
     Ok(result)
@@ -218,14 +448,13 @@ pub fn add_locations_to_ways<'a>(
 
 /// [`add_locations_to_ways`] writing to a borrowed output it does not publish.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub(crate) fn add_locations_to_ways_to<'a>(
+fn add_locations_to_ways_to<'a>(
     input: impl Into<InputSource<'a>>,
     output: &crate::output::BoundOutput,
-    options: &AltwOptions,
-    overrides: &HeaderOverrides,
-    host: &crate::host::Entered<'_>,
     scratch: &crate::scratch::RunScratch,
-) -> Result<Stats> {
+    options: &AddLocationsToWaysOptions,
+    host: &crate::host::Entered<'_>,
+) -> Result<AddLocationsToWaysStats> {
     options.validate()?;
     // Every pass below opens the input again, each through its own open
     // file description (the front read, the header walks, the worker
@@ -243,27 +472,27 @@ pub(crate) fn add_locations_to_ways_to<'a>(
     // `way_locations::passthrough::build_schedule`). The reference-selected
     // sparse store and the external join check scratch space once their first
     // pass has the counts needed to size it.
-    let mut front = InputFront::open(input, options.write.direct_reads, host)?;
+    let mut front = InputFront::open(input, options.direct_reads, host)?;
     // Auto-select: sparse unless the input qualifies for external AND a
     // known page-cache budget is exceeded by the estimated store (see
-    // IndexType::Auto).
+    // LocationIndex::Auto).
     let allow_eager = !options.inject_prepass;
-    let (backend, route) = match options.index_type {
-        IndexType::Sparse => (
+    let (backend, route) = match options.index {
+        LocationIndex::Sparse => (
             ResolvedBackend::Sparse,
             SparseRoute::for_eager(front.indexed()? && allow_eager, host),
         ),
-        IndexType::External => (ResolvedBackend::External, SparseRoute::unlimited()),
-        IndexType::Auto => auto_select_backend(input, &mut front, allow_eager, host)?,
+        LocationIndex::External => (ResolvedBackend::External, SparseRoute::unlimited()),
+        LocationIndex::Auto => auto_select_backend(input, &mut front, allow_eager, host)?,
     };
 
     // External join has its own pipeline - dispatch early.
     if backend == ResolvedBackend::External {
-        return run_external(input, front, output, options, overrides, host, scratch);
+        return run_external(input, front, output, options, host, scratch);
     }
 
     let indexdata_present = front.require_indexdata(
-        options.write.force,
+        options.allow_unindexed,
         "input PBF has no blob-level indexdata. Without indexdata, every blob must be \
          decompressed and re-encoded (significantly slower).",
         host,
@@ -274,7 +503,7 @@ pub(crate) fn add_locations_to_ways_to<'a>(
     // why on stderr (the store fits, or no budget could justify external);
     // hinting external there would contradict that note.
     let hint_external =
-        options.index_type == IndexType::Sparse && indexdata_present && front.is_sorted()?;
+        options.index == LocationIndex::Sparse && indexdata_present && front.is_sorted()?;
     drop(front);
     if hint_external {
         crate::host::diag!(
@@ -290,7 +519,7 @@ pub(crate) fn add_locations_to_ways_to<'a>(
     }
 
     let request = StoreRequest {
-        direct_reads: options.write.direct_reads,
+        direct_reads: options.direct_reads,
         indexed: indexdata_present,
         inject_prepass: options.inject_prepass,
         budget: route.budget,
@@ -301,8 +530,8 @@ pub(crate) fn add_locations_to_ways_to<'a>(
         StoreChoice::Ready(nodes, shared) => (nodes, shared),
         StoreChoice::OverBudget(over) => {
             note_rerouted(&over, host);
-            let front = InputFront::open(input, options.write.direct_reads, host)?;
-            return run_external(input, front, output, options, overrides, host, scratch);
+            let front = InputFront::open(input, options.direct_reads, host)?;
+            return run_external(input, front, output, options, host, scratch);
         }
     };
 
@@ -310,18 +539,23 @@ pub(crate) fn add_locations_to_ways_to<'a>(
         keep_untagged_nodes: options.keep_untagged_nodes,
         inject_prepass: options.inject_prepass,
         ignore_missing_nodes: options.ignore_missing_nodes,
-        write: options.write,
+        direct_reads: options.direct_reads,
     };
-    run_join(
+    let stats = run_join(
         input,
         &join,
         shared.as_ref(),
         |sets| {
             if indexdata_present {
-                let target = Target::<Infallible>::Pbf(output);
-                return write_indexed(input, target, nodes, sets, &join, overrides, host, scratch);
+                let target = Target::<Infallible>::Pbf {
+                    output,
+                    compression: options.compression,
+                    backend: options.backend,
+                    header: &options.header,
+                };
+                return write_indexed(input, target, nodes, sets, &join, host, scratch);
             }
-            // `AltwOptions::validate` refuses `force` with `inject_prepass`,
+            // `validate` refuses `allow_unindexed` with `inject_prepass`,
             // so an unindexed input to inject into was refused above, and the
             // all-node store needs indexdata: neither reaches the decode-all
             // writer, which can attach no per-blob metadata.
@@ -335,16 +569,19 @@ pub(crate) fn add_locations_to_ways_to<'a>(
                 input,
                 output,
                 referenced,
-                options.keep_untagged_nodes,
                 sets.relation_member_nodes,
-                &options.write,
-                overrides,
+                options,
                 host,
                 scratch,
             )
         },
         host,
-    )
+    )?;
+    Ok(AddLocationsToWaysStats::of_sparse(
+        &stats,
+        options,
+        indexdata_present,
+    ))
 }
 
 /// The external join, chosen up front or by the post-pass-0 recheck. It
@@ -353,12 +590,12 @@ fn run_external(
     input: &PinnedInput,
     front: InputFront<'_>,
     output: &crate::output::BoundOutput,
-    options: &AltwOptions,
-    overrides: &HeaderOverrides,
+    options: &AddLocationsToWaysOptions,
     host: &crate::host::Entered<'_>,
     scratch: &crate::scratch::RunScratch,
-) -> Result<Stats> {
-    external::external_join_in(input, front, output, options, overrides, host, scratch)
+) -> Result<AddLocationsToWaysStats> {
+    let external = external::external_join_in(input, front, output, options, host, scratch)?;
+    Ok(AddLocationsToWaysStats::of_external(&external, options))
 }
 
 /// Say why auto left sparse after pass 0 counted the exact store.
@@ -593,7 +830,9 @@ mod tests {
         AUTO_ANON_HEADROOM_BYTES, AUTO_STORE_BUDGET_PCT, ResolvedBackend, page_cache_budget_bytes,
         route_sorted_indexed,
     };
-    use super::{AltwOptions, IndexType, add_locations_to_ways};
+    use super::{
+        AddLocationsToWaysOptions, AddLocationsToWaysStats, LocationIndex, add_locations_to_ways,
+    };
     use crate::block_builder::{BlockBuilder, HeaderBuilder, MemberData};
     use crate::commands::way_locations::store_estimate_bytes;
     use crate::commands::way_locations::test_host::sparse_test_host;
@@ -662,12 +901,12 @@ mod tests {
         keep_untagged_nodes: bool,
         inject_prepass: bool,
         ignore_missing_nodes: bool,
-    ) -> crate::Result<super::Stats> {
+    ) -> crate::Result<AddLocationsToWaysStats> {
         embed_with(
             host,
             input,
             output,
-            IndexType::Sparse,
+            LocationIndex::Sparse,
             keep_untagged_nodes,
             inject_prepass,
             ignore_missing_nodes,
@@ -678,11 +917,11 @@ mod tests {
         host: &Host,
         input: &Path,
         output: &Path,
-        index_type: IndexType,
+        index: LocationIndex,
         keep_untagged_nodes: bool,
         inject_prepass: bool,
         ignore_missing_nodes: bool,
-    ) -> crate::Result<super::Stats> {
+    ) -> crate::Result<AddLocationsToWaysStats> {
         let scratch = crate::scratch::RunScratch::create(input.parent().unwrap(), host).unwrap();
         let output =
             crate::output::Output::new(output, crate::output::Overwrite::Refuse, &host.diagnostics)
@@ -690,19 +929,16 @@ mod tests {
         add_locations_to_ways(
             input,
             output,
-            &AltwOptions {
+            scratch,
+            &AddLocationsToWaysOptions {
                 keep_untagged_nodes,
-                write: crate::write::WriteOptions {
-                    compression: Compression::None,
-                    ..crate::write::WriteOptions::default()
-                },
-                index_type,
+                index,
                 inject_prepass,
                 ignore_missing_nodes,
+                compression: Compression::None,
+                ..AddLocationsToWaysOptions::default()
             },
-            &super::HeaderOverrides::default(),
             host,
-            scratch,
         )
     }
 
@@ -888,7 +1124,16 @@ mod tests {
 
         let (host, mode) = sparse_test_host(Some(32 * GB));
         let output = dir.path().join("auto-prepass.pbf");
-        embed_with(&host, &sorted, &output, IndexType::Auto, true, true, false).unwrap();
+        embed_with(
+            &host,
+            &sorted,
+            &output,
+            LocationIndex::Auto,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
         assert!(mode.collected_refs.load(Relaxed));
         assert_eq!(mode.all_nodes.load(Relaxed), 0);
         let mut pinned = Vec::new();

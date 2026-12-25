@@ -3,16 +3,17 @@
 
 use crate::ElementReader;
 use crate::block_builder::BlockBuilder;
-use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{flush_local, writer_from_header};
 use crate::commands::way_locations::sparse::{Pass1Counters, SparseArrayIndex, StoreBuild};
 use crate::commands::way_locations::{
-    NodeIndex, Stats, altw_output_facts, fit_output, process_block,
+    JoinStats, NodeIndex, altw_output_facts, fit_output, process_block,
 };
 use crate::error::Result;
 use crate::idset::IdSet;
 use crate::read::input::PinnedInput;
-use crate::write::{OutputBackend, WriteOptions};
+use crate::write::OutputBackend;
+
+use super::AddLocationsToWaysOptions;
 
 /// Build the rank-indexed flat sparse array index from node blobs, as a pass
 /// of its own. Only the decode-all fallback (unindexed input under `--force`)
@@ -110,13 +111,11 @@ pub(super) fn write_output(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     referenced: IdSet,
-    keep_untagged_nodes: bool,
     relation_member_node_ids: Option<&IdSet>,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &AddLocationsToWaysOptions,
     host: &crate::host::Entered<'_>,
     scratch: &crate::scratch::RunScratch,
-) -> Result<Stats> {
+) -> Result<JoinStats> {
     host.invocation.marker("ALTW_PASS1_START");
     let index = build_node_index(input, scratch, referenced, host)?;
     host.invocation.marker("ALTW_PASS1_END");
@@ -125,10 +124,8 @@ pub(super) fn write_output(
         input,
         output,
         &index,
-        keep_untagged_nodes,
         relation_member_node_ids,
-        write,
-        overrides,
+        options,
         host,
     )?;
     host.invocation.marker("ALTW_PASS2_END");
@@ -141,22 +138,20 @@ fn write_output_decode_all(
     input: &PinnedInput,
     output: &crate::output::BoundOutput,
     index: &SparseArrayIndex,
-    keep_untagged_nodes: bool,
     relation_member_node_ids: Option<&IdSet>,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &AddLocationsToWaysOptions,
     host: &crate::host::Entered<'_>,
-) -> Result<Stats> {
-    let mut stats = Stats::default();
+) -> Result<JoinStats> {
+    let mut stats = JoinStats::default();
 
-    let reader = ElementReader::open_in(input, write.direct_reads, host)?;
+    let reader = ElementReader::open_in(input, options.direct_reads, host)?;
     let mut writer = writer_from_header(
         output,
-        write.compression,
+        options.compression,
         reader.header(),
         &altw_output_facts(false),
-        overrides,
-        write.backend.unwrap_or(OutputBackend::Parallel),
+        &options.header,
+        options.backend.unwrap_or(OutputBackend::Parallel),
         host,
     )?;
 
@@ -176,16 +171,17 @@ fn write_output_decode_all(
             let mut output = Vec::new();
             let mut refs_buf = Vec::new();
             let mut locations_buf = Vec::new();
-            let block_stats = process_block(
+            let mut block_stats = process_block(
                 &block,
                 &mut bb,
                 &mut output,
                 &NodeIndex::Sparse(index),
-                keep_untagged_nodes,
+                options.keep_untagged_nodes,
                 relation_member_node_ids,
                 &mut refs_buf,
                 &mut locations_buf,
             )?;
+            block_stats.blobs_decoded = 1;
             flush_local(&mut bb, &mut output)?;
             let (output, _) = fit_output(output, limits)?;
             Ok((output, block_stats))

@@ -1,14 +1,19 @@
 //! What `pbfhogg::transform` promises about its options, beside the tests of
 //! what each operation writes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pbfhogg::host::Host;
-use pbfhogg::transform::{ConcatenateOptions, ConcatenateStats, concatenate};
+use pbfhogg::transform::{
+    AddLocationsToWaysOptions, AddLocationsToWaysStats, ConcatenateOptions, ConcatenateStats,
+    LocationIndex, RepackOptions, add_locations_to_ways, concatenate, repack,
+};
 use pbfhogg::{CleanAttrs, ErrorKind, TypeFilter};
 
 use crate::common::{
-    read_normalized, test_host, test_scratch, write_base_pbf, write_base_pbf_non_indexed,
+    generate_nodes, generate_relations, generate_ways, heavy_host, read_normalized, test_host,
+    test_scratch, with_heavy_ticket, write_base_pbf, write_base_pbf_non_indexed,
+    write_multi_block_non_indexed_pbf, write_multi_block_test_pbf,
 };
 
 const NODES: TypeFilter = TypeFilter {
@@ -133,4 +138,228 @@ fn repair_with_a_filter_for_some_kinds_needs_cleaning() {
     }
     .validate()
     .expect("cleaning decodes every blob it writes");
+}
+
+/// The options no route can serve are refused before any file is looked for,
+/// and `validate` gives the refusal without a run.
+#[test]
+fn locations_without_indexdata_need_a_route_that_can_do_without() {
+    let dir = test_scratch();
+    let permitted = AddLocationsToWaysOptions {
+        allow_unindexed: true,
+        ..AddLocationsToWaysOptions::default()
+    };
+    permitted
+        .validate()
+        .expect("auto can take the sparse index");
+    for options in [
+        AddLocationsToWaysOptions {
+            index: LocationIndex::External,
+            ..permitted.clone()
+        },
+        AddLocationsToWaysOptions {
+            inject_prepass: true,
+            ..permitted
+        },
+    ] {
+        let run = add_locations_to_ways(
+            &dir.path().join("missing.osm.pbf"),
+            crate::common::out(dir.path().join("out.osm.pbf")),
+            crate::common::scratch_in(dir.path()),
+            &options,
+            &test_host(),
+        );
+        for err in [options.validate().err(), run.err()] {
+            let err = err.expect("refused");
+            assert!(
+                matches!(err.kind(), ErrorKind::InvalidArgument { .. }),
+                "{err:?}"
+            );
+        }
+    }
+}
+
+/// Blobs of 10 elements: three of nodes, of which only the first has one with
+/// tags, one of ways and one of relations.
+struct Located {
+    dir: pbfhogg_test_scratch::TestScratch,
+    indexed: PathBuf,
+    unindexed: PathBuf,
+}
+
+impl Located {
+    fn new() -> Self {
+        let dir = test_scratch();
+        let mut nodes = generate_nodes(30, 1);
+        nodes[0].tags = vec![("name", "kept")];
+        let ways = generate_ways(4, 1, 3, 1);
+        let relations = generate_relations(2, 1, 2, 1);
+        let indexed = dir.path().join("indexed.osm.pbf");
+        write_multi_block_test_pbf(&indexed, &nodes, &ways, &relations, 10);
+        let unindexed = dir.path().join("unindexed.osm.pbf");
+        write_multi_block_non_indexed_pbf(&unindexed, &nodes, &ways, &relations, 10);
+        Self {
+            dir,
+            indexed,
+            unindexed,
+        }
+    }
+
+    /// Run on `input` and check that the figures together are what is in the
+    /// output.
+    fn run(
+        &self,
+        input: &Path,
+        (index, keep_untagged_nodes, inject_prepass): (LocationIndex, bool, bool),
+        host: &Host,
+    ) -> AddLocationsToWaysStats {
+        let output = self.dir.path().join("out.osm.pbf");
+        let stats = add_locations_to_ways(
+            input,
+            crate::common::out_replace(&output),
+            crate::common::scratch_in(self.dir.path()),
+            &AddLocationsToWaysOptions {
+                keep_untagged_nodes,
+                index,
+                inject_prepass,
+                allow_unindexed: input == self.unindexed,
+                ..AddLocationsToWaysOptions::default()
+            },
+            host,
+        )
+        .expect("locations");
+        let nodes = read_normalized(&output).nodes.len() as u64;
+        assert_eq!(stats.nodes_written + stats.nodes_copied_claimed, nodes);
+        assert_eq!(
+            stats.nodes_dropped + stats.nodes_dropped_claimed,
+            30 - nodes
+        );
+        assert_eq!(stats.ways_written, 4);
+        assert_eq!(stats.relations_written + stats.relations_copied_claimed, 2);
+        assert_eq!(stats.missing_locations, 0);
+        assert_eq!(stats.total_blobs(), 5);
+        stats
+    }
+}
+
+/// What a run made sure of is counted, and what it copied or left out on the
+/// word of the indexdata is in the `claimed` fields, on every route.
+#[test]
+fn location_figures_keep_claims_apart_from_counts() {
+    use LocationIndex::{Auto, External, Sparse};
+
+    with_heavy_ticket(
+        1,
+        "location_figures_keep_claims_apart_from_counts",
+        |ticket| {
+            let fixture = Located::new();
+            let (indexed, unindexed) = (&fixture.indexed, &fixture.unindexed);
+            // The options are the index, keep_untagged_nodes and inject_prepass.
+            // The claims are nodes copied, nodes dropped and relations copied, the
+            // blobs those copied, rewritten and omitted.
+            for (input, options, claims, blobs) in [
+                // A scan for relation members checks every blob of relations.
+                (indexed, (Sparse, false, false), [0, 0, 0], [1, 4, 0]),
+                (indexed, (Sparse, true, false), [0, 0, 2], [4, 1, 0]),
+                (indexed, (Sparse, true, true), [0, 0, 0], [4, 1, 0]),
+                (indexed, (External, false, false), [0, 20, 0], [1, 2, 2]),
+                (indexed, (External, true, false), [30, 0, 2], [4, 1, 0]),
+                (indexed, (External, true, true), [30, 0, 0], [4, 1, 0]),
+                (unindexed, (Auto, false, false), [0, 0, 0], [0, 5, 0]),
+                (unindexed, (Auto, true, false), [0, 0, 0], [0, 5, 0]),
+            ] {
+                let stats = fixture.run(input, options, &heavy_host(ticket));
+                let what = format!("{options:?}, {}: {stats:?}", input.display());
+                assert_eq!(
+                    [
+                        stats.nodes_copied_claimed,
+                        stats.nodes_dropped_claimed,
+                        stats.relations_copied_claimed
+                    ],
+                    claims,
+                    "{what}"
+                );
+                assert_eq!(
+                    [
+                        stats.blobs_copied,
+                        stats.blobs_rewritten,
+                        stats.blobs_omitted
+                    ],
+                    blobs,
+                    "{what}"
+                );
+            }
+
+            let mut summary = Vec::new();
+            fixture
+                .run(indexed, (External, true, false), &heavy_host(ticket))
+                .write_summary(&mut summary)
+                .expect("summary");
+            assert_eq!(
+                String::from_utf8(summary).expect("utf-8"),
+                "add-locations-to-ways: 30 nodes read, 30 written, 0 dropped, 4 ways, 2 relations, \
+             0 missing locations\n  \
+             Included above, per blob indexdata (unverified): 30 nodes written, 2 relations\n  \
+             Blobs: 4 passthrough, 1 decoded\n"
+            );
+        },
+    );
+}
+
+/// The maximum holds for every blob, an input blob over it keeps its remainder
+/// to itself, and small ones are put together.
+#[test]
+fn repack_divides_and_joins_blobs() {
+    let dir = test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_multi_block_test_pbf(
+        &input,
+        &generate_nodes(25, 1),
+        &generate_ways(4, 1, 3, 1),
+        &generate_relations(2, 1, 2, 1),
+        10,
+    );
+    // Node blobs of 10, 10 and 5 elements.
+    let cases: [(Option<usize>, &[u64]); 3] = [
+        (Some(4), &[4, 4, 2, 4, 4, 2, 4, 1, 4, 2]),
+        (Some(20), &[20, 5, 4, 2]),
+        (None, &[25, 4, 2]),
+    ];
+    for (cap, blobs) in cases {
+        let mut options = RepackOptions::default();
+        if let Some(cap) = cap {
+            options.elements_per_blob = std::num::NonZeroUsize::new(cap).expect("not zero");
+        }
+        let output = dir.path().join("out.osm.pbf");
+        let stats = repack(
+            &input,
+            crate::common::out_replace(&output),
+            &options,
+            &test_host(),
+        )
+        .expect("repack");
+        assert_eq!(
+            (
+                stats.nodes_written,
+                stats.ways_written,
+                stats.relations_written
+            ),
+            (25, 4, 2)
+        );
+        assert_eq!(stats.elements_written(), 31);
+        assert_eq!(stats.blobs_written, blobs.len() as u64, "{cap:?}");
+        let mut held = Vec::new();
+        for blob in pbfhogg::BlobReader::from_path(&output).expect("open") {
+            if let pbfhogg::BlobDecode::OsmData(block) =
+                blob.expect("blob").decode().expect("decode")
+            {
+                held.push(block.elements().count() as u64);
+            }
+        }
+        assert_eq!(held, blobs, "{cap:?}");
+        assert_eq!(
+            format!("{:?}", read_normalized(&output)),
+            format!("{:?}", read_normalized(&input))
+        );
+    }
 }

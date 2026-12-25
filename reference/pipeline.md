@@ -863,13 +863,17 @@ Embeds node coordinates in ways. Index strategies (`--index-type`, default
 `auto`, which routes to one of the other two; `dense` was removed. See
 [performance/add-locations-to-ways.md](performance/add-locations-to-ways.md) for measured comparisons):
 
-**Sparse**: rank-indexed flat mmap. Builds an `IdSet` of
-way-referenced nodes. In pass 0, workers on the header walk's stream insert
+**Sparse**: one table of node locations. Indexed input without prepass
+injection can get a table of all nodes in memory, where the known page-cache
+budget has room for it: that skips pass 0 and the exact check after it. The
+rest of this section is about the other table, a rank-indexed flat mmap of the
+way-referenced nodes. It builds an `IdSet` of them. In pass 0, workers on the header walk's stream insert
 each admitted way blob's refs word-batched and atomically into sets reserved
 from the captured input size via `IdSet::lazy_file_bound`, including on
 unindexed input. Signed-chunk spill owners collect refs outside the
 reservation. The relation-member scan runs next, before any node is read,
-because retention needs its member set. On indexed input pass 1 is the
+because retention needs its member set; a run that keeps all nodes and injects
+no prepass fields skips it. On indexed input pass 1 is the
 node pass of the output: one ordered pool over the output schedule's node
 blobs decompresses each once, stores its coordinates, and writes the node
 blobs before the first way blob (every node blob on sorted input) from the
@@ -1356,7 +1360,7 @@ The two downstream consumers are:
   - File: `~/Programs/nidhogg/src/ingest/mod.rs:72-324`
 - **Merge path**: delegates entirely to `pbfhogg::apply_changes::merge(base, osc, output, &MergeOptions { .. })`
   - File: `~/Programs/nidhogg/src/merge.rs:6`
-  - Currently: zlib compression, the default `WriteOptions` (no direct I/O or io_uring), no locations_on_ways
+  - Currently: zlib compression, no direct I/O or io_uring, no locations_on_ways
   - `locations_on_ways` stays `false` by design: the ratified steady
     state re-runs `add-locations-to-ways` after each merge instead of
     maintaining coordinates through the diff (the earlier TODO to enable

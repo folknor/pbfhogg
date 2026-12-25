@@ -40,7 +40,6 @@ use std::process;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pbfhogg::CleanAttrs;
 use pbfhogg::ElementKind;
-use pbfhogg::altw::IndexType;
 use pbfhogg::geocode_index::builder::BuildConfig as GeocodeBuildConfig;
 use pbfhogg::subset::{
     ElementIds, ExtractManyOptions, ExtractOptions, FilterByTagsOptions, References,
@@ -48,9 +47,10 @@ use pbfhogg::subset::{
 };
 use pbfhogg::tags_count::TagCountSort;
 use pbfhogg::transform::{
-    ConcatenateOptions, MergeOptions, ReindexOptions, RenumberOptions, SortOptions,
+    AddLocationsToWaysOptions, ConcatenateOptions, DegradeFlags, DegradeOptions, DropSpec,
+    LocationIndex, MergeOptions, ReindexOptions, RenumberOptions, RepackOptions, SortOptions,
 };
-use pbfhogg::write::{OutputBackend, WriteOptions};
+use pbfhogg::write::OutputBackend;
 use pbfhogg::writer::Compression;
 use pbfhogg::{ElementId, HeaderOverrides, TagExpression, TypeFilter};
 
@@ -643,7 +643,7 @@ fn validate_command(
             let index_type = index_type
                 .resolve()
                 .map_err(|e| usage(&["add-locations-to-ways"], e))?;
-            if *force && index_type == IndexType::External {
+            if *force && index_type == LocationIndex::External {
                 return Err(usage(
                     &["add-locations-to-ways"],
                     "--force has no effect with --index-type external, which requires indexed \
@@ -1167,8 +1167,8 @@ fn parse_element_cap(value: &str) -> Result<std::num::NonZeroUsize, String> {
     }
 }
 
-fn parse_drop_ids(value: &str) -> Result<pbfhogg::degrade::DropSpec, String> {
-    pbfhogg::degrade::DropSpec::parse(value).map_err(|e| e.to_string())
+fn parse_drop_ids(value: &str) -> Result<DropSpec, String> {
+    DropSpec::parse(value).map_err(|e| e.to_string())
 }
 
 fn parse_output_header(value: &str) -> Result<pbfhogg::OutputHeaderEntry, String> {
@@ -1455,14 +1455,20 @@ enum IndexTypeArg {
 }
 
 impl IndexTypeArg {
-    fn resolve(self) -> Result<IndexType, Box<dyn std::error::Error>> {
+    fn resolve(self) -> Result<LocationIndex, Box<dyn std::error::Error>> {
         match self {
-            Self::Auto => Ok(IndexType::Auto),
-            Self::Sparse => Ok(IndexType::Sparse),
-            Self::External => Ok(IndexType::External),
-            Self::Dense => "dense".parse::<IndexType>().map_err(|error| {
-                format!("{error} For this command, pass --index-type sparse.").into()
-            }),
+            Self::Auto => Ok(LocationIndex::Auto),
+            Self::Sparse => Ok(LocationIndex::Sparse),
+            Self::External => Ok(LocationIndex::External),
+            // Kept so that the old value is refused with a pointer to what
+            // replaced it, instead of as unknown.
+            Self::Dense => Err(
+                "index type 'dense' was removed in favor of 'sparse'. Sparse \
+                 (rank-indexed flat) is faster than dense at every measured \
+                 scale and works in regimes dense doesn't. Use 'sparse' \
+                 instead. For this command, pass --index-type sparse."
+                    .into(),
+            ),
         }
     }
 }
@@ -1705,7 +1711,7 @@ enum Command {
         /// deterministically from their kind, ID, and SEED. Format: N:SEED
         /// (for example 5000:42).
         #[arg(long = "drop-ids", value_name = "N:SEED", value_parser = parse_drop_ids)]
-        drop_ids: Option<pbfhogg::degrade::DropSpec>,
+        drop_ids: Option<DropSpec>,
         /// Per-blob element cap on the decode path, the most elements any
         /// output data blob holds. Output blobs follow the input's blob
         /// boundaries, except under --unsort, which packs each kind
@@ -2120,9 +2126,10 @@ enum Command {
         ///              memory is unknown or below the sparse run's anon
         ///              allowance, sparse is kept. See reference/pipeline.md.
         ///              This is the default.
-        ///   sparse   - rank-indexed flat mmap array, sized at 8 bytes per
-        ///              referenced node. Works on any PBF and needs temporary
-        ///              disk equal to referenced_nodes * 8 bytes.
+        ///   sparse   - one table of node locations: a memory-mapped temporary
+        ///              file of 8 bytes per referenced node or, for indexed
+        ///              input with memory to spare, all nodes in memory. Does
+        ///              not need sorted input.
         ///   external - double radix join with bounded working memory and
         ///              sequential I/O. Requires sorted input with indexdata and
         ///              has high temporary-disk demand. See reference/performance/README.md.
@@ -2697,7 +2704,7 @@ fn indexdata_advice(command: &Command, leaf: &clap::ArgMatches) -> Option<&'stat
             inject_prepass,
             index_type,
             ..
-        } if *inject_prepass || index_type.resolve().ok() == Some(IndexType::External) => None,
+        } if *inject_prepass || index_type.resolve().ok() == Some(LocationIndex::External) => None,
         Command::ApplyChanges {
             locations_on_ways: true,
             ..
@@ -2986,21 +2993,15 @@ pub fn run() -> process::ExitCode {
                     force,
                     header,
                 } => {
-                    let overrides = header.overrides();
-                    let write = WriteOptions {
+                    let options = RepackOptions {
+                        elements_per_blob,
                         compression: compression.compression,
                         backend: output_backend(io.direct_io, uring.io_uring),
                         direct_reads: io.direct_io,
-                        force: force.force,
+                        allow_unindexed: force.force,
+                        header: header.overrides(),
                     };
-                    run_repack(
-                        &file,
-                        output.open(&host)?,
-                        elements_per_blob,
-                        &write,
-                        &overrides,
-                        &host,
-                    )
+                    run_repack(&file, output.open(&host)?, &options, &host)
                 }
                 Command::Degrade {
                     file,
@@ -3022,12 +3023,12 @@ pub fn run() -> process::ExitCode {
                     uring,
                     header,
                 } => {
-                    let overrides = header.overrides();
-                    let write = WriteOptions {
+                    let options = DegradeOptions {
                         compression: compression.compression,
                         backend: output_backend(io.direct_io, uring.io_uring),
                         direct_reads: io.direct_io,
-                        force,
+                        allow_unindexed: force,
+                        header: header.overrides(),
                     };
                     // One of the decode-path flags given is what asks for the
                     // re-encode (`degrade_reencodes`, which the advice shares).
@@ -3039,19 +3040,19 @@ pub fn run() -> process::ExitCode {
                         drop_ids.is_some(),
                     );
                     let unsort = if unsort {
-                        Some(pbfhogg::degrade::Unsort::CrossBlob)
+                        Some(pbfhogg::transform::Unsort::CrossBlob)
                     } else if unsort_intra {
-                        Some(pbfhogg::degrade::Unsort::IntraBlob)
+                        Some(pbfhogg::transform::Unsort::IntraBlob)
                     } else {
                         None
                     };
-                    let reencode = reencodes.then_some(pbfhogg::degrade::Reencode {
+                    let reencode = reencodes.then_some(pbfhogg::transform::Reencode {
                         block_cap: elements_per_blob,
                         unsort,
                         strip_locations,
                         drop_ids,
                     });
-                    let flags = pbfhogg::degrade::DegradeFlags {
+                    let flags = DegradeFlags {
                         reencode,
                         strip_indexdata,
                         strip_tagdata,
@@ -3060,7 +3061,7 @@ pub fn run() -> process::ExitCode {
                         corrupt_indexdata_kind,
                         strip_bbox,
                     };
-                    run_degrade(&file, output.open(&host)?, flags, &write, &overrides, &host)
+                    run_degrade(&file, output.open(&host)?, flags, &options, &host)
                 }
                 Command::Renumber {
                     file,
@@ -3430,26 +3431,22 @@ pub fn run() -> process::ExitCode {
                     tmp: _,
                 } => {
                     // `validate_command` refused the hidden `dense` value.
-                    let index_type = index_type.resolve()?;
-                    let overrides = header.overrides();
-                    let write = WriteOptions {
+                    let options = AddLocationsToWaysOptions {
+                        keep_untagged_nodes,
+                        index: index_type.resolve()?,
+                        inject_prepass,
+                        ignore_missing_nodes,
                         compression: compression.compression,
                         backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
-                        force,
-                    };
-                    let options = pbfhogg::altw::AltwOptions {
-                        keep_untagged_nodes,
-                        write,
-                        index_type,
-                        inject_prepass,
-                        ignore_missing_nodes,
+                        allow_unindexed: force,
+                        header: header.overrides(),
                     };
                     // The output is checked before the scratch directory is made,
                     // so a missing output directory reports the output.
                     let output = output.open(&host)?;
                     let scratch = paths.create_scratch(&host)?;
-                    run_add_locations_to_ways(&file, output, &options, &overrides, &host, scratch)
+                    run_add_locations_to_ways(&file, output, scratch, &options, &host)
                 }
                 Command::TimeFilter {
                     file,
@@ -4322,26 +4319,29 @@ fn run_sort(
 fn run_repack(
     file: &std::path::Path,
     output: pbfhogg::Output,
-    elements_per_blob: std::num::NonZeroUsize,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    options: &RepackOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::repack::repack(file, output, elements_per_blob, write, overrides, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("repack.summary"))?;
+    let stats = pbfhogg::transform::repack(file, output, options, host)?;
+    stats.write_summary(
+        options.elements_per_blob,
+        &mut host.diagnostics.summary_writer("repack.summary"),
+    )?;
     Ok(())
 }
 
 fn run_degrade(
     file: &std::path::Path,
     output: pbfhogg::Output,
-    flags: pbfhogg::degrade::DegradeFlags,
-    write: &WriteOptions,
-    overrides: &HeaderOverrides,
+    flags: DegradeFlags,
+    options: &DegradeOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::degrade::degrade(file, output, flags, write, overrides, host)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("degrade.summary"))?;
+    let stats = pbfhogg::transform::degrade(file, output, flags, options, host)?;
+    stats.write_summary(
+        flags,
+        &mut host.diagnostics.summary_writer("degrade.summary"),
+    )?;
     Ok(())
 }
 
@@ -4986,14 +4986,19 @@ fn run_extract_config(
 fn run_add_locations_to_ways(
     file: &std::path::Path,
     output: pbfhogg::Output,
-    options: &pbfhogg::altw::AltwOptions,
-    overrides: &HeaderOverrides,
-    host: &pbfhogg::host::Host,
     scratch: pbfhogg::scratch::RunScratch,
+    options: &AddLocationsToWaysOptions,
+    host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats =
-        pbfhogg::altw::add_locations_to_ways(file, output, options, overrides, host, scratch)?;
+    let stats = pbfhogg::transform::add_locations_to_ways(file, output, scratch, options, host)?;
     stats.write_summary(&mut host.diagnostics.summary_writer("altw.summary"))?;
+    // Any of them: three claims need not have a sum.
+    host::note_unverified_claims(
+        stats
+            .nodes_copied_claimed
+            .max(stats.nodes_dropped_claimed)
+            .max(stats.relations_copied_claimed),
+    );
     Ok(())
 }
 

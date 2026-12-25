@@ -126,3 +126,56 @@ a library test of export gated on `geojson` alone.
 
 Kind: coverage gap.
 
+## VER-180 - Options of the subset and transform operations no test runs through the library
+
+Reported by: the scouts, implementers and spar partners of the `subset` and
+`transform` entry points (2026-12-25); from test names, best effort.
+
+- No test shows that a fixed `parallelism` caps the workers of tags-filter's
+  reference route. They are scoped threads, which `built_pool_spawn_fail_at`
+  does not see. The single pass has a test.
+- No test runs the `subset` operations with each named output backend.
+  `output_backend.rs` covers apply-changes and add-locations-to-ways.
+- No test was seen for an empty expression slice together with `invert` and
+  the indexdata admission.
+- The command line does not offer `Uring` for `concatenate` with cleaning, a
+  type filter or repair, nor for `reindex` and `renumber`, and the library
+  accepts it. No test was seen that runs them.
+
+Kind: coverage gap.
+
+## VER-181 - verify has no time-filter check
+
+Reported by: the implementer of the `subset` filter entry points (2026-12-25);
+read from source.
+
+`brokkr run verify` has no check for time-filter, so nothing compares it with
+osmium on real data. Not measured whether the denmark files would allow one:
+they have no history.
+
+Kind: coverage gap.
+
+## VER-182 - fixed-resources-executor proves nothing on a dataset without nodes or ways
+
+Reported by: the implementer of the `transform` entry points (2026-12-25); not
+checked.
+
+The library scenario `fixed-resources-executor` now filters nodes and ways, so
+on a raw dataset that has neither it proves nothing, as its module comment
+says. Whether it should build its own input instead was not considered.
+
+Kind: coverage gap.
+
+## VER-183 - The cancellation inventory depends on a comment in commands/mod.rs
+
+Reported by: the scout of the `subset` entry points (2026-12-25); read from
+source.
+
+`cancellation_registry_accounts_for_public_library_command_modules`
+(`crates/lib/tests/cancel.rs`) reads `commands/mod.rs` as text. It counts every
+`pub mod` line, and `pub(crate) mod` lines only above the comment "// Used by
+one group.". A new private command declared below that comment and not
+registered is in neither list, so nothing fails.
+
+Kind: coverage gap.
+

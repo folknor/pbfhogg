@@ -11,7 +11,6 @@ use pbfhogg::debug::InstrumentSink;
 use pbfhogg::host::{Host, Invocation};
 
 use crate::common::fd_gate::{TestPool, pool};
-use pbfhogg::write::WriteOptions;
 
 /// add-locations-to-ways on the external backend, keeping untagged nodes.
 fn external_join(
@@ -19,20 +18,19 @@ fn external_join(
     output: &Path,
     host: &Host,
     scratch: pbfhogg::scratch::RunScratch,
-) -> pbfhogg::Result<pbfhogg::altw::Stats> {
-    pbfhogg::altw::add_locations_to_ways(
+) -> pbfhogg::Result<pbfhogg::transform::AddLocationsToWaysStats> {
+    pbfhogg::transform::add_locations_to_ways(
         input,
         crate::common::out(output),
-        &pbfhogg::altw::AltwOptions {
+        scratch,
+        &pbfhogg::transform::AddLocationsToWaysOptions {
             keep_untagged_nodes: true,
-            write: WriteOptions::default(),
-            index_type: pbfhogg::altw::IndexType::External,
+            index: pbfhogg::transform::LocationIndex::External,
             inject_prepass: false,
             ignore_missing_nodes: false,
+            ..Default::default()
         },
-        &Default::default(),
         host,
-        scratch,
     )
 }
 
@@ -256,8 +254,7 @@ fn external_stage_one_is_capped_by_the_pool_and_releases_before_stage_two() {
                 &host,
                 crate::common::scratch_in(dir.path()),
             )
-            .err()
-            .expect("below one worker refuses");
+            .expect_err("below one worker refuses");
             assert!(err.to_string().contains("host granted"), "{err}");
             assert_eq!(small.available(), 64 + 256 - 1);
         },

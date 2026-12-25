@@ -10,7 +10,7 @@
 // "Used by one group" as the inventory of commands. A group that has its
 // public module (`crate::changes`) keeps its commands private to the crate.
 #[cfg(feature = "transform")]
-pub mod altw;
+pub(crate) mod altw;
 #[cfg(feature = "changes")]
 pub(crate) mod apply_changes;
 #[cfg(feature = "transform")]
@@ -18,7 +18,7 @@ pub(crate) mod cat;
 #[cfg(feature = "inspect")]
 pub mod check;
 #[cfg(feature = "transform")]
-pub mod degrade;
+pub(crate) mod degrade;
 #[cfg(feature = "changes")]
 pub(crate) mod diff;
 #[cfg(feature = "inspect")]
@@ -38,7 +38,7 @@ pub(crate) mod merge_changes;
 #[cfg(feature = "transform")]
 pub(crate) mod renumber;
 #[cfg(feature = "transform")]
-pub mod repack;
+pub(crate) mod repack;
 #[cfg(feature = "transform")]
 pub(crate) mod sort;
 #[cfg(feature = "inspect")]

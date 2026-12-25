@@ -12,8 +12,7 @@
 
 use std::sync::atomic::Ordering;
 
-use pbfhogg::altw::{AltwOptions, IndexType, add_locations_to_ways};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::{AddLocationsToWaysOptions, LocationIndex, add_locations_to_ways};
 
 use crate::common::{TestNode, TestWay, generate_ways, write_multi_block_test_pbf};
 
@@ -45,16 +44,15 @@ fn run_failing(host: &pbfhogg::host::Host) -> String {
         add_locations_to_ways(
             &input,
             crate::common::out(&output),
-            &AltwOptions {
+            crate::common::scratch_in(dir.path()),
+            &AddLocationsToWaysOptions {
                 keep_untagged_nodes: false,
-                write: WriteOptions::default(),
-                index_type: IndexType::External,
+                index: LocationIndex::External,
                 inject_prepass: false,
                 ignore_missing_nodes: true,
+                ..Default::default()
             },
-            &pbfhogg::HeaderOverrides::default(),
             host,
-            crate::common::scratch_in(dir.path()),
         )
     }));
     match result {

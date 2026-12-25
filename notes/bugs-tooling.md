@@ -67,6 +67,25 @@ and where the feature does not exist, so CLI tests drop out of every sweep
 with nothing failing. Either the source-policy rule takes over the ban, or it
 checks that the pattern names every consumer feature.
 
+## TOOL-116 - The disallowed_methods comment in Cargo.toml names too few files
+
+Reported by: the scout of the `transform` entry points (2026-12-25); read from
+source.
+
+The comment beside `disallowed_methods = "allow"` in the root `Cargo.toml`
+says the lint is denied at module level in `crates/lib/src/commands/mod.rs`
+and `crates/cli/src/lib.rs`. `crates/lib/src/lib.rs` denies it for the whole
+library outside tests.
+
+## TOOL-117 - The OSC key rule is written twice with nothing holding it together
+
+Reported by: the review of the stray edits (2026-12-25); idea.
+
+The rule exists in `osc_sequence` (`crates/devkit/src/registry.rs`) and in
+`benches/lib/osc.lua`, with different refusal texts and no test that holds
+them together. The Lua side cannot call the Rust side, so a shared list of
+cases is the most that is possible.
+
 ## TOOL-060 - verify inspect-tags fails a NUL key instead of erroring
 
 Reported by: the spar accounting of the verify fixture chain, from a scout

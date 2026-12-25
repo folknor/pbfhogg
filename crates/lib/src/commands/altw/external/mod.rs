@@ -20,9 +20,9 @@
 //! table covers one partition at a time. See
 //! `reference/performance/add-locations-to-ways.md` for measurements.
 
-use super::Stats;
-use crate::commands::header_overrides::HeaderOverrides;
+use super::AddLocationsToWaysOptions;
 use crate::commands::input_front::InputFront;
+use crate::commands::way_locations::{JoinStats, scans_relations};
 use crate::error::Result;
 use crate::read::input::PinnedInput;
 
@@ -984,6 +984,15 @@ mod slot_layout_tests {
     }
 }
 
+/// What an external join read and wrote, and the part of it that it left out
+/// unseen: the node blobs whose claims say they hold neither a tagged node nor
+/// one a relation has. `join` counts their nodes, not their blobs.
+pub(super) struct ExternalStats {
+    pub(super) join: JoinStats,
+    pub(super) skipped_nodes: u64,
+    pub(super) skipped_node_blobs: u64,
+}
+
 /// The external join for add-locations-to-ways, writing to a borrowed output
 /// it does not publish, in scratch the caller owns.
 ///
@@ -994,7 +1003,7 @@ mod slot_layout_tests {
 /// There is deliberately no public entry point of its own: the external
 /// backend is reached only through
 /// [`add_locations_to_ways`](super::add_locations_to_ways) with
-/// [`IndexType::External`](super::IndexType::External) (or `Auto`), so
+/// [`LocationIndex::External`](super::LocationIndex::External) (or `Auto`), so
 /// backend selection, option validation and the missing-location policy
 /// have one owner and no route can publish `(0, 0)` placeholders the caller
 /// did not ask for. The policy is applied here, right after stage 2: the
@@ -1004,26 +1013,26 @@ mod slot_layout_tests {
 /// output write a refused run would otherwise finish and throw away.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_lines)]
-pub(crate) fn external_join_in(
+pub(super) fn external_join_in(
     input: &PinnedInput,
     mut front: InputFront<'_>,
     output: &crate::output::BoundOutput,
-    options: &super::AltwOptions,
-    overrides: &HeaderOverrides,
+    options: &AddLocationsToWaysOptions,
     host: &crate::host::Entered<'_>,
     scratch: &crate::scratch::RunScratch,
-) -> Result<Stats> {
-    let (keep_untagged_nodes, write, inject_prepass) = (
-        options.keep_untagged_nodes,
-        &options.write,
-        options.inject_prepass,
-    );
-    let (direct_io, force) = (write.direct_reads, write.force);
+) -> Result<ExternalStats> {
+    let AddLocationsToWaysOptions {
+        keep_untagged_nodes,
+        inject_prepass,
+        direct_reads: direct_io,
+        allow_unindexed,
+        ..
+    } = *options;
     // `front` is the caller's one read of the input's preconditions; it
     // answers the indexdata and sortedness refusals here and supplies the
     // header stage 4 writes from.
     let has_indexdata = front.require_indexdata(
-        force,
+        allow_unindexed,
         "external join requires indexdata for efficient blob filtering",
         host,
     )?;
@@ -1128,7 +1137,7 @@ pub(crate) fn external_join_in(
             // this stage at planet scale have been in pass A, with the scan
             // steady (reference/performance/add-locations-to-ways.md, "altw external pass A swings
             // with run history").
-            let rel_handle = if keep_untagged_nodes && !inject_prepass {
+            let rel_handle = if !scans_relations(keep_untagged_nodes, inject_prepass) {
                 None
             } else {
                 host.invocation.marker("EXTJOIN_RELATION_SCAN_START");
@@ -1445,122 +1454,120 @@ pub(crate) fn external_join_in(
     // Both stage threads return the typed crate::Error unchanged, so a
     // PlatformUnsupported raised by the output writer in stage 4 keeps its
     // kind (and exit code) across the join.
-    let mut stats = crate::threads::scope(&host.invocation, |scope| -> crate::Result<Stats> {
-        // Stage 3 is the router's only producer, so its parent owns the
-        // router's terminal state for every way it can end: a returned error
-        // aborts, success marks the producer done, and an unwind (anything
-        // that escapes `stage3_slot_reorder`, which cannot install its
-        // workers' guards before they exist) aborts through the guard.
-        // Without one of the three a stage 4 readiness wait never ends.
-        let s3_spawned = scope.spawn(move || -> crate::Result<()> {
-            let guard = coord_payloads::AbortOnDrop::new(router_ref, "stage 3");
-            host.invocation.marker("EXTJOIN_STAGE3_START");
-            let integrated = IntegratedInputs {
-                way_slot_starts: way_slot_starts_ref,
-                per_way_rcs: per_way_rcs_ref,
-                router: router_ref,
-                inject_prepass,
+    let mut stats =
+        crate::threads::scope(&host.invocation, |scope| -> crate::Result<ExternalStats> {
+            // Stage 3 is the router's only producer, so its parent owns the
+            // router's terminal state for every way it can end: a returned error
+            // aborts, success marks the producer done, and an unwind (anything
+            // that escapes `stage3_slot_reorder`, which cannot install its
+            // workers' guards before they exist) aborts through the guard.
+            // Without one of the three a stage 4 readiness wait never ends.
+            let s3_spawned = scope.spawn(move || -> crate::Result<()> {
+                let guard = coord_payloads::AbortOnDrop::new(router_ref, "stage 3");
+                host.invocation.marker("EXTJOIN_STAGE3_START");
+                let integrated = IntegratedInputs {
+                    way_slot_starts: way_slot_starts_ref,
+                    per_way_rcs: per_way_rcs_ref,
+                    router: router_ref,
+                    inject_prepass,
+                };
+                let result = stage3_slot_reorder(
+                    slot_bucket_ref_ref,
+                    total_slots,
+                    &integrated,
+                    num_workers,
+                    &host.invocation,
+                );
+                // An abort already raised keeps its first error; done after an
+                // abort is harmless (waiters check the abort first).
+                if let Err(error) = &result {
+                    router_ref.abort(error.clone());
+                }
+                router_ref.mark_producer_done();
+                guard.disarm();
+                if result.is_ok() && !router_ref.is_aborted() {
+                    host.invocation.marker("EXTJOIN_STAGE3_END");
+                }
+                result
+            });
+            let s3_handle = match s3_spawned {
+                Ok(handle) => handle,
+                // Stage 4 does not exist yet, so nothing waits on the router.
+                Err(e) => return Err(crate::Error::from(e).context("spawn stage 3 thread")),
             };
-            let result = stage3_slot_reorder(
-                slot_bucket_ref_ref,
-                total_slots,
-                &integrated,
-                num_workers,
-                &host.invocation,
-            );
-            // An abort already raised keeps its first error; done after an
-            // abort is harmless (waiters check the abort first).
-            if let Err(error) = &result {
-                router_ref.abort(error.clone());
-            }
-            router_ref.mark_producer_done();
-            guard.disarm();
-            if result.is_ok() && !router_ref.is_aborted() {
-                host.invocation.marker("EXTJOIN_STAGE3_END");
-            }
-            result
-        });
-        let s3_handle = match s3_spawned {
-            Ok(handle) => handle,
-            // Stage 4 does not exist yet, so nothing waits on the router.
-            Err(e) => return Err(crate::Error::from(e).context("spawn stage 3 thread")),
-        };
-        // A stage 4 failure aborts the router, so stage 3 stops at its next
-        // bucket claim instead of finishing the rest for nobody: on a returned
-        // error here, and through the guard on a panic. Failures inside the
-        // ordered pool abort earlier, before the pool joins its workers (see
-        // `S4Consumer` and the worker guards in `stage4_assembly`); this covers everything else (the schedule, the
-        // writer, the final flush). An abort already raised keeps its first
-        // error.
-        let s4_spawned = scope.spawn(move || -> crate::Result<Stats> {
-            let guard = coord_payloads::AbortOnDrop::new(router_ref, "stage 4");
-            host.invocation.marker("EXTJOIN_STAGE4_START");
-            let result = stage4_assembly(
-                input,
-                output,
-                header_ref,
-                blob_meta_ref,
-                router_ref,
-                per_way_rcs_ref,
-                way_slot_starts_ref,
-                keep_untagged_nodes,
-                rel_ids_ref,
-                member_way_ids_ref,
-                inject_prepass,
-                inject_metrics_ref,
-                write,
-                overrides,
-                host,
-            );
-            // Stage 4's workers have joined inside `stage4_assembly`, so the
-            // total is final; emitted on failure too, where an aborted wait
-            // is part of the story.
-            host.invocation
-                .counter("s4_readiness_wait_ns", router_ref.readiness_wait_ns());
-            if let Err(error) = &result {
-                router_ref.abort(error.clone());
-            }
-            guard.disarm();
-            if result.is_ok() {
-                host.invocation.marker("EXTJOIN_STAGE4_END");
-            }
-            result
-        });
+            // A stage 4 failure aborts the router, so stage 3 stops at its next
+            // bucket claim instead of finishing the rest for nobody: on a returned
+            // error here, and through the guard on a panic. Failures inside the
+            // ordered pool abort earlier, before the pool joins its workers (see
+            // `S4Consumer` and the worker guards in `stage4_assembly`); this covers everything else (the schedule, the
+            // writer, the final flush). An abort already raised keeps its first
+            // error.
+            let s4_spawned = scope.spawn(move || -> crate::Result<ExternalStats> {
+                let guard = coord_payloads::AbortOnDrop::new(router_ref, "stage 4");
+                host.invocation.marker("EXTJOIN_STAGE4_START");
+                let result = stage4_assembly(
+                    input,
+                    output,
+                    header_ref,
+                    blob_meta_ref,
+                    router_ref,
+                    per_way_rcs_ref,
+                    way_slot_starts_ref,
+                    rel_ids_ref,
+                    member_way_ids_ref,
+                    inject_metrics_ref,
+                    options,
+                    host,
+                );
+                // Stage 4's workers have joined inside `stage4_assembly`, so the
+                // total is final; emitted on failure too, where an aborted wait
+                // is part of the story.
+                host.invocation
+                    .counter("s4_readiness_wait_ns", router_ref.readiness_wait_ns());
+                if let Err(error) = &result {
+                    router_ref.abort(error.clone());
+                }
+                guard.disarm();
+                if result.is_ok() {
+                    host.invocation.marker("EXTJOIN_STAGE4_END");
+                }
+                result
+            });
 
-        // Every started parent is joined explicitly and flattened to a
-        // Result before any error is chosen: an early return here would
-        // leave a parent to the scope's join pass, which re-raises its panic
-        // over the error this body returns.
-        let join_s3 = |handle: crate::threads::Handle<'_, '_, '_, crate::Result<()>>| {
-            handle
+            // Every started parent is joined explicitly and flattened to a
+            // Result before any error is chosen: an early return here would
+            // leave a parent to the scope's join pass, which re-raises its panic
+            // over the error this body returns.
+            let join_s3 = |handle: crate::threads::Handle<'_, '_, '_, crate::Result<()>>| {
+                handle
+                    .join()
+                    .map_err(|payload| crate::error::panic_error("stage 3 thread", payload))
+                    .and_then(|r| r)
+            };
+            let s4_handle = match s4_spawned {
+                Ok(handle) => handle,
+                Err(e) => {
+                    // Stage 3 stops at its next bucket claim. A startup priority
+                    // rule, not a root-cause claim: the refusal is returned even
+                    // if stage 3 recorded an error of its own meanwhile.
+                    let e = crate::Error::from(e).context("spawn stage 4 thread");
+                    router_ref.abort(e.clone());
+                    drop(join_s3(s3_handle));
+                    return Err(e);
+                }
+            };
+            let s3_res = join_s3(s3_handle);
+            let s4_res = s4_handle
                 .join()
-                .map_err(|payload| crate::error::panic_error("stage 3 thread", payload))
-                .and_then(|r| r)
-        };
-        let s4_handle = match s4_spawned {
-            Ok(handle) => handle,
-            Err(e) => {
-                // Stage 3 stops at its next bucket claim. A startup priority
-                // rule, not a root-cause claim: the refusal is returned even
-                // if stage 3 recorded an error of its own meanwhile.
-                let e = crate::Error::from(e).context("spawn stage 4 thread");
-                router_ref.abort(e.clone());
-                drop(join_s3(s3_handle));
-                return Err(e);
-            }
-        };
-        let s3_res = join_s3(s3_handle);
-        let s4_res = s4_handle
-            .join()
-            .map_err(|payload| crate::error::panic_error("stage 4 thread", payload))
-            .and_then(|r| r);
+                .map_err(|payload| crate::error::panic_error("stage 4 thread", payload))
+                .and_then(|r| r);
 
-        // Prefer the stage 3 error if both failed (it's usually the root
-        // cause - stage 4 typically errors only because of an abort that
-        // stage 3 or the writer raised).
-        s3_res?;
-        s4_res
-    })?;
+            // Prefer the stage 3 error if both failed (it's usually the root
+            // cause - stage 4 typically errors only because of an abort that
+            // stage 3 or the writer raised).
+            s3_res?;
+            s4_res
+        })?;
 
     let s3_faults_after = crate::debug::read_page_faults(&host.invocation);
     for i in 0..slot_bucket_count {
@@ -1609,7 +1616,7 @@ pub(crate) fn external_join_in(
         );
     }
 
-    stats.missing_locations = missing_locations;
+    stats.join.missing_locations = missing_locations;
 
     if inject_prepass {
         let member_ways = member_way_ids_ref.map_or(0, crate::idset::IdSet::len);

@@ -4,8 +4,7 @@
 
 use std::sync::atomic::Ordering;
 
-use pbfhogg::altw::{AltwOptions, IndexType, add_locations_to_ways};
-use pbfhogg::write::WriteOptions;
+use pbfhogg::transform::{AddLocationsToWaysOptions, LocationIndex, add_locations_to_ways};
 
 use crate::common::{
     TestNode, TestWay, generate_nodes, generate_ways, snapshot_dir, write_multi_block_test_pbf,
@@ -47,19 +46,19 @@ fn fault_injection_altw_stage3_bucket_panic_surfaces_and_cleans_scratch() {
                 add_locations_to_ways(
                     &input,
                     crate::common::out(&output),
-                    &AltwOptions {
+                    crate::common::scratch_in(dir.path()),
+                    &AddLocationsToWaysOptions {
                         keep_untagged_nodes: false,
                         // No `force`: the external index refuses it (it needs the
                         // fixture's indexdata), which used to fail this run before
                         // stage 3 and pass the test without the hook ever firing.
-                        write: WriteOptions::default(),
-                        index_type: IndexType::External,
+                        allow_unindexed: false,
+                        index: LocationIndex::External,
                         inject_prepass: false,
                         ignore_missing_nodes: true,
+                        ..Default::default()
                     },
-                    &pbfhogg::HeaderOverrides::default(),
                     &host,
-                    crate::common::scratch_in(dir.path()),
                 )
             }));
 
@@ -126,16 +125,15 @@ fn run_with_refused_spawn(test: &str, worker: usize, hold_bucket0: bool) {
             add_locations_to_ways(
                 &input,
                 crate::common::out(&output),
-                &AltwOptions {
+                crate::common::scratch_in(dir.path()),
+                &AddLocationsToWaysOptions {
                     keep_untagged_nodes: false,
-                    write: WriteOptions::default(),
-                    index_type: IndexType::External,
+                    index: LocationIndex::External,
                     inject_prepass: false,
                     ignore_missing_nodes: true,
+                    ..Default::default()
                 },
-                &pbfhogg::HeaderOverrides::default(),
                 &host,
-                crate::common::scratch_in(dir.path()),
             )
         }));
         let err = match result {
@@ -217,16 +215,15 @@ fn a_router_abort_stops_the_stage4_passthrough_prefix() {
             add_locations_to_ways(
                 &input,
                 crate::common::out(&output),
-                &AltwOptions {
+                crate::common::scratch_in(dir.path()),
+                &AddLocationsToWaysOptions {
                     keep_untagged_nodes: true,
-                    write: WriteOptions::default(),
-                    index_type: IndexType::External,
+                    index: LocationIndex::External,
                     inject_prepass: false,
                     ignore_missing_nodes: true,
+                    ..Default::default()
                 },
-                &pbfhogg::HeaderOverrides::default(),
                 &host,
-                crate::common::scratch_in(dir.path()),
             )
         }));
         let err = match result {

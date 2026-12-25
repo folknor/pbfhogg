@@ -1,7 +1,4 @@
-//! [`OutputBackend`], the choice of writer for a PBF, and [`WriteOptions`],
-//! the bundle taken by operations that have no options of their own yet.
-
-use crate::write::compression::Compression;
+//! [`OutputBackend`], the choice of writer for a PBF.
 
 /// How a PBF is written to its file.
 ///
@@ -56,26 +53,4 @@ impl OutputBackend {
     pub const fn supports_copy_range(self) -> bool {
         matches!(self, Self::Buffered | Self::Parallel | Self::Uring)
     }
-}
-
-/// The settings of a PBF-writing operation that has no options struct of its
-/// own yet.
-///
-/// It is not an example to follow, and goes when the last such operation has
-/// one: `compression`, `backend`, `direct_reads` and `allow_unindexed` (here
-/// `force`) are then fields of each operation's options, where that operation
-/// gives them an effect.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WriteOptions {
-    /// Compression of the blobs the command encodes. A blob a command copies
-    /// whole keeps the compression it has.
-    pub compression: Compression,
-    /// Which writer to build. `None` leaves it to the operation.
-    pub backend: Option<OutputBackend>,
-    /// Open the input with `O_DIRECT` for the reads that have a direct path.
-    /// Independent of [`backend`](WriteOptions::backend).
-    pub direct_reads: bool,
-    /// Proceed on input lacking blob-level indexdata, where the command
-    /// would otherwise refuse.
-    pub force: bool,
 }

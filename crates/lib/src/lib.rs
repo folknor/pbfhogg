@@ -335,9 +335,6 @@ pub use commands::export;
 pub use commands::header_overrides::OutputHeaderEntry;
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 pub use commands::header_overrides::{FieldOverride, HeaderOverrides};
-#[cfg(feature = "transform")]
-#[doc(hidden)]
-pub use commands::{altw, degrade, repack};
 #[cfg(feature = "inspect")]
 #[doc(hidden)]
 pub use commands::{check, digest, inspect, tags_count};

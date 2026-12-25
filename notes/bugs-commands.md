@@ -171,5 +171,235 @@ established.
   first" and "time-filter at the point the changes start from".
 - The internal errors of `commands/tags_count/` (`table.rs`, `tally.rs`) say
   "inspect tags:", though `tags_count` is its own public operation.
-- The doc of `Stats::write_summary` in `commands/way_locations/mod.rs` says it
-  prints to stderr; it writes to the writer it is given.
+- The refusals of cat and renumber, now reached through
+  `pbfhogg::transform`, name commands that are nowhere in that API: "cat holds
+  a file descriptor per distinct input" and "cat fewer files per call"
+  (`commands/cat/mod.rs`), "a deduplicating cat holds" and "Cat dedupe requires
+  sorted inputs" (`commands/cat/dedupe.rs`), "renumber:" and "renumber
+  requires" (`commands/renumber/`). `docs/cli/commands.md` says the library's
+  text names no command or flag. Command line tests may match the texts; that
+  was not looked up.
+
+## CMD-129 - Some extract routes report a bad header without the file name
+
+Reported by: the scout and the implementer of the `subset` extract entry points
+(2026-12-25); read from source, not reproduced.
+
+In `commands/extract/`, `complete.rs`, `smart.rs` and two places in
+`simple.rs` call `to_headerblock()?` with no `locate_error`, where
+`multi::probe_header` and the unsorted simple route add the location.
+`Blob::to_headerblock` passes none to the decoder, so a leading header that
+does not decode inside a sound frame should give a library caller, and the
+command line, an error that does not name the file.
+
+Unverified, the same shape in cat: `write_type_passthrough`
+(`commands/cat/mod.rs`) locates decoding and size errors of a blob without
+indexdata, but not those of `process_block` and `flush_local`, so an error in
+metadata or coordinates there may name neither file nor blob.
+
+## CMD-130 - apply_changes compares paths where the base is pinned
+
+Reported by: the spar on the extract entry points (2026-12-25); read from
+source, not run.
+
+`commands/apply_changes/rewrite.rs` refuses an output that is its base by
+`path_guard::same_file` on the path of the `InputSource`. For a base the caller
+pinned earlier, that path may by now name another file: the check then refuses
+a harmless output, or passes one that replaces the pinned file under its new
+name. An unlinked name passes, and a name that cannot be resolved fails the
+call with `Io` although the pin works.
+
+## CMD-131 - A huge worker count panics or starts that many threads
+
+Reported by: the spar on the `subset` filter entry points (2026-12-25); read
+from source, not run.
+
+`ElementReader::decode_threads(n)` only raises 0 to 1, and `par_map_reduce`
+(`read/reader.rs`) then does `Vec::with_capacity(worker_count)`, so
+`usize::MAX` panics with a capacity overflow and a count such as 100,000 tries
+to start that many threads. No upper limit exists. By reading only, the same
+reservation may be reachable in the geocode builder (`pass1_5.rs`,
+`decode_threads`) and the parallel gzip writer (`write/parallel_gzip.rs`).
+The same reservation was removed from `JoinedPool::build`.
+
+## CMD-132 - The extract config ignores keys it does not know
+
+Reported by: the scouts of the extract entry points (2026-12-25); read from
+source, not run.
+
+`parse_extract_config` (`commands/extract/mod.rs`) looks up `output`, `bbox`,
+`polygon`, `polygon_file` and `directory`, and nothing refuses other keys.
+`osmium extract` takes a per-extract `output_header` object, so a config moved
+over from osmium that sets one, or one with a mistyped key, would run and
+silently write other headers than asked for. Neither DEVIATIONS.md nor the
+parity pages record the gap. `extract_many` likewise applies one set of options
+to every region. Open: refuse unknown keys, or support `output_header`.
+
+## CMD-133 - A polygon ring of a few decimicrodegrees has no orientation
+
+Reported by: the spar on the extract entry points (2026-12-25); read from
+source, not run.
+
+`orient` in `commands/extract/polygon.rs` works out which way round a ring goes
+with osmium's untranslated shoelace sum. For a ring a few units of 10^-7 degree
+across and far from the origin, such as a square from (100.0000000,
+50.0000000) to (100.0000005, 50.0000005), the products cancel to zero in
+`f64`. Both spellings of the ring are then taken as clockwise and end up in
+opposite directions, and nodes on its edges can be decided differently.
+`require_area` measures from the first vertex and accepts the ring. The
+arithmetic is osmium's on purpose, and the docs of `Polygon` mention the case.
+Open: whether to keep the parity.
+
+## CMD-134 - Which node coordinate spatial selection uses is not documented
+
+Reported by: the implementer of the extract entry points (2026-12-25);
+unverified.
+
+`Element::lat` and `lon` convert the nanodegree value to degrees, while
+`decimicro_lat` and `decimicro_lon` scale to 10^-7 degree, truncating. For a
+PBF finer than 10^-7 degree the two can name different places. Extract uses the
+second. `Region::contains_decimicro` says which to feed it, but no reference
+document says which one spatial selection uses.
+
+## CMD-135 - tags-filter says pass 2 skipped blobs by tag index
+
+Reported by: the scout of the `subset` filter entry points (2026-12-25); read
+from source.
+
+`commands/tags_filter/pbf.rs` emits "pass 2: N blobs skipped by type/tag
+index". Pass 2 picks blobs by kind alone. Users see the text on stderr, so it
+was left for a change that means to alter output.
+
+## CMD-136 - Extract summaries and counters keep names that no longer fit
+
+Reported by: the implementers of the `subset` entry points (2026-12-25); read
+from source.
+
+- The extract summary says "in bbox" for a polygon region too; the statistic is
+  now `nodes_in_region`. It belongs with "CLI output contract" in
+  `notes/todo.md`.
+- The sidecar counters `extract_nodes_in_bbox` likewise.
+- `multi_extract_nodes_written` holds only the nodes in the regions, not all
+  nodes written. Benches may read it.
+- Other counters and markers follow the old operation names
+  (`timefilter_dropped_deleted`, `GETID_SCAN_START`, the `TAGSFILTER_` set).
+  They serve the benches and were left alone on purpose.
+
+## CMD-137 - getid's relation closure may not look for cancellation
+
+Reported by: the scouts of the `subset` filter entry points (2026-12-25);
+unverified, no latency measured.
+
+`close_relations` in `commands/getid/mod.rs` sorts the edges and walks the
+closure without a cancellation checkpoint in the walk, where the walk of
+tags-filter looks every so many steps.
+
+## CMD-138 - A second writing session on one output is reported as Internal
+
+Reported by: the scouts of the `subset` filter entry points (2026-12-25);
+unverified, not run.
+
+`output.rs` gives `Internal` when a `BoundOutput` that already had a writing
+session gets a second one. It is a mistake of the caller in the order of
+calls, which `InvalidArgument` is documented for. Which kind is meant is not
+established.
+
+## CMD-139 - What diff answers for a type filter of nothing
+
+Reported by: the implementer of the `transform` entry points (2026-12-25);
+unverified, read from source.
+
+`CompareOptions::type_filter` (public through `pbfhogg::changes`) is an
+`Option<TypeFilter>`. With `Some(TypeFilter::none())` nothing is compared, so
+two files that differ would count as equal. The command line cannot ask for
+it. It may deserve a sentence in the docs or a refusal. Also open:
+`ConcatenateOptions::type_filter` is a plain `TypeFilter` with every kind as
+its default, and here `None` and every kind mean the same; the two should
+agree.
+
+## CMD-140 - time-filter takes one timestamp, osmium up to two
+
+Reported by: the scouts of the `subset` filter entry points (2026-12-25); read
+from source.
+
+`osmium time-filter` takes no timestamp (now), one, or two (a range). pbfhogg
+takes exactly one. Neither DEVIATIONS.md nor the parity pages say so.
+
+## CMD-141 - Renumber's dropped replication state has no deviation entry
+
+Reported by: the scout of the `transform` entry points (2026-12-25);
+unverified, osmium was read and not run.
+
+osmium renumber copies the input header (`command_renumber.cpp`) and libosmium
+reads and writes the replication fields, so it keeps the replication state.
+pbfhogg drops it. DEVIATIONS.md has no entry for the difference.
+
+## CMD-142 - repack and the range merge create scratch late
+
+Reported by: the scout of the `transform` entry points (2026-12-25); read from
+source.
+
+ADR-0018 turns down scratch that an operation creates by itself, late. `sort`
+and `merge` do that inside the range merge
+(`commands/blob_merge/sweep/ranges.rs`), and repack does it on its first
+non-node frame without indexdata (`commands/repack/`, under the staging
+parent), which can need room for the encoded ways and relations beside the
+staging file. The command reference names all three. The ADR should name them as
+exceptions.
+
+## CMD-143 - notes/altw.md calls sparse the default index type
+
+Reported by: the scouts of the `transform` entry points (2026-12-25); read
+from source.
+
+The default is `auto`. The note also links the old `src/commands/altw` paths.
+
+## CMD-144 - degrade's corruption flags are described inexactly
+
+Reported by: the scouts of the `transform` entry points (2026-12-25); read
+from source.
+
+- A comment in `commands/degrade/mod.rs` calls the emitted index v2; the
+  encoder writes a later version.
+- `docs/cli/commands.md` says `--corrupt-indexdata` inflates `count` and
+  `max_id` by 1,000,000. Both saturate, so an ID at the maximum does not
+  widen.
+- The "Proceeding without indexdata" row for header-only degrade does not say
+  that the indexdata corruptions refuse a blob without a readable index.
+- Unverified edge case: the text and code assume the key written by
+  `--corrupt-tagdata` never appears in the input. An input that uses it would
+  have a blob whose tag index is not contradicted.
+
+## CMD-145 - Comments and pages that no longer match the code
+
+Reported by: the scouts and implementers of the `subset` and `transform` entry
+points (2026-12-25); read from source.
+
+- The opening comment of `crates/cli/tests/cli_direct_reach.rs` calls
+  `getid -I` a second direct reader; that read is buffered.
+- The I/O matrix (`io_reach.rs` and `docs/cli/commands.md`) says `getid
+  --add-referenced` reads buffered. With only nodes named nothing is followed
+  and the plain scan reads directly.
+- `tags_filter/mod.rs` is named for code that lives in `tags_filter/pbf.rs`:
+  `extract/multi.rs`, `reference/pipeline.md`,
+  `reference/pipelined-reader-paths.md` and
+  `reference/performance/tags-filter.md`. Comments in `scan/classify.rs` and
+  `way_locations/mod.rs` name `tags_filter::collect_way_node_dependencies`,
+  which is in `tags_filter::pbf`.
+- The comment above `sweeps!` in `crates/lib/tests/cancel.rs` counts three
+  tests per module; the macro makes four.
+- `reference/osmium-parity.md` and `docs/cli/osmium-parity.md`, under "Flags
+  pbfhogg doesn't have", say there is no history file support, though
+  time-filter reads history, and no per-command verbosity, though `getid -v`
+  exists. The second page also still spells `--verbose-ids`.
+- `docs/guide/advanced.md` says that without `--type`, `cat` adds indexdata
+  without compressing blobs again. That leaves out `--clean`, `--repair` and
+  blobs that mix kinds.
+- A comment in `commands/cat/dedupe.rs` says the run asks for one descriptor
+  per argument. The grant must also cover `CAT_EXTRA_FDS`.
+- `reference/indexdata-trust.md` does not say what the doc of `extract_many`
+  does: with wrong indexdata, adding a region can change whether another
+  region's extract fails.
+- The "Orphan references" part of the module doc of `commands/renumber/mod.rs`
+  speaks of every relation member whose target is absent. A member of an
+  unknown type is passed through and not counted (`wire_rewrite.rs`).

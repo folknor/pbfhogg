@@ -75,11 +75,11 @@
     and refuses anything but a regular file, and `merge_id_sets` is
     `ElementIds::merge`. The functions that take bare numbers or read an ID
     file are no longer public API.
-- `pbfhogg::cat`, `pbfhogg::sort` and `pbfhogg::renumber` moved to
-  `pbfhogg::transform`. Each operation takes one options struct, which has the
-  former `WriteOptions` as `compression`, `backend` and `direct_reads`, the
-  header overrides as `header`, and `force`, where it had an effect, as
-  `allow_unindexed`. More fields can be added to the results without notice
+- `pbfhogg::cat`, `pbfhogg::sort`, `pbfhogg::renumber`, `pbfhogg::repack` and
+  `pbfhogg::altw` moved to `pbfhogg::transform`. Each operation takes one
+  options struct. Where they apply, it has the former `WriteOptions` as
+  `compression`, `backend` and `direct_reads`, the header overrides as
+  `header`, and `force` as `allow_unindexed`. More fields can be added to the results without notice
   (`#[non_exhaustive]`):
   - `cat::cat` is `concatenate`. `type_filter` is a plain `TypeFilter`, by
     default `TypeFilter::all()`. Every kind is no filter, so it takes the
@@ -100,8 +100,24 @@
     `ConcatenateStats`, `elements_written` is `elements_reencoded` and
     `blobs_payloads_opened` is `blobs_opened`; in `ReindexStats`, `blobs` is
     `blobs_written` and `tagdata_changed` is `tag_keys_changed`; in
-    `RenumberStats`, `orphan_refs` is `missing_references`.
-- `WriteOptions::backend` is an `Option<OutputBackend>`. `None`, the default,
+    `RenumberStats`, `orphan_refs` is `missing_references`;
+  - `repack::repack` takes the number of elements per blob as an option, by
+    default 8000. `RepackStats` has the elements written by kind, and
+    `elements_written()` is their sum;
+  - `altw::add_locations_to_ways` takes the scratch directory right after the
+    output. `AltwOptions` is `AddLocationsToWaysOptions`, and `IndexType` is
+    `LocationIndex`, the field `index`, and is no longer read from or written as
+    text. `altw::Stats` is `AddLocationsToWaysStats`. In it, `blobs_passthrough`
+    is `blobs_copied`, and `blobs_decoded` is `blobs_rewritten`, which now has a
+    number for input without indexdata too. `blobs_omitted` is new. Numbers
+    taken from indexdata that the run does not make sure of have left
+    `nodes_written`, `nodes_dropped` and `relations_written` for
+    `nodes_copied_claimed`, `nodes_dropped_claimed` and
+    `relations_copied_claimed`; `nodes_read` was the sum of all for nodes.
+- `pbfhogg::degrade` is no longer public API. The command `degrade` stays.
+- `pbfhogg::write::WriteOptions` is gone: each operation has the settings that
+  apply to it as fields of its own options. `backend` is an
+  `Option<OutputBackend>`. `None`, the default,
   leaves the writer to the operation. A backend you name is now used as named:
   before, `apply_changes` and sparse `add_locations_to_ways` took `Buffered`
   for `Parallel`. `OutputBackend` has no default any more, and `from_flags` and
@@ -120,7 +136,8 @@
   last versions up to a point in time out of a PBF.
 - A `transform` library feature with a documented module,
   `pbfhogg::transform`: put PBFs together, merge sorted ones, replace wrong
-  indexdata, sort and renumber.
+  indexdata, sort, renumber, give ways the locations of their nodes, and
+  change how many elements a blob holds.
 - `pbfhogg::ElementId`, the kind and ID of an element, read from and written
   as text such as `w123`.
 - Regions can be read from GeoJSON text, with `Polygon::from_geojson`, and
@@ -135,6 +152,10 @@
   blobs where it can instead of encoding all of them anew, so that way
   locations, compression and unknown fields in the data are kept. A copied blob
   is not checked as thoroughly as one that is encoded anew.
+- The summary of `add-locations-to-ways` says which of its numbers come from
+  indexdata that the run did not make sure of, on a line of their own.
+- The summary of `degrade` gives only the number of blobs for a run that copies
+  them, where it used to say `0 elements`.
 - Library builds without profiling enabled no longer require `hotpath` or
   `hotpath-macros`. Enabling `hotpath` elsewhere in an application's dependency
   graph no longer instruments pbfhogg implicitly.

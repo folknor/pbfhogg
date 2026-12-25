@@ -7,9 +7,8 @@ use crate::{ElementKind, MemberId};
 use crate::error::Result;
 use crate::idset::{AtomicWordBatch, IdSet};
 use crate::read::input::{InputFile, InputSource};
-use crate::read::project_ids::{
-    IdScratch, KindIds, RelationSpan, RelationSpans, SpanSource, WaySpan, WaySpans,
-};
+use crate::read::project_ids::{IdScratch, KindIds, SpanSource};
+use crate::read::project_spans::{RelationSpan, RelationSpans, WaySpan, WaySpans};
 use crate::retention::ScratchRetention;
 use crate::scan::classify::{
     PhasedRest, ScheduledBlob, parallel_project_phase, run_stream_unordered,

@@ -1762,7 +1762,7 @@ impl SelectionBlock {
     /// [`visit_retained`](Self::visit_retained) for ways and relations selected
     /// by what they reference. `on_id` sees each element's ID ahead of its
     /// references.
-    #[cfg(feature = "commands")]
+    #[cfg(feature = "subset")]
     pub(crate) fn visit_retained_by_refs<'a>(
         &'a self,
         on_id: impl Fn(i64),
@@ -2087,7 +2087,7 @@ impl<'a> ClassificationBlock<'a> {
     /// counting every record. Of the DenseInfo only the `visible` column is
     /// read and validated (present means one value per ID, as
     /// [`validate_dense_info_arrays`] holds it).
-    #[cfg(any(feature = "commands", test))]
+    #[cfg(any(feature = "subset", test))]
     pub(crate) fn decode_dense_columns(
         &self,
         columns: &mut super::columnar::DenseNodeColumns,

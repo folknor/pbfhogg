@@ -51,7 +51,7 @@ pub(super) fn format_number_signed(n: i64) -> String {
 /// outside 0000 to 9999 prints in the formatter's expanded spelling instead
 /// of refusing the file.
 pub(super) fn format_timestamp(millis: i64) -> String {
-    crate::commands::format_epoch_millis(millis)
+    crate::timestamp::format_epoch_millis(millis)
 }
 
 /// Format the header's `osmosis_replication_timestamp` (Unix seconds) the way
@@ -63,7 +63,7 @@ pub(super) fn format_timestamp(millis: i64) -> String {
 /// signed value the header holds rather than refusing the file. libosmium
 /// likewise turns this field into an ISO string.
 pub fn format_replication_timestamp(secs: i64) -> String {
-    crate::commands::format_epoch_secs(secs)
+    crate::timestamp::format_epoch_secs(secs)
 }
 
 pub(super) fn yes_no(b: bool) -> String {

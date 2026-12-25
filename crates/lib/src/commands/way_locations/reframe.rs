@@ -140,7 +140,7 @@ fn parse_block_top(
 /// the deltas itself, while stage 4 consumes coordinates stage 3 already
 /// resolved and delta-encoded, positional per way, so its per-way step is a
 /// byte copy with its own timers.
-pub(super) fn parse_way_block_top(
+pub(in crate::commands) fn parse_way_block_top(
     decompressed: &[u8],
     group_ranges: &mut Vec<(usize, usize)>,
     scalar_fields: &mut Vec<u8>,
@@ -521,7 +521,7 @@ fn splice_way_locations(
 
 /// Field-5 payload for a way blob. Bits are in file order and identify ways
 /// that participate in a multipolygon or boundary relation.
-pub(super) fn way_members_payload(way_count: u64, members: &[bool]) -> Vec<u8> {
+pub(in crate::commands) fn way_members_payload(way_count: u64, members: &[bool]) -> Vec<u8> {
     let mut payload = vec![1];
     encode_varint(&mut payload, way_count);
     let mut bits = vec![0; members.len().div_ceil(8)];

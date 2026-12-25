@@ -21,7 +21,7 @@
 //! `reference/performance/add-locations-to-ways.md` for measurements.
 
 use super::Stats;
-use crate::commands::HeaderOverrides;
+use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::input_front::InputFront;
 use crate::error::Result;
 use crate::read::input::PinnedInput;
@@ -1047,7 +1047,7 @@ pub(crate) fn external_join_in(
     }
 
     let header = front.into_header()?;
-    crate::commands::require_sorted(
+    crate::commands::input_front::require_sorted(
         header.is_sorted(),
         input.path(),
         "Input PBF",
@@ -1336,7 +1336,10 @@ pub(crate) fn external_join_in(
     // the later stages resolve nothing.
     let missing_locations = total_slots.saturating_sub(resolved_count);
     host.invocation.check()?;
-    super::enforce_missing_locations_policy(missing_locations, options.ignore_missing_nodes)?;
+    crate::commands::way_locations::enforce_missing_locations_policy(
+        missing_locations,
+        options.ignore_missing_nodes,
+    )?;
 
     // Free the per-blob mapping - it was a stage 2 input only.
     drop(node_blob_mapping);
@@ -1436,7 +1439,7 @@ pub(crate) fn external_join_in(
         .as_ref()
         .and_then(|scan| scan.member_way_ids.as_ref());
     let slot_bucket_ref_ref = &slot_bucket_manifest;
-    let inject_metrics = super::inject_metrics::InjectMetrics::default();
+    let inject_metrics = crate::commands::way_locations::inject_metrics::InjectMetrics::default();
     let inject_metrics_ref = &inject_metrics;
 
     // Both stage threads return the typed crate::Error unchanged, so a

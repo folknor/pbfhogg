@@ -502,7 +502,7 @@ measured, recorded so a fourth starts from them.
   altw external stages 2 and 3 and geocode pass 1.5 stay hand-built
   claim-counter pools with purposeful differences (their comments say
   which), and the two altw way reframes share only their block-level walk
-  (`altw::reframe::parse_way_block_top`): a coordinate-source trait was
+  (`way_locations::reframe::parse_way_block_top`): a coordinate-source trait was
   rejected because sparse resolves refs while stage 4 copies coordinates
   stage 3 already encoded. The unordered classify pools now record their
   blocking points as `*_wait_ns` stall counters, one process-wide set

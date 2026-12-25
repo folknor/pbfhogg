@@ -68,10 +68,11 @@ use crate::read::columnar::DenseNodeColumns;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind};
 
+use super::super::Result;
 use super::super::clean::{clean_metadata, clean_partial_metadata};
-use super::super::{
-    HeaderOverrides, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
-    flush_local,
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::{
+    ensure_node_capacity_local, ensure_relation_capacity_local, flush_local,
 };
 use crate::read::input::PinnedInput;
 use crate::scan::classify::ScheduledBlob;

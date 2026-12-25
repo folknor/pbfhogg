@@ -616,7 +616,7 @@ impl MergeRanges<'_> {
     }
 
     fn flush(&self, out: &mut Output<'_>, emitter: &Emitter<'_, Chunk, RunCounts>) -> Result<()> {
-        crate::commands::flush_local(&mut out.bb, &mut out.filled)?;
+        crate::commands::pbf_output::flush_local(&mut out.bb, &mut out.filled)?;
         let origin = out.origin.take();
         self.ship(out, emitter, origin)
     }

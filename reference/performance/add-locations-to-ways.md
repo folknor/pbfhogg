@@ -1,5 +1,14 @@
 # Add Locations To Ways
 
+### Sparse join in a module of its own (bygg, 2026-12-25, against `c9d72c52`)
+
+The sparse join moved out of the command into `commands/way_locations`, which
+export shares, and one routine now chooses its store. No loop changed.
+`brokkr bench --rounds 6 embed-locations --index-type sparse`, against the
+change committed locally: Japan 3,711 ms to 3,745 ms, faster in 3 of 6, paired
++23 ms (invocation `11189dd4`). No cost. Denmark says nothing (`3e7d3e25`): its
+walls jumped between 0.8 s and 1.5 s on both arms.
+
 ### External at HEAD against November and against 2026-12-01, matched (bygg, 2026-12-09)
 
 ```sh

@@ -9,10 +9,12 @@ use crate::read::columnar::DenseNodeColumns;
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind};
 
+use super::super::Result;
 use super::super::clean::{clean_metadata, clean_partial_metadata};
-use super::super::{
-    HeaderOverrides, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local, flush_local,
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::{
+    ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
+    flush_local,
 };
 use crate::read::input::{InputFile, PinnedInput};
 use crate::scan::classify::ScheduledBlob;
@@ -1765,7 +1767,7 @@ impl<'a> RegionFraming<'a> {
             } = block;
             match self.frame(&bytes, &index, tagdata.as_deref(), way_members.as_deref()) {
                 Ok(frame) => frames.push(frame),
-                Err(error) if crate::commands::is_block_overflow(&error) => {
+                Err(error) if crate::commands::framed_blocks::is_block_overflow(&error) => {
                     // The writer refused the block as too large: cut it
                     // between elements (`commands/split.rs`) and frame each
                     // piece; a block no plan fits keeps the refusal.

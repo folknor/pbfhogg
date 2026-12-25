@@ -31,9 +31,9 @@
 use crate::HeaderBlock;
 use crate::block_builder::HeaderBuilder;
 use crate::read::block::Feature;
-use crate::read::wire_schema::HeaderBlockField;
 
-use super::{FieldOverride, HeaderOverrides, Result};
+use super::Result;
+use crate::commands::header_overrides::HeaderOverrides;
 use crate::error::Error;
 
 /// How the output's element order relates to `Sort.Type_then_ID`.
@@ -373,12 +373,14 @@ pub(crate) fn build_one(
 /// the bbox; each override replaces exactly the field it names, every
 /// occurrence of it, and leaves the rest alone. A cleared field is stripped
 /// and nothing is written in its place.
+#[cfg(feature = "transform")]
 pub(crate) fn verbatim(
     header_block: &[u8],
     strip_bbox: bool,
     overrides: &HeaderOverrides,
 ) -> Result<Vec<u8>> {
-    use crate::read::wire_schema::header_block as field;
+    use crate::commands::header_overrides::FieldOverride;
+    use crate::read::wire_schema::{HeaderBlockField, header_block as field};
     use protohoggr::{encode_bytes_field_always, encode_int64_field_always};
 
     let mut strip = Vec::with_capacity(5);
@@ -539,6 +541,7 @@ fn agreed<'a, T: PartialEq + Copy>(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::commands::header_overrides::FieldOverride;
 
     fn header(hb: HeaderBuilder<'_>) -> HeaderBlock {
         HeaderBlock::parse_from_bytes(&hb.build().unwrap()).unwrap()
@@ -839,6 +842,7 @@ mod tests {
 
     /// An override replaces exactly its own field; everything else in a
     /// verbatim header survives, custom features included.
+    #[cfg(feature = "transform")]
     #[test]
     fn verbatim_override_replaces_only_its_field() {
         let input = HeaderBuilder::new()

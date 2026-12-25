@@ -212,7 +212,12 @@ pub(crate) fn probe_to_first_data_blob(frames: &mut Frames<FileReader>) -> Resul
 //
 // A pinned `input` is probed through its pin, so a command that pins reads
 // the same file here as in its passes.
-#[cfg(any(feature = "commands", feature = "geocode-builder"))]
+#[cfg(any(
+    feature = "subset",
+    feature = "transform",
+    feature = "inspect",
+    feature = "geocode-builder"
+))]
 pub(crate) fn require_indexdata<'a>(
     input: impl Into<crate::read::input::InputSource<'a>>,
     direct_io: bool,
@@ -236,7 +241,14 @@ pub(crate) fn require_indexdata<'a>(
 
 /// The acceptance half of [`require_indexdata`], for a caller that already
 /// holds the first-data-blob hint from its own read of the input's front.
-#[cfg(any(feature = "commands", feature = "geocode-builder"))]
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "transform",
+    feature = "inspect",
+    feature = "geojson",
+    feature = "geocode-builder"
+))]
 pub(crate) fn indexdata_policy(
     present: bool,
     path: &Path,

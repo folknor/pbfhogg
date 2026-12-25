@@ -15,7 +15,7 @@ use std::sync::Arc;
 // in the sibling `decompress` module. Re-exported here so existing paths like
 // `crate::blob::DecompressPool` keep resolving.
 use super::decompress::decompress_parsed_blob_into;
-#[cfg(feature = "commands")]
+#[cfg(feature = "changes")]
 pub(crate) use super::decompress::{BlobDecodeKey, raw_blob_payload};
 pub(crate) use super::decompress::{
     DecompressPool, decompress_blob, decompress_blob_raw, decompress_blob_raw_into,

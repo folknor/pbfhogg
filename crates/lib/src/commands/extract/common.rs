@@ -11,8 +11,10 @@ use crate::read::wire::{Cursor, WIRE_LEN};
 use crate::writer::PbfWriter;
 use crate::{BlobFilter, Element, MemberId};
 
-use super::super::{
-    BlockSink, FramedBlocks, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
+use super::super::Result;
+use crate::commands::framed_blocks::FramedBlocks;
+use crate::commands::pbf_output::{
+    BlockSink, ensure_node_capacity_local, ensure_relation_capacity_local,
     ensure_way_capacity_local, flush_local,
 };
 pub(super) use crate::commands::spatial::BboxInt;

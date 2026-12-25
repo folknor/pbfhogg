@@ -245,11 +245,11 @@ pub(crate) fn try_scan_block_ids_and_tags(raw: &[u8]) -> Result<BlockScan> {
 /// The index fields, the extents a stored bbox is judged against (`None`
 /// unless asked for), and the optional tag key set: what verifying stored
 /// claims needs.
-#[cfg(feature = "commands")]
+#[cfg(feature = "inspect")]
 pub(crate) type IndexClaims = (Option<(BlobIndex, Option<ObservedBoxes>)>, Option<TagIndex>);
 
 /// Scan the payload for claims that the stored metadata can make.
-#[cfg(feature = "commands")]
+#[cfg(feature = "inspect")]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn scan_index_claims(
     raw: &[u8],

@@ -92,7 +92,7 @@ message = "glibc-only allocator calls belong in target_env gnu gated debug/proce
 [[textlint]]
 require_live_paths = true
 name = "no-library-feature-gates-in-tests-common"
-pattern = 'feature\s*=\s*"(?:commands|osc|geocode-reader|geocode-builder)"'
+pattern = 'feature\s*=\s*"(?:commands|changes|subset|transform|inspect|geojson|osc|geocode-reader|geocode-builder)"'
 paths = ["crates/lib/tests/common/**/*.rs"]
 except = ['^\s*//']
 must_scan = ["crates/lib/tests/common/process.rs"]

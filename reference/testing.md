@@ -295,10 +295,10 @@ NAME` list each harness in turn to find one test.
   `pbfhogg` it is on by default, in `pbfhogg-cli` it is a no-op feature
   that a sweep may leave off while the library has it on. A
   `cfg(feature = "commands")` gate in a shared helper, or one on a library
-  feature pbfhogg-cli does not declare (`osc`, `geocode-reader`,
-  `geocode-builder`), would therefore silently drop CLI tests out of those sweeps, so
-  the `no-library-feature-gates-in-tests-common` textlint rule in
-  `brokkr.toml` bans all four gates under `crates/lib/tests/common/`; gate the `mod`
+  feature pbfhogg-cli does not declare (a command group such as `subset`, `osc`,
+  `geocode-reader`, `geocode-builder`), would therefore silently drop CLI tests out of those
+  sweeps, so the `no-library-feature-gates-in-tests-common` textlint rule in
+  `brokkr.toml` bans every one of them under `crates/lib/tests/common/`; gate the `mod`
   line in `crates/lib/tests/all.rs` instead. A helper crate would see only its
   own features, and its dependency on the library would have to keep
   `commands` off for the `minimal` sweep. `crates/lib/tests/common/` holds fixtures

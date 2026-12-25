@@ -61,7 +61,8 @@ pub(super) fn precheck(
 
 #[cfg(target_os = "linux")]
 fn check_free_space(scratch: &Path, bytes: u64) -> Result<()> {
-    let available = super::super::filesystem_available_bytes(scratch, "external join")?;
+    let available =
+        crate::commands::way_locations::filesystem_available_bytes(scratch, "external join")?;
     require_space(scratch, bytes, available)
 }
 

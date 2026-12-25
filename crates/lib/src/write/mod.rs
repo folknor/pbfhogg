@@ -30,16 +30,29 @@ pub mod direct_writer;
 mod encode;
 pub mod file_writer;
 mod framing;
-#[cfg(all(test, feature = "commands"))]
+#[cfg(all(
+    test,
+    any(
+        feature = "changes",
+        feature = "subset",
+        feature = "transform",
+        feature = "geojson"
+    )
+))]
 pub(crate) use framing::encode_blob_header_into;
-#[cfg(feature = "commands")]
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "transform",
+    feature = "geojson"
+))]
 pub(crate) use framing::{check_data_frame, encoded_body_len, worst_case_body_len};
 pub mod header_builder;
-#[cfg(feature = "commands")]
+#[cfg(feature = "changes")]
 pub(crate) mod parallel_gzip;
 pub(crate) mod parallel_writer;
 mod pipeline;
-#[cfg(all(feature = "linux-direct-io", feature = "commands"))]
+#[cfg(all(feature = "linux-direct-io", feature = "transform"))]
 pub(crate) use pipeline::RawSegments;
 mod pool_failure;
 mod range_writeback;

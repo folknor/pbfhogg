@@ -92,15 +92,17 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use rustc_hash::FxHashSet;
 
-use super::{
-    HeaderOverrides, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local, flush_local, writer_from_header_bytes,
-};
+use super::Result;
 use crate::ElementKind;
 use crate::blob::BlobKind;
 /// Compatibility alias for [`crate::block_builder::DEFAULT_ELEMENT_CAP`].
 pub use crate::block_builder::DEFAULT_ELEMENT_CAP as DEFAULT_BLOCK_CAP;
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::{
+    ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
+    flush_local, writer_from_header_bytes,
+};
 use crate::element_kind::ElementKindSet;
 use crate::error::Error;
 use crate::file_reader::FileReader;
@@ -1696,15 +1698,17 @@ fn run_kind_phase(
     // and the vectors grow if a block needs more.
     let worker_init = || {
         (
-            crate::commands::WorkerBuilder::new(BlockBuilder::with_element_cap_prealloc(
-                cap,
-                prealloc_bound.min(crate::tunables::DEFAULT_ELEMENT_CAP.get()),
-            )),
+            crate::commands::framed_blocks::WorkerBuilder::new(
+                BlockBuilder::with_element_cap_prealloc(
+                    cap,
+                    prealloc_bound.min(crate::tunables::DEFAULT_ELEMENT_CAP.get()),
+                ),
+            ),
             Vec::<i64>::new(),
         )
     };
     let classify = |block: &crate::PrimitiveBlock,
-                    state: &mut (crate::commands::WorkerBuilder, Vec<i64>)|
+                    state: &mut (crate::commands::framed_blocks::WorkerBuilder, Vec<i64>)|
      -> PhaseResult {
         let (worker, refs_buf) = state;
         worker_decode_kind(
@@ -1715,7 +1719,7 @@ fn run_kind_phase(
             drop,
             worker,
             refs_buf,
-            crate::commands::FramedBlocks::with_fields(
+            crate::commands::framed_blocks::FramedBlocks::with_fields(
                 compression,
                 &host.invocation.metrics().writer,
                 !flags.strip_indexdata,
@@ -1881,9 +1885,9 @@ fn worker_decode_kind(
     reencode: Reencode,
     intra_settled: &AtomicBool,
     drop: Option<&FxHashSet<i64>>,
-    worker: &mut crate::commands::WorkerBuilder,
+    worker: &mut crate::commands::framed_blocks::WorkerBuilder,
     refs_buf: &mut Vec<i64>,
-    mut framed: crate::commands::FramedBlocks<'_>,
+    mut framed: crate::commands::framed_blocks::FramedBlocks<'_>,
 ) -> crate::Result<WorkerOutput> {
     // Trust: the schedules (drop selection included) are built with
     // `KindClaims::Refuse`, so the pool that decoded this block has already

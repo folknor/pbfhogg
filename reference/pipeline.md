@@ -1592,7 +1592,7 @@ least the cap and degrade's blobs outside an unsort mode, each encoded
 whole, its remainder as its own block) and apply-changes' rewrite workers
 each keep one builder as worker-local state for the run
 (`commands::WorkerBuilder`) and frame every block as it fills, straight from
-the builder's buffer (`commands::FramedBlocks`, a `BlockSink`), so no
+the builder's buffer (`commands::framed_blocks::FramedBlocks`, a `BlockSink`), so no
 builder is preallocated per blob and no encode buffer changes hands.
 Repack's grow workers encode partitions into frames. Repack emits those
 frames in order through `FrameOutput`, which sends them to the writer or

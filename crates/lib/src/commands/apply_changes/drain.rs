@@ -69,7 +69,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, mpsc};
 
 use crate::ElementKind;
-use crate::commands::flush_passthrough_buf;
 use crate::error::{Error, Result};
 use crate::file_writer::FileWriter;
 use crate::osc::sorted::SortedDiff;
@@ -1261,6 +1260,17 @@ impl DrainLocations {
             _barrier_tx: barrier_tx,
         })
     }
+}
+
+/// Flush coalesced passthrough chunks as a single `write_raw_chunks` (move, no copy).
+fn flush_passthrough_buf(
+    chunks: &mut Vec<Vec<u8>>,
+    writer: &mut PbfWriter<FileWriter>,
+) -> Result<()> {
+    if !chunks.is_empty() {
+        writer.write_raw_chunks(std::mem::take(chunks))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

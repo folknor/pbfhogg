@@ -502,7 +502,10 @@ impl<'s> Output<'s> {
     }
 
     fn encode_held_relation(&mut self, relation: &crate::Relation<'_>) -> Result<()> {
-        crate::commands::ensure_relation_capacity_local(&mut self.bb, &mut self.filled)?;
+        crate::commands::pbf_output::ensure_relation_capacity_local(
+            &mut self.bb,
+            &mut self.filled,
+        )?;
         let members = relation.members().enumerate().map(|(position, member)| {
             let role = relation.member_role(position, &member)?;
             Ok(MemberData {
@@ -525,7 +528,10 @@ impl<'s> Output<'s> {
     }
 
     fn encode_owned_relation(&mut self, relation: &OwnedRelation) -> Result<()> {
-        crate::commands::ensure_relation_capacity_local(&mut self.bb, &mut self.filled)?;
+        crate::commands::pbf_output::ensure_relation_capacity_local(
+            &mut self.bb,
+            &mut self.filled,
+        )?;
         let members = relation.members.iter().map(|member| {
             Ok(MemberData {
                 id: member.id,
@@ -546,7 +552,10 @@ impl<'s> Output<'s> {
         match item {
             Item::Held(h) => match &h.elem {
                 Element::DenseNode(dn) => {
-                    crate::commands::ensure_node_capacity_local(&mut self.bb, &mut self.filled)?;
+                    crate::commands::pbf_output::ensure_node_capacity_local(
+                        &mut self.bb,
+                        &mut self.filled,
+                    )?;
                     let meta = dense_node_metadata(dn)?;
                     self.bb.add_node_dense(
                         dn.id(),
@@ -557,7 +566,10 @@ impl<'s> Output<'s> {
                     );
                 }
                 Element::Node(n) => {
-                    crate::commands::ensure_node_capacity_local(&mut self.bb, &mut self.filled)?;
+                    crate::commands::pbf_output::ensure_node_capacity_local(
+                        &mut self.bb,
+                        &mut self.filled,
+                    )?;
                     let meta = element_metadata(ElementKind::Node, n.id(), &n.info())?;
                     self.bb.add_node_partial(
                         n.id(),
@@ -568,7 +580,10 @@ impl<'s> Output<'s> {
                     );
                 }
                 Element::Way(w) => {
-                    crate::commands::ensure_way_capacity_local(&mut self.bb, &mut self.filled)?;
+                    crate::commands::pbf_output::ensure_way_capacity_local(
+                        &mut self.bb,
+                        &mut self.filled,
+                    )?;
                     let meta = element_metadata(ElementKind::Way, w.id(), &w.info())?;
                     if self.coords == crate::owned::WayCoords::Drop
                         && let Some(refs) = w.canonical_refs_data()
@@ -910,7 +925,7 @@ impl Sweep<'_, '_> {
             self.emit_group(&mut merge, &mut out, &mut counts)?;
             self.maybe_demote(&mut merge)?;
         }
-        crate::commands::flush_local(&mut out.bb, &mut out.filled)?;
+        crate::commands::pbf_output::flush_local(&mut out.bb, &mut out.filled)?;
         let origin = out.origin;
         out.ship(self.emitter, &|e| self.locate_origin(origin, e))?;
         out.send(self.emitter)?;

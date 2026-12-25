@@ -389,7 +389,7 @@ impl<'a> EncodeScratch<'a> {
         let lon = body.int()?;
         let meta = body.metadata()?;
         body.tags(&mut self.tags)?;
-        crate::commands::ensure_node_capacity_local(&mut out.bb, &mut out.filled)?;
+        crate::commands::pbf_output::ensure_node_capacity_local(&mut out.bb, &mut out.filled)?;
         let tags = self.tags.iter().copied();
         match meta {
             Meta::Plain(meta) => out.bb.add_node_partial(id, lat, lon, tags, meta.as_ref()),
@@ -411,7 +411,7 @@ impl<'a> EncodeScratch<'a> {
         };
         let meta = body.metadata()?.plain()?;
         body.tags(&mut self.tags)?;
-        crate::commands::ensure_way_capacity_local(&mut out.bb, &mut out.filled)?;
+        crate::commands::pbf_output::ensure_way_capacity_local(&mut out.bb, &mut out.filled)?;
         let tags = self.tags.iter().copied();
         if let Some(refs) = packed {
             out.bb
@@ -432,7 +432,7 @@ impl<'a> EncodeScratch<'a> {
         body.members(&mut self.members)?;
         let meta = body.metadata()?.plain()?;
         body.tags(&mut self.tags)?;
-        crate::commands::ensure_relation_capacity_local(&mut out.bb, &mut out.filled)?;
+        crate::commands::pbf_output::ensure_relation_capacity_local(&mut out.bb, &mut out.filled)?;
         out.bb.add_relation_partial_iter(
             id,
             self.tags.iter().copied(),

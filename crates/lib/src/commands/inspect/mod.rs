@@ -2,7 +2,6 @@
 //! Also provides `show_element_to` for displaying a single element by ID.
 
 mod format;
-#[cfg(feature = "commands")]
 mod json;
 mod keys;
 pub mod node_stats;

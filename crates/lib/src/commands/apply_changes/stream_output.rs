@@ -244,7 +244,9 @@ where
             }
             Ok(n)
         }
-        Err(error) if chunk.len() > 1 && crate::commands::is_block_overflow(&error) => {
+        Err(error)
+            if chunk.len() > 1 && crate::commands::framed_blocks::is_block_overflow(&error) =>
+        {
             let mid = chunk.start + chunk.len() / 2;
             let mut added = 0;
             for half in [chunk.start..mid, mid..chunk.end] {
@@ -381,7 +383,9 @@ fn frame_block(
             None,
             metrics,
         ) {
-            Err(error) if crate::commands::is_block_overflow(&error) => Ok(Err(error)),
+            Err(error) if crate::commands::framed_blocks::is_block_overflow(&error) => {
+                Ok(Err(error))
+            }
             framed => framed.map(Ok),
         }
     })

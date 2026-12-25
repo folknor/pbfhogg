@@ -1,5 +1,5 @@
-use crate::commands::extract::Bbox;
 use crate::coord_fmt::format_coord;
+use crate::geo::Bbox;
 use crate::{Way, WayNodeLocation};
 
 pub(super) const AREA_KEYS: &[&str] = &[

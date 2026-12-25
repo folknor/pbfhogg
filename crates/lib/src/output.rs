@@ -4518,7 +4518,12 @@ mod tests {
 
     /// A PBF writer's lease only finishes on a successful flush: a writer
     /// that was written to and never flushed cannot be published past.
-    #[cfg(feature = "commands")]
+    #[cfg(any(
+        feature = "changes",
+        feature = "subset",
+        feature = "transform",
+        feature = "geojson"
+    ))]
     #[test]
     fn a_pbf_writer_that_was_not_flushed_blocks_publication() {
         let run = crate::host::Host::for_tests();
@@ -4542,7 +4547,7 @@ mod tests {
             .unwrap()
             .bind(&run.invocation)
             .unwrap();
-        let mut writer = crate::commands::writer_from_header_bytes(
+        let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
             &out,
             crate::write::compression::Compression::None,
             &header,
@@ -4563,7 +4568,7 @@ mod tests {
         .unwrap()
         .bind(&run.invocation)
         .unwrap();
-        let mut writer = crate::commands::writer_from_header_bytes(
+        let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
             &out,
             crate::write::compression::Compression::None,
             &header,

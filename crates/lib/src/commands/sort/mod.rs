@@ -12,7 +12,9 @@ use crate::commands::blob_merge::{self, IndexPolicy};
 use crate::read::input::InputSource;
 use crate::write::WriteOptions;
 
-use super::{HeaderOverrides, Result, writer_from_header_bytes};
+use super::Result;
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::writer_from_header_bytes;
 
 /// Statistics from a sort operation.
 pub struct SortStats {

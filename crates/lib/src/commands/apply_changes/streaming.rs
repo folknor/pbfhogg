@@ -66,7 +66,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::ElementKind;
 use crate::blob::decompress_blob_raw;
 use crate::block_builder::BlockBuilder;
-use crate::commands::WorkerBuilder;
+use crate::commands::framed_blocks::WorkerBuilder;
 use crate::error::{Error, Result};
 use crate::read::block::{BlockBuffer, NoProjection};
 use crate::writer::{Compression, reframe_raw_with_index};

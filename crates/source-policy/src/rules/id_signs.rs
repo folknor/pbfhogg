@@ -478,7 +478,7 @@ pub const INVENTORY: &[Entry] = &[
     ),
     // Reservation coverage.
     e(
-        "crates/lib/src/commands/tags_filter/mod.rs",
+        "crates/lib/src/commands/tags_filter/pbf.rs",
         "publish_way_refs",
         "if id < 0 || id > max || !batch.insert(id)",
         1,

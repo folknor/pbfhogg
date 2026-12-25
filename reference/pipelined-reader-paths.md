@@ -160,7 +160,7 @@ dropped queue releases a pipeline parked in its send.
 ### `add-locations-to-ways` decode-all fallback
 
 - **Surface:** fused (`for_each_fused_block`)
-- **Path:** `crates/lib/src/commands/altw/mod.rs`, `write_output_decode_all`
+- **Path:** `crates/lib/src/commands/altw/decode_all.rs`, `write_output_decode_all`
 - **Scale:** triggered only by `--force` on non-indexed PBFs.
   Production `--index-type external` uses pread workers.
 - **Per-block work:** heaviest of any pipelined caller. Every

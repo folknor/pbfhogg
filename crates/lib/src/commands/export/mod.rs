@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 
-use crate::commands::extract::Bbox;
+use crate::geo::Bbox;
 use crate::owned::TypeFilter;
 use crate::read::pipeline::{DecodeTransform, Decoder};
 use crate::tag_expr::{Expression, parse_expressions, tag_matches};
@@ -26,7 +26,6 @@ use properties::{
 };
 use writer::FeatureWriter;
 
-pub(super) use located::LocatedExport;
 pub use located::export_with_way_locations;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

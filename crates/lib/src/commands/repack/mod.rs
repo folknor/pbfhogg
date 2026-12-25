@@ -14,9 +14,11 @@ mod encode;
 mod partition;
 mod spool;
 
-use super::{HeaderOverrides, Result, writer_from_header};
+use super::Result;
 use crate::ElementKind;
 use crate::ElementReader;
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::writer_from_header;
 use crate::read::input::InputSource;
 use crate::read::probe::require_indexdata;
 use crate::scan::classify::{KindClaims, KindSchedules};
@@ -495,7 +497,7 @@ mod byte_tests {
     use super::*;
     use crate::blob_meta::BlobIndex;
     use crate::block_builder::{BlockBuilder, HeaderBuilder, OwnedBlock};
-    use crate::commands::flush_local;
+    use crate::commands::pbf_output::flush_local;
     use crate::host::Host;
     use crate::output::{Output, Overwrite};
     use crate::owned::{

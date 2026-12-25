@@ -309,7 +309,7 @@ fn build_directory(
 /// One way blob's view of the dictionary. The shared reframe looks up
 /// locations through an Option, so retain the first refusal until that
 /// reframe returns. A refused blob never reaches the writer.
-pub(super) struct Lookup<'a> {
+pub(in crate::commands) struct Lookup<'a> {
     index: &'a Index,
     source: &'a Arc<Path>,
     error: OnceCell<Error>,

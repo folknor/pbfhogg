@@ -156,6 +156,28 @@ impl<'a> InputFront<'a> {
     }
 }
 
+/// Check that a PBF file declares `Sort.Type_then_ID`.
+///
+/// `context` identifies the file role, and `reason` explains why this command
+/// requires sorted input. The error is [`ErrorKind::Unsorted`] located at
+/// `path`; how to sort the file is the front end's advice.
+///
+/// [`ErrorKind::Unsorted`]: crate::ErrorKind::Unsorted
+pub(crate) fn require_sorted(
+    is_sorted: bool,
+    path: &Path,
+    context: &str,
+    reason: &str,
+) -> Result<()> {
+    if !is_sorted {
+        return Err(crate::error::new_unsorted(format!(
+            "{context} does not declare Sort.Type_then_ID in its header. {reason}"
+        ))
+        .locate(crate::error::Location::in_file(path)));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

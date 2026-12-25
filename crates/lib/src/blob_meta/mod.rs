@@ -30,18 +30,27 @@ mod scan;
 mod tag_index;
 mod tally;
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "inspect")]
 pub(crate) use scan::scan_index_claims;
 pub(crate) use scan::try_scan_block_ids_and_tags;
 #[cfg(test)]
 pub(crate) use scan::try_scan_block_ids_checked;
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 pub(crate) use scan::versions_ascend;
-#[cfg(any(feature = "commands", test))]
+#[cfg(any(feature = "transform", test))]
 pub(crate) use scan::{IdOrder, try_scan_block_claims, try_scan_block_tags};
 pub(crate) use tag_index::{TagIndex, encode_tag_index};
-#[cfg(feature = "commands")]
-pub(crate) use tally::{AscendingTally, ClaimWalk, IdTally, Order, hold_claim};
+#[cfg(any(feature = "subset", feature = "transform", feature = "geojson"))]
+pub(crate) use tally::IdTally;
+#[cfg(any(feature = "changes", feature = "transform"))]
+pub(crate) use tally::{AscendingTally, hold_claim};
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "transform",
+    feature = "geojson"
+))]
+pub(crate) use tally::{ClaimWalk, Order};
 
 /// The `N` bytes of `data` at `at`, or `None` when they run past its end.
 /// The fixed-width field read for the indexdata decoders: no slice-to-array

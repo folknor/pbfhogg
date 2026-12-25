@@ -4,7 +4,9 @@ use crate::commands::clean::CleanAttrs;
 use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;
 
-use super::super::{HeaderOverrides, Result, writer_from_header};
+use super::super::Result;
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::writer_from_header;
 
 use super::common::{ExtractPass2IdSets, extract_block_pass2, pread_write_pass_with_schedule};
 use super::node_frames;

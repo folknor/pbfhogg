@@ -685,7 +685,7 @@ fn write_raw(path: &Path, blocks: &[Vec<u8>]) {
 /// Node and way blocks with different non-default framings describe the
 /// same place: the check compares decoded values, not raw ones. Raw-copying
 /// coordinates between differently framed blocks is the hazard
-/// `altw/reframe.rs` describes.
+/// `way_locations/reframe.rs` describes.
 #[test]
 fn coordinates_compare_after_each_block_framing() {
     let dir = crate::common::test_scratch();

@@ -3,10 +3,12 @@ pub(crate) mod blob_wire;
 pub mod block;
 pub(crate) mod body_advice;
 pub(crate) mod claims;
-#[cfg(any(feature = "commands", test))]
+#[cfg(any(feature = "subset", test))]
 pub(crate) mod columnar;
 pub(crate) mod decompress;
 pub mod dense;
+#[cfg(any(feature = "subset", feature = "inspect", test))]
+pub(crate) mod dense_coords;
 #[cfg(feature = "linux-direct-io")]
 pub(crate) mod direct_extents;
 #[cfg(feature = "linux-direct-io")]
@@ -25,11 +27,19 @@ pub(crate) mod pipeline_metrics;
 pub(crate) mod positional;
 pub(crate) mod positional_source;
 pub(crate) mod probe;
-#[cfg(any(feature = "commands", feature = "geocode-builder", test))]
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "inspect",
+    feature = "geocode-builder",
+    test
+))]
 pub(crate) mod project_ids;
+#[cfg(any(feature = "subset", feature = "inspect", test))]
+pub(crate) mod project_spans;
 pub(crate) mod read_buf;
 pub mod reader;
-#[cfg(any(feature = "commands", test))]
+#[cfg(any(feature = "subset", test))]
 pub(crate) mod region_grid;
 pub(crate) mod stream_ahead;
 pub(crate) mod wire;

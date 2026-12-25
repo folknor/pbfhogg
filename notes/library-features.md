@@ -6,9 +6,8 @@ command, and not a piece of our internals.
 
 In 0.7, turning the default `commands` off still compiles most commands. PR 5
 (KnorpelSenf) made it a real gate, and is now on local main with `osc`,
-`geocode-reader` and `commands`; `geocode-builder` followed. The other groups
-below are not built yet; their sizes and dependencies come from tracing the
-source.
+`geocode-reader` and `commands`; `geocode-builder` and the command groups
+followed. Their entry points are not documented yet.
 
 ## Layout
 
@@ -69,33 +68,63 @@ waits without holding up the others.
 Done, on local main: KnorpelSenf's five commits from PR 5 with their author
 kept, `cat` folded into `commands` (`e1afe723`), and tests for when a scope
 drops its result and its body's captures (`ca4f10cf`). Then the helpers that
-groups share moved to homes of their own, and `geocode-builder` was split out
-of `commands`. The full gate passes. Steps 1 to 5 were these; the numbering
-below continues from them.
+groups share moved to homes of their own, `geocode-builder` was split out of
+`commands`, and the five command groups got their gates. Steps 1 to 6 were
+these; the numbering below continues from them.
 
 Still to do:
 
-6. Gate the groups. Way location code is shared by `transform` and `geojson`.
-   Traced while doing steps 4 and 5, to check against the source then:
-   - `tags_filter/` holds files of two groups: the PBF filter is `subset`,
-     `osc.rs` is `changes` and uses only `tag_expr` and merge-changes.
-   - `commands/clean.rs` and `finish_passthrough` are used by `subset` and
-     `transform`, `commands/tag_select.rs` by `subset` and `inspect`.
-   - `require_indexdata` is used by `subset`, `transform`, `inspect` and
-     `geocode-builder`; `indexdata_policy` also by `changes` and `geojson`,
-     through `InputFront`.
-   - `read/project_ids.rs` imports `IdSet`, and the merge join uses its ID
-     projection, so `changes` needs `idset` unless that file is split.
-   - `timestamp` is compiled for `osc` only, but header overrides, inspect,
-     export and derive use it.
-   - `read/pipeline/pair.rs` serves the merge join alone.
 7. Design and document the entry points of each group.
 8. Check every feature alone, scoped to the library: any crate that asks for
-   `commands` hides the problem. `osc` alone is only linted today, at the
-   gate; it needs its tests run too. Add a few likely combinations, and a rule
-   that keeps the optional crates out of the base build.
+   `commands` hides the problem. Each group, and `osc`, passed clippy, rustdoc
+   and its tests alone when it was gated, but only by hand: no sweep holds the
+   five groups, and `osc` alone is only linted, at the gate. Settled with the
+   spar partner (session `01a2ae22-baac-7f03-b26d-508eca01d76c`):
+   - One tested `[[check]]` sweep each for `osc`, `changes`, `subset`,
+     `transform`, `inspect` and `geojson`: library only, no hook cfg, at the
+     gate only, and named in the gate profile's sweep list too. Library-only
+     lint sweeps for `hotpath` and `hotpath-alloc`, which have none.
+   - Combinations as lint sweeps: `changes` with `geocode-reader`, `subset`
+     with `geojson`, `transform` with `geojson`.
+   - No sweep for `commands` alone (`[member_check]` builds that) nor for all
+     eight without it. That they are the same build rests on `commands` having
+     no privileges, so hold that instead: a source-policy test that `default`
+     is `commands` alone and `commands` is exactly the features, with no
+     dependency of its own, and a rule that no gate in the library's source
+     names `commands` or `default` outside the dead-code allowance.
+   - Library test modules still sit on `commands`. Gate each on exactly the
+     groups it drives, so that single-group files run in the single-group
+     sweeps. Files of several groups need all of theirs; keep the narrower
+     gates inside `corrupt_input`, `edge_cases`, `geocode_index` and
+     `publication` (one cat test, so `transform`); `cancel`
+     stays on `commands`, as it is the whole inventory (its
+     `not(feature = "commands")` stubs cannot compile). `stale_way_blobs`
+     needs `osc`, `process_nofile` needs `transform`, `fault_geocode_*` need
+     `geocode-builder`.
+   - A small integration test of `osc` alone: plain, gzip and malformed input.
+     `osc_parser_parity` drives merge-changes too, so it is `changes`.
+   - A `[[dependency_rule]]` with `sweep = "minimal"` over normal and build
+     edges that forbids every optional crate, and a source-policy test that
+     its list equals the manifest's optional dependencies.
 9. Narrow the crate-wide `allow(dead_code)` for builds without `commands`.
-10. Replace ADR-0011 and revise ADR-0012.
+   Without it, a build with no features reports several hundred items, nearly
+   all in modules that several jobs share, so gating each is not the way.
+   Settled: drop the crate-wide line and put the same `cfg_attr` on the
+   declarations of the shared leaf modules (in `lib.rs`, `read/mod.rs`,
+   `write/mod.rs`, `scan/mod.rs`, `commands/mod.rs`), so that a module of one
+   job, and any new one, is checked in every build. Not on `read` or `write`
+   themselves: an allowance reaches every child, `read/pipeline/pair.rs`
+   inside `pipeline` among them. The `osc` module needs work first: under
+   `osc` alone its writer, `sorted` and what only they use are dead, and
+   belong to `changes` (`osc/xml_parse.rs` names `osc::write::OwnedMetadata`;
+   keep one metadata scan). The per-item allowances in `read/blob.rs` and
+   `read/frame.rs` go or move the same way.
+10. Replace ADR-0011 and revise ADR-0012. Settled: a new ADR supersedes 0011
+    (a feature is a consumer's job, `commands` is their sum, no feature per
+    command). 0012 keeps `doc(hidden)` for plumbing, says that it hides from
+    the documentation and is no visibility boundary, and reverses two rulings:
+    that the 1.0 API freeze triggers documenting the entry points, and that a
+    separate commands crate is the eventual shape.
 11. Docs: LIBRARY.md with the read and write declaration beside the default
     one, the install guide, AGENTS.md, `reference/pipeline.md` (stale on both
     consumers), and docs.rs settings so gated public APIs render.

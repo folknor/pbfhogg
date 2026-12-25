@@ -657,6 +657,7 @@ pub(crate) fn fit_blocks(blocks: &mut Vec<OwnedBlock>, limits: &Limits) -> crate
 /// pipelined read whose decode workers finish its output, so that its writer
 /// needs no framing pool. The consumer writes the frames with
 /// `PbfWriter::write_encoded_frame`.
+#[cfg(any(feature = "subset", feature = "transform"))]
 pub(crate) fn frame_fitted(
     blocks: Vec<OwnedBlock>,
     limits: &Limits,

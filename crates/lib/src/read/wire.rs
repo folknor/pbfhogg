@@ -152,7 +152,7 @@ pub(crate) const DUP_STRING_TABLE: &str =
 /// rule [`take_message`] applies to `Info` and `DenseInfo`. Shared by every
 /// walk that selects a block's table: the decoder ([`scan_block_fields`]),
 /// the indexdata scanner (`blob_meta::scan`), both add-locations-to-ways way
-/// reframers (`commands/altw/reframe.rs`) and renumber's wire splice, so all
+/// reframers (`commands/way_locations/reframe.rs`) and renumber's wire splice, so all
 /// of them treat repeated occurrences alike (the rewriters additionally
 /// require the field to be present; the decoder reads an absent table as
 /// empty).

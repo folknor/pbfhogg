@@ -9,7 +9,7 @@ use crate::PrimitiveBlock;
 use crate::block_builder::{BlockBuilder, MemberData};
 use crate::owned::{dense_node_raw_metadata, element_raw_partial_metadata};
 
-use crate::commands::{
+use crate::commands::pbf_output::{
     BlockSink, ensure_node_capacity_local, ensure_relation_capacity_local,
     ensure_way_capacity_local, flush_local,
 };

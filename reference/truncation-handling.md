@@ -616,7 +616,7 @@ parser of its own, so the policy cannot drift again:
   range unset, so the relation took the "zero-member" branch and its
   member IDs were copied through **un-renumbered** into output that
   claims to be renumbered.
-- `crates/lib/src/commands/altw/reframe.rs` accepts both forms for `Way.refs`
+- `crates/lib/src/commands/way_locations/reframe.rs` accepts both forms for `Way.refs`
   and normalizes the unpacked spelling to the packed one on output;
   it re-emits that field itself, so it can. Matching `WIRE_LEN` only
   meant an unpacked `refs` fell to the verbatim copy arm, no

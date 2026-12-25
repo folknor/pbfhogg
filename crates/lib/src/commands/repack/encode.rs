@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::block_builder::{BlockBuilder, MemberData};
-use crate::commands::{
-    BlockSink, FramedBlocks, ensure_node_capacity_local, ensure_relation_capacity_local,
+use crate::commands::framed_blocks::FramedBlocks;
+use crate::commands::pbf_output::{
+    BlockSink, ensure_node_capacity_local, ensure_relation_capacity_local,
     ensure_way_capacity_local, flush_local,
 };
 use crate::owned::{dense_node_metadata, element_metadata};

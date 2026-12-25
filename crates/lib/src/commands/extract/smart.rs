@@ -7,9 +7,11 @@ use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;
 use crate::{Element, MemberId};
 
-use super::super::{
-    HeaderOverrides, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local, writer_from_header,
+use super::super::Result;
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::{
+    ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
+    writer_from_header,
 };
 use crate::idset::IdSet;
 
@@ -787,7 +789,7 @@ use crate::owned::element_metadata;
 /// Process a single block for Pass 3 of smart extraction: write elements whose IDs
 /// were collected in Passes 1+2. Uses thread-local BlockBuilder and output buffer.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-fn extract_block_pass3<O: crate::commands::BlockSink + ?Sized>(
+fn extract_block_pass3<O: crate::commands::pbf_output::BlockSink + ?Sized>(
     block: &SelectionBlock,
     ids: &ExtractPass3IdSets<'_>,
     clean: &CleanAttrs,

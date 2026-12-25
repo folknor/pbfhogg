@@ -56,7 +56,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::counters::Stopwatch;
 
-use super::{HeaderOverrides, Result, require_sorted, writer_from_header};
+use super::Result;
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::input_front::require_sorted;
+use crate::commands::pbf_output::writer_from_header;
 use crate::error::Error;
 use crate::read::input::{InputSource, PinnedInput};
 use crate::write::WriteOptions;

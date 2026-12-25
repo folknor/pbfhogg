@@ -19,7 +19,7 @@ use crate::MemberId;
 use crate::error::Error;
 use crate::idset::IdSet;
 use crate::read::input::InputFile;
-use crate::read::project_ids::RelationSpans;
+use crate::read::project_spans::RelationSpans;
 use crate::scan::classify::ScheduledBlob;
 
 use super::Result;

@@ -13,9 +13,10 @@
 //! non-empty. `Selection` is that rule.
 
 use super::getid::{ElementIds, SelectedEncoder};
-use super::{HeaderOverrides, flush_local, writer_from_header_bytes};
 use crate::ElementKind;
 use crate::block_builder::{BlockBuilder, OwnedBlock};
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::{flush_local, writer_from_header_bytes};
 use crate::read::block::{Selection as RecordSelection, SelectionRefs};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::write::WriteOptions;

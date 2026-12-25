@@ -219,7 +219,7 @@ fn dense_sid(value: u64) -> Result<u32> {
 mod tests {
     use super::*;
     use crate::block_builder::BlockBuilder;
-    use crate::commands::tags_filter::{Pass2IdSets, filter_block_pass2};
+    use crate::commands::tags_filter::pbf::{Pass2IdSets, filter_block_pass2};
     use crate::idset::IdSet;
     use crate::owned::WayCoords;
     use crate::read::wire_fixtures::{

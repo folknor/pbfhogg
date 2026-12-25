@@ -8,9 +8,10 @@ use rustc_hash::FxHashMap;
 
 use crate::write::WriteOptions;
 
+use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::input_front::InputFront;
 use crate::commands::output_header::{Bbox, OutputFacts, Replication, Ways};
-use crate::commands::{HeaderOverrides, writer_from_header_bytes};
+use crate::commands::pbf_output::writer_from_header_bytes;
 use crate::read::input::InputSource;
 
 use super::descriptor::{DrainMessage, Route};
@@ -845,7 +846,6 @@ mod tests {
     use super::*;
     use crate::ElementKind::{Node, Relation, Way};
     use crate::block_builder::{DEFAULT_ELEMENT_CAP, HeaderBuilder};
-    use crate::commands::digest::{Form, digest};
     use crate::read::header_walker::HeaderWalker;
     use crate::writer::{Compression, PbfWriter};
     use crate::{BlobDecode, BlobReader, Element, ElementKind};
@@ -983,6 +983,43 @@ mod tests {
         )
     }
 
+    /// The file's content in the full digest's records, header first and then
+    /// every element in file order.
+    fn full_records(path: &Path) -> Vec<u8> {
+        let host = crate::host::Host::for_tests();
+        let reader = crate::ElementReader::open_in(path, false, &host.entered()).unwrap();
+        let header = reader.header();
+        assert!(!header.has_way_members_v1());
+        let prepass = crate::content::Prepass {
+            pins: header.has_shared_node_pins_v1(),
+        };
+        let mut records = Vec::new();
+        crate::content::write_header_record(header, &mut records).unwrap();
+        reader
+            .for_each(|element| {
+                let id = element.id();
+                crate::content::write_full_record(&element, id, prepass, None, &mut records)
+                    .unwrap();
+            })
+            .unwrap();
+        records
+    }
+
+    /// Two outputs hold the same header and elements. The digest command
+    /// judges it as well where it is compiled: it also checks order and every
+    /// blob's claims.
+    fn assert_same_content(a: &Path, b: &Path, what: &str) {
+        assert!(full_records(a) == full_records(b), "{what}");
+        #[cfg(feature = "inspect")]
+        {
+            use crate::commands::digest::{Form, digest};
+            let full = |path: &Path| {
+                digest(path, Form::Full, false, &crate::host::Host::for_tests()).unwrap()
+            };
+            assert_eq!(full(a), full(b), "{what}");
+        }
+    }
+
     fn assert_sidecars_and_count_unused(path: &Path, refreshed: bool) -> usize {
         let host = crate::host::Host::for_tests();
         let entered = host.entered();
@@ -1090,14 +1127,7 @@ mod tests {
             };
             let compact = run(RewriteMode::Builder);
             let oracle = run(RewriteMode::WholeTable);
-            let full_digest = |path: &Path| {
-                digest(path, Form::Full, false, &crate::host::Host::for_tests()).unwrap()
-            };
-            assert_eq!(
-                full_digest(&compact),
-                full_digest(&oracle),
-                "full digest with locations={locations}"
-            );
+            assert_same_content(&compact, &oracle, &format!("locations={locations}"));
             let compact_unused = assert_sidecars_and_count_unused(&compact, locations);
             let oracle_unused = assert_sidecars_and_count_unused(&oracle, locations);
             assert_eq!(
@@ -1161,9 +1191,7 @@ mod tests {
             wire_stats.loc_refreshed_refs,
             oracle_stats.loc_refreshed_refs
         );
-        let full =
-            |path: &Path| digest(path, Form::Full, false, &crate::host::Host::for_tests()).unwrap();
-        assert_eq!(full(&wire), full(&oracle));
+        assert_same_content(&wire, &oracle, "wire against builder");
         assert_sidecars_and_count_unused(&wire, false);
         (wire, oracle)
     }

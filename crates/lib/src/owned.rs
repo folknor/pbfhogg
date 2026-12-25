@@ -4,7 +4,7 @@
 //! overlap-run and sweep-merge operations.
 
 use crate::DenseColumns;
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 use crate::block_builder::OwnedBlock;
 use crate::block_builder::{
     BlockBuilder, DenseMetadata, MemberData, Metadata, PartialMetadata, RawMetadata,
@@ -908,14 +908,14 @@ pub(crate) fn read_declared_way(w: &crate::Way<'_>) -> Result<OwnedWay> {
 
 /// Write an owned way read by [`read_declared_way`]: with its locations
 /// always, never falling back to a plain way.
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 pub(crate) fn write_declared_way_local(
     way: &OwnedWay,
     bb: &mut BlockBuilder,
     output: &mut Vec<OwnedBlock>,
 ) -> crate::Result<()> {
     check_way_locations(way.id, way.refs.len(), way.locations.len(), false)?;
-    crate::commands::ensure_way_capacity_local(bb, output)?;
+    crate::commands::pbf_output::ensure_way_capacity_local(bb, output)?;
     let tags = way.tags.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     let meta = way.metadata.as_ref().map(OwnedMetadata::as_partial);
     bb.add_way_with_locations_partial(way.id, tags, &way.refs, &way.locations, meta.as_ref());
@@ -948,7 +948,7 @@ impl WayCoords {
 
     /// The header fact of a command that re-encodes every way it writes
     /// under this policy.
-    #[cfg(feature = "commands")]
+    #[cfg(any(feature = "subset", feature = "transform"))]
     pub(crate) fn rewritten(self) -> crate::commands::output_header::Ways {
         match self {
             Self::Drop => crate::commands::output_header::Ways::Reencoded,
@@ -1032,36 +1032,36 @@ pub(crate) fn read_relation(r: &crate::Relation<'_>) -> Result<OwnedRelation> {
 // `flush_local`), so a worker thread never touches the writer.
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 pub(crate) fn write_single_node_local(
     node: &OwnedNode,
     bb: &mut BlockBuilder,
     output: &mut Vec<OwnedBlock>,
 ) -> crate::Result<()> {
-    crate::commands::ensure_node_capacity_local(bb, output)?;
+    crate::commands::pbf_output::ensure_node_capacity_local(bb, output)?;
     add_owned_node(bb, node);
     Ok(())
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 pub(crate) fn write_single_way_local(
     way: &OwnedWay,
     bb: &mut BlockBuilder,
     output: &mut Vec<OwnedBlock>,
 ) -> crate::Result<()> {
     check_way_locations(way.id, way.refs.len(), way.locations.len(), true)?;
-    crate::commands::ensure_way_capacity_local(bb, output)?;
+    crate::commands::pbf_output::ensure_way_capacity_local(bb, output)?;
     add_owned_way(bb, way);
     Ok(())
 }
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "transform")]
 pub(crate) fn write_single_relation_local(
     rel: &OwnedRelation,
     bb: &mut BlockBuilder,
     output: &mut Vec<OwnedBlock>,
 ) -> crate::Result<()> {
-    crate::commands::ensure_relation_capacity_local(bb, output)?;
+    crate::commands::pbf_output::ensure_relation_capacity_local(bb, output)?;
     add_owned_relation(bb, rel);
     Ok(())
 }

@@ -926,18 +926,22 @@ type Resolved = (u64, i32, i32);
 fn check_duplicate(family: Family, resolved: Resolved, tuple: &NodeTuple) -> crate::Result<()> {
     let (key, lat, lon) = resolved;
     if !crate::coord_pack::in_domain(tuple.lat, tuple.lon) {
-        return Err(super::super::node_coordinate_domain_error(
-            family.id_of(key),
-            tuple.lat,
-            tuple.lon,
-        ));
+        return Err(
+            crate::commands::way_locations::node_coordinate_domain_error(
+                family.id_of(key),
+                tuple.lat,
+                tuple.lon,
+            ),
+        );
     }
     if (tuple.lat, tuple.lon) != (lat, lon) {
-        return Err(super::super::conflicting_node_coordinates_error(
-            family.id_of(key),
-            (lat, lon),
-            (tuple.lat, tuple.lon),
-        ));
+        return Err(
+            crate::commands::way_locations::conflicting_node_coordinates_error(
+                family.id_of(key),
+                (lat, lon),
+                (tuple.lat, tuple.lon),
+            ),
+        );
     }
     Ok(())
 }
@@ -1019,11 +1023,13 @@ fn walk_blob<R: ShardRecord>(
             // accepts. The backends must agree on refusal, not just on
             // counting. Judged before the duplicate scan compares against it.
             if !crate::coord_pack::in_domain(tuple.lat, tuple.lon) {
-                return Err(super::super::node_coordinate_domain_error(
-                    family.id_of(global_key),
-                    tuple.lat,
-                    tuple.lon,
-                ));
+                return Err(
+                    crate::commands::way_locations::node_coordinate_domain_error(
+                        family.id_of(global_key),
+                        tuple.lat,
+                        tuple.lon,
+                    ),
+                );
             }
             if last.map(|r| r.0) != Some(global_key) {
                 // First record of this node: check its other records once.

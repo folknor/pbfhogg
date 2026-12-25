@@ -1,4 +1,4 @@
-use crate::read::columnar::{decimicro, dense_decimicro_coords};
+use crate::read::dense_coords::{decimicro, dense_decimicro_coords};
 use crate::read::input::InputSource;
 use crate::read::probe::require_indexdata;
 use crate::read::project_ids::Span;

@@ -7,7 +7,8 @@ use crate::error::Error;
 use crate::read::input::{InputSource, PinnedInput};
 use crate::write::WriteOptions;
 
-use super::{HeaderOverrides, Result};
+use super::Result;
+use crate::commands::header_overrides::HeaderOverrides;
 
 mod common;
 mod complete;

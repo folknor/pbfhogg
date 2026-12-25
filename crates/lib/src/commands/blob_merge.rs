@@ -931,7 +931,7 @@ fn read_header<P: Positional>(
     let hdr = hdr?;
     if let Some(reason) = policy.require_sorted {
         let path = walker.path();
-        crate::commands::require_sorted(
+        crate::commands::input_front::require_sorted(
             hdr.is_sorted(),
             path,
             &format!("Input file {}", path.display()),

@@ -9,7 +9,9 @@ use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;
 use crate::writer::PbfWriter;
 
-use super::super::{HeaderOverrides, Result, flush_local, writer_from_header};
+use super::super::Result;
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::{flush_local, writer_from_header};
 use crate::idset::IdSet;
 
 use super::common::{

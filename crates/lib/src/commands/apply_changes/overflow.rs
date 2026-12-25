@@ -86,7 +86,8 @@ use std::sync::mpsc::SyncSender;
 use crate::ElementKind;
 use crate::PrimitiveBlock;
 use crate::block_builder::BlockBuilder;
-use crate::commands::{BlockSink, FramedBlocks, flush_local, is_block_overflow};
+use crate::commands::framed_blocks::{FramedBlocks, is_block_overflow};
+use crate::commands::pbf_output::{BlockSink, flush_local};
 use crate::error::Error;
 use crate::osc::sorted::SortedDiff;
 use crate::tunables::APPLY_CHANGES_REWRITE_RETAIN_BYTES;
@@ -743,7 +744,8 @@ pub(super) fn end_stream(tx: &StreamTx<'_>) -> Result<()> {
 mod tests {
     use super::{RewriteSink, StreamMsg, StreamSlot, StreamTx};
     use crate::block_builder::BlockBuilder;
-    use crate::commands::{BlockSink, FramedBlocks};
+    use crate::commands::framed_blocks::FramedBlocks;
+    use crate::commands::pbf_output::BlockSink;
     use crate::write::metrics::WriterMetrics;
     use crate::writer::Compression;
 

@@ -57,11 +57,8 @@ use crate::scan::classify::ScheduledBlob;
 use crate::writer::PbfWriter;
 use crate::{Element, ElementKind};
 
+use super::super::Result;
 use super::super::clean::{clean_metadata, clean_partial_metadata};
-use super::super::{
-    Result, ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
-    flush_local,
-};
 use super::ExtractStats;
 use super::common::{
     MatchableMember, dense_coords, dense_only_payload, matchable_members, plain_coords,
@@ -70,6 +67,10 @@ use super::common::{
 use super::membership::{BatchBuilder, Membership, PageBatch, admits, regions_of};
 use super::multi::{RegionFraming, write_regions};
 use super::polygon::RegionClassifier;
+use crate::commands::pbf_output::{
+    ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
+    flush_local,
+};
 use crate::owned::{dense_node_metadata, element_metadata};
 
 /// One blob of a fused kind: its schedule entry, its (exact-checked) claim

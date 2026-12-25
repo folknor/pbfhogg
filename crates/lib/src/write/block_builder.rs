@@ -3325,7 +3325,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "commands")]
     #[test]
     fn streamed_relation_members_match_slice_encoding() -> crate::Result<()> {
         let members = [

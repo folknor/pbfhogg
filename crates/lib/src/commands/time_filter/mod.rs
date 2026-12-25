@@ -29,11 +29,14 @@
 //! orders descending versions; a repeated version or object survives `sort`,
 //! which keeps every record.
 
-use super::{
-    HeaderOverrides, Result, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local, flush_local, require_sorted, writer_from_header,
-};
+use super::Result;
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::input_front::require_sorted;
+use crate::commands::pbf_output::{
+    ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
+    flush_local, writer_from_header,
+};
 use crate::commands::split::Limits;
 use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, ValidatedBlock};
@@ -316,7 +319,7 @@ struct Fitted<'l> {
     limits: &'l Limits,
 }
 
-impl crate::commands::BlockSink for Fitted<'_> {
+impl crate::commands::pbf_output::BlockSink for Fitted<'_> {
     fn flush(&mut self, bb: &mut BlockBuilder) -> Result<()> {
         if let Some(block) = bb.take_owned()? {
             let blocks = &mut self.blocks;
@@ -880,7 +883,7 @@ fn time_filter_snapshot(
         None,
         || {
             (
-                crate::commands::WorkerBuilder::new(BlockBuilder::new()),
+                crate::commands::framed_blocks::WorkerBuilder::new(BlockBuilder::new()),
                 dense_runs::Scratch::default(),
             )
         },
@@ -890,9 +893,11 @@ fn time_filter_snapshot(
             // make one several MB per worker.
             let block = buffer.block()?;
             let bb = worker.task()?;
-            let mut output =
-                crate::commands::FramedBlocks::new(compression, &host.invocation.metrics().writer)
-                    .cutting();
+            let mut output = crate::commands::framed_blocks::FramedBlocks::new(
+                compression,
+                &host.invocation.metrics().writer,
+            )
+            .cutting();
             let mut bounds: Bounds = None;
             let block_stats = match scratch.encode(&block, cutoff_timestamp, bb)? {
                 Some((stats, packed_bounds)) => {
@@ -974,7 +979,7 @@ fn filter_block_snapshot(
     block: &PrimitiveBlock,
     cutoff_timestamp: i64,
     bb: &mut BlockBuilder,
-    output: &mut impl crate::commands::BlockSink,
+    output: &mut impl crate::commands::pbf_output::BlockSink,
     bounds: &mut Option<(OrderKey, OrderKey)>,
 ) -> crate::Result<TimeFilterStats> {
     let mut stats = TimeFilterStats::default();
@@ -1059,7 +1064,7 @@ fn select_snapshot_record(
 fn encode_snapshot_kept<'a>(
     element: &Element<'a>,
     bb: &mut BlockBuilder,
-    output: &mut impl crate::commands::BlockSink,
+    output: &mut impl crate::commands::pbf_output::BlockSink,
     bufs: &mut EncodeBufs<'a>,
 ) -> Result<()> {
     match element {
@@ -1117,7 +1122,7 @@ struct EncodeBufs<'a> {
 fn encode_kept<'a>(
     element: &Element<'a>,
     bb: &mut BlockBuilder,
-    output: &mut (impl crate::commands::BlockSink + ?Sized),
+    output: &mut (impl crate::commands::pbf_output::BlockSink + ?Sized),
     bufs: &mut EncodeBufs<'a>,
 ) -> crate::Result<()> {
     match element {

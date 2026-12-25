@@ -49,7 +49,8 @@ use crate::read::input::PinnedInput;
 use crate::write::WriteOptions;
 use crate::writer::PbfWriter;
 
-use crate::commands::{HeaderOverrides, flush_local, writer_from_header_bytes};
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::{flush_local, writer_from_header_bytes};
 
 use super::Result;
 use super::eager;
@@ -538,7 +539,7 @@ fn decode_one(
             index,
             tagdata: None,
             way_members: inject_prepass.then(|| {
-                crate::commands::altw::reframe::way_members_payload(
+                super::reframe::way_members_payload(
                     stats.way_count,
                     &scratch.way_scratch.member_ways,
                 )

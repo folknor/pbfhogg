@@ -18,7 +18,8 @@
 //! owner every command uses (`commands::output_header::build`).
 
 use crate::commands::blob_merge::{self, IndexPolicy, Plan};
-use crate::commands::{HeaderOverrides, writer_from_header_bytes};
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::writer_from_header_bytes;
 use crate::error::{Error, Result};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::write::WriteOptions;

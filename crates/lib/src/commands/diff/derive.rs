@@ -152,13 +152,13 @@ pub(crate) fn derive_changes_to(
     // Sorted headers + indexdata from one front read of each input.
     let (old_sorted, old_indexed) = sorted_and_indexed(&old, direct_io, host)?;
     let (new_sorted, new_indexed) = sorted_and_indexed(&new, direct_io, host)?;
-    crate::commands::require_sorted(
+    crate::commands::input_front::require_sorted(
         old_sorted,
         old_path,
         "Old PBF",
         "Streaming diff merge-walks both inputs in id order.",
     )?;
-    crate::commands::require_sorted(
+    crate::commands::input_front::require_sorted(
         new_sorted,
         new_path,
         "New PBF",
@@ -1657,9 +1657,9 @@ fn write_delete_element<W: Write>(
 /// OSC parser would refuse the file derive published.
 fn delete_timestamp_text(
     timestamp: u64,
-) -> std::result::Result<String, crate::commands::TimestampError> {
+) -> std::result::Result<String, crate::timestamp::TimestampError> {
     // A u64 above i64::MAX is past year 9999 too; saturate into the refusal.
-    crate::commands::format_rfc3339_utc(i64::try_from(timestamp).unwrap_or(i64::MAX))
+    crate::timestamp::format_rfc3339_utc(i64::try_from(timestamp).unwrap_or(i64::MAX))
 }
 
 /// Refuse a delete override [`delete_timestamp_text`] cannot spell, as an

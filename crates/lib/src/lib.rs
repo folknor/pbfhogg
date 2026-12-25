@@ -162,9 +162,16 @@ writer.flush()?;
 
 // Module tree
 pub(crate) mod blob_meta;
-#[cfg(feature = "commands")]
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "transform",
+    feature = "inspect",
+    feature = "geojson"
+))]
 #[doc(hidden)]
 pub mod commands;
+#[cfg(any(feature = "changes", feature = "inspect", test))]
 pub(crate) mod content;
 pub(crate) mod coord_fmt;
 pub(crate) mod coord_pack;
@@ -184,7 +191,14 @@ mod error;
 pub(crate) mod fadvise;
 pub mod geo;
 pub mod geocode_index; // format is always available; its module docs name the reader's and builder's features
-#[cfg(any(feature = "commands", feature = "geocode-builder", test))]
+#[cfg(any(
+    feature = "subset",
+    feature = "transform",
+    feature = "inspect",
+    feature = "geojson",
+    feature = "geocode-builder",
+    test
+))]
 pub(crate) mod idset;
 // The one way the library builds a rayon pool: its workers are joined before
 // the call that built it ends.
@@ -205,18 +219,34 @@ pub(crate) mod reorder_buffer;
 pub(crate) mod retention;
 pub(crate) mod scan;
 pub mod scratch;
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "inspect",
+    feature = "geojson",
+    test
+))]
 #[doc(hidden)]
 pub mod tag_expr;
 // The one way the library opens a scope of `std` worker threads: every thread
 // is joined, thread-local destructors included, before the scope returns.
 pub(crate) mod threads;
 // Shared with the CLI's `inspect tags` printer; not a library API.
+#[cfg(any(feature = "changes", feature = "inspect", test))]
 #[doc(hidden)]
 pub mod text_quote;
 // Shared unit-test skip reporting and platform probes.
 #[cfg(test)]
 pub(crate) mod test_support;
-#[cfg(any(feature = "osc", test))]
+#[cfg(any(
+    feature = "osc",
+    feature = "changes",
+    feature = "subset",
+    feature = "transform",
+    feature = "inspect",
+    feature = "geojson",
+    test
+))]
 mod timestamp;
 // Every performance and behaviour tunable lives here; public ones are
 // re-exported from the paths they were public at.
@@ -267,23 +297,40 @@ pub use read::reader::{ElementReader, PipelinedBlocks};
 
 // Module re-exports: short internal paths (`crate::blob`, `crate::block_builder`, etc.)
 // Required by imports and doc links in commands/, read/, and write/ modules.
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "transform"))]
 #[doc(hidden)]
 pub use commands::clean::CleanAttrs;
-#[cfg(feature = "commands")]
+#[cfg(feature = "geojson")]
 #[doc(hidden)]
-pub use commands::{FieldOverride, HeaderOverrides, OutputHeaderEntry};
-#[cfg(feature = "commands")]
+pub use commands::export;
+#[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 #[doc(hidden)]
-pub use commands::{
-    altw, apply_changes, cat, check, degrade, diff, digest, export, extract, getid, getparents,
-    inspect, merge_changes, renumber, repack, sort, tags_count, tags_filter, time_filter,
-};
+pub use commands::header_overrides::{FieldOverride, HeaderOverrides, OutputHeaderEntry};
+#[cfg(any(feature = "changes", feature = "subset"))]
+#[doc(hidden)]
+pub use commands::tags_filter;
+#[cfg(feature = "transform")]
+#[doc(hidden)]
+pub use commands::{altw, cat, degrade, renumber, repack, sort};
+#[cfg(feature = "changes")]
+#[doc(hidden)]
+pub use commands::{apply_changes, diff, merge_changes};
+#[cfg(feature = "inspect")]
+#[doc(hidden)]
+pub use commands::{check, digest, inspect, tags_count};
+#[cfg(feature = "subset")]
+#[doc(hidden)]
+pub use commands::{extract, getid, getparents, time_filter};
 #[doc(hidden)]
 pub use read::probe::{has_indexdata, has_indexdata_in, has_tagdata};
 pub use read::{blob, block, dense, elements, reader};
 pub(crate) use read::{file_reader, frame};
-#[cfg(feature = "commands")]
+#[cfg(any(
+    feature = "changes",
+    feature = "subset",
+    feature = "transform",
+    feature = "geojson"
+))]
 pub(crate) use write::file_writer;
 pub use write::{block_builder, writer};
 

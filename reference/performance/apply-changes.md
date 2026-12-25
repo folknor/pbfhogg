@@ -1252,7 +1252,7 @@ The change cells ran as uncommitted edits on `cbf48cc8`; the change
 landed unaltered as the commit after it.
 
 The change: each rewrite worker frames every output block straight from
-its builder's buffer (`commands::FramedBlocks`, `BlockBuilder::lend_encoded`)
+its builder's buffer (`commands::framed_blocks::FramedBlocks`, `BlockBuilder::lend_encoded`)
 instead of moving the encode buffer out (`take_owned`) and framing the
 owned copy, so one allocation and free of about a raw block per output
 block is gone; `lend_encoded` drops an encode buffer grown past the

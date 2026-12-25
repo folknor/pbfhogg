@@ -3,7 +3,7 @@
 //! Overlaps sequential I/O with parallel decompression and protobuf parsing,
 //! delivering decoded `PrimitiveBlock`s to a caller-supplied closure in file order.
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "changes")]
 pub(crate) mod pair;
 
 use super::blob::{BlobReader, BlobType, DecompressPool, Step, UnknownFrames, WireBlobHeader};

@@ -278,13 +278,13 @@ fn compare<W: Write>(
             }
         }
     }
-    super::require_sorted(
+    crate::commands::input_front::require_sorted(
         old_sorted,
         old_path,
         "Old PBF",
         "Streaming diff merge-walks both inputs in id order.",
     )?;
-    super::require_sorted(
+    crate::commands::input_front::require_sorted(
         new_sorted,
         new_path,
         "New PBF",

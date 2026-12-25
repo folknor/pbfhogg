@@ -95,9 +95,8 @@ use crate::ElementKind;
 use crate::error::Result;
 use crate::owned::TypeFilter;
 use crate::read::input::{InputSource, PinnedInput};
-use crate::read::project_ids::{
-    IdScratch, KindIds, RelationSpan, RelationSpans, WaySpan, WaySpans,
-};
+use crate::read::project_ids::{IdScratch, KindIds};
+use crate::read::project_spans::{RelationSpan, RelationSpans, WaySpan, WaySpans};
 use crate::retention::ScratchRetention;
 use crate::scan::classify::{
     KindSchedules, PhasedRest, ScheduledBlob, parallel_project_phase, run_stream_unordered,

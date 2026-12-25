@@ -5,24 +5,25 @@ mod raw;
 pub mod reindex;
 mod repair;
 
-use super::{
-    HeaderOverrides, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local,
-};
 use crate::blob::{
     BlobKind, decode_blob_to_headerblock, decompress_blob_raw, decompress_blob_raw_into,
 };
 use crate::blob_meta::scan_block_ids_and_tags;
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::{
+    ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
+};
 use crate::file_reader::FileReader;
 use crate::owned::{TypeFilter, dense_node_metadata, element_metadata};
 use crate::write::WriteOptions;
 use crate::writer::{Compression, PbfWriter, reframe_raw_with_index};
 use crate::{BlobFilter, Element, ElementKind, PrimitiveBlock};
 
+use super::Result;
 use super::clean::{CleanAttrs, clean_metadata, clean_partial_metadata};
 use super::output_header::{Declared, OutputFacts, OutputHeader, Ways};
-use super::{Result, finish_passthrough, flush_local};
+use crate::commands::pbf_output::{finish_passthrough, flush_local};
 use crate::error::Error;
 use crate::file_writer::FileWriter;
 use crate::read::frame::Frames;
@@ -398,7 +399,7 @@ fn raw_copy_ways(
         return Ok(Ways::BlobsCopied);
     }
     for file in files {
-        if !super::has_indexdata_in(file, direct_io, host)? {
+        if !crate::read::probe::has_indexdata_in(file, direct_io, host)? {
             return Ok(unindexed);
         }
     }
@@ -441,7 +442,7 @@ fn cat_passthrough(
     let header = cat_output_header(&headers, ways, overrides, host)?;
     let declared = header.declared;
 
-    let mut writer = super::writer_from_header_bytes(
+    let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
         write.compression,
         &header.bytes,
@@ -722,7 +723,7 @@ fn repair_passthrough(
     let ways = raw_copy_ways(files, &headers, direct_io, Ways::PayloadsCopied, host)?;
     let header = cat_output_header(&headers, ways, overrides, host)?;
     let declared = header.declared;
-    let mut writer = super::writer_from_header_bytes(
+    let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
         write.compression,
         &header.bytes,
@@ -1026,7 +1027,7 @@ fn cat_type_passthrough(
     let header = cat_output_header(&headers, ways, overrides, host)?;
     let declared = header.declared;
 
-    let mut writer = super::writer_from_header_bytes(
+    let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
         write.compression,
         &header.bytes,
@@ -1158,7 +1159,7 @@ fn write_type_passthrough(
 fn process_block(
     block: &crate::PrimitiveBlock,
     bb: &mut BlockBuilder,
-    output: &mut impl super::BlockSink,
+    output: &mut impl crate::commands::pbf_output::BlockSink,
     tf: &TypeFilter,
     clean: &CleanAttrs,
     refs_buf: &mut Vec<i64>,
@@ -1310,8 +1311,13 @@ fn cat_filtered(
     // -----------------------------------------------------------------------
     let headers = read_headers(files, direct_io, host)?;
     let header = cat_output_header(&headers, Ways::Reencoded, overrides, host)?;
-    let mut writer =
-        super::writer_from_header_bytes(output, compression, &header.bytes, write.backend, host)?;
+    let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
+        output,
+        compression,
+        &header.bytes,
+        write.backend,
+        host,
+    )?;
 
     let mut blobs_decoded: u64 = 0;
     let mut elements: u64 = 0;
@@ -1402,21 +1408,27 @@ fn run_filtered_pass(
     let window = std::num::NonZeroUsize::new(crate::tunables::POOL_REORDER_CAPACITY_WIDE);
     let worker_init = || {
         (
-            super::WorkerBuilder::new(BlockBuilder::new()),
+            crate::commands::framed_blocks::WorkerBuilder::new(BlockBuilder::new()),
             Vec::<i64>::new(),
         )
     };
     let repairing = repair.is_some();
     let work = |buffer: crate::read::block::BlockBuffer<'_>,
-                (worker, refs_buf): &mut (super::WorkerBuilder, Vec<i64>)| {
+                (worker, refs_buf): &mut (
+        crate::commands::framed_blocks::WorkerBuilder,
+        Vec<i64>,
+    )| {
         let (block, merged) = if repairing {
             buffer.block_rescuing(repair::rescue, repair::MERGED_CONTEXT)?
         } else {
             (buffer.block()?, None)
         };
         let bb = worker.task()?;
-        let mut output =
-            super::FramedBlocks::new(compression, &host.invocation.metrics().writer).cutting();
+        let mut output = crate::commands::framed_blocks::FramedBlocks::new(
+            compression,
+            &host.invocation.metrics().writer,
+        )
+        .cutting();
         let count = process_block(&block, bb, &mut output, &tf, clean, refs_buf)?;
         flush_local(bb, &mut output)?;
         crate::retention::release_scratch(refs_buf);

@@ -79,13 +79,19 @@ pub(super) fn collect_relation_member_ids_indexed(
         let claim = meta.claim();
         let mut walk =
             crate::blob_meta::ClaimWalk::new(Some(&claim), super::blob_meta::EXTERNAL_ORDER);
-        super::super::relation_member_ids(&block, want_nodes, want_ways, &mut walk, |way, id| {
-            // A kind that was not requested has no set and nothing to
-            // record.
-            if let Some(set) = if way { &mut way_ids } else { &mut node_ids } {
-                set.insert(id);
-            }
-        })
+        crate::commands::way_locations::relation_member_ids(
+            &block,
+            want_nodes,
+            want_ways,
+            &mut walk,
+            |way, id| {
+                // A kind that was not requested has no set and nothing to
+                // record.
+                if let Some(set) = if way { &mut way_ids } else { &mut node_ids } {
+                    set.insert(id);
+                }
+            },
+        )
         .map_err(locate)?;
         // Across blobs too, by each blob's decoded first relation: a
         // mixed-sign range cannot name it, so the metadata scan's range

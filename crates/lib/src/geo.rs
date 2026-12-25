@@ -5,7 +5,7 @@
 
 use std::f64::consts::PI;
 
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "geojson"))]
 use crate::coord_fmt::deg_to_e7;
 use crate::coord_fmt::e7_to_deg;
 
@@ -56,7 +56,7 @@ impl Bbox {
     /// integer box is inclusive on all four sides, so this agrees point for
     /// point with [`BboxInt::inside_bbox`]. A nonfinite or unrepresentable
     /// point is outside.
-    #[cfg(feature = "commands")]
+    #[cfg(any(feature = "subset", feature = "geojson"))]
     pub(crate) fn contains(&self, lat: f64, lon: f64) -> bool {
         match (quantize_f64(lat), quantize_f64(lon)) {
             (Some(lat), Some(lon)) => BboxInt::inside_bbox(self).contains(lat, lon),
@@ -76,7 +76,7 @@ impl Bbox {
     /// a valid one-column box. The stored f64 is `q / 1e7`, whose exact value
     /// lies far inside the half-unit band, so [`quantize_f64`] maps it back
     /// to `q` and every consumer derives the same integer box.
-    #[cfg(feature = "commands")]
+    #[cfg(any(feature = "subset", feature = "geojson"))]
     pub(crate) fn quantized_from_tokens(&self, tokens: [&str; 4]) -> Option<Self> {
         let [min_lon, min_lat, max_lon, max_lat] = tokens.map(quantize_decimal_text);
         Some(Self {
@@ -95,7 +95,7 @@ impl Bbox {
 /// differs from the exact product by under 1.2e-7 units (half an ulp at
 /// 1.8e9), so outside this band the product rounds the way the exact value
 /// does. A numeric proof constant, not a tunable.
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "geojson"))]
 const HALF_STEP_BAND: f64 = 1e-6;
 
 /// The decimicrodegree an f64 coordinate quantizes to: the exact binary value
@@ -108,7 +108,7 @@ const HALF_STEP_BAND: f64 = 1e-6;
 /// that integer, so a PBF point keeps its own column. Half away from zero is
 /// the rule libosmium applies to decimal text, so a decimal edge typed with at
 /// most seven decimals selects the same column under both tools.
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "geojson"))]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -143,7 +143,7 @@ pub(crate) fn quantize_f64(v: f64) -> Option<i32> {
 /// Only reached inside [`HALF_STEP_BAND`], where `a * 1e7 >= ~0.5`, so
 /// `a >= ~5e-8` and `-e <= 78`: both sides fit a `u128`. A shift that would
 /// not fit means `a` is far below any half-unit.
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "geojson"))]
 #[allow(clippy::cast_possible_truncation)]
 fn exact_at_least_half(a: f64, k: u64) -> bool {
     let bits = a.to_bits();
@@ -179,7 +179,7 @@ fn exact_at_least_half(a: f64, k: u64) -> bool {
 /// It differs only for an exponent spelling whose mantissa carries digits past
 /// the eighth decimal: libosmium truncates the mantissa there before applying
 /// the exponent, this rounds the exact value.
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "geojson"))]
 pub(crate) fn quantize_decimal_text(token: &str) -> Option<i32> {
     let s = token.trim();
     let (negative, s) = match s.as_bytes().first() {
@@ -242,7 +242,7 @@ pub(crate) fn quantize_decimal_text(token: &str) -> Option<i32> {
 }
 
 /// Decimal value of at most ten digits.
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "geojson"))]
 fn digits_value(digits: &[u8]) -> u64 {
     digits.iter().fold(0_u64, |acc, &d| acc * 10 + u64::from(d))
 }
@@ -256,7 +256,7 @@ fn digits_value(digits: &[u8]) -> u64 {
 /// saturated value decides exactly as the true one would. A fixed cap does
 /// not: `1` followed by more zeros than the cap, then `e-` that many, is
 /// exactly `1` but would read as `10`.
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "geojson"))]
 fn parse_exponent(s: &str, cap: i64) -> Option<i64> {
     let (negative, digits) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
@@ -273,7 +273,7 @@ fn parse_exponent(s: &str, cap: i64) -> Option<i64> {
 }
 
 /// Integer bounding box in decimicrodegrees.
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "geojson"))]
 pub(crate) struct BboxInt {
     pub(crate) min_lon: i32,
     pub(crate) min_lat: i32,
@@ -281,7 +281,7 @@ pub(crate) struct BboxInt {
     pub(crate) max_lat: i32,
 }
 
-#[cfg(feature = "commands")]
+#[cfg(any(feature = "subset", feature = "geojson"))]
 impl BboxInt {
     /// Conservative integer bounds: a strict superset of [`Self::inside_bbox`],
     /// widened by one decimicrodegree on each side. Use for blob-level
@@ -1790,7 +1790,7 @@ mod tests {
     /// Decimal text rounds its exact value half away from zero, as
     /// libosmium's coordinate parser does for plain decimals.
     #[test]
-    #[cfg(feature = "commands")]
+    #[cfg(any(feature = "subset", feature = "geojson"))]
     fn decimal_text_quantizes_exactly() {
         for (token, expected) in [
             ("12.4", Some(124_000_000)),
@@ -1843,7 +1843,7 @@ mod tests {
     /// the decimal a token spells only past f64 precision - and it maps every
     /// stored decimicrodegree, however converted to f64, back to itself.
     #[test]
-    #[cfg(feature = "commands")]
+    #[cfg(any(feature = "subset", feature = "geojson"))]
     fn f64_quantizes_its_exact_binary_value() {
         assert_eq!(quantize_f64(12.4), Some(124_000_000));
         // The f64 nearest 5e-8 is just below it, though its product with 1e7
@@ -1882,7 +1882,7 @@ mod tests {
     /// A box parsed from text selects the columns its tokens spell, and the
     /// point test agrees with the integer box on every edge.
     #[test]
-    #[cfg(feature = "commands")]
+    #[cfg(any(feature = "subset", feature = "geojson"))]
     #[allow(clippy::unwrap_used)]
     fn text_box_edges_are_inclusive_decimal_columns() {
         let raw = Bbox::try_new(12.4, 55.6, 12.7, 55.8).unwrap();

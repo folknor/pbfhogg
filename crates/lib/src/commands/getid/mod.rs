@@ -7,11 +7,12 @@ use crate::idset::IdSet;
 use super::output_header::{Declared, OutputFacts, Ways};
 use super::prepared::{Admission, Prepared, Slot, may_lose_tag_index, write_ordered};
 use super::relation_closure::{EdgeStore, RelationRefs};
-use super::{
-    HeaderOverrides, ensure_node_capacity_local, ensure_relation_capacity_local,
-    ensure_way_capacity_local, flush_local, writer_from_header,
-};
 use crate::block_builder::{BlockBuilder, MemberData, OwnedBlock};
+use crate::commands::header_overrides::HeaderOverrides;
+use crate::commands::pbf_output::{
+    ensure_node_capacity_local, ensure_relation_capacity_local, ensure_way_capacity_local,
+    flush_local, writer_from_header,
+};
 use crate::error::Error;
 use crate::file_reader::FileReader;
 use crate::file_writer::FileWriter;
@@ -21,7 +22,7 @@ use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::frame_pool::{Routed, walk_ordered};
 use crate::read::input::{InputFile, InputSource, PinnedInput};
 use crate::read::probe::require_indexdata;
-use crate::read::project_ids::{KindTally, RelationSpans, WaySpan, WaySpans};
+use crate::read::project_spans::{KindTally, RelationSpans, WaySpan, WaySpans};
 use crate::scan::classify::{KindExtents, ScheduledBlob};
 use crate::write::WriteOptions;
 use crate::writer::PbfWriter;
@@ -783,7 +784,7 @@ fn remove_by_id(
     });
     let built = super::output_header::build_one(&header, &facts, overrides, host)?;
     let declared: Declared = built.declared;
-    let mut writer = super::writer_from_header_bytes(
+    let mut writer = crate::commands::pbf_output::writer_from_header_bytes(
         output,
         write.compression,
         &built.bytes,
@@ -821,7 +822,7 @@ fn remove_by_id(
         |scratch, frame| removal.rewrite(scratch, &frame),
         |done| tally.fold(done, &mut writer),
     );
-    super::finish_passthrough(writer, walked)?;
+    crate::commands::pbf_output::finish_passthrough(writer, walked)?;
 
     host.invocation
         .counter("walk_actual_osmdata_blobs", tally.osmdata_blobs);

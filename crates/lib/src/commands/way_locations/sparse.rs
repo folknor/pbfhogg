@@ -140,7 +140,7 @@ fn open_anonymous_sparse_file_with(
 use crate::coord_pack::{pack, unpack};
 
 /// Rank-indexed flat node coordinate store.
-pub(super) struct SparseArrayIndex {
+pub(in crate::commands) struct SparseArrayIndex {
     /// Carries the referenced IDs and their rank index. `get` uses
     /// `numeric_rank_if_set(node_id)` to find the slot in numeric ID order
     /// (negative IDs first), then loads the atomic value at `rank * 8`.
@@ -152,7 +152,7 @@ pub(super) struct SparseArrayIndex {
 
 impl SparseArrayIndex {
     #[allow(clippy::cast_possible_truncation)]
-    pub(super) fn get(&self, node_id: i64) -> Option<(i32, i32)> {
+    pub(in crate::commands) fn get(&self, node_id: i64) -> Option<(i32, i32)> {
         // Japan's ranked way pass often looked up adjacent refs in the
         // same 512-key block. All of those rank calls accounted for about
         // 88 ms at the measured core rate in a 5.66 s run, before the cost
@@ -246,102 +246,12 @@ fn conflict_from_packed(node_id: i64, prev: u64, packed: u64) -> Error {
     }
 }
 
-/// Build the rank-indexed flat sparse array index from node blobs, as a pass
-/// of its own. Only the decode-all fallback (unindexed input under `--force`)
-/// runs it: the indexed path fills the same store inside its node output pass
-/// (`passthrough::write_output_passthrough`), so each node blob is
-/// decompressed once for both.
-///
-/// Steps:
-///   1. `referenced.into_ranked()` builds the rank index (~100 MB at
-///      planet) and freezes the set.
-///   2. Pre-allocate a `total * 8`-byte temp file via `set_len`,
-///      mmap it `MmapMut`.
-///   3. `parallel_scan_blobs_raw` over node blobs: workers extract
-///      `(id, lat, lon)` tuples via `scan::node::extract_node_tuples`
-///      (wire-only, no `PrimitiveBlock`). Each worker stores 8 bytes
-///      into the mmap at `referenced.numeric_rank_if_set(id) << 3` for every
-///      referenced id, via `AtomicU64::swap(Relaxed)`. Workers do
-///      not coordinate beyond the shared `&RankedIdSet` and
-///      `SharedSparseWriter`.
-///      Duplicate node IDs can touch the same rank more than once; the
-///      swap keeps those writes race-free and refuses a pair that
-///      disagrees, so no coordinate is picked by worker timing.
-///   4. Wrap the mmap into `SparseArrayIndex`, return.
-///
-/// This scan uses the buffered handle opened by the schedule's
-/// `HeaderWalker::open`, regardless of `direct_io`. The worker pool reads
-/// through `ReadBuf`, which handles alignment for direct inputs.
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::too_many_lines
-)]
-pub(super) fn build_node_index_sparse(
-    input: &crate::read::input::PinnedInput,
-    _direct_io: bool,
-    scratch: &crate::scratch::RunScratch,
-    referenced: IdSet,
-    host: &crate::host::Entered<'_>,
-) -> Result<SparseArrayIndex> {
-    let mut store = StoreBuild::create(scratch, referenced, host)?;
-    let counters = Pass1Counters::new();
-    let sink = store.sink(&counters);
-
-    // Every node blob is decoded here, so each one's claim is held to what
-    // it holds: no foreign kind (the scanner reads only nodes, so a way or
-    // relation under a node claim is one no pass would see), and the exact
-    // range and count (a passed-through node blob's count is the run's
-    // statistics, and its header is copied into the output). Order is not
-    // checked: the rank-indexed store takes nodes in any order, and the
-    // output carries the input's sorted claim unchecked by decision (see
-    // `altw_output_facts`), so no order verdict is wanted here either.
-    let (schedule, claims, shared_input) =
-        crate::scan::classify::build_classify_schedule_with_claims(
-            input,
-            Some(crate::ElementKind::Node),
-            host,
-        )?;
-    let claims_ref = &claims;
-    let sink = &sink;
-    type Scratch = (Vec<crate::scan::node::NodeTuple>, Vec<(usize, usize)>);
-    crate::scan::classify::parallel_scan_blobs_raw(
-        &shared_input,
-        &schedule,
-        None,
-        || -> Scratch { (Vec::new(), Vec::new()) },
-        |position, decompressed, (tuples, group_starts), gate| {
-            // The blob is decoded into tuples first and the store written
-            // after, not fed from the scanner's callback: a shared slot
-            // write must wait for `gate.admit`, which needs the whole blob's
-            // kinds, so the tuple buffer is what keeps admission ahead of
-            // every shared write. Each node is ranked from scratch with
-            // `numeric_rank_if_set`; a per-blob merge cursor over
-            // `iter_numeric_from` seeded with `numeric_rank` was measured
-            // neutral (japan, pass 1 597 and 592 ms against 608 and 597 ms
-            // at 406d8e1f, bygg; see the add-locations-to-ways performance
-            // record): pass 1 is decode-bound and rank arithmetic is not
-            // what it waits on.
-            tuples.clear();
-            let kinds = crate::scan::node::extract_node_tuples(decompressed, tuples, group_starts)?;
-            let admitted = gate.admit(kinds)?;
-            sink.store_blob(tuples, claims_ref[position].as_ref())?;
-            Ok((admitted, ()))
-        },
-        |_seq, ()| {},
-        host,
-    )?;
-
-    Ok(store.finish(&counters, host))
-}
-
 /// The sparse store while pass 1 fills it: the frozen referenced set, the
 /// mapped slots and their unlinked file. [`StoreBuild::sink`] lends the
 /// workers their shared writer; [`StoreBuild::finish`] ends that borrow and
 /// turns the store into the lookup index, so no lookup can run while a slot
 /// may still be written or refused.
-pub(super) struct StoreBuild {
+pub(in crate::commands) struct StoreBuild {
     referenced: RankedIdSet,
     mmap: memmap2::MmapMut,
     file: crate::scratch::ScratchFile,
@@ -350,7 +260,7 @@ pub(super) struct StoreBuild {
 
 impl StoreBuild {
     /// Rank the referenced set and allocate and map its `8 * count` store.
-    pub(super) fn create(
+    pub(in crate::commands) fn create(
         scratch: &crate::scratch::RunScratch,
         referenced: IdSet,
         host: &crate::host::Entered<'_>,
@@ -385,7 +295,10 @@ impl StoreBuild {
     }
 
     /// The workers' shared writer, borrowing the store until it is dropped.
-    pub(super) fn sink<'a>(&'a mut self, counters: &'a Pass1Counters) -> StoreSink<'a> {
+    pub(in crate::commands) fn sink<'a>(
+        &'a mut self,
+        counters: &'a Pass1Counters,
+    ) -> StoreSink<'a> {
         StoreSink {
             referenced: &self.referenced,
             writer: SharedSparseWriter::new(&mut self.mmap, self.capacity_bytes),
@@ -395,7 +308,7 @@ impl StoreBuild {
 
     /// Every node blob has been stored and its workers joined: emit pass 1's
     /// counters, advise random access and hand back the lookup index.
-    pub(super) fn finish(
+    pub(in crate::commands) fn finish(
         self,
         counters: &Pass1Counters,
         host: &crate::host::Entered<'_>,
@@ -412,7 +325,7 @@ impl StoreBuild {
 
 /// One pass-1 writer, shared by every worker: the frozen referenced set, the
 /// slot writer and the pass-1 counters.
-pub(super) struct StoreSink<'a> {
+pub(in crate::commands) struct StoreSink<'a> {
     referenced: &'a RankedIdSet,
     writer: SharedSparseWriter<'a>,
     counters: &'a Pass1Counters,
@@ -436,7 +349,7 @@ impl StoreSink<'_> {
     /// canonically (`0, -1, -2, ...` then positives), so a blob holding `-2`
     /// and `1` spans every rank between. The counter only describes write
     /// locality; the store's correctness rests on the rank bijection.
-    pub(super) fn store_blob(
+    pub(in crate::commands) fn store_blob(
         &self,
         tuples: &[crate::scan::node::NodeTuple],
         claim: Option<&crate::blob_meta::BlobIndex>,
@@ -473,7 +386,7 @@ crate::counters::counter_set! {
     /// `rank_span_slots / coords_stored` is the write amplification a
     /// per-blob buffered-pwrite pass 1 would pay (see the accounting note
     /// on `StoreSink::store_blob`).
-    pub(super) struct Pass1Counters {
+    pub(in crate::commands) struct Pass1Counters {
         tuples_scanned => "altw_pass1_tuples_scanned",
         coords_stored => "altw_pass1_coords_stored",
         rank_span_slots => "altw_pass1_rank_span_slots",

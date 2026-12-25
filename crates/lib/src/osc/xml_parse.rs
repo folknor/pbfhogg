@@ -2143,13 +2143,13 @@ fn read_osc_path(
 // (predefined entities and character references only).
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "commands")]
+#[cfg(feature = "changes")]
 mod framer;
-#[cfg(feature = "commands")]
+#[cfg(feature = "changes")]
 pub(crate) use framer::{Framing, frame_osc_path};
-#[cfg(feature = "commands")]
+#[cfg(feature = "changes")]
 mod apply;
-#[cfg(feature = "commands")]
+#[cfg(feature = "changes")]
 pub(crate) use apply::parse_apply_osc_path;
 
 #[derive(Clone, Copy)]

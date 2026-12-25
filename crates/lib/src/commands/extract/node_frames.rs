@@ -609,7 +609,7 @@ mod tests {
 
     use crate::MemberId;
     use crate::block_builder::{MemberData, Metadata, PartialMetadata};
-    use crate::commands::HeaderOverrides;
+    use crate::commands::header_overrides::HeaderOverrides;
     use crate::host::{Host, Invocation};
     use crate::output::{Output, OutputSet, Overwrite};
     use crate::read::input::PinnedInput;

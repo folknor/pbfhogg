@@ -398,7 +398,7 @@ share) went from 19.25 and 19.23 s at 25.3 cores to 15.60 and 15.71 s
 at 21.7 cores, reading about 3.8 GB/s; peak anon 308 to 296 MB.
 
 The same session measured the way passes that read only IDs and refs,
-moved onto `read::project_ids::WaySpans` and kept as block walks, since
+moved onto `read::project_spans::WaySpans` and kept as block walks, since
 none moves its command past the noise floor (same arm protocol):
 
 | Command | HEAD | Projection probe | Phase, HEAD to probe |

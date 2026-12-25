@@ -22,7 +22,6 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use flate2::write::GzEncoder;
 use pbfhogg::changes::ApplyChangesOptions;
-use pbfhogg::write::WriteOptions;
 
 use crate::common::{self, generate_nodes, write_multi_block_test_pbf};
 
@@ -89,10 +88,7 @@ fn fault_injection_parallel_writer_pool_panic_surfaces_error_and_joins_pool() {
             &osc,
             common::out(&output),
             &ApplyChangesOptions {
-                write: WriteOptions {
-                    force: true,
-                    ..WriteOptions::default()
-                },
+                allow_unindexed: true,
                 parallelism: pbfhogg::Parallelism::from_jobs(2),
                 ..ApplyChangesOptions::default()
             },

@@ -62,10 +62,9 @@ pub enum IndexType {
 #[derive(Clone, Copy, Debug)]
 pub struct AltwOptions {
     pub keep_untagged_nodes: bool,
-    /// Output compression, backend and the shared input flags. The sparse
-    /// path's output pass prefers the parallel writer, so a `Buffered`
-    /// backend builds `PbfWriter::to_path_parallel` there; the external
-    /// join's final stage uses the backend as given.
+    /// Output compression, backend and the shared input flags. Without a
+    /// named backend the sparse paths write with the parallel writer and the
+    /// external join with the buffered one.
     pub write: WriteOptions,
     pub index_type: IndexType,
     /// Emit the private WayMembers-v1 and SharedNodePins-v1 prepass metadata.
@@ -693,12 +692,10 @@ mod tests {
             output,
             &AltwOptions {
                 keep_untagged_nodes,
-                write: crate::write::WriteOptions::from_flags(
-                    Compression::None,
-                    false,
-                    false,
-                    false,
-                ),
+                write: crate::write::WriteOptions {
+                    compression: Compression::None,
+                    ..crate::write::WriteOptions::default()
+                },
                 index_type,
                 inject_prepass,
                 ignore_missing_nodes,

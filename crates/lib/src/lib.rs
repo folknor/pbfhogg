@@ -357,7 +357,7 @@ pub use tag_expr::TagExpression;
     feature = "geojson"
 ))]
 pub(crate) use write::file_writer;
-pub use write::{block_builder, writer};
+pub use write::{OutputBackend, block_builder, compression::Compression, writer};
 
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod host;

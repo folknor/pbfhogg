@@ -6,7 +6,7 @@ use crate::ElementKind;
 use crate::commands::clean::CleanAttrs;
 use crate::read::columnar::DenseNodeColumns;
 use crate::read::input::PinnedInput;
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::writer::PbfWriter;
 
 use super::super::Result;
@@ -279,7 +279,7 @@ fn extract_simple_two_pass(
         &header,
         &super::output_facts(set_bounds, bbox, coords),
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -453,7 +453,7 @@ fn extract_simple_single_pass(
         &header,
         &super::output_facts(set_bounds, bbox, coords),
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 

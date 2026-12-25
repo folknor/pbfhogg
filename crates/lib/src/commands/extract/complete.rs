@@ -2,7 +2,7 @@
 
 use crate::commands::clean::CleanAttrs;
 use crate::read::input::PinnedInput;
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 
 use super::super::Result;
 use crate::commands::header_overrides::HeaderOverrides;
@@ -76,7 +76,7 @@ pub(super) fn extract_complete_ways(
         &header,
         &super::output_facts(set_bounds, bbox, coords),
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 

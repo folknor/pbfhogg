@@ -22,7 +22,7 @@ use crate::commands::pbf_output::writer_from_header;
 use crate::read::input::InputSource;
 use crate::read::probe::require_indexdata;
 use crate::scan::classify::{KindClaims, KindSchedules};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 
 const KINDS: [ElementKind; 3] = [ElementKind::Node, ElementKind::Way, ElementKind::Relation];
 const PHASE_MARKERS: [(&str, &str); 3] = [
@@ -148,7 +148,7 @@ pub(crate) fn repack_to(
             super::output_header::Ways::ReencodedWithLocations,
         ),
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -758,7 +758,7 @@ mod byte_tests {
                 crate::commands::output_header::Ways::ReencodedWithLocations,
             ),
             &overrides,
-            write.backend,
+            write.backend.unwrap_or(OutputBackend::Buffered),
             &entered,
         )?;
         let blocks: Vec<_> = blocks

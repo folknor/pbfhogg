@@ -116,7 +116,7 @@ use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::input::InputSource;
 use crate::read::probe::require_indexdata;
 use crate::scan::classify::{KindSchedules, PhasedRest, parallel_project_phase};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::writer::{Compression, PbfWriter, strip_blob_header_fields};
 use crate::{Element, ElementReader};
 
@@ -740,7 +740,7 @@ fn degrade_passthrough(
         output,
         write.compression,
         &header_bytes,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -1237,7 +1237,13 @@ fn degrade_decode_path(
     };
     let open_writer = || -> Result<PbfWriter<FileWriter>> {
         let header_bytes = super::output_header::build_one(&header, &facts, overrides, host)?.bytes;
-        writer_from_header_bytes(output, compression, &header_bytes, backend, host)
+        writer_from_header_bytes(
+            output,
+            compression,
+            &header_bytes,
+            backend.unwrap_or(OutputBackend::Buffered),
+            host,
+        )
     };
     let phase = |file: &crate::read::input::InputFile,
                  entries: PhaseEntries<'_>,

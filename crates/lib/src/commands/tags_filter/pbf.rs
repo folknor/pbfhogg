@@ -15,7 +15,7 @@ use crate::read::block::{BlockBuffer, Selection};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::read::probe::require_indexdata;
 use crate::tag_expr::{TagExpression, parse_expressions};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::{BlobFilter, Element, ElementReader, PrimitiveBlock};
 
 use crate::error::Result;
@@ -475,7 +475,7 @@ fn tags_filter_single_pass(
         reader.header(),
         &crate::commands::output_header::OutputFacts::carry(coords.rewritten()),
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
     let mut stats = TagsFilterStats {
@@ -965,7 +965,7 @@ fn tags_filter_two_pass(
         &header,
         &crate::commands::output_header::OutputFacts::carry(coords.rewritten()),
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 

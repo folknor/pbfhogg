@@ -135,10 +135,7 @@ fn create_runs_are_cut_at_the_element_cap_and_written_in_order() {
             write_multi_block_non_indexed_pbf(&base, &nodes, &ways, &relations, 50);
         }
         let opts = pbfhogg::changes::ApplyChangesOptions {
-            write: pbfhogg::write::WriteOptions {
-                force: !indexed,
-                ..pbfhogg::write::WriteOptions::default()
-            },
+            allow_unindexed: !indexed,
             parallelism,
             ..pbfhogg::changes::ApplyChangesOptions::default()
         };
@@ -246,10 +243,7 @@ fn merge_creates(
         // Plain XML and uncompressed output: the batching is independent
         // of both, and gzip and zlib in a debug build would be most of the
         // run.
-        write: pbfhogg::write::WriteOptions {
-            compression: pbfhogg::writer::Compression::None,
-            ..pbfhogg::write::WriteOptions::default()
-        },
+        compression: pbfhogg::writer::Compression::None,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     let host = crate::common::test_host();

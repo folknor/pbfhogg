@@ -34,7 +34,7 @@ pub(super) enum Route<T> {
     /// to the drain, and the drain coalesces adjacent ranges into
     /// `write_raw_copy` calls.
     Splice(T),
-    /// Owned bytes: the backend that cannot splice (`--direct-io`).
+    /// Owned bytes: the backend that cannot splice (`Direct`).
     /// Passthroughs go through the worker pool,
     /// which preads the full frame and emits `DrainItem::OwnedBytes`.
     Owned,

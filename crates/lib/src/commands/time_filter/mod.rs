@@ -42,7 +42,7 @@ use crate::owned::{dense_node_metadata, element_metadata};
 use crate::read::block::{BlockBuffer, ValidatedBlock};
 use crate::read::input::{InputSource, PinnedInput};
 use crate::scan::classify::{KindClaims, StreamFilter, StreamIndex, stream_project_phase_ordered};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::writer::{Compression, PbfWriter};
 use crate::{Element, ElementKind, ElementReader, PrimitiveBlock};
 mod dense_runs;
@@ -171,7 +171,7 @@ pub(crate) fn time_filter_to(
             ..super::output_header::OutputFacts::carry(super::output_header::Ways::Reencoded)
         },
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 

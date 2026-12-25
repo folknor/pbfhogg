@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use crate::block_builder::{BlockBuilder, OwnedBlock};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::writer::EncodedFrame;
 
 use super::super::Result;
@@ -479,7 +479,7 @@ pub(super) fn stage4_assembly(
         header,
         &crate::commands::way_locations::altw_output_facts(inject_prepass),
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
     // Test-only: the stage 3 and 4 peak rendezvous, held with the shared

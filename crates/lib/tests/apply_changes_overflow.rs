@@ -56,10 +56,7 @@ fn write_osc(path: &Path, create: &[(i64, Option<&str>)], modify: &[(i64, Option
 /// build would be most of the run).
 fn merge(base: &Path, osc: &Path, output: &Path) -> pbfhogg::changes::ApplyChangesStats {
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        write: pbfhogg::write::WriteOptions {
-            compression: pbfhogg::writer::Compression::None,
-            ..pbfhogg::write::WriteOptions::default()
-        },
+        compression: pbfhogg::writer::Compression::None,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     pbfhogg::changes::apply_changes(
@@ -319,10 +316,7 @@ fn a_grown_survivor_beside_a_deleted_large_value_applies() {
     std::fs::write(&osc, xml).unwrap();
 
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        write: pbfhogg::write::WriteOptions {
-            compression: pbfhogg::writer::Compression::None,
-            ..pbfhogg::write::WriteOptions::default()
-        },
+        compression: pbfhogg::writer::Compression::None,
         locations_on_ways: Some(pbfhogg::changes::LocationsOnWays::default()),
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
@@ -402,10 +396,7 @@ fn write_bare_osc(path: &Path, action: &str, id: i64, len: usize) {
 /// The merge's oversize refusal: its part and size.
 fn refusal(base: &Path, osc: &Path, output: &Path) -> (pbfhogg::OversizePart, u64) {
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        write: pbfhogg::write::WriteOptions {
-            compression: pbfhogg::writer::Compression::None,
-            ..pbfhogg::write::WriteOptions::default()
-        },
+        compression: pbfhogg::writer::Compression::None,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     let Err(err) = pbfhogg::changes::apply_changes(

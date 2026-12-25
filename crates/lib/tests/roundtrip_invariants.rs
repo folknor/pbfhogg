@@ -214,7 +214,7 @@ fn derive_then_apply_roundtrip() {
 
     // apply_changes(base, delta) -> reconstructed
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        write: forced(Compression::default()),
+        allow_unindexed: true,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     pbfhogg::changes::apply_changes(
@@ -337,7 +337,7 @@ fn derive_then_apply_preserves_metadata() {
     );
 
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        write: forced(Compression::default()),
+        allow_unindexed: true,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     pbfhogg::changes::apply_changes(

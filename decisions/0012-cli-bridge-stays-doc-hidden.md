@@ -24,6 +24,29 @@ one shape:
   `Default`, and the default options are a valid request;
 - the result is a typed value that fits the job.
 
+An option that several operations share is a field of each one's options,
+under one name and with one meaning. There is no bundle of them. An operation
+has the field when some valid request gives it its documented effect:
+
+- `compression`: how the blobs the operation encodes are compressed. A blob it
+  copies keeps its own.
+- `backend: Option<OutputBackend>`: `None` leaves the writer to the operation,
+  whose docs say which it takes; it decides where the route it ends up on opens
+  its writer. A named backend is used by every route or the call fails.
+- `direct_reads`: `O_DIRECT` for the reads of the input that have a direct
+  path, whatever the backend. A build without it, or a system that refuses the
+  open, fails the call. The docs say which reads it covers and which stay
+  buffered, route by route, and that a small probe can be what is refused. An
+  operation that reads no element data directly on any route, whole frames and
+  copied ranges included, does not document the field.
+- `allow_unindexed`: permission to take a slower route for input without
+  indexdata that is otherwise refused. It promises nothing about the input: the
+  operation says what it admits, partial indexdata included. Where it is not
+  needed it is no error. `validate` refuses it beside another option that
+  cannot do without indexdata, judged from the request and never from the route
+  the run picks.
+- `header`: the header fields to write instead of the derived ones.
+
 Operations have plain verbs for names, not the command's spelling; the table
 gives the command. A type that several groups share is at the crate root.
 
@@ -33,6 +56,15 @@ gives the command. A type that several groups share is at the crate root.
   stand beside the reader's with nothing to say which feature brings which.
 - **A builder for each operation.** The library already passes options as
   plain structs, and every option would need a method and a field.
+- **One struct of write options for every operation, with or without the read
+  settings.** No set of them fits all: half the operations have nothing to
+  allow unindexed input for, multi-extract has a writer of its own, and the
+  same unnamed backend means another writer in another operation.
+- **An `Auto` output backend.** The writer constructors and the question
+  whether a backend copies ranges would need an answer for it. The `Option`
+  says in the type whether the choice has been made.
+- **A concrete default backend per operation.** add-locations-to-ways cannot
+  name its default before it has picked a route.
 - **Wait for the 1.0 API freeze.** A consumer enabling `subset` needs to
   find the extract API as soon as the feature ships.
 - **Move commands into a separate published crate.** Feature groups

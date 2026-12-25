@@ -18,6 +18,7 @@ use crate::workload::{
 use pbfhogg::altw::{AltwOptions, IndexType};
 use pbfhogg::debug::InstrumentSink;
 use pbfhogg::host::PageCachePolicy;
+use pbfhogg::write::WriteOptions;
 use pbfhogg::{Decision, Effect, Overwrite};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -176,7 +177,10 @@ impl Scenario for NofileMultiExtractRefused {
                     strategy: pbfhogg::extract::ExtractStrategy::Simple,
                     set_bounds: false,
                     clean: CLEAN_NONE,
-                    write: WRITE,
+                    write: WriteOptions {
+                        backend: None,
+                        ..WRITE
+                    },
                     overrides: no_overrides(),
                 },
             )

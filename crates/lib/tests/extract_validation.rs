@@ -10,7 +10,8 @@ use pbfhogg::extract::{
 use pbfhogg::write::WriteOptions;
 use pbfhogg::writer::{Compression, PbfWriter};
 use pbfhogg::{
-    Element, ErrorKind, HeaderOverrides, MemberId, OutputSet, Overwrite, PrimitiveBlock,
+    Element, ErrorKind, HeaderOverrides, MemberId, OutputBackend, OutputSet, Overwrite,
+    PrimitiveBlock,
 };
 use protohoggr::encode_bytes_field_always;
 
@@ -247,5 +248,45 @@ fn extract_classification_refuses_a_wrapping_dense_coordinate() {
     };
     for region in &regions {
         assert_extract_refusal(&input, region, &expected);
+    }
+}
+
+/// The regions of one run share a writer of their own, so a backend that is
+/// named is refused instead of ignored, before the input is opened.
+#[test]
+fn multi_extract_refuses_a_named_backend() {
+    let scratch = test_scratch();
+    let output = [scratch.path().join("out.pbf")];
+    let region = Region::Bbox(parse_bbox("-1,-1,1,1").expect("parse bbox"));
+    for backend in [OutputBackend::Buffered, OutputBackend::Direct] {
+        let outputs = OutputSet::files(
+            &output,
+            Overwrite::Refuse,
+            &pbfhogg::host::Diagnostics::discard(),
+        )
+        .expect("stage output");
+        let error = extract_multi(
+            scratch.path().join("no-such-input.pbf").as_path(),
+            std::slice::from_ref(&region),
+            outputs,
+            ExtractStrategy::Simple,
+            false,
+            &CleanAttrs::default(),
+            &WriteOptions {
+                backend: Some(backend),
+                ..WriteOptions::default()
+            },
+            &HeaderOverrides::default(),
+            &test_host(),
+        )
+        .map(drop)
+        .expect_err("a named backend must be refused");
+        assert!(
+            matches!(error.kind(), ErrorKind::InvalidArgument { .. })
+                && error.to_string().contains("output backend"),
+            "{backend:?}: {}",
+            error.report()
+        );
+        assert!(!output[0].exists());
     }
 }

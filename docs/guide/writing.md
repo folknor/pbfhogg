@@ -179,14 +179,13 @@ bb.add_node(1, 556_761_000, 125_683_000, [("name", "Copenhagen")], Some(&meta));
 
 ## PbfWriter
 
-`PbfWriter` handles blob framing, compression, and file output. It has pipelined constructors (`to_path`, `to_path_direct`, `to_path_uring`) and synchronous ones (`to_path_sync`, `new`).
+`PbfWriter` handles blob framing, compression, and file output. It has pipelined constructors (`to_path`, `to_path_parallel`, `to_path_direct`, `to_path_uring`) and synchronous ones (`to_path_sync`, `new`).
 
 The `to_path*` constructors write the path they are given, in place. To get the guarantees the commands give their outputs - an existing file refused unless replacing it was asked for, a symlink refused, nothing under the final name until the write has succeeded - write through a `pbfhogg::Output`:
 
 ```rust
 use pbfhogg::host::Diagnostics;
-use pbfhogg::write::OutputBackend;
-use pbfhogg::{Output, Overwrite};
+use pbfhogg::{Output, OutputBackend, Overwrite};
 
 // Checks the destination and stages it; cleanup trouble goes to the
 // diagnostics given here (`Diagnostics::discard()` to opt out).
@@ -210,7 +209,7 @@ Every decision is a row of `host.invocation.for_each_publication(...)`: its ordi
 
 ### to_path - pipelined parallel compression
 
-The production write path. Compresses blobs in parallel using rayon, with a dedicated writer thread that reorders results back into sequence order.
+Compresses blobs in parallel using rayon, with a dedicated writer thread that reorders results back into sequence order. `to_path_parallel` takes the same arguments and writes the blobs from a pool of threads, for output that a single writing thread cannot keep up with.
 
 ```rust
 use pbfhogg::write::block_builder::{HeaderBuilder, BlockBuilder};
@@ -244,7 +243,7 @@ After successful writes, `flush()` checks completion and reports deferred errors
 
 ### Executor
 
-Every pipelined constructor (`to_path`, `to_path_direct`, `to_path_uring`) takes an `Executor` (`pbfhogg::host::Executor`) naming where the framing and compression work runs. `Executor::Ambient` uses whatever rayon pool the calling thread is in, or rayon's global pool off any pool. `Executor::Pool(Arc<rayon::ThreadPool>)` confines the work to a pool you own:
+Every pipelined constructor (`to_path`, `to_path_parallel`, `to_path_direct`, `to_path_uring`) takes an `Executor` (`pbfhogg::host::Executor`) naming where the framing and compression work runs. `Executor::Ambient` uses whatever rayon pool the calling thread is in, or rayon's global pool off any pool. `Executor::Pool(Arc<rayon::ThreadPool>)` confines the work to a pool you own:
 
 ```rust
 use std::sync::Arc;

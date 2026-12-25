@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use rustc_hash::FxHashMap;
 
-use crate::write::WriteOptions;
+use crate::write::OutputBackend;
+use crate::write::compression::Compression;
 
 use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::input_front::InputFront;
@@ -49,14 +50,22 @@ pub struct LocationsOnWays {
 /// without indexdata.
 #[derive(Clone, Debug, Default)]
 pub struct ApplyChangesOptions {
-    /// Compression and backend of the output, and how the base is read.
-    /// This operation writes in parallel by default, so
-    /// [`OutputBackend::Buffered`](crate::write::OutputBackend::Buffered)
-    /// selects the parallel writer here, as
-    /// [`Parallel`](crate::write::OutputBackend::Parallel) does.
-    /// [`force`](WriteOptions::force) accepts a base without indexdata, at
-    /// the cost of decoding every blob of it.
-    pub write: WriteOptions,
+    /// Compression of the blobs that are encoded. A blob of the base that is
+    /// copied keeps the compression it has.
+    pub compression: Compression,
+    /// How the output is written. `None`, the default, is the
+    /// [`Parallel`](OutputBackend::Parallel) backend.
+    pub backend: Option<OutputBackend>,
+    /// Read the base with `O_DIRECT`, whatever the output backend. The change
+    /// file is read through the page cache all the same. The call fails in a
+    /// build without the `linux-direct-io` feature and where the system
+    /// refuses the open; a file system can accept it and still use the page
+    /// cache.
+    pub direct_reads: bool,
+    /// Accept a base without indexdata, at the cost of decoding every blob of
+    /// it. A base with indexdata on only some of its blobs is refused all the
+    /// same.
+    pub allow_unindexed: bool,
     /// Header fields to write instead of the ones [`apply_changes`] works
     /// out, the replication position among them.
     pub header: HeaderOverrides,
@@ -116,14 +125,14 @@ impl ApplyChangesOptions {
     /// # Errors
     ///
     /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for
-    /// [`force`](WriteOptions::force) with `locations_on_ways`, which needs
-    /// a base with indexdata whatever `force` says.
+    /// `allow_unindexed` with `locations_on_ways`, which cannot do without
+    /// the indexdata.
     pub fn validate(&self) -> Result<()> {
         // Without indexdata the scanner cannot tell node blobs from way
         // blobs, which defeats the node-to-way barrier.
-        if self.write.force && self.locations_on_ways.is_some() {
+        if self.allow_unindexed && self.locations_on_ways.is_some() {
             return Err(crate::Error::invalid_argument(
-                "apply-changes: force has no effect with locations_on_ways, which \
+                "allow_unindexed has no effect with locations_on_ways, which \
                  requires an indexed base (an unindexed base would silently lose \
                  LocationsOnWays on base ways)",
             ));
@@ -286,8 +295,9 @@ fn wire_locations(
 /// - [`Unsorted`](crate::ErrorKind::Unsorted): the base does not declare the
 ///   order, or was found not to hold it.
 /// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): the base has
-///   no indexdata and [`force`](WriteOptions::force) is off, or only some of
-///   its blobs have it.
+///   no indexdata and
+///   [`allow_unindexed`](ApplyChangesOptions::allow_unindexed) is off, or
+///   only some of its blobs have it.
 /// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded
 ///   blob is not what its indexdata claims.
 /// - [`VersionRegression`](crate::ErrorKind::VersionRegression): changes go
@@ -411,13 +421,10 @@ pub(crate) fn apply_changes_to<'a>(
     }
 
     let &ApplyChangesOptions {
-        write:
-            WriteOptions {
-                compression,
-                backend,
-                direct_reads: direct_io,
-                force,
-            },
+        compression,
+        backend,
+        direct_reads: direct_io,
+        allow_unindexed,
         header: ref overrides,
         locations_on_ways: locations,
         parallelism,
@@ -430,7 +437,7 @@ pub(crate) fn apply_changes_to<'a>(
     // The header and the stats read the mode as this flag; the stages get
     // their shares of it from `wire_locations`.
     let locations_on_ways = locations.is_some();
-    // `validate` refused `force` with `locations_on_ways`: under force the
+    // `validate` refused `allow_unindexed` with `locations_on_ways`: there the
     // scanner tags every unindexed blob as a placeholder `Node` (its real
     // kind is not known until decompress), which defeats the node-to-way
     // barrier that gates the worker pool until the node-coord loc_map is
@@ -457,7 +464,7 @@ pub(crate) fn apply_changes_to<'a>(
     let header_start = crate::counters::Stopwatch::start();
     let mut front = InputFront::open(&base, direct_io, host)?;
     front.require_indexdata(
-        force,
+        allow_unindexed,
         "base PBF has no blob-level indexdata. Without indexdata, every blob must be \
          decompressed to classify elements (significantly slower).",
         host,
@@ -579,14 +586,14 @@ pub(crate) fn apply_changes_to<'a>(
 
     let writer_setup_start = crate::counters::Stopwatch::start();
     // Apply-changes' output pass is writer-bound at default compression, so
-    // an unspecified (buffered) backend becomes the parallel writer.
-    let backend = backend.parallel_by_default();
+    // a backend left open is the parallel writer.
+    let backend = backend.unwrap_or(OutputBackend::Parallel);
     let mut writer =
         writer_from_header_bytes(output_pbf, compression, &header_bytes, backend, host)?;
     let writer_setup_ms = writer_setup_start.elapsed_ms();
 
     // copy_file_range input setup, opened only on the splice route (the
-    // drain is its one reader; a `--direct-io` output takes no CopyRange).
+    // drain is its one reader; the `Direct` backend takes no CopyRange).
     // The handle is shared rather than borrowed: `write_raw_copy` queues the
     // splice into the writer thread, so the input has to stay open past the
     // point this function returns from the call.
@@ -1029,10 +1036,7 @@ mod tests {
         rewrite_mode: RewriteMode,
     ) -> Result<ApplyChangesStats> {
         let options = ApplyChangesOptions {
-            write: WriteOptions {
-                compression: Compression::None,
-                ..WriteOptions::default()
-            },
+            compression: Compression::None,
             locations_on_ways: locations.then(LocationsOnWays::default),
             parallelism: crate::host::Parallelism::from_jobs(1),
             rewrite_mode,

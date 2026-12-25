@@ -10,7 +10,7 @@
 
 use crate::commands::blob_merge::{self, IndexPolicy};
 use crate::read::input::InputSource;
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 
 use super::Result;
 use crate::commands::header_overrides::HeaderOverrides;
@@ -340,6 +340,7 @@ fn sort_to_with_ranges<'a>(
         host,
     )?
     .bytes;
+    let backend = backend.unwrap_or(OutputBackend::Buffered);
     let mut writer = writer_from_header_bytes(output, compression, &header_bytes, backend, host)?;
     host.invocation.marker("SORT_WRITER_SETUP_END");
 

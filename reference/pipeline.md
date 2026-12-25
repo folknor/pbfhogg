@@ -413,6 +413,7 @@ Stage 1 jobs are detached and the writer thread stops at its first error, so joi
 
 Output modes:
 - `PbfWriter::to_path()` - buffered I/O
+- `PbfWriter::to_path_parallel()` - buffered I/O from a pool of `pwrite` workers
 - `PbfWriter::to_path_direct()` - O_DIRECT (Linux, `linux-direct-io` feature)
 - `PbfWriter::to_path_uring()` - io_uring with registered buffers (Linux, `linux-io-uring` feature)
 
@@ -421,6 +422,11 @@ is the synchronous counterpart: no pipeline and no executor, compression on
 the calling thread into a 256 KiB buffer it owns, and the same sync on
 `flush()`. `PbfWriter::new()` wraps a caller-owned `Write` and only calls its
 `flush`.
+
+`OutputBackend` names these four. A command takes an `Option` of it: a named
+backend is the one it builds, and without one apply-changes and the sparse
+add-locations-to-ways routes build the parallel writer, every other command the
+buffered one. Multi-extract takes none.
 
 Command-layer writers are different: they write an `Output`'s staging file
 (`BoundOutput::pbf_writer` on any of the backends above, and multi-extract's

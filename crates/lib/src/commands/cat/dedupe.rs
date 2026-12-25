@@ -22,7 +22,7 @@ use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::writer_from_header_bytes;
 use crate::error::{Error, Result};
 use crate::read::input::{InputSource, PinnedInput};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 
 /// Statistics from a multi-PBF merge operation.
 ///
@@ -320,13 +320,14 @@ fn write_merge_with_ranges(
         overrides,
         host,
     )?;
+    let backend = opts.backend.unwrap_or(OutputBackend::Buffered);
     let mut writer =
-        writer_from_header_bytes(output, opts.compression, &header.bytes, opts.backend, host)?;
+        writer_from_header_bytes(output, opts.compression, &header.bytes, backend, host)?;
 
     let sources = blob_merge::open_sources(
         inputs,
         opts.direct_reads,
-        opts.backend.supports_copy_range(),
+        backend.supports_copy_range(),
         &host.invocation,
     )?;
     host.invocation.marker("MERGEPBF_WRITE_LOOP_START");
@@ -622,7 +623,7 @@ mod tests {
             merged_output(dir.path(), &host, merge, opts, name).expect("pass 2")
         };
         let direct_pass2 = WriteOptions {
-            backend: crate::write::OutputBackend::Direct,
+            backend: Some(crate::write::OutputBackend::Direct),
             ..opts(true)
         };
         assert_eq!(
@@ -719,7 +720,7 @@ mod tests {
             assert!(backend.supports_copy_range());
             let registered_before = registered();
             let spliced = WriteOptions {
-                backend,
+                backend: Some(backend),
                 direct_reads: true,
                 ..WriteOptions::default()
             };

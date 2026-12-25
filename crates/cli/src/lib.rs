@@ -769,7 +769,7 @@ fn tags_filter_options<'a>(
         invert: flags.invert_match,
         write: WriteOptions {
             compression,
-            backend: OutputBackend::from_flags(flags.direct_io, false),
+            backend: output_backend(flags.direct_io, false),
             direct_reads: flags.direct_io,
             force: flags.force,
         },
@@ -1276,6 +1276,19 @@ const fn io_uring_switch() -> CompiledSwitch {
         backend: OutputBackend::Uring,
         flag: "--io-uring",
         feature: "linux-io-uring",
+    }
+}
+
+/// The output backend the switches ask for. `--io-uring` decides the output
+/// where both are given, and `--direct-io` then only the reads; without
+/// either, the command writes the way it does by default.
+const fn output_backend(direct_io: bool, io_uring: bool) -> Option<OutputBackend> {
+    if io_uring {
+        Some(OutputBackend::Uring)
+    } else if direct_io {
+        Some(OutputBackend::Direct)
+    } else {
+        None
     }
 }
 
@@ -2894,7 +2907,7 @@ pub fn run() -> process::ExitCode {
                     let overrides = header.overrides();
                     let write = WriteOptions {
                         compression: compression.compression,
-                        backend: OutputBackend::from_flags(io.direct_io, io_uring),
+                        backend: output_backend(io.direct_io, io_uring),
                         direct_reads: io.direct_io,
                         force,
                     };
@@ -2950,7 +2963,7 @@ pub fn run() -> process::ExitCode {
                     let opts = pbfhogg::sort::SortOptions {
                         write: WriteOptions {
                             compression: compression.compression,
-                            backend: OutputBackend::from_flags(io.direct_io, uring.io_uring),
+                            backend: output_backend(io.direct_io, uring.io_uring),
                             direct_reads: io.direct_io,
                             force: force.force,
                         },
@@ -2971,7 +2984,7 @@ pub fn run() -> process::ExitCode {
                     let overrides = header.overrides();
                     let write = WriteOptions {
                         compression: compression.compression,
-                        backend: OutputBackend::from_flags(io.direct_io, uring.io_uring),
+                        backend: output_backend(io.direct_io, uring.io_uring),
                         direct_reads: io.direct_io,
                         force: force.force,
                     };
@@ -3007,7 +3020,7 @@ pub fn run() -> process::ExitCode {
                     let overrides = header.overrides();
                     let write = WriteOptions {
                         compression: compression.compression,
-                        backend: OutputBackend::from_flags(io.direct_io, uring.io_uring),
+                        backend: output_backend(io.direct_io, uring.io_uring),
                         direct_reads: io.direct_io,
                         force,
                     };
@@ -3055,7 +3068,7 @@ pub fn run() -> process::ExitCode {
                     let overrides = header.overrides();
                     let write = WriteOptions {
                         compression,
-                        backend: OutputBackend::from_flags(io.direct_io, false),
+                        backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
                         force: false,
                     };
@@ -3262,7 +3275,7 @@ pub fn run() -> process::ExitCode {
                     let overrides = header.overrides();
                     let write = WriteOptions {
                         compression: compression.compression,
-                        backend: OutputBackend::from_flags(io.direct_io, false),
+                        backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
                         force: force.force,
                     };
@@ -3305,7 +3318,7 @@ pub fn run() -> process::ExitCode {
                     let overrides = header.overrides();
                     let write = WriteOptions {
                         compression: compression.compression,
-                        backend: OutputBackend::from_flags(io.direct_io, false),
+                        backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
                         force: false,
                     };
@@ -3342,7 +3355,7 @@ pub fn run() -> process::ExitCode {
                     let overrides = header.overrides();
                     let write = WriteOptions {
                         compression: compression.compression,
-                        backend: OutputBackend::from_flags(io.direct_io, false),
+                        backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
                         force,
                     };
@@ -3357,7 +3370,12 @@ pub fn run() -> process::ExitCode {
                             extract_strategy(simple, smart),
                             set_bounds,
                             &clean_attrs(&clean),
-                            &write,
+                            // The regions share one run with a writer of
+                            // its own; `--direct-io` reaches its reads.
+                            &WriteOptions {
+                                backend: None,
+                                ..write
+                            },
                             &overrides,
                             &host,
                             &mut leftovers,
@@ -3405,7 +3423,7 @@ pub fn run() -> process::ExitCode {
                     let overrides = header.overrides();
                     let write = WriteOptions {
                         compression: compression.compression,
-                        backend: OutputBackend::from_flags(io.direct_io, false),
+                        backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
                         force,
                     };
@@ -3433,7 +3451,7 @@ pub fn run() -> process::ExitCode {
                     let overrides = header.overrides();
                     let write = WriteOptions {
                         compression: compression.compression,
-                        backend: OutputBackend::from_flags(io.direct_io, false),
+                        backend: output_backend(io.direct_io, false),
                         direct_reads: io.direct_io,
                         force: false,
                     };
@@ -3542,16 +3560,13 @@ pub fn run() -> process::ExitCode {
                     jobs,
                     header,
                 } => {
-                    let write = WriteOptions {
-                        compression: compression.compression,
-                        backend: OutputBackend::from_flags(io.direct_io, uring.io_uring),
-                        direct_reads: io.direct_io,
-                        force,
-                    };
                     // Clap has refused `--ignore-missing-nodes` without
                     // `--locations-on-ways`, so `None` drops nothing here.
                     let opts = pbfhogg::changes::ApplyChangesOptions {
-                        write,
+                        compression: compression.compression,
+                        backend: output_backend(io.direct_io, uring.io_uring),
+                        direct_reads: io.direct_io,
+                        allow_unindexed: force,
                         header: header.overrides(),
                         locations_on_ways: locations_on_ways.then_some(
                             pbfhogg::changes::LocationsOnWays {

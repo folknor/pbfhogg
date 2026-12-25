@@ -1257,7 +1257,7 @@ fn external_backend_output_refusal_stays_typed_across_stage_join() {
                 &pbfhogg::altw::AltwOptions {
                     keep_untagged_nodes: true,
                     write: pbfhogg::write::WriteOptions {
-                        backend: pbfhogg::write::OutputBackend::Direct,
+                        backend: Some(pbfhogg::write::OutputBackend::Direct),
                         direct_reads: false,
                         ..pbfhogg::write::WriteOptions::default()
                     },

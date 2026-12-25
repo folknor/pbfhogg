@@ -62,7 +62,7 @@ use crate::commands::input_front::require_sorted;
 use crate::commands::pbf_output::writer_from_header;
 use crate::error::Error;
 use crate::read::input::{InputSource, PinnedInput};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -509,7 +509,7 @@ pub(crate) fn renumber_external_to<'a>(
             )
         },
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 

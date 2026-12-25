@@ -1194,7 +1194,7 @@ fn apply_changes_non_indexed_parity() {
     );
 
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        write: forced(),
+        allow_unindexed: true,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     pbfhogg::changes::apply_changes(

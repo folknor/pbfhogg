@@ -93,7 +93,25 @@ Still to do:
      crate root; the last group makes `commands` itself private and finds a
      hidden home for what the CLI still takes from it;
    - put `HeaderOverrides` into the options of each operation that writes a
-     PBF, as a field `header`;
+     PBF and can change its header, as a field `header` (reindex carries the
+     header over unchanged and takes none);
+   - replace `WriteOptions` by the fields ADR-0012 names, each operation taking
+     only those it gives an effect: `compression`, `backend`, `direct_reads`
+     and `allow_unindexed` (now `force`). `ApplyChangesOptions` is the example.
+     Multi-extract has no `backend`; drop the check that refuses one.
+     `cat` and its kin let partly indexed input through, so their
+     `allow_unindexed` must say what it does and does not admit. The last group
+     that writes a PBF deletes `WriteOptions`, which the join shared by
+     add-locations-to-ways and export (`JoinOptions`) holds too;
+   - use the same names where nothing is written: `inspect`'s `direct_io` and
+     `force` become `direct_reads` and `allow_unindexed`;
+   - document `direct_reads` only where element data is read directly on some
+     route, and say which reads are not. By a first reading, not checked route
+     by route, repack, extract and multi-extract have no such route, and
+     removeid only without indexdata. Elsewhere the field stays, hidden from
+     the docs, since `--direct-io` needs it and later passes will take it. The
+     I/O capability matrix (`crates/cli/src/io_reach.rs`) is by command, not
+     by operation;
    - take `TagExpression`s where an operation takes expressions as text. The
      type documents the syntax; the operation says what an empty list means;
    - hide summary printers and argument parsing from the docs, and take the
@@ -101,10 +119,6 @@ Still to do:
 
    The gate runs the examples with each feature alone, so one that leans on
    another group fails there and only there.
-
-   To settle before the next group, for all that write a PBF: `WriteOptions`
-   holds two things that are about reading, `direct_reads` and `force`, and
-   some operations take `OutputBackend::Buffered` to mean `Parallel`.
 11. Docs: LIBRARY.md with the read and write declaration beside the default
     one, the install guide, AGENTS.md, `reference/pipeline.md` (stale on both
     consumers), and docs.rs settings so gated public APIs render.

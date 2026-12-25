@@ -4,7 +4,7 @@ use crate::block_builder::{BlockBuilder, MemberData};
 use crate::commands::clean::CleanAttrs;
 use crate::read::block::{ClassificationRelation, SelectionBlock};
 use crate::read::input::PinnedInput;
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::{Element, MemberId};
 
 use super::super::Result;
@@ -721,7 +721,7 @@ pub(super) fn extract_smart(
         &header,
         &super::output_facts(set_bounds, bbox, coords),
         overrides,
-        backend,
+        backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 

@@ -12,7 +12,7 @@ use crate::commands::way_locations::{
 use crate::error::Result;
 use crate::idset::IdSet;
 use crate::read::input::PinnedInput;
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 
 /// Build the rank-indexed flat sparse array index from node blobs, as a pass
 /// of its own. Only the decode-all fallback (unindexed input under `--force`)
@@ -156,7 +156,7 @@ fn write_output_decode_all(
         reader.header(),
         &altw_output_facts(false),
         overrides,
-        write.backend.parallel_by_default(),
+        write.backend.unwrap_or(OutputBackend::Parallel),
         host,
     )?;
 

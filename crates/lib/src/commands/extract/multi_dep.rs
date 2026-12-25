@@ -150,9 +150,8 @@ pub(super) type RetainedBlobs = rustc_hash::FxHashMap<u64, RetainedBlob>;
 /// Run complete-ways or smart for every region in one run over the input,
 /// sorted or not. `strategy` must be `CompleteWays` or `Smart`.
 ///
-/// Every output is written through a buffered sync writer whatever the
-/// configured backend, as the simple single pass writes; the pool workers
-/// compress and frame each region's blocks (`RegionFraming`). No node blob
+/// Every output is written through a buffered sync writer, as the simple
+/// single pass writes; the pool workers compress and frame each region's blocks (`RegionFraming`). No node blob
 /// is copied raw.
 #[allow(
     clippy::too_many_arguments,

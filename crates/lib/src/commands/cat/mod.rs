@@ -16,7 +16,7 @@ use crate::commands::pbf_output::{
 };
 use crate::file_reader::FileReader;
 use crate::owned::{TypeFilter, dense_node_metadata, element_metadata};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::writer::{Compression, PbfWriter, reframe_raw_with_index};
 use crate::{BlobFilter, Element, ElementKind, PrimitiveBlock};
 
@@ -446,7 +446,7 @@ fn cat_passthrough(
         output,
         write.compression,
         &header.bytes,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
     let scanned = write_passthrough(files, write, declared, host, &mut writer);
@@ -727,7 +727,7 @@ fn repair_passthrough(
         output,
         write.compression,
         &header.bytes,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
     let compression = write.compression;
@@ -1031,7 +1031,7 @@ fn cat_type_passthrough(
         output,
         write.compression,
         &header.bytes,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
     let scanned = write_type_passthrough(files, tf, write, declared, host, &mut writer);
@@ -1315,7 +1315,7 @@ fn cat_filtered(
         output,
         compression,
         &header.bytes,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -1529,7 +1529,6 @@ mod tests {
     use crate::block_builder::HeaderBuilder;
     use crate::host::{Diagnostics, Host};
     use crate::output::{Output, Overwrite};
-    use crate::write::OutputBackend;
 
     const WAYS: TypeFilter = TypeFilter {
         nodes: false,
@@ -1620,7 +1619,7 @@ mod tests {
             &CleanAttrs::default(),
             &WriteOptions {
                 compression: Compression::None,
-                backend,
+                backend: Some(backend),
                 ..WriteOptions::default()
             },
             &HeaderOverrides::default(),

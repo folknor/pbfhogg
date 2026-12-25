@@ -46,7 +46,7 @@ use crate::block_builder::{BlockBuilder, OwnedBlock};
 use crate::idset::IdSet;
 use crate::read::header_walker::HeaderWalker;
 use crate::read::input::PinnedInput;
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::writer::PbfWriter;
 
 use crate::commands::header_overrides::HeaderOverrides;
@@ -659,7 +659,7 @@ pub(super) fn write_output_passthrough<S: WaySink>(
                 output,
                 write.compression,
                 &header_bytes,
-                write.backend.parallel_by_default(),
+                write.backend.unwrap_or(OutputBackend::Parallel),
                 host,
             )?;
             IndexedWriter::Pbf(&mut pbf_writer)

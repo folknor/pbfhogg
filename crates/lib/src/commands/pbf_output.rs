@@ -143,11 +143,11 @@ pub(crate) fn writer_from_header(
 /// Open an output writer from prebuilt header bytes on the given backend.
 ///
 /// The one place the backend is turned into a `PbfWriter`, and so the one
-/// place that refuses a backend whose feature is not compiled. A command whose
+/// place that refuses a backend whose feature is not compiled. A backend the
+/// caller named arrives here as named. For one it left open, a command whose
 /// output pass is writer-bound at default `zlib:6` compression (apply-changes,
-/// ALTW pass 2) passes `backend.parallel_by_default()` to get
-/// `PbfWriter::to_path_parallel`, which lifts the ~1.5 GB/s NVMe single-thread
-/// write ceiling.
+/// ALTW pass 2) passes `Parallel`, which lifts the ~1.5 GB/s NVMe single-thread
+/// write ceiling, and every other passes `Buffered`.
 ///
 /// Takes the run's [`BoundOutput`](crate::output::BoundOutput) rather than a
 /// path: every backend writes the staging file, and only the command's single

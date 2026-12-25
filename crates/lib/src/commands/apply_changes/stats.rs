@@ -33,7 +33,7 @@ pub struct ApplyChangesStats {
     /// Passthrough blobs written as the base's own indexed frame, whether
     /// they were passed on their indexdata or decoded and found to hold
     /// nothing to change. Of `blobs_passthrough`, only an unindexed blob
-    /// admitted by [`WriteOptions::force`](crate::write::WriteOptions::force)
+    /// admitted by [`ApplyChangesOptions::allow_unindexed`](super::ApplyChangesOptions::allow_unindexed)
     /// and given new indexdata is not one.
     pub blobs_index_hit: u64,
     /// Bytes of the passthrough frames as written, framing included.

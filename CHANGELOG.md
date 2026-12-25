@@ -18,8 +18,10 @@
 - The library functions on changes moved to `pbfhogg::changes`, with their
   options in one struct each:
   - `apply_changes::merge` is `changes::apply_changes`; the header overrides
-    are the `header` field of its `ApplyChangesOptions`, and the location
-    figures of `ApplyChangesStats` are in `locations`;
+    are the `header` field of its `ApplyChangesOptions`. `compression`,
+    `backend` and `direct_reads` are fields of it too, and so is `force`,
+    as `allow_unindexed`. The location figures of `ApplyChangesStats` are in
+    `locations`;
   - `merge_changes::merge_changes` is `changes::merge_changes`, which keeps
     every change, and `changes::simplify_changes`, which keeps the last of
     each object, instead of a `MergeMode`; `stream_writes_scratch` is
@@ -29,9 +31,16 @@
     `changes::derive_changes`;
   - `tags_filter::osc::tags_filter_osc` is `changes::filter_changes`. It
     takes parsed `TagExpression`s and refuses an empty list.
+- `WriteOptions::backend` is an `Option<OutputBackend>`. `None`, the default,
+  leaves the writer to the operation. A backend you name is now used as named:
+  before, `apply_changes` and sparse `add_locations_to_ways` took `Buffered`
+  for `Parallel`, and `extract_multi`, which now refuses a named backend,
+  ignored it. `OutputBackend` has no default any more, and `from_flags` and
+  `parallel_by_default` are gone.
 
 ### Added
 
+- `pbfhogg::OutputBackend` and `pbfhogg::Compression` at the crate root.
 - A `geocode-builder` library feature: `geocode_index::builder` without the
   other commands. It includes `geocode-reader`.
 - A `changes` library feature with a documented module, `pbfhogg::changes`:

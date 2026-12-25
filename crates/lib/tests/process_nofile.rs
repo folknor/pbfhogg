@@ -509,7 +509,7 @@ fn charge_arm(
     let opts = pbfhogg::altw::AltwOptions {
         keep_untagged_nodes: false,
         write: pbfhogg::write::WriteOptions {
-            backend,
+            backend: Some(backend),
             ..pbfhogg::write::WriteOptions::default()
         },
         index_type,

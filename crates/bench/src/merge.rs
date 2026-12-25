@@ -6,14 +6,15 @@
 //! accepted, with automatic parallelism, no locations on ways and the
 //! header's replication fields left to the command's policy.
 
+use pbfhogg::OutputBackend;
 use pbfhogg::host::Host;
-use pbfhogg::write::{OutputBackend, WriteOptions};
 use pbfhogg::writer::Compression;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-/// The output backend a merge writes through.
+/// How a merge writes: with the default backend (the parallel writer, over the
+/// page cache) or with io_uring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum IoMode {
     Buffered,
@@ -35,7 +36,10 @@ pub(crate) fn merge(
     target: &Target<'_>,
     host: &Host,
 ) -> Result<(), crate::Failure> {
-    let backend = OutputBackend::from_flags(false, target.io_mode == IoMode::Uring);
+    let backend = match target.io_mode {
+        IoMode::Buffered => None,
+        IoMode::Uring => Some(OutputBackend::Uring),
+    };
     let output = pbfhogg::Output::with_staging(
         target.output,
         pbfhogg::Overwrite::from_flag(target.overwrite),
@@ -55,12 +59,9 @@ pub(crate) fn merge(
         })
     };
     let opts = pbfhogg::changes::ApplyChangesOptions {
-        write: WriteOptions {
-            compression: target.compression,
-            backend,
-            direct_reads: false,
-            force: true,
-        },
+        compression: target.compression,
+        backend,
+        allow_unindexed: true,
         ..pbfhogg::changes::ApplyChangesOptions::default()
     };
     let stats = pbfhogg::changes::apply_changes(base, changes, output, &opts, host)?;

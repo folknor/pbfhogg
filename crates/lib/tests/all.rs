@@ -173,6 +173,8 @@ mod oracle_model;
 mod osc_parser_parity;
 #[cfg(feature = "osc")]
 mod osc_reader;
+#[cfg(any(feature = "changes", feature = "transform"))]
+mod output_backend;
 #[cfg(feature = "subset")]
 mod oversize_location;
 #[cfg(target_os = "linux")]

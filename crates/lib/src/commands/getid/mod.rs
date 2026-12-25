@@ -24,7 +24,7 @@ use crate::read::input::{InputFile, InputSource, PinnedInput};
 use crate::read::probe::require_indexdata;
 use crate::read::project_spans::{KindTally, RelationSpans, WaySpan, WaySpans};
 use crate::scan::classify::{KindExtents, ScheduledBlob};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::writer::PbfWriter;
 use crate::{Element, ElementKind, ElementReader, MemberId};
 
@@ -788,7 +788,7 @@ fn remove_by_id(
         output,
         write.compression,
         &built.bytes,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 
@@ -918,7 +918,7 @@ fn scan_by_id(
         reader.header(),
         &OutputFacts::carry(coords.rewritten()),
         overrides,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
     let limits = crate::commands::split::Limits::new(writer.compression());
@@ -1222,7 +1222,7 @@ fn getid_with_refs_keeping(
         &header,
         &OutputFacts::carry(coords.rewritten()),
         overrides,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 

@@ -170,7 +170,6 @@ mod apply_changes {
     use flate2::write::GzEncoder;
     use pbfhogg::block_builder::{self, BlockBuilder};
     use pbfhogg::changes::ApplyChangesOptions;
-    use pbfhogg::write::WriteOptions;
     use pbfhogg::writer::{Compression, PbfWriter};
 
     use crate::common::{self, TestNode, generate_nodes, write_multi_block_test_pbf};
@@ -259,13 +258,10 @@ mod apply_changes {
         //
         // Two workers, so the panic lands while another worker is alive;
         // the barrier tests below cover one worker. FailureSlot publication
-        // and drain shutdown handle the panic. `force` is refused alongside
+        // and drain shutdown handle the panic. `allow_unindexed` is refused alongside
         // `locations_on_ways` (it can never take effect there).
         let opts = ApplyChangesOptions {
-            write: WriteOptions {
-                force: !locations_on_ways,
-                ..WriteOptions::default()
-            },
+            allow_unindexed: !locations_on_ways,
             locations_on_ways: locations_on_ways
                 .then_some(pbfhogg::changes::LocationsOnWays::default()),
             parallelism: pbfhogg::Parallelism::from_jobs(2),
@@ -973,10 +969,7 @@ mod apply_changes {
         let unindexed = dir.path().join("unindexed.osm.pbf");
         crate::common::write_multi_block_non_indexed_pbf(&unindexed, &nodes, &ways, &relations, 4);
         let forced = ApplyChangesOptions {
-            write: WriteOptions {
-                force: true,
-                ..WriteOptions::default()
-            },
+            allow_unindexed: true,
             ..plain
         };
         // Every unindexed blob is a candidate on both routes; the reframed
@@ -2088,11 +2081,8 @@ mod apply_changes {
         for &direct in pinned_cell::modes() {
             write_base();
             let opts = ApplyChangesOptions {
-                write: WriteOptions {
-                    backend: pbfhogg::write::OutputBackend::Parallel,
-                    direct_reads: direct,
-                    ..WriteOptions::default()
-                },
+                backend: Some(pbfhogg::write::OutputBackend::Parallel),
+                direct_reads: direct,
                 parallelism: pbfhogg::Parallelism::from_jobs(2),
                 ..ApplyChangesOptions::default()
             };
@@ -2166,11 +2156,8 @@ mod apply_changes {
                 u64::MAX,
             );
             let opts = ApplyChangesOptions {
-                write: WriteOptions {
-                    backend,
-                    direct_reads,
-                    ..WriteOptions::default()
-                },
+                backend: Some(backend),
+                direct_reads,
                 parallelism: pbfhogg::Parallelism::from_jobs(2),
                 ..ApplyChangesOptions::default()
             };
@@ -2187,7 +2174,8 @@ mod apply_changes {
                 .input_replacement()
                 .expect("armed replacement");
             let direct_writes = crate::common::direct_opens(&host.invocation, "write");
-            (result, report.transports, direct_writes)
+            let parallel = crate::output_backend::wrote_in_parallel(&host.invocation);
+            (result, report.transports, direct_writes, parallel)
         };
 
         let reference = dir.path().join("reference.osm.pbf");
@@ -2196,9 +2184,13 @@ mod apply_changes {
             .expect("buffered run");
         let expected = std::fs::read(&reference).expect("read reference output");
 
-        for (backend, opens) in [(OutputBackend::Direct, 3), (OutputBackend::Parallel, 4)] {
+        for (backend, opens) in [
+            (OutputBackend::Direct, 3),
+            (OutputBackend::Parallel, 4),
+            (OutputBackend::Buffered, 4),
+        ] {
             let output = dir.path().join(format!("direct-{backend:?}.osm.pbf"));
-            let (result, transports, direct_writes) = run(backend, true, &output);
+            let (result, transports, direct_writes, parallel) = run(backend, true, &output);
             match result {
                 Ok(_) => {}
                 // One backend's refusal ends that backend's cell, never the
@@ -2210,12 +2202,17 @@ mod apply_changes {
                 Err(e) => panic!("{backend:?}: direct run: {e}"),
             }
             // The output side: the Direct writer opens its output O_DIRECT,
-            // the Parallel one never does.
+            // the others never do.
             if matches!(backend, OutputBackend::Direct) {
                 assert!(direct_writes > 0, "{backend:?}: no O_DIRECT write open");
             } else {
                 assert_eq!(direct_writes, 0, "{backend:?}: an O_DIRECT write open");
             }
+            assert_eq!(
+                parallel,
+                matches!(backend, OutputBackend::Parallel),
+                "{backend:?}: the named writer writes"
+            );
             assert_eq!(
                 transports,
                 vec![Transport::Direct; opens],

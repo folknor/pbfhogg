@@ -19,7 +19,7 @@ use crate::commands::header_overrides::HeaderOverrides;
 use crate::commands::pbf_output::{flush_local, writer_from_header_bytes};
 use crate::read::block::{Selection as RecordSelection, SelectionRefs};
 use crate::read::input::{InputSource, PinnedInput};
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 use crate::{ElementReader, MemberId};
 
 use super::Result;
@@ -236,7 +236,7 @@ fn scan_parents(
         output,
         write.compression,
         &header_bytes,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
     let mut stats = GetparentsStats {

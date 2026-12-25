@@ -652,7 +652,7 @@ fn parse_extract_geometry(
 /// single extract does. Complete-ways and smart classify every kind into
 /// shared region masks, smart sweeps the way blobs once more, and one write
 /// pass in file order follows. The run writes every output through a
-/// buffered synchronous writer whatever the configured backend, and no node
+/// buffered synchronous writer and refuses a named backend, and no node
 /// blob is copied raw under complete-ways or smart. The run holds a writer per
 /// region, so before the input is pinned it asks the host for those
 /// descriptors (`ProcessActions::fd_allowance`), plus the pin and a fixed
@@ -664,7 +664,8 @@ fn parse_extract_geometry(
 /// `outputs`.
 ///
 /// # Errors
-/// Besides read, decode and write failures: a region count unequal to the
+/// Besides read, decode and write failures: a backend named in `write`
+/// (`InvalidArgument`), a region count unequal to the
 /// output count, an input that is not a regular file, or a host that allows
 /// fewer descriptors than the run holds, refused before the input is read.
 #[allow(clippy::too_many_arguments)]
@@ -679,6 +680,11 @@ pub fn extract_multi<'a>(
     overrides: &HeaderOverrides,
     host: &crate::host::Host,
 ) -> Result<Vec<ExtractStats>> {
+    if write.backend.is_some() {
+        return Err(Error::invalid_argument(
+            "an extract of several regions has a writer of its own and takes no output backend",
+        ));
+    }
     for region in regions {
         region.check_domain()?;
     }
@@ -751,7 +757,7 @@ fn extract_multi_to(
 ) -> Result<Vec<ExtractStats>> {
     // One shared run for every input, sorted or not: simple's pass, or the
     // dependency engine for complete-ways and smart. Both write through the
-    // synchronous writer whatever the backend, so only the compression and
+    // synchronous writer, so only the compression and
     // the input-side direct-IO flag reach them.
     match strategy {
         ExtractStrategy::Simple => multi::try_extract_multi_single_pass(
@@ -1238,12 +1244,11 @@ mod tests {
             strategy,
             false,
             &CleanAttrs::default(),
-            &WriteOptions::from_flags(
-                crate::write::compression::Compression::None,
-                false,
-                false,
+            &WriteOptions {
+                compression: crate::write::compression::Compression::None,
                 force,
-            ),
+                ..WriteOptions::default()
+            },
             &HeaderOverrides::default(),
             &crate::host::Host::for_tests(),
         )
@@ -1267,12 +1272,11 @@ mod tests {
             strategy,
             false,
             &CleanAttrs::default(),
-            &WriteOptions::from_flags(
-                crate::write::compression::Compression::None,
-                false,
-                false,
+            &WriteOptions {
+                compression: crate::write::compression::Compression::None,
                 force,
-            ),
+                ..WriteOptions::default()
+            },
             &HeaderOverrides::default(),
             &crate::host::Host::for_tests(),
         )

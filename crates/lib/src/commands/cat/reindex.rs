@@ -24,7 +24,7 @@ use crate::file_reader::FileReader;
 use crate::read::frame::{Frames, RawBlobFrame};
 use crate::read::input::InputSource;
 use crate::read::wire_schema::BlobHeaderField;
-use crate::write::WriteOptions;
+use crate::write::{OutputBackend, WriteOptions};
 
 /// What a reindex run did. The two change counts are independent (a blob
 /// can be in both) and describe what the rewrite changed, not a verdict on
@@ -109,7 +109,7 @@ fn reindex_to(
         output,
         write.compression,
         &header_block,
-        write.backend,
+        write.backend.unwrap_or(OutputBackend::Buffered),
         host,
     )?;
 

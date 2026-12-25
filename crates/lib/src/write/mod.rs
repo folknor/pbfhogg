@@ -131,13 +131,15 @@ pub fn report_writer_degradations(host: &crate::host::Host) {
         );
     }
 }
-pub mod options;
+mod options;
 #[cfg(feature = "linux-io-uring")]
 pub mod uring_writer;
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub mod writer;
 
-pub use options::{OutputBackend, WriteOptions};
+pub use options::OutputBackend;
+#[doc(hidden)]
+pub use options::WriteOptions;
 
 /// What a pipelined writer does at end of stream beyond finishing the file
 /// (draining, tail padding, truncation to the logical size).

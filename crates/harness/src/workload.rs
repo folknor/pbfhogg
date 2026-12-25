@@ -462,9 +462,10 @@ pub(crate) enum Returned {
 
 /// The write options every call uses unless it says otherwise, every field
 /// spelled so a changed library default cannot change the workload unseen.
+/// `extract_multi` takes no backend: its calls clear it.
 pub(crate) const WRITE: WriteOptions = WriteOptions {
     compression: Compression::Zlib(ZlibLevel::DEFAULT),
-    backend: OutputBackend::Buffered,
+    backend: Some(OutputBackend::Buffered),
     direct_reads: false,
     force: false,
 };
@@ -806,10 +807,11 @@ fn write_json(write: WriteOptions) -> Result<Value, String> {
     Ok(json!({
         "compression": compression_json(compression)?,
         "backend": match backend {
-            OutputBackend::Buffered => "buffered",
-            OutputBackend::Parallel => "parallel",
-            OutputBackend::Direct => "direct",
-            OutputBackend::Uring => "uring",
+            None => Value::Null,
+            Some(OutputBackend::Buffered) => json!("buffered"),
+            Some(OutputBackend::Parallel) => json!("parallel"),
+            Some(OutputBackend::Direct) => json!("direct"),
+            Some(OutputBackend::Uring) => json!("uring"),
         },
         "direct_reads": direct_reads,
         "force": force,

@@ -9,7 +9,7 @@ exclude = ["bench/osmpbf-baseline"]
 # Exact, and bumped with `version` below: the CLI calls the library's
 # doc-hidden API and shares its profiler, and either may change in any
 # release. Cargo refuses a pin that does not match the library's version.
-pbfhogg = { version = "=0.7.1", path = "crates/lib", default-features = false }
+pbfhogg = { version = "=0.8.0-dev", path = "crates/lib", default-features = false }
 # One requirement for every crate: a guard and the measure points it reports on
 # must come from the same hotpath. `optional` cannot be inherited, so each
 # member states it, and two dependency rules in brokkr.d/lints.toml hold it.
@@ -22,7 +22,7 @@ hotpath = "0.34.0"
 serde_json = { version = "1.0.150", features = ["float_roundtrip", "raw_value"] }
 
 [workspace.package]
-version = "0.7.1"
+version = "0.8.0-dev"
 edition = "2024"
 # Cargo admission floor. Local checks run on nightly; the manually triggered
 # stable-build workflow, run before each release, builds the published crates

@@ -2064,7 +2064,9 @@ the `--properties` whitelist counts as untagged, as in `osmium export`.
 Relation features are not emitted.
 Way export reads inline locations declared by the input's `LocationsOnWays`
 header feature. With `--resolve-way-locations`, the sparse join supplies
-node coordinates from the input. Node-only export needs no locations on ways.
+node coordinates from the input. Locations that the ways have already are then not used, so do
+not use it on a file that has lost nodes of its ways: it fails for them, and with
+`--ignore-missing-nodes` it replaces good locations by `(0, 0)`. Node-only export needs no locations on ways.
 
 The default `geojsonseq` format writes one Feature object per newline with no
 RFC 8142 record-separator byte. `geojson` writes one FeatureCollection.
@@ -2082,7 +2084,7 @@ pbfhogg export [OPTIONS] <FILE> [EXPRESSIONS]...
 | `-t, --type <TYPE>` | Export only these kinds: `node`, `way` or `node,way`. `relation` is refused |
 | `-e, --expressions <FILE>` | Read tag expressions from a file, one per line |
 | `--properties <KEYS>` | Comma-separated whitelist of tag property keys |
-| `-b, --bbox <BBOX>` | `min_lon,min_lat,max_lon,max_lat`, inclusive, with each edge and each position at the decimicrodegree it rounds to, as for `extract`; ways match by vertex containment only, so crossing or enclosing geometry without an inside vertex is omitted |
+| `-b, --bbox <BBOX>` | `min_lon,min_lat,max_lon,max_lat`, inclusive, with each edge and each position at the decimicrodegree it rounds to, as for `extract` (with `--resolve-way-locations`, at the one its position is cut to); ways match by vertex containment only, so crossing or enclosing geometry without an inside vertex is omitted |
 | `--metadata` | Add available `@version`, `@timestamp`, `@changeset`, `@uid`, `@user`, and `@visible` properties |
 | `--resolve-way-locations` | Resolve way-node coordinates with sparse `add-locations-to-ways` inside export. Requires `--type way`, `-o`, a `Sort.Type_then_ID` header and indexdata on every data blob |
 | `--ignore-missing-nodes` | With `--resolve-way-locations`, fill missing coordinates with `(0, 0)` and report their count |
@@ -2110,8 +2112,8 @@ signed area at the emitted precision (collinear, or collapsed by rounding).
 
 Features are formatted on the read's decode workers and written in input
 order. A failed write (a closed stdout pipe included) stops the read at once
-rather than after the rest of the input; a refused element still leaves the
-features before it written. Ordinary export on indexed input skips without
+rather than after the rest of the input; in ordinary export to stdout, a refused
+element still leaves the features before it written. Ordinary export on indexed input skips without
 decoding a blob whose indexdata claims relations, or under `--type` the kind not
 selected, and refuses a decoded blob holding a kind its claim does not name
 (see the kind claim in
@@ -2129,7 +2131,10 @@ those on untagged ways and ways outside the export selection. Unresolved
 references refuse the run with exit `2` unless `--ignore-missing-nodes`
 is given. Referenced nodes outside the join's geographic domain and
 conflicting duplicate node coordinates still refuse the run, as does
-a way that exceeds ALTW's PBF output limits. The GeoJSON summary counts
+a way that exceeds ALTW's PBF output limits. Coordinates are cut to seven decimals before
+anything compares them. So a history file can be exported only if all versions of a
+way's node have the same location at that precision, and a way then gets it
+whatever its own time is. The GeoJSON summary counts
 invalid geometry among the selected ways, such as zero-area rings.
 Either GeoJSON format can be used. The destination is published only
 after the join and export succeed.

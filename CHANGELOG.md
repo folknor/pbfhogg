@@ -184,6 +184,24 @@
   `ordering.segments_head` are the place of the block in the file, the header being
   0. They counted only data blobs, which gives other numbers behind a frame of a
   type that pbfhogg does not know. The text report has the same numbers.
+- `pbfhogg::export` moved to `pbfhogg::geojson`. More fields can be added to the
+  results without notice (`#[non_exhaustive]`):
+  - `export` takes its writer as `&mut`. `ExportOptions` has public fields and
+    defaults instead of `new`, and takes parsed `TagExpression`s. `ExportTypes` is
+    `ExportKinds`, the field `kinds`, with `NodesAndWays`, `Nodes` and `Ways` for `All`,
+    `NodesOnly` and `WaysOnly`. `ExportFormat::GeoJsonSeq` and `GeoJson`
+    are `NewlineDelimited` and `FeatureCollection`. In `ExportStats`, `nodes` and
+    `ways` end in `_written`, `features` is `features_written()`,
+    `skipped_untagged_nodes` is `nodes_without_tag_properties`,
+    `skipped_invalid_nodes` is `nodes_with_invalid_geometry`, and so for ways;
+  - `export_with_way_locations` is `locate_and_export_ways`. It has options of its
+    own, with `ignore_missing_nodes` among them, and takes the scratch directory right
+    after the output. It writes to any writer, where it took an `Output` or `BoundOutput` and
+    published it: to get a file that appears only if the run succeeds, write to an
+    `Output` as the example does. Unless missing nodes are ignored, no feature with one is
+    written before the call fails. Its result is a `LocateAndExportWaysStats`, which
+    has no numbers of nodes, and has the number of missing locations, which was only
+    in the diagnostics.
 - `pbfhogg::degrade` is no longer public API. The command `degrade` stays.
 - `pbfhogg::write::WriteOptions` is gone: each operation has the settings that
   apply to it as fields of its own options. `backend` is an
@@ -214,6 +232,12 @@
   be packed, compute a digest that tells whether two PBFs hold the same, and
   check the order of a PBF, its references, its indexdata and the locations its
   ways carry.
+- A `geojson` library feature with a documented module, `pbfhogg::geojson`: turn
+  the nodes and ways of a PBF into GeoJSON.
+- `ExportOptions::distrust_blob_indexes` exports from the elements alone, where
+  false indexdata can hide some.
+- `geo::Bbox::validate` checks a box whose fields were set one by one. An export
+  refuses one that is not valid, where it left out elements or took all of them.
 - `CountTagsOptions::distrust_blob_indexes` counts from the elements alone,
   where false indexdata or a false list of tag keys can hide some.
 - `FindElementOptions::distrust_blob_indexes` and
@@ -242,6 +266,7 @@
   had another number than in `check --ids` and in error messages. For a list of
   tag keys on a blob that cannot be indexed, it now says that the list cannot be
   verified, not that it cannot be complete.
+- `export` prints its summary when the output file is in its place, not before.
 - `inspect --nodes` refuses a file if a node it decodes has a coordinate that
   does not fit a 32-bit integer of 10^-7 degrees. It counted such a coordinate as
   another one. For a file without nodes it prints

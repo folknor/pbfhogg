@@ -840,8 +840,8 @@ The boundary follows what a test is for, not one list for every test.
 
 - **Library integration tests** (`crates/lib/tests/`, the harness tests)
   test the library, so they import what it exports: the supported API,
-  and also the command entry points that are still doc-hidden
-  (`pbfhogg::check`, `pbfhogg::export`, ...), `pbfhogg::host`, `pbfhogg::process` and, under the
+  and also what the group modules hide from the docs for the command line
+  (`pbfhogg::transform::degrade`, `pbfhogg::inspect::inspect_report`, ...) and, under the
   hook cfg, `pbfhogg::test_hooks`. The doc-hidden items and the hooks are
   test seams, not supported consumer API: a test reaching them does not
   make them a promise to library users. A test couples to whatever it

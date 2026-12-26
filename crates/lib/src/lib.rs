@@ -201,6 +201,8 @@ mod error;
 pub(crate) mod fadvise;
 pub mod geo;
 pub mod geocode_index; // format is always available; its module docs name the reader's and builder's features
+#[cfg(feature = "geojson")]
+pub mod geojson;
 #[cfg(any(
     feature = "subset",
     feature = "transform",
@@ -328,9 +330,6 @@ pub use read::reader::{ElementReader, PipelinedBlocks};
 // Required by imports and doc links in commands/, read/, and write/ modules.
 #[cfg(any(feature = "subset", feature = "transform"))]
 pub use commands::clean::CleanAttrs;
-#[cfg(feature = "geojson")]
-#[doc(hidden)]
-pub use commands::export;
 // The command line's `--output-header` entry.
 #[cfg(any(feature = "changes", feature = "subset", feature = "transform"))]
 #[doc(hidden)]

@@ -29,6 +29,15 @@ What a person would type can still be an option: `count_tags` takes its tag
 expressions there, since without any it counts every key, where the filters
 take theirs as an argument and refuse an empty list.
 
+An operation whose product is text for other programs or people (`diff`, `export`,
+`locate_and_export_ways`) writes to the caller's writer, not to an `Output`. So it
+can go to a socket, a compressor or memory, and the examples show how to publish a
+file of it. What has been written cannot be taken back, so the operation withholds
+what it knows to break the request, even if it can report the failure only later:
+`locate_and_export_ways` counts the missing locations to the end, but unless they are
+ignored, writes nothing from the first blob with one on. The docs say what a failed
+run can have written, and whether the writer is flushed.
+
 An answer that is an element is given as the reader's `Element`, not as a second
 model of one. `find_element` returns a value that owns the decoded blob and
 lends the element from it. So everything the reader's public view of an element
@@ -110,6 +119,12 @@ nothing else, or to remove a number of IDs picked by a seed.
 
 ## Alternatives considered
 
+- **Have `locate_and_export_ways` bind and publish an `Output`.** It kept
+  fabricated coordinates from the caller only by keeping everything from them, and
+  to stream the ways of an ordinary file somewhere else took a file of the whole
+  output first.
+- **`TypeFilter` for the kinds that `export` takes.** It can name relations, which
+  export cannot write. A filter for them alone would give a valid, empty file.
 - **One operation for the report of `inspect`, with `distrust_blob_indexes`.** Its
   result would be an enum of claimed and counted numbers, or a struct with a flag
   to say which they are. By default it would quote the claims, an unindexed file

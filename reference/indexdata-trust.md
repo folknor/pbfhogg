@@ -102,7 +102,7 @@ else it is a refusal, exit 2, with nothing published. Adopted by:
   `--id-osm-file`) and getparents;
 - ordinary export, for every blob it decodes: it skips a blob claiming relations,
   and under `--type` one claiming the other kind, so a node or way inside a
-  blob claiming a kind it decodes is refused even where export would have
+  blob claiming another kind it decodes is refused even where export would have
   emitted nothing for it;
 - `apply-changes`, for every blob a worker decodes (below), including the
   way blobs `--locations-on-ways` searches without a parse;
@@ -118,9 +118,9 @@ else it is a refusal, exit 2, with nothing published. Adopted by:
 no kind claim to refuse (its order checks are below).
 `tags-filter --distrust-metadata`, `sort --distrust-metadata` and the
 library's `count_tags`, `find_element`, `measure_node_coordinates`,
-`check_ids` and `check_references` with
+`check_ids`, `check_references` and `export` with
 `distrust_blob_indexes` believe no
-claim and are never refused for one. A blob a phase skips or copies on its claim without decoding
+claim and are never refused for one, though most still refuse a partially indexed file. A blob a phase skips or copies on its claim without decoding
 it is still believed, which is the residual the table below records; in
 getid's single-pass scan, which handles every decoded element by
 its real kind, the refusal makes a lie visible rather than changes an

@@ -601,7 +601,8 @@ refuses inline way export if the header lacks `LocationsOnWays`. A data blob
 whose indexdata claims a kind export does not emit (relations always,
 the other kind under `--type`) is skipped undecoded, and a decoded block
 holding a kind its claim does not name is refused
-([indexdata-trust.md](indexdata-trust.md)). On the decode workers, per
+([indexdata-trust.md](indexdata-trust.md)); the library's
+`distrust_blob_indexes` turns both off. On the decode workers, per
 element: tag filter → (for ways) geometry assembly and area/winding
 classification, each position formatted once → property serialization,
 appended to the block's chunk of complete feature bodies. The ordered
@@ -623,8 +624,10 @@ and the same formatter and ordered writer. Workers pass their checked
 way payloads in memory after the ALTW splice and any split. Each result
 queues one capped text chunk or its source blocks for the consumer to
 format and write in batches. Node and relation checks, plus missing
-reference accounting on all ways, come from sparse ALTW. Publication
-waits for both the join and the formatter.
+reference accounting on all ways, come from sparse ALTW. Unless missing
+nodes are ignored, the consumer writes nothing from the first input blob with a
+missing location on, while the join goes on to count them all. The command
+publishes the file once both the join and the formatter have succeeded.
 
 ### apply-changes (merge)
 

@@ -413,31 +413,19 @@ fn export_passes_a_large_rejected_blob_in_a_fifo() {
     let dir = crate::common::test_scratch();
     let input = dir.path().join("in.osm.pbf");
     let bytes = write_large_way_blob_input(&input);
-    let options = || {
-        pbfhogg::export::ExportOptions::new(
-            Default::default(),
-            pbfhogg::export::ExportTypes::NodesOnly,
-            &[],
-            None,
-            None,
-            false,
-        )
-        .expect("export options")
+    let options = pbfhogg::geojson::ExportOptions {
+        kinds: pbfhogg::geojson::ExportKinds::Nodes,
+        ..Default::default()
     };
     let mut expected = Vec::new();
-    pbfhogg::export::export(
-        &input,
-        &mut expected,
-        &options(),
-        &crate::common::test_host(),
-    )
-    .expect("export of the file");
+    pbfhogg::geojson::export(&input, &mut expected, &options, &crate::common::test_host())
+        .expect("export of the file");
     assert!(!expected.is_empty(), "the file exports its tagged nodes");
 
     let fifo = crate::common::make_fifo(dir.path(), "in.fifo");
     let feeder = feed_fifo(&fifo, bytes);
     let mut got = Vec::new();
-    let result = pbfhogg::export::export(&fifo, &mut got, &options(), &crate::common::test_host());
+    let result = pbfhogg::geojson::export(&fifo, &mut got, &options, &crate::common::test_host());
     drop(feeder.finish());
     result.expect("the FIFO export runs");
     assert_eq!(got, expected);

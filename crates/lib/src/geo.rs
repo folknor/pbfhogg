@@ -108,6 +108,34 @@ impl Bbox {
         })
     }
 
+    /// Check a box whose fields were set one by one. The operations that take a
+    /// box do this before they open their input.
+    ///
+    /// Equal edges are fine, unlike in [`try_new`](Self::try_new): the edges of
+    /// a box read from text can become equal when they are rounded.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for an edge that
+    /// is not finite or lies outside the world, and for a minimum above its
+    /// maximum.
+    pub fn validate(&self) -> crate::Result<()> {
+        use crate::error::Error;
+        for (name, value) in [("min_lat", self.min_lat), ("max_lat", self.max_lat)] {
+            crate::coord_pack::validate_lat(name, value).map_err(Error::invalid_argument_from)?;
+        }
+        for (name, value) in [("min_lon", self.min_lon), ("max_lon", self.max_lon)] {
+            crate::coord_pack::validate_lon(name, value).map_err(Error::invalid_argument_from)?;
+        }
+        if self.min_lon > self.max_lon || self.min_lat > self.max_lat {
+            return Err(Error::invalid_argument(format!(
+                "bbox edges are inverted: lon {}..{}, lat {}..{}",
+                self.min_lon, self.max_lon, self.min_lat, self.max_lat
+            )));
+        }
+        Ok(())
+    }
+
     /// Returns `true` if the point (lat, lon) in degrees falls within this bbox.
     ///
     /// Membership is decided in decimicrodegrees, the unit PBF stores: the

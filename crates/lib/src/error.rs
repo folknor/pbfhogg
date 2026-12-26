@@ -818,14 +818,26 @@ pub enum ErrorKind {
         contradiction: Option<KindContradiction>,
     },
     /// Way node locations could not be resolved, and writing a `(0, 0)`
-    /// placeholder for them was not allowed. Nothing was published. `count`
+    /// placeholder for them was not allowed. Nothing was published, and no
+    /// placeholder was written to a writer of the caller's. `count`
     /// is in the unit `counted` names, which differs by command.
     MissingNodeLocations { count: u64, counted: Unresolved },
-    /// Export's sparse way-location join exceeded the page-cache threshold.
-    /// The coordinate store was not created.
+    /// To export ways with the locations of their nodes takes a table of the
+    /// locations, which was judged too large for the memory that the
+    /// [`Host`](crate::host::Host) reports. It was not created. Giving the ways
+    /// their locations in a file first can need less memory:
+    /// `pbfhogg::transform::add_locations_to_ways` has a way to do it without
+    /// such a table.
     SparseExportOverBudget {
+        /// The size of the table. If the run was refused before the nodes that ways
+        /// refer to had been counted, this is an estimate that counts every node in
+        /// the indexdata instead, and can be far too high.
         store_bytes: u128,
+        /// What negative node IDs need beside the table. 0 if `store_bytes` is an
+        /// estimate, whether the input has any or not.
         extra_anon_bytes: u128,
+        /// The memory that was reckoned to be left for the file cache. The table may
+        /// take only a part of it.
         budget_bytes: u64,
     },
     /// A command opens its input more than once, and a later open found a
@@ -1526,7 +1538,7 @@ impl fmt::Display for Message<'_> {
             ErrorKind::MissingNodeLocations { count, counted } => counted.describe(f, count),
             ErrorKind::SparseExportOverBudget { budget_bytes, .. } => write!(
                 f,
-                "resolving way locations during export exceeds the sparse memory threshold for a {budget_bytes}-byte page-cache budget"
+                "the table of node locations that exporting the ways needs was judged too large for a page-cache budget of {budget_bytes} bytes"
             ),
             ErrorKind::InputReplaced => write!(
                 f,

@@ -1129,7 +1129,7 @@ impl<S: WaySink> crate::ordered_pool::OrderedConsumer<(WayPassOut<S::Batch>, Joi
                     ));
                 };
                 let t_write = crate::counters::Stopwatch::start();
-                sink.consume(block)?;
+                sink.consume(block, self.total_stats.missing_locations)?;
                 self.write_ns += t_write.elapsed_ns();
                 Ok(())
             }

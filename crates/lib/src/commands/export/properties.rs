@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 /// Export prints the crate's one reading of element metadata.
 pub(super) use crate::read::claims::MetaClaims;
 
-use super::ExportOptions;
+use super::Request;
 
 /// Why formatting a feature stopped.
 #[derive(Debug)]
@@ -112,12 +112,8 @@ fn is_reserved(key: &str, metadata: bool) -> bool {
 /// the `--properties` whitelist when one is given. An element with no such
 /// tag is untagged, as osmium export judges it after dropping the tags it
 /// filters or names like an attribute.
-pub(super) fn emits_tag(key: &str, opts: &ExportOptions) -> bool {
-    !is_reserved(key, opts.metadata)
-        && opts
-            .properties
-            .as_ref()
-            .is_none_or(|keys| keys.contains(key))
+pub(super) fn emits_tag(key: &str, opts: &Request<'_>) -> bool {
+    !is_reserved(key, opts.metadata) && opts.properties.is_none_or(|keys| keys.contains(key))
 }
 
 /// Keys already emitted for one feature, so the first occurrence of a
@@ -166,7 +162,7 @@ pub(super) fn write_properties<'a, T>(
     object_type: &str,
     tags: T,
     meta: Option<&MetaClaims<'a>>,
-    opts: &ExportOptions,
+    opts: &Request<'_>,
     cap: usize,
 ) -> Result<(), Stop>
 where
@@ -240,7 +236,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::export::{ExportFormat, ExportTypes};
+    use crate::commands::export::ExportOptions;
 
     #[test]
     fn cached_strings_are_lazy_and_share_their_escaped_bytes() {
@@ -271,15 +267,10 @@ mod tests {
 
     #[test]
     fn escapes_whitelists_and_suppresses_collisions() {
-        let options = ExportOptions::new(
-            ExportFormat::GeoJsonSeq,
-            ExportTypes::All,
-            &[],
-            Some(vec!["name".to_owned(), "@id".to_owned()]),
-            None,
-            false,
-        )
-        .expect("options");
+        let options = ExportOptions {
+            properties: Some(["name", "@id"].map(str::to_owned).into()),
+            ..ExportOptions::default()
+        };
         let tags = [
             ("@id", "wrong"),
             ("name", "a \"quote\" and \\ slash"),
@@ -296,7 +287,7 @@ mod tests {
             "node",
             tags.into_iter(),
             None,
-            &options,
+            &options.request(),
             usize::MAX,
         )
         .expect("properties");
@@ -318,15 +309,10 @@ mod tests {
                 "{\"@id\":7,\"@type\":\"node\",\"@user\":\"survey\",\"@foo\":\"x\"}",
             ),
         ] {
-            let options = ExportOptions::new(
-                ExportFormat::GeoJsonSeq,
-                ExportTypes::All,
-                &[],
-                None,
-                None,
+            let options = ExportOptions {
                 metadata,
-            )
-            .expect("options");
+                ..ExportOptions::default()
+            };
             let tags = [("@user", "survey"), ("@foo", "x")];
             let mut buf = Vec::new();
             write_properties(
@@ -337,7 +323,7 @@ mod tests {
                 "node",
                 tags.into_iter(),
                 None,
-                &options,
+                &options.request(),
                 usize::MAX,
             )
             .expect("properties");
@@ -348,15 +334,7 @@ mod tests {
     /// The first occurrence of a key wins past the linear scan's reach too.
     #[test]
     fn many_keys_keep_first_occurrence() {
-        let options = ExportOptions::new(
-            ExportFormat::GeoJsonSeq,
-            ExportTypes::All,
-            &[],
-            None,
-            None,
-            false,
-        )
-        .expect("options");
+        let options = ExportOptions::default();
         let keys: Vec<String> = (0..40).map(|i| format!("k{i}")).collect();
         let tags: Vec<(&str, &str)> = keys
             .iter()
@@ -373,7 +351,7 @@ mod tests {
             "node",
             tags.into_iter(),
             None,
-            &options,
+            &options.request(),
             usize::MAX,
         )
         .expect("properties");
@@ -385,15 +363,7 @@ mod tests {
     /// A string that would pass the cap stops before it is appended.
     #[test]
     fn cap_stops_before_the_append() {
-        let options = ExportOptions::new(
-            ExportFormat::GeoJsonSeq,
-            ExportTypes::All,
-            &[],
-            None,
-            None,
-            false,
-        )
-        .expect("options");
+        let options = ExportOptions::default();
         let long = "x".repeat(10_000);
         let mut buf = Vec::new();
         let mut seen = SeenKeys::default();
@@ -405,7 +375,7 @@ mod tests {
             "node",
             [("name", long.as_str())].into_iter(),
             None,
-            &options,
+            &options.request(),
             1_000,
         );
         assert!(matches!(result, Err(Stop::Overflow)));

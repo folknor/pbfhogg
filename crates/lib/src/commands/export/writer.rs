@@ -14,7 +14,7 @@ pub(super) struct FeatureWriter<W> {
 
 impl<W: Write> FeatureWriter<W> {
     pub(super) fn new(mut out: W, format: ExportFormat) -> io::Result<Self> {
-        if matches!(format, ExportFormat::GeoJson) {
+        if matches!(format, ExportFormat::FeatureCollection) {
             out.write_all(b"{\"type\":\"FeatureCollection\",\"features\":[")?;
         }
         Ok(Self {
@@ -27,11 +27,11 @@ impl<W: Write> FeatureWriter<W> {
     /// Writes one complete feature body.
     pub(super) fn write_feature(&mut self, body: &[u8]) -> io::Result<()> {
         match self.format {
-            ExportFormat::GeoJsonSeq => {
+            ExportFormat::NewlineDelimited => {
                 self.out.write_all(body)?;
                 self.out.write_all(b"\n")?;
             }
-            ExportFormat::GeoJson => {
+            ExportFormat::FeatureCollection => {
                 if self.wrote_any {
                     self.out.write_all(b",")?;
                 }
@@ -43,7 +43,7 @@ impl<W: Write> FeatureWriter<W> {
     }
 
     pub(super) fn finish(mut self) -> io::Result<()> {
-        if matches!(self.format, ExportFormat::GeoJson) {
+        if matches!(self.format, ExportFormat::FeatureCollection) {
             self.out.write_all(b"]}\n")?;
         }
         self.out.flush()
@@ -59,7 +59,8 @@ mod tests {
     #[test]
     fn frames_sequence() {
         let mut out = Vec::new();
-        let mut writer = FeatureWriter::new(&mut out, ExportFormat::GeoJsonSeq).expect("writer");
+        let mut writer =
+            FeatureWriter::new(&mut out, ExportFormat::NewlineDelimited).expect("writer");
         writer.write_feature(FEATURE).expect("feature");
         writer.finish().expect("finish");
         assert_eq!(
@@ -71,14 +72,15 @@ mod tests {
     #[test]
     fn frames_collection_and_empty_collection() {
         let mut out = Vec::new();
-        FeatureWriter::new(&mut out, ExportFormat::GeoJson)
+        FeatureWriter::new(&mut out, ExportFormat::FeatureCollection)
             .expect("writer")
             .finish()
             .expect("finish");
         assert_eq!(out, b"{\"type\":\"FeatureCollection\",\"features\":[]}\n");
 
         out.clear();
-        let mut writer = FeatureWriter::new(&mut out, ExportFormat::GeoJson).expect("writer");
+        let mut writer =
+            FeatureWriter::new(&mut out, ExportFormat::FeatureCollection).expect("writer");
         writer.write_feature(FEATURE).expect("first");
         writer.write_feature(FEATURE).expect("second");
         writer.finish().expect("finish");

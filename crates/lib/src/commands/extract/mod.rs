@@ -104,33 +104,18 @@ impl Region {
     ///
     /// # Errors
     ///
-    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for a box with
-    /// an edge that is not finite or lies outside the world, or with a
-    /// minimum above its maximum. Equal edges are fine.
-    // `Bbox`'s fields are public, so a box can bypass `Bbox::try_new`. A
-    // region must lie in the domain: a deleted node record classifies at
+    /// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) for a box that
+    /// [`Bbox::validate`] refuses.
+    // A region must lie in the domain: a deleted node record classifies at
     // libosmium's undefined location (`i32::MAX` decimicrodegrees on each
     // axis, 214.7483647 degrees), and only the domain keeps every region
-    // from containing it. Equal edges are allowed: a parsed box whose two
-    // edges quantize to one column is a valid one-column box. A polygon is
-    // built only through its constructors, which validate its rings.
+    // from containing it. A polygon is built only through its constructors,
+    // which validate its rings.
     pub fn validate(&self) -> Result<()> {
-        let Region::Bbox(b) = self else {
-            return Ok(());
-        };
-        for (name, value) in [("min_lat", b.min_lat), ("max_lat", b.max_lat)] {
-            crate::coord_pack::validate_lat(name, value).map_err(Error::invalid_argument_from)?;
+        match self {
+            Region::Bbox(bbox) => bbox.validate(),
+            Region::Polygon(_) => Ok(()),
         }
-        for (name, value) in [("min_lon", b.min_lon), ("max_lon", b.max_lon)] {
-            crate::coord_pack::validate_lon(name, value).map_err(Error::invalid_argument_from)?;
-        }
-        if b.min_lon > b.max_lon || b.min_lat > b.max_lat {
-            return Err(Error::invalid_argument(format!(
-                "extract bbox edges are inverted: lon {}..{}, lat {}..{}",
-                b.min_lon, b.max_lon, b.min_lat, b.max_lat
-            )));
-        }
-        Ok(())
     }
 
     /// The bounding box of the region; for polygons see [`Polygon::bbox`].

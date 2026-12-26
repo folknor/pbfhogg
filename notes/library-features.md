@@ -7,9 +7,8 @@ command, and not a piece of our internals.
 In 0.7, turning the default `commands` off still compiles most commands. PR 5
 (KnorpelSenf) made it a real gate, and is now on local main with `osc`,
 `geocode-reader` and `commands`; `geocode-builder` and the command groups
-followed. The entry points of `changes`, `subset` and `transform` are documented, in
-`pbfhogg::changes`, `pbfhogg::subset` and `pbfhogg::transform`, and so are those
-of `inspect`, in `pbfhogg::inspect`. The group `geojson` is not yet.
+followed. The entry points of all five groups are documented, in
+`pbfhogg::changes`, `subset`, `transform`, `inspect` and `geojson`.
 
 ## Layout
 
@@ -82,52 +81,30 @@ get the allowance so new children and single-group code stay checked.
 The OSC writer, sorted overlay and batch replay compile with `changes`,
 sharing the metadata scan with `osc`. ADR-0031 supersedes ADR-0011 and
 ADR-0012 now ties entry point documentation to shipping each group.
-These were steps 1 to 6 and 8 to 10. Of step 7, `changes`, `subset`,
-`transform` and `inspect` are done. `degrade` has no documented function
-(ADR-0012).
+These were steps 1 to 6 and 8 to 10. Of step 7, the entry points of all groups
+are designed and documented, in the shape that ADR-0012 has. `degrade` has no
+documented function (ADR-0012).
 
 Still to do:
 
-7. Design and document the entry points of `geojson`. ADR-0012 has the shape the
-   groups share, and `crates/lib/src/changes.rs`,
-   `subset.rs`, `transform.rs` and `inspect.rs` are the examples to follow.
+7. Make `commands` private to the crate. All five groups have their public modules,
+   and only the timestamp parser below still has a caller through `pbfhogg::commands`. It
+   needs a hidden home. What there is:
+   - `parse_rfc3339_utc` and `TimestampError`, re-exported by `commands/mod.rs`
+     from the private `timestamp.rs`. The CLI's `parse_timestamp` is the one caller
+     through `pbfhogg::commands`;
+   - `has_indexdata`, `has_indexdata_in` and `has_tagdata`, which `commands/mod.rs`
+     also re-exports. They have hidden paths at the crate root, from `read::probe`,
+     and nothing needs the second;
+   - comments and test fixtures that spell the path: the module docs of
+     `cli_degrade` and `cli_repack`, and the parser path in
+     `crates/source-policy/src/rules/test_imports.rs`.
 
-   `geojson` shares
-   its way location code with add-locations-to-ways: the export with way
-   locations takes a `RunScratch`, whose place is right after the output, and
-   `commands/way_locations` works for it as it is. Its module is `export`,
-   which has to build without `transform`. Two things to decide there: the plain
-   export takes any writer and the one with way locations a `BindOutput` that it
-   publishes, and the number of missing locations only reaches the diagnostics, where
-   the result should have it. What to do:
-   - put it in the public module named after the feature, make its modules
-     in `commands` private to the crate, and drop their re-exports from the
-     crate root; as the last group it also makes `commands` itself private and finds a
-     hidden home for what the CLI still takes from it, such as
-     `parse_rfc3339_utc` (the parsers of extract's config file and of ID
-     arguments and files are hidden re-exports of `subset`). `commands/mod.rs`
-     also re-exports the probes for indexdata;
-   - mark result structs `#[non_exhaustive]` and keep in them nothing that
-     only a printer needs; options structs are not marked, so that
-     `..Default::default()` works, and the default options are a valid request.
-     Today `ExportTypes` is `All` by default, which the export with way
-     locations refuses;
-   - keep numbers taken from indexdata out of counted ones, in fields with
-     `claimed` in their name, unless the route makes sure that they are right.
-     `AddLocationsToWaysStats` is an example;
-   - use the names that ADR-0012 lists for the shared options;
-   - document `direct_reads` only where element data is read directly on some
-     route, and say which reads are not. Elsewhere the field stays, hidden
-     from the docs, since `--direct-io` needs it and later passes will take
-     it. The I/O capability matrix (`crates/cli/src/io_reach.rs`) is by
-     command, not by operation;
-   - take `TagExpression`s where an operation takes expressions as text. The
-     type documents the syntax; the operation says what an empty list means;
-   - hide summary printers and argument parsing from the docs, and take the
-     names of commands and flags out of the public text.
-
-   The gate runs the examples with each feature alone, so one that leans on
-   another group fails there and only there.
+   `cancel.rs` in the library's tests reads the declarations in
+   `commands/mod.rs`, public ones and `pub(crate)` ones, as its inventory. None
+   is `pub` any more. If the search for public ones goes, the inventory still has to
+   notice one that is added, or refuse it. `mod commands` in `lib.rs` keeps its gate on the
+   five groups, and loses `#[doc(hidden)]`.
 11. Docs: LIBRARY.md with the read and write declaration beside the default
     one, the install guide, AGENTS.md, `reference/pipeline.md` (stale on both
     consumers), and docs.rs settings so gated public APIs render.

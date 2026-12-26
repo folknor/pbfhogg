@@ -1,5 +1,22 @@
 # export
 
+## Library entry points in `pbfhogg::geojson` (bygg, 2026-12-26, against `5092e9c8`)
+
+The formatter reads its options from a borrowed request, and the located
+export hands its sink the number of missing locations with every blob and
+writes to the caller's writer. Germany, `--rounds 6`, the boxed runs with
+`--bbox=13.0,52.3,13.8,52.7`. The variant is `2a5d3c7b`, the state of the commit
+that landed before these numbers were added to it.
+
+| Export of Germany | Base | Variant | Faster in | Invocation |
+|---|---:|---:|---:|---|
+| `geojson-export --type node --expression n/amenity=cafe` | 858.6 ms | 852.3 ms | 4 of 6 | `75eb8cc1` |
+| `geojson-export`, Berlin box | 3,059 ms | 3,030 ms | 5 of 6 | `2865b6d8` |
+| `locate-export --type way --route direct`, Berlin box, `w/highway`, `name,highway` | 4,138 ms | 4,105 ms | 6 of 6 | `756c7053` |
+
+Level: nothing in the change was meant to be faster, and under 1 % is no gain to
+claim.
+
 ## Tagged judged on the tags it would emit (bygg, 2026-12-09, `ee9e0f61` against `a920b973`)
 
 The tagged test asks whether any tag survives reserved-name suppression

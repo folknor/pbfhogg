@@ -14,7 +14,9 @@ properties. OSM tags named exactly `@id` or `@type` are always suppressed,
 and under `--metadata` so are tags named exactly `@version`, `@timestamp`,
 `@changeset`, `@uid`, `@user` or `@visible`, on every feature, whether or
 not the element carries that metadata field. No other key is reserved
-(`@`-prefixed ones included; the ordinary tag filters still apply), and the first occurrence of a duplicate source tag wins.
+(`@`-prefixed ones included; the ordinary tag filters still apply). Of a
+duplicate source tag the first occurrence becomes the property; the area rule
+below and the tag expressions look at every one.
 
 A closed way is a Polygon only when it has at least four references, is not
 tagged `area=no`, and is tagged either `area=yes` or with one of these keys:
@@ -28,7 +30,8 @@ as recorded in `DEVIATIONS.md`.
 ## Alternatives considered
 
 - RFC 8142 record separators were rejected because the primary consumers are
-  line-oriented Unix tools and osmium's `geojsonseq` output is newline-only.
+  line-oriented Unix tools, for which a separator byte is noise. osmium's
+  `geojsonseq` output has them by default.
 - Osmium's configurable area rule set was rejected for the first version in
   favor of a small, stable rule that can later become configurable.
 - Omitting identity properties was rejected because stable feature identity

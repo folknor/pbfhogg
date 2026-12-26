@@ -2,7 +2,7 @@
 //! passes that fill them and the indexed pass that writes the located ways.
 //!
 //! Two callers: `add-locations-to-ways` writes a PBF ([`Target::Pbf`]), and
-//! `export` takes only the ways, formatted by a sink of its own
+//! `locate_and_export_ways` takes only the ways, formatted by a sink of its own
 //! ([`Target::Export`]). What each admits, in which order, and what it does
 //! when the store would not fit the page cache is theirs. The sequence that
 //! finds out ([`choose_store`]) and the join ([`run_join`], [`write_indexed`])
@@ -289,7 +289,9 @@ pub(in crate::commands) trait WaySink {
 
     fn options(&self) -> Self::Options;
     fn prepare(blocks: Vec<OwnedBlock>, options: &Self::Options) -> Self::Batch;
-    fn consume(&mut self, batch: Self::Batch) -> Result<()>;
+    /// `missing` is how many references of the ways so far have no node, those
+    /// of this batch included. Their locations are placeholders.
+    fn consume(&mut self, batch: Self::Batch, missing: u64) -> Result<()>;
 }
 
 impl WaySink for Infallible {
@@ -304,7 +306,7 @@ impl WaySink for Infallible {
         match *options {}
     }
 
-    fn consume(&mut self, batch: Self::Batch) -> Result<()> {
+    fn consume(&mut self, batch: Self::Batch, _missing: u64) -> Result<()> {
         match batch {}
     }
 }
@@ -1026,11 +1028,12 @@ pub(in crate::commands) fn write_indexed<S: WaySink>(
 /// (indexed passthrough and the decode-all fallback) count while they write,
 /// so they call it after the write; the external join knows its count when
 /// stage 2 returns and calls it there, before stages 3 and 4 encode and
-/// write anything. Output written before a refusal is never published: it
+/// write anything. A PBF written before a refusal is never published: it
 /// sits at the [`Output`](crate::output::Output)'s staging path, and
-/// [`add_locations_to_ways`] (the only public route to every backend)
-/// publishes only after the run returns, so no caller is left holding a
-/// file of fabricated coordinates.
+/// `add_locations_to_ways` publishes only after the run returns. An export
+/// goes to the caller's writer as the run goes, so under this policy its sink
+/// withholds everything from the first blob with a missing location on. No
+/// caller is left holding fabricated coordinates it did not ask for.
 ///
 /// The message deliberately does not name the output path: nothing is
 /// published, so there is no output to point at. The error is the typed

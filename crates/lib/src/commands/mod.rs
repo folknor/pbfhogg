@@ -3,12 +3,13 @@
 //! Every declaration names the features (groups of commands) that use the
 //! module, never `commands`, which is only their sum.
 //!
-//! Outputs are written only through `crate::output` and scratch only through
-//! `crate::scratch`; the crate root denies the methods clippy.toml lists.
+//! Output files are written only through `crate::output`, unless the caller hands
+//! over a writer, and scratch only through `crate::scratch`; the crate root denies
+//! the methods clippy.toml lists.
 
 // The commands. `crates/lib/tests/cancel.rs` reads the declarations up to
-// "Used by one group" as the inventory of commands. A group that has its
-// public module (`crate::changes`) keeps its commands private to the crate.
+// "Used by one group" as the inventory of commands. Each group has a public
+// module (`crate::changes`), and its commands are private to the crate.
 #[cfg(feature = "transform")]
 pub(crate) mod altw;
 #[cfg(feature = "changes")]
@@ -24,7 +25,7 @@ pub(crate) mod diff;
 #[cfg(feature = "inspect")]
 pub(crate) mod digest;
 #[cfg(feature = "geojson")]
-pub mod export;
+pub(crate) mod export;
 #[cfg(feature = "subset")]
 pub(crate) mod extract;
 #[cfg(feature = "subset")]

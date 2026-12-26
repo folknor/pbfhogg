@@ -2,21 +2,23 @@
 //!
 //! The decode workers format each data block's features into a chunk of
 //! complete feature bodies; the ordered consumer on the calling thread
-//! writes them in file order and stops the read at the first failure.
+//! writes them in file order. A failed write stops the read, and so does a
+//! refused element in [`export`]. `locate_and_export_ways` runs its join to the
+//! end before it reports one.
 
 mod geometry;
-mod located;
+pub(crate) mod located;
 mod properties;
 mod writer;
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::Path;
 
 use crate::geo::Bbox;
 use crate::owned::TypeFilter;
+use crate::read::input::InputSource;
 use crate::read::pipeline::{DecodeTransform, Decoder};
-use crate::tag_expr::{TagExpression, parse_expressions, tag_matches};
+use crate::tag_expr::{TagExpression, tag_matches};
 use crate::tunables::{EXPORT_CONSUMER_BATCH_BYTES, EXPORT_WORKER_CHUNK_CAP};
 use crate::{Element, ElementKind, ElementReader, PrimitiveBlock};
 
@@ -26,98 +28,169 @@ use properties::{
 };
 use writer::FeatureWriter;
 
-pub use located::export_with_way_locations;
-
+/// How the features are put together into a file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExportFormat {
+    /// One feature on each line, and nothing around them. Without features the
+    /// output is empty.
+    ///
+    /// There is no record separator (the byte 0x1E) before a feature, which
+    /// RFC 8142 asks for in a GeoJSON text sequence.
     #[default]
-    GeoJsonSeq,
-    GeoJson,
+    NewlineDelimited,
+    /// One GeoJSON `FeatureCollection` that holds all features, on one line.
+    FeatureCollection,
 }
 
+/// Which kinds of element [`export`] takes. Relations have no features.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExportTypes {
+pub enum ExportKinds {
+    /// Nodes and ways.
     #[default]
-    All,
-    NodesOnly,
-    WaysOnly,
+    NodesAndWays,
+    /// Nodes only.
+    Nodes,
+    /// Ways only.
+    Ways,
 }
 
+impl ExportKinds {
+    fn nodes(self) -> bool {
+        matches!(self, Self::NodesAndWays | Self::Nodes)
+    }
+
+    fn ways(self) -> bool {
+        matches!(self, Self::NodesAndWays | Self::Ways)
+    }
+
+    fn admits(self, kind: ElementKind) -> bool {
+        match kind {
+            ElementKind::Node => self.nodes(),
+            ElementKind::Way => self.ways(),
+            ElementKind::Relation => false,
+        }
+    }
+}
+
+/// Options of [`export`].
+#[derive(Clone, Debug, Default)]
 pub struct ExportOptions {
+    /// How the features are put together.
+    pub format: ExportFormat,
+    /// Which kinds of element to export. If ways are among them, the input must
+    /// declare that its ways have locations, whatever the other options leave of
+    /// the ways.
+    pub kinds: ExportKinds,
+    /// Export only elements with a tag that one of these matches, whether that tag
+    /// is written or not. An expression limited to some kinds of element matches none of
+    /// the others. An
+    /// empty list, which is the default, chooses all.
+    pub expressions: Vec<TagExpression>,
+    /// The keys of the tags to write as [properties](crate::geojson#properties).
+    /// `None`, the default, is every key. An element without a tag to write [is
+    /// left out](crate::geojson#which-elements-become-features), so an empty set
+    /// leaves out every element.
+    pub properties: Option<HashSet<String>>,
+    /// Export only nodes in this box and ways with a node in it, edges included.
+    /// Edges and locations are compared after rounding to 10^-7 degree. Ways are
+    /// not cut. A way that only passes through the box, or surrounds it, is not
+    /// exported.
+    pub bbox: Option<Bbox>,
+    /// Write the [metadata](crate::geojson#properties) of the elements too, as far
+    /// as they have it.
+    pub metadata: bool,
+    /// Decode every blob of elements, instead of trusting its indexdata about
+    /// which kind it holds.
+    ///
+    /// Blobs that by their indexdata hold only relations, or a kind that
+    /// [`kinds`](Self::kinds) leaves out, are skipped otherwise. If that is
+    /// wrong, their features are missing without an error. Input with indexdata on
+    /// only some of its blobs is refused all the same.
+    pub distrust_blob_indexes: bool,
+}
+
+/// What the formatter reads of a request, borrowed from the options of either
+/// operation.
+#[derive(Clone, Copy)]
+pub(in crate::commands) struct Request<'a> {
     format: ExportFormat,
-    types: ExportTypes,
-    expressions: Vec<TagExpression>,
-    properties: Option<HashSet<String>>,
-    bbox: Option<Bbox>,
+    kinds: ExportKinds,
+    expressions: &'a [TagExpression],
+    properties: Option<&'a HashSet<String>>,
+    bbox: Option<&'a Bbox>,
     metadata: bool,
 }
 
 impl ExportOptions {
-    pub fn new(
-        format: ExportFormat,
-        types: ExportTypes,
-        expressions: &[String],
-        properties: Option<Vec<String>>,
-        bbox: Option<Bbox>,
-        metadata: bool,
-    ) -> crate::Result<Self> {
-        let expressions = parse_expressions(expressions)?;
-        Ok(Self {
-            format,
-            types,
-            expressions,
-            properties: properties.map(|keys| keys.into_iter().collect()),
-            bbox,
-            metadata,
-        })
+    fn request(&self) -> Request<'_> {
+        Request {
+            format: self.format,
+            kinds: self.kinds,
+            expressions: &self.expressions,
+            properties: self.properties.as_ref(),
+            bbox: self.bbox.as_ref(),
+            metadata: self.metadata,
+        }
     }
 }
 
-#[derive(Default)]
+/// What [`export`] wrote, and what it left out.
+///
+/// The numbers do not add up to those of the input. Of the kinds asked for,
+/// elements without a tag to write are counted first. Of the others, only those are
+/// counted that [`expressions`](ExportOptions::expressions) and
+/// [`bbox`](ExportOptions::bbox) choose.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExportStats {
-    pub nodes: u64,
-    pub ways: u64,
-    pub features: u64,
-    pub skipped_untagged_nodes: u64,
-    pub skipped_untagged_ways: u64,
-    pub skipped_invalid_nodes: u64,
-    pub skipped_invalid_ways: u64,
+    /// Nodes exported.
+    pub nodes_written: u64,
+    /// Ways exported.
+    pub ways_written: u64,
+    /// Nodes left out because they have no tag to write as a property, in the box or
+    /// not.
+    pub nodes_without_tag_properties: u64,
+    /// Ways left out because they have no tag to write as a property, in the box or
+    /// not.
+    pub ways_without_tag_properties: u64,
+    /// Nodes that were chosen, but have a location that is not on the globe.
+    pub nodes_with_invalid_geometry: u64,
+    /// Ways that were chosen, but have [no valid
+    /// geometry](crate::geojson#geometry).
+    pub ways_with_invalid_geometry: u64,
 }
 
 impl ExportStats {
+    /// All features written.
+    #[must_use]
+    pub fn features_written(&self) -> u64 {
+        self.nodes_written + self.ways_written
+    }
+
+    /// The command line's summary.
+    #[doc(hidden)]
     pub fn write_summary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         writeln!(
             w,
             "Exported {} features ({} nodes, {} ways); skipped {} untagged nodes, {} untagged ways, {} invalid nodes, and {} invalid ways",
-            self.features,
-            self.nodes,
-            self.ways,
-            self.skipped_untagged_nodes,
-            self.skipped_untagged_ways,
-            self.skipped_invalid_nodes,
-            self.skipped_invalid_ways
-        )?;
-
-        Ok(())
+            self.features_written(),
+            self.nodes_written,
+            self.ways_written,
+            self.nodes_without_tag_properties,
+            self.ways_without_tag_properties,
+            self.nodes_with_invalid_geometry,
+            self.ways_with_invalid_geometry
+        )
     }
 
     fn add(&mut self, other: &Self) {
-        self.nodes += other.nodes;
-        self.ways += other.ways;
-        self.features += other.features;
-        self.skipped_untagged_nodes += other.skipped_untagged_nodes;
-        self.skipped_untagged_ways += other.skipped_untagged_ways;
-        self.skipped_invalid_nodes += other.skipped_invalid_nodes;
-        self.skipped_invalid_ways += other.skipped_invalid_ways;
+        self.nodes_written += other.nodes_written;
+        self.ways_written += other.ways_written;
+        self.nodes_without_tag_properties += other.nodes_without_tag_properties;
+        self.ways_without_tag_properties += other.ways_without_tag_properties;
+        self.nodes_with_invalid_geometry += other.nodes_with_invalid_geometry;
+        self.ways_with_invalid_geometry += other.ways_with_invalid_geometry;
     }
-}
-
-fn admits_nodes(types: ExportTypes) -> bool {
-    matches!(types, ExportTypes::All | ExportTypes::NodesOnly)
-}
-
-fn admits_ways(types: ExportTypes) -> bool {
-    matches!(types, ExportTypes::All | ExportTypes::WaysOnly)
 }
 
 // Every call site passes node_kind() or way_kind(), each exactly one kind.
@@ -193,8 +266,8 @@ enum Formatted {
 
 /// The decode-worker side of export: passes over a data blob whose
 /// indexdata claims a kind export does not emit under `--type` (relations
-/// always), by its header before anything of it is fetched
-/// (`DecodeTransform::wants`), and formats every other data block.
+/// always), by its header (`DecodeTransform::wants`), unless the claims are
+/// distrusted, and formats every other data block.
 ///
 /// The skip is the transform's, not a `BlobFilter`'s: a filter makes the
 /// read note an unindexed input, and export proceeds without indexdata
@@ -203,7 +276,9 @@ enum Formatted {
 /// elements of every selected kind before any expression is applied, and a
 /// blob skipped on its key set would drop them from it.
 struct ExportBlocks<'o> {
-    opts: &'o ExportOptions,
+    request: Request<'o>,
+    /// Skip nothing on a claim.
+    distrust: bool,
     cap: usize,
 }
 
@@ -212,14 +287,14 @@ impl DecodeTransform for ExportBlocks<'_> {
     const PARSE_INDEXDATA: bool = true;
 
     fn selects(&self) -> bool {
-        true
+        !self.distrust
     }
 
     /// An unindexed blob is kept: its elements are selected after decoding.
     fn wants(&self, header: &crate::blob::WireBlobHeader) -> bool {
         header
             .index()
-            .is_none_or(|index| admits_kind(self.opts.types, index.kind))
+            .is_none_or(|index| self.request.kinds.admits(index.kind))
     }
 
     fn apply(
@@ -230,12 +305,12 @@ impl DecodeTransform for ExportBlocks<'_> {
         Some(
             decode
                 .block()
-                .map(|block| format_for_worker(block, self.opts, self.cap)),
+                .map(|block| format_for_worker(block, &self.request, self.cap)),
         )
     }
 }
 
-fn format_for_worker(block: PrimitiveBlock, opts: &ExportOptions, cap: usize) -> Formatted {
+fn format_for_worker(block: PrimitiveBlock, opts: &Request<'_>, cap: usize) -> Formatted {
     let mut chunk = Chunk::default();
     let mut positions = Positions::default();
     let mut escaped = EscapedStrings::default();
@@ -253,14 +328,6 @@ fn format_for_worker(block: PrimitiveBlock, opts: &ExportOptions, cap: usize) ->
     }
 }
 
-fn admits_kind(types: ExportTypes, kind: ElementKind) -> bool {
-    match kind {
-        ElementKind::Node => admits_nodes(types),
-        ElementKind::Way => admits_ways(types),
-        ElementKind::Relation => false,
-    }
-}
-
 /// The formatting buffer's cap was reached.
 struct Overflow;
 
@@ -271,7 +338,7 @@ struct Overflow;
 /// and is recorded in `chunk.error`.
 fn format_block(
     block: &PrimitiveBlock,
-    opts: &ExportOptions,
+    opts: &Request<'_>,
     positions: &mut Positions,
     escaped: &mut EscapedStrings,
     chunk: &mut Chunk,
@@ -301,13 +368,13 @@ fn format_block(
         }
     };
     // Untagged nodes, most of them, are counted and never built.
-    let wants_nodes = admits_nodes(opts.types);
+    let wants_nodes = opts.kinds.nodes();
     let keep = |row: crate::read::dense::NodeRow| {
         untagged += u64::from(wants_nodes && !row.tagged);
         Ok(wants_nodes && row.tagged)
     };
     let halted = block.visit_elements(opts.metadata, keep, format);
-    chunk.stats.skipped_untagged_nodes += untagged;
+    chunk.stats.nodes_without_tag_properties += untagged;
     match halted {
         Ok(()) | Err(Halt::Done) => Ok(()),
         Err(Halt::Overflow) => Err(Overflow),
@@ -325,7 +392,7 @@ enum Halt {
 /// body was appended.
 fn format_element<'a>(
     element: &Element<'a>,
-    opts: &ExportOptions,
+    opts: &Request<'_>,
     positions: &mut Positions,
     seen: &mut SeenKeys<'a>,
     escaped: &mut EscapedStrings,
@@ -341,7 +408,7 @@ fn format_element<'a>(
         cap,
     };
     match element {
-        Element::Node(node) if admits_nodes(opts.types) => {
+        Element::Node(node) if opts.kinds.nodes() => {
             let point = || Point {
                 lon: Ordinate {
                     nano: node.nano_lon_exact(),
@@ -356,7 +423,7 @@ fn format_element<'a>(
                 Some(MetaClaims::from_info(&node.info()))
             })
         }
-        Element::DenseNode(node) if admits_nodes(opts.types) => {
+        Element::DenseNode(node) if opts.kinds.nodes() => {
             let point = || Point {
                 lon: Ordinate {
                     nano: node.nano_lon_exact(),
@@ -371,7 +438,7 @@ fn format_element<'a>(
                 node.info().map(crate::DenseNodeInfo::claims)
             })
         }
-        Element::Way(way) if admits_ways(opts.types) => feature.way(way),
+        Element::Way(way) if opts.kinds.ways() => feature.way(way),
         _ => Ok(false),
     }
 }
@@ -385,7 +452,7 @@ struct Point {
 
 /// One element's formatting, over the block's shared state.
 struct Feature<'f, 'a> {
-    opts: &'f ExportOptions,
+    opts: &'f Request<'f>,
     positions: &'f mut Positions,
     seen: &'f mut SeenKeys<'a>,
     escaped: &'f mut EscapedStrings,
@@ -410,11 +477,11 @@ impl<'a> Feature<'_, 'a> {
     {
         let opts = self.opts;
         if !tags.clone().any(|(key, _)| emits_tag(key, opts)) {
-            self.chunk.stats.skipped_untagged_nodes += 1;
+            self.chunk.stats.nodes_without_tag_properties += 1;
             return Ok(false);
         }
-        let selected = || matches_expressions(&opts.expressions, &tags, &node_kind());
-        let point = if let Some(bbox) = &opts.bbox {
+        let selected = || matches_expressions(opts.expressions, &tags, &node_kind());
+        let point = if let Some(bbox) = opts.bbox {
             let point = point();
             if !bbox.contains(point.lat.deg, point.lon.deg) || !selected() {
                 return Ok(false);
@@ -426,7 +493,7 @@ impl<'a> Feature<'_, 'a> {
             return Ok(false);
         };
         if !self.positions.fill_point(point.lon, point.lat) {
-            self.chunk.stats.skipped_invalid_nodes += 1;
+            self.chunk.stats.nodes_with_invalid_geometry += 1;
             return Ok(false);
         }
         let meta = if opts.metadata { meta() } else { None };
@@ -444,8 +511,7 @@ impl<'a> Feature<'_, 'a> {
             opts,
             self.cap,
         )?;
-        self.chunk.stats.nodes += 1;
-        self.chunk.stats.features += 1;
+        self.chunk.stats.nodes_written += 1;
         Ok(true)
     }
 
@@ -456,13 +522,13 @@ impl<'a> Feature<'_, 'a> {
         let opts = self.opts;
         let tags = way.tags();
         if !tags.clone().any(|(key, _)| emits_tag(key, opts)) {
-            self.chunk.stats.skipped_untagged_ways += 1;
+            self.chunk.stats.ways_without_tag_properties += 1;
             return Ok(false);
         }
-        if !matches_expressions(&opts.expressions, &tags, &way_kind()) {
+        if !matches_expressions(opts.expressions, &tags, &way_kind()) {
             return Ok(false);
         }
-        let scan = self.positions.fill_way(way, opts.bbox.as_ref());
+        let scan = self.positions.fill_way(way, opts.bbox);
         if !scan.hits_bbox {
             return Ok(false);
         }
@@ -475,7 +541,7 @@ impl<'a> Feature<'_, 'a> {
             None
         };
         let Some(shape) = shape else {
-            self.chunk.stats.skipped_invalid_ways += 1;
+            self.chunk.stats.ways_with_invalid_geometry += 1;
             return Ok(false);
         };
         let meta = opts.metadata.then(|| MetaClaims::from_info(&way.info()));
@@ -493,8 +559,7 @@ impl<'a> Feature<'_, 'a> {
             opts,
             self.cap,
         )?;
-        self.chunk.stats.ways += 1;
-        self.chunk.stats.features += 1;
+        self.chunk.stats.ways_written += 1;
         Ok(true)
     }
 }
@@ -517,7 +582,7 @@ fn end_feature<'a, T>(
     object_type: &str,
     tags: T,
     meta: Option<&MetaClaims<'a>>,
-    opts: &ExportOptions,
+    opts: &Request<'_>,
     cap: usize,
 ) -> Result<(), Stop>
 where
@@ -529,28 +594,105 @@ where
     Ok(())
 }
 
-pub fn export<W: Write>(
-    input: &Path,
-    out: W,
-    opts: &ExportOptions,
+/// Export nodes and ways as GeoJSON, ways with the locations they carry.
+///
+/// The header must declare that they carry them (`LocationsOnWays`), which it does
+/// not in common downloads. For such a file, set
+/// [`kinds`](ExportOptions::kinds) to nodes only, and export the ways with
+/// [`locate_and_export_ways`](crate::geojson::locate_and_export_ways).
+///
+/// Which elements become features, and how, is told
+/// [in the module](crate::geojson#which-elements-become-features).
+///
+/// # Input
+///
+/// The input needs no indexdata, and its elements can be in any order. It is gone
+/// through once, so it can be the path of a pipe.
+///
+/// The locations of the ways are taken as they are, and not compared with the
+/// nodes. If the file was made with the `ignore_missing_nodes` of
+/// `pbfhogg::transform::add_locations_to_ways`, a location (0, 0) that stands for a
+/// missing node is exported like any other. A way can lack locations in spite of
+/// the header. If it is chosen, it is counted as one without a valid geometry, but
+/// with a [`bbox`](ExportOptions::bbox) it is never chosen.
+///
+/// In a file with history, every version of an element is treated as an element
+/// of its own, deleted ones included.
+///
+/// Coordinates are rounded to 7 decimals.
+///
+/// # Errors
+///
+/// Besides the [errors both operations share](crate::geojson#errors), by
+/// [`ErrorKind`](crate::ErrorKind):
+///
+/// - [`MissingFeature`](crate::ErrorKind::MissingFeature): ways are to be
+///   exported, and the header does not declare `LocationsOnWays`. Nothing has
+///   been written.
+/// - [`MissingIndexdata`](crate::ErrorKind::MissingIndexdata): only some of the
+///   blobs have indexdata.
+/// - [`IndexdataMismatch`](crate::ErrorKind::IndexdataMismatch): a decoded blob
+///   holds another kind of element than its indexdata claims, and
+///   [`distrust_blob_indexes`](ExportOptions::distrust_blob_indexes) is off.
+///
+/// # Example
+///
+/// Write the nodes that are restaurants to a file, which appears only if the export
+/// succeeds. Restaurants that are drawn as buildings are ways, and need another export.
+/// [`Host`](crate::host::Host#example) shows how to build `host`.
+///
+/// ```rust,no_run
+/// use std::path::Path;
+///
+/// use pbfhogg::geojson::{ExportKinds, ExportOptions, export};
+/// use pbfhogg::{Output, Overwrite};
+///
+/// # fn run(host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
+/// let output = Output::new(
+///     Path::new("restaurants.ndjson"),
+///     Overwrite::Refuse,
+///     &host.diagnostics,
+/// )?
+/// .bind(&host.invocation)?;
+/// let mut text = output.writer()?;
+/// let options = ExportOptions {
+///     kinds: ExportKinds::Nodes,
+///     expressions: vec!["amenity=restaurant".parse()?],
+///     ..ExportOptions::default()
+/// };
+/// let stats = export(Path::new("denmark.osm.pbf"), &mut text, &options, host)?;
+/// text.finish()?;
+/// output.publish()?;
+/// println!("{} nodes", stats.nodes_written);
+/// # Ok(())
+/// # }
+/// ```
+pub fn export<'a>(
+    input: impl Into<InputSource<'a>>,
+    output: &mut impl Write,
+    options: &ExportOptions,
     host: &crate::host::Host,
 ) -> crate::Result<ExportStats> {
-    export_capped(input, out, opts, host, EXPORT_WORKER_CHUNK_CAP)
+    export_capped(input, output, options, host, EXPORT_WORKER_CHUNK_CAP)
 }
 
 /// [`export`] with the worker's chunk cap as a parameter, so a test can
 /// send every block down the consumer's path.
-fn export_capped<W: Write>(
-    input: &Path,
+fn export_capped<'a, W: Write>(
+    input: impl Into<InputSource<'a>>,
     out: W,
-    opts: &ExportOptions,
+    options: &ExportOptions,
     host: &crate::host::Host,
     cap: usize,
 ) -> crate::Result<ExportStats> {
     let host = &host.enter()?;
     host.invocation.check()?;
+    let request = options.request();
+    if let Some(bbox) = request.bbox {
+        bbox.validate()?;
+    }
     let reader = ElementReader::open_in(input, false, host)?;
-    if admits_ways(opts.types) && !reader.header().has_locations_on_ways() {
+    if request.kinds.ways() && !reader.header().has_locations_on_ways() {
         return Err(crate::error::new_missing_feature(
             crate::HeaderBlock::LOCATIONS_ON_WAYS,
         ));
@@ -558,14 +700,23 @@ fn export_capped<W: Write>(
 
     // A decoded block holding a kind its indexdata does not claim is
     // refused: the blobs `ExportBlocks` skips are skipped on that same
-    // claim.
-    let reader = reader.refusing_kind_claims();
+    // claim. A run that skips none has no use for the claims.
+    let reader = if options.distrust_blob_indexes {
+        reader
+    } else {
+        reader.refusing_kind_claims()
+    };
 
-    let mut consumer = FeatureConsumer::new(out, opts)?;
+    let mut consumer = FeatureConsumer::new(out, request)?;
+    let blocks = ExportBlocks {
+        request,
+        distrust: options.distrust_blob_indexes,
+        cap,
+    };
 
     // A refusal arrives in file order after any complete features before
     // it. A failed write stops the read and joins its workers.
-    reader.for_each_fused_blob(ExportBlocks { opts, cap }, |formatted| {
+    reader.for_each_fused_blob(blocks, |formatted| {
         consumer.consume(formatted)?.map_or(Ok(()), Err)
     })?;
     consumer.finish(host)
@@ -575,7 +726,7 @@ fn export_capped<W: Write>(
 /// refusals are returned separately from sink failures so a join can finish
 /// its own checks before reporting a refusal from the export step.
 struct FeatureConsumer<'o, W> {
-    opts: &'o ExportOptions,
+    opts: Request<'o>,
     writer: FeatureWriter<W>,
     stats: ExportStats,
     positions: Positions,
@@ -583,7 +734,7 @@ struct FeatureConsumer<'o, W> {
 }
 
 impl<'o, W: Write> FeatureConsumer<'o, W> {
-    fn new(out: W, opts: &'o ExportOptions) -> crate::Result<Self> {
+    fn new(out: W, opts: Request<'o>) -> crate::Result<Self> {
         Ok(Self {
             opts,
             writer: FeatureWriter::new(out, opts.format)?,
@@ -612,7 +763,7 @@ impl<'o, W: Write> FeatureConsumer<'o, W> {
         let mut failed = None;
         let fits = format_block(
             block,
-            self.opts,
+            &self.opts,
             &mut self.positions,
             escaped,
             &mut chunk,
@@ -736,21 +887,24 @@ mod tests {
     }
 
     fn options(format: ExportFormat, metadata: bool) -> ExportOptions {
-        ExportOptions::new(format, ExportTypes::All, &[], None, None, metadata).expect("options")
+        ExportOptions {
+            format,
+            metadata,
+            ..ExportOptions::default()
+        }
     }
 
-    fn run(input: &Path, opts: &ExportOptions, cap: usize) -> (Vec<u8>, [u64; 7]) {
+    fn run(input: &Path, opts: &ExportOptions, cap: usize) -> (Vec<u8>, [u64; 6]) {
         let mut out = Vec::new();
         let stats = export_capped(input, &mut out, opts, &crate::host::Host::for_tests(), cap)
             .expect("export");
         let counts = [
-            stats.nodes,
-            stats.ways,
-            stats.features,
-            stats.skipped_untagged_nodes,
-            stats.skipped_untagged_ways,
-            stats.skipped_invalid_nodes,
-            stats.skipped_invalid_ways,
+            stats.nodes_written,
+            stats.ways_written,
+            stats.nodes_without_tag_properties,
+            stats.ways_without_tag_properties,
+            stats.nodes_with_invalid_geometry,
+            stats.ways_with_invalid_geometry,
         ];
         (out, counts)
     }
@@ -763,11 +917,14 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("fixture.osm.pbf");
         write_fixture(&input);
-        for format in [ExportFormat::GeoJsonSeq, ExportFormat::GeoJson] {
+        for format in [
+            ExportFormat::NewlineDelimited,
+            ExportFormat::FeatureCollection,
+        ] {
             for metadata in [false, true] {
                 let opts = options(format, metadata);
                 let (want, want_counts) = run(&input, &opts, usize::MAX);
-                assert_eq!(want_counts, [90, 2, 92, 30, 1, 30, 0]);
+                assert_eq!(want_counts, [90, 2, 30, 1, 30, 0]);
                 for cap in [0, 1_000, 20_000, 100_000] {
                     let (got, counts) = run(&input, &opts, cap);
                     assert_eq!(counts, want_counts, "cap {cap}");
@@ -785,15 +942,10 @@ mod tests {
         let dir = crate::path_guard::tests::scratch();
         let input = dir.path().join("fixture.osm.pbf");
         write_fixture(&input);
-        let opts = ExportOptions::new(
-            ExportFormat::GeoJsonSeq,
-            ExportTypes::NodesOnly,
-            &[],
-            None,
-            None,
-            false,
-        )
-        .expect("options");
+        let opts = ExportOptions {
+            kinds: ExportKinds::Nodes,
+            ..ExportOptions::default()
+        };
         let (want, want_counts) = run(&input, &opts, usize::MAX);
 
         let mut bytes = std::fs::read(&input).expect("read fixture");
@@ -841,13 +993,13 @@ mod tests {
         let bytes = block(&["", "k", "v"], &[nodes(1), ways, nodes(5)]);
         let block = PrimitiveBlock::from_vec(bytes).expect("decode");
 
-        let run = |types, stop_after: usize| {
-            let mut opts = options(ExportFormat::GeoJsonSeq, false);
-            opts.types = types;
+        let run = |kinds, stop_after: usize| {
+            let mut opts = options(ExportFormat::NewlineDelimited, false);
+            opts.kinds = kinds;
             let mut chunk = Chunk::default();
             let done = format_block(
                 &block,
-                &opts,
+                &opts.request(),
                 &mut Positions::default(),
                 &mut EscapedStrings::default(),
                 &mut chunk,
@@ -860,13 +1012,16 @@ mod tests {
                 .match_indices("\"@type\":\"")
                 .map(|(at, m)| text[at + m.len()..].chars().next())
                 .collect();
-            (order, chunk.stats.skipped_untagged_nodes)
+            (order, chunk.stats.nodes_without_tag_properties)
         };
         let (n, w) = (Some('n'), Some('w'));
-        assert_eq!(run(ExportTypes::All, usize::MAX), (vec![n, w, n], 2));
-        assert_eq!(run(ExportTypes::All, 2), (vec![n, w], 1));
-        assert_eq!(run(ExportTypes::WaysOnly, usize::MAX), (vec![w], 0));
-        assert_eq!(run(ExportTypes::NodesOnly, usize::MAX), (vec![n, n], 2));
+        assert_eq!(
+            run(ExportKinds::NodesAndWays, usize::MAX),
+            (vec![n, w, n], 2)
+        );
+        assert_eq!(run(ExportKinds::NodesAndWays, 2), (vec![n, w], 1));
+        assert_eq!(run(ExportKinds::Ways, usize::MAX), (vec![w], 0));
+        assert_eq!(run(ExportKinds::Nodes, usize::MAX), (vec![n, n], 2));
     }
 
     #[test]
@@ -886,13 +1041,13 @@ mod tests {
         let block = PrimitiveBlock::from_vec(bytes).expect("decode");
 
         let run = |metadata, properties: Option<&[&str]>| {
-            let mut opts = options(ExportFormat::GeoJsonSeq, metadata);
+            let mut opts = options(ExportFormat::NewlineDelimited, metadata);
             opts.properties =
                 properties.map(|keys| keys.iter().map(|key| (*key).to_owned()).collect());
             let mut chunk = Chunk::default();
             let done = format_block(
                 &block,
-                &opts,
+                &opts.request(),
                 &mut Positions::default(),
                 &mut EscapedStrings::default(),
                 &mut chunk,
@@ -905,7 +1060,7 @@ mod tests {
                 .match_indices("\"@id\":")
                 .map(|(at, m)| text[at + m.len()..].chars().next())
                 .collect();
-            (ids, chunk.stats.skipped_untagged_nodes)
+            (ids, chunk.stats.nodes_without_tag_properties)
         };
         let (two, three) = (Some('2'), Some('3'));
         assert_eq!(run(false, None), (vec![two, three], 1));
@@ -931,13 +1086,13 @@ mod tests {
         }
         let bytes = builder.take().expect("take").expect("block").to_vec();
         let block = PrimitiveBlock::from_vec(bytes).expect("decode");
-        let mut opts = options(ExportFormat::GeoJsonSeq, false);
+        let mut opts = options(ExportFormat::NewlineDelimited, false);
         opts.bbox = Some(Bbox::try_new(-0.1, -0.1, 0.1, 0.1).expect("bbox"));
         let mut chunk = Chunk::default();
         assert!(
             format_block(
                 &block,
-                &opts,
+                &opts.request(),
                 &mut Positions::default(),
                 &mut EscapedStrings::default(),
                 &mut chunk,
@@ -947,8 +1102,8 @@ mod tests {
             .is_ok()
         );
         assert!(chunk.error.is_none());
-        assert_eq!(chunk.stats.ways, 2);
-        assert_eq!(chunk.stats.skipped_invalid_ways, 1);
+        assert_eq!(chunk.stats.ways_written, 2);
+        assert_eq!(chunk.stats.ways_with_invalid_geometry, 1);
         assert_eq!(chunk.ends.len(), 2);
         let polygon = &chunk.bytes[..chunk.ends[0]];
         let line = &chunk.bytes[chunk.ends[0]..chunk.ends[1]];
@@ -1007,15 +1162,11 @@ mod tests {
         writer.write_primitive_block(bytes).expect("write block");
         writer.flush().expect("flush");
 
-        let opts = ExportOptions::new(
-            ExportFormat::GeoJsonSeq,
-            ExportTypes::NodesOnly,
-            &[],
-            None,
-            None,
-            true,
-        )
-        .expect("options");
+        let opts = ExportOptions {
+            kinds: ExportKinds::Nodes,
+            metadata: true,
+            ..ExportOptions::default()
+        };
         for cap in [usize::MAX, 0] {
             let mut sink = FailAfter {
                 budget: usize::MAX,
@@ -1028,8 +1179,7 @@ mod tests {
                 &crate::host::Host::for_tests(),
                 cap,
             )
-            .err()
-            .expect("refused");
+            .expect_err("refused");
             assert!(error.to_string().contains("node 2"), "{error}");
             let text = String::from_utf8(sink.out).expect("UTF-8");
             assert_eq!(text.lines().count(), 1, "{text}");
@@ -1046,8 +1196,7 @@ mod tests {
                 &crate::host::Host::for_tests(),
                 cap,
             )
-            .err()
-            .expect("write failure");
+            .expect_err("write failure");
             assert!(
                 matches!(error.kind(), crate::ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe),
                 "{error}"

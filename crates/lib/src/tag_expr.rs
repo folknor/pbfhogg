@@ -275,6 +275,7 @@ pub(crate) fn parse_expression(input: &str) -> Result<TagExpression> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn parse_expressions(inputs: &[String]) -> Result<Vec<TagExpression>> {
     inputs.iter().map(|s| parse_expression(s)).collect()
 }

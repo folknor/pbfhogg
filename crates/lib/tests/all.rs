@@ -75,6 +75,8 @@ mod extract_validation;
 mod geocode_index;
 #[cfg(feature = "geocode-reader")]
 mod geocode_reader;
+#[cfg(feature = "geojson")]
+mod geojson;
 #[cfg(feature = "inspect")]
 mod inspect;
 

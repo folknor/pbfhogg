@@ -41,6 +41,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use pbfhogg::CleanAttrs;
 use pbfhogg::ElementKind;
 use pbfhogg::geocode_index::builder::BuildConfig as GeocodeBuildConfig;
+use pbfhogg::geojson::{ExportFormat, ExportKinds, ExportOptions, LocateAndExportWaysOptions};
 use pbfhogg::inspect::{CountTagsOptions, TagCountOrder};
 use pbfhogg::subset::{
     ElementIds, ExtractManyOptions, ExtractOptions, FilterByTagsOptions, References,
@@ -622,7 +623,7 @@ fn validate_command(
             resolve_way_locations: true,
             type_filter,
             ..
-        } if *type_filter != Some(pbfhogg::export::ExportTypes::WaysOnly) => Err(usage(
+        } if *type_filter != Some(ExportKinds::Ways) => Err(usage(
             &["export"],
             "--resolve-way-locations requires --type way",
         )),
@@ -1135,7 +1136,7 @@ fn parse_single_type(value: &str) -> Result<TypeFilter, String> {
 
 /// `--type` on export: the shared grammar, refusing `relation`, which export
 /// cannot write. `node,way` is both kinds, i.e. no restriction.
-fn parse_export_type(value: &str) -> Result<pbfhogg::export::ExportTypes, String> {
+fn parse_export_type(value: &str) -> Result<ExportKinds, String> {
     let filter = parse_type_filter(value)?;
     if filter.relations {
         return Err(format!(
@@ -1144,9 +1145,9 @@ fn parse_export_type(value: &str) -> Result<pbfhogg::export::ExportTypes, String
         ));
     }
     Ok(match (filter.nodes, filter.ways) {
-        (true, false) => pbfhogg::export::ExportTypes::NodesOnly,
-        (false, true) => pbfhogg::export::ExportTypes::WaysOnly,
-        _ => pbfhogg::export::ExportTypes::All,
+        (true, false) => ExportKinds::Nodes,
+        (false, true) => ExportKinds::Ways,
+        _ => ExportKinds::NodesAndWays,
     })
 }
 
@@ -1848,7 +1849,7 @@ enum Command {
         /// Only export these element types (comma-separated: node, way;
         /// relations cannot be exported)
         #[arg(short = 't', long = "type", value_parser = parse_export_type)]
-        type_filter: Option<pbfhogg::export::ExportTypes>,
+        type_filter: Option<ExportKinds>,
         /// Read filter expressions from file, one per line.
         #[arg(short = 'e', long = "expressions")]
         expressions_file: Option<PathBuf>,
@@ -3161,18 +3162,29 @@ pub fn run() -> process::ExitCode {
                         let output =
                             output.ok_or("--resolve-way-locations requires an output file")?;
                         let scratch = paths.create_scratch(&host)?;
-                        let stats = pbfhogg::export::export_with_way_locations(
-                            &file,
-                            output,
-                            &options,
+                        // `validate_command` has refused other kinds. The pattern
+                        // names every field, so a new one is not lost here.
+                        let ExportOptions {
+                            format,
+                            kinds: ExportKinds::Ways,
+                            expressions,
+                            properties,
+                            bbox,
+                            metadata,
+                            distrust_blob_indexes: false,
+                        } = options
+                        else {
+                            return Err("--resolve-way-locations requires --type way".into());
+                        };
+                        let options = LocateAndExportWaysOptions {
+                            format,
+                            expressions,
+                            properties,
+                            bbox,
+                            metadata,
                             ignore_missing_nodes,
-                            &host,
-                            scratch,
-                        )?;
-                        stats.write_summary(
-                            &mut host.diagnostics.summary_writer("export_to.summary"),
-                        )?;
-                        Ok(())
+                        };
+                        run_locate_and_export_ways(&file, output, scratch, &options, &host)
                     } else {
                         run_export(&file, output, &options, &host)
                     }
@@ -4405,17 +4417,6 @@ fn run_tags_filter_osc(
     Ok(())
 }
 
-fn run_export_to<W: std::io::Write>(
-    file: &std::path::Path,
-    writer: W,
-    options: &pbfhogg::export::ExportOptions,
-    host: &pbfhogg::host::Host,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = pbfhogg::export::export(file, writer, options, host).map_err(export_error)?;
-    stats.write_summary(&mut host.diagnostics.summary_writer("export_to.summary"))?;
-    Ok(())
-}
-
 /// The library reports a missing header feature without naming any CLI
 /// flag - a `Display` impl in a library has no idea which front end is
 /// reading it. Naming `--type node` is this binary's job, so the advice
@@ -4432,46 +4433,83 @@ fn export_error(err: pbfhogg::Error) -> Box<dyn std::error::Error> {
 
 fn export_options(
     format: ExportFormatArg,
-    type_filter: Option<pbfhogg::export::ExportTypes>,
+    kinds: Option<ExportKinds>,
     expressions_file: Option<&std::path::Path>,
     expressions: &[String],
     properties: Option<Vec<String>>,
     bbox: Option<pbfhogg::geo::Bbox>,
     metadata: bool,
-) -> Result<pbfhogg::export::ExportOptions, Box<dyn std::error::Error>> {
-    let expressions = combine_expressions(expressions_file, expressions)?;
-    let format = match format {
-        ExportFormatArg::Geojsonseq => pbfhogg::export::ExportFormat::GeoJsonSeq,
-        ExportFormatArg::Geojson => pbfhogg::export::ExportFormat::GeoJson,
-    };
-    let types = type_filter.unwrap_or(pbfhogg::export::ExportTypes::All);
-    // Only the expressions can fail here, and a malformed one is a usage
-    // error like any other malformed flag value.
-    pbfhogg::export::ExportOptions::new(format, types, &expressions, properties, bbox, metadata)
-        .map_err(|e| usage(&["export"], format!("invalid expression: {e}")))
+) -> Result<ExportOptions, Box<dyn std::error::Error>> {
+    // A malformed expression is a usage error like any other malformed flag
+    // value.
+    let expressions = combine_expressions(expressions_file, expressions)?
+        .iter()
+        .map(|text| text.parse())
+        .collect::<pbfhogg::Result<_>>()
+        .map_err(|e| usage(&["export"], format!("invalid expression: {e}")))?;
+    Ok(ExportOptions {
+        format: match format {
+            ExportFormatArg::Geojsonseq => ExportFormat::NewlineDelimited,
+            ExportFormatArg::Geojson => ExportFormat::FeatureCollection,
+        },
+        kinds: kinds.unwrap_or_default(),
+        expressions,
+        properties: properties.map(|keys| keys.into_iter().collect()),
+        bbox,
+        metadata,
+        ..ExportOptions::default()
+    })
 }
 
 fn run_export(
     file: &std::path::Path,
     output: Option<pbfhogg::Output>,
-    options: &pbfhogg::export::ExportOptions,
+    options: &ExportOptions,
     host: &pbfhogg::host::Host,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(output) = output {
-        // The input/output alias refusal already ran in
-        // `validate_input_output_aliases`, against the destination.
-        let output = output.bind(&host.invocation)?;
-        let mut buf = output.writer()?;
-        run_export_to(file, &mut buf, options, host)?;
-        // The checked flush that lets the output be published.
-        buf.finish()?;
-        output.publish()?;
+    let stats = if let Some(output) = output {
+        export_to_file(output, host, |out| {
+            pbfhogg::geojson::export(file, out, options, host)
+        })
     } else {
         // `export` flushes its writer when it finishes, so a failed final
         // flush surfaces as an error rather than vanishing in a drop.
-        run_export_to(file, output::buffered(), options, host)?;
+        pbfhogg::geojson::export(file, &mut output::buffered(), options, host)
     }
+    .map_err(export_error)?;
+    stats.write_summary(&mut host.diagnostics.summary_writer("export_to.summary"))?;
     Ok(())
+}
+
+fn run_locate_and_export_ways(
+    file: &std::path::Path,
+    output: pbfhogg::Output,
+    scratch: pbfhogg::scratch::RunScratch,
+    options: &LocateAndExportWaysOptions,
+    host: &pbfhogg::host::Host,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let stats = export_to_file(output, host, |out| {
+        pbfhogg::geojson::locate_and_export_ways(file, out, scratch, options, host)
+    })?;
+    stats.write_summary(&mut host.diagnostics.summary_writer("export_to.summary"))?;
+    Ok(())
+}
+
+/// Run an export into a staged file and publish it. The input/output alias
+/// refusal already ran in `validate_input_output_aliases`, against the
+/// destination.
+fn export_to_file<T>(
+    output: pbfhogg::Output,
+    host: &pbfhogg::host::Host,
+    export: impl FnOnce(&mut pbfhogg::output::OutputWriter) -> pbfhogg::Result<T>,
+) -> pbfhogg::Result<T> {
+    let output = output.bind(&host.invocation)?;
+    let mut writer = output.writer()?;
+    let stats = export(&mut writer)?;
+    // The checked flush that lets the output be published.
+    writer.finish()?;
+    output.publish()?;
+    Ok(stats)
 }
 
 /// getid's and getparents' IDs: the positional ones already parsed (they
@@ -5330,8 +5368,8 @@ fn run_merge_pbf(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod short_flag_tests {
     use super::{
-        RETIRED_LONGS, RETIRED_SHORTS, cli_command, parse_export_type, parse_single_type,
-        parse_type_filter,
+        ExportKinds, RETIRED_LONGS, RETIRED_SHORTS, cli_command, parse_export_type,
+        parse_single_type, parse_type_filter,
     };
 
     /// Letter, then the long flag(s) it stands for. `-o` is the output
@@ -5508,12 +5546,9 @@ mod short_flag_tests {
         );
         assert!(matches!(
             parse_export_type("node,way"),
-            Ok(pbfhogg::export::ExportTypes::All)
+            Ok(ExportKinds::NodesAndWays)
         ));
-        assert!(matches!(
-            parse_export_type("way"),
-            Ok(pbfhogg::export::ExportTypes::WaysOnly)
-        ));
+        assert!(matches!(parse_export_type("way"), Ok(ExportKinds::Ways)));
     }
 
     #[test]

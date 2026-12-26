@@ -559,17 +559,26 @@ fn degrade(i: &Inputs, out: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfh
 }
 
 fn export(i: &Inputs, _: &Path, _: &Path, host: &pbfhogg::host::Host) -> pbfhogg::Result<()> {
-    pbfhogg::export::export(
+    pbfhogg::geojson::export(
         &i.path("altw.osm.pbf"),
-        Vec::new(),
-        &pbfhogg::export::ExportOptions::new(
-            Default::default(),
-            Default::default(),
-            &[],
-            None,
-            None,
-            false,
-        )?,
+        &mut Vec::new(),
+        &Default::default(),
+        host,
+    )
+    .map(drop)
+}
+
+fn locate_and_export_ways(
+    i: &Inputs,
+    _: &Path,
+    scratch: &Path,
+    host: &pbfhogg::host::Host,
+) -> pbfhogg::Result<()> {
+    pbfhogg::geojson::locate_and_export_ways(
+        &i.path("base.osm.pbf"),
+        &mut Vec::new(),
+        pbfhogg::scratch::RunScratch::create(scratch, host)?,
+        &Default::default(),
         host,
     )
     .map(drop)
@@ -1044,10 +1053,13 @@ fn check_scenarios() -> Vec<Scenario> {
 }
 
 fn export_scenarios() -> Vec<Scenario> {
-    vec![light(
-        "GeoJSON sequence, all types, LocationsOnWays input",
-        export,
-    )]
+    vec![
+        light("GeoJSON sequence, all types, LocationsOnWays input", export),
+        light(
+            "GeoJSON sequence, ways located by the join",
+            locate_and_export_ways,
+        ),
+    ]
 }
 
 fn extract_scenarios() -> Vec<Scenario> {
@@ -1139,7 +1151,7 @@ fn registry_tail() -> Vec<CommandCoverage> {
         tested(
             "export",
             export_scenarios(),
-            "Plain GeoJSON, type, expression, property and bbox selections and metadata are not exercised.",
+            "Plain GeoJSON, type, expression, property and bbox selections, metadata, distrusted indexdata and missing-node tolerance are not exercised.",
         ),
         tested(
             "extract",
@@ -1313,7 +1325,7 @@ fn scenarios(module: &str) -> Vec<Scenario> {
         .unwrap_or_else(|| panic!("{module} is not in the command registry"))
 }
 
-/// Each swept module gets its own three sweep tests, so a test's time is
+/// Each swept module gets its own sweep tests, so a test's time is
 /// one module's scenarios, not the whole registry's, under the fixed
 /// per-test watchdog. `SWEPT` is checked against the registry.
 macro_rules! sweeps {

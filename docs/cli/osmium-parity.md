@@ -192,16 +192,18 @@ rejected in OSC mode.
 osmium export -o out.geojson input.pbf
 
 # pbfhogg
-pbfhogg export input.pbf -o out.geojson --format geojson
-pbfhogg export input.pbf                                  # geojsonseq to stdout, the default
+pbfhogg export located.pbf -o out.geojson --format geojson
+pbfhogg export located.pbf                                # geojsonseq to stdout, the default
 ```
 
 **Scope differences:** pbfhogg's `export` only emits GeoJSON / GeoJSONSeq
-(osmium also supports text, JSON, and OPL output formats). Only tagged nodes
+(osmium also writes text and PostgreSQL's format). Only tagged nodes
 (as Points) and tagged, closed-or-open ways (as Polygons or LineStrings) are
 exported - relation features are never emitted, and untagged nodes/ways are
-skipped. Way export requires the input header to declare `LocationsOnWays`;
-`--type node` works without it. See [Commands](./commands.md#export) for filter,
+skipped. Way export requires the input header to declare `LocationsOnWays`, or
+`--type way --resolve-way-locations`, which looks the locations up in the input;
+`--type node` works without either. osmium's `geojsonseq` output starts each feature with a
+record separator byte by default, and pbfhogg's has none. See [Commands](./commands.md#export) for filter,
 property, bbox, and metadata flags.
 
 ### fileinfo is now `inspect`

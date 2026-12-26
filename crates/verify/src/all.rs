@@ -177,12 +177,17 @@ pub(crate) fn run(
     s.check("inspect-tags", |h| {
         checks::inspect_tags::run(h, pbf, direct_io)
     })?;
+    s.check("inspect", |h| checks::inspect::run(h, pbf, direct_io))?;
+    s.check("digest", |h| checks::digest::run(h, pbf, direct_io))?;
     s.check("getid-removeid", |h| {
         checks::getid_removeid::run(h, pbf, direct_io)
     })?;
     s.check("getparents", |h| checks::getparents::run(h, pbf, direct_io))?;
     s.check("add-locations-to-ways", |h| {
         checks::add_locations::run(h, pbf, checks::add_locations::AltwMode::All, direct_io)
+    })?;
+    s.check("add-locations-to-ways --force", |h| {
+        checks::add_locations_forced::run(h, pbf, direct_io)
     })?;
     s.check("geocode", |h| {
         checks::geocode::run(h, pbf, direct_io, require_seam)
@@ -215,6 +220,12 @@ pub(crate) fn run(
         })?,
         Err(why) => s.skip("degrade -l", why),
     }
+    match locations_base {
+        Ok(base) => s.check("digest -l", |h| {
+            checks::digest::run_locations(h, base, direct_io)
+        })?,
+        Err(why) => s.skip("digest -l", why),
+    }
     if let Some(osc) = osc {
         match locations_base {
             Ok(base) => s.check("apply-changes -l", |h| {
@@ -236,6 +247,12 @@ pub(crate) fn run(
         s.skip("merge-changes", "no OSC configured");
         s.skip("tags-filter --input-kind osc", "no OSC configured");
     }
+    s.check("hidden-changes", |h| {
+        checks::hidden_changes::run(h, direct_io)
+    })?;
+    s.check("time-filter", |h| {
+        checks::time_filter::run(h, pbf, osc, direct_io)
+    })?;
     s.check("renumber", |h| {
         checks::renumber::run(h, pbf, "input", None, true, direct_io)
     })?;

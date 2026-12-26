@@ -232,7 +232,7 @@ wrote 416,112,308 elements in 56,499 frames. The complete output size was
 
 The late-partial-index test forces a payload result before the walker can
 reach the mixed tail and checks that the framing refusal wins at its
-original offset. `brokkr check` passed. There is no `time-filter`
+original offset. `brokkr check` passed. There was no `time-filter`
 subcommand in `pbfhogg-verify`, so the indexed Denmark check used
 `brokkr run pbfhogg -- time-filter` at the same cutoff on both arms. The
 393,891,415-byte outputs were identical. The candidate passed `check
@@ -281,8 +281,8 @@ their metadata and strings. The usual frame limits and index generation
 apply.
 
 The focused unit tests checked byte equality and refusal order, and
-`brokkr check` passed. The installed `pbfhogg-verify` has no
-`time-filter` check. On indexed Denmark at the same cutoff, the
+`brokkr check` passed. `pbfhogg-verify` had no
+`time-filter` check then. On indexed Denmark at the same cutoff, the
 `brokkr run pbfhogg -- time-filter` output was byte-identical to the
 `--commit HEAD` output (393,891,415 bytes). Its entire OPL decoding
 matched `osmium time-filter -f opl` for 50,643,382 elements, and

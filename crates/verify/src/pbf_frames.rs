@@ -1566,6 +1566,84 @@ pub(crate) fn header(path: &Path, origin: Origin) -> Result<Header, Error> {
     })
 }
 
+/// The replication state a header names, each field `None` where the header
+/// does not carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplicationState {
+    /// `osmosis_replication_timestamp`, in seconds since the epoch.
+    pub timestamp: Option<i64>,
+    /// `osmosis_replication_sequence_number`.
+    pub sequence: Option<i64>,
+}
+
+/// Read the replication state in `path`'s leading `OSMHeader`, a header
+/// [`header`] accepts.
+pub(crate) fn replication_state(path: &Path, origin: Origin) -> Result<ReplicationState, Error> {
+    let (file, len) = open(path, origin)?;
+    let mut file = Positioned::random(file);
+    FrameWalk::open(&mut file, len).map_err(|why| header_error(path, origin, &why))?;
+    file.offset = 0;
+    let mut walk = FrameWalk {
+        r: &mut file,
+        len,
+        offset: 0,
+        ordinal: 0,
+        required_features: Vec::new(),
+        optional_features: Vec::new(),
+    };
+    let mut read = || -> Result<ReplicationState, String> {
+        let (header, _) = walk.frame_header()?;
+        let mut payload = vec![0u8; usize::try_from(header.datasize).map_err(|e| e.to_string())?];
+        walk.r.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        header_replication(&blob_content(&payload)?)
+    };
+    read().map_err(|why| header_error(path, origin, &why))
+}
+
+/// Fields 32 and 33 of a `HeaderBlock`, both `int64`; the last occurrence
+/// counts, as in any protobuf scalar.
+fn header_replication(block: &[u8]) -> Result<ReplicationState, String> {
+    let mut state = ReplicationState {
+        timestamp: None,
+        sequence: None,
+    };
+    for field in Fields::new(block) {
+        match field? {
+            (32, Value::Varint(v)) => state.timestamp = Some(int64(v)),
+            (33, Value::Varint(v)) => state.sequence = Some(int64(v)),
+            _ => {}
+        }
+    }
+    Ok(state)
+}
+
+/// What a decode of every data blob, indexed or not, says of a file's blocks.
+pub(crate) struct Blocks {
+    /// What each data blob claims, in file order.
+    pub claims: Vec<ClaimedBlob>,
+    /// The claims held to the decoded elements.
+    pub truth: IndexTruth,
+    /// Data blobs whose elements are of more than one kind.
+    pub mixed: u64,
+}
+
+/// Decode every data blob of `path` for [`Blocks`].
+pub(crate) fn blocks(path: &Path, origin: Origin) -> Result<Blocks, Error> {
+    let mut walk = TruthWalk::open(path, origin, false)?;
+    let mut mixed = 0;
+    while let Some((blob, block)) = walk.next(true)? {
+        let block = block?;
+        mixed += u64::from(block.other_kind.is_some());
+        walk.observe(blob, &block);
+    }
+    let audit = walk.finish()?;
+    Ok(Blocks {
+        claims: audit.claims,
+        truth: audit.truth,
+        mixed,
+    })
+}
+
 fn header_error(path: &Path, origin: Origin, why: &str) -> Error {
     origin.refuse(format!(
         "cannot read the header of {}: {why}",
@@ -1788,6 +1866,27 @@ mod tests {
         ] {
             crate::test_support::refused(refused, why);
         }
+    }
+
+    #[test]
+    fn the_replication_state_is_read_field_by_field() {
+        use super::{ReplicationState, header_replication};
+        let mut block = Vec::new();
+        bytes_field(4, b"OsmSchema-V0.6", &mut block);
+        let state = |timestamp, sequence| ReplicationState {
+            timestamp,
+            sequence,
+        };
+        assert_eq!(header_replication(&block).unwrap(), state(None, None));
+        varint(33 << 3, &mut block);
+        varint(42, &mut block);
+        assert_eq!(header_replication(&block).unwrap(), state(None, Some(42)));
+        varint(32 << 3, &mut block);
+        varint(1_577_836_800, &mut block);
+        assert_eq!(
+            header_replication(&block).unwrap(),
+            state(Some(1_577_836_800), Some(42))
+        );
     }
 
     /// The header bbox appears at most once with all four coordinates.

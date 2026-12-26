@@ -435,11 +435,10 @@ fn splice_way_locations(
                     scratch.reframed_way.extend_from_slice(refs_data);
                 } else if wt == WIRE_LEN {
                     // An empty packed occurrence carries no refs, but dropping
-                    // it would change the output bytes for an input this
-                    // rewriter used to copy through unchanged. `add-locations-
-                    // to-ways` output is compared byte-wise against osmium in
-                    // `brokkr run verify`, so the normalization must be a no-op on
-                    // every packed input, including the degenerate one.
+                    // it would change what is copied: the normalization is a
+                    // no-op on every packed input, the degenerate one included.
+                    // `brokkr run verify` compares decoded elements and cannot
+                    // see the difference.
                     encode_tag(&mut scratch.reframed_way, 8, WIRE_LEN);
                     encode_varint(&mut scratch.reframed_way, 0);
                 }

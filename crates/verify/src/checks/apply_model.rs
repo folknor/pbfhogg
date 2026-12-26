@@ -11,7 +11,8 @@
 //!   element's version (a base version below 1 claims nothing; an OSC
 //!   `version="0"` is a claim, an absent one is not). It then writes the
 //!   object's last occurrence in file order, or nothing when that occurrence
-//!   is a `<delete>`.
+//!   deletes: a `<delete>`, or a create or modify with `visible="false"`,
+//!   whose version is a claim like any other.
 //! - **osmium**, plain mode (`command_apply_changes.cpp`), reverses the
 //!   change list and stable-sorts it by `object_order_type_id_reverse_version`
 //!   (version descending, then timestamp descending only when both are
@@ -35,8 +36,7 @@
 //! at the first.
 //!
 //! The model refuses (as an unsupported comparison domain) an OSC whose
-//! upsert carries a `visible` attribute other than `true` (osmium then
-//! decodes the record invisible, pbfhogg's upsert semantics are undefined),
+//! upsert carries a `visible` attribute other than `true` and `false`,
 //! an explicit version outside `0..=i32::MAX` (pbfhogg's claim domain;
 //! osmium folds `-1` and refuses lower), and one where some object's
 //! occurrences at one version mix an invalid timestamp with two distinct
@@ -180,6 +180,7 @@ fn domain(why: &str) -> Error {
 impl Model {
     /// Fold `changes` (the scanner's entries in file order) with `lines`
     /// (osmium's OPL decoding of the same OSC, one per entry).
+    #[allow(clippy::too_many_lines)] // one fold
     pub(crate) fn build(
         changes: &[OscChange],
         mut lines: impl Iterator<Item = Result<Vec<u8>, Error>>,
@@ -207,7 +208,11 @@ impl Model {
             }
             let entry = format!("{} {} (occurrence {n})", kind_name(key.0), key.1);
             if change.action != OscAction::Delete
-                && change.meta.visible.as_deref().is_some_and(|v| v != "true")
+                && change
+                    .meta
+                    .visible
+                    .as_deref()
+                    .is_some_and(|v| v != "true" && v != "false")
             {
                 return Err(domain(&format!(
                     "{entry} is an upsert with visible={:?}",
@@ -241,7 +246,8 @@ impl Model {
                     record.seen.version
                 )));
             }
-            let is_delete = change.action == OscAction::Delete;
+            let is_delete = change.action == OscAction::Delete
+                || change.meta.visible.as_deref() == Some("false");
             match identities.get_mut(&key) {
                 None => {
                     identities.insert(
@@ -462,6 +468,33 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_upsert_deletes_and_its_version_still_claims() {
+        let hidden = |id, version| {
+            let mut c = change(OscAction::Modify, id, Some(version));
+            c.meta.visible = Some("false".into());
+            c
+        };
+        let mut m = model(&[
+            (hidden(1, 6), line(1, 6, T2, false)),
+            // Hidden, then back.
+            (hidden(2, 6), line(2, 6, T1, false)),
+            (change(OscAction::Modify, 2, Some(7)), line(2, 7, T2, true)),
+        ])
+        .unwrap();
+        for id in [1, 2] {
+            m.add_base(line(id, 5, T1, true)).unwrap();
+        }
+        assert_eq!(m.refusal(), None);
+        let e = m.expectations(false);
+        assert_eq!((e[0].1, &e[0].2), (None, &OsmiumExpect::Absent));
+        assert_eq!(e[1].1, Some(line(2, 7, T2, true).as_slice()));
+
+        let mut m = model(&[(hidden(1, 9), line(1, 9, T1, false))]).unwrap();
+        m.add_base(line(1, 10, T1, true)).unwrap();
+        assert!(m.refusal().unwrap().contains("at most version 9"));
+    }
+
+    #[test]
     fn claims_below_the_base_or_an_earlier_claim_are_refusals() {
         use OscAction::{Delete, Modify};
         let mut m = model(&[
@@ -510,10 +543,10 @@ mod tests {
     #[test]
     fn the_domain_and_the_join_are_enforced() {
         use OscAction::Modify;
-        let mut hidden = change(Modify, 1, Some(1));
-        hidden.meta.visible = Some("false".into());
+        let mut odd = change(Modify, 1, Some(1));
+        odd.meta.visible = Some("no".into());
         assert!(matches!(
-            model(&[(hidden, line(1, 1, T1, false))]),
+            model(&[(odd, line(1, 1, T1, false))]),
             Err(Error::Tool(_))
         ));
         assert!(matches!(

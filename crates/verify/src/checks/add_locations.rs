@@ -6,9 +6,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::argv::PbfArgv;
+use crate::checks::digest::{Form, digest};
 use crate::error::Error;
 use crate::harness::{Harness, Verdict};
 use crate::opl_compare::{Policy, Use};
+use crate::pbf_frames::Framing;
 use crate::reference::{Origin, ToolRun};
 use crate::verify_input_order::{self, InputOrder, Refusal, compare_outputs};
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -99,10 +101,11 @@ impl Engine {
 /// engine's refusal or a later check's error never keeps the other from
 /// running. On the ordinary route an engine that exits non-zero is a
 /// recorded failure, never a skip and never read as anything more specific:
-/// brokkr does not re-derive pbfhogg's other input preconditions (external
-/// needs indexed input; `check --locations`
-/// refuses a history file), so an input outside that domain fails the check
-/// rather than passing it. Each successful output is compared with osmium's
+/// the verifier does not re-derive pbfhogg's other input preconditions
+/// (`check --locations` refuses a history file), so an input outside that
+/// domain fails the check rather than passing it. Input without indexdata is
+/// refused by both engines, whatever its order, and is
+/// [`super::add_locations_forced`]'s to judge: nothing runs on it here. Each successful output is compared with osmium's
 /// ([`compare_outputs`]) and goes through `check --locations --agreement`.
 pub fn run(
     harness: &mut Harness,
@@ -114,6 +117,13 @@ pub fn run(
 
     harness.msg("=== verify add-locations-to-ways ===");
 
+    if crate::pbf_frames::framing(pbf, Origin::Other)? == Framing::Unindexed {
+        return Ok(Some(
+            "nothing ran: the input carries no indexdata, without which neither engine takes it; \
+             add-locations-to-ways-forced judges that refusal and the forced route"
+                .to_owned(),
+        ));
+    }
     let sorted = verify_input_order::input_header(harness, pbf, &outdir)?.optional_sorted();
     if !sorted && matches!(mode, AltwMode::External) {
         // Nothing runs against osmium here, so no reference input is made.
@@ -335,8 +345,8 @@ fn engine_argv(pbf: &Path, out_path: &Path, engine: Engine, direct_io: bool) -> 
 /// and exact way coordinates. The overall line's value is ignored on
 /// purpose: it also covers the header, and header equality between engines is
 /// not what this asserts. A digest that fails, prints a malformed report, or
-/// reports a different form version from the other is an error, never a
-/// verdict.
+/// reports another form version than the verifier expects is an error, never
+/// a verdict.
 fn engine_parity(
     harness: &mut Harness,
     (a, a_out): (Engine, &Path),
@@ -347,15 +357,8 @@ fn engine_parity(
         a.name(),
         b.name()
     ));
-    let ours = digest_full(harness, a_out)?;
-    let theirs = digest_full(harness, b_out)?;
-    if ours.version != theirs.version {
-        return Err(Error::Failed(format!(
-            "pbfhogg digest reported form versions {} and {} for the two engine outputs; \
-             their records are not comparable",
-            ours.version, theirs.version
-        )));
-    }
+    let ours = digest(harness, Form::Full, a_out, false)?;
+    let theirs = digest(harness, Form::Full, b_out, false)?;
     let differing = ours.differing_kinds(&theirs);
     if differing.is_empty() {
         harness.msg("  engine parity: PASS (node, way and relation records identical)");
@@ -370,171 +373,5 @@ fn engine_parity(
             differing.join(", ")
         ));
         Ok(Verdict::Fail)
-    }
-}
-
-fn digest_full(harness: &mut Harness, pbf: &Path) -> Result<DigestReport, Error> {
-    let sink = pbf.with_extension("digest.txt");
-    let captured = harness.pbfhogg(
-        PbfArgv::new("digest").arg("--form").arg("full").input(pbf),
-        &sink,
-    )?;
-    harness.require_success(&captured, "pbfhogg digest --form full")?;
-    DigestReport::parse(&crate::stream::read_report(&sink)?).map_err(|why| {
-        Error::Failed(format!(
-            "pbfhogg digest --form full printed an unexpected report for {}: {why}",
-            pbf.display()
-        ))
-    })
-}
-
-/// The kinds a digest report carries, in the order it prints them.
-const DIGEST_KINDS: [&str; 3] = ["node", "way", "relation"];
-
-/// A parsed `pbfhogg digest` report: `xxh128 v<N> <hash>`, then exactly one
-/// `<kind> <count> <hash>` line per kind, in order, and nothing else.
-#[derive(Debug, PartialEq, Eq)]
-struct DigestReport {
-    version: u32,
-    /// `<count> <hash>` per kind, in [`DIGEST_KINDS`] order.
-    kinds: [String; 3],
-}
-
-impl DigestReport {
-    fn parse(text: &str) -> Result<Self, String> {
-        let mut lines = text.lines();
-        let head = lines.next().ok_or("empty report")?;
-        let mut head_fields = head.split(' ');
-        if head_fields.next() != Some("xxh128") {
-            return Err(format!("first line {head:?} does not name xxh128"));
-        }
-        let version = head_fields
-            .next()
-            .and_then(|v| v.strip_prefix('v'))
-            .filter(|v| is_decimal(v))
-            .and_then(|v| v.parse::<u32>().ok())
-            .ok_or_else(|| format!("first line {head:?} carries no form version"))?;
-        match (head_fields.next(), head_fields.next()) {
-            (Some(hash), None) if is_hash(hash) => {}
-            _ => {
-                return Err(format!(
-                    "first line {head:?} carries no single 128-bit hash"
-                ));
-            }
-        }
-        let mut kinds: [String; 3] = Default::default();
-        for (slot, kind) in kinds.iter_mut().zip(DIGEST_KINDS) {
-            let line = lines.next().ok_or_else(|| format!("no {kind} line"))?;
-            let fields: Vec<&str> = line.split(' ').collect();
-            match fields.as_slice() {
-                [k, count, hash] if *k == kind && is_decimal(count) && is_hash(hash) => {
-                    *slot = format!("{count} {hash}");
-                }
-                _ => return Err(format!("expected a {kind} line, found {line:?}")),
-            }
-        }
-        // `lines()` already absorbs the final newline, so any further line,
-        // blank or not, is a deviation.
-        if let Some(extra) = lines.next() {
-            return Err(format!("unexpected trailing line {extra:?}"));
-        }
-        Ok(Self { version, kinds })
-    }
-
-    /// The kinds whose records differ from `other`'s.
-    fn differing_kinds(&self, other: &Self) -> Vec<&'static str> {
-        DIGEST_KINDS
-            .iter()
-            .zip(self.kinds.iter().zip(&other.kinds))
-            .filter(|(_, (a, b))| a != b)
-            .map(|(kind, _)| *kind)
-            .collect()
-    }
-
-    fn line(&self, kind: &str) -> &str {
-        DIGEST_KINDS
-            .iter()
-            .position(|k| *k == kind)
-            .map_or("", |i| self.kinds[i].as_str())
-    }
-}
-
-/// Non-empty ASCII digits only: `str::parse` would also take a leading `+`.
-fn is_decimal(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_hash(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::DigestReport;
-
-    const H: &str = "0123456789abcdef0123456789abcdef";
-
-    fn report(version: &str, way: &str) -> String {
-        format!("xxh128 {version} {H}\nnode 3 {H}\nway {way} {H}\nrelation 0 {H}\n")
-    }
-
-    #[test]
-    fn digest_report_parses_and_compares_by_kind() {
-        let a = DigestReport::parse(&report("v2", "5")).unwrap();
-        let b = DigestReport::parse(&report("v2", "6")).unwrap();
-        assert_eq!(a.version, 2);
-        assert!(a.differing_kinds(&a).is_empty());
-        assert_eq!(a.differing_kinds(&b), vec!["way"]);
-        assert_eq!(a.line("way"), format!("5 {H}"));
-    }
-
-    #[test]
-    fn digest_report_refuses_malformed_output() {
-        crate::test_support::refused(DigestReport::parse(""), "empty report");
-        crate::test_support::refused(
-            DigestReport::parse(&report("2", "5")),
-            "carries no form version",
-        );
-        crate::test_support::refused(
-            DigestReport::parse(&report("v2", "x")),
-            "expected a way line",
-        );
-        crate::test_support::refused(
-            DigestReport::parse(&report("v+2", "5")),
-            "carries no form version",
-        );
-        crate::test_support::refused(
-            DigestReport::parse(&report("v2", "+5")),
-            "expected a way line",
-        );
-        // Trailing blank lines.
-        crate::test_support::refused(
-            DigestReport::parse(&format!("{}\n\n", report("v2", "5"))),
-            "unexpected trailing line \"\"",
-        );
-        // A missing kind line.
-        crate::test_support::refused(
-            DigestReport::parse(&format!("xxh128 v2 {H}\nnode 3 {H}\nway 5 {H}\n")),
-            "no relation line",
-        );
-        // Kinds out of order.
-        crate::test_support::refused(
-            DigestReport::parse(&format!(
-                "xxh128 v2 {H}\nway 5 {H}\nnode 3 {H}\nrelation 0 {H}\n"
-            )),
-            "expected a node line",
-        );
-        // Anything after the relation line.
-        crate::test_support::refused(
-            DigestReport::parse(&format!("{}node 1 {H}\n", report("v2", "5"))),
-            "unexpected trailing line \"node 1",
-        );
-        // A short hash.
-        crate::test_support::refused(
-            DigestReport::parse(&format!("xxh128 v2 abc\nnode 3 {H}\n")),
-            "carries no single 128-bit hash",
-        );
     }
 }

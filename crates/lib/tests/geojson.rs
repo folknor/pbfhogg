@@ -687,3 +687,112 @@ fn a_failed_write_ends_the_run_once_the_pipe_gives_way() {
         "{error:?}"
     );
 }
+
+/// A cancellation from inside the caller's writer, in any of its writes or in
+/// the flush after the last, fails the export as cancelled. What has been
+/// written by then is the start of the whole output.
+#[test]
+fn a_cancellation_from_the_writer_ends_the_export() {
+    use pbfhogg::host::Invocation;
+
+    /// Cancels in the call numbered `at`, writes and flushes counted alike.
+    struct Cancelling {
+        invocation: Invocation,
+        at: usize,
+        calls: usize,
+        /// The number of the call, and the bytes taken before it.
+        flushes: Vec<(usize, usize)>,
+        taken: Vec<u8>,
+    }
+    impl Cancelling {
+        fn call(&mut self) {
+            if self.calls == self.at {
+                let outcome = self.invocation.cancel();
+                assert!(
+                    !matches!(outcome, pbfhogg::CancelOutcome::Ended),
+                    "the run is still going: {outcome:?}"
+                );
+            }
+            self.calls += 1;
+        }
+    }
+    impl Write for Cancelling {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.call();
+            self.taken.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes.push((self.calls, self.taken.len()));
+            self.call();
+            Ok(())
+        }
+    }
+
+    let dir = test_scratch();
+    let located = located_pbf(dir.path());
+    let plain = plain_pbf(
+        dir.path(),
+        &[
+            (10, &[1, 2], PATH),
+            (11, &[1, 3], PATH),
+            (20, &[2, 3], PATH),
+        ],
+    );
+    for format in [
+        ExportFormat::NewlineDelimited,
+        ExportFormat::FeatureCollection,
+    ] {
+        for locates in [false, true] {
+            let run = |at| {
+                let host = test_host();
+                let mut output = Cancelling {
+                    invocation: host.invocation.clone(),
+                    at,
+                    calls: 0,
+                    flushes: Vec::new(),
+                    taken: Vec::new(),
+                };
+                let result = if locates {
+                    let options = LocateAndExportWaysOptions {
+                        format,
+                        ..LocateAndExportWaysOptions::default()
+                    };
+                    let scratch = scratch_in(dir.path());
+                    locate_and_export_ways(&plain, &mut output, scratch, &options, &host).map(drop)
+                } else {
+                    let options = ExportOptions {
+                        format,
+                        ..ExportOptions::default()
+                    };
+                    export(&located, &mut output, &options, &host).map(drop)
+                };
+                (result, output)
+            };
+            let what = format!("{format:?}, locating {locates}");
+            let (result, whole) = run(usize::MAX);
+            result.unwrap_or_else(|e| panic!("{what}: {}", e.report()));
+            assert!(whole.calls > 2, "{what}: {} calls", whole.calls);
+            assert_eq!(
+                whole.flushes,
+                [(whole.calls - 1, whole.taken.len())],
+                "{what}: one flush, after every byte"
+            );
+            for at in 0..whole.calls {
+                let (result, output) = run(at);
+                let Err(error) = result else {
+                    panic!("{what}: cancelled in call {at} and not failed");
+                };
+                assert!(error.is_cancelled(), "{what}, call {at}: {error:?}");
+                assert!(output.calls > at, "{what}: call {at} was made");
+                if at == whole.calls - 1 {
+                    assert_eq!(output.taken, whole.taken, "{what}: cancelled in the flush");
+                }
+                assert!(
+                    whole.taken.starts_with(&output.taken),
+                    "{what}, call {at}: {}",
+                    String::from_utf8_lossy(&output.taken)
+                );
+            }
+        }
+    }
+}

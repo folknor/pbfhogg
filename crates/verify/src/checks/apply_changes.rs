@@ -329,7 +329,7 @@ fn opl_lines(path: &Path) -> Result<impl Iterator<Item = Result<Vec<u8>, Error>>
 /// Hold `args` to the version-regression refusal the model predicts: exit 2
 /// with the regression's `--allow-version-regression` advice, and nothing
 /// published at `out`. No reference runs.
-fn expect_version_refusal(
+pub(super) fn expect_version_refusal(
     harness: &mut Harness,
     args: PbfArgv,
     out: &Path,
@@ -402,7 +402,7 @@ fn stale_summary(report: &str) -> String {
 /// and only then turned into verdicts, so a classified difference keeps no
 /// decoding, as a completed merge's listing holds both sides of every
 /// difference; a decode or merge error keeps the decodings it held.
-fn judge_elements(
+pub(super) fn judge_elements(
     harness: &mut Harness,
     model: &Model,
     pbfhogg_out: &Path,

@@ -592,7 +592,7 @@ pub fn tool(args: &[OsString]) -> i32 {
         "digest" => {
             assert_eq!(value("--form"), "full");
             let hash = "0123456789abcdef0123456789abcdef";
-            println!("xxh128 v2 {hash}\nnode 3 {hash}\nway 2 {hash}\nrelation 1 {hash}");
+            println!("xxh128 v5 {hash}\nnode 3 {hash}\nway 2 {hash}\nrelation 1 {hash}");
         }
         _ => panic!("unexpected read fixture invocation: {args:?}"),
     }

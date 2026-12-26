@@ -341,7 +341,7 @@ impl Fixture<'_> {
 }
 
 /// Every entry of `verify all`, in suite order.
-const SUITE_ENTRIES: [&str; 25] = [
+const SUITE_ENTRIES: [&str; 31] = [
     "field-policies",
     "sort",
     "cat",
@@ -350,9 +350,12 @@ const SUITE_ENTRIES: [&str; 25] = [
     "multi-extract",
     "tags-filter",
     "inspect-tags",
+    "inspect",
+    "digest",
     "getid-removeid",
     "getparents",
     "add-locations-to-ways",
+    "add-locations-to-ways --force",
     "geocode",
     "geocode-seam",
     "check-refs",
@@ -363,9 +366,12 @@ const SUITE_ENTRIES: [&str; 25] = [
     "diff",
     "diff --format osc",
     "degrade -l",
+    "digest -l",
     "apply-changes -l",
     "merge-changes",
     "tags-filter --input-kind osc",
+    "hidden-changes",
+    "time-filter",
     "renumber",
 ];
 

@@ -361,3 +361,34 @@ fn bound_outputs_are_issued_once() {
     drop(pending);
     assert_eq!(invocation.capabilities(), Capabilities::default());
 }
+
+/// A found element is not of a census kind: it owns its block, whose buffer is
+/// no pool's, and records nothing, so it holds neither a permit nor a ticket and
+/// no seal waits for it. The writer shows that the invocation counts what does.
+#[cfg(feature = "inspect")]
+#[test]
+fn a_found_element_is_not_issued() {
+    let dir = crate::common::test_scratch();
+    let path = dir.path().join("base.osm.pbf");
+    crate::common::write_base_pbf(&path);
+    let host = crate::common::test_host();
+    let invocation = host.invocation.clone();
+    let found =
+        pbfhogg::inspect::find_element(&path, "n1".parse().unwrap(), &Default::default(), &host)
+            .unwrap()
+            .expect("node 1 is there");
+    assert_eq!(invocation.capabilities(), Capabilities::default());
+
+    let writer = pbfhogg::write::PbfWriter::new_in(
+        Vec::new(),
+        pbfhogg::Compression::None,
+        invocation.clone(),
+    )
+    .unwrap();
+    let c = assert_quiescent(&invocation);
+    assert_eq!((c.writer, c.permits), (1, 1), "{c:?}");
+    drop(writer);
+    assert_eq!(invocation.capabilities(), Capabilities::default());
+    drop(found);
+    assert_eq!(invocation.capabilities(), Capabilities::default());
+}

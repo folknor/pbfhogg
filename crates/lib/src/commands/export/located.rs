@@ -770,4 +770,111 @@ mod tests {
             }
         }
     }
+
+    /// A way that cannot be written comes after the features before it, in its
+    /// block or in an earlier one: a writer that fails on one of these is what the
+    /// run fails for, and one that takes them has them all when the way fails it.
+    #[test]
+    fn a_refused_way_follows_the_features_before_it() {
+        /// A writer that takes `room` bytes.
+        struct Full {
+            room: usize,
+            taken: Vec<u8>,
+        }
+        impl std::io::Write for Full {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.taken.len() + buf.len() > self.room {
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                self.taken.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let dir = crate::path_guard::tests::scratch();
+        let input = dir.path().join("fixture.pbf");
+        let meta = |timestamp| crate::block_builder::Metadata {
+            version: 1,
+            timestamp,
+            changeset: 1,
+            uid: 1,
+            user: "alice",
+            visible: true,
+        };
+        // Seconds that do not fit 64 bits as milliseconds.
+        let refused = meta((1_i64 << 61) + 1);
+        let options = LocateAndExportWaysOptions {
+            metadata: true,
+            ..LocateAndExportWaysOptions::default()
+        };
+        for same_block in [true, false] {
+            let mut writer = PbfWriter::to_path_sync(&input, Compression::None).unwrap();
+            writer
+                .write_header(&HeaderBuilder::new().sorted().build().unwrap())
+                .unwrap();
+            let mut builder = BlockBuilder::new();
+            for id in [1, 2] {
+                builder.add_node(id, 0, 0, [], None);
+            }
+            let mut end_block = |builder: &mut BlockBuilder| {
+                writer
+                    .write_primitive_block_owned(builder.take_owned().unwrap().unwrap())
+                    .unwrap();
+            };
+            end_block(&mut builder);
+            builder.add_way(10, [("highway", "path")], &[1, 2], Some(&meta(5)));
+            if !same_block {
+                end_block(&mut builder);
+            }
+            builder.add_way(11, [("highway", "path")], &[1, 2], Some(&refused));
+            // Never written, whichever block it is in.
+            builder.add_way(12, [("highway", "path")], &[2, 1], Some(&meta(5)));
+            end_block(&mut builder);
+            writer.flush().unwrap();
+
+            for cap in [0, usize::MAX] {
+                let run = |room| {
+                    let (host, _) = sparse_test_host(Some(8 << 30));
+                    let scratch = crate::scratch::RunScratch::create(dir.path(), &host).unwrap();
+                    let mut output = Full {
+                        room,
+                        taken: Vec::new(),
+                    };
+                    let error = locate_capped(
+                        input.as_path().into(),
+                        &mut output,
+                        scratch,
+                        &options,
+                        &host,
+                        cap,
+                    )
+                    .expect_err("way 11 cannot be written");
+                    (error, output.taken)
+                };
+                let what = format!("same block {same_block}, cap {cap}");
+                // The flush would fail too, but the refused way ends the run
+                // before there is one.
+                let (error, text) = run(usize::MAX);
+                assert!(error.to_string().contains("way 11"), "{what}: {error}");
+                assert_eq!(lines(&text), "10 [[0,0],[0,0]]\n", "{what}");
+
+                for room in [0, text.len() - 1] {
+                    let (error, _) = run(room);
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            crate::ErrorKind::Io(e)
+                                if e.kind() == std::io::ErrorKind::StorageFull
+                        ),
+                        "{what}, room {room}: {error}"
+                    );
+                }
+                let (error, taken) = run(text.len());
+                assert!(error.to_string().contains("way 11"), "{what}: {error}");
+                assert_eq!(taken, text, "{what}");
+            }
+        }
+    }
 }

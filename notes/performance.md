@@ -656,6 +656,29 @@ extract) and run one extract cell on it, simple and smart.
 
 Kind: unmeasured gain on history input.
 
+## PERF-103 - Sparse add-locations-to-ways walls on plain nodes fall in two groups
+
+Reported by: the implementer of refusing elements without a required field
+(2026-12-26), seen while measuring. Unexplained.
+
+Whole runs of sparse `add-locations-to-ways` on an uncompressed Denmark with
+only plain nodes took either about 0.9 s or 1.4 to 1.8 s, with and without the
+change (invocation `b7569b53`, the change measured against `0695d8b3`). The
+runs started with 1.5 GB of dirty pages, so writeback is a guess.
+
+Kind: unattributed.
+
+## PERF-104 - No dataset has plain Node messages, so their parse is unmeasured
+
+Reported by: the implementer of refusing elements without a required field
+(2026-12-26). An idea.
+
+No registered dataset has plain `Node` messages. The file used for that change
+was made with `cat --clean version --compression none` from the primary Denmark
+and deleted again.
+
+Kind: unmeasured.
+
 # pbfhogg-verify (2026-11-21 hunt)
 
 Findings from the 2026-11-21 verifier performance hunt, prompted by `verify

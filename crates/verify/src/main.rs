@@ -21,6 +21,7 @@ mod verify_fileinfo;
 mod verify_getid_refs;
 mod verify_input_order;
 mod verify_opl;
+mod verify_opl_row;
 mod verify_polygon;
 mod verify_reencode;
 mod verify_signs;
@@ -207,6 +208,23 @@ struct FixtureArgs {
 }
 
 #[derive(ClapArgs)]
+struct HistoryArgs {
+    #[command(flatten)]
+    pbf: PbfArgs,
+    #[command(flatten)]
+    selections: selection::Selections,
+}
+
+#[derive(ClapArgs)]
+struct DigestArgs {
+    #[command(flatten)]
+    pbf: PbfArgs,
+    /// Require inline way coordinates in the input (fail without them).
+    #[arg(long)]
+    locations_on_ways: bool,
+}
+
+#[derive(ClapArgs)]
 struct RenumberArgs {
     #[command(flatten)]
     pbf: PbfArgs,
@@ -233,10 +251,18 @@ enum Check {
     TagsFilter(TagsArgs),
     /// pbfhogg inspect tags vs osmium tags-count
     InspectTags(PbfArgs),
+    /// pbfhogg inspect, --extended, --nodes and --show vs osmium's decoding and the framing
+    Inspect(PbfArgs),
+    /// pbfhogg digest vs osmium re-encodings and a table of single edits
+    Digest(DigestArgs),
+    /// pbfhogg time-filter vs a model of the rule and osmium time-filter
+    TimeFilter(HistoryArgs),
     /// Check geocode-query address, street, interpolation and admin answers against an input model
     Geocode(PbfArgs),
     /// The geocode check on a fixed fixture across the antimeridian and past 85 degrees of latitude
     GeocodeSeam(FixtureArgs),
+    /// Hidden creates and modifies through apply-changes and the OSC tags-filter, on fixed fixtures
+    HiddenChanges(FixtureArgs),
     MergeChanges(MergeArgs),
     Getparents(PbfArgs),
     #[command(alias = "getid")]
@@ -246,6 +272,8 @@ enum Check {
     #[command(name = "check-refs")]
     Refs(Source),
     AddLocationsToWays(AltwArgs),
+    /// add-locations-to-ways --force on unindexed input vs osmium
+    AddLocationsToWaysForced(PbfArgs),
     /// Remove all completed reference-cache entries (never live staging).
     CleanReferences,
     /// Every check in suite order
@@ -485,6 +513,8 @@ fn require_direct_io(h: &mut Harness, check: &Check) -> Result<(), Error> {
         | Check::Ids(pbf)
         | Check::Repack(pbf)
         | Check::InspectTags(pbf)
+        | Check::Inspect(pbf)
+        | Check::AddLocationsToWaysForced(pbf)
         | Check::Geocode(pbf)
         | Check::Getparents(pbf)
         | Check::GetidRemoveid(pbf) => pbf.direct_io,
@@ -493,7 +523,9 @@ fn require_direct_io(h: &mut Harness, check: &Check) -> Result<(), Error> {
         Check::ApplyChanges(args) => args.pbf.direct_io,
         Check::Degrade(args) => args.pbf.direct_io,
         Check::TagsFilter(args) => args.input_kind == "pbf" && args.pbf.direct_io,
-        Check::GeocodeSeam(args) => args.direct_io,
+        Check::GeocodeSeam(args) | Check::HiddenChanges(args) => args.direct_io,
+        Check::Digest(args) => args.pbf.direct_io,
+        Check::TimeFilter(args) => args.pbf.direct_io,
         Check::Extract(args) => args.pbf.direct_io,
         Check::MultiExtract(args) => args.extract.pbf.direct_io,
         Check::AddLocationsToWays(args) => args.pbf.direct_io,
@@ -547,6 +579,10 @@ fn dispatch(b: &Boundary, h: &mut Harness, check: &Check) -> Result<Ending, Erro
         }
         Check::TagsFilter(args) => dispatch_tags(b, h, args),
         Check::GeocodeSeam(args) => seam(h, args.direct_io),
+        Check::HiddenChanges(args) => Ok(Ending::Single(h.run_check("hidden-changes", |h| {
+            checks::hidden_changes::run(h, args.direct_io)
+        })?)),
+        Check::TimeFilter(args) => dispatch_time_filter(b, h, args),
         Check::MergeChanges(args) => dispatch_merge(b, h, args),
         Check::ApplyChanges(args) => dispatch_apply(b, h, args),
         Check::Sort(pbf) => {
@@ -568,6 +604,9 @@ fn dispatch(b: &Boundary, h: &mut Harness, check: &Check) -> Result<Ending, Erro
         Check::Cat(pbf)
         | Check::CatDedupe(pbf)
         | Check::InspectTags(pbf)
+        | Check::Inspect(pbf)
+        | Check::AddLocationsToWaysForced(pbf)
+        | Check::Digest(DigestArgs { pbf, .. })
         | Check::Getparents(pbf)
         | Check::GetidRemoveid(pbf)
         | Check::Ids(pbf)
@@ -657,6 +696,16 @@ fn read_check(check: &Check) -> (&'static str, checks::ReadCheck) {
         Check::Cat(_) => ("cat", checks::cat::run),
         Check::CatDedupe(_) => ("cat --dedupe", checks::cat_dedupe::run),
         Check::InspectTags(_) => ("inspect-tags", checks::inspect_tags::run),
+        Check::Inspect(_) => ("inspect", checks::inspect::run),
+        Check::AddLocationsToWaysForced(_) => (
+            "add-locations-to-ways --force",
+            checks::add_locations_forced::run,
+        ),
+        Check::Digest(DigestArgs {
+            locations_on_ways: true,
+            ..
+        }) => ("digest -l", checks::digest::run_locations),
+        Check::Digest(_) => ("digest", checks::digest::run),
         Check::Ids(_) => ("check-ids", checks::check_ids::run),
         Check::Repack(_) => ("repack", checks::repack::run),
         Check::Degrade(DegradeArgs {
@@ -667,6 +716,34 @@ fn read_check(check: &Check) -> (&'static str, checks::ReadCheck) {
         Check::Getparents(_) => ("getparents", checks::getparents::run),
         _ => ("getid-removeid", checks::getid_removeid::run),
     }
+}
+
+fn dispatch_time_filter(
+    b: &Boundary,
+    h: &mut Harness,
+    args: &HistoryArgs,
+) -> Result<Ending, Error> {
+    let input = resolve_input(b, &args.pbf.source)?;
+    h.run.watch(&input)?;
+    // A fixture named with --input has no OSC but one named beside it: the
+    // dataset's changes start from another file.
+    let named = args.selections.osc.is_some() || args.selections.osc_seq.is_some();
+    let osc = if args.pbf.source.input.is_none() || named {
+        selection::Selection {
+            config: &b.config,
+            host: &b.host,
+            source: &args.pbf.source,
+        }
+        .osc(&args.selections)?
+    } else {
+        None
+    };
+    if let Some(osc) = &osc {
+        h.run.watch(osc)?;
+    }
+    Ok(Ending::Single(h.run_check("time-filter", |h| {
+        checks::time_filter::run(h, &input, osc.as_deref(), args.pbf.direct_io)
+    })?))
 }
 
 fn dispatch_diff(b: &Boundary, h: &mut Harness, args: &DiffArgs) -> Result<Ending, Error> {
@@ -892,6 +969,9 @@ mod tests {
             "degrade",
             "tags-filter",
             "inspect-tags",
+            "inspect",
+            "digest",
+            "time-filter",
             "geocode",
             "getparents",
             "getid-removeid",
@@ -900,15 +980,18 @@ mod tests {
             "multi-extract",
             "check-refs",
             "add-locations-to-ways",
+            "add-locations-to-ways-forced",
         ] {
             assert!(Args::try_parse_from(["x", name, "--input", "fixture.pbf"]).is_ok());
         }
         // A check that builds its own input takes none.
-        assert!(Args::try_parse_from(["x", "geocode-seam", "--direct-io"]).is_ok());
-        crate::test_support::refused(
-            Args::try_parse_from(["x", "geocode-seam", "--input", "fixture.pbf"]),
-            "unexpected argument '--input' found",
-        );
+        for name in ["geocode-seam", "hidden-changes"] {
+            assert!(Args::try_parse_from(["x", name, "--direct-io"]).is_ok());
+            crate::test_support::refused(
+                Args::try_parse_from(["x", name, "--input", "fixture.pbf"]),
+                "unexpected argument '--input' found",
+            );
+        }
         for mode in ["sparse", "external", "all"] {
             assert!(Args::try_parse_from(["x", "add-locations-to-ways", "--mode", mode]).is_ok());
         }

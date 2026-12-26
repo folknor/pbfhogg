@@ -849,6 +849,50 @@ mod tests {
         assert_same(&both, "both faults");
     }
 
+    /// A block with every fault that the scan can refuse names them in one order,
+    /// that of a walk over its elements: what makes the block malformed, then the
+    /// time, then the coordinate. Without the first the next is named.
+    #[test]
+    fn faults_of_one_block_are_named_in_the_order_of_the_walk() {
+        let positioned =
+            |id, lat, timestamp| plain_node(id, lat, 0, &[], Some([1, timestamp, 1, 1, 1]));
+        let (far, late) = (i64::from(i32::MAX) + 1, i64::MAX / 1000 + 1);
+        // A node with an ID and nothing else.
+        let mut bare = Vec::new();
+        crate::read::wire_fixtures::field_varint(&mut bare, 1, 8);
+        let refusal = |nodes: Vec<Vec<u8>>, what| {
+            let bytes = block(&["", "alice"], &[(nodes, None)]);
+            assert_same(&bytes, what);
+            match scan(&bytes, everything()) {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("{what}: accepted"),
+            }
+        };
+        let malformed = refusal(vec![bare.clone()], "malformed");
+        let time = refusal(vec![positioned(1, 0, late)], "time");
+        let coordinate = refusal(vec![positioned(1, far, 5)], "coordinate");
+        assert!(time.contains("milliseconds"), "{time}");
+        assert!(coordinate.contains("node coordinate"), "{coordinate}");
+        assert!(malformed != time && malformed != coordinate);
+
+        // Whichever node has which, and all on one.
+        let (far_node, late_node) = (positioned(1, far, 5), positioned(2, 0, late));
+        for nodes in [
+            vec![far_node.clone(), late_node.clone()],
+            vec![late_node, far_node],
+            vec![positioned(1, far, late)],
+        ] {
+            assert_eq!(refusal(nodes.clone(), "time and coordinate"), time);
+            let mut first = nodes.clone();
+            first.insert(0, bare.clone());
+            let mut last = nodes;
+            last.push(bare.clone());
+            for nodes in [first, last] {
+                assert_eq!(refusal(nodes, "all three"), malformed);
+            }
+        }
+    }
+
     /// Successive blobs joined by `ScanState::append` give one serial
     /// scan's answer, the ID boundaries of the projection included.
     #[test]

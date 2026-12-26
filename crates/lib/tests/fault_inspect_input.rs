@@ -232,6 +232,53 @@ fn the_full_decode_fallback_reads_only_the_pinned_input() {
     });
 }
 
+/// `inspect --get` pins as the report does: a key that the claims could answer
+/// opens an unindexed input twice, and the decode reads the file that the walk
+/// did, or refuses.
+#[test]
+fn a_key_that_falls_back_to_the_decode_reads_only_the_pinned_input() {
+    fn get<'a>(
+        input: impl Into<InputSource<'a>>,
+        direct: bool,
+        host: &pbfhogg::host::Host,
+    ) -> pbfhogg::Result<Option<String>> {
+        pbfhogg::inspect::inspect_get(
+            input,
+            pbfhogg::inspect::InspectGetKey::parse("elements.nodes").expect("a key"),
+            &InspectRequest {
+                direct_reads: direct,
+                ..Default::default()
+            },
+            host,
+        )
+    }
+    for &direct in pinned_cell::modes() {
+        let dir = crate::common::test_scratch();
+        let input = dir.path().join("in.osm.pbf");
+        let replacement = dir.path().join("replacement.osm.pbf");
+        write_input(&input, false);
+        let cell = Cell::new("inspect_get", direct, &input, &replacement, 2, "BD");
+        pinned_cell::check(
+            &cell,
+            |host| get(&input, direct, host),
+            |value| {
+                assert_eq!(value.as_deref(), Some("30"), "the unreplaced node count");
+                value
+            },
+            |_, _| {
+                write_input(&input, false);
+                write_replacement(&replacement, false);
+            },
+            |(), step| get(step.pin, direct, step.host),
+            |expected, (), step, judged| {
+                if let Judged::Unaffected(got) = judged {
+                    assert_eq!(&got, expected, "{}: another file's count", step.what);
+                }
+            },
+        );
+    }
+}
+
 /// A decode-only run takes no pin of its own: given a path it opens the
 /// path (no pinned open is counted). Given a caller's pin it opens through
 /// it, once.

@@ -811,3 +811,44 @@ fn inspect_huge_blocks_limit_lists_all_blocks() {
         out.stdout_str(),
     );
 }
+
+/// SIGINT and SIGTERM at the last checkpoint of `inspect --show` leave stdout
+/// empty: the element that has been found is printed only once the run can no
+/// longer be cancelled.
+#[cfg(pbfhogg_test_hooks)]
+#[test]
+fn an_interrupted_show_prints_no_element() {
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    // Node 1 is in the first data blob, so the search ends before the walk has a
+    // second one to read ahead, and every run passes the same checkpoints.
+    crate::common::write_base_pbf(&input);
+    let scratch = pbfhogg_test_scratch::scratch();
+    let show = || {
+        CliInvoker::new(&scratch)
+            .arg("inspect")
+            .arg(input.as_os_str())
+            .arg("--show")
+            .arg("n1")
+    };
+    let count_file = dir.path().join("count");
+    let out = show().cancel_count(&count_file).run();
+    assert_eq!(code(&out), EXIT_SUCCESS, "{}", out.stderr_str());
+    assert!(out.stdout_str().starts_with("node/1\n"));
+    let last: u64 = std::fs::read_to_string(&count_file)
+        .expect("the count")
+        .trim()
+        .parse()
+        .expect("a number");
+    let checkpoint = std::num::NonZeroU64::new(last).expect("a checkpoint");
+    for (signal, expected) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+        let mut child = show().cancel_pause(checkpoint, false).spawn();
+        child
+            .wait_announcement(&crate::invoker::Announcement::Paused(last))
+            .expect("the last checkpoint is reached");
+        child.signal(signal);
+        let out = child.wait();
+        assert_eq!(out.status.code(), Some(expected), "{}", out.stderr_str());
+        assert!(out.stdout_str().is_empty(), "{}", out.stdout_str());
+    }
+}

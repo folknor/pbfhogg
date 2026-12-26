@@ -238,7 +238,7 @@ pub(crate) fn opl_identity(opl: &str) -> Result<(OscKind, i64), String> {
 
 /// `YYYY-MM-DDTHH:MM:SSZ`, the only form osmium's OPL writes, as seconds
 /// since the epoch.
-fn parse_iso_seconds(t: &str) -> Option<i64> {
+pub(crate) fn parse_iso_seconds(t: &str) -> Option<i64> {
     let b = t.as_bytes();
     if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
         return None;
@@ -258,6 +258,23 @@ fn parse_iso_seconds(t: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     Some(days * 86_400 + h * 3600 + mi * 60 + s)
+}
+
+/// The inverse of [`parse_iso_seconds`], for years of four digits.
+pub(crate) fn iso_seconds(secs: i64) -> String {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    let (h, mi, s) = (rest / 3600, rest / 60 % 60, rest % 60);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
 fn escape_into(out: &mut String, value: &str) {
@@ -657,6 +674,21 @@ mod tests {
         let line = c.record();
         assert_eq!(line.matches('\n').count(), 1);
         assert_eq!(Change::parse(line.trim_end_matches('\n')).unwrap(), c);
+    }
+
+    #[test]
+    fn seconds_and_their_iso_spelling_are_inverse() {
+        for (secs, iso) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_399, "2000-02-28T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (951_868_800, "2000-03-01T00:00:00Z"),
+            (1_735_689_599, "2024-12-31T23:59:59Z"),
+            (4_294_967_295, "2106-02-07T06:28:15Z"),
+        ] {
+            assert_eq!(iso_seconds(secs), iso);
+            assert_eq!(parse_iso_seconds(iso), Some(secs));
+        }
     }
 
     #[test]

@@ -322,14 +322,15 @@ The suite reports every entry in order, including explicit `SKIPPED`
 lines counted separately from passes. The shared-fixture sequence is
 `check-ids`, `repack`, `degrade`, `apply-changes`, `diff`, then
 `diff --format osc`. Text diff can build a missing strip alongside its
-indexed diffs. The two locations entries follow this sequence. `extract`
+indexed diffs. The three locations entries follow this sequence. `extract`
 and `multi-extract` are adjacent earlier in the suite. Extract skips without
 either a bbox or polygons. Multi-extract skips when neither is configured;
 with only polygons it runs a polygon-only config. The six
-OSC-consuming entries skip only when no OSC is configured. The two locations
-entries, `degrade -l` and `apply-changes -l`, also skip for a fixture PBF or an
-absent selected-generation `altw-keep-untagged` base; `degrade -l` needs
-no OSC. Configured invalid inputs fail resolution, even
+OSC-consuming entries skip only when no OSC is configured; `time-filter` runs
+without one, on less, and says so. The three locations
+entries, `degrade -l`, `digest -l` and `apply-changes -l`, also skip for a
+fixture PBF or an absent selected-generation `altw-keep-untagged` base; the
+first two need no OSC. Configured invalid inputs fail resolution, even
 when another missing prerequisite would have skipped the check. Snapshot
 fallback never substitutes the primary keep-untagged base.
 
@@ -733,7 +734,8 @@ data. Some checks deliberately have no such fixture; their `run` says so.
 Where no configured dataset reaches what a check must judge, the check
 writes its own input as OPL in the run and converts it with real osmium and
 pbfhogg (check-ids' fixed fixtures; `geocode-seam`, which judges the
-antimeridian and latitudes past 85 degrees), and those runs prove it.
+antimeridian and latitudes past 85 degrees; `hidden-changes`; the fixtures
+of `inspect`, `digest` and `time-filter`), and those runs prove it.
 
 `brokkr run verify clean-references` removes completed entries and
 old staging/trash without needing a pbfhogg executable, dataset or reference
@@ -849,6 +851,11 @@ suite because a later comparison cannot make that run complete.
 | `tags-filter` | `osmium tags-filter -R`; `osmium tags-filter`, `-t` and `-i` | three expressions with omitted references, then default mode on `highway=primary`, `r/type=route_master` (nested relation closure), `--remove-tags w/highway=primary` and `--invert-match highway=primary`, same content/order checks as cat; default arms refuse inputs where osmium's sign folding could differ (below) |
 | `getparents` | `osmium getparents` | separate node, way, relation and mixed requests, with and without add-self; selection, content and tags by ID, with absent witnesses named |
 | `add-locations-to-ways` | `osmium add-locations-to-ways --keep-member-nodes` | explicit sparse/external engines; element equality with inline coordinates on both routes, sort declaration, own inline-location agreement, and engine parity (element equality and full-record digest) under mode all |
+| `add-locations-to-ways --force` (command `add-locations-to-ways-forced`) | `osmium add-locations-to-ways --keep-member-nodes` | on an unindexed copy of the input: refusal without `--force` by both engines, then the forced output's element equality with inline coordinates and its own inline-location agreement; on indexed claimless input also its records in the order the indexed route writes |
+| `inspect` | one osmium decoding of the file, and the verifier's reading of its claims | the default report's counts and ID ranges against the claims, or the decoding on an unindexed copy; `--extended`'s counts, ID ranges, box, timestamps, order and metadata coverage; `--nodes`' count and ranges; `--show` of selected objects and of absent ones; on the input and on fixtures |
+| `digest` | the equality its forms promise, on files osmium writes | equal under a re-encoding by osmium and without indexdata, osmium's counts, and which hashes one edit at a time moves under each form (`--locations-on-ways`, suite `digest -l`: the real-input arms on a located base) |
+| `time-filter` | a verifier-owned model over osmium's decoding, with `osmium time-filter` held to it | element equality of the output with the model, no inline way coordinate left, sort and history features and replication state; on the input, on a history osmium generates from it and the OSC, and on fixtures |
+| `hidden-changes` | the change model of `apply-changes` and `osmium tags-filter -R`, on fixed fixtures (no dataset) | creates and modifies with `visible="false"` delete under `apply-changes`, the OSC tags-filter keeps them, and applying the filtered file gives what the model says of the changes the filter had to keep |
 | `inspect-tags` | one osmium XML decoding projected to both `tags-count` reports, or `osmium tags-count` when the decoding cannot be used | every kind and `-t way`: count and key rows in order, quoted keys decoded |
 | `getid-removeid` (alias `getid`) | `osmium getid`, `removeid`, and `getid -r` with its `-t` tag projection | endpoint selection by kind, invert element equality with and without way IDs (inline coordinates on a `LocationsOnWays` input, in every mode) and count complement, recursive referenced content and tag removal, with absent witnesses named |
 | `extract` | `osmium extract`; on input repeating IDs, `osmium extract -H -s complete_ways` and a verifier-owned smart model materialized by `osmium getid -H` | strict order, element content and per-strategy membership on the bbox and every configured polygon; simple relations follow the any-direct-node-or-way rule judged against complete_ways. On input repeating IDs: complete-ways and smart record for record on those regions and a derived probe box that exercises the every-record rule; simple not run |
@@ -902,9 +909,12 @@ it predicts one. Where the two models disagree (an equal version with a
 later base timestamp, a claimless change against a versioned base) the
 count is printed as information. In locations mode osmium's answer for a
 touched identity whose base record does not strictly lose depends on its
-merge cursor, so it is not judged there. The check refuses to judge, as an
-unsupported domain, an upsert with a `visible` attribute other than
-`true`, an explicit version outside `0..=i32::MAX`, a base holding a
+merge cursor, so it is not judged there. A create or modify with
+`visible="false"` is a delete whose version still claims, as in pbfhogg; a
+dataset's diff need not hold one, so `hidden-changes` judges them. The check refuses
+to judge, as an unsupported domain, a create or modify with a `visible` other
+than `true` or `false` (libosmium refuses the file), an explicit version outside
+`0..=i32::MAX`, a base holding a
 touched identity twice, and an object whose occurrences at one version mix
 an invalid timestamp with two distinct valid ones (osmium's sort then has
 no defined result). The comparison is osmium's decoding on both sides: a
@@ -1051,6 +1061,9 @@ pbfhogg key holding a NUL makes the check an error, since libosmium cannot
 count such a key faithfully.
 
 Add-locations-to-ways accepts `--mode sparse|external|all` (default all).
+On input without indexdata nothing runs, and the PASS line says so: both
+engines refuse it for that, whether or not it has the sort feature, and
+`add-locations-to-ways-forced` judges it.
 On input without the optional sort feature, external must refuse with exit
 2, one Unsorted advice naming the input, and no published output. External
 alone runs no osmium comparison there. Sparse follows the unsorted content
@@ -1066,6 +1079,88 @@ references. Parity holds the engines to each other by element equality and
 by `digest --form full`, which also covers what osmium's records do not
 represent, ignoring the header digest. `--inject-prepass` is refused before any check launches: enriched output is
 osmium-incompatible.
+
+Add-locations-to-ways-forced runs the route that decodes every blob, which
+neither engine takes on indexed input. Its input is an unindexed copy from
+`degrade --strip-indexdata`, shown by the verifier's frame reader to have no
+indexdata and the input's own payload bytes, or the input itself where it has
+none. Without `--force` both engines must refuse it with exit 2, naming the
+missing indexdata, and publish nothing. With it, sparse's output is held to
+osmium's as an engine's is above. No digest is compared, since this route
+encodes anew what the indexed one can copy.
+
+Inspect takes its facts from osmium's decoding with metadata.
+The default report prints what the indexdata claims, so on indexed input it is
+held to the claims as the verifier reads them, by the rule
+docs/cli/commands.md states for `--id-ranges`; on an unindexed copy, where it
+decodes, and for `--extended` everywhere, it is held to the facts. `--nodes`
+and `--show` believe the claims, so they are compared only where the verifier
+finds these true; elsewhere the PASS line names the gap. `--show` is asked for
+the first and last object of each kind in the file, the first tagged way, the
+first relation with members and an ID of each kind that the file does not have.
+An object with several versions is judged by its first, which is what `--show`
+prints. A sampled
+object with refs or members is asked for with `--distrust-metadata` too. Two fixtures osmium writes add disorder, negative IDs,
+text that needs every kind of quoting, coordinates at the ends of the axes, and
+history with deleted nodes. Not compared: a metadata field that is absent
+against one that is zero, which osmium prints alike; block sizes, anomalies
+and the bit widths of `--nodes`, which have no other tool; the box and ranges
+of a file with a node osmium gives no location. `--show` rounds a coordinate
+finer than 1e-7 degrees and osmium cuts it, so a sample one unit apart is a
+verifier error, not a verdict.
+
+Digest has no other tool that computes its hashes, so the check holds the
+equality they stand for. On input the command must accept (the sort feature
+claimed and true, one kind to a block, true indexdata, each established by the
+verifier first; anything else is a named gap) osmium's re-encoding with plain
+nodes, no metadata and no compression must digest alike under `content`, and
+under `content-locations` where the input declares `LocationsOnWays`; elsewhere
+that form must refuse with exit 2. The PASS line says where the re-encoding has
+the input's own payload bytes and so shows nothing, and where osmium decodes a
+way ref without a location: it writes one, which `content-locations` rightly
+tells from none, so that form is not compared. Text holding a NUL and
+coordinates finer than 1e-7 degrees are cut by osmium, and of a packed field
+that occurs twice it keeps the last occurrence, even an empty one after the
+refs. That the input has none of these is a precondition: a mismatch on one that does is no defect. The counts
+are osmium's under every form. An unindexed copy with the same payload
+bytes must digest alike under every form, the header aside, which the first
+line of `full` covers. On a fixture, one edit at a time (version,
+timestamp, changeset, uid and user, a tag, tag order, IDs, positions, refs, members, roles, an inline coordinate, the
+header's writing program) must move exactly the kinds each form says it covers,
+and the first line with them. `pbfhogg diff` must find a difference between the
+fixture and an edit of its objects exactly
+where the content forms move, since they promise its equality; it is held to
+the edit table too and is no expectation. The table is written from the forms'
+definitions at `content` 1, `content-locations` 4 and `full` 5, and another
+version number fails. OPL cannot spell a coordinate below 1e-7 degrees or a
+metadata field that is absent rather than zero, so neither is an edit, nor is
+visibility; the command line tests hold those.
+
+Time-filter's model takes, per object, the last record at or before the
+cutoff, and nothing where that record is deleted. osmium's rule compares each
+record with the next one's timestamp instead and picks the same records while
+an object's timestamps do not descend, so there an osmium departure is a
+verifier error; where they do descend (DEVIATIONS.md, "time-filter") osmium is
+not run. Every way must come back without a coordinate, judged on a decoding
+that asks for them whatever the output declares, and the output must declare
+the sort feature, no `HistoricalInformation`, and the replication state
+docs/cli/commands.md states. The selected input is filtered midway through its
+timestamps. A snapshot input with an OSC also gives a history, by `osmium
+apply-changes --with-history`, filtered midway through the OSC's. None is
+generated from a snapshot that is itself not filtered, which osmium's merge
+could misread, or from an OSC with a change that has no timestamp, which can
+leave osmium's sort of the changes without a defined order. A pass says
+how many of its objects have several versions, and claims nothing of real
+history files. The fixtures hold deletion at the cutoff and re-creation, records
+of one second, an object newer than the cutoff, a located way whose node moves
+later, versions of one node across a blob boundary, descending timestamps, and
+a replication state before, at and after the cutoff, or with only a sequence
+number; each must leave as many records as it was drawn to. Input without the
+sort feature is held to the Unsorted refusal. An input that lacks a timestamp,
+is out of object order, repeats an object without declaring history or has
+versions that do not ascend is named as not filtered. Timestamps outside
+`1..u32::MAX` seconds are cut by libosmium before any record is seen: that they
+are inside is a precondition which no pass establishes, here and in `inspect`.
 
 Getid-removeid requires a non-history snapshot with true indexdata claims
 and unique records by kind and ID. An input claiming a negative ID is
@@ -1465,6 +1560,18 @@ counts selected changes, hidden ones and bodied deletes, without claiming
 section-boundary identity. An input without a hidden change does not test that
 those are kept; PASS says how many there were.
 
+Hidden-changes runs on two small fixtures of its own, since nothing guarantees
+that a dataset's diff holds a hidden create or modify. The first has creates of
+nodes and modifies of every kind, matching the
+filter and not, before and after a visible change, and on an object the base
+lacks. `apply-changes` of the file, the filter's output and `apply-changes` of
+that output are judged as those checks judge them, the filter without its
+`--jobs 1` parity, the last against the model
+of the changes the filter had to keep, never of the file it wrote. No object the
+whole file deletes may come back. The second is one whose filtering drops the
+change that raised an object above its base version, so that applying the
+filtered file must be refused as a version regression.
+
 
 Diff accepts `--format text|osc` (default text), `--osc-seq` or one fixture
 `--osc`. Text diff builds the second PBF with buffered pbfhogg
@@ -1624,12 +1731,14 @@ except these, each kept because nothing independent covers it:
 - `check --index` for bounding boxes and tag indexes, which the verifier's
   blob decode does not read (it holds kind, count and ID range itself).
 - `digest --form full` engine parity, kept beside element equality for the
-  fields osmium's records do not represent.
+  fields osmium's records do not represent. The digest itself is held by the
+  `digest` check, except for those fields.
 - Multi-extract's reference is pbfhogg's own sequential extract: the
   comparison is independent, the expectation is not, so it is
   single-pass/sequential parity; `extract` holds extraction to osmium.
 - Inputs pbfhogg builds rather than judges: `degrade --strip-indexdata`
-  copies (diff, diff --format osc, check-ids, repack), `apply-changes`
+  copies (diff, diff --format osc, check-ids, repack, inspect, digest,
+  add-locations-to-ways-forced), `apply-changes`
   building the text diff's second PBF, `cat` indexing osmium's second PBF
   for diff --format osc, and `cat`/`degrade` deriving check-ids fixtures. A defect there changes what is compared, never how.
 - Informational lines, which carry no verdict.

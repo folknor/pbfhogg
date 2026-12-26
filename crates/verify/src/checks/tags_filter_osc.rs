@@ -47,7 +47,7 @@ const CASES: &[(&str, &[&str])] = &[
 
 /// What the expected outputs held, over every case.
 #[derive(Default)]
-struct Kept {
+pub(super) struct Kept {
     creates: u64,
     modifies: u64,
     /// Creates and modifies kept as deletions, not in the two counts above.
@@ -58,8 +58,20 @@ struct Kept {
     deletes_with_body: u64,
 }
 
+impl Kept {
+    /// Creates, modifies, hidden creates and modifies, and deletes.
+    pub(super) fn counts(&self) -> [u64; 4] {
+        [self.creates, self.modifies, self.hidden, self.deletes]
+    }
+}
+
 /// Build the expected listing of one case at `dir/expected.changes`.
-fn expected(input: &Path, osmium: &Path, dir: &Path, kept: &mut Kept) -> Result<(), Error> {
+pub(super) fn expected(
+    input: &Path,
+    osmium: &Path,
+    dir: &Path,
+    kept: &mut Kept,
+) -> Result<(), Error> {
     let mut writer = BufWriter::new(File::create(dir.join("expected.changes"))?);
     let mut reader = ListingReader::open(input)?;
     let mut matches = BufReader::new(File::open(osmium)?);

@@ -164,3 +164,29 @@ fn rows_quote_and_escape_key_and_value() {
     assert_eq!(stdout(&["*=*"]), "2\t\"a\\tb\"\t\"x\\ny\\\"\\\\\"\n");
     assert_eq!(stdout(&[]), "2\t\"a\\tb\"\n");
 }
+
+/// A malformed expression is reported as that, also with a `--force` that a run
+/// with no such expression has no use for, and before the input is looked for.
+#[test]
+fn a_malformed_expression_is_reported_before_an_ineffective_force() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let missing = invocation_scratch.path().join("missing.osm.pbf");
+    let refused = |expression: Option<&str>| {
+        let out = CliInvoker::new(&invocation_scratch)
+            .arg("inspect")
+            .arg("tags")
+            .arg(&missing)
+            .arg("--force")
+            .args(expression)
+            .run();
+        let usage = crate::invoker::EXIT_USAGE;
+        assert_eq!(out.status.code(), Some(usage), "{}", out.stderr_str());
+        out.stderr_str()
+    };
+    let force = "'--force' has no effect here";
+    let text = refused(Some("=restaurant"));
+    assert!(text.contains("invalid expression: empty key"), "{text}");
+    assert!(!text.contains(force), "{text}");
+    let text = refused(None);
+    assert!(text.contains(force), "{text}");
+}

@@ -361,6 +361,17 @@ points (2026-12-25); read from source.
 - The module doc of `commands/input_front.rs` has a line far over the usual
   width (the one with `InputSource::open_random_access`), which `brokkr fmt`
   does not wrap. Cosmetic.
+- The test helper `mixed_kind_block` in `commands/check/index.rs` says that
+  every scanner stops at the first element field, the comment on the one in
+  `cli_check_index.rs` says that the scanner cannot see the relation, and a test
+  in `blob_meta/tag_index.rs` says that `scan_group_tag_keys` stops after the
+  ways. The walk in `blob_meta/scan.rs` reads every field and records that the
+  group mixes kinds. Their blocks also have tag keys without values, which the
+  decoder refuses.
+- The module comment of `crates/cli/tests/cli_defensive_input.rs` speaks of two
+  tests and of byte mutation helpers that are still to come. The file has more
+  tests and uses `mutate_blob_header_indexdata` and `mutate_blob_payload`.
+  ADR-0004 sends pending coverage to this comment.
 
 ## CMD-146 - Which missing references check describes can differ between runs
 
@@ -658,3 +669,168 @@ source, not run. Limits, documented or chosen.
 - The hints for a file that declares locations on its ways go by the header. A
   way without any can be in such a file, and a plain export then skips it as
   invalid. The hint says so; nothing looks at the ways.
+
+## CMD-187 - A required field is not looked for in what is not decoded
+
+Reported by: the implementer of refusing elements without a required field
+(2026-12-26); read from source, not run. A chosen limit (ADR-0013;
+`DEVIATIONS.md` says "wherever it is decoded"). Takes a hand-made or damaged
+file.
+
+- Whether `add-locations-to-ways` refuses a plain node without a coordinate
+  depends on the engine. Sparse reads every node blob. External copies a kept
+  node blob raw if no way refers to a node in its ID bucket, so with
+  `--keep-untagged-nodes` the bad node can be in the output. The same goes for a
+  relation without an ID if neither option that scans relations is set. No wrong
+  place or ID is made up.
+- `export --resolve-way-locations` holds a relation blob to its kind with
+  `scan_kinds` (`scan/kinds.rs`), which only frames the relations. A relation
+  without an ID passes there. The export writes no relations.
+
+## CMD-188 - renumber and the readers differ on malformed node fields
+
+Reported by: the implementer of refusing elements without a required field
+(2026-12-26); read from source, not run. Takes a hand-made file.
+
+- `renumber` checks that a plain node has a varint for each coordinate, not
+  that the varint fits 64 bits: `Cursor::read_raw_field` takes one of ten bytes
+  whose value overflows. The output then has a node that every reader refuses,
+  as the input had. The same holds for other fields that the splice copies
+  unread (keys, values, metadata), as its module doc says.
+- A `Node.id` that is not a varint is `InvalidData` ("Node.id is not a varint")
+  in `renumber`, also beside a valid one. The readers skip such a field, so they
+  take the second and refuse the first as `WireFormat` ("Node.id is missing").
+- `renumber` refuses a `DenseNodes` without any `id` field ("no packed ID field
+  in DenseNodes") and takes one with an empty field. The decoder reads both as
+  no nodes, if the other columns are empty.
+
+## CMD-189 - Elements that are lost or refused with no way back
+
+Reported by: the implementer of refusing elements without a required field
+(2026-12-26).
+
+- A limit of old files, read from the tags v0.6.0 and v0.7.1: pbfhogg up to 0.6
+  did not write a way or relation at all if its ID was 0 and it had no tags,
+  references, members or metadata, while the indexdata still counted it.
+  `check --index` reports such a blob. Nothing can bring the element back. IDs
+  of 0 do not occur in OpenStreetMap's own data.
+- An idea, turned down: accept a deleted plain node without coordinates, as
+  libosmium does. It needs a way to say "no location" in all readers, the
+  location stores included, which do not read whether a node is deleted. No
+  writer is known that leaves the coordinates out. If one turns up, start here.
+
+## CMD-190 - Limits in how the result of a published run reaches the caller
+
+Reported by: the implementer of keeping the result of an unsynced publication
+(2026-12-26). Limits, chosen or not defects as far as read.
+
+- `Error::published_result::<T>()` is typed by the caller. A wrong `T` gives
+  `None`, like an error without a result. A `PublishError<T>` for each
+  operation was turned down: it still needs the untyped form to become a
+  `pbfhogg::Error`, and `?` into a `Box<dyn Error>` would hide that error from
+  callers who look for it.
+- The result can only be borrowed from the error. A caller of `select_by_id`
+  who wants to keep `found` has to clone it.
+- `OutputError::RollbackIncomplete` can also leave a new output in place (a
+  lone file replaced without a backup), and it holds no result. In production
+  nothing was found that fails after that rename and before the directory
+  syncs; only the test fault `AfterInstalled` gets there. A step added between
+  them would lose the summary.
+- The `merge-workload` instrument (`crates/bench/src/merge.rs`) prints its
+  numbers only if the output was synced too. Left so on purpose: a run that
+  failed is no measurement.
+
+## CMD-191 - Two errors of add-locations-to-ways say less than they could
+
+Reported by: the implementer of keeping the result of an unsynced publication
+(2026-12-26); read from source, not run.
+
+- A failure in stage 4 of the external join names the file and the offset, not
+  the number of the blob: its work items do not have it, though the header walk
+  that made them did. `reference/pipeline.md`, "Provenance", says so.
+- Unverified: in the node pass of sparse (`node_task`,
+  `commands/altw/passthrough.rs`) a failed read has the context "node pass
+  pread". Whether a user should see that phrase was not looked at.
+
+## CMD-192 - The advice for an export too large omits what history needs
+
+Reported by: the scout of keeping the result of an unsynced publication
+(2026-12-26). Unverified, read from source, not run.
+
+For `SparseExportOverBudget` the command line advises to run
+`add-locations-to-ways` first (`crates/cli/src/exit_code.rs`). If the file
+declares history, that command refuses it without `--keep-untagged-nodes`,
+which the advice does not say. Takes a file with history and ways whose nodes
+do not fit the memory.
+
+## CMD-193 - A false or missing index can leave a user without the repair
+
+Reported by: the implementer of taking impossible indexdata for none
+(2026-12-26); read from source, not run.
+
+- If the header declares `pbfhogg.WayMembers-v1` and a blob of ways has no
+  indexdata, plain `cat` refuses (`Declared::broken_by_unindexed_way_blob` in
+  `commands/cat/mod.rs`), because the new frame would lack field 5 of the blob
+  header. The writer's `reframe_preserving` path, which `cat --reindex` uses,
+  copies that field; if plain `cat` used it for a blob that has the field, it
+  need not refuse. The text ("Give every blob of the input indexdata, or
+  none") names no command that works, and `cat --reindex` does. Takes a file
+  that pbfhogg made with way members and that lost or got false indexdata
+  since.
+- `cat --reindex` refuses a blob that no index describes with a plain
+  `InvalidData` (`commands/cat/reindex.rs`), and the command line adds no
+  advice. Somebody who starts there is not told of `sort
+  --distrust-metadata`; "cannot be reindexed without re-encoding it" only
+  hints at it.
+
+## CMD-194 - An unsupported exclusive publish converts to io::ErrorKind::Other
+
+Reported by: the implementer of taking impossible indexdata for none
+(2026-12-26). A question, not decided.
+
+`OutputError::ExclusivePublishUnsupported` becomes `io::ErrorKind::Other` in the
+conversion to `std::io::Error` (`crates/lib/src/error.rs`). The file system
+cannot do what was asked, so `Unsupported` would fit.
+
+## CMD-195 - Ideas and theoretical edges of claimed counts
+
+Reported by: the implementer of taking impossible indexdata for none
+(2026-12-26) and the spar partner.
+
+- Idea: say in results and summaries how many blobs, or pairs of blobs, were
+  taken on their indexdata, as `blob_pairs_skipped` in `DiffStats` does for one
+  case. A claimed number of 0 says that no unverified count is in a result, not
+  that the answer was independent of indexdata: a claimed kind or range can
+  have decided which blobs were read. A caller who wants a verified answer
+  cannot see that he has one.
+- Theoretical: most operations add up counted elements with plain `+=`, which
+  would wrap in a release build. It takes 2^64 decoded elements. By the letter
+  of ADR-0021 such an internal limit would be checked or argued in one place.
+- Not a fault as far as known: `PrimitiveBlock::from_vec` takes a block of up
+  to 256 MiB, while a blob in a file may decompress to 32 MiB, and the bound on
+  a claimed count goes by the second. It is right for every blob that can be in
+  a file, but somebody who reads only `from_vec` could think it too low.
+
+## CMD-196 - The advised sort may drop way enrichments without saying so
+
+Reported by: the spar partner of taking impossible indexdata for none
+(2026-12-26). Unverified.
+
+`sort --distrust-metadata` may drop way members or shared node pins that the
+input's header declares, where it encodes a way blob anew. The advice for a
+false claim names it as the repair and says nothing of that. By reading, the
+output header then keeps only `LocationsOnWays` (`Plan::ways` in
+`commands/blob_merge.rs`), and `docs/cli/commands.md` says so; no diagnostic for
+the drop was found. Takes a file with these declarations and a blob of several
+kinds or none. To check: what a run writes and says.
+
+## CMD-197 - A false claim of same-kind order was not followed into all readers
+
+Reported by: the scout of taking impossible indexdata for none (2026-12-26),
+extending an observation of an earlier spar partner. Unverified, not run.
+
+`check --ids` judges elements and `diff` orders blobs by their claimed ranges,
+which is the stated contract. `apply-changes` also places its passthrough
+ranges by claims, though a worker can find the falsehood instead, and the
+indexed OSC derivation of `diff` uses the same blob cursor. What either does
+with a file that passes one judgement and fails the other was not tried.

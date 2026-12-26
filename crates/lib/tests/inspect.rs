@@ -883,6 +883,109 @@ fn an_impossible_claim_leaves_no_claims_to_summarize() {
     assert_eq!(claims.nodes.elements_claimed, most);
 }
 
+/// Indexdata that pbfhogg cannot read, of a version it does not know or cut
+/// short, leaves the blob without a claim, as no indexdata does.
+#[test]
+fn unreadable_indexdata_leaves_no_claims_to_summarize() {
+    use crate::common::adversarial::mutate_blob_header_indexdata;
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_indexed_simple_pbf(&input);
+    let bytes = std::fs::read(&input).expect("read");
+    for blob in 1..=3 {
+        for (what, change) in [
+            (
+                "version 0",
+                &(|index: &mut Vec<u8>| index[0] = 0) as &dyn Fn(&mut Vec<u8>),
+            ),
+            ("version 255", &|index| index[0] = 0xff),
+            ("one byte", &|index| index.truncate(1)),
+        ] {
+            let bytes = mutate_blob_header_indexdata(&bytes, blob, |index| {
+                assert!(index.len() >= 26, "blob {blob} has indexdata");
+                change(index);
+            });
+            std::fs::write(&input, bytes).expect("write");
+            assert!(
+                summarize_claims(&input).expect("walk").is_none(),
+                "blob {blob}, {what}"
+            );
+            let summary = summarize_all(&input);
+            assert_eq!(
+                (summary.elements(), summary.indexed_blobs),
+                (6, 2),
+                "blob {blob}, {what}"
+            );
+        }
+    }
+}
+
+/// The numbers that the report prints are places in the file, also behind
+/// frames of unknown type, from the claims and from the decode alike.
+#[test]
+fn the_report_numbers_blobs_by_their_place_behind_unknown_frames() {
+    use crate::common::adversarial::locate_blobs;
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("in.osm.pbf");
+    write_indexed_simple_pbf(&input);
+    let bytes = std::fs::read(&input).expect("read");
+    let frames: Vec<&[u8]> = locate_blobs(&bytes)
+        .iter()
+        .map(|blob| &bytes[blob.frame_start..blob.blob_end])
+        .collect();
+    let unknown = raw_frame("x-vendor", &[0xff; 4]);
+    let [header, nodes, ways, relations] = frames[..] else {
+        panic!("one blob for each kind");
+    };
+    // Ways first, as only a file out of order has its numbers in the text's
+    // list of runs.
+    let bytes = [header, &unknown, ways, &unknown, nodes, relations].concat();
+    std::fs::write(&input, bytes).expect("write");
+
+    for extended in [false, true] {
+        let request = pbfhogg::inspect::InspectRequest {
+            blocks: Some(pbfhogg::inspect::BlockDetail::All),
+            extended,
+            ..Default::default()
+        };
+        let report =
+            pbfhogg::inspect::inspect_report(&input, &request, &crate::common::test_host())
+                .expect("inspect");
+        let json = report.to_json();
+        let numbers = |list: &serde_json::Value, key: &str| -> Vec<u64> {
+            let list = list.as_array().expect("a list");
+            list.iter()
+                .map(|v| v[key].as_u64().expect("a number"))
+                .collect()
+        };
+        let runs = &json["ordering"]["segments_head"];
+        assert_eq!(numbers(runs, "first_block"), [2, 4, 5], "{json}");
+        assert_eq!(numbers(runs, "last_block"), [2, 4, 5], "{json}");
+        assert_eq!(
+            numbers(&json["blocks_detail"], "number"),
+            [2, 4, 5],
+            "{json}"
+        );
+
+        let mut text = Vec::new();
+        report.write_report(&mut text).expect("write to memory");
+        let text = String::from_utf8(text).expect("utf8");
+        assert!(text.contains("block 2  block 4  block 5\n"), "{text}");
+        let rows: Vec<_> = text
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("Block  Type"))
+            .skip(1)
+            .take(3)
+            .map(|line| line.split_whitespace().take(2).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            rows,
+            [["2", "Ways:"], ["4", "DenseNodes:"], ["5", "Relations:"]],
+            "{text}"
+        );
+    }
+}
+
 /// A blob's number is its place in the file, so a frame of unknown type counts
 /// for the number and for nothing else.
 #[test]

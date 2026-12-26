@@ -27,10 +27,10 @@ scout lateral (2026-11-26); read from source.
 
 `crates/lib/tests/fault_extract_input.rs` pins literal open counts
 (`Strategy::opens`, simple sorted 6) and transports (`Route::transports`) on
-fixtures whose every kind the fused planner admits. Its module doc says a kind
-the planner refuses "takes a classify and a write descriptor", but no cell
-drives that route on sorted input: neither a wholly unindexed sorted file nor
-an indexed one with an overlap that skips a blob or a component over
+fixtures whose every kind the fused planner admits, and pins simple on wholly
+unindexed input, sorted or not. Its module doc says a kind the planner refuses
+"takes a classify and a write descriptor", but no cell drives that route on
+sorted indexed input: an overlap that skips a blob or a component over
 `EXTRACT_FUSED_COMPONENT_MAX`. That route has CLI and library parity tests
 (`classify_then_write` in `crates/cli/tests/cli_extract.rs`,
 `non_indexed_parity.rs`) but no pinned-input or cancellation cell, and real-data
@@ -124,17 +124,6 @@ Reported by: the scouts, implementers and spar partners of the `subset` and
 
 Kind: coverage gap.
 
-## VER-181 - verify has no time-filter check
-
-Reported by: the implementer of the `subset` filter entry points (2026-12-25);
-read from source.
-
-`brokkr run verify` has no check for time-filter, so nothing compares it with
-osmium on real data. Not measured whether the denmark files would allow one:
-they have no history.
-
-Kind: coverage gap.
-
 ## VER-182 - fixed-resources-executor proves nothing on a dataset without nodes or ways
 
 Reported by: the implementer of the `transform` entry points (2026-12-25); not
@@ -143,100 +132,6 @@ checked.
 The library scenario `fixed-resources-executor` now filters nodes and ways, so
 on a raw dataset that has neither it proves nothing, as its module comment
 says. Whether it should build its own input instead was not considered.
-
-Kind: coverage gap.
-
-## VER-184 - repack, degrade and add-locations-to-ways promises no library test holds
-
-Reported by: the implementer of the last `transform` entry points (2026-12-25);
-from test names, best effort.
-
-- No library test runs `repack` or `degrade` with a named output backend.
-- None shows that `add_locations_to_ways` drops, or warns of, prepass fields
-  that the input has and the run does not renew, which its docs promise.
-
-Kind: coverage gap.
-
-## VER-185 - verify compares neither forced add-locations-to-ways nor digest
-
-Reported by: the implementers of the last `transform` entry points and of the
-`inspect` digest (2026-12-25 and 2026-12-26); read from source.
-
-`crates/verify` passes `--force` on unindexed input for other commands but not
-for add-locations-to-ways, so that route is never compared with osmium on real
-data. `digest` has no check of its own; only the add-locations-to-ways check
-uses its full form.
-
-Kind: coverage gap.
-
-## VER-186 - Behaviour of the inspect operations that no test pins
-
-Reported by: the implementer of the `inspect` entry points (2026-12-26); not
-checked beyond test names.
-
-- That a malformed tag expression is refused before an ineffective `--force` in
-  `inspect tags`. The library test for a malformed expression is gone, since the
-  library now takes parsed expressions; a command line test remains.
-- That `ErrorKind::Panicked` ends the call for the paired ID and reference check
-  even where one check has an outcome. `Internal` is tested in the rule and in
-  one phase, neither in the pass over an unindexed file. A panicking worker is
-  raised again by `threads.rs` and may never arrive there as an error.
-- `check_ids` alone takes damaged blobs in file order, after what the header
-  walk refuses, so it should name the same fault every run. Its docs do not
-  promise that and no test was looked for.
-- `inspect --show` prints after the run is decided, so a run cancelled at the
-  last moment no longer prints and then fails. No test covers it.
-- `FoundElement` has no census ticket on purpose. The test shows that the
-  invocation can be sealed while one is kept, which it could with a ticket too.
-- No test replaces the input between the two reads of `inspect_get` (the report
-  shares the code and has one), gives a blob all of the construction, timestamp
-  and coordinate faults at once, gives `summarize_blob_indexes` indexdata that
-  is there and cannot be read, or checks the report text's block numbers behind
-  a frame of an unknown type.
-
-Kind: coverage gap.
-
-## VER-187 - verify has no check for inspect beyond inspect tags
-
-Reported by: the implementers of the `inspect` entry points (2026-12-26).
-
-`brokkr run verify` compares none of `inspect --show`, `inspect --nodes` or the
-report with another tool. The count and ranges of nodes, and the report's
-counts, box, timestamps and order, could be compared with `osmium fileinfo -e
--j`, and one element with `osmium getid -f opl`; both were done by hand on the
-indexed Denmark file and agreed. The histogram and the packed bytes of
-`--nodes` have no other tool to compare with.
-
-Kind: coverage gap.
-
-## VER-188 - Failure paths of the export operations that no test drives
-
-Reported by: the implementer of the `geojson` entry points (2026-12-26).
-
-- No test cancels from inside the writer, at a chosen write or at the flush,
-  for `export` or `locate_and_export_ways`. The cancel sweeps trip at
-  checkpoints and look at files and scratch, not at what a writer has got.
-- No test has a writing failure in `locate_and_export_ways` together with a
-  refused element. Missing nodes against refused elements is ordered by a CLI
-  test, and missing nodes against writing failures by a library test.
-
-Kind: coverage gap.
-
-## VER-190 - verify cannot judge hidden creates and modifies in a change file
-
-Reported by: the implementer of the count-overflow fix and its spar partner
-(2026-12-26).
-
-- `crates/verify/src/checks/apply_model.rs` refuses a change file with a create
-  or modify whose `visible` is not `true`, as undefined in pbfhogg. It is
-  defined: `visible="false"` is a deletion. So `brokkr run verify apply-changes`
-  cannot judge such a file, nor the pairing of filtering changes and then
-  applying them. `reference/verify.md` states the exclusion. Spellings other
-  than `true` and `false` stay out of reach, since libosmium refuses them.
-- Denmark's change file holds no hidden create or modify, so
-  `verify tags-filter --input-kind osc` passed with none of them; other datasets
-  were not looked at. A small fixed fixture inside the check, as `merge-changes`
-  has, would cover them.
 
 Kind: coverage gap.
 
@@ -340,4 +235,58 @@ rules may also have been written from the code and not from the format, and
 could hide a fault in the same way. Nobody has compared them with the format.
 
 Kind: not verified.
+
+## VER-198 - A test of malformed input can pass for another fault than its own
+
+Reported by: the implementer of refusing elements without a required field
+(2026-12-26).
+
+- The test helper `scan_block_tags` (`blob_meta/mod.rs`) returns an `Option`
+  and drops the error, so a test asserting "no tag index for a group of mixed
+  kinds" also passes for a block refused as malformed. The fixtures that did so
+  now have valid elements; a helper that fails on an error would hold them to
+  it. Others may do the same; not swept.
+- Since a required field is refused, malformed-input tests whose fixtures lacked
+  one met that fault first. They were found by making the refusal panic and
+  reading which tests of the fast tier failed. `tier2`, `tier3` and `serial`
+  were not looked through this way.
+- An idea, not worked out: no sweep looks for a test refused for another reason
+  than the one it names. Comparing only the discriminant of the error kind, as
+  `selected_fields_preserve_error_kinds_for_malformed_tags_and_metadata` does
+  (`read/block.rs`), cannot show it.
+
+Kind: weak tests.
+
+## VER-199 - Reports after a publication and second reads that no test drives
+
+Reported by: the implementer of keeping the result of an unsynced publication
+(2026-12-26).
+
+- `crates/lib/tests/reread_errors.rs` cuts a file short from an instrument
+  marker to make one later read fail. No other pass that reads a blob again has
+  such a test (`apply-changes`, `cat --dedupe`, `sort`, `renumber`, the
+  external join). The spar partner read them and found they locate their
+  errors; nothing was run. An idea.
+- `a_published_but_unsynced_run_reports_what_it_wrote`
+  (`cli_output_contract.rs`) leaves the index builder's wall time line out of
+  its comparison, and no row makes `renumber` print its warnings after the
+  summary.
+
+Kind: coverage gap.
+
+## VER-200 - Two refusals around claimed counts that no test reaches
+
+Reported by: the implementer of taking impossible indexdata for none
+(2026-12-26).
+
+- A sum of claims that does not fit 64 bits takes 2^39 blobs since one claim is
+  bounded by 2^25, so it cannot be tested end to end. `add_claimed`
+  (`blob_meta/mod.rs`) has a unit test; that each operation puts the error at
+  its input is read from source only.
+- `degrade --corrupt-indexdata` lowers the claimed count where raising it would
+  pass what a reader takes for a claim (`corrupted_index` in
+  `commands/degrade/mod.rs`). No test reaches that branch: the honest indexdata
+  would have to claim more than about 32.5 million elements in one blob.
+
+Kind: coverage gap.
 

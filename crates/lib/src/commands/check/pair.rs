@@ -866,6 +866,52 @@ struct UnindexedPairBlob {
     refs: Option<Result<refs::UnindexedBlobResult>>,
 }
 
+/// What each check is left with once the one read of an unindexed file is
+/// over: `refs_failed` is what the reference check met in a blob, `phase` what
+/// ended the read for both, and `ids_stopped` is unset exactly while the ID
+/// check reads. The reference check's own failure came first, whatever ended
+/// the read after it. A defect ends the call: here, or as the outcome this
+/// returns for [`IdAndReferenceOutcomes::settled`] to raise.
+fn settle_unindexed(
+    mut refs: RefsState,
+    refs_failed: Option<crate::Error>,
+    phase: Result<()>,
+    ids_stopped: &mut Option<StoppedCheck>,
+) -> Result<RefsState> {
+    let ids_reads = ids_stopped.is_none();
+    if let Some(error) = refs_failed {
+        refs = RefsState::Done(Err(error));
+    }
+    let Err(error) = phase else {
+        return Ok(refs);
+    };
+    if error.is_defect() {
+        return Err(error);
+    }
+    match StoppedCheck::from_error(&error) {
+        Some(stopped) => {
+            if refs.is_live() {
+                refs = RefsState::Done(Ok(CheckOutcome::Stopped(stopped.clone())));
+            }
+            if ids_reads {
+                *ids_stopped = Some(stopped);
+            }
+        }
+        None if ids_reads => {
+            return Err(match refs {
+                RefsState::Done(Err(defect)) if defect.is_defect() => defect,
+                _ => error,
+            });
+        }
+        None => {
+            if refs.is_live() {
+                refs = RefsState::Done(Err(error));
+            }
+        }
+    }
+    Ok(refs)
+}
+
 /// An unindexed file (module documentation, "Unindexed input"): one pass
 /// over every blob for both checks, then the reference check's re-reads of
 /// the judgements it dropped and its report. Returns the ID check's merged
@@ -1019,37 +1065,9 @@ fn unindexed_pass(
     host.invocation
         .counter("checkpair_physical_blobs", blobs.len() as u64);
 
-    // The reference check's own failure came first, whatever ended the
-    // pass after it.
-    if let Some(error) = refs_failed {
-        refs = RefsState::Done(Err(error));
-    }
-    if let Err(error) = phase {
-        if error.is_defect() {
-            return Err(error);
-        }
-        match StoppedCheck::from_error(&error) {
-            Some(stopped) => {
-                if refs.is_live() {
-                    refs = RefsState::Done(Ok(CheckOutcome::Stopped(stopped.clone())));
-                }
-                if ids_reads {
-                    *ids_stopped = Some(stopped);
-                }
-            }
-            None if ids_reads => {
-                return Err(match refs {
-                    RefsState::Done(Err(defect)) if defect.is_defect() => defect,
-                    _ => error,
-                });
-            }
-            None => {
-                if refs.is_live() {
-                    refs = RefsState::Done(Err(error));
-                }
-            }
-        }
-    } else if ids_reads {
+    let refs = settle_unindexed(refs, refs_failed, phase, ids_stopped)?;
+    // Unstopped, the ID check has read every blob.
+    if ids_stopped.is_none() {
         verify_ids::check_type_order(
             &spans,
             &mut scanned.type_order,
@@ -1094,7 +1112,7 @@ fn unindexed_pass(
 mod tests {
     use super::{
         CheckOutcome, IdAndReferenceOutcomes, Judge, PhaseBlobs, PhaseRun, RefsState, Scanned,
-        Sets, Settle, Tally, note_failure,
+        Sets, Settle, Tally, note_failure, settle_unindexed,
     };
     use crate::commands::check::{StopReason, StoppedCheck};
     use crate::{ElementKind, Error, ErrorKind};
@@ -1111,9 +1129,11 @@ mod tests {
         Err(Error::invalid_data(what))
     }
 
-    fn broken<R>(what: &'static str) -> crate::Result<CheckOutcome<R>> {
-        Err(Error::internal(what))
-    }
+    /// Both kinds of defect.
+    const DEFECTS: [fn(&'static str) -> Error; 2] = [
+        |what| Error::internal(what),
+        |what| Error::panicked("a worker", what.into()),
+    ];
 
     /// An error of one check stays beside the outcome of the other, a stop
     /// included. The call fails where neither has one, with the ID check's.
@@ -1141,17 +1161,21 @@ mod tests {
     /// A defect is kept over the failures before it, and nothing over it.
     #[test]
     fn a_defect_replaces_an_earlier_failure() {
-        let mut failed = None;
-        for (error, kept) in [
-            (Error::invalid_data("first"), "first"),
-            (Error::invalid_data("second"), "first"),
-            (Error::internal("defect"), "defect"),
-            (Error::internal("another"), "defect"),
-            (Error::invalid_data("last"), "defect"),
-        ] {
-            note_failure(&mut failed, error);
-            let text = failed.as_ref().expect("a failure").to_string();
-            assert!(text.contains(kept), "{text}");
+        for defect in DEFECTS {
+            for another in DEFECTS {
+                let mut failed = None;
+                for (error, kept) in [
+                    (Error::invalid_data("first"), "first"),
+                    (Error::invalid_data("second"), "first"),
+                    (defect("defect"), "defect"),
+                    (another("another"), "defect"),
+                    (Error::invalid_data("last"), "defect"),
+                ] {
+                    note_failure(&mut failed, error);
+                    let text = failed.as_ref().expect("a failure").to_string();
+                    assert!(text.contains(kept), "{text}");
+                }
+            }
         }
     }
 
@@ -1174,14 +1198,17 @@ mod tests {
             run(Err(data()), Some(data())),
             (None, [text("data"), text("data")])
         );
-        assert_eq!(
-            run(Err(Error::internal("read")), Some(data())),
-            (text("read"), [None, text("data")])
-        );
-        assert_eq!(
-            run(Err(data()), Some(Error::internal("judge"))),
-            (text("judge"), [text("data"), None])
-        );
+        for defect in DEFECTS {
+            let expected = text(&defect("a defect").to_string());
+            assert_eq!(
+                run(Err(defect("a defect")), Some(data())),
+                (expected.clone(), [None, text("data")])
+            );
+            assert_eq!(
+                run(Err(data()), Some(defect("a defect"))),
+                (expected, [text("data"), None])
+            );
+        }
     }
 
     /// A phase that ends in a defect ends the call, also where only the
@@ -1228,17 +1255,142 @@ mod tests {
 
     /// A defect ends the call, whatever the other check has to show.
     #[test]
-    fn an_internal_error_of_either_check_fails_the_call() {
-        for (ids, references) in [
-            (broken("defect"), Ok(stopped())),
-            (Ok(stopped()), broken("defect")),
-            (failed("ids"), broken("defect")),
-            (broken("defect"), failed("refs")),
-        ] {
-            crate::test_support::assert_err_kind!(
-                IdAndReferenceOutcomes::settled(ids, references),
-                ErrorKind::Internal { msg, .. } if msg == "defect",
-            );
+    fn a_defect_of_either_check_fails_the_call() {
+        for defect in DEFECTS {
+            for (ids, references) in [
+                (Err(defect("defect")), Ok(stopped())),
+                (Ok(stopped()), Err(defect("defect"))),
+                (failed("ids"), Err(defect("defect"))),
+                (Err(defect("defect")), failed("refs")),
+            ] {
+                let error = IdAndReferenceOutcomes::settled(ids, references)
+                    .expect_err("a defect fails the call");
+                assert!(error.is_defect(), "{error:?}");
+            }
         }
+    }
+
+    /// The one read of an unindexed file: whichever way a defect reaches its
+    /// end, the call fails with it, beside a check that stopped or failed
+    /// before, a read that failed after it, and an ID check that still reads.
+    #[allow(clippy::too_many_lines)] // one table
+    #[test]
+    fn a_defect_in_the_read_of_an_unindexed_file_fails_the_call() {
+        let call = |ids: Option<StoppedCheck>, refs, refs_failed, phase| {
+            let mut ids_stopped = ids;
+            let refs = settle_unindexed(refs, refs_failed, phase, &mut ids_stopped)?;
+            let RefsState::Done(references) = refs else {
+                panic!("the reference check has ended");
+            };
+            let ids = Ok(CheckOutcome::Stopped(ids_stopped.expect("ended too")));
+            IdAndReferenceOutcomes::settled(ids, references)
+        };
+        let live = || RefsState::Live {
+            sets: Sets::allocate(
+                0,
+                Judge {
+                    check_relations: true,
+                    limit: Some(0),
+                },
+            ),
+            tally: Tally::default(),
+        };
+        let stop = || {
+            let CheckOutcome::Stopped(stop) = stopped::<()>() else {
+                unreachable!("stopped");
+            };
+            stop
+        };
+        let partial = || crate::error::new_partial_indexdata("some blobs have none");
+        assert!(
+            StoppedCheck::from_error(&partial()).is_some(),
+            "a stop, not a failure"
+        );
+        let data = || Error::invalid_data("data");
+
+        for defect in DEFECTS {
+            let defect = || defect("defect");
+            for (what, ids, refs, refs_failed, phase) in [
+                ("read", None, live(), None, Err(defect())),
+                (
+                    "read, refs failed",
+                    None,
+                    live(),
+                    Some(data()),
+                    Err(defect()),
+                ),
+                (
+                    "read, refs stopped",
+                    None,
+                    RefsState::Done(Ok(stopped())),
+                    None,
+                    Err(defect()),
+                ),
+                (
+                    "read, refs failed in an earlier phase",
+                    None,
+                    RefsState::Done(failed("earlier")),
+                    None,
+                    Err(defect()),
+                ),
+                (
+                    "read, ids stopped",
+                    Some(stop()),
+                    live(),
+                    None,
+                    Err(defect()),
+                ),
+                (
+                    "judged, then a stop",
+                    None,
+                    live(),
+                    Some(defect()),
+                    Err(partial()),
+                ),
+                (
+                    "judged, then a failure",
+                    None,
+                    live(),
+                    Some(defect()),
+                    Err(data()),
+                ),
+                (
+                    "judged, ids stopped",
+                    Some(stop()),
+                    live(),
+                    Some(defect()),
+                    Ok(()),
+                ),
+                (
+                    "judged, ids stopped, then a failure",
+                    Some(stop()),
+                    live(),
+                    Some(defect()),
+                    Err(data()),
+                ),
+            ] {
+                let error = call(ids, refs, refs_failed, phase).expect_err(what);
+                assert!(error.is_defect(), "{what}: {error:?}");
+            }
+        }
+
+        // Without a defect the first failure of each check is its own.
+        let outcomes = call(
+            Some(stop()),
+            live(),
+            Some(Error::invalid_data("a ref")),
+            Err(data()),
+        )
+        .expect("the ID check has an outcome");
+        crate::test_support::assert_err_kind!(
+            outcomes.references,
+            ErrorKind::InvalidData { msg, .. } if msg == "a ref",
+        );
+        crate::test_support::assert_err_kind!(
+            call(None, live(), Some(Error::invalid_data("a ref")), Err(data())),
+            ErrorKind::InvalidData { msg, .. } if msg == "data",
+        );
+        let outcomes = call(None, live(), None, Err(partial())).expect("both stopped");
+        assert!(outcomes.references.expect("stopped").report().is_none());
     }
 }

@@ -158,3 +158,89 @@ fn external_altw_writes_through_the_named_backend() {
         },
     );
 }
+
+/// Run `write` with the backend left open and with each buffered-I/O backend
+/// named: the one named is the one that writes, left open it is the buffered
+/// one, and the bytes are the same.
+#[cfg(feature = "transform")]
+fn buffered_when_open(
+    what: &str,
+    dir: &std::path::Path,
+    write: impl Fn(Option<OutputBackend>, pbfhogg::Output, &pbfhogg::host::Host) -> pbfhogg::Result<()>,
+) {
+    let mut expected = None;
+    for (backend, parallel) in [
+        (None, false),
+        (Some(OutputBackend::Buffered), false),
+        (Some(OutputBackend::Parallel), true),
+    ] {
+        let host = common::test_host();
+        let output = dir.join(format!("{what} {backend:?}.osm.pbf"));
+        write(backend, common::out(&output), &host)
+            .unwrap_or_else(|e| panic!("{what}, {backend:?}: {}", e.report()));
+        assert_eq!(
+            wrote_in_parallel(&host.invocation),
+            parallel,
+            "{what}, {backend:?}: written through the parallel writer"
+        );
+        let bytes = std::fs::read(&output).expect("read output");
+        assert!(
+            *expected.get_or_insert_with(|| bytes.clone()) == bytes,
+            "{what}, {backend:?}: another output"
+        );
+    }
+}
+
+#[cfg(feature = "transform")]
+#[test]
+fn repack_writes_through_the_named_backend() {
+    use pbfhogg::transform::{RepackOptions, repack};
+
+    let dir = common::test_scratch();
+    let input = dir.path().join("base.osm.pbf");
+    common::write_base_pbf(&input);
+    buffered_when_open("repack", dir.path(), |backend, output, host| {
+        let options = RepackOptions {
+            elements_per_blob: std::num::NonZeroUsize::new(3).expect("not zero"),
+            backend,
+            ..RepackOptions::default()
+        };
+        repack(&input, output, &options, host).map(drop)
+    });
+}
+
+/// Both routes of `degrade`: the one that edits blob headers and copies the
+/// data, and the one that encodes every element anew.
+#[cfg(feature = "transform")]
+#[test]
+fn degrade_writes_through_the_named_backend() {
+    use pbfhogg::transform::{DegradeFlags, DegradeOptions, Reencode, degrade};
+
+    let dir = common::test_scratch();
+    let input = dir.path().join("base.osm.pbf");
+    common::write_base_pbf(&input);
+    for (what, flags) in [
+        (
+            "headers",
+            DegradeFlags {
+                strip_indexdata: true,
+                ..DegradeFlags::default()
+            },
+        ),
+        (
+            "reencode",
+            DegradeFlags {
+                reencode: Some(Reencode::default()),
+                ..DegradeFlags::default()
+            },
+        ),
+    ] {
+        buffered_when_open(what, dir.path(), |backend, output, host| {
+            let options = DegradeOptions {
+                backend,
+                ..DegradeOptions::default()
+            };
+            degrade(&input, output, flags, &options, host).map(drop)
+        });
+    }
+}

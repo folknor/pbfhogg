@@ -127,6 +127,9 @@ established.
 - The diagnostics of `add_locations_to_ways` say "index type sparse", and its
   refusals and stage errors say "force" or "even when forced"
   (`commands/altw/external/mod.rs`), which are command line terms.
+- Refusals of `inspect::digest` name the commands `digest` and `diff`
+  (`commands/digest.rs`: the sort claim, a block of mixed kinds, and others).
+  The texts of the library have not been swept for more of the same.
 
 ## CMD-133 - A polygon ring of a few decimicrodegrees has no orientation
 
@@ -337,6 +340,27 @@ points (2026-12-25); read from source.
 - `reference/performance/export.md` and `add-locations-to-ways.md` name
   `df98b8d1`, an amended commit that cannot be looked up elsewhere. The landed
   commit with the same code is `8b4f9e50`.
+- `DEVIATIONS.md` disagrees with itself on the indexed text diff. "diff PBF:
+  full validation for decoded indexed text blocks" says every decoded block is
+  fully validated; "diff text: indexed metadata is checked when a version is
+  printed" describes a narrower check, which is the later change.
+- The `wontfix(fd-per-call)` comment of `pread_execute`
+  (`commands/extract/common.rs`) says simple extract calls it three times. The
+  number of calls depends on the route and the kinds read. The reasoning about
+  the cost of an open does not.
+- `notes/todo.md`, "`--direct-io` at planet", lists merge-changes as not
+  measured. That command has no `--direct-io`.
+- `docs/cli/commands.md`, "digest", does not list among the refusals of the
+  full form a claimed timestamp whose milliseconds do not fit 64 bits. The
+  library docs do.
+- The text of `OversizePart::HeaderWayMembers` (`error.rs`) and the docs of the
+  variant say the `WayMembers-v1` bitmap cannot be dropped without misreporting
+  way-member nodes. A way blob without a payload, in a file that declares the
+  feature, is refused by the readers that check, so the fault of dropping it
+  would be an output that does not hold what its header declares.
+- The module doc of `commands/input_front.rs` has a line far over the usual
+  width (the one with `InputSource::open_random_access`), which `brokkr fmt`
+  does not wrap. Cosmetic.
 
 ## CMD-146 - Which missing references check describes can differ between runs
 
@@ -564,21 +588,6 @@ Reported by: the scout and spar partner of the count-overflow fix (2026-12-26).
   previous output; a mount point there may fail the rename. ADR-0017 records
   the gap.
 
-## CMD-171 - A node or relation without its ID is read as ID 0
-
-Reported by: the implementer of the located export, with its spar partner
-(2026-12-26); read from source, not run. A silent wrong answer on a hand-made
-file.
-
-A plain node, a dense group or a relation without its required ID is read as
-ID 0, and a plain node without `lat` or `lon` as 0 (`WireNode::parse` and
-`WireRelation::parse` in `read/wire.rs` start from 0). Such a file can give a
-way a made-up location in an export or in `add_locations_to_ways`, with no
-missing node reported. A way without its ID is refused; DEVIATIONS.md records
-that the others are not, and osmium reads them alike. The check is one
-comparison each, but plain nodes are parsed per element, so its cost needs a
-look. The partner wanted this fixed early.
-
 ## CMD-172 - The ID sets of the sparse location join have no bound
 
 Reported by: the implementer of the located export (2026-12-26); read from
@@ -615,17 +624,6 @@ advises `--index-type external` (`altw.external_hint`: the condition in
 `commands/altw/mod.rs` does not look at `allow_unindexed`, the flag text is in
 `crates/cli/src/host.rs`). `--index-type external` is refused together with
 `--force`. Leaving out `--index-type` works.
-
-## CMD-175 - The history refusal of add-locations-to-ways is recognised by its text
-
-Reported by: the implementer of the located export, with its spar partner
-(2026-12-26). A design weakness, not a defect seen.
-
-`run_add_locations_to_ways` (`crates/cli/src/lib.rs`) adds its hint about
-`--keep-untagged-nodes` where the `InvalidArgument` message contains the name of
-the header feature. The library has no typed kind for "this operation needs an
-option for history". One would serve `apply-changes` and `check --locations`
-too.
 
 ## CMD-176 - DEVIATIONS.md says more than osmium does about duplicate node IDs
 
@@ -702,3 +700,72 @@ source, not run. Limits, documented or chosen.
 - The hints for a file that declares locations on its ways go by the header. A
   way without any can be in such a file, and a plain export then skips it as
   invalid. The hint says so; nothing looks at the ways.
+
+## CMD-182 - A blob that claims no elements hides that a claim was used
+
+Reported by: the implementer of keeping claimed counts apart, with its spar
+partner, and the scout of that work (2026-12-26); read from source, not run. A
+defect on input with false indexdata.
+
+The summaries of `diff`, `apply-changes`, `sort`, `cat --dedupe`, `getid
+--invert` and `add-locations-to-ways` have a line for unverified numbers, and
+the command line its `cli.unverified_indexdata` note, only where a claimed
+number is above 0. A blob that is not empty but claims 0 elements is copied or
+skipped, nothing is counted for it, and nothing says so.
+
+Two ways to fix it: treat an impossible count (0, or one element with two
+different IDs) as an unreadable index in `BlobIndex::deserialize`
+(`blob_meta/mod.rs`), which changes when files count as partially indexed; or
+let results and summaries say how many blobs (or pairs of blobs) were taken on
+their indexdata, as `blob_pairs_skipped` in `DiffStats` does for one case. The
+second is also an idea on its own: a caller who wants a verified answer could
+see that nothing was unverified, which a claimed number of 0 does not show.
+
+## CMD-183 - A refusal of claims that do not fit points nowhere
+
+Reported by: the implementer of keeping claimed counts apart (2026-12-26); read
+from source.
+
+The refusal of claims whose sum does not fit 64 bits names the blob where the
+sum stops fitting. The false claim can be in an earlier one, which the message
+only implies ("the ... up to this one"). It is a plain `InvalidData`, so
+`hint_for` (`crates/cli/src/exit_code.rs`), which goes by the kind, adds no
+pointer to `check --index`. A kind of its own, or a hint by the operation,
+would give one.
+
+## CMD-184 - Malformed input becomes `io::ErrorKind::Other`
+
+Reported by: the implementer of the error-kind decisions (2026-12-26); read from
+source, not run.
+
+`From<Error> for io::Error` (`error.rs`) names some kinds and sends the rest to
+`Other`. Among the rest are faults of the file: `MissingHeader`, `WireFormat`,
+`Blob`, `StringtableUtf8`, `StringtableIndexOutOfBounds` and
+`UnsupportedRequiredFeature`. A consumer that converts and matches on the
+`io::ErrorKind` cannot tell them from an internal error, while `InvalidData`,
+`MissingFeature` and others are `InvalidData`.
+
+## CMD-185 - The advice for a false claim can offer a repair that fails
+
+Reported by: the implementer of the error-kind decisions (2026-12-26); read from
+source, not run. Takes a hand-made or damaged file.
+
+For `IndexdataMismatch` the command line advises `pbfhogg cat --reindex`
+(`REINDEX_ADVICE` in `crates/cli/src/exit_code.rs`), "when every data block can
+be described by one index". A user cannot judge that from the error. For a blob
+of mixed kinds, or an empty blob with indexdata, the command refuses. `sort
+--distrust-metadata` rewrites such blocks, if the file may be sorted.
+
+An idea beside it: the advice names `--distrust-metadata` only for `inspect
+--show`. `tags-filter`, `sort` and the reports of `inspect` have the flag too
+and could go on with it.
+
+## CMD-186 - check --ids may pass a file that diff refuses as unsorted
+
+Reported by: the spar partner of the error-kind decisions (2026-12-26). Not
+verified: read from source, not run. Takes a hand-made file.
+
+An empty blob whose indexdata claims the right kind and a range of IDs that goes
+back passes `check --ids`, which orders IDs by the elements, while `diff` weighs
+the claimed ranges of blobs against each other. `check --index` reports the
+blob.

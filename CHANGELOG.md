@@ -471,7 +471,12 @@ In `geojson`:
   sum stops fitting. `apply-changes` and `diff -c`
   could report a wrong number, and `sort`, `cat --dedupe` and `getid --invert`
   reported the largest one. `diff -q` reports none, and refuses the file too.
-- A way without an ID is refused wherever ways are decoded. It was read as way 0.
+- An element without an ID is refused wherever it is decoded, and so is a node that
+  is stored on its own, not packed with others, and lacks its latitude or longitude.
+  They were read as 0, so that `add-locations-to-ways` and
+  `export --resolve-way-locations` could give a way a made-up place. pbfhogg up to
+  0.6 could leave out the ID of a way or relation whose ID is 0. If you have such a
+  file, `repack` of 0.7 puts it back.
 - `export --resolve-way-locations` is faster if it exports only some of the ways, and
   refuses a way that carries some locations but not one for each of its nodes.
 - `cat --type node,way,relation` now writes what `cat` without `--type` writes.

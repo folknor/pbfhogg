@@ -1772,6 +1772,33 @@ plus the change, built in the main tree. No trim of its own.
 No cost: the variant is faster, by an amount within the run-to-run spread
 these cells show, so no gain is claimed either.
 
+### Required IDs and coordinates checked at element parse (bygg, 2026-12-26, against `0695d8b3`)
+
+The parsers of plain nodes and relations refuse a message without its ID or, for
+a node, without a coordinate, where they started from 0. They now track whether
+each of the fields was there and look at the end of the message. Ways did so
+already for their ID. The variant is the commit that added this section.
+
+Files as others write them pack their nodes, so there only relations pay. The
+worst case is a file without packed nodes. Such a Denmark was made with
+`cat --clean version --compression none` from `denmark-20260220-seq4704`
+(59.2 M elements), which leaves the parse a large part of the wall. `--rounds`
+with both arms from `--commit`, walls in ms, medians:
+
+| cell | rounds | `0695d8b3` | variant | variant slower in | invocation |
+|---|---|---|---|---|---|
+| `index-integrity`, plain nodes | 10 | 217.3 | 216.7 | 5 | `e08b4b0c` |
+| `locate-export`, plain nodes, direct, `highway=motorway` | 10 | 202.6 | 203.3 | 8 | `7e972a78` |
+| `file-info` tags of relations, Germany | 10 | 82.3 | 81.0 | 3 | `1a14c04a` |
+| `index-integrity`, Germany | 6 | 948.1 | 925.3 | 1 | `1d9a7d7e` |
+
+No cost on the files as they come, and no gain claimed there. On the file of
+plain nodes the located export was slower in 8 of 10 rounds, the median pair
+by 2.3 ms, so a cost of about 1 % is possible there. `embed-locations` on that
+file resolved nothing: whole runs fell into two groups, about 0.9 s and 1.4 to
+1.8 s, in both arms (`b7569b53`), and runs stopped after the node pass came out
+in steps of 100 ms (`2416060c`).
+
 ### Element parse and re-encode refusals checked in release (bygg, 2026-11-08, `5a9d40e4` vs `85c1428c`)
 
 The pair brackets exactly three changes (`5a9d40e4` itself touches only

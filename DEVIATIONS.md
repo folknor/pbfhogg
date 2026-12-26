@@ -1605,13 +1605,30 @@ pbfhogg keeps the four stored values exactly. `degrade`'s header-only
 passthrough does not decode the header, so `--strip-bbox` there removes a
 malformed bbox without refusing it.
 
-## PBF decoding: a way without an ID is refused
+## PBF decoding: a required field that is absent is refused
 
-`Way.id` is a required field, and a way message without one is refused wherever
-ways are decoded. libosmium reads it as way 0, which protobuf's own parser would not
-hand over. Such a way would otherwise be exported, indexed and looked up as
-another object. The same omission in a plain node or a relation is still read
-as 0.
+`Node.id`, `Node.lat`, `Node.lon`, `Way.id` and `Relation.id` are `required` in
+the format. A message without one of them, or with it only in another wire
+type, is refused wherever it is decoded, by the indexdata scan too, and the
+error names the field. Protobuf's own parser hands over no such message either.
+Read as 0, the element would be exported, indexed and looked up as another
+object, or the node would lie where the block's offsets put a raw 0. A field
+that is there with the value 0 is valid. Packed nodes need no such rule: their
+IDs decide how many there are, and coordinate columns of another length are
+refused.
+
+libosmium reads a missing ID of any kind as 0. It refuses a visible plain node
+without a coordinate, as pbfhogg does, and accepts one that it reads as
+deleted. pbfhogg refuses that as well: the format has no exception for it, neither libosmium nor
+pbfhogg writes one, and a reader that skips metadata, as those that look up
+locations do, would take the made-up place for a real one.
+
+A blob that is copied or skipped without decoding it is not looked at, so
+whether a command refuses such a file depends on the blobs it decodes. pbfhogg
+up to 0.6 could write a way or relation with the ID 0 without its ID field, so
+one in such a file is refused. pbfhogg 0.7 reads it as 0, and its `repack`
+writes the field. An element with nothing else in it was not written at all,
+and no version can bring it back.
 
 ## PBF decoding: a group holding several element fields is read in kind order
 

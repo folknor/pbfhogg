@@ -390,8 +390,8 @@ mod tests {
         }
         // Way message: field 1 (id) 1, field 2 (keys) packed [1].
         let way = [0x08u8, 0x01, 0x12, 0x01, 0x01];
-        // Relation message: field 2 (keys) packed [2].
-        let rel = [0x12u8, 0x01, 0x02];
+        // Relation message: field 1 (id) 1, field 2 (keys) packed [2].
+        let rel = [0x08u8, 0x01, 0x12, 0x01, 0x02];
         let mut group = Vec::new();
         group.push(0x1A); // field 3, LEN
         group.push(u8::try_from(way.len()).unwrap());

@@ -548,7 +548,7 @@ fn assert_refused(out: &crate::invoker::CliOutput, needle: &str, context: &str) 
     assert_eq!(
         out.status.code(),
         Some(EXIT_FAILED),
-        "{context}: a bad string index must be refused, not re-encoded as \"\"; stderr:\n{stderr}"
+        "{context}: must be refused; stderr:\n{stderr}"
     );
     assert!(
         stderr.contains(needle),
@@ -1121,4 +1121,163 @@ fn apply_changes_refuses_a_bad_string_index_in_a_rewritten_blob() {
         &RawSid::NodeKey.refusal(1 << 31),
         "NodeKey index 2^31",
     );
+}
+
+// ---------------------------------------------------------------------------
+// Required fields that are absent
+//
+// A plain node needs its ID and both coordinates, a relation its ID. Read as
+// 0, an absent one gave the ways a made-up place, or stood for the element
+// that has the ID 0, without a word.
+// ---------------------------------------------------------------------------
+
+/// Plain nodes 1 and 2, the second without field `without` (0 for none).
+fn plain_nodes_block(without: u64) -> Vec<u8> {
+    let mut group = Vec::new();
+    for id in [1, 2] {
+        let mut node = Vec::new();
+        for (field, value) in [(1, id), (8, i64::from(LAT)), (9, i64::from(LON))] {
+            if id != 2 || field != without {
+                varint_field(field, zigzag(value), &mut node);
+            }
+        }
+        bytes_field(4, &info(3), &mut node);
+        bytes_field(1, &node, &mut group);
+    }
+    raw_block(&group)
+}
+
+/// Relation 20 with way 10 as its member, without its ID if told so.
+fn lone_relation_block(without_id: bool) -> Vec<u8> {
+    let mut relation = Vec::new();
+    if !without_id {
+        varint_field(1, 20, &mut relation);
+    }
+    bytes_field(4, &info(3), &mut relation);
+    bytes_field(8, &[2], &mut relation);
+    bytes_field(9, &packed(&[zigzag(10)]), &mut relation);
+    bytes_field(10, &[1], &mut relation);
+    let mut group = Vec::new();
+    bytes_field(4, &relation, &mut group);
+    raw_block(&group)
+}
+
+/// A sorted, indexed file of three blobs (plain nodes 1 and 2, ways 10 and 11
+/// over both, relation 20). `bad` then replaces the payload of one frame and
+/// leaves its indexdata, which describes the sound form.
+fn write_required_fields_pbf(path: &Path, bad: Option<(usize, Vec<u8>)>) {
+    let mut writer = PbfWriter::new(Vec::new(), Compression::default());
+    let header = HeaderBuilder::new().sorted().build().expect("header");
+    writer.write_header(&header).expect("write header");
+    for block in [
+        plain_nodes_block(0),
+        raw_way_block(None),
+        lone_relation_block(false),
+    ] {
+        writer.write_primitive_block(&block).expect("block");
+    }
+    let mut pbf = writer.into_inner().expect("finish");
+    if let Some((frame, block)) = bad {
+        pbf = mutate_blob_payload(&pbf, frame, |payload| *payload = block);
+    }
+    std::fs::write(path, pbf).expect("write input");
+}
+
+/// Every route that decodes such an element refuses the file and names the
+/// field, the location joins with `--ignore-missing-nodes` too: the node is
+/// there. What copies the blob without decoding it does not look.
+#[test]
+fn an_element_without_a_required_field_is_refused_wherever_it_is_decoded() {
+    let invocation_scratch = pbfhogg_test_scratch::scratch();
+    let dir = crate::common::test_scratch();
+    let input = dir.path().join("input.osm.pbf");
+    let output = dir.path().join("output.osm.pbf");
+    let run = |args: &[&str], writes: bool| {
+        if output.exists() {
+            std::fs::remove_file(&output).expect("remove output");
+        }
+        let mut cli = CliInvoker::new(&invocation_scratch)
+            .arg(args[0])
+            .arg(&input);
+        if writes {
+            cli = cli.arg("-o").arg(&output);
+        }
+        cli.args(&args[1..]).run()
+    };
+    let joins: [(&[&str], bool); 3] = [
+        (
+            &[
+                "add-locations-to-ways",
+                "--ignore-missing-nodes",
+                "--index-type",
+                "sparse",
+            ],
+            true,
+        ),
+        (
+            &[
+                "add-locations-to-ways",
+                "--ignore-missing-nodes",
+                "--index-type",
+                "external",
+            ],
+            true,
+        ),
+        (
+            &[
+                "export",
+                "--type",
+                "way",
+                "--resolve-way-locations",
+                "--ignore-missing-nodes",
+            ],
+            true,
+        ),
+    ];
+    let decoders: [(&[&str], bool); 5] = [
+        (&["cat", "--clean", "uid"], true),
+        (&["renumber"], true),
+        (&["check", "--index"], false),
+        (&["check", "--ids"], false),
+        (&["digest"], false),
+    ];
+
+    write_required_fields_pbf(&input, None);
+    for &(args, writes) in joins.iter().chain(&decoders) {
+        let out = run(args, writes);
+        assert!(
+            out.status.success(),
+            "{args:?} takes the sound file; stderr:\n{}",
+            out.stderr_str()
+        );
+    }
+
+    let nodes = [(8, "Node.lat"), (9, "Node.lon"), (1, "Node.id")]
+        .map(|(field, name)| (1, plain_nodes_block(field), name, true));
+    let relation = (3, lone_relation_block(true), "Relation.id", false);
+    for (frame, block, name, joined) in nodes.into_iter().chain([relation]) {
+        write_required_fields_pbf(&input, Some((frame, block)));
+        let looked_up = joins.iter().filter(|_| joined);
+        for &(args, writes) in looked_up.chain(&decoders) {
+            let out = run(args, writes);
+            assert_refused(
+                &out,
+                &format!("{name} is missing"),
+                &format!("{args:?}, no {name}"),
+            );
+            assert!(!output.exists(), "{args:?}, no {name}: published");
+        }
+        let out = run(&["cat"], true);
+        assert!(
+            out.status.success(),
+            "cat copies the blob; stderr:\n{}",
+            out.stderr_str()
+        );
+        let frame_of = |path: &Path| {
+            let bytes = std::fs::read(path).expect("read frames");
+            let at = locate_blobs(&bytes)[frame];
+            bytes[at.frame_start..at.blob_end].to_vec()
+        };
+        assert_eq!(frame_of(&output), frame_of(&input), "no {name}: copied");
+    }
 }

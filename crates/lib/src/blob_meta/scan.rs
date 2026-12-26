@@ -29,9 +29,10 @@
 //! Element messages go through the decoder's own parsers
 //! ([`WireNode`]/[`WireWay`]/[`WireRelation`]/[`WireDenseNodes`]), so field
 //! decoding is identical by construction: `Node.id` is `sint64` (zigzag), a
-//! repeated scalar keeps its last occurrence, an absent `id` is 0, and packed
-//! fields are accepted in both the packed and the unpacked wire form. Every
-//! packed array the scan reads is decoded with fallible varint reads.
+//! repeated scalar keeps its last occurrence, a missing ID or plain-node
+//! coordinate is an `Err`, and packed fields are accepted in both the packed
+//! and the unpacked wire form. Every packed array the scan reads is decoded
+//! with fallible varint reads.
 //! `DenseNodes` deltas are summed modulo 2^64, as the decoder and the writer
 //! do, so the ID range and raw coordinate extent are exactly the values a
 //! decode yields - including for a block the writer produced with deltas

@@ -464,9 +464,7 @@ fn splice_way_locations(
     }
 
     if !have_id {
-        return Err(crate::Error::invalid_data(
-            "reframe: way without field 1 (id)",
-        ));
+        return Err(crate::error::new_wire_error(crate::read::wire::NO_WAY_ID));
     }
 
     if way_id < stats.min_way_id {

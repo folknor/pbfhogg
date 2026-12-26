@@ -580,7 +580,9 @@ mod tests {
     #[test]
     fn recorded_kinds_follow_the_shared_rule() {
         let mut node_payload = Vec::new();
-        scalar(1, 14, &mut node_payload);
+        for field in [1, 8, 9] {
+            scalar(field, 14, &mut node_payload);
+        }
         let mut dense_with_ids = Vec::new();
         packed(1, &[1], &mut dense_with_ids);
         packed(8, &[0], &mut dense_with_ids);
@@ -645,6 +647,58 @@ mod tests {
         assert_eq!(kinds.foreign_to(ElementKind::Node), Some(ElementKind::Way));
     }
 
+    /// A plain node without a coordinate would lie wherever the block's
+    /// offsets put a raw 0, so the coordinate scanner refuses it, as the
+    /// decoder, a pass that keeps none of its nodes and the indexdata scan do.
+    #[test]
+    fn a_plain_node_without_a_required_field_is_refused_by_every_reader() {
+        for (fields, missing) in [
+            ([8, 9], "Node.id"),
+            ([1, 9], "Node.lat"),
+            ([1, 8], "Node.lon"),
+        ] {
+            let mut node = Vec::new();
+            for field in fields {
+                scalar(field, 2, &mut node);
+            }
+            let mut group = Vec::new();
+            len_delimited(1, &node, &mut group);
+            let mut block = Vec::new();
+            len_delimited(1, &[], &mut block);
+            len_delimited(2, &group, &mut block);
+            scalar(19, 55_000_000_000, &mut block);
+            scalar(20, 12_000_000_000, &mut block);
+
+            let selected = crate::read::block::BlockBuffer::new(
+                block.clone(),
+                None,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None,
+            )
+            .for_selection()
+            .and_then(|block| block.visit_retained(|_, _| false, |_| Ok(())));
+            for (reader, result) in [
+                ("coordinate scan", scan(&block).map(drop)),
+                ("selection", selected),
+                (
+                    "indexdata scan",
+                    crate::blob_meta::try_scan_block_ids_and_tags(&block).map(drop),
+                ),
+                (
+                    "decoder",
+                    crate::PrimitiveBlock::from_vec(block.clone()).map(drop),
+                ),
+            ] {
+                let err = result.expect_err(reader);
+                assert!(
+                    err.to_string().contains(&format!("{missing} is missing")),
+                    "{reader}: {err}"
+                );
+            }
+        }
+    }
+
     /// Baseline: the default framing decodes to the decimicrodegrees the
     /// rest of the codebase carries. Asserted on the decoded integers
     /// themselves, not on a round trip through an encoder.
@@ -690,6 +744,7 @@ mod tests {
         let mut plain = Vec::new();
         scalar(1, 2, &mut plain); // zigzag ID 1
         scalar(8, 14, &mut plain); // raw latitude 7
+        scalar(9, 14, &mut plain); // raw longitude 7
         let mut group = Vec::new();
         len_delimited(1, &plain, &mut group);
         let mut block = Vec::new();

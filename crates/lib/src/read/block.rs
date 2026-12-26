@@ -4442,19 +4442,30 @@ mod selected_tag_tests {
         block(STRINGS, &[group])
     }
 
+    /// The fields an ordinary element of `kind` cannot be read without.
+    fn required_fields(kind: ElementKind) -> Vec<u8> {
+        let mut data = Vec::new();
+        field_varint(&mut data, 1, zigzag(1));
+        if kind == Node {
+            field_varint(&mut data, 8, 0);
+            field_varint(&mut data, 9, 0);
+        }
+        data
+    }
+
     #[test]
     fn selected_plain_tags_keep_key_value_and_count_refusals() {
         for kind in [Node, Way, Relation] {
             for bad in [99, 1 << 32, u64::MAX] {
                 for (key, val) in [(bad, 3), (1, bad)] {
-                    let mut data = Vec::new();
+                    let mut data = required_fields(kind);
                     field_bytes(&mut data, 2, &packed([key]));
                     field_bytes(&mut data, 3, &packed([val]));
                     assert_refusal(ordinary(kind, data), kind, None);
                 }
             }
             for bad in [&[][..], &[0x80][..], &[3, 3][..]] {
-                let mut data = Vec::new();
+                let mut data = required_fields(kind);
                 field_bytes(&mut data, 2, &packed([1]));
                 field_bytes(&mut data, 3, bad);
                 assert_refusal(ordinary(kind, data), kind, None);
@@ -4536,15 +4547,15 @@ mod selected_tag_tests {
                 None,
             );
         }
-        let mut bad_refs = Vec::new();
+        let mut bad_refs = vec![0x08, 0x01];
         field_bytes(&mut bad_refs, 8, &[0x80]);
         assert_refusal(ordinary(Way, bad_refs), Way, None);
-        let mut bad_locations = Vec::new();
+        let mut bad_locations = vec![0x08, 0x01];
         field_bytes(&mut bad_locations, 9, &[0]);
         assert_refusal(ordinary(Way, bad_locations), Way, None);
         for field in [8, 9, 10] {
             for bad in [&[0x80][..], &[0, 0][..]] {
-                let mut member = Vec::new();
+                let mut member = vec![0x08, 0x01];
                 for column in [8, 9, 10] {
                     field_bytes(
                         &mut member,
@@ -4616,12 +4627,10 @@ mod selected_tag_tests {
         // Test each relaxation in isolation, so a skipped field cannot
         // mask a defect in a retained field in the preceding replay.
         for kind in [Node, Way, Relation] {
-            let mut metadata = Vec::new();
-            field_varint(&mut metadata, 1, zigzag(1));
+            let mut metadata = required_fields(kind);
             field_bytes(&mut metadata, 4, &[0xff]);
             let tags = {
-                let mut data = Vec::new();
-                field_varint(&mut data, 1, zigzag(1));
+                let mut data = required_fields(kind);
                 field_bytes(&mut data, 2, &packed([2, 1]));
                 field_bytes(&mut data, 3, &packed([u64::MAX, 3]));
                 data
@@ -4731,6 +4740,17 @@ mod strict_validation_tests {
                 }
             }
         }
+    }
+
+    /// The fields that the element of group field `field` (1 a plain node,
+    /// 3 a way, 4 a relation) cannot be read without: an ID, and for a node
+    /// the coordinates.
+    fn required_fields(field: u8) -> Vec<u8> {
+        let mut element = vec![0x08, 0x02];
+        if field == 1 {
+            element.extend_from_slice(&[0x40, 0x02, 0x48, 0x02]);
+        }
+        element
     }
 
     /// Wrap `body` as protobuf field `field`, wire type 2 (length-delimited).
@@ -5136,11 +5156,9 @@ mod strict_validation_tests {
     fn malformed_element_submessage_is_rejected() {
         // field 2 (keys), length-delimited, declares 5 bytes and supplies none.
         let truncated = [0x12u8, 0x05];
-        // field 1 (id) = 1: a minimal valid element of any of the three kinds.
-        let valid = [0x08u8, 0x01];
 
         for field in [1u8, 3, 4] {
-            let mut group = len_field(field, &valid);
+            let mut group = len_field(field, &required_fields(field));
             PrimitiveBlock::from_vec(block_with_groups(&[group.clone()]))
                 .unwrap_or_else(|e| panic!("field {field}: valid element must parse: {e}"));
 
@@ -5409,7 +5427,7 @@ mod strict_validation_tests {
         let mut broken_way = way(10, &[1], (0, 0));
         field_bytes(&mut broken_way, 9, &packed([0]));
         let broken_members = {
-            let mut rel = Vec::new();
+            let mut rel = required_fields(4);
             field_bytes(&mut rel, 8, &packed([0]));
             rel
         };
@@ -5487,17 +5505,15 @@ mod strict_validation_tests {
             malformed.push(dense_group_with(2, &[], Some(&len_field(field, &[0x80]))));
         }
         for field in [1, 3, 4] {
-            malformed.push(len_field(field, &len_field(4, &[0x08])));
-            malformed.push(len_field(
-                field,
-                &[len_field(2, &[out_of_bounds]), packed(3, 1)].concat(),
-            ));
             let mut oversized = Vec::new();
             varint(1 << 32, &mut oversized);
-            malformed.push(len_field(
-                field,
-                &[packed(2, 1), len_field(3, &oversized)].concat(),
-            ));
+            for rest in [
+                len_field(4, &[0x08]),
+                [len_field(2, &[out_of_bounds]), packed(3, 1)].concat(),
+                [packed(2, 1), len_field(3, &oversized)].concat(),
+            ] {
+                malformed.push(len_field(field, &[required_fields(field), rest].concat()));
+            }
         }
         for group in malformed {
             let input = block_with_groups(&[group]);
@@ -5745,7 +5761,7 @@ mod strict_validation_tests {
         // bytes than it holds, on each element kind: used to be skipped.
         let truncated_element = [0x12u8, 0x05];
         for (field, what) in [(1u8, "Node"), (3, "Way"), (4, "Relation")] {
-            let mut group = len_field(field, &[0x08, 0x01]);
+            let mut group = len_field(field, &required_fields(field));
             group.extend_from_slice(&len_field(field, &truncated_element));
             let buffer = block_with_groups(&[group]);
             refused_at_construction(&buffer);
@@ -5788,13 +5804,13 @@ mod strict_validation_tests {
     fn mismatched_keys_vals_arrays_are_rejected_on_every_element_kind() {
         // Group field 1 = Node, 3 = Way, 4 = Relation.
         for field in [1u8, 3, 4] {
-            let mut ok = vec![0x08u8, 0x01];
+            let mut ok = required_fields(field);
             ok.extend_from_slice(&packed(2, 3));
             ok.extend_from_slice(&packed(3, 3));
             PrimitiveBlock::from_vec(block_with_groups(&[len_field(field, &ok)]))
                 .unwrap_or_else(|e| panic!("field {field}: equal keys/vals must parse: {e}"));
 
-            let mut short = vec![0x08u8, 0x01];
+            let mut short = required_fields(field);
             short.extend_from_slice(&packed(2, 3));
             short.extend_from_slice(&packed(3, 2));
             let err = PrimitiveBlock::from_vec(block_with_groups(&[len_field(field, &short)]))
@@ -5974,7 +5990,7 @@ mod strict_validation_tests {
     fn malformed_element_info_is_rejected() {
         // Node with field 4 (info) whose body is a varint field with no value.
         let bad_info = len_field(4, &[0x08]);
-        let mut node = vec![0x08u8, 0x01];
+        let mut node = required_fields(1);
         node.extend_from_slice(&bad_info);
         crate::test_support::assert_err_kind!(
             PrimitiveBlock::from_vec(block_with_groups(&[len_field(1, &node)])),
@@ -5983,7 +5999,7 @@ mod strict_validation_tests {
         );
 
         // Same node with a well-formed info (version = 1) still parses.
-        let mut good = vec![0x08u8, 0x01];
+        let mut good = required_fields(1);
         good.extend_from_slice(&len_field(4, &[0x08, 0x01]));
         PrimitiveBlock::from_vec(block_with_groups(&[len_field(1, &good)]))
             .expect("a well-formed Info sub-message must parse");
@@ -5991,7 +6007,7 @@ mod strict_validation_tests {
         // A malformed Info followed by a valid one: the element parser used to
         // keep only the last, so validation saw the valid one and the
         // malformed one went unchecked. Two data-bearing Infos are refused.
-        let mut shadowed = vec![0x08u8, 0x01];
+        let mut shadowed = required_fields(1);
         shadowed.extend_from_slice(&bad_info);
         shadowed.extend_from_slice(&len_field(4, &[0x08, 0x01]));
         crate::test_support::assert_err_kind!(
@@ -6006,10 +6022,10 @@ mod strict_validation_tests {
     /// kinds.
     #[test]
     fn element_info_reads_present_and_absent_metadata() {
-        let mut with_info = vec![0x08u8, 0x01];
-        with_info.extend_from_slice(&len_field(4, &[0x08, 0x07])); // version = 7
-        let without_info = vec![0x08u8, 0x02];
         for group_field in [1, 3, 4] {
+            let without_info = required_fields(group_field);
+            let mut with_info = without_info.clone();
+            with_info.extend_from_slice(&len_field(4, &[0x08, 0x07])); // version = 7
             let block = PrimitiveBlock::from_vec(block_with_groups(&[
                 len_field(group_field, &with_info),
                 len_field(group_field, &without_info),

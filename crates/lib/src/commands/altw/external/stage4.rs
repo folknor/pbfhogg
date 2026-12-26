@@ -1222,7 +1222,7 @@ fn reframe_way_blob_with_locations(
                 })?;
                 sidecar_way_idx += 1;
 
-                let mut way_id: i64 = 0;
+                let mut way_id: Option<i64> = None;
                 let mut has_existing_way_locations = false;
 
                 let mut way_cursor = Cursor::new(way_bytes);
@@ -1232,9 +1232,11 @@ fn reframe_way_blob_with_locations(
                 {
                     match (wf, wt) {
                         (1, WIRE_VARINT) => {
-                            way_id = way_cursor
-                                .read_varint_i64()
-                                .map_err(|e| Error::from(e).context("reframe id"))?;
+                            way_id = Some(
+                                way_cursor
+                                    .read_varint_i64()
+                                    .map_err(|e| Error::from(e).context("reframe id"))?,
+                            );
                         }
                         // Both wire forms, as the sparse splice strips them:
                         // matching only the packed form let an unpacked stale
@@ -1254,6 +1256,7 @@ fn reframe_way_blob_with_locations(
                     }
                 }
 
+                let way_id = crate::read::wire::required(way_id, crate::read::wire::NO_WAY_ID)?;
                 if way_id < min_way_id {
                     min_way_id = way_id;
                 }

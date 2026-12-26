@@ -723,11 +723,13 @@ node group is one `DenseNodes` or plain `Node` messages (written where a
 dense slot cannot keep the metadata fields present); each is renumbered in
 its own form, so plain stays plain, and both share the blob's order check
 and numbering. A plain node's `id` must be one varint, as for ways and
-relations. A group with no element field is zero nodes. A group holding
-both plain and dense nodes is refused: it carries no indexdata, and `cat`
-rebuilds it. A way with no `refs` field has an empty list, as the encoders
-write it, and an explicitly empty `refs` comes out in that same form, so
-renumber output renumbers again.
+relations. It must have both coordinates, since no element reader of pbfhogg
+would take the output without them, and their bytes are copied as they are,
+unread. A group with no element field is zero nodes. A group holding both plain
+and dense nodes is refused: it carries no indexdata, and `cat` rebuilds it. A
+way with no `refs` field has an empty list, as the encoders write it, and an
+explicitly empty `refs` comes out in that same form, so renumber output
+renumbers again.
 
 The rewrite emits only the fields it interprets, by one rule for node, way and
 relation blobs: the string table, the element fields of each group, and the

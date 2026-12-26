@@ -5,7 +5,8 @@
 //! (the encoders omit an empty list). Payload bytes the rewrite does not
 //! interpret (tags, metadata, inline way locations) are copied, not
 //! validated, so a block the index scanner accepts but the full reader
-//! refuses is carried through as it came.
+//! refuses is carried through as it came. What neither of them reads, an
+//! element without its ID or a plain node without its coordinates, is refused.
 //!
 //! Renumber rewrites element IDs and references directly in the wire
 //! format and copies the other element fields as byte ranges. This avoids
@@ -38,6 +39,7 @@ use protohoggr::{Cursor, WIRE_LEN, WIRE_VARINT};
 
 use crate::error::Error;
 use crate::idset::{AtomicWordBatch, IdSet, RankedIdSet};
+use crate::read::wire::{NO_NODE_ID, NO_NODE_LAT, NO_NODE_LON, NO_REL_ID, NO_WAY_ID, required};
 
 /// Error text for a packed field this rewriter cannot splice.
 ///
@@ -536,14 +538,16 @@ fn rewrite_plain_group(
 
 /// Rewrite one plain `Node` into `out` with its id replaced. The id must be
 /// one varint field 1, the rule renumber applies to way and relation ids
-/// (the reader defaults an absent id to 0 and keeps the last of several,
-/// which a splice would leave beside the patched one).
+/// (the reader keeps the last of several, which a splice would leave beside
+/// the patched one). Both coordinates must be there, as for every element
+/// reader of pbfhogg; their bytes are copied unread, however often they occur.
 fn reframe_plain_node(
     node: &[u8],
     sink: &mut NodeSink<'_>,
     out: &mut Vec<u8>,
 ) -> crate::Result<()> {
     let mut id: Option<(i64, (usize, usize))> = None;
+    let (mut lat, mut lon) = (None, None);
     let mut cursor = Cursor::new(node);
     loop {
         let tag_start = cursor.position();
@@ -562,11 +566,17 @@ fn reframe_plain_node(
             }
             _ => {
                 cursor.read_raw_field(wire_type).map_err(wire_err)?;
+                match (field, wire_type) {
+                    (8, WIRE_VARINT) => lat = Some(()),
+                    (9, WIRE_VARINT) => lon = Some(()),
+                    _ => {}
+                }
             }
         }
     }
-    let (old_id, (start, end)) =
-        id.ok_or_else(|| Error::invalid_data("reframe: plain Node without an id field"))?;
+    let (old_id, (start, end)) = required(id, NO_NODE_ID)?;
+    required(lat, NO_NODE_LAT)?;
+    required(lon, NO_NODE_LON)?;
     let new_id = sink.push(old_id)?;
     out.clear();
     // Copy tag indices with their original string table. Checking each key
@@ -849,7 +859,7 @@ fn reframe_way(
         }
     }
 
-    let (old_way_id, id_r) = id.ok_or_else(|| Error::invalid_data("reframe_ways: no id field"))?;
+    let (old_way_id, id_r) = required(id, NO_WAY_ID)?;
     span.push("way", old_way_id)?;
     if !way_ids.insert(old_way_id) {
         overflow.push(old_way_id);
@@ -892,7 +902,7 @@ fn reframe_way(
     splice_two(
         way_bytes,
         id_r,
-        |o| protohoggr::encode_int64_field(o, 1, new_way_id),
+        |o| protohoggr::encode_int64_field_always(o, 1, new_way_id),
         refs_r,
         |o| protohoggr::encode_bytes_field(o, 8, refs_out),
         out,
@@ -979,7 +989,7 @@ pub(super) fn relation_id(rel_bytes: &[u8]) -> crate::Result<i64> {
             cursor.skip_field(wire_type).map_err(wire_err)?;
         }
     }
-    id.ok_or_else(|| Error::invalid_data("reframe_relations: relation without an id field"))
+    required(id, NO_REL_ID)
 }
 
 /// The three ID spaces a relation's members resolve against.
@@ -1119,8 +1129,7 @@ fn reframe_relation(
         }
     }
 
-    let (old_rel_id, id_r) =
-        id.ok_or_else(|| Error::invalid_data("reframe_relations: relation without an id field"))?;
+    let (old_rel_id, id_r) = required(id, NO_REL_ID)?;
     span.push("relation", old_rel_id)?;
     // R1 recorded every relation id through `relation_id`, which reads the
     // same field this loop does, so a miss is a bug rather than input.
@@ -1201,7 +1210,7 @@ fn reframe_relation(
         splice_two(
             rel_bytes,
             id_r,
-            |o| protohoggr::encode_int64_field(o, 1, new_rel_id),
+            |o| protohoggr::encode_int64_field_always(o, 1, new_rel_id),
             memids_r,
             |o| protohoggr::encode_bytes_field(o, 9, memids_out),
             out,
@@ -1210,7 +1219,7 @@ fn reframe_relation(
         // No memids field (zero-member relation) - only patch id.
         out.clear();
         out.extend_from_slice(&rel_bytes[..id_r.0]);
-        protohoggr::encode_int64_field(out, 1, new_rel_id);
+        protohoggr::encode_int64_field_always(out, 1, new_rel_id);
         out.extend_from_slice(&rel_bytes[id_r.1..]);
     }
     Ok((new_rel_id, orphans))
@@ -2133,7 +2142,10 @@ mod tests {
         rest.extend_from_slice(&[0x40, 0x02, 0x48, 0x04]); // lat, lon
         let block = block_of(&[
             dense_group(&[10]),
-            plain_group(&[plain_node_message(20, &rest), plain_node_message(30, &[])]),
+            plain_group(&[
+                plain_node_message(20, &rest),
+                plain_node_message(30, &[0x40, 0x00, 0x48, 0x00]),
+            ]),
             dense_group(&[40]),
         ]);
         let mut out = Vec::new();
@@ -2145,7 +2157,7 @@ mod tests {
             vec![
                 (1, false, Vec::new()),
                 (2, true, rest.clone()),
-                (3, true, Vec::new()),
+                (3, true, vec![0x40, 0x00, 0x48, 0x00]),
                 (4, false, Vec::new()),
             ]
         );
@@ -2155,7 +2167,7 @@ mod tests {
         // The plain run takes part in the order check.
         let err = run_dense(&block_of(&[
             dense_group(&[10]),
-            plain_group(&[plain_node_message(5, &[])]),
+            plain_group(&[plain_node_message(5, &[0x40, 0x00, 0x48, 0x00])]),
         ]))
         .err()
         .expect("a step back into a plain group");
@@ -2170,14 +2182,42 @@ mod tests {
                 .expect("refused");
             assert!(err.to_string().contains(text), "{text}: got {err}");
         };
-        refused(Vec::new(), "plain Node without an id field");
-        refused(vec![0x40, 0x02], "plain Node without an id field");
+        refused(Vec::new(), "Node.id is missing");
+        refused(vec![0x40, 0x02], "Node.id is missing");
         let mut twice = plain_node_message(20, &[]);
         twice.extend_from_slice(&plain_node_message(21, &[]));
         refused(twice, "Node carries id more than once");
         let mut wrong = plain_node_message(20, &[]);
         len_delimited(1, &[0x02], &mut wrong);
         refused(wrong, "Node.id is not a varint");
+    }
+
+    /// The splice needs no coordinates, but every element reader of pbfhogg
+    /// refuses a plain node without them, so it does not carry one through.
+    /// The bytes of those that are there are kept, repeated ones included.
+    #[test]
+    fn a_plain_node_must_have_coordinates() {
+        for (rest, missing) in [
+            (&[][..], "Node.lat"),
+            (&[0x48, 0x04], "Node.lat"),
+            (&[0x40, 0x02], "Node.lon"),
+            (&[0x40, 0x02, 0x4A, 0x01, 0x04], "Node.lon"),
+        ] {
+            let expected = format!("{missing} is missing");
+            crate::test_support::assert_err_kind!(
+                run_dense(&block_of(&[plain_group(&[plain_node_message(20, rest)])])),
+                crate::ErrorKind::WireFormat { msg } if *msg == expected,
+                "{rest:02x?}"
+            );
+        }
+        let kept = [0x40, 0x02, 0x48, 0x04, 0x42, 0x01, 0x04, 0x40, 0x00];
+        let mut out = Vec::new();
+        run_dense_into(
+            &block_of(&[plain_group(&[plain_node_message(20, &kept)])]),
+            &mut out,
+        )
+        .expect("rewrite");
+        assert_eq!(node_ids(&out), vec![(1, true, kept.to_vec())]);
     }
 
     #[test]

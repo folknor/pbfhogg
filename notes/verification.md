@@ -303,3 +303,41 @@ says.
 
 Kind: coverage gap.
 
+## VER-195 - No test looks for the unverified-counts note of add-locations-to-ways
+
+Reported by: the implementer of keeping claimed counts apart (2026-12-26);
+searched by name.
+
+The CLI tests check the pointer to `check --index` that follows a summary with
+claimed counts for `diff` and `apply-changes`. For `add-locations-to-ways`,
+`cli_add_locations_to_ways.rs` pins the summary line of the claims and no test
+was found that looks for the `cli.unverified_indexdata` note.
+
+Kind: coverage gap.
+
+## VER-196 - No test runs an operation where the file system refuses O_DIRECT
+
+Reported by: the implementer of refusing direct reads at the open (2026-12-26).
+Not verified.
+
+No test runs a whole operation on an input that refuses `O_DIRECT`, so that the
+front read is what fails it and the error is `PlatformUnsupported`. The order of
+the opens and the refusal of one open are each tested. The hosts the tests run
+on accept `O_DIRECT` where the tests write, so it would take a fault hook in
+`PinnedInput::hooked` that refuses an open.
+
+Kind: coverage gap.
+
+## VER-197 - The independent decoder may repeat faults of the code
+
+Reported by: the implementer of the error-kind decisions (2026-12-26). A
+suspicion, not verified.
+
+The decoder in `crates/lib/tests/common/model.rs` took user string index 0 as
+"no user" for a packed node without a version, as the production code did, so
+no comparison between them could show the fault. Both are corrected. Its other
+rules may also have been written from the code and not from the format, and
+could hide a fault in the same way. Nobody has compared them with the format.
+
+Kind: not verified.
+

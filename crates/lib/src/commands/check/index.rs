@@ -1227,7 +1227,7 @@ mod tests {
         }
         // Way with keys [1], Relation with keys [2].
         let way = [0x08u8, 0x01, 0x12, 0x01, 0x01];
-        let rel = [0x12u8, 0x01, 0x02];
+        let rel = [0x08u8, 0x01, 0x12, 0x01, 0x02];
         let mut group = Vec::new();
         group.push(0x1A);
         group.push(u8::try_from(way.len()).unwrap());

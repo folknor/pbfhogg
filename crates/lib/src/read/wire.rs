@@ -219,6 +219,26 @@ const DUP_WAY_INFO: &str = "Way.info appears twice with data; message merge is u
 const DUP_REL_INFO: &str = "Relation.info appears twice with data; message merge is unsupported";
 const DUP_DENSE_INFO: &str =
     "DenseNodes.denseinfo appears twice with data; message merge is unsupported";
+
+// The scalars an element cannot be read without, `required` in the format.
+// Each is refused where it is absent, by these parsers and by the rewriters
+// that splice messages themselves, instead of being read as 0: that is some
+// other element's ID, or a place on the globe (the one the block's offsets
+// give). A deleted node is held to it too. libosmium takes one without
+// coordinates, but a reader that skips metadata does not see that the node is
+// deleted. DEVIATIONS.md, "a required field that is absent is refused".
+pub(crate) const NO_NODE_ID: &str = "Node.id is missing";
+pub(crate) const NO_NODE_LAT: &str = "Node.lat is missing";
+pub(crate) const NO_NODE_LON: &str = "Node.lon is missing";
+pub(crate) const NO_WAY_ID: &str = "Way.id is missing";
+pub(crate) const NO_REL_ID: &str = "Relation.id is missing";
+
+/// The value of a required scalar, or its refusal in the words of `missing`.
+#[inline]
+pub(crate) fn required<T>(value: Option<T>, missing: &'static str) -> Result<T> {
+    value.ok_or_else(|| new_wire_error(missing))
+}
+
 /// Whether `err` is the refusal of a repeated data-bearing `Info` or
 /// `DenseInfo` ([`take_message`]), the one refusal `cat --repair` rewrites
 /// (`commands/cat/repair.rs`). Compared by message content against the four
@@ -729,16 +749,16 @@ pub(crate) struct WireNode<'a> {
 impl<'a> WireNode<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self> {
         let mut cursor = Cursor::new(data);
-        let mut id: i64 = 0;
-        let mut lat: i64 = 0;
-        let mut lon: i64 = 0;
+        let mut id: Option<i64> = None;
+        let mut lat: Option<i64> = None;
+        let mut lon: Option<i64> = None;
         let mut keys_data: &[u8] = &[];
         let mut vals_data: &[u8] = &[];
         let mut info_data: Option<&[u8]> = None;
 
         while let Some((field, wire_type)) = cursor.read_tag()? {
             match (field, wire_type) {
-                (1, WIRE_VARINT) => id = cursor.read_sint64()?,
+                (1, WIRE_VARINT) => id = Some(cursor.read_sint64()?),
                 (2, WIRE_LEN | WIRE_VARINT) => {
                     take_packed(&mut cursor, wire_type, &mut keys_data, DUP_NODE_KEYS)?;
                 }
@@ -746,16 +766,16 @@ impl<'a> WireNode<'a> {
                     take_packed(&mut cursor, wire_type, &mut vals_data, DUP_NODE_VALS)?;
                 }
                 (4, WIRE_LEN) => take_message(&mut cursor, &mut info_data, DUP_NODE_INFO)?,
-                (8, WIRE_VARINT) => lat = cursor.read_sint64()?,
-                (9, WIRE_VARINT) => lon = cursor.read_sint64()?,
+                (8, WIRE_VARINT) => lat = Some(cursor.read_sint64()?),
+                (9, WIRE_VARINT) => lon = Some(cursor.read_sint64()?),
                 _ => cursor.skip_field(wire_type)?,
             }
         }
 
         Ok(Self {
-            id,
-            lat,
-            lon,
+            id: required(id, NO_NODE_ID)?,
+            lat: required(lat, NO_NODE_LAT)?,
+            lon: required(lon, NO_NODE_LON)?,
             keys_data,
             vals_data,
             info_data,
@@ -814,8 +834,7 @@ impl<'a> WireWay<'a> {
         }
 
         Ok(Self {
-            // A required field. Read as 0, it would be some other way's.
-            id: id.ok_or_else(|| new_wire_error("Way.id is missing"))?,
+            id: required(id, NO_WAY_ID)?,
             keys_data,
             vals_data,
             refs_data,
@@ -841,7 +860,7 @@ pub(crate) struct WireRelation<'a> {
 impl<'a> WireRelation<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self> {
         let mut cursor = Cursor::new(data);
-        let mut id: i64 = 0;
+        let mut id: Option<i64> = None;
         let mut keys_data: &[u8] = &[];
         let mut vals_data: &[u8] = &[];
         let mut roles_sid_data: &[u8] = &[];
@@ -851,7 +870,7 @@ impl<'a> WireRelation<'a> {
 
         while let Some((field, wire_type)) = cursor.read_tag()? {
             match (field, wire_type) {
-                (1, WIRE_VARINT) => id = cursor.read_varint_i64()?,
+                (1, WIRE_VARINT) => id = Some(cursor.read_varint_i64()?),
                 (2, WIRE_LEN | WIRE_VARINT) => {
                     take_packed(&mut cursor, wire_type, &mut keys_data, DUP_REL_KEYS)?;
                 }
@@ -873,7 +892,7 @@ impl<'a> WireRelation<'a> {
         }
 
         Ok(Self {
-            id,
+            id: required(id, NO_REL_ID)?,
             keys_data,
             vals_data,
             roles_sid_data,
@@ -1511,6 +1530,10 @@ mod tests {
             0x05, // keys = 5, unpacked
             tag(3, WIRE_VARINT),
             0x06, // vals = 6, unpacked
+            0x40,
+            0x02, // lat
+            0x48,
+            0x02, // lon
         ];
         let n = WireNode::parse(&node).unwrap();
         assert_eq!(n.keys_data, [0x05u8].as_slice());
@@ -1527,6 +1550,66 @@ mod tests {
         let r = WireRelation::parse(&rel).unwrap();
         assert_eq!(r.memids_data, [0x0Au8].as_slice());
         assert_eq!(r.types_data, [0x01u8].as_slice());
+    }
+
+    /// The ID of every element, and the coordinates of a plain node, are
+    /// required. One that is absent is refused by name, whatever the node's
+    /// `Info` says, and so is one that is there only in another wire type,
+    /// which makes it an unknown field. A zero that is there is a value, and
+    /// the last occurrence counts.
+    #[test]
+    fn a_required_scalar_must_be_there() {
+        const ID: &[u8] = &[0x08, 0x02];
+        const LAT: &[u8] = &[0x40, 0x04];
+        const LON: &[u8] = &[0x48, 0x06];
+        const DELETED: &[u8] = &[0x22, 0x02, 0x30, 0x00]; // Info { visible: false }
+        const ID_AS_BYTES: &[u8] = &[0x0A, 0x01, 0x02];
+        const LAT_AS_BYTES: &[u8] = &[0x42, 0x01, 0x04];
+        const LON_AS_BYTES: &[u8] = &[0x4A, 0x01, 0x06];
+
+        for (fields, missing) in [
+            (&[LAT, LON][..], "Node.id"),
+            (&[ID, LON], "Node.lat"),
+            (&[ID, LAT], "Node.lon"),
+            (&[ID, DELETED, LAT], "Node.lon"),
+            (&[ID, DELETED], "Node.lat"),
+            (&[ID_AS_BYTES, LAT, LON], "Node.id"),
+            (&[ID, LAT_AS_BYTES, LON], "Node.lat"),
+            (&[ID, LAT, LON_AS_BYTES], "Node.lon"),
+        ] {
+            let bytes = fields.concat();
+            let err = WireNode::parse(&bytes).expect_err(missing);
+            assert!(
+                err.to_string().contains(&format!("{missing} is missing")),
+                "{bytes:02x?}: {err}"
+            );
+        }
+        for bytes in [&[][..], ID_AS_BYTES, DELETED] {
+            for (err, missing) in [
+                (WireWay::parse(bytes).expect_err("way"), "Way.id"),
+                (
+                    WireRelation::parse(bytes).expect_err("relation"),
+                    "Relation.id",
+                ),
+            ] {
+                assert!(
+                    err.to_string().contains(&format!("{missing} is missing")),
+                    "{bytes:02x?}: {err}"
+                );
+            }
+        }
+
+        let node = |fields: &[&[u8]]| {
+            let bytes = fields.concat();
+            let node = WireNode::parse(&bytes).unwrap();
+            (node.id, node.lat, node.lon)
+        };
+        assert_eq!(node(&[LON, LAT, ID]), (1, 2, 3));
+        assert_eq!(node(&[&[0x08, 0, 0x40, 0, 0x48, 0]]), (0, 0, 0));
+        assert_eq!(node(&[ID, LAT, LON, &[0x40, 0]]), (1, 0, 3));
+        assert_eq!(node(&[ID, LAT, LAT_AS_BYTES, LON]), (1, 2, 3));
+        assert_eq!(WireWay::parse(&[0x08, 0]).unwrap().id, 0);
+        assert_eq!(WireRelation::parse(&[0x08, 0]).unwrap().id, 0);
     }
 
     #[test]
@@ -1605,7 +1688,8 @@ mod tests {
             tag(4, WIRE_LEN),
             0x00,
         ];
-        for bytes in [empty_first, empty_last] {
+        for infos in [empty_first, empty_last] {
+            let bytes = [&[0x08, 0x02, 0x40, 0x02, 0x48, 0x02][..], &infos].concat();
             let node = WireNode::parse(&bytes).unwrap();
             assert_eq!(node.info_data, Some(info.as_slice()));
         }

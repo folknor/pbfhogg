@@ -260,6 +260,8 @@ pub(super) fn run_drain(
         cfg.source,
     );
     let mut stats = MergeStats::default();
+    #[cfg(pbfhogg_test_hooks)]
+    stats.seed_claimed_nodes(writer.cancel_token().faults());
     // The scanner's node boundary under `--locations-on-ways`, once
     // received: the exclusive end of the node seqs.
     let mut node_end_seq: Option<u64> = None;
@@ -367,6 +369,8 @@ pub(super) fn run_drain(
         // Advance through contiguous seqs.
         while let Some(item) = state.buffer.remove(&state.next_seq) {
             state.bytes_in_buffer = state.bytes_in_buffer.saturating_sub(item.byte_cost());
+            #[cfg(pbfhogg_test_hooks)]
+            cancel.faults().before_apply_changes_item();
             process_item(item, &cfg, &mut state, writer, &mut stats, counters)?;
             state.next_seq += 1;
             // After processing, so an item blocked handing output to the

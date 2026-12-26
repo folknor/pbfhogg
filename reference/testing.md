@@ -1116,12 +1116,27 @@ exception, not a tier - should not survive across many PRs.
   scenario, and names the modes it leaves out. The
   source-policy rule `cancel_sweeps`
   (`crates/source-policy/src/rules/cancel_sweeps.rs`) requires the registry
-  to name exactly the operations that the walk of the public surface finds,
-  whatever module they are in, and each scenario to call its operation with the
-  scenario's own host and hand its result on. So a new operation fails the
-  audit until it is swept. The rule reads source shapes: it does not prove
-  that the call is reached, and it counts neither the modes of an operation nor
-  the methods that take a host. The
+  to name every operation that the walk of the public surface finds, whatever
+  module it is in; besides them it may name methods that do an operation's work.
+  Each scenario calls what it stands under with its own host, itself or through
+  a helper. The call is an unconditional statement of the function's body and
+  hands its result on, and the rule refuses a `return`, or a macro it does not
+  know to go on, before it or in it. So a new
+  operation fails the audit until it is swept. The rule reads source shapes: it
+  does not prove that the call is reached, and it does not count the modes of an
+  operation. A scenario's mode is in words, and where the engine emits a marker
+  or a counter that tells the mode, the scenario names it after `shows`; each
+  operation has a test that its scenarios complete when nothing trips the token
+  and that such a run emits what they name. What neither that nor an assertion on
+  the result shows is held by nothing. A public method of a type that takes a `&Host`
+  hands out a value (a reader, a writer, a pin, a scratch directory), and what a
+  tripped token does to that depends on the value, so the rule wants each
+  called in a test of `crates/lib/tests/host_methods.rs`, or swept if it does an
+  operation's work. Sampled ordinals land where the checkpoints happen to be, so
+  that a run is stopped in a given stage takes a test of its own:
+  `simplify_stops_in_the_stage_the_token_is_tripped_in` trips the token at a
+  named marker, or by a hook where a stage has none, and requires that the
+  run stops before a later marker it names. The
   sweeps (tripped before the start, sampled ordinals capped at 64 per
   scenario, census, refused thread spawns) are per operation, so no test's
   time is the whole registry's. The spawn sweep arms `FaultPlan::scoped_spawn_refuse_at`, consulted by `threads::Scope`
@@ -1149,7 +1164,7 @@ exception, not a tier - should not survive across many PRs.
   assert the exit code and an empty directory, with no sleeps; a command
   that writes no output is interrupted with the arguments its `NO_OUTPUT`
   entry carries, so each surface is compared against its own inventory
-  (library modules, clap subcommands) rather than against the other's.
+  (the library's operations, clap subcommands) rather than against the other's.
   Ordinals are
   positions, not sites, and the fixture's counts are not real data's, so
   neither sweep proves every checkpoint site of a planet run unwinds.

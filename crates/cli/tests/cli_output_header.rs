@@ -1592,28 +1592,33 @@ fn time_filter_before_the_input_state_drops_the_sequence_number() {
 }
 
 /// `--output-header osmosis_replication_timestamp` takes the same two
-/// spellings as time-filter's cutoff.
+/// spellings as time-filter's cutoff, and a time before 1970 in either.
 #[test]
 fn the_replication_timestamp_override_accepts_rfc3339() {
     let invocation_scratch = pbfhogg_test_scratch::scratch();
     let fx = Fx::new(&[Fixture::Plain]);
-    let (args, outputs) = simple(
-        &fx,
-        "cat",
-        &[fx.path(Fixture::Plain)],
-        &[
-            "--output-header",
-            "osmosis_replication_timestamp=1970-01-01T00:33:20Z",
-        ],
-    );
-    CliInvoker::new(&invocation_scratch)
-        .args(&args)
-        .assert_success();
-    assert_eq!(
-        read_header(&outputs[0]).osmosis_replication_timestamp(),
-        Some(2000),
-        "the fixture's own timestamp is {REPLICATION_TS}; the override must replace it"
-    );
+    for (value, seconds) in [
+        ("1970-01-01T00:33:20Z", 2000),
+        ("1969-12-31T23:59:59Z", -1),
+        ("-1", -1),
+    ] {
+        let header = format!("osmosis_replication_timestamp={value}");
+        let (args, outputs) = simple(
+            &fx,
+            "cat",
+            &[fx.path(Fixture::Plain)],
+            &["--output-header", &header],
+        );
+        CliInvoker::new(&invocation_scratch)
+            .args(&args)
+            .assert_success();
+        assert_eq!(
+            read_header(&outputs[0]).osmosis_replication_timestamp(),
+            Some(seconds),
+            "{value}: the fixture's own timestamp is {REPLICATION_TS}; the override must \
+             replace it"
+        );
+    }
 }
 
 /// inspect prints the replication timestamp as a UTC timestamp in every

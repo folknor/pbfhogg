@@ -4431,6 +4431,33 @@ mod tests {
         assert!(matches!(output_error(&err), OutputError::Unfinished { .. }));
     }
 
+    /// So does a write that a tripped token refused, and a flush after it, which
+    /// ends the file without the refused block, does not finish the session.
+    #[test]
+    fn a_cancelled_write_fails_the_session() {
+        let run = crate::host::Host::for_tests();
+        let dir = scratch();
+        let header = crate::write::HeaderBuilder::new().build().unwrap();
+        let path = dir.path().join("out.osm.pbf");
+        let out = Output::new(path, Overwrite::Refuse, &discard()).unwrap();
+        let out = out.bind(&run.invocation).expect("bind output fixture");
+        let mut writer = out
+            .pbf_writer(
+                crate::write::compression::Compression::None,
+                &header,
+                crate::write::OutputBackend::Buffered,
+                &run,
+            )
+            .unwrap();
+        assert_eq!(out.output.target.session.state(), Session::Writing);
+        run.invocation.cancel();
+        let err = writer.write_primitive_block(&[]).unwrap_err();
+        assert!(err.is_cancelled(), "{err}");
+        assert_eq!(out.output.target.session.state(), Session::Failed);
+        writer.flush().unwrap();
+        assert_eq!(out.output.target.session.state(), Session::Failed);
+    }
+
     #[test]
     fn a_reserved_name_is_refused_as_or_above_the_destination() {
         let dir = scratch();

@@ -704,14 +704,15 @@ fn check_refs_rejects_unreadable_leading_header() {
     );
 }
 
-/// Every route of `extract` and `filter_by_tags` names the file and the blob
+/// Every route of `extract`, `extract_many` and `filter_by_tags` names the file and the blob
 /// when the leading header does not decode inside a sound frame, sorted or
 /// not: whether it is sorted is what the header would have said.
 #[cfg(feature = "subset")]
 #[test]
 fn subset_operations_locate_an_unreadable_leading_header() {
     use pbfhogg::subset::{
-        ExtractOptions, ExtractStrategy, FilterByTagsOptions, References, extract, filter_by_tags,
+        ExtractManyOptions, ExtractOptions, ExtractStrategy, FilterByTagsOptions, References,
+        extract, extract_many, filter_by_tags,
     };
     let dir = crate::common::test_scratch();
     let input = dir.path().join("bad-header.osm.pbf");
@@ -731,11 +732,34 @@ fn subset_operations_locate_an_unreadable_leading_header() {
     };
     let output = dir.path().join("out.osm.pbf");
     let bbox: pbfhogg::geo::Bbox = "-1,-1,1,1".parse().unwrap();
+    let outputs = [dir.path().join("a.osm.pbf"), dir.path().join("b.osm.pbf")];
     for strategy in [
         ExtractStrategy::Simple,
         ExtractStrategy::CompleteWays,
         ExtractStrategy::Smart,
     ] {
+        let several = pbfhogg::OutputSet::files(
+            &outputs,
+            pbfhogg::Overwrite::Refuse,
+            &pbfhogg::host::Diagnostics::discard(),
+        );
+        assert_located(
+            &format!("extract_many {strategy:?}"),
+            extract_many(
+                &input,
+                &[
+                    bbox.into(),
+                    "0,0,1,1".parse::<pbfhogg::geo::Bbox>().unwrap().into(),
+                ],
+                several.unwrap(),
+                &ExtractManyOptions {
+                    strategy,
+                    ..Default::default()
+                },
+                &crate::common::test_host(),
+            )
+            .map(drop),
+        );
         let options = ExtractOptions {
             strategy,
             ..Default::default()

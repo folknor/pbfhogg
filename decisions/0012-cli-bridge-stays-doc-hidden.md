@@ -134,7 +134,12 @@ as a public glob.
 An operation is a public function that takes the host it runs under, as `&Host`,
 wherever it is. No other public function mentions `Host` in its signature. That
 makes them countable: the rule `cancel_sweeps` finds them all, and requires a
-cancellation scenario for each.
+cancellation scenario for each. A public method that takes a `&Host` hands out a
+value and is no operation. The rule finds the inherent ones of every type that
+has a public path, except `Host` and what only a build for tests has, and
+requires a test of each; `ElementIds::from_pbf`, which reads a whole file, has a
+scenario instead. `Host` has no other name in the library, so that neither kind
+passes unseen.
 
 A public item is there for a program that uses the library. The spelling of a
 flag, such as the name of the backend that `--direct-io` picks, is in the command

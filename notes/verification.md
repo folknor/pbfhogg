@@ -57,17 +57,6 @@ and declare forced complete-ways and smart routes, single and multi.
 
 Kind: coverage gap.
 
-## VER-166 - Whether the simplify cancellation scenario reaches render and emit
-
-Reported by: the spar accounting of the merge-changes simplify item
-(2026-11-26); narrowed 2026-12-26.
-
-`simplify_changes` has a scenario in `crates/lib/tests/cancel.rs`. It has not
-been looked at whether the sampled checkpoints reach its render and emit
-stages, so that a cancel there is held to no publication.
-
-Kind: not verified.
-
 ## VER-167 - No test pins that an input failure outranks a version regression in simplify
 
 Reported by: the spar accounting of the merge-changes simplify item, from a
@@ -132,69 +121,6 @@ checked.
 The library scenario `fixed-resources-executor` now filters nodes and ways, so
 on a raw dataset that has neither it proves nothing, as its module comment
 says. Whether it should build its own input instead was not considered.
-
-Kind: coverage gap.
-
-## VER-191 - Refusal paths no test drives
-
-Reported by: the implementers of making `commands` private and of the
-count-overflow fix (2026-12-26).
-
-- A sum that does not fit in `apply_changes` while the scanner waits at the
-  node-to-way barrier under `locations_on_ways`, with way work to come. By
-  reading, the refusal takes the path of every other drain failure, which
-  `fault_apply_changes.rs` tests.
-- A negative number of seconds, and the date meaning the same, in
-  `--output-header osmosis_replication_timestamp=`. The `time-filter` cutoff has
-  such a test.
-
-Kind: coverage gap.
-
-## VER-192 - Failures of headers and workers that no test drives through an operation
-
-Reported by: the implementer of the errors-and-limits work (2026-12-26); read
-from source.
-
-- The test of an unreadable leading header
-  (`subset_operations_locate_an_unreadable_leading_header` in
-  `corrupt_input.rs`) covers `extract` and both routes of `filter_by_tags`, not
-  `extract_many`, whose routes read the header the same way.
-- No test drives a real defect of a worker through a whole command beside a
-  partially indexed file. The arbitration (`stream_discovery`), the predicate
-  and `PhaseRun::take_defect` are tested on their own, and the early return in
-  `renumber_external_to` by nothing. A fault hook that makes a worker return an
-  internal error would serve all of them.
-
-Kind: coverage gap.
-
-## VER-193 - What the cancellation sweeps and their source rules do not hold
-
-Reported by: the implementer of one public path per item (2026-12-26); read
-from source.
-
-- Methods that take a host are in no inventory: `ElementIds::from_pbf`,
-  `RunScratch::create`, `PinnedInput::pin`, `ElementReader::open_with`,
-  `PbfWriter::to_path_with` and others. The first reaches the same work as the
-  swept hidden `subset::read_ids_from_pbf`.
-- The modes of an operation are described in words in `sweeps!` and held by
-  nothing. Two such texts were wrong when the registry was rebuilt. The rule
-  also cannot tell that a call in a branch is reached.
-- By those texts, `concatenate` with repair or with unindexed input, serial runs
-  of the change operations, and polygons in extracts have no scenario.
-- An operation is known by `&Host` in its signature, so an alias of `Host`
-  imported from another file escapes the rule. None exists.
-
-Kind: coverage gap.
-
-## VER-194 - The synchronous direct writer was never run at size
-
-Reported by: the implementer of one public path per item (2026-12-26).
-
-`PbfWriter::to_path_direct_sync` is tested for a round trip, a second flush and
-a refused write, with no run at size and no measurement. No operation uses it.
-It also moves none of the counters `writer_direct_write_calls` and
-`writer_direct_write_bytes`, which count `FileWriter`, as the comment there
-says.
 
 Kind: coverage gap.
 

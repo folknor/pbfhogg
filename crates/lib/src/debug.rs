@@ -19,8 +19,9 @@ use crate::tunables::PIPE_BUF;
 /// the same invocation (re-entering the library from a callback can
 /// deadlock on those locks). The one exception is
 /// [`Invocation::cancel`](crate::host::Invocation::cancel), which a
-/// callback may call on its own invocation: it takes only the publication
-/// log's lock, under which nothing runs but the log's own bookkeeping, and
+/// callback may call on its own invocation: it takes the publication log's
+/// lock and, one after the other, the locks that wake the run's blocked waits,
+/// none of which is held by code that emits, and it
 /// never waits for a publication in progress. A panic in a callback is
 /// contained: the invocation stops calling that sink and the run carries
 /// on. A sink's own

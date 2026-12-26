@@ -323,6 +323,13 @@ pub(super) struct MergeStats {
 }
 
 impl MergeStats {
+    #[cfg(pbfhogg_test_hooks)]
+    pub(super) fn seed_claimed_nodes(&mut self, faults: &crate::test_hooks::FaultPlan) {
+        self.nodes_copied_claimed = faults
+            .apply_changes_claimed_nodes_seed
+            .load(std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Sample one output OSMData frame of `len` bytes. A frame is at most
     /// a 4-byte prefix, a header below 64 KiB and a body below 32 MiB
     /// (validated on input, enforced when framing), so it fits u32; the
@@ -346,7 +353,9 @@ impl MergeStats {
     /// Credit the elements of a base blob copied whole: to the counted figures
     /// if a worker decoded it, else to the claimed ones. Counting the rest would
     /// take the decode that the copy exists to skip. Claims of a kind that do not
-    /// fit together are refused; the error names `source`, the base.
+    /// fit together are refused; the error names `source`, the base. The refusal
+    /// ends the drain like any other failure of it, so a scanner that waits at
+    /// the barrier is let go.
     pub(super) fn record_copied(
         &mut self,
         kind: ElementKind,

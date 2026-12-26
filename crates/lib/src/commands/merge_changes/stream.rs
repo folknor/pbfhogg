@@ -630,9 +630,9 @@ fn collect_results<T>(
                 }
                 slot[seq] = Some(value);
                 received[input] += 1;
-                if batches[input] == Some(received[input]) {
-                    complete += 1;
-                }
+                complete += usize::from(batches[input] == Some(received[input]));
+                #[cfg(pbfhogg_test_hooks)]
+                cancel_at_member(plan.cancel);
             }
             Msg::ReaderDone {
                 input,
@@ -684,6 +684,15 @@ fn collect_results<T>(
                 .ok_or_else(|| protocol(input))
         })
         .collect()
+}
+
+/// Trip the token under `simplify_cancel_at_member`.
+#[cfg(pbfhogg_test_hooks)]
+fn cancel_at_member(cancel: &crate::host::Recorder) {
+    let armed = &cancel.faults().simplify_cancel_at_member;
+    if armed.swap(false, Ordering::SeqCst) {
+        cancel.cancel();
+    }
 }
 
 /// One reader thread's whole life. Always ends with exactly one terminal

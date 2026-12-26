@@ -1984,6 +1984,83 @@ mod apply_changes {
         }
     }
 
+    /// Claims of copied node blobs that do not fit together, found while the
+    /// scanner waits at the first way: the refusal names the base, ends the
+    /// wait and publishes nothing, on both routes. The drain's count starts at
+    /// the largest number there is, so the one node blob, which the change
+    /// leaves alone and needs no coordinate from, is one claim too many.
+    #[test]
+    fn claims_that_do_not_fit_end_the_barrier_wait() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = crate::common::test_scratch();
+        let base = dir.path().join("base.osm.pbf");
+        let osc = dir.path().join("diff.osc.gz");
+        let output = dir.path().join("output.osm.pbf");
+        write_low_base(&base, &[1, 2], 2, &[(100, vec![1, 2])], &[]);
+        let nodes = osc_node(10, 1) + &osc_node(11, 1);
+        let way = osc_way(100, 2, &[10, 11]);
+        write_osc_body(
+            &osc,
+            &format!("<create>{nodes}</create><modify>{way}</modify>"),
+        );
+        let before = common::snapshot_dir(dir.path());
+        for &jobs in JOBS {
+            for owned in [false, true] {
+                let label = format!("jobs={jobs} owned={owned}");
+                let (result, host) = run_low(&base, &osc, &output, jobs, owned, |f| {
+                    f.apply_changes_claimed_nodes_seed.store(u64::MAX, SeqCst);
+                    f.apply_changes_hold_drain_until_barrier_wait
+                        .store(true, SeqCst);
+                });
+                let err = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{label}: merge must refuse"));
+                assert!(
+                    matches!(err.kind(), pbfhogg::ErrorKind::InvalidData { .. }),
+                    "{label}: {err:?}"
+                );
+                assert!(
+                    err.to_string().contains("than 64 bits can count"),
+                    "{label}: {err}"
+                );
+                assert_eq!(err.source_path(), Some(base.as_path()), "{label}");
+                assert_eq!(err.blob_index(), None, "{label}: no one blob is at fault");
+                assert!(!output.exists(), "{label}");
+                common::assert_scratch_unchanged(&before, &common::snapshot_dir(dir.path()));
+                let faults = host.invocation.faults();
+                assert!(
+                    !faults.apply_changes_hook_timed_out.load(SeqCst),
+                    "{label}: the scanner never got to its barrier wait"
+                );
+                assert!(
+                    faults.apply_changes_scanner_in_barrier_wait.load(SeqCst),
+                    "{label}: the scanner must have been in its barrier wait"
+                );
+                assert!(
+                    faults.apply_changes_scanner_stopped_before_eof.load(SeqCst),
+                    "{label}: the scanner must stop in its barrier wait"
+                );
+                assert!(
+                    !faults.apply_changes_barrier_signalled.load(SeqCst),
+                    "{label}: the refusal comes before the barrier signal"
+                );
+                assert!(
+                    !faults.apply_changes_non_node_dispatched.load(SeqCst),
+                    "{label}: no way may be dispatched"
+                );
+
+                let (result, _) = run_low(&base, &osc, &output, jobs, owned, |_| {});
+                result.unwrap_or_else(|e| panic!("{label}: a count from zero fits: {e}"));
+                assert_eq!(
+                    way_locations(&output),
+                    [(100, vec![coord(10), coord(11)])],
+                    "{label}"
+                );
+                std::fs::remove_file(&output).expect("remove output");
+            }
+        }
+    }
+
     /// A failure after publication, while the scanner is walking and
     /// dispatching way work: a worker panics on the second way, and the
     /// scanner, held at its poll after dispatching that way until the drain

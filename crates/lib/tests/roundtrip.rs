@@ -891,6 +891,26 @@ fn uncompressed_segments_match_sync_frames_on_every_backend() {
             &p,
             PbfWriter::to_path_direct(&p, Compression::None, &header, executor()),
         );
+        // The synchronous direct writer is another type, and its header is
+        // written like any blob.
+        let p = path("direct-sync");
+        match PbfWriter::to_path_direct_sync(&p, Compression::None) {
+            Ok(mut writer) => {
+                writer.write_header(&header).unwrap();
+                for block in &blocks {
+                    writer.write_primitive_block(block).unwrap();
+                }
+                writer.flush().unwrap();
+                assert!(
+                    std::fs::read(&p).unwrap() == expected,
+                    "direct-sync: output differs from the sync writer's frames"
+                );
+            }
+            Err(e) if crate::common::direct_io_unavailable(&e) => {
+                crate::common::skip(format!("O_DIRECT not supported: {e}"));
+            }
+            Err(e) => panic!("direct-sync: open failed: {e}"),
+        }
     }
     #[cfg(feature = "linux-io-uring")]
     {

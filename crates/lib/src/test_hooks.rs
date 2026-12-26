@@ -222,6 +222,15 @@ pub struct FaultPlan {
     decode_gate: Mutex<DecodeGate>,
     decode_gate_cv: Condvar,
 
+    // --- blob workers (`scan::classify::read_body`, renumber's pass 1) ---
+    /// The blob, by its number in the file (the header is 0), whose worker
+    /// returns an internal error ([`INJECTED_WORKER_DEFECT`]) in place of
+    /// reading its body; `u64::MAX` none. Every run of the three engines of
+    /// `scan::classify` that take entries reads its bodies there.
+    pub worker_defect_at_blob: AtomicU64,
+    /// Workers that returned that error.
+    pub worker_defects: AtomicU64,
+
     // --- joined scopes (`threads::scope`) ---
     /// Ordinal, counted from 0 across every `threads::scope` spawn and named
     /// spawn of the invocation, of the spawn refused as the OS refusing the
@@ -584,6 +593,14 @@ pub struct FaultPlan {
     /// the run.
     pub merge_changes_hook_timed_out: AtomicBool,
 
+    // --- merge-changes simplification (`commands::merge_changes::simplify`) ---
+    /// The coordinator cancels the run once it has kept the first rendered
+    /// batch, just before the checkpoint that follows. Disarmed as it fires.
+    pub simplify_cancel_at_member: AtomicBool,
+    /// The run is cancelled once the first action group has been encoded, just
+    /// before the checkpoint that follows. Disarmed as it fires.
+    pub simplify_cancel_at_group: AtomicBool,
+
     // --- apply-changes streaming workers ---
     /// Blob sequence number at whose dequeue a streaming worker panics.
     pub apply_changes_panic_at_blob_seq: AtomicU64,
@@ -667,6 +684,13 @@ pub struct FaultPlan {
     /// The drain cancels the run just before deciding the missing-node
     /// refusal, as if the cancellation landed after its per-receive check.
     pub apply_changes_cancel_at_refusal: AtomicBool,
+    /// What the drain's count of claimed nodes starts from, so that one more
+    /// claim does not fit: no file of a testable size holds enough of them.
+    pub apply_changes_claimed_nodes_seed: AtomicU64,
+    /// Hold the drain (bounded) at each item it is about to process until the
+    /// scanner is in its barrier wait. For one node blob only: more could fill
+    /// the sequence window, and the scanner would never get there.
+    pub apply_changes_hold_drain_until_barrier_wait: AtomicBool,
     /// Set by the drain once it has handled anything past the node phase: a
     /// way or relation item, or its trailing creates.
     pub apply_changes_drain_past_nodes: Watched<AtomicBool>,
@@ -862,6 +886,10 @@ pub const INJECTED_BACKEND_REFUSAL: &str = "test-hooks: injected output backend 
 /// ([`FaultPlan::scoped_spawn_refuse_at`]).
 pub const INJECTED_SCOPED_SPAWN_REFUSAL: &str = "test-hooks: injected scoped thread spawn refusal";
 
+/// The message of the internal error a blob worker returns under
+/// [`FaultPlan::worker_defect_at_blob`].
+pub const INJECTED_WORKER_DEFECT: &str = "test-hooks: injected worker defect";
+
 /// The message of the injected I/O error behind a failed pool-thread spawn
 /// ([`FaultPlan::built_pool_spawn_fail_at`]).
 pub const INJECTED_POOL_SPAWN_FAILURE: &str = "test-hooks: injected pool thread spawn failure";
@@ -941,6 +969,8 @@ impl FaultPlan {
                 released: false,
             }),
             decode_gate_cv: Condvar::new(),
+            worker_defect_at_blob: AtomicU64::new(u64::MAX),
+            worker_defects: AtomicU64::new(0),
             scoped_spawn_refuse_at: AtomicUsize::new(usize::MAX),
             scoped_spawns: AtomicUsize::new(0),
             scoped_spawn_refused: AtomicBool::new(false),
@@ -1045,6 +1075,8 @@ impl FaultPlan {
             merge_changes_copied_open: AtomicU64::new(0),
             merge_changes_copied_closed: AtomicU64::new(0),
             merge_changes_hook_timed_out: AtomicBool::new(false),
+            simplify_cancel_at_member: AtomicBool::new(false),
+            simplify_cancel_at_group: AtomicBool::new(false),
             apply_changes_panic_at_blob_seq: AtomicU64::new(u64::MAX),
             apply_changes_panic_waits_for_barrier_wait: AtomicBool::new(false),
             apply_changes_park_at_blob_seq: AtomicU64::new(u64::MAX),
@@ -1069,6 +1101,8 @@ impl FaultPlan {
             apply_changes_non_node_dispatched_before_signal: AtomicBool::new(false),
             apply_changes_fail_at_refusal: AtomicBool::new(false),
             apply_changes_cancel_at_refusal: AtomicBool::new(false),
+            apply_changes_claimed_nodes_seed: AtomicU64::new(0),
+            apply_changes_hold_drain_until_barrier_wait: AtomicBool::new(false),
             apply_changes_drain_past_nodes: Watched::<AtomicBool>::new(false),
             apply_changes_barrier_signalled: AtomicBool::new(false),
             apply_changes_force_owned_route: AtomicBool::new(false),
@@ -1629,6 +1663,17 @@ impl FaultPlan {
         Ok(())
     }
 
+    /// Called by a worker before it reads the body of blob `blob`: fails it
+    /// under `worker_defect_at_blob`.
+    pub(crate) fn before_worker_body(&self, blob: Option<u64>) -> crate::Result<()> {
+        let armed = self.worker_defect_at_blob.load(Ordering::Relaxed);
+        if armed != u64::MAX && blob == Some(armed) {
+            self.worker_defects.fetch_add(1, Ordering::Relaxed);
+            return Err(crate::Error::internal(INJECTED_WORKER_DEFECT));
+        }
+        Ok(())
+    }
+
     /// Called by a streamed worker before it reads a body: with
     /// `body_advice_hold_reads` armed, waits for an adviser's first call.
     pub(crate) fn hold_body_read(&self) {
@@ -2128,6 +2173,19 @@ impl FaultPlan {
     pub(crate) fn on_apply_changes_barrier_wait(&self) {
         self.apply_changes_scanner_in_barrier_wait
             .store(true, &self.bell);
+    }
+
+    /// Called by the drain before it processes an item.
+    pub(crate) fn before_apply_changes_item(&self) {
+        if self
+            .apply_changes_hold_drain_until_barrier_wait
+            .load(Ordering::SeqCst)
+        {
+            self.wait_until(&self.apply_changes_hook_timed_out, || {
+                self.apply_changes_scanner_in_barrier_wait
+                    .load(Ordering::SeqCst)
+            });
+        }
     }
 
     /// Called by the drain after each advance, with the seq it expects next.

@@ -156,6 +156,13 @@ mod fault_tags_filter_input;
 mod fault_time_filter_input;
 #[cfg(all(pbfhogg_test_hooks, feature = "linux-io-uring"))]
 mod fault_uring_writer;
+#[cfg(all(
+    pbfhogg_test_hooks,
+    feature = "subset",
+    feature = "transform",
+    feature = "inspect"
+))]
+mod fault_worker_defect;
 #[cfg(feature = "transform")]
 mod fd_pool;
 mod fixture_helpers;
@@ -171,6 +178,7 @@ mod getparents;
     feature = "geojson"
 ))]
 mod header_requirements;
+mod host_methods;
 #[cfg(feature = "transform")]
 mod merge_pbf;
 #[cfg(all(

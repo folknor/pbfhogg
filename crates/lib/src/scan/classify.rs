@@ -2622,8 +2622,12 @@ fn read_body<'b>(
     invocation: &crate::host::Recorder,
 ) -> Result<&'b [u8]> {
     #[cfg(pbfhogg_test_hooks)]
-    if bodies.is_some() {
-        invocation.faults().hold_body_read();
+    {
+        let faults = invocation.faults();
+        if bodies.is_some() {
+            faults.hold_body_read();
+        }
+        faults.before_worker_body(entry.blob_index())?;
     }
     #[cfg(not(pbfhogg_test_hooks))]
     let _ = invocation;

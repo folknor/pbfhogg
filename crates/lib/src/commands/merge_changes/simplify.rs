@@ -188,6 +188,8 @@ fn write_plain(
             }
             writer.write_event(Event::End(BytesEnd::new(tag)))?;
         }
+        #[cfg(pbfhogg_test_hooks)]
+        cancel_at_group(cancel);
         cancel.check()?;
     }
     drop(batches);
@@ -233,6 +235,8 @@ fn write_gzip(
             })
             .collect();
         all_chunks.extend(chunks?);
+        #[cfg(pbfhogg_test_hooks)]
+        cancel_at_group(cancel);
         cancel.check()?;
     }
     drop(batches);
@@ -246,6 +250,15 @@ fn write_gzip(
     }
     out.write_all(&build_postlude_bytes(true)?)?;
     out.finish()
+}
+
+/// Trip the token under `simplify_cancel_at_group`.
+#[cfg(pbfhogg_test_hooks)]
+fn cancel_at_group(cancel: &crate::host::Recorder) {
+    let armed = &cancel.faults().simplify_cancel_at_group;
+    if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        cancel.cancel();
+    }
 }
 
 /// Each object's surviving change as `(batch, element)`, in canonical OSM

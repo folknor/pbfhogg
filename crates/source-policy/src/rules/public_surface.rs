@@ -14,11 +14,13 @@
 //! nowhere. In a private import such shapes are of no interest.
 //!
 //! [`operations`] tells the library's operations from its other public
-//! functions, for the `cancel_sweeps` rule.
+//! functions, and [`methods`] finds the public methods that take a host, both for
+//! the `cancel_sweeps` rule.
 //!
 //! Outside the promise: items that a macro makes (the records of the geocode
-//! format are some), methods, a public item that no path reaches, whether the
-//! types in a public signature can be named, and what rustdoc shows.
+//! format are some), a public item that no path reaches, whether the types in a
+//! public signature can be named, and what rustdoc shows. Of methods it knows
+//! those alone that [`methods`] finds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -30,6 +32,7 @@ use super::test_modules::redirects;
 use crate::Corpus;
 
 const ROOT: &str = "crates/lib/src/lib.rs";
+const SOURCES: &str = "crates/lib/src/";
 
 pub fn errors(corpus: &Corpus) -> Vec<String> {
     let surface = Surface::of(corpus);
@@ -53,20 +56,17 @@ pub fn errors(corpus: &Corpus) -> Vec<String> {
 /// The public path of every operation: a free function that takes the host it
 /// runs under as `&Host`, which ADR-0012 prescribes.
 ///
-/// A signature that mentions `Host` in another way is refused, and so is a
-/// file with a public function in which `Host` goes by another name, so that
-/// an operation does not pass for a parser. An alias imported from another
-/// file is not seen.
+/// A signature that mentions `Host` in another way is refused, and so is
+/// another name for `Host` anywhere in the library, so that an operation does not
+/// pass for a parser.
 pub fn operations(corpus: &Corpus) -> Result<BTreeSet<String>, Vec<String>> {
     let surface = Surface::of(corpus);
     let mut errors = surface.errors;
     let mut kinds: BTreeMap<&String, BTreeSet<bool>> = BTreeMap::new();
-    let mut files = BTreeSet::new();
     for (item, paths) in &surface.exposed {
         let Some(takes_host) = item.takes_host else {
             continue;
         };
-        files.insert(item.file.as_str());
         match takes_host {
             Ok(takes) => {
                 for path in paths {
@@ -80,12 +80,16 @@ pub fn operations(corpus: &Corpus) -> Result<BTreeSet<String>, Vec<String>> {
             )),
         }
     }
-    for file in files {
-        match corpus.files.get(file).map(|s| syn::parse_file(&s.text)) {
-            Some(Ok(parsed)) if renames_host(&parsed.items) => errors.push(format!(
-                "{file}: gives `Host` another name beside a public function"
-            )),
-            _ => {}
+    for (file, source) in &corpus.files {
+        if !file.starts_with(SOURCES) {
+            continue;
+        }
+        match syn::parse_file(&source.text) {
+            Ok(parsed) if renames_host(&parsed.items) => {
+                errors.push(format!("{file}: gives `Host` another name"));
+            }
+            Ok(_) => {}
+            Err(error) => errors.push(format!("{file} does not parse: {error}")),
         }
     }
     let mut out = BTreeSet::new();
@@ -106,6 +110,99 @@ pub fn operations(corpus: &Corpus) -> Result<BTreeSet<String>, Vec<String>> {
     }
 }
 
+/// The public path of every public method, or function of a type, that takes a
+/// `&Host`, on a type a program can name: `scratch::RunScratch::create`.
+///
+/// The impls are looked for in every file, since they need not stand beside the
+/// type. Methods of one name on different forms of a generic type count as one.
+/// Outside: the methods of `Host` itself, those of a trait, and what only a
+/// build for tests has.
+pub fn methods(corpus: &Corpus) -> Result<BTreeSet<String>, Vec<String>> {
+    let mut surface = Surface::of(corpus);
+    let mut errors = std::mem::take(&mut surface.errors);
+    let mut out = BTreeSet::new();
+    for (file, source) in &corpus.files {
+        if !file.starts_with(SOURCES) {
+            continue;
+        }
+        let parsed = match syn::parse_file(&source.text) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                errors.push(format!("{file} does not parse: {error}"));
+                continue;
+            }
+        };
+        let module = Module {
+            file: file.clone(),
+            inline: Vec::new(),
+        };
+        let mut impls = Vec::new();
+        inherent_impls(&module, &parsed.items, &mut impls);
+        for (module, block) in impls {
+            for method in &block.items {
+                let syn::ImplItem::Fn(method) = method else {
+                    continue;
+                };
+                if !matches!(method.vis, Visibility::Public(_))
+                    || is_for_tests(&method.attrs)
+                    || takes_host(&method.sig) == Ok(false)
+                {
+                    continue;
+                }
+                let line = method.sig.ident.span().start().line;
+                match surface.paths_of(&module, &block.self_ty) {
+                    Ok(paths) if paths == ["host::Host"] => {}
+                    Ok(paths) => {
+                        if !paths.is_empty() && takes_host(&method.sig).is_err() {
+                            errors.push(format!(
+                                "{file}:{line}: `{}` mentions `Host` in its signature otherwise \
+                                 than as a `&Host` parameter",
+                                method.sig.ident
+                            ));
+                        }
+                        for path in paths {
+                            out.insert(format!("{path}::{}", method.sig.ident));
+                        }
+                    }
+                    Err(error) => errors.push(format!(
+                        "{file}:{line}: the type of `{}`, which mentions `Host`: {error}",
+                        method.sig.ident
+                    )),
+                }
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+
+/// The impl blocks without a trait among `items`, and in the inline modules
+/// there, each with its module.
+fn inherent_impls<'a>(
+    module: &Module,
+    items: &'a [Item],
+    out: &mut Vec<(Module, &'a syn::ItemImpl)>,
+) {
+    for item in items {
+        match item {
+            Item::Impl(block) if block.trait_.is_none() && !is_for_tests(&block.attrs) => {
+                out.push((module.clone(), block));
+            }
+            Item::Mod(inner) if !is_for_tests(&inner.attrs) => {
+                if let Some((_, items)) = &inner.content {
+                    let mut module = module.clone();
+                    module.inline.push(inner.ident.to_string());
+                    inherent_impls(&module, items, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// One definition of an item.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Definition {
@@ -115,6 +212,8 @@ struct Definition {
     /// For a function: whether it takes a `&Host`, or that its signature is
     /// none this reads.
     takes_host: Option<Result<bool, ()>>,
+    /// Whether it is another name for a type.
+    alias: bool,
 }
 
 /// A module: its file, and the inline modules inside it that lead there.
@@ -241,6 +340,31 @@ impl<'c> Surface<'c> {
 
     fn expose(&mut self, item: Definition, path: String) {
         self.exposed.entry(item).or_default().insert(path);
+    }
+
+    /// The public paths of the type `ty` names in `module`; none for a type that
+    /// no path reaches.
+    fn paths_of(&mut self, module: &Module, ty: &Type) -> Result<Vec<String>, String> {
+        let Type::Path(path) = ty else {
+            return Err("is no path".to_owned());
+        };
+        let segments: Vec<_> = path
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        let mut paths = BTreeSet::new();
+        for item in self.follow(module, &segments, 0)? {
+            if item.alias {
+                return Err(format!(
+                    "`{}` is an alias; write the impl for the type itself",
+                    item.name
+                ));
+            }
+            paths.extend(self.exposed.get(&item).into_iter().flatten().cloned());
+        }
+        Ok(paths.into_iter().collect())
     }
 
     /// The definitions a re-exported path names.
@@ -488,6 +612,33 @@ fn is_test(attrs: &[Attribute]) -> bool {
     })
 }
 
+/// Whether only a build for tests, unit tests or fault hooks, has an item.
+fn is_for_tests(attrs: &[Attribute]) -> bool {
+    fn needs_one(only: &syn::Meta) -> bool {
+        let inner = |list: &syn::MetaList| {
+            list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .unwrap_or_default()
+        };
+        match only {
+            syn::Meta::Path(name) => name.is_ident("test") || name.is_ident("pbfhogg_test_hooks"),
+            syn::Meta::List(list) if list.path.is_ident("all") => inner(list).iter().any(needs_one),
+            syn::Meta::List(list) if list.path.is_ident("any") => {
+                let inner = inner(list);
+                !inner.is_empty() && inner.iter().all(needs_one)
+            }
+            _ => false,
+        }
+    }
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|only| needs_one(&only))
+    })
+}
+
 fn is_public(item: &Item) -> bool {
     let vis = match item {
         Item::Const(i) => &i.vis,
@@ -526,6 +677,7 @@ fn definition(module: &Module, item: &Item) -> Option<Definition> {
         line: ident.span().start().line,
         name: ident.to_string(),
         takes_host,
+        alias: matches!(item, Item::Type(_)),
     })
 }
 
@@ -568,9 +720,14 @@ pub(super) fn is_host(arg: &FnArg) -> bool {
         })
 }
 
-/// Whether free-standing items give `Host` another name.
+/// Whether items, or those of the inline modules among them, give `Host`
+/// another name.
 fn renames_host(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
+        Item::Mod(inner) => inner
+            .content
+            .as_ref()
+            .is_some_and(|(_, items)| renames_host(items)),
         Item::Type(alias) => {
             let mut hosts = Hosts::default();
             hosts.visit_type(&alias.ty);
@@ -710,6 +867,93 @@ mod tests {
             let found = one(text).expect_err(text);
             assert_eq!(found.len(), 1, "{text}: {found:?}");
             assert!(found[0].contains(needle), "{text}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn another_name_for_the_host_is_refused_in_any_file() {
+        for text in [
+            "pub(crate) use crate::host::Host as RunHost;",
+            "mod inner { pub(super) type Run<'a> = &'a crate::host::Host; }",
+        ] {
+            let tree = corpus(&[(ROOT, "mod other;"), ("crates/lib/src/other.rs", text)]);
+            let found = operations(&tree).expect_err(text);
+            assert_eq!(
+                found,
+                ["crates/lib/src/other.rs: gives `Host` another name"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_method_that_takes_a_host_is_found_wherever_its_impl_is() {
+        let tree = |impls| {
+            corpus(&[
+                (
+                    ROOT,
+                    "pub mod host;\nmod read;\npub use read::Reader;\npub mod scratch;",
+                ),
+                (
+                    "crates/lib/src/host.rs",
+                    "pub struct Host;\nimpl Host { pub fn like(other: &Host) -> Host { Host } }",
+                ),
+                (
+                    "crates/lib/src/read.rs",
+                    "pub struct Reader<R>(R);\npub struct Hidden;",
+                ),
+                (
+                    "crates/lib/src/scratch.rs",
+                    "pub struct Run;\nimpl Run { pub fn create(host: &Host) -> Self { Run } }",
+                ),
+                ("crates/lib/src/impls.rs", impls),
+            ])
+        };
+        let paths = |names: &[&str]| Ok(names.iter().map(|name| (*name).to_owned()).collect());
+        for (impls, expected) in [
+            ("", &["scratch::Run::create"][..]),
+            (
+                "use crate::read::Reader;\nimpl Reader<File> { pub fn open(p: &Path, h: &Host) {} \
+                 pub fn new() {} fn own(h: &Host) {} pub(crate) fn inner(h: Host) {} }",
+                &["Reader::open", "scratch::Run::create"],
+            ),
+            (
+                "mod deep { impl<R> super::super::read::Reader<R> { pub fn open(h: &Host) {} } }",
+                &["Reader::open", "scratch::Run::create"],
+            ),
+            (
+                "impl crate::read::Hidden { pub fn open(h: &Host) {} }",
+                &["scratch::Run::create"],
+            ),
+            (
+                "impl crate::Reader<u8> { #[cfg(pbfhogg_test_hooks)] pub fn a(h: &Host) {} \
+                 #[cfg(all(unix, any(test, pbfhogg_test_hooks)))] pub fn b(h: &Host) {} }\n\
+                 #[cfg(test)] mod tests { impl Mock { pub fn c(h: &Host) {} } }\n\
+                 impl Clone for crate::Reader<u8> { fn d(h: &Host) {} }",
+                &["scratch::Run::create"],
+            ),
+            (
+                "impl crate::Reader<u8> { #[cfg(any(unix, pbfhogg_test_hooks))] \
+                 pub fn a(h: &Host) {} }",
+                &["Reader::a", "scratch::Run::create"],
+            ),
+        ] {
+            assert_eq!(methods(&tree(impls)), paths(expected), "{impls}");
+        }
+        for (impls, needle) in [
+            ("impl Nowhere { pub fn open(h: &Host) {} }", "names nothing"),
+            (
+                "type FileReader = crate::Reader<File>;\n\
+                 impl FileReader { pub fn open(h: &Host) {} }",
+                "is an alias",
+            ),
+            (
+                "impl crate::Reader<u8> { pub fn open(h: Host) {} }",
+                "mentions `Host`",
+            ),
+        ] {
+            let found = methods(&tree(impls)).expect_err(impls);
+            assert_eq!(found.len(), 1, "{impls}: {found:?}");
+            assert!(found[0].contains(needle), "{impls}: {found:?}");
         }
     }
 }

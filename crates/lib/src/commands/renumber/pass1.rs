@@ -43,6 +43,8 @@ pub(super) fn pass1_parallel_scan(
     ready: &crate::read::header_walker::Admission,
 ) -> Result<StageTotals> {
     let counters = StageCounters::new();
+    #[cfg(pbfhogg_test_hooks)]
+    let invocation = writer.cancel_token().permit();
     run_rewrite_stream(
         "node",
         Phase::Pass1,
@@ -54,6 +56,10 @@ pub(super) fn pass1_parallel_scan(
         Pass1Worker::default,
         |w: &mut Pass1Worker, NodeTask { task, base }| {
             (|| {
+                #[cfg(pbfhogg_test_hooks)]
+                invocation
+                    .faults()
+                    .before_worker_body(Some(task.blob_index))?;
                 // Deliberately load only payload bytes and emit no tagdata. Carrying
                 // header key lists would change output and add per-blob rewrite work.
                 let payload = w.buffers.load(shared_file, &task, &counters)?;

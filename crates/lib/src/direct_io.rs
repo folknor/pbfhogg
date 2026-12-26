@@ -445,8 +445,8 @@ mod tests {
     /// The contract the direct types and the open counters rest on: what
     /// these functions return carries `O_DIRECT` in its status flags, and a
     /// host-bound open counts once in its direction. A test that constructs
-    /// a direct type (`FileReader::direct`, `DirectWriter`) needs no counter
-    /// of its own: the construction is one of these opens.
+    /// a direct type (`DirectWriter`, a direct reader) needs no counter of its
+    /// own: the construction is one of these opens.
     #[cfg(feature = "linux-direct-io")]
     #[test]
     #[allow(clippy::unwrap_used)]
